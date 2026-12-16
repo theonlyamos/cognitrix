@@ -2898,6 +2898,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.home.jumpToLatest": "Aller au plus récent",
   "ui.home.jumpToNeedsYou": "Attend votre réponse",
   "ui.home.letAgentsClickAndType": "Laisser les agents cliquer et saisir dans {label} en arrière-plan pour le reste de cette discussion",
+  "ui.home.loadingEarlierMessages": "Chargement des messages précédents…",
   "ui.home.messageTheAgent": "Écrire à l'agent",
   "ui.home.nameIsLargerThan10": "{name} dépasse 10 Mo.",
   "ui.home.nameReplied": "{name} a répondu",

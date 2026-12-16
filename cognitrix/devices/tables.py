@@ -301,6 +301,9 @@ RULES: dict[str, Rule] = {r.table: r for r in (
     # A chat's grants (sites allowed in its linked browser, tools allowed for
     # it) are about this install's computers and approvals: they stay. A
     # public link's visitor chats belong to the link on this install.
+    # Append-only ``session_messages`` stays local: ``sessions.chat`` remains
+    # the wire format for HLC-keyed list merges (with ``devices/engine.py``
+    # reading from/mirroring to ``session_messages`` transparently).
     Rule('sessions', owner='user_id', local=frozenset({'folders', 'pid', 'computer', 'granted_access'}),
          lists=frozenset({'chat'}), skip_if=('incognito', 'public_link_id', 'visitor_key')),
     Rule('chat_indexes', owner='user_id', match=('session_id',), skip_if=('incognito',)),

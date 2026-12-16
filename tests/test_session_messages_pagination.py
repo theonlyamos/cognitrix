@@ -1,0 +1,367 @@
+"""Append-only SessionMessage storage and paginated transcript API tests."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+
+import pytest
+from fastapi import HTTPException
+
+from tests.test_session_ownership_routes import _ctx, _initialize_routes_db, _json_body, _owned_session
+
+
+def _msg(role: str, text: str, **extra) -> dict:
+    return {'role': role, 'type': 'text', 'content': text, **extra}
+
+
+def _pairs(n: int) -> list[dict]:
+    out = []
+    for i in range(n):
+        out.append(_msg('user', f'Question {i}'))
+        out.append(_msg('assistant', f'Answer {i}'))
+    return out
+
+
+async def test_append_only_inserts_leave_prefix_rows_untouched(tmp_path, monkeypatch):
+    """Appending messages inserts only the new rows; existing rows are never
+    deleted or rewritten and sessions.chat stays empty."""
+    from cognitrix.sessions.base import Session
+    from cognitrix.sessions.messages import SessionMessage
+
+    await _initialize_routes_db(tmp_path)
+    session = Session(agent_id='agent-1', user_id='user-1', chat=_pairs(2))
+    await session.save()
+
+    initial_rows = await SessionMessage.find_many({'session_id': str(session.id)}, sort='seq')
+    assert len(initial_rows) == 4
+    initial_ids = {r.seq: r.id for r in initial_rows}
+
+    # Inline sessions.chat column is empty when device sync is off.
+    meta = await Session.get_metadata(str(session.id))
+    assert meta is not None
+    assert meta.chat == []
+
+    # Track insert_many and delete_many calls on SessionMessage during append.
+    inserted_seqs: list[list[int]] = []
+    deletes: list[dict] = []
+    orig_insert_many = SessionMessage.insert_many
+    orig_delete_many = SessionMessage.delete_many
+
+    async def tracked_insert_many(cls, data):
+        inserted_seqs.append([int(item.seq if hasattr(item, 'seq') else item['seq']) for item in data])
+        return await orig_insert_many(data)
+
+    async def tracked_delete_many(cls, conditions, cascade=False):
+        deletes.append(dict(conditions))
+        return await orig_delete_many(conditions, cascade=cascade)
+
+    monkeypatch.setattr(SessionMessage, 'insert_many', classmethod(tracked_insert_many))
+    monkeypatch.setattr(SessionMessage, 'delete_many', classmethod(tracked_delete_many))
+
+    session.update_history([_msg('user', 'Question 2'), _msg('assistant', 'Answer 2')])
+    await session.save()
+
+    assert inserted_seqs == [[4, 5]]
+    assert deletes == []
+
+    after_rows = await SessionMessage.find_many({'session_id': str(session.id)}, sort='seq')
+    assert len(after_rows) == 6
+    # Unchanged prefix rows kept their exact original row ids.
+    for seq, orig_id in initial_ids.items():
+        assert after_rows[seq].id == orig_id
+
+    # Metadata-only save (rename/pin) writes zero SessionMessage rows.
+    inserted_seqs.clear()
+    session.title = 'Renamed chat'
+    session.pinned = True
+    await session.save()
+    assert inserted_seqs == []
+    assert deletes == []
+
+    loaded = await Session.get(str(session.id))
+    assert loaded is not None
+    assert [m['content'] for m in loaded.chat] == [
+        'Question 0', 'Answer 0', 'Question 1', 'Answer 1', 'Question 2', 'Answer 2',
+    ]
+
+
+async def test_rewind_edit_fold_clear_and_delete(tmp_path):
+    """Destructive mutations cleanly truncate/replace affected rows and delete
+    cleans up all SessionMessage rows."""
+    from cognitrix.api.routes import sessions as routes
+    from cognitrix.artifacts import Artifact, DocumentArtifact
+    from cognitrix.sessions.base import Session, _history_fingerprint
+    from cognitrix.sessions.messages import SessionMessage
+
+    await _initialize_routes_db(tmp_path)
+    await Artifact.create_table_async()
+    await DocumentArtifact.create_table_async()
+    session = await _owned_session('user-1', 'agent-1', chat=_pairs(4))
+    sid = str(session.id)
+    ctx = _ctx('user-1')
+
+    orig_rows = await SessionMessage.find_many({'session_id': sid}, sort='seq')
+    orig_ids = {r.seq: r.id for r in orig_rows}
+    assert len(orig_rows) == 8
+
+    # 1. Rewind drop (drop turn 3 -> keep seq 0..5).
+    await routes.rewind_session(sid, routes.SessionRewind(turn=3, expected='Question 3'), ctx)
+    rows = await SessionMessage.find_many({'session_id': sid}, sort='seq')
+    assert [r.seq for r in rows] == [0, 1, 2, 3, 4, 5]
+    # Untouched prefix rows kept their exact ids.
+    assert {r.seq: r.id for r in rows} == {k: orig_ids[k] for k in range(6)}
+
+    # 2. Rewind with edit (keep=True, new wording on turn 2 -> seq 0..3 untouched, seq 4 replaced).
+    await routes.rewind_session(
+        sid,
+        routes.SessionRewind(turn=2, expected='Question 2', keep=True, text='Edited Question 2'),
+        ctx,
+    )
+    rows = await SessionMessage.find_many({'session_id': sid}, sort='seq')
+    assert [r.seq for r in rows] == [0, 1, 2, 3, 4]
+    assert {r.seq: r.id for r in rows[:4]} == {k: orig_ids[k] for k in range(4)}
+    assert rows[4].payload['content'] == 'Edited Question 2'
+    assert rows[4].payload.get('resume') is True
+
+    # 3. Compaction fold (replace first 4 entries with 1 summary entry).
+    reloaded = await Session.get(sid)
+    assert reloaded is not None
+    fp = _history_fingerprint(reloaded.chat[:4])
+    assert reloaded._fold_history(4, fp, 'Earlier discussion summary')
+    await reloaded.save()
+    rows = await SessionMessage.find_many({'session_id': sid}, sort='seq')
+    assert [r.seq for r in rows] == [0, 1]
+    assert rows[0].entry_type == 'summary'
+    assert 'Earlier discussion summary' in rows[0].payload['content']
+    assert rows[1].payload['content'] == 'Edited Question 2'
+
+    # 4. Clear chat (DELETE /sessions/{id}/chat).
+    await routes.delete_chat(sid, ctx)
+    assert await SessionMessage.count({'session_id': sid}) == 0
+    cleared = await Session.get(sid)
+    assert cleared is not None and cleared.chat == []
+
+    # 5. Re-add messages, then delete session via Session.delete and Session.delete_many.
+    cleared.update_history(_pairs(2))
+    await cleared.save()
+    assert await SessionMessage.count({'session_id': sid}) == 4
+    assert await Session.delete(sid) is True
+    assert await SessionMessage.count({'session_id': sid}) == 0
+
+    other = Session(agent_id='agent-1', user_id='user-delete-many', chat=_pairs(2))
+    await other.save()
+    assert await SessionMessage.count({'session_id': str(other.id)}) == 4
+    await Session.delete_many({'user_id': 'user-delete-many'})
+    assert await SessionMessage.count({'session_id': str(other.id)}) == 0
+
+
+async def test_legacy_session_fallback_and_lazy_backfill(tmp_path):
+    """Legacy sessions whose messages live only in sessions.chat are read
+    transparently and lazily backfilled into session_messages on first load
+    or paginated read."""
+    from cognitrix.api.routes import sessions as routes
+    from cognitrix.session_ownership import claim_new
+    from cognitrix.sessions.base import Session
+    from cognitrix.sessions.messages import SessionMessage, count_for_session
+
+    await _initialize_routes_db(tmp_path)
+    db_file = tmp_path / 'session-routes.db'
+    legacy_msgs = _pairs(5)
+
+    # Insert a legacy row directly into sessions.chat with zero rows in session_messages.
+    legacy_id = str(uuid.uuid4())
+    con = sqlite3.connect(str(db_file))
+    try:
+        con.execute(
+            'INSERT INTO sessions (id, agent_id, user_id, chat, datetime) VALUES (?, ?, ?, ?, ?)',
+            (legacy_id, 'agent-1', 'user-1', json.dumps(legacy_msgs), 'Wed Dec 16 2026 08:00:00'),
+        )
+        con.commit()
+    finally:
+        con.close()
+    await claim_new(legacy_id, 'user-1', 'agent-1')
+
+    assert await count_for_session(legacy_id) == 0
+
+    # Paginated read slices accurately AND lazily backfills session_messages.
+    ctx = _ctx('user-1')
+    page1 = _json_body(await routes.get_chat(legacy_id, ctx, limit=4))
+    assert page1['total'] == 10
+    assert page1['start_index'] == 6
+    assert page1['has_more'] is True
+    assert page1['next_before'] == 6
+    assert page1['prior_turns'] == 3
+    assert [m['content'] for m in page1['messages']] == [
+        'Question 3', 'Answer 3', 'Question 4', 'Answer 4',
+    ]
+    assert await SessionMessage.count({'session_id': legacy_id}) == 10
+
+    # Full Session.get on a second legacy row also backfills cleanly, and saving clears legacy inline blob.
+    legacy_id_2 = str(uuid.uuid4())
+    con = sqlite3.connect(str(db_file))
+    try:
+        con.execute(
+            'INSERT INTO sessions (id, agent_id, user_id, chat, datetime) VALUES (?, ?, ?, ?, ?)',
+            (legacy_id_2, 'agent-1', 'user-1', json.dumps(legacy_msgs[:4]), 'Wed Dec 16 2026 08:00:00'),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+    loaded = await Session.get(legacy_id_2)
+    assert loaded is not None
+    assert [m['content'] for m in loaded.chat] == ['Question 0', 'Answer 0', 'Question 1', 'Answer 1']
+    assert await SessionMessage.count({'session_id': legacy_id_2}) == 4
+
+    loaded.update_history(_msg('user', 'Question 2'))
+    await loaded.save()
+    assert await SessionMessage.count({'session_id': legacy_id_2}) == 5
+    meta = await Session.get_metadata(legacy_id_2)
+    assert meta is not None and meta.chat == []
+
+
+async def test_paginated_chat_api_and_unpaginated_compat(tmp_path, monkeypatch):
+    """GET /sessions/{id}/chat supports paginated slicing (limit + before) without
+    hydrating full history, while omitting limit returns the full list as before."""
+    from cognitrix.api.routes import sessions as routes
+    from cognitrix.sessions.base import Session
+
+    await _initialize_routes_db(tmp_path)
+    full_chat = _pairs(6)  # 12 entries: seq 0..11
+    session = await _owned_session('user-1', 'agent-1', chat=full_chat)
+    sid = str(session.id)
+    ctx = _ctx('user-1')
+
+    # Unpaginated call returns a plain JSON list (100% backwards compatible).
+    unpaginated = _json_body(await routes.get_chat(sid, ctx))
+    assert isinstance(unpaginated, list)
+    assert unpaginated == full_chat
+
+    # Paginated call must NOT call Session.get (must use metadata + indexed slice).
+    async def boom_get(*_args, **_kwargs):
+        raise AssertionError('paginated get_chat should not hydrate full Session')
+
+    monkeypatch.setattr(Session, 'get', boom_get)
+
+    # Walk backwards with limit=5 across 12 items: [7..11], [2..6], [0..1].
+    p1 = _json_body(await routes.get_chat(sid, ctx, limit=5))
+    assert p1['total'] == 12
+    assert p1['start_index'] == 7
+    assert p1['has_more'] is True
+    assert p1['next_before'] == 7
+    assert p1['prior_turns'] == 4  # seq 0, 2, 4, 6 are user turns
+    assert p1['messages'] == full_chat[7:12]
+
+    p2 = _json_body(await routes.get_chat(sid, ctx, limit=5, before=p1['next_before']))
+    assert p2['total'] == 12
+    assert p2['start_index'] == 2
+    assert p2['has_more'] is True
+    assert p2['next_before'] == 2
+    assert p2['prior_turns'] == 1  # seq 0 is a user turn
+    assert p2['messages'] == full_chat[2:7]
+
+    p3 = _json_body(await routes.get_chat(sid, ctx, limit=5, before=p2['next_before']))
+    assert p3['total'] == 12
+    assert p3['start_index'] == 0
+    assert p3['has_more'] is False
+    assert p3['next_before'] is None
+    assert p3['prior_turns'] == 0
+    assert p3['messages'] == full_chat[0:2]
+
+    # Exact multiple boundary: limit=6 on 12 items -> page 1 [6..11], page 2 [0..5] has_more=False.
+    e1 = _json_body(await routes.get_chat(sid, ctx, limit=6))
+    assert (e1['start_index'], e1['has_more'], e1['next_before']) == (6, True, 6)
+    e2 = _json_body(await routes.get_chat(sid, ctx, limit=6, before=6))
+    assert (e2['start_index'], e2['has_more'], e2['next_before']) == (0, False, None)
+    assert e2['messages'] == full_chat[0:6]
+
+    # Boundary & validation cases.
+    zero = _json_body(await routes.get_chat(sid, ctx, limit=5, before=0))
+    assert zero == {
+        'messages': [],
+        'total': 12,
+        'has_more': False,
+        'next_before': None,
+        'start_index': 0,
+        'prior_turns': 0,
+    }
+
+    with pytest.raises(HTTPException) as bad_limit:
+        await routes.get_chat(sid, ctx, limit=0)
+    assert bad_limit.value.status_code == 422
+
+    with pytest.raises(HTTPException) as huge_limit:
+        await routes.get_chat(sid, ctx, limit=501)
+    assert huge_limit.value.status_code == 422
+
+    with pytest.raises(HTTPException) as bad_before:
+        await routes.get_chat(sid, ctx, limit=5, before=-1)
+    assert bad_before.value.status_code == 422
+
+    # Unauthorized principal still receives 404.
+    with pytest.raises(HTTPException) as unauth:
+        await routes.get_chat(sid, _ctx('user-2'), limit=5)
+    assert unauth.value.status_code == 404
+
+
+async def test_device_sync_preserves_messages_saved_in_append_store(tmp_path):
+    """Chats saved in SessionMessage before pairing sync losslessly to paired
+    devices, and incoming synced updates keep SessionMessage aligned."""
+    from odbms import DBMS
+
+    from cognitrix.config import _ensure_schema
+    from cognitrix.devices.engine import Engine
+    from cognitrix.sessions.base import Session
+    from cognitrix.sessions.messages import SessionMessage
+
+    db_a = tmp_path / 'device_a.db'
+    db_b = tmp_path / 'device_b.db'
+
+    # Device A creates a chat while device sync is OFF (messages live only in session_messages).
+    await DBMS.initialize_async('sqlite', database=str(db_a))
+    await _ensure_schema()
+    session_a = Session(agent_id='agent-1', user_id='user-a', chat=_pairs(3))
+    await session_a.save()
+    sid = str(session_a.id)
+    assert (await Session.get_metadata(sid)).chat == []
+    assert await SessionMessage.count({'session_id': sid}) == 6
+
+    # Device B starts with an empty schema.
+    await DBMS.initialize_async('sqlite', database=str(db_b))
+    await _ensure_schema()
+
+    eng_a = Engine(str(db_a), 'dev-a', 'user-a')
+    eng_b = Engine(str(db_b), 'dev-b', 'user-b')
+    eng_a.setup()
+    eng_b.setup()
+
+    # Sync A -> B: B receives all 6 messages in both sessions.chat and session_messages.
+    entries = eng_a.capture()
+    eng_b.apply(entries)
+
+    await DBMS.initialize_async('sqlite', database=str(db_b))
+    loaded_b = await Session.get(sid)
+    assert loaded_b is not None
+    assert [m['content'] for m in loaded_b.chat] == [
+        'Question 0', 'Answer 0', 'Question 1', 'Answer 1', 'Question 2', 'Answer 2',
+    ]
+    assert await SessionMessage.count({'session_id': sid}) == 6
+
+    # Device B clears the chat while synced; A receives the clear and clears session_messages too.
+    from cognitrix.devices import chat_merge
+
+    chat_merge.set_active(True)
+    try:
+        loaded_b.chat = []
+        await loaded_b.save()
+    finally:
+        chat_merge.set_active(False)
+
+    clear_entries = eng_b.capture()
+    eng_a.apply(clear_entries)
+
+    await DBMS.initialize_async('sqlite', database=str(db_a))
+    assert await SessionMessage.count({'session_id': sid}) == 0
+    reloaded_a = await Session.get(sid)
+    assert reloaded_a is not None and reloaded_a.chat == []

@@ -185,7 +185,7 @@ describe('Home image editing transport', () => {
     localStorage.setItem('chatSession:agent-1', 'conversation-1');
     harness.conversations = [{ id: 'conversation-1', title: 'Current', message_count: 2 }];
     renderHome();
-    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/conversation-1/chat'));
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/conversation-1/chat', { params: { limit: 50 } }));
     const first = new File(['first'], 'first.png', { type: 'image/png' });
     const second = new File(['second'], 'notes.txt', { type: 'text/plain' });
     fireEvent.change(fileInput(), { target: { files: [first, second] } });
@@ -295,7 +295,7 @@ describe('Home image editing transport', () => {
     ];
     localStorage.setItem('chatSession:agent-1', 'conversation-1');
     const view = renderHome();
-    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/conversation-1/chat'));
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/conversation-1/chat', { params: { limit: 50 } }));
 
     const file = new File(['preview'], 'pending.png', { type: 'image/png' });
     fireEvent.change(fileInput(), { target: { files: [file] } });
