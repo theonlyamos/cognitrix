@@ -82,4 +82,25 @@ describe('Tasks: the list', () => {
     expect(screen.getByText('Weekly digest')).toBeInTheDocument();
     expect(screen.queryByText('Summarise mail')).not.toBeInTheDocument();
   });
+
+  it('shows a pre-check indicator when a scheduled task has pre_check_command', async () => {
+    api.get.mockImplementation(async (url: string) => ({
+      data: url === '/tasks'
+        ? [{
+            id: 'pc1',
+            title: 'Repo check',
+            status: 'pending',
+            assigned_agents: ['w'],
+            schedule_interval: 300,
+            schedule_enabled: true,
+            pre_check_command: 'git status --porcelain | grep -q .',
+            pre_check_last_status: 'skipped',
+            pre_check_last_skipped_at: '2030-06-01 12:00:00',
+          }]
+        : url === '/agents' ? [{ id: 'w', name: 'Writer' }] : [],
+    }));
+    render(<MemoryRouter><Tasks /></MemoryRouter>);
+    const row = (await screen.findByText('Repo check')).closest('a')!;
+    expect(row).toHaveTextContent(/Pre-check skipped/i);
+  });
 });

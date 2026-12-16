@@ -19,6 +19,13 @@ export interface TaskCreator {
 }
 
 export interface AutomationTaskFields {
+  schedule_at?: string | null;
+  schedule_interval?: number | null;
+  schedule_cron?: string | null;
+  pre_check_command?: string | null;
+  pre_check_timeout?: number | null;
+  pre_check_last_skipped_at?: string | null;
+  pre_check_last_status?: string | null;
   created_by?: TaskCreator | null;
   report_to?: string | null;
   report_only_on?: string | null;
@@ -197,6 +204,10 @@ export function AutomationPanel({
   const [notes, setNotes] = useState(task?.notes ?? '');
   const [savedNotes, setSavedNotes] = useState(task?.notes ?? '');
   const [savingNotes, setSavingNotes] = useState(false);
+  const [preCheckCmd, setPreCheckCmd] = useState(task?.pre_check_command ?? '');
+  const [savedPreCheckCmd, setSavedPreCheckCmd] = useState(task?.pre_check_command ?? '');
+  const [preCheckTimeout, setPreCheckTimeout] = useState(task?.pre_check_timeout != null ? String(task.pre_check_timeout) : '');
+  const [savedPreCheckTimeout, setSavedPreCheckTimeout] = useState(task?.pre_check_timeout != null ? String(task.pre_check_timeout) : '');
   const [triggers, setTriggers] = useState<TaskTriggerRow[]>([]);
   const [events, setEvents] = useState<TriggerEventRow[]>([]);
   const [newName, setNewName] = useState('');
@@ -221,6 +232,22 @@ export function AutomationPanel({
     setSavedNotes(incoming);
     setNotes((cur) => (cur === prev ? incoming : cur));
   }, [task?.notes]);
+
+  const savedPreCheckRef = useRef({
+    cmd: task?.pre_check_command ?? '',
+    timeout: task?.pre_check_timeout != null ? String(task.pre_check_timeout) : '',
+  });
+  useEffect(() => {
+    const incomingCmd = task?.pre_check_command ?? '';
+    const incomingTimeout = task?.pre_check_timeout != null ? String(task.pre_check_timeout) : '';
+    const prev = savedPreCheckRef.current;
+    if (incomingCmd === prev.cmd && incomingTimeout === prev.timeout) return;
+    savedPreCheckRef.current = { cmd: incomingCmd, timeout: incomingTimeout };
+    setSavedPreCheckCmd(incomingCmd);
+    setSavedPreCheckTimeout(incomingTimeout);
+    setPreCheckCmd((cur) => (cur === prev.cmd ? incomingCmd : cur));
+    setPreCheckTimeout((cur) => (cur === prev.timeout ? incomingTimeout : cur));
+  }, [task?.pre_check_command, task?.pre_check_timeout]);
 
   const load = useCallback(async () => {
     try {
@@ -279,6 +306,31 @@ export function AutomationPanel({
       await api.put(`/tasks/${taskId}/result-artifact`, { result_artifact: mode });
       await onChanged();
     }, tr('ui.automationPanel.couldNotSaveTheResults'));
+
+  const savePreCheck = (nextCmd: string, nextTimeout: string) => {
+    const trimmed = nextCmd.trim();
+    const parsedTimeout = trimmed && nextTimeout.trim() !== '' ? Number(nextTimeout) : null;
+    if (
+      parsedTimeout !== null
+      && (!Number.isInteger(parsedTimeout) || parsedTimeout < 1 || parsedTimeout > 120)
+    ) {
+      setError(tr('ui.automationPanel.preCheckTimeoutRange'));
+      return;
+    }
+    void act('pre-check', async () => {
+      await api.put(`/tasks/${taskId}/pre-check`, {
+        pre_check_command: trimmed || null,
+        pre_check_timeout: parsedTimeout,
+      });
+      const normalizedTimeout = parsedTimeout != null ? String(parsedTimeout) : '';
+      savedPreCheckRef.current = { cmd: trimmed, timeout: normalizedTimeout };
+      setSavedPreCheckCmd(trimmed);
+      setPreCheckCmd(trimmed);
+      setSavedPreCheckTimeout(normalizedTimeout);
+      setPreCheckTimeout(normalizedTimeout);
+      await onChanged();
+    }, tr('ui.automationPanel.preCheckCouldNotSave'));
+  };
 
   const cancelWake = () =>
     act('wake', async () => {
@@ -356,12 +408,79 @@ export function AutomationPanel({
   };
 
   const notesDirty = notes !== savedNotes;
+  const preCheckDirty = preCheckCmd.trim() !== savedPreCheckCmd || preCheckTimeout.trim() !== savedPreCheckTimeout;
+  const showPreCheck = Boolean(
+    task?.schedule_at || task?.schedule_interval || task?.schedule_cron || task?.pre_check_command,
+  );
+  const preCheckStatusLabel = task?.pre_check_last_status === 'passed'
+    ? tr('ui.automationPanel.preCheckStatusPassed')
+    : task?.pre_check_last_status === 'skipped'
+      ? tr('ui.automationPanel.preCheckStatusSkipped')
+      : task?.pre_check_last_status === 'timeout'
+        ? tr('ui.automationPanel.preCheckStatusTimeout')
+        : task?.pre_check_last_status === 'denied'
+          ? tr('ui.automationPanel.preCheckStatusDenied')
+          : task?.pre_check_last_status === 'error'
+            ? tr('ui.automationPanel.preCheckStatusError')
+            : null;
 
   return (
     <section aria-label={tr('ui.automationPanel.automation')} className="flex flex-col gap-5 border-b border-line bg-panel px-6 py-4 max-md:px-4">
       {error && <p role="alert" className="font-mono text-[12px] text-danger-ink">{error}</p>}
 
       <ResultArtifactSection value={task?.result_artifact || 'auto'} busy={busy === 'result-artifact'} onSave={saveResultArtifact} />
+
+      {showPreCheck && (
+        <div className="flex flex-col gap-2">
+          <SectionTitle>{tr('ui.automationPanel.preCheckCommand')}</SectionTitle>
+          <p className="text-[12.5px] text-fg-dim">{tr('ui.automationPanel.preCheckHint')}</p>
+          <div className="flex flex-wrap items-center gap-2">
+            <label htmlFor="automation-pre-check-command" className="sr-only">
+              {tr('ui.automationPanel.preCheckCommandLabel')}
+            </label>
+            <input
+              id="automation-pre-check-command"
+              value={preCheckCmd}
+              onChange={(e) => setPreCheckCmd(e.target.value)}
+              maxLength={2000}
+              placeholder={tr('ui.automationPanel.preCheckPlaceholder')}
+              className="h-9 min-w-[14rem] flex-1 rounded-lg border border-line bg-bg px-3 font-mono text-[12.5px] text-fg outline-none focus:border-accent"
+            />
+            <label htmlFor="automation-pre-check-timeout" className="text-[12px] text-fg-dim">
+              {tr('ui.automationPanel.preCheckTimeout')}
+            </label>
+            <input
+              id="automation-pre-check-timeout"
+              type="number"
+              min={1}
+              max={120}
+              value={preCheckTimeout}
+              onChange={(e) => setPreCheckTimeout(e.target.value)}
+              placeholder="30"
+              className="h-9 w-20 rounded-lg border border-line bg-bg px-2 font-mono text-[12.5px] text-fg outline-none focus:border-accent"
+            />
+          </div>
+          {(preCheckStatusLabel || task?.pre_check_last_skipped_at) && (
+            <p className="font-mono text-[11px] text-fg-dim">
+              {preCheckStatusLabel}
+              {preCheckStatusLabel && task?.pre_check_last_skipped_at ? ' · ' : ''}
+              {task?.pre_check_last_skipped_at
+                ? tr('ui.automationPanel.preCheckLastSkipped', { at: utcToLocal(task.pre_check_last_skipped_at) })
+                : ''}
+            </p>
+          )}
+          <div className="flex items-center gap-2">
+            <Button size="sm" onClick={() => savePreCheck(preCheckCmd, preCheckTimeout)} disabled={!preCheckDirty || busy === 'pre-check'}>
+              {busy === 'pre-check' ? tr('ui.automationPanel.saving') : tr('ui.automationPanel.preCheckSave')}
+            </Button>
+            {savedPreCheckCmd && (
+              <Button size="sm" variant="ghost" onClick={() => savePreCheck('', '')} disabled={busy === 'pre-check'}>
+                {tr('ui.automationPanel.preCheckClear')}
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
 
       {task?.created_by?.agent_id && (
         <ReportingSection task={task} busy={busy === 'reporting'} onSave={saveReporting} />

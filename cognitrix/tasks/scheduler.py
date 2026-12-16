@@ -14,7 +14,11 @@ server time) and the resulting instant is converted back to naive UTC.
 
 import asyncio
 import logging
+import os
+import signal
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 
 from croniter import croniter
 
@@ -26,10 +30,48 @@ logger = logging.getLogger('cognitrix.log')
 FMT = '%Y-%m-%d %H:%M:%S'
 MIN_INTERVAL = 60
 TICK_SECONDS = 20
+PRE_CHECK_DEFAULT_TIMEOUT = 30
+PRE_CHECK_MIN_TIMEOUT = 1
+PRE_CHECK_MAX_TIMEOUT = 120
+PRE_CHECK_MAX_CHARS = 2000
+PRE_CHECK_MAX_OUTPUT_BYTES = 4096
 
 SCHEDULE_FIELDS = ('schedule_at', 'schedule_interval', 'schedule_cron', 'schedule_tz',
                    'next_run_at', 'schedule_enabled', 'schedule_requested_by',
-                   'schedule_authority_kind', 'schedule_authority_id')
+                   'schedule_authority_kind', 'schedule_authority_id',
+                   'pre_check_command', 'pre_check_timeout')
+
+
+def normalize_pre_check_command(value: str | None) -> str | None:
+    """Strip surrounding whitespace and turn empty/whitespace-only values into None."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return value  # type: ignore[return-value]  # validated and rejected by validate_pre_check
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def validate_pre_check(command: str | None, timeout: int | None = None) -> str | None:
+    """Rejection reason for pre_check_command / pre_check_timeout, or None when valid."""
+    if command is not None:
+        if not isinstance(command, str):
+            return 'pre_check_command must be a string'
+        cleaned = command.strip()
+        if cleaned:
+            if '\x00' in cleaned:
+                return 'pre_check_command must not contain null bytes'
+            if len(cleaned) > PRE_CHECK_MAX_CHARS:
+                return f'pre_check_command must be at most {PRE_CHECK_MAX_CHARS} characters'
+    if timeout is not None:
+        if isinstance(timeout, bool) or not isinstance(timeout, int):
+            return 'pre_check_timeout must be an integer'
+        if not (PRE_CHECK_MIN_TIMEOUT <= timeout <= PRE_CHECK_MAX_TIMEOUT):
+            return (
+                f'pre_check_timeout must be between {PRE_CHECK_MIN_TIMEOUT} '
+                f'and {PRE_CHECK_MAX_TIMEOUT} seconds'
+            )
+    return None
 
 
 def normalize_schedule_at(value: str | None) -> str | None:
@@ -71,7 +113,286 @@ def validate_schedule(task: Task, *, respecified: bool, now: datetime | None = N
             return 'schedule_at is not a valid datetime'
         if respecified and at <= (now or _utcnow()):
             return 'schedule_at is in the past'
+    raw_pre_check = getattr(task, 'pre_check_command', None)
+    if isinstance(raw_pre_check, str):
+        normalized_pre_check = normalize_pre_check_command(raw_pre_check)
+        task.pre_check_command = normalized_pre_check
+    else:
+        normalized_pre_check = raw_pre_check
+    pre_check_error = validate_pre_check(
+        normalized_pre_check,
+        getattr(task, 'pre_check_timeout', None),
+    )
+    if pre_check_error:
+        return pre_check_error
     return None
+
+
+@dataclass(frozen=True)
+class PreCheckResult:
+    """Outcome of running a scheduled task's zero-token pre_check_command."""
+
+    should_run: bool
+    status: str  # 'passed' | 'skipped' | 'timeout' | 'error' | 'denied'
+    exit_code: int | None = None
+    stdout: str = ''
+    stderr: str = ''
+    reason: str = ''
+
+
+async def authorize_pre_check(task: Task) -> tuple[bool, str]:
+    """Verify that the task's schedule authority and host policy allow running
+    a local pre_check_command. Fails closed for API keys, missing/invalid users,
+    and environments where host shell execution is disabled.
+    """
+    from cognitrix.common.process_security import HostProcessMode
+    from cognitrix.common.shell import sandbox_shell_enabled
+    from cognitrix.models import User
+    from cognitrix.tools.utils import signed_in_host_process_mode
+
+    kind = getattr(task, 'schedule_authority_kind', None)
+    if kind == 'api_key':
+        return False, 'API-key scheduled authority is not permitted to run pre_check_command'
+    if kind != 'jwt':
+        return False, f'schedule authority {kind!r} is not permitted to run pre_check_command'
+
+    requested_by = getattr(task, 'schedule_requested_by', None)
+    authority_id = getattr(task, 'schedule_authority_id', None)
+    user_id = str(authority_id or requested_by or '')
+    if not user_id or (requested_by and user_id != str(requested_by)):
+        return False, 'schedule user authority binding is invalid'
+    if getattr(task, 'owner_id', None) and str(task.owner_id) != user_id:
+        return False, 'schedule authority does not match task owner'
+
+    try:
+        user = await User.get(user_id)
+    except Exception:
+        logger.debug('Could not verify schedule user %s for pre_check_command', user_id, exc_info=True)
+        return False, 'schedule user authority could not be verified'
+    if user is None or getattr(user, 'disabled', False):
+        return False, 'schedule user authority is no longer valid'
+
+    if signed_in_host_process_mode() is not HostProcessMode.TRUSTED_LOCAL and not sandbox_shell_enabled():
+        return False, 'host shell execution is disabled in this environment'
+
+    return True, ''
+
+
+async def _pre_check_cwd(task: Task) -> Path:
+    """Resolve a safe local working directory for pre_check_command.
+
+    Prefers the task's project primary folder when valid and accessible on this
+    host; otherwise falls back to ``settings.tools_root`` (or current cwd).
+    """
+    from cognitrix.config import settings
+
+    project_id = getattr(task, 'project_id', None)
+    owner_id = getattr(task, 'owner_id', None)
+    if project_id and owner_id:
+        try:
+            from cognitrix.common.folders import validate_folder
+            from cognitrix.projects.store import project_of
+
+            project = await project_of(owner_id, project_id)
+            if project is not None and not getattr(project, 'archived', False):
+                folders = [f for f in (project.folders or []) if isinstance(f, dict) and f.get('path')]
+                primary = next((f for f in folders if f.get('primary')), folders[0] if folders else None)
+                if primary:
+                    validated = validate_folder(str(primary['path']))
+                    candidate = Path(validated.path)
+                    if candidate.is_dir():
+                        return candidate
+        except Exception:
+            logger.debug('Falling back from project folder for task %s pre-check', getattr(task, 'id', '?'), exc_info=True)
+
+    root = Path(settings.tools_root).expanduser().resolve()
+    if root.is_dir():
+        return root
+    return Path.cwd().resolve()
+
+
+async def _read_capped(stream: asyncio.StreamReader | None, limit: int = PRE_CHECK_MAX_OUTPUT_BYTES) -> bytes:
+    """Drain an async subprocess pipe while retaining at most ``limit`` bytes."""
+    if stream is None:
+        return b''
+    buf = bytearray()
+    while True:
+        chunk = await stream.read(4096)
+        if not chunk:
+            break
+        remaining = limit - len(buf)
+        if remaining > 0:
+            buf.extend(chunk[:remaining])
+    return bytes(buf)
+
+
+async def _terminate_subprocess(proc: asyncio.subprocess.Process) -> None:
+    """Kill a timed-out pre-check subprocess (and its POSIX process group) and reap it."""
+    if proc.returncode is None:
+        if os.name != 'nt' and proc.pid:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5)
+    except (TimeoutError, OSError):
+        pass
+
+
+def _pre_check_shell_argv(command: str) -> list[str]:
+    from cognitrix.common.shell import detect_shell
+
+    path, flavor = detect_shell()
+    if flavor == 'powershell':
+        return [path, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', command]
+    if flavor == 'cmd':
+        return [path, '/d', '/s', '/c', command]
+    return [path, '-c', command]
+
+
+async def run_pre_check(task: Task, *, command: str | None = None) -> PreCheckResult:
+    """Run a scheduled task's pre_check_command before spending any LLM tokens.
+
+    Exit code 0 allows the scheduled run to enqueue; non-zero exit codes,
+    timeouts, spawn errors, and authority/policy denials all skip this
+    occurrence cleanly without crashing the scheduler loop.
+    """
+    from cognitrix.common.encoding import decode_output
+    from cognitrix.common.shell import (
+        child_env,
+        plan_command,
+        run_allowlisted,
+        sandbox_shell_enabled,
+        shell_mode,
+    )
+
+    cmd = normalize_pre_check_command(
+        command if command is not None else getattr(task, 'pre_check_command', None)
+    )
+    if not cmd:
+        return PreCheckResult(should_run=True, status='passed', exit_code=0)
+
+    raw_timeout = getattr(task, 'pre_check_timeout', None)
+    if isinstance(raw_timeout, int) and not isinstance(raw_timeout, bool):
+        timeout_s = max(PRE_CHECK_MIN_TIMEOUT, min(raw_timeout, PRE_CHECK_MAX_TIMEOUT))
+    else:
+        timeout_s = PRE_CHECK_DEFAULT_TIMEOUT
+
+    allowed, deny_reason = await authorize_pre_check(task)
+    if not allowed:
+        return PreCheckResult(should_run=False, status='denied', reason=deny_reason)
+
+    cwd = await _pre_check_cwd(task)
+
+    if shell_mode() == 'allowlist' and not sandbox_shell_enabled():
+        plan = plan_command(cmd, cwd)
+        if plan.kind != 'allowlisted':
+            return PreCheckResult(
+                should_run=False,
+                status='denied',
+                reason=f'pre_check_command refused under allowlist shell mode: {plan.reason}',
+            )
+        try:
+            res = await asyncio.to_thread(run_allowlisted, plan, cwd, cwd, timeout_s)
+        except Exception as exc:
+            return PreCheckResult(
+                should_run=False,
+                status='error',
+                reason=f'pre_check_command failed to run: {exc}',
+            )
+        output = (res.output or '')[:PRE_CHECK_MAX_OUTPUT_BYTES]
+        if res.timed_out:
+            return PreCheckResult(
+                should_run=False,
+                status='timeout',
+                stdout=output,
+                reason=f'pre_check_command timed out after {timeout_s}s',
+            )
+        if res.exit_code == 0:
+            return PreCheckResult(should_run=True, status='passed', exit_code=0, stdout=output)
+        return PreCheckResult(
+            should_run=False,
+            status='skipped',
+            exit_code=res.exit_code,
+            stdout=output,
+            reason=f'pre_check_command exited with code {res.exit_code}',
+        )
+
+    argv = _pre_check_shell_argv(cmd)
+    proc_kwargs: dict = {'start_new_session': True} if os.name != 'nt' else {}
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=str(cwd),
+            env=child_env(),
+            **proc_kwargs,
+        )
+    except OSError as exc:
+        return PreCheckResult(
+            should_run=False,
+            status='error',
+            reason=f'could not spawn pre_check_command: {exc}',
+        )
+
+    async def _collect() -> tuple[bytes, bytes, int]:
+        out_b, err_b, code = await asyncio.gather(
+            _read_capped(proc.stdout, PRE_CHECK_MAX_OUTPUT_BYTES),
+            _read_capped(proc.stderr, PRE_CHECK_MAX_OUTPUT_BYTES),
+            proc.wait(),
+        )
+        return out_b, err_b, code
+
+    try:
+        out_bytes, err_bytes, exit_code = await asyncio.wait_for(_collect(), timeout=timeout_s)
+    except TimeoutError:
+        await _terminate_subprocess(proc)
+        return PreCheckResult(
+            should_run=False,
+            status='timeout',
+            reason=f'pre_check_command timed out after {timeout_s}s',
+        )
+    except asyncio.CancelledError:
+        await _terminate_subprocess(proc)
+        raise
+
+    stdout = decode_output(out_bytes).strip()
+    stderr = decode_output(err_bytes).strip()
+    if exit_code == 0:
+        return PreCheckResult(
+            should_run=True,
+            status='passed',
+            exit_code=0,
+            stdout=stdout,
+            stderr=stderr,
+        )
+    return PreCheckResult(
+        should_run=False,
+        status='skipped',
+        exit_code=exit_code,
+        stdout=stdout,
+        stderr=stderr,
+        reason=f'pre_check_command exited with code {exit_code}',
+    )
+
+
+async def _record_pre_check_result(task: Task, result: PreCheckResult, now: datetime) -> None:
+    updates: dict[str, str | None] = {'pre_check_last_status': result.status}
+    if not result.should_run:
+        updates['pre_check_last_skipped_at'] = now.strftime(FMT)
+    try:
+        await Task.update_one({'id': task.id}, dict(updates))
+    except Exception:
+        logger.debug('Could not record pre-check status for task %s', task.id, exc_info=True)
+    for key, value in updates.items():
+        setattr(task, key, value)
 
 
 def schedule_zone(task: Task):
@@ -153,6 +474,32 @@ async def tick(now: datetime | None = None) -> int:
                 if not allowed:
                     logger.debug('Skipped check-in %s: %s', task.id, reason)
                     continue
+
+            pre_check_cmd = normalize_pre_check_command(getattr(task, 'pre_check_command', None))
+            if pre_check_cmd:
+                try:
+                    pre_result = await run_pre_check(task, command=pre_check_cmd)
+                except Exception as exc:
+                    logger.exception('Scheduler pre-check crashed for task %s; skipping occurrence', task.id)
+                    pre_result = PreCheckResult(
+                        should_run=False,
+                        status='error',
+                        reason=f'unexpected pre-check error: {exc}',
+                    )
+                await _record_pre_check_result(task, pre_result, now)
+                if not pre_result.should_run:
+                    if pre_result.status == 'skipped':
+                        logger.info(
+                            'Scheduler skipped task %s: pre_check_command exited %s (0 tokens spent)',
+                            task.id, pre_result.exit_code,
+                        )
+                    else:
+                        logger.warning(
+                            'Scheduler skipped task %s (%s): %s',
+                            task.id, pre_result.status, pre_result.reason,
+                        )
+                    continue
+                logger.debug('Scheduler pre-check passed for task %s (exit 0)', task.id)
 
             from cognitrix.api.routes.tasks import _enqueue_task_start
             try:
