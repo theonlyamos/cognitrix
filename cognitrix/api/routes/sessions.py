@@ -38,6 +38,17 @@ from cognitrix.session_ownership import (
 )
 from cognitrix.sessions.access import visible_sessions
 from cognitrix.sessions.base import Session
+from cognitrix.sessions.groups import (
+    MAX_SNOOZE_MINUTES,
+    SnoozePreset,
+    apply_thread_group_changes,
+    group_summary_fields,
+    reopen_session,
+    set_pinned,
+    settle_session,
+    snooze_session,
+    unsnooze_session,
+)
 from cognitrix.tasks.run import TaskRun, run_acl_allowed
 
 logger = logging.getLogger('cognitrix.log')
@@ -57,6 +68,24 @@ class SessionUpdate(BaseModel):
     title: str | None = Field(default=None, max_length=120)
     pinned: bool | None = None
     archived: bool | None = None
+    # ISO UTC timestamp to snooze until; null or '' unsnoozes.
+    snoozed_until: str | None = None
+    # True marks settled (records settled_at, clears snooze); False reopens.
+    settled: bool | None = None
+
+
+class SessionPin(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    pinned: bool = True
+
+
+class SessionSnooze(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    preset: SnoozePreset | None = None
+    until: str | None = None
+    duration_minutes: int | None = Field(default=None, ge=1, le=MAX_SNOOZE_MINUTES)
 
 
 class SessionBranch(BaseModel):
@@ -186,8 +215,7 @@ def _session_summary(
         'id': session.id,
         'title': title,
         'renamed': bool(explicit_title),
-        'pinned': bool(getattr(session, 'pinned', False)),
-        'archived': bool(getattr(session, 'archived', False)),
+        **group_summary_fields(session),
         'datetime': session.datetime,
         'updated_at': data.get('updated_at'),
         'started_at': session.started_at,
@@ -528,8 +556,7 @@ async def all_chats(ctx: AuthContext):
                 'id': row.session_id,
                 'title': row.custom_title or row.title,
                 'renamed': bool(row.custom_title),
-                'pinned': row.pinned,
-                'archived': row.archived,
+                **group_summary_fields(row),
                 'updated_at': row.changed,
                 'message_count': row.message_count,
                 'kind': 'team',
@@ -551,8 +578,7 @@ async def all_chats(ctx: AuthContext):
             'id': row.session_id,
             'title': row.custom_title or row.title,
             'renamed': bool(row.custom_title),
-            'pinned': row.pinned,
-            'archived': row.archived,
+            **group_summary_fields(row),
             'datetime': row.started,
             'updated_at': row.changed,
             'started_at': None,
@@ -636,13 +662,7 @@ def _chat_is_running(ctx: AuthContext, session_id: str) -> bool:
     return bool(run and run.running)
 
 
-@sessions_api.patch('/{session_id}')
-async def update_session(
-    session_id: str,
-    body: SessionUpdate,
-    ctx: AuthContext = Depends(get_auth_context),
-):
-    """Rename, pin or archive one of the caller's chats."""
+async def _load_mutable_chat(session_id: str, ctx: AuthContext) -> Session:
     _, session = await _load_authorized_session(session_id, ctx)
     if session.task_id or session.run_id:
         raise _not_found()
@@ -650,13 +670,94 @@ async def update_session(
     # undo this change.
     if _chat_is_running(ctx, session_id):
         raise HTTPException(status_code=409, detail='This chat is still working. Try again when it finishes.')
+    return session
+
+
+@sessions_api.patch('/{session_id}')
+async def update_session(
+    session_id: str,
+    body: SessionUpdate,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    """Rename, pin, snooze, settle or archive one of the caller's chats."""
+    session = await _load_mutable_chat(session_id, ctx)
     changes = body.model_dump(exclude_unset=True)
     if 'title' in changes:
         session.title = (changes['title'] or '').strip() or None
-    if changes.get('pinned') is not None:
-        session.pinned = bool(changes['pinned'])
-    if changes.get('archived') is not None:
-        session.archived = bool(changes['archived'])
+    try:
+        apply_thread_group_changes(session, changes)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    await session.save()
+    return _session_summary(session)
+
+
+@sessions_api.post('/{session_id}/pin')
+async def pin_session(
+    session_id: str,
+    body: SessionPin,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    """Pin or unpin one of the caller's chats."""
+    session = await _load_mutable_chat(session_id, ctx)
+    set_pinned(session, body.pinned)
+    await session.save()
+    return _session_summary(session)
+
+
+@sessions_api.post('/{session_id}/snooze')
+async def snooze_session_route(
+    session_id: str,
+    body: SessionSnooze,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    """Snooze one of the caller's chats using a preset, duration, or explicit UTC timestamp."""
+    session = await _load_mutable_chat(session_id, ctx)
+    try:
+        snooze_session(
+            session,
+            preset=body.preset,
+            until=body.until,
+            duration_minutes=body.duration_minutes,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    await session.save()
+    return _session_summary(session)
+
+
+@sessions_api.delete('/{session_id}/snooze')
+async def unsnooze_session_route(
+    session_id: str,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    """Clear an active snooze so the chat immediately returns to active threads."""
+    session = await _load_mutable_chat(session_id, ctx)
+    unsnooze_session(session)
+    await session.save()
+    return _session_summary(session)
+
+
+@sessions_api.post('/{session_id}/settle')
+async def settle_session_route(
+    session_id: str,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    """Mark one of the caller's chats settled (reversible via /reopen)."""
+    session = await _load_mutable_chat(session_id, ctx)
+    settle_session(session)
+    await session.save()
+    return _session_summary(session)
+
+
+@sessions_api.post('/{session_id}/reopen')
+async def reopen_session_route(
+    session_id: str,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    """Reopen a settled chat so it moves back to active (or pinned) threads."""
+    session = await _load_mutable_chat(session_id, ctx)
+    reopen_session(session)
     await session.save()
     return _session_summary(session)
 
@@ -1437,8 +1538,7 @@ async def _agent_chat_rows(agent_id: str, ctx: AuthContext) -> list[dict[str, An
             'id': row.session_id,
             'title': row.custom_title or row.title,
             'renamed': bool(row.custom_title),
-            'pinned': row.pinned,
-            'archived': row.archived,
+            **group_summary_fields(row),
             'datetime': row.started,
             'updated_at': row.changed,
             'started_at': None,

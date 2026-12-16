@@ -1,8 +1,9 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { memo } from 'react';
-import { MemoryRouter, useNavigate } from 'react-router-dom';
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatMessage } from '@/context/SessionContext';
+import { getUiMode } from '@/lib/uiMode';
 import Home from './Home';
 
 const harness = vi.hoisted(() => ({
@@ -54,7 +55,8 @@ vi.mock('@/hooks/useSSE', () => ({
 let go: (to: string) => void = () => {};
 function Nav() {
   go = useNavigate();
-  return null;
+  const location = useLocation();
+  return <div data-testid="where">{location.pathname}{location.search}</div>;
 }
 
 function renderHome(entry: string) {
@@ -140,5 +142,45 @@ describe('Home switching chats and typing', () => {
     expect(box).toHaveValue('hello');
     expect(rowRenders.count).toBe(before);
     expect(screen.getByRole('button', { name: /^send$/i })).toBeEnabled();
+  });
+
+  it('preserves popout=1 when openChat navigates to a team chat', async () => {
+    const teamChat = { id: 'tc1', title: 'Team sync', message_count: 2, kind: 'team', agent_id: null, team_id: 'team-1', updated_at: '2026-11-04T10:00:00Z' };
+    CHATS.push(teamChat as unknown as (typeof CHATS)[number]);
+    try {
+      renderHome('/home?chat=tc1&popout=1');
+      await waitFor(() => expect(screen.getByTestId('where')).toHaveTextContent('/home?team=team-1&chat=tc1&popout=1'));
+    } finally {
+      const idx = CHATS.indexOf(teamChat as unknown as (typeof CHATS)[number]);
+      if (idx >= 0) CHATS.splice(idx, 1);
+    }
+  });
+
+  it('hides chill-mode controls and ignores Ctrl+Shift+. in a pop-out window', async () => {
+    localStorage.setItem('uiMode', 'full');
+    renderHome('/home?chat=c1&popout=1');
+    await screen.findByRole('combobox');
+
+    expect(screen.queryByRole('group', { name: /app mode/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /switch to chill mode/i })).not.toBeInTheDocument();
+
+    fireEvent.keyDown(window, { ctrlKey: true, shiftKey: true, code: 'Period', key: '>' });
+
+    expect(screen.getByTestId('where')).toHaveTextContent('/home?chat=c1&popout=1');
+    expect(getUiMode()).toBe('full');
+    expect(localStorage.getItem('uiMode')).toBe('full');
+  });
+
+  it('shows chill-mode controls and lets Ctrl+Shift+. switch to chill mode in a normal window', async () => {
+    renderHome('/home?chat=c1');
+    await screen.findByRole('combobox');
+
+    expect(screen.getByRole('group', { name: /app mode/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /switch to chill mode/i })).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { ctrlKey: true, shiftKey: true, code: 'Period', key: '>' });
+
+    await waitFor(() => expect(screen.getByTestId('where')).toHaveTextContent('/chill'));
+    expect(getUiMode()).toBe('chill');
   });
 });

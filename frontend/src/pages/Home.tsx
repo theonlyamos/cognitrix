@@ -16,7 +16,7 @@ import { parseSavedReply } from '@/lib/savedReply';
 import { useResource } from '@/hooks/useResource';
 import { LIGHT } from '@/lib/sharedGet';
 import { api, errorMessage } from '@/lib/api';
-import { desktop } from '@/lib/desktop';
+import { desktop, isDesktop } from '@/lib/desktop';
 import { replyPreview, useOptionalNotifications } from '@/context/NotificationsContext';
 import { AGENTS_CHANGED_EVENT, hasFastMode } from '@/lib/providers';
 import { cn } from '@/lib/utils';
@@ -73,7 +73,7 @@ import { useStickToBottom } from '@/hooks/useStickToBottom';
 import { useTailWindow } from '@/hooks/useTailWindow';
 import { usePaginatedChat } from '@/hooks/usePaginatedChat';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { CHATS_EDITED, chatHref, chatsStale, newChatHref, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
+import { CHATS_EDITED, chatHref, chatsStale, isPopoutSearch, newChatHref, setChatNav, withPopout, type ChatsEditedDetail } from '@/lib/chatNav';
 import { getSpeechPrefs, speakText, stopSpeaking } from '@/lib/speech';
 import { setViewingChat } from '@/lib/chatPresence';
 import { scriptCode, useApprovalResponse, type ApprovalRequest } from '@/hooks/useApprovalResponse';
@@ -109,6 +109,9 @@ interface ConvoSummary {
   started_by?: { agent_id: string; agent_name: string; session_id?: string | null } | null;
   pinned?: boolean;
   archived?: boolean;
+  snoozed_until?: string | null;
+  settled?: boolean;
+  settled_at?: string | null;
 }
 
 /** An earlier message being reworded; sending replaces it and what followed. */
@@ -2684,12 +2687,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     }
   });
 
+  // The address names the chat on screen: /home?chat=<id>. A link, a bookmark
+  // or the back button opens that chat; opening a chat here updates the address.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const popout = isPopoutSearch(searchParams);
+
   // Open any chat from the combined list. A chat with another agent switches
   // to that agent first; the restore effect then opens the stored chat.
   const openChat = (chat: ChatSummary) => {
     if (chat.kind === 'team') {
       leaveRunningTurn();
-      navigate(chatHref(chat));
+      navigate(chatHref(chat, { popout }));
       return;
     }
     if (!chat.agent_id || chat.agent_id === agentId) {
@@ -2719,9 +2727,6 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     openChat({ id: chatId, kind: 'agent', agent_id: worker?.agent_id || agentId } as ChatSummary);
   };
 
-  // The address names the chat on screen: /home?chat=<id>. A link, a bookmark
-  // or the back button opens that chat; opening a chat here updates the address.
-  const [searchParams, setSearchParams] = useSearchParams();
   const linkedChat = searchParams.get('chat');
   // The chat the address asks for now: a late fallback answer for an older link is dropped.
   const linkedChatRef = useRef(linkedChat);
@@ -2876,7 +2881,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setPicking(false);
     if (target.kind === 'team') {
       leaveRunningTurn();
-      navigate(newChatHref(target));
+      navigate(newChatHref(target, { popout }));
       return;
     }
     if (target.id === agentId) {
@@ -3853,22 +3858,24 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const switchToFull = useCallback(() => {
     setUiMode('full');
     stopSpeaking();
-    navigate(activeSessionId && !incognito ? `/home?chat=${encodeURIComponent(activeSessionId)}` : '/home');
-  }, [activeSessionId, incognito, navigate]);
+    navigate(activeSessionId && !incognito ? chatHref({ id: activeSessionId, kind: 'agent' }, { popout }) : withPopout('/home', popout));
+  }, [activeSessionId, incognito, navigate, popout]);
   const switchToChill = useCallback(() => {
+    if (popout) return;
     setUiMode('chill');
     navigate(CHILL_PATH);
-  }, [navigate]);
+  }, [navigate, popout]);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (!isModeSwitchKey(event)) return;
+      if (popout && !chill) return;
       event.preventDefault();
       if (chill) switchToFull();
       else switchToChill();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [chill, switchToFull, switchToChill]);
+  }, [chill, popout, switchToFull, switchToChill]);
   useEffect(() => { if (chill) setUiMode('chill'); }, [chill]);
 
   const chillComposer = (
@@ -4219,17 +4226,21 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                 <span className="sr-only md:not-sr-only">{reconnecting ? tr('ui.home.reconnecting') : tr('ui.home.reconnect_4804')}</span>
               </Button>
             )}
-            {/* Chill / Full, the same switch chill mode shows; a single icon on phones. */}
-            <ModeSwitch chill={false} onChill={switchToChill} onFull={() => {}} className="chill hidden sm:flex" />
-            <button
-              type="button"
-              onClick={switchToChill}
-              aria-label={tr('ui.chill.switchToChillMode')}
-              title={tr('ui.chill.chillModeCtrlShift')}
-              className="inline-flex h-11 sm:hidden min-w-11 flex-none items-center justify-center rounded-lg px-2.5 text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:h-9 md:min-w-9"
-            >
-              <svg aria-hidden width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9" /><path d="M8.5 14.5c1 1 2.2 1.5 3.5 1.5s2.5-.5 3.5-1.5" /><path d="M9 9.5h.01M15 9.5h.01" /></svg>
-            </button>
+            {!popout && (
+              <>
+                {/* Chill / Full, the same switch chill mode shows; a single icon on phones. */}
+                <ModeSwitch chill={false} onChill={switchToChill} onFull={() => {}} className="chill hidden sm:flex" />
+                <button
+                  type="button"
+                  onClick={switchToChill}
+                  aria-label={tr('ui.chill.switchToChillMode')}
+                  title={tr('ui.chill.chillModeCtrlShift')}
+                  className="inline-flex h-11 sm:hidden min-w-11 flex-none items-center justify-center rounded-lg px-2.5 text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:h-9 md:min-w-9"
+                >
+                  <svg aria-hidden width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9" /><path d="M8.5 14.5c1 1 2.2 1.5 3.5 1.5s2.5-.5 3.5-1.5" /><path d="M9 9.5h.01M15 9.5h.01" /></svg>
+                </button>
+              </>
+            )}
             {activeSessionId && !incognito && !picking && hasOtherGroupDevices && (
               <button
                 type="button"
@@ -4241,6 +4252,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               >
                 <svg aria-hidden width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="4" width="12" height="9" rx="1.5" /><path d="M5 17h6" /><path d="M16 11h6m0 0-2.5-2.5M22 11l-2.5 2.5" /><rect x="14" y="15" width="8" height="5" rx="1" /></svg>
                 <span className="hidden whitespace-nowrap lg:inline">{tr('ui.handoff.continueOn')}</span>
+              </button>
+            )}
+            {!picking && isDesktop() && activeSessionId && !popout && (
+              <button
+                type="button"
+                onClick={() => void desktop.openThreadWindow(activeSessionId, { title: activeChat?.title }).catch(() => {})}
+                aria-label={tr('ui.home.openInNewWindow')}
+                title={tr('ui.home.openInNewWindow')}
+                className="inline-flex h-11 min-w-11 flex-none items-center justify-center rounded-lg px-2.5 text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:h-9 md:min-w-9"
+              >
+                <svg aria-hidden width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M15 3h6v6" /><path d="M10 14 21 3" /><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></svg>
               </button>
             )}
             {!picking && (
@@ -4293,7 +4315,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               <span className="font-medium text-fg">{activeStartedBy.agent_name || tr('ui.home.anAgent')}</span>
             </span>
             <Link
-              to={`/home?chat=${encodeURIComponent(activeStartedBy.session_id)}`}
+              to={chatHref({ id: activeStartedBy.session_id, kind: 'agent' }, { popout })}
               onClick={(event) => {
                 if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
                 const parentId = activeStartedBy.session_id;

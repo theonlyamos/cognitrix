@@ -276,7 +276,15 @@ function ChatAddress({ onChange }: { onChange: (chat: string | null) => void }) 
   return null;
 }
 
-export function NotificationsProvider({ children }: { children: React.ReactNode }) {
+export function NotificationsProvider({
+  children,
+  suppressBackground = false,
+}: {
+  children: React.ReactNode;
+  /** Pop-out windows keep `useNotifications()` working without running duplicate
+   *  inbox/task polling or raising duplicate OS notifications alongside main. */
+  suppressBackground?: boolean;
+}) {
   // History holds task titles and agent questions, so it is kept per account:
   // a different sign-in on the same machine never sees someone else's.
   const { user } = useUser();
@@ -305,6 +313,8 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
 
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
+  const suppressBackgroundRef = useRef(suppressBackground);
+  suppressBackgroundRef.current = suppressBackground;
   const seenInbox = useRef<Set<string> | null>(null);
   const inboxRef = useRef<InboxItem[]>([]);
   // Bumped when an alert is opened and again when its "read" call ends. An
@@ -342,7 +352,7 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
     const inApp = channel.inApp || EVENT_LABELS[n.event].alwaysInApp;
     // The first time there's something to be told about on a browser that
     // was never asked, offer notifications (browsers only ask after a click).
-    if (channel.desktop && PUSHED_EVENTS.includes(n.event) && !isDesktop() && pushAvailableRef.current === true && canOfferPush()) setPushOffer(true);
+    if (!suppressBackgroundRef.current && channel.desktop && PUSHED_EVENTS.includes(n.event) && !isDesktop() && pushAvailableRef.current === true && canOfferPush()) setPushOffer(true);
     if (inApp) setNotifications((list) => [item, ...list].slice(0, MAX_KEPT));
     const popToast = () => {
       if (inApp) setToasts((list) => [item, ...list].slice(0, 3));
@@ -350,10 +360,14 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
 
     // "Task finished" only pops a system notification when you're elsewhere.
     // In the desktop app the shell raises its own "engine stopped" and
-    // "engine couldn't start" notifications.
+    // "engine couldn't start" notifications. Pop-out windows leave OS alerts to
+    // the main window so desktop toasts are never raised twice.
     const away = typeof document !== 'undefined' && (document.hidden || !document.hasFocus());
     const system =
-      channel.desktop && ((n.event !== 'task_finished' && n.event !== 'chat_reply') || away) && !(n.event === 'engine' && isDesktop());
+      !suppressBackgroundRef.current
+      && channel.desktop
+      && ((n.event !== 'task_finished' && n.event !== 'chat_reply') || away)
+      && !(n.event === 'engine' && isDesktop());
     if (!system) {
       popToast();
       return;
@@ -485,11 +499,12 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
   }, [push]);
 
   useEffect(() => {
+    if (suppressBackground) return;
     void refreshInbox();
     void refreshTasks();
-  }, [refreshInbox, refreshTasks]);
-  usePolling(refreshInbox, 5000, true);
-  usePolling(refreshTasks, 10000, true);
+  }, [refreshInbox, refreshTasks, suppressBackground]);
+  usePolling(refreshInbox, 5000, !suppressBackground);
+  usePolling(refreshTasks, 10000, !suppressBackground);
 
   // Engine state from the desktop shell.
   useEffect(() => {
@@ -509,7 +524,7 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
 
   // Approve / Deny pressed on a Windows notification.
   useEffect(() => {
-    if (!isDesktop()) return;
+    if (!isDesktop() || suppressBackground) return;
     let stop: (() => void) | undefined;
     void onDesktopEvent<{ approval: string; approved: boolean }>('notification-action', ({ approval, approved }) => {
       const item = inboxRef.current.find((i): i is InboxApproval => i.kind === 'approval' && i.id === approval);
@@ -526,7 +541,7 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
         .finally(() => void refreshInbox());
     }).then((fn) => (stop = fn));
     return () => stop?.();
-  }, [push, refreshInbox]);
+  }, [push, refreshInbox, suppressBackground]);
 
   const openInboxItem = useCallback((item: InboxItem) => {
     if (item.kind !== 'notification') return;
@@ -565,7 +580,7 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
     });
   }, []);
   useEffect(() => {
-    if (!userId || isDesktop()) return;
+    if (!userId || isDesktop() || suppressBackground) return;
     const list = muted ? muted.split(',') : [];
     const synced = mutedSynced.current;
     if (!synced || synced.user !== userId) {
@@ -577,12 +592,12 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
         if (ok && mutedSynced.current?.user === userId) mutedSynced.current = { user: userId, muted: mutedEvents(prefsRef.current).join(',') };
       });
     }
-  }, [muted, userId, resyncMuted]);
+  }, [muted, userId, resyncMuted, suppressBackground]);
 
   // Whether the server sends push at all (it doesn't in every setup).
   useEffect(() => {
     setPushAvailable(null);
-    if (!userId || isDesktop()) {
+    if (!userId || isDesktop() || suppressBackground) {
       if (isDesktop()) setPushAvailable(false);
       return;
     }
@@ -591,7 +606,7 @@ export function NotificationsProvider({ children }: { children: React.ReactNode 
       .then((state) => { if (live) setPushAvailable(Boolean(state.available && state.public_key)); })
       .catch(() => { if (live) setPushAvailable(false); });
     return () => { live = false; };
-  }, [userId]);
+  }, [userId, suppressBackground]);
 
   const notifyPushChanged = useCallback(() => {
     setPushOffer(false);

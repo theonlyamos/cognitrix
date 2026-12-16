@@ -634,6 +634,16 @@ class Session(Model):
     archived: bool | None = None
     """Hidden from the chat list until the person looks at archived chats."""
 
+    snoozed_until: str | None = None
+    """ISO UTC timestamp until which the thread sits in the Snoozed group;
+    once that time passes it automatically resurfaces in active threads."""
+
+    settled: bool | None = None
+    """Marked done and moved into the collapsible Settled group (reversible)."""
+
+    settled_at: str | None = None
+    """ISO UTC timestamp when the thread was marked settled, or None."""
+
     pending_messages: list[dict[str, Any]] | None = None
     """Messages sent while the last turn ran that it never read. The next
     turn clears them; a page that reopens the chat sends them."""

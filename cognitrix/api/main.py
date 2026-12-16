@@ -6,12 +6,19 @@ from contextlib import asynccontextmanager
 import aiofiles
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from ..app_settings import get as app_setting
 from ..computer.paired.relay import relay_listener
-from ..config import FRONTEND_BUILD_DIR, initialize_database, settings
+from ..config import (
+    FRONTEND_BUILD_DIR,
+    FRONTEND_DEV_URL,
+    build_frontend_dev_redirect_url,
+    frontend_dev_url,
+    initialize_database,
+    settings,
+)
 from ..media.staging import (
     start_attachment_maintenance,
     stop_attachment_maintenance,
@@ -467,15 +474,18 @@ app.include_router(public_chat_pages)
 # SPA catch-all below, or GET /v1/models would be served index.html with 200.
 app.include_router(openai_api)
 # Static mounts are optional so the API also runs without a built frontend
-# (API-only deploys, tests, a fresh clone before `npm run build`).
-for _route, _subdir, _html in (
-    ('/css', 'css', True),
-    ('/assets', 'assets', True),
-    ('/webfonts', 'webfonts', True),
-    ('/fonts', 'fonts', False),
-):
-    if (FRONTEND_BUILD_DIR / _subdir).is_dir():
-        app.mount(_route, StaticFiles(directory=FRONTEND_BUILD_DIR / _subdir, html=_html), name=_subdir)
+# (API-only deploys, tests, a fresh clone before `npm run build`). Skipped when
+# COGNITRIX_FRONTEND_DEV_URL targets a live Vite dev server so stale dist
+# assets never shadow dev assets.
+if FRONTEND_DEV_URL is None:
+    for _route, _subdir, _html in (
+        ('/css', 'css', True),
+        ('/assets', 'assets', True),
+        ('/webfonts', 'webfonts', True),
+        ('/fonts', 'fonts', False),
+    ):
+        if (FRONTEND_BUILD_DIR / _subdir).is_dir():
+            app.mount(_route, StaticFiles(directory=FRONTEND_BUILD_DIR / _subdir, html=_html), name=_subdir)
 
 
 def _top_level_build_files() -> dict[str, str]:
@@ -532,6 +542,13 @@ async def index(request: Request, path: str):
     # Unknown API paths are real 404s, not the SPA's index.html with a 200.
     if path == 'api' or path.startswith(('api/', 'v1/')) or path == 'v1':
         raise HTTPException(status_code=404, detail='Not Found')
+    # Live Vite dev server switch (takes precedence over static dist assets).
+    dev_url = frontend_dev_url()
+    if dev_url is not None:
+        target = build_frontend_dev_redirect_url(dev_url, path, request.url.query)
+        if target is None:
+            raise HTTPException(status_code=400, detail='Invalid path')
+        return RedirectResponse(target, status_code=307, headers={'Cache-Control': 'no-store'})
     # Files at the top of the build (icons, the web app manifest, theme.js).
     # Looked up among the files that are really there, so the requested path
     # never becomes part of a file path.

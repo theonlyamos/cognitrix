@@ -36,6 +36,12 @@ class ChatIndex(Model):
     custom_title: str = ''
     pinned: bool = False
     archived: bool = False
+    snoozed_until: str = ''
+    """ISO UTC timestamp until which the thread is snoozed (empty when not snoozed)."""
+    settled: bool = False
+    """Marked done and moved into the collapsible Settled group."""
+    settled_at: str = ''
+    """ISO UTC timestamp when the thread was settled (empty when active)."""
     incognito: bool = False
     message_count: int = 0
     started: str = ''
@@ -43,12 +49,15 @@ class ChatIndex(Model):
     """The session's updated_at, ISO."""
     started_by: dict[str, Any] | None = None
 
-    @field_validator('user_id', 'agent_id', 'team_id', 'project_id', 'title', 'custom_title', 'started', 'changed', mode='before')
+    @field_validator(
+        'user_id', 'agent_id', 'team_id', 'project_id', 'title', 'custom_title',
+        'snoozed_until', 'settled_at', 'started', 'changed', mode='before',
+    )
     @classmethod
     def _text(cls, value):
         return '' if value is None else str(value)
 
-    @field_validator('pinned', 'archived', 'incognito', mode='before')
+    @field_validator('pinned', 'archived', 'settled', 'incognito', mode='before')
     @classmethod
     def _flag(cls, value):
         return bool(value)
@@ -142,6 +151,9 @@ def _fields(
         'custom_title': (getattr(session, 'title', None) or '').strip(),
         'pinned': bool(getattr(session, 'pinned', False)),
         'archived': bool(getattr(session, 'archived', False)),
+        'snoozed_until': str(getattr(session, 'snoozed_until', None) or ''),
+        'settled': bool(getattr(session, 'settled', False)),
+        'settled_at': str(getattr(session, 'settled_at', None) or ''),
         'incognito': bool(getattr(session, 'incognito', False)),
         'message_count': count,
         'started': str(session.datetime or ''),

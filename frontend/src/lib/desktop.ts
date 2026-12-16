@@ -27,6 +27,13 @@ export interface DesktopSettings {
   version: string;
 }
 
+const THREAD_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+/** Strict validation for thread/team ids before building a Tauri window label or URL. */
+export function isValidThreadId(id: string): boolean {
+  return THREAD_ID_RE.test(id);
+}
+
 export function isDesktop(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
@@ -65,6 +72,17 @@ export const desktop = {
   openExternal: (url: string) => invokeDesktop<void>('open_external', { url }),
   /** An app from the Apps page in a window of its own (brought forward if already open). */
   openAppWindow: (slug: string, title: string) => invokeDesktop<void>('open_app_window', { slug, title }),
+  /** Pop a chat thread out into its own native desktop window (focuses existing window if open). */
+  openThreadWindow: (sessionId: string, opts?: { title?: string; teamId?: string | null }) => {
+    if (!isValidThreadId(sessionId)) return Promise.reject(new Error('Invalid thread id'));
+    const teamId = opts?.teamId ?? null;
+    if (teamId !== null && !isValidThreadId(teamId)) return Promise.reject(new Error('Invalid team id'));
+    return invokeDesktop<void>('open_thread_window', {
+      sessionId,
+      title: opts?.title ?? null,
+      teamId,
+    });
+  },
   /** Apps installed on this computer (Start menu / Applications / apps menu shortcuts). */
   listInstalledApps: () => invokeDesktop<InstalledApp[]>('list_installed_apps'),
   /** `icon` is a 256 x 256 PNG (see makeAppIcon). Reinstalling updates the shortcut. */

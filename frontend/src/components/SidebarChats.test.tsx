@@ -1,11 +1,12 @@
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import SidebarChats from './SidebarChats';
 import { api } from '@/lib/api';
 import { CHATS_EDITED, setChatNav } from '@/lib/chatNav';
 
+const tauriInvoke = vi.hoisted(() => vi.fn());
 const CHATS = vi.hoisted(() => [
   { id: 'c1', title: 'Trip to Accra', message_count: 4, kind: 'agent', agent_id: 'agent-1', team_id: null, updated_at: '2026-11-03T10:00:00Z', started_by: { agent_id: 'agent-2', agent_name: 'Writer' } },
   { id: 'c2', title: 'Budget review', message_count: 2, kind: 'agent', agent_id: 'agent-1', team_id: null, updated_at: '2026-11-01T10:00:00Z', pinned: true },
@@ -13,6 +14,7 @@ const CHATS = vi.hoisted(() => [
   { id: 'c4', title: 'Launch kickoff', message_count: 2, kind: 'team', agent_id: null, team_id: 'team-1', updated_at: '2026-11-02T10:00:00Z' },
   { id: 'c5', title: 'Blog titles', message_count: 2, kind: 'agent', agent_id: 'agent-2', team_id: null, updated_at: '2026-11-02T12:00:00Z', running: true },
 ]);
+const apiPost = vi.hoisted(() => vi.fn());
 const apiPatch = vi.hoisted(() => vi.fn());
 const refetch = vi.hoisted(() => vi.fn());
 // Which list each re-read was for, and what a test wants the lists to say.
@@ -20,8 +22,11 @@ const refetchOf = vi.hoisted(() => vi.fn());
 const lists = vi.hoisted(() => ({ extraChats: [] as Record<string, unknown>[], errors: {} as Record<string, string | null> }));
 const apiDelete = vi.hoisted(() => vi.fn());
 
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: tauriInvoke,
+}));
 vi.mock('@/lib/api', () => ({
-  api: { get: vi.fn().mockResolvedValue({ data: [] }), post: vi.fn().mockResolvedValue({ data: {} }), patch: apiPatch, delete: apiDelete },
+  api: { get: vi.fn().mockResolvedValue({ data: [] }), post: apiPost, patch: apiPatch, delete: apiDelete },
   errorMessage: (_e: unknown, fallback = 'error') => fallback,
 }));
 vi.mock('@/hooks/useResource', () => ({
@@ -42,20 +47,27 @@ function Where() {
   return <div data-testid="where">{location.pathname}{location.search}</div>;
 }
 
-function renderList(collapsed = false) {
-  return render(
-    <MemoryRouter initialEntries={['/dashboard']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
-      <SidebarChats collapsed={collapsed} onExpand={vi.fn()} />
-      <Routes><Route path="*" element={<Where />} /></Routes>
-    </MemoryRouter>,
-  );
+function renderList(collapsed = false, initialEntry = '/dashboard', onExpand = vi.fn()) {
+  return {
+    onExpand,
+    ...render(
+      <MemoryRouter initialEntries={[initialEntry]} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <SidebarChats collapsed={collapsed} onExpand={onExpand} />
+        <Routes><Route path="*" element={<Where />} /></Routes>
+      </MemoryRouter>,
+    ),
+  };
 }
 
-const recentTitles = () =>
-  within(screen.getByRole('list', { name: 'Recent chats' })).getAllByRole('listitem').map((li) => li.textContent || '');
+const pinnedTitles = () =>
+  within(screen.getByRole('list', { name: 'Pinned chats' })).getAllByRole('listitem').map((li) => li.textContent || '');
+const activeTitles = () =>
+  within(screen.getByRole('list', { name: 'Active chats' })).getAllByRole('listitem').map((li) => li.textContent || '');
 
 describe('SidebarChats', () => {
   beforeEach(() => {
+    tauriInvoke.mockReset().mockResolvedValue(undefined);
+    apiPost.mockReset().mockResolvedValue({ data: {} });
     apiPatch.mockReset().mockResolvedValue({ data: {} });
     refetchOf.mockReset();
     lists.extraChats = [];
@@ -64,17 +76,112 @@ describe('SidebarChats', () => {
     localStorage.clear();
     setChatNav({ activeChatId: null, runningIds: [] });
     vi.spyOn(window, 'confirm').mockReturnValue(true);
+    delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
   });
 
-  it('lists recent chats newest first with pinned on top and archived tucked away', async () => {
+  afterEach(() => {
+    delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+  });
+
+  it('lists pinned and active groups separately with archived tucked away', async () => {
     renderList();
-    const titles = recentTitles();
-    expect(titles[0]).toContain('Budget review');
-    expect(titles[1]).toContain('Trip to Accra');
-    expect(titles.some((t) => t.includes('Launch kickoff'))).toBe(true);
+    expect(pinnedTitles()[0]).toContain('Budget review');
+    const active = activeTitles();
+    expect(active[0]).toContain('Trip to Accra');
+    expect(active.some((t) => t.includes('Launch kickoff'))).toBe(true);
     expect(screen.queryByText('Old notes')).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Archived (1)' }));
     expect(screen.getByText('Old notes')).toBeInTheDocument();
+  });
+
+  it('shows collapsible Snoozed (with wake-up time) and Settled groups and supports snooze, unsnooze, settle, and reopen', async () => {
+    const wakeIso = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+    lists.extraChats = [
+      { id: 'c-snoozed', title: 'Follow up Friday', message_count: 2, kind: 'agent', agent_id: 'agent-1', team_id: null, updated_at: '2026-11-03T08:00:00Z', snoozed_until: wakeIso },
+      { id: 'c-settled', title: 'Shipped v1', message_count: 6, kind: 'agent', agent_id: 'agent-1', team_id: null, updated_at: '2026-11-02T08:00:00Z', settled: true, settled_at: '2026-11-03T09:00:00Z' },
+    ];
+    renderList();
+
+    // Snoozed and Settled start collapsed and stay out of Active.
+    expect(screen.queryByText('Follow up Friday')).not.toBeInTheDocument();
+    expect(screen.queryByText('Shipped v1')).not.toBeInTheDocument();
+
+    // Expand Snoozed -> displays wake-up time badge & Unsnooze menu action.
+    await userEvent.click(screen.getByRole('button', { name: 'Snoozed (1)' }));
+    const snoozedList = screen.getByRole('list', { name: 'Snoozed chats' });
+    expect(within(snoozedList).getByText('Follow up Friday')).toBeInTheDocument();
+    expect(within(snoozedList).getByTitle(/^Snoozed until /)).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: 'More actions for Follow up Friday' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Unsnooze' }));
+    await waitFor(() => expect(apiDelete).toHaveBeenCalledWith('/sessions/c-snoozed/snooze'));
+
+    // Expand Settled -> supports Reopen action.
+    await userEvent.click(screen.getByRole('button', { name: 'Settled (1)' }));
+    const settledList = screen.getByRole('list', { name: 'Settled chats' });
+    expect(within(settledList).getByText('Shipped v1')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: 'More actions for Shipped v1' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Reopen' }));
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sessions/c-settled/reopen'));
+
+    // Snooze an active thread via preset in the snooze dialog.
+    await userEvent.click(screen.getByRole('button', { name: 'More actions for Trip to Accra' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Snooze…' }));
+    const dialog = screen.getByRole('dialog', { name: 'Snooze Trip to Accra' });
+    await userEvent.click(within(dialog).getByRole('button', { name: 'In 1 hour' }));
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sessions/c1/snooze', { preset: '1h' }));
+
+    // Settle an active team thread -> hits the team chat settle endpoint.
+    await userEvent.click(screen.getByRole('button', { name: 'More actions for Launch kickoff' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Mark as settled' }));
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/teams/team-1/chats/c4/settle'));
+  });
+
+  it('automatically resurfaces a snoozed thread into Active once its wake-up time passes', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const wakeSoon = new Date(Date.now() + 2_000).toISOString();
+      lists.extraChats = [
+        { id: 'c-wake', title: 'Check build', message_count: 1, kind: 'agent', agent_id: 'agent-1', team_id: null, updated_at: '2026-11-03T11:00:00Z', snoozed_until: wakeSoon },
+      ];
+      renderList();
+      expect(screen.getByRole('button', { name: 'Snoozed (1)' })).toBeInTheDocument();
+      expect(activeTitles().some((t) => t.includes('Check build'))).toBe(false);
+
+      await act(async () => { vi.advanceTimersByTime(2_200); });
+      expect(screen.queryByRole('button', { name: 'Snoozed (1)' })).not.toBeInTheDocument();
+      expect(activeTitles().some((t) => t.includes('Check build'))).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('offers Open in new window only in the desktop app and invokes the Tauri bridge', async () => {
+    // Web browser: action is hidden.
+    const { unmount } = renderList();
+    await userEvent.click(screen.getByRole('button', { name: 'More actions for Trip to Accra' }));
+    expect(screen.queryByRole('menuitem', { name: 'Open in new window' })).not.toBeInTheDocument();
+    unmount();
+
+    // Desktop app: action appears and calls open_thread_window for agent & team threads.
+    (window as unknown as { __TAURI_INTERNALS__?: Record<string, unknown> }).__TAURI_INTERNALS__ = {};
+    renderList();
+    await userEvent.click(screen.getByRole('button', { name: 'More actions for Trip to Accra' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Open in new window' }));
+    await waitFor(() => expect(tauriInvoke).toHaveBeenCalledWith('open_thread_window', {
+      sessionId: 'c1',
+      title: 'Trip to Accra',
+      teamId: null,
+    }));
+
+    await userEvent.click(screen.getByRole('button', { name: 'More actions for Launch kickoff' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Open in new window' }));
+    await waitFor(() => expect(tauriInvoke).toHaveBeenCalledWith('open_thread_window', {
+      sessionId: 'c4',
+      title: 'Launch kickoff',
+      teamId: 'team-1',
+    }));
   });
 
   it('says when an agent started a chat', () => {
@@ -234,5 +341,31 @@ describe('SidebarChats', () => {
     const flyout = screen.getByRole('dialog', { name: 'Writer chats' });
     await userEvent.click(within(flyout).getByRole('button', { name: /Blog titles/ }));
     expect(screen.getByTestId('where')).toHaveTextContent('/home?chat=c5');
+  });
+
+  it('shows snoozed and settled buttons in the collapsed rail and opens those sections on expand', async () => {
+    const wakeIso = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+    lists.extraChats = [
+      { id: 'c-snoozed', title: 'Follow up Friday', message_count: 2, kind: 'agent', agent_id: 'agent-1', team_id: null, updated_at: '2026-11-03T08:00:00Z', snoozed_until: wakeIso },
+      { id: 'c-settled', title: 'Shipped v1', message_count: 6, kind: 'agent', agent_id: 'agent-1', team_id: null, updated_at: '2026-11-02T08:00:00Z', settled: true, settled_at: '2026-11-03T09:00:00Z' },
+    ];
+    const onExpand = vi.fn();
+    renderList(true, '/dashboard', onExpand);
+
+    await userEvent.click(screen.getByRole('button', { name: 'Snoozed, 1 chat' }));
+    expect(onExpand).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('list', { name: 'Snoozed chats' })).toHaveTextContent('Follow up Friday');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Settled, 1 chat' }));
+    expect(onExpand).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('list', { name: 'Settled chats' })).toHaveTextContent('Shipped v1');
+  });
+
+  it('preserves popout=1 when opening agent or team chats from a pop-out URL', async () => {
+    renderList(false, '/home?chat=c2&popout=1');
+    await userEvent.click(screen.getByRole('button', { name: /^Agent One: Trip to Accra/ }));
+    expect(screen.getByTestId('where')).toHaveTextContent('/home?chat=c1&popout=1');
+    await userEvent.click(screen.getByRole('button', { name: /^Launch crew: Launch kickoff/ }));
+    expect(screen.getByTestId('where')).toHaveTextContent('/home?team=team-1&chat=c4&popout=1');
   });
 });
