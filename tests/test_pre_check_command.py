@@ -409,18 +409,33 @@ async def test_run_pre_check_revalidates_null_byte_and_overlong_command(db, desk
 
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', trap_spawn)
 
-    null_task = await _mk_scheduled(
+    # Keep the NUL-byte task in memory: PostgreSQL UTF-8 text columns reject literal 0x00 on INSERT.
+    null_task = Task(
+        title='checked task',
+        description='desc',
+        owner_id='u1',
+        assigned_agents=['agent-1'],
         schedule_interval=None,
         schedule_at='2030-06-01 11:00:00',
         next_run_at='2030-06-01 11:00:00',
+        schedule_enabled=True,
+        schedule_authority_kind='jwt',
+        schedule_authority_id='u1',
+        schedule_requested_by='u1',
         pre_check_command='echo \x00 evil',
     )
     res_null = await run_pre_check(null_task)
     assert res_null.should_run is False
     assert res_null.status == 'denied'
     assert 'null bytes' in res_null.reason
+    assert spawned == []
 
-    long_task = await _mk_scheduled(pre_check_command='a' * (PRE_CHECK_MAX_CHARS + 1))
+    long_task = await _mk_scheduled(
+        schedule_interval=None,
+        schedule_at='2030-06-01 11:00:00',
+        next_run_at='2030-06-01 11:00:00',
+        pre_check_command='a' * (PRE_CHECK_MAX_CHARS + 1),
+    )
     res_long = await run_pre_check(long_task)
     assert res_long.should_run is False
     assert res_long.status == 'denied'
@@ -432,10 +447,10 @@ async def test_run_pre_check_revalidates_null_byte_and_overlong_command(db, desk
     assert fired == 0
     assert enqueue.calls == []
     assert spawned == []
-    fresh_null = await Task.get(null_task.id)
-    assert fresh_null.pre_check_last_status == 'denied'
-    assert fresh_null.schedule_enabled is False
-    assert fresh_null.next_run_at is None
+    fresh_long = await Task.get(long_task.id)
+    assert fresh_long.pre_check_last_status == 'denied'
+    assert fresh_long.schedule_enabled is False
+    assert fresh_long.next_run_at is None
 
 
 async def test_tick_oneshot_pre_check_error_and_timeout_reverts_claim_while_denied_consumes(
@@ -793,7 +808,7 @@ async def test_api_key_cannot_configure_or_arm_pre_check_command(db):
     assert exc.value.status_code == 403
 
 
-async def test_api_write_paths_validate_pre_check_and_honor_allowlist(db):
+async def test_api_write_paths_validate_pre_check_and_honor_allowlist(db, monkeypatch):
     app_settings.override('COGNITRIX_SHELL_MODE', 'allowlist')
     try:
         # save_task rejects disallowed commands under allowlist mode.
@@ -837,18 +852,45 @@ async def test_api_write_paths_validate_pre_check_and_honor_allowlist(db):
         assert exc.value.status_code == 422
         assert 'allowlist' in exc.value.detail
 
-        # toggle_schedule(enabled=True) re-validates stored pre_check_command (allowlist & null byte).
+        # toggle_schedule(enabled=True) re-validates stored pre_check_command (allowlist, length, null byte).
         await Task.update_one({'id': created['id']}, {'pre_check_command': 'echo hi > out.txt'})
         with pytest.raises(HTTPException) as exc:
             await toggle_schedule(created['id'], ScheduleToggle(enabled=True), _jwt_ctx())
         assert exc.value.status_code == 422
         assert 'allowlist' in exc.value.detail
 
-        await Task.update_one({'id': created['id']}, {'pre_check_command': 'echo \x00 bad'})
+        # PUT /tasks/{id}/pre-check rejects NUL bytes before any DB write.
+        with pytest.raises(HTTPException) as exc:
+            await save_pre_check(
+                created['id'],
+                PreCheckBody(pre_check_command='echo \x00 bad'),
+                _jwt_ctx(),
+            )
+        assert exc.value.status_code == 422
+        assert 'null bytes' in exc.value.detail
+
+        # Real DB row holding an overlong command (valid UTF-8 across all DBs) is rejected on re-enable.
+        await Task.update_one({'id': created['id']}, {'pre_check_command': 'a' * (PRE_CHECK_MAX_CHARS + 1)})
         with pytest.raises(HTTPException) as exc:
             await toggle_schedule(created['id'], ScheduleToggle(enabled=True), _jwt_ctx())
         assert exc.value.status_code == 422
-        assert 'null bytes' in exc.value.detail
+        assert 'at most' in exc.value.detail
+
+        # Simulate a stored NUL-byte command without writing literal 0x00 into PostgreSQL UTF-8 text columns.
+        stored = await Task.get(created['id'])
+        assert stored is not None
+
+        async def _get_with_null_byte(task_id: str) -> Task | None:
+            if task_id == created['id']:
+                return stored.model_copy(update={'pre_check_command': 'echo \x00 bad'})
+            return None
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Task, 'get', staticmethod(_get_with_null_byte))
+            with pytest.raises(HTTPException) as exc:
+                await toggle_schedule(created['id'], ScheduleToggle(enabled=True), _jwt_ctx())
+            assert exc.value.status_code == 422
+            assert 'null bytes' in exc.value.detail
 
         # Pausing remains allowed even if stored command is invalid/disallowed.
         paused = await toggle_schedule(created['id'], ScheduleToggle(enabled=False), _jwt_ctx())
