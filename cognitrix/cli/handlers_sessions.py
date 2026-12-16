@@ -54,7 +54,7 @@ async def saved_sessions(agent: str = '', limit: int = 0) -> list[dict[str, Any]
 
     agents = await Agent.all()
     names = {str(a.id): a.name for a in agents}
-    sessions = await Session.all()
+    sessions = await Session.all(hydrate_messages=True)
     rows = [session_summary(s, names) for s in sessions
             if not getattr(s, 'task_id', None) and not getattr(s, 'run_id', None)]
     if agent:
@@ -81,7 +81,9 @@ async def find_session(session_id: str):
     if session or len(session_id) < 4:
         return session
     matches = [s for s in await Session.all() if str(s.id).startswith(session_id)]
-    return matches[0] if len(matches) == 1 else None
+    if len(matches) != 1:
+        return None
+    return await Session._hydrate(matches[0])
 
 
 def _print_transcript(session: Any) -> None:

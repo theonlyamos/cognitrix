@@ -721,11 +721,38 @@ class Session(Model):
         return await super().find_one(conditions, sort=sort)
 
     @classmethod
-    async def find_many(cls, conditions=None, eager_load=None, skip=0, limit=None, sort=None):
+    async def find_many(
+        cls,
+        conditions=None,
+        eager_load=None,
+        skip=0,
+        limit=None,
+        sort=None,
+        *,
+        hydrate_messages: bool = True,
+    ):
         sessions = await super().find_many(conditions, eager_load=eager_load, skip=skip, limit=limit, sort=sort)
-        for session in sessions:
-            await cls._hydrate(session)
+        if hydrate_messages:
+            for session in sessions:
+                await cls._hydrate(session)
         return sessions
+
+    @classmethod
+    async def find_many_metadata(cls, conditions=None, eager_load=None, skip=0, limit=None, sort=None):
+        """Load matching Session rows without hydrating ``SessionMessage`` rows."""
+        return await cls.find_many(
+            conditions,
+            eager_load=eager_load,
+            skip=skip,
+            limit=limit,
+            sort=sort,
+            hydrate_messages=False,
+        )
+
+    @classmethod
+    async def all(cls, *, hydrate_messages: bool = False, **kwargs: Any) -> list[Self]:
+        """List Session rows without N+1 ``SessionMessage`` hydration by default."""
+        return await cls.find_many(None, hydrate_messages=hydrate_messages, **kwargs)
 
     async def save(self) -> Self:
         """Save, then refresh this chat's row in the chat-list index."""
@@ -736,7 +763,9 @@ class Session(Model):
         sync_inline = chat_merge.active()
         if sync_inline and seen is not None and getattr(self, 'id', None):
             try:
-                stored = await type(self).get(str(self.id))
+                stored = await type(self).get_metadata(str(self.id))
+                if stored is not None and not stored.chat:
+                    stored = await type(self)._hydrate(stored, backfill=False)
             except Exception:  # noqa: BLE001 - save as before
                 stored = None
             if stored is not None:
@@ -747,16 +776,19 @@ class Session(Model):
         chat_snapshot = list(self.chat or [])
         if sync_inline:
             if self.id is not None:
+                # Sync/truncate session_messages BEFORE updating sessions so an
+                # explicit clear leaves 0 rows before sync triggers fire.
+                await session_messages.sync_messages(str(self.id), chat_snapshot)
                 await self._save_synced_checkpoint(keep)
             else:
                 await super().save()
-            await session_messages.sync_messages(str(self.id), chat_snapshot)
+                await session_messages.sync_messages(str(self.id), chat_snapshot)
             object.__setattr__(self, '_row_has_inline_chat', True)
         elif self.id is None:
             await self._save_new_without_inline_chat(chat_snapshot)
             object.__setattr__(self, '_row_has_inline_chat', False)
         else:
-            clear_inline = bool(self.__dict__.get('_row_has_inline_chat', False))
+            clear_inline = bool(self.__dict__.get('_row_has_inline_chat', False)) or not chat_snapshot
             await session_messages.sync_messages(str(self.id), chat_snapshot)
             await self._save_keeping(keep, include_chat=False, clear_inline_chat=clear_inline)
             object.__setattr__(self, '_row_has_inline_chat', False)
@@ -897,21 +929,26 @@ class Session(Model):
             dump['granted_access'] = granted
         data = self._prepare_data(dump)
         db = self._db()
-        if not await db.update_one(self.table_name(), self._where(), data):
-            # Not stored yet (or gone): a whole insert puts every field in.
-            full_dump = self.model_dump()
-            if not include_chat:
-                full_dump['chat'] = []
-            if replace:
-                full_dump['granted_access'] = granted
-            full_data = self._prepare_data(full_dump)
-            try:
-                new_id = await db.insert_one(self.table_name(), full_data)
-                if new_id is not None:
-                    self.id = new_id
-            except Exception:
-                if not await db.update_one(self.table_name(), self._where(), full_data):
-                    raise
+        where = self._where()
+        id_proj = ['_id' if getattr(db, 'dbms', '') == 'mongodb' else 'id']
+        if not await db.update_one(self.table_name(), where, data):
+            # On MySQL, an identical same-second UPDATE reports 0 rows modified
+            # even when the row exists. Only fall back to INSERT when missing.
+            if not await db.find_one(self.table_name(), where, projection=id_proj):
+                full_dump = self.model_dump()
+                if not include_chat:
+                    full_dump['chat'] = []
+                if replace:
+                    full_dump['granted_access'] = granted
+                full_data = self._prepare_data(full_dump)
+                try:
+                    new_id = await db.insert_one(self.table_name(), full_data)
+                    if new_id is not None:
+                        self.id = new_id
+                except Exception:
+                    if not await db.update_one(self.table_name(), where, full_data):
+                        if not await db.find_one(self.table_name(), where, projection=id_proj):
+                            raise
         await self._run_hooks('after_save')
 
     async def _save_synced_checkpoint(self, keep: set[str] | frozenset[str] = frozenset()) -> None:
@@ -969,13 +1006,12 @@ class Session(Model):
         from cognitrix.sessions import messages as session_messages
 
         write_data = dict(data)
-        if 'chat' in write_data and conditions.get('id') and not chat_merge.active():
+        if 'chat' in write_data and conditions.get('id'):
             chat_val = list(write_data['chat'] or [])
             await session_messages.sync_messages(str(conditions['id']), chat_val)
-            write_data['chat'] = []
+            if not chat_merge.active():
+                write_data['chat'] = []
         result = await super().update_one(conditions, write_data)
-        if 'chat' in data and conditions.get('id') and chat_merge.active():
-            await session_messages.sync_messages(str(conditions['id']), list(data['chat'] or []))
         if conditions.get('id'):
             from cognitrix.sessions import index as chat_index
 

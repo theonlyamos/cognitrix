@@ -11,7 +11,10 @@ const CHATS = vi.hoisted(() => [
 ]);
 const apiGet = vi.hoisted(() => vi.fn());
 const apiPost = vi.hoisted(() => vi.fn());
-const runStream = vi.hoisted(() => ({ onEvent: null as ((msg: { data: Record<string, unknown> }) => void) | null }));
+const runStream = vi.hoisted(() => ({
+  onEvent: null as ((msg: { data: Record<string, unknown> }) => void) | null,
+  onError: null as (() => void) | null,
+}));
 
 vi.mock('@/lib/api', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/lib/api')>(),
@@ -35,8 +38,17 @@ vi.mock('@/hooks/useSSE', () => ({
   useSSE: () => ({ isConnected: true, error: null, reconnect: vi.fn(), streamId: 'stream-1' }),
 }));
 vi.mock('@/hooks/useEventStream', () => ({
-  useEventStream: ({ onEvent, enabled }: { onEvent: (msg: { data: Record<string, unknown> }) => void; enabled?: boolean }) => {
+  useEventStream: ({
+    onEvent,
+    onError,
+    enabled,
+  }: {
+    onEvent: (msg: { data: Record<string, unknown> }) => void;
+    onError?: () => void;
+    enabled?: boolean;
+  }) => {
     runStream.onEvent = enabled ? onEvent : null;
+    runStream.onError = enabled ? (onError ?? null) : null;
   },
 }));
 
@@ -62,6 +74,7 @@ describe('Home paginated transcript', () => {
     apiGet.mockReset().mockResolvedValue({ data: [] });
     apiPost.mockReset().mockResolvedValue({ data: {} });
     runStream.onEvent = null;
+    runStream.onError = null;
     localStorage.clear();
     localStorage.setItem('selectedAgentId', 'agent-1');
   });
@@ -273,5 +286,239 @@ describe('Home paginated transcript', () => {
 
     expect(screen.getByText('Chat 2 message')).toBeInTheDocument();
     expect(screen.queryByText('Stale chat 1 older')).not.toBeInTheDocument();
+  });
+
+  it('preserves already-loaded older pages across a same-chat turn-end reload when history_version matches', async () => {
+    let tailCalls = 0;
+    apiGet.mockImplementation((path: string, config?: { params?: { before?: number } }) => {
+      if (path === '/sessions/c1/chat' && config?.params?.before === undefined) {
+        tailCalls += 1;
+        if (tailCalls === 1) {
+          return Promise.resolve({
+            data: {
+              messages: [
+                { role: 'user', type: 'text', content: 'Recent Q' },
+                { role: 'assistant', type: 'text', content: 'Recent A' },
+              ],
+              total: 4,
+              has_more: true,
+              next_before: 2,
+              start_index: 2,
+              prior_turns: 1,
+              history_version: 'ver-1',
+            },
+          });
+        }
+        // Turn-end reload returns only the latest tail window (seq 2..5) with same history_version.
+        return Promise.resolve({
+          data: {
+            messages: [
+              { role: 'user', type: 'text', content: 'Recent Q' },
+              { role: 'assistant', type: 'text', content: 'Recent A' },
+              { role: 'user', type: 'text', content: 'New turn Q' },
+              { role: 'assistant', type: 'text', content: 'New turn A' },
+            ],
+            total: 6,
+            has_more: true,
+            next_before: 2,
+            start_index: 2,
+            prior_turns: 1,
+            history_version: 'ver-1',
+          },
+        });
+      }
+      if (path === '/sessions/c1/chat' && config?.params?.before === 2) {
+        return Promise.resolve({
+          data: {
+            messages: [
+              { role: 'user', type: 'text', content: 'Older Q' },
+              { role: 'assistant', type: 'text', content: 'Older A' },
+            ],
+            total: 4,
+            has_more: false,
+            next_before: null,
+            start_index: 0,
+            prior_turns: 0,
+            history_version: 'ver-1',
+          },
+        });
+      }
+      if (path === '/agents/runs') {
+        return Promise.resolve({
+          data: {
+            runs: tailCalls === 1
+              ? [{ run_id: 'r1', session_id: 'c1', agent_id: 'agent-1', status: 'running', started_at: '2026-12-16T08:00:00Z' }]
+              : [],
+          },
+        });
+      }
+      return Promise.resolve({ data: [] });
+    });
+
+    renderHome('/home?chat=c1');
+    expect(await screen.findByText('Recent Q')).toBeInTheDocument();
+
+    // Load older page (seq 0..1) while viewing c1.
+    await userEvent.click(screen.getByRole('button', { name: 'Show earlier messages' }));
+    expect(await screen.findByText('Older Q')).toBeInTheDocument();
+
+    // Followed run ends on the server -> run stream disconnects -> Home reloads c1.
+    await waitFor(() => expect(runStream.onError).not.toBeNull());
+    act(() => {
+      runStream.onError!();
+    });
+
+    // Both the newly saved turn AND the previously loaded older page remain visible.
+    expect(await screen.findByText('New turn A')).toBeInTheDocument();
+    expect(screen.getByText('Older Q')).toBeInTheDocument();
+    expect(screen.getAllByText('Recent Q')).toHaveLength(1);
+    expect(screen.queryByRole('button', { name: 'Show earlier messages' })).not.toBeInTheDocument();
+  });
+
+  it('does not clobber pager refs when a stale turn-end reload is rejected by generation mismatch', async () => {
+    let stopTriggered = false;
+    let resolveStaleReload: ((v: unknown) => void) | null = null;
+    apiGet.mockImplementation((path: string, config?: { params?: { before?: number } }) => {
+      if (path === '/sessions/c1/chat' && config?.params?.before === undefined) {
+        if (stopTriggered) {
+          // Deferred reload that returns DIFFERENT pager bounds (198 / prior_turns=99) — must be ignored once superseded.
+          return new Promise((r) => { resolveStaleReload = r; });
+        }
+        return Promise.resolve({
+          data: {
+            messages: [
+              { role: 'user', type: 'text', content: 'Turn fifty question' },
+              { role: 'assistant', type: 'text', content: 'Turn fifty answer' },
+            ],
+            total: 102,
+            has_more: true,
+            next_before: 100,
+            start_index: 100,
+            prior_turns: 50,
+            history_version: 'ver-1',
+          },
+        });
+      }
+      if (path === '/sessions/c1/chat' && config?.params?.before === 100) {
+        return Promise.resolve({
+          data: {
+            messages: [
+              { role: 'user', type: 'text', content: 'Turn forty-nine question' },
+              { role: 'assistant', type: 'text', content: 'Turn forty-nine answer' },
+            ],
+            total: 102,
+            has_more: true,
+            next_before: 98,
+            start_index: 98,
+            prior_turns: 49,
+            history_version: 'ver-1',
+          },
+        });
+      }
+      if (path === '/agents/runs') {
+        return Promise.resolve({
+          data: {
+            runs: stopTriggered
+              ? []
+              : [{ run_id: 'r-stale', session_id: 'c1', agent_id: 'agent-1', status: 'running', started_at: '2026-12-16T08:00:00Z' }],
+          },
+        });
+      }
+      return Promise.resolve({ data: [] });
+    });
+    apiPost.mockImplementation((path: string) => {
+      if (path === '/agents/stop') {
+        stopTriggered = true;
+        return Promise.reject({ response: { status: 409 } });
+      }
+      return Promise.resolve({ data: {} });
+    });
+
+    renderHome('/home?chat=c1');
+    expect(await screen.findByText('Turn fifty question')).toBeInTheDocument();
+
+    // Stop receives 409 -> finishTurn('stopped') + loadConversation('c1', terminalGeneration).
+    await userEvent.click(await screen.findByRole('button', { name: 'Stop response' }));
+    await waitFor(() => expect(resolveStaleReload).not.toBeNull());
+
+    // User immediately starts a new turn -> bumps turnGenerationRef before the stale reload resolves.
+    const box = screen.getByLabelText('Message the agent');
+    await userEvent.type(box, 'Next question');
+    await userEvent.click(screen.getByRole('button', { name: 'Send' }));
+
+    // Now the stale stop-reconcile reload resolves with next_before=198 / prior_turns=99 -> MUST be rejected cleanly.
+    await act(async () => {
+      resolveStaleReload!({
+        data: {
+          messages: [
+            { role: 'user', type: 'text', content: 'Stale reloaded Q' },
+            { role: 'assistant', type: 'text', content: 'Stale reloaded A' },
+          ],
+          total: 200,
+          has_more: true,
+          next_before: 198,
+          start_index: 198,
+          prior_turns: 99,
+          history_version: 'ver-1',
+        },
+      });
+    });
+
+    // Original displayed messages AND original pager cursor (before=100, NOT 198) remain intact.
+    expect(screen.getByText('Turn fifty question')).toBeInTheDocument();
+    expect(screen.queryByText('Stale reloaded Q')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Show earlier messages' }));
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith(
+      '/sessions/c1/chat',
+      { params: { limit: 50, before: 100 } },
+    ));
+    expect(await screen.findByText('Turn forty-nine question')).toBeInTheDocument();
+  });
+
+  it('resets cleanly when Show earlier messages sees a changed history_version after compaction fold', async () => {
+    apiGet.mockImplementation((path: string, config?: { params?: { before?: number } }) => {
+      if (path === '/sessions/c1/chat' && config?.params?.before === undefined) {
+        return Promise.resolve({
+          data: {
+            messages: [
+              { role: 'user', type: 'text', content: 'Pre-fold tail Q' },
+              { role: 'assistant', type: 'text', content: 'Pre-fold tail A' },
+            ],
+            total: 100,
+            has_more: true,
+            next_before: 98,
+            start_index: 98,
+            prior_turns: 49,
+            history_version: 'before-fold',
+          },
+        });
+      }
+      if (path === '/sessions/c1/chat' && config?.params?.before === 98) {
+        return Promise.resolve({
+          data: {
+            messages: [
+              { role: 'user', type: 'summary', content: '[Summary of earlier turns]' },
+              { role: 'user', type: 'text', content: 'Post-fold Q' },
+              { role: 'assistant', type: 'text', content: 'Post-fold A' },
+            ],
+            total: 3,
+            has_more: false,
+            next_before: null,
+            start_index: 0,
+            prior_turns: 0,
+            history_version: 'after-fold',
+          },
+        });
+      }
+      return Promise.resolve({ data: [] });
+    });
+
+    renderHome('/home?chat=c1');
+    expect(await screen.findByText('Pre-fold tail Q')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Show earlier messages' }));
+    expect(await screen.findByText('Post-fold Q')).toBeInTheDocument();
+    expect(screen.queryByText('Pre-fold tail Q')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Show earlier messages' })).not.toBeInTheDocument();
   });
 });
