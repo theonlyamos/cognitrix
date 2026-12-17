@@ -17,8 +17,10 @@ Inbox alert.
 from __future__ import annotations
 
 import contextvars
+import functools
 import hashlib
 import logging
+import os
 import re
 import time
 from typing import Any
@@ -249,8 +251,22 @@ def enabled() -> bool:
     return app_settings.get_bool('COGNITRIX_BACKUP_ON', True)
 
 
+_FINGERPRINT_SALT = os.urandom(32)
+_FINGERPRINT_ITERATIONS = 100_000
+
+
+@functools.lru_cache(maxsize=256)
+def _derive_key_fingerprint(secret_value: str) -> str:
+    return hashlib.pbkdf2_hmac(
+        'sha256',
+        secret_value.encode('utf-8'),
+        _FINGERPRINT_SALT,
+        _FINGERPRINT_ITERATIONS,
+    ).hex()[:16]
+
+
 def _key_fingerprint(llm: Any) -> str:
-    """Short opaque hash of the credential/account backing ``llm`` (never stores raw keys)."""
+    """Short opaque KDF fingerprint of the credential/account backing ``llm`` (never stores raw keys)."""
     provider = str(getattr(llm, 'provider', '') or '').strip().lower()
     raw = str(getattr(llm, 'api_key', '') or '')
     if provider == 'chatgpt':
@@ -264,7 +280,7 @@ def _key_fingerprint(llm: Any) -> str:
             pass
     if not raw:
         return ''
-    return hashlib.sha256(raw.encode('utf-8')).hexdigest()[:16]
+    return _derive_key_fingerprint(raw)
 
 
 def _provider_slot(llm: Any) -> str:

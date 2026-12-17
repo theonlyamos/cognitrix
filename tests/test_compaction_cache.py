@@ -573,7 +573,7 @@ async def test_model_switch_folds_immediately_without_deferring(_clean_compactio
 def _no_api_keys(monkeypatch) -> None:
     from cognitrix.config import settings
 
-    monkeypatch.setattr(settings, 'get_api_key', lambda _provider: '')
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, _provider: '')
     monkeypatch.setattr('cognitrix.providers.saved_keys.get_saved_key', lambda _provider: '')
 
 
@@ -587,7 +587,7 @@ def _make_fake_cli(tmp_path: Path, name: str, body: str) -> str:
 def test_background_compaction_target_prefers_healthy_api_first(monkeypatch):
     from cognitrix.config import settings
 
-    monkeypatch.setattr(settings, 'get_api_key', lambda p: 'sk-test' if p == 'openai' else '')
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: 'sk-test' if p == 'openai' else '')
     monkeypatch.setattr(harness, 'find_program', lambda _k: '/fake/codex')
     monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
 
@@ -775,7 +775,7 @@ async def test_cli_background_compaction_end_to_end(
 async def test_cli_background_compaction_api_preferred_skips_cli_spawn(tmp_path, monkeypatch, _clean_compaction_state):
     from cognitrix.config import settings
 
-    monkeypatch.setattr(settings, 'get_api_key', lambda p: 'sk-key' if p == 'anthropic' else '')
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: 'sk-key' if p == 'anthropic' else '')
     monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
 
     def fail_cli(*args, **kwargs):
@@ -961,7 +961,7 @@ async def test_api_fallback_failure_falls_back_to_isolated_cli(tmp_path, monkeyp
     from cognitrix.config import settings
 
     await _init_db(tmp_path)
-    monkeypatch.setattr(settings, 'get_api_key', lambda p: 'sk-key' if p == 'anthropic' else '')
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: 'sk-key' if p == 'anthropic' else '')
     monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
 
     api_attempts = []
@@ -996,7 +996,7 @@ async def test_api_fallback_failure_falls_back_to_isolated_cli(tmp_path, monkeyp
 
     # Codex must NEVER fall back to Codex CLI even when its OpenAI API summarizer fails.
     api_attempts.clear()
-    monkeypatch.setattr(settings, 'get_api_key', lambda p: 'sk-key' if p == 'openai' else '')
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: 'sk-key' if p == 'openai' else '')
     codex_llm = LLM(provider='codex', model='gpt-6.2-sol', context_window=3000, max_tokens=500)
     codex_agent = Agent(name='Codex', llm=codex_llm, system_prompt='sys')
     codex_session = _long_session('cli-secondary-codex')

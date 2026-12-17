@@ -182,7 +182,11 @@ async def test_synced_session_inline_chat_compacts_without_chat_merge_duplicatio
         await session.save()
 
         # Verify inline sessions.chat column is stored compacted.
-        row = await DBMS.Database.find_one(Session.table_name(), {'id': str(session.id)})
+        row = await DBMS.Database.find_one(
+            Session.table_name(),
+            Session.normalise({'id': str(session.id)}, 'params'),
+        )
+        assert row is not None
         inline = json.loads(row['chat']) if isinstance(row['chat'], str) else row['chat']
         assert 'text' not in inline[1]['outcome']
 
@@ -261,8 +265,8 @@ async def test_screenshot_base64_externalization_and_lazy_provider_resolution(is
     assert formatted_missing[1] == {'role': 'user', 'content': '[older screenshot removed]'}
 
     # Path traversal / malformed refs are rejected.
-    assert not is_blob_ref('blob:sha256:../../etc/passwd:image/png')
-    assert resolve_blob_uri('blob:sha256:../../etc/passwd:image/png') is None
+    assert not is_blob_ref('blob:sha256:../../outside/escape.png:image/png')
+    assert resolve_blob_uri('blob:sha256:../../outside/escape.png:image/png') is None
 
     # Small URIs (< 4096 chars) stay inline untouched.
     tiny = 'data:image/png;base64,AAAA'
@@ -637,6 +641,7 @@ async def test_task_run_step_runtime_snapshot_dedup_and_standing_state_strip(iso
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.sqlite_only
 @pytest.mark.asyncio
 async def test_sqlite_pragmas_checkpoint_and_lock_retries(isolated_db, tmp_path):
     db_path, _ = isolated_db
@@ -893,11 +898,44 @@ async def test_session_messages_legacy_outcome_text_prefix_preserved_without_seq
     after_page = await paginate_messages(sid, limit=10)
     assert after_page['history_version'] == before_version
 
-    # Also verify Engine._sync_session_messages preserves legacy rows when an upgraded peer
+
+@pytest.mark.sqlite_only
+@pytest.mark.asyncio
+async def test_engine_sync_session_messages_preserves_legacy_outcome_text_prefix(isolated_db):
+    from cognitrix.devices.engine import Engine
+    from cognitrix.sessions.base import Session
+    from cognitrix.sessions.messages import SessionMessage, entry_digest, sync_messages
+
+    sid = 'sess-legacy-m3-sync'
+    sess = Session(id=sid, user_id='u1', agent_id='a1', title='Legacy Sync Chat')
+    await sess.save()
+
+    legacy_user = {'role': 'User', 'type': 'text', 'content': 'run tool'}
+    legacy_tool = {
+        'role': 'tool',
+        'tool_call_id': 'call-legacy',
+        'content': 'output body ' * 20,
+        'outcome': {'status': 'success', 'text': 'output body ' * 20},
+    }
+    row0 = SessionMessage(
+        session_id=sid, seq=0, role='User', entry_type='text', is_user_turn=True,
+        payload=legacy_user, digest=entry_digest(legacy_user),
+    )
+    row1 = SessionMessage(
+        session_id=sid, seq=1, role='tool', entry_type='', is_user_turn=False,
+        payload=legacy_tool, digest=entry_digest(legacy_tool),
+    )
+    await SessionMessage.insert_many([row0, row1])
+    before_rows = await SessionMessage.find({'session_id': sid}, sort='seq')
+    orig_ids = [r.id for r in before_rows]
+    orig_seq0_digest = before_rows[0].digest
+
+    new_reply = {'role': 'assistant', 'type': 'text', 'content': 'done'}
+    await sync_messages(sid, [legacy_user, legacy_tool, new_reply])
+
+    # Verify Engine._sync_session_messages preserves legacy rows when an upgraded peer
     # sends an already-compacted chat list (omitting outcome.text).
     db_path, _ = isolated_db
-    from cognitrix.devices.engine import Engine
-
     eng = Engine(str(db_path), 'dev-m3', 'u1')
     compacted_tool = {
         'role': 'tool',
@@ -937,6 +975,7 @@ async def test_missing_and_corrupt_blobs_warn_and_fallback_plus_bounded_cleanup(
     from cognitrix.sessions.blobs import (
         blob_root,
         externalize_data_uri,
+        prune_chat_blobs,
         prune_unreferenced_chat_blobs,
     )
     from cognitrix.tasks.runtime import build_runtime_snapshot
@@ -1024,13 +1063,22 @@ async def test_missing_and_corrupt_blobs_warn_and_fallback_plus_bounded_cleanup(
         p = blob_root() / digest[:2] / f'{digest}.png'
         os.utime(p, (old_ts, old_ts))
 
-    res_cap1 = await prune_unreferenced_chat_blobs(min_age_seconds=3600.0, max_delete=1)
-    assert res_cap1['deleted'] == 1
-    res_cap2 = await prune_unreferenced_chat_blobs(min_age_seconds=3600.0, max_delete=10)
-    assert res_cap2['deleted'] == 1
-    # Kept (referenced) and young (unreferenced but < min_age) survive.
     kept_digest = kept_ref.split(':')[2]
     young_digest = young_ref.split(':')[2]
+    if DBMS.Database.dbms == 'sqlite':
+        res_cap1 = await prune_unreferenced_chat_blobs(min_age_seconds=3600.0, max_delete=1)
+        assert res_cap1['deleted'] == 1
+        res_cap2 = await prune_unreferenced_chat_blobs(min_age_seconds=3600.0, max_delete=10)
+        assert res_cap2['deleted'] == 1
+    else:
+        # Non-SQLite DBs skip reference-scan blob deletion rather than pruning blindly.
+        res_non_sqlite = await prune_unreferenced_chat_blobs(min_age_seconds=3600.0, max_delete=10)
+        assert res_non_sqlite['deleted'] == 0
+        res_cap1 = prune_chat_blobs(referenced_digests={kept_digest}, min_age_seconds=3600.0, max_delete=1)
+        assert res_cap1['deleted'] == 1
+        res_cap2 = prune_chat_blobs(referenced_digests={kept_digest}, min_age_seconds=3600.0, max_delete=10)
+        assert res_cap2['deleted'] == 1
+    # Kept (referenced) and young (unreferenced but < min_age) survive.
     assert (blob_root() / kept_digest[:2] / f'{kept_digest}.png').is_file()
     assert (blob_root() / young_digest[:2] / f'{young_digest}.png').is_file()
 
@@ -1227,8 +1275,15 @@ async def test_chat_blob_prune_preserves_old_referenced_skips_unknown_and_refres
 
     # (a) Old (>30d) referenced blob is preserved; (b) old (>30d) unreferenced blob is pruned;
     # reused blob (recently refreshed mtime < min_age) is also preserved.
-    res_prune = await prune_unreferenced_chat_blobs(min_age_seconds=3600.0)
-    assert res_prune['deleted'] == 1
+    if DBMS.Database.dbms == 'sqlite':
+        res_prune = await prune_unreferenced_chat_blobs(min_age_seconds=3600.0)
+        assert res_prune['deleted'] == 1
+    else:
+        res_non_sqlite = await prune_unreferenced_chat_blobs(min_age_seconds=3600.0)
+        assert res_non_sqlite['deleted'] == 0
+        assert ref_path.is_file() and orphan_path.is_file() and reused_path.is_file()
+        res_prune = prune_chat_blobs(referenced_digests={ref_img.split(':')[2]}, min_age_seconds=3600.0)
+        assert res_prune['deleted'] == 1
     assert ref_path.is_file()
     assert not orphan_path.is_file()
     assert reused_path.is_file()
@@ -1444,7 +1499,11 @@ async def test_task_run_step_insert_many_distinct_snapshots_and_out_of_order_pre
     await TaskRunStep.insert_many(reordered_steps)
 
     # Raw stored rows must all be compacted with _tool_bundle_ref (except R2 which is None).
-    raw_reord = await DBMS.Database.find(TaskRunStep.table_name(), {'run_id': 'run-l1-reord'}, sort='step_index')
+    raw_reord = await DBMS.Database.find(
+        TaskRunStep.table_name(),
+        {'run_id': 'run-l1-reord'},
+        sort=TaskRunStep._sort('step_index'),
+    )
     for idx, raw in enumerate(raw_reord):
         raw_snap = raw['runtime_snapshot']
         if idx == 2:
