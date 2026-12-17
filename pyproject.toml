@@ -42,6 +42,9 @@ pydantic = "^2.14.2"
 # LLM Providers (OpenAI-compatible SDK for all providers)
 openai = "^3.42.0"
 httpx = "^0.28.1"
+# Google Vertex AI (providers/vertex.py): service-account sign-in for an
+# OAuth access token. Its requests transport uses `requests` above.
+google-auth = "^2.36"
 
 # Vector Memory & Embeddings
 chromadb = "^1.5.0"

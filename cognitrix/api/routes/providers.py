@@ -19,7 +19,8 @@ providers_api = APIRouter(
 
 # Same list as the frontend's PROVIDERS and onboarding's SETUP_PROVIDERS, less
 # 'chatgpt', which signs in instead of taking a key (the /chatgpt/plan routes).
-KEY_PROVIDERS = ('openrouter', 'openai', 'anthropic', 'google', 'bedrock', 'groq', 'cerebras', 'ollama')
+# 'vertex' takes a service-account key file (JSON) where the others take a key.
+KEY_PROVIDERS = ('openrouter', 'openai', 'anthropic', 'google', 'vertex', 'bedrock', 'groq', 'cerebras', 'ollama')
 KEYLESS = frozenset({'ollama'})
 TEST_TIMEOUT = 12
 
@@ -38,11 +39,12 @@ def _known(provider: str) -> str:
 
 def _forget_cached_llms() -> None:
     """Drop this process's resolved LLMs (and model lists) so new ones pick up the change."""
-    from cognitrix.providers import live_models
+    from cognitrix.providers import live_models, vertex
     from cognitrix.providers.base import LLMManager
 
     LLMManager._llm_cache = {}
     live_models.forget()
+    vertex.forget()
 
 
 def _key_row(provider: str) -> dict[str, Any]:
@@ -56,7 +58,7 @@ def _key_row(provider: str) -> dict[str, Any]:
         source = 'saved'
     else:
         source = 'none'
-    return {
+    row = {
         'id': provider,
         'source': source,
         'env_var': _env_key(provider, 'API_KEY'),
@@ -65,6 +67,20 @@ def _key_row(provider: str) -> dict[str, Any]:
         # Kept on this device: not shared with the person's other devices.
         'device_only': provider in device_only_providers(),
     }
+    if provider == 'vertex':
+        from cognitrix.providers import vertex
+
+        # Which service account is saved (its address, never the file), and
+        # where requests go.
+        row['hint'] = (vertex.client_email(saved) or 'Key file saved') if source == 'saved' else None
+        row['kind'] = 'service_account'
+        row['project'] = vertex.project_id() if source == 'saved' else app_setting('VERTEX_PROJECT', '')
+        row['location'] = vertex.location()
+        try:
+            row['base_url'] = vertex.current_base_url()
+        except vertex.VertexError:
+            row['base_url'] = ''
+    return row
 
 
 @providers_api.get('/keys')
@@ -182,6 +198,8 @@ def _probe(provider: str) -> dict[str, Any]:
         config = _resolve_runtime_config(provider)
     except ValueError as exc:
         return {'ok': False, 'message': str(exc)}
+    if provider == 'vertex':
+        return _probe_vertex(config['model'])
     headers = {'x-api-key': config['api_key'], 'anthropic-version': '2023-06-01'} if provider == 'anthropic' else None
     client = OpenAI(api_key=config['api_key'], base_url=config['base_url'], timeout=TEST_TIMEOUT, max_retries=0,
                     default_headers=headers)
@@ -225,6 +243,42 @@ def _probe_bedrock(client: Any, model: str) -> dict[str, Any]:
     return {'ok': True, 'message': f'Works. {model} answered.'}
 
 
+def _probe_vertex(model: str) -> dict[str, Any]:
+    """Get an access token for the saved key file and ask the default model
+    for one word: Vertex has no model list on this endpoint."""
+    import openai
+
+    from cognitrix.providers import vertex
+
+    async def ask() -> Any:
+        client = vertex.VertexClient()
+        return await client.chat.completions.create(
+            model=vertex.model_name(model), messages=[{'role': 'user', 'content': 'Say OK.'}],
+            max_tokens=256, reasoning_effort='minimal', timeout=TEST_TIMEOUT,
+        )
+
+    try:
+        asyncio.run(ask())
+    except vertex.VertexError as exc:
+        return {'ok': False, 'message': str(exc)}
+    except openai.APIStatusError as exc:
+        status = exc.status_code
+        if status in (401, 403):
+            return {'ok': False, 'message': 'Google Vertex AI refused this service account. Check that it has '
+                    'the Vertex AI User role and that the Vertex AI API is on for the project.'}
+        if status == 404:
+            return {'ok': False, 'message': f'Google Vertex AI has no {model} in this project and location. '
+                    'Check the Vertex AI project and location in Settings.'}
+        if status == 429:
+            return {'ok': True, 'message': 'Key file accepted, but Vertex AI is rate limiting it right now.'}
+        if status == 400:
+            return {'ok': True, 'message': 'Key file accepted.'}
+        return {'ok': False, 'message': f"Couldn't reach Google Vertex AI ({status})."}
+    except Exception as exc:  # noqa: BLE001 - any failure is reported to the user
+        return {'ok': False, 'message': f"Couldn't reach Google Vertex AI: {type(exc).__name__}."}
+    return {'ok': True, 'message': f'Works. {model} answered.'}
+
+
 @providers_api.post('/keys/{provider}/test')
 async def test_provider_key(provider: str, _ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
     provider = _known(provider)
@@ -249,7 +303,8 @@ def _label(provider: str) -> str:
 
     item = harness.HARNESSES.get(provider)
     return item.label if item else {'openai': 'OpenAI', 'openrouter': 'OpenRouter', 'anthropic': 'Anthropic',
-                                    'google': 'Google', 'bedrock': 'Amazon Bedrock', 'groq': 'Groq',
+                                    'google': 'Google', 'vertex': 'Google Vertex AI',
+                                    'bedrock': 'Amazon Bedrock', 'groq': 'Groq',
                                     'cerebras': 'Cerebras', 'ollama': 'Ollama'}.get(provider, provider)
 
 

@@ -147,6 +147,8 @@ _PROVIDER_CONTEXT_WINDOWS: dict[str, int] = {
     'groq': 128_000,
     'openrouter': 128_000,
     'bedrock': 128_000,
+    # Gemini on Google Vertex AI.
+    'vertex': 1_000_000,
     'ollama': 32_000,
     # Coding agent CLIs that don't say (Claude Code and Codex usually do).
     'claude-code': 200_000,
@@ -214,7 +216,7 @@ def _server_held_keys() -> dict[str, set[str]]:
     from cognitrix.providers.saved_keys import saved_providers
 
     held: dict[str, set[str]] = {}
-    for provider in set(_DEFAULT_BASE_URLS) | {'together', 'cohere', 'groq', 'cerebras'}:
+    for provider in set(_DEFAULT_BASE_URLS) | {'together', 'cohere', 'groq', 'cerebras', 'vertex'}:
         try:
             value = settings.get_api_key(provider)
         except Exception:
@@ -255,7 +257,24 @@ def assert_key_destination_allowed(base_url: str, api_key: str) -> None:
     """
     if not api_key:
         return
+    from cognitrix.providers import vertex
+
+    if api_key == vertex.TOKEN_PLACEHOLDER:
+        # Stands for a Vertex access token: it only ever goes to Vertex.
+        if vertex.is_vertex_url(base_url):
+            return
+        raise ProviderKeyDestinationError(
+            f"base_url '{base_url}' is not a Google Vertex AI address. Vertex AI access tokens "
+            "only go to aiplatform.googleapis.com."
+        )
     owners = _server_held_keys().get(api_key)
+    if owners and vertex.PROVIDER in owners:
+        owners = owners - {vertex.PROVIDER}
+        if not owners:
+            # The service-account key file is never sent anywhere as a key.
+            raise ProviderKeyDestinationError(
+                "The Google Vertex AI service-account key file can't be used as an api_key."
+            )
     if not owners:
         return  # caller-supplied key: theirs to send wherever they like
     if _normalize_base_url(base_url) in _trusted_base_urls(owners):
@@ -299,6 +318,12 @@ def _resolve_runtime_config(provider: str, overrides: dict[str, Any] | None = No
 
     if effective_provider == 'chatgpt':
         return _chatgpt_plan_config(overrides)
+    if effective_provider == 'vertex':
+        # A service-account file, not a key: the address is fixed to Vertex
+        # and the token is fetched per request (providers/vertex.py).
+        from cognitrix.providers import vertex
+
+        return vertex.runtime_config(overrides, DEFAULT_TEMPERATURE, DEFAULT_MAX_TOKENS)
 
     from cognitrix.providers import harness
 
@@ -468,6 +493,10 @@ def _apply_provider_param_rules(llm: 'LLM', params: dict[str, Any]) -> dict[str,
     """
     if is_ergo_model(llm.model) and params.get('reasoning_effort') in ('none', 'minimal'):
         params['reasoning_effort'] = 'low'
+    if llm.provider == 'vertex':
+        from cognitrix.providers import vertex
+
+        return vertex.apply_param_rules(params)
     if llm.provider == 'bedrock':
         if 'max_tokens' in params:
             params['max_completion_tokens'] = params.pop('max_tokens')
@@ -626,7 +655,7 @@ turn_llm_override: contextvars.ContextVar['tuple[str, LLM] | None'] = contextvar
 # CLI. An agent that itself runs on a CLI can switch too: to another of its
 # CLI's models (passed to the CLI as --model) or to another provider.
 CHAT_MODEL_PROVIDERS = (
-    'openrouter', 'openai', 'chatgpt', 'anthropic', 'google', 'bedrock', 'groq', 'cerebras', 'ollama',
+    'openrouter', 'openai', 'chatgpt', 'anthropic', 'google', 'vertex', 'bedrock', 'groq', 'cerebras', 'ollama',
 )
 
 
@@ -636,7 +665,7 @@ def _current_model(provider: str, model: str) -> str:
     from cognitrix.providers import google_models
 
     provider = (provider or '').lower()
-    if provider in ('google', 'gemini') or str(model or '').startswith('google/'):
+    if provider in ('google', 'gemini', 'vertex') or str(model or '').startswith('google/'):
         return google_models.current(model)
     return model
 
@@ -964,9 +993,9 @@ class LLM(Model):
             overrides = {k: v for k, v in data.items() if v is not None and v != ''}
             resolved = _resolve_runtime_config(provider or data.get('provider', 'openrouter'), overrides)
             data = {**resolved, **overrides}
-            if resolved.get('provider') == 'chatgpt' or resolved.get('api_key') == _HARNESS_KEY:
-                # The plan's token only goes to OpenAI, and a CLI signs itself in:
-                # ignore any saved base URL or key.
+            if resolved.get('provider') in ('chatgpt', 'vertex') or resolved.get('api_key') == _HARNESS_KEY:
+                # The plan's token only goes to OpenAI, a Vertex token only to
+                # Vertex, and a CLI signs itself in: ignore any saved base URL or key.
                 data.update(base_url=resolved['base_url'], api_key=resolved['api_key'])
         super().__init__(**data)
         if provider and 'provider' not in data:
@@ -1182,8 +1211,9 @@ def helicone_base_for(llm: Any) -> str:
     from cognitrix.config import settings
 
     provider = str(getattr(llm, 'provider', '') or '')
-    # Groq and Ollama go direct; Bedrock keys are AWS bearer tokens Helicone can't forward.
-    if provider in ('groq', 'ollama', 'bedrock', 'chatgpt') or not settings.has_api_key('helicone'):
+    # Groq and Ollama go direct; Bedrock keys are AWS bearer tokens Helicone can't
+    # forward, and a Vertex access token goes only to Google.
+    if provider in ('groq', 'ollama', 'bedrock', 'chatgpt', 'vertex') or not settings.has_api_key('helicone'):
         return ''
     base = settings.helicone_base_url or 'https://gateway.helicone.ai/v1'
     if provider == 'openrouter':
@@ -1201,6 +1231,13 @@ def request_route(llm: Any) -> list[str]:
         from cognitrix.providers import chatgpt_plan
 
         return [chatgpt_plan.API_BASE]
+    if provider == 'vertex':
+        from cognitrix.providers import vertex
+
+        try:
+            return [vertex.current_base_url()]
+        except vertex.VertexError:
+            return [str(getattr(llm, 'base_url', '') or '')]
     target = str(getattr(llm, 'base_url', '') or '').strip() or 'https://api.openai.com/v1'
     gateway = helicone_base_for(llm)
     return [gateway, target] if gateway else [target]
@@ -1444,7 +1481,13 @@ class LLMManager:
             # was constructed (and stored agents predate the check).
             assert_key_destination_allowed(llm.base_url, llm.api_key)
 
-            if use_helicone:
+            if llm.provider == 'vertex':
+                # A current access token per request, to Vertex's own address
+                # for the saved project and location (providers/vertex.py).
+                from cognitrix.providers import vertex
+
+                client = vertex.VertexClient(default_headers=dict(llm.extra_headers) if llm.extra_headers else None)
+            elif use_helicone:
                 headers: dict[str, str] = {
                     'Helicone-Auth': f'Bearer {settings.get_api_key("helicone")}',
                     'Helicone-Target-Url': llm.base_url,

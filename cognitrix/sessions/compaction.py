@@ -470,7 +470,7 @@ def provider_cache_ttl(llm: Any) -> float:
         return _anthropic_configured_ttl()
     if provider in ('openai', 'chatgpt', 'codex'):
         return OPENAI_CACHE_TTL_S
-    if provider in ('google', 'gemini', 'antigravity-cli'):
+    if provider in ('google', 'gemini', 'vertex', 'antigravity-cli'):
         return GOOGLE_CACHE_TTL_S
     if provider in ('openrouter', 'opencode'):
         vendor = model.partition('/')[0] if '/' in model else ''

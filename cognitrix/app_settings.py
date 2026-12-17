@@ -82,10 +82,18 @@ def _registry() -> list[Setting]:
     add(Setting('AI_PROVIDER', 'models', g, 'Default provider',
                 'Used when an agent or the command line does not name one.',
                 kind='select', default='openrouter',
-                options=tuple((p, label) for p, label in _ADDRESS_PROVIDERS)))
+                options=tuple((p, label) for p, label in _ADDRESS_PROVIDERS) + (('vertex', 'Google Vertex AI'),)))
     for provider, label in _ADDRESS_PROVIDERS:
         add(Setting(f'{provider.upper()}_BASE_URL', 'models', g, f'{label} address',
                     'Leave empty for the usual address. Change it for a proxy or a self-hosted server.'))
+    # Vertex's address is built from these (providers/vertex.py) and can't be
+    # changed: its access token only goes to aiplatform.googleapis.com.
+    add(Setting('VERTEX_PROJECT', 'models', g, 'Google Vertex AI project',
+                "Google Cloud project id. Leave empty to use the one in the service-account key file.",
+                placeholder='my-project-123'))
+    add(Setting('VERTEX_LOCATION', 'models', g, 'Google Vertex AI location',
+                'Leave empty for global. Or a region such as us-central1 or europe-west4.',
+                placeholder='global'))
     add(Setting('COGNITRIX_TRUSTED_BASE_URLS', 'models', g, 'Other trusted addresses',
                 "Extra addresses the engine's own keys may be sent to, one per line. Agents with "
                 'a custom address otherwise need their own key.', kind='list'))

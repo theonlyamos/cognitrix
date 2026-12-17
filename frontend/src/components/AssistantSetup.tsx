@@ -18,6 +18,8 @@ interface ProviderOption {
   default_model: string;
   /** Connected by signing in (ChatGPT plan), not with a key. */
   sign_in?: boolean;
+  /** Its credential is only added in Settings (Google Vertex AI's key file). */
+  settings_key?: boolean;
   /** A coding agent CLI (Claude Code, Codex, ...) signed in on this computer. */
   harness?: boolean;
   installed?: boolean;
@@ -99,7 +101,8 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
 
   const option = status.providers.find((p) => p.id === provider);
   const needsPlanSignIn = Boolean(option?.sign_in && !option.has_key && !planConnected);
-  const askForKey = Boolean(option?.needs_key && !option.has_key && !option.sign_in);
+  const needsSettingsKey = Boolean(option?.settings_key && !option.has_key);
+  const askForKey = Boolean(option?.needs_key && !option.has_key && !option.sign_in && !option.settings_key);
 
   const changeProvider = (next: string) => {
     setProvider(next);
@@ -125,6 +128,7 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
     if (option?.harness && !option.installed) {
       return setError(`${tr('ui.harnessNote.labelIsnTInstalledOn', { label: PROVIDER_LABELS[provider] || provider })} ${HARNESS_INSTALL[provider] || ''}`.trim());
     }
+    if (needsSettingsKey) return setError(tr('ui.assistantSetup.addTheItemKeyFile', { item: PROVIDER_LABELS[provider] || provider }));
     if (askForKey && !apiKey.trim()) return setError(tr('ui.assistantSetup.pasteYourItemApiKey', { item: PROVIDER_LABELS[provider] || provider }));
     setError('');
     setBusy('create');
@@ -236,6 +240,11 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
           {askForKey && (
             <p className="-mt-2 text-[12px] leading-relaxed text-fg-dim">
               {tr('ui.assistantSetup.noItemKeyIsSet', { item: PROVIDER_LABELS[provider] || provider })}{' '}{tr('ui.assistantSetup.toTheEngineSEnv')}
+            </p>
+          )}
+          {needsSettingsKey && (
+            <p className="-mt-2 text-[12px] leading-relaxed text-fg-dim">
+              {tr('ui.assistantSetup.addTheItemKeyFile', { item: PROVIDER_LABELS[provider] || provider })}
             </p>
           )}
           {option?.sign_in && (
