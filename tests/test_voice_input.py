@@ -20,6 +20,10 @@ async def db(tmp_path, monkeypatch):
     for name in ('OPENAI', 'GOOGLE', 'GROQ', 'DEEPGRAM'):
         monkeypatch.delenv(f'{name}_API_KEY', raising=False)
         monkeypatch.delenv(f'{name}_BASE_URL', raising=False)
+    # As if the local-voice extra (faster-whisper) weren't installed: with it,
+    # Local (Whisper) is ready without any key and gets picked automatically.
+    from cognitrix.providers import transcription
+    monkeypatch.setattr(transcription, 'local_whisper_available', lambda: False)
     from cognitrix.api.routes import audio
     audio._recent.clear()
     yield

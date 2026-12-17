@@ -222,11 +222,26 @@ def run_pair(args: argparse.Namespace) -> int:
     return 0
 
 
+# The local-voice extra (offline Whisper dictation), which the desktop build
+# installs and bundles. Imported by name in cognitrix/providers/transcription.py,
+# so only this check notices if the build leaves it out. Not part of
+# warmup.missing_libraries(): a plain `pip install cognitrix` doesn't have it.
+DESKTOP_EXTRAS = ('faster_whisper', 'ctranslate2', 'av')
+
+
 def run_libraries() -> int:
     """Import everything the engine loads on first use; the build's own check."""
+    import importlib
+
     from cognitrix.common import warmup
 
     missing = warmup.missing_libraries()
+    if getattr(sys, 'frozen', False):
+        for name in DESKTOP_EXTRAS:
+            try:
+                importlib.import_module(name)
+            except Exception as error:  # noqa: BLE001 - any failure means it can't be used
+                missing.append(f'{name}: {type(error).__name__}: {error}')
     for line in missing:
         print(f'Not in this build: {line}', file=sys.stderr)
     if not missing:

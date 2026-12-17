@@ -32,7 +32,7 @@ def pick_providers() -> list[tuple[str, str]]:
         return found
     raise VoiceUnavailable(
         'No speech-to-text key saved. Save one with `cognitrix keys set deepgram` (or openai, groq, google), '
-        'or install faster-whisper for local dictation.')
+        'or run `pip install "cognitrix[local-voice]"` for offline dictation.')
 
 
 def wav_bytes(pcm: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:

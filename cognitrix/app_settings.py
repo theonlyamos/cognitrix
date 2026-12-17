@@ -140,7 +140,7 @@ def _registry() -> list[Setting]:
                                                    ('s2-pro', 'S2 Pro'))))
     add(Setting('COGNITRIX_WHISPER_CPP_PATH', 'models', g, 'Local whisper.cpp binary',
                 'Optional path to a whisper.cpp CLI binary (e.g. whisper-cli) for local dictation. '
-                'Leave empty to use faster-whisper when installed.',
+                'Leave empty to use faster-whisper (the local-voice extra) when installed.',
                 placeholder='/usr/local/bin/whisper-cli'))
     add(Setting('COGNITRIX_WHISPER_CPP_MODEL_PATH', 'models', g, 'Local whisper.cpp model file',
                 'Optional path to a GGML .bin model for whisper.cpp. Leave empty to use ggml-<size>.bin '
