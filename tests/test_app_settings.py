@@ -147,3 +147,16 @@ def test_reading_a_saved_setting_in_a_fresh_process_does_not_deadlock(tmp_path):
                             text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip().endswith('gemini-3-pro-image')
+
+
+def test_coding_agent_clis_can_be_the_default_provider(store):
+    from cognitrix.providers.harness import HARNESSES
+
+    # Same CLIs as the harness list, and none gets an address setting.
+    assert {k for k, _ in app_settings._CLI_PROVIDERS} == set(HARNESSES)
+    row = next(s for g in app_settings.describe('models') for s in g['settings'] if s['name'] == 'AI_PROVIDER')
+    assert {'openrouter', 'claude-code', 'codex', 'antigravity-cli'} <= {o['value'] for o in row['options']}
+    app_settings.set_many({'AI_PROVIDER': 'claude-code'})
+    assert app_settings.get('AI_PROVIDER') == 'claude-code'
+    names = {s['name'] for g in app_settings.describe('models') for s in g['settings']}
+    assert 'CLAUDE-CODE_BASE_URL' not in names and 'CODEX_BASE_URL' not in names
