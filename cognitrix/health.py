@@ -88,6 +88,7 @@ async def _model(provider: str) -> Result:
     reason = backup.failure_reason(error)
     fix = {
         backup.KEY: 'The key was refused. Paste a new one in Settings, Models and keys.',
+        backup.PERMISSION: 'This model was refused on that key. Check model access or pick another model in Settings, Models and keys.',
         backup.CREDIT: 'The account is out of credit. Add credit with the provider.',
         backup.RATE: 'The provider is rate limiting this key. Try again in a few minutes.',
         backup.DOWN: 'The provider did not answer. Check the internet connection or its status page.',

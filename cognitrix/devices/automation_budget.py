@@ -12,7 +12,15 @@ import uuid
 from contextlib import closing
 from datetime import UTC, datetime
 
+from cognitrix.db.sqlite_tuning import SQLITE_CONNECT_TIMEOUT_SECONDS, apply_sqlite_pragmas
+
 WINDOW = 24 * 60 * 60
+
+
+def _connect(path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(path, timeout=SQLITE_CONNECT_TIMEOUT_SECONDS)
+    apply_sqlite_pragmas(conn)
+    return conn
 
 
 class BudgetUnavailable(RuntimeError):
@@ -81,7 +89,7 @@ def _history_without_unixepoch(db):
 
 def prepare_group(engine, group_id):
     """Keep bindings through a same-group rejoin. Another group has its own budgets."""
-    with closing(sqlite3.connect(engine.db_path, timeout=10)) as db, db:
+    with closing(_connect(engine.db_path)) as db, db:
         db.execute('BEGIN IMMEDIATE')
         db.execute('CREATE TABLE IF NOT EXISTS automation_budget_groups (owner_id TEXT PRIMARY KEY, group_id TEXT)')
         # Preserve a local record of fenced handoffs even when Start fresh
@@ -111,7 +119,7 @@ def prepare_group(engine, group_id):
 
 def handoff(engine, successor, now):
     """Only the current coordinator can give up its grants. Fence it before sharing the handoff."""
-    with closing(sqlite3.connect(engine.db_path, timeout=10)) as db, db:
+    with closing(_connect(engine.db_path)) as db, db:
         db.row_factory = sqlite3.Row
         db.execute('BEGIN IMMEDIATE')
         if not db.execute('SELECT 1 FROM syncdevices WHERE id=? AND removed_at IS NULL', (successor,)).fetchone():
@@ -129,7 +137,7 @@ def handoff(engine, successor, now):
 
 
 def _destination(engine, task, now):
-    with closing(sqlite3.connect(engine.db_path, timeout=10)) as db:
+    with closing(_connect(engine.db_path)) as db:
         db.row_factory = sqlite3.Row
         return _coordinator(db, engine, task.id, task.automation_budget_device, now)
 
@@ -138,7 +146,7 @@ def _attempt(path, task_id, run_id):
     # The durable local task-run head already excludes concurrent launches here.
     # A timeout may have left a grant on the other device. If that attempt never
     # made a local run, retry with its token rather than charging another slot.
-    with closing(sqlite3.connect(path, timeout=10)) as db, db:
+    with closing(_connect(path)) as db, db:
         db.execute('BEGIN IMMEDIATE')
         db.execute('CREATE TABLE IF NOT EXISTS automation_budget_attempts '
                    '(task_id TEXT PRIMARY KEY, token TEXT NOT NULL, run_id TEXT NOT NULL)')
@@ -157,7 +165,7 @@ def _reserve(engine, peer, task_id, token, run_id, now):
     from cognitrix.db import Model
     from cognitrix.tasks.automation import AUTOMATION_TRIGGER_KINDS, default_max_runs_per_day, settings_daily_cap
 
-    with closing(sqlite3.connect(engine.db_path, timeout=10)) as db, db:
+    with closing(_connect(engine.db_path)) as db, db:
         db.row_factory = sqlite3.Row
         db.execute('BEGIN IMMEDIATE')
         task = db.execute('SELECT automation_budget_device, max_runs_per_day, assigned_agents FROM tasks '

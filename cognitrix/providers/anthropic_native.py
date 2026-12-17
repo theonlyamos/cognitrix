@@ -329,7 +329,7 @@ async def _create(client: Any, params: dict[str, Any]):
     """messages.create with the same retry and budget rules as the OpenAI path."""
     import anthropic
 
-    from cognitrix.providers import base
+    from cognitrix.providers import backup, base
     from cognitrix.tasks.accounting import current_task_accounting
 
     accounting = current_task_accounting()
@@ -354,6 +354,9 @@ async def _create(client: Any, params: dict[str, Any]):
                 anthropic.APIConnectionError, anthropic.InternalServerError) as e:
             if accounting is not None:
                 await accounting.finish_failed_provider_attempt()
+            if backup.is_billing_or_quota_error(e):
+                logger.warning('Non-transient Anthropic billing/quota error; not retrying: %s', base._error_text(e))
+                raise
             limit = base._MAX_RATE_LIMIT_ATTEMPTS if isinstance(e, anthropic.RateLimitError) else base._MAX_ATTEMPTS
             if attempt >= limit:
                 raise
@@ -397,13 +400,19 @@ async def respond(client: Any, params: dict[str, Any], fallback: Fallback | None
     """One non-streaming reply."""
     import anthropic
 
+    from cognitrix.providers import backup, base
     from cognitrix.providers.base import record_usage
 
     try:
         try:
             message = await _create(client, params)
         except anthropic.BadRequestError as e:
-            if fallback is None:
+            if fallback is None or backup.is_billing_or_quota_error(e):
+                if fallback is not None:
+                    logger.warning(
+                        'Anthropic rejected request due to billing/credit error; skipping compatible fallback: %s',
+                        base._error_text(e),
+                    )
                 raise
             logger.warning('Anthropic rejected the native request, using the compatible endpoint: %s', e)
             return await fallback()
@@ -432,8 +441,9 @@ async def respond(client: Any, params: dict[str, Any], fallback: Fallback | None
     except ExecutionControlError:
         raise
     except Exception as e:
-        logger.exception('Error in Anthropic response: %s', e)
-        msg = f'Response error: {e}'
+        detail = base._error_text(e)
+        logger.exception('Error in Anthropic response: %s', detail)
+        msg = f'Response error: {detail}'
         return LLMResponse(llm_response=msg, error=msg)
 
 
@@ -443,6 +453,7 @@ async def stream(
     """A streamed reply, yielded the way base.py's OpenAI stream handler does."""
     import anthropic
 
+    from cognitrix.providers import backup, base
     from cognitrix.providers.base import record_usage
 
     # Read by the error path too: a failure inside a thinking block closes it first.
@@ -451,7 +462,12 @@ async def stream(
         try:
             events = await _create(client, {**params, 'stream': True})
         except anthropic.BadRequestError as e:
-            if fallback is None:
+            if fallback is None or backup.is_billing_or_quota_error(e):
+                if fallback is not None:
+                    logger.warning(
+                        'Anthropic rejected native stream due to billing/credit error; skipping compatible fallback: %s',
+                        base._error_text(e),
+                    )
                 raise
             logger.warning('Anthropic rejected the native request, using the compatible endpoint: %s', e)
             async for item in fallback():
@@ -524,8 +540,9 @@ async def stream(
     except ExecutionControlError:
         raise
     except Exception as e:
-        logger.exception('Error in Anthropic streaming response: %s', e)
-        msg = f'Streaming error: {e}'
+        detail = base._error_text(e)
+        logger.exception('Error in Anthropic streaming response: %s', detail)
+        msg = f'Streaming error: {detail}'
         err = LLMResponse(llm_response=msg, error=msg)
         # Outside any open thinking block, so the chat shows it as the reply.
         err.current_chunk = ('\n</think>\n' if in_reasoning else '') + msg

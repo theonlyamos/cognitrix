@@ -16,7 +16,7 @@ import { tr, trn } from '@/lib/i18n';
 export interface SwarmRow {
   id: string;
   title: string;
-  status: 'planned' | 'starting' | 'running' | 'done' | 'stopped';
+  status: 'planned' | 'starting' | 'running' | 'done' | 'partial_failed' | 'failed' | 'stopped';
   mode: 'fanout' | 'best_of';
   agent_id: string;
   agent_name: string;
@@ -34,6 +34,7 @@ export interface SwarmRow {
 
 interface Ledger {
   total: number; queued: number; running: number; reviewing: number; done: number; failed: number; stopped: number;
+  capped?: number; cut_short?: number;
   stalled: string[]; tokens: number; budget_tokens: number; cost: number; token_budget: number; finished: boolean;
 }
 
@@ -62,8 +63,8 @@ function swarmState(s: { status: string; ledger: Ledger }): { label: string; ton
       : { label: tr('ui.swarms.running'), tone: 'text-accent-ink border-accent/40' };
   }
   if (s.status === 'stopped') return { label: tr('ui.swarms.stopped'), tone: 'text-fg-dim border-line' };
-  if (s.ledger.failed && !s.ledger.done) return { label: tr('ui.swarms.failed'), tone: 'text-danger-ink border-danger/40' };
-  if (s.ledger.failed) return { label: tr('ui.swarms.doneSomeFailed'), tone: 'text-warn-ink border-warn/40' };
+  if (s.status === 'failed' || (s.ledger.failed && !s.ledger.done)) return { label: tr('ui.swarms.failed'), tone: 'text-danger-ink border-danger/40' };
+  if (s.status === 'partial_failed' || s.ledger.failed) return { label: tr('ui.swarms.doneSomeFailed'), tone: 'text-warn-ink border-warn/40' };
   return { label: tr('ui.swarms.done'), tone: 'text-ok border-ok/40' };
 }
 
@@ -613,7 +614,7 @@ function WorkerRow({ swarmId, worker: w, winner, busy, onStop, onMerge, onOpenCh
           )}
           {w.fallback && <p className="mt-0.5 text-[12px] text-warn-ink [overflow-wrap:anywhere]">{tr('ui.swarmCard.fellBack', { why: w.fallback })}</p>}
           {!w.fallback && w.instead_of && <p className="mt-0.5 text-[12px] text-fg-dim [overflow-wrap:anywhere]">{tr('ui.swarmCard.instead', { model: modelName(w.model), why: w.instead_of })}</p>}
-          {w.cap_warned && working && <p className="mt-0.5 text-[12px] text-warn-ink">{tr('ui.swarms.reachedItsKenslabelTokenCap', { kensLabel: tokensLabel(cap) })}</p>}
+          {!w.cut_short && w.cap_warned && <p className="mt-0.5 text-[12px] text-warn-ink">{tr('ui.swarms.reachedItsKenslabelTokenCap', { kensLabel: tokensLabel(cap) })}</p>}
           {w.cut_short && <p className="mt-0.5 text-[12px] text-warn-ink">{tr('ui.swarms.cutShortItsResultIs')}</p>}
         </div>
         <div className="flex w-full flex-none flex-col gap-1 sm:w-[190px]">

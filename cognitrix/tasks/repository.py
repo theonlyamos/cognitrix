@@ -2191,9 +2191,16 @@ class RunRepository:
                 "Atomic task-step lease fencing requires a relational database"
             )
 
+        from cognitrix.tasks.step import compact_runtime_snapshot_for_storage
+
         candidate.id = candidate.id or str(uuid.uuid4())
+        dump = candidate.model_dump()
+        if candidate.runtime_snapshot is not None:
+            dump["runtime_snapshot"] = await compact_runtime_snapshot_for_storage(
+                candidate.runtime_snapshot
+            )
         values = TaskRunStep.normalise(
-            candidate.model_dump(),
+            dump,
             "params",
         )
         marker = (
@@ -2383,9 +2390,16 @@ class RunRepository:
                 "Atomic task-step lease fencing requires a relational database"
             )
 
+        from cognitrix.tasks.step import compact_runtime_snapshot_for_storage
+
+        effective_patch = dict(patch)
+        if effective_patch.get("runtime_snapshot") is not None:
+            effective_patch["runtime_snapshot"] = await compact_runtime_snapshot_for_storage(
+                effective_patch["runtime_snapshot"]
+            )
         values = TaskRunStep.normalise(
             {
-                **patch,
+                **effective_patch,
                 "updated_at": datetime.now(timezone.utc).replace(tzinfo=None),
             },
             "params",

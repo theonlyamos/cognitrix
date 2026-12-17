@@ -601,9 +601,11 @@ async def _sign_out_locked() -> None:
 
 def _forget_cached_llms() -> None:
     try:
+        from cognitrix.providers import backup
         from cognitrix.providers.base import LLMManager
 
         LLMManager._llm_cache = {}
+        backup.clear('chatgpt')
     except Exception:  # noqa: BLE001
         pass
 
@@ -958,6 +960,8 @@ def _error_message(code: str, detail: str = '', client: Any = None) -> str:
 def _api_error(exc: Exception) -> tuple[int | None, str, str]:
     """(status, code, detail) from an openai APIStatusError."""
     status = getattr(exc, 'status_code', None)
+    if status is None:
+        status = getattr(getattr(exc, 'response', None), 'status_code', None)
     body = getattr(exc, 'body', None)
     code = ''
     detail = ''
@@ -965,6 +969,10 @@ def _api_error(exc: Exception) -> tuple[int | None, str, str]:
         err = body.get('error') if isinstance(body.get('error'), dict) else body
         code = str(err.get('code') or '')
         detail = str(err.get('message') or err.get('detail') or err.get('param') or '')
+    elif isinstance(body, str) and body.strip():
+        detail = body.strip()
+    if not detail:
+        detail = str(exc or '').strip() or (f'Error code: {status}' if status is not None else '')
     return status, code, detail
 
 
@@ -982,7 +990,7 @@ async def _open_stream(params: dict[str, Any], client: Any = None):
     """
     import openai
 
-    from cognitrix.providers import base
+    from cognitrix.providers import backup, base
     from cognitrix.tasks.accounting import current_task_accounting
 
     accounting = current_task_accounting()
@@ -1008,15 +1016,28 @@ async def _open_stream(params: dict[str, Any], client: Any = None):
             continue
         except openai.APIStatusError as exc:
             status, code, detail = _api_error(exc)
-            transient = (status is not None and status >= 500 and code not in _USAGE_LIMIT_CODES) or (
-                status == 429 and code not in _USAGE_LIMIT_CODES)
+            is_billing = code in _USAGE_LIMIT_CODES or backup.is_billing_or_quota_error(exc)
+            transient = (not is_billing) and (
+                (status is not None and status >= 500) or status == 429
+            )
             if not transient or attempt >= base._MAX_ATTEMPTS:
+                if is_billing:
+                    logger.warning(
+                        'Non-transient %s billing/quota error; not retrying: %s',
+                        'OpenAI' if client is not None else 'ChatGPT plan',
+                        detail or code or status,
+                    )
+                if accounting is not None:
+                    await accounting.finish_failed_provider_attempt()
                 raise ChatGPTPlanError(_error_message(code, detail, client)) from exc
             if accounting is not None:
                 await accounting.finish_failed_provider_attempt()
             delay = base._retry_delay(exc, attempt)
             logger.warning('ChatGPT plan request failed (attempt %s, retrying in %.1fs): %s', attempt, delay, exc)
-            await asyncio.sleep(delay)
+            if accounting is not None:
+                await accounting.wait_within_wall(asyncio.sleep(delay))
+            else:
+                await asyncio.sleep(delay)
         except (openai.APIConnectionError, openai.APITimeoutError) as exc:
             if attempt >= base._MAX_ATTEMPTS:
                 who = 'OpenAI' if client is not None else 'ChatGPT'
@@ -1147,8 +1168,11 @@ async def stream(llm: Any, params: dict[str, Any], client: Any = None) -> AsyncI
         err.current_chunk = ('\n</think>\n' if in_reasoning else '') + msg
         yield err
     except Exception as exc:  # noqa: BLE001 - shown in the chat
-        logger.exception('Error in ChatGPT plan response: %s', exc)
-        msg = f'Streaming error: {exc}'
+        from cognitrix.providers.base import _error_text
+
+        detail = _error_text(exc)
+        logger.exception('Error in ChatGPT plan response: %s', detail)
+        msg = f'Streaming error: {detail}'
         err = LLMResponse(llm_response=msg, error=msg)
         err.current_chunk = ('\n</think>\n' if in_reasoning else '') + msg
         yield err

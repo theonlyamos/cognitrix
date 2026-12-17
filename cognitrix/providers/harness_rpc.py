@@ -237,7 +237,23 @@ def _first(mapping: Any, *keys: str) -> Any:
         value = mapping.get(key)
         if value not in (None, '', [], {}):
             return value
+    wanted = {k.lower().replace('_', '') for k in keys}
+    for k, value in mapping.items():
+        if isinstance(k, str) and k.lower().replace('_', '') in wanted and value not in (None, '', [], {}):
+            return value
     return None
+
+
+def _parse_raw_input(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
 
 
 def _command_text(value: Any) -> str:
@@ -310,6 +326,37 @@ def agy_bridge_tool(params: Any, lent: frozenset[str]) -> str:
     return tool if isinstance(tool, str) and tool in lent else ''
 
 
+_ACP_FILE_READ_NAMES = frozenset({'read_file', 'view_file', 'read_many_files', 'notebookread'})
+_ACP_GENERIC_READ_NAMES = frozenset({'read', 'view'})
+_ACP_READ_NAMES = _ACP_FILE_READ_NAMES | _ACP_GENERIC_READ_NAMES
+_ACP_FILE_SEARCH_NAMES = frozenset({
+    'grep', 'grep_search', 'glob', 'find_by_name', 'ls',
+    'list_dir', 'list_directory', 'search_file_content',
+})
+_ACP_GENERIC_SEARCH_NAMES = frozenset({'list', 'search'})
+_ACP_SEARCH_NAMES = _ACP_FILE_SEARCH_NAMES | _ACP_GENERIC_SEARCH_NAMES
+_ACP_READ_PATH_KEYS = frozenset({
+    'file_path', 'filepath', 'path', 'absolute_path', 'absolutepath',
+    'target_file', 'targetfile', 'notebook_path', 'notebookpath',
+    'dir_path', 'dirpath', 'directory', 'directory_path', 'directorypath',
+    'search_path', 'searchpath', 'paths', 'file_paths', 'filepaths', 'files', 'locations',
+})
+
+
+def _extract_read_paths(locations: list[Any], raw: dict[str, Any]) -> list[str]:
+    paths = [str(loc['path']) for loc in locations if isinstance(loc, dict) and loc.get('path')]
+    for key, value in raw.items():
+        if not isinstance(key, str) or key.lower() not in _ACP_READ_PATH_KEYS:
+            continue
+        for item in value if isinstance(value, list) else [value]:
+            path = _first(item, 'path', 'file_path', 'filePath') if isinstance(item, dict) else item
+            if isinstance(path, str) and path.strip():
+                text = path.strip()
+                if text not in paths:
+                    paths.append(text)
+    return paths
+
+
 def acp_permission_call(params: Any, lent: frozenset[str] = frozenset()) -> tuple[str, dict[str, Any], bool]:
     """(tool name, input) to ask the person about, and whether it is one of
     Cognitrix's own lent tools (checked by Cognitrix when it runs, so the
@@ -317,15 +364,15 @@ def acp_permission_call(params: Any, lent: frozenset[str] = frozenset()) -> tupl
     call = params.get('toolCall') if isinstance(params, dict) else None
     call = call if isinstance(call, dict) else {}
     kind = str(call.get('kind') or '').lower()
-    raw = call.get('rawInput') if isinstance(call.get('rawInput'), dict) else {}
+    raw = _parse_raw_input(call.get('rawInput'))
     title = str(call.get('title') or call.get('name') or 'a tool')
     name = str(call.get('name') or '')
-    if kind == 'execute' or _first(raw, 'command', 'cmd'):
-        command = _command_text(_first(raw, 'command', 'cmd', 'commandLine')) or title
+    if kind == 'execute' or _first(raw, 'command', 'cmd', 'commandLine', 'command_line'):
+        command = _command_text(_first(raw, 'command', 'cmd', 'commandLine', 'command_line')) or title
         return 'Bash', {'command': command}, False
     if kind in _ACP_EDIT_KINDS:
         locations = call.get('locations') if isinstance(call.get('locations'), list) else []
-        path = _first(raw, 'file_path', 'filePath', 'path', 'absolute_path', 'target_file')
+        path = _first(raw, 'file_path', 'filePath', 'path', 'absolute_path', 'target_file', 'notebook_path')
         if not path and locations and isinstance(locations[0], dict):
             path = locations[0].get('path')
         if path:
@@ -336,19 +383,26 @@ def acp_permission_call(params: Any, lent: frozenset[str] = frozenset()) -> tupl
     words |= {w.split('__')[-1] for w in words} | {w.split('_', 1)[-1] for w in words if w.startswith('cognitrix')}
     if lent and kind not in ('execute', *_ACP_EDIT_KINDS) and words & lent:
         return title, {}, True
-    if kind in ('read', 'search'):
-        # Every place it wants to read: the input's paths and the call's
-        # locations. 'paths' is always given, so a read whose targets can't be
-        # made out is refused rather than taken for the working folder.
-        locations = call.get('locations') if isinstance(call.get('locations'), list) else []
-        paths = [str(loc['path']) for loc in locations if isinstance(loc, dict) and loc.get('path')]
-        for key in ('file_path', 'filePath', 'path', 'absolute_path', 'dir_path', 'directory', 'paths',
-                    'file_paths'):
-            value = raw.get(key)
-            for item in value if isinstance(value, list) else [value]:
-                if isinstance(item, str) and item.strip() and item not in paths:
-                    paths.append(item)
-        return ('Read' if kind == 'read' else 'Grep'), {'paths': paths}, False
+    low_words = {w.lower() for w in words}
+    locations = call.get('locations') if isinstance(call.get('locations'), list) else []
+    paths = _extract_read_paths(locations, raw)
+    # Explicit 'read'/'search' kinds always stay path-scoped (empty paths => refused).
+    # For untyped/generic kinds ('', 'other'), only classify as a path-scoped file
+    # read/grep when path targets are present or the bare tool name is unambiguously
+    # a filesystem tool — never generic 'search'/'list'/'read'/'view' or MCP-prefixed
+    # tools without path args, which must reach the approver under their real name.
+    bare_names = {w.lower() for w in (name, title.split(' ')[0] if title else '') if w and '__' not in w}
+    is_explicit_fs_kind = kind in ('read', 'search')
+    is_path_scoped_fallback = (
+        kind in ('', 'other')
+        and (
+            (bool(paths) and bool(low_words & (_ACP_READ_NAMES | _ACP_SEARCH_NAMES)))
+            or bool(bare_names & (_ACP_FILE_READ_NAMES | _ACP_FILE_SEARCH_NAMES))
+        )
+    )
+    if is_explicit_fs_kind or is_path_scoped_fallback:
+        is_read = kind == 'read' or (kind not in ('search',) and bool(low_words & _ACP_READ_NAMES))
+        return ('Read' if is_read else 'Grep'), {'paths': paths}, False
     return name or title, {k: v for k, v in raw.items() if isinstance(v, (str, int, float, bool))}, False
 
 
@@ -403,6 +457,10 @@ class AcpTurn:
         # future its steer() waits on (True once the new prompt went out).
         self._follow_ups: list[tuple[str, asyncio.Future]] = []
         self._stopped = False
+        self._denials: dict[str, str] = {}  # toolCallId -> reason returned by approver
+        self._last_denial = ''
+        self._last_tool_error = ''
+        self._emitted_text = False
 
     # The CLI asks us things: permissions, and (unadvertised) file/terminal access.
     async def on_request(self, method: str, params: Any) -> Any:
@@ -413,13 +471,24 @@ class AcpTurn:
                 own = True
             if own:
                 return acp_answer(params.get('options'), True)
+            tc = params.get('toolCall') if isinstance(params, dict) else None
+            cid = str(tc.get('toolCallId') or '') if isinstance(tc, dict) else ''
             if self.approve is None:
+                reason = f'Permission denied for {name}.'
+                if cid:
+                    self._denials[cid] = reason
+                self._last_denial = reason
                 return acp_answer(params.get('options'), False)
             self._asking += 1
             try:
-                allowed, _why = await self.approve(name, shown)
+                allowed, why = await self.approve(name, shown)
             finally:
                 self._asking -= 1
+            if not allowed:
+                reason = str(why or '').strip() or f'Permission denied for {name}.'
+                if cid:
+                    self._denials[cid] = reason
+                self._last_denial = reason
             return acp_answer(params.get('options'), bool(allowed))
         raise RpcError(f'Method not found: {method}', -32601)
 
@@ -433,6 +502,8 @@ class AcpTurn:
         content = update.get('content')
         text = content.get('text') if isinstance(content, dict) and content.get('type') == 'text' else None
         if kind == 'agent_message_chunk' and text:
+            if text.strip():
+                self._emitted_text = True
             self.emit([self.Event(text=text)])
         elif kind == 'agent_thought_chunk' and text:
             self.emit([self.Event(activity=text)])
@@ -444,6 +515,22 @@ class AcpTurn:
             # How full the session's context is, and how big it is.
             self.emit([self.Event(context=update['used'], window=int(update.get('size') or 0))])
 
+    def _failure_text(self, cid: str, label: str, call: dict[str, Any]) -> str:
+        raw_text = harness_tools.result_text(call['content'] or call['output'] or call.get('error'))
+        denial = self._denials.pop(cid, '')
+        if raw_text and denial and denial.lower() not in raw_text.lower():
+            text = f'{raw_text} ({denial})'
+        elif raw_text:
+            text = raw_text
+        elif denial:
+            text = denial
+        elif self._last_denial:
+            text = f'Cancelled after permission denial: {self._last_denial}'
+        else:
+            text = f'{label} failed (no error message from {self.label}).'
+        self._last_tool_error = f'{label}: {text}'[:400]
+        return text
+
     def _card(self, update: dict[str, Any]) -> dict[str, Any] | None:
         """A tool card update for an ACP tool call (harness_tools.call's shape).
 
@@ -453,17 +540,22 @@ class AcpTurn:
         cid = str(update.get('toolCallId') or '')
         status = str(update.get('status') or '')
         call = self._calls.setdefault(cid, {'kind': '', 'title': '', 'raw': {}, 'content': None, 'output': None,
-                                            'name': '', 'shown': False})
+                                            'error': None, 'name': '', 'shown': False})
         if update.get('kind'):
             call['kind'] = str(update['kind'])
         if update.get('title'):
             call['title'] = str(update['title'])
-        if isinstance(update.get('rawInput'), dict):
-            call['raw'] = {**call['raw'], **update['rawInput']}
+        parsed_raw = _parse_raw_input(update.get('rawInput'))
+        if parsed_raw:
+            call['raw'] = {**call['raw'], **parsed_raw}
         if update.get('content'):
             call['content'] = update['content']
         if update.get('rawOutput') not in (None, '', [], {}):
             call['output'] = update['rawOutput']
+        if update.get('error') not in (None, '', [], {}):
+            call['error'] = update['error']
+        elif update.get('message') not in (None, '', [], {}) and status == 'failed':
+            call['error'] = update['message']
         kind, title, raw = call['kind'], call['title'], call['raw']
         if update.get('sessionUpdate') == 'tool_call' or not call['name']:
             name, _shown, own = acp_permission_call({'toolCall': {**update, 'title': title, 'kind': kind,
@@ -474,6 +566,7 @@ class AcpTurn:
         if cid in self._lent:
             if status in ('completed', 'failed'):
                 self._calls.pop(cid, None)
+                self._denials.pop(cid, None)
             return None
         if self.key == 'antigravity-cli' and agy_bridge_tool(
                 {'toolCall': {'kind': kind, 'rawInput': raw}}, self.lent):
@@ -483,10 +576,10 @@ class AcpTurn:
                                       if isinstance(raw.get('Arguments'), dict) else {})
             if status == 'failed':
                 self._calls.pop(cid, None)
-                return {**card, 'status': 'error',
-                        'result': harness_tools.result_text(call['content'] or call['output'])}
+                return {**card, 'status': 'error', 'result': self._failure_text(cid, card['name'], call)}
             if status == 'completed':
                 self._calls.pop(cid, None)
+                self._denials.pop(cid, None)
                 # A card shown before its input named the tool mustn't stay running.
                 return {**card, 'status': 'done', 'result': harness_tools.result_text(
                     call['content'] or call['output'])} if call['shown'] else None
@@ -498,8 +591,10 @@ class AcpTurn:
         card['raw_name'] = call['name']
         if status in ('completed', 'failed'):
             self._calls.pop(cid, None)
-            return {**card, 'status': 'error' if status == 'failed' else 'done',
-                    'result': harness_tools.result_text(call['content'] or call['output'])}
+            if status == 'failed':
+                return {**card, 'status': 'error', 'result': self._failure_text(cid, card['name'], call)}
+            self._denials.pop(cid, None)
+            return {**card, 'status': 'done', 'result': harness_tools.result_text(call['content'] or call['output'])}
         if call['shown'] and update.get('sessionUpdate') != 'tool_call' and not (
                 update.get('rawInput') or update.get('title')):
             return None  # nothing new to show yet
@@ -573,8 +668,13 @@ class AcpTurn:
             prompt += [{'type': 'image', 'mimeType': i.mime, 'data': i.data}
                        for i in images if getattr(i, 'inline', False)]
         announced: list[tuple[str, asyncio.Future]] = []
+        recovered_empty = False
+        empty_abort_reason = ''
         try:
             while True:
+                self._emitted_text = False
+                self._last_denial = ''
+                self._last_tool_error = ''
                 sending = asyncio.ensure_future(
                     peer.request('session/prompt', {'sessionId': self.session_id, 'prompt': prompt}))
                 await asyncio.sleep(0)  # the request is written as the task starts
@@ -598,12 +698,39 @@ class AcpTurn:
                 if usage:
                     # Each prompt's own, added up by the turn (kept if a later one fails).
                     self.emit([self.Event(usage=acp_usage(usage), usage_step=True)])
-                if not self._follow_ups or self._stopped:
-                    break
-                # Steered (see steer): the same session goes on with the person's message.
-                self._close_open_calls()
-                announced, self._follow_ups = self._follow_ups, []
-                prompt = [{'type': 'text', 'text': '\n\n'.join(t for t, _f in announced)}]
+                if self._follow_ups and not self._stopped:
+                    # Steered (see steer): the same session goes on with the person's message.
+                    self._close_open_calls()
+                    announced, self._follow_ups = self._follow_ups, []
+                    prompt = [{'type': 'text', 'text': '\n\n'.join(t for t, _f in announced)}]
+                    continue
+                stop_now = str(result.get('stopReason') or 'end_turn')
+                aborted = (
+                    not self._stopped
+                    and not self._emitted_text
+                    and stop_now not in ('refusal', 'max_tokens')
+                    and (stop_now == 'cancelled' or bool(self._last_tool_error) or bool(self._last_denial))
+                )
+                if aborted:
+                    reason = self._last_tool_error or self._last_denial or f'the CLI stopped with {stop_now}'
+                    if not recovered_empty:
+                        recovered_empty = True
+                        empty_abort_reason = reason
+                        self._close_open_calls()
+                        prompt = [{'type': 'text', 'text': (
+                            f'[System: your previous step ended without a reply ({reason}). '
+                            'Continue with the available allowed tools and folders, or explain what blocked '
+                            'you and give your final answer.]'
+                        )}]
+                        continue
+                    empty_abort_reason = reason or empty_abort_reason
+                elif not self._emitted_text and recovered_empty and not self._stopped and stop_now not in (
+                        'refusal', 'max_tokens'):
+                    # Even the recovery prompt produced no text.
+                    empty_abort_reason = self._last_tool_error or self._last_denial or empty_abort_reason
+                else:
+                    empty_abort_reason = ''
+                break
         finally:
             for _t, future in [*announced, *self._follow_ups]:
                 if not future.done():
@@ -614,6 +741,8 @@ class AcpTurn:
             self.emit([self.Event(error=f'{self.label} refused to continue.')])
         elif stop == 'max_tokens':
             self.emit([self.Event(text='\n\n(It stopped: the reply hit its length limit.)')])
+        elif empty_abort_reason and not self._emitted_text:
+            self.emit([self.Event(error=f'{self.label} ended without a reply after an error ({empty_abort_reason}).')])
 
     async def _set_model(self, peer: Peer, opened: dict[str, Any], model: str) -> None:
         """Pick the model on the session, when the CLI didn't take it as a flag."""

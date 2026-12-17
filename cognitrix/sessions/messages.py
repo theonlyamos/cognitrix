@@ -27,6 +27,11 @@ from typing import Any
 from pydantic import Field, field_validator
 
 from cognitrix.db import Model
+from cognitrix.sessions.blobs import (
+    compact_chat_for_storage,
+    hydrate_chat,
+    hydrate_entry,
+)
 
 logger = logging.getLogger('cognitrix.log')
 
@@ -277,16 +282,42 @@ async def ensure_table() -> bool:
         return True
 
 
-def _common_prefix_len(existing: list[dict[str, Any]], new_digests: list[str]) -> int:
+def equivalent_entry_digests(
+    raw_entry: Any,
+    compacted_entry: Any,
+    digest_fn: Any = entry_digest,
+) -> frozenset[str]:
+    """Digests equivalent to ``compacted_entry`` for prefix matching against
+    existing ``session_messages`` rows (covering both compacted and legacy
+    uncompacted rows that stored ``outcome.text`` or inline base64 data URIs)."""
+    digests = {digest_fn(compacted_entry)}
+    if raw_entry is not compacted_entry:
+        digests.add(digest_fn(raw_entry))
+    hydrated = hydrate_entry(compacted_entry)
+    if hydrated is not compacted_entry:
+        digests.add(digest_fn(hydrated))
+    return frozenset(digests)
+
+
+def _common_prefix_len(
+    existing: list[dict[str, Any]],
+    new_digests: list[str],
+    accepted_digests: list[frozenset[str]] | None = None,
+) -> int:
     """Count how many leading rows in ``existing`` (sorted by seq ASC) form a
-    contiguous 0..K-1 prefix with digests matching ``new_digests``."""
+    contiguous 0..K-1 prefix with digests matching ``new_digests`` (or any
+    equivalent legacy digest in ``accepted_digests``)."""
     common = 0
     for idx, row in enumerate(existing):
         if int(row.get('seq') if row.get('seq') is not None else -1) != idx:
             break
         if idx >= len(new_digests):
             break
-        if _base_digest(row.get('digest')) != new_digests[idx]:
+        stored_base = _base_digest(row.get('digest'))
+        if accepted_digests is not None:
+            if stored_base not in accepted_digests[idx]:
+                break
+        elif stored_base != new_digests[idx]:
             break
         common = idx + 1
     return common
@@ -313,8 +344,13 @@ async def sync_messages(
     Returns the list of entry digests corresponding to ``chat``.
     """
     sid = str(session_id)
-    entries = list(chat or [])
+    raw_entries = list(chat or [])
+    entries = compact_chat_for_storage(raw_entries)
     new_digests = [entry_digest(entry) for entry in entries]
+    accepted_digests = [
+        equivalent_entry_digests(raw_entry, entry)
+        for raw_entry, entry in zip(raw_entries, entries, strict=True)
+    ]
     if not await ensure_table():
         return new_digests
 
@@ -336,7 +372,7 @@ async def sync_messages(
                         sort='seq',
                     )
 
-                    common = _common_prefix_len(existing, new_digests)
+                    common = _common_prefix_len(existing, new_digests, accepted_digests)
 
                     # Exact match: every existing row matches in order and length.
                     if common == len(existing) == len(entries):
@@ -432,9 +468,10 @@ async def backfill_messages_if_empty(
                             current_inline = []
                     if not isinstance(current_inline, list) or not current_inline:
                         return False
+                    compacted = compact_chat_for_storage(current_inline)
                     rows = [
                         _build_row(sid, seq, entry, entry_digest(entry))
-                        for seq, entry in enumerate(current_inline)
+                        for seq, entry in enumerate(compacted)
                     ]
                     await SessionMessage.insert_many(rows)
                     return True
@@ -473,7 +510,7 @@ async def load_messages(
     if table_ready:
         rows = await SessionMessage.find_many({'session_id': sid}, sort='seq')
         if rows:
-            entries = [row.payload for row in rows]
+            entries = [hydrate_entry(row.payload) for row in rows]
             digests = [_base_digest(row.digest) or entry_digest(row.payload) for row in rows]
             return entries, digests
 
@@ -489,10 +526,11 @@ async def load_messages(
                 rows = await SessionMessage.find_many({'session_id': sid}, sort='seq')
                 if rows:
                     return (
-                        [row.payload for row in rows],
+                        [hydrate_entry(row.payload) for row in rows],
                         [_base_digest(row.digest) or entry_digest(row.payload) for row in rows],
                     )
-        return entries, [entry_digest(entry) for entry in entries]
+        hydrated = hydrate_chat(entries)
+        return hydrated, [entry_digest(entry) for entry in compact_chat_for_storage(entries)]
 
     return [], []
 
@@ -539,7 +577,7 @@ def _slice_fallback(
         }
     end = total if before is None else max(0, min(total, before))
     start = max(0, end - limit)
-    messages = list(chat[start:end])
+    messages = hydrate_chat(list(chat[start:end]))
     has_more = start > 0 and len(messages) > 0
     prior_turns = sum(1 for entry in chat[:start] if is_user_turn_entry(entry)) if start > 0 else 0
     return {
@@ -652,7 +690,7 @@ async def paginate_messages(
     )
     history_version = await _read_history_version(sid, total, rows)
     return {
-        'messages': [row.payload for row in rows],
+        'messages': [hydrate_entry(row.payload) for row in rows],
         'total': total,
         'has_more': has_more,
         'next_before': next_before,

@@ -727,13 +727,92 @@ def _reasoning_effort_pinned(params: dict[str, Any]) -> bool:
     return isinstance(extra, dict) and 'reasoning_effort' in extra
 
 
-async def _create_with_retry(client: Any, params: dict[str, Any]):
-    """chat.completions.create with retries on 429/5xx/timeouts.
+_OPENROUTER_AFFORDABLE_TOKENS = re.compile(r'can only afford\s+([\d,]+)(?:\s+tokens?)?', re.I)
+_OPENROUTER_MIN_CLAMPED_TOKENS = 256
+_OPENROUTER_CLAMP_SAFETY_RATIO = 0.95
+
+
+def _error_text(exc: BaseException) -> str:
+    """Human-readable error text that preserves bare HTTP status codes (e.g. Google 402)."""
+    text = str(exc).strip()
+    status = getattr(exc, 'status_code', None)
+    if status is None:
+        status = getattr(getattr(exc, 'response', None), 'status_code', None)
+    if text:
+        if status in (401, 402, 403) and str(status) not in text:
+            return f'Error code: {status} - {text}'
+        return text
+    if status is not None:
+        return f'Error code: {status}'
+    return type(exc).__name__
+
+
+def _inferred_provider(client: Any, provider: str = '') -> str:
+    if provider:
+        return provider.strip().lower()
+    headers = getattr(client, 'default_headers', None)
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if str(k).lower() == 'helicone-target-provider' and v:
+                return str(v).strip().lower()
+    base_url = str(getattr(client, 'base_url', '') or '').lower()
+    if 'openrouter' in base_url:
+        return 'openrouter'
+    return ''
+
+
+def _is_openrouter_402(exc: BaseException, client: Any, provider: str, text: str) -> bool:
+    status = getattr(exc, 'status_code', None)
+    if status is None:
+        status = getattr(getattr(exc, 'response', None), 'status_code', None)
+    if status != 402:
+        return False
+    inferred = _inferred_provider(client, provider)
+    if inferred:
+        return inferred == 'openrouter'
+    lower = text.lower()
+    return 'openrouter.ai' in lower or ('fewer max_tokens' in lower and 'can only afford' in lower)
+
+
+def _openrouter_clamped_max_tokens(
+    exc: BaseException, client: Any, params: dict[str, Any], provider: str = ''
+) -> int | None:
+    """Extract a safe lower max_tokens from an OpenRouter HTTP 402 credit error, or None."""
+    from cognitrix.providers import backup
+
+    _status, _codes, text = backup._error_parts(exc)
+    if not _is_openrouter_402(exc, client, provider, text):
+        return None
+    match = _OPENROUTER_AFFORDABLE_TOKENS.search(text)
+    if not match:
+        return None
+    try:
+        affordable = int(match.group(1).replace(',', ''))
+    except ValueError:
+        return None
+    if affordable < _OPENROUTER_MIN_CLAMPED_TOKENS:
+        return None
+    # Leave a small safety margin against tokenizer/pricing drift between retries.
+    clamped = min(affordable, int(affordable * _OPENROUTER_CLAMP_SAFETY_RATIO))
+    if clamped < _OPENROUTER_MIN_CLAMPED_TOKENS:
+        return None
+    token_key = 'max_completion_tokens' if 'max_completion_tokens' in params else 'max_tokens'
+    current = params.get(token_key)
+    if isinstance(current, int) and current > 0 and clamped >= current:
+        return None
+    return clamped
+
+
+async def _create_with_retry(client: Any, params: dict[str, Any], *, provider: str = ''):
+    """chat.completions.create with retries on transient 429/5xx/timeouts.
 
     Used by both paths. For streaming this covers failures before the first
     chunk, which is where rate limits and overload errors surface; a stream
-    that breaks midway is not replayed.
+    that breaks midway is not replayed. Non-transient billing/quota/credit
+    errors fail fast without backoff; OpenRouter 402 max_tokens errors clamp
+    once when an affordable budget is reported.
     """
+    from cognitrix.providers import backup
     from cognitrix.tasks.accounting import current_task_accounting
 
     accounting = current_task_accounting()
@@ -743,13 +822,17 @@ async def _create_with_retry(client: Any, params: dict[str, Any]):
         params = {**params, 'reasoning_effort': 'none'}
     attempt = 0
     invalid_tool_retries = 0
+    clamped_for_credits = False
+    credit_token_cap: int | None = None
     while True:
         attempt += 1
         if attempt > 1 and accounting is not None:
             retry_output_tokens = await accounting.begin_provider_retry()
             if retry_output_tokens is not None:
                 # Re-apply the live token clamp after the failed attempt
-                # has consumed budget. Keep all other provider params.
+                # has consumed budget, without raising a credit-clamped ceiling.
+                if credit_token_cap is not None:
+                    retry_output_tokens = min(retry_output_tokens, credit_token_cap)
                 token_key = 'max_completion_tokens' if 'max_completion_tokens' in params else 'max_tokens'
                 params = {**params, token_key: retry_output_tokens}
         try:
@@ -789,6 +872,9 @@ async def _create_with_retry(client: Any, params: dict[str, Any]):
                 # returning usage. Close this attempt conservatively
                 # before reserving any subsequent request.
                 await accounting.finish_failed_provider_attempt()
+            if backup.is_billing_or_quota_error(e):
+                logger.warning("Non-transient billing/quota error; not retrying: %s", _error_text(e))
+                raise
             limit = _MAX_RATE_LIMIT_ATTEMPTS if isinstance(e, openai.RateLimitError) else _MAX_ATTEMPTS
             if attempt >= limit:
                 raise
@@ -798,6 +884,22 @@ async def _create_with_retry(client: Any, params: dict[str, Any]):
                 await accounting.wait_within_wall(asyncio.sleep(delay))
             else:
                 await asyncio.sleep(delay)
+        except openai.APIStatusError as e:
+            if not clamped_for_credits:
+                clamped = _openrouter_clamped_max_tokens(e, client, params, provider)
+                if clamped is not None:
+                    clamped_for_credits = True
+                    credit_token_cap = clamped
+                    token_key = 'max_completion_tokens' if 'max_completion_tokens' in params else 'max_tokens'
+                    logger.warning(
+                        "OpenRouter credit limit on %s (%s=%s); clamping to %s and retrying once",
+                        model, token_key, params.get(token_key), clamped,
+                    )
+                    if accounting is not None:
+                        await accounting.finish_failed_provider_attempt()
+                    params = {**params, token_key: clamped}
+                    continue
+            raise
 
 
 def _malformed_arguments_error(name: str, raw: Any, truncated: bool) -> str:
@@ -935,6 +1037,20 @@ class LLM(Model):
         return await _with_backup(self, once, prompt, stream, tools, kwds)
 
 
+def _credit_cooldown_response(llm: 'LLM', remaining: float, *, stream: bool = False) -> LLMResponse:
+    from cognitrix.providers import backup
+
+    secs = max(1, int(round(remaining))) if remaining > 0 else int(backup.COOLDOWN_SECONDS[backup.CREDIT])
+    msg = (
+        f'{backup.provider_label(llm.provider)} is out of credit '
+        f'(in cooldown for {secs}s). Add credit with the provider or switch to another model.'
+    )
+    resp = LLMResponse(llm_response=msg, error=msg)
+    if stream:
+        resp.current_chunk = msg
+    return resp
+
+
 async def _with_backup(llm: 'LLM', once: Any, prompt: list[dict[str, Any]], stream: bool, tools: Any,
                        kwds: dict[str, Any]) -> Any:
     """Run the request; when the provider itself fails, run it on the backup model."""
@@ -944,7 +1060,30 @@ async def _with_backup(llm: 'LLM', once: Any, prompt: list[dict[str, Any]], stre
         if tell:
             await backup.tell_owner(llm, spare, reason)
         with backup.using_backup():
-            return await spare(prompt, stream=stream, tools=tools, **kwds)
+            reply = await spare(prompt, stream=stream, tools=tools, **kwds)
+        if not stream:
+            spare_reason = backup.failure_reason(getattr(reply, 'error', None))
+            if spare_reason:
+                backup.mark_down(spare, spare_reason)
+            return reply
+
+        async def observed():
+            iterator = reply.__aiter__()
+            marked = False
+            try:
+                async for item in iterator:
+                    if not marked and getattr(item, 'error', None):
+                        spare_reason = backup.failure_reason(item.error)
+                        if spare_reason:
+                            backup.mark_down(spare, spare_reason)
+                            marked = True
+                    yield item
+            finally:
+                closer = getattr(iterator, 'aclose', None)
+                if closer is not None:
+                    await closer()
+
+        return observed()
 
     def spare_for(reason: str) -> 'LLM | None':
         try:
@@ -958,14 +1097,30 @@ async def _with_backup(llm: 'LLM', once: Any, prompt: list[dict[str, Any]], stre
         spare = spare_for(down)
         if spare is not None:
             return await on_backup(spare, down, False)
+        if down == backup.CREDIT:
+            _, remaining = backup.cooldown_remaining(llm)
+            logger.warning(
+                'Skipping %s:%s during credit cooldown (%ds remaining; no healthy backup available)',
+                llm.provider, llm.model, max(1, int(round(remaining))) if remaining > 0 else 0,
+            )
+            blocked = _credit_cooldown_response(llm, remaining, stream=stream)
+            if stream:
+                async def _blocked():
+                    yield blocked
+                return _blocked()
+            return blocked
 
     result = await once(llm)
     if not stream:
         reason = backup.failure_reason(getattr(result, 'error', None))
+        if reason:
+            # Mark before picking a spare so account-wide failures (CREDIT/KEY)
+            # exclude other models on the same key and enter cooldown even if
+            # no spare is available.
+            backup.mark_down(llm, reason)
         spare = spare_for(reason) if reason else None
         if spare is None:
             return result
-        backup.mark_down(llm, reason)
         logger.warning('%s %s: using %s:%s', llm.provider, reason, spare.provider, spare.model)
         return await on_backup(spare, reason, backup.first_time(llm, reason))
 
@@ -976,6 +1131,8 @@ async def _with_backup(llm: 'LLM', once: Any, prompt: list[dict[str, Any]], stre
         except StopAsyncIteration:
             return
         reason = backup.failure_reason(getattr(first, 'error', None))
+        if reason:
+            backup.mark_down(llm, reason)
         spare = spare_for(reason) if reason else None
         if spare is None:
             # Closing this stream early must close the provider's stream too,
@@ -996,7 +1153,6 @@ async def _with_backup(llm: 'LLM', once: Any, prompt: list[dict[str, Any]], stre
                 await closer()
             except Exception:
                 pass
-        backup.mark_down(llm, reason)
         logger.warning('%s %s: using %s:%s', llm.provider, reason, spare.provider, spare.model)
         tell = backup.first_time(llm, reason)
         if tell and backup.show_notice.get() and not kwds.get('response_format', llm.response_format):
@@ -1077,6 +1233,10 @@ class LLMManager:
             if isinstance(content, str):
                 if content.startswith('data:'):
                     return content
+                from cognitrix.sessions.blobs import is_blob_ref, resolve_blob_uri
+
+                if is_blob_ref(content):
+                    return resolve_blob_uri(content)
                 if os.path.isfile(content):
                     return file_to_image_data_uri(content)
                 return None
@@ -1086,6 +1246,8 @@ class LLMManager:
 
     @staticmethod
     def format_query(llm: LLM, messages: list[dict[str, Any]]) -> list:
+        from cognitrix.sessions.blobs import is_blob_ref, resolve_blob_uri
+
         formatted_messages = []
         # Only the newest screenshots go in as images; older ones become a note.
         shot_ids = [i for i, m in enumerate(messages) if m.get('type') == 'screenshot']
@@ -1093,10 +1255,15 @@ class LLMManager:
         for idx, fm in enumerate(messages):
             if fm.get('type') == 'screenshot':
                 if idx in keep_shots and sees_images(llm):
-                    formatted_messages.append({'role': 'user', 'content': [
-                        {'type': 'text', 'text': 'Screenshot from take_screenshot:'},
-                        {'type': 'image_url', 'image_url': {'url': fm.get('content')}},
-                    ]})
+                    raw_shot = fm.get('content')
+                    url = resolve_blob_uri(raw_shot) if is_blob_ref(raw_shot) else raw_shot
+                    if url:
+                        formatted_messages.append({'role': 'user', 'content': [
+                            {'type': 'text', 'text': 'Screenshot from take_screenshot:'},
+                            {'type': 'image_url', 'image_url': {'url': url}},
+                        ]})
+                    else:
+                        formatted_messages.append({'role': 'user', 'content': '[older screenshot removed]'})
                 else:
                     formatted_messages.append({'role': 'user', 'content': '[older screenshot removed]'})
                 continue
@@ -1363,8 +1530,9 @@ class LLMManager:
         except ExecutionControlError:
             raise
         except openai.OpenAIError as e:
-            logger.error(f"OpenAI API error: {str(e)}")
-            msg = f"Error: OpenAI API encountered an issue - {str(e)}"
+            detail = _error_text(e)
+            logger.error(f"OpenAI API error: {detail}")
+            msg = f"Error: OpenAI API encountered an issue - {detail}"
             return LLMResponse(llm_response=msg, error=msg)
         except TimeoutError:
             logger.error("Request to OpenAI API timed out")
@@ -1537,8 +1705,9 @@ class LLMManager:
         except ExecutionControlError:
             raise
         except Exception as e:
-            logger.exception(f"Error in streaming response: {str(e)}")
-            msg = f"Streaming error: {str(e)}"
+            detail = _error_text(e)
+            logger.exception(f"Error in streaming response: {detail}")
+            msg = f"Streaming error: {detail}"
             err = LLMResponse(llm_response=msg, error=msg)
             # Streaming consumers print current_chunk — without it the error
             # is invisible to the user. Outside any open thinking block, so
@@ -1588,8 +1757,9 @@ class LLMManager:
         except ExecutionControlError:
             raise
         except Exception as e:
-            logger.exception(f"Error in non-streaming response: {str(e)}")
-            msg = f"Response error: {str(e)}"
+            detail = _error_text(e)
+            logger.exception(f"Error in non-streaming response: {detail}")
+            msg = f"Response error: {detail}"
             return LLMResponse(llm_response=msg, error=msg)
 
 

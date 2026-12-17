@@ -80,9 +80,14 @@ class AgentChatError(Exception):
 
 
 def last_reply(session: Any) -> str:
-    """The text of the newest assistant message in a chat, or ''."""
+    """The text of the newest assistant message in the latest turn, or ''."""
     for entry in reversed(getattr(session, 'chat', None) or []):
-        if entry.get('role') != 'assistant':
+        role = str(entry.get('role') or '').lower()
+        if role == 'user':
+            if entry.get('type') in ('text', None):
+                break
+            continue
+        if role != 'assistant' or entry.get('turn_error'):
             continue
         content = entry.get('content')
         if isinstance(content, str) and content.strip():

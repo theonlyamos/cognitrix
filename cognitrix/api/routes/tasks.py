@@ -487,7 +487,9 @@ async def _task_run_step_rows(run_ids: list[str]) -> list[TaskRunStep]:
         raise RuntimeError(
             f'Indexed task-step paging is unsupported for database {dbms!r}'
         )
-    return [TaskRunStep(**TaskRunStep.normalise(row)) for row in rows]
+    from cognitrix.tasks.step import hydrate_step_rows
+
+    return await hydrate_step_rows(rows)
 
 
 async def _run_detail(run: TaskRun) -> dict:
