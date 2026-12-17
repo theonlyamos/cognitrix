@@ -477,3 +477,38 @@ def test_vertex_has_no_live_model_list():
 
     with pytest.raises(LookupError):
         live_models.fetch(live_models.Target('vertex', 'https://aiplatform.googleapis.com/v1', 'x', 'src'))
+
+
+# ── Gemini-only behaviour also applies on Vertex ────────────────────────────
+
+
+def test_gemini_providers_include_vertex():
+    from cognitrix.providers.base import is_gemini_provider
+
+    for provider in ('google', 'gemini', 'vertex', 'Vertex', ' google '):
+        assert is_gemini_provider(provider), provider
+    for provider in ('openai', 'openrouter', 'antigravity-cli', 'bedrock', '', None):
+        assert not is_gemini_provider(provider), provider
+
+
+def test_thought_signatures_are_sent_back_to_vertex(vertex_env):
+    from cognitrix.providers.base import LLM, LLMManager
+
+    sig = {'google': {'thought_signature': 'sig'}}
+    chat = [{
+        'role': 'assistant', 'type': 'tool_calls', 'content': '',
+        'tool_calls': [{'name': 'Read', 'arguments': {}, 'tool_call_id': '1', 'extra_content': sig}],
+    }]
+    vertex_tc = LLMManager.format_query(LLM(provider='vertex', model='gemini-3.6-flash'), chat)[0]['tool_calls'][0]
+    assert vertex_tc['extra_content'] == sig
+    openai_llm = LLM(provider='openai', base_url='http://x', api_key='k', model='m')
+    assert 'extra_content' not in LLMManager.format_query(openai_llm, chat)[0]['tool_calls'][0]
+
+
+def test_desktop_clicks_use_gemini_coordinates_on_vertex():
+    from cognitrix.agents.base import _coords_normalized_for
+
+    assert _coords_normalized_for(SimpleNamespace(provider='vertex'))
+    assert _coords_normalized_for(SimpleNamespace(provider='google'))
+    assert not _coords_normalized_for(SimpleNamespace(provider='openai'))
+    assert not _coords_normalized_for(SimpleNamespace())

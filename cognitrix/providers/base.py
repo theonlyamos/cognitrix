@@ -659,13 +659,23 @@ CHAT_MODEL_PROVIDERS = (
 )
 
 
+GEMINI_PROVIDERS = frozenset({'google', 'gemini', 'vertex'})
+
+
+def is_gemini_provider(provider: str | None) -> bool:
+    """True when ``provider`` serves Gemini directly: Google AI Studio
+    ('google', or its old name 'gemini') or Google Vertex AI ('vertex').
+    Gemini-only behaviour (thought signatures, 0-1000 screen coordinates,
+    retired-model mapping) keys off this, not off a list at each call site."""
+    return str(provider or '').strip().lower() in GEMINI_PROVIDERS
+
+
 def _current_model(provider: str, model: str) -> str:
     """``model``, or Google's replacement when Google has retired it
     (providers/google_models.py). Saved agents keep working past a shutdown."""
     from cognitrix.providers import google_models
 
-    provider = (provider or '').lower()
-    if provider in ('google', 'gemini', 'vertex') or str(model or '').startswith('google/'):
+    if is_gemini_provider(provider) or str(model or '').startswith('google/'):
         return google_models.current(model)
     return model
 
@@ -1325,10 +1335,11 @@ class LLMManager:
                                 'arguments': json.dumps(tc.get('arguments', {})),
                             },
                             # Echo provider extras (Gemini's thought_signature) on
-                            # the re-prompt — but only to Gemini; other providers
-                            # can reject unknown fields in tool_calls.
+                            # the re-prompt — but only to Gemini (AI Studio or
+                            # Vertex); other providers can reject unknown fields
+                            # in tool_calls.
                             **({'extra_content': tc['extra_content']}
-                               if tc.get('extra_content') and llm.provider in ('google', 'gemini') else {}),
+                               if tc.get('extra_content') and is_gemini_provider(llm.provider) else {}),
                         }
                         for i, tc in enumerate(tool_calls)
                     ],
