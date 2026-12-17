@@ -80,7 +80,7 @@ class _Request:
             yield self._body[i:i + 65536]
 
 
-def test_local_whisper_registered_without_altering_poetry_lock_deps():
+def test_local_whisper_registered_and_installable_as_an_extra():
     spec = transcription.VOICE_PROVIDERS['local']
     assert spec.label == 'Local (Whisper)'
     assert spec.needs_key is False
@@ -88,14 +88,22 @@ def test_local_whisper_registered_without_altering_poetry_lock_deps():
     assert spec.default_model == 'base'
     assert transcription.server_key('local') == ''
 
-    # Keep pyproject.toml aligned with poetry.lock: faster-whisper is lazily imported
-    # at runtime rather than added as an unlocked Poetry extra.
-    pyproject_path = Path(__file__).resolve().parent.parent / 'pyproject.toml'
-    data = tomllib.loads(pyproject_path.read_text(encoding='utf-8'))
+    # `pip install "cognitrix[local-voice]"` installs it; a plain install doesn't
+    # (faster-whisper is imported by name, only when Local (Whisper) is used).
+    root = Path(__file__).resolve().parent.parent
+    data = tomllib.loads((root / 'pyproject.toml').read_text(encoding='utf-8'))
     deps = data['tool']['poetry']['dependencies']
-    extras = data['tool']['poetry'].get('extras', {})
-    assert 'faster-whisper' not in deps
-    assert 'local-whisper' not in extras
+    extras = data['tool']['poetry']['extras']
+    assert set(extras['local-voice']) == {'faster-whisper', 'av'}
+    for name in extras['local-voice']:
+        assert deps[name]['optional'] is True
+    # faster-whisper 1.2 passes av.open(metadata_errors=...), which PyAV 19 removed.
+    assert '<19' in deps['av']['version']
+    # poetry.lock was regenerated with the extra (CI runs `poetry install`).
+    lock = tomllib.loads((root / 'poetry.lock').read_text(encoding='utf-8'))
+    assert set(lock['extras']['local-voice']) == {'faster-whisper', 'av'}
+    locked = {pkg['name']: pkg['version'] for pkg in lock['package']}
+    assert 'faster-whisper' in locked and int(locked['av'].split('.')[0]) < 19
 
 
 async def test_missing_faster_whisper_raises_clear_error(monkeypatch):
@@ -107,7 +115,7 @@ async def test_missing_faster_whisper_raises_clear_error(monkeypatch):
         )
     assert exc.value.status_code == 400
     msg = str(exc.value)
-    assert 'pip install faster-whisper' in msg
+    assert 'pip install "cognitrix[local-voice]"' in msg
     assert 'cognitrix[local-whisper]' not in msg
     assert 'whisper.cpp' in msg
 

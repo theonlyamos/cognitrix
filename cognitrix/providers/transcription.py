@@ -506,7 +506,7 @@ def _import_faster_whisper():
     except ImportError as exc:
         raise TranscriptionError(
             "Local Whisper requires the optional 'faster-whisper' package "
-            '(install with `pip install faster-whisper`), '
+            '(install with `pip install "cognitrix[local-voice]"`), '
             'or set a whisper.cpp binary path under Settings, Models and keys.',
             400,
         ) from exc

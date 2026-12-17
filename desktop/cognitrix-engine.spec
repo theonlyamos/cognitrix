@@ -35,7 +35,11 @@ for package in ('celery', 'kombu', 'billiard', 'uvicorn', 'chromadb', 'onnxrunti
                 # Run Code's V8 engine (a native library + ICU data) and the ACP SDK.
                 'py_mini_racer', 'acp',
                 # Terminals on Windows (ConPTY, native module + its DLLs).
-                'winpty'):
+                'winpty',
+                # Local Whisper dictation (the local-voice extra): imported by name
+                # in cognitrix/providers/transcription.py; ships the Silero VAD
+                # model as data and native CTranslate2/FFmpeg libraries.
+                'faster_whisper', 'ctranslate2', 'av'):
     try:
         pkg_datas, pkg_binaries, pkg_hidden = collect_all(package)
     except Exception:

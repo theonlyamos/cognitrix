@@ -96,6 +96,17 @@ webauthn = "^2.7"
 msgpack = "^1.1"
 spake2 = ">=0.9,<1"
 
+# Optional: offline dictation with local Whisper (cognitrix/providers/transcription.py).
+# Install with `pip install "cognitrix[local-voice]"`. whisper.cpp needs no Python
+# package: point COGNITRIX_WHISPER_CPP_PATH at its binary instead.
+faster-whisper = {version = ">=1.1,<2", optional = true}
+# faster-whisper 1.2.1 calls av.open(metadata_errors=...), which PyAV 19 removed:
+# every local transcription fails with a TypeError on av>=19.
+av = {version = ">=11,<19", optional = true}
+
+[tool.poetry.extras]
+local-voice = ["faster-whisper", "av"]
+
 [build-system]
 requires = ["poetry-core"]
 build-backend = "poetry.core.masonry.api"

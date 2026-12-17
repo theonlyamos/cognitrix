@@ -107,6 +107,8 @@ pip install cognitrix
 cognitrix --help
 ```
 
+For offline dictation with local Whisper (no API key, nothing leaves the machine), add the `local-voice` extra: `pip install "cognitrix[local-voice]"` (or `uv tool install "cognitrix[local-voice]"`), then pick **Local (Whisper)** under Settings, Voice and download a model. The desktop app already includes it.
+
 The PyPI package has the engine, the command line, the API, `cognitrix acp`, `cognitrix pair` and the built web UI. Run `cognitrix --ui web` and open `http://localhost:8000`; the first account you create is the owner and admin. `uv tool install cognitrix` works the same way.
 
 The package can also join this install to your device group with `cognitrix pair` ([docs/devices.md](docs/devices.md)), and the web UI signs in with passkeys on `localhost` or HTTPS.
@@ -185,7 +187,7 @@ cognitrix --mcp-config .mcp.json -p "..."         # servers for one run only, no
 
 Servers added here go in `~/.cognitrix/mcp.json` and can be given to any agent on this install.
 
-In the interactive shell, `/voice` (or an empty Enter with `--audio`) records a message from the microphone and sends what you said, using a saved Deepgram, OpenAI, Groq or Google key. Recording needs `pip install sounddevice`.
+In the interactive shell, `/voice` (or an empty Enter with `--audio`) records a message from the microphone and sends what you said, using a saved Deepgram, OpenAI, Groq or Google key, or local Whisper when the `local-voice` extra is installed. Recording needs `pip install sounddevice`.
 
 #### Scripts, CI and benchmarks
 
