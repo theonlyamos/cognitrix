@@ -6487,7 +6487,7 @@ const uiEn = {
   "ui.voiceSettingsCard.localModelSmall": "small — more accurate (~465 MB)",
   "ui.voiceSettingsCard.localModelTiny": "tiny — fastest (~75 MB)",
   "ui.voiceSettingsCard.localWhisperCppMissing": "The configured whisper.cpp binary was not found or is not executable. Check Settings, Models and keys.",
-  "ui.voiceSettingsCard.localWhisperNotInstalled": "Install the optional faster-whisper package (pip install "cognitrix[local-voice]") or set a whisper.cpp binary in Settings, Models and keys.",
+  "ui.voiceSettingsCard.localWhisperNotInstalled": "Install the optional faster-whisper package (pip install \"cognitrix[local-voice]\") or set a whisper.cpp binary in Settings, Models and keys.",
   "ui.voiceSettingsCard.localWhisperPrivacyNote": "Dictation runs locally on this machine with no API key and makes no network calls once the model is downloaded.",
   "ui.voiceSettingsCard.model": "MODEL",
   "ui.voiceSettingsCard.modelName": "model name",

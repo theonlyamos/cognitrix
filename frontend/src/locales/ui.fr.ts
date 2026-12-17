@@ -6488,7 +6488,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.voiceSettingsCard.localModelSmall": "small — plus précis (~465 Mo)",
   "ui.voiceSettingsCard.localModelTiny": "tiny — le plus rapide (~75 Mo)",
   "ui.voiceSettingsCard.localWhisperCppMissing": "Le binaire whisper.cpp configuré est introuvable ou non exécutable. Vérifiez Paramètres, Modèles et clés.",
-  "ui.voiceSettingsCard.localWhisperNotInstalled": "Installez le paquet optionnel faster-whisper (pip install "cognitrix[local-voice]") ou configurez un binaire whisper.cpp dans Paramètres, Modèles et clés.",
+  "ui.voiceSettingsCard.localWhisperNotInstalled": "Installez le paquet optionnel faster-whisper (pip install \"cognitrix[local-voice]\") ou configurez un binaire whisper.cpp dans Paramètres, Modèles et clés.",
   "ui.voiceSettingsCard.localWhisperPrivacyNote": "La dictée s'exécute localement sur cet ordinateur sans clé API et n'effectue aucun appel réseau une fois le modèle téléchargé.",
   "ui.voiceSettingsCard.model": "MODÈLE",
   "ui.voiceSettingsCard.modelName": "nom du modèle",
