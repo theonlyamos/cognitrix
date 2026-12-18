@@ -91,10 +91,18 @@ def _registry() -> list[Setting]:
                 'Used when an agent or the command line does not name one. A coding agent CLI runs on '
                 'its own sign-in, only where Cognitrix can start programs (the desktop app and the command line).',
                 kind='select', default='openrouter',
-                options=_ADDRESS_PROVIDERS + _CLI_PROVIDERS))
+                options=_ADDRESS_PROVIDERS + (('vertex', 'Google Vertex AI'),) + _CLI_PROVIDERS))
     for provider, label in _ADDRESS_PROVIDERS:
         add(Setting(f'{provider.upper()}_BASE_URL', 'models', g, f'{label} address',
                     'Leave empty for the usual address. Change it for a proxy or a self-hosted server.'))
+    # Vertex's address is built from these (providers/vertex.py) and can't be
+    # changed: its access token only goes to aiplatform.googleapis.com.
+    add(Setting('VERTEX_PROJECT', 'models', g, 'Google Vertex AI project',
+                "Google Cloud project id. Leave empty to use the one in the service-account key file.",
+                placeholder='my-project-123'))
+    add(Setting('VERTEX_LOCATION', 'models', g, 'Google Vertex AI location',
+                'Leave empty for global. Or a region such as us-central1 or europe-west4.',
+                placeholder='global'))
     add(Setting('COGNITRIX_TRUSTED_BASE_URLS', 'models', g, 'Other trusted addresses',
                 "Extra addresses the engine's own keys may be sent to, one per line. Agents with "
                 'a custom address otherwise need their own key.', kind='list'))

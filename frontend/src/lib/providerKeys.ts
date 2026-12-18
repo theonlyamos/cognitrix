@@ -10,6 +10,11 @@ export interface ProviderKey {
   base_url: string;
   /** Kept on this device: not shared with the person's other devices. */
   device_only?: boolean;
+  /** Google Vertex AI: the credential is a service-account key file (JSON), and
+   *  `hint` is the service account's address. */
+  kind?: 'service_account';
+  project?: string;
+  location?: string;
 }
 
 export interface ProviderKeyList {

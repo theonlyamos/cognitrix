@@ -136,7 +136,12 @@ def set_saved_key(provider: str, key: str) -> None:
     """Save ``key`` for ``provider``; an empty key removes it."""
     provider = provider.strip().lower()
     key = key.strip()
-    if len(key) > MAX_KEY_LENGTH or any(c.isspace() for c in key):
+    if provider == 'vertex' and key:
+        # A service-account key file (JSON), checked and saved compact.
+        from cognitrix.providers import vertex
+
+        key = vertex.normalize_credential(key)
+    elif len(key) > MAX_KEY_LENGTH or any(c.isspace() for c in key):
         raise ValueError('That API key looks wrong.')
     with _lock:
         raw = _read_file()

@@ -43,11 +43,14 @@ MAX_NAME_LENGTH = 60
 # Providers offered in the setup dialog, in the order we suggest them when
 # more than one has a key. Keep in step with PROVIDERS in
 # frontend/src/lib/providers.ts.
-SETUP_PROVIDERS = ('anthropic', 'openai', 'chatgpt', 'google', 'openrouter', 'bedrock', 'groq', 'cerebras', 'ollama')
+SETUP_PROVIDERS = ('anthropic', 'openai', 'chatgpt', 'google', 'vertex', 'openrouter', 'bedrock', 'groq', 'cerebras', 'ollama')
 # Providers that run on a signed-in plan (Settings › Models and keys) instead of a key.
 PLAN_PROVIDERS = frozenset({'chatgpt'})
 # Providers that run without an API key.
 KEYLESS_PROVIDERS = frozenset({'ollama'})
+# Providers whose credential is only added under Settings › Models and keys
+# (Vertex AI's service-account key file), never pasted into the setup dialog.
+SETTINGS_KEY_PROVIDERS = frozenset({'vertex'})
 
 
 class AssistantSetup(BaseModel):
@@ -101,6 +104,8 @@ def _provider_options() -> list[dict[str, Any]]:
             'default_model': _default_model(provider),
             # Connected by signing in, not by pasting a key.
             'sign_in': provider in PLAN_PROVIDERS,
+            # Its key file is added in Settings, not in the setup dialog.
+            'settings_key': provider in SETTINGS_KEY_PROVIDERS,
         })
     options.extend(_harness_options())
     return options
@@ -208,6 +213,15 @@ def _build_llm(setup: AssistantSetup) -> LLM:
             raise HTTPException(
                 status_code=400,
                 detail='Connect your ChatGPT account first (Continue with ChatGPT), or pick another provider.',
+            )
+    elif provider in SETTINGS_KEY_PROVIDERS:
+        # The service-account key file lives in Settings only: an agent never
+        # carries it (or a token) itself.
+        if not _has_server_key(provider):
+            raise HTTPException(
+                status_code=400,
+                detail='Add the Google Vertex AI service-account key file under Settings, Models and keys first, '
+                       'or pick another provider.',
             )
     elif api_key:
         llm_data['api_key'] = api_key

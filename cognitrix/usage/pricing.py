@@ -33,7 +33,8 @@ RETRY_AFTER = 15 * 60
 _cache: dict[str, Any] = {'at': 0.0, 'prices': {}, 'failed_at': 0.0}
 _lock = asyncio.Lock()
 
-_PREFIX = {'openai': 'openai', 'anthropic': 'anthropic', 'google': 'google', 'gemini': 'google',
+# Gemini on Vertex AI is billed at Gemini's own list price.
+_PREFIX = {'openai': 'openai', 'anthropic': 'anthropic', 'google': 'google', 'gemini': 'google', 'vertex': 'google',
            'xai': 'x-ai', 'mistral': 'mistralai', 'deepseek': 'deepseek'}
 
 

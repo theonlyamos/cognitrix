@@ -18,7 +18,7 @@ from cognitrix.computer import apps as computer_apps
 from cognitrix.errors import ExecutionControlError
 from cognitrix.models import Agent, Message, Tool
 from cognitrix.models.tool import MCPTool
-from cognitrix.providers.base import LLM
+from cognitrix.providers.base import LLM, is_gemini_provider
 from cognitrix.safety.approval_gate import OPERATION_BLOCKED_PREFIX, ApprovalGate, ToolCall
 from cognitrix.safety.destructive_ops import (
     _RISK_ORDER,
@@ -249,6 +249,12 @@ def _approval_owner(interface: str) -> str | None:
 
         owner = (task_turn_ctx.get(None) or {}).get('user_id')
     return str(owner) if owner else None
+
+
+def _coords_normalized_for(llm: Any) -> bool:
+    """Whether desktop tools read the model's x/y as Gemini's 0-1000 grid
+    (tools/misc.py coords_normalized): any provider serving Gemini directly."""
+    return is_gemini_provider(getattr(llm, 'provider', ''))
 
 
 _DESKTOP_TOOL_NAMES = frozenset({
@@ -1324,9 +1330,7 @@ class AgentManager:
                 worker_count = min(worker_count, 1)
                 from cognitrix.tools import misc as _misc
                 # Set before the worker tasks start so they inherit it.
-                coords_token = _misc.coords_normalized.set(
-                    str(getattr(self.agent.llm, 'provider', '')).lower() in ('google', 'gemini')
-                )
+                coords_token = _misc.coords_normalized.set(_coords_normalized_for(self.agent.llm))
             worker_tasks = [
                 asyncio.create_task(worker()) for _ in range(worker_count)
             ]
