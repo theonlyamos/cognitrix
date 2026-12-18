@@ -64,6 +64,14 @@ _ADDRESS_PROVIDERS = (
     ('google', 'Google Gemini'), ('bedrock', 'Amazon Bedrock'), ('groq', 'Groq'), ('cerebras', 'Cerebras'), ('ollama', 'Ollama'),
 )
 
+# Coding agent CLIs that sign themselves in (providers/harness.py HARNESSES;
+# a test keeps the two lists the same). Choosable as the default provider,
+# but they have no address to change. Not imported: see _registry.
+_CLI_PROVIDERS = (
+    ('claude-code', 'Claude Code (CLI)'), ('codex', 'Codex (CLI)'), ('copilot-cli', 'GitHub Copilot CLI'),
+    ('opencode', 'OpenCode (CLI)'), ('antigravity-cli', 'Antigravity CLI'),
+)
+
 
 def _registry() -> list[Setting]:
     # Only the plain constants: importing the providers here would read
@@ -80,9 +88,10 @@ def _registry() -> list[Setting]:
     # ---- Models and keys ------------------------------------------------------------
     g = 'Model providers'
     add(Setting('AI_PROVIDER', 'models', g, 'Default provider',
-                'Used when an agent or the command line does not name one.',
+                'Used when an agent or the command line does not name one. A coding agent CLI runs on '
+                'its own sign-in, only where Cognitrix can start programs (the desktop app and the command line).',
                 kind='select', default='openrouter',
-                options=tuple((p, label) for p, label in _ADDRESS_PROVIDERS) + (('vertex', 'Google Vertex AI'),)))
+                options=_ADDRESS_PROVIDERS + (('vertex', 'Google Vertex AI'),) + _CLI_PROVIDERS))
     for provider, label in _ADDRESS_PROVIDERS:
         add(Setting(f'{provider.upper()}_BASE_URL', 'models', g, f'{label} address',
                     'Leave empty for the usual address. Change it for a proxy or a self-hosted server.'))

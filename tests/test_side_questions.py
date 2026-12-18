@@ -110,3 +110,16 @@ def test_harness_agents_fall_back_to_default_provider(monkeypatch):
     assert sq._load_llm(agent) == 'default-llm'
     normal = SimpleNamespace(provider='anthropic')
     assert sq._load_llm(SimpleNamespace(llm=normal)) is normal
+
+
+def test_cli_default_provider_falls_back_to_an_api_provider(monkeypatch):
+    from cognitrix.config import settings
+    from cognitrix.providers import backup, base
+
+    loaded = []
+    monkeypatch.setattr(base.LLM, 'load_llm', staticmethod(lambda p: loaded.append(p) or 'api-llm'))
+    monkeypatch.setattr(type(settings), 'ai_provider', property(lambda self: 'codex'))
+    monkeypatch.setattr(backup, '_usable', lambda p: p == 'google')
+    agent = SimpleNamespace(llm=SimpleNamespace(provider='claude-code'))
+    assert sq._load_llm(agent) == 'api-llm'
+    assert loaded == ['google']
