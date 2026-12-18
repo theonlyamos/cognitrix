@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   House as DashboardIcon, Bot as BotIcon, ListChecks as ListChecksIcon,
   LibraryBig as LibraryIcon, Mic as MicIcon, CreditCard as CardIcon, FolderKanban as ProjectsIcon,
-  Plus as PlusIcon, MessagesSquare as BoardIcon, Search as SearchIcon, Swords as ArenaIcon, Ellipsis as MoreIcon, PanelLeft as PanelLeftIcon, type LucideIcon,
+  Plus as PlusIcon, MessagesSquare as BoardIcon, Search as SearchIcon, Swords as ArenaIcon, Network as SwarmsIcon, Ellipsis as MoreIcon, PanelLeft as PanelLeftIcon, type LucideIcon,
 } from 'lucide-react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useOptionalNotifications } from '@/context/NotificationsContext';
@@ -10,10 +10,12 @@ import { InstallIconButton, InstallOffer } from '@/components/InstallCognitrix';
 import AccountMenu from '@/components/AccountMenu';
 import { SidebarArtwork } from '@/components/ThemeArtwork';
 import NotificationPopover from '@/components/NotificationPopover';
+import RunningSwarmsDrawer from '@/components/RunningSwarmsDrawer';
 import SidebarChats from '@/components/SidebarChats';
 import { BellIcon } from '@/components/TitleBar';
 import { newChatHref } from '@/lib/chatNav';
-import { useT, type MessageKey, tr } from '@/lib/i18n';
+import { useRunningSwarms } from '@/lib/swarms';
+import { useT, type MessageKey, tr, trn } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 
 type NavItem = { path: string; label: MessageKey; icon: LucideIcon; badge?: MessageKey };
@@ -31,6 +33,7 @@ const NAV: NavItem[] = [
 // Behind "More".
 const MORE: NavItem[] = [
   { path: '/board', label: 'nav.board', icon: BoardIcon },
+  { path: '/swarms', label: 'nav.swarms', icon: SwarmsIcon },
   { path: '/meetings', label: 'nav.meetings', icon: MicIcon },
   { path: '/payments', label: 'nav.payments', icon: CardIcon },
 ];
@@ -75,8 +78,12 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
   const [moreOpen, setMoreOpen] = useState(moreActive);
   const moreList = useRef<HTMLDivElement>(null);
   const [bellOpen, setBellOpen] = useState(false);
+  const [swarmsOpen, setSwarmsOpen] = useState(false);
+  const closeSwarms = useCallback(() => setSwarmsOpen(false), []);
+  const { swarms, loading: swarmsLoading, stopOne: stopSwarmOne, stopAll: stopSwarmsAll } = useRunningSwarms(swarmsOpen);
   useEffect(() => { if (moreActive) setMoreOpen(true); }, [moreActive]);
   useEffect(() => setBellOpen(false), [location.pathname]);
+  useEffect(() => setSwarmsOpen(false), [location.pathname, location.search]);
 
   const toggle = () =>
     setCollapsed((c) => {
@@ -239,6 +246,45 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
 
       {/* Install as an app (browsers only, until installed or closed) */}
       <InstallOffer collapsed={collapsed} onNavigate={onNavigate} />
+
+      {/* Active swarms indicator */}
+      {swarms.length > 0 && (
+        <div className={cn('relative flex-none px-2 pb-2', slim('md:flex md:justify-center md:px-0'))}>
+          <button
+            type="button"
+            onClick={() => setSwarmsOpen((open) => !open)}
+            aria-haspopup="dialog"
+            aria-expanded={swarmsOpen}
+            aria-label={trn(swarms.length, 'ui.sidebar.activeSwarmsCount_one', 'ui.sidebar.activeSwarmsCount_other')}
+            title={collapsed ? trn(swarms.length, 'ui.sidebar.activeSwarmsTitle_one', 'ui.sidebar.activeSwarmsTitle_other') : undefined}
+            className={cn(
+              'relative flex min-h-11 w-full items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 text-[12.5px] font-medium text-fg transition-colors hover:bg-accent/15 md:min-h-8',
+              slim('md:h-9 md:w-9 md:justify-center md:px-0'),
+            )}
+          >
+            <span className="relative flex flex-none items-center justify-center">
+              <span aria-hidden="true" className="h-2 w-2 rounded-full bg-accent motion-safe:animate-pulse" />
+            </span>
+            <span className={cn('flex-1 truncate text-left', slim('md:sr-only'))}>{tr('ui.sidebar.activeSwarms')}</span>
+            <span className={cn('flex-none rounded-full bg-accent px-1.5 py-px font-mono text-[10.5px] font-semibold text-accent-foreground', slim('md:hidden'))}>
+              {trn(swarms.length, 'ui.sidebar.countActive_one', 'ui.sidebar.countActive_other')}
+            </span>
+            <span aria-hidden="true" className={cn('hidden', slim('md:grid md:absolute md:-right-1 md:-top-1 md:h-4 md:min-w-4 md:place-items-center md:rounded-full md:bg-accent md:px-0.5 md:font-mono md:text-[9px] md:font-semibold md:text-accent-foreground'))}>
+              {swarms.length > 9 ? '9+' : swarms.length}
+            </span>
+          </button>
+        </div>
+      )}
+
+      <RunningSwarmsDrawer
+        open={swarmsOpen}
+        onClose={closeSwarms}
+        swarms={swarms}
+        loading={swarmsLoading}
+        onStopOne={stopSwarmOne}
+        onStopAll={stopSwarmsAll}
+        onNavigate={onNavigate}
+      />
 
       {/* Account and notifications */}
       <div className={cn('relative flex flex-none items-center gap-1 border-t border-line p-2', slim('md:flex-col-reverse md:px-0'))}>

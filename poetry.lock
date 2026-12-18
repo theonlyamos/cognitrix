@@ -431,6 +431,36 @@ files = [
 ]
 
 [[package]]
+name = "av"
+version = "18.1.1"
+description = "Pythonic bindings for FFmpeg's libraries."
+optional = true
+python-versions = ">=3.11"
+groups = ["main"]
+markers = "extra == \"local-voice\""
+files = [
+    {file = "av-18.1.1-cp311-abi3-macosx_11_0_x86_64.whl", hash = "sha256:976135ca19c2f4dbd7bb9a1021d778e96f31a4d6ca8bb8ac71b159cd3f2c56f7"},
+    {file = "av-18.1.1-cp311-abi3-macosx_14_0_arm64.whl", hash = "sha256:bf001d2390ac0f7d58b252109e130b2042da0bdcd887c0e41425b96dd9859f32"},
+    {file = "av-18.1.1-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:86564224ad0029241181db8721093b8858d914ac0218cbe61c5575a172c4d80b"},
+    {file = "av-18.1.1-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:99c8f12ad952f86376b80e3d3dbb792d76036018d3e25233c34d5f225faf55e1"},
+    {file = "av-18.1.1-cp311-abi3-manylinux_2_31_armv7l.whl", hash = "sha256:22c93e65736010adcf0c0b59465702ee49b424dbfa0b6516773d2437f1774f5d"},
+    {file = "av-18.1.1-cp311-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:113566c5e6e4b704816f2a435d43b5949ec8b73879c300c1c275a7877e7e5941"},
+    {file = "av-18.1.1-cp311-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:e3bddd6bb9873e87e9e9217e2ebc454700a67b0728368901620fc7ae86d601d7"},
+    {file = "av-18.1.1-cp311-abi3-win_amd64.whl", hash = "sha256:2f93f859e0705abe2958889ef08699db44a3ff11964e1bbe2a6beb95a680e248"},
+    {file = "av-18.1.1-cp311-abi3-win_arm64.whl", hash = "sha256:93eeef6535bdb7d25c4ebf5b603693cb4f47c653d281d48e4306e8bca507cd7b"},
+    {file = "av-18.1.1-cp314-cp314t-macosx_11_0_x86_64.whl", hash = "sha256:3c6525453c7b574480c3542d578da76408efe94231e06d78dba120672d94be3f"},
+    {file = "av-18.1.1-cp314-cp314t-macosx_14_0_arm64.whl", hash = "sha256:8a9f58af80c04cac387dc9ae420807f1d053fb6b40e248334c8e45bcf7d2fdcd"},
+    {file = "av-18.1.1-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:8a04b37ecb742a7a76cc188ad4db2f8534ca03c61ad9e3c6d84ce122be5c1496"},
+    {file = "av-18.1.1-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:a01e0867ea2663701cfc5d2d335745ab2089d10a3ef4bba5cbe12e27bd09cf4c"},
+    {file = "av-18.1.1-cp314-cp314t-manylinux_2_31_armv7l.whl", hash = "sha256:b0363a64359410d9ad359c2793b77f605837998b738ca531a6708efe31840395"},
+    {file = "av-18.1.1-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:41159fc3729e298c561a9832b6bf06415d6779d56b24705fc807955ecc5857d5"},
+    {file = "av-18.1.1-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:16d0a9c9d75579bed9156319cd60dd447c4c56819bb6c1e0aa13ca232e317064"},
+    {file = "av-18.1.1-cp314-cp314t-win_amd64.whl", hash = "sha256:e0b7d988e5013866426fb6ab5b06c7797f80d6e2c04ff72aaf71121e93d5a670"},
+    {file = "av-18.1.1-cp314-cp314t-win_arm64.whl", hash = "sha256:c3a3bb19b3d570fada856e58a67628436e0530d65f8668a45c8c22dfed699b7a"},
+    {file = "av-18.1.1.tar.gz", hash = "sha256:2e364c39521e10a1599c3cffad3f1039999fe727f56bd8545746beb311a060a2"},
+]
+
+[[package]]
 name = "bcrypt"
 version = "4.3.0"
 description = "Modern password hashing for your software and your servers"
@@ -1268,6 +1298,75 @@ cffi = {version = ">=2.0.0", markers = "platform_python_implementation != \"PyPy
 ssh = ["bcrypt (>=3.1.5)"]
 
 [[package]]
+name = "ctranslate2"
+version = "4.9.3"
+description = "Fast inference engine for Transformer models"
+optional = true
+python-versions = ">=3.9"
+groups = ["main"]
+markers = "extra == \"local-voice\""
+files = [
+    {file = "ctranslate2-4.9.3-cp310-cp310-macosx_11_0_arm64.whl", hash = "sha256:264836a00e909baa4dc223bcd4217f369136e1a7752304cbbef14daccdd19a07"},
+    {file = "ctranslate2-4.9.3-cp310-cp310-macosx_11_0_x86_64.whl", hash = "sha256:be9b27891fc2688fcf0a6bf0b4af208a6abf142a3e255a91f2f945ba4c4482e8"},
+    {file = "ctranslate2-4.9.3-cp310-cp310-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:e73e5a2121c44cfcb5ee5af5989177335af25dd5c8099398ffb404743b5d16ac"},
+    {file = "ctranslate2-4.9.3-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:01e82a6ae91dc9ca06df389da7c845f6866c7e3dade5b59198590e8a9c8fff74"},
+    {file = "ctranslate2-4.9.3-cp310-cp310-win_amd64.whl", hash = "sha256:efb618aa8692fe807d24fb2eef5aec2de0ac4a169c0201c57944ae8551ddc834"},
+    {file = "ctranslate2-4.9.3-cp310-cp310-win_arm64.whl", hash = "sha256:24005731156ad74b1cdbd0897622e979478827882d63040a7daa668299a35205"},
+    {file = "ctranslate2-4.9.3-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:df7c68e7a150af8a30c54c511690b9f3ce6ba2123446fe1c90627f05753f163d"},
+    {file = "ctranslate2-4.9.3-cp311-cp311-macosx_11_0_x86_64.whl", hash = "sha256:e75b95e8bf9f9fa32b4b13f2ecf35f208fa271b3b48e8d4960a57c85aa16ec3a"},
+    {file = "ctranslate2-4.9.3-cp311-cp311-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:0206378100cefbcbc4a6bd06fe2d98b9093aaac473ab484d8a9f83811c125239"},
+    {file = "ctranslate2-4.9.3-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:eae8f50baf95640083a21cb0c1223298bd10721069839ad8ec0318b96a789ac6"},
+    {file = "ctranslate2-4.9.3-cp311-cp311-win_amd64.whl", hash = "sha256:cec393cff08f33a8cd2b382921f818e8caa2a7e9b8ba7a3d1a56e7dd75ec95da"},
+    {file = "ctranslate2-4.9.3-cp311-cp311-win_arm64.whl", hash = "sha256:88395e44f62705f2fd3543f6357e971f2b45684e75409ecf51065e1c62ee5e83"},
+    {file = "ctranslate2-4.9.3-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:a1ee870f3c55a3a4b6bb31863ca45c21367680ae3b9da58faffd7ade823901e5"},
+    {file = "ctranslate2-4.9.3-cp312-cp312-macosx_11_0_x86_64.whl", hash = "sha256:2ef33838083e845274ea2743aca33b92b02130f016e8bc31b0a11f1e9d3d4713"},
+    {file = "ctranslate2-4.9.3-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:3fcf8cb9efc772b65fd13b7d87a809d282c55fa39b9e92994f67d45ee11ef7c6"},
+    {file = "ctranslate2-4.9.3-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:5a3661832b11b4b3adbd3c99af565d8bc0f32413492b6616d62f0c9bd30c359a"},
+    {file = "ctranslate2-4.9.3-cp312-cp312-win_amd64.whl", hash = "sha256:0178e9b98744e2ee9e4cfe470b91dc28a83720e9f52fdb7c26bc5356cd341316"},
+    {file = "ctranslate2-4.9.3-cp312-cp312-win_arm64.whl", hash = "sha256:5999fdc5a489517060e71d77b5cebb2de61745804d5448eb8125e85dead9789a"},
+    {file = "ctranslate2-4.9.3-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:4581b6fa8f0ee96a8963783157e12508894c09648d8724f0b7022d7054aa647e"},
+    {file = "ctranslate2-4.9.3-cp313-cp313-macosx_11_0_x86_64.whl", hash = "sha256:06fda74eaec3648501d79c08b586e324fdca2018f930321660c62d3ca29be6e0"},
+    {file = "ctranslate2-4.9.3-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:a5cbed3dd39599009a8520f156ee455deae37816d51b0d50b2d53bdabca6993c"},
+    {file = "ctranslate2-4.9.3-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:3a6b17cf1f2a292dc5cad008f3df0fe030d71598ddb5ea4584a7de49740d78ac"},
+    {file = "ctranslate2-4.9.3-cp313-cp313-win_amd64.whl", hash = "sha256:09aa8b2d1f910c7653496a4e1ab4b4f7ffa9b882715b3d41497db241b6389e43"},
+    {file = "ctranslate2-4.9.3-cp313-cp313-win_arm64.whl", hash = "sha256:240682f28e057c53a90995675d0646b9d7a09a088762e0a6e06c17a5361ee02c"},
+    {file = "ctranslate2-4.9.3-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:40fc0835e1b9ab3eed074786bc1b371925aa5d5ea3852d5505ebeb10aaa0d772"},
+    {file = "ctranslate2-4.9.3-cp314-cp314-macosx_11_0_x86_64.whl", hash = "sha256:dd95fead89042cc9953eb739dfe8e9fd2a3064fd4aada4ec8b25dfa7ff5cf120"},
+    {file = "ctranslate2-4.9.3-cp314-cp314-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:ec9217bf9c5e429637baffc15a57e672ced511651d93bdf0b2fab4a712ce3350"},
+    {file = "ctranslate2-4.9.3-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:805a9255944e0228d1efc76a2bc83b38ab60518ea85ec388732a5341e0bf75a7"},
+    {file = "ctranslate2-4.9.3-cp314-cp314-win_amd64.whl", hash = "sha256:ed1d14a7ccdedcb2776b2e6a12753adb20daa48e971f4cb382e1848b5b1e9bcd"},
+    {file = "ctranslate2-4.9.3-cp314-cp314-win_arm64.whl", hash = "sha256:85ee72720e658558487371fa603ae444f193b85f723ccb682b34638e6a8a102b"},
+    {file = "ctranslate2-4.9.3-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:0b68adbed267d6e380c4b18845c05168fcde9db489ae57f39c8027a09db06610"},
+    {file = "ctranslate2-4.9.3-cp314-cp314t-macosx_11_0_x86_64.whl", hash = "sha256:89b1349a5e956dfbf2f885ece82ee1a801e5f0da846d791317d1ac920d86bede"},
+    {file = "ctranslate2-4.9.3-cp314-cp314t-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:3f8f06ba20ed495cc8432d906b37c8ed83f7beb99f8960b0389c5cf3fbea6510"},
+    {file = "ctranslate2-4.9.3-cp314-cp314t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:d173eee2d9c7b55c55e8b4bb2918c7c9f1ac15631fc9bdc1a71fbdab53b67fd4"},
+    {file = "ctranslate2-4.9.3-cp314-cp314t-win_amd64.whl", hash = "sha256:727684d8dc7f850cf28c5dfc78fb1fa7922cdc0dc71d25be8128cb9c25e1b8e7"},
+    {file = "ctranslate2-4.9.3-cp314-cp314t-win_arm64.whl", hash = "sha256:3a77a481c82aedd7b7247992028f4fc10205a1b6a28375e89307b8191a3e130d"},
+    {file = "ctranslate2-4.9.3-cp315-cp315-macosx_11_0_arm64.whl", hash = "sha256:bb9b004fb4ce27d64114d0aa69591c41e60075c5c38ac99099a09ca7501a59e0"},
+    {file = "ctranslate2-4.9.3-cp315-cp315-macosx_11_0_x86_64.whl", hash = "sha256:b4a2df2c3250372fe9fa1a642ddd7a96951eb1ec44ad402ef241b30aff7855d5"},
+    {file = "ctranslate2-4.9.3-cp315-cp315-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:9167ae86c05411c609c37a6dc503727187a9cad43a1f34bf5fabf51ebb065cb4"},
+    {file = "ctranslate2-4.9.3-cp315-cp315-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:a43082b4551eba70b54ab476593a283812c03495256dadbc19c44352cf9a37d5"},
+    {file = "ctranslate2-4.9.3-cp315-cp315-win_amd64.whl", hash = "sha256:a53dfc3d953865c172884f176068c9d599c695dac77de953e19833950e2d2173"},
+    {file = "ctranslate2-4.9.3-cp315-cp315-win_arm64.whl", hash = "sha256:cba45aad1c38edb6383ffaea4fa077172afc16826cb42f3c4415d1ae83de3a16"},
+    {file = "ctranslate2-4.9.3-cp315-cp315t-macosx_11_0_arm64.whl", hash = "sha256:3103fa5ae712aa93b0e025dffb90cd27eef9fccafa6c63ce7ce93a61041e2dc8"},
+    {file = "ctranslate2-4.9.3-cp315-cp315t-macosx_11_0_x86_64.whl", hash = "sha256:cdf7d63bfe5ab80cc8937d958e6a7d41459eb3bbe35b7bc0ba407c79daa521ff"},
+    {file = "ctranslate2-4.9.3-cp315-cp315t-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:4c17c970fb7dc2f097da6dae5765e5e20096c099efa974afd163508e8392fc6e"},
+    {file = "ctranslate2-4.9.3-cp315-cp315t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:e0ab6e15a6440081aef0a6f2f2dee84fbdb7a5fbd0c043a0ae6a12cada4f3669"},
+    {file = "ctranslate2-4.9.3-cp315-cp315t-win_amd64.whl", hash = "sha256:c8aa5d0ab4dd4c7fc54064c4f18d6e12f8ce2be38343f9b0de60845b61d1f2f6"},
+    {file = "ctranslate2-4.9.3-cp315-cp315t-win_arm64.whl", hash = "sha256:01b4bbfb7d41817234592b0d26eef4c430792b5fef551195d945c05a950035c7"},
+    {file = "ctranslate2-4.9.3-cp39-cp39-macosx_11_0_arm64.whl", hash = "sha256:e642051d8307b1fa5d3323bf76bb7e6d1e37a5619047f8350e2f5109d438394b"},
+    {file = "ctranslate2-4.9.3-cp39-cp39-macosx_11_0_x86_64.whl", hash = "sha256:8c9f113bb53a206b19d67d37058b293f715e67bb7d86eefd0d92f37dbaec787c"},
+    {file = "ctranslate2-4.9.3-cp39-cp39-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:29cddc13c7a417e4d6194a92ed4b2f7383c7aee7c65095953350cf4edd7930eb"},
+    {file = "ctranslate2-4.9.3-cp39-cp39-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:dec9f66d1bf8302e169383a566af4445c677fbe84e3dc2e708ecc1272e06c555"},
+    {file = "ctranslate2-4.9.3-cp39-cp39-win_amd64.whl", hash = "sha256:78222ec38968e9f34b4754d06ca9ef807a5f9beba1d98f1a6b7b2e4b856e1e39"},
+    {file = "ctranslate2-4.9.3-cp39-cp39-win_arm64.whl", hash = "sha256:61c1587989d72bdbe27e8cc5ebf690d41a74fa0ddc87a839885d82c7c1203314"},
+]
+
+[package.dependencies]
+numpy = "*"
+pyyaml = ">=5.3,<7"
+
+[[package]]
 name = "dnspython"
 version = "2.8.0"
 description = "DNS toolkit"
@@ -1342,6 +1441,30 @@ all = ["email-validator (>=2.0.0)", "fastapi-cli[standard] (>=0.0.32)", "httpx (
 opentelemetry = ["opentelemetry-exporter-otlp-proto-http (>=1.44.0)", "opentelemetry-sdk (>=1.44.0)"]
 standard = ["email-validator (>=2.0.0)", "fastapi-cli[standard] (>=0.0.32)", "fastar (>=0.9.0)", "httpx (>=0.23.0,<1.0.0)", "httpx2 (>=2.0.0)", "jinja2 (>=3.1.5)", "opentelemetry-exporter-otlp-proto-http (>=1.44.0)", "opentelemetry-sdk (>=1.44.0)", "pydantic-extra-types (>=2.0.0)", "pydantic-settings (>=2.0.0)", "python-multipart (>=0.0.18)", "uvicorn[standard] (>=0.12.0)"]
 standard-no-fastapi-cloud-cli = ["email-validator (>=2.0.0)", "fastapi-cli[standard-no-fastapi-cloud-cli] (>=0.0.32)", "httpx (>=0.23.0,<1.0.0)", "httpx2 (>=2.0.0)", "jinja2 (>=3.1.5)", "opentelemetry-exporter-otlp-proto-http (>=1.44.0)", "opentelemetry-sdk (>=1.44.0)", "pydantic-extra-types (>=2.0.0)", "pydantic-settings (>=2.0.0)", "python-multipart (>=0.0.18)", "uvicorn[standard] (>=0.12.0)"]
+
+[[package]]
+name = "faster-whisper"
+version = "1.2.1"
+description = "Faster Whisper transcription with CTranslate2"
+optional = true
+python-versions = ">=3.9"
+groups = ["main"]
+markers = "extra == \"local-voice\""
+files = [
+    {file = "faster_whisper-1.2.1-py3-none-any.whl", hash = "sha256:79a66ad50688c0b794dd501dc340a736992a6342f7f95e5811be60b5224a26a7"},
+]
+
+[package.dependencies]
+av = ">=11"
+ctranslate2 = ">=4.0,<5"
+huggingface-hub = ">=0.21"
+onnxruntime = ">=1.14,<2"
+tokenizers = ">=0.13,<1"
+tqdm = "*"
+
+[package.extras]
+conversion = ["transformers[torch] (>=4.23)"]
+dev = ["black (==23.*)", "flake8 (==6.*)", "isort (==5.*)", "pytest (==7.*)"]
 
 [[package]]
 name = "filelock"
@@ -1545,6 +1668,34 @@ test = ["aiohttp (!=4.0.0a0,!=4.0.0a1)", "numpy", "pytest", "pytest-asyncio (!=0
 test-downstream = ["aiobotocore (>=2.5.4,<3.0.0)", "dask[dataframe,test]", "moto[server] (>4,<5)", "pytest-timeout", "xarray"]
 test-full = ["adlfs", "aiohttp (!=4.0.0a0,!=4.0.0a1)", "backports-zstd ; python_version < \"3.14\"", "cloudpickle", "dask", "distributed", "dropbox", "dropboxdrivefs", "fastparquet", "fusepy", "gcsfs", "jinja2", "kerchunk", "libarchive-c", "lz4", "notebook", "numpy", "ocifs", "pandas (<3.0.0)", "panel", "paramiko", "pyarrow", "pyarrow (>=1)", "pyftpdlib", "pygit2", "pytest", "pytest-asyncio (!=0.22.0)", "pytest-benchmark", "pytest-cov", "pytest-mock", "pytest-recording", "pytest-rerunfailures", "python-snappy", "requests", "smbprotocol", "tqdm", "urllib3", "zarr (<3.2.0)", "zstandard ; python_version < \"3.14\""]
 tqdm = ["tqdm"]
+
+[[package]]
+name = "google-auth"
+version = "2.63.7"
+description = "Google Authentication Library"
+optional = false
+python-versions = ">=3.10"
+groups = ["main"]
+files = [
+    {file = "google_auth-2.63.7-py3-none-any.whl", hash = "sha256:f16b9bebc3ce358cbc1196d2ce052c8aad0742a0ab869ec07f85de586abb6058"},
+    {file = "google_auth-2.63.7.tar.gz", hash = "sha256:98b2b03bdd951e643512e34d3da528c1a7af85d4d2fead61512c3f5a89a3b944"},
+]
+
+[package.dependencies]
+cryptography = {version = ">=38.0.3", markers = "python_version < \"3.14\""}
+pyasn1-modules = ">=0.2.1"
+
+[package.extras]
+aiohttp = ["aiohttp (>=3.8.0,<4.0.0) ; python_version < \"3.14\"", "aiohttp (>=3.9.0,<4.0.0) ; python_version >= \"3.14\"", "requests (>=2.30.0,<3.0.0)"]
+cryptography = ["cryptography (>=38.0.3) ; python_version < \"3.14\"", "cryptography (>=41.0.5) ; python_version >= \"3.14\""]
+enterprise-cert = ["cryptography (>=38.0.3) ; python_version < \"3.14\"", "cryptography (>=41.0.5) ; python_version >= \"3.14\""]
+grpc = ["grpcio (>=1.59.0,<2.0.0) ; python_version < \"3.14\"", "grpcio (>=1.75.1,<2.0.0) ; python_version >= \"3.14\""]
+pyjwt = ["pyjwt (>=2.0)"]
+pyopenssl = ["cryptography (>=38.0.3) ; python_version < \"3.14\"", "cryptography (>=41.0.5) ; python_version >= \"3.14\""]
+reauth = ["pyu2f (>=0.1.5)"]
+requests = ["requests (>=2.30.0,<3.0.0)"]
+testing = ["aiohttp (>=3.8.0,<4.0.0) ; python_version < \"3.14\"", "aiohttp (>=3.9.0,<4.0.0) ; python_version >= \"3.14\"", "aioresponses", "flask", "freezegun", "grpcio (>=1.59.0,<2.0.0) ; python_version < \"3.14\"", "grpcio (>=1.75.1,<2.0.0) ; python_version >= \"3.14\"", "packaging (>=20.0)", "pyjwt (>=2.0)", "pytest", "pytest-asyncio", "pytest-cov", "pytest-localserver", "pyu2f (>=0.1.5)", "requests (>=2.30.0,<3.0.0)", "responses", "urllib3 (>=1.26.15,<3.0.0)"]
+urllib3 = ["packaging (>=20.0)", "urllib3 (>=1.26.15,<3.0.0)"]
 
 [[package]]
 name = "googleapis-common-protos"
@@ -5903,7 +6054,10 @@ idna = ">=2.0"
 multidict = ">=4.0"
 propcache = ">=0.2.1"
 
+[extras]
+local-voice = ["av", "faster-whisper"]
+
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11,<3.14"
-content-hash = "2b67f8d7f57c120c584e76d76a368f7fca4a3577537b42103ac60acffb2f8c0f"
+content-hash = "bb1559d9c7aa995ba9b5a13f27986e70ac49a82f62c2abc8fb0e5b1c63c25a2b"

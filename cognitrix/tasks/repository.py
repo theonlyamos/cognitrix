@@ -1228,6 +1228,28 @@ class RunRepository:
             },
         )
 
+    async def any_active(self) -> bool:
+        """True while some run is queued or in progress (a task still names it as its active run).
+
+        Stops at the first such task instead of reading every one."""
+        from odbms import DBMS
+
+        database = DBMS.Database
+        dbms = getattr(database, "dbms", "")
+        table = TaskRunHead.table_name()
+        if dbms == "mongodb":
+            return bool(await database.find(
+                table, {"active_run_id": {"$exists": True, "$nin": [None, ""]}}, limit=1,
+                projection=["_id"],
+            ))
+        if dbms in ("sqlite", "postgresql", "mysql"):
+            return bool(await _relational_records(
+                database,
+                f"SELECT id FROM {table} "
+                "WHERE active_run_id IS NOT NULL AND active_run_id <> '' LIMIT 1",
+            ))
+        return bool(await self._active_head_candidates())
+
     async def run_finished_since(self, cutoff: str) -> bool:
         """True when a run that had started reached an end at or after ``cutoff``."""
         from odbms import DBMS
@@ -2169,9 +2191,16 @@ class RunRepository:
                 "Atomic task-step lease fencing requires a relational database"
             )
 
+        from cognitrix.tasks.step import compact_runtime_snapshot_for_storage
+
         candidate.id = candidate.id or str(uuid.uuid4())
+        dump = candidate.model_dump()
+        if candidate.runtime_snapshot is not None:
+            dump["runtime_snapshot"] = await compact_runtime_snapshot_for_storage(
+                candidate.runtime_snapshot
+            )
         values = TaskRunStep.normalise(
-            candidate.model_dump(),
+            dump,
             "params",
         )
         marker = (
@@ -2361,9 +2390,16 @@ class RunRepository:
                 "Atomic task-step lease fencing requires a relational database"
             )
 
+        from cognitrix.tasks.step import compact_runtime_snapshot_for_storage
+
+        effective_patch = dict(patch)
+        if effective_patch.get("runtime_snapshot") is not None:
+            effective_patch["runtime_snapshot"] = await compact_runtime_snapshot_for_storage(
+                effective_patch["runtime_snapshot"]
+            )
         values = TaskRunStep.normalise(
             {
-                **patch,
+                **effective_patch,
                 "updated_at": datetime.now(timezone.utc).replace(tzinfo=None),
             },
             "params",

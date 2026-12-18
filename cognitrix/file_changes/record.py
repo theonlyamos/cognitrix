@@ -73,6 +73,8 @@ def parse_read(path: str, out: str) -> Snapshot:
     if not m:
         raise Unreadable(out[:200])
     body = out[m.end():]
+    if '\x00' in body[:8192]:
+        raise Unreadable('binary')
     if any(mark in body for mark in _CUT_MARKS) or len(body) > MAX_TEXT:
         raise Unreadable('too big')
     return Snapshot(m.group(1).strip(), body)
@@ -89,10 +91,15 @@ def _whole_local_text(snap: Snapshot) -> Snapshot:
     if snap.text is None:
         return snap
     try:
-        with open(snap.path, encoding='utf-8', errors='replace') as fh:
-            text = fh.read(MAX_TEXT + 1)
+        with open(snap.path, 'rb') as fh:
+            raw = fh.read(MAX_TEXT + 1)
     except OSError as exc:
         raise Unreadable(str(exc)) from None
+    if len(raw) > MAX_TEXT:
+        raise Unreadable('too big')
+    if b'\x00' in raw[:8192]:
+        raise Unreadable('binary')
+    text = raw.decode('utf-8', errors='replace')
     if len(text) > MAX_TEXT:
         raise Unreadable('too big')
     return Snapshot(snap.path, text)
@@ -173,6 +180,18 @@ async def after(watch: Watch | None, ok: bool) -> None:
                 task_id=str(ctx.task_id or ''), location=watch.where, device_id=watch.device_id, path=snap.path,
                 before=first.text or '', existed=first.text is not None, after=snap.text, updated=now(),
             ).save()
+            return
+        if row.binary or row.too_big:
+            if row.existed and not row.before:
+                await FileChange.update_one({'id': row.id}, {'after': '', 'updated': now()})
+                return
+            if row.existed and snap.text == row.before:
+                await FileChange.delete_many({'id': row.id})
+                return
+            await FileChange.update_one(
+                {'id': row.id},
+                {'after': snap.text, 'binary': False, 'too_big': False, 'updated': now()},
+            )
             return
         if row.existed and snap.text == row.before:
             await FileChange.delete_many({'id': row.id})

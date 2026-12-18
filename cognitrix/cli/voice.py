@@ -21,15 +21,18 @@ class VoiceUnavailable(Exception):
 
 
 def pick_providers() -> list[tuple[str, str]]:
-    """(provider, key) for each speech-to-text provider with a saved key, best first."""
-    from cognitrix.providers.transcription import server_key
+    """(provider, key) for each speech-to-text provider with a saved key (or local Whisper), best first."""
+    from cognitrix.providers.transcription import local_whisper_available, server_key
 
     found = [(p, server_key(p)) for p in PREFERRED]
     found = [(p, k) for p, k in found if k]
+    if local_whisper_available():
+        found.append(('local', ''))
     if found:
         return found
     raise VoiceUnavailable(
-        'No speech-to-text key saved. Save one with `cognitrix keys set deepgram` (or openai, groq, google).')
+        'No speech-to-text key saved. Save one with `cognitrix keys set deepgram` (or openai, groq, google), '
+        'or run `pip install "cognitrix[local-voice]"` for offline dictation.')
 
 
 def wav_bytes(pcm: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
@@ -76,7 +79,9 @@ async def listen() -> str:
     problem = ''
     for provider, key in providers:  # out of credit or down: try the next one
         try:
-            return (await transcribe(audio, mime='audio/wav', provider=provider, model='', api_key=key)).strip()
+            return (await transcribe(
+                audio, mime='audio/wav', provider=provider, model='', api_key=key, allow_local_download=True,
+            )).strip()
         except TranscriptionError as exc:
             problem = str(exc)
     raise VoiceUnavailable(problem or "Couldn't turn the recording into text.")

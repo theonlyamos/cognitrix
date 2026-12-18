@@ -130,7 +130,10 @@ def result_text(value: Any, limit: int = RESULT_CHARS) -> str:
                 parts.append(str(item))
         text = '\n'.join(p for p in parts if p)
     elif isinstance(value, dict):
-        for key in ('content', 'output', 'aggregated_output', 'aggregatedOutput', 'stdout', 'text', 'result'):
+        if not value:
+            return ''
+        for key in ('content', 'output', 'aggregated_output', 'aggregatedOutput', 'stdout', 'text', 'result',
+                    'error', 'stderr', 'message', 'detail'):
             if value.get(key) not in (None, '', []):
                 return result_text(value[key], limit)
         try:

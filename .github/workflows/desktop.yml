@@ -96,7 +96,7 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip setuptools wheel
-          pip install . pyinstaller
+          pip install ".[local-voice]" pyinstaller
 
       - name: Build UI and engine
         env:
@@ -289,7 +289,7 @@ jobs:
         run: |
           uv python install 3.12
           uv venv --python 3.12 /opt/engine-venv
-          uv pip install --python /opt/engine-venv/bin/python . pyinstaller
+          uv pip install --python /opt/engine-venv/bin/python ".[local-voice]" pyinstaller
 
       - name: Build UI and engine
         env:

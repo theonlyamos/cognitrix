@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Reply } from 'lucide-react';
-import { cleanQuote, replySourceOf } from '@/lib/quoteReply';
+import { cleanQuote, replySourceOf, type SelectionReading } from '@/lib/quoteReply';
 import { tr } from '@/lib/i18n';
 
 interface Spot {
@@ -15,7 +15,7 @@ const BUTTON_GAP = 8;
 const EDGE = 12;
 
 /** The picked text when it lies in an agent's reply (marked data-reply-source). */
-function readSelection(): { text: string; rect: DOMRect; box: DOMRect } | null {
+function readSelection(): SelectionReading | null {
   const sel = typeof window === 'undefined' ? null : window.getSelection();
   if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
   if (!replySourceOf(sel.anchorNode) || !replySourceOf(sel.focusNode)) return null;
@@ -28,11 +28,21 @@ function readSelection(): { text: string; rect: DOMRect; box: DOMRect } | null {
 }
 
 /**
- * A small "Reply" button over text picked in an agent's reply. Pressing it
- * hands the text to onReply (which quotes it in the message box) and clears
- * the selection. Works with mouse, keyboard (Shift+arrows) and touch.
+ * A small "Reply" (or "Quote") button over picked text. Pressing it hands the
+ * text to onReply (which quotes it in the message box) and clears the
+ * selection. Works with mouse, keyboard (Shift+arrows) and touch.
  */
-export function SelectionReply({ onReply, disabled = false }: { onReply: (text: string) => void; disabled?: boolean }) {
+export function SelectionReply({
+  onReply,
+  disabled = false,
+  read = readSelection,
+  label,
+}: {
+  onReply: (text: string) => void;
+  disabled?: boolean;
+  read?: () => SelectionReading | null;
+  label?: string;
+}) {
   const [spot, setSpot] = useState<Spot | null>(null);
   const pointerDown = useRef(false);
   const frame = useRef(0);
@@ -40,7 +50,7 @@ export function SelectionReply({ onReply, disabled = false }: { onReply: (text: 
   const measure = useCallback(() => {
     window.cancelAnimationFrame(frame.current);
     frame.current = window.requestAnimationFrame(() => {
-      const picked = disabled || pointerDown.current ? null : readSelection();
+      const picked = disabled || pointerDown.current ? null : read();
       if (!picked) { setSpot(null); return; }
       // rect: the first line picked; box: the whole selection.
       const { rect, box } = picked;
@@ -52,7 +62,7 @@ export function SelectionReply({ onReply, disabled = false }: { onReply: (text: 
       const left = Math.min(Math.max(rect.left + Math.min(rect.width, 240) / 2, EDGE + 40), window.innerWidth - EDGE - 40);
       setSpot({ text: picked.text, top, left, below });
     });
-  }, [disabled]);
+  }, [disabled, read]);
 
   useEffect(() => {
     const onDown = (e: PointerEvent) => {
@@ -101,7 +111,7 @@ export function SelectionReply({ onReply, disabled = false }: { onReply: (text: 
       className={`fixed z-[80] flex min-h-11 -translate-x-1/2 items-center gap-1.5 rounded-full border border-line bg-panel px-3.5 text-[13px] font-medium text-fg shadow-lg transition-colors hover:bg-panel-2 md:min-h-0 md:py-1.5 ${spot.below ? '' : '-translate-y-full'}`}
     >
       <Reply size={14} aria-hidden />
-      {tr('ui.selectionReply.reply')}
+      {label ?? tr('ui.selectionReply.reply')}
     </button>,
     document.body,
   );

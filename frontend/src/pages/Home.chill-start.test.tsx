@@ -70,7 +70,7 @@ describe('Home in chill mode: which chat opens', () => {
 
   it('brings the last chat along when switched to from a chat', async () => {
     renderChill('/chill');
-    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat'));
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat', { params: { limit: 50 } }));
   });
 
   it('starts on a new, empty chat when switched to from another page', async () => {
@@ -78,8 +78,8 @@ describe('Home in chill mode: which chat opens', () => {
     await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/assistant/main'));
     // Give the restore a chance to run: it must not open the last chat.
     await new Promise((r) => setTimeout(r, 300));
-    expect(apiGet).not.toHaveBeenCalledWith('/sessions/c1/chat');
-    expect(apiGet).not.toHaveBeenCalledWith('/sessions/c2/chat');
+    expect(apiGet).not.toHaveBeenCalledWith('/sessions/c1/chat', expect.anything());
+    expect(apiGet).not.toHaveBeenCalledWith('/sessions/c2/chat', expect.anything());
     // A reload keeps the empty chat.
     expect(localStorage.getItem('chatSession:agent-1')).toBe('');
   });

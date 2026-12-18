@@ -64,13 +64,16 @@ async def test_model_calls_land_in_the_owners_totals(tmp_path, monkeypatch):
     expected = (700 * 4 + 800 * 0.2 + 150 * 20) / 1_000_000
     assert mine['total']['cost'] == pytest.approx(expected, abs=1e-6)
     assert [m['model'] for m in mine['by_model']] == ['claude-opus-5-5', 'my-private-model']
+    assert [p['provider'] for p in mine['by_provider']] == ['anthropic', 'openai']
+    assert mine['by_provider'][0]['calls'] == 2 and mine['by_provider'][1]['calls'] == 1
+    assert set(mine['by_day'][-1]['providers']) == {'anthropic', 'openai'}
     assert len(mine['by_day']) == 30 and mine['by_day'][-1]['calls'] == 3
     assert mine['by_agent'][0]['agent_id'] == 'agent-1'
     # 800 cached tokens read at $0.20 instead of $4 a million.
     assert mine['total']['cache_saved'] == pytest.approx(800 * 3.8 / 1_000_000, abs=1e-6)
 
     theirs = await routes.get_usage(30, _ctx('user-2'))
-    assert theirs['total']['calls'] == 0 and theirs['by_model'] == []
+    assert theirs['total']['calls'] == 0 and theirs['by_model'] == [] and theirs['by_provider'] == []
 
 
 async def test_price_lookup_can_be_switched_off(monkeypatch):
@@ -129,3 +132,25 @@ async def test_days_split_by_model_and_agent_with_list_prices(tmp_path, monkeypa
     assert result['by_day'][0]['models'] == {}
     # Sorted by what the use is worth, so plan use is not buried at the bottom.
     assert [m['model'] for m in result['by_model']][:2] == ['gpt-5.5', 'claude-opus-5-5']
+
+    # Provider totals combine all models under each provider, sorted by api_cost then prompt_tokens.
+    assert [p['provider'] for p in result['by_provider']] == ['chatgpt', 'anthropic', 'claude-code']
+    by_prov = {p['provider']: p for p in result['by_provider']}
+    assert by_prov['chatgpt']['calls'] == 2
+    assert by_prov['chatgpt']['prompt_tokens'] == 1_000_100
+    assert by_prov['chatgpt']['cost'] == 0.0
+    assert by_prov['chatgpt']['api_cost'] == pytest.approx(5.0)
+    assert by_prov['chatgpt']['api_unpriced_tokens'] == 100
+    assert by_prov['anthropic']['calls'] == 1
+    assert by_prov['anthropic']['cost'] == pytest.approx(4.0)
+    assert by_prov['anthropic']['api_cost'] == pytest.approx(4.0)
+    assert by_prov['claude-code']['unpriced_tokens'] == 15
+
+    # Per-day provider splits match the day's provider totals; quiet days are empty.
+    assert set(today['providers']) == {'chatgpt', 'anthropic', 'claude-code'}
+    assert today['providers']['chatgpt']['prompt_tokens'] == 1_000_100
+    assert today['providers']['chatgpt']['cost'] == 0.0
+    assert today['providers']['chatgpt']['api_cost'] == pytest.approx(5.0)
+    assert today['providers']['anthropic']['cost'] == pytest.approx(4.0)
+    assert today['providers']['anthropic']['api_cost'] == pytest.approx(4.0)
+    assert result['by_day'][0]['providers'] == {}

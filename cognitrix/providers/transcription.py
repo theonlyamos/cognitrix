@@ -4,23 +4,35 @@ The browser records a short clip (16 kHz mono WAV) and the engine sends it to
 one of these providers. OpenAI and Groq share the OpenAI ``/audio/
 transcriptions`` endpoint; Gemini gets the audio inline through Google's
 OpenAI-compatible chat endpoint; Deepgram and Fish Audio (``/v1/asr``) have
-their own REST APIs.
+their own REST APIs; Local (Whisper) runs offline on this machine via the
+optional ``faster-whisper`` package or a configured ``whisper.cpp`` binary.
 
-Audio is only held in memory for the length of the request.
+Audio is only held in memory (or a short-lived temp file for local Whisper)
+for the length of the request.
 
 ``hints`` are words the audio may contain (people's names, product names):
-OpenAI and Groq get them as the transcription prompt, Gemini in its
-instructions, Deepgram as key terms (Fish Audio takes none).
+OpenAI, Groq and Local (Whisper) get them as the transcription prompt, Gemini
+in its instructions, Deepgram as key terms (Fish Audio takes none).
 ``transcribe_speakers`` also tells the speakers apart, where the provider can
 (Deepgram, Gemini, Fish Audio).
 """
 from __future__ import annotations
 
+import asyncio
 import base64
+import importlib
+import importlib.util
 import logging
+import os
 import re
+import shutil
 import struct
+import sys
+import tempfile
+import threading
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -32,9 +44,27 @@ logger = logging.getLogger('cognitrix.log')
 
 MAX_AUDIO_BYTES = 25 * 1024 * 1024
 MAX_AUDIO_SECONDS = 10 * 60
+MAX_COMPRESSED_AUDIO_BYTES = 10 * 1024 * 1024
+"""Compressed (non-WAV) voice recordings: their length can't be read here, so
+size stands in for it. 10 minutes of browser Opus/AAC is well under this;
+hours of low-bitrate audio aren't."""
 # Gemini caps an inline request at about 20 MB and base64 adds a third, so
 # longer clips go up in pieces.
 GEMINI_CHUNK_SECONDS = 4 * 60
+
+LOCAL_WHISPER_MODELS = ('tiny', 'base', 'small')
+LOCAL_WHISPER_DEFAULT_MODEL = 'base'
+WHISPER_CPP_TIMEOUT_SECONDS = 300
+WHISPER_CPP_MAX_MODEL_BYTES = 1024 * 1024 * 1024
+WHISPER_CPP_MODEL_URLS: dict[str, str] = {
+    size: f'https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{size}.bin'
+    for size in LOCAL_WHISPER_MODELS
+}
+_SAFE_LANGUAGE_RE = re.compile(r'^[a-z]{2,3}(?:-[a-z0-9]{2,8})?$')
+_LOCAL_MODEL_LOCK = threading.Lock()
+_LOCAL_MODELS: dict[tuple[str, str], Any] = {}
+_LOCAL_MODEL_LOAD_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+_CPP_DOWNLOAD_LOCKS: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = {}
 
 DEEPGRAM_URL = 'https://api.deepgram.com/v1/listen'
 FISH_ASR_URL = 'https://api.fish.audio/v1/asr'
@@ -82,10 +112,12 @@ class VoiceProvider:
     models: tuple[str, ...]
     key_env: str
     key_url: str
+    needs_key: bool = True
+    default: str = ''
 
     @property
     def default_model(self) -> str:
-        return self.models[0]
+        return self.default or self.models[0]
 
 
 # Order is the "Auto" preference when the user hasn't picked one.
@@ -121,6 +153,13 @@ VOICE_PROVIDERS: dict[str, VoiceProvider] = {
             ('transcribe-2-pro', 'transcribe-stream-2', 'transcribe-1-pro'),
             'FISH_API_KEY', 'https://fish.audio/app/api-keys',
         ),
+        VoiceProvider(
+            'local', 'Local (Whisper)',
+            LOCAL_WHISPER_MODELS,
+            '', '',
+            needs_key=False,
+            default=LOCAL_WHISPER_DEFAULT_MODEL,
+        ),
     )
 }
 
@@ -137,7 +176,7 @@ def server_key(provider: str) -> str:
     """The engine's own key for ``provider`` (environment or settings)."""
 
     spec = VOICE_PROVIDERS.get(provider)
-    if spec is None:
+    if spec is None or not spec.needs_key:
         return ''
     from cognitrix.providers.saved_keys import get_saved_key
 
@@ -210,12 +249,15 @@ def split_wav(audio: bytes, info: WavInfo, seconds: int) -> list[bytes]:
     return [_wav_bytes(pcm[i:i + step], info) for i in range(0, len(pcm), step)] or [audio]
 
 
-def check_audio(audio: bytes) -> WavInfo | None:
+def check_audio(audio: bytes, *, compressed_cap: int = MAX_COMPRESSED_AUDIO_BYTES) -> WavInfo | None:
+    """``compressed_cap``: byte limit for non-WAV audio (meeting files pass ``MAX_AUDIO_BYTES``)."""
     if not audio:
         raise TranscriptionError('The recording was empty.', 400)
     if len(audio) > MAX_AUDIO_BYTES:
         raise TranscriptionError('The recording is too large (25 MB at most).', 413)
     info = parse_wav(audio)
+    if info is None and len(audio) > compressed_cap:
+        raise TranscriptionError(f'The recording is too large ({compressed_cap // (1024 * 1024)} MB at most).', 413)
     # A little slack over the cap for the recorder's own stop latency.
     if info and info.seconds > MAX_AUDIO_SECONDS + 5:
         raise TranscriptionError('Recordings can be 10 minutes at most.', 413)
@@ -224,12 +266,18 @@ def check_audio(audio: bytes) -> WavInfo | None:
 
 # ------------------------------------------------------------------ providers
 
+def _normalize_mime(mime: str | None) -> str:
+    return (mime or '').split(';', 1)[0].strip().lower() or 'audio/wav'
+
+
 def _extension(mime: str) -> str:
-    mime = (mime or '').split(';')[0].strip().lower()
+    mime = (mime or '').split(';', 1)[0].strip().lower()
     return {
         'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/wave': 'wav',
         'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mpeg': 'mp3',
         'audio/mp4': 'm4a', 'audio/m4a': 'm4a', 'audio/x-m4a': 'm4a',
+        'audio/mp3': 'mp3', 'audio/flac': 'flac', 'audio/x-flac': 'flac', 'audio/aac': 'aac',
+        'audio/opus': 'ogg', 'video/webm': 'webm', 'video/mp4': 'm4a',
     }.get(mime, 'wav')
 
 
@@ -410,6 +458,509 @@ async def _fish(audio: bytes, mime: str, model: str, api_key: str, language: str
     return FISH_MARKS.sub(' ', str(data.get('text') or ''))
 
 
+# ----------------------------------------------------------- Local (Whisper)
+
+def local_whisper_models_dir() -> Path:
+    """Directory where local Whisper models are cached."""
+    configured = app_setting('COGNITRIX_WHISPER_MODEL_DIR', '').strip()
+    if configured:
+        return Path(configured).expanduser()
+    from cognitrix.config import settings
+
+    return settings.workdir / 'whisper-models'
+
+
+def _whisper_cpp_configured_raw() -> str:
+    return app_setting('COGNITRIX_WHISPER_CPP_PATH', '').strip()
+
+
+def _whisper_cpp_binary() -> Path | None:
+    raw = _whisper_cpp_configured_raw()
+    if not raw:
+        return None
+    has_sep = os.sep in raw or (bool(os.altsep) and os.altsep in raw) or raw.startswith('~')
+    if has_sep:
+        candidate = Path(raw).expanduser()
+    else:
+        found = shutil.which(raw)
+        candidate = Path(found) if found else None
+    if candidate is None or not candidate.is_file():
+        return None
+    if os.name != 'nt' and not os.access(candidate, os.X_OK):
+        return None
+    return candidate
+
+
+def _faster_whisper_installed() -> bool:
+    if 'faster_whisper' in sys.modules:
+        return sys.modules['faster_whisper'] is not None
+    try:
+        return importlib.util.find_spec('faster_whisper') is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _import_faster_whisper():
+    try:
+        return importlib.import_module('faster_whisper')
+    except ImportError as exc:
+        raise TranscriptionError(
+            "Local Whisper requires the optional 'faster-whisper' package "
+            '(install with `pip install "cognitrix[local-voice]"`), '
+            'or set a whisper.cpp binary path under Settings, Models and keys.',
+            400,
+        ) from exc
+
+
+def _normalize_local_model(model: str | None) -> str:
+    chosen = (model or '').strip().lower() or LOCAL_WHISPER_DEFAULT_MODEL
+    if chosen not in LOCAL_WHISPER_MODELS:
+        raise TranscriptionError(
+            f"Local Whisper supports {', '.join(LOCAL_WHISPER_MODELS)} models (got '{model}').",
+            400,
+        )
+    return chosen
+
+
+def _find_local_ct2_model(size: str, root: Path) -> Path | None:
+    """Locate an already-downloaded CTranslate2 model directory for ``size``."""
+    direct = root / size
+    if (direct / 'model.bin').is_file():
+        return direct
+    repo_dir = root / f'models--Systran--faster-whisper-{size}'
+    snapshots = repo_dir / 'snapshots'
+    if not snapshots.is_dir():
+        return None
+    ref_main = repo_dir / 'refs' / 'main'
+    if ref_main.is_file():
+        try:
+            rev = ref_main.read_text(encoding='utf-8').strip()
+        except OSError:
+            rev = ''
+        if rev and '/' not in rev and '\\' not in rev and '..' not in rev:
+            candidate = snapshots / rev
+            if (candidate / 'model.bin').is_file():
+                return candidate
+    try:
+        children = sorted(snapshots.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return None
+    for child in children:
+        if child.is_dir() and (child / 'model.bin').is_file():
+            return child
+    return None
+
+
+def _whisper_cpp_model_file(size: str, root: Path) -> Path | None:
+    explicit = app_setting('COGNITRIX_WHISPER_CPP_MODEL_PATH', '').strip()
+    if explicit:
+        candidate = Path(explicit).expanduser()
+        return candidate if candidate.is_file() else None
+    candidate = root / f'ggml-{size}.bin'
+    return candidate if candidate.is_file() else None
+
+
+def local_whisper_available() -> bool:
+    """Whether local Whisper can run right now (whisper.cpp configured & executable, or faster-whisper installed)."""
+    if _whisper_cpp_configured_raw():
+        return _whisper_cpp_binary() is not None
+    return _faster_whisper_installed()
+
+
+def local_whisper_model_downloaded(model: str) -> bool:
+    size = (model or '').strip().lower() or LOCAL_WHISPER_DEFAULT_MODEL
+    if size not in LOCAL_WHISPER_MODELS:
+        return False
+    root = local_whisper_models_dir()
+    if _whisper_cpp_configured_raw():
+        return _whisper_cpp_model_file(size, root) is not None
+    return _find_local_ct2_model(size, root) is not None
+
+
+def local_whisper_status(selected_model: str = '') -> dict[str, Any]:
+    """Status snapshot for Settings > Voice input (no network calls, no heavy imports)."""
+    size = (selected_model or '').strip().lower()
+    if size not in LOCAL_WHISPER_MODELS:
+        size = LOCAL_WHISPER_DEFAULT_MODEL
+    cpp_configured = bool(_whisper_cpp_configured_raw())
+    cpp_found = _whisper_cpp_binary() is not None if cpp_configured else False
+    fw_installed = _faster_whisper_installed()
+    if cpp_configured:
+        backend = 'whisper.cpp' if cpp_found else ''
+        available = cpp_found
+    else:
+        backend = 'faster-whisper' if fw_installed else ''
+        available = fw_installed
+    root = local_whisper_models_dir()
+    models_info = {
+        m: {
+            'downloaded': (
+                _whisper_cpp_model_file(m, root) is not None
+                if cpp_configured
+                else _find_local_ct2_model(m, root) is not None
+            )
+        }
+        for m in LOCAL_WHISPER_MODELS
+    }
+    return {
+        'available': available,
+        'backend': backend,
+        'faster_whisper_installed': fw_installed,
+        'whisper_cpp_configured': cpp_configured,
+        'whisper_cpp_found': cpp_found,
+        'models': models_info,
+        'selected_downloaded': models_info[size]['downloaded'],
+    }
+
+
+def provider_ready(provider: str, api_key: str = '') -> bool:
+    """Whether ``provider`` is ready to transcribe right now."""
+    spec = VOICE_PROVIDERS.get(provider)
+    if spec is None:
+        return False
+    if spec.needs_key:
+        return bool(api_key)
+    return local_whisper_available()
+
+
+def clear_local_model_cache() -> None:
+    """Drop cached in-memory local Whisper models."""
+    with _LOCAL_MODEL_LOCK:
+        _LOCAL_MODELS.clear()
+
+
+def _local_model_lock(size: str, root: Path) -> threading.Lock:
+    key = (size, str(root))
+    with _LOCAL_MODEL_LOCK:
+        lock = _LOCAL_MODEL_LOAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _LOCAL_MODEL_LOAD_LOCKS[key] = lock
+        return lock
+
+
+def _is_local_missing_error(exc: BaseException) -> bool:
+    """Return True only when ``exc`` indicates a missing local-cache model entry."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, FileNotFoundError):
+            return True
+        name = type(current).__name__.lower()
+        if 'localentrynotfound' in name:
+            return True
+        text = str(current).lower()
+        if any(
+            marker in text
+            for marker in (
+                'local_files_only',
+                'local cache',
+                'cached snapshot',
+                'cannot find the requested files in the disk cache',
+                'cannot find an appropriate cached snapshot',
+                'outgoing traffic has been disabled',
+            )
+        ):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _load_faster_whisper_model(size: str, root: Path, *, allow_download: bool) -> Any:
+    """Load (and cache) a faster-whisper model, never touching the network once present."""
+    faster_whisper = _import_faster_whisper()
+    cache_key = (size, str(root))
+    with _LOCAL_MODEL_LOCK:
+        cached = _LOCAL_MODELS.get(cache_key)
+    if cached is not None:
+        return cached
+
+    with _local_model_lock(size, root):
+        with _LOCAL_MODEL_LOCK:
+            cached = _LOCAL_MODELS.get(cache_key)
+        if cached is not None:
+            return cached
+
+        local_dir = _find_local_ct2_model(size, root)
+        if local_dir is not None:
+            instance = faster_whisper.WhisperModel(
+                str(local_dir),
+                device='auto',
+                compute_type='int8',
+                local_files_only=True,
+            )
+        else:
+            try:
+                instance = faster_whisper.WhisperModel(
+                    size,
+                    device='auto',
+                    compute_type='int8',
+                    download_root=str(root),
+                    local_files_only=True,
+                )
+            except Exception as exc:
+                if not _is_local_missing_error(exc):
+                    raise
+                if not allow_download:
+                    raise TranscriptionError(
+                        f"Local Whisper model '{size}' is not downloaded yet. "
+                        'Ask an admin to download it under Settings, Voice input.',
+                        400,
+                    ) from exc
+                root.mkdir(parents=True, exist_ok=True)
+                instance = faster_whisper.WhisperModel(
+                    size,
+                    device='auto',
+                    compute_type='int8',
+                    download_root=str(root),
+                    local_files_only=False,
+                )
+        with _LOCAL_MODEL_LOCK:
+            _LOCAL_MODELS[cache_key] = instance
+        return instance
+
+
+def _download_faster_whisper_sync(size: str, root: Path) -> bool:
+    """Ensure ``size`` is downloaded locally. Returns True if already present."""
+    faster_whisper = _import_faster_whisper()
+    cache_key = (size, str(root))
+    with _local_model_lock(size, root):
+        if _find_local_ct2_model(size, root) is not None:
+            return True
+        root.mkdir(parents=True, exist_ok=True)
+        downloader = getattr(faster_whisper, 'download_model', None)
+        if callable(downloader):
+            target = root / size
+            staging_dir = Path(tempfile.mkdtemp(dir=root, prefix=f'.{size}.'))
+            try:
+                downloader(size, output_dir=str(staging_dir))
+                if target.exists():
+                    shutil.rmtree(target)
+                os.replace(staging_dir, target)
+            except BaseException:
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                raise
+            with _LOCAL_MODEL_LOCK:
+                _LOCAL_MODELS.pop(cache_key, None)
+            return False
+    _load_faster_whisper_model(size, root, allow_download=True)
+    return False
+
+
+def _cpp_download_lock(size: str) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    entry = _CPP_DOWNLOAD_LOCKS.get(size)
+    if entry is None or entry[0] is not loop:
+        lock = asyncio.Lock()
+        _CPP_DOWNLOAD_LOCKS[size] = (loop, lock)
+        return lock
+    return entry[1]
+
+
+async def _download_whisper_cpp_model(size: str, root: Path) -> bool:
+    """Ensure ``ggml-{size}.bin`` exists locally. Returns True if already present."""
+    async with _cpp_download_lock(size):
+        if _whisper_cpp_model_file(size, root) is not None:
+            return True
+        explicit = app_setting('COGNITRIX_WHISPER_CPP_MODEL_PATH', '').strip()
+        if explicit:
+            raise TranscriptionError(
+                f"Configured whisper.cpp model file '{explicit}' does not exist.",
+                400,
+            )
+        url = WHISPER_CPP_MODEL_URLS[size]
+        root.mkdir(parents=True, exist_ok=True)
+        target = root / f'ggml-{size}.bin'
+        fd, tmp_name = tempfile.mkstemp(dir=root, prefix=f'.ggml-{size}.', suffix='.tmp')
+        tmp_path = Path(tmp_name)
+        downloaded = 0
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(600, connect=30), follow_redirects=True) as client:
+                async with client.stream('GET', url) as response:
+                    response.raise_for_status()
+                    with os.fdopen(fd, 'wb') as out:
+                        fd = -1
+                        async for chunk in response.aiter_bytes(chunk_size=1024 * 1024):
+                            downloaded += len(chunk)
+                            if downloaded > WHISPER_CPP_MAX_MODEL_BYTES:
+                                raise TranscriptionError('Downloaded Whisper model exceeded size limit.', 502)
+                            await asyncio.to_thread(out.write, chunk)
+            await asyncio.to_thread(os.replace, tmp_path, target)
+        except TranscriptionError:
+            if fd >= 0:
+                os.close(fd)
+            tmp_path.unlink(missing_ok=True)
+            raise
+        except Exception as exc:
+            if fd >= 0:
+                os.close(fd)
+            tmp_path.unlink(missing_ok=True)
+            logger.warning('Could not download whisper.cpp model %s: %s', size, exc)
+            raise TranscriptionError(f"Could not download the '{size}' Whisper model. Check your connection and try again.") from exc
+        return False
+
+
+async def download_local_whisper_model(model: str) -> dict[str, Any]:
+    """Pre-download a local Whisper model (tiny/base/small) off the event loop."""
+    size = _normalize_local_model(model)
+    root = local_whisper_models_dir()
+    if _whisper_cpp_configured_raw():
+        if _whisper_cpp_binary() is None:
+            raise TranscriptionError(
+                'The configured whisper.cpp binary was not found or is not executable. '
+                'Check COGNITRIX_WHISPER_CPP_PATH under Settings, Models and keys.',
+                400,
+            )
+        already = await _download_whisper_cpp_model(size, root)
+        return {'model': size, 'backend': 'whisper.cpp', 'downloaded': True, 'already_present': already}
+    already = await asyncio.to_thread(_download_faster_whisper_sync, size, root)
+    return {'model': size, 'backend': 'faster-whisper', 'downloaded': True, 'already_present': already}
+
+
+def _transcribe_faster_whisper_sync(
+    audio: bytes,
+    mime: str,
+    size: str,
+    language: str | None,
+    hints: str,
+    *,
+    allow_download: bool = False,
+) -> str:
+    root = local_whisper_models_dir()
+    model = _load_faster_whisper_model(size, root, allow_download=allow_download)
+    kwargs: dict[str, Any] = {'vad_filter': True}
+    if language:
+        kwargs['language'] = language
+    if hints:
+        kwargs['initial_prompt'] = f'Names and words that may come up: {hints}.'
+    with tempfile.TemporaryDirectory(prefix='cognitrix-whisper-') as tmpdir:
+        audio_path = Path(tmpdir) / f'recording.{_extension(mime)}'
+        audio_path.write_bytes(audio)
+        segments, _info = model.transcribe(str(audio_path), **kwargs)
+        parts = [str(getattr(seg, 'text', '') or '').strip() for seg in segments]
+    return ' '.join(p for p in parts if p)
+
+
+async def _run_subprocess(cmd: list[str], *, timeout: float) -> tuple[int, bytes, bytes]:
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except BaseException:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        await proc.wait()
+        raise
+    return proc.returncode or 0, stdout, stderr
+
+
+async def _transcribe_whisper_cpp(
+    audio: bytes,
+    info: WavInfo | None,
+    mime: str,
+    size: str,
+    language: str | None,
+    hints: str,
+) -> str:
+    binary = _whisper_cpp_binary()
+    if binary is None:
+        raise TranscriptionError(
+            'The configured whisper.cpp binary was not found or is not executable. '
+            'Check COGNITRIX_WHISPER_CPP_PATH under Settings, Models and keys.',
+            400,
+        )
+    root = local_whisper_models_dir()
+    model_path = _whisper_cpp_model_file(size, root)
+    if model_path is None:
+        explicit = app_setting('COGNITRIX_WHISPER_CPP_MODEL_PATH', '').strip()
+        if explicit:
+            raise TranscriptionError(f"Configured whisper.cpp model file '{explicit}' was not found.", 400)
+        raise TranscriptionError(
+            f"Local whisper.cpp model 'ggml-{size}.bin' is not downloaded yet. "
+            'Download it under Settings, Voice input.',
+            400,
+        )
+    if language and not _SAFE_LANGUAGE_RE.fullmatch(language):
+        language = None
+
+    with tempfile.TemporaryDirectory(prefix='cognitrix-whisper-cpp-') as tmpdir:
+        tmp = Path(tmpdir)
+        wav_path = tmp / 'input.wav'
+        if info is not None:
+            await asyncio.to_thread(wav_path.write_bytes, audio)
+        else:
+            ffmpeg = shutil.which('ffmpeg')
+            if not ffmpeg:
+                raise TranscriptionError(
+                    'Local whisper.cpp requires WAV audio (or install ffmpeg to convert compressed recordings).',
+                    400,
+                )
+            src_path = tmp / f'input.{_extension(mime)}'
+            await asyncio.to_thread(src_path.write_bytes, audio)
+            code, _out, err = await _run_subprocess(
+                [ffmpeg, '-y', '-i', str(src_path), '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', str(wav_path)],
+                timeout=60,
+            )
+            if code != 0 or not wav_path.is_file():
+                detail = err.decode('utf-8', 'replace').strip()[-200:]
+                raise TranscriptionError(f'Could not convert recording for whisper.cpp: {detail or "ffmpeg failed"}')
+
+        out_prefix = tmp / 'transcript'
+        cmd = [
+            str(binary),
+            '-m', str(model_path),
+            '-f', str(wav_path),
+            '-nt',
+            '-otxt',
+            '-of', str(out_prefix),
+        ]
+        if language:
+            cmd += ['-l', language]
+        if hints:
+            cmd += ['--prompt', f'Names and words that may come up: {hints}.']
+        try:
+            code, stdout, stderr = await _run_subprocess(cmd, timeout=WHISPER_CPP_TIMEOUT_SECONDS)
+        except TimeoutError as exc:
+            raise TranscriptionError('Local whisper.cpp timed out while transcribing.', 504) from exc
+        if code != 0:
+            detail = stderr.decode('utf-8', 'replace').strip()[-240:]
+            raise TranscriptionError(f'Local whisper.cpp failed: {detail or f"exit code {code}"}')
+        txt_path = Path(f'{out_prefix}.txt')
+        if txt_path.is_file():
+            return await asyncio.to_thread(txt_path.read_text, 'utf-8', 'replace')
+        return stdout.decode('utf-8', 'replace')
+
+
+async def _local_whisper(
+    audio: bytes,
+    info: WavInfo | None,
+    mime: str,
+    model: str,
+    language: str | None,
+    hints: str = '',
+    *,
+    allow_download: bool = False,
+) -> str:
+    size = _normalize_local_model(model)
+    if _whisper_cpp_configured_raw():
+        return await _transcribe_whisper_cpp(audio, info, mime, size, language, hints)
+    return await asyncio.to_thread(
+        _transcribe_faster_whisper_sync,
+        audio,
+        mime,
+        size,
+        language,
+        hints,
+        allow_download=allow_download,
+    )
+
+
 async def transcribe(
     audio: bytes,
     *,
@@ -419,10 +970,14 @@ async def transcribe(
     api_key: str,
     language: str | None = None,
     hints: list[str] | None = None,
+    compressed_cap: int = MAX_COMPRESSED_AUDIO_BYTES,
+    allow_local_download: bool = False,
 ) -> str:
     """Turn a recording into text with ``provider``. Raises TranscriptionError."""
+    mime = _normalize_mime(mime)
     return ' '.join((await _run(audio, mime=mime, provider=provider, model=model, api_key=api_key,
-                                language=language, hints=hints)).split())
+                                language=language, hints=hints, compressed_cap=compressed_cap,
+                                allow_local_download=allow_local_download)).split())
 
 
 SPEAKER_PROVIDERS = ('google', 'deepgram', 'fish')
@@ -433,6 +988,7 @@ async def transcribe_speakers(audio: bytes, *, mime: str, provider: str, model: 
                               language: str | None = None, hints: list[str] | None = None) -> str:
     """Text with a 'Speaker N:' line per turn. Raises TranscriptionError,
     also for a provider that can't tell speakers apart."""
+    mime = _normalize_mime(mime)
     if provider not in SPEAKER_PROVIDERS:
         label = VOICE_PROVIDERS[provider].label if provider in VOICE_PROVIDERS else provider
         raise TranscriptionError(f"{label} can't tell speakers apart.", 400)
@@ -442,14 +998,17 @@ async def transcribe_speakers(audio: bytes, *, mime: str, provider: str, model: 
 
 
 async def _run(audio: bytes, *, mime: str, provider: str, model: str, api_key: str, language: str | None,
-               hints: list[str] | None, speakers: bool = False) -> str:
+               hints: list[str] | None, speakers: bool = False,
+               compressed_cap: int = MAX_COMPRESSED_AUDIO_BYTES,
+               allow_local_download: bool = False) -> str:
+    mime = _normalize_mime(mime)
     if provider not in VOICE_PROVIDERS:
         raise TranscriptionError(f"Unknown voice provider '{provider}'.", 400)
-    if not api_key:
-        label = VOICE_PROVIDERS[provider].label
-        raise TranscriptionError(f'No {label} API key. Add one under Settings, Voice input.', 400)
-    info = check_audio(audio)
-    model = model or VOICE_PROVIDERS[provider].default_model
+    spec = VOICE_PROVIDERS[provider]
+    if spec.needs_key and not api_key:
+        raise TranscriptionError(f'No {spec.label} API key. Add one under Settings, Voice input.', 400)
+    info = check_audio(audio, compressed_cap=compressed_cap)
+    model = model or spec.default_model
     language = (language or '').strip().lower()[:12] or None
     words = hint_text(hints)
     try:
@@ -461,6 +1020,10 @@ async def _run(audio: bytes, *, mime: str, provider: str, model: str, api_key: s
             text = await _gemini(audio, info, model, api_key, language, words, speakers)
         elif provider == 'fish':
             text = await _fish(audio, mime, model, api_key, language, speakers, hints)
+        elif provider == 'local':
+            text = await _local_whisper(
+                audio, info, mime, model, language, words, allow_download=allow_local_download
+            )
         else:
             text = await _deepgram(audio, mime, model, api_key, language, words, speakers)
     except TranscriptionError:
@@ -473,7 +1036,9 @@ async def _run(audio: bytes, *, mime: str, provider: str, model: str, api_key: s
 
 
 __all__ = [
-    'MAX_AUDIO_BYTES', 'MAX_AUDIO_SECONDS', 'VOICE_PROVIDERS', 'TranscriptionError',
-    'SPEAKER_PROVIDERS', 'VoiceProvider', 'check_audio', 'hint_text', 'parse_wav', 'server_key', 'split_wav',
-    'transcribe', 'transcribe_speakers',
+    'LOCAL_WHISPER_DEFAULT_MODEL', 'LOCAL_WHISPER_MODELS', 'MAX_AUDIO_BYTES', 'MAX_AUDIO_SECONDS',
+    'MAX_COMPRESSED_AUDIO_BYTES', 'SPEAKER_PROVIDERS', 'TranscriptionError', 'VOICE_PROVIDERS', 'VoiceProvider',
+    'check_audio', 'clear_local_model_cache', 'download_local_whisper_model', 'hint_text', 'local_whisper_available',
+    'local_whisper_model_downloaded', 'local_whisper_models_dir', 'local_whisper_status', 'parse_wav',
+    'provider_ready', 'server_key', 'split_wav', 'transcribe', 'transcribe_speakers',
 ]

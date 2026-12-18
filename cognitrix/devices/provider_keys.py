@@ -41,7 +41,9 @@ logger = logging.getLogger('cognitrix.devices')
 
 TABLE = 'shared_provider_keys'
 # The providers of Settings › Models and keys that take a key (the same list
-# as api/routes/providers.py KEY_PROVIDERS, less keyless Ollama).
+# as api/routes/providers.py KEY_PROVIDERS, less keyless Ollama). Not 'vertex':
+# its credential is a service-account key file, a long-lived private key that
+# stays on the device it was added on.
 SHAREABLE = frozenset({'openrouter', 'openai', 'anthropic', 'google', 'bedrock', 'groq', 'cerebras'})
 _lock = asyncio.Lock()
 _file_seen: int | None = None

@@ -16,6 +16,7 @@ import hashlib
 import os
 import re
 import stat
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -189,6 +190,24 @@ class _FileCapability(_Capability):
             _bounded_size(max_bytes),
         )
 
+    def iter_chunks(
+        self,
+        *,
+        max_bytes: int,
+        chunk_size: int = 64 * 1024,
+    ) -> Iterator[bytes]:
+        limit = _bounded_size(max_bytes)
+        step = _bounded_size(chunk_size)
+        if step <= 0:
+            raise ValueError('chunk_size must be a positive integer')
+        iter_fn = getattr(self._backend, 'iter_bounded', None)
+        if callable(iter_fn):
+            yield from iter_fn(self._open_handle(), limit, step)
+            return
+        data = self.read_bytes(max_bytes=limit)
+        if data:
+            yield data
+
     def write_bytes(self, data: bytes, *, max_bytes: int) -> None:
         limit = _bounded_size(max_bytes)
         try:
@@ -199,6 +218,42 @@ class _FileCapability(_Capability):
             raise CapabilityError()
         self._backend.write_bounded(self._open_handle(), payload, limit)
         self.flush()
+
+    def write_chunks(
+        self,
+        chunks: Iterable[bytes | bytearray | memoryview],
+        *,
+        max_bytes: int,
+    ) -> int:
+        limit = _bounded_size(max_bytes)
+        handle = self._open_handle()
+        written = 0
+        for raw in chunks:
+            if isinstance(raw, memoryview):
+                view = raw.cast('B')
+                length = len(view)
+                if length == 0:
+                    continue
+                written += length
+                if written > limit:
+                    raise CapabilityError()
+                for offset in range(0, length, 64 * 1024):
+                    piece = view[offset : offset + 64 * 1024].tobytes()
+                    self._backend.write_bounded(handle, piece, len(piece))
+                continue
+            try:
+                payload = bytes(raw)
+            except (TypeError, ValueError) as exc:
+                raise TypeError('chunk must be bytes-like') from exc
+            length = len(payload)
+            if length == 0:
+                continue
+            written += length
+            if written > limit:
+                raise CapabilityError()
+            self._backend.write_bounded(handle, payload, length)
+        self.flush()
+        return written
 
     def flush(self) -> None:
         self._backend.flush(self._open_handle())
@@ -510,6 +565,20 @@ class _WindowsBackend:
 
     def read_bounded(self, handle: int, max_bytes: int) -> bytes:
         return self._api.read_bounded(handle, max_bytes)
+
+    def iter_bounded(
+        self,
+        handle: int,
+        max_bytes: int,
+        chunk_size: int = 64 * 1024,
+    ) -> Iterator[bytes]:
+        iter_fn = getattr(self._api, 'iter_bounded', None)
+        if callable(iter_fn):
+            yield from iter_fn(handle, max_bytes, chunk_size)
+            return
+        data = self.read_bounded(handle, max_bytes)
+        if data:
+            yield data
 
     def write_bounded(self, handle: int, data: bytes, max_bytes: int) -> None:
         if len(data) > max_bytes:
@@ -827,10 +896,19 @@ class _WindowsApi:
         )
 
     def read_bounded(self, handle: int, max_bytes: int) -> bytes:
-        chunks: list[bytes] = []
+        chunks = list(self.iter_bounded(handle, max_bytes))
+        return b''.join(chunks)
+
+    def iter_bounded(
+        self,
+        handle: int,
+        max_bytes: int,
+        chunk_size: int = 64 * 1024,
+    ) -> Iterator[bytes]:
         remaining = max_bytes + 1
+        total = 0
         while remaining:
-            requested = min(64 * 1024, remaining)
+            requested = min(chunk_size, remaining)
             buffer = ctypes.create_string_buffer(requested)
             received = wintypes.DWORD()
             if not self._kernel32.ReadFile(
@@ -844,12 +922,11 @@ class _WindowsApi:
             count = int(received.value)
             if count == 0:
                 break
-            chunks.append(buffer.raw[:count])
+            total += count
+            if total > max_bytes:
+                raise CapabilityError()
             remaining -= count
-        data = b''.join(chunks)
-        if len(data) > max_bytes:
-            raise CapabilityError()
-        return data
+            yield buffer.raw[:count]
 
     def write_all(self, handle: int, data: bytes) -> None:
         offset = 0
@@ -1032,21 +1109,29 @@ class _PosixApi:
         self._translate(operation, leaf, dir_fd=parent_handle)
 
     def read_bounded(self, handle: int, max_bytes: int) -> bytes:
-        chunks: list[bytes] = []
+        chunks = list(self.iter_bounded(handle, max_bytes))
+        return b''.join(chunks)
+
+    def iter_bounded(
+        self,
+        handle: int,
+        max_bytes: int,
+        chunk_size: int = 64 * 1024,
+    ) -> Iterator[bytes]:
         remaining = max_bytes + 1
+        total = 0
         try:
             while remaining:
-                chunk = os.read(handle, min(64 * 1024, remaining))
+                chunk = os.read(handle, min(chunk_size, remaining))
                 if not chunk:
                     break
-                chunks.append(chunk)
+                total += len(chunk)
+                if total > max_bytes:
+                    raise CapabilityError()
                 remaining -= len(chunk)
+                yield chunk
         except OSError as exc:
             raise CapabilityError() from exc
-        data = b''.join(chunks)
-        if len(data) > max_bytes:
-            raise CapabilityError()
-        return data
 
     def write_bounded(self, handle: int, data: bytes, max_bytes: int) -> None:
         if len(data) > max_bytes:
@@ -1477,6 +1562,20 @@ class _PosixBackend:
 
     def read_bounded(self, handle: int, max_bytes: int) -> bytes:
         return self._api.read_bounded(handle, max_bytes)
+
+    def iter_bounded(
+        self,
+        handle: int,
+        max_bytes: int,
+        chunk_size: int = 64 * 1024,
+    ) -> Iterator[bytes]:
+        iter_fn = getattr(self._api, 'iter_bounded', None)
+        if callable(iter_fn):
+            yield from iter_fn(handle, max_bytes, chunk_size)
+            return
+        data = self.read_bounded(handle, max_bytes)
+        if data:
+            yield data
 
     def write_bounded(self, handle: int, data: bytes, max_bytes: int) -> None:
         if len(data) > max_bytes:

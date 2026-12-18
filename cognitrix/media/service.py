@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import struct
+import threading
 import time
 import uuid
 import weakref
@@ -16,10 +17,9 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, UnidentifiedImageError
-
 from cognitrix import artifacts as artifact_store
 from cognitrix.artifacts import Artifact, ref, variant_path
+from cognitrix.common.lazy import lazy_module
 from cognitrix.media.processing import (
     _ACCEPTED_FORMATS,
     _ProcessedImage,
@@ -65,12 +65,32 @@ class CommittedArtifactCleanupError(asyncio.CancelledError):
         self.cleanup_error = cleanup_error
 
 
-Image.init()
-_PILLOW_ACCEPTORS = tuple(
-    (image_format.upper(), plugin[1])
-    for image_format, plugin in Image.OPEN.items()
-    if plugin[1] is not None
-)
+# Pillow is imported the first time an image is handled, not at start.
+_pil = lazy_module('PIL')
+Image = lazy_module('PIL.Image')
+
+
+# Worked out once. Images are read in worker threads (run_media_cpu), and
+# Pillow's plugin registry must not be read while another thread is filling it,
+# so the first reader holds a lock (lru_cache doesn't while it computes).
+_acceptors: tuple[tuple[str, Any], ...] | None = None
+_acceptors_lock = threading.Lock()
+
+
+def _pillow_acceptors() -> tuple[tuple[str, Any], ...]:
+    global _acceptors
+    acceptors = _acceptors
+    if acceptors is not None:
+        return acceptors
+    with _acceptors_lock:
+        if _acceptors is None:
+            Image.init()
+            _acceptors = tuple(
+                (image_format.upper(), plugin[1])
+                for image_format, plugin in list(Image.OPEN.items())
+                if plugin[1] is not None
+            )
+        return _acceptors
 
 
 def _shared_lock(cache: weakref.WeakValueDictionary, key: str) -> asyncio.Lock:
@@ -149,8 +169,8 @@ async def _read_path(path: Path) -> bytes:
     return await asyncio.to_thread(path.read_bytes)
 
 
-def _raster_signature_kind(data: bytes) -> str | None:
-    """Return supported/unsupported for recognizable raster containers."""
+def _raster_prefix_kind(data: bytes) -> str | None:
+    """Fast magic-byte and Pillow prefix-acceptor check on leading header bytes."""
     if (
         data.startswith(b'\x89PNG\r\n\x1a\n')
         or data.startswith(b'\xff\xd8\xff')
@@ -173,22 +193,25 @@ def _raster_signature_kind(data: bytes) -> str | None:
         return 'unsupported'
 
     prefix = data[:16]
-    for image_format, accept in _PILLOW_ACCEPTORS:
+    for image_format, accept in _pillow_acceptors():
         try:
             accepted = accept(prefix)
         except (IndexError, OSError, SyntaxError, TypeError, ValueError, struct.error):
             continue
         if accepted and not isinstance(accepted, (str, bytes)):
             return 'supported' if image_format in _ACCEPTED_FORMATS else 'unsupported'
+    return None
 
-    # Some Pillow plugins have no prefix acceptor. Image.open only parses their
-    # bounded in-memory header here; pixel decoding remains in _process_image.
+
+def _pillow_open_signature(stream: Any) -> str | None:
+    """Parse image container headers from a seekable stream without full decoding."""
     try:
-        with Image.open(io.BytesIO(data)) as image:
+        stream.seek(0)
+        with Image.open(stream) as image:
             image_format = (image.format or '').upper()
     except (
         Image.DecompressionBombError,
-        UnidentifiedImageError,
+        _pil.UnidentifiedImageError,
         OSError,
         SyntaxError,
         ValueError,
@@ -199,13 +222,23 @@ def _raster_signature_kind(data: bytes) -> str | None:
     return None
 
 
+def _raster_signature_kind(data: bytes) -> str | None:
+    """Return supported/unsupported for recognizable raster containers."""
+    kind = _raster_prefix_kind(data[:16])
+    if kind is not None:
+        return kind
+    # Some Pillow plugins have no prefix acceptor. Image.open only parses their
+    # header here; pixel decoding remains in _process_image.
+    return _pillow_open_signature(io.BytesIO(data))
+
+
 def _process_staged_snapshot(
     staged: StagedAttachment,
     data: bytes,
     *,
     allow_unrecognized: bool,
 ) -> tuple[int, _ProcessedImage | None]:
-    if len(data) > MAX_IMAGE_BYTES:
+    if len(data) > MAX_IMAGE_BYTES and not allow_unrecognized:
         raise MediaValidationError('Source image exceeds the 10 MiB limit')
     if len(data) != staged.size_bytes:
         raise MediaValidationError('Staged attachment size changed')
@@ -214,6 +247,8 @@ def _process_staged_snapshot(
         if allow_unrecognized:
             return len(data), None
         raise MediaValidationError('Attachment is not a valid image')
+    if len(data) > MAX_IMAGE_BYTES:
+        raise MediaValidationError('Source image exceeds the 10 MiB limit')
     if signature == 'unsupported':
         raise MediaValidationError('Unsupported image format')
     return len(data), _process_image(data)
@@ -224,8 +259,21 @@ def _read_and_process_staged(
     *,
     allow_unrecognized: bool = False,
 ) -> tuple[int, _ProcessedImage | None]:
-    """Read one bounded upload snapshot and decode that exact snapshot."""
+    """Sniff raster headers before reading >10 MiB into RAM; decode one bounded snapshot."""
     with staged.path.open('rb') as stream:
+        actual_size = os.fstat(stream.fileno()).st_size
+        if actual_size > MAX_IMAGE_BYTES:
+            if not allow_unrecognized:
+                raise MediaValidationError('Source image exceeds the 10 MiB limit')
+            if actual_size != staged.size_bytes:
+                raise MediaValidationError('Staged attachment size changed')
+            header = stream.read(16)
+            signature = _raster_prefix_kind(header)
+            if signature is None:
+                signature = _pillow_open_signature(stream)
+            if signature is None:
+                return actual_size, None
+            raise MediaValidationError('Source image exceeds the 10 MiB limit')
         data = stream.read(MAX_IMAGE_BYTES + 1)
     return _process_staged_snapshot(
         staged,
@@ -382,7 +430,12 @@ class MediaAssetService:
         staged: StagedAttachment,
         ownership: MediaOwnership,
     ) -> ArtifactRef:
-        result = await self.ingest_staged_image_if_recognized(staged, ownership)
+        result = await self._ingest_staged(
+            staged,
+            ownership,
+            snapshot=None,
+            allow_unrecognized=False,
+        )
         if result is None:
             raise MediaValidationError('Attachment is not a valid image')
         return result
@@ -395,6 +448,21 @@ class MediaAssetService:
         snapshot: bytes | None = None,
     ) -> ArtifactRef | None:
         """Ingest a recognized raster; return ``None`` only for other bytes."""
+        return await self._ingest_staged(
+            staged,
+            ownership,
+            snapshot=snapshot,
+            allow_unrecognized=True,
+        )
+
+    async def _ingest_staged(
+        self,
+        staged: StagedAttachment,
+        ownership: MediaOwnership,
+        *,
+        snapshot: bytes | None,
+        allow_unrecognized: bool,
+    ) -> ArtifactRef | None:
         started = time.perf_counter()
         status = 'failure'
         input_bytes = 0
@@ -407,14 +475,14 @@ class MediaAssetService:
                     input_bytes, processed = await run_media_cpu(
                         _read_and_process_staged,
                         staged,
-                        allow_unrecognized=True,
+                        allow_unrecognized=allow_unrecognized,
                     )
                 else:
                     input_bytes, processed = await run_media_cpu(
                         _process_staged_snapshot,
                         staged,
                         snapshot,
-                        allow_unrecognized=True,
+                        allow_unrecognized=allow_unrecognized,
                     )
                 if processed is None:
                     status = 'unrecognized'

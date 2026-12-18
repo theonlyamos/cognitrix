@@ -185,7 +185,7 @@ describe('Home image editing transport', () => {
     localStorage.setItem('chatSession:agent-1', 'conversation-1');
     harness.conversations = [{ id: 'conversation-1', title: 'Current', message_count: 2 }];
     renderHome();
-    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/conversation-1/chat'));
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/conversation-1/chat', { params: { limit: 50 } }));
     const first = new File(['first'], 'first.png', { type: 'image/png' });
     const second = new File(['second'], 'notes.txt', { type: 'text/plain' });
     fireEvent.change(fileInput(), { target: { files: [first, second] } });
@@ -208,11 +208,11 @@ describe('Home image editing transport', () => {
   it.each([
     ['oversized', [new File([new Uint8Array((10 * 1024 * 1024) + 1)], 'huge.png', { type: 'image/png' })], /larger than 10 MB/],
     ['count', Array.from({ length: 21 }, (_, index) => new File(['x'], `${index}.png`, { type: 'image/png' })), /20 files/],
-    ['total', [
-      new File([new Uint8Array(9 * 1024 * 1024)], 'one.png', { type: 'image/png' }),
-      new File([new Uint8Array(9 * 1024 * 1024)], 'two.png', { type: 'image/png' }),
-      new File([new Uint8Array(9 * 1024 * 1024)], 'three.png', { type: 'image/png' }),
-    ], /25 MB total/],
+    ['total', Array.from({ length: 11 }, (_, index) => {
+      const file = new File(['x'], `part-${index}.png`, { type: 'image/png' });
+      Object.defineProperty(file, 'size', { value: 10 * 1024 * 1024 });
+      return file;
+    }), /100 MB total/],
   ])('blocks %s validation failures before the chat API call', async (_name, files, error) => {
     renderHome();
     fireEvent.change(fileInput(), { target: { files } });
@@ -295,7 +295,7 @@ describe('Home image editing transport', () => {
     ];
     localStorage.setItem('chatSession:agent-1', 'conversation-1');
     const view = renderHome();
-    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/conversation-1/chat'));
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/conversation-1/chat', { params: { limit: 50 } }));
 
     const file = new File(['preview'], 'pending.png', { type: 'image/png' });
     fireEvent.change(fileInput(), { target: { files: [file] } });

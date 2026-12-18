@@ -46,10 +46,17 @@ import hashlib
 import json
 import sqlite3
 import time
+import uuid
 from collections.abc import Iterable
 from contextlib import closing
+from datetime import datetime
 from typing import Any
 
+from cognitrix.db.sqlite_tuning import (
+    SQLITE_CONNECT_TIMEOUT_SECONDS,
+    apply_sqlite_pragmas,
+    retry_sqlite_locked_sync,
+)
 from cognitrix.devices import fresh_join, sealed
 from cognitrix.devices.tables import (
     AGENT_REF_COLUMNS,
@@ -88,6 +95,8 @@ SCHEMA = (
     'tbl TEXT NOT NULL, row_id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (origin, seq))',
     'CREATE INDEX IF NOT EXISTS synclog_row ON synclog (tbl, row_id)',
     'CREATE TABLE IF NOT EXISTS syncseen (origin TEXT PRIMARY KEY, seq INTEGER NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS syncpeer (peer TEXT NOT NULL, origin TEXT NOT NULL, seq INTEGER NOT NULL, '
+    'PRIMARY KEY (peer, origin))',
     'CREATE TABLE IF NOT EXISTS syncneeds (tbl TEXT NOT NULL, row_id TEXT NOT NULL, col TEXT NOT NULL, '
     'PRIMARY KEY (tbl, row_id, col))',
     'CREATE TABLE IF NOT EXISTS syncalias (tbl TEXT NOT NULL, old_id TEXT NOT NULL, new_id TEXT NOT NULL, '
@@ -196,9 +205,9 @@ class Engine:
     # -- plumbing ----------------------------------------------------------
 
     def _conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=30, isolation_level=None)
+        conn = sqlite3.connect(self.db_path, timeout=SQLITE_CONNECT_TIMEOUT_SECONDS, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        conn.execute('PRAGMA busy_timeout=30000')
+        apply_sqlite_pragmas(conn)
         return conn
 
     def _tables(self, conn) -> set[str]:
@@ -556,8 +565,8 @@ class Engine:
             if pause_tasks:
                 self._pause_departed_tasks(conn, group_id)
             tables = self._tables(conn)
-            for table in ('syncdirty', 'syncstate', 'synclog', 'syncseen', 'syncneeds', 'syncalias', DEVICES_TABLE,
-                          *GROUP_ONLY_TABLES):
+            for table in ('syncdirty', 'syncstate', 'synclog', 'syncseen', 'syncpeer', 'syncneeds', 'syncalias',
+                          DEVICES_TABLE, *GROUP_ONLY_TABLES):
                 if table in tables:
                     conn.execute(f'DELETE FROM {_q(table)}')
             # The sequence counter and clock carry on: a device that rejoins
@@ -630,8 +639,105 @@ class Engine:
         this install has one person), and not one kept on this device."""
         return self._syncs(rule, row, single)
 
-    def _outgoing(self, conn, rule: Rule, column: str, row: sqlite3.Row) -> Any:
+    def _session_chat_value(self, conn, session_id: str, raw_value: Any) -> Any:
+        """Materialize a chat's entries from ``session_messages`` when
+        ``sessions.chat`` is empty (a chat saved while sync was off), and strip
+        redundant ``outcome.text`` / large inline base64 screenshots before sync."""
+        from cognitrix.sessions.blobs import compact_chat_for_storage
+
+        items = parse_list(raw_value)
+        if items:
+            compacted = compact_chat_for_storage(items)
+            return json.dumps(compacted, ensure_ascii=False) if compacted != items else raw_value
+        if 'session_messages' not in self._tables(conn):
+            return raw_value
+        rows = conn.execute(
+            'SELECT payload FROM session_messages WHERE session_id=? ORDER BY seq ASC',
+            (session_id,),
+        ).fetchall()
+        if not rows:
+            return raw_value
+        loaded: list[Any] = []
+        for row in rows:
+            raw = row[0]
+            if isinstance(raw, str):
+                try:
+                    loaded.append(json.loads(raw))
+                except ValueError:
+                    continue
+            elif isinstance(raw, dict):
+                loaded.append(raw)
+        if not loaded:
+            return raw_value
+        return json.dumps(compact_chat_for_storage(loaded), ensure_ascii=False)
+
+    def _sync_session_messages(self, conn, session_id: str, items: list[Any]) -> None:
+        """Keep local append-only ``session_messages`` aligned with an incoming
+        synced ``sessions.chat`` list inside the same SQLite transaction."""
+        if 'session_messages' not in self._tables(conn):
+            return
+        from cognitrix.sessions.blobs import compact_chat_for_storage
+        from cognitrix.sessions.messages import equivalent_entry_digests, is_user_turn_entry
+
+        raw_items = list(items or [])
+        items = compact_chat_for_storage(raw_items)
+        digests = [ihash(item) for item in items]
+        accepted = [
+            equivalent_entry_digests(raw_item, item, digest_fn=ihash)
+            for raw_item, item in zip(raw_items, items, strict=True)
+        ]
+        existing = conn.execute(
+            'SELECT seq, digest FROM session_messages WHERE session_id=? ORDER BY seq ASC',
+            (session_id,),
+        ).fetchall()
+        common = 0
+        for idx, row in enumerate(existing):
+            if int(row['seq']) != idx or idx >= len(digests) or str(row['digest'] or '').split(':', 1)[0] not in accepted[idx]:
+                break
+            common = idx + 1
+        if common == len(existing) == len(items):
+            return
+        if not items:
+            conn.execute('DELETE FROM session_messages WHERE session_id=?', (session_id,))
+            return
+        if common < len(existing):
+            if common == 0:
+                conn.execute('DELETE FROM session_messages WHERE session_id=?', (session_id,))
+            else:
+                conn.execute('DELETE FROM session_messages WHERE session_id=? AND seq >= ?', (session_id, common))
+                conn.execute(
+                    'UPDATE session_messages SET digest=? WHERE session_id=? AND seq=0',
+                    (f'{digests[0]}:{uuid.uuid4().hex[:8]}', session_id),
+                )
+        if common < len(items):
+            now = datetime.now().isoformat()
+            cols = set(self.columns(conn, 'session_messages'))
+            for seq in range(common, len(items)):
+                item = items[seq]
+                payload = item if isinstance(item, dict) else {'value': item}
+                record: dict[str, Any] = {
+                    'id': str(uuid.uuid4()),
+                    'session_id': session_id,
+                    'seq': seq,
+                    'role': str(payload.get('role') or ''),
+                    'entry_type': str(payload.get('type') or ''),
+                    'is_user_turn': 1 if is_user_turn_entry(payload) else 0,
+                    'payload': json.dumps(payload, ensure_ascii=False, default=str),
+                    'digest': digests[seq],
+                    'created_at': now,
+                    'updated_at': now,
+                }
+                row_cols = [c for c in record if c in cols]
+                marks = ', '.join('?' for _ in row_cols)
+                conn.execute(
+                    f'INSERT INTO session_messages ({", ".join(_q(c) for c in row_cols)}) VALUES ({marks})',
+                    [record[c] for c in row_cols],
+                )
+
+    def _outgoing(self, conn, rule: Rule, column: str, row: sqlite3.Row, *, materialize_chat: bool = True) -> Any:
         value = row[column]
+        if materialize_chat and rule.table == 'sessions' and column == 'chat':
+            value = self._session_chat_value(conn, str(row['id']), value)
         if rule.table == 'tasks' and column == 'deleted_at' and not value:
             # The local active run can still be opened and cancelled while
             # its durable head already carries the group's admission tombstone.
@@ -675,20 +781,56 @@ class Engine:
                       json.dumps(entry['b'], separators=(',', ':'), ensure_ascii=False)))
         self._prune(conn, entry)
 
+    @staticmethod
+    def _strippable_columns(rule: Rule | None, old: dict[str, Any], replaced: set[str]) -> set[str]:
+        """Columns in an older ``synclog`` body safely superseded by ``replaced``."""
+        old_cols = set(old)
+        strippable = old_cols & replaced
+        if not strippable:
+            return set()
+        if old_cols <= replaced:
+            return old_cols
+        if rule is not None:
+            for group in rule.atomic:
+                if (old_cols & group) - replaced:
+                    strippable -= group
+            if rule.match:
+                strippable -= set(rule.match)
+            if rule.match_key is not None:
+                strippable -= {'system_prompt', 'name', 'description'}
+            if rule.skip_if:
+                strippable -= set(rule.skip_if)
+            if rule.device_defaults:
+                keep = {'created_at', 'title', 'task_id'}
+                if rule.owner:
+                    keep.add(rule.owner)
+                strippable -= keep
+            if rule.table == 'task_triggers' and {'source_id', 'cursor'} & (old_cols - strippable):
+                strippable.discard('kind')
+        return strippable
+
     def _prune(self, conn, entry: dict[str, Any]) -> None:
-        """Drop older entries for the same row that this one fully replaces."""
+        """Drop older entries (or superseded columns inside them) for the same row."""
         body = entry['b']
         whole = 'del' in body
-        rule = RULES.get(entry['t'])
+        table = entry['t']
+        rule = RULES.get(table)
         lists = rule.lists if rule else frozenset()
-        # A whole list value replaces older entries only when it is a
-        # replacement (cleared, rewound): a repair merges, so they still count.
-        replaced = {c for c, f in body.items()
-                    if isinstance(f, dict) and 'v' in f and (c not in lists or f.get('rs'))}
-        if not whole and not replaced:
+        # Scalar columns with 'v' replace older scalar values by HLC.
+        # List columns replace older values/appends only when 'rs' (replacement
+        # stamp) is present and covers the older entry's HLC.
+        scalar_replaced = {
+            c for c, f in body.items()
+            if c not in lists and isinstance(f, dict) and 'v' in f
+        }
+        list_replaced = {
+            c: str(f['rs']) for c, f in body.items()
+            if c in lists and isinstance(f, dict) and 'v' in f and f.get('rs')
+        }
+        if not whole and not scalar_replaced and not list_replaced:
             return
         rows = conn.execute('SELECT origin, seq, hlc, body FROM synclog WHERE tbl=? AND row_id=? AND hlc < ?',
-                            (entry['t'], entry['r'], entry['h'])).fetchall()
+                            (table, entry['r'], entry['h'])).fetchall()
         for row in rows:
             if (row[0], row[1]) == (entry['o'], entry['s']):
                 continue
@@ -696,8 +838,567 @@ class Engine:
                 old = json.loads(row[3])
             except ValueError:
                 old = {}
-            if whole or (old and 'del' not in old and set(old) <= replaced):
+            if whole:
                 conn.execute('DELETE FROM synclog WHERE origin=? AND seq=?', (row[0], row[1]))
+                continue
+            if not old or 'del' in old:
+                continue
+            old_hlc = str(row[2] or '')
+            replaced = set(scalar_replaced) | {c for c, rs in list_replaced.items() if rs >= old_hlc}
+            if not replaced:
+                continue
+            if set(old) <= replaced:
+                conn.execute('DELETE FROM synclog WHERE origin=? AND seq=?', (row[0], row[1]))
+                continue
+            if table == DEVICES_TABLE:
+                continue
+            strippable = self._strippable_columns(rule, old, replaced)
+            if not strippable:
+                continue
+            trimmed = {k: v for k, v in old.items() if k not in strippable}
+            if not trimmed:
+                conn.execute('DELETE FROM synclog WHERE origin=? AND seq=?', (row[0], row[1]))
+            else:
+                # Write-side in-place stripping immediately reclaims meaningful payload
+                # bloat (e.g. superseded chat snapshots) without churning tiny entries;
+                # periodic compact() cleans up any remaining small superseded columns.
+                dropped_size = sum(
+                    len(json.dumps(old[k], separators=(',', ':'), ensure_ascii=False))
+                    for k in strippable
+                )
+                if dropped_size < 512:
+                    continue
+                conn.execute(
+                    'UPDATE synclog SET body=? WHERE origin=? AND seq=?',
+                    (json.dumps(trimmed, separators=(',', ':'), ensure_ascii=False), row[0], row[1]),
+                )
+
+    def record_peer_vector(self, peer: str, vector: dict[str, int]) -> None:
+        """Persist the monotonic sequence watermarks a peer has acknowledged."""
+        peer_id = str(peer or '').strip()
+        if not peer_id or peer_id == self.me or not isinstance(vector, dict) or not vector:
+            return
+        pairs = [
+            (peer_id, str(origin), int(seq))
+            for origin, seq in vector.items()
+            if isinstance(origin, str) and origin and isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0
+        ]
+        if not pairs:
+            return
+
+        def _write() -> None:
+            conn = self._conn()
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                conn.execute(
+                    'CREATE TABLE IF NOT EXISTS syncpeer '
+                    '(peer TEXT NOT NULL, origin TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (peer, origin))'
+                )
+                conn.executemany(
+                    'INSERT INTO syncpeer (peer, origin, seq) VALUES (?, ?, ?) '
+                    'ON CONFLICT (peer, origin) DO UPDATE SET seq = MAX(syncpeer.seq, excluded.seq)',
+                    pairs,
+                )
+                conn.execute('COMMIT')
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+            finally:
+                conn.close()
+
+        retry_sqlite_locked_sync(_write)
+
+    def _peer_floors(self, conn) -> dict[str, int]:
+        """Per-origin sequence watermark acknowledged by this node and every active peer."""
+        local_seen = {str(r[0]): int(r[1]) for r in conn.execute('SELECT origin, seq FROM syncseen')}
+        tables = self._tables(conn)
+        active_peers: list[str] = []
+        if DEVICES_TABLE in tables:
+            active_peers = [
+                str(r[0]) for r in conn.execute(
+                    f"SELECT id FROM {_q(DEVICES_TABLE)} WHERE id != ? AND COALESCE(removed_at, '') = ''",
+                    (self.me,),
+                )
+            ]
+        if not active_peers:
+            return local_seen
+        peer_vecs: dict[str, dict[str, int]] = {}
+        if 'syncpeer' in tables:
+            for peer_id, origin, seq in conn.execute('SELECT peer, origin, seq FROM syncpeer'):
+                peer_vecs.setdefault(str(peer_id), {})[str(origin)] = int(seq)
+        origins = {str(r[0]) for r in conn.execute('SELECT DISTINCT origin FROM synclog')} | set(local_seen)
+        floors: dict[str, int] = {}
+        for origin in origins:
+            floors[origin] = min(
+                local_seen.get(origin, 0),
+                *(peer_vecs.get(peer_id, {}).get(origin, 0) for peer_id in active_peers),
+            )
+        return floors
+
+    @staticmethod
+    def _plan_pass1(
+        rule: Rule | None,
+        parsed: list[list[Any]],
+    ) -> tuple[list[tuple[str, int]], list[tuple[str, int, dict[str, Any]]], list[list[Any]]]:
+        """Compute Pass 1 superseded-column deletes/updates in memory."""
+        lists = rule.lists if rule else frozenset()
+        del_hlc: str | None = None
+        scalar_max: dict[str, str] = {}
+        list_rs_max: dict[str, tuple[str, str]] = {}
+        deletes: list[tuple[str, int]] = []
+        updates: list[tuple[str, int, dict[str, Any]]] = []
+        surviving: list[list[Any]] = []
+        for item in reversed(parsed):
+            origin, seq, hlc, body = item[0], item[1], item[2], item[3]
+            if del_hlc is not None and hlc < del_hlc:
+                deletes.append((origin, seq))
+                continue
+            if 'del' in body:
+                if del_hlc is None or hlc > del_hlc:
+                    del_hlc = hlc
+                surviving.append([origin, seq, hlc, body])
+                continue
+            replaced = {c for c, max_h in scalar_max.items() if max_h > hlc}
+            for c, (max_h, max_rs) in list_rs_max.items():
+                if max_h > hlc and max_rs >= hlc:
+                    replaced.add(c)
+            if replaced and body:
+                strippable = Engine._strippable_columns(rule, body, replaced)
+                if strippable:
+                    trimmed = {k: v for k, v in body.items() if k not in strippable}
+                    if not trimmed:
+                        deletes.append((origin, seq))
+                        continue
+                    updates.append((origin, seq, trimmed))
+                    body = trimmed
+            for c, f in body.items():
+                if not isinstance(f, dict) or 'v' not in f:
+                    continue
+                if c in lists:
+                    rs = str(f.get('rs') or '')
+                    if rs:
+                        prev_pair = list_rs_max.get(c)
+                        if prev_pair is None or (hlc, rs) > prev_pair:
+                            list_rs_max[c] = (hlc, rs)
+                else:
+                    prev_h = scalar_max.get(c, '')
+                    if hlc > prev_h:
+                        scalar_max[c] = hlc
+            surviving.append([origin, seq, hlc, body])
+        surviving.reverse()
+        return deletes, updates, surviving
+
+    def _meta_json(self, conn, key: str, default: Any) -> Any:
+        raw = self._meta(conn, key)
+        if not raw:
+            return default
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return default
+
+    def _load_group_entries(self, conn, tbl: str, row_id: str) -> list[list[Any]]:
+        rows = conn.execute(
+            'SELECT origin, seq, hlc, body FROM synclog WHERE tbl=? AND row_id=? '
+            'ORDER BY hlc ASC, origin ASC, seq ASC',
+            (tbl, row_id),
+        ).fetchall()
+        parsed: list[list[Any]] = []
+        for r in rows:
+            try:
+                b = json.loads(r[3])
+            except ValueError:
+                b = {}
+            parsed.append([str(r[0]), int(r[1]), str(r[2] or ''), b])
+        return parsed
+
+    def _apply_compact_batch(
+        self,
+        batch_work: list[tuple[str, str, dict[str, tuple[str, Any]]]],
+    ) -> tuple[int, int, int]:
+        """Apply verified Pass 1 / pre-materialized Pass 2 mutations for one
+        small batch of groups inside a short ``BEGIN IMMEDIATE`` transaction."""
+        def _write() -> tuple[int, int, int]:
+            stripped = 0
+            deleted = 0
+            coalesced = 0
+            conn = self._conn()
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                tables = self._tables(conn)
+                if 'synclog' not in tables:
+                    conn.execute('COMMIT')
+                    return 0, 0, 0
+                floors = self._peer_floors(conn)
+                for tbl, row_id, precomputed in batch_work:
+                    rule = RULES.get(tbl)
+                    parsed = self._load_group_entries(conn, tbl, row_id)
+                    if len(parsed) < 2:
+                        continue
+                    p1_deletes, p1_updates, surviving = self._plan_pass1(rule, parsed)
+                    for origin, seq in p1_deletes:
+                        conn.execute('DELETE FROM synclog WHERE origin=? AND seq=?', (origin, seq))
+                        deleted += 1
+                    for origin, seq, trimmed in p1_updates:
+                        conn.execute(
+                            'UPDATE synclog SET body=? WHERE origin=? AND seq=?',
+                            (json.dumps(trimmed, separators=(',', ':'), ensure_ascii=False), origin, seq),
+                        )
+                        stripped += 1
+
+                    if (
+                        not precomputed
+                        or rule is None
+                        or not rule.lists
+                        or tbl not in tables
+                        or len(surviving) < 2
+                        or any('del' in item[3] for item in surviving)
+                    ):
+                        continue
+                    if not all(item[1] <= floors.get(item[0], 0) for item in surviving):
+                        continue
+                    if conn.execute('SELECT 1 FROM syncdirty WHERE tbl=? AND row_id=?', (tbl, row_id)).fetchone():
+                        continue
+                    if conn.execute('SELECT 1 FROM syncneeds WHERE tbl=? AND row_id=?', (tbl, row_id)).fetchone():
+                        continue
+                    state = self._state(conn, tbl, row_id)
+                    if state['deleted']:
+                        continue
+                    for col, (expected_hash, current_val) in precomputed.items():
+                        touching = [item for item in surviving if col in item[3]]
+                        if len(touching) < 2:
+                            continue
+                        prev = state['fields'].get(col)
+                        if not prev or prev[0] != expected_hash:
+                            continue
+                        change: dict[str, Any] = {'v': current_val}
+                        if len(prev) > 5 and prev[5]:
+                            change['q'] = prev[5]
+                        if len(prev) > 7 and prev[7]:
+                            change['rs'] = prev[7]
+                        newest = touching[-1]
+                        newest[3] = {**newest[3], col: change}
+                        conn.execute(
+                            'UPDATE synclog SET body=? WHERE origin=? AND seq=?',
+                            (json.dumps(newest[3], separators=(',', ':'), ensure_ascii=False), newest[0], newest[1]),
+                        )
+                        for older in touching[:-1]:
+                            trimmed = {k: v for k, v in older[3].items() if k != col}
+                            if not trimmed:
+                                conn.execute('DELETE FROM synclog WHERE origin=? AND seq=?', (older[0], older[1]))
+                                older[3] = {}
+                                deleted += 1
+                            else:
+                                conn.execute(
+                                    'UPDATE synclog SET body=? WHERE origin=? AND seq=?',
+                                    (json.dumps(trimmed, separators=(',', ':'), ensure_ascii=False), older[0], older[1]),
+                                )
+                                older[3] = trimmed
+                                stripped += 1
+                        coalesced += 1
+                conn.execute('COMMIT')
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+            finally:
+                conn.close()
+            return stripped, deleted, coalesced
+
+        return retry_sqlite_locked_sync(_write)
+
+    @staticmethod
+    def _advance_from_bounds(bounds: list[tuple[int, int]], done_count: int) -> int | None:
+        reached: int | None = None
+        for req_idx, seq in bounds:
+            if req_idx < done_count:
+                reached = seq
+            else:
+                break
+        return reached
+
+    def compact(
+        self,
+        *,
+        max_groups: int = 100,
+        batch_size: int = 10,
+        time_budget_s: float = 2.0,
+        pass2_time_budget_s: float | None = None,
+    ) -> dict[str, int]:
+        """Compact superseded ``synclog`` payloads and coalesce caught-up list chains.
+
+        Candidate discovery and Pass 2 chat materialization run outside any write
+        lock; mutations commit in small batches of ``batch_size`` groups with
+        optimistic re-checks under short ``BEGIN IMMEDIATE`` transactions.
+        Watermarks persisted in ``syncmeta`` skip already-compacted groups until
+        newer entries arrive or peer ack floors advance, and Pass 2 enforces a
+        wall-clock time budget so background compaction never starves writers.
+        """
+        limit = max(1, int(max_groups))
+        chunk_size = max(1, int(batch_size))
+        started = time.monotonic()
+        total_deadline = started + max(0.0, float(time_budget_s))
+        p2_budget = max(0.0, float(time_budget_s if pass2_time_budget_s is None else pass2_time_budget_s))
+        pass2_deadline = started + p2_budget
+
+        # Phase 1: discover candidate groups OUTSIDE any write lock.
+        candidates: list[tuple[str, str]] = []
+        group_index: dict[tuple[str, str], int] = {}
+        has_more_init = False
+        pass1_origin_bounds: dict[str, list[tuple[int, int]]] = {}
+        pass2_origin_bounds: dict[str, list[tuple[int, int]]] = {}
+
+        def _collect_origin_bounds(rows_iter, target_seq: int) -> tuple[list[tuple[int, int]], bool]:
+            req = -1
+            truncated = False
+            bounds: list[tuple[int, int]] = []
+            for seq, tbl, row_id in rows_iter:
+                key = (str(tbl), str(row_id))
+                idx = group_index.get(key)
+                if idx is None:
+                    if len(candidates) >= limit:
+                        truncated = True
+                        break
+                    idx = len(candidates)
+                    group_index[key] = idx
+                    candidates.append(key)
+                if idx > req:
+                    req = idx
+                seq_i = int(seq)
+                if bounds and bounds[-1][0] == req:
+                    bounds[-1] = (req, seq_i)
+                else:
+                    bounds.append((req, seq_i))
+            if not truncated:
+                if bounds and bounds[-1][0] == req:
+                    bounds[-1] = (req, target_seq)
+                else:
+                    bounds.append((req, target_seq))
+            return bounds, truncated
+
+        read_conn = self._conn()
+        try:
+            tables = self._tables(read_conn)
+            if 'synclog' not in tables:
+                return {'stripped': 0, 'deleted': 0, 'coalesced': 0, 'groups_scanned': 0}
+            current_max_vec = {
+                str(r[0]): int(r[1])
+                for r in read_conn.execute('SELECT origin, MAX(seq) FROM synclog GROUP BY origin')
+            }
+            floors = self._peer_floors(read_conn)
+            init_done = self._meta(read_conn, 'compact_init_done') == '1'
+            init_pass2_incomplete = self._meta(read_conn, 'compact_init_pass2_incomplete') == '1'
+            pass1_vec: dict[str, int] = dict(self._meta_json(read_conn, 'compact_pass1_vec', {}) or {})
+            pass2_floors: dict[str, int] = dict(self._meta_json(read_conn, 'compact_pass2_floors', {}) or {})
+
+            if not init_done:
+                cursor = self._meta_json(read_conn, 'compact_init_cursor', None)
+                if isinstance(cursor, list) and len(cursor) == 2:
+                    rows = read_conn.execute(
+                        'SELECT tbl, row_id FROM synclog '
+                        'WHERE tbl != ? AND (tbl > ? OR (tbl = ? AND row_id > ?)) '
+                        'GROUP BY tbl, row_id HAVING COUNT(*) > 1 '
+                        'ORDER BY tbl ASC, row_id ASC LIMIT ?',
+                        (DEVICES_TABLE, str(cursor[0]), str(cursor[0]), str(cursor[1]), limit + 1),
+                    ).fetchall()
+                else:
+                    rows = read_conn.execute(
+                        'SELECT tbl, row_id FROM synclog WHERE tbl != ? '
+                        'GROUP BY tbl, row_id HAVING COUNT(*) > 1 '
+                        'ORDER BY tbl ASC, row_id ASC LIMIT ?',
+                        (DEVICES_TABLE, limit + 1),
+                    ).fetchall()
+                has_more_init = len(rows) > limit
+                candidates = [(str(r[0]), str(r[1])) for r in rows[:limit]]
+            else:
+                for origin, max_seq in sorted(current_max_vec.items()):
+                    prev_seq = int(pass1_vec.get(origin, 0) or 0)
+                    if max_seq <= prev_seq:
+                        continue
+                    bounds, truncated_origin = _collect_origin_bounds(
+                        read_conn.execute(
+                            'SELECT seq, tbl, row_id FROM synclog '
+                            'WHERE origin = ? AND seq > ? AND seq <= ? AND tbl != ? '
+                            'ORDER BY seq ASC',
+                            (origin, prev_seq, max_seq, DEVICES_TABLE),
+                        ),
+                        max_seq,
+                    )
+                    if bounds:
+                        pass1_origin_bounds[origin] = bounds
+                    if truncated_origin:
+                        break
+
+                list_tables = sorted(t for t, r in RULES.items() if r.lists and t in tables)
+                if list_tables:
+                    marks = ', '.join('?' for _ in list_tables)
+                    for origin, cur_floor in sorted(floors.items()):
+                        prev_floor = int(pass2_floors.get(origin, 0) or 0)
+                        if cur_floor <= prev_floor:
+                            continue
+                        bounds, truncated_origin = _collect_origin_bounds(
+                            read_conn.execute(
+                                f'SELECT seq, tbl, row_id FROM synclog '
+                                f'WHERE origin = ? AND seq > ? AND seq <= ? AND tbl IN ({marks}) '
+                                f'ORDER BY seq ASC',
+                                (origin, prev_floor, cur_floor, *list_tables),
+                            ),
+                            cur_floor,
+                        )
+                        if bounds:
+                            pass2_origin_bounds[origin] = bounds
+                        if truncated_origin:
+                            break
+                else:
+                    for origin, cur_floor in sorted(floors.items()):
+                        prev_floor = int(pass2_floors.get(origin, 0) or 0)
+                        if cur_floor > prev_floor:
+                            pass2_origin_bounds[origin] = [(-1, cur_floor)]
+
+            # Phase 2: plan Pass 1 and materialize Pass 2 outside the write lock,
+            # committing mutations in small batches of ``chunk_size`` groups.
+            stripped = 0
+            deleted = 0
+            coalesced = 0
+            groups_scanned = 0
+            processed_groups: list[tuple[str, str]] = []
+            time_truncated = False
+            pass2_truncated = False
+            pass2_done_count = 0
+            pass2_attempted = 0
+
+            for offset in range(0, len(candidates), chunk_size):
+                if groups_scanned > 0 and time.monotonic() >= total_deadline:
+                    time_truncated = True
+                    break
+                chunk = candidates[offset:offset + chunk_size]
+                batch_work: list[tuple[str, str, dict[str, tuple[str, Any]]]] = []
+                for tbl, row_id in chunk:
+                    if groups_scanned > 0 and time.monotonic() >= total_deadline:
+                        time_truncated = True
+                        break
+                    groups_scanned += 1
+                    processed_groups.append((tbl, row_id))
+                    rule = RULES.get(tbl)
+                    parsed = self._load_group_entries(read_conn, tbl, row_id)
+                    if len(parsed) < 2:
+                        if not pass2_truncated:
+                            pass2_done_count = groups_scanned
+                        continue
+                    p1_deletes, p1_updates, surviving = self._plan_pass1(rule, parsed)
+                    precomputed: dict[str, tuple[str, Any]] = {}
+                    if (
+                        not pass2_truncated
+                        and rule is not None
+                        and rule.lists
+                        and tbl in tables
+                        and len(surviving) >= 2
+                        and not any('del' in item[3] for item in surviving)
+                        and all(item[1] <= floors.get(item[0], 0) for item in surviving)
+                    ):
+                        if (
+                            not read_conn.execute('SELECT 1 FROM syncdirty WHERE tbl=? AND row_id=?', (tbl, row_id)).fetchone()
+                            and not read_conn.execute('SELECT 1 FROM syncneeds WHERE tbl=? AND row_id=?', (tbl, row_id)).fetchone()
+                        ):
+                            row = read_conn.execute(f'SELECT * FROM {_q(tbl)} WHERE id=?', (row_id,)).fetchone()
+                            state = self._state(read_conn, tbl, row_id) if row is not None else None
+                            if row is not None and state is not None and not state['deleted']:
+                                group_pass2_eligible = False
+                                for col in rule.lists:
+                                    touching = [item for item in surviving if col in item[3]]
+                                    if len(touching) < 2:
+                                        continue
+                                    prev = state['fields'].get(col)
+                                    if not prev:
+                                        continue
+                                    if (p2_budget <= 0.0 or pass2_attempted > 0) and time.monotonic() >= pass2_deadline:
+                                        pass2_truncated = True
+                                        break
+                                    group_pass2_eligible = True
+                                    current_val = self._outgoing(read_conn, rule, col, row, materialize_chat=True)
+                                    if vhash(current_val) == prev[0]:
+                                        precomputed[col] = (prev[0], current_val)
+                                if group_pass2_eligible and not pass2_truncated:
+                                    pass2_attempted += 1
+                    if not pass2_truncated:
+                        pass2_done_count = groups_scanned
+                    if p1_deletes or p1_updates or precomputed:
+                        batch_work.append((tbl, row_id, precomputed))
+
+                if batch_work:
+                    s_n, d_n, c_n = self._apply_compact_batch(batch_work)
+                    stripped += s_n
+                    deleted += d_n
+                    coalesced += c_n
+                if time_truncated:
+                    break
+        finally:
+            read_conn.close()
+
+        # Phase 3: persist compaction watermarks (and prune removed syncpeer rows)
+        # only when watermark state changed, in a tiny short transaction.
+        meta_updates: dict[str, str] = {}
+        if not init_done:
+            if has_more_init or time_truncated:
+                if processed_groups:
+                    meta_updates['compact_init_cursor'] = json.dumps(list(processed_groups[-1]))
+                if pass2_truncated and not init_pass2_incomplete:
+                    meta_updates['compact_init_pass2_incomplete'] = '1'
+            else:
+                meta_updates['compact_init_done'] = '1'
+                meta_updates['compact_init_cursor'] = ''
+                if init_pass2_incomplete:
+                    meta_updates['compact_init_pass2_incomplete'] = ''
+                meta_updates['compact_pass1_vec'] = json.dumps(current_max_vec, sort_keys=True)
+                meta_updates['compact_pass2_floors'] = json.dumps(
+                    {} if (pass2_truncated or init_pass2_incomplete) else floors, sort_keys=True
+                )
+        else:
+            pass1_done_count = len(processed_groups)
+            if pass1_origin_bounds:
+                next_pass1 = {**pass1_vec}
+                for origin, bounds in pass1_origin_bounds.items():
+                    reached = self._advance_from_bounds(bounds, pass1_done_count)
+                    if reached is not None:
+                        next_pass1[origin] = max(int(next_pass1.get(origin, 0) or 0), int(reached))
+                if next_pass1 != pass1_vec:
+                    meta_updates['compact_pass1_vec'] = json.dumps(next_pass1, sort_keys=True)
+            if pass2_origin_bounds:
+                next_pass2 = {**pass2_floors}
+                for origin, bounds in pass2_origin_bounds.items():
+                    reached = self._advance_from_bounds(bounds, pass2_done_count)
+                    if reached is not None:
+                        next_pass2[origin] = max(int(next_pass2.get(origin, 0) or 0), int(reached))
+                if next_pass2 != pass2_floors:
+                    meta_updates['compact_pass2_floors'] = json.dumps(next_pass2, sort_keys=True)
+
+        if meta_updates:
+            def _save_meta() -> None:
+                conn = self._conn()
+                try:
+                    conn.execute('BEGIN IMMEDIATE')
+                    t_names = self._tables(conn)
+                    if 'syncpeer' in t_names and DEVICES_TABLE in t_names:
+                        conn.execute(
+                            f"DELETE FROM syncpeer WHERE peer IN "
+                            f"(SELECT id FROM {_q(DEVICES_TABLE)} WHERE COALESCE(removed_at, '') != '')"
+                        )
+                    for k, v in meta_updates.items():
+                        self._set_meta(conn, k, v)
+                    conn.execute('COMMIT')
+                except BaseException:
+                    conn.execute('ROLLBACK')
+                    raise
+                finally:
+                    conn.close()
+
+            retry_sqlite_locked_sync(_save_meta)
+
+        return {
+            'stripped': stripped,
+            'deleted': deleted,
+            'coalesced': coalesced,
+            'groups_scanned': groups_scanned,
+        }
 
     def was_deleted(self, table: str, row_id: str) -> bool:
         """Sync recorded this row as deleted (here or on another device)."""
@@ -763,17 +1464,20 @@ class Engine:
 
     def capture(self, limit: int | None = CAPTURE_BATCH) -> list[dict[str, Any]]:
         """Turn dirty rows into this device's change entries."""
-        conn = self._conn()
-        try:
-            conn.execute('BEGIN IMMEDIATE')
-            out = self._capture_locked(conn, limit)
-            conn.execute('COMMIT')
-        except BaseException:
-            conn.execute('ROLLBACK')
-            raise
-        finally:
-            conn.close()
-        return out
+        def _run() -> list[dict[str, Any]]:
+            conn = self._conn()
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                out = self._capture_locked(conn, limit)
+                conn.execute('COMMIT')
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+            finally:
+                conn.close()
+            return out
+
+        return retry_sqlite_locked_sync(_run)
 
     def journal_pending(self) -> None:
         """Journal the dirty rows present when Leave starts, one batch at a time."""
@@ -788,18 +1492,22 @@ class Engine:
         rule = RULES.get(table)
         if rule is None:
             return None
-        conn = self._conn()
-        try:
-            conn.execute('BEGIN IMMEDIATE')
-            conn.execute('DELETE FROM syncdirty WHERE tbl=? AND row_id=?', (table, row_id))
-            entry = self._capture_row(conn, rule, row_id, self._single_person(conn))
-            conn.execute('COMMIT')
-        except BaseException:
-            conn.execute('ROLLBACK')
-            raise
-        finally:
-            conn.close()
-        return entry
+
+        def _run() -> dict[str, Any] | None:
+            conn = self._conn()
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                conn.execute('DELETE FROM syncdirty WHERE tbl=? AND row_id=?', (table, row_id))
+                entry = self._capture_row(conn, rule, row_id, self._single_person(conn))
+                conn.execute('COMMIT')
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+            finally:
+                conn.close()
+            return entry
+
+        return retry_sqlite_locked_sync(_run)
 
     def _capture_locked(self, conn, limit: int | None = None) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -824,6 +1532,8 @@ class Engine:
         row = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (row_id,)).fetchone()
         state = self._state(conn, table, row_id)
         if row is None:
+            if table == 'sessions' and 'session_messages' in self._tables(conn):
+                conn.execute('DELETE FROM session_messages WHERE session_id=?', (row_id,))
             if state['new'] or state['deleted']:
                 return None
             stamp = self.tick(conn)
@@ -866,7 +1576,7 @@ class Engine:
                     continue
                 values[col] = _SEALED
                 continue
-            values[col] = self._outgoing(conn, rule, col, row)
+            values[col] = self._outgoing(conn, rule, col, row, materialize_chat=True)
             digests[col] = vhash(values[col])
         changed = {col for col, digest in digests.items() if not fields.get(col) or fields[col][0] != digest}
         for group in rule.atomic:
@@ -975,7 +1685,7 @@ class Engine:
                 return None  # an inferred default cannot override an authoritative binding
             stamp = prev[1] if len(prev) > 1 and prev[1] and prev[1] != '0' else self.tick(conn)
             try:
-                change: dict[str, Any] = {'v': self._outgoing(conn, rule, column, row)}
+                change: dict[str, Any] = {'v': self._outgoing(conn, rule, column, row, materialize_chat=True)}
             except sealed.LocalUnreadable:
                 conn.execute('COMMIT')
                 return None
@@ -1006,48 +1716,59 @@ class Engine:
         ``upto``: the sender caught this device up: it has sent everything it
         had up to these sequence numbers (the rest was replaced by later
         entries), so ``syncseen`` may move past gaps up to there."""
-        conn = self._conn()
-        fresh: list[dict[str, Any]] = []
-        needs: list[tuple[str, str, str]] = []
-        try:
-            conn.execute('BEGIN IMMEDIATE')
-            fresh.extend(self._capture_locked(conn))
-            seen = {r[0]: int(r[1]) for r in conn.execute('SELECT origin, seq FROM syncseen')}
-            tables = self._tables(conn)
-            single = self._single_person(conn)
-            touched: set[str] = set()
-            for entry in entries:
-                if not _valid(entry) or entry['o'] == self.me:
-                    continue
-                if entry['s'] <= seen.get(entry['o'], 0) or conn.execute(
-                        'SELECT 1 FROM synclog WHERE origin=? AND seq=?', (entry['o'], entry['s'])).fetchone():
-                    continue
-                rule = RULES.get(entry['t'])
-                if rule and rule.table in tables:
-                    entry = self._without_local(conn, rule, entry)
-                self._observe(conn, entry['h'])
-                self._store(conn, entry)
-                touched.add(entry['o'])
-                fresh.append(entry)
-                if rule is None or entry['t'] not in tables:
-                    continue  # kept to pass on; this version doesn't sync that table
-                self._apply_one(conn, rule, entry, single, needs)
-            for origin, upto_seq in (upto or {}).items():
-                if origin != self.me and isinstance(upto_seq, int) and upto_seq > seen.get(origin, 0):
-                    seen[origin] = upto_seq
-                    touched.add(origin)
-            for origin in touched:
-                at = seen.get(origin, 0)
-                while conn.execute('SELECT 1 FROM synclog WHERE origin=? AND seq=?', (origin, at + 1)).fetchone():
-                    at += 1
-                conn.execute('INSERT OR REPLACE INTO syncseen (origin, seq) VALUES (?, ?)', (origin, at))
-            conn.execute('COMMIT')
-        except BaseException:
-            conn.execute('ROLLBACK')
-            raise
-        finally:
-            conn.close()
-        return fresh, needs
+        entry_list = list(entries)
+
+        def _run() -> tuple[list[dict[str, Any]], list[tuple[str, str, str]]]:
+            conn = self._conn()
+            fresh: list[dict[str, Any]] = []
+            needs: list[tuple[str, str, str]] = []
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                fresh.extend(self._capture_locked(conn))
+                seen = {r[0]: int(r[1]) for r in conn.execute('SELECT origin, seq FROM syncseen')}
+                tables = self._tables(conn)
+                single = self._single_person(conn)
+                touched: set[str] = set()
+                for entry in entry_list:
+                    if not _valid(entry) or entry['o'] == self.me:
+                        continue
+                    if entry['s'] <= seen.get(entry['o'], 0) or conn.execute(
+                            'SELECT 1 FROM synclog WHERE origin=? AND seq=?', (entry['o'], entry['s'])).fetchone():
+                        continue
+                    rule = RULES.get(entry['t'])
+                    if rule and rule.table in tables:
+                        entry = self._without_local(conn, rule, entry)
+                    self._observe(conn, entry['h'])
+                    self._store(conn, entry)
+                    touched.add(entry['o'])
+                    fresh.append(entry)
+                    if rule is None or entry['t'] not in tables:
+                        continue  # kept to pass on; this version doesn't sync that table
+                    self._apply_one(conn, rule, entry, single, needs)
+                for origin, upto_seq in (upto or {}).items():
+                    if origin != self.me and isinstance(upto_seq, int) and upto_seq > seen.get(origin, 0):
+                        seen[origin] = upto_seq
+                        touched.add(origin)
+                for origin in touched:
+                    at = seen.get(origin, 0)
+                    while conn.execute('SELECT 1 FROM synclog WHERE origin=? AND seq=?', (origin, at + 1)).fetchone():
+                        at += 1
+                    conn.execute('INSERT OR REPLACE INTO syncseen (origin, seq) VALUES (?, ?)', (origin, at))
+                if needs:
+                    still_needed = {
+                        (r[0], r[1], r[2])
+                        for r in conn.execute('SELECT tbl, row_id, col FROM syncneeds')
+                    }
+                    needs = list(dict.fromkeys(n for n in needs if n in still_needed))
+                conn.execute('COMMIT')
+            except BaseException:
+                conn.execute('ROLLBACK')
+                raise
+            finally:
+                conn.close()
+            return fresh, needs
+
+        return retry_sqlite_locked_sync(_run)
 
     def agent_id(self, row_id: str) -> str:
         """This database's id for an agent, including merged starter agents."""
@@ -1092,6 +1813,8 @@ class Engine:
                 if row is not None and rule.copies:
                     self.dropped.append((table, dict(row)))  # its files here go too
                 conn.execute(f'DELETE FROM {_q(table)} WHERE id=?', (row_id,))
+                if table == 'sessions' and 'session_messages' in self._tables(conn):
+                    conn.execute('DELETE FROM session_messages WHERE session_id=?', (row_id,))
             state['deleted'] = stamp
             self._save_state(conn, table, row_id, state)
             return
@@ -1142,7 +1865,10 @@ class Engine:
             prev = fields.get(column) or []
             prev_stamp = prev[1] if len(prev) > 1 else ''
             if column in rule.lists:
-                merged = self._merge_list(row[column] if row is not None else None, change, prev, entry)
+                current_val = row[column] if row is not None else None
+                if table == 'sessions' and column == 'chat' and row is not None:
+                    current_val = self._session_chat_value(conn, row_id, current_val)
+                merged = self._merge_list(current_val, change, prev, entry)
                 if merged is NEED:
                     needs.append((table, row_id, column))
                     conn.execute('INSERT OR IGNORE INTO syncneeds (tbl, row_id, col) VALUES (?, ?, ?)',
@@ -1154,8 +1880,12 @@ class Engine:
                     continue
                 value, items, keys, moved, replaced = merged
                 if not moved:
-                    if row is None:
-                        changes[column] = value  # a new row still gets its (empty) list
+                    if row is None or current_val is None:
+                        changes[column] = value  # a new row (or NULL list column) still gets its (empty) list
+                    elif table == 'sessions' and column == 'chat':
+                        # Even when sessions.chat was already '[]' (pre-pairing local storage),
+                        # keep local session_messages aligned with the merged list.
+                        self._sync_session_messages(conn, row_id, items)
                     if prev:
                         fields[column] = [*(list(prev[:5]) + [None] * 5)[:5], keys, vhash(items), replaced]
                     elif replaced:
@@ -1246,6 +1976,8 @@ class Engine:
                             changes[column] = reset
                 sets = ', '.join(f'{_q(c)} = ?' for c in changes)
                 conn.execute(f'UPDATE {_q(table)} SET {sets} WHERE id=?', [*changes.values(), row_id])
+            if table == 'sessions' and 'chat' in changes:
+                self._sync_session_messages(conn, row_id, parse_list(changes['chat']) or [])
         # Columns this device has that the entry didn't name: remember them as
         # known and oldest, so they don't go out as fresh edits.
         current = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (row_id,)).fetchone()
@@ -1259,7 +1991,7 @@ class Engine:
                     except sealed.LocalUnreadable:
                         pass
                     continue
-                value = self._outgoing(conn, rule, column, current)
+                value = self._outgoing(conn, rule, column, current, materialize_chat=True)
                 items = parse_list(value) if column in rule.lists else None
                 if items is not None:
                     fields[column] = [vhash(value), '0', '', len(items), ihash(items[-1]) if items else '',

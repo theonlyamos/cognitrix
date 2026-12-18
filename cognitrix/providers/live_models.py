@@ -657,4 +657,8 @@ def fetch(t: Target) -> ModelList:
         return _google(t)
     if t.provider == 'openrouter':
         return _openrouter(t)
+    if t.provider == 'vertex':
+        # Vertex's OpenAI-compatible endpoint has no model list, and its
+        # token isn't the placeholder key: the picker keeps its own list.
+        raise LookupError('Vertex AI lists no models on its OpenAI-compatible endpoint')
     return _openai(t)

@@ -5,12 +5,13 @@ import json
 import logging
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from cognitrix.api.fast_json import json_response
 from cognitrix.common.security import (
     AuthContext,
     crud_scope,
@@ -37,6 +38,17 @@ from cognitrix.session_ownership import (
 )
 from cognitrix.sessions.access import visible_sessions
 from cognitrix.sessions.base import Session
+from cognitrix.sessions.groups import (
+    MAX_SNOOZE_MINUTES,
+    SnoozePreset,
+    apply_thread_group_changes,
+    group_summary_fields,
+    reopen_session,
+    set_pinned,
+    settle_session,
+    snooze_session,
+    unsnooze_session,
+)
 from cognitrix.tasks.run import TaskRun, run_acl_allowed
 
 logger = logging.getLogger('cognitrix.log')
@@ -58,6 +70,24 @@ class SessionUpdate(BaseModel):
     archived: bool | None = None
     # Record what agents do on a computer in this chat (cognitrix/recordings).
     record: bool | None = None
+    # ISO UTC timestamp to snooze until; null or '' unsnoozes.
+    snoozed_until: str | None = None
+    # True marks settled (records settled_at, clears snooze); False reopens.
+    settled: bool | None = None
+
+
+class SessionPin(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    pinned: bool = True
+
+
+class SessionSnooze(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    preset: SnoozePreset | None = None
+    until: str | None = None
+    duration_minutes: int | None = Field(default=None, ge=1, le=MAX_SNOOZE_MINUTES)
 
 
 class SessionBranch(BaseModel):
@@ -171,15 +201,30 @@ def _session_title(chat) -> str:
     return 'New conversation'
 
 
-def _session_summary(session: Session) -> dict:
+def _session_summary(
+    session: Session,
+    *,
+    message_count: int | None = None,
+    first_user_message: dict[str, Any] | None = None,
+) -> dict:
     """Slim projection for list views; transcripts have a dedicated route."""
     data = session.json()
+    explicit_title = (getattr(session, 'title', None) or '').strip()
+    auto_title = (getattr(session, 'auto_title', None) or '').strip()
+    if explicit_title or auto_title:
+        title = explicit_title or auto_title
+    elif session.chat:
+        title = _session_title(session.chat)
+    elif first_user_message is not None:
+        title = _session_title([first_user_message])
+    else:
+        title = 'New conversation'
+    count = len(session.chat) if session.chat else (message_count if message_count is not None else 0)
     return {
         'id': session.id,
-        'title': (getattr(session, 'title', None) or '').strip() or (getattr(session, 'auto_title', None) or '').strip() or _session_title(session.chat),
-        'renamed': bool((getattr(session, 'title', None) or '').strip()),
-        'pinned': bool(getattr(session, 'pinned', False)),
-        'archived': bool(getattr(session, 'archived', False)),
+        'title': title,
+        'renamed': bool(explicit_title),
+        **group_summary_fields(session),
         'record': bool(getattr(session, 'record', False)),
         'datetime': session.datetime,
         'updated_at': data.get('updated_at'),
@@ -189,9 +234,40 @@ def _session_summary(session: Session) -> dict:
         'run_id': session.run_id,
         'step_index': session.step_index,
         'step_title': session.step_title,
-        'message_count': len(session.chat or []),
+        'message_count': count,
         'started_by': _started_by(session),
     }
+
+
+async def _session_summaries(sessions: list[Session]) -> list[dict]:
+    """Build list summaries in O(1) queries without N+1 transcript hydration."""
+    if not sessions:
+        return []
+    from cognitrix.sessions import messages as session_messages
+
+    need_counts = [str(s.id) for s in sessions if getattr(s, 'id', None) and not s.chat]
+    counts = await session_messages.counts_for_sessions(need_counts) if need_counts else {}
+    need_titles = [
+        str(s.id)
+        for s in sessions
+        if getattr(s, 'id', None)
+        and not s.chat
+        and not (getattr(s, 'title', None) or '').strip()
+        and not (getattr(s, 'auto_title', None) or '').strip()
+    ]
+    first_msgs = (
+        await session_messages.first_user_messages_for_sessions(need_titles, require_explicit_text=True)
+        if need_titles
+        else {}
+    )
+    return [
+        _session_summary(
+            session,
+            message_count=counts.get(str(session.id)),
+            first_user_message=first_msgs.get(str(session.id)),
+        )
+        for session in sessions
+    ]
 
 
 def is_arena_chat(session: Any) -> bool:
@@ -226,10 +302,17 @@ async def _authorized_run(run_id: str, ctx: AuthContext) -> TaskRun:
     return run
 
 
-async def _visible_remote_sessions(sessions: list[Session], ctx: AuthContext) -> list[Session]:
+async def _visible_remote_sessions(
+    sessions: list[Session],
+    ctx: AuthContext,
+    *,
+    hydrate_chat: bool = True,
+) -> list[Session]:
     """Combine exact ordinary ownership with immutable TaskRun visibility."""
-    owned = await _owned_sessions(ctx)
     requested_ids = {str(session.id) for session in sessions}
+    # Only the asked-for chats are loaded: every chat row carries its whole
+    # history, and a person can own hundreds of them.
+    owned = await _owned_sessions(ctx, only=requested_ids, hydrate_chat=hydrate_chat)
     visible = [session for session in owned if str(session.id) in requested_ids]
     visible_ids = {str(session.id) for session in visible}
     user_id = principal_key(ctx.user)
@@ -292,6 +375,7 @@ async def _load_authorized_session(
     ctx: AuthContext,
     *,
     expected_agent_id: str | None = None,
+    hydrate_chat: bool = True,
 ) -> tuple[Any, Session]:
     try:
         binding = await require_active_owned(
@@ -309,7 +393,11 @@ async def _load_authorized_session(
         )
         if existing_binding is not None:
             raise _not_found()
-        session = await Session.find_one({'id': session_id})
+        session = (
+            await Session.find_one({'id': session_id})
+            if hydrate_chat
+            else await Session.find_one_metadata({'id': session_id})
+        )
         if session is None or not session.run_id:
             raise _not_found()
         await _authorized_run(str(session.run_id), ctx)
@@ -326,7 +414,7 @@ async def _load_authorized_session(
             status_code=403,
             detail='API key not allowed for this session agent',
         )
-    session = await Session.get(session_id)
+    session = await Session.get(session_id) if hydrate_chat else await Session.get_metadata(session_id)
     if session is None or str(session.agent_id or '') != binding.agent_id:
         raise _not_found()
     return binding, session
@@ -336,7 +424,10 @@ async def _owned_sessions(
     ctx: AuthContext,
     *,
     agent_id: str | None = None,
+    only: set[str] | None = None,
+    hydrate_chat: bool = True,
 ) -> list[Session]:
+    """The caller's own chats, or just those of them named in ``only``."""
     if agent_id is not None and not ctx.agent_allowed(agent_id):
         raise HTTPException(
             status_code=403,
@@ -344,6 +435,8 @@ async def _owned_sessions(
         )
     user_id = principal_key(ctx.user)
     session_ids = await owned_session_ids(user_id, agent_id=agent_id)
+    if only is not None:
+        session_ids = [session_id for session_id in session_ids if session_id in only]
     sessions: list[Session] = []
     for session_id in session_ids:
         # Re-check the live binding before each Session row load.  This avoids
@@ -354,7 +447,7 @@ async def _owned_sessions(
             continue
         if not ctx.agent_allowed(binding.agent_id):
             continue
-        session = await Session.get(session_id)
+        session = await Session.get(session_id) if hydrate_chat else await Session.get_metadata(session_id)
         if session is not None and str(session.agent_id or '') == binding.agent_id:
             sessions.append(session)
     return sessions
@@ -362,7 +455,11 @@ async def _owned_sessions(
 
 @sessions_api.get('')
 async def get_all_sessions(ctx: AuthContext = Depends(get_auth_context)):
-    sessions = await _visible_remote_sessions(list(await Session.all()), ctx)
+    sessions = await _visible_remote_sessions(
+        list(await Session.all(hydrate_messages=False)),
+        ctx,
+        hydrate_chat=False,
+    )
     return JSONResponse([session.json() for session in sessions
                          if not getattr(session, 'incognito', False) and not is_arena_chat(session)])
 
@@ -424,9 +521,7 @@ async def new_session(
     return session.json()
 
 
-# Declared before '/{session_id}' so 'chats' is not read as a session id.
-@sessions_api.get('/chats')
-async def all_chats(ctx: AuthContext = Depends(get_auth_context)):
+async def all_chats(ctx: AuthContext):
     """Every chat the caller owns, newest first: one-to-one chats with any
     agent plus team group chats. Task-run sessions are left out."""
     from cognitrix.agents.access import can_view
@@ -471,8 +566,7 @@ async def all_chats(ctx: AuthContext = Depends(get_auth_context)):
                 'id': row.session_id,
                 'title': row.custom_title or row.title,
                 'renamed': bool(row.custom_title),
-                'pinned': row.pinned,
-                'archived': row.archived,
+                **group_summary_fields(row),
                 'updated_at': row.changed,
                 'message_count': row.message_count,
                 'kind': 'team',
@@ -494,8 +588,7 @@ async def all_chats(ctx: AuthContext = Depends(get_auth_context)):
             'id': row.session_id,
             'title': row.custom_title or row.title,
             'renamed': bool(row.custom_title),
-            'pinned': row.pinned,
-            'archived': row.archived,
+            **group_summary_fields(row),
             'record': row.record,
             'datetime': row.started,
             'updated_at': row.changed,
@@ -516,6 +609,12 @@ async def all_chats(ctx: AuthContext = Depends(get_auth_context)):
 
     chats.sort(key=lambda c: str(c.get('updated_at') or ''), reverse=True)
     return chats
+
+
+# Declared before '/{session_id}' so 'chats' is not read as a session id.
+@sessions_api.get('/chats', name='all_chats')
+async def all_chats_route(ctx: AuthContext = Depends(get_auth_context)):
+    return json_response(await all_chats(ctx))
 
 
 @sessions_api.get('/chats/version')
@@ -574,16 +673,30 @@ def _chat_is_running(ctx: AuthContext, session_id: str) -> bool:
     return bool(run and run.running)
 
 
+async def _load_mutable_chat(session_id: str, ctx: AuthContext, *, check_running: bool = True) -> Session:
+    _, session = await _load_authorized_session(session_id, ctx)
+    if session.task_id or session.run_id:
+        raise _not_found()
+    # A running turn saves its own copy of the chat when it ends and would
+    # undo this change.
+    if check_running:
+        _refuse_if_running(ctx, session_id)
+    return session
+
+
+def _refuse_if_running(ctx: AuthContext, session_id: str) -> None:
+    if _chat_is_running(ctx, session_id):
+        raise HTTPException(status_code=409, detail='This chat is still working. Try again when it finishes.')
+
+
 @sessions_api.patch('/{session_id}')
 async def update_session(
     session_id: str,
     body: SessionUpdate,
     ctx: AuthContext = Depends(get_auth_context),
 ):
-    """Rename, pin or archive one of the caller's chats."""
-    _, session = await _load_authorized_session(session_id, ctx)
-    if session.task_id or session.run_id:
-        raise _not_found()
+    """Rename, pin, snooze, settle, archive or turn recording on/off for one of the caller's chats."""
+    session = await _load_mutable_chat(session_id, ctx, check_running=False)
     changes = body.model_dump(exclude_unset=True)
     if set(changes) == {'record'} and changes['record'] is not None:
         # Saved on its own: a running turn leaves it as stored when it saves
@@ -597,16 +710,13 @@ async def update_session(
             from cognitrix import recordings
             await recordings.turned_off(str(session.id))
         return _session_summary(session)
-    # A running turn saves its own copy of the chat when it ends and would
-    # undo this change.
-    if _chat_is_running(ctx, session_id):
-        raise HTTPException(status_code=409, detail='This chat is still working. Try again when it finishes.')
+    _refuse_if_running(ctx, session_id)
     if 'title' in changes:
         session.title = (changes['title'] or '').strip() or None
-    if changes.get('pinned') is not None:
-        session.pinned = bool(changes['pinned'])
-    if changes.get('archived') is not None:
-        session.archived = bool(changes['archived'])
+    try:
+        apply_thread_group_changes(session, changes)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
     stop_recording = changes.get('record') is False and bool(session.record)
     if changes.get('record') is not None:
         session.record = bool(changes['record'])
@@ -616,6 +726,76 @@ async def update_session(
     if stop_recording:
         from cognitrix import recordings
         await recordings.turned_off(str(session.id))
+    return _session_summary(session)
+
+
+@sessions_api.post('/{session_id}/pin')
+async def pin_session(
+    session_id: str,
+    body: SessionPin,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    """Pin or unpin one of the caller's chats."""
+    session = await _load_mutable_chat(session_id, ctx)
+    set_pinned(session, body.pinned)
+    await session.save()
+    return _session_summary(session)
+
+
+@sessions_api.post('/{session_id}/snooze')
+async def snooze_session_route(
+    session_id: str,
+    body: SessionSnooze,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    """Snooze one of the caller's chats using a preset, duration, or explicit UTC timestamp."""
+    session = await _load_mutable_chat(session_id, ctx)
+    try:
+        snooze_session(
+            session,
+            preset=body.preset,
+            until=body.until,
+            duration_minutes=body.duration_minutes,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    await session.save()
+    return _session_summary(session)
+
+
+@sessions_api.delete('/{session_id}/snooze')
+async def unsnooze_session_route(
+    session_id: str,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    """Clear an active snooze so the chat immediately returns to active threads."""
+    session = await _load_mutable_chat(session_id, ctx)
+    unsnooze_session(session)
+    await session.save()
+    return _session_summary(session)
+
+
+@sessions_api.post('/{session_id}/settle')
+async def settle_session_route(
+    session_id: str,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    """Mark one of the caller's chats settled (reversible via /reopen)."""
+    session = await _load_mutable_chat(session_id, ctx)
+    settle_session(session)
+    await session.save()
+    return _session_summary(session)
+
+
+@sessions_api.post('/{session_id}/reopen')
+async def reopen_session_route(
+    session_id: str,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    """Reopen a settled chat so it moves back to active (or pinned) threads."""
+    session = await _load_mutable_chat(session_id, ctx)
+    reopen_session(session)
+    await session.save()
     return _session_summary(session)
 
 
@@ -1012,6 +1192,33 @@ async def _session_stream(request: Request, ctx: AuthContext, binding, *, create
     return manager
 
 
+async def _authorize_chat_read(session_id: str, ctx: AuthContext) -> str:
+    """Authorize a paginated transcript read using only metadata columns so
+    inline ``sessions.chat`` is never loaded on the hot path."""
+    try:
+        binding = await require_active_owned(session_id, principal_key(ctx.user), None)
+    except OwnershipConflict as error:
+        _raise_ownership_error(error)
+    except OwnershipNotFound:
+        existing_binding = await SessionOwnership.find_one({'session_id': session_id})
+        if existing_binding is not None:
+            raise _not_found()
+        rows = await Session.find_columns({'id': session_id}, columns=('id', 'agent_id', 'run_id'), sort=())
+        if not rows or not rows[0].get('run_id'):
+            raise _not_found()
+        await _authorized_run(str(rows[0]['run_id']), ctx)
+        return str(rows[0]['id'])
+    if not ctx.agent_allowed(binding.agent_id):
+        raise HTTPException(
+            status_code=403,
+            detail='API key not allowed for this session agent',
+        )
+    rows = await Session.find_columns({'id': session_id}, columns=('id', 'agent_id'), sort=())
+    if not rows or str(rows[0].get('agent_id') or '') != binding.agent_id:
+        raise _not_found()
+    return str(rows[0]['id'])
+
+
 # Browser-session plumbing rejects API keys, but still consumes the same cached
 # AuthContext so authorization is resolved once per request.
 @sessions_api.get('/{session_id}/events', dependencies=[Depends(jwt_only)])
@@ -1020,7 +1227,7 @@ async def sse_endpoint(
     session_id: str,
     ctx: AuthContext = Depends(get_auth_context),
 ):
-    binding, _ = await _load_authorized_session(session_id, ctx)
+    binding, _ = await _load_authorized_session(session_id, ctx, hydrate_chat=False)
     manager = await _session_stream(request, ctx, binding, create=True)
     return await manager.sse_endpoint(request)
 
@@ -1031,7 +1238,7 @@ async def chat_endpoint(
     session_id: str,
     ctx: AuthContext = Depends(get_auth_context),
 ):
-    binding, _ = await _load_authorized_session(session_id, ctx)
+    binding, _ = await _load_authorized_session(session_id, ctx, hydrate_chat=False)
     data = await request.json()
     try:
         message = json.loads(data['message'])
@@ -1061,9 +1268,39 @@ async def chat_endpoint(
 async def get_chat(
     session_id: str,
     ctx: AuthContext = Depends(get_auth_context),
+    limit: Annotated[int | None, Query(ge=1, le=500)] = None,
+    before: Annotated[int | None, Query(ge=0)] = None,
 ):
-    _, session = await _load_authorized_session(session_id, ctx)
-    return JSONResponse(session.chat)
+    if limit is None:
+        _, session = await _load_authorized_session(session_id, ctx)
+        return JSONResponse(session.chat)
+    if isinstance(limit, bool) or limit < 1 or limit > 500:
+        raise HTTPException(status_code=422, detail='limit must be between 1 and 500')
+    if before is not None and (isinstance(before, bool) or before < 0):
+        raise HTTPException(status_code=422, detail='before must be >= 0')
+    from cognitrix.sessions import messages as session_messages
+
+    sid = await _authorize_chat_read(session_id, ctx)
+
+    async def _load_legacy_inline_chat() -> list[dict[str, Any]] | None:
+        rows = await Session.find_columns({'id': sid}, columns=('chat',), sort=())
+        if not rows:
+            return None
+        raw = rows[0].get('chat')
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                return None
+        return raw if isinstance(raw, list) and raw else None
+
+    page = await session_messages.paginate_messages(
+        sid,
+        limit=limit,
+        before=before,
+        fallback_loader=_load_legacy_inline_chat,
+    )
+    return JSONResponse(page)
 
 
 @sessions_api.get('/{session_id}/model')
@@ -1074,7 +1311,7 @@ async def get_chat_model(
     """The chat's model for the chat box picker: {provider, model} when it
     isn't the agent's own, {} when it is, null when the chat never set one
     (the browser's remembered pick stands)."""
-    _, session = await _load_authorized_session(session_id, ctx)
+    _, session = await _load_authorized_session(session_id, ctx, hydrate_chat=False)
     value = getattr(session, 'chat_model', None)
     if not isinstance(value, dict):
         return JSONResponse({'chat_model': None})
@@ -1115,7 +1352,7 @@ async def get_chat_helpers(
     from cognitrix.sessions import index as chat_index
     from cognitrix.sessions import runs as chat_runs
 
-    await _load_authorized_session(session_id, ctx)
+    await _load_authorized_session(session_id, ctx, hydrate_chat=False)
     user_id = principal_key(ctx.user)
     run_key = str(getattr(ctx.user, 'id', None) or getattr(ctx.user, 'email', 'anon'))
     # The chat index (one small row per chat), not the sessions: see all_chats.
@@ -1214,7 +1451,7 @@ async def get_pending_messages(
     ctx: AuthContext = Depends(get_auth_context),
 ):
     """Messages sent while the last turn ran that it never read."""
-    _, session = await _load_authorized_session(session_id, ctx)
+    _, session = await _load_authorized_session(session_id, ctx, hydrate_chat=False)
     return JSONResponse({'messages': session.pending_messages or []})
 
 
@@ -1242,7 +1479,7 @@ async def list_side_questions(session_id: str, ctx: AuthContext = Depends(get_au
     """Questions asked beside this chat, oldest first. They are not part of the chat."""
     from cognitrix.sessions import side_questions
 
-    _, session = await _load_authorized_session(session_id, ctx)
+    _, session = await _load_authorized_session(session_id, ctx, hydrate_chat=False)
     rows = await side_questions.list_for(str(session.id), principal_key(ctx.user))
     return {'questions': [side_questions.as_dict(r) for r in rows]}
 
@@ -1278,7 +1515,7 @@ async def ask_side_question(
 async def clear_side_questions(session_id: str, ctx: AuthContext = Depends(get_auth_context)):
     from cognitrix.sessions import side_questions
 
-    _, session = await _load_authorized_session(session_id, ctx)
+    _, session = await _load_authorized_session(session_id, ctx, hydrate_chat=False)
     removed = await side_questions.clear_for(str(session.id), principal_key(ctx.user))
     return {'removed': removed}
 
@@ -1338,8 +1575,7 @@ async def _agent_chat_rows(agent_id: str, ctx: AuthContext) -> list[dict[str, An
             'id': row.session_id,
             'title': row.custom_title or row.title,
             'renamed': bool(row.custom_title),
-            'pinned': row.pinned,
-            'archived': row.archived,
+            **group_summary_fields(row),
             'record': row.record,
             'datetime': row.started,
             'updated_at': row.changed,
@@ -1355,12 +1591,18 @@ async def _agent_chat_rows(agent_id: str, ctx: AuthContext) -> list[dict[str, An
     return chats
 
 
-@sessions_api.get('/agents/{agent_id}')
-async def sessions_by_agent(
+@sessions_api.get('/agents/{agent_id}', name='sessions_by_agent')
+async def sessions_by_agent_route(
     agent_id: str,
     exclude_tasks: bool = False,
     ctx: AuthContext = Depends(get_auth_context),
 ):
+    return json_response(await sessions_by_agent(agent_id, exclude_tasks, ctx))
+
+
+async def sessions_by_agent(agent_id: str, exclude_tasks: bool = False, ctx: AuthContext | None = None):
+    if ctx is None:
+        raise TypeError('sessions_by_agent needs the caller (ctx)')
     if not ctx.agent_allowed(agent_id):
         raise HTTPException(
             status_code=403,
@@ -1372,11 +1614,14 @@ async def sessions_by_agent(
         # row per chat) instead of loading every session's whole history.
         return await _agent_chat_rows(agent_id, ctx)
     sessions = await _visible_remote_sessions(
-        list(await Session.find({'agent_id': agent_id})), ctx,
+        list(await Session.find({'agent_id': agent_id}, hydrate_messages=False)),
+        ctx,
+        hydrate_chat=False,
     )
     if exclude_tasks:
         sessions = [session for session in sessions if not session.task_id]
-    return [_session_summary(session) for session in sessions if not getattr(session, 'incognito', False)]
+    visible = [session for session in sessions if not getattr(session, 'incognito', False)]
+    return await _session_summaries(visible)
 
 
 @sessions_api.get('/teams/{team_id}')
@@ -1390,9 +1635,11 @@ async def sessions_by_team(
             detail='API key not allowed for this team',
         )
     sessions = await _visible_remote_sessions(
-        list(await Session.find({'team_id': team_id})), ctx,
+        list(await Session.find({'team_id': team_id}, hydrate_messages=False)),
+        ctx,
+        hydrate_chat=False,
     )
-    return [_session_summary(session) for session in sessions]
+    return await _session_summaries(sessions)
 
 
 @sessions_api.get('/tasks/{task_id}')
@@ -1401,9 +1648,11 @@ async def sessions_by_task(
     ctx: AuthContext = Depends(get_auth_context),
 ):
     sessions = await _visible_remote_sessions(
-        list(await Session.find({'task_id': task_id})), ctx,
+        list(await Session.find({'task_id': task_id}, hydrate_messages=False)),
+        ctx,
+        hydrate_chat=False,
     )
-    return [_session_summary(session) for session in sessions]
+    return await _session_summaries(sessions)
 
 
 @sessions_api.get('/runs/{run_id}')
@@ -1413,8 +1662,8 @@ async def sessions_by_run(
 ):
     # Authorize the immutable run before touching its session mapping.
     await _authorized_run(run_id, ctx)
-    rows = list(await Session.find({'run_id': run_id}))
+    rows = list(await Session.find({'run_id': run_id}, hydrate_messages=False))
     if not rows:
         return []
-    sessions = await _visible_remote_sessions(rows, ctx)
-    return [_session_summary(session) for session in sessions]
+    sessions = await _visible_remote_sessions(rows, ctx, hydrate_chat=False)
+    return await _session_summaries(sessions)

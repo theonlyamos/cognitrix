@@ -85,6 +85,10 @@ def script_preview(params: Any, limit: int = 600) -> str | None:
 
 
 def params_preview(params: Any, limit: int = 600) -> str:
+    # Shown in notifications and on other screens: never a key or password.
+    from cognitrix.common.security import redact_secrets
+
+    params = redact_secrets(params)
     script = script_preview(params, limit)
     if script is not None:
         return script
@@ -281,6 +285,7 @@ async def _push_later(request_id: str) -> None:
         params_preview(entry.get('params'), 300),
         url=url, tag=f'approval-{request_id}',
         extra=push_actions('chat', request_id, user_key, deny_only=device_required),
+        event='approval',
     )
 
 

@@ -143,7 +143,13 @@ def _load_llm(agent: Any):
     llm = getattr(agent, 'llm', None)
     if llm is not None and not is_harness(getattr(llm, 'provider', '')):
         return llm
-    return LLM.load_llm(settings.ai_provider)
+    provider = settings.ai_provider
+    if is_harness(provider):
+        # The default provider can be a CLI too: take the first API provider with a key.
+        from cognitrix.providers.backup import AUTO_ORDER, _usable
+
+        provider = next((p for p in AUTO_ORDER if _usable(p)), provider)
+    return LLM.load_llm(provider)
 
 
 def as_dict(q: SideQuestion) -> dict[str, Any]:

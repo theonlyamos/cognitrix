@@ -107,6 +107,8 @@ pip install cognitrix
 cognitrix --help
 ```
 
+For offline dictation with local Whisper (no API key, nothing leaves the machine), add the `local-voice` extra: `pip install "cognitrix[local-voice]"` (or `uv tool install "cognitrix[local-voice]"`), then pick **Local (Whisper)** under Settings, Voice and download a model. The desktop app already includes it.
+
 The PyPI package has the engine, the command line, the API, `cognitrix acp`, `cognitrix pair` and the built web UI. Run `cognitrix --ui web` and open `http://localhost:8000`; the first account you create is the owner and admin. `uv tool install cognitrix` works the same way.
 
 The package can also join this install to your device group with `cognitrix pair` ([docs/devices.md](docs/devices.md)), and the web UI signs in with passkeys on `localhost` or HTTPS.
@@ -132,7 +134,7 @@ cognitrix --ui web
 
 Open `http://localhost:8000` and create an account; the first account is the owner and admin.
 
-Use an editable install (`pip install -e .`) so the server finds the UI in `frontend/dist` next to the package. To serve a UI built somewhere else, set `COGNITRIX_FRONTEND_DIR` to its `dist` folder.
+Use an editable install (`pip install -e .`) so the server finds the UI in `frontend/dist` next to the package. To serve a UI built somewhere else, set `COGNITRIX_FRONTEND_DIR` to its `dist` folder. To target a running Vite dev server instead of static assets (for hot reload in both web and desktop dev), set `COGNITRIX_FRONTEND_DEV_URL` to a loopback `http`/`https` origin such as `http://127.0.0.1:5173` (takes precedence over `COGNITRIX_FRONTEND_DIR`; ignored in frozen desktop bundles and when invalid).
 
 To build the package yourself with the UI inside it, run `python scripts/bundle_webui.py` after `pnpm run build`, then `python -m build`, then `python scripts/bundle_webui.py --check-dist dist` to make sure the package carries the current UI and its third-party notices.
 
@@ -185,7 +187,7 @@ cognitrix --mcp-config .mcp.json -p "..."         # servers for one run only, no
 
 Servers added here go in `~/.cognitrix/mcp.json` and can be given to any agent on this install.
 
-In the interactive shell, `/voice` (or an empty Enter with `--audio`) records a message from the microphone and sends what you said, using a saved Deepgram, OpenAI, Groq or Google key. Recording needs `pip install sounddevice`.
+In the interactive shell, `/voice` (or an empty Enter with `--audio`) records a message from the microphone and sends what you said, using a saved Deepgram, OpenAI, Groq or Google key, or local Whisper when the `local-voice` extra is installed. Recording needs `pip install sounddevice`.
 
 #### Scripts, CI and benchmarks
 

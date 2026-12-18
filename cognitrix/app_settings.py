@@ -64,6 +64,14 @@ _ADDRESS_PROVIDERS = (
     ('google', 'Google Gemini'), ('bedrock', 'Amazon Bedrock'), ('groq', 'Groq'), ('cerebras', 'Cerebras'), ('ollama', 'Ollama'),
 )
 
+# Coding agent CLIs that sign themselves in (providers/harness.py HARNESSES;
+# a test keeps the two lists the same). Choosable as the default provider,
+# but they have no address to change. Not imported: see _registry.
+_CLI_PROVIDERS = (
+    ('claude-code', 'Claude Code (CLI)'), ('codex', 'Codex (CLI)'), ('copilot-cli', 'GitHub Copilot CLI'),
+    ('opencode', 'OpenCode (CLI)'), ('antigravity-cli', 'Antigravity CLI'),
+)
+
 
 def _registry() -> list[Setting]:
     # Only the plain constants: importing the providers here would read
@@ -80,12 +88,21 @@ def _registry() -> list[Setting]:
     # ---- Models and keys ------------------------------------------------------------
     g = 'Model providers'
     add(Setting('AI_PROVIDER', 'models', g, 'Default provider',
-                'Used when an agent or the command line does not name one.',
+                'Used when an agent or the command line does not name one. A coding agent CLI runs on '
+                'its own sign-in, only where Cognitrix can start programs (the desktop app and the command line).',
                 kind='select', default='openrouter',
-                options=tuple((p, label) for p, label in _ADDRESS_PROVIDERS)))
+                options=_ADDRESS_PROVIDERS + (('vertex', 'Google Vertex AI'),) + _CLI_PROVIDERS))
     for provider, label in _ADDRESS_PROVIDERS:
         add(Setting(f'{provider.upper()}_BASE_URL', 'models', g, f'{label} address',
                     'Leave empty for the usual address. Change it for a proxy or a self-hosted server.'))
+    # Vertex's address is built from these (providers/vertex.py) and can't be
+    # changed: its access token only goes to aiplatform.googleapis.com.
+    add(Setting('VERTEX_PROJECT', 'models', g, 'Google Vertex AI project',
+                "Google Cloud project id. Leave empty to use the one in the service-account key file.",
+                placeholder='my-project-123'))
+    add(Setting('VERTEX_LOCATION', 'models', g, 'Google Vertex AI location',
+                'Leave empty for global. Or a region such as us-central1 or europe-west4.',
+                placeholder='global'))
     add(Setting('COGNITRIX_TRUSTED_BASE_URLS', 'models', g, 'Other trusted addresses',
                 "Extra addresses the engine's own keys may be sent to, one per line. Agents with "
                 'a custom address otherwise need their own key.', kind='list'))
@@ -138,6 +155,15 @@ def _registry() -> list[Setting]:
                 kind='select', default='', options=(('', 'Automatic (S3 Pro)'), ('s3-pro', 'S3 Pro'),
                                                    ('drama-3', 'Drama 3'), ('s2.1-pro', 'S2.1 Pro'),
                                                    ('s2-pro', 'S2 Pro'))))
+    add(Setting('COGNITRIX_WHISPER_CPP_PATH', 'models', g, 'Local whisper.cpp binary',
+                'Optional path to a whisper.cpp CLI binary (e.g. whisper-cli) for local dictation. '
+                'Leave empty to use faster-whisper (the local-voice extra) when installed.',
+                placeholder='/usr/local/bin/whisper-cli'))
+    add(Setting('COGNITRIX_WHISPER_CPP_MODEL_PATH', 'models', g, 'Local whisper.cpp model file',
+                'Optional path to a GGML .bin model for whisper.cpp. Leave empty to use ggml-<size>.bin '
+                'from the local Whisper models folder.'))
+    add(Setting('COGNITRIX_WHISPER_MODEL_DIR', 'models', g, 'Local Whisper models folder',
+                'Where local Whisper models are stored. Leave empty for the data folder.'))
     add(Setting('COGNITRIX_MEMORY_EMBEDDINGS', 'models', g, 'Search memories by meaning',
                 'Downloads a small model (about 80 MB) the first time.', kind=ON_OFF, default='1'))
     add(Setting('COGNITRIX_PRICE_LOOKUP', 'models', g, 'Look up model prices',
@@ -431,9 +457,9 @@ def _registry() -> list[Setting]:
         ('COGNITRIX_CODE_MODE_MAX_CALLS', 'Tool calls per Run Code script (0 for no limit)', '0', True),
         ('COGNITRIX_ON_DEMAND_MIN_TOOLS', 'Load tools on demand from (tools)', '12', True),
         ('COGNITRIX_CODING_AGENT_TIMEOUT', 'Coding agent time limit (seconds)', '', False),
-        ('COGNITRIX_SWARM_MAX_CONCURRENCY', 'Most swarm workers at once (per person)', '8', False),
-        ('COGNITRIX_SWARM_MAX_WORKERS', 'Most workers in a swarm', '50', False),
-        ('COGNITRIX_SWARM_MAX_TOKENS', 'Most tokens a swarm may use', '20000000', False),
+        ('COGNITRIX_SWARM_MAX_CONCURRENCY', 'Most swarm workers at once (per person)', '40', False),
+        ('COGNITRIX_SWARM_MAX_WORKERS', 'Most workers in a swarm', '200', False),
+        ('COGNITRIX_SWARM_MAX_TOKENS', 'Most tokens a swarm may use', '100000000', False),
         ('COGNITRIX_SWARM_WORKER_TIMEOUT', 'Swarm worker time limit (seconds)', '1800', False),
         ('COGNITRIX_SWARM_STALL_SECONDS', 'Swarm worker counts as stuck after (seconds)', '300', False),
         ('COGNITRIX_SWARM_WAIT_SECONDS', 'Wait for swarm results (seconds)', '45', False),

@@ -19,10 +19,9 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from odbms import DBMS
 from pydantic import Field, field_validator
 
-from cognitrix.db import Model
+from cognitrix.db import DBMS, Model
 
 MAX_SESSION_DOCUMENTS = 20
 MAX_SESSION_BYTES = 100 * 1024 * 1024

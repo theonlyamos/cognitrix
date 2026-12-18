@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { API_BASE, browserTimezone } from '@/lib/api';
 import { useResource } from '@/hooks/useResource';
+import { LIGHT } from '@/lib/sharedGet';
+import { noteServerChange } from '@/lib/serverChanges';
 import MarkdownMessage from '@/components/MarkdownMessage';
 import { desktop, isDesktop, onDesktopEvent } from '@/lib/desktop';
 import { Waveform, useVoiceInput } from '@/components/VoiceInput';
@@ -101,7 +103,7 @@ function ThinkingDots() {
  * box, and the last mode is remembered. Ctrl Enter continues in the main window.
  */
 export default function QuickAsk() {
-  const { data: agents } = useResource<AgentLite[]>('/agents');
+  const { data: agents } = useResource<AgentLite[]>('/agents', LIGHT);
   const [agentId, setAgentId] = useState(() => localStorage.getItem('selectedAgentId') || '');
   const [mode, setModeState] = useState<QuickAskMode>(readQuickAskMode);
   const [question, setQuestion] = useState('');
@@ -183,8 +185,10 @@ export default function QuickAsk() {
     vad.current = null;
     heard.current = false;
     idleMs.current = 0;
-    void voice.start();
-  }, [effectiveMode, shown, paused, busy, stopping, voice]);
+    // Keyed on state, not the voice object (new every render), so one idle
+    // spell starts the mic once; status turns 'starting' right away.
+    void voiceRef.current.start();
+  }, [effectiveMode, shown, paused, busy, stopping, voice.status, voice.error, voice.needsSetup]);
 
   // A voice error (mic blocked, nothing heard, transcription failed) stops listening until a tap.
   useEffect(() => {
@@ -253,6 +257,7 @@ export default function QuickAsk() {
       setShown(true);
       setPaused(false);
       voiceRef.current.dismiss();
+      void voiceRef.current.refreshSettings?.();
       if (readQuickAskMode() === 'keyboard') {
         inputRef.current?.focus();
         inputRef.current?.select();
@@ -263,7 +268,10 @@ export default function QuickAsk() {
       voiceRef.current.cancel();
     }).then((fn) => stops.push(fn));
     // The open event can be missed while the page is (re)loading; focus means it's up.
-    const onFocus = () => setShown(true);
+    const onFocus = () => {
+      setShown(true);
+      void voiceRef.current.refreshSettings?.();
+    };
     // The desktop hides quick ask when it loses focus; never keep listening then.
     const onBlur = () => {
       if (!isDesktop()) return;
@@ -337,7 +345,9 @@ export default function QuickAsk() {
     setTurns((all) => [...all, { id, question: message, answer: '', error: null, busy: true }]);
     setQuestion('');
     try {
-      const send = (session: string | null) => fetch(`${API_BASE}/agents/${agentId}/generate`, {
+      // A raw fetch skips api.ts, so say a change is on its way here: the chat
+      // list read before it is not handed out again (lib/sharedGet.ts).
+      const send = (session: string | null) => { noteServerChange(); return fetch(`${API_BASE}/agents/${agentId}/generate`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -347,7 +357,7 @@ export default function QuickAsk() {
         },
         body: JSON.stringify({ message, stream: true, session_id: session }),
         signal: controller.signal,
-      });
+      }); };
       let response = await send(sessionId);
       // The quick ask chat was deleted (or belongs to another agent now):
       // start a new one instead of failing every question until a restart.
@@ -375,6 +385,7 @@ export default function QuickAsk() {
         updateTurn(id, () => ({ error: (err as Error).message || tr('ui.quickAsk.couldNotReachTheEngine') }));
       }
     } finally {
+      noteServerChange(); // and once the turn is over, for reads made while it ran
       updateTurn(id, () => ({ busy: false }));
     }
   };

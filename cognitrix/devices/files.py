@@ -116,6 +116,9 @@ async def _send_file(path: Path, send, limit: int) -> dict[str, Any]:
     return await _send_pieces(_pieces_of(path), send)
 
 
+send_file = _send_file
+
+
 async def _send_bytes(data: bytes, send) -> dict[str, Any]:
     return await _send_pieces(iter([data[i:i + CHUNK] for i in range(0, len(data), CHUNK)]), send)
 
@@ -169,6 +172,9 @@ async def _receive(device: str, op_name: str, args: dict[str, Any], dest: Path, 
             await asyncio.to_thread(handle.close)
         with contextlib.suppress(FileNotFoundError):
             await asyncio.to_thread(temp.unlink)
+
+
+receive_file = _receive
 
 
 async def receive_bytes(device: str, op_name: str, args: dict[str, Any], limit: int,

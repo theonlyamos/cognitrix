@@ -140,6 +140,9 @@ class TurnInfo:
     ``waiting()`` says some wait, ``await deliver(send)`` hands them to ``send(text)
     -> delivered?`` and saves them in the chat where the CLI read them. None:
     nobody can steer this turn (they wait for the turn's end)."""
+    live_folders: Any = None
+    """Optional callable returning the turn's current folders (including checkouts
+    opened mid-turn via Open Project Repo or folders granted via Request Folder)."""
 
 
 turn: contextvars.ContextVar[TurnInfo | None] = contextvars.ContextVar('harness_turn', default=None)
@@ -161,6 +164,10 @@ class Harness:
     """True when we pick the session id up front (Copilot CLI)."""
 
 
+# Models only the Codex CLI (ChatGPT sign-in) serves; the OpenAI API and
+# OpenRouter have no such model, so no API fallback may name them.
+CODEX_ONLY_MODELS = frozenset({'gpt-6.3-astra'})
+
 HARNESSES: dict[str, Harness] = {
     'claude-code': Harness(
         'claude-code', 'Claude Code', 'claude',
@@ -169,7 +176,7 @@ HARNESSES: dict[str, Harness] = {
     'codex': Harness(
         'codex', 'Codex', 'codex',
         'npm install -g @openai/codex, then run `codex login` (Sign in with ChatGPT)',
-        ('gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-5.5'), False),
+        ('gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-5.5'), False),
     'copilot-cli': Harness(
         'copilot-cli', 'GitHub Copilot CLI', 'copilot',
         'npm install -g @github/copilot, then run `copilot login` (needs a Copilot plan)',
@@ -632,6 +639,8 @@ def resend_tools_note(key: str, known: dict[str, Any] | None, digest: str) -> bo
 # --- remembered CLI sessions -----------------------------------------------------
 
 _store_lock = threading.Lock()
+_tools_dirs_in_use: dict[str, int] = {}
+"""``.agy-tools-*`` folders a running turn uses (refcount), never removed meanwhile."""
 
 
 def _store_file() -> Path:
@@ -648,36 +657,119 @@ def _load_store() -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def remembered(chat_id: str | None, key: str, model: str, cwd: str) -> dict[str, Any] | None:
+def _session_key(chat_id: str, rpc: bool = False) -> str:
+    return f'{chat_id}|rpc' if rpc else chat_id
+
+
+def _valid_agy_tools_dir(value: Any) -> str | None:
+    """Only accept a direct child of the store folder named ``.agy-tools-*``."""
+    if not isinstance(value, str) or not value:
+        return None
+    raw = Path(value)
+    if not raw.name.startswith(AGY_TOOLS_DIR_PREFIX):
+        return None
+    try:
+        # The parent is resolved, never the folder itself: a symlink named
+        # .agy-tools-* must not lead removal outside the store folder.
+        if raw.is_symlink() or raw.parent.resolve() != _store_file().parent.resolve():
+            return None
+    except OSError:
+        return None
+    return str(raw.parent.resolve() / raw.name)
+
+
+def _hold_tools_dir(path: str, *, must_exist: bool = False) -> bool:
+    """Mark ``path`` in use by a running turn. False (not held) when it must exist and doesn't."""
+    path = _valid_agy_tools_dir(path) or path
+    with _store_lock:
+        if must_exist and not os.path.isdir(path):
+            return False
+        _tools_dirs_in_use[path] = _tools_dirs_in_use.get(path, 0) + 1
+        return True
+
+
+def _release_tools_dir(path: str) -> None:
+    path = _valid_agy_tools_dir(path) or path
+    with _store_lock:
+        left = _tools_dirs_in_use.get(path, 0) - 1
+        if left > 0:
+            _tools_dirs_in_use[path] = left
+        else:
+            _tools_dirs_in_use.pop(path, None)
+
+
+def _remove_agy_tools_dir(path: Any, active: set[str]) -> None:
+    """Call with ``_store_lock`` held, so no turn picks the folder up meanwhile."""
+    valid = _valid_agy_tools_dir(path)
+    if not valid or valid in active or valid in _tools_dirs_in_use:
+        return
+    try:
+        if os.path.isdir(valid):
+            shutil.rmtree(valid, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def remembered(chat_id: str | None, key: str, model: str, cwd: str, *, rpc: bool = False) -> dict[str, Any] | None:
     if not chat_id:
         return None
-    entry = _load_store().get(chat_id)
+    entry = _load_store().get(_session_key(chat_id, rpc=rpc))
     if not isinstance(entry, dict):
         return None
     if (entry.get('harness'), entry.get('model'), entry.get('cwd')) != (key, model, cwd):
+        return None
+    if not rpc and key in harness_rpc.RPC_KEYS and entry.get('transport') != 'oneshot':
+        # Saved before sessions said their transport: may be an ACP session id.
         return None
     return entry
 
 
 def remember(chat_id: str | None, key: str, model: str, cwd: str, session: str, users: int,
-             prompt: str = '', note: str = '') -> None:
+             prompt: str = '', note: str = '', *, rpc: bool = False, tools_dir: str = '') -> None:
     """``note``: digest of the lent-tools note the CLI session was last given."""
     if not chat_id or not session:
         return
+    store_key = _session_key(chat_id, rpc=rpc)
+    clean_tools_dir = _valid_agy_tools_dir(tools_dir) or ''
+    stale_dirs: list[str] = []
     with _store_lock:
         data = _load_store()
-        data[chat_id] = {'harness': key, 'model': model, 'cwd': cwd, 'session': session,
-                         'users': users, 'prompt': prompt, 'note': note, 'at': time.time()}
+        previous = data.get(store_key)
+        if isinstance(previous, dict):
+            prev_dir = previous.get('tools_dir')
+            if prev_dir and prev_dir != clean_tools_dir:
+                stale_dirs.append(prev_dir)
+        entry: dict[str, Any] = {
+            'harness': key, 'model': model, 'cwd': cwd, 'session': session,
+            'users': users, 'prompt': prompt, 'note': note,
+            'transport': 'rpc' if rpc else 'oneshot', 'at': time.time(),
+        }
+        if clean_tools_dir:
+            entry['tools_dir'] = clean_tools_dir
+        data[store_key] = entry
         # Keep the file small: the most recent 500 chats.
         if len(data) > 500:
-            for old in sorted(data, key=lambda k: data[k].get('at', 0))[:len(data) - 500]:
-                data.pop(old, None)
+            def _at(k: str) -> float:
+                item = data[k]
+                return item.get('at', 0) if isinstance(item, dict) else 0
+
+            for old in sorted(data, key=_at)[:len(data) - 500]:
+                evicted = data.pop(old, None)
+                if isinstance(evicted, dict) and evicted.get('tools_dir'):
+                    stale_dirs.append(evicted['tools_dir'])
         path = _store_file()
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix='.harness_sessions.', suffix='.tmp')
         with os.fdopen(fd, 'w', encoding='utf-8') as fh:
             json.dump(data, fh)
         os.replace(tmp, path)
+        active = {
+            v for item in data.values() if isinstance(item, dict)
+            for v in (_valid_agy_tools_dir(item.get('tools_dir')),) if v
+        }
+        # ponytail: rmtree under the global lock; these folders hold one small config file.
+        for old_dir in stale_dirs:
+            _remove_agy_tools_dir(old_dir, active)
 
 
 # --- command lines ---------------------------------------------------------------
@@ -858,7 +950,7 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
 
 
 def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, tools_url: str | None,
-                settings_file: str | None, extra_dirs: list[str] | tuple[str, ...], fast: bool = False,
+                extra_dirs: list[str] | tuple[str, ...], fast: bool = False,
                 prompt_file: str | None = None, read_files: list[str] | tuple[str, ...] = (),
                 mode: str = 'ask',
                 ) -> tuple[list[str], dict[str, str], list[dict[str, Any]]]:
@@ -1262,15 +1354,19 @@ def parse_line(key: str, line: str) -> list[Event]:
                     return [Event(text=str(body['text_delta']))]
                 # Keep one reply step's text apart from the next one's.
                 return [Event(text='\n\n')] if body.get('state') == 'DONE' else []
-            if step == 'tool' and body.get('state') == 'DONE':
+            if step == 'tool' and str(body.get('state') or '').upper() in ('DONE', 'ERROR', 'FAILED'):
                 tool = body.get('tool_info') or {}
                 name = str(tool.get('name') or body.get('tool_name') or 'tool')
                 cid = body.get('step_id') or tool.get('id') or body.get('id') or body.get('step_index')
-                err = tool.get('error')
-                failed = isinstance(err, dict) and bool(err.get('message'))
+                err = tool.get('error') or body.get('error')
+                state = str(body.get('state') or '').upper()
+                err_msg = harness_tools.result_text(err) if err not in (None, '', {}, [], False) else ''
+                failed = bool(err_msg) or (err not in (None, '', {}, [], False)) or state in ('ERROR', 'FAILED')
+                if failed and not err_msg:
+                    err_msg = f'{harness_tools.label(name)} failed (no error message from Antigravity CLI).'
                 return [_started(cid, name, tool.get('parameters')),
                         _finished(cid, name, tool.get('parameters'), failed=failed,
-                                  result=err['message'] if failed else (tool.get('result') or tool.get('output')))]
+                                  result=err_msg if failed else (tool.get('result') or tool.get('output')))]
             return []
         if kind == 'result':
             u = body.get('usage') or {}
@@ -1429,24 +1525,46 @@ def _sum_counts(a: dict[str, int] | None, b: dict[str, int] | None) -> dict[str,
     return {k: _int(a.get(k)) + _int(b.get(k)) for k in {*a, *b}}
 
 
-def full_approver(cwd: str, read_roots: list[Any], write_roots: list[Any]) -> Any:
+def full_approver(cwd: str, read_roots: list[Any], write_roots: list[Any], *, extra_roots: Any = None) -> Any:
     """Answers what a CLI asks in a 'full' protocol-mode run, with nobody asked.
 
     Commands and the rest are allowed, as its one-shot flags allowed them. Files
     keep the chat's folders as their limits: changes only inside the folders
     it may write (never a read-only one), reads only inside the chat's folders."""
+    from cognitrix.common.folders import is_blocked
+
+    def _current_roots() -> tuple[list[Any], list[Any]]:
+        if not callable(extra_roots):
+            return read_roots, write_roots
+        try:
+            more_read, more_write = extra_roots()
+        except Exception:  # noqa: BLE001
+            return read_roots, write_roots
+        return [*read_roots, *(more_read or ())], [*write_roots, *(more_write or ())]
+
     def inside(path: Any, roots: list[Any]) -> bool:
         full = path if os.path.isabs(str(path)) else os.path.join(cwd, str(path))
-        return any(_within(full, r) for r in roots)
+        lexical = os.path.abspath(str(full))
+        resolved = os.path.realpath(lexical)
+        resolved_path = Path(resolved)
+        for root in roots:
+            real_root = os.path.realpath(str(root))
+            if not ((_within(lexical, root) or _within(lexical, real_root)) and _within(resolved, real_root)):
+                continue
+            if is_blocked(resolved_path) and not is_blocked(Path(real_root)):
+                continue
+            return True
+        return False
 
     async def answer(name: str, params: dict[str, Any]) -> tuple[bool, str]:
+        cur_read, cur_write = _current_roots()
         if name in ('Write', 'Delete'):
             path = params.get('file_path')
-            if not path or not inside(path, write_roots):
+            if not path or not inside(path, cur_write):
                 return False, "That file is outside the folders this chat may change."
         elif name in ('Read', 'Grep'):
             paths = params.get('paths') or []
-            if not paths or not all(inside(p, read_roots) for p in paths):
+            if not paths or not all(inside(p, cur_read) for p in paths):
                 return False, "That is outside this chat's folders."
         return True, ''
     return answer
@@ -1560,6 +1678,8 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
     helpers: list[asyncio.Task] = []
     bridge: Any = None
     settings_file: str | None = None
+    keep_settings_dir = False
+    held_tools_dir: str | None = None
     prompt_file: str | None = None
     in_reasoning = False
     steer: Any = None
@@ -1615,7 +1735,11 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         mode = normalize_mode(getattr(llm, 'harness_mode', '') or DEFAULT_MODE)
         if look_only:
             mode = 'read_only'  # never changes files or runs commands in a look-only turn
-        chat_folders = tuple(info.folders) if info is not None and info.folders else folder_paths.active_folders()
+        chat_folders = (
+            tuple(info.live_folders()) if info is not None and callable(info.live_folders)
+            else tuple(info.folders) if info is not None and info.folders
+            else folder_paths.active_folders()
+        )
         primary = next((f for f in chat_folders if getattr(f, 'primary', False)), chat_folders[0] if chat_folders else None)
         cwd = str(primary.root) if primary is not None else str(folder_paths.primary_folder())
         elsewhere = info.works_elsewhere if info is not None else ''
@@ -1664,18 +1788,6 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             attached = []
         if attached:
             new_message += '\n\n' + harness_attach.note(attached, inline_images=key == 'claude-code')
-        known = remembered(chat_id, key, model, cwd)
-        digest = prompt_digest(instructions)
-        note_digest = known.get('note', '') if known else ''
-        # An edited prompt starts a new CLI session with the chat so far: the
-        # CLIs keep the prompt a session started with when they resume it.
-        # (Sessions saved before the digest was kept count as unchanged.)
-        if (known and known.get('users') == users - 1 and known.get('session')
-                and known.get('prompt', digest) == digest):
-            resume, text = known['session'], new_message
-        else:
-            resume, text = None, first_message(instructions, earlier, new_message)
-        new_session = str(uuid.uuid4()) if harness.resumes_with_new_id and not resume else None
 
         # A read-only folder inside a writable one: the CLIs only take whole
         # folders, so Cognitrix answers this turn's file changes (or, with
@@ -1721,6 +1833,18 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         # own read-only mode, so they take such messages at the turn's end.
         autonomous = mode == 'full' and key in harness_rpc.RPC_KEYS
         rpc = ((can_ask or forwarded) and key in harness_rpc.RPC_KEYS) or autonomous
+        known = remembered(chat_id, key, model, cwd, rpc=rpc)
+        digest = prompt_digest(instructions)
+        note_digest = known.get('note', '') if known else ''
+        # An edited prompt starts a new CLI session with the chat so far: the
+        # CLIs keep the prompt a session started with when they resume it.
+        # (Sessions saved before the digest was kept count as unchanged.)
+        if (known and known.get('users') == users - 1 and known.get('session')
+                and known.get('prompt', digest) == digest):
+            resume, text = known['session'], new_message
+        else:
+            resume, text = None, first_message(instructions, earlier, new_message)
+        new_session = str(uuid.uuid4()) if harness.resumes_with_new_id and not resume else None
         turn_approver = mode_approver(approver, harness.label, mode) if forwarded else approver
         loop = asyncio.get_running_loop()
         events: asyncio.Queue = asyncio.Queue()
@@ -1760,15 +1884,42 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             # given is one it may write in.
             extra_dirs = [*extra_dirs, harness_attach.folder_of(attached)]
         if autonomous:
-            turn_approver = full_approver(cwd, [cwd, *extra_dirs, *(f.root for f in chat_folders)], may_write)
-        if bridge is not None and key in ('claude-code', 'copilot-cli'):
+            def _live_roots() -> tuple[list[Any], list[Any]]:
+                if info is None or not callable(info.live_folders):
+                    return [], []
+                live_f = tuple(info.live_folders() or ())
+                if not live_f:
+                    return [], []
+                live_nested = nested_read_only(live_f) if mode != 'read_only' else []
+                live_read = [f.root for f in live_f]
+                live_write = (
+                    [] if mode == 'read_only' else [
+                        f.root for f in live_f
+                        if getattr(f, 'writable', False)
+                        and not any(_within(inner.root, f.root) for inner, _outer in live_nested)
+                    ]
+                )
+                return live_read, live_write
+
+            turn_approver = full_approver(
+                cwd, [cwd, *extra_dirs, *(f.root for f in chat_folders)], may_write,
+                extra_roots=_live_roots if info is not None and callable(info.live_folders) else None,
+            )
+        if not rpc and bridge is not None and key in ('claude-code', 'copilot-cli'):
             folder = _store_file().parent
             folder.mkdir(parents=True, exist_ok=True)
             settings_file = str(folder / f'.cli-tools-{uuid.uuid4().hex}.json')
-        elif bridge is not None and key == 'antigravity-cli':
+        elif not rpc and bridge is not None and key == 'antigravity-cli':
             folder = _store_file().parent
             folder.mkdir(parents=True, exist_ok=True)
-            settings_file = str(folder / f'{AGY_TOOLS_DIR_PREFIX}{uuid.uuid4().hex}')
+            reused = _valid_agy_tools_dir(known.get('tools_dir')) if resume and known else None
+            if reused and not _hold_tools_dir(reused, must_exist=True):
+                reused = None  # removed since the store was read: start a fresh one
+            settings_file = reused or str(folder / f'{AGY_TOOLS_DIR_PREFIX}{uuid.uuid4().hex}')
+            if not reused:
+                _hold_tools_dir(settings_file)
+            held_tools_dir = settings_file
+            keep_settings_dir = bool(reused)
         # The instructions go in the CLI's system prompt where it adds to its
         # own (the same file on every turn); otherwise in the first message.
         added = system_prompt(instructions) if takes_system_prompt(key) else ''
@@ -1810,7 +1961,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         if rpc:
             argv, env_extra, session_servers = rpc_command(
                 key, program, model=model, effort=effort, cwd=cwd, tools_url=tools_url, mode=mode,
-                settings_file=settings_file, extra_dirs=extra_dirs, fast=fast, prompt_file=prompt_file,
+                extra_dirs=extra_dirs, fast=fast, prompt_file=prompt_file,
                 read_files=[a.path for a in attached])
         else:
             argv, env_extra = build_command(key, program, mode=mode, model=model, effort=effort,
@@ -2212,12 +2363,13 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         else:
             code = await asyncio.to_thread(proc.wait, 30)
 
-        async def close_cards(status: str) -> None:
+        async def close_cards(status: str, detail: str = '') -> None:
             # Calls the CLI never reported back on: done when the turn worked.
+            fallback = detail or (f'{harness.label} ended before the tool finished.' if status == 'error' else '')
             for card in list(running.values()):
                 running.pop(card['id'], None)
                 if show_tool is not None:
-                    await show_tool({**card, 'status': status, 'result': ''})
+                    await show_tool({**card, 'status': status, 'result': fallback})
 
         def record() -> None:
             # What the turn cost, under the model the CLI really used when it says
@@ -2261,9 +2413,9 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             response.add_chunk(final_text.strip())
             closing += final_text.strip()
         if errors or (code not in (0, None) and not (response.llm_response or '').strip()):
-            await close_cards('error')
-            record()
             detail = errors[-1] if errors else (_stderr_hint(proc) or f'it exited with code {code}')
+            await close_cards('error', detail)
+            record()
             msg = f'{harness.label} failed: {detail}'
             if limit_out is not None or (not typed_other and _limits().limit_hit(detail)):
                 msg = _out_of_usage(key, harness.label, detail, limit_out, model)
@@ -2272,7 +2424,16 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             yield fail(msg)
             return
         await close_cards('done')
-        remember(chat_id, key, model, cwd, session, users + steered, digest, note_digest)
+        saved_tools_dir = ''
+        if not rpc and key == 'antigravity-cli':
+            if settings_file:
+                saved_tools_dir = settings_file
+            elif resume and known:
+                saved_tools_dir = _valid_agy_tools_dir(known.get('tools_dir')) or ''
+        if chat_id and session and saved_tools_dir and saved_tools_dir == settings_file:
+            keep_settings_dir = True
+        remember(chat_id, key, model, cwd, session, users + steered, digest, note_digest,
+                 rpc=rpc, tools_dir=saved_tools_dir)
         response.llm_response = (response.llm_response or '').rstrip()
         response.finish_reason = 'stop'
         if usage:
@@ -2313,7 +2474,9 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         if bridge is not None and lent and key == 'antigravity-cli' and not bridge.listed:
             # The tools reach agy through a workspace folder; say so if it never looked.
             logger.warning('%s did not load the lent Cognitrix tools this turn.', harness.label)
-        if settings_file:
+        if held_tools_dir:
+            _release_tools_dir(held_tools_dir)
+        if settings_file and not keep_settings_dir:
             try:
                 if os.path.isdir(settings_file):
                     shutil.rmtree(settings_file, ignore_errors=True)
@@ -2368,3 +2531,244 @@ async def respond(llm: Any, messages: list[dict[str, Any]], effort: str = '') ->
         return LLMResponse(llm_response=msg, error=msg)
     last.current_chunk = ''
     return last
+
+
+# --- isolated background summarization (no tools, no workspace) ---------------
+
+# Codex CLI (`codex exec`) has no verified flag disabling built-in tools/shell
+# (`--sandbox read-only` still permits reading host files like ~/.ssh or .env),
+# so Codex is intentionally excluded here and falls back to the API summarizer.
+BACKGROUND_SUMMARY_HARNESSES = frozenset({'claude-code', 'opencode'})
+"""CLIs that support a verified strict tool-free headless background summary
+for CLI-only users when no separate API key is configured."""
+
+
+def can_background_summarize(provider: str | None) -> tuple[bool, str]:
+    """(usable, program_or_reason) for isolated CLI background summarization."""
+    key = (provider or '').strip().lower()
+    if key == 'codex':
+        return (
+            False,
+            'Codex CLI has no verified tool-free mode for untrusted chat compaction; '
+            'falling back to the API summarizer.',
+        )
+    if key not in BACKGROUND_SUMMARY_HARNESSES:
+        return False, f'{key or "This provider"} does not support background CLI summarization.'
+    from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
+
+    label = HARNESSES[key].label
+    if signed_in_host_process_mode() == HostProcessMode.DENY:
+        return False, f'{label} runs only in the desktop app, not on this server.'
+    program = find_program(key)
+    if not program:
+        return False, f'{label} is not installed on this computer.'
+    return True, program
+
+
+def build_background_summary_command(
+    key: str, program: str, *, model: str, cwd: str,
+) -> tuple[list[str], dict[str, str]] | None:
+    """Build a strictly isolated, non-interactive, no-tools CLI command for
+    background history compaction, or ``None`` when the harness cannot be made
+    strictly tool-free (e.g. Codex CLI).
+
+    Always reads its prompt from stdin and runs inside an empty throwaway
+    ``cwd`` with no MCP bridge, no user/project settings hooks, and no session
+    persistence.
+    """
+    if key == 'codex':
+        # `codex exec --sandbox read-only -c approval_policy=never` still lets
+        # Codex invoke shell/read tools against host files; return None so
+        # compaction falls back to the API summarizer.
+        return None
+    if key == 'claude-code':
+        argv = [
+            program, '-p',
+            '--output-format', 'stream-json',
+            '--verbose',
+            '--permission-mode', 'plan',
+            '--tools', '',
+            '--strict-mcp-config',
+            '--setting-sources', '',
+            '--no-session-persistence',
+            '--disable-slash-commands',
+        ]
+        if model:
+            argv += ['--model', model]
+        return argv, {}
+    if key == 'opencode':
+        config = {
+            'permission': {
+                '*': 'deny',
+                'edit': 'deny',
+                'bash': 'deny',
+                'webfetch': 'deny',
+                'external_directory': 'deny',
+            },
+        }
+        argv = [program, 'run', '--format', 'json', '--pure', '--dir', cwd]
+        if model:
+            argv += ['-m', model]
+        return argv, {'OPENCODE_CONFIG_CONTENT': json.dumps(config)}
+    raise HarnessError(f'{key!r} does not support isolated background summarization.')
+
+
+def _background_summary_stdin(prompt: list[dict[str, Any]]) -> str:
+    system_parts: list[str] = []
+    user_parts: list[str] = []
+    for msg in prompt:
+        role = str(msg.get('role') or '').lower()
+        content = _text(msg.get('content')).strip()
+        if not content:
+            continue
+        if role == 'system':
+            system_parts.append(content)
+        else:
+            user_parts.append(content)
+    guard = (
+        'Do not call any tools, read or modify any files, or run any commands. '
+        'Rely only on the conversation text provided below and output only the summary.'
+    )
+    header = '\n\n'.join([*system_parts, guard]).strip()
+    body = '\n\n'.join(user_parts).strip()
+    if header and body:
+        return f'{header}\n\n{body}'
+    return body or header
+
+
+async def background_summarize(
+    llm: Any,
+    prompt: list[dict[str, Any]],
+    *,
+    timeout: float = 300.0,
+) -> str | None:
+    """Run a one-shot, isolated, strictly tool-free summarization on supported
+    CLIs (Claude Code, OpenCode).
+
+    Returns ``None`` without spawning when the provider has no verified
+    tool-free mode (such as Codex CLI) or cannot run locally, so compaction
+    cleanly falls back to the API summarizer. Runs in an empty temp directory
+    with no-tools/no-settings flags, no session persistence, no workspace
+    access, and non-blocking process/tempdir cleanup on completion, timeout, or
+    cancellation.
+    """
+    from cognitrix import usage as usage_log
+    from cognitrix.providers.base import record_usage
+    from cognitrix.usage import chat as chat_usage
+
+    key = str(getattr(llm, 'provider', '') or '').strip().lower()
+    ok, program_or_why = can_background_summarize(key)
+    if not ok:
+        logger.warning('Background CLI compaction unavailable: %s', program_or_why)
+        return None
+    program = program_or_why
+    harness = HARNESSES[key]
+    model = str(getattr(llm, 'model', '') or '').strip()
+    if model in ('default', 'auto'):
+        model = ''
+
+    tmp_dir = await asyncio.to_thread(tempfile.mkdtemp, prefix=f'cognitrix-compact-{key}-')
+    try:
+        os.chmod(tmp_dir, 0o700)
+    except OSError:
+        pass
+
+    proc: subprocess.Popen | None = None
+    try:
+        built = build_background_summary_command(key, program, model=model, cwd=tmp_dir)
+        if built is None:
+            logger.warning('Background CLI compaction disabled for %s: no tool-free mode', harness.label)
+            return None
+        argv, env_extra = built
+        stdin_text = _background_summary_stdin(prompt)
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+        proc = _spawn(argv, stdin_text, tmp_dir, env_extra, loop, queue, keep_open=False)
+
+        whole = key in WHOLE_MESSAGES
+        streamed_parts: list[str] = []
+        last_whole_text = ''
+        final_text = ''
+        usage: dict[str, int] | None = None
+        used_model = ''
+        errors: list[str] = []
+        ended_on_result = False
+        deadline = time.monotonic() + max(0.05, float(timeout))
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f'{harness.label} background compaction timed out after {timeout}s')
+            line = await asyncio.wait_for(queue.get(), timeout=remaining)
+            if line is None:
+                break
+            for event in parse_line(key, line):
+                if event.model:
+                    used_model = event.model
+                elif not used_model and event.by_model:
+                    used_model = next(iter(event.by_model))
+                if event.usage:
+                    if event.usage_step and usage is not None:
+                        usage = {k: usage.get(k, 0) + event.usage.get(k, 0) for k in {*usage, *event.usage}}
+                    else:
+                        usage = dict(event.usage)
+                if event.error:
+                    errors.append(event.error)
+                if event.final_text:
+                    final_text = event.final_text
+                if event.text:
+                    if whole:
+                        if event.text.strip():
+                            last_whole_text = event.text
+                    else:
+                        streamed_parts.append(event.text)
+                if key == 'claude-code' and event.turn_end:
+                    ended_on_result = True
+            if ended_on_result:
+                break
+
+        code: int | None
+        if ended_on_result:
+            code = proc.poll()
+        else:
+            wait_for = max(0.1, min(10.0, deadline - time.monotonic()))
+            try:
+                code = await asyncio.to_thread(proc.wait, wait_for)
+            except subprocess.TimeoutExpired:
+                code = proc.poll()
+
+        if usage:
+            with chat_usage.side_call():
+                usage_log.note_model(key, used_model or model)
+                record_usage(usage)
+
+        summary = (last_whole_text.strip() or final_text.strip()) if whole else (
+            ''.join(streamed_parts).strip() or final_text.strip()
+        )
+        if errors and not summary:
+            logger.warning('Background CLI compaction (%s) failed: %s', harness.label, errors[-1])
+            return ''
+        if code not in (0, None) and not summary:
+            hint = _stderr_hint(proc) or f'exited with code {code}'
+            logger.warning('Background CLI compaction (%s) failed: %s', harness.label, hint)
+            return ''
+        return summary
+    except asyncio.CancelledError:
+        raise
+    except TimeoutError:
+        logger.warning('Background CLI compaction (%s) timed out after %ss', harness.label, timeout)
+        raise
+    except Exception:
+        logger.exception('Background CLI compaction (%s) failed', harness.label)
+        return ''
+    finally:
+        try:
+            if proc is not None:
+                proc.detached = True  # type: ignore[attr-defined]
+                await asyncio.to_thread(_stop, proc)
+                try:
+                    await asyncio.to_thread(proc.wait, 2)
+                except Exception:
+                    pass
+        finally:
+            await asyncio.to_thread(shutil.rmtree, tmp_dir, ignore_errors=True)

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api, errorMessage } from '@/lib/api';
 import { useEventStream } from '@/hooks/useEventStream';
+import { useGroupedText } from '@/hooks/useGroupedText';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
 import { QuestionCard, type QuestionAnswer, type QuestionRequest } from '@/components/QuestionCard';
 import { LoadingState, ErrorState } from '@/components/list-ui';
@@ -11,7 +12,8 @@ import { PanelButton, PanelCard } from '@/components/cards/PanelCard';
 import { MicButton, VoiceBar, VoiceNotice, useVoiceInput } from '@/components/VoiceInput';
 import { insertTranscript } from '@/lib/voice';
 import { composerBtn, composerIconBtn } from '@/components/composerStyles';
-import { ACCEPT_ATTR, checkFiles, type Attachment } from '@/lib/chatAttachments';
+import { ACCEPT_ATTR, attachmentLimitsForHost, checkFiles, type Attachment } from '@/lib/chatAttachments';
+import { uploadAttachmentsForChat } from '@/lib/chunkedUpload';
 import type { ChatMessage, ToolArtifact } from '@/context/SessionContext';
 import { parseChatEntries, toChatMessages, type BackendChatEntry } from '@/lib/transcript';
 import { parseSavedReply, withSavedReply, withThinkingTime } from '@/lib/savedReply';
@@ -21,7 +23,9 @@ import { SendKeyHint } from '@/components/SendKeyHint';
 import { scriptCode, useApprovalResponse, type ApprovalRequest } from '@/hooks/useApprovalResponse';
 import { useApprovalSeen } from '@/hooks/useApprovalSeen';
 import { setViewingChat } from '@/lib/chatPresence';
-import { CHATS_EDITED, chatsStale, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
+import { replyPreview, useOptionalNotifications } from '@/context/NotificationsContext';
+import { CHATS_EDITED, chatsStale, isPopoutSearch, newChatHref, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
+import { desktop, isDesktop } from '@/lib/desktop';
 import { tr } from '@/lib/i18n';
 import { ChatApprovalCard } from '@/components/ChatApprovalCard';
 import { AccessRequestCard } from '@/components/AccessRequestCard';
@@ -101,6 +105,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
   const navigate = useNavigate();
   const [params, setSearch] = useSearchParams();
   const chatId = params.get('chat');
+  const popout = isPopoutSearch(params);
   // Only the chat changes here; which team is open stays in the address.
   const setParams = useCallback((next: { chat?: string }, opts?: { replace?: boolean }) => {
     setSearch((prev) => {
@@ -114,6 +119,8 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
   const [info, setInfo] = useState<ChatsResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  /** The reply's text since its last tool call, as it streams (see notifyReply). */
+  const replyTextRef = useRef('');
   const [input, setInput] = useState('');
   const [running, setRunning] = useState(false);
   const [speaker, setSpeaker] = useState<string | null>(null);
@@ -151,7 +158,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
   const addFiles = useCallback((list: FileList | File[]) => {
     const incoming = Array.from(list);
     if (!incoming.length) return;
-    const { added, error } = checkFiles(incoming, attachmentsRef.current);
+    const { added, error } = checkFiles(incoming, attachmentsRef.current, attachmentLimitsForHost());
     setUploadError(error);
     if (added.length) setAttachments((prev) => [...prev, ...added]);
   }, []);
@@ -204,7 +211,23 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     chatsStale();
   }, [loadInfo]);
 
+  // Streamed words reach the page in small groups, a few times a second.
+  const words = useGroupedText((text) => {
+    setMessages((prev) => {
+      const last = prev[prev.length - 1];
+      if (last?.role === 'assistant' && !last.closed) {
+        return [...prev.slice(0, -1), { ...last, content: last.content + text }];
+      }
+      return [...prev, { id: newId(), role: 'assistant', content: text, speaker: speakerRef.current || undefined }];
+    });
+  });
+
+  const { add: addWords, flush: flushWords, clear: clearWords } = words;
+
   const loadChat = useCallback(async (id: string | null, opts: { keepStatus?: boolean } = {}) => {
+    // Words still waiting belong to the chat being left or reloaded: the
+    // reload brings back what was saved, and another chat must not get them.
+    clearWords();
     setApprovals([]);
     setQuestion(null);
     // A refresh after a turn keeps its last notice (e.g. "Paused after 6 replies").
@@ -235,7 +258,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     } catch (err) {
       setSendError(errorMessage(err, tr('ui.teamChat.couldNotOpenThisChat')));
     }
-  }, [teamId]);
+  }, [teamId, clearWords]);
 
   useEffect(() => { void loadChat(chatId); }, [chatId, loadChat]);
 
@@ -251,10 +274,42 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     setApprovals([]);
     setQuestion(null);
     refresh();
+    // The reload below shows the saved reply; nothing streamed may land after it.
+    clearWords();
     if (chatIdRef.current) void loadChat(chatIdRef.current, { keepStatus: true });
-  }, [loadChat, refresh]);
+  }, [loadChat, refresh, clearWords]);
+
+  // A reply that finishes while you're in another window raises a system
+  // notification (and, the first time, the offer to turn them on), as in a
+  // chat with one agent (Home).
+  const notifications = useOptionalNotifications();
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  const notifyReplyRef = useRef<() => void>(() => undefined);
+  notifyReplyRef.current = () => {
+    if (!notifications || typeof document === 'undefined') return;
+    if (!document.hidden && document.hasFocus()) return;
+    const sid = follow?.sid ?? chatIdRef.current;
+    const name = speakerRef.current || info?.team.name || tr('ui.home.theAgent');
+    const all = messagesRef.current;
+    const last = all[all.length - 1];
+    const shown = last?.role === 'assistant' && typeof last.content === 'string' ? last.content : '';
+    const text = replyTextRef.current.trim() ? replyTextRef.current : shown;
+    const body = replyPreview(text);
+    const team = `/home?team=${encodeURIComponent(teamId)}`;
+    notifications.push({
+      event: 'chat_reply',
+      title: tr('ui.home.nameReplied', { name }),
+      body: body || tr('ui.home.openChatToReadReply'),
+      href: sid ? `${team}&chat=${encodeURIComponent(sid)}` : team,
+      // The same tag as the server's push for this reply: the browser shows one.
+      ...(sid ? { tag: `reply-${sid}`, renotify: true } : {}),
+    });
+  };
 
   const onEvent = useCallback((event: RunEvent) => {
+    // Anything else comes after the words that arrived before it.
+    if (event.type !== 'generate') flushWords();
     switch (event.type) {
       case 'run_attached': {
         const base = [...baseRef.current];
@@ -283,16 +338,13 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
         break;
       }
       case 'generate':
-        if (!event.content) break;
-        setMessages((prev) => {
-          const last = prev[prev.length - 1];
-          if (last?.role === 'assistant' && !last.closed) {
-            return [...prev.slice(0, -1), { ...last, content: last.content + event.content }];
-          }
-          return [...prev, { id: newId(), role: 'assistant', content: event.content || '', speaker: speakerRef.current || undefined }];
-        });
+        if (event.content) {
+          replyTextRef.current += event.content;
+          addWords(event.content);
+        }
         break;
       case 'tool':
+        replyTextRef.current = '';
         if (!event.tool_name) break;
         setMessages((prev) => {
           if (event.status === 'started') {
@@ -354,13 +406,19 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
         finish();
         break;
       case 'turn_complete':
+        // Before finish(), which forgets who was speaking.
+        notifyReplyRef.current();
+        replyTextRef.current = '';
+        finish();
+        break;
       case 'turn_stopped':
+        replyTextRef.current = '';
         finish();
         break;
       default:
         break;
     }
-  }, [finish]);
+  }, [finish, addWords, flushWords]);
 
   useEventStream<RunEvent>({
     path: follow ? `/agents/runs/${encodeURIComponent(follow.sid)}/events?run=${encodeURIComponent(follow.runId)}` : null,
@@ -374,6 +432,8 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     const text = input.trim();
     const files = attachments;
     if ((!text && files.length === 0) || running) return;
+    // A new turn starts clean: nothing left over from the last one is added to it.
+    clearWords();
     setSendError(null);
     setUploadError(null);
     setStatus(null);
@@ -389,10 +449,18 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
       const payload = { message: text, ...(chatId ? { session_id: chatId } : {}) };
       let res;
       if (files.length) {
-        const form = new FormData();
-        form.append('payload', new Blob([JSON.stringify(payload)], { type: 'application/json' }));
-        for (const a of files) form.append('files', a.file, a.name);
-        res = await api.post<{ session_id: string; run_id: string }>(`/teams/${teamId}/chats`, form);
+        const uploaded = await uploadAttachmentsForChat(files.map((a) => a.file));
+        if (uploaded.mode === 'chunked') {
+          res = await api.post<{ session_id: string; run_id: string }>(`/teams/${teamId}/chats`, {
+            ...payload,
+            upload_ids: uploaded.uploadIds,
+          });
+        } else {
+          const form = new FormData();
+          form.append('payload', new Blob([JSON.stringify(payload)], { type: 'application/json' }));
+          for (const a of files) form.append('files', a.file, a.name);
+          res = await api.post<{ session_id: string; run_id: string }>(`/teams/${teamId}/chats`, form);
+        }
         files.forEach(dropPreview);
       } else {
         res = await api.post<{ session_id: string; run_id: string }>(`/teams/${teamId}/chats`, payload);
@@ -411,7 +479,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
       setAttachments(files);
       setSendError(errorMessage(err, tr('ui.teamChat.couldNotSendTheMessage')));
     }
-  }, [attachments, chatId, input, refresh, messages, running, setParams, teamId]);
+  }, [attachments, chatId, input, refresh, messages, running, setParams, teamId, clearWords]);
 
   const stop = useCallback(async () => {
     if (!chatId) return;
@@ -679,6 +747,17 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
               </button>
             ))}
             {members.length > 5 && <span className="hidden text-[12px] text-fg-dim sm:inline">+{members.length - 5}</span>}
+            {chatId && isDesktop() && !popout && (
+              <button
+                type="button"
+                onClick={() => void desktop.openThreadWindow(chatId, { title: activeChat?.title, teamId }).catch(() => {})}
+                aria-label={tr('ui.home.openInNewWindow')}
+                title={tr('ui.home.openInNewWindow')}
+                className="inline-flex h-11 min-w-11 flex-none items-center justify-center rounded-lg px-2.5 text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:h-9 md:min-w-9"
+              >
+                <svg aria-hidden width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M15 3h6v6" /><path d="M10 14 21 3" /><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></svg>
+              </button>
+            )}
             {chatId && (
               <button
                 type="button"
@@ -718,7 +797,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
               </div>
               <p className="mt-5 text-center text-[13px] text-fg-dim">
                 {tr('ui.teamChat.orTalkToOneAgent')}{' '}
-                <button type="button" onClick={() => navigate('/home?new=1')} className="underline-offset-2 hover:text-fg hover:underline">{tr('ui.teamChat.startAOneToOneChat')}</button>
+                <button type="button" onClick={() => navigate(newChatHref(undefined, { popout }))} className="underline-offset-2 hover:text-fg hover:underline">{tr('ui.teamChat.startAOneToOneChat')}</button>
               </p>
             </div>
           ) : (

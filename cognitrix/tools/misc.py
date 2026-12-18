@@ -14,11 +14,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import regex as regex_engine
-
 from cognitrix.app_settings import get as app_setting
 from cognitrix.common import folders as folder_paths
 from cognitrix.common.encoding import status_print
+from cognitrix.common.lazy import lazy_module
 from cognitrix.common.process_security import (
     HostProcessAccessError,
     require_host_process_authority,
@@ -38,6 +37,9 @@ from cognitrix.tools.utils import (
     current_execution_context,
     delegated_execution_context,
 )
+
+# The pattern library behind the search tool, loaded when a search first runs.
+regex_engine = lazy_module('regex')
 
 logging.basicConfig(
     format='%(asctime)s - %(levelname)s - [%(filename)s:%(lineno)d] - %(message)s',
@@ -1662,6 +1664,7 @@ async def _helper_chat(authority, agent, parent, folders: tuple[Any, ...] = ()):
     from cognitrix.sessions import agent_chats  # noqa: WPS433
     from cognitrix.sessions.base import Session  # noqa: WPS433
     from cognitrix.tools.chats import (  # noqa: WPS433
+        _browser_of,
         _computer_of,
         _project_of,
         _sandbox_switch,
@@ -1679,13 +1682,14 @@ async def _helper_chat(authority, agent, parent, folders: tuple[Any, ...] = ()):
         'depth': agent_chats.depth_of(current) + 1 if current is not None else 1,
         'report_back': False,
         'via': 'call_agent',
-        **_work_as(authority),
+        **_work_as(authority, current, agent),
+        **_browser_of(authority),
     }
     return await agent_chats.create_chat(
         str(authority.user_id), agent, started_by,
         folders=_shared_folders(current, authority) if folders else None,
         computer=_computer_of(current, authority), project_id=_project_of(current),
-        extra=_sandbox_switch(current, authority, parent))
+        extra=_sandbox_switch(current, authority, parent, agent))
 
 
 # How long Call Agent waits by default, and at most, before it gives up on
@@ -1723,6 +1727,8 @@ async def _handoff_chat(authority):
 
     if authority.restricted or not authority.user_id:
         return None, 'only a signed-in person\'s chat can receive the answer later'
+    if getattr(authority, 'read_only', False) or getattr(authority, 'device_read_only', False):
+        return None, 'this turn may only look, so it cannot hand off background chats'
     if authority.task_id or not authority.session_id:
         return None, 'this turn has no chat for the answer to come back to'
     current = await Session.get(authority.session_id)
@@ -1750,12 +1756,62 @@ def _handoff_report(name: str, chat_id: str, status: str, reply: str) -> str:
             'before it finished. Its chat shows how far it got. Tell the person if it matters.')
 
 
+async def _deliver_handoff_report(
+    user_key: str,
+    caller_agent_id: str,
+    caller_id: str,
+    agent_name: str,
+    sid: str,
+    status: str,
+    reply: str,
+    caller_limit: str = '',
+    *,
+    recoverable: bool = True,
+) -> None:
+    from cognitrix.sessions import agent_chats  # noqa: WPS433
+    from cognitrix.sessions import resume as chat_resume
+    from cognitrix.teams.group_chat import _strip_think  # noqa: WPS433
+
+    if recoverable and status != 'complete' and chat_resume.is_shutting_down():
+        return  # interrupted by the engine stopping: its lease is picked up after restart
+    text = _handoff_report(agent_name, sid, status, _strip_think(reply or '').strip())
+    try:
+        outcome = await agent_chats.deliver_report(
+            user_key, caller_agent_id, caller_id, text, sender=agent_name, caller_limit=caller_limit)
+    except Exception:
+        logger.exception('Could not hand the answer of chat %s back to chat %s', sid, caller_id)
+        outcome = 'dropped'
+    if outcome == 'dropped':
+        await agent_chats._alert_once(
+            user_key, caller_id, f'{agent_name} finished a handed-off job',
+            'The chat that asked for it was busy. Open it and ask for the result.')
+
+
+def _can_recover_handoff(child_context) -> bool:
+    """True when ``child_context`` carries no unpersisted restrictions that
+    restart recovery would drop."""
+    if child_context is None:
+        return True
+    if (
+        getattr(child_context, 'restricted', False)
+        or getattr(child_context, 'read_only', False)
+        or getattr(child_context, 'device_read_only', False)
+        or getattr(child_context, 'device_host', False)
+        or getattr(child_context, 'scopes', None) is not None
+        or getattr(child_context, 'allowed_agents', None) is not None
+        or getattr(child_context, 'allowed_teams', None) is not None
+        # Folder limits the chat does not save (should a context carry any).
+        or any(getattr(child_context, name, None) for name in ('extra_dirs', 'workdirs'))
+    ):
+        return False
+    return True
+
+
 def _start_handoff(authority, agent, saved, current, task: str, child_context, depth: int) -> None:
     """Run the helper's chat in the background; its answer comes back to
     the caller's chat as a new message (steered into a running turn, or a
     new turn once that chat is free)."""
     from cognitrix.sessions import agent_chats  # noqa: WPS433
-    from cognitrix.teams.group_chat import _strip_think  # noqa: WPS433
 
     user_key = str(authority.user_id)
     caller_id, caller_agent_id = str(current.id), str(current.agent_id or authority.agent_id or '')
@@ -1767,22 +1823,16 @@ def _start_handoff(authority, agent, saved, current, task: str, child_context, d
         _CALL_AGENT_DEPTH.set(depth + 1)
         return HANDOFF_TURN_SECONDS
 
-    async def done(status: str, reply: str) -> None:
-        text = _handoff_report(agent.name, sid, status, _strip_think(reply or '').strip())
-        try:
-            outcome = await agent_chats.deliver_report(
-                user_key, caller_agent_id, caller_id, text, sender=agent.name, caller_limit=saved.caller_limit or '')
-        except Exception:
-            logger.exception('Could not hand the answer of chat %s back to chat %s', sid, caller_id)
-            outcome = 'dropped'
-        if outcome == 'dropped':
-            await agent_chats._alert_once(
-                user_key, caller_id, f'{agent.name} finished a handed-off job',
-                'The chat that asked for it was busy. Open it and ask for the result.')
+    recovery_kind = 'agent' if _can_recover_handoff(child_context) else ''
 
-    # Not tracked for pick-up after a restart.
+    async def done(status: str, reply: str) -> None:
+        await _deliver_handoff_report(
+            user_key, caller_agent_id, caller_id, agent.name, sid, status, reply,
+            caller_limit=saved.caller_limit or '', recoverable=bool(recovery_kind))
+
     agent_chats.run_in_background(
-        user_key, agent, saved, task, on_done=done, setup=setup, tool_context=child_context)
+        user_key, agent, saved, task, on_done=done, setup=setup, tool_context=child_context,
+        recovery_kind=recovery_kind)
 
 
 # Waits for another agent's whole reply, whose own tool calls need slots:
@@ -1790,7 +1840,7 @@ def _start_handoff(authority, agent, saved, current, task: str, child_context, d
 @tool(category='system', occupies_execution_slot=False)
 async def call_agent(name: str, task: str, mode: str = 'wait', wait_minutes: int = CALL_AGENT_WAIT_MINUTES,
                      share_folders: list[str] | None = None, *, interface: str = 'task', parent=None):
-    """Give a job to another agent. It works where you work, with the same access you have: the same working folders (it can change files and run commands there like you), the same project, and the same sandbox or computer. Its risky actions still ask the person. Pick the mode by how long the job takes. mode 'wait' (default): the answer is this tool's result; use it for quick asks you need before you can go on, like a lookup, a short question, a second opinion or a quick review. mode 'handoff': returns at once while the agent works in the background, and its answer arrives in this chat as a new message when it is done; use it for anything that takes more than a few minutes (research, a long document, a big review) or to run several jobs at the same time. After a hand-off, carry on with other work, or tell the person what is running and end your turn; don't wait or poll for it.
+    """Give a job to another agent. It works where you work, with the same access you have: the same working folders (it can change files and run commands there like you), the same project, and the same sandbox, computer or linked browser. Its risky actions still ask the person. Pick the mode by how long the job takes. mode 'wait' (default): the answer is this tool's result; use it for quick asks you need before you can go on, like a lookup, a short question, a second opinion or a quick review. mode 'handoff': returns at once while the agent works in the background, and its answer arrives in this chat as a new message when it is done; use it for anything that takes more than a few minutes (research, a long document, a big review) or to run several jobs at the same time. After a hand-off, carry on with other work, or tell the person what is running and end your turn; don't wait or poll for it.
 
     Args:
         name (str): Name of the agent to call
@@ -1891,10 +1941,29 @@ async def call_agent(name: str, task: str, mode: str = 'wait', wait_minutes: int
         if mode == 'handoff':
             from cognitrix.sessions import agent_chats  # noqa: WPS433
 
+            prev_started_by = None
+            if saved is not None and (agent_chats.running_agent_chats(str(authority.user_id))
+                                      < agent_chats.max_running()):
+                prev_started_by = dict(getattr(saved, 'started_by', None) or {})
+                caller_agent_id = str(current.agent_id or authority.agent_id or '')
+                started_by = {
+                    **prev_started_by,
+                    'report_back': True,
+                    'handoff': True,
+                    'caller_agent_id': caller_agent_id,
+                    'call_depth': depth + 1,
+                    'host_process_mode': child_context.host_process_mode.value,
+                }
+                await Session.update_one({'id': str(saved.id)}, {'started_by': started_by})
+                saved.started_by = started_by
+
             # Checked again with no await before the run is registered, so
             # hand-offs started at the same time can't pass the cap together.
             if saved is not None and (agent_chats.running_agent_chats(str(authority.user_id))
                                       >= agent_chats.max_running()):
+                if prev_started_by is not None:
+                    await Session.update_one({'id': str(saved.id)}, {'started_by': prev_started_by})
+                    saved.started_by = prev_started_by
                 note += (f"(Hand-off isn't possible here: {agent_chats.max_running()} agent chats are "
                         'already working. Waited for the answer instead.)\n\n')
             elif saved is not None:
@@ -1908,11 +1977,18 @@ async def call_agent(name: str, task: str, mode: str = 'wait', wait_minutes: int
 
         async def run_helper():
             if saved is None:
-                from cognitrix.tools.chats import _work_as  # noqa: WPS433
+                from cognitrix.tools.chats import _browser_of, _sandbox_chosen, _work_as  # noqa: WPS433
 
-                shared_work = _work_as(authority)
+                try:
+                    calling = await Session.get(authority.session_id) if authority.session_id else None
+                except Exception:
+                    calling = None
+                shared_work = {**_work_as(authority, calling, agent), **_browser_of(authority)}
+                # An "on my computer" agent goes to the sandbox only when the caller chose it.
+                switch = ({'run_in_sandbox': True} if getattr(agent, 'code_on_my_computer', False)
+                          and authority.sandbox and _sandbox_chosen(calling, authority) else {})
                 session = Session(agent_id=str(agent.id), user_id=authority.user_id,
-                                  **({'started_by': shared_work} if shared_work else {}))
+                                  **switch, **({'started_by': shared_work} if shared_work else {}))
                 await session(
                     task,
                     agent,

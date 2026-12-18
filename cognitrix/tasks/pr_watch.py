@@ -357,6 +357,8 @@ async def github_connection(owner: str | None, connection_id: str | None = None)
     if not owner:
         return None
     for row in await MCPServer.find({'owner_id': str(owner)}) or []:
+        if not getattr(row, 'enabled', True):
+            continue
         if (row.catalog_id or '') != GITHUB_APP or (row.auth_type or '') not in ('oauth', 'header'):
             continue
         if connection_id and str(row.id) != str(connection_id):
@@ -1305,7 +1307,9 @@ async def check(watch: PullRequestWatch, now: datetime) -> bool:
         raise WatchError('GitHub is no longer connected. Connect it in Settings › Connected apps.')
     try:
         token = await connection_token(row)
-    except oauth.ReconnectNeeded:
+    except oauth.ReconnectNeeded as exc:
+        if exc.reason == 'disabled':
+            raise WatchError('GitHub is turned off in Settings › Connected apps.')
         raise WatchError('GitHub needs reconnecting in Settings › Connected apps.')
     except httpx.HTTPError:
         raise WatchError("Couldn't reach GitHub to renew its sign-in.")

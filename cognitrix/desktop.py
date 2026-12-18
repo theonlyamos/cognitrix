@@ -222,6 +222,33 @@ def run_pair(args: argparse.Namespace) -> int:
     return 0
 
 
+# The local-voice extra (offline Whisper dictation), which the desktop build
+# installs and bundles. Imported by name in cognitrix/providers/transcription.py,
+# so only this check notices if the build leaves it out. Not part of
+# warmup.missing_libraries(): a plain `pip install cognitrix` doesn't have it.
+DESKTOP_EXTRAS = ('faster_whisper', 'ctranslate2', 'av')
+
+
+def run_libraries() -> int:
+    """Import everything the engine loads on first use; the build's own check."""
+    import importlib
+
+    from cognitrix.common import warmup
+
+    missing = warmup.missing_libraries()
+    if getattr(sys, 'frozen', False):
+        for name in DESKTOP_EXTRAS:
+            try:
+                importlib.import_module(name)
+            except Exception as error:  # noqa: BLE001 - any failure means it can't be used
+                missing.append(f'{name}: {type(error).__name__}: {error}')
+    for line in missing:
+        print(f'Not in this build: {line}', file=sys.stderr)
+    if not missing:
+        print('Every library loaded on first use is in this build')
+    return 1 if missing else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog='cognitrix-engine', description=__doc__.splitlines()[0])
     from cognitrix.config import VERSION
@@ -246,6 +273,8 @@ def build_parser() -> argparse.ArgumentParser:
     # Servers have no desktop updater: `cognitrix-engine update`.
     from cognitrix.self_update import add_parser as add_update_parser
     add_update_parser(sub, engine=True)
+
+    sub.add_parser('libraries', help='Check that this build holds every library the engine loads on first use')
 
     acp = sub.add_parser('acp', help='Run the Agent Client Protocol server for code editors')
     acp.add_argument('--agent', default='', help='Agent to start with (default Assistant)')
@@ -306,6 +335,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == 'engine':
         return run_engine(args)
+    if args.command == 'libraries':
+        return run_libraries()
     if args.command == 'acp':
         return run_acp(args)
     if args.command == 'pair':

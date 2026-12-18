@@ -15,6 +15,7 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 
 from cognitrix.agents import Agent
 from cognitrix.agents import access as agent_access
+from cognitrix.api.fast_json import json_response
 from cognitrix.app_settings import get as app_setting
 from cognitrix.common.security import (
     AuthContext,
@@ -48,6 +49,7 @@ from ...media.staging import (
     MAX_UPLOAD_TOTAL_BYTES,
     StagedAttachmentSet,
     cleanup_staged_attachments,
+    stage_chunked_uploads,
     stage_legacy_data_urls,
     stage_upload_files,
 )
@@ -225,6 +227,11 @@ async def _chat_request_parts(request: Request):
             raise HTTPException(status_code=400, detail='Malformed payload JSON') from exc
         if not isinstance(data, dict):
             raise HTTPException(status_code=400, detail='Request body must be a JSON object')
+        if data.get('attachments') and data.get('upload_ids'):
+            raise HTTPException(
+                status_code=400,
+                detail='Do not mix legacy attachments with streamed upload_ids',
+            )
         yield data, []
         return
 
@@ -272,6 +279,16 @@ async def _chat_request_parts(request: Request):
                 raise HTTPException(
                     status_code=400,
                     detail='Do not mix multipart files with legacy attachments',
+                )
+            if file_parts and data.get('upload_ids'):
+                raise HTTPException(
+                    status_code=400,
+                    detail='Do not mix multipart files with streamed upload_ids',
+                )
+            if data.get('attachments') and data.get('upload_ids'):
+                raise HTTPException(
+                    status_code=400,
+                    detail='Do not mix legacy attachments with streamed upload_ids',
                 )
             yield data, file_parts
         finally:
@@ -522,11 +539,26 @@ async def _agent_view(agent: Agent, ctx: AuthContext) -> dict:
     return data
 
 
-@agents_api.get('')
-async def list_agents(ctx: AuthContext = Depends(get_auth_context)):
-    agents = await agent_access.visible_agents(agent_access.owner_key(ctx.user))
+async def list_agents(ctx: AuthContext, light: bool = False) -> list[dict]:
+    """Every agent the caller may see. ``light`` leaves out each agent's tool
+    definitions and prompt, for the many places that only show who is there."""
+    user_key = agent_access.owner_key(ctx.user)
+    if not light:
+        return [await _agent_view(agent, ctx) for agent in await agent_access.visible_agents(user_key)]
+    views = []
+    for agent in await agent_access.visible_agents_light(user_key):
+        view = await _agent_view(agent, ctx)
+        if isinstance(view, dict):
+            for name in agent_access.LIGHT_LEAVES_OUT:
+                view.pop(name, None)
+        views.append(view)
+    return views
 
-    return [await _agent_view(agent, ctx) for agent in agents]
+
+@agents_api.get('', name='list_agents')
+async def list_agents_route(light: bool = False, ctx: AuthContext = Depends(get_auth_context)):
+    return json_response(await list_agents(ctx, light))
+
 
 @agents_api.post('')
 async def save_agent(request: Request, agent: Agent,
@@ -685,6 +717,7 @@ async def chat_endpoint(request: Request, user=Depends(get_current_user)):
         has_task_incompatible_input = bool(
             upload_files
             or data.get('attachments')
+            or data.get('upload_ids')
             or data.get('document_ids')
             or data.get('edit_source_artifact_id') is not None
             or data.get('edit_source_image_index') is not None
@@ -812,6 +845,13 @@ async def chat_endpoint(request: Request, user=Depends(get_current_user)):
                     user_key=_user_key(user),
                     stream_id=stream_id or 'default',
                 )
+            elif data.get('upload_ids'):
+                staged = await stage_chunked_uploads(
+                    data['upload_ids'],
+                    user_key=_user_key(user),
+                    owner_key=agent_access.owner_key(user),
+                    stream_id=stream_id or 'default',
+                )
             elif data.get('attachments'):
                 staged = await stage_legacy_data_urls(
                     data['attachments'],
@@ -875,6 +915,29 @@ async def withdraw_chat_message(session_id: str, message_id: str, user=Depends(g
     if message is None:
         raise HTTPException(status_code=409, detail='The agent has already read this message')
     return {'status': 'withdrawn', 'message': message}
+
+
+class InboxOrderRequest(BaseModel):
+    order: list[str]
+
+
+@agents_api.patch("/runs/{session_id}/inbox/order", dependencies=[Depends(jwt_only)])
+async def reorder_chat_messages(session_id: str, body: InboxOrderRequest, user=Depends(get_current_user)):
+    """Reorder messages waiting in the active turn's inbox. 409 when no turn is running."""
+    if len(body.order) > chat_runs.MAX_INBOX * 2:
+        raise HTTPException(status_code=400, detail='Too many message ids')
+    run = chat_runs.get_run(_user_key(user), session_id)
+    from cognitrix.devices import inbox
+    from cognitrix.devices.calls import CallError
+
+    try:
+        messages = await inbox.edit(run, reorder=body.order) if run is not None and run.running else None
+    except CallError as exc:
+        status = 400 if exc.code == 'invalid' else 409
+        raise HTTPException(status_code=status, detail=exc.message) from None
+    if messages is None:
+        raise HTTPException(status_code=409, detail='No active run for this conversation')
+    return {'status': 'reordered', 'messages': messages}
 
 
 @agents_api.post("/stop", dependencies=[Depends(jwt_only)])

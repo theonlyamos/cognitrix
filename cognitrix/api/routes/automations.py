@@ -106,6 +106,49 @@ async def save_result_artifact(task_id: str, body: ResultArtifactBody, ctx: Auth
     return {'result_artifact': mode or 'auto'}
 
 
+class PreCheckBody(BaseModel):
+    pre_check_command: str | None = None
+    pre_check_timeout: int | None = None
+
+
+@automations_api.put('/tasks/{task_id}/pre-check')
+async def save_pre_check(task_id: str, body: PreCheckBody, ctx: AuthContext = Depends(get_auth_context)):
+    """Configure or clear a task's zero-token pre-check command (tasks/scheduler.py)."""
+    from cognitrix.tasks.scheduler import normalize_pre_check_command, validate_pre_check_policy
+
+    if ctx.api_key is not None:
+        raise HTTPException(
+            status_code=403,
+            detail='API keys cannot configure pre_check_command. Configure it while signed in.',
+        )
+    task = await _require_task_edit(await _visible_task(task_id), ctx)
+    command = normalize_pre_check_command(body.pre_check_command)
+    reason = await validate_pre_check_policy(task, command, body.pre_check_timeout)
+    if reason:
+        raise HTTPException(status_code=422, detail=reason)
+    timeout = body.pre_check_timeout if command is not None else None
+    updates: dict[str, Any] = {
+        'pre_check_command': command,
+        'pre_check_timeout': timeout,
+    }
+    if command != normalize_pre_check_command(task.pre_check_command):
+        updates['pre_check_last_status'] = None
+        updates['pre_check_last_skipped_at'] = None
+    if task.schedule_enabled:
+        requested_by, _actor = _run_identity(ctx)
+        authority_kind, authority_id = _run_authority(ctx)
+        updates['schedule_requested_by'] = requested_by
+        updates['schedule_authority_kind'] = authority_kind
+        updates['schedule_authority_id'] = authority_id
+    await Task.update_one({'id': task.id}, updates)
+    return {
+        'pre_check_command': command,
+        'pre_check_timeout': timeout,
+        'pre_check_last_status': updates.get('pre_check_last_status', task.pre_check_last_status),
+        'pre_check_last_skipped_at': updates.get('pre_check_last_skipped_at', task.pre_check_last_skipped_at),
+    }
+
+
 @automations_api.delete('/tasks/{task_id}/wake')
 async def cancel_wake(task_id: str, ctx: AuthContext = Depends(get_auth_context)):
     """Cancel a pending agent wake-up (Schedule Next Check)."""
@@ -288,7 +331,8 @@ async def receive_hook(trigger_id: str, token: str, request: Request, background
 
 def _is_automation(task: Task, trigger_count: int) -> bool:
     return bool(task.schedule_enabled or task.wake_pending or task.notes or trigger_count
-                or task.schedule_at or task.schedule_interval or task.schedule_cron)
+                or task.schedule_at or task.schedule_interval or task.schedule_cron
+                or task.pre_check_command)
 
 
 async def _automation_summary(task: Task, triggers: list[TaskTrigger], ctx: AuthContext) -> dict[str, Any]:
@@ -315,6 +359,10 @@ async def _automation_summary(task: Task, triggers: list[TaskTrigger], ctx: Auth
         'schedule_cron': task.schedule_cron,
         'schedule_enabled': bool(task.schedule_enabled),
         'next_run_at': task.next_run_at,
+        'pre_check_command': task.pre_check_command,
+        'pre_check_timeout': task.pre_check_timeout,
+        'pre_check_last_skipped_at': task.pre_check_last_skipped_at,
+        'pre_check_last_status': task.pre_check_last_status,
         'wake_pending': bool(task.wake_pending),
         'wake_at': task.wake_at,
         'wake_reason': task.wake_reason,

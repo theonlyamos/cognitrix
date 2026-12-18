@@ -12,6 +12,7 @@ import WatchedPullRequests, { type PullRequestWatch } from '@/components/Watched
 import { friendlyTime, relativeTime, scheduleInWords } from '@/lib/plain';
 import type { AgentAvatar } from '@/lib/agentAvatar';
 import { tr } from '@/lib/i18n';
+import { LIGHT } from '@/lib/sharedGet';
 
 interface Task {
   id: string;
@@ -26,6 +27,10 @@ interface Task {
   schedule_cron?: string | null;
   schedule_interval?: number | null;
   schedule_at?: string | null;
+  pre_check_command?: string | null;
+  pre_check_timeout?: number | null;
+  pre_check_last_skipped_at?: string | null;
+  pre_check_last_status?: string | null;
   wake_pending?: boolean;
   wake_at?: string | null;
   /** Set on the task behind an agent's check-ins; those live on the agent's page. */
@@ -56,7 +61,7 @@ function taskStatus(t: Task, needsYou: boolean): string {
 /** Every piece of work agents do on their own: one-off, scheduled, or woken by an event. */
 export default function Tasks() {
   const { data, loading, error, refetch } = useResource<Task[]>('/tasks');
-  const agents = useResource<AgentRow[]>('/agents');
+  const agents = useResource<AgentRow[]>('/agents', LIGHT);
   const watched = useResource<PullRequestWatch[]>('/github/watches');
   const notifications = useOptionalNotifications();
   const [params, setParams] = useSearchParams();
@@ -179,6 +184,14 @@ export default function Tasks() {
                         {[
                           agent ? (others > 0 ? `${agent.name} +${others}` : agent.name) : null,
                           schedule ? (paused ? <PausedSchedule key="s" schedule={schedule} /> : schedule) : null,
+                          t.pre_check_command ? (
+                            <PreCheckInfo
+                              key="pc"
+                              command={t.pre_check_command}
+                              status={t.pre_check_last_status}
+                              skippedAt={t.pre_check_last_skipped_at}
+                            />
+                          ) : null,
                           next ? <NextRun key="n" at={next} /> : null,
                           !schedule && t.run_completed_at ? <LastRun key="l" at={t.run_completed_at} /> : null,
                         ].filter(Boolean).map((part, index) => (
@@ -209,6 +222,17 @@ function NextRun({ at }: { at: string }) {
 
 function LastRun({ at }: { at: string }) {
   return <span title={friendlyTime(at)}>{tr('ui.tasks.lastRunRelativetime', { relativeTime: relativeTime(at) })}</span>;
+}
+
+function PreCheckInfo({ command, status, skippedAt }: { command: string; status?: string | null; skippedAt?: string | null }) {
+  if (skippedAt && status && status !== 'passed') {
+    return (
+      <span title={`${command} (${friendlyTime(skippedAt)})`}>
+        {tr('ui.tasks.preCheckSkippedRelativetime', { relativeTime: relativeTime(skippedAt) })}
+      </span>
+    );
+  }
+  return <span title={command}>{tr('ui.tasks.preCheck')}</span>;
 }
 
 function TaskIcon() {

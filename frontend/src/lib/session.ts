@@ -5,6 +5,7 @@
  * a cleared webview would otherwise sign you out on the next start.
  */
 import { desktop, isDesktop } from '@/lib/desktop';
+import { forgetSharedAnswers } from '@/lib/serverChanges';
 
 const KEY = 'token';
 /** Fired when the server rejects the token, so the app can sign out. */
@@ -35,6 +36,9 @@ export function setToken(token: string): void {
 
 export function clearToken(): void {
   localStorage.removeItem(KEY);
+  // Nothing read with this sign-in is handed out again (lib/sharedGet.ts
+  // drops it on its next read; importing it here would loop back through api.ts).
+  forgetSharedAnswers();
   if (isDesktop()) quietly(() => desktop.clearSession());
 }
 

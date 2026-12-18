@@ -108,6 +108,20 @@ class Task(Model):
     schedule_authority_id: str | None = None
     """Non-secret user/API-key reference revalidated at scheduled pickup."""
 
+    pre_check_command: str | None = None
+    """Optional command run before a scheduled occurrence spends any LLM tokens.
+    Exit code 0 proceeds to enqueue the run; non-zero skips this occurrence."""
+
+    pre_check_timeout: int | None = None
+    """Timeout in seconds for pre_check_command (1..120, default 30)."""
+
+    pre_check_last_skipped_at: str | None = None
+    """Server-owned naive-UTC timestamp when pre_check_command last skipped a scheduled fire."""
+
+    pre_check_last_status: str | None = None
+    """Server-owned outcome of the most recent pre_check_command run
+    ('passed', 'skipped', 'timeout', 'error', 'denied')."""
+
     notes: str | None = None
     """Working notes that persist between runs. Every run sees them; agents
     edit them with the Update Notes tool and owners on the task page."""

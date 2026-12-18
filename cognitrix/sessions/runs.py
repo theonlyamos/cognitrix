@@ -122,6 +122,9 @@ class ChatRun:
         default_factory=lambda: datetime.now(UTC).isoformat().replace('+00:00', 'Z')
     )
     status: str = 'running'
+    # Set when the turn ended normally but produced no answer (it reported
+    # an error in the stream instead): nothing is pushed for it.
+    failed: bool = False
     unsent: list[dict[str, Any]] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     finished_at: float | None = None
@@ -198,6 +201,35 @@ class ChatRun:
                 self.record({'type': 'message_withdrawn', 'id': message_id})
                 return message
         return None
+
+    def reorder(self, order: list[str]) -> list[dict[str, Any]]:
+        """Reorder unread inbox messages according to ``order``.
+
+        Stale or already-read ids are ignored; any unread messages not listed
+        in ``order`` are preserved at the end in their existing relative order.
+        Emits ``inbox_reordered`` on the run stream so other tabs stay in sync.
+        """
+        by_id = {message.id: message for message in self.inbox}
+        reordered: list[InboxMessage] = []
+        seen: set[str] = set()
+        for message_id in order:
+            if not isinstance(message_id, str) or message_id in seen:
+                continue
+            message = by_id.get(message_id)
+            if message is not None:
+                reordered.append(message)
+                seen.add(message_id)
+        for message in self.inbox:
+            if message.id not in seen:
+                reordered.append(message)
+        self.inbox = reordered
+        waiting = [m.as_dict() for m in (*self.in_flight, *self.inbox)]
+        self.record({
+            'type': 'inbox_reordered',
+            'session_id': self.session_id,
+            'messages': waiting,
+        })
+        return waiting
 
     def take_inbox(self) -> list[InboxMessage]:
         """Everything waiting, oldest first, removed from the inbox."""

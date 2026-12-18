@@ -1,27 +1,31 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Pin as PinIcon } from 'lucide-react';
+import { Check, Clock, Pin as PinIcon } from 'lucide-react';
 import { api, errorMessage } from '@/lib/api';
 import { useResource } from '@/hooks/useResource';
+import { LIGHT } from '@/lib/sharedGet';
 import { usePolling } from '@/hooks/usePolling';
 import { useOptionalNotifications } from '@/context/NotificationsContext';
 import { AgentBadge } from '@/components/StartChat';
 import { ChatRowMenu } from '@/components/ChatRowMenu';
 import { ShareChatDialog } from '@/components/sharing/ShareChatDialog';
+import { SnoozeChatDialog, type SnoozePayload } from '@/components/SnoozeChatDialog';
 import { MoveToProjectDialog } from '@/components/projects/ProjectForm';
 import { sharedChatHref, type SharedChatRow } from '@/lib/sharedChats';
 import { ChatRail, type RailChat, type RailGroup } from '@/components/ChatRail';
+import { desktop, isDesktop } from '@/lib/desktop';
 import { exportChat } from '@/lib/chatExport';
 import { fmtRelative } from '@/lib/transcript';
 import {
-  ARCHIVED_KEY, GROUP_PREVIEW, groupChats, groupKey, loadClosedSections, saveClosedSections,
+  ARCHIVED_KEY, GROUP_PREVIEW, SETTLED_KEY, SNOOZED_KEY, formatSnoozeUntil, groupChats, groupKey,
+  isSnoozedChat, loadClosedSections, nextSnoozeWakeMs, saveClosedSections,
 } from '@/lib/chatGroups';
 import {
-  CHATS_STALE, chatHref, chatsEdited, newChatHref, useChatNav,
+  CHATS_STALE, chatHref, chatsEdited, isPopoutSearch, newChatHref, useChatNav,
 } from '@/lib/chatNav';
 import type { AgentAvatar } from '@/lib/agentAvatar';
 import { cn } from '@/lib/utils';
-import { tr } from '@/lib/i18n';
+import { dateLocale, tr } from '@/lib/i18n';
 
 /** One row of the chat list: a chat with an agent or a team. */
 export interface SidebarChat {
@@ -35,6 +39,9 @@ export interface SidebarChat {
   message_count?: number;
   pinned?: boolean;
   archived?: boolean;
+  snoozed_until?: string | null;
+  settled?: boolean;
+  settled_at?: string | null;
   running?: boolean;
   /** The project the chat is in (projects are managed on the Projects page). */
   project_id?: string | null;
@@ -75,6 +82,9 @@ interface SidebarChatsProps {
   onNavigate?: () => void;
 }
 
+/** How long after a failed read of the agents or teams their unknown chats are looked up again. */
+const STRANGER_RETRY_MS = 15_000;
+
 /**
  * Every chat, with any agent or team, in the app sidebar. Recent lists them
  * newest first; By agent puts them under their agent or team. Collapsed, it
@@ -85,8 +95,8 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
   const notifications = useOptionalNotifications();
   const { activeChatId, runningIds } = useChatNav();
   const { data: chatsData, refetch, setData: setChatsData } = useResource<SidebarChat[]>('/sessions/chats');
-  const { data: agentsData, refetch: refetchAgents } = useResource<Named[]>('/agents');
-  const { data: teamsData, refetch: refetchTeams } = useResource<Named[]>('/teams');
+  const { data: agentsData, error: agentsError, refetch: refetchAgents } = useResource<Named[]>('/agents', LIGHT);
+  const { data: teamsData, error: teamsError, refetch: refetchTeams } = useResource<Named[]>('/teams');
   // Only asked for when some chat is in a project, to name it on the row.
   const anyInProject = (chatsData ?? []).some((c) => c.project_id);
   const { data: projectsData } = useResource<{ projects?: Named[] }>(anyInProject ? '/projects' : null);
@@ -96,9 +106,13 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [showAll, setShowAll] = useState(false);
   const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null);
+  const [snoozedOpen, setSnoozedOpen] = useState(false);
+  const [settledOpen, setSettledOpen] = useState(false);
   const [archivedOpen, setArchivedOpen] = useState(false);
+  const [snoozing, setSnoozing] = useState<SidebarChat | null>(null);
   const [sharing, setSharing] = useState<{ id: string; title: string } | null>(null);
   const [moving, setMoving] = useState<{ id: string; title: string; project: string | null } | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   // Chats other people shared with me (sessions/sharing.py).
   const location = useLocation();
   const { data: sharedData, refetch: refetchShared } = useResource<SharedChatRow[]>('/shared-chats');
@@ -130,13 +144,51 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
       || String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
   }, [chatsData, agentById, teamById]);
 
-  // Keep the list fresh while anything is running somewhere.
+  // Keep the list fresh while anything is running somewhere. Only the chats:
+  // the agents list can be most of a megabyte, and reading it again every
+  // four seconds of a long run was most of what the app asked the server for.
   const anyRunning = chats.some(isRunning);
   useEffect(() => {
     if (!anyRunning) return;
-    const timer = window.setInterval(reread, 4_000);
+    const timer = window.setInterval(() => { void refetch({ silent: true }); }, 4_000);
     return () => window.clearInterval(timer);
-  }, [anyRunning, reread]);
+  }, [anyRunning, refetch]);
+
+  // A chat with an agent or team this sidebar hasn't heard of (made since it
+  // last read them): read them again, once per stranger. Strangers are kept
+  // as "agent:<id>" / "team:<id>", so an agent and a team that share an id
+  // are not mistaken for each other.
+  const strangersRef = useRef<Set<string>>(new Set());
+  const [strangerRetry, setStrangerRetry] = useState(0);
+  useEffect(() => {
+    if (!chatsData || !agentsData || !teamsData) return;
+    let agentsMissing = false;
+    let teamsMissing = false;
+    for (const chat of chatsData) {
+      const kind = chat.kind === 'team' ? 'team' : 'agent';
+      const owner = kind === 'team' ? chat.team_id : chat.agent_id;
+      const key = `${kind}:${owner}`;
+      if (!owner || (kind === 'team' ? teamById : agentById).has(owner) || strangersRef.current.has(key)) continue;
+      strangersRef.current.add(key);
+      if (kind === 'team') teamsMissing = true; else agentsMissing = true;
+    }
+    if (agentsMissing) void refetchAgents({ silent: true });
+    if (teamsMissing) void refetchTeams({ silent: true });
+  }, [chatsData, agentsData, teamsData, agentById, teamById, refetchAgents, refetchTeams, strangerRetry]);
+  // A re-read that failed (the server restarting, a dropped connection) must
+  // not hide those chats for good: a while later the strangers of that kind
+  // are forgotten and read again, for as long as reading keeps failing.
+  useEffect(() => {
+    const failed = [agentsError ? 'agent:' : null, teamsError ? 'team:' : null].filter((x): x is string => !!x);
+    if (!failed.length) return;
+    const timer = window.setTimeout(() => {
+      for (const key of [...strangersRef.current]) {
+        if (failed.some((prefix) => key.startsWith(prefix))) strangersRef.current.delete(key);
+      }
+      setStrangerRetry((n) => n + 1);
+    }, STRANGER_RETRY_MS);
+    return () => window.clearTimeout(timer);
+  }, [agentsError, teamsError]);
 
   // Chats made somewhere else (an agent starting a chat with another agent,
   // a chat app, another tab) show up without a reload: a cheap token changes
@@ -166,20 +218,35 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
   useEffect(() => { void checkVersion(); }, [checkVersion]);
   usePolling(checkVersion, VERSION_POLL_MS, true);
 
-  const grouped = useMemo(() => groupChats(chats), [chats]);
-  const live = useMemo(() => chats.filter((c) => !c.archived), [chats]);
+  // Automatically resurface snoozed threads when their wake-up time passes,
+  // without requiring a reload or backend cron job.
+  const nextWakeMs = useMemo(() => nextSnoozeWakeMs(chats, nowMs), [chats, nowMs]);
+  useEffect(() => {
+    if (nextWakeMs === null) return;
+    const delay = Math.min(Math.max(100, nextWakeMs - Date.now() + 50), 2_147_483_647);
+    const timer = window.setTimeout(() => setNowMs(Date.now()), delay);
+    const onVisible = () => { if (!document.hidden) setNowMs(Date.now()); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [nextWakeMs]);
+
+  const grouped = useMemo(() => groupChats(chats, { nowMs }), [chats, nowMs]);
 
   const nameOf = (c: SidebarChat) =>
     (c.kind === 'team' ? teamById.get(c.team_id || '')?.name : agentById.get(c.agent_id || '')?.name) || '?';
   const avatarOf = (c: SidebarChat) => (c.kind === 'team' ? undefined : agentById.get(c.agent_id || '')?.avatar);
 
+  const popout = isPopoutSearch(location.search);
   const open = (c: SidebarChat) => {
     onNavigate?.();
-    navigate(chatHref(c));
+    navigate(chatHref(c, { popout }));
   };
   const startWith = (target: { kind: 'agent' | 'team'; id: string }) => {
     onNavigate?.();
-    navigate(newChatHref(target));
+    navigate(newChatHref(target, { popout }));
   };
 
   const pickMode = (next: ChatListMode) => {
@@ -197,19 +264,59 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
   };
 
   // ── Row actions ──
+  const chatEndpoint = (c: SidebarChat, suffix = '') => (
+    c.kind === 'team'
+      ? `/teams/${encodeURIComponent(c.team_id || '')}/chats/${encodeURIComponent(c.id)}${suffix}`
+      : `/sessions/${encodeURIComponent(c.id)}${suffix}`
+  );
   const update = async (c: SidebarChat, changes: { title?: string; pinned?: boolean; archived?: boolean }) => {
     try {
-      await api.patch(
-        c.kind === 'team'
-          ? `/teams/${encodeURIComponent(c.team_id || '')}/chats/${encodeURIComponent(c.id)}`
-          : `/sessions/${encodeURIComponent(c.id)}`,
-        changes,
-      );
+      await api.patch(chatEndpoint(c), changes);
     } catch {
       // The list is re-read below and shows what was actually saved.
     }
     reread();
     chatsEdited();
+  };
+  const snoozeChat = async (c: SidebarChat, payload: SnoozePayload) => {
+    await api.post(chatEndpoint(c, '/snooze'), payload);
+    setNowMs(Date.now());
+    reread();
+    chatsEdited();
+  };
+  const unsnoozeChat = async (c: SidebarChat) => {
+    try {
+      await api.delete(chatEndpoint(c, '/snooze'));
+    } catch {
+      // The list is re-read below and shows what was actually saved.
+    }
+    setNowMs(Date.now());
+    reread();
+    chatsEdited();
+  };
+  const settleChat = async (c: SidebarChat) => {
+    try {
+      await api.post(chatEndpoint(c, '/settle'));
+    } catch {
+      // The list is re-read below and shows what was actually saved.
+    }
+    reread();
+    chatsEdited();
+  };
+  const reopenChat = async (c: SidebarChat) => {
+    try {
+      await api.post(chatEndpoint(c, '/reopen'));
+    } catch {
+      // The list is re-read below and shows what was actually saved.
+    }
+    reread();
+    chatsEdited();
+  };
+  const popOutChat = (c: SidebarChat) => {
+    void desktop.openThreadWindow(c.id, {
+      title: c.title,
+      teamId: c.kind === 'team' ? c.team_id : null,
+    }).catch(() => {});
   };
   const saveRename = () => {
     const target = renaming && chats.find((c) => c.id === renaming.id);
@@ -268,13 +375,17 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
           bare
           groups={groups}
           pinned={grouped.pinned.map(railChat)}
+          snoozedCount={grouped.snoozed.length}
+          settledCount={grouped.settled.length}
           archivedCount={grouped.archived.length}
           onExpand={(key) => {
             if (key === ARCHIVED_KEY) setArchivedOpen(true);
+            else if (key === SNOOZED_KEY) setSnoozedOpen(true);
+            else if (key === SETTLED_KEY) setSettledOpen(true);
             else if (key) pickMode('agent');
             onExpand();
           }}
-          onNew={() => navigate(newChatHref())}
+          onNew={() => navigate(newChatHref(undefined, { popout }))}
           onNewWith={(g) => startWith({ kind: g.kind, id: g.id })}
           onOpenChat={(id) => {
             const chat = chats.find((c) => c.id === id);
@@ -286,10 +397,11 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
   }
 
   // ── Full list ──
-  const row = (c: SidebarChat, opts: { badge: boolean; indent?: boolean }) => {
+  const row = (c: SidebarChat, opts: { badge: boolean; indent?: boolean; showWakeTime?: boolean }) => {
     const who = nameOf(c);
     const selected = c.id === activeChatId;
     const busy = isRunning(c);
+    const snoozed = !c.archived && !c.settled && isSnoozedChat(c, nowMs);
     if (renaming?.id === c.id) {
       return (
         <li key={c.id}>
@@ -301,7 +413,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
               aria-label={tr('ui.sidebarChats.chatName')}
               onChange={(e) => setRenaming({ id: c.id, title: e.target.value })}
               onBlur={saveRename}
-              onKeyDown={(e) => { if (e.key === 'Escape') setRenaming(null); }}
+              onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); setRenaming(null); } }}
               className="min-h-11 w-full min-w-0 rounded-lg border border-accent bg-bg px-2 text-[13px] text-fg focus:outline-none md:min-h-8"
             />
           </form>
@@ -309,8 +421,22 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
       );
     }
     const actions = [
+      ...(isDesktop() ? [{
+        label: tr('ui.sidebarChats.openInNewWindow'),
+        onSelect: () => popOutChat(c),
+      }] : []),
       { label: tr('ui.sidebarChats.rename'), disabled: busy, onSelect: () => setRenaming({ id: c.id, title: c.title }) },
       { label: c.pinned ? tr('ui.sidebarChats.unpin') : tr('ui.sidebarChats.pinToTop'), disabled: busy, onSelect: () => void update(c, { pinned: !c.pinned }) },
+      ...(snoozed
+        ? [{ label: tr('ui.sidebarChats.unsnooze'), disabled: busy, onSelect: () => void unsnoozeChat(c) }]
+        : !c.archived
+          ? [{ label: tr('ui.sidebarChats.snooze'), disabled: busy, onSelect: () => setSnoozing(c) }]
+          : []),
+      ...(c.settled
+        ? [{ label: tr('ui.sidebarChats.reopen'), disabled: busy, onSelect: () => void reopenChat(c) }]
+        : !c.archived
+          ? [{ label: tr('ui.sidebarChats.settle'), disabled: busy, onSelect: () => void settleChat(c) }]
+          : []),
       { label: c.archived ? tr('ui.sidebarChats.moveBackToChats') : tr('ui.sidebarChats.archive'), disabled: busy, onSelect: () => void update(c, { archived: !c.archived }) },
       ...(c.kind === 'team' ? [] : [
         { label: tr('ui.sidebarChats.share'), onSelect: () => setSharing({ id: c.id, title: c.title }) },
@@ -320,6 +446,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
       ]),
       { label: tr('ui.sidebarChats.delete'), danger: true, disabled: busy, onSelect: () => void remove(c) },
     ];
+    const wakeLabel = opts.showWakeTime && c.snoozed_until ? formatSnoozeUntil(c.snoozed_until, nowMs, dateLocale()) : '';
     return (
       <li key={c.id} className="group relative" data-chat-row={c.id}>
         <button
@@ -336,13 +463,22 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
           {opts.badge && <AgentBadge name={who} team={c.kind === 'team'} avatar={avatarOf(c)} size="sm" />}
           {opts.badge && <span className="sr-only">{who}: </span>}
           <span className="min-w-0 flex-1 truncate">{c.title}</span>
-          {projectName(c.project_id) && (
+          {wakeLabel && (
+            <span
+              title={tr('ui.sidebarChats.snoozedUntilWhen', { when: wakeLabel })}
+              className="inline-flex flex-none items-center gap-1 rounded border border-line px-1.5 text-[11px] text-fg-dim"
+            >
+              <Clock aria-hidden className="h-2.5 w-2.5 flex-none" />
+              <span>{wakeLabel}</span>
+            </span>
+          )}
+          {!wakeLabel && projectName(c.project_id) && (
             <span title={tr('ui.sidebarChats.inProject', { name: projectName(c.project_id) ?? '' })}
               className="max-w-[35%] flex-none truncate rounded border border-line px-1.5 text-[11px] text-fg-dim">
               {projectName(c.project_id)}
             </span>
           )}
-          {c.pinned && <PinIcon aria-label={tr('ui.sidebarChats.pinned')} className="h-3 w-3 flex-none text-fg-dim" strokeWidth={2} />}
+          {c.pinned && !snoozed && !c.settled && !c.archived && <PinIcon aria-label={tr('ui.sidebarChats.pinned')} className="h-3 w-3 flex-none text-fg-dim" strokeWidth={2} />}
           {busy && <span aria-label={tr('ui.sidebarChats.working')} title={tr('ui.sidebarChats.working_3b4d')} data-testid={`running-${c.id}`} className="h-1.5 w-1.5 flex-none animate-pulse rounded-full bg-accent" />}
         </button>
         <div className={cn('absolute inset-y-0 right-0 flex items-center transition-opacity', selected ? 'opacity-100' : 'md:opacity-0 md:focus-within:opacity-100 md:group-hover:opacity-100')}>
@@ -352,7 +488,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
     );
   };
 
-  const shownRecent = showAll ? live : live.slice(0, RECENT_PREVIEW);
+  const shownActive = showAll ? grouped.active : grouped.active.slice(0, RECENT_PREVIEW);
 
   return (
     <>
@@ -378,22 +514,48 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
         {chats.length === 0 ? (
           <p className="px-2.5 py-2 text-[12.5px] text-fg-dim">{chatsData ? tr('ui.sidebarChats.noChatsYet') : tr('ui.sidebarChats.loading')}</p>
         ) : mode === 'recent' ? (
-          <ul aria-label={tr('ui.sidebarChats.recentChats')} className="flex flex-col gap-px">
-            {shownRecent.map((c) => row(c, { badge: true }))}
-            {live.length > shownRecent.length && (
-              <li>
-                <button type="button" onClick={() => setShowAll(true)} className="min-h-9 w-full rounded-lg px-2.5 text-left text-[12.5px] text-fg-dim hover:bg-panel-2 hover:text-fg">
-                  {tr('ui.sidebarChats.showValueMore', { value: live.length - shownRecent.length })}
-                </button>
-              </li>
+          <div className="flex flex-col gap-2">
+            {grouped.pinned.length > 0 && (
+              <section aria-label={tr('ui.sidebarChats.pinnedChats')}>
+                <div className="px-2.5 pb-0.5 pt-1 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-fg-dim">
+                  {tr('ui.sidebarChats.pinned')}
+                </div>
+                <ul aria-label={tr('ui.sidebarChats.pinnedChats')} className="flex flex-col gap-px">
+                  {grouped.pinned.map((c) => row(c, { badge: true }))}
+                </ul>
+              </section>
             )}
-          </ul>
+            {grouped.active.length > 0 && (
+              <section aria-label={tr('ui.sidebarChats.activeChats')}>
+                {(grouped.pinned.length > 0 || grouped.snoozed.length > 0 || grouped.settled.length > 0) && (
+                  <div className="px-2.5 pb-0.5 pt-1 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-fg-dim">
+                    {tr('ui.sidebarChats.active')}
+                  </div>
+                )}
+                <ul aria-label={tr('ui.sidebarChats.activeChats')} className="flex flex-col gap-px">
+                  {shownActive.map((c) => row(c, { badge: true }))}
+                  {grouped.active.length > shownActive.length && (
+                    <li>
+                      <button type="button" onClick={() => setShowAll(true)} className="min-h-9 w-full rounded-lg px-2.5 text-left text-[12.5px] text-fg-dim hover:bg-panel-2 hover:text-fg">
+                        {tr('ui.sidebarChats.showValueMore', { value: grouped.active.length - shownActive.length })}
+                      </button>
+                    </li>
+                  )}
+                </ul>
+              </section>
+            )}
+          </div>
         ) : (
           <div className="flex flex-col gap-1">
             {grouped.pinned.length > 0 && (
-              <ul aria-label={tr('ui.sidebarChats.pinnedChats')} className="flex flex-col gap-px">
-                {grouped.pinned.map((c) => row(c, { badge: true }))}
-              </ul>
+              <section aria-label={tr('ui.sidebarChats.pinnedChats')}>
+                <div className="px-2.5 pb-0.5 pt-1 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-fg-dim">
+                  {tr('ui.sidebarChats.pinned')}
+                </div>
+                <ul aria-label={tr('ui.sidebarChats.pinnedChats')} className="flex flex-col gap-px">
+                  {grouped.pinned.map((c) => row(c, { badge: true }))}
+                </ul>
+              </section>
             )}
             {grouped.groups.map((g) => {
               const named = g.kind === 'team' ? teamById.get(g.id) : agentById.get(g.id);
@@ -480,6 +642,44 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
             </ul>
           </section>
         )}
+        {grouped.snoozed.length > 0 && (
+          <div className="mt-2">
+            <button
+              type="button"
+              aria-expanded={snoozedOpen}
+              onClick={() => setSnoozedOpen((v) => !v)}
+              className="flex min-h-9 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[12.5px] text-fg-dim hover:bg-panel-2 hover:text-fg"
+            >
+              <svg aria-hidden width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" className={cn('flex-none transition-transform', !snoozedOpen && '-rotate-90')}><path d="m6 9 6 6 6-6" /></svg>
+              <Clock aria-hidden className="h-3.5 w-3.5 flex-none" />
+              <span>{tr('ui.sidebarChats.snoozedLength', { length: grouped.snoozed.length })}</span>
+            </button>
+            {snoozedOpen && (
+              <ul aria-label={tr('ui.sidebarChats.snoozedChats')} className="flex flex-col gap-px">
+                {grouped.snoozed.map((c) => row(c, { badge: true, showWakeTime: true }))}
+              </ul>
+            )}
+          </div>
+        )}
+        {grouped.settled.length > 0 && (
+          <div className="mt-2">
+            <button
+              type="button"
+              aria-expanded={settledOpen}
+              onClick={() => setSettledOpen((v) => !v)}
+              className="flex min-h-9 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[12.5px] text-fg-dim hover:bg-panel-2 hover:text-fg"
+            >
+              <svg aria-hidden width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" className={cn('flex-none transition-transform', !settledOpen && '-rotate-90')}><path d="m6 9 6 6 6-6" /></svg>
+              <Check aria-hidden className="h-3.5 w-3.5 flex-none" />
+              <span>{tr('ui.sidebarChats.settledLength', { length: grouped.settled.length })}</span>
+            </button>
+            {settledOpen && (
+              <ul aria-label={tr('ui.sidebarChats.settledChats')} className="flex flex-col gap-px">
+                {grouped.settled.map((c) => row(c, { badge: true }))}
+              </ul>
+            )}
+          </div>
+        )}
         {grouped.archived.length > 0 && (
           <div className="mt-2">
             <button
@@ -500,6 +700,13 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
         )}
       </div>
     </div>
+    {snoozing && (
+      <SnoozeChatDialog
+        title={snoozing.title}
+        onSnooze={(payload) => snoozeChat(snoozing, payload)}
+        onClose={() => setSnoozing(null)}
+      />
+    )}
     {sharing && <ShareChatDialog chatId={sharing.id} title={sharing.title} onClose={() => setSharing(null)} />}
     {moving && (
       <MoveToProjectDialog chatId={moving.id} title={moving.title} current={moving.project}

@@ -28,7 +28,11 @@ import { fmtFullTime, fmtTime, fmtTook } from '@/lib/messageTime';
 import { ThinkingBlock, thinkingText } from '@/components/ThinkingBlock';
 import { thinkBlocks, thinkingLive } from '@/lib/savedReply';
 
-const MarkdownMessage = lazy(() => import('@/components/MarkdownMessage'));
+// Fetched as soon as the chat page loads, alongside the chat itself, so the
+// first reply doesn't wait for it (it is not part of the app's first bundle).
+const loadMarkdown = () => import('@/components/MarkdownMessage');
+const MarkdownMessage = lazy(loadMarkdown);
+void loadMarkdown().catch(() => {});
 
 const humanizeTool = (name: string) => name.replace(/_/g, ' ');
 const isShowCard = (name: string) => name.toLowerCase().replace(/_/g, ' ').trim() === 'show card';
@@ -61,6 +65,10 @@ interface ChatMessageRowProps {
   /** Tool call ids (comma separated) whose card a later one in the same turn replaces: a page
    *  published again, or a page in the person's browser looked at again. */
   supersededCards?: string;
+  /** Whether a local file link in a reply can be opened directly in the Changes panel. */
+  canOpenFile?: (path: string) => boolean;
+  /** Opens a changed file's diff in the Changes panel. */
+  onOpenFile?: (path: string) => void;
 }
 
 /** The person's words, with any quoted reply text shown as a quote above them. */
@@ -143,6 +151,8 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   onPlaybook,
   onNextStep,
   supersededCards,
+  canOpenFile,
+  onOpenFile,
 }: ChatMessageRowProps) {
   if (message.role === 'tool') {
     if (!message.tools?.length) return null;
@@ -312,7 +322,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
             {reasoning && <ThinkingBlock text={reasoning} live={false} ms={message.thinkingMs} />}
             <div className="md break-words" data-reply-source="">
               <Suspense fallback={<div className="whitespace-pre-wrap break-words leading-relaxed">{reply}</div>}>
-                <MarkdownMessage content={step ? step.rest : reply} />
+                <MarkdownMessage content={step ? step.rest : reply} canOpenFile={canOpenFile} onOpenFile={onOpenFile} />
               </Suspense>
             </div>
           </>
@@ -326,6 +336,12 @@ export const ChatMessageRow = memo(function ChatMessageRow({
           >
             <span className="font-mono text-[10.5px] tracking-[0.06em] text-accent-ink">{tr('ui.chatMessageRow.nextStep')}</span>
             <span className="min-w-0 truncate">{step.step}</span>
+            <kbd
+              aria-hidden="true"
+              className="ml-1 hidden flex-none items-center rounded border border-accent/40 bg-panel/60 px-1.5 py-0.5 font-mono text-[10px] leading-none text-fg-dim sm:inline-flex"
+            >
+              {tr('ui.chatMessageRow.spaceKey')}
+            </kbd>
           </button>
         )}
         {filesMade.length > 0 && !(isLast && streaming) && (

@@ -55,7 +55,7 @@ NOTES: tuple[Note, ...] = (
     _n('anthropic', 'claude-opus-5-5', 'large', 'reasoning coding writing vision long'),
     _n('anthropic', 'claude-fable-5-2', 'large', 'reasoning coding writing vision long'),
     # OpenAI
-    _n('openai', 'gpt-5.4-mini', 'small', 'fast cheap'),
+    _n('openai', 'gpt-5.4-mini', 'small', 'fast cheap vision'),
     _n('openai', 'gpt-6.2-sol', 'medium', 'coding reasoning writing vision long'),
     _n('openai', 'gpt-6.2-astra', 'large', 'reasoning coding vision long'),
     # Google
@@ -65,6 +65,11 @@ NOTES: tuple[Note, ...] = (
     _n('google', 'gemini-4-neon', 'medium', 'coding reasoning long vision'),
     _n('google', 'gemini-4-argon', 'medium', 'reasoning long', ('low', 'medium', 'high')),
     _n('google', 'gemini-4-carbon', 'large', 'reasoning coding long', ('low', 'medium', 'high')),
+    # Gemini on Google Vertex AI (publisher/model names)
+    _n('vertex', 'google/gemini-3.6-flash', 'small', 'fast cheap long vision', ('low', 'medium', 'high')),
+    _n('vertex', 'google/gemini-4-hydrogen', 'small', 'fast coding long vision', ('low', 'medium', 'high')),
+    _n('vertex', 'google/gemini-4-neon', 'medium', 'coding reasoning long vision', ('low', 'medium', 'high')),
+    _n('vertex', 'google/gemini-4-carbon', 'large', 'reasoning coding long', ('low', 'medium', 'high')),
     # Fast open models
     _n('groq', 'openai/gpt-oss-20b', 'small', 'fast cheap', ('low', 'medium', 'high')),
     _n('groq', 'openai/gpt-oss-120b', 'medium', 'fast cheap reasoning', ('low', 'medium', 'high')),

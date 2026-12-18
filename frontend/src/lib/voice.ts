@@ -1,16 +1,34 @@
 import { api } from '@/lib/api';
 
+export interface LocalWhisperModelInfo {
+  downloaded: boolean;
+}
+
+export interface LocalWhisperStatus {
+  available: boolean;
+  backend: 'faster-whisper' | 'whisper.cpp' | '';
+  faster_whisper_installed: boolean;
+  whisper_cpp_configured: boolean;
+  whisper_cpp_found: boolean;
+  models: Record<string, LocalWhisperModelInfo>;
+  selected_downloaded: boolean;
+  can_download?: boolean;
+}
+
 export interface VoiceProviderOption {
   id: string;
   label: string;
   models: string[];
   default_model: string;
+  /** False for offline/local providers that do not require an API key. */
+  needs_key?: boolean;
   /** The engine has its own key for this provider. */
   server_key: boolean;
   /** The user saved their own key for this provider. */
   user_key: boolean;
   key_hint: string | null;
   key_url: string;
+  local?: LocalWhisperStatus;
 }
 
 export interface VoiceSettings {
@@ -30,6 +48,40 @@ export interface VoiceSettingsUpdate {
   api_key?: string;
 }
 
+const VOICE_SETTINGS_EVENT = 'cognitrix:voice-settings';
+const VOICE_SETTINGS_STORAGE_KEY = 'cognitrix:voice-settings-updated';
+
+/** Tell open voice inputs (including other desktop windows like QuickAsk) to re-fetch settings. */
+export function notifyVoiceSettingsChanged(): void {
+  try {
+    localStorage.setItem(VOICE_SETTINGS_STORAGE_KEY, String(Date.now()));
+  } catch {
+    /* storage may be unavailable */
+  }
+  window.dispatchEvent(new Event(VOICE_SETTINGS_EVENT));
+}
+
+export function onVoiceSettingsChanged(listener: () => void): () => void {
+  const onStorage = (e: StorageEvent) => {
+    if (e.key === VOICE_SETTINGS_STORAGE_KEY) listener();
+  };
+  window.addEventListener(VOICE_SETTINGS_EVENT, listener);
+  window.addEventListener('storage', onStorage);
+  return () => {
+    window.removeEventListener(VOICE_SETTINGS_EVENT, listener);
+    window.removeEventListener('storage', onStorage);
+  };
+}
+
+/** Base audio MIME type for an upload: drops codec params and maps video/* (some browsers' MediaRecorder) to audio/*, else the fallback. */
+export function normalizeAudioMimeType(raw?: string | null, fallback = 'audio/webm'): string {
+  for (const t of [raw, fallback]) {
+    const base = (t || '').split(';')[0].trim().toLowerCase();
+    if (/^(audio|video)\/./.test(base)) return base.replace(/^video\//, 'audio/');
+  }
+  return 'audio/webm';
+}
+
 export async function getVoiceSettings(): Promise<VoiceSettings> {
   return (await api.get<VoiceSettings>('/audio/settings')).data;
 }
@@ -38,9 +90,22 @@ export async function saveVoiceSettings(update: VoiceSettingsUpdate): Promise<Vo
   return (await api.put<VoiceSettings>('/audio/settings', update)).data;
 }
 
+export interface LocalWhisperDownloadResult {
+  model: string;
+  backend: string;
+  downloaded: boolean;
+  already_present: boolean;
+  settings: VoiceSettings;
+}
+
+export async function downloadLocalWhisperModel(model: string): Promise<LocalWhisperDownloadResult> {
+  return (await api.post<LocalWhisperDownloadResult>('/audio/local/download', { model }, { timeout: 600_000 })).data;
+}
+
 export async function transcribeAudio(audio: Blob, signal?: AbortSignal): Promise<string> {
+  const contentType = normalizeAudioMimeType(audio.type, 'audio/wav');
   const res = await api.post<{ text: string }>('/audio/transcriptions', audio, {
-    headers: { 'Content-Type': audio.type || 'audio/wav' },
+    headers: { 'Content-Type': contentType },
     signal,
     timeout: 180_000,
   });

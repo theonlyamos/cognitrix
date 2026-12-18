@@ -88,6 +88,7 @@ async def _model(provider: str) -> Result:
     reason = backup.failure_reason(error)
     fix = {
         backup.KEY: 'The key was refused. Paste a new one in Settings, Models and keys.',
+        backup.PERMISSION: 'This model was refused on that key. Check model access or pick another model in Settings, Models and keys.',
         backup.CREDIT: 'The account is out of credit. Add credit with the provider.',
         backup.RATE: 'The provider is rate limiting this key. Try again in a few minutes.',
         backup.DOWN: 'The provider did not answer. Check the internet connection or its status page.',
@@ -110,7 +111,11 @@ async def _worker() -> Result:
     if celery_worker.USE_FILESYSTEM_BROKER:
         if celery_worker.local_worker_running():
             return ok('The built-in job runner is up')
-        return failed('The job runner is not running, so tasks will not start.',
+        # It is started when a task is, and stopped again when it has had
+        # nothing to do for a while: check that it starts.
+        if await asyncio.to_thread(celery_worker.ensure_local_worker):
+            return ok('The built-in job runner starts when a task does')
+        return failed('The job runner did not start, so tasks will not start.',
                       f'Restart Cognitrix. Its log is at {celery_worker.WORKER_LOGFILE}.')
 
     def ping() -> dict | None:
@@ -394,10 +399,10 @@ async def _cli(key: str, program: str) -> Result:
 
 # -------------------------------------------------------------- what applies
 
-MODEL_PROVIDERS = ('openai', 'anthropic', 'google', 'openrouter', 'bedrock', 'groq', 'cerebras', 'together', 'cohere')
+MODEL_PROVIDERS = ('openai', 'anthropic', 'google', 'vertex', 'openrouter', 'bedrock', 'groq', 'cerebras', 'together', 'cohere')
 LABELS = {
     'openai': 'OpenAI', 'anthropic': 'Anthropic', 'google': 'Google Gemini', 'openrouter': 'OpenRouter',
-    'bedrock': 'Amazon Bedrock', 'groq': 'Groq', 'cerebras': 'Cerebras', 'together': 'Together', 'cohere': 'Cohere', 'deepgram': 'Deepgram',
+    'vertex': 'Google Vertex AI', 'bedrock': 'Amazon Bedrock', 'groq': 'Groq', 'cerebras': 'Cerebras', 'together': 'Together', 'cohere': 'Cohere', 'deepgram': 'Deepgram',
     'fish': 'Fish Audio', 'telegram': 'Telegram', 'slack': 'Slack', 'discord': 'Discord',
     'teams': 'Microsoft Teams', 'whatsapp': 'WhatsApp', 'sms': 'Text messages (Twilio)',
 }

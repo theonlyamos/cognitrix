@@ -181,6 +181,11 @@ move into it by itself and back out again:
 - **Elsewhere** agents keep browsing on their own computer, and use your browser when you ask for it
   ("in my browser", "on my main computer's browser"). They pass `computer='browser'` to the window tools.
 
+When an agent that is working in your browser hands a job to another agent (the Operator, say), that agent
+browses in the same browser. It gets tabs of its own: the tabs you shared with the first chat stay with that
+chat, and Stop, Pause and the steps that ask first apply to the helper as to any agent. If the browser is closed
+or paused by then, the helper is told so and reports it instead of trying somewhere you aren't signed in.
+
 The window tools stay in your browser until the agent opens an app instead, names another computer,
 or finishes its reply; then the browser lets go of the tabs it used. Everything about agents working in
 tabs applies the same way: any site, paying, ordering,

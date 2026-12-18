@@ -1,8 +1,10 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
-  ARCHIVED_KEY, PANEL_DEFAULT, PANEL_MAX, PANEL_MIN, clampPanelWidth, groupChats, loadClosedSections, loadPanelWidth,
-  saveClosedSections, savePanelWidth,
+  ARCHIVED_KEY, PANEL_DEFAULT, PANEL_MAX, PANEL_MIN, clampPanelWidth, formatSnoozeUntil, groupChats,
+  isSnoozedChat, loadClosedSections, loadPanelWidth, nextSnoozeWakeMs, saveClosedSections, savePanelWidth,
 } from './chatGroups';
+
+const NOW = Date.parse('2026-11-13T12:00:00Z');
 
 const chats = [
   { id: 'a1', kind: 'agent' as const, agent_id: 'a', updated_at: '2026-11-13T10:00:00Z' },
@@ -15,8 +17,11 @@ const chats = [
 
 describe('groupChats', () => {
   it('puts pinned on top, archived last and sections by newest chat', () => {
-    const g = groupChats(chats);
+    const g = groupChats(chats, { nowMs: NOW });
     expect(g.pinned.map((c) => c.id)).toEqual(['b1']);
+    expect(g.active.map((c) => c.id)).toEqual(['a1', 't1', 'a2', 'b2']);
+    expect(g.snoozed).toEqual([]);
+    expect(g.settled).toEqual([]);
     expect(g.archived.map((c) => c.id)).toEqual(['a3']);
     expect(g.groups.map((s) => s.key)).toEqual(['agent:a', 'team:t', 'agent:b']);
     expect(g.groups[0].chats.map((c) => c.id)).toEqual(['a1', 'a2']);
@@ -25,9 +30,51 @@ describe('groupChats', () => {
     expect(g.groups[2].latest).toBe('2026-11-13T08:00:00Z');
   });
 
-  it('mixes pinned and archived chats into their sections while searching', () => {
-    const g = groupChats(chats, { searching: true });
+  it('separates snoozed (soonest wake first) and settled (newest settled first) and resurfaces expired snoozes', () => {
+    const extended = [
+      ...chats,
+      { id: 'sn-later', kind: 'agent' as const, agent_id: 'a', updated_at: '2026-11-13T11:30:00Z', snoozed_until: '2026-11-14T09:00:00Z' },
+      { id: 'sn-soon', kind: 'agent' as const, agent_id: 'a', updated_at: '2026-11-13T11:00:00Z', pinned: true, snoozed_until: '2026-11-13T13:00:00Z' },
+      { id: 'sn-expired', kind: 'agent' as const, agent_id: 'a', updated_at: '2026-11-13T10:30:00Z', snoozed_until: '2026-11-13T11:59:00Z' },
+      { id: 'st-old', kind: 'agent' as const, agent_id: 'a', updated_at: '2026-11-10T10:00:00Z', settled: true, settled_at: '2026-11-12T08:00:00Z' },
+      { id: 'st-new', kind: 'agent' as const, agent_id: 'b', updated_at: '2026-11-10T09:00:00Z', pinned: true, settled: true, settled_at: '2026-11-13T11:00:00Z' },
+    ];
+    const g = groupChats(extended, { nowMs: NOW });
+    expect(g.snoozed.map((c) => c.id)).toEqual(['sn-soon', 'sn-later']);
+    expect(g.settled.map((c) => c.id)).toEqual(['st-new', 'st-old']);
+    // Expired snooze automatically resurfaces in active.
+    expect(g.active.map((c) => c.id)).toContain('sn-expired');
+    expect(g.pinned.map((c) => c.id)).toEqual(['b1']);
+
+    // Once sn-soon's wake-up passes, it resurfaces into pinned (preserving its pin).
+    const later = groupChats(extended, { nowMs: Date.parse('2026-11-13T13:01:00Z') });
+    expect(later.snoozed.map((c) => c.id)).toEqual(['sn-later']);
+    expect(later.pinned.map((c) => c.id)).toContain('sn-soon');
+  });
+
+  it('tracks snooze status, next wake-up ms, and formats wake-up labels', () => {
+    expect(isSnoozedChat({ snoozed_until: '2026-11-13T13:00:00Z' }, NOW)).toBe(true);
+    expect(isSnoozedChat({ snoozed_until: '2026-11-13T12:00:00Z' }, NOW)).toBe(false);
+    expect(isSnoozedChat({ snoozed_until: null }, NOW)).toBe(false);
+
+    expect(nextSnoozeWakeMs([
+      { snoozed_until: '2026-11-14T09:00:00Z' },
+      { snoozed_until: '2026-11-13T13:00:00Z' },
+      { snoozed_until: '2026-11-13T12:30:00Z', settled: true },
+      { snoozed_until: '2026-11-13T11:00:00Z' },
+    ], NOW)).toBe(Date.parse('2026-11-13T13:00:00Z'));
+
+    expect(formatSnoozeUntil('2026-11-13T15:30:00Z', NOW, 'en-US')).not.toBe('');
+    expect(formatSnoozeUntil('2026-11-16T09:00:00Z', NOW, 'en-US')).not.toBe('');
+    expect(formatSnoozeUntil('2026-12-24T09:00:00Z', NOW, 'en-US')).not.toBe('');
+    expect(formatSnoozeUntil('not-a-date', NOW, 'en-US')).toBe('');
+  });
+
+  it('mixes pinned, snoozed, settled, and archived chats into their sections while searching', () => {
+    const g = groupChats(chats, { searching: true, nowMs: NOW });
     expect(g.pinned).toEqual([]);
+    expect(g.snoozed).toEqual([]);
+    expect(g.settled).toEqual([]);
     expect(g.archived).toEqual([]);
     expect(g.groups.find((s) => s.key === 'agent:a')?.chats.map((c) => c.id)).toEqual(['a1', 'a2', 'a3']);
     expect(g.groups.find((s) => s.key === 'agent:b')?.chats.map((c) => c.id)).toEqual(['b1', 'b2']);

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import hashlib
 import json
 import logging
@@ -22,18 +23,22 @@ from fastapi import HTTPException
 from cognitrix.artifacts import DocumentArtifact
 from cognitrix.config import settings
 from cognitrix.media.documents import (
+    DocumentMimeSniffer,
     document_file_extension,
     document_assets,
     encode_identity,
     ownership_directory_prefix,
-    sniff_document_mime,
 )
 from cognitrix.media import document_storage
 from cognitrix.media.document_storage import (
     DocumentStorageDestination as _UploadDestination,
     DocumentStorageRecord as _DocumentRollbackRecord,
 )
-from cognitrix.media.service import CommittedArtifactCleanupError, media_assets
+from cognitrix.media.service import (
+    MAX_IMAGE_BYTES,
+    CommittedArtifactCleanupError,
+    media_assets,
+)
 from cognitrix.media.types import MediaOwnership, MediaValidationError
 from cognitrix.tools.utils import ArtifactRef
 
@@ -43,6 +48,8 @@ from .types import StagedAttachment
 CHUNK_BYTES = 1024 * 1024
 MAX_UPLOAD_FILE_BYTES = 10 * 1024 * 1024
 MAX_UPLOAD_TOTAL_BYTES = 25 * 1024 * 1024
+MAX_STREAMED_UPLOAD_FILE_BYTES = 100 * 1024 * 1024
+MAX_STREAMED_UPLOAD_TOTAL_BYTES = 100 * 1024 * 1024
 MAX_UPLOAD_COUNT = 20
 STAGING_LEASE_SECONDS = 3600.0
 ATTACHMENT_CLEANUP_ATTEMPTS = 3
@@ -452,6 +459,8 @@ class StagedAttachmentSet:
     _reservation_lock: threading.RLock = field(
         default_factory=threading.RLock, init=False, repr=False, compare=False
     )
+    _file_limit_bytes: int | None = field(default=None, init=False, repr=False)
+    _total_limit_bytes: int | None = field(default=None, init=False, repr=False)
 
     def _attach_cleanup_reservation(
         self,
@@ -615,6 +624,7 @@ def _create_pinned_batch(
     leaf: str,
     created: dict[str, Any],
     created_at: float,
+    max_file_bytes: int | None = None,
 ) -> None:
     with secure_fs.open_root(root) as root_capability:
         created['root'] = root_capability.identity
@@ -652,11 +662,14 @@ def _create_pinned_batch(
             created['manifest'] = manifest
             created['manifest_identity'] = manifest.identity
             try:
-                header = _manifest_line({
+                header_record: dict[str, Any] = {
                     'created_at': created_at,
                     'expires_at': created_at + STAGING_LEASE_SECONDS,
-                    'version': 1,
-                })
+                    'version': 2 if max_file_bytes is not None else 1,
+                }
+                if max_file_bytes is not None:
+                    header_record['max_file_bytes'] = max_file_bytes
+                header = _manifest_line(header_record)
                 manifest.write_bytes(
                     header,
                     max_bytes=STAGING_MANIFEST_MAX_BYTES,
@@ -674,6 +687,8 @@ async def _create_batch(
     user_key: str,
     stream_id: str,
     cleanup_reservation: _AttachmentCleanupReservation,
+    max_file_bytes: int | None = None,
+    max_total_bytes: int | None = None,
 ) -> StagedAttachmentSet:
     root = _staging_root()
     await _run_thread_joined(root.mkdir, 0o700, True, True)
@@ -688,13 +703,23 @@ async def _create_batch(
     identities: dict[str, Any] = {}
     created_at = time.time()
     try:
-        await _run_thread_joined(
-            _create_pinned_batch,
-            root,
-            batch.name,
-            identities,
-            created_at,
-        )
+        if max_file_bytes is not None:
+            await _run_thread_joined(
+                _create_pinned_batch,
+                root,
+                batch.name,
+                identities,
+                created_at,
+                max_file_bytes,
+            )
+        else:
+            await _run_thread_joined(
+                _create_pinned_batch,
+                root,
+                batch.name,
+                identities,
+                created_at,
+            )
         root_identity = identities['root']
         batch_identity = identities['batch']
     except BaseException as primary_error:
@@ -737,6 +762,8 @@ async def _create_batch(
     staged._manifest_bytes = identities['manifest_bytes']
     staged._manifest_records = identities['manifest_records']
     staged._expires_at = identities['expires_at']
+    staged._file_limit_bytes = max_file_bytes
+    staged._total_limit_bytes = max_total_bytes
     staged._attach_cleanup_reservation(cleanup_reservation)
     with _ACTIVE_LOCK:
         _BATCH_OBJECTS[batch] = staged
@@ -1022,6 +1049,123 @@ async def _write_legacy_payload(
     ))
 
 
+async def _copy_chunked_file(
+    source_path: Path,
+    *,
+    filename: str,
+    mime: str,
+    expected_size: int,
+    expected_sha256: str,
+    batch: StagedAttachmentSet,
+    index: int,
+    total_so_far: int,
+) -> int:
+    destination, handle = await _open_destination(batch, index)
+    size = 0
+    digest = hashlib.sha256()
+
+    def _copy_sync() -> tuple[int, str]:
+        nonlocal size
+        with source_path.open('rb') as fh:
+            while True:
+                chunk = fh.read(CHUNK_BYTES)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if (
+                    size > MAX_STREAMED_UPLOAD_FILE_BYTES
+                    or total_so_far + size > MAX_STREAMED_UPLOAD_TOTAL_BYTES
+                ):
+                    raise _limit_error()
+                digest.update(chunk)
+                handle.write_bytes(chunk, max_bytes=len(chunk))
+        return size, digest.hexdigest()
+
+    try:
+        copied_size, actual_sha = await _run_thread_joined(_copy_sync)
+    finally:
+        await _close_handle(handle)
+    if copied_size != expected_size or actual_sha != expected_sha256:
+        raise _invalid_attachment()
+    await _run_thread_joined(
+        _append_manifest_record,
+        batch,
+        _manifest_done_record(
+            destination.name,
+            copied_size,
+            actual_sha,
+            batch._entry_identities[destination.name],
+        ),
+    )
+    batch.entries.append(StagedAttachment(
+        path=destination,
+        filename=_safe_filename(filename),
+        declared_mime=_declared_mime(mime),
+        size_bytes=copied_size,
+    ))
+    return copied_size
+
+
+async def stage_chunked_uploads(
+    upload_ids: list[str],
+    *,
+    user_key: str,
+    stream_id: str,
+    owner_key: str | None = None,
+) -> StagedAttachmentSet:
+    """Claim completed chunked uploads and copy them into a bounded staging batch."""
+    from cognitrix.media import chunked_uploads
+
+    claimed = chunked_uploads.claim_completed_sessions(
+        upload_ids,
+        user_key=owner_key if owner_key is not None else user_key,
+    )
+    try:
+        cleanup_reservation = _reserve_attachment_batch_cleanup()
+    except BaseException:
+        await chunked_uploads.discard_sessions(claimed)
+        raise
+
+    batch: StagedAttachmentSet | None = None
+    try:
+        await sweep_stale_staging()
+        if len(claimed) > MAX_UPLOAD_COUNT:
+            raise _limit_error()
+        batch = await _create_batch(
+            user_key=user_key,
+            stream_id=stream_id,
+            cleanup_reservation=cleanup_reservation,
+            max_file_bytes=MAX_STREAMED_UPLOAD_FILE_BYTES,
+            max_total_bytes=MAX_STREAMED_UPLOAD_TOTAL_BYTES,
+        )
+        total = 0
+        for index, session in enumerate(claimed):
+            if not session.verified_sha256:
+                raise _invalid_attachment()
+            total += await _copy_chunked_file(
+                session.payload_path,
+                filename=session.filename,
+                mime=session.mime_type,
+                expected_size=session.total_bytes,
+                expected_sha256=session.verified_sha256,
+                batch=batch,
+                index=index,
+                total_so_far=total,
+            )
+        await batch.seal_manifest()
+        _mark_queued(batch)
+        return batch
+    except BaseException:
+        if batch is None:
+            if cleanup_reservation.has_rollback():
+                cleanup_reservation.release_all()
+        else:
+            await cleanup_staged_attachments(batch)
+        raise
+    finally:
+        await chunked_uploads.discard_sessions(claimed)
+
+
 async def stage_legacy_data_urls(
     attachments,
     *,
@@ -1120,6 +1264,38 @@ class _PinnedAttachment:
     identity: secure_fs.FileIdentity
 
 
+@dataclass(frozen=True)
+class _PinnedMetadata:
+    staged: StagedAttachment
+    identity: secure_fs.FileIdentity
+    sha256: str
+    sniffed_mime: str
+
+
+def _hash_capability_chunks(
+    file_capability: secure_fs.FileCapability,
+    *,
+    max_bytes: int,
+    declared_mime: str | None = None,
+) -> tuple[int, str, str]:
+    size = 0
+    digest = hashlib.sha256()
+    sniffer = (
+        DocumentMimeSniffer(declared_mime)
+        if declared_mime is not None
+        else None
+    )
+    for chunk in file_capability.iter_chunks(
+        max_bytes=max_bytes,
+        chunk_size=CHUNK_BYTES,
+    ):
+        size += len(chunk)
+        digest.update(chunk)
+        if sniffer is not None:
+            sniffer.feed(chunk)
+    return size, digest.hexdigest(), (sniffer.finish() if sniffer is not None else '')
+
+
 def _verify_pinned_source(
     pinned: _PinnedAttachment,
     staged: StagedAttachmentSet,
@@ -1150,7 +1326,111 @@ def _verify_pinned_source(
         raise MediaValidationError('Staged attachment changed') from exc
 
 
-def _after_preflight_hook(_entries: list[_PinnedAttachment]) -> None:
+def _verify_pinned_metadata(
+    pinned: _PinnedMetadata,
+    staged: StagedAttachmentSet,
+    max_bytes: int,
+) -> None:
+    if staged._root_identity is None or staged._batch_identity is None:
+        raise MediaValidationError('Staged attachments are unavailable')
+    try:
+        with secure_fs.open_root(_staging_root()) as root_capability:
+            if root_capability.identity != staged._root_identity:
+                raise MediaValidationError('Staging root changed')
+            with root_capability.open_directory(
+                staged.batch_dir.name,
+                expected_identity=staged._batch_identity,
+            ) as batch_capability:
+                with batch_capability.open_file(
+                    pinned.staged.path.name,
+                    expected_identity=pinned.identity,
+                ) as file_capability:
+                    size, digest, _ = _hash_capability_chunks(
+                        file_capability,
+                        max_bytes=max_bytes,
+                    )
+                    if (
+                        size != pinned.staged.size_bytes
+                        or digest != pinned.sha256
+                        or file_capability.refresh_identity() != pinned.identity
+                    ):
+                        raise MediaValidationError('Staged attachment changed')
+    except (OSError, secure_fs.CapabilityError) as exc:
+        raise MediaValidationError('Staged attachment changed') from exc
+
+
+def _read_pinned_image_candidate(
+    pinned: _PinnedMetadata,
+    staged: StagedAttachmentSet,
+) -> bytes:
+    if staged._root_identity is None or staged._batch_identity is None:
+        raise MediaValidationError('Staged attachments are unavailable')
+    try:
+        with secure_fs.open_root(_staging_root()) as root_capability:
+            if root_capability.identity != staged._root_identity:
+                raise MediaValidationError('Staging root changed')
+            with root_capability.open_directory(
+                staged.batch_dir.name,
+                expected_identity=staged._batch_identity,
+            ) as batch_capability:
+                with batch_capability.open_file(
+                    pinned.staged.path.name,
+                    expected_identity=pinned.identity,
+                ) as file_capability:
+                    snapshot = file_capability.read_bytes(
+                        max_bytes=MAX_IMAGE_BYTES
+                    )
+                    if (
+                        len(snapshot) != pinned.staged.size_bytes
+                        or hashlib.sha256(snapshot).hexdigest() != pinned.sha256
+                        or file_capability.refresh_identity() != pinned.identity
+                    ):
+                        raise MediaValidationError('Staged attachment changed')
+                    return snapshot
+    except (OSError, secure_fs.CapabilityError) as exc:
+        raise MediaValidationError('Staged attachment changed') from exc
+
+
+@dataclass(frozen=True)
+class _StagedFileSource:
+    staged: StagedAttachmentSet
+    pinned: _PinnedMetadata
+
+    @contextlib.contextmanager
+    def open_chunks(self, *, max_bytes: int):
+        if self.staged._root_identity is None or self.staged._batch_identity is None:
+            raise MediaValidationError('Staged attachments are unavailable')
+        try:
+            with secure_fs.open_root(_staging_root()) as root_capability:
+                if root_capability.identity != self.staged._root_identity:
+                    raise MediaValidationError('Staging root changed')
+                with root_capability.open_directory(
+                    self.staged.batch_dir.name,
+                    expected_identity=self.staged._batch_identity,
+                ) as batch_capability:
+                    with batch_capability.open_file(
+                        self.pinned.staged.path.name,
+                        expected_identity=self.pinned.identity,
+                    ) as file_capability:
+                        def _iter():
+                            yield from file_capability.iter_chunks(
+                                max_bytes=max_bytes,
+                                chunk_size=CHUNK_BYTES,
+                            )
+                            if (
+                                file_capability.refresh_identity()
+                                != self.pinned.identity
+                            ):
+                                raise MediaValidationError(
+                                    'Staged attachment changed'
+                                )
+
+                        yield _iter()
+        except (OSError, secure_fs.CapabilityError) as exc:
+            raise MediaValidationError('Staged attachment changed') from exc
+
+
+def _after_preflight_hook(_entries: list[Any]) -> None:
     """Deterministic test seam for source replacement races."""
 
 
@@ -1167,12 +1447,16 @@ def _record_document_rollback(
     uploads_identity: secure_fs.FileIdentity | None = None,
     directory_identity: secure_fs.FileIdentity | None = None,
     file_identity: secure_fs.FileIdentity | None = None,
+    max_bytes: int | None = None,
 ) -> None:
     with promoted._record_lock:
         for index, record in enumerate(promoted._rollback_records):
             if record.relative_path == relative_path:
                 if document_id is None:
                     document_id = record.document_id
+                effective_max_bytes = (
+                    record.max_bytes if max_bytes is None else max_bytes
+                )
                 replacement = _DocumentRollbackRecord(
                     relative_path=relative_path,
                     directory_leaf=directory_leaf,
@@ -1184,6 +1468,7 @@ def _record_document_rollback(
                     uploads_identity=uploads_identity,
                     directory_identity=directory_identity,
                     file_identity=file_identity,
+                    max_bytes=effective_max_bytes,
                 )
                 promoted._rollback_records[index] = replacement
                 return
@@ -1198,6 +1483,9 @@ def _record_document_rollback(
             uploads_identity=uploads_identity,
             directory_identity=directory_identity,
             file_identity=file_identity,
+            max_bytes=(
+                MAX_UPLOAD_FILE_BYTES if max_bytes is None else max_bytes
+            ),
         ))
 
 
@@ -1224,6 +1512,16 @@ def _preflight_staged_entries(staged: StagedAttachmentSet) -> list[_PinnedAttach
     entries = list(staged.entries)
     if len(entries) > MAX_UPLOAD_COUNT:
         raise MediaValidationError('Staged attachments exceed the count limit')
+    file_limit = (
+        staged._file_limit_bytes
+        if staged._file_limit_bytes is not None
+        else MAX_UPLOAD_FILE_BYTES
+    )
+    total_limit = (
+        staged._total_limit_bytes
+        if staged._total_limit_bytes is not None
+        else MAX_UPLOAD_TOTAL_BYTES
+    )
     total = 0
     if staged._root_identity is None or staged._batch_identity is None:
         raise MediaValidationError('Staged attachments are unavailable')
@@ -1245,12 +1543,12 @@ def _preflight_staged_entries(staged: StagedAttachmentSet) -> list[_PinnedAttach
                         raise MediaValidationError('Staged attachments are unavailable')
                     if entry.size_bytes < 0:
                         raise MediaValidationError('Staged attachment size changed')
-                    if entry.size_bytes > MAX_UPLOAD_FILE_BYTES:
+                    if entry.size_bytes > file_limit:
                         raise MediaValidationError(
                             'Staged attachment exceeds the size limit'
                         )
                     total += entry.size_bytes
-                    if total > MAX_UPLOAD_TOTAL_BYTES:
+                    if total > total_limit:
                         raise MediaValidationError(
                             'Staged attachments exceed the total size limit'
                         )
@@ -1262,7 +1560,7 @@ def _preflight_staged_entries(staged: StagedAttachmentSet) -> list[_PinnedAttach
                         expected_identity=expected,
                     ) as file_capability:
                         snapshot = file_capability.read_bytes(
-                            max_bytes=MAX_UPLOAD_FILE_BYTES
+                            max_bytes=file_limit
                         )
                         if (
                             len(snapshot) != entry.size_bytes
@@ -1270,6 +1568,84 @@ def _preflight_staged_entries(staged: StagedAttachmentSet) -> list[_PinnedAttach
                         ):
                             raise MediaValidationError('Staged attachment changed')
                     pinned.append(_PinnedAttachment(entry, snapshot, expected))
+    except (OSError, secure_fs.CapabilityError) as exc:
+        raise MediaValidationError('Staged attachments are unavailable') from exc
+    return pinned
+
+
+def _preflight_staged_metadata(staged: StagedAttachmentSet) -> list[_PinnedMetadata]:
+    """Validate staged entries and compute SHA-256/MIME via bounded streaming chunks."""
+    root = _staging_root()
+    raw_batch = Path(staged.batch_dir)
+    batch = _lexical_absolute(raw_batch)
+    if not raw_batch.is_absolute() or raw_batch != batch:
+        raise MediaValidationError('Staged attachments are unavailable')
+    if batch.parent != root or not _is_within(batch, root):
+        raise MediaValidationError('Staged attachments are unavailable')
+
+    entries = list(staged.entries)
+    if len(entries) > MAX_UPLOAD_COUNT:
+        raise MediaValidationError('Staged attachments exceed the count limit')
+    file_limit = (
+        staged._file_limit_bytes
+        if staged._file_limit_bytes is not None
+        else MAX_UPLOAD_FILE_BYTES
+    )
+    total_limit = (
+        staged._total_limit_bytes
+        if staged._total_limit_bytes is not None
+        else MAX_UPLOAD_TOTAL_BYTES
+    )
+    total = 0
+    if staged._root_identity is None or staged._batch_identity is None:
+        raise MediaValidationError('Staged attachments are unavailable')
+    pinned: list[_PinnedMetadata] = []
+    try:
+        with secure_fs.open_root(root) as root_capability:
+            if root_capability.identity != staged._root_identity:
+                raise MediaValidationError('Staging root changed')
+            with root_capability.open_directory(
+                batch.name,
+                expected_identity=staged._batch_identity,
+            ) as batch_capability:
+                for entry in entries:
+                    raw_path = Path(entry.path)
+                    path = _lexical_absolute(raw_path)
+                    if not raw_path.is_absolute() or raw_path != path:
+                        raise MediaValidationError('Staged attachments are unavailable')
+                    if path.parent != batch or not _is_within(path, batch):
+                        raise MediaValidationError('Staged attachments are unavailable')
+                    if entry.size_bytes < 0:
+                        raise MediaValidationError('Staged attachment size changed')
+                    if entry.size_bytes > file_limit:
+                        raise MediaValidationError(
+                            'Staged attachment exceeds the size limit'
+                        )
+                    total += entry.size_bytes
+                    if total > total_limit:
+                        raise MediaValidationError(
+                            'Staged attachments exceed the total size limit'
+                        )
+                    expected = staged._entry_identities.get(path.name)
+                    if expected is None:
+                        raise MediaValidationError('Staged attachment identity is missing')
+                    with batch_capability.open_file(
+                        path.name,
+                        expected_identity=expected,
+                    ) as file_capability:
+                        actual_size, digest, sniffed_mime = _hash_capability_chunks(
+                            file_capability,
+                            max_bytes=file_limit,
+                            declared_mime=entry.declared_mime,
+                        )
+                        if (
+                            actual_size != entry.size_bytes
+                            or file_capability.refresh_identity() != expected
+                        ):
+                            raise MediaValidationError('Staged attachment changed')
+                    pinned.append(
+                        _PinnedMetadata(entry, expected, digest, sniffed_mime)
+                    )
     except (OSError, secure_fs.CapabilityError) as exc:
         raise MediaValidationError('Staged attachments are unavailable') from exc
     return pinned
@@ -1288,7 +1664,7 @@ def _before_secure_document_create_hook(
 
 
 def _create_document_transaction(
-    snapshot: bytes,
+    snapshot: bytes | Any,
     destination: _UploadDestination,
     directory_leaf: str,
     file_leaf: str,
@@ -1296,6 +1672,7 @@ def _create_document_transaction(
     promoted: PromotedAttachments,
     relative_path: str,
     expected_digest: str,
+    max_bytes: int = MAX_UPLOAD_FILE_BYTES,
 ) -> None:
     record = _get_document_rollback(promoted, relative_path)
 
@@ -1312,10 +1689,11 @@ def _create_document_transaction(
             uploads_identity=value.uploads_identity,
             directory_identity=value.directory_identity,
             file_identity=value.file_identity,
+            max_bytes=value.max_bytes,
         )
 
     document_storage.create_document_sync(
-        snapshot, destination, record, capture
+        snapshot, destination, record, capture, max_bytes=max_bytes
     )
 
 
@@ -1608,6 +1986,14 @@ async def _run_attachment_maintenance(
                 raise
             except Exception:
                 logger.exception('Recordings sweep failed')
+            try:
+                from cognitrix.media import chunked_uploads
+
+                await chunked_uploads.sweep_stale_chunked_uploads()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception('Chunked upload sweep failed')
             task = asyncio.current_task()
             if task is not None and task.cancelling():
                 raise asyncio.CancelledError
@@ -1775,21 +2161,34 @@ async def promote_staged_attachments(
             '_cleanup_reservation',
             staged._transfer_rollback_reservation(),
         )
-        entries = await _run_thread_joined(_preflight_staged_entries, staged)
+        file_limit = (
+            staged._file_limit_bytes
+            if staged._file_limit_bytes is not None
+            else MAX_UPLOAD_FILE_BYTES
+        )
+        entries = await _run_thread_joined(_preflight_staged_metadata, staged)
         _after_preflight_hook(entries)
-        documents: list[_PinnedAttachment] = []
+        documents: list[_PinnedMetadata] = []
         for pinned in entries:
-            await _run_thread_joined(
-                _verify_pinned_source, pinned, staged
-            )
             entry = pinned.staged
+            snapshot: bytes | None = None
+            if entry.size_bytes <= MAX_IMAGE_BYTES:
+                snapshot = await _run_thread_joined(
+                    _read_pinned_image_candidate, pinned, staged
+                )
+            else:
+                await _run_thread_joined(
+                    _verify_pinned_metadata, pinned, staged, file_limit
+                )
             try:
                 image_ref = await media_assets.ingest_staged_image_if_recognized(
-                    entry, ownership, snapshot=pinned.snapshot
+                    entry, ownership, snapshot=snapshot
                 )
             except CommittedArtifactCleanupError as exc:
                 promoted.image_refs.append(exc.artifact_ref)
                 raise
+            finally:
+                snapshot = None
             if image_ref is None:
                 documents.append(pinned)
             else:
@@ -1799,9 +2198,10 @@ async def promote_staged_attachments(
             destination = await _run_thread_joined(_tools_upload_root)
             for pinned in documents:
                 await _run_thread_joined(
-                    _verify_pinned_source,
+                    _verify_pinned_metadata,
                     pinned,
                     staged,
+                    file_limit,
                 )
                 document = pinned.staged
                 directory_leaf = (
@@ -1809,9 +2209,7 @@ async def promote_staged_attachments(
                 )
                 document_id = str(uuid4())
                 filename = _safe_filename(document.filename)
-                mime_type = sniff_document_mime(
-                    pinned.snapshot, document.declared_mime
-                )
+                mime_type = pinned.sniffed_mime
                 file_leaf = (
                     f'f_{uuid4().hex}'
                     f'{document_file_extension(filename, mime_type)}'
@@ -1828,7 +2226,7 @@ async def promote_staged_attachments(
                     'mime_type': mime_type,
                     'origin': 'uploaded',
                 })
-                expected_digest = hashlib.sha256(pinned.snapshot).hexdigest()
+                expected_digest = pinned.sha256
                 _record_document_rollback(
                     promoted,
                     relative_value,
@@ -1839,6 +2237,7 @@ async def promote_staged_attachments(
                     document_id=document_id,
                     tools_root_identity=destination.tools_root_identity,
                     uploads_identity=destination.uploads_identity,
+                    max_bytes=file_limit,
                 )
                 artifact = DocumentArtifact(
                     id=document_id,
@@ -1853,6 +2252,11 @@ async def promote_staged_attachments(
                     mime_type=mime_type,
                     filename=filename,
                     size_bytes=document.size_bytes,
+                    max_size_bytes=(
+                        file_limit
+                        if file_limit > MAX_UPLOAD_FILE_BYTES
+                        else None
+                    ),
                     sha256=expected_digest,
                     tools_root_identity=encode_identity(
                         destination.tools_root_identity
@@ -1862,14 +2266,14 @@ async def promote_staged_attachments(
                     ),
                 )
                 await document_assets.prepare_document_for_storage(
-                    artifact, ownership
+                    artifact, ownership, max_bytes=file_limit
                 )
                 _before_secure_document_create_hook(
                     destination.path, directory_leaf, file_leaf
                 )
                 await _run_thread_joined(
                     _create_document_transaction,
-                    pinned.snapshot,
+                    _StagedFileSource(staged, pinned),
                     destination,
                     directory_leaf,
                     file_leaf,
@@ -1877,6 +2281,7 @@ async def promote_staged_attachments(
                     promoted,
                     relative_value,
                     expected_digest,
+                    file_limit,
                 )
                 rollback_record = _get_document_rollback(
                     promoted, relative_value
@@ -1934,6 +2339,7 @@ class _ParsedManifest:
     created_at: float
     expires_at: float
     entries: dict[str, _ManifestEntry]
+    max_file_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1976,10 +2382,30 @@ def _parse_staging_manifest(data: bytes) -> _ParsedManifest:
     except (TypeError, ValueError, json.JSONDecodeError) as exc:
         raise MediaValidationError('Staging manifest is invalid') from exc
     header = records[0]
-    if not isinstance(header, dict) or set(header) != {
-        'created_at', 'expires_at', 'version'
-    } or header.get('version') != 1:
+    version = header.get('version') if isinstance(header, dict) else None
+    manifest_max_file_bytes: int | None = None
+    if version == 1:
+        if set(header) != {'created_at', 'expires_at', 'version'}:
+            raise MediaValidationError('Staging manifest is invalid')
+    elif version == 2:
+        if set(header) != {'created_at', 'expires_at', 'max_file_bytes', 'version'}:
+            raise MediaValidationError('Staging manifest is invalid')
+        raw_cap = header.get('max_file_bytes')
+        if (
+            not isinstance(raw_cap, int)
+            or isinstance(raw_cap, bool)
+            or raw_cap <= 0
+            or raw_cap > MAX_STREAMED_UPLOAD_FILE_BYTES
+        ):
+            raise MediaValidationError('Staging manifest is invalid')
+        manifest_max_file_bytes = raw_cap
+    else:
         raise MediaValidationError('Staging manifest is invalid')
+    entry_size_limit = (
+        manifest_max_file_bytes
+        if manifest_max_file_bytes is not None
+        else MAX_UPLOAD_FILE_BYTES
+    )
     try:
         created_at = float(header['created_at'])
         expires_at = float(header['expires_at'])
@@ -2023,7 +2449,7 @@ def _parse_staging_manifest(data: bytes) -> _ParsedManifest:
             or not isinstance(size, int)
             or isinstance(size, bool)
             or size < 0
-            or size > MAX_UPLOAD_FILE_BYTES
+            or size > entry_size_limit
             or not isinstance(digest, str)
             or re.fullmatch(r'[0-9a-f]{64}', digest) is None
             or not isinstance(file_id, str)
@@ -2044,7 +2470,7 @@ def _parse_staging_manifest(data: bytes) -> _ParsedManifest:
         )
     if len(entries) > MAX_UPLOAD_COUNT:
         raise MediaValidationError('Staging manifest is invalid')
-    return _ParsedManifest(created_at, expires_at, entries)
+    return _ParsedManifest(created_at, expires_at, entries, manifest_max_file_bytes)
 
 
 def _recovery_leaf(batch_leaf: str) -> str:
@@ -2472,13 +2898,17 @@ def _recovery_deletions_for_inspection(
             with child:
                 identity = child.identity
                 if record.identity is not None:
-                    content = child.read_bytes(
-                        max_bytes=MAX_UPLOAD_FILE_BYTES
+                    actual_size, actual_digest, _ = _hash_capability_chunks(
+                        child,
+                        max_bytes=(
+                            manifest.max_file_bytes
+                            if manifest.max_file_bytes is not None
+                            else MAX_UPLOAD_FILE_BYTES
+                        ),
                     )
                     if (
-                        len(content) != record.size
-                        or hashlib.sha256(content).hexdigest()
-                        != record.digest
+                        actual_size != record.size
+                        or actual_digest != record.digest
                         or child.refresh_identity() != record.identity
                     ):
                         raise MediaValidationError(
@@ -2667,13 +3097,17 @@ def _resume_recovery_batch(
                     with child:
                         record = recovery.manifest.entries[child_leaf]
                         if record.identity is not None:
-                            content = child.read_bytes(
-                                max_bytes=MAX_UPLOAD_FILE_BYTES
+                            actual_size, actual_digest, _ = _hash_capability_chunks(
+                                child,
+                                max_bytes=(
+                                    recovery.manifest.max_file_bytes
+                                    if recovery.manifest.max_file_bytes is not None
+                                    else MAX_UPLOAD_FILE_BYTES
+                                ),
                             )
                             if (
-                                len(content) != record.size
-                                or hashlib.sha256(content).hexdigest()
-                                != record.digest
+                                actual_size != record.size
+                                or actual_digest != record.digest
                                 or child.refresh_identity() != identity
                             ):
                                 raise MediaValidationError(
@@ -3163,6 +3597,8 @@ async def sweep_stale_staging(now=None, max_age_seconds: float = 3600) -> int:
 __all__ = [
     'AttachmentCleanupError',
     'CHUNK_BYTES',
+    'MAX_STREAMED_UPLOAD_FILE_BYTES',
+    'MAX_STREAMED_UPLOAD_TOTAL_BYTES',
     'MAX_UPLOAD_COUNT',
     'MAX_UPLOAD_FILE_BYTES',
     'MAX_UPLOAD_TOTAL_BYTES',
@@ -3177,6 +3613,7 @@ __all__ = [
     'release_promoted_attachment_reservation',
     'rollback_promoted_attachments',
     'retry_pending_attachment_cleanups',
+    'stage_chunked_uploads',
     'stage_legacy_data_urls',
     'stage_upload_files',
     'start_attachment_maintenance',

@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "cognitrix"
-version = "0.7.28"
+version = "0.7.29"
 description = "Package for creating AI Agents using llms"
 authors = ["theonlyamos <theonlyamos@gmail.com>"]
 license = "Apache2"
@@ -42,6 +42,9 @@ pydantic = "^2.14.2"
 # LLM Providers (OpenAI-compatible SDK for all providers)
 openai = "^3.42.0"
 httpx = "^0.28.1"
+# Google Vertex AI (providers/vertex.py): service-account sign-in for an
+# OAuth access token. Its requests transport uses `requests` above.
+google-auth = "^2.36"
 
 # Vector Memory & Embeddings
 chromadb = "^1.5.0"
@@ -95,6 +98,17 @@ webauthn = "^2.7"
 # Fish Audio live speech-to-text (Transcribe Stream 2) speaks MessagePack.
 msgpack = "^1.1"
 spake2 = ">=0.9,<1"
+
+# Optional: offline dictation with local Whisper (cognitrix/providers/transcription.py).
+# Install with `pip install "cognitrix[local-voice]"`. whisper.cpp needs no Python
+# package: point COGNITRIX_WHISPER_CPP_PATH at its binary instead.
+faster-whisper = {version = ">=1.1,<2", optional = true}
+# faster-whisper 1.2.1 calls av.open(metadata_errors=...), which PyAV 19 removed:
+# every local transcription fails with a TypeError on av>=19.
+av = {version = ">=11,<19", optional = true}
+
+[tool.poetry.extras]
+local-voice = ["faster-whisper", "av"]
 
 [build-system]
 requires = ["poetry-core"]

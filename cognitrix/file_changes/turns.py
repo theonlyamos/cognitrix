@@ -123,6 +123,14 @@ def _key(path: str) -> str:
     return os.path.normcase(os.path.normpath(path))
 
 
+def _looks_binary(value: str | None) -> bool:
+    return isinstance(value, str) and '\x00' in value[:8192]
+
+
+def _is_oversized(value: str | None) -> bool:
+    return isinstance(value, str) and len(value) > snapshots.MAX_TEXT
+
+
 async def keep(snap: TurnSnapshot, changes: list[snapshots.Change]) -> None:
     """Changes as ``FileChange`` rows: the text from before stays the first
     one the chat saw; a file that went back to how it was has no row."""
@@ -139,11 +147,14 @@ async def keep(snap: TurnSnapshot, changes: list[snapshots.Change]) -> None:
             if row is not None:
                 await FileChange.delete_many({'id': row.id})
             continue
-        fields = {
-            'after': change.after or '',
+        is_binary = bool(change.binary) or _looks_binary(change.before) or _looks_binary(change.after)
+        is_too_big = bool(change.too_big) or _is_oversized(change.before) or _is_oversized(change.after)
+        strip_bodies = is_binary or is_too_big
+        fields: dict[str, Any] = {
+            'after': '' if strip_bodies else (change.after or ''),
             'deleted': change.after is None,
-            'binary': bool(change.binary),
-            'too_big': bool(change.too_big),
+            'binary': is_binary,
+            'too_big': is_too_big,
             'updated': now(),
         }
         if row is None:
@@ -151,13 +162,32 @@ async def keep(snap: TurnSnapshot, changes: list[snapshots.Change]) -> None:
                 continue
             await FileChange(session_id=snap.session_id, user_id=snap.user_id, agent_id=snap.agent_id,
                              task_id=snap.task_id, location=snap.where, device_id=snap.device_id,
-                             path=change.path, before=change.before or '', existed=change.before is not None,
+                             path=change.path,
+                             before='' if strip_bodies else (change.before or ''),
+                             existed=change.before is not None,
                              **fields).save()
             continue
         if not row.existed and change.after is None:
             # Made and deleted again in this chat: nothing is left to review.
             await FileChange.delete_many({'id': row.id})
             continue
+        # Preserve an already-captured small `before` body across temporary
+        # oversized/binary turns so Undo can still restore the real original text.
+        # If `before` was never captured (or stripped on a previously binary/too_big
+        # existing file, or a legacy row still held corrupt/oversized `before`),
+        # keep binary/too_big sticky so Undo refuses instead of blanking the file.
+        row_before_corrupt = _looks_binary(row.before) or _is_oversized(row.before)
+        if row_before_corrupt:
+            is_binary = is_binary or _looks_binary(row.before)
+            is_too_big = is_too_big or _is_oversized(row.before)
+            fields['before'] = ''
+        elif row.existed and not row.before and (row.binary or row.too_big):
+            is_binary = is_binary or bool(row.binary)
+            is_too_big = is_too_big or bool(row.too_big)
+        if is_binary or is_too_big:
+            fields['after'] = ''
+            fields['binary'] = is_binary
+            fields['too_big'] = is_too_big
         await FileChange.update_one({'id': row.id}, fields)
     if snap.where == LOCAL:
         # A file Write made this turn that a command deleted again.

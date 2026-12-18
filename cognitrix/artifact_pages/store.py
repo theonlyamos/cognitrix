@@ -465,8 +465,10 @@ async def names() -> tuple[dict[str, str], dict[str, str]]:
         pass
     agents: dict[str, str] = {}
     try:
-        for agent in await Agent.all() or []:
-            agents[str(agent.id)] = str(agent.name)
+        # Names only: building every agent whole (each with all its tools)
+        # took most of the time this list needed.
+        for agent in await Agent.find_columns(None, ('name',)):
+            agents[str(agent['id'])] = str(agent.get('name') or '')
     except Exception:
         pass
     return people, agents

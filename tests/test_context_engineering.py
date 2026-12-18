@@ -684,7 +684,7 @@ async def test_compact_later_does_not_wait_and_folds_at_next_turn(monkeypatch, _
     assert "later-1" in base._COMPACTING
 
     # The next turn starts before the summary is ready: nothing changes.
-    assert session._take_compaction() is False
+    assert await session._take_compaction() is False
 
     # The turn adds to the history while the summary is written.
     session.chat += [_user("new question"), _assistant("new answer")]
@@ -692,7 +692,7 @@ async def test_compact_later_does_not_wait_and_folds_at_next_turn(monkeypatch, _
     await base._COMPACTING["later-1"]
     assert "later-1" in base._READY_COMPACTIONS
 
-    assert session._take_compaction() is True
+    assert await session._take_compaction() is True
     assert session.chat[0]["type"] == "summary"
     assert "the background summary" in session.chat[0]["content"]
     # The newest entries, added while it was written, are kept.
@@ -720,7 +720,7 @@ async def test_ready_summary_is_dropped_when_history_changed(monkeypatch, _clean
     # An edit rewrote an early message after the summary was written.
     session.chat[0] = _user("edited")
     edited = list(session.chat)
-    assert session._take_compaction() is False
+    assert await session._take_compaction() is False
     assert session.chat == edited
 
 
@@ -768,7 +768,7 @@ async def test_folding_in_a_summary_moves_the_running_turns_history_boundary(mon
     run = chat_runs.ChatRun(user_key="u", agent_id="a", session_id="later-4", history_len=len(session.chat))
     token = chat_runs.current_run.set(run)
     try:
-        assert session._take_compaction() is True
+        assert await session._take_compaction() is True
     finally:
         chat_runs.current_run.reset(token)
     assert run.history_len == len(session.chat)
@@ -819,7 +819,7 @@ async def test_background_summary_runs_apart_from_the_turn_and_its_usage_is_kept
     assert seen['run'] is None and seen['turn'] is None
     assert seen['owner'] == {'user_id': 'u1', 'agent_id': 'a1'}
     session.token_usage = {'models': {}}
-    assert session._take_compaction() is True
+    assert await session._take_compaction() is True
     totals = session.token_usage['models']
     assert sum(row['prompt_tokens'] for row in totals.values()) == 30000
 
@@ -845,7 +845,7 @@ async def test_summary_usage_is_kept_even_when_the_summary_is_not_used(monkeypat
     await base._COMPACTING["later-6"]
     session.chat[0] = _user("edited")  # the summary no longer fits
     session.token_usage = {'models': {}}
-    assert session._take_compaction() is False
+    assert await session._take_compaction() is False
     assert sum(row['prompt_tokens'] for row in session.token_usage['models'].values()) == 100
-    assert session._take_compaction() is False
+    assert await session._take_compaction() is False
     assert sum(row['prompt_tokens'] for row in session.token_usage['models'].values()) == 100  # once

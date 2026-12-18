@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react';
 import { errorMessage } from '@/lib/api';
 import { Input } from '@/lib/components/ui/input';
+import { Textarea } from '@/lib/components/ui/textarea';
 import { KEY_URLS, PROVIDER_LABELS } from '@/lib/providers';
 import ProviderIcon, { hasProviderIcon } from '@/components/ProviderIcon';
 import { clearModelCache } from '@/lib/liveModels';
+import { notifyVoiceSettingsChanged } from '@/lib/voice';
 import {
   keepProviderKeyHere, listProviderKeys, removeProviderKey, saveProviderKey, testProviderKey,
   type ProviderKey, type ProviderKeyList,
@@ -12,7 +14,7 @@ import { Group, SettingRow, StatusPill, buttonClass, primaryButtonClass, quietBu
 import { tr } from '@/lib/i18n';
 
 const SHORT: Record<string, string> = {
-  openrouter: 'OR', openai: 'AI', anthropic: 'A\\', google: 'G', bedrock: 'AWS', groq: 'GQ', cerebras: 'CB', ollama: 'OL',
+  openrouter: 'OR', openai: 'AI', anthropic: 'A\\', google: 'G', vertex: 'VX', bedrock: 'AWS', groq: 'GQ', cerebras: 'CB', ollama: 'OL',
 };
 
 type Result = { ok: boolean; message: string };
@@ -29,6 +31,8 @@ function ProviderRow({ row, canEdit, shared, onChange }: {
   row: ProviderKey; canEdit: boolean; shared: boolean; onChange: (next: ProviderKey) => void;
 }) {
   const label = PROVIDER_LABELS[row.id] ?? row.id;
+  // Google Vertex AI: a service-account key file (JSON), kept on this device.
+  const keyFile = row.kind === 'service_account';
   const [adding, setAdding] = useState(false);
   const [key, setKey] = useState('');
   const [busy, setBusy] = useState<'save' | 'test' | 'remove' | 'here' | null>(null);
@@ -52,6 +56,7 @@ function ProviderRow({ row, canEdit, shared, onChange }: {
     try {
       onChange(await saveProviderKey(row.id, key.trim()));
       clearModelCache(); // the new key may see other models
+      notifyVoiceSettingsChanged(); // ...and may change the speech-to-text provider
       setKey('');
       setAdding(false);
       setBusy('test');
@@ -68,6 +73,7 @@ function ProviderRow({ row, canEdit, shared, onChange }: {
     setResult(null);
     try {
       onChange(await removeProviderKey(row.id));
+      notifyVoiceSettingsChanged();
       clearModelCache();
     } catch (e) {
       setResult({ ok: false, message: errorMessage(e, tr('ui.settings.providerKeys.couldNotRemoveTheKey')) });
@@ -76,11 +82,21 @@ function ProviderRow({ row, canEdit, shared, onChange }: {
     }
   };
 
+  const readKeyFile = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      setKey(await file.text());
+    } catch (e) {
+      setResult({ ok: false, message: errorMessage(e, tr('ui.settings.providerKeys.couldNotReadThatFile')) });
+    }
+  };
+
   const keepHere = async (on: boolean) => {
     setBusy('here');
     setResult(null);
     try {
       onChange(await keepProviderKeyHere(row.id, on));
+      notifyVoiceSettingsChanged();
     } catch (e) {
       setResult({ ok: false, message: errorMessage(e, tr('ui.settings.providerKeys.couldNotSaveTheKey')) });
     } finally {
@@ -92,7 +108,12 @@ function ProviderRow({ row, canEdit, shared, onChange }: {
     <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
       <Status row={row} />
       {row.source === 'saved' && row.hint && <span className="font-mono text-[11.5px]">{row.hint}</span>}
-      {row.device_only ? (
+      {keyFile && row.source === 'saved' && row.project && (
+        <span className="font-mono text-[11.5px]">{row.project} · {row.location}</span>
+      )}
+      {keyFile ? (
+        <span className="text-[11.5px] text-fg-dim">{tr('ui.settings.providerKeys.onThisDeviceOnly')}</span>
+      ) : row.device_only ? (
         <span className="text-[11.5px] text-fg-dim">{tr('ui.settings.providerKeys.onThisDeviceOnly')}</span>
       ) : shared && row.source === 'saved' ? (
         <span className="text-[11.5px] text-fg-dim">{tr('ui.settings.providerKeys.sharedWithYourDevices')}</span>
@@ -119,7 +140,7 @@ function ProviderRow({ row, canEdit, shared, onChange }: {
         )}
         {/* Before a key is saved and before pairing too, so a key meant to
             stay here never goes out first. */}
-        {editable && row.source !== 'local' && !adding && (
+        {editable && row.source !== 'local' && !adding && !keyFile && (
           <button type="button" onClick={() => void keepHere(!row.device_only)} disabled={!!busy} className={quietButtonClass}
             title={tr('ui.settings.providerKeys.keepHereTitle')}>
             {row.device_only ? tr('ui.settings.providerKeys.shareWithMyDevices') : tr('ui.settings.providerKeys.keepOnThisDevice')}
@@ -134,7 +155,9 @@ function ProviderRow({ row, canEdit, shared, onChange }: {
           </>
         )}
         {editable && row.source === 'none' && !adding && (
-          <button type="button" onClick={() => setAdding(true)} className={buttonClass}>{tr('ui.settings.providerKeys.addKey')}</button>
+          <button type="button" onClick={() => setAdding(true)} className={buttonClass}>
+            {keyFile ? tr('ui.settings.providerKeys.addKeyFile') : tr('ui.settings.providerKeys.addKey')}
+          </button>
         )}
       </SettingRow>
 
@@ -143,24 +166,47 @@ function ProviderRow({ row, canEdit, shared, onChange }: {
           className="flex flex-wrap items-center gap-2 px-3.5 pb-3"
           onSubmit={(e) => { e.preventDefault(); if (key.trim()) void save(); }}
         >
-          <Input
-            type="password"
-            autoComplete="off"
-            autoFocus
-            aria-label={tr('ui.settings.providerKeys.labelApiKey', { label })}
-            placeholder={tr('ui.settings.providerKeys.labelApiKey', { label })}
-            value={key}
-            onChange={(e) => setKey(e.target.value)}
-            disabled={!!busy}
-            className="min-w-0 flex-1 basis-[220px] md:h-9"
-          />
+          {keyFile ? (
+            <div className="flex w-full flex-col gap-2">
+              <Textarea
+                autoComplete="off"
+                autoFocus
+                spellCheck={false}
+                rows={5}
+                aria-label={tr('ui.settings.providerKeys.labelServiceAccountKeyFile', { label })}
+                placeholder={tr('ui.settings.providerKeys.pasteTheServiceAccountKey')}
+                value={key}
+                onChange={(e) => setKey(e.target.value)}
+                disabled={!!busy}
+                className="min-w-0 font-mono text-[12px]"
+              />
+              <label className="text-[12px] text-fg-dim">
+                {tr('ui.settings.providerKeys.orChooseTheFile')}{' '}
+                <input type="file" accept=".json,application/json" disabled={!!busy}
+                  onChange={(e) => void readKeyFile(e.target.files?.[0])} className="text-[12px]" />
+              </label>
+              <p className="text-[12px] text-fg-dim">{tr('ui.settings.providerKeys.vertexProjectAndLocationNote')}</p>
+            </div>
+          ) : (
+            <Input
+              type="password"
+              autoComplete="off"
+              autoFocus
+              aria-label={tr('ui.settings.providerKeys.labelApiKey', { label })}
+              placeholder={tr('ui.settings.providerKeys.labelApiKey', { label })}
+              value={key}
+              onChange={(e) => setKey(e.target.value)}
+              disabled={!!busy}
+              className="min-w-0 flex-1 basis-[220px] md:h-9"
+            />
+          )}
           <button type="submit" disabled={!!busy || !key.trim()} className={primaryButtonClass}>
             {busy === 'save' ? tr('ui.settings.providerKeys.saving') : tr('ui.settings.providerKeys.saveKey')}
           </button>
           <button type="button" onClick={() => { setAdding(false); setKey(''); }} disabled={!!busy} className={quietButtonClass}>{tr('ui.settings.providerKeys.cancel')}</button>
           {KEY_URLS[row.id] && (
             <a href={KEY_URLS[row.id]} target="_blank" rel="noreferrer" className="w-full text-[12px] text-accent-ink hover:underline">
-              {tr('ui.settings.providerKeys.getALabelKey', { label })}
+              {keyFile ? tr('ui.settings.providerKeys.createAServiceAccountKey') : tr('ui.settings.providerKeys.getALabelKey', { label })}
             </a>
           )}
         </form>

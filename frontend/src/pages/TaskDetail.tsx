@@ -47,6 +47,10 @@ interface TaskData {
   schedule_cron?: string | null;
   next_run_at?: string | null;
   schedule_enabled?: boolean;
+  pre_check_command?: string | null;
+  pre_check_timeout?: number | null;
+  pre_check_last_skipped_at?: string | null;
+  pre_check_last_status?: string | null;
   notes?: string | null;
   wake_pending?: boolean;
   wake_at?: string | null;
@@ -1218,6 +1222,20 @@ export default function TaskDetail() {
               {task?.schedule_enabled && task?.next_run_at ? tr('ui.taskDetail.nextNextrunlocal', { nextRunLocal: nextRunLocal(task.next_run_at) }) : tr('ui.taskDetail.schedulePaused')}
             </span>
           )}
+          {task?.pre_check_command && (
+            <span
+              className="sr-only rounded border border-line bg-panel px-1.5 py-0.5 font-mono text-[10.5px] text-fg-dim md:not-sr-only"
+              title={task.pre_check_command}
+            >
+              {task.pre_check_last_status === 'timeout'
+                ? tr('ui.taskDetail.preCheckTimedOut')
+                : task.pre_check_last_status === 'denied'
+                  ? tr('ui.taskDetail.preCheckDenied')
+                  : task.pre_check_last_status === 'error'
+                    ? tr('ui.taskDetail.preCheckError')
+                    : tr('ui.taskDetail.preCheck')}
+            </span>
+          )}
           <div className="flex flex-none items-center gap-1 md:ml-auto md:gap-2">
             {!selectedRun && (
               <Button
@@ -1302,6 +1320,51 @@ export default function TaskDetail() {
               ))}
             </select>
           </label>
+        )}
+
+        {task?.pre_check_command && (
+          <div className="flex flex-none flex-wrap items-center gap-x-2.5 gap-y-1 border-b border-line bg-panel/40 px-4 py-1.5 text-xs text-fg-dim md:px-6">
+            <span className="font-medium text-fg">{tr('ui.taskDetail.preCheck')}</span>
+            <code className="max-w-full truncate rounded bg-panel-2 px-1.5 py-0.5 font-mono text-[11px] text-fg" title={task.pre_check_command}>
+              {task.pre_check_command}
+            </code>
+            <span className="font-mono text-[11px]">
+              {tr('ui.taskDetail.preCheckTimeoutSeconds', { seconds: task.pre_check_timeout ?? 30 })}
+            </span>
+            {task.pre_check_last_status === 'passed' && (
+              <span className="font-mono text-[11px] text-ok">{tr('ui.taskDetail.preCheckPassed')}</span>
+            )}
+            {task.pre_check_last_status && task.pre_check_last_status !== 'passed' && (
+              <span className={cn(
+                'font-mono text-[11px]',
+                task.pre_check_last_status === 'skipped' ? 'text-fg-dim' : 'text-danger-ink',
+              )}>
+                {task.pre_check_last_status === 'timeout'
+                  ? tr('ui.taskDetail.preCheckTimedOut')
+                  : task.pre_check_last_status === 'denied'
+                    ? tr('ui.taskDetail.preCheckDenied')
+                    : task.pre_check_last_status === 'error'
+                      ? tr('ui.taskDetail.preCheckError')
+                      : task.pre_check_last_skipped_at
+                        ? tr('ui.taskDetail.preCheckSkippedAt', { at: nextRunLocal(task.pre_check_last_skipped_at) })
+                        : tr('ui.taskDetail.preCheck')}
+              </span>
+            )}
+            {task.pre_check_last_skipped_at && task.pre_check_last_status && task.pre_check_last_status !== 'skipped' && task.pre_check_last_status !== 'passed' && (
+              <span className="font-mono text-[11px]">
+                {tr('ui.taskDetail.preCheckSkippedAt', { at: nextRunLocal(task.pre_check_last_skipped_at) })}
+              </span>
+            )}
+            {!showAutomation && (
+              <button
+                type="button"
+                onClick={() => setShowAutomation(true)}
+                className="ml-auto text-[11.5px] text-accent-ink underline-offset-2 hover:underline"
+              >
+                {tr('ui.taskDetail.preCheckConfigure')}
+              </button>
+            )}
+          </div>
         )}
 
         {error && (

@@ -6,6 +6,9 @@
 //
 // An approval arrives with Approve and Deny buttons (where the platform shows
 // them) and a signed token: pressing one answers it without opening the app.
+// The open app shows its own notices through this worker too (desktop.ts
+// systemNotify), with the same tag as the push for that event, so one event
+// is one notification.
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (event) => event.waitUntil((async () => {
@@ -49,8 +52,30 @@ async function setOfflineClient(id, offline) {
   }
 }
 
+// Only a page of this site: no other origin, no protocol-relative "//host",
+// no backslashes or control characters some browsers read as "//".
 function safeUrl(url) {
-  return typeof url === 'string' && url.startsWith('/') && !url.startsWith('//') ? url : '/inbox';
+  if (typeof url !== 'string' || !url || /[\x00-\x1f\x7f\\]/.test(url) || url.startsWith('//')) return '/inbox';
+  try {
+    const parsed = new URL(url, self.location.origin);
+    if (parsed.origin !== self.location.origin) return '/inbox';
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch (err) {
+    return '/inbox';
+  }
+}
+
+// One notification per item: a repeat for the same approval, question,
+// alert, offer or skill is the same thing again and doesn't sound twice.
+// Replies (reply-) and task results (task-) are new news each time.
+const ONE_PER_ITEM = /^(approval|question|note|offer|skill)-/;
+const BADGE = '/icons/badge-monochrome.png';
+
+function pickActions(list, token) {
+  if (!token || !Array.isArray(list)) return [];
+  return list
+    .filter((a) => a && (a.action === 'approve' || a.action === 'deny'))
+    .map((a) => ({ action: a.action, title: String(a.title || a.action) }));
 }
 
 self.addEventListener('push', (event) => {
@@ -60,36 +85,103 @@ self.addEventListener('push', (event) => {
   } catch (err) {
     data = { title: 'Cognitrix', body: event.data ? event.data.text() : '' };
   }
+  if (!data || typeof data !== 'object') data = {};
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-    const offline = await offlineClientIds();
+    const offline = windows.length ? await offlineClientIds() : new Set();
     // The open, focused app already shows its own notice (an offline page doesn't).
     if (data.tag !== 'test' && windows.some((client) => client.focused && !offline.has(client.id))) return;
-    const token = typeof data.action_token === 'string' ? data.action_token : '';
-    const actions = token && Array.isArray(data.actions)
-      ? data.actions
-        .filter((a) => a && (a.action === 'approve' || a.action === 'deny'))
-        .map((a) => ({ action: a.action, title: String(a.title || a.action) }))
-      : [];
-    await self.registration.showNotification(data.title || 'Cognitrix', {
-      body: data.body || '',
-      tag: data.tag || undefined,
+    const tag = typeof data.tag === 'string' && data.tag ? data.tag : '';
+    const title = String(data.title || 'Cognitrix');
+    const body = String(data.body || '');
+    let token = typeof data.action_token === 'string' ? data.action_token : '';
+    let actions = pickActions(data.actions, token);
+    if (!actions.length) token = '';
+    let url = safeUrl(data.url);
+    let renotify = Boolean(data.renotify);
+    // The open app (or an earlier push) may have shown this already. It is
+    // still shown again here, since every push must show a notification, but
+    // quietly, and the richer of the two (Approve and Deny buttons) is kept.
+    if (tag && tag !== 'test') {
+      const shown = await self.registration.getNotifications({ tag }).catch(() => []);
+      const rich = shown.find((n) => n.data && n.data.token && Array.isArray(n.actions) && n.actions.length);
+      if (!actions.length && rich) {
+        token = rich.data.token;
+        actions = pickActions(rich.actions, token);
+      }
+      if (shown.length) {
+        if (!data.url && shown[0].data && shown[0].data.url) url = safeUrl(shown[0].data.url);
+        const same = shown.some((n) => n.title === title && n.body === body);
+        if (same || ONE_PER_ITEM.test(tag)) renotify = false;
+      }
+    }
+    await self.registration.showNotification(title, {
+      body,
+      ...(tag ? { tag, renotify } : {}),
       icon: '/icons/icon-192.png',
-      badge: '/icons/icon-192.png',
+      badge: BADGE,
       actions,
       requireInteraction: Boolean(data.require_interaction),
-      data: { url: safeUrl(data.url), token },
+      data: { url, token },
     });
   })());
 });
 
+// Ask an open window to show a page itself (OpenFromNotifications.tsx):
+// no reload, so a message being typed there isn't lost. True when it said so.
+function askToOpen(client, url) {
+  return new Promise((resolve) => {
+    let channel;
+    try {
+      channel = new MessageChannel();
+    } catch (err) {
+      resolve(false);
+      return;
+    }
+    let timer;
+    const settle = (opened) => {
+      clearTimeout(timer);
+      channel.port1.onmessage = null;
+      try { channel.port1.close(); } catch (err) { /* already closed */ }
+      resolve(opened);
+    };
+    timer = setTimeout(() => settle(false), 1500);
+    channel.port1.onmessage = (message) => settle(Boolean(message.data && message.data.type === 'cognitrix:opened'));
+    try {
+      client.postMessage({ type: 'cognitrix:open', url }, [channel.port2]);
+    } catch (err) {
+      settle(false);
+    }
+  });
+}
+
+// Pages that aren't the app itself (sign-in helpers, shared pages, quick
+// ask): a window showing one is only used when no app window is open.
+function isSidePage(client) {
+  try {
+    const path = new URL(client.url).pathname;
+    return /^\/(passkey|oauth\/complete|quick)(\/|$)/.test(path) || path.startsWith('/s/');
+  } catch (err) {
+    return true;
+  }
+}
+
 async function openApp(url) {
   const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-  for (const client of windows) {
-    if ('focus' in client) {
-      await client.focus();
-      if ('navigate' in client) await client.navigate(url).catch(() => {});
+  const offline = windows.length ? await offlineClientIds() : new Set();
+  // App windows before side pages; the window in front first.
+  const ordered = [...windows].sort((a, b) =>
+    (Number(isSidePage(a)) - Number(isSidePage(b))) || (Number(b.focused) - Number(a.focused)));
+  for (const client of ordered) {
+    if (!('focus' in client)) continue;
+    await client.focus().catch(() => {});
+    if (!offline.has(client.id) && await askToOpen(client, url)) return;
+    if (!('navigate' in client)) continue;
+    try {
+      await client.navigate(url);
       return;
+    } catch (err) {
+      // Not this worker's window (or it went away): try the next one.
     }
   }
   await self.clients.openWindow(url);
@@ -107,7 +199,7 @@ async function answer(data, approved) {
         body: approved ? 'The agent is carrying on.' : 'The agent was told not to.',
         tag: 'approval-answer',
         icon: '/icons/icon-192.png',
-        badge: '/icons/icon-192.png',
+        badge: BADGE,
         silent: true,
         data: { url: data.url },
       });

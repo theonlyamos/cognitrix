@@ -269,6 +269,36 @@ class _Fake:
         return []
 
 
+class _SlowCode(_Fake):
+    """The running app made the code, and its answer is still on the way."""
+
+    def __init__(self):
+        super().__init__()
+        self.made = asyncio.Event()
+        self.answer = asyncio.Event()
+
+    async def make_code(self):
+        self.made.set()
+        await self.answer.wait()
+        return {'code': 'ABCD-2345', 'invite': 'i1', 'expires_in': 600, 'addresses': []}
+
+    async def cancel_codes(self, invite):
+        self.calls.append(('cancel_codes', invite))
+
+
+async def test_stopping_while_the_code_is_made_still_lets_go_of_it():
+    """What made test_stopping_the_command_lets_go_of_its_code fail now and then."""
+    api = _SlowCode()
+    job = asyncio.create_task(cli._show_code(api, yes=True))
+    await api.made.wait()
+    job.cancel()
+    await asyncio.sleep(0)
+    api.answer.set()
+    with pytest.raises(asyncio.CancelledError):
+        await job
+    assert api.calls == [('cancel_codes', 'i1')]
+
+
 async def test_stopping_before_the_first_look_still_cancels_that_join():
     api = _Fake(start={'state': 'connecting', 'id': 'j1'})
     job = asyncio.create_task(cli._join(api, '127.0.0.1:1', 'ABCD-2345', True))

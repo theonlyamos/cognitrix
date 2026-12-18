@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { noteServerChange } from '@/lib/serverChanges';
 
 /**
  * What the chat page tells the app sidebar (and back), without one owning the
@@ -49,25 +50,54 @@ export function useChatNav(): ChatNavState {
   return useSyncExternalStore(subscribe, () => state, () => state);
 }
 
+// Both also end any shared read of the chat list (lib/sharedGet.ts) first,
+// so a part that re-reads on the event gets the current list.
 export function chatsEdited(detail: ChatsEditedDetail = {}) {
+  noteServerChange();
   window.dispatchEvent(new CustomEvent<ChatsEditedDetail>(CHATS_EDITED, { detail }));
 }
 
 export function chatsStale() {
+  noteServerChange();
   window.dispatchEvent(new Event(CHATS_STALE));
 }
 
+/** True when a query string (e.g. `location.search`) is a pop-out thread window. */
+export function isPopoutSearch(search: string | URLSearchParams): boolean {
+  const params = typeof search === 'string' ? new URLSearchParams(search) : search;
+  return params.get('popout') === '1';
+}
+
+/** Preserve `popout=1` on an in-app href when navigating inside a pop-out window. */
+export function withPopout(href: string, popout: boolean): string {
+  if (!popout) return href;
+  const hashIdx = href.indexOf('#');
+  const withoutHash = hashIdx >= 0 ? href.slice(0, hashIdx) : href;
+  const hash = hashIdx >= 0 ? href.slice(hashIdx) : '';
+  const queryIdx = withoutHash.indexOf('?');
+  const path = queryIdx >= 0 ? withoutHash.slice(0, queryIdx) : withoutHash;
+  const params = new URLSearchParams(queryIdx >= 0 ? withoutHash.slice(queryIdx + 1) : '');
+  params.set('popout', '1');
+  return `${path}?${params.toString()}${hash}`;
+}
+
 /** Where a chat lives: the chat screen, for one agent or for a team. */
-export function chatHref(chat: { id: string; kind?: 'agent' | 'team'; team_id?: string | null }) {
-  return chat.kind === 'team'
+export function chatHref(
+  chat: { id: string; kind?: 'agent' | 'team'; team_id?: string | null },
+  opts?: { popout?: boolean },
+) {
+  const base = chat.kind === 'team'
     ? `/home?team=${encodeURIComponent(chat.team_id || '')}&chat=${encodeURIComponent(chat.id)}`
     : `/home?chat=${encodeURIComponent(chat.id)}`;
+  return withPopout(base, !!opts?.popout);
 }
 
 /** A new chat: with no target, with the last agent; else with that agent or team. */
-export function newChatHref(target?: { kind: 'agent' | 'team'; id: string }) {
-  if (!target) return '/home?new=1';
-  return target.kind === 'team'
-    ? `/home?team=${encodeURIComponent(target.id)}`
-    : `/home?new=${encodeURIComponent(`agent:${target.id}`)}`;
+export function newChatHref(target?: { kind: 'agent' | 'team'; id: string }, opts?: { popout?: boolean }) {
+  const base = !target
+    ? '/home?new=1'
+    : target.kind === 'team'
+      ? `/home?team=${encodeURIComponent(target.id)}`
+      : `/home?new=${encodeURIComponent(`agent:${target.id}`)}`;
+  return withPopout(base, !!opts?.popout);
 }

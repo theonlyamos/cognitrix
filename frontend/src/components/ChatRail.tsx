@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Check, Clock } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { AgentAvatar } from '@/lib/agentAvatar';
 import { AgentBadge } from '@/components/StartChat';
+import { ARCHIVED_KEY, SETTLED_KEY, SNOOZED_KEY } from '@/lib/chatGroups';
 import { tr } from '@/lib/i18n';
 
 export interface RailChat {
@@ -27,6 +29,8 @@ export interface RailGroup {
 interface ChatRailProps {
   groups: RailGroup[];
   pinned: RailChat[];
+  snoozedCount?: number;
+  settledCount?: number;
   archivedCount: number;
   /** Back to the full list; with a key, with that section open and in view. */
   onExpand: (sectionKey?: string) => void;
@@ -42,7 +46,18 @@ const PINNED = '__pinned';
 
 /** The chat list, minimized: one thumbnail per agent and team. A thumbnail
  *  opens a flyout with that agent's chats, so the list never has to widen. */
-export function ChatRail({ groups, pinned, archivedCount, onExpand, onNew, onNewWith, onOpenChat, bare = false }: ChatRailProps) {
+export function ChatRail({
+  groups,
+  pinned,
+  snoozedCount = 0,
+  settledCount = 0,
+  archivedCount,
+  onExpand,
+  onNew,
+  onNewWith,
+  onOpenChat,
+  bare = false,
+}: ChatRailProps) {
   const [open, setOpen] = useState<{ key: string; top: number; left: number } | null>(null);
   const railRef = useRef<HTMLElement>(null);
   const flyoutRef = useRef<HTMLDivElement>(null);
@@ -83,6 +98,7 @@ export function ChatRail({ groups, pinned, archivedCount, onExpand, onNew, onNew
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
+      event.preventDefault();
       const key = open.key;
       close();
       railRef.current?.querySelector<HTMLElement>(`[data-rail-key="${CSS.escape(key)}"]`)?.focus();
@@ -174,11 +190,33 @@ export function ChatRail({ groups, pinned, archivedCount, onExpand, onNew, onNew
         {agents.length > 0 && teams.length > 0 && <span aria-hidden className="my-0.5 h-px w-6 flex-none bg-line" />}
         {teams.map(groupTile)}
       </div>
+      {snoozedCount > 0 && (
+        <button
+          type="button"
+          onClick={() => onExpand(SNOOZED_KEY)}
+          aria-label={tr('ui.chatRail.snoozedSnoozedcountValue', { snoozedCount, value: snoozedCount === 1 ? tr('ui.chatRail.chat') : tr('ui.chatRail.chats') })}
+          title={tr('ui.chatRail.snoozedSnoozedcount', { snoozedCount })}
+          className="grid h-9 w-9 flex-none place-items-center rounded-lg text-fg-dim hover:bg-panel-2 hover:text-fg"
+        >
+          <Clock aria-hidden size={15} />
+        </button>
+      )}
+      {settledCount > 0 && (
+        <button
+          type="button"
+          onClick={() => onExpand(SETTLED_KEY)}
+          aria-label={tr('ui.chatRail.settledSettledcountValue', { settledCount, value: settledCount === 1 ? tr('ui.chatRail.chat') : tr('ui.chatRail.chats') })}
+          title={tr('ui.chatRail.settledSettledcount', { settledCount })}
+          className="grid h-9 w-9 flex-none place-items-center rounded-lg text-fg-dim hover:bg-panel-2 hover:text-fg"
+        >
+          <Check aria-hidden size={15} />
+        </button>
+      )}
       {archivedCount > 0 && (
         <button
           type="button"
-          onClick={() => onExpand('archived')}
-          aria-label={tr('ui.chatRail.archivedArchivedcountValue', { archivedCount, value: archivedCount === 1 ? 'chat' : 'chats' })}
+          onClick={() => onExpand(ARCHIVED_KEY)}
+          aria-label={tr('ui.chatRail.archivedArchivedcountValue', { archivedCount, value: archivedCount === 1 ? tr('ui.chatRail.chat') : tr('ui.chatRail.chats') })}
           title={tr('ui.chatRail.archivedArchivedcount', { archivedCount })}
           className="grid h-9 w-9 flex-none place-items-center rounded-lg text-fg-dim hover:bg-panel-2 hover:text-fg"
         >
@@ -190,6 +228,7 @@ export function ChatRail({ groups, pinned, archivedCount, onExpand, onNew, onNew
         <div
           ref={flyoutRef}
           role="dialog"
+          data-popover=""
           aria-label={shownGroup ? tr('ui.chatRail.nameChats', { name: shownGroup.name }) : tr('ui.chatRail.pinnedChats')}
           onMouseEnter={clearTimers}
           onMouseLeave={hoverOut}

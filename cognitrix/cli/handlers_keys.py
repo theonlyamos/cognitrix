@@ -103,7 +103,8 @@ def manage_keys(args: Namespace) -> None:
             print(f"{args.from_env} is empty or not set.", file=sys.stderr)
             sys.exit(1)
     elif args.stdin or not sys.stdin.isatty():
-        key = sys.stdin.readline()
+        # A Vertex AI service-account key file is JSON over many lines.
+        key = sys.stdin.read() if provider == 'vertex' else sys.stdin.readline()
     else:
         import getpass
 

@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { api } from '@/lib/api';
+import { LIGHT } from '@/lib/sharedGet';
 import { cn } from '@/lib/utils';
-import { chatHref, newChatHref } from '@/lib/chatNav';
+import { chatHref, isPopoutSearch, newChatHref } from '@/lib/chatNav';
 import { modelName, statusLabel } from '@/lib/plain';
 import { tr } from '@/lib/i18n';
 
@@ -60,6 +61,8 @@ interface MemoryLite { id: string; content: string }
 /** Ctrl K: one search over everything: chats, agents, tasks, teams, projects, the library, memories and settings. */
 export default function CommandPalette({ open, onClose }: { open: boolean; onClose: () => void }) {
   const navigate = useNavigate();
+  const { search } = useLocation();
+  const popout = isPopoutSearch(search);
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
   const [agents, setAgents] = useState<AgentLite[]>([]);
@@ -81,7 +84,7 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
     setActive(0);
     requestAnimationFrame(() => inputRef.current?.focus());
     // Fresh lists each time it opens; failures just leave a group empty.
-    api.get<AgentLite[]>('/agents').then((r) => setAgents(r.data ?? [])).catch(() => {});
+    api.get<AgentLite[]>('/agents', { params: LIGHT }).then((r) => setAgents(r.data ?? [])).catch(() => {});
     api.get<TaskLite[]>('/tasks').then((r) => setTasks(r.data ?? [])).catch(() => {});
     api.get<TeamLite[]>('/teams').then((r) => setTeams(r.data ?? [])).catch(() => {});
     api.get<ChatLite[]>('/sessions/chats').then((r) => setChats(r.data ?? [])).catch(() => {});
@@ -116,7 +119,7 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
   const items = useMemo<Item[]>(() => {
     const go = (to: string) => () => navigate(to);
     const actions: Item[] = [
-      { id: 'new-chat', group: 'Actions', label: tr('ui.commandPalette.newChat'), hint: tr('ui.commandPalette.talkToYourSelectedAgent'), shortcut: 'Ctrl N', run: go(newChatHref()) },
+      { id: 'new-chat', group: 'Actions', label: tr('ui.commandPalette.newChat'), hint: tr('ui.commandPalette.talkToYourSelectedAgent'), shortcut: 'Ctrl N', run: go(newChatHref(undefined, { popout })) },
       { id: 'run-task', group: 'Actions', label: tr('ui.commandPalette.runTask'), hint: tr('ui.commandPalette.planAndExecuteWithAn'), run: go('/tasks/new') },
       { id: 'inbox', group: 'Actions', label: tr('ui.commandPalette.openInbox'), hint: tr('ui.commandPalette.approvalsQuestionsAndAgentAlerts'), run: go('/inbox') },
       { id: 'scheduled', group: 'Actions', label: tr('ui.commandPalette.scheduledTasks'), hint: tr('ui.commandPalette.tasksThatRunOnTheir'), keywords: 'automations schedule recurring webhooks', run: go('/tasks?show=scheduled') },
@@ -129,7 +132,7 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
       { id: 'settings-account', group: 'Settings', label: tr('ui.commandPalette.accountAndDevices'), keywords: 'password sign out export profile signed in sessions', run: go('/settings/account') },
       { id: 'settings-appearance', group: 'Settings', label: tr('ui.commandPalette.appearance'), keywords: 'theme dark light language', run: go('/settings/appearance') },
       { id: 'settings-notifications', group: 'Settings', label: tr('ui.commandPalette.notifications'), keywords: 'alerts bell push', run: go('/settings/notifications') },
-      { id: 'settings-models', group: 'Settings', label: tr('ui.commandPalette.modelsAndKeys'), keywords: 'provider api key openai anthropic gemini bedrock amazon groq chatgpt', run: go('/settings/models') },
+      { id: 'settings-models', group: 'Settings', label: tr('ui.commandPalette.modelsAndKeys'), keywords: 'provider api key openai anthropic gemini vertex bedrock amazon groq chatgpt', run: go('/settings/models') },
       { id: 'settings-usage', group: 'Settings', label: tr('ui.commandPalette.usageAndLimits'), keywords: 'cost spend tokens money helpers swarm', run: go('/settings/usage') },
       { id: 'settings-assistant', group: 'Settings', label: tr('ui.commandPalette.assistant'), keywords: 'check in morning brief quiet hours proactive', run: go('/settings/assistant') },
       { id: 'settings-memory', group: 'Settings', label: tr('ui.commandPalette.memoryAndSkills'), keywords: 'remember forget tidy instructions', run: go('/settings/memory') },
@@ -143,7 +146,7 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
       group: 'Agents',
       label: tr('ui.commandPalette.newChatWithName', { name: a.name }),
       hint: modelName(a.llm?.model),
-      run: go(newChatHref({ kind: 'agent', id: a.id })),
+      run: go(newChatHref({ kind: 'agent', id: a.id }, { popout })),
     }));
     const taskItems: Item[] = tasks.map((t) => ({
       id: `task-${t.id}`,
@@ -154,7 +157,7 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
     }));
     const teamItems: Item[] = teams.flatMap((t) => [
       { id: `team-${t.id}`, group: 'Teams' as const, label: t.name, run: go(`/teams/${t.id}`) },
-      { id: `team-chat-${t.id}`, group: 'Teams' as const, label: tr('ui.commandPalette.groupChatName', { name: t.name }), run: go(`/home?team=${t.id}`) },
+      { id: `team-chat-${t.id}`, group: 'Teams' as const, label: tr('ui.commandPalette.groupChatName', { name: t.name }), run: go(newChatHref({ kind: 'team', id: t.id }, { popout })) },
     ]);
     const projectItems: Item[] = projects.map((p) => ({ id: `project-${p.id}`, group: 'Projects', label: p.name, hint: p.description, run: go(`/projects/${p.id}`) }));
     const libraryItems: Item[] = [
@@ -168,16 +171,16 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
       id: `chat-${c.id}`,
       group: 'Chats',
       label: c.title,
-      run: go(chatHref(c)),
+      run: go(chatHref(c, { popout })),
     }));
     const q = query.trim().toLowerCase();
     if (!q) return [...actions, ...chatItems.slice(0, 5), ...agentItems.slice(0, 4), ...taskItems.slice(0, 5)];
     const matches = (item: Item) => `${item.label} ${item.hint ?? ''} ${item.keywords ?? ''}`.toLowerCase().includes(q);
     const titled = chats.filter((c) => c.title.toLowerCase().includes(q)).map((c) => ({
-      id: `chat-${c.id}`, group: 'Chats' as const, label: c.title, run: go(chatHref(c)),
+      id: `chat-${c.id}`, group: 'Chats' as const, label: c.title, run: go(chatHref(c, { popout })),
     }));
     const found = hits.filter((h) => !titled.some((t) => t.id === `chat-${h.id}`)).map((h) => ({
-      id: `chat-${h.id}`, group: 'Chats' as const, label: h.title, hint: h.snippet, run: go(chatHref(byId.get(h.id) || h)),
+      id: `chat-${h.id}`, group: 'Chats' as const, label: h.title, hint: h.snippet, run: go(chatHref(byId.get(h.id) || h, { popout })),
     }));
     return [
       ...actions.filter(matches),
@@ -186,7 +189,7 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
       ...memoryItems.filter(matches).slice(0, 4),
       ...settings.filter(matches),
     ].slice(0, 40);
-  }, [agents, tasks, teams, chats, hits, projects, pages, apps, collections, memories, query, navigate]);
+  }, [agents, tasks, teams, chats, hits, projects, pages, apps, collections, memories, query, navigate, popout]);
 
   useEffect(() => setActive(0), [query]);
 

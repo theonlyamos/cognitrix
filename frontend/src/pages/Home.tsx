@@ -6,15 +6,18 @@ import { chillStatus, turnThought } from '@/lib/turnThought';
 import { QuoteChips, SelectionReply } from '@/components/SelectionReply';
 import { withQuotes } from '@/lib/quoteReply';
 import { WaitingMessages, type WaitingMessage } from '@/components/WaitingMessages';
+import { nextStep } from '@/lib/proactive';
+import { applyWaitingOrder, hasOpenOverlay, isAtOrNearBottom, isInteractiveElement, isPlainKey, stripThinking } from '@/lib/chatShortcuts';
 import { useSession, type ChatMessage, type ToolArtifact, type ToolUse } from '@/context/SessionContext';
 import { useSSE, type SSEEvent } from '@/hooks/useSSE';
 import { useEventStream } from '@/hooks/useEventStream';
-import { fetchChatRuns, replayBoundary, useChatRuns } from '@/hooks/useChatRuns';
+import { fetchChatRuns, replayBoundary, useChatRuns, type ChatRunSummary } from '@/hooks/useChatRuns';
 import { parseSavedReply } from '@/lib/savedReply';
 import { useResource } from '@/hooks/useResource';
+import { LIGHT } from '@/lib/sharedGet';
 import { api, errorMessage } from '@/lib/api';
-import { desktop } from '@/lib/desktop';
-import { useOptionalNotifications } from '@/context/NotificationsContext';
+import { desktop, isDesktop } from '@/lib/desktop';
+import { replyPreview, useOptionalNotifications } from '@/context/NotificationsContext';
 import { AGENTS_CHANGED_EVENT, hasFastMode } from '@/lib/providers';
 import { cn } from '@/lib/utils';
 import { parseChatEntries, toChatMessages } from '@/lib/transcript';
@@ -51,6 +54,7 @@ import { insertTranscript } from '@/lib/voice';
 import FolderChips from '@/components/FolderChips';
 import ComposerMenu from '@/components/ComposerMenu';
 import AutoApproveConfirm from '@/components/AutoApproveConfirm';
+import ContinueOnDeviceDialog from '@/components/ContinueOnDeviceDialog';
 import { useAutoApprove } from '@/lib/autoApprove';
 import { SwarmCard } from '@/components/SwarmCard';
 import { useChatSwarms } from '@/lib/swarms';
@@ -69,14 +73,17 @@ import { createDraftStore, useDraftHasText } from '@/lib/composerDraft';
 import { DraftTextarea } from '@/components/DraftTextarea';
 import { useLatestCallback } from '@/hooks/useLatestCallback';
 import { useStickToBottom } from '@/hooks/useStickToBottom';
-import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { CHATS_EDITED, chatHref, chatsStale, newChatHref, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
+import { useTailWindow } from '@/hooks/useTailWindow';
+import { usePaginatedChat } from '@/hooks/usePaginatedChat';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { CHATS_EDITED, chatHref, chatsStale, isPopoutSearch, newChatHref, setChatNav, withPopout, type ChatsEditedDetail } from '@/lib/chatNav';
 import { getSpeechPrefs, speakText, stopSpeaking } from '@/lib/speech';
 import { setViewingChat } from '@/lib/chatPresence';
 import { scriptCode, useApprovalResponse, type ApprovalRequest } from '@/hooks/useApprovalResponse';
 import { useApprovalSeen } from '@/hooks/useApprovalSeen';
 import { useIsPhone } from '@/hooks/useIsPhone';
-import { ACCEPT_ATTR, DOC_EXT, MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES, type Attachment } from '@/lib/chatAttachments';
+import { ACCEPT_ATTR, attachmentLimitsForHost, checkFiles, type Attachment } from '@/lib/chatAttachments';
+import { uploadAttachmentsForChat } from '@/lib/chunkedUpload';
 import { tr, dateLocale } from '@/lib/i18n';
 import ComputerChip from '@/components/ComputerChip';
 import { devicesApi, pendingRunsOnSave, type RunsOn, type SyncDevice } from '@/lib/syncDevices';
@@ -92,6 +99,7 @@ import { ComputerPreview } from '@/components/ComputerPreview';
 import { InfoCard } from '@/components/cards/InfoCard';
 import { FilesShelf } from '@/components/files/FilesShelf';
 import { CHILL_PATH, isModeSwitchKey, setUiMode } from '@/lib/uiMode';
+import { indexChangedFiles, matchChangedFile } from '@/lib/changedFileMatch';
 
 
 interface ConvoSummary {
@@ -106,6 +114,9 @@ interface ConvoSummary {
   archived?: boolean;
   /** Screen recordings are made of this chat's runs. */
   record?: boolean;
+  snoozed_until?: string | null;
+  settled?: boolean;
+  settled_at?: string | null;
 }
 
 /** An earlier message being reworded; sending replaces it and what followed. */
@@ -184,6 +195,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const attachArtifactsToLatestUser = attachArtifactsToLatestUserFromSession ?? addArtifactsToLastUser;
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+  /** The reply's text since its last tool call, as it streams: read when the
+   *  turn ends, before a re-render brings `messages` up to date. */
+  const replyTextRef = useRef('');
   const user = useOptionalUser();
   // The message box's text lives in a small store, not in this page's state,
   // so typing re-draws the box only (see lib/composerDraft.ts).
@@ -193,11 +207,24 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [waiting, setWaiting] = useState(false); // sent, before first token
   const [streaming, setStreaming] = useState(false); // actively streaming a reply
   const [stopping, setStopping] = useState(false);
+  const stoppingRef = useRef(false);
+  stoppingRef.current = stopping;
   const [stopError, setStopError] = useState<string | null>(null);
   const [planning, setPlanning] = useState<string | null>(null); // transient status (e.g. multi-step)
+  // The page already shows "a reply is being written". Every piece of a
+  // reply would otherwise set the three states above again, a hundred times
+  // a second, and React can run this whole page once more for a state set to
+  // what it already is.
+  const writingRef = useRef(false);
+  writingRef.current = !waiting && streaming && planning === null;
+  // Counts turns that ended with a reply, for the notice raised after it is drawn.
+  const [repliedTick, setRepliedTick] = useState(0);
   const [rework, setRework] = useState<Rework | null>(null);
   // Sent while the agent works; read after its current step (steering).
   const [waitingMsgs, setWaitingMsgs] = useState<WaitingMessage[]>([]);
+  const waitingMsgsRef = useRef(waitingMsgs);
+  waitingMsgsRef.current = waitingMsgs;
+  const reorderReqRef = useRef(0);
   const [steerError, setSteerError] = useState<string | null>(null);
   // Messages the agent never got to (the turn ended first): sent next.
   const resendRef = useRef<string | null>(null);
@@ -238,6 +265,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setQuotes((prev) => (prev.includes(text) ? prev : [...prev, text]));
     requestAnimationFrame(() => inputRef.current?.focus());
   }, []);
+  const quoteFromFile = useCallback((text: string) => {
+    setFileExpanded(false);
+    addQuote(text);
+  }, [addQuote]);
   const removeQuote = useCallback((index: number) => {
     setQuotes((prev) => prev.filter((_, i) => i !== index));
   }, []);
@@ -386,7 +417,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   // Agent selection — chat + SSE must share one agent_id (they rendezvous on a
   // per-(user, agent) manager on the backend).
-  const { data: agentsData, loading: agentsLoading, refetch: refetchAgents } = useResource<(PickerAgent & { folders?: WorkFolder[] | null; run_in_sandbox?: boolean; code_on_my_computer?: boolean })[]>('/agents');
+  const { data: agentsData, loading: agentsLoading, refetch: refetchAgents } = useResource<(PickerAgent & { folders?: WorkFolder[] | null; run_in_sandbox?: boolean; code_on_my_computer?: boolean })[]>('/agents', LIGHT);
   const agents = useMemo(() => (agentsData || []).filter((a) => a.id), [agentsData]);
   // The agents' sandboxed computer (one desktop per agent), when the server has it on.
   const [sandboxOn, setSandboxOn] = useState(false);
@@ -402,7 +433,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [appViewExpanded, setAppViewExpanded] = useState(false);
   // The chat's file changes open beside the chat (same place again), at a
   // source and file when opened from one.
-  const [changesOpen, setChangesOpen] = useState<{ source?: string; path?: string } | null>(null);
+  const [changesOpen, setChangesOpen] = useState<{ source?: string; path?: string; seq?: number } | null>(null);
+  // Bumped on every open so re-clicking the same changed-file link re-applies its selection.
+  const changesOpenSeq = useRef(0);
   const [changesExpanded, setChangesExpanded] = useState(false);
   // A file an agent made, open beside the chat (same place again).
   const [fileOpen, setFileOpen] = useState<string | null>(null);
@@ -528,11 +561,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const { data: allChatsData, refetch: refetchAllChats, setData: setAllChatsData } = useResource<ChatSummary[]>('/sessions/chats');
   // This agent's list moved on (a turn ended, a chat was made): re-read the
   // combined list here and in the app sidebar.
+  // Not when the list first arrives (opening the page, switching agents):
+  // nothing moved on then, and the combined list was read a moment ago.
+  const convosSeenRef = useRef<string | null>(null);
   useEffect(() => {
     if (!convos) return;
+    const first = convosSeenRef.current !== convosLoadedPath;
+    convosSeenRef.current = convosLoadedPath;
+    if (first) return;
     void refetchAllChats({ silent: true });
     chatsStale();
-  }, [convos, refetchAllChats]);
+  }, [convos, convosLoadedPath, refetchAllChats]);
   const agentById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
   const teamById = useMemo(() => new Map(teams.map((t) => [t.id, t])), [teams]);
   const allChats = useMemo(() => {
@@ -582,6 +621,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const followSidRef = useRef<string | null>(null);
   followSidRef.current = followSid;
   const runBaseRef = useRef<ChatMessage[]>([]);
+  const activeRunRef = useRef<ChatRunSummary | null>(null);
 
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const activeRef = useRef<string | null>(null);
@@ -775,8 +815,30 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setArtifactOpen(null);
     setArtifactExpanded(false);
     setAppViewOpen(null);
-    setChangesOpen({ source, path });
+    setChangesOpen({ source, path, seq: ++changesOpenSeq.current });
   }, []);
+  // Normalized once per distinct changed-file list (keyed by content so a poll
+  // returning the same files keeps the callbacks, and the markdown, stable).
+  const changedFilesKey = useMemo(() => {
+    const sources = chatChanges.changes?.sources;
+    if (!sources?.length) return '';
+    return sources
+      .map((src) => `${src.key}:${src.files.map((f) => `${f.full_path}\0${f.path}`).join('\x1f')}`)
+      .join('\x1e');
+  }, [chatChanges.changes]);
+  const changedSourcesRef = useRef(chatChanges.changes?.sources);
+  changedSourcesRef.current = chatChanges.changes?.sources;
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed by content on purpose
+  const changedFileIndex = useMemo(() => indexChangedFiles(changedSourcesRef.current), [changedFilesKey]);
+  const findChangedFile = useCallback(
+    (rawPath: string): { source: string; path: string } | null => matchChangedFile(changedFileIndex, rawPath),
+    [changedFileIndex],
+  );
+  const canOpenChangedFile = useCallback((path: string) => Boolean(findChangedFile(path)), [findChangedFile]);
+  const openChangedFile = useCallback((path: string) => {
+    const hit = findChangedFile(path);
+    if (hit) openChanges(hit.source, hit.path);
+  }, [findChangedFile, openChanges]);
   const copyBack = useCallback((src: ChangeSource) => {
     if (src.project) void requestCardAction(copyBackMessage(src.project));
   }, []);
@@ -1097,14 +1159,27 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [groupDevices, setGroupDevices] = useState<SyncDevice[]>([]);
   // Whether the device group has been read once (an open chat's folders wait for it).
   const [groupKnown, setGroupKnown] = useState(false);
+  // False once Home unmounts, so late answers never set state on a torn-down page.
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const refreshGroup = useCallback(() => {
     devicesApi.status()
-      .then((s) => setGroupDevices(s.grouped && s.mine ? s.devices.filter((d) => !d.removed_at) : []))
+      .then((s) => {
+        if (mountedRef.current) setGroupDevices(s.grouped && s.mine ? s.devices.filter((d) => !d.removed_at) : []);
+      })
       .catch(() => {})
-      .finally(() => setGroupKnown(true));
+      .finally(() => { if (mountedRef.current) setGroupKnown(true); });
   }, []);
   useEffect(() => { refreshGroup(); }, [refreshGroup]);
   const inDeviceGroup = groupDevices.length > 0;
+  const hasOtherGroupDevices = groupDevices.some((d) => !d.this && !d.removed_at);
+  const [handoffOpen, setHandoffOpen] = useState(false);
+  useEffect(() => {
+    setHandoffOpen(false);
+  }, [activeSessionId, incognito]);
   const [draftRunsOn, setDraftRunsOn] = useState<string | null>(null);
   const [savedRunsOn, setSavedRunsOn] = useState<{ sid: string; view: RunsOn } | null>(null);
   const [savingRunsOn, setSavingRunsOn] = useState<string | null>(null);
@@ -1364,18 +1439,92 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     stickRef(node);
   }, [stickRef]);
   const stickNow = stick.stickNow;
-  useLayoutEffect(() => { stickNow(); }, [messages, waiting, planning, stickNow]);
-  // Sending something always brings the chat back to the bottom.
-  const lastSentRef = useRef<string | null>(null);
+  // How much of a long chat is on the page (it opens from its end, and older
+  // messages are added above as the reader scrolls up to them). Someone
+  // reading further up keeps their place while they are added (browsers
+  // without scroll anchoring would jump).
+  // The place is kept by the first message shown before the step: where it
+  // sat in the scroller, so it can be put back there once older messages are
+  // above it. (Measuring from the bottom instead would move the reader down
+  // by whatever a streaming reply added meanwhile.)
+  const tailTopRef = useRef<HTMLElement | null>(null);
+  const anchorRef = useRef<{ node: Element; top: number } | null>(null);
+  const captureAnchor = useCallback(() => {
+    const el = transcriptRef.current;
+    const node = tailTopRef.current?.nextElementSibling ?? null;
+    anchorRef.current = el && node
+      ? { node, top: node.getBoundingClientRect().top - el.getBoundingClientRect().top }
+      : null;
+  }, []);
+  const tail = useTailWindow(messages.length, activeSessionId, {
+    beforeStep: captureAnchor,
+    root: () => transcriptRef.current,
+  });
+  const shownFrom = tail.start;
+  const collapseTail = tail.collapse;
+  const tailTopWatch = tail.topRef;
+  const paginatedChat = usePaginatedChat({
+    autoLoadEnabled: shownFrom === 0 && !stick.atBottom,
+    root: () => transcriptRef.current,
+    beforePrepend: captureAnchor,
+    onPrepend: ({ messages: nextHistory, prevHistoryCount, mergedRaw, startIndex, total }) => {
+      if (followSidRef.current && activeRunRef.current) {
+        const run = activeRunRef.current;
+        const globalBoundary = replayBoundary(mergedRaw, run, { startIndex, total });
+        const localBoundary = Math.max(0, Math.min(mergedRaw.length, globalBoundary - startIndex));
+        const nextBase = typeof run.history_len === 'number'
+          ? toChatMessages(parseChatEntries(mergedRaw.slice(0, localBoundary), { startIndex }))
+          : nextHistory;
+        const prevBaseCount = runBaseRef.current.length;
+        runBaseRef.current = nextBase;
+        setMessages([...nextBase, ...messagesRef.current.slice(prevBaseCount)]);
+        return;
+      }
+      setMessages([...nextHistory, ...messagesRef.current.slice(prevHistoryCount)]);
+    },
+  });
+  const resetPaginatedChat = paginatedChat.reset;
+  const loadInitialChat = paginatedChat.loadInitial;
+  const commitInitialChat = paginatedChat.commitInitial;
+  const loadEarlierChat = paginatedChat.loadEarlier;
+  const syncTruncatedChat = paginatedChat.syncTruncated;
+  const priorTurnsRef = paginatedChat.priorTurnsRef;
+  const paginatedTopWatch = paginatedChat.topRef;
+  const setTailTop = useCallback((node: HTMLDivElement | null) => {
+    tailTopRef.current = node;
+    tailTopWatch(node);
+    paginatedTopWatch(node);
+  }, [tailTopWatch, paginatedTopWatch]);
+  const showEarlierMessages = useCallback(() => {
+    if (shownFrom > 0) {
+      tail.showEarlier();
+    } else if (paginatedChat.hasMore) {
+      void loadEarlierChat();
+    }
+  }, [shownFrom, tail, paginatedChat.hasMore, loadEarlierChat]);
+  const stickFollowing = stick.followingRef;
+  useLayoutEffect(() => {
+    const el = transcriptRef.current;
+    const anchor = anchorRef.current;
+    anchorRef.current = null;
+    if (!el || !anchor || !anchor.node.isConnected || stickFollowing.current) return;
+    const moved = anchor.node.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.top;
+    if (Math.abs(moved) > 1) el.scrollTop += moved;
+  }, [shownFrom, paginatedChat.prependTick, stickFollowing]);
+  useLayoutEffect(() => { stickNow(); }, [messages, waiting, planning, stickNow, shownFrom]);
+  // Sending something always brings the chat back to the bottom. `send` and
+  // `steer` ask for it when they put the message on the page; it happens once
+  // that is drawn. (Reloading the same chat gives its messages new ids, which
+  // must not count as something sent.)
+  const sentRef = useRef(false);
   const stickFollow = stick.follow;
   useLayoutEffect(() => {
-    let sent: string | null = null;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === 'user') { sent = messages[i].id; break; }
-    }
-    if (sent && lastSentRef.current !== null && sent !== lastSentRef.current) stickFollow();
-    lastSentRef.current = sent;
-  }, [messages, stickFollow]);
+    if (!sentRef.current) return;
+    sentRef.current = false;
+    stickFollow();
+    // Back at the end: what was added further up while reading comes off the page again.
+    collapseTail();
+  }, [messages, stickFollow, collapseTail]);
 
   // The composer grows to fit multi-line input itself (DraftTextarea).
 
@@ -1383,47 +1532,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     const incoming = Array.from(fileList);
     if (incoming.length === 0) return;
     setUploadError(null);
-    let total = attachmentsRef.current.reduce((sum, a) => sum + a.file.size, 0);
-    const next: Attachment[] = [];
-    for (const file of incoming) {
-      if (attachmentsRef.current.length + next.length >= MAX_FILES) {
-        setUploadError(tr('ui.home.youCanAttachUpTo'));
-        break;
-      }
-      // Pasted/dropped files often arrive with an empty MIME type — derive it
-      // from the extension so images still route to vision (not the workspace),
-      // and re-tag the file so the thumbnail + downscale actually work.
-      const ext = /\.(png|jpe?g|gif|webp|bmp|avif)$/i.exec(file.name)?.[1]?.toLowerCase();
-      const imgMime = file.type.startsWith('image/') ? file.type : ext ? `image/${ext === 'jpg' ? 'jpeg' : ext}` : '';
-      const isImage = !!imgMime;
-      const isDoc = DOC_EXT.test(file.name) || /(pdf|word|excel|spreadsheet|presentation|officedocument|^text\/|rtf|csv|json)/i.test(file.type);
-      if (!isImage && !isDoc) {
-        setUploadError(tr('ui.home.onlyImagesAndDocumentsCan'));
-        continue;
-      }
-      const bytes = file.size;
-      if (bytes > MAX_FILE_BYTES) {
-        setUploadError(tr('ui.home.nameIsLargerThan10', { name: file.name }));
-        continue;
-      }
-      if (total + bytes > MAX_TOTAL_BYTES) {
-        setUploadError(tr('ui.home.attachmentsExceed25MbTotal'));
-        break;
-      }
-      total += bytes;
-      next.push({
-        id: crypto.randomUUID(),
-        kind: isImage ? 'image' : 'file',
-        name: file.name || 'file',
-        mime: file.type || imgMime || 'application/octet-stream',
-        file,
-        previewUrl: isImage && typeof URL.createObjectURL === 'function'
-          ? URL.createObjectURL(file)
-          : undefined,
-      });
-    }
-    for (const attachment of next) if (attachment.previewUrl) ownedPreviewUrlsRef.current.add(attachment.previewUrl);
-    if (next.length) setAttachments((prev) => [...prev, ...next]);
+    const { added, error } = checkFiles(incoming, attachmentsRef.current, attachmentLimitsForHost());
+    if (error) setUploadError(error);
+    for (const attachment of added) if (attachment.previewUrl) ownedPreviewUrlsRef.current.add(attachment.previewUrl);
+    if (added.length) setAttachments((prev) => [...prev, ...added]);
   }, []);
 
   const removeAttachment = useCallback((id: string) => {
@@ -1451,13 +1563,16 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setEditSource(null);
   }, [revokePreviewUrl]);
 
-  const resetThreadState = useCallback(() => {
+  const resetThreadState = useCallback((keepPendingFor?: string) => {
     clearStopFallback();
     setDraftRunsOn(null);
     failedRunsOnSave.current = null;
     setQuotes([]);
     turnGenerationRef.current += 1;
+    activeRunRef.current = null;
+    resetPaginatedChat(keepPendingFor);
     clearMessages();
+    writingRef.current = false;
     setWaiting(false);
     setStreaming(false);
     setStopping(false);
@@ -1474,7 +1589,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     resendRef.current = null;
     clearComposerMedia();
     resetDeviceFolders();
-  }, [clearComposerMedia, clearMessages, clearStopFallback, setIsStreaming, resetDeviceFolders]);
+  }, [clearComposerMedia, clearMessages, clearStopFallback, setIsStreaming, resetDeviceFolders, resetPaginatedChat]);
 
   const adoptSession = useCallback(
     (id: string | null) => {
@@ -1508,13 +1623,13 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       if (openingChatRef.current && openingChatRef.current !== id) return false;
       const seq = ++loadSeqRef.current;
       try {
-        const [res, runs] = await Promise.all([
-          api.get(`/sessions/${id}/chat`),
+        const [loaded, runs] = await Promise.all([
+          loadInitialChat(id),
           attach && agentId ? fetchChatRuns(agentId).catch(() => []) : Promise.resolve([]),
         ]);
         // Another chat was asked for meanwhile (clicking quickly from one
         // chat to the next): that one wins, whichever answer comes back last.
-        if (seq !== loadSeqRef.current) return false;
+        if (seq !== loadSeqRef.current || loaded.stale) return false;
         if (
           expectedGeneration !== undefined
           && turnGenerationRef.current !== expectedGeneration
@@ -1526,8 +1641,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         adoptSession(id);
         if (openingChatRef.current === id) setOpeningChat(null);
         const run = runs.find((item) => item.session_id === id);
-        const history = toChatMessages(parseChatEntries(res.data));
+        const committed = commitInitialChat(loaded);
+        const { messages: history, rawMessages, startIndex, total } = committed;
         setMessages(history);
+        writingRef.current = false;
         setWaitingMsgs(run?.inbox ?? []);
         resendRef.current = null;
         setStopping(false);
@@ -1539,14 +1656,21 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           // Still working on the server: show what it has done so far and
           // follow it live until it finishes. The turn may already be saved
           // (it ends just after saving), so start from the history before it.
-          runBaseRef.current = Array.isArray(res.data) && typeof run.history_len === 'number'
-            ? toChatMessages(parseChatEntries(res.data.slice(0, replayBoundary(res.data, run))))
+          activeRunRef.current = run;
+          const globalBoundary = replayBoundary(rawMessages, run, {
+            startIndex,
+            total,
+          });
+          const localBoundary = Math.max(0, Math.min(rawMessages.length, globalBoundary - startIndex));
+          runBaseRef.current = typeof run.history_len === 'number'
+            ? toChatMessages(parseChatEntries(rawMessages.slice(0, localBoundary), { startIndex }))
             : history;
           setFollowSid(id);
           setWaiting(true);
           setStreaming(false);
           setIsStreaming(true);
         } else {
+          activeRunRef.current = null;
           setFollowSid(null);
           setWaiting(false);
           setStreaming(false);
@@ -1576,7 +1700,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         return false;
       }
     },
-    [adoptSession, agentId, clearComposerMedia, setIsStreaming, setMessages, setOpeningChat],
+    [adoptSession, agentId, clearComposerMedia, commitInitialChat, loadInitialChat, setIsStreaming, setMessages, setOpeningChat],
   );
 
   const finishTurn = useCallback((
@@ -1585,6 +1709,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   ) => {
     clearStopFallback();
     turnGenerationRef.current += 1;
+    writingRef.current = false;
     setStreaming(false);
     setWaiting(false);
     setStopping(false);
@@ -1612,6 +1737,23 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     if ([...previous].some((id) => !current.has(id))) void refetchConvos({ silent: true });
   }, [runningKey, refetchConvos]);
 
+  // Opening a chat that is already on its way (a link and this page's own
+  // restore both ask for it): one read, not two.
+  // A load is shared only while it is still the latest one asked for: once
+  // another load starts (or New chat / another agent leaves it) its answer
+  // will be thrown away, so it must not stand in for a fresh one.
+  const openingLoadRef = useRef<{ id: string; seq: number; done: Promise<boolean | undefined> } | null>(null);
+  const openConversation = useCallback((id: string) => {
+    const current = openingLoadRef.current;
+    if (current && current.id === id && current.seq === loadSeqRef.current) return current.done;
+    const done: Promise<boolean | undefined> = loadConversation(id).finally(() => {
+      if (openingLoadRef.current?.done === done) openingLoadRef.current = null;
+    });
+    // loadConversation takes its number before its first wait.
+    openingLoadRef.current = { id, seq: loadSeqRef.current, done };
+    return done;
+  }, [loadConversation]);
+
   // Restore the last-active conversation when the agent resolves or changes.
   // Waits for the conversation list so the stored id can be validated against
   // it — a stale key could point at a deleted session or a task-run session
@@ -1634,7 +1776,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       // this agent's last chat in its place.
       if (opening === stored || convosSorted.some((c) => c.id === opening)) {
         restoredForAgent.current = agentId;
-        void loadConversation(opening);
+        void openConversation(opening);
       } else {
         // Another agent's chat (it opens after the switch to that agent) or
         // one this list doesn't have. Come back here once it is opened or
@@ -1658,18 +1800,18 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       return;
     }
     if (stored && convosSorted.some((c) => c.id === stored)) {
-      void loadConversation(stored);
+      void openConversation(stored);
       return;
     }
     if (stored) localStorage.removeItem(sessionKey(agentId));
     const recent = convosSorted[0];
-    if (recent) void loadConversation(recent.id);
+    if (recent) void openConversation(recent.id);
     else {
       setActiveSessionId(null);
       resetThreadState();
     }
     // openingChat: run again when the chat asked for opens or is dropped.
-  }, [agentId, convosReady, convosSorted, loadConversation, resetThreadState, openingChat]);
+  }, [agentId, convosReady, convosSorted, openConversation, resetThreadState, openingChat]);
 
   // A turn ended with messages it never read: queue them to be sent next.
   const takeUnsent = useCallback((event: object) => {
@@ -1708,13 +1850,19 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         // List the new conversation now, not only once its reply is saved.
         void refetchConvos({ silent: true });
       }
+      // Another event may change what the page shows before it is drawn again.
+      if (event.type !== 'generate') writingRef.current = false;
       switch (event.type) {
         case 'generate':
           if (event.content) {
+            replyTextRef.current += event.content;
             appendToLastMessage(event.content);
-            setWaiting(false);
-            setStreaming(true);
-            setPlanning(null);
+            if (!writingRef.current) {
+              writingRef.current = true;
+              setWaiting(false);
+              setStreaming(true);
+              setPlanning(null);
+            }
           }
           break;
         case 'thinking_time': {
@@ -1724,7 +1872,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         }
         case 'reply_saved': {
           const saved = parseSavedReply(event as { words?: unknown; thinking?: unknown; ms?: unknown });
-          if (saved) markReplySaved(saved);
+          if (saved) {
+            if (saved.words.trim()) replyTextRef.current = saved.words;
+            markReplySaved(saved);
+          }
           break;
         }
         case 'files_made': {
@@ -1736,9 +1887,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         case 'turn_complete':
           takeUnsent(event);
           finishTurn();
-          notifyReplyRef.current();
+          // Raised once the reply's last words are drawn (see notifyReplyRef).
+          repliedSidRef.current = typeof event.session_id === 'string' ? event.session_id : activeRef.current;
+          setRepliedTick((n) => n + 1);
           break;
         case 'turn_stopped':
+          replyTextRef.current = '';
           // Stop keeps what was waiting and sends it next ("send now").
           takeUnsent(event);
           finishTurn('stopped');
@@ -1756,6 +1910,19 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           if (gone) setWaitingMsgs((prev) => prev.filter((m) => m.id !== gone));
           break;
         }
+        case 'inbox_reordered': {
+          const reordered = (event as { messages?: WaitingMessage[] }).messages;
+          if (Array.isArray(reordered)) {
+            const valid = reordered.filter(
+              (m): m is WaitingMessage => Boolean(m && typeof m.id === 'string' && typeof m.content === 'string'),
+            );
+            setWaitingMsgs((prev) => {
+              const held = prev.filter((m) => m.id.startsWith(HELD_PREFIX));
+              return [...valid, ...held];
+            });
+          }
+          break;
+        }
         case 'message_delivered': {
           // The agent has read these: they join the chat where it read them.
           const read = (event as { messages?: WaitingMessage[] }).messages || [];
@@ -1767,6 +1934,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           break;
         }
         case 'multistep_result':
+          replyTextRef.current = '';
           if (event.content) appendToLastMessage(event.content);
           finishTurn();
           break;
@@ -1782,6 +1950,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           if (event.content) setPlanning(event.content);
           break;
         case 'error':
+          replyTextRef.current = '';
           takeUnsent(event);
           if (event.content) addMessage('assistant', tr('ui.home.errorContent', { content: event.content }), { failed: true });
           if (event.content?.includes('no longer exists') && agentId) {
@@ -1791,6 +1960,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           finishTurn('error', event.content);
           break;
         case 'tool':
+          replyTextRef.current = '';
           // The agent invoked a tool — show it running with its params, then flip
           // to done/error and attach the result.
           if (event.tool_name) {
@@ -1889,18 +2059,34 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // A reply that finishes while you're in another window raises a system
   // notification (the notification code skips it when you're looking).
   const notifications = useOptionalNotifications();
-  const notifyReplyRef = useRef<() => void>(() => undefined);
-  notifyReplyRef.current = () => {
-    if (!notifications || typeof document === 'undefined') return;
+  const notifyReplyRef = useRef<(sessionId: string | null) => void>(() => undefined);
+  const repliedSidRef = useRef<string | null>(null);
+  // Ending a turn puts its last streamed words on the page in the same
+  // update, so the notice is raised after that is drawn, from the reply as
+  // it finally reads.
+  useEffect(() => {
+    if (!repliedTick) return;
+    notifyReplyRef.current(repliedSidRef.current);
+    replyTextRef.current = '';
+  }, [repliedTick]);
+  notifyReplyRef.current = (sessionId) => {
+    if (!notifications || typeof document === 'undefined' || incognitoRef.current) return;
     if (!document.hidden && document.hasFocus()) return;
     const name = agentById.get(agentId)?.name ?? tr('ui.home.theAgent');
-    const last = messages[messages.length - 1];
-    const text = last?.role === 'assistant' && typeof last.content === 'string' ? last.content.replace(/\s+/g, ' ').trim() : '';
+    // From refs: this runs from the stream handler, before a re-render
+    // would bring `messages` up to date with the reply's last words.
+    const all = messagesRef.current;
+    const last = all[all.length - 1];
+    const shown = last?.role === 'assistant' && typeof last.content === 'string' ? last.content : '';
+    const body = replyPreview(replyTextRef.current.trim() ? replyTextRef.current : shown);
     notifications.push({
       event: 'chat_reply',
       title: tr('ui.home.nameReplied', { name }),
-      body: text ? (text.length > 140 ? `${text.slice(0, 139)}…` : text) : tr('ui.home.openChatToReadReply'),
-      href: '/home',
+      body: body || tr('ui.home.openChatToReadReply'),
+      href: sessionId ? `/home?chat=${encodeURIComponent(sessionId)}` : '/home',
+      // The same tag as the server's push for this reply: the browser shows
+      // one. Each reply is news, so it sounds again.
+      ...(sessionId ? { tag: `reply-${sessionId}`, renotify: true } : {}),
     });
   };
 
@@ -1935,6 +2121,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         });
       }
       setMessages(base);
+      // Shown as waiting again: the next words must switch it to writing.
+      writingRef.current = false;
       setWaiting(true);
       setStreaming(false);
       setIsStreaming(true);
@@ -2078,6 +2266,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       } else {
         // The turn had already ended: this started a new one.
         addMessage('user', msg);
+        sentRef.current = true;
+        writingRef.current = false;
         setWaiting(true);
         setStreaming(false);
         setIsStreaming(true);
@@ -2166,12 +2356,16 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           let end = replace.index + 1;
           while (end < all.length && all[end].role === 'user' && (isUploadNote(all[end]) || !all[end].content.trim())) end += 1;
           const label = /(\n|^)📎 .*$/s.exec(all[replace.index].content)?.[0] ?? '';
-          setMessages(all.slice(0, end).map((m, i) => (
+          const kept = all.slice(0, end).map((m, i) => (
             // Re-sent now: the new answer's time is measured from here.
             i === replace.index ? { ...m, timestamp: new Date().toISOString(), content: `${msg}${label && !label.startsWith('\n') && msg ? '\n' : ''}${label}` } : m
-          )));
+          ));
+          syncTruncatedChat(kept);
+          setMessages(kept);
         } else {
-          setMessages(messagesRef.current.slice(0, replace.index));
+          const kept = messagesRef.current.slice(0, replace.index);
+          syncTruncatedChat(kept);
+          setMessages(kept);
         }
         // A retry of a failed turn leaves an edit the person has open alone.
         if (!opts.keepComposer) {
@@ -2186,6 +2380,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         ? `${msg}${msg ? '\n' : ''}📎 ${pending.map((a) => a.name).join(', ')}`
         : msg;
       if (!replace?.keep) addMessage('user', shown);
+      sentRef.current = true;
       dropQuotes();
       if (!opts.keepComposer) {
         setInput('');
@@ -2193,6 +2388,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         setEditSource(null);
         setUploadError(null);
       }
+      writingRef.current = false;
       setWaiting(true);
       setStreaming(false);
       setStopping(false);
@@ -2248,10 +2444,15 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         // A failed save keeps the old computer: send anyway (the chip already shows it).
         if (activeSessionId) await pendingChatComputerSave(activeSessionId)?.catch(() => {});
         if (pending.length) {
-          const form = new FormData();
-          form.append('payload', new Blob([JSON.stringify(payload)], { type: 'application/json' }));
-          for (const attachment of pending) form.append('files', attachment.file, attachment.name);
-          await api.post('/agents/chat', form);
+          const uploaded = await uploadAttachmentsForChat(pending.map((attachment) => attachment.file));
+          if (uploaded.mode === 'chunked') {
+            await api.post('/agents/chat', { ...payload, upload_ids: uploaded.uploadIds });
+          } else {
+            const form = new FormData();
+            form.append('payload', new Blob([JSON.stringify(payload)], { type: 'application/json' }));
+            for (const attachment of pending) form.append('files', attachment.file, attachment.name);
+            await api.post('/agents/chat', form);
+          }
           for (const attachment of pending) {
             revokePreviewUrl(attachment.previewUrl);
           }
@@ -2275,7 +2476,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         return false;
       }
     },
-    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError, draftRunsOn, setInput, markTurnAck, beforeSendFolders],
+    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, syncTruncatedChat, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError, draftRunsOn, setInput, markTurnAck, beforeSendFolders],
   );
 
   // A button on an agent's card was pressed: tell the agent, as a message.
@@ -2339,8 +2540,39 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     }
   }, [setInput]);
 
+  const reorderWaiting = useCallback(async (order: string[]) => {
+    const sessionId = activeRef.current;
+    setSteerError(null);
+    const prevIds = waitingMsgsRef.current.map((m) => m.id);
+    setWaitingMsgs((current) => applyWaitingOrder(current, order));
+    const serverOrder = order.filter((id) => !id.startsWith(HELD_PREFIX));
+    if (!sessionId || serverOrder.length < 2) return;
+    const reqId = ++reorderReqRef.current;
+    try {
+      const { data } = await api.patch<{ messages?: WaitingMessage[] }>(
+        `/agents/runs/${encodeURIComponent(sessionId)}/inbox/order`,
+        { order: serverOrder },
+      );
+      if (activeRef.current !== sessionId || reorderReqRef.current !== reqId) return;
+      if (Array.isArray(data?.messages)) {
+        const valid = data.messages.filter(
+          (m): m is WaitingMessage => Boolean(m && typeof m.id === 'string' && typeof m.content === 'string'),
+        );
+        setWaitingMsgs((current) => {
+          const held = current.filter((m) => m.id.startsWith(HELD_PREFIX));
+          return [...valid, ...held];
+        });
+      }
+    } catch (error) {
+      if (activeRef.current !== sessionId || reorderReqRef.current !== reqId) return;
+      setWaitingMsgs((current) => applyWaitingOrder(current, prevIds));
+      setSteerError(errorMessage(error, tr('ui.home.couldNotReorderWaiting')));
+    }
+  }, []);
+
   const stop = useCallback(async () => {
-    if (!busy || stopping) return;
+    if (!busy || stopping || stoppingRef.current) return;
+    stoppingRef.current = true;
     const generation = turnGenerationRef.current;
     setStopping(true);
     setStopError(null);
@@ -2372,6 +2604,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         return;
       }
       clearStopFallback();
+      stoppingRef.current = false;
       setStopping(false);
       setStopError(tr('ui.home.unableToStopTheResponse'));
     }
@@ -2384,7 +2617,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     const index = all.findIndex((m) => m.id === message.id);
     if (index < 0) return;
     setRework({
-      turn: all.slice(0, index).filter(isUserTurn).length,
+      turn: priorTurnsRef.current + all.slice(0, index).filter(isUserTurn).length,
       index,
       expected: message.content,
       keep: carriesUploads(all, index),
@@ -2392,7 +2625,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setReworkError(null);
     setInput(message.content.replace(/\n?📎 .*$/s, ''));
     requestAnimationFrame(() => inputRef.current?.focus());
-  }, [setInput]);
+  }, [priorTurnsRef, setInput]);
 
   // Ask the last question again for a different answer.
   const regenerate = useLatestCallback(() => {
@@ -2402,7 +2635,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     if (index < 0) return;
     const question = all[index];
     void send(question.content.replace(/\n?📎 .*$/s, ''), 'chat', {
-      turn: all.slice(0, index).filter(isUserTurn).length,
+      turn: priorTurnsRef.current + all.slice(0, index).filter(isUserTurn).length,
       index,
       expected: question.content,
       keep: carriesUploads(all, index),
@@ -2426,14 +2659,15 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     if (id === activeSessionId) { setOpeningChat(null); return; }
     if (!incognitoSidRef.current) setIncognito(false);
     leaveRunningTurn();
-    resetThreadState();
+    resetThreadState(id);
     setOpeningChat(id);
-    void loadConversation(id);
+    void openConversation(id);
   };
 
   const newConversation = () => {
     setOpeningChat(null);
     loadSeqRef.current += 1;
+    openingLoadRef.current = null;
     if (!incognitoSidRef.current) setIncognito(false);
     leaveRunningTurn();
     adoptSession(null);
@@ -2447,6 +2681,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setOpeningChat(null);
     // A chat of the agent being left that is still loading stays off screen.
     loadSeqRef.current += 1;
+    openingLoadRef.current = null;
     if (!incognitoSidRef.current) setIncognito(false);
     leaveRunningTurn();
     setAgentId(id);
@@ -2481,7 +2716,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     if (question < 0) return;
     try {
       const { data } = await api.post<{ id: string }>(`/sessions/${encodeURIComponent(activeSessionId)}/branch`, {
-        turn: all.slice(0, question).filter(isUserTurn).length,
+        turn: priorTurnsRef.current + all.slice(0, question).filter(isUserTurn).length,
         expected: all[question].content,
       });
       setReworkError(null);
@@ -2491,12 +2726,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     }
   });
 
+  // The address names the chat on screen: /home?chat=<id>. A link, a bookmark
+  // or the back button opens that chat; opening a chat here updates the address.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const popout = isPopoutSearch(searchParams);
+
   // Open any chat from the combined list. A chat with another agent switches
   // to that agent first; the restore effect then opens the stored chat.
   const openChat = (chat: ChatSummary) => {
     if (chat.kind === 'team') {
       leaveRunningTurn();
-      navigate(chatHref(chat));
+      navigate(chatHref(chat, { popout }));
       return;
     }
     if (!chat.agent_id || chat.agent_id === agentId) {
@@ -2509,6 +2749,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setOpeningChat(chat.id);
   };
 
+  // Fallback parent info when a swarm worker chat opens directly from a SwarmCard
+  // before the agent's conversation list has refetched its started_by metadata.
+  const [workerParent, setWorkerParent] = useState<{ sid: string; agent_id: string; agent_name: string; session_id: string } | null>(null);
   // A swarm worker's chat is not in the chat list; it opens from the Swarm card.
   const openWorkerChat = (chatId: string) => {
     const swarm = chatSwarms.swarms.find((s) => s.workers.some((w) => w.chat_id === chatId));
@@ -2516,14 +2759,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     // Workers work in the lead chat's project (its shared computer too).
     const pid = swarm?.project_id || chatProjectId;
     if (pid) setSessionProject({ sid: chatId, pid });
+    if (swarm?.session_id) {
+      setWorkerParent({ sid: chatId, agent_id: '', agent_name: swarm.agent_name || '', session_id: swarm.session_id });
+    }
     if (!isWideScreen()) setSidebar(false);
     openChat({ id: chatId, kind: 'agent', agent_id: worker?.agent_id || agentId } as ChatSummary);
   };
 
-  // The address names the chat on screen: /home?chat=<id>. A link, a bookmark
-  // or the back button opens that chat; opening a chat here updates the address.
-  const [searchParams, setSearchParams] = useSearchParams();
   const linkedChat = searchParams.get('chat');
+  // The chat the address asks for now: a late fallback answer for an older link is dropped.
+  const linkedChatRef = useRef(linkedChat);
+  linkedChatRef.current = linkedChat;
   // The chat id this page last wrote to (or read from) the address.
   const addressChatRef = useRef<string | null>(null);
   // A chat id in the address that has not been opened yet (first load, back button).
@@ -2542,6 +2788,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // before calling it gone (a chat made a moment ago on the project page,
   // by an agent, or in another window).
   const linkRetriedRef = useRef<string | null>(null);
+  const linkRetryingRef = useRef<string | null>(null);
+  // Session fetched directly via GET /sessions/{id} when omitted from /sessions/chats
+  // (such as swarm worker chats).
+  const [linkedFallbackChat, setLinkedFallbackChat] = useState<ChatSummary | null>(null);
   // Bumped when that re-read ends, so a re-read that failed (and so changed
   // nothing) still settles the link instead of leaving it waiting.
   const [linkRetryDone, setLinkRetryDone] = useState(0);
@@ -2551,16 +2801,77 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     // chat as loading and the wait is bounded (see the timer by openingChat).
     if (openingChatRef.current === linkedChat) setOpeningChat(linkedChat);
     if (!allChatsData) return;
-    const chat = allChatsData.find((c) => c.id === linkedChat);
-    if (!chat && linkRetriedRef.current !== linkedChat) {
-      linkRetriedRef.current = linkedChat;
-      // Its own request, not refetchAllChats: that one's answer is dropped
-      // when another refresh of the list overtakes it.
-      api.get<ChatSummary[]>('/sessions/chats')
-        .then((res) => { if (Array.isArray(res.data)) setAllChatsData?.(res.data); })
-        .catch(() => { /* settled below: the link is dropped */ })
-        .finally(() => setLinkRetryDone((n) => n + 1));
-      return;
+    const chat = allChatsData.find((c) => c.id === linkedChat)
+      ?? allChats.find((c) => c.id === linkedChat)
+      ?? (linkedFallbackChat?.id === linkedChat ? linkedFallbackChat : undefined);
+    if (!chat) {
+      if (linkRetryingRef.current === linkedChat) return;
+      if (linkRetriedRef.current !== linkedChat) {
+        const requestedId = linkedChat;
+        linkRetryingRef.current = requestedId;
+        // Its own request, not refetchAllChats: that one's answer is dropped
+        // when another refresh of the list overtakes it.
+        // Still wanted: Home is mounted and the address still asks for this chat
+        // (rapid navigation must not let an older answer replace the new chat).
+        const current = () => mountedRef.current && linkedChatRef.current === requestedId;
+        api.get<ChatSummary[]>('/sessions/chats')
+          .then(async (res) => {
+            if (!mountedRef.current) return;
+            const rows = Array.isArray(res.data) ? res.data : [];
+            if (Array.isArray(res.data)) setAllChatsData?.(res.data);
+            if (rows.some((c) => c.id === requestedId) || !current()) return;
+            // Swarm worker chats are omitted from /sessions/chats; fall back to
+            // reading the session directly so ?chat=<worker_chat_id> opens it.
+            try {
+              const single = await api.get<{
+                id?: string;
+                title?: string;
+                auto_title?: string | null;
+                name?: string | null;
+                agent_id?: string | null;
+                team_id?: string | null;
+                project_id?: string | null;
+                started_by?: ConvoSummary['started_by'];
+              }>(`/sessions/${encodeURIComponent(requestedId)}`);
+              const row = single.data;
+              if (!current()) return;
+              if (row && typeof row === 'object' && !Array.isArray(row) && (row.id || row.agent_id || row.team_id || row.started_by)) {
+                const resolvedId = row.id || requestedId;
+                const summary: ChatSummary = {
+                  id: resolvedId,
+                  // Same order as the chat list: the person's title, then the automatic one.
+                  title: (row.title || '').trim() || (row.auto_title || '').trim() || (row.name || '').trim(),
+                  message_count: 0,
+                  kind: row.team_id ? 'team' : 'agent',
+                  agent_id: row.agent_id ?? null,
+                  team_id: row.team_id ?? null,
+                  project_id: row.project_id ?? null,
+                  started_by: row.started_by ?? null,
+                };
+                setLinkedFallbackChat(summary);
+                if (row.project_id) setSessionProject({ sid: resolvedId, pid: row.project_id });
+                if (row.started_by?.session_id) {
+                  setWorkerParent({
+                    sid: resolvedId,
+                    agent_id: row.started_by.agent_id || '',
+                    agent_name: row.started_by.agent_name || '',
+                    session_id: row.started_by.session_id,
+                  });
+                }
+              }
+            } catch {
+              /* settled below: the link is dropped */
+            }
+          })
+          .catch(() => { /* settled below: the link is dropped */ })
+          .finally(() => {
+            if (linkRetryingRef.current === requestedId) linkRetryingRef.current = null;
+            if (!mountedRef.current) return;
+            linkRetriedRef.current = requestedId;
+            setLinkRetryDone((n) => n + 1);
+          });
+        return;
+      }
     }
     addressChatRef.current = linkedChat;
     pendingLinkRef.current = null;
@@ -2580,7 +2891,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     }
     // openChat changes every render; this runs once per link.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [linkedChat, allChatsData, linkRetryDone]);
+  }, [linkedChat, allChatsData, allChats, linkedFallbackChat, linkRetryDone]);
   const shownChatId = incognito ? null : activeSessionId;
   useEffect(() => {
     // Wait a moment: switching agents passes through "no chat" on the way.
@@ -2609,7 +2920,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setPicking(false);
     if (target.kind === 'team') {
       leaveRunningTurn();
-      navigate(newChatHref(target));
+      navigate(newChatHref(target, { popout }));
       return;
     }
     if (target.id === agentId) {
@@ -2816,6 +3127,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     void refetchConvos({ silent: true });
     await refetchAllChats({ silent: true });
   }, [refetchAllChats, refetchConvos]);
+  const activeStartedBy = activeChat?.started_by
+    ?? (activeSessionId && workerParent?.sid === activeSessionId ? workerParent : null);
   const currentAgent = agentById.get(agentId);
   // Fast mode is offered when this chat runs on a CLI that has one.
   const fastProvider = hasFastMode(chatModel?.provider || currentAgent?.llm?.provider);
@@ -2892,6 +3205,53 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     window.setTimeout(() => inputRef.current?.focus(), 0);
   }, [addQuote, toggleTerminal]);
 
+  const actionableNextStep = useMemo(() => {
+    if (chill || picking || busy || streaming || lastReplyIndex < 0 || lastReplyIndex !== messages.length - 1) {
+      return null;
+    }
+    const last = messages[lastReplyIndex];
+    if (!last || last.role !== 'assistant') return null;
+    const replyText = last.plain ? last.content : stripThinking(last.content);
+    return nextStep(replyText)?.step ?? null;
+  }, [chill, picking, busy, streaming, lastReplyIndex, messages]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const overlayOpen = (
+        fileExpanded
+        || appViewExpanded
+        || artifactExpanded
+        || changesExpanded
+        || skillMenuOpen
+        || sideOpen
+        || voice.active
+        || liveVoice
+        || (terminalOpen && terminalMax)
+        || hasOpenOverlay()
+      );
+      if (isPlainKey(event, 'Escape')) {
+        if (!busy || stopping || stoppingRef.current || overlayOpen) return;
+        if (isInteractiveElement(event.target)) return;
+        event.preventDefault();
+        void stop();
+        return;
+      }
+      if (isPlainKey(event, ' ')) {
+        if (!actionableNextStep || busy || streaming || overlayOpen) return;
+        if (isInteractiveElement(event.target) || isInteractiveElement(document.activeElement)) return;
+        if (!isAtOrNearBottom(transcriptRef.current, stick.atBottom)) return;
+        event.preventDefault();
+        acceptNextStep(actionableNextStep);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    acceptNextStep, actionableNextStep, appViewExpanded, artifactExpanded, busy, changesExpanded,
+    fileExpanded, liveVoice, sideOpen, skillMenuOpen, stick.atBottom, stop, stopping, streaming,
+    terminalMax, terminalOpen, voice.active,
+  ]);
+
   const liveOptions: LiveVoiceOptions = {
     enabled: liveVoice,
     busy,
@@ -2935,7 +3295,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     if (index < 0) return null;
     return {
       index,
-      turn: all.slice(0, index).filter(isUserTurn).length,
+      turn: paginatedChat.priorTurns + all.slice(0, index).filter(isUserTurn).length,
       expected: all[index].content,
       keep: carriesUploads(all, index),
       text: all[index].content.replace(/\n?📎 .*$/s, ''),
@@ -3209,7 +3569,20 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); selectSkill(filteredSkills[skillIndex]); return; }
               if (e.key === 'Escape') { e.preventDefault(); setMenuHidden(true); return; }
             }
-            if (e.key === 'Escape' && busy && !stopping) {
+            if (
+              isPlainKey(e, 'Escape')
+              && busy
+              && !stopping
+              && !stoppingRef.current
+              && !fileExpanded
+              && !appViewExpanded
+              && !artifactExpanded
+              && !changesExpanded
+              && !sideOpen
+              && !voice.active
+              && !liveVoice
+              && !hasOpenOverlay()
+            ) {
               // Stop the current step; anything waiting goes next.
               e.preventDefault();
               void stop();
@@ -3539,22 +3912,24 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const switchToFull = useCallback(() => {
     setUiMode('full');
     stopSpeaking();
-    navigate(activeSessionId && !incognito ? `/home?chat=${encodeURIComponent(activeSessionId)}` : '/home');
-  }, [activeSessionId, incognito, navigate]);
+    navigate(activeSessionId && !incognito ? chatHref({ id: activeSessionId, kind: 'agent' }, { popout }) : withPopout('/home', popout));
+  }, [activeSessionId, incognito, navigate, popout]);
   const switchToChill = useCallback(() => {
+    if (popout) return;
     setUiMode('chill');
     navigate(CHILL_PATH);
-  }, [navigate]);
+  }, [navigate, popout]);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (!isModeSwitchKey(event)) return;
+      if (popout && !chill) return;
       event.preventDefault();
       if (chill) switchToFull();
       else switchToChill();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [chill, switchToFull, switchToChill]);
+  }, [chill, popout, switchToFull, switchToChill]);
   useEffect(() => { if (chill) setUiMode('chill'); }, [chill]);
 
   const chillComposer = (
@@ -3602,7 +3977,19 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               if (imgs.length) { e.preventDefault(); void addFiles(imgs); }
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Escape' && busy && !stopping) { e.preventDefault(); void stop(); return; }
+              if (
+                isPlainKey(e, 'Escape')
+                && busy
+                && !stopping
+                && !stoppingRef.current
+                && !fileExpanded
+                && !appViewExpanded
+                && !artifactExpanded
+                && !changesExpanded
+                && !voice.active
+                && !liveVoice
+                && !hasOpenOverlay()
+              ) { e.preventDefault(); void stop(); return; }
               if (isSendKey(e, getSendKey())) { e.preventDefault(); void send(draft.get()); }
             }}
             aria-label={tr('ui.chill.messageYourAssistant')}
@@ -3645,9 +4032,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   const chillStage = !chill ? null
     : artifactOpen ? <ArtifactViewer pageId={artifactOpen} variant="panel" onClose={closeStage} onGone={closeArtifact} />
-      : fileOpen ? <FileViewer fileId={fileOpen} onClose={closeStage} />
+      : fileOpen ? <FileViewer fileId={fileOpen} onClose={closeStage} onQuote={quoteFromFile} />
         : changesOpen ? (
-          <ChangesPanel state={chatChanges} initialSource={changesOpen.source} initialPath={changesOpen.path} onClose={closeStage} onCopyBack={copyBack} />
+          <ChangesPanel key={changesOpen.seq} state={chatChanges} initialSource={changesOpen.source} initialPath={changesOpen.path} onClose={closeStage} onCopyBack={copyBack} />
         ) : appViewOpen ? (
           <AppViewPanel viewId={appViewOpen} onClose={closeStage} onGone={closeAppView} onSendMessage={(text) => { void send(text); }} />
         ) : computerOpen ? (chatPcDevice
@@ -3900,17 +4287,45 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                 <span className="sr-only md:not-sr-only">{reconnecting ? tr('ui.home.reconnecting') : tr('ui.home.reconnect_4804')}</span>
               </Button>
             )}
-            {/* Chill / Full, the same switch chill mode shows; a single icon on phones. */}
-            <ModeSwitch chill={false} onChill={switchToChill} onFull={() => {}} className="chill hidden sm:flex" />
-            <button
-              type="button"
-              onClick={switchToChill}
-              aria-label={tr('ui.chill.switchToChillMode')}
-              title={tr('ui.chill.chillModeCtrlShift')}
-              className="inline-flex h-11 sm:hidden min-w-11 flex-none items-center justify-center rounded-lg px-2.5 text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:h-9 md:min-w-9"
-            >
-              <svg aria-hidden width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9" /><path d="M8.5 14.5c1 1 2.2 1.5 3.5 1.5s2.5-.5 3.5-1.5" /><path d="M9 9.5h.01M15 9.5h.01" /></svg>
-            </button>
+            {!popout && (
+              <>
+                {/* Chill / Full, the same switch chill mode shows; a single icon on phones. */}
+                <ModeSwitch chill={false} onChill={switchToChill} onFull={() => {}} className="chill hidden sm:flex" />
+                <button
+                  type="button"
+                  onClick={switchToChill}
+                  aria-label={tr('ui.chill.switchToChillMode')}
+                  title={tr('ui.chill.chillModeCtrlShift')}
+                  className="inline-flex h-11 sm:hidden min-w-11 flex-none items-center justify-center rounded-lg px-2.5 text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:h-9 md:min-w-9"
+                >
+                  <svg aria-hidden width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9" /><path d="M8.5 14.5c1 1 2.2 1.5 3.5 1.5s2.5-.5 3.5-1.5" /><path d="M9 9.5h.01M15 9.5h.01" /></svg>
+                </button>
+              </>
+            )}
+            {activeSessionId && !incognito && !picking && hasOtherGroupDevices && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => { refreshGroup(); setHandoffOpen(true); }}
+                aria-label={tr('ui.handoff.continueOnAnotherMachine')}
+                title={tr('ui.handoff.continueOnAnotherMachine')}
+                className="inline-flex h-11 min-w-11 flex-none items-center justify-center gap-1.5 rounded-lg px-2.5 text-[12.5px] text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg disabled:cursor-not-allowed disabled:opacity-50 md:h-9 md:min-w-9"
+              >
+                <svg aria-hidden width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="4" width="12" height="9" rx="1.5" /><path d="M5 17h6" /><path d="M16 11h6m0 0-2.5-2.5M22 11l-2.5 2.5" /><rect x="14" y="15" width="8" height="5" rx="1" /></svg>
+                <span className="hidden whitespace-nowrap lg:inline">{tr('ui.handoff.continueOn')}</span>
+              </button>
+            )}
+            {!picking && isDesktop() && activeSessionId && !popout && (
+              <button
+                type="button"
+                onClick={() => void desktop.openThreadWindow(activeSessionId, { title: activeChat?.title }).catch(() => {})}
+                aria-label={tr('ui.home.openInNewWindow')}
+                title={tr('ui.home.openInNewWindow')}
+                className="inline-flex h-11 min-w-11 flex-none items-center justify-center rounded-lg px-2.5 text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:h-9 md:min-w-9"
+              >
+                <svg aria-hidden width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M15 3h6v6" /><path d="M10 14 21 3" /><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></svg>
+              </button>
+            )}
             {!picking && (
               <button
                 type="button"
@@ -3950,6 +4365,49 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           </div>
         </header>
 
+        {activeSessionId && activeStartedBy?.session_id && !picking && (
+          <div
+            role="region"
+            aria-label={tr('ui.home.parentChat')}
+            className="flex flex-none items-center justify-between gap-2 border-b border-line bg-panel/60 px-4 py-1.5 text-[12.5px] text-fg-dim md:px-5"
+          >
+            <span className="min-w-0 truncate">
+              {tr('ui.home.startedBy')}{' '}
+              <span className="font-medium text-fg">{activeStartedBy.agent_name || tr('ui.home.anAgent')}</span>
+            </span>
+            <Link
+              to={chatHref({ id: activeStartedBy.session_id, kind: 'agent' }, { popout })}
+              onClick={(event) => {
+                if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+                const parentId = activeStartedBy.session_id;
+                if (!parentId) return;
+                const parentChat = allChatsData?.find((c) => c.id === parentId)
+                  ?? allChats.find((c) => c.id === parentId);
+                if (parentChat) {
+                  event.preventDefault();
+                  addressChatRef.current = parentId;
+                  pendingLinkRef.current = null;
+                  openChat(parentChat);
+                  setSearchParams((prev) => {
+                    const next = new URLSearchParams(prev);
+                    next.set('chat', parentId);
+                    return next;
+                  });
+                } else if (linkedChat === parentId) {
+                  event.preventDefault();
+                  addressChatRef.current = null;
+                  linkRetriedRef.current = null;
+                  setLinkRetryDone((n) => n + 1);
+                }
+              }}
+              className="inline-flex min-h-11 flex-none items-center gap-1 rounded-md px-2 py-1 text-[12px] font-medium text-accent-ink transition-colors hover:bg-panel-2 hover:brightness-110 md:min-h-0"
+            >
+              <span aria-hidden="true">←</span>
+              <span>{tr('ui.home.backToParentChat')}</span>
+            </Link>
+          </div>
+        )}
+
         {/* Stream */}
         <div
           ref={setTranscript}
@@ -3980,7 +4438,20 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             </NewChatGreeting>
           ) : (
             <div className="py-4">
-              {messages.map((message, index) => (
+              {/* A long chat opens from its end; older messages are added above as the reader scrolls up to them. */}
+              {(shownFrom > 0 || paginatedChat.hasMore) && (
+                <div ref={setTailTop} className="mx-auto flex w-full max-w-3xl justify-center px-4 pb-3 sm:px-6">
+                  <button
+                    type="button"
+                    onClick={showEarlierMessages}
+                    disabled={shownFrom === 0 && paginatedChat.loadingOlder}
+                    className="min-h-11 rounded-full border border-line bg-panel px-3.5 text-[12.5px] text-fg-dim transition-colors hover:text-fg disabled:opacity-60 sm:min-h-0 sm:py-1.5"
+                  >
+                    {shownFrom === 0 && paginatedChat.loadingOlder ? tr('ui.home.loadingEarlierMessages') : tr('ui.home.showEarlierMessages')}
+                  </button>
+                </div>
+              )}
+              {(shownFrom > 0 ? messages.slice(shownFrom) : messages).map((message, offset) => { const index = shownFrom + offset; return (
                 <Fragment key={message.id}>
                 <ChatMessageRow
                   message={message}
@@ -3994,6 +4465,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   onPlaybook={canRework && index === lastReplyIndex && !busy && index === messages.length - 1 ? savePlaybook : undefined}
                   onNextStep={index === messages.length - 1 && index === lastReplyIndex && !busy ? acceptNextStep : undefined}
                   supersededCards={supersededCards.get(message.id)}
+                  canOpenFile={canOpenChangedFile}
+                  onOpenFile={openChangedFile}
                 />
                 {recordingsByMessage.has(message.id) && (
                   <div className="mx-auto w-full max-w-3xl px-4 py-2 sm:px-6">
@@ -4001,7 +4474,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   </div>
                 )}
                 </Fragment>
-              ))}
+              ); })}
 
               {(waiting || (quiet && canGoQuiet)) && (
                 <div role="status" className="mx-auto w-full max-w-3xl px-4 py-3 sm:px-6">
@@ -4033,6 +4506,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                 sendingNow={stopping}
                 onEdit={(m) => void withdrawWaiting(m, true)}
                 onRemove={(m) => void withdrawWaiting(m, false)}
+                onReorder={(order) => void reorderWaiting(order)}
               />
             </div>
           )}
@@ -4106,6 +4580,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             onBack={sidebarOpen ? closeFile : undefined}
             expanded={fileExpanded}
             onToggleExpand={() => setFileExpanded((v) => !v)}
+            onQuote={quoteFromFile}
           />
         </aside>
       )}
@@ -4113,6 +4588,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         <aside className={cn('fixed inset-0 z-40 flex flex-col border-line bg-panel pb-safe pt-safe px-safe',
           !changesExpanded && 'md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l md:p-0')}>
           <ChangesPanel
+            key={changesOpen.seq}
             state={chatChanges}
             initialSource={changesOpen.source}
             initialPath={changesOpen.path}
@@ -4220,6 +4696,21 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             }}
           />
         </aside>
+      )}
+      {handoffOpen && activeSessionId && !incognito && (
+        <ContinueOnDeviceDialog
+          sessionId={activeSessionId}
+          devices={groupDevices}
+          onClose={() => setHandoffOpen(false)}
+          onTransferred={(res) => {
+            if (res.thread_switched) {
+              const sid = activeSessionId;
+              devicesApi.runsOn(sid).then((view) => {
+                if (activeRef.current === sid) setSavedRunsOn({ sid, view });
+              }).catch(() => {});
+            }
+          }}
+        />
       )}
       <SelectionReply onReply={addQuote} />
     </div>

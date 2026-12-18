@@ -266,10 +266,23 @@ def clear_dynamic_mcp_tools():
     global _dynamic_mcp_tools
     _dynamic_mcp_tools.clear()
 
-def remove_server_tools(server_name: str):
-    """Remove all tools from a specific server"""
+def remove_server_tools(server_name: str, display_name: str | None = None) -> int:
+    """Remove all dynamic MCP tools belonging to a server (by connection key or name prefix)."""
     global _dynamic_mcp_tools
-    to_remove = [name for name in _dynamic_mcp_tools.keys() if name.startswith(f"{server_name}_")]
+    prefixes = {f"{server_name}_", f"{_NAME_SANITIZE.sub('_', server_name)}_"}
+    if display_name:
+        prefixes.add(f"{display_name}_")
+        prefixes.add(f"{_NAME_SANITIZE.sub('_', display_name)}_")
+    prefix_tuple = tuple(prefixes)
+    to_remove = []
+    for name, wrapped in _dynamic_mcp_tools.items():
+        owner = getattr(wrapped, '_mcp_server', None)
+        if owner is not None:
+            if owner == server_name:
+                to_remove.append(name)
+        elif name.startswith(prefix_tuple):
+            to_remove.append(name)
     for name in to_remove:
         del _dynamic_mcp_tools[name]
     logger.debug(f"Removed {len(to_remove)} tools from server {server_name}")
+    return len(to_remove)

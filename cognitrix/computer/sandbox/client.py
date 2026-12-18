@@ -55,6 +55,39 @@ from cognitrix.computer.sandbox import (
 
 logger = logging.getLogger('cognitrix.sandbox')
 
+# A stalled Docker (Docker Desktop with a full disk, say) can leave every
+# `docker` call hanging for minutes. Calls that only read get a short limit,
+# and after one times out the next ones fail at once for a while instead of
+# piling up threads behind the stalled daemon (which made the whole app lag).
+DOCKER_READ_TIMEOUT_S = 20
+DOCKER_STALL_BACKOFF_S = 60
+# `docker inspect` answers reused for this long, and shared by callers asking
+# at the same time: the computer panel, terminals, plan limits and chat turns
+# all ask often.
+_INSPECT_TTL_S = 2.0
+_READ_COMMANDS = {('inspect',), ('info',), ('ps',), ('version',), ('image', 'inspect'), ('network', 'inspect'),
+                  ('volume', 'inspect'), ('container', 'inspect')}
+
+
+class DockerNotAnswering(DriverError):
+    """Docker didn't answer in time (or recently didn't): it's stalled."""
+
+
+class _Lookup:
+    """One `docker inspect` under way (or done): its waiters share its answer."""
+
+    def __init__(self, generation: int):
+        self.generation = generation
+        self.started = time.monotonic()
+        self.finished = 0.0
+        self.done = threading.Event()
+        self.info: dict | None = None
+        self.error: BaseException | None = None
+
+
+def _reads(args: tuple[str, ...]) -> bool:
+    return args[:1] in _READ_COMMANDS or args[:2] in _READ_COMMANDS
+
 MODE_ENV = 'COGNITRIX_COMPUTER_SANDBOX'
 AGENT_USER_CAPS = ('CHOWN', 'FOWNER', 'SETGID', 'SETUID')
 AGENT_USERS_LABEL = 'cognitrix.agent-users'
@@ -146,6 +179,8 @@ def docker_status() -> dict:
     docker = shutil.which('docker')
     if not docker:
         return {'installed': False, 'running': False, 'image': False}
+    if _manager is not None and _manager.kind == 'docker' and _manager.docker_stalled():
+        return {'installed': True, 'running': False, 'image': False}
     try:
         info = subprocess.run([docker, 'info', '--format', '{{.ServerVersion}}'], capture_output=True, text=True,
                               timeout=15)  # noqa: S603
@@ -264,6 +299,15 @@ class SandboxManager:
         # someone watches it.
         self._viewers: dict[str, int] = {}
         self._auto_update: threading.Thread | None = None
+        # Docker stalled: read calls fail fast until then (time.monotonic()).
+        self._stalled_until = 0.0
+        # Shared `docker inspect` answers: name -> (when, info); and the
+        # lookups under way, so callers at the same moment wait for one.
+        self._inspected: dict[str, _Lookup] = {}
+        self._inspecting: dict[str, _Lookup] = {}
+        # Bumped on stop/remove: lookups begun before then don't count.
+        self._inspect_gen: dict[str, int] = {}
+        self._inspect_guard = threading.Lock()
 
     kind = 'docker'
 
@@ -290,11 +334,32 @@ class SandboxManager:
         return False
 
     # -- docker -------------------------------------------------------------
+    def docker_stalled(self) -> bool:
+        """True while Docker recently didn't answer a call in time."""
+        return time.monotonic() < self._stalled_until
+
     def _docker(self, *args: str, check: bool = True, timeout: float = 120,
                 input: str | None = None) -> subprocess.CompletedProcess:
+        reads = _reads(args)
+        if reads:
+            timeout = min(timeout, DOCKER_READ_TIMEOUT_S)
+            if self.docker_stalled():
+                raise DockerNotAnswering("Docker isn't answering right now, so the agents' computer can't be "
+                                         'reached. Restart Docker Desktop (and check there is free disk space).')
         try:
-            return subprocess.run([self.docker, *args], capture_output=True, text=True, check=check,  # noqa: S603
-                                  timeout=timeout, input=input)
+            got = subprocess.run([self.docker, *args], capture_output=True, text=True, check=check,  # noqa: S603
+                                 timeout=timeout, input=input)
+        except subprocess.TimeoutExpired:
+            if reads or timeout <= DOCKER_READ_TIMEOUT_S:
+                # Only short calls tell: a long pull or start may just be slow.
+                self._stalled_until = time.monotonic() + DOCKER_STALL_BACKOFF_S
+                logger.warning("Docker didn't answer `docker %s` within %.0fs; not asking it again for %ds",
+                               ' '.join(args[:2]), timeout, DOCKER_STALL_BACKOFF_S)
+            if reads:
+                raise DockerNotAnswering(f"Docker didn't answer within {timeout:.0f} seconds, so the agents' "
+                                         'computer can\'t be reached. Restart Docker Desktop (and check there is '
+                                         'free disk space).') from None
+            raise
         except FileNotFoundError:
             raise Unsupported("The agents' computer needs Docker, and Docker isn't installed here. Install Docker "
                               'Desktop, or turn the sandboxed computer off.') from None
@@ -304,16 +369,95 @@ class SandboxManager:
                 raise Unsupported("Docker isn't running, so the agents' computer can't start. Start Docker "
                                   'Desktop and try again.') from None
             raise DriverError(f"Couldn't start the agents' computer: {detail[0][:300]}") from None
+        # A stall isn't cleared by a read that returns: one begun before the
+        # timeout (or failing fast) says nothing about Docker now. It ends
+        # when its pause runs out.
+        return got
 
     def container_name(self, user_id: Any) -> str:
         return f'cognitrix-sandbox-{user_key(user_id)}'
 
-    def _inspect(self, name: str) -> dict | None:
+    def _inspect(self, name: str, fresh: bool = False) -> dict | None:
+        """The container's `docker inspect` (None if there's none). A finished
+        answer is reused for a moment, and callers asking while one is under
+        way get that one's answer (or error) instead of starting their own.
+        ``fresh``: only a lookup begun after this call (after a start)."""
+        asked = time.monotonic()
+        while True:
+            with self._inspect_guard:
+                gen = self._inspect_gen.get(name, 0)
+                done = self._inspected.get(name)
+                if done is not None and done.generation == gen and (
+                        done.started >= asked if fresh else time.monotonic() - done.finished < _INSPECT_TTL_S):
+                    return done.info
+                running = self._inspecting.get(name)
+                if running is not None and (running.generation != gen or (fresh and running.started < asked)):
+                    joinable = False
+                else:
+                    joinable = running is not None
+                if running is None:
+                    running = self._inspecting[name] = _Lookup(gen)
+                    mine = True
+                else:
+                    mine = False
+            if mine:
+                break
+            if joinable:
+                running.done.wait(DOCKER_READ_TIMEOUT_S + 5)
+                if not running.done.is_set():
+                    raise DockerNotAnswering("Docker isn't answering right now, so the agents' computer can't be "
+                                             'reached. Restart Docker Desktop (and check there is free disk space).')
+                if running.error is not None:
+                    raise running.error
+                return running.info
+            # A lookup from before a stop, or older than this fresh request:
+            # wait for it to end, then start one.
+            running.done.wait(DOCKER_READ_TIMEOUT_S + 5)
+            if not running.done.is_set():
+                raise DockerNotAnswering("Docker isn't answering right now, so the agents' computer can't be "
+                                         'reached. Restart Docker Desktop (and check there is free disk space).')
+        lookup = running
+        try:
+            lookup.info = self._inspect_now(name)
+        except BaseException as exc:
+            lookup.error = exc
+            raise
+        finally:
+            lookup.finished = time.monotonic()
+            with self._inspect_guard:
+                if self._inspecting.get(name) is lookup:
+                    self._inspecting.pop(name, None)
+                if lookup.error is None and lookup.generation == self._inspect_gen.get(name, 0):
+                    self._inspected[name] = lookup
+                # Drop answers nobody can reuse any more.
+                now = time.monotonic()
+                for key in [k for k, v in self._inspected.items() if now - v.finished >= _INSPECT_TTL_S
+                            and k != name]:
+                    self._inspected.pop(key, None)
+            lookup.done.set()
+        return lookup.info
+
+    def _inspect_now(self, name: str) -> dict | None:
         got = self._docker('inspect', name, check=False)
         if got.returncode != 0:
             return None
         data = json.loads(got.stdout or '[]')
         return data[0] if data else None
+
+    def _forget_inspect(self, name: str) -> None:
+        """After a stop or removal: no answer from before counts, including
+        a lookup still under way."""
+        with self._inspect_guard:
+            self._inspected.pop(name, None)
+            self._inspect_gen[name] = self._inspect_gen.get(name, 0) + 1
+
+    def _require_docker(self) -> None:
+        """Refuse a change that removes the computer while Docker is stalled:
+        it might not be able to make it again."""
+        if self.docker_stalled():
+            raise DockerNotAnswering("Docker isn't answering right now, so the agents' computer was left as it "
+                                     'is. Restart Docker Desktop (and check there is free disk space), then try '
+                                     'again.')
 
     @staticmethod
     def _port(info: dict, port: int) -> int | None:
@@ -363,7 +507,7 @@ class SandboxManager:
             info = self._inspect(name)
             if info is None:
                 self._run(name, user_id)
-                info = self._inspect(name)
+                info = self._inspect(name, fresh=True)
             elif not (info.get('State') or {}).get('Running'):
                 if self._outdated(info):
                     # Nothing is running on it, so move it onto the newer
@@ -373,7 +517,7 @@ class SandboxManager:
                     self._run(name, user_id)
                 else:
                     self._docker('start', name)
-                info = self._inspect(name)
+                info = self._inspect(name, fresh=True)
             if info is None:
                 raise DriverError("The agents' computer didn't start.")
             labels = (info.get('Config') or {}).get('Labels') or {}
@@ -422,6 +566,7 @@ class SandboxManager:
         name = self.container_name(user_id)
         self._docker('stop', name, check=False)
         self._boxes.pop(name, None)
+        self._forget_inspect(name)
 
     # -- newer image ----------------------------------------------------------
     def _local_image_id(self, fresh: bool = False) -> str:
@@ -561,10 +706,14 @@ class SandboxManager:
             names = [d['name'] for d in (old.desktops() if old else []) if d.get('name')]
         except Exception:
             names = []
+        # Only remove it when it can be made again: Docker answering, and
+        # the image to make it from read before anything goes.
+        self._require_docker()
+        self._local_image_id(fresh=True)
         with self._guard:
             self._docker('rm', '-f', name, check=False)
             self._boxes.pop(name, None)
-        self._local_image_id(fresh=True)
+            self._forget_inspect(name)
         box = self.sandbox(user_id)
         for desktop in names:
             try:
@@ -579,6 +728,7 @@ class SandboxManager:
         self._docker('rm', '-f', name, check=False)
         self._docker('volume', 'rm', '-f', f'cognitrix-sandbox-home-{user_key(user_id)}', check=False)
         self._boxes.pop(name, None)
+        self._forget_inspect(name)
 
     # -- running scripts in the computer (snapshots, the key proxy) --------------
     # As the computer's own unprivileged user. Docker: `docker exec`; Fly
@@ -626,9 +776,11 @@ class SandboxManager:
         """Empty the computer's home folder and unpack the archive file
         ``source`` into it, with the computer stopped. The caller starts it again."""
         name = self.container_name(user_id)
+        self._require_docker()
         with self._guard:
             self._docker('rm', '-f', name, check=False)
             self._boxes.pop(name, None)
+            self._forget_inspect(name)
         # A throwaway container on the same home volume, without network,
         # empties it and unpacks the snapshot as the agent user.
         from cognitrix.computer.sandbox.snapshots import EMPTY_HOME
@@ -654,7 +806,10 @@ class SandboxManager:
             bind = os.environ.get('COGNITRIX_SANDBOX_PROXY_BIND', '').strip()
             host = os.environ.get('COGNITRIX_SANDBOX_PROXY_HOST', '').strip()
             if not (bind and host):
-                os_name = self._docker('info', '--format', '{{.OperatingSystem}}', check=False, timeout=20).stdout
+                # Only Docker on Linux needs asking: elsewhere it's always
+                # Docker Desktop (and `docker info` can be slow there).
+                os_name = '' if sys.platform != 'linux' else \
+                    self._docker('info', '--format', '{{.OperatingSystem}}', check=False, timeout=20).stdout
                 if sys.platform != 'linux' or 'Docker Desktop' in (os_name or ''):
                     bind, host = bind or '127.0.0.1', host or 'host.docker.internal'
                 else:

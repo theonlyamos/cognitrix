@@ -36,8 +36,26 @@ _STOP_REASONS = {
     'max_tokens': 'length', 'refusal': 'content_filter', 'pause_turn': 'stop',
 }
 _CACHE = {'type': 'ephemeral'}
+EPHEMERAL_TTL_SECONDS = 300.0
+EXTENDED_TTL_SECONDS = 3600.0
 
 _clients: dict[tuple[str, str, tuple[tuple[str, str], ...]], tuple[Any, Any]] = {}
+
+
+def cache_control() -> dict[str, Any]:
+    """Anthropic cache_control block: 5m ephemeral by default, or 1h when configured."""
+    raw = str(app_setting('COGNITRIX_ANTHROPIC_CACHE_TTL', '') or '').strip().lower()
+    if raw in ('1h', '60m', '3600', '3600s', 'extended'):
+        return {'type': 'ephemeral', 'ttl': '1h'}
+    return dict(_CACHE)
+
+
+def cache_ttl_seconds(llm: Any) -> float:
+    """Prompt cache TTL for an Anthropic LLM, or 0 when native caching is inactive."""
+    if not can_handle(llm):
+        return 0.0
+    ctrl = cache_control()
+    return EXTENDED_TTL_SECONDS if ctrl.get('ttl') == '1h' else EPHEMERAL_TTL_SECONDS
 
 
 def enabled() -> bool:
@@ -247,11 +265,12 @@ def system_blocks(system: str) -> list[dict[str, Any]]:
     from cognitrix.providers.base import stable_system_prefix
 
     stable = stable_system_prefix.get() or ''
+    ctrl = cache_control()
     if stable and len(stable) < len(system) and system.startswith(stable) and len(stable) >= 1024:
         rest = system[len(stable):]
-        return [{'type': 'text', 'text': stable, 'cache_control': dict(_CACHE)},
-                {'type': 'text', 'text': rest, 'cache_control': dict(_CACHE)}]
-    return [{'type': 'text', 'text': system, 'cache_control': dict(_CACHE)}]
+        return [{'type': 'text', 'text': stable, 'cache_control': dict(ctrl)},
+                {'type': 'text', 'text': rest, 'cache_control': dict(ctrl)}]
+    return [{'type': 'text', 'text': system, 'cache_control': dict(ctrl)}]
 
 
 def build_params(
@@ -260,13 +279,14 @@ def build_params(
     from cognitrix.providers.base import output_token_limit
 
     system, converted = convert_messages(messages)
+    ctrl = cache_control()
     params: dict[str, Any] = {
         'model': api_model_id(llm.model),
         'max_tokens': output_token_limit(llm),
         'messages': converted,
         # Follows the end of the conversation, so each step of a tool loop
         # reads everything before it from cache.
-        'cache_control': dict(_CACHE),
+        'cache_control': dict(ctrl),
     }
     if system:
         params['system'] = system_blocks(system)
@@ -275,7 +295,7 @@ def build_params(
         # Tools render first: a marker on the last one lets chats with the
         # same tools (the workers of one swarm) share them from cache even
         # when their system prompts differ.
-        native_tools[-1] = {**native_tools[-1], 'cache_control': dict(_CACHE)}
+        native_tools[-1] = {**native_tools[-1], 'cache_control': dict(ctrl)}
         params['tools'] = native_tools
     version = _version(llm.model)
     if version is not None and version >= (4, 6):
@@ -309,7 +329,7 @@ async def _create(client: Any, params: dict[str, Any]):
     """messages.create with the same retry and budget rules as the OpenAI path."""
     import anthropic
 
-    from cognitrix.providers import base
+    from cognitrix.providers import backup, base
     from cognitrix.tasks.accounting import current_task_accounting
 
     accounting = current_task_accounting()
@@ -334,6 +354,9 @@ async def _create(client: Any, params: dict[str, Any]):
                 anthropic.APIConnectionError, anthropic.InternalServerError) as e:
             if accounting is not None:
                 await accounting.finish_failed_provider_attempt()
+            if backup.is_billing_or_quota_error(e):
+                logger.warning('Non-transient Anthropic billing/quota error; not retrying: %s', base._error_text(e))
+                raise
             limit = base._MAX_RATE_LIMIT_ATTEMPTS if isinstance(e, anthropic.RateLimitError) else base._MAX_ATTEMPTS
             if attempt >= limit:
                 raise
@@ -377,13 +400,19 @@ async def respond(client: Any, params: dict[str, Any], fallback: Fallback | None
     """One non-streaming reply."""
     import anthropic
 
+    from cognitrix.providers import backup, base
     from cognitrix.providers.base import record_usage
 
     try:
         try:
             message = await _create(client, params)
         except anthropic.BadRequestError as e:
-            if fallback is None:
+            if fallback is None or backup.is_billing_or_quota_error(e):
+                if fallback is not None:
+                    logger.warning(
+                        'Anthropic rejected request due to billing/credit error; skipping compatible fallback: %s',
+                        base._error_text(e),
+                    )
                 raise
             logger.warning('Anthropic rejected the native request, using the compatible endpoint: %s', e)
             return await fallback()
@@ -412,8 +441,9 @@ async def respond(client: Any, params: dict[str, Any], fallback: Fallback | None
     except ExecutionControlError:
         raise
     except Exception as e:
-        logger.exception('Error in Anthropic response: %s', e)
-        msg = f'Response error: {e}'
+        detail = base._error_text(e)
+        logger.exception('Error in Anthropic response: %s', detail)
+        msg = f'Response error: {detail}'
         return LLMResponse(llm_response=msg, error=msg)
 
 
@@ -423,6 +453,7 @@ async def stream(
     """A streamed reply, yielded the way base.py's OpenAI stream handler does."""
     import anthropic
 
+    from cognitrix.providers import backup, base
     from cognitrix.providers.base import record_usage
 
     # Read by the error path too: a failure inside a thinking block closes it first.
@@ -431,7 +462,12 @@ async def stream(
         try:
             events = await _create(client, {**params, 'stream': True})
         except anthropic.BadRequestError as e:
-            if fallback is None:
+            if fallback is None or backup.is_billing_or_quota_error(e):
+                if fallback is not None:
+                    logger.warning(
+                        'Anthropic rejected native stream due to billing/credit error; skipping compatible fallback: %s',
+                        base._error_text(e),
+                    )
                 raise
             logger.warning('Anthropic rejected the native request, using the compatible endpoint: %s', e)
             async for item in fallback():
@@ -504,8 +540,9 @@ async def stream(
     except ExecutionControlError:
         raise
     except Exception as e:
-        logger.exception('Error in Anthropic streaming response: %s', e)
-        msg = f'Streaming error: {e}'
+        detail = base._error_text(e)
+        logger.exception('Error in Anthropic streaming response: %s', detail)
+        msg = f'Streaming error: {detail}'
         err = LLMResponse(llm_response=msg, error=msg)
         # Outside any open thinking block, so the chat shows it as the reply.
         err.current_chunk = ('\n</think>\n' if in_reasoning else '') + msg

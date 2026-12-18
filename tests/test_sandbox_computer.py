@@ -1,6 +1,7 @@
 """The agents' sandboxed computer: driver sandbox mode, the worker wire format,
 RemoteDriver, approvals and the live screen API. Runs anywhere (fake backend,
 no Docker); the live container test is tests/test_sandbox_computer_live.py."""
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -578,3 +579,191 @@ def test_browser_skills_get_a_reminder_while_the_agent_has_a_computer(monkeypatc
     monkeypatch.setenv('COGNITRIX_COMPUTER_SANDBOX', 'docker')
     assert "person's own computer" in _host_browser_note(skill)
     assert _host_browser_note(other) == ''
+
+
+def test_a_stalled_docker_fails_fast_instead_of_piling_up(monkeypatch):
+    """Docker Desktop stalled (a full disk): one read call times out, then the
+    next ones fail at once for a while instead of each waiting minutes."""
+    import subprocess as _sp
+
+    from cognitrix.computer import DriverError
+    from cognitrix.computer.sandbox import client as sandbox_client
+    mgr = sandbox_client.SandboxManager(image='img', docker='docker')
+    calls = []
+
+    def hanging(argv, **kwargs):
+        calls.append((argv, kwargs['timeout']))
+        raise _sp.TimeoutExpired(argv, kwargs['timeout'])
+    monkeypatch.setattr(sandbox_client.subprocess, 'run', hanging)
+    with pytest.raises(DriverError):
+        mgr.existing('u1')
+    assert calls[0][1] == sandbox_client.DOCKER_READ_TIMEOUT_S  # not the 120 s default
+    assert mgr.docker_stalled()
+    with pytest.raises(sandbox_client.DockerNotAnswering):
+        mgr.existing('u1')
+    assert len(calls) == 1  # no second hanging call
+
+    # Once the pause is over and Docker answers again, it's used as before.
+    mgr._stalled_until = 0.0
+    monkeypatch.setattr(sandbox_client.subprocess, 'run',
+                        lambda argv, **kw: SimpleNamespace(returncode=1, stdout='', stderr='No such object'))
+    assert mgr.existing('u1') is None and not mgr.docker_stalled()
+
+
+def test_inspect_answers_are_shared(monkeypatch):
+    """Callers asking at the same moment (the panel, terminals, plan limits)
+    share one `docker inspect` instead of starting one each."""
+    from cognitrix.computer.sandbox import client as sandbox_client
+    mgr = sandbox_client.SandboxManager(image='img', docker='docker')
+    started = threading.Event()
+    release = threading.Event()
+    runs = []
+
+    def slow(argv, **kwargs):
+        runs.append(argv)
+        started.set()
+        release.wait(5)
+        return SimpleNamespace(returncode=1, stdout='', stderr='')
+    monkeypatch.setattr(sandbox_client.subprocess, 'run', slow)
+    answers = []
+    threads = [threading.Thread(target=lambda: answers.append(mgr._inspect('box'))) for _ in range(5)]
+    threads[0].start()
+    started.wait(5)
+    for t in threads[1:]:
+        t.start()
+    time.sleep(0.1)
+    release.set()
+    for t in threads:
+        t.join(5)
+    assert answers == [None] * 5 and len(runs) == 1
+    assert mgr._inspect('box') is None and len(runs) == 1  # still fresh
+    assert mgr._inspect('box', fresh=True) is None and len(runs) == 2
+
+
+def test_key_proxy_doesnt_ask_docker_desktop_for_its_os(monkeypatch):
+    from cognitrix.computer.sandbox import client as sandbox_client
+    mgr = sandbox_client.SandboxManager(image='img', docker='docker')
+    monkeypatch.setattr(sys, 'platform', 'win32')
+    monkeypatch.delenv('COGNITRIX_SANDBOX_PROXY_BIND', raising=False)
+    monkeypatch.delenv('COGNITRIX_SANDBOX_PROXY_HOST', raising=False)
+    monkeypatch.setattr(mgr, '_docker', lambda *a, **k: pytest.fail('asked docker'))
+    assert mgr._proxy_addresses() == ('127.0.0.1', 'host.docker.internal')
+
+
+def test_a_fresh_inspect_doesnt_take_an_older_lookups_answer(monkeypatch):
+    """After a start, the computer is looked up again: a lookup another caller
+    began before the start (container not there yet) doesn't count."""
+    from cognitrix.computer.sandbox import client as sandbox_client
+    mgr = sandbox_client.SandboxManager(image='img', docker='docker')
+    started, release = threading.Event(), threading.Event()
+    runs = []
+
+    def docker(argv, **kwargs):
+        runs.append(argv)
+        if len(runs) == 1:
+            started.set()
+            release.wait(5)
+            return SimpleNamespace(returncode=1, stdout='', stderr='No such object')
+        return SimpleNamespace(returncode=0, stdout='[{"Id": "new"}]', stderr='')
+    monkeypatch.setattr(sandbox_client.subprocess, 'run', docker)
+    old = threading.Thread(target=lambda: mgr._inspect('box'))
+    old.start()
+    started.wait(5)
+    got = []
+    fresh = threading.Thread(target=lambda: got.append(mgr._inspect('box', fresh=True)))
+    fresh.start()
+    time.sleep(0.1)
+    release.set()
+    old.join(5)
+    fresh.join(5)
+    assert got == [{'Id': 'new'}] and len(runs) == 2
+
+
+def test_update_leaves_the_computer_alone_while_docker_is_stalled(monkeypatch):
+    from cognitrix.computer.sandbox import client as sandbox_client
+    mgr = sandbox_client.SandboxManager(image='img', docker='docker')
+    calls = []
+    monkeypatch.setattr(sandbox_client.subprocess, 'run',
+                        lambda argv, **kw: calls.append(argv[1:]) or SimpleNamespace(returncode=0, stdout='', stderr=''))
+    mgr._stalled_until = time.monotonic() + 60
+    with pytest.raises(sandbox_client.DockerNotAnswering):
+        mgr.update('u1')
+    with pytest.raises(sandbox_client.DockerNotAnswering):
+        mgr.replace_home('u1', None)
+    assert not any(c[:1] == ['rm'] for c in calls)
+
+
+def test_slow_inspect_answers_go_to_everyone_waiting(monkeypatch):
+    """A lookup slower than the reuse window still answers every caller that
+    waited for it, instead of each starting another one in turn."""
+    from cognitrix.computer.sandbox import client as sandbox_client
+    monkeypatch.setattr(sandbox_client, '_INSPECT_TTL_S', 0.05)
+    mgr = sandbox_client.SandboxManager(image='img', docker='docker')
+    runs = []
+
+    def slow(argv, **kwargs):
+        runs.append(argv)
+        time.sleep(0.3)
+        return SimpleNamespace(returncode=0, stdout='[{"Id": "c1"}]', stderr='')
+    monkeypatch.setattr(sandbox_client.subprocess, 'run', slow)
+    answers = []
+    threads = [threading.Thread(target=lambda: answers.append(mgr._inspect('box'))) for _ in range(3)]
+    began = time.monotonic()
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    assert answers == [{'Id': 'c1'}] * 3 and len(runs) == 1
+    assert time.monotonic() - began < 1
+
+
+def test_an_inspect_from_before_a_stop_isnt_reused(monkeypatch):
+    from cognitrix.computer.sandbox import client as sandbox_client
+    mgr = sandbox_client.SandboxManager(image='img', docker='docker')
+    started, release = threading.Event(), threading.Event()
+    state = {'running': True}
+
+    def docker(argv, **kwargs):
+        if argv[1] == 'inspect':
+            was = state['running']
+            if not started.is_set():
+                started.set()
+                release.wait(5)
+            return SimpleNamespace(returncode=0, stdout=f'[{{"State": {{"Running": {str(was).lower()}}}}}]',
+                                   stderr='')
+        if argv[1] == 'stop':
+            state['running'] = False
+        return SimpleNamespace(returncode=0, stdout='', stderr='')
+    monkeypatch.setattr(sandbox_client.subprocess, 'run', docker)
+    old = threading.Thread(target=lambda: mgr._inspect('cognitrix-sandbox-x'))
+    old.start()
+    started.wait(5)
+    mgr._docker('stop', 'cognitrix-sandbox-x', check=False)
+    mgr._forget_inspect('cognitrix-sandbox-x')
+    release.set()
+    old.join(5)
+    assert mgr._inspect('cognitrix-sandbox-x')['State']['Running'] is False
+
+
+def test_an_older_read_returning_doesnt_end_a_stall(monkeypatch):
+    import subprocess as _sp
+
+    from cognitrix.computer.sandbox import client as sandbox_client
+    mgr = sandbox_client.SandboxManager(image='img', docker='docker')
+    started, release = threading.Event(), threading.Event()
+
+    def docker(argv, **kwargs):
+        if argv[1] == 'ps':
+            started.set()
+            release.wait(5)
+            return SimpleNamespace(returncode=1, stdout='', stderr='daemon error')
+        raise _sp.TimeoutExpired(argv, kwargs['timeout'])
+    monkeypatch.setattr(sandbox_client.subprocess, 'run', docker)
+    first = threading.Thread(target=lambda: mgr._docker('ps', check=False))
+    first.start()
+    started.wait(5)
+    with pytest.raises(sandbox_client.DockerNotAnswering):
+        mgr._docker('info', check=False)
+    release.set()
+    first.join(5)
+    assert mgr.docker_stalled()

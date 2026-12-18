@@ -35,7 +35,11 @@ for package in ('celery', 'kombu', 'billiard', 'uvicorn', 'chromadb', 'onnxrunti
                 # Run Code's V8 engine (a native library + ICU data) and the ACP SDK.
                 'py_mini_racer', 'acp',
                 # Terminals on Windows (ConPTY, native module + its DLLs).
-                'winpty'):
+                'winpty',
+                # Local Whisper dictation (the local-voice extra): imported by name
+                # in cognitrix/providers/transcription.py; ships the Silero VAD
+                # model as data and native CTranslate2/FFmpeg libraries.
+                'faster_whisper', 'ctranslate2', 'av'):
     try:
         pkg_datas, pkg_binaries, pkg_hidden = collect_all(package)
     except Exception:
@@ -43,6 +47,16 @@ for package in ('celery', 'kombu', 'billiard', 'uvicorn', 'chromadb', 'onnxrunti
     datas += pkg_datas
     binaries += pkg_binaries
     hiddenimports += pkg_hidden
+
+# Libraries the engine loads on first use, by name (cognitrix.common.lazy and
+# cognitrix.common.warmup), so that starting doesn't wait for them. PyInstaller
+# follows `import` lines only and would leave these out of the bundle.
+# tests/test_fast_start.py checks this list against the code.
+LOADED_BY_NAME = [
+    'openai', 'PIL', 'PIL.Image', 'PIL.ImageOps', 'bs4', 'httpx2', 'yaml',
+    'regex', 'spake2', 'spake2.spake2',
+]
+hiddenimports += LOADED_BY_NAME
 
 for dist in ('cognitrix', 'celery', 'kombu', 'fastapi', 'uvicorn', 'chromadb', 'openai', 'mcp', 'anthropic'):
     try:

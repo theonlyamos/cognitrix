@@ -5,7 +5,9 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import AppLayout from '@/components/AppLayout';
+import { useNotifications } from '@/context/NotificationsContext';
 import { ThemeProvider } from '@/context/ThemeContext';
+import { api } from '@/lib/api';
 
 const appSource = readFileSync(resolve(process.cwd(), 'src/App.tsx'), 'utf8');
 const cssSource = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
@@ -25,6 +27,12 @@ vi.mock('@/context/AppContext', () => ({
   }),
 }));
 
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn().mockResolvedValue(null),
+}));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn().mockResolvedValue(() => {}),
+}));
 vi.mock('@/lib/api', () => ({
   api: { get: vi.fn().mockResolvedValue({ data: [] }), post: vi.fn(), patch: vi.fn(), delete: vi.fn() },
   errorMessage: (_e: unknown, fallback = 'error') => fallback,
@@ -207,5 +215,67 @@ describe('AppLayout', () => {
     await userEvent.keyboard('{Control>}{Shift>}.{/Shift}{/Control}');
     expect(await screen.findByText('Chill page ?new=1')).toBeTruthy();
     localStorage.removeItem('uiMode');
+  });
+
+  it('hides the sidebar and suppresses background inbox/task polling and OS notifications in a pop-out thread window (?popout=1)', async () => {
+    const tauriInvoke = vi.fn().mockResolvedValue(null);
+    const win = window as unknown as {
+      __TAURI_INTERNALS__?: Record<string, unknown>;
+      __TAURI_EVENT_PLUGIN_INTERNALS__?: Record<string, unknown>;
+    };
+    win.__TAURI_INTERNALS__ = {
+      invoke: tauriInvoke,
+      transformCallback: vi.fn().mockReturnValue(1),
+    };
+    win.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener: vi.fn(),
+    };
+    vi.mocked(api.get).mockClear();
+
+    function PopoutProbe() {
+      const notifications = useNotifications();
+      return (
+        <div>
+          <div>Pop-out thread</div>
+          <button
+            type="button"
+            onClick={() => notifications.push({ event: 'approval', title: 'Local alert', body: 'In popout' })}
+          >
+            Trigger local alert
+          </button>
+          <span data-testid="popout-notifs">{notifications.notifications.length}</span>
+        </div>
+      );
+    }
+
+    const view = render(
+      <MemoryRouter initialEntries={['/home?chat=c1&popout=1']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <ThemeProvider>
+          <Routes>
+            <Route element={<AppLayout />}>
+              <Route path="/home" element={<PopoutProbe />} />
+            </Route>
+          </Routes>
+        </ThemeProvider>
+      </MemoryRouter>,
+    );
+    try {
+      expect(screen.getByText('Pop-out thread')).toBeInTheDocument();
+      expect(screen.queryByRole('complementary', { name: 'Primary navigation' })).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Open in main window' })).toBeInTheDocument();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const fetched = vi.mocked(api.get).mock.calls.map(([path]) => path);
+      expect(fetched).not.toContain('/inbox');
+      expect(fetched).not.toContain('/tasks');
+
+      await userEvent.click(screen.getByRole('button', { name: 'Trigger local alert' }));
+      expect(screen.getByTestId('popout-notifs')).toHaveTextContent('1');
+      expect(tauriInvoke).not.toHaveBeenCalledWith('desktop_notify', expect.anything());
+    } finally {
+      view.unmount();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      delete win.__TAURI_INTERNALS__;
+      delete win.__TAURI_EVENT_PLUGIN_INTERNALS__;
+    }
   });
 });

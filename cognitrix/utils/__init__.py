@@ -5,10 +5,12 @@ import re
 import weakref
 import xml.etree.ElementTree as ET
 
-from bs4 import BeautifulSoup, Tag
-from PIL import Image
-
+from cognitrix.common.lazy import lazy_module
 from cognitrix.models.tool import Tool
+
+# Imported on first use: neither is needed to start the app.
+bs4 = lazy_module('bs4')
+Image = lazy_module('PIL.Image')
 
 json_return_format: str = """
 Your response should be in a valid json format which can
@@ -55,7 +57,7 @@ xml_return_format: str = """
 _IMAGE_B64_CACHE: dict[int, str] = {}
 
 
-def image_to_base64(image: Image.Image) -> str:
+def image_to_base64(image: "Image.Image") -> str:
     """Converts a PIL Image to base64 (JPEG), cached for the image's lifetime."""
     key = id(image)
     cached = _IMAGE_B64_CACHE.get(key)
@@ -262,7 +264,7 @@ def extract_tool_calls(data):
     sections = data.split('<type>tool_call</type>')
     # Skip the first element if empty
     for section in sections[1:]:
-        soup_section = BeautifulSoup('<type>tool_call</type>' + section, 'html.parser')
+        soup_section = bs4.BeautifulSoup('<type>tool_call</type>' + section, 'html.parser')
         name_tag = soup_section.find('name')
         name = name_tag.get_text(strip=True) if name_tag else ''
 
@@ -270,7 +272,7 @@ def extract_tool_calls(data):
         arguments = {}
         if arguments_tag:
             for child in arguments_tag.children: # type: ignore
-                if isinstance(child, Tag):
+                if isinstance(child, bs4.Tag):
                     tag_name = child.name
                     # Get all contents of the tag as a string, including nested tags
                     tag_content = ''.join(str(c) for c in child.contents)
@@ -285,7 +287,7 @@ def extract_tool_calls(data):
 
 def extract_sections(data):
     section_types = ['observation', 'thought', 'mindspace', 'reflection', 'text', 'artifact']
-    soup = BeautifulSoup(data, 'html.parser')
+    soup = bs4.BeautifulSoup(data, 'html.parser')
     sections = []
 
     # Function to convert a tag and its children to a dictionary

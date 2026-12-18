@@ -1,3 +1,4 @@
+import ipaddress
 import logging
 import math
 import os
@@ -6,17 +7,21 @@ import sys
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
 from cognitrix.app_settings import get as app_setting
+from cognitrix.db.sqlite_tuning import (
+    SQLITE_BUSY_TIMEOUT_MS,
+    SQLITE_PRAGMAS,
+    tune_async_sqlite,
+)
 
 load_dotenv()
 
 logger = logging.getLogger('cognitrix.log')
-
-SQLITE_BUSY_TIMEOUT_MS = 15_000
 
 DEFAULT_DB_PORTS = {'postgresql': '5432', 'mysql': '3306', 'mongodb': '27017'}
 DEFAULT_CORS_ORIGINS = 'http://localhost:8000,http://localhost:5173'
@@ -41,6 +46,111 @@ def _resolve_version() -> str:
 
 VERSION = _resolve_version()
 API_VERSION = 'v1'
+
+
+def _is_loopback_host(host: str) -> bool:
+    """True only for localhost or a loopback IP literal (127.0.0.0/8, ::1)."""
+    if host.lower() == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def parse_frontend_dev_url(raw: str | None) -> str | None:
+    """Validate and normalize ``COGNITRIX_FRONTEND_DEV_URL`` to an origin string.
+
+    Only loopback ``http``/``https`` origins with no credentials, path, query,
+    or fragment are accepted (e.g. ``http://127.0.0.1:5173``). Returns ``None``
+    when unset or invalid.
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return None
+    if '\\' in cleaned:
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in ('http', 'https'):
+        return None
+    if parsed.username is not None or parsed.password is not None or '@' in parsed.netloc:
+        return None
+    if parsed.query or parsed.fragment or parsed.path not in ('', '/'):
+        return None
+    host = parsed.hostname
+    if not host or not _is_loopback_host(host):
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    try:
+        canonical_ip = str(ipaddress.ip_address(host))
+        normalized_host = f'[{canonical_ip}]' if ':' in canonical_ip else canonical_ip
+    except ValueError:
+        normalized_host = host.lower()
+    return f'{scheme}://{normalized_host}:{port}' if port is not None else f'{scheme}://{normalized_host}'
+
+
+def frontend_dev_url() -> str | None:
+    """Active Vite dev server origin from ``COGNITRIX_FRONTEND_DEV_URL``, or ``None``.
+
+    Ignored in a frozen PyInstaller bundle (``sys._MEIPASS``). When set to a
+    valid loopback ``http``/``https`` origin, it takes precedence over
+    ``COGNITRIX_FRONTEND_DIR`` and static build folders. Invalid values log a
+    warning and fall back cleanly to static assets.
+    """
+    if getattr(sys, '_MEIPASS', None):
+        return None
+    raw = os.environ.get('COGNITRIX_FRONTEND_DEV_URL', '').strip()
+    if not raw:
+        return None
+    validated = parse_frontend_dev_url(raw)
+    if validated is None:
+        logger.warning(
+            'COGNITRIX_FRONTEND_DEV_URL=%r is invalid (must be a loopback http/https origin '
+            'without path, query, fragment, or credentials); using the built-in web UI',
+            raw,
+        )
+        return None
+    return validated
+
+
+def build_frontend_dev_redirect_url(dev_url: str, path: str, query: str = '') -> str | None:
+    """Safely join a request path and query onto a validated dev server origin.
+
+    Refuses protocol-relative paths (leading ``/``), backslashes, control
+    characters, and parent-directory traversal so the redirect can never leave
+    the configured dev server origin.
+    """
+    base = parse_frontend_dev_url(dev_url)
+    if base is None:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path) or '\\' in path:
+        return None
+    if path.startswith('/'):
+        return None
+    if any(segment == '..' for segment in path.split('/')):
+        return None
+    if query and any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in query):
+        return None
+    target = (base + '/') + path if path else base + '/'
+    if query:
+        target = (target + '?') + query
+    base_parts = urlsplit(base)
+    target_parts = urlsplit(target)
+    if (target_parts.scheme, target_parts.netloc) != (base_parts.scheme, base_parts.netloc):
+        return None
+    return target
+
 
 class CognitrixSettings:
     """Centralized configuration management for Cognitrix"""
@@ -89,6 +199,9 @@ class CognitrixSettings:
         # CORS: other addresses allowed to call the web API (Settings > Advanced).
         _cors = app_setting('COGNITRIX_CORS_ORIGINS', DEFAULT_CORS_ORIGINS)
         self.cors_origins = [o.strip() for o in _cors.replace('\n', ',').split(',') if o.strip()]
+        _dev_ui = frontend_dev_url()
+        if _dev_ui and _dev_ui not in self.cors_origins:
+            self.cors_origins.append(_dev_ui)
 
         # MCP Configuration
         self.mcp_config_file = self.workdir / 'mcp.json'
@@ -118,7 +231,7 @@ class CognitrixSettings:
     # Keys and provider choices come from Settings (app_settings and the
     # provider key store), read live so a change applies without a restart.
     _SAVED_KEY_PROVIDERS = frozenset({
-        'openai', 'openrouter', 'anthropic', 'google', 'bedrock', 'groq', 'cerebras', 'cohere', 'together',
+        'openai', 'openrouter', 'anthropic', 'google', 'vertex', 'bedrock', 'groq', 'cerebras', 'cohere', 'together',
         'huggingface', 'clarifai', 'aimlapi', 'minds', 'deepgram', 'fish',
     })
     _SETTING_KEYS = {
@@ -185,6 +298,7 @@ class CognitrixSettings:
             'google': 'gemini-3.6-flash',
             'groq': 'openai/gpt-oss-120b',
             'cerebras': 'gpt-oss-120b',
+            'vertex': 'google/gemini-3.6-flash',
             'bedrock': 'global.amazon.ergo-1.0',
             'ollama': 'llama3.2',
             'cohere': 'command-r-plus',
@@ -263,6 +377,21 @@ BASE_DIR = Path(__file__).parent
 PACKAGED_FRONTEND_DIR = BASE_DIR / 'webui'
 
 
+def resolve_frontend_source() -> tuple[Literal['dev_url', 'dir'], str | Path]:
+    """Return the active frontend source in precedence order:
+
+    1. Frozen PyInstaller desktop bundle (``sys._MEIPASS``)
+    2. ``COGNITRIX_FRONTEND_DEV_URL`` (valid loopback ``http``/``https`` origin)
+    3. ``COGNITRIX_FRONTEND_DIR`` (when it holds ``index.html``)
+    4. ``frontend/dist`` in Cognitrix's source checkout
+    5. Packaged ``cognitrix/webui``
+    """
+    dev_url = frontend_dev_url()
+    if dev_url is not None:
+        return ('dev_url', dev_url)
+    return ('dir', _frontend_build_dir())
+
+
 def _has_ui(folder: Path) -> bool:
     return (folder / 'index.html').is_file()
 
@@ -317,6 +446,7 @@ def _is_cognitrix_checkout(root: Path) -> bool:
     return 'cognitrix' in {n.strip().lower() for n in names}
 
 
+FRONTEND_DEV_URL = frontend_dev_url()
 FRONTEND_BUILD_DIR = _frontend_build_dir()
 FRONTEND_STATIC_DIR = FRONTEND_BUILD_DIR.joinpath('assets')
 COGNITRIX_HOME = settings.workdir
@@ -363,6 +493,22 @@ async def _connect_database() -> None:
         database=config['name'],
         **options,
     )
+    if config['type'] == 'sqlite':
+        await _tune_sqlite(DBMS.Database)
+
+
+# With the write-ahead log on (above), "normal" keeps the database file safe
+# through a crash or power cut and stops making every single save wait for
+# the disk to confirm it (that wait is a few thousandths of a second on a fast
+# disk and far more on a slow or busy one, and a chat turn saves many times).
+# What it gives up: if the computer itself loses power, the last moments of
+# saves may be missing afterwards. The app closing or crashing loses nothing.
+# The larger cache keeps recently read chats in memory between requests.
+_SQLITE_TUNING = SQLITE_PRAGMAS
+
+
+async def _tune_sqlite(database: Any) -> None:
+    await tune_async_sqlite(database)
 
 
 OLD_DATABASE_SUFFIX = '.pre-odbms-0.6'
@@ -431,6 +577,27 @@ _INDEXES = (
     ('ix_task_run_metrics_run_phase', 'cognitrix.tasks.metrics:TaskRunPhaseMetric', ('run_id', 'phase'), False),
     ('ix_board_posts_user_board', 'cognitrix.board.models:BoardPost', ('user_id', 'board'), False),
     ('ix_board_posts_status', 'cognitrix.board.models:BoardPost', ('status',), False),
+    # The Helpers page (swarms.service.overview): a person's active swarms,
+    # their newest others, and the workers of the swarms it shows.
+    ('ix_swarm_runs_user_started', 'cognitrix.swarms.models:SwarmRun', ('user_id', 'started_at'), False),
+    ('ix_swarm_runs_user_status', 'cognitrix.swarms.models:SwarmRun', ('user_id', 'status'), False),
+    ('ix_swarm_workers_user_swarm', 'cognitrix.swarms.models:SwarmWorker', ('user_id', 'swarm_id'), False),
+    # A chat row carries its whole conversation, so finding chats by anything
+    # but their id meant reading every conversation in the table. These let
+    # the usual look-ups (a person's chats, an agent's, a team's, a task's, a
+    # project's) go straight to the rows.
+    ('ix_sessions_user_updated', 'cognitrix.sessions.base:Session', ('user_id', 'updated_at'), False),
+    ('ix_sessions_agent', 'cognitrix.sessions.base:Session', ('agent_id',), False),
+    ('ix_sessions_team', 'cognitrix.sessions.base:Session', ('team_id',), False),
+    ('ix_sessions_task', 'cognitrix.sessions.base:Session', ('task_id',), False),
+    ('ix_sessions_run', 'cognitrix.sessions.base:Session', ('run_id',), False),
+    ('ix_sessions_project', 'cognitrix.sessions.base:Session', ('project_id',), False),
+    ('ix_sessions_public_link', 'cognitrix.sessions.base:Session', ('public_link_id',), False),
+    ('ux_session_messages_session_seq', 'cognitrix.sessions.messages:SessionMessage', ('session_id', 'seq'), True),
+    ('ix_chat_indexes_user', 'cognitrix.sessions.index:ChatIndex', ('user_id',), False),
+    ('ix_chat_indexes_session', 'cognitrix.sessions.index:ChatIndex', ('session_id',), False),
+    ('ix_ready_compactions_session', 'cognitrix.sessions.compaction:ReadyCompaction', ('session_id',), False),
+    ('ix_usage_days_user_day', 'cognitrix.models.usage:UsageDay', ('user_id', 'day'), False),
 )
 
 
@@ -505,7 +672,9 @@ async def _ensure_schema():
     from cognitrix.safety.command_rules import MODELS as COMMAND_RULE_MODELS
     from cognitrix.session_ownership import SessionOwnership
     from cognitrix.sessions.base import Session
+    from cognitrix.sessions.compaction import ReadyCompaction
     from cognitrix.sessions.index import ChatIndex
+    from cognitrix.sessions.messages import SessionMessage
     from cognitrix.sessions.resume import MODELS as CHAT_RESUME_MODELS
     from cognitrix.sessions.sharing import MODELS as CHAT_SHARE_MODELS
     from cognitrix.sessions.side_questions import SideQuestion
@@ -521,7 +690,7 @@ async def _ensure_schema():
     from cognitrix.tasks.reports import TaskReport, TaskReportClaim
     from cognitrix.tasks.run import TaskRun, TaskRunHead
     from cognitrix.tasks.standing import AgentOffer
-    from cognitrix.tasks.step import TaskRunStep
+    from cognitrix.tasks.step import TaskRunStep, TaskRuntimeBlob
     from cognitrix.teams.base import Team
     from cognitrix.themes import ThemeSettings
     from cognitrix.usage.caps import SpendingCap
@@ -529,8 +698,8 @@ async def _ensure_schema():
     # Without these nothing works (sign-up, task runs that must stay unique
     # across processes, who owns a chat, document cleanup): fail the start.
     required = (
-        User, Agent, Session, Task, Team, Tool,
-        TaskRun, TaskRunHead, TaskRunStep, TaskRunEvent, TaskRunPhaseMetric,
+        User, Agent, Session, SessionMessage, Task, Team, Tool,
+        TaskRun, TaskRunHead, TaskRunStep, TaskRuntimeBlob, TaskRunEvent, TaskRunPhaseMetric,
         SessionOwnership, DocumentArtifact,
     )
     for model in required:
@@ -591,6 +760,7 @@ async def _ensure_schema():
         SpendingCap,
         AuditEvent,
         ChatIndex,
+        ReadyCompaction,
         KnowledgeCollection,
         KnowledgeDocument,
         Invite, PushSubscription, ComputerAppPermission,

@@ -416,3 +416,126 @@ async def put_device_chat_folders(session_id: str, body: ChatFoldersBody,
         raise HTTPException(status_code=400, detail=exc.message) from None
     out = await _on_device(target, 'chat_folders', {'session_id': str(session.id), 'folders': folders}, sync_first=True)
     return {**out, 'device': target}
+
+
+# ── Continue on another machine (devices/handoff.py) ──
+# Move a coding chat's git branch, uncommitted changes, and untracked files to
+# another paired device in the person's device group.
+
+
+class HandoffCreateBody(BaseModel):
+    target_device: str = Field(min_length=1, max_length=64)
+    source_path: str | None = Field(default=None, max_length=4096)
+    target_path: str | None = Field(default=None, max_length=4096)
+    include_secrets: bool = False
+    stash_on_sender: bool = False
+    switch_thread: bool = True
+
+
+async def _handoff_session(session_id: str, ctx: AuthContext) -> tuple[str, Any]:
+    from cognitrix.api.routes.sessions import _load_authorized_session
+    from cognitrix.devices import turns
+
+    user_id = _user(ctx)
+    _, session = await _load_authorized_session(session_id, ctx)
+    if str(getattr(session, 'user_id', '') or '') != user_id:
+        raise HTTPException(status_code=403, detail="Only the chat's owner can hand off its working state.")
+    if turns.sync() is None:
+        raise HTTPException(status_code=400, detail='This device is not in a device group.')
+    await _call(_owner_only(user_id))
+    if not turns.can_run_on_device(session):
+        raise HTTPException(status_code=403, detail='Only a personal, synced chat can be handed off.')
+    return user_id, session
+
+
+@my_devices_api.get('/chats/{session_id}/handoff/inspect')
+async def inspect_chat_handoff(
+    session_id: str,
+    source_path: str | None = None,
+    target_device: str | None = None,
+    target_path: str | None = None,
+    include_secrets: bool = False,
+    ctx: AuthContext = Depends(jwt_only),
+) -> dict[str, Any]:
+    """Preview a chat's transferable git state and optionally inspect a target paired device."""
+    from cognitrix.devices import git_handoff, handoff
+
+    user_id, session = await _handoff_session(session_id, ctx)
+    if target_device:
+        _group_device(user_id, target_device)
+    try:
+        return await handoff.inspect_handoff(
+            user_id,
+            session,
+            source_path=source_path,
+            target_device=target_device,
+            target_path=target_path,
+            include_secrets=include_secrets,
+        )
+    except git_handoff.HandoffError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message) from None
+
+
+@my_devices_api.post('/chats/{session_id}/handoff')
+async def start_chat_handoff(
+    session_id: str,
+    body: HandoffCreateBody,
+    ctx: AuthContext = Depends(jwt_only),
+) -> dict[str, Any]:
+    """Package and transfer a coding chat's working state to another paired device."""
+    from cognitrix import audit
+    from cognitrix.devices import git_handoff, handoff
+
+    user_id, session = await _handoff_session(session_id, ctx)
+    target = _group_device(user_id, body.target_device)
+    actor = str(getattr(ctx.user, 'email', '') or '')
+    try:
+        result = await handoff.execute_handoff(
+            user_id,
+            session,
+            target_device=target,
+            source_path=body.source_path,
+            target_path=body.target_path,
+            include_secrets=body.include_secrets,
+            stash_on_sender=body.stash_on_sender,
+            switch_thread=body.switch_thread,
+        )
+    except git_handoff.HandoffError as exc:
+        audit.record(
+            'devices',
+            'Coding thread handoff failed',
+            user_id=user_id,
+            actor=actor,
+            outcome='error',
+            detail=f'{exc.code}: {exc.message}'[:500],
+        )
+        raise HTTPException(status_code=exc.status, detail=exc.message) from None
+    applied = result.get('applied') or {}
+    audit.record(
+        'devices',
+        f"Handed off chat working state to {result.get('target_device_name') or target}",
+        user_id=user_id,
+        actor=actor,
+        outcome='ok',
+        detail=(
+            f"Branch: {applied.get('branch', '')}. Commits: {applied.get('commit_count', 0)}, "
+            f"staged: {applied.get('staged_count', 0)}, unstaged: {applied.get('unstaged_count', 0)}, "
+            f"untracked: {applied.get('untracked_count', 0)}. Stashed: {result.get('stashed', False)}."
+        )[:500],
+    )
+    return result
+
+
+@my_devices_api.get('/handoffs/{handoff_id}')
+async def get_handoff_status(
+    handoff_id: str,
+    ctx: AuthContext = Depends(jwt_only),
+) -> dict[str, Any]:
+    """Check the status and result of a working-state handoff initiated by the signed-in user."""
+    from cognitrix.devices import handoff
+
+    user_id = _user(ctx)
+    record = handoff.get_transfer(handoff_id, user_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail='Handoff transfer not found.')
+    return record

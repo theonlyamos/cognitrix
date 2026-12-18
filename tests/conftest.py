@@ -170,6 +170,22 @@ def _app_settings_per_test(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _settings_methods_per_test():
+    """Keep instance-level method patches on ``settings`` from shadowing later
+    class-level ``type(settings)`` patches under pytest <= 9.1.1 (pre-#10644)."""
+    from cognitrix.config import settings
+
+    def _clear_shadowed_methods() -> None:
+        for name in list(settings.__dict__):
+            if callable(getattr(type(settings), name, None)):
+                settings.__dict__.pop(name, None)
+
+    _clear_shadowed_methods()
+    yield
+    _clear_shadowed_methods()
+
+
+@pytest.fixture(autouse=True)
 def _main_assistant_setup_per_test(monkeypatch, tmp_path):
     """Which people had their main assistant marked once is per test."""
     from cognitrix.agents import all_tools

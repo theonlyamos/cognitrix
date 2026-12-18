@@ -40,7 +40,7 @@ async def reconcile_chats(owner: str, session_ids: Iterable[str] | None = None, 
     from cognitrix.sessions.base import Session
 
     if session_ids is None:
-        ids = {str(s.id) for s in await Session.find({'user_id': str(owner)})}
+        ids = {str(s['id']) for s in await Session.find_columns({'user_id': str(owner)})}
         ids |= {b.session_id for b in await SessionOwnership.find({'user_id': str(owner)})}
     else:
         ids = {str(i) for i in session_ids}
@@ -114,6 +114,12 @@ async def _clean_up_deleted(binding) -> None:
     token = await begin_delete(binding.session_id, binding.user_id, binding.agent_id)
     await cleanup_owned_session_resources(session_id=token.session_id, user_id=token.user_id,
                                           agent_id=token.agent_id, generation=token.generation)
+    try:
+        from cognitrix.sessions import messages as session_messages
+
+        await session_messages.delete_for_session(binding.session_id)
+    except Exception:  # noqa: BLE001
+        logger.debug('Could not delete session messages for %s', binding.session_id, exc_info=True)
     try:
         from cognitrix.sessions.side_questions import SideQuestion
 

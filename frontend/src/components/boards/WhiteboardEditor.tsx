@@ -348,15 +348,21 @@ export function WhiteboardEditor({ pageId, version, source, onSaved, onReload, o
       if ((event.key === 'Delete' || event.key === 'Backspace') && selected) { event.preventDefault(); remove(selected); }
       else if (mod && event.key.toLowerCase() === 'z') { event.preventDefault(); if (event.shiftKey) redo(); else undo(); }
       else if (mod && event.key.toLowerCase() === 'y') { event.preventDefault(); redo(); }
-      else if (event.key === 'Escape') { setSelected(null); setTool('select'); }
+      else if (event.key === 'Escape') {
+        if (selected || tool !== 'select') {
+          event.preventDefault();
+          setSelected(null);
+          setTool('select');
+        }
+      }
       else if (event.key === 'Enter' && chosen && chosen.type !== 'draw') { event.preventDefault(); setEditingText({ id: chosen.id, text: chosen.text ?? '' }); }
       else if (!mod && !event.altKey) {
         const picked = TOOLS.find((t) => t.key === event.key.toLowerCase());
         if (picked) setTool(picked.id);
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
   });
 
   const editItem = editingText ? byId.get(editingText.id) : undefined;

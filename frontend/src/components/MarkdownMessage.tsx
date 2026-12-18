@@ -1,4 +1,5 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
+import { Check, Copy } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
 import { defaultUrlTransform, type Components, type UrlTransform } from 'react-markdown';
@@ -7,16 +8,27 @@ import rehypeHighlight from 'rehype-highlight';
 import { tr } from '@/lib/i18n';
 import { localFilePath } from '@/lib/localFilePath';
 
+/** A setTimeout that is cancelled on unmount and when re-armed. */
+function useResetTimer() {
+  const timer = useRef<ReturnType<typeof setTimeout>>();
+  useEffect(() => () => clearTimeout(timer.current), []);
+  return (fn: () => void, ms: number) => {
+    clearTimeout(timer.current);
+    timer.current = setTimeout(fn, ms);
+  };
+}
+
 // Fenced code block with a hover copy button. Reads the rendered text from the
 // DOM so it works regardless of the syntax-highlight token spans inside.
 function CodeBlock({ children }: { children?: ReactNode }) {
   const ref = useRef<HTMLPreElement>(null);
   const [copied, setCopied] = useState(false);
+  const later = useResetTimer();
   const copy = () => {
     const text = ref.current?.innerText ?? '';
     void navigator.clipboard?.writeText(text);
     setCopied(true);
-    setTimeout(() => setCopied(false), 1200);
+    later(() => setCopied(false), 1200);
   };
   return (
     <div className="md-code">
@@ -32,30 +44,63 @@ function CodeBlock({ children }: { children?: ReactNode }) {
 const urlTransform: UrlTransform = (url, key, node) =>
   key === 'href' && node.tagName === 'a' && localFilePath(url) ? url : defaultUrlTransform(url);
 
-/** A file on the agent's computer: the browser can't open it, so show the path and copy it on click.
+interface FileLinkContextValue {
+  canOpenFile?: (path: string) => boolean;
+  onOpenFile?: (path: string) => void;
+}
+
+const FileLinkContext = createContext<FileLinkContextValue>({});
+
+/** A file on the agent's computer: opens its diff when changed in this chat (with
+ * a secondary copy button), otherwise shows the path and copies it on click.
  * "Copied" shows only once the copy worked; otherwise the full path appears to select by hand. */
 function FilePathLink({ path, children }: { path: string; children?: ReactNode }) {
+  const { canOpenFile, onOpenFile } = useContext(FileLinkContext);
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const openable = Boolean(onOpenFile && canOpenFile?.(path));
+  const later = useResetTimer();
   const copy = async () => {
     try {
       if (!navigator.clipboard?.writeText) throw new Error('no clipboard');
       await navigator.clipboard.writeText(path);
       setState('copied');
-      setTimeout(() => setState('idle'), 1200);
+      later(() => setState('idle'), 1200);
     } catch {
       setState('failed');
     }
   };
   return (
     <>
-      <button
-        type="button"
-        title={path}
-        onClick={() => void copy()}
-        className="inline cursor-copy rounded bg-panel px-1 font-mono text-[0.9em] text-accent-ink hover:brightness-110"
-      >
-        {children}
-      </button>
+      {openable ? (
+        <span className="inline-flex items-baseline gap-0.5 align-baseline">
+          <button
+            type="button"
+            title={tr('ui.markdownMessage.openDiffPath', { path })}
+            onClick={() => onOpenFile?.(path)}
+            className="inline cursor-pointer rounded bg-panel px-1 font-mono text-[0.9em] text-accent-ink underline decoration-accent-ink/40 underline-offset-2 hover:brightness-110"
+          >
+            {children}
+          </button>
+          <button
+            type="button"
+            aria-label={tr('ui.markdownMessage.copyPath', { path })}
+            title={tr('ui.markdownMessage.copyPath', { path })}
+            onClick={() => void copy()}
+            className="inline-flex cursor-copy items-center rounded px-1 py-0.5 text-[0.75em] text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg"
+          >
+            {state === 'copied' ? <Check className="h-3 w-3 text-accent-ink" aria-hidden="true" /> : <Copy className="h-3 w-3" aria-hidden="true" />}
+          </button>
+        </span>
+      ) : (
+        <button
+          type="button"
+          title={path}
+          onClick={() => void copy()}
+          className="inline cursor-copy rounded bg-panel px-1 font-mono text-[0.9em] text-accent-ink hover:brightness-110"
+        >
+          {children}
+        </button>
+      )}
       <span role="status" className={state === 'copied' ? 'ml-1 text-[0.85em] text-fg-dim' : 'sr-only'}>
         {state === 'copied' ? tr('ui.markdownMessage.copied') : ''}
       </span>
@@ -69,35 +114,70 @@ function FilePathLink({ path, children }: { path: string; children?: ReactNode }
   );
 }
 
+/** A relative or POSIX path link (`src/app.ts`, `/repo/src/app.ts#L3`), decoded,
+ * or null for URLs with a scheme and bare #/? links. */
+function plainPathLink(href: string | undefined): string | null {
+  if (!href || /^[a-z][a-z0-9+.-]*:/i.test(href) || /^[#?]/.test(href) || href.startsWith('//')) return null;
+  try { return decodeURIComponent(href); } catch { return href; }
+}
+
 // Route internal links (/tasks/… — multi-step replies carry a run link) through
-// the SPA router; open external links in a new tab safely.
+// the SPA router; open external links in a new tab safely. A relative or POSIX
+// path that matches a file changed in this chat opens its diff instead.
+function MarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
+  const { canOpenFile, onOpenFile } = useContext(FileLinkContext);
+  const path = localFilePath(href);
+  if (path) return <FilePathLink path={path}>{children}</FilePathLink>;
+  const plain = onOpenFile && canOpenFile ? plainPathLink(href) : null;
+  if (plain && canOpenFile?.(plain)) return <FilePathLink path={plain}>{children}</FilePathLink>;
+  if (href && href.startsWith('/')) {
+    return <Link to={href} className="text-accent-ink underline underline-offset-2 hover:brightness-110">{children}</Link>;
+  }
+  return (
+    <a href={href} target="_blank" rel="noreferrer nofollow" className="text-accent-ink underline underline-offset-2 hover:brightness-110">
+      {children}
+    </a>
+  );
+}
+
 const mdComponents: Components = {
   a({ href, children }) {
-    const path = localFilePath(href);
-    if (path) return <FilePathLink path={path}>{children}</FilePathLink>;
-    if (href && href.startsWith('/')) {
-      return <Link to={href} className="text-accent-ink underline underline-offset-2 hover:brightness-110">{children}</Link>;
-    }
-    return (
-      <a href={href} target="_blank" rel="noreferrer nofollow" className="text-accent-ink underline underline-offset-2 hover:brightness-110">
-        {children}
-      </a>
-    );
+    return <MarkdownLink href={href}>{children}</MarkdownLink>;
   },
   pre({ children }) {
     return <CodeBlock>{children}</CodeBlock>;
   },
 };
 
-export default function MarkdownMessage({ content }: { content: string }) {
-  return (
-    <ReactMarkdown
-      remarkPlugins={[remarkGfm]}
-      rehypePlugins={[[rehypeHighlight, { detect: true, ignoreMissing: true }]]}
-      components={mdComponents}
-      urlTransform={urlTransform}
-    >
-      {content}
-    </ReactMarkdown>
-  );
+export interface MarkdownMessageProps {
+  content: string;
+  canOpenFile?: (path: string) => boolean;
+  onOpenFile?: (path: string) => void;
 }
+
+const remarkPlugins = [remarkGfm];
+const rehypePlugins: ComponentProps<typeof ReactMarkdown>['rehypePlugins'] = [
+  [rehypeHighlight, { detect: true, ignoreMissing: true }],
+];
+
+// Remembered by its text and file-link handlers: formatting is the costly part
+// of a chat row, and a row is drawn again for reasons that leave its words
+// alone (the chat turning busy, a new message below it). A 600-message chat
+// used to format every reply again, about a second, each time a message was sent.
+const MarkdownMessage = memo(function MarkdownMessage({ content, canOpenFile, onOpenFile }: MarkdownMessageProps) {
+  const fileLinks = useMemo(() => ({ canOpenFile, onOpenFile }), [canOpenFile, onOpenFile]);
+  return (
+    <FileLinkContext.Provider value={fileLinks}>
+      <ReactMarkdown
+        remarkPlugins={remarkPlugins}
+        rehypePlugins={rehypePlugins}
+        components={mdComponents}
+        urlTransform={urlTransform}
+      >
+        {content}
+      </ReactMarkdown>
+    </FileLinkContext.Provider>
+  );
+});
+
+export default MarkdownMessage;

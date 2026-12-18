@@ -92,11 +92,16 @@ def _starter_patterns() -> tuple[tuple[str, re.Pattern], ...]:
     """Each starter agent's prompt as a pattern: the person's name, which
     differs per install, may be anything."""
     from cognitrix.agents.starter_team import SPECIALISTS
-    from cognitrix.agents.templates import default_assistant_prompt
+    from cognitrix.agents.templates import _EARLIER_DEFAULT_PROMPTS, default_assistant_prompt
 
     mark = '\x00NAME\x00'
     out = [('assistant', default_assistant_prompt(mark))]
+    # Earlier wordings too, made the way default_assistant_prompt and
+    # Specialist.render made them then: a device that hasn't upgraded an
+    # untouched starter yet still merges it with the same starter elsewhere.
+    out += [('assistant', tmpl.replace('{user_name}', mark)) for tmpl in _EARLIER_DEFAULT_PROMPTS]
     out += [(s.key, s.render(mark)) for s in SPECIALISTS]
+    out += [(s.key, tmpl.replace('{user_name}', mark).strip() + '\n') for s in SPECIALISTS for tmpl in s.earlier]
     return tuple((key, re.compile(re.escape(text).replace(re.escape(mark), '.{1,80}?'), re.S))
                  for key, text in out)
 
@@ -224,10 +229,18 @@ DEVICES_TABLE = 'syncdevices'
 # replace an interval, and can never borrow the authority of another edit.
 SCHEDULE = frozenset({'schedule_at', 'schedule_interval', 'schedule_cron', 'schedule_tz',
                       'next_run_at', 'schedule_enabled', 'schedule_requested_by',
-                      'schedule_authority_kind', 'schedule_authority_id'})
+                      'schedule_authority_kind', 'schedule_authority_id',
+                      'pre_check_command', 'pre_check_timeout'})
 WAKE = frozenset({'wake_at', 'wake_reason', 'wake_pending', 'wake_requested_by',
                   'wake_authority_kind', 'wake_authority_id'})
 TRIGGER_AUTHORITY = frozenset({'authority_kind', 'authority_id', 'requested_by'})
+# Snooze and settle are one mutually exclusive lifecycle decision: settling
+# clears snoozed_until and sets settled_at, reopening clears settled_at, and
+# snoozing clears settled/settled_at. Syncing them atomically prevents an
+# offline conflict from leaving settled=True with a stale snoozed_until or
+# settled=False with a stale settled_at. ``pinned`` syncs independently so a
+# concurrent pin on another device is preserved.
+THREAD_STATE = frozenset({'snoozed_until', 'settled', 'settled_at'})
 
 # An install-local principal stays distinguishable from a local UUID while
 # visiting another device. A round trip restores the original reference.
@@ -295,9 +308,14 @@ RULES: dict[str, Rule] = {r.table: r for r in (
     # A chat's grants (sites allowed in its linked browser, tools allowed for
     # it) are about this install's computers and approvals: they stay. A
     # public link's visitor chats belong to the link on this install.
+    # Append-only ``session_messages`` stays local: ``sessions.chat`` remains
+    # the wire format for HLC-keyed list merges (with ``devices/engine.py``
+    # reading from/mirroring to ``session_messages`` transparently).
     Rule('sessions', owner='user_id', local=frozenset({'folders', 'pid', 'computer', 'granted_access'}),
-         lists=frozenset({'chat'}), skip_if=('incognito', 'public_link_id', 'visitor_key')),
-    Rule('chat_indexes', owner='user_id', match=('session_id',), skip_if=('incognito',)),
+         lists=frozenset({'chat'}), skip_if=('incognito', 'public_link_id', 'visitor_key'),
+         atomic=(THREAD_STATE,)),
+    Rule('chat_indexes', owner='user_id', match=('session_id',), skip_if=('incognito',),
+         atomic=(THREAD_STATE,)),
     Rule('memories', owner='user_id', local=frozenset({'shared'})),
     Rule('memory_cards', owner='user_id'),
     Rule('memory_changes', owner='user_id'),
@@ -322,7 +340,8 @@ RULES: dict[str, Rule] = {r.table: r for r in (
     # Tasks and their triggers: every device lists them; the task's home
     # device runs it (devices/homes.py). Its paired PC and its process are
     # this install's; an API key it reports with is too.
-    Rule('tasks', owner='owner_id', local=frozenset({'pid', 'computer', 'status', 'results', 'callback_url', 'callback_key_id'}),
+    Rule('tasks', owner='owner_id', local=frozenset({'pid', 'computer', 'status', 'results', 'callback_url', 'callback_key_id',
+                                                     'pre_check_last_skipped_at', 'pre_check_last_status'}),
          device_defaults=('home_device', 'automation_budget_device'), atomic=(SCHEDULE, WAKE)),
     Rule('task_triggers', owner='owner_id', local=frozenset({'pending_secret', 'pending_secret_until', 'credential_name'}),
          device_defaults=('source_device',), atomic=(TRIGGER_AUTHORITY,)),

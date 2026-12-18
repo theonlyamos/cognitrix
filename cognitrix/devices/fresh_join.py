@@ -4,8 +4,16 @@ from __future__ import annotations
 import sqlite3
 from contextlib import closing
 
+from cognitrix.db.sqlite_tuning import SQLITE_CONNECT_TIMEOUT_SECONDS, apply_sqlite_pragmas
+
 PAUSED = 'Task starts are paused while this device finishes a fresh join.'
 ARCHIVED = 'This task ID is reserved for local run history.'
+
+
+def _connect(path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(path, timeout=SQLITE_CONNECT_TIMEOUT_SECONDS)
+    apply_sqlite_pragmas(conn)
+    return conn
 
 
 def active_runs(conn: sqlite3.Connection, owner: str) -> bool:
@@ -19,13 +27,13 @@ def active_runs(conn: sqlite3.Connection, owner: str) -> bool:
 
 
 def busy(path: str, owner: str) -> bool:
-    with closing(sqlite3.connect(path, timeout=30)) as conn:
+    with closing(_connect(path)) as conn:
         return active_runs(conn, owner)
 
 
 def pause_starts(path: str, owner: str, token: str) -> bool:
     """Close new head reservations for this person after an authenticated welcome."""
-    with closing(sqlite3.connect(path, timeout=30)) as conn, conn:
+    with closing(_connect(path)) as conn, conn:
         conn.execute('BEGIN IMMEDIATE')
         if conn.execute("SELECT 1 FROM syncmeta WHERE key='completed_fresh_join' AND value=?", (token,)).fetchone():
             return False  # deletion committed before the group file was updated

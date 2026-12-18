@@ -77,7 +77,7 @@ describe('Home chats started by agents', () => {
     apiPost.mockImplementation((path: string, body: { approved?: boolean }) =>
       path === '/agents/approval' && body.approved ? pending : Promise.resolve({ data: {} }));
     renderHome('/home?chat=c2');
-    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c2/chat'));
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c2/chat', { params: { limit: 50 } }));
     act(() => harness.onMessage!({
       type: 'approval_request', request_id: 'pair', tool_name: 'manage_paired_computers',
       risk_level: 'high', always_ask: true,
@@ -98,7 +98,7 @@ describe('Home chats started by agents', () => {
   it('directs device-bound approvals to the runner until it resolves the card', async () => {
     harness.messages = [{ id: 'm1', role: 'user', content: 'Pair my computer' }];
     renderHome('/home?chat=c2');
-    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c2/chat'));
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c2/chat', { params: { limit: 50 } }));
     act(() => harness.onMessage!({
       type: 'approval_request', request_id: 'pair', tool_name: 'manage_paired_computers',
       risk_level: 'high', answer_on_device: 'Laptop',
@@ -111,6 +111,51 @@ describe('Home chats started by agents', () => {
 
   it('opens the chat named in the link', async () => {
     renderHome('/home?chat=c2');
-    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c2/chat'));
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c2/chat', { params: { limit: 50 } }));
+  });
+
+  it('shows a parent-chat back-link banner when started_by has a session_id', async () => {
+    renderHome('/home?chat=c2');
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c2/chat', { params: { limit: 50 } }));
+    const banner = await screen.findByRole('region', { name: 'Parent chat' });
+    expect(banner).toHaveTextContent('Started by Boss');
+    const backLink = screen.getByRole('link', { name: /back to parent chat/i });
+    expect(backLink).toHaveAttribute('href', '/home?chat=c0');
+  });
+
+  it('omits the parent-chat banner for chats without started_by', async () => {
+    renderHome('/home?chat=c1');
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat', { params: { limit: 50 } }));
+    expect(screen.queryByRole('region', { name: 'Parent chat' })).toBeNull();
+  });
+
+  it('opens a swarm worker deep link via GET /sessions/{id} fallback when omitted from /sessions/chats', async () => {
+    apiGet.mockImplementation(async (url: string) => {
+      if (url === '/sessions/chats') return { data: CHATS };
+      if (url === '/sessions/worker-chat-99') {
+        return {
+          data: {
+            id: 'worker-chat-99',
+            title: 'Worker task',
+            agent_id: 'agent-1',
+            started_by: { agent_id: 'agent-2', agent_name: 'Boss', session_id: 'c1' },
+          },
+        };
+      }
+      return { data: [] };
+    });
+
+    renderHome('/home?chat=worker-chat-99');
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/worker-chat-99'));
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/worker-chat-99/chat', { params: { limit: 50 } }));
+
+    const banner = await screen.findByRole('region', { name: 'Parent chat' });
+    expect(banner).toHaveTextContent('Started by Boss');
+    const backLink = screen.getByRole('link', { name: /back to parent chat/i });
+    expect(backLink).toHaveAttribute('href', '/home?chat=c1');
+
+    // Clicking "Back to parent chat" immediately navigates back to c1 without a 200 ms no-op.
+    fireEvent.click(backLink);
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/sessions/c1/chat', { params: { limit: 50 } }));
   });
 });

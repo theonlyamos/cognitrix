@@ -66,3 +66,44 @@ describe('AutomationPanel results', () => {
     expect(onChanged).toHaveBeenCalled();
   });
 });
+
+describe('AutomationPanel pre-check command', () => {
+  it('saves and clears a scheduled task pre-check command and timeout', async () => {
+    api.put.mockResolvedValue({ data: {} });
+    const onChanged = vi.fn();
+    render(
+      <AutomationPanel
+        taskId="task-1"
+        task={{
+          schedule_interval: 300,
+          pre_check_command: 'git status --porcelain | grep -q .',
+          pre_check_timeout: 20,
+          pre_check_last_status: 'skipped',
+          pre_check_last_skipped_at: '2030-06-01 12:00:00',
+        }}
+        onChanged={onChanged}
+      />,
+    );
+    expect(screen.getByDisplayValue('git status --porcelain | grep -q .')).toBeInTheDocument();
+    expect(screen.getByText(/skipped \(0 tokens\)/i)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Pre-check command'), { target: { value: ' test -f flag.txt ' } });
+    fireEvent.change(screen.getByLabelText('Timeout (s)'), { target: { value: '45' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save pre-check' }));
+    await waitFor(() =>
+      expect(api.put).toHaveBeenCalledWith('/tasks/task-1/pre-check', {
+        pre_check_command: 'test -f flag.txt',
+        pre_check_timeout: 45,
+      }),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    await waitFor(() =>
+      expect(api.put).toHaveBeenLastCalledWith('/tasks/task-1/pre-check', {
+        pre_check_command: null,
+        pre_check_timeout: null,
+      }),
+    );
+    expect(onChanged).toHaveBeenCalled();
+  });
+});

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useInRouterContext, useLocation } from 'react-router-dom';
 import { ChevronDown, ChevronRight, Pencil, Play, Plus, Search, Trash2 } from 'lucide-react';
 import { errorMessage } from '@/lib/api';
 import {
@@ -52,10 +53,16 @@ type Mine =
   | { kind: 'custom'; key: string; name: string; conn: AppConnection; server?: McpServer }
   | { kind: 'server'; key: string; name: string; server: McpServer };
 
-const needsAttention = (item: Mine) => item.kind !== 'server' && item.conn.status === 'needs_reauth';
+const needsAttention = (item: Mine) => item.kind !== 'server' && item.conn.status === 'needs_reauth' && item.conn.enabled !== false;
 
 const matches = (query: string, ...texts: (string | null | undefined)[]) =>
   !query || texts.some((t) => (t ?? '').toLowerCase().includes(query));
+
+function ConnectionsListWithRouter({ addSignal }: { addSignal: number }) {
+  const { search } = useLocation();
+  const focusServer = useMemo(() => new URLSearchParams(search).get('server')?.trim() || null, [search]);
+  return <ConnectionsListInner addSignal={addSignal} focusServer={focusServer} />;
+}
 
 /** Settings › Connections › Apps and servers: everything agents can reach in
  *  one list. Signed-in apps and MCP servers first, then the apps still to connect. */
@@ -63,13 +70,34 @@ export function ConnectionsList({ addSignal = 0 }: {
   /** Bumped by the page's "Add server" button to open the add dialog. */
   addSignal?: number;
 }) {
+  const inRouter = useInRouterContext();
+  if (inRouter) return <ConnectionsListWithRouter addSignal={addSignal} />;
+  const focusServer = typeof window !== 'undefined'
+    ? new URLSearchParams(window.location.search).get('server')?.trim() || null
+    : null;
+  return <ConnectionsListInner addSignal={addSignal} focusServer={focusServer} />;
+}
+
+function ConnectionsListInner({ addSignal = 0, focusServer = null }: {
+  addSignal?: number;
+  focusServer?: string | null;
+}) {
   const [apps, setApps] = useState<AppList | null>(null);
   const [servers, setServers] = useState<McpServerList | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
   const [open, setOpen] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  // Rows with an action in flight. Per row, so one row's action can't unlock
+  // (or lock) another; the ref guards double clicks before React re-renders.
+  const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
+  const busyRef = useRef<Set<string>>(new Set());
+  const markBusy = (key: string, on: boolean) => {
+    if (on) busyRef.current.add(key);
+    else busyRef.current.delete(key);
+    setBusy(new Set(busyRef.current));
+  };
+  const [signingIn, setSigningIn] = useState<string | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [checks, setChecks] = useState<Record<string, CheckResult>>({});
   // Allow / Ask / Off for each whole connection, for every agent.
@@ -102,6 +130,8 @@ export function ConnectionsList({ addSignal = 0 }: {
   const openRef = useRef(open);
   openRef.current = open;
   const seenSignal = useRef(addSignal);
+  const focusedRowRef = useRef<HTMLDivElement | null>(null);
+  const scrolledFocus = useRef<string | null>(null);
   useEffect(() => {
     if (addSignal === seenSignal.current) return;
     seenSignal.current = addSignal;
@@ -126,6 +156,12 @@ export function ConnectionsList({ addSignal = 0 }: {
     return list.sort((a, b) => Number(needsAttention(b)) - Number(needsAttention(a)));
   }, [apps, servers]);
 
+  useEffect(() => {
+    if (!focusServer || scrolledFocus.current === focusServer || !focusedRowRef.current) return;
+    scrolledFocus.current = focusServer;
+    focusedRowRef.current.scrollIntoView?.({ block: 'nearest' });
+  }, [focusServer, mine]);
+
   if (loadError) return <p role="alert" className="text-[12.5px] text-danger-ink">{loadError}</p>;
   if (!apps || !servers) return <p className="text-[13px] text-fg-dim">{tr('ui.connections.connectionsList.loading')}</p>;
 
@@ -139,7 +175,8 @@ export function ConnectionsList({ addSignal = 0 }: {
 
   /** Runs an action on a row. True when it went through. */
   const run = async (key: string, action: () => Promise<{ status: string; error: string | null } | void>): Promise<boolean> => {
-    setBusy(key);
+    if (busyRef.current.has(key)) return false;
+    markBusy(key, true);
     setError(key, null);
     let ok = false;
     try {
@@ -149,8 +186,9 @@ export function ConnectionsList({ addSignal = 0 }: {
     } catch (e) {
       setError(key, errorMessage(e, tr('ui.connections.connectionsList.somethingWentWrongPleaseTry')));
     } finally {
-      setBusy(null);
+      // Stay busy until the list shows the result, so the old button can't be clicked again.
       await load();
+      markBusy(key, false);
     }
     return ok;
   };
@@ -198,13 +236,23 @@ export function ConnectionsList({ addSignal = 0 }: {
   // A new sign-in can grant (or lose) tools: the list from before is out of date.
   const connect = async (app: CatalogApp) => {
     const key = `app:${app.id}`;
-    const ok = await run(key, () => signInWithBrowser(() => startAppSignIn(app.id)));
-    toolsChanged(key, ok ? app.connection?.server_id : null);
+    setSigningIn(key);
+    try {
+      const ok = await run(key, () => signInWithBrowser(() => startAppSignIn(app.id)));
+      toolsChanged(key, ok ? app.connection?.server_id : null);
+    } finally {
+      setSigningIn((cur) => (cur === key ? null : cur));
+    }
   };
   const signIn = async (conn: AppConnection) => {
     const key = `srv:${conn.server_id}`;
-    const ok = await run(key, () => signInWithBrowser(() => startServerSignIn(conn.server_id)));
-    toolsChanged(key, ok ? conn.server_id : null);
+    setSigningIn(key);
+    try {
+      const ok = await run(key, () => signInWithBrowser(() => startServerSignIn(conn.server_id)));
+      toolsChanged(key, ok ? conn.server_id : null);
+    } finally {
+      setSigningIn((cur) => (cur === key ? null : cur));
+    }
   };
 
   const saveToken = (app: CatalogApp) => (e: FormEvent) => {
@@ -303,7 +351,7 @@ export function ConnectionsList({ addSignal = 0 }: {
 
   const removeButtons = (key: string, what: 'disconnect' | 'remove', onRemove: () => void) => removing === key ? (
     <>
-      <button type="button" disabled={busy === key} onClick={onRemove}
+      <button type="button" disabled={busy.has(key)} onClick={onRemove}
         className={cn(buttonClass, 'border-danger/40 text-danger-ink')}>{what === 'remove' ? tr('ui.connections.connectionsList.yesRemove') : tr('ui.connections.connectionsList.yesDisconnect')}</button>
       <button type="button" onClick={() => setRemoving(null)} className={quietButtonClass}>{tr('ui.connections.connectionsList.trUiConnectionsConnectionslistKeepit')}</button>
     </>
@@ -315,8 +363,8 @@ export function ConnectionsList({ addSignal = 0 }: {
 
   const row = (item: Mine) => {
     const expanded = open === item.key;
-    const working = busy === item.key;
-    const stale = needsAttention(item);
+    const working = busy.has(item.key);
+    const stale = item.kind !== 'server' && item.conn.status === 'needs_reauth';
     const counted = tools[item.key];
     const count = counted && counted !== 'loading' && counted.connected ? counted.tools.length : null;
     let sub: ReactNode;
@@ -340,32 +388,76 @@ export function ConnectionsList({ addSignal = 0 }: {
       );
     } else {
       const c = item.conn;
+      const disabled = c.enabled === false;
+      const canEdit = item.kind === 'custom' ? item.server?.can_edit !== false : true;
       if (item.kind === 'custom') tag = 'remote';
       subMono = item.kind === 'custom' && !(c.status !== 'signed_out' && c.account);
       sub = c.status !== 'signed_out' && c.account ? tr('ui.connections.connectionsList.signedInAsAccount', { account: c.account }) : item.kind === 'app' ? item.app.description : c.url;
-      pill = stale ? <StatusPill tone="warn">{tr('ui.connections.connectionsList.needsReconnect')}</StatusPill>
-        : c.status === 'signed_out' ? <StatusPill tone="off">{tr('ui.connections.connectionsList.signedOut')}</StatusPill>
-        : <StatusPill tone="ok">{tr('ui.connections.connectionsList.connected')}</StatusPill>;
-      dot = stale ? 'warn' : c.status === 'connected' ? 'ok' : null;
-      if (stale || c.status === 'signed_out') {
-        const can = item.kind === 'custom' || item.app.available;
-        control = can ? (
-          <button type="button" disabled={working} className={stale ? primaryButtonClass : buttonClass}
-            onClick={() => void (item.kind === 'app' ? connect(item.app) : signIn(c))}>
-            {working ? tr('ui.connections.connectionsList.waitingForSignIn') : stale ? tr('ui.connections.connectionsList.reconnect') : tr('ui.connections.connectionsList.signIn')}
-          </button>
-        ) : item.kind === 'app' && item.app.token_help ? (
-          // No browser sign-in on this server: a new token is the way back in.
-          <button type="button" className={stale ? primaryButtonClass : buttonClass}
-            onClick={() => { setOpen(item.key); setTokenFor(item.app.id); setToken(''); }}>
-            {tr('ui.connections.connectionsList.useAToken')}
+      if (disabled) {
+        pill = <StatusPill tone="off">{tr('ui.connections.connectionsList.off')}</StatusPill>;
+        dot = null;
+        control = canEdit ? (
+          <button type="button" disabled={working} className={buttonClass}
+            aria-label={`${tr('ui.connections.connectionsList.enable')} ${item.name}`}
+            onClick={() => void run(item.key, async () => { await updateMcpServer(c.server_id, { enabled: true }); }).then((ok) => {
+              if (ok) toolsChanged(item.key, c.status === 'connected' ? c.server_id : null);
+            })}>
+            {tr('ui.connections.connectionsList.enable')}
           </button>
         ) : null;
+      } else {
+        pill = stale ? <StatusPill tone="warn">{tr('ui.connections.connectionsList.needsReconnect')}</StatusPill>
+          : c.status === 'signed_out' ? <StatusPill tone="off">{tr('ui.connections.connectionsList.signedOut')}</StatusPill>
+          : <StatusPill tone="ok">{tr('ui.connections.connectionsList.connected')}</StatusPill>;
+        dot = stale ? 'warn' : c.status === 'connected' ? 'ok' : null;
+        if (stale || c.status === 'signed_out') {
+          const can = item.kind === 'custom' || item.app.available;
+          const primary = can ? (
+            <button type="button" disabled={working} className={stale ? primaryButtonClass : buttonClass}
+              aria-label={`${stale ? tr('ui.connections.connectionsList.reconnect') : tr('ui.connections.connectionsList.signIn')} ${item.name}`}
+              onClick={() => void (item.kind === 'app' ? connect(item.app) : signIn(c))}>
+              {signingIn === item.key ? tr('ui.connections.connectionsList.waitingForSignIn') : stale ? tr('ui.connections.connectionsList.reconnect') : tr('ui.connections.connectionsList.signIn')}
+            </button>
+          ) : item.kind === 'app' && item.app.token_help ? (
+            // No browser sign-in on this server: a new token is the way back in.
+            <button type="button" className={stale ? primaryButtonClass : buttonClass}
+              onClick={() => { setOpen(item.key); setTokenFor(item.app.id); setToken(''); }}>
+              {tr('ui.connections.connectionsList.useAToken')}
+            </button>
+          ) : null;
+          const disableBtn = stale && canEdit ? (
+            <button type="button" disabled={working} className={buttonClass}
+              aria-label={`${tr('ui.connections.connectionsList.disable')} ${item.name}`}
+              onClick={() => void run(item.key, async () => { await updateMcpServer(c.server_id, { enabled: false }); }).then((ok) => {
+                if (ok) toolsChanged(item.key, null);
+              })}>
+              {tr('ui.connections.connectionsList.disable')}
+            </button>
+          ) : null;
+          if (primary && disableBtn) {
+            control = (
+              <div className="flex flex-none items-center gap-2">
+                {primary}
+                {disableBtn}
+              </div>
+            );
+          } else {
+            control = primary || disableBtn;
+          }
+        }
       }
     }
 
+    const itemServerId = item.kind === 'server' ? (item.server.id ?? item.server.ref) : item.conn.server_id;
+    const highlighted = Boolean(focusServer && itemServerId === focusServer);
+
     return (
-      <div key={item.key} className={cn(expanded && 'bg-panel-2/40')}>
+      <div
+        key={item.key}
+        ref={highlighted ? focusedRowRef : undefined}
+        data-highlighted={highlighted ? 'true' : undefined}
+        className={cn(expanded && 'bg-panel-2/40', highlighted && 'bg-accent/10 ring-1 ring-inset ring-accent/40')}
+      >
         <div className="flex items-center gap-3 px-3.5 py-2.5">
           <span className="relative flex-none">
             <AppTile id={item.kind === 'app' ? item.app.id : ''} name={item.name} />
@@ -415,7 +507,7 @@ export function ConnectionsList({ addSignal = 0 }: {
                   </label>
                   {pending && (
                     <button type="button" disabled={working} onClick={() => void connect(item.app)} className={buttonClass}>
-                      {working ? tr('ui.connections.connectionsList.waitingForSignIn') : tr('ui.connections.connectionsList.reconnectToAllow')}
+                      {signingIn === item.key ? tr('ui.connections.connectionsList.waitingForSignIn') : tr('ui.connections.connectionsList.reconnectToAllow')}
                     </button>
                   )}
                 </div>
@@ -427,7 +519,7 @@ export function ConnectionsList({ addSignal = 0 }: {
             {item.kind === 'app' && checks[item.key] && <CheckList result={checks[item.key]} label={tr('ui.connections.connectionsList.nameTest', { name: item.name })} />}
             <div className="flex flex-wrap items-center gap-2">
               {item.kind === 'app' && !stale && (
-                <button type="button" disabled={working} aria-label={tr('ui.connections.connectionsList.testName', { name: item.name })} className={cn(buttonClass, 'gap-1.5')}
+                <button type="button" disabled={working || !item.conn.enabled} aria-label={tr('ui.connections.connectionsList.testName', { name: item.name })} className={cn(buttonClass, 'gap-1.5')}
                   onClick={() => void run(item.key, async () => { const r = await testApp(item.app.id); setChecks((c) => ({ ...c, [item.key]: r })); })}>
                   <Play size={12} aria-hidden />{tr('ui.connections.connectionsList.test')}
                 </button>
@@ -512,7 +604,7 @@ export function ConnectionsList({ addSignal = 0 }: {
           <Group>
             {more.map((app) => {
               const key = `app:${app.id}`;
-              const working = busy === key;
+              const working = busy.has(key);
               return (
                 <div key={app.id} className="px-3.5 py-2.5">
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-2">

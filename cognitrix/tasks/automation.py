@@ -604,7 +604,7 @@ async def create_notification(
 
     webpush.send_soon(
         str(user_id), row.title, row.message,
-        url=link if link and link.startswith('/') else '/inbox', tag=f'note-{row.id}')
+        url=link if link and link.startswith('/') else '/inbox', tag=f'note-{row.id}', event='agent_alert')
     return row
 
 

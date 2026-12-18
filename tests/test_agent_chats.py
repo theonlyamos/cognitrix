@@ -12,11 +12,21 @@ async def db(tmp_path):
     from odbms import DBMS
 
     from cognitrix.config import _ensure_schema
+    from cognitrix.sessions import agent_chats, resume
 
     db_file = str(tmp_path / 'agent_chats.db')
     await DBMS.initialize_async('sqlite', database=db_file)
     await _ensure_schema()
     yield
+    loop = asyncio.get_running_loop()
+    pending_resume = [t for t in list(resume._TASKS) if t.get_loop() is loop]
+    if pending_resume:
+        await asyncio.gather(*pending_resume, return_exceptions=True)
+    for tasks in (agent_chats._TASKS, resume._TASKS):
+        for t in list(tasks):
+            if t.get_loop() is not loop or t.done():
+                tasks.discard(t)
+    resume._TRACKED.clear()
     set_execution_context(ToolExecutionContext())
 
 
@@ -67,10 +77,13 @@ async def _call(tool, **params):
 
 
 async def _settle():
-    from cognitrix.sessions import agent_chats
+    from cognitrix.sessions import agent_chats, resume
 
+    loop = asyncio.get_running_loop()
     for _ in range(200):
-        if not agent_chats._TASKS:
+        pending_agent = [t for t in list(agent_chats._TASKS) if t.get_loop() is loop]
+        pending_resume = [t for t in list(resume._TASKS) if t.get_loop() is loop]
+        if not pending_agent and not pending_resume:
             return
         await asyncio.sleep(0.01)
     raise AssertionError('background chats did not finish')
@@ -473,3 +486,149 @@ async def test_report_limit_holds_while_the_parent_is_busy(db, world, monkeypatc
         assert [a.title for a in await unread_notifications('u1')] == ['Helper replied to Boss']
     finally:
         run.finish({'type': 'turn_complete', 'content': '', 'session_id': str(parent.id)})
+
+
+@pytest.mark.parametrize('kind', ['', 'agent'])
+async def test_follow_up_keeps_recovery_only_for_tracked_turns(db, world, monkeypatch, kind):
+    # A restricted hand-off runs with recovery off; the turn its late
+    # messages start must not switch recovery on (restart would drop the limits).
+    from cognitrix.sessions import agent_chats, resume
+    from cognitrix.sessions import runs as chat_runs
+    from cognitrix.sessions.base import Session
+
+    child = await agent_chats.create_chat('u1', HELPER, {'agent_id': BOSS.id, 'session_id': 'p1'})
+    calls = []
+
+    async def record(self, message, agent, **kwargs):
+        calls.append(message)
+        if len(calls) == 1:
+            chat_runs.current_run.get().steer('late note')
+
+    kinds = []
+    real = agent_chats.run_in_background
+
+    def spy(*args, **kwargs):
+        kinds.append(kwargs.get('recovery_kind', ''))
+        return real(*args, **kwargs)
+
+    async def done(_status, _reply):
+        return None
+
+    monkeypatch.setattr(Session, '__call__', record)
+    monkeypatch.setattr(agent_chats, 'run_in_background', spy)
+    agent_chats.run_in_background('u1', HELPER, child, 'first', on_done=done, recovery_kind=kind)
+    await _settle()
+    assert len(calls) == 2
+    assert kinds == [kind, kind]
+    assert not resume._TRACKED
+
+
+async def test_follow_up_of_a_resumed_turn_keeps_its_recovery_kind(db, world, monkeypatch):
+    # Restart recovery tracks the run after starting it, without deferral, so
+    # finishing the turn drops it from _TRACKED before the follow-up starts.
+    from cognitrix.sessions import agent_chats, resume
+    from cognitrix.sessions import runs as chat_runs
+    from cognitrix.sessions.base import Session
+
+    child = await agent_chats.create_chat('u1', HELPER, {'agent_id': BOSS.id, 'session_id': 'p1'})
+    calls = []
+
+    async def record(self, message, agent, **kwargs):
+        calls.append(message)
+        if len(calls) == 1:
+            chat_runs.current_run.get().steer('late note')
+
+    kinds = []
+    real = agent_chats.run_in_background
+
+    def spy(*args, **kwargs):
+        kinds.append(kwargs.get('recovery_kind', ''))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(Session, '__call__', record)
+    monkeypatch.setattr(agent_chats, 'run_in_background', spy)
+    run = agent_chats.run_in_background('u1', HELPER, child, 'first')
+    resume.track(run, 'agent', prompt='first')
+    await _settle()
+    assert len(calls) == 2
+    assert kinds == ['', 'agent']
+
+
+@pytest.mark.parametrize('failure', ['follow_up_launch', 'pending_messages_update'])
+async def test_deferred_lease_closes_when_post_turn_step_raises(db, world, monkeypatch, failure):
+    from cognitrix.sessions import agent_chats, resume
+    from cognitrix.sessions import runs as chat_runs
+    from cognitrix.sessions.base import Session
+
+    child = await agent_chats.create_chat('u1', HELPER, {'agent_id': BOSS.id, 'session_id': 'p1'})
+
+    async def record(self, message, agent, **kwargs):
+        run = chat_runs.current_run.get()
+        if failure == 'pending_messages_update':
+            run.forwarded_from = 'remote-device'
+        run.steer('late note')
+
+    async def done(_status, _reply):
+        return None
+
+    monkeypatch.setattr(Session, '__call__', record)
+    if failure == 'pending_messages_update':
+        async def boom_update(*args, **kwargs):
+            raise RuntimeError('boom saving pending_messages')
+
+        monkeypatch.setattr(Session, 'update_one', classmethod(boom_update))
+
+    before = set(agent_chats._TASKS)
+    agent_chats.run_in_background(
+        'u1', HELPER, child, 'first', on_done=done,
+        attended=(failure == 'pending_messages_update'),
+        recovery_kind='agent',
+    )
+    turn_task = next(iter(agent_chats._TASKS - before))
+
+    if failure == 'follow_up_launch':
+        def boom_launch(*args, **kwargs):
+            raise RuntimeError('boom launching follow-up')
+
+        monkeypatch.setattr(agent_chats, 'run_in_background', boom_launch)
+
+    with pytest.raises(RuntimeError, match='boom'):
+        await turn_task
+    await _settle()
+
+    assert not resume._TRACKED
+    leases = await resume.ChatTurnLease.find({'session_id': str(child.id)})
+    assert len(leases) == 1
+    assert leases[0].status == 'ended'
+
+
+async def test_shutdown_skips_the_report_of_an_interrupted_tracked_turn(db, world, monkeypatch):
+    from cognitrix.sessions import agent_chats, resume
+    from cognitrix.sessions.base import Session
+
+    monkeypatch.setattr(resume, '_SHUTTING_DOWN', False)
+    child = await agent_chats.create_chat('u1', HELPER, {'agent_id': BOSS.id, 'session_id': 'p1'})
+
+    async def interrupted(self, message, agent, **kwargs):
+        for _ in range(100):
+            if await resume.ChatTurnLease.find({'session_id': str(self.id)}):
+                break
+            await asyncio.sleep(0.01)
+        resume.shutting_down()
+        raise RuntimeError('connection closed while the engine stopped')
+
+    monkeypatch.setattr(Session, '__call__', interrupted)
+    reports = []
+
+    async def done(status, reply):
+        reports.append(status)
+
+    agent_chats.run_in_background('u1', HELPER, child, 'first', on_done=done, recovery_kind='agent')
+    await _settle()
+
+    # No bogus 'error' report: the lease stays open for the next engine to pick up.
+    assert reports == []
+    leases = await resume.ChatTurnLease.find({'session_id': str(child.id)})
+    assert len(leases) == 1
+    assert leases[0].status == 'running'
+    assert leases[0].history_len == 0  # baseline taken before the turn added anything
