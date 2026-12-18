@@ -23,8 +23,10 @@ export interface TurnRun {
   live: boolean;
   /** When the turn started (the person's message), for the live clock. */
   startedAt?: string;
-  /** How long the whole turn took: the final reply's own time, else its last
-   *  timestamp minus its start. Undefined when there is no time at all. */
+  /** How long the whole turn took: from its earliest start (the person's
+   *  message, or a reply's end minus its own time) to its latest timestamp.
+   *  Several teammates may answer one message, one after another or at the
+   *  same time, each with its own time. Undefined when there is no time at all. */
   durationMs?: number;
   /** Ended in an error (its last assistant row failed). */
   failed: boolean;
@@ -57,7 +59,10 @@ export function turnRuns(messages: ChatMessage[], isUserTurn: (m: ChatMessage) =
     let lastAssistant = -1;
     let stopped = false;
     let runningTool: string | undefined;
-    let lastStamp = NaN;
+    // The turn's span: replies with a time and an end also say when they began.
+    let begin = Infinity;
+    let finish = -Infinity;
+    let longest: number | undefined;
     for (let i = start; i < range.end; i += 1) {
       const m = messages[i];
       if (m.role === 'tool' && m.tools?.length) {
@@ -72,16 +77,22 @@ export function turnRuns(messages: ChatMessage[], isUserTurn: (m: ChatMessage) =
         if (m.content.trim()) finalReplyIndex = i;
       }
       const stamp = time(m.timestamp);
-      if (Number.isFinite(stamp)) lastStamp = stamp;
+      if (Number.isFinite(stamp)) {
+        finish = Math.max(finish, stamp);
+      }
+      if (m.role === 'assistant' && m.durationMs !== undefined && m.durationMs > 0) {
+        longest = Math.max(longest ?? 0, m.durationMs);
+        if (Number.isFinite(stamp)) begin = Math.min(begin, stamp - m.durationMs);
+      }
     }
     if (!toolRowIds.length) return;
     const live = busy && turnIndex === ranges.length - 1;
     const startedAt = userIndex >= 0 ? messages[userIndex].timestamp : undefined;
-    let durationMs = finalReplyIndex >= 0 ? messages[finalReplyIndex].durationMs : undefined;
-    if (durationMs === undefined) {
-      const from = time(startedAt);
-      if (Number.isFinite(from) && Number.isFinite(lastStamp) && lastStamp > from) durationMs = lastStamp - from;
-    }
+    const from = time(startedAt);
+    if (Number.isFinite(from)) begin = Math.min(begin, from);
+    const span = Number.isFinite(begin) && Number.isFinite(finish) && finish > begin ? finish - begin : undefined;
+    // No reply ends on the clock: at least the longest reply's own time.
+    const durationMs = span !== undefined || longest !== undefined ? Math.max(span ?? 0, longest ?? 0) : undefined;
     runs.push({
       key: userIndex >= 0 ? messages[userIndex].id : messages[start]?.id ?? String(start),
       start,

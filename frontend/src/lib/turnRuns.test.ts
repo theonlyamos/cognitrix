@@ -45,6 +45,28 @@ describe('turnRuns', () => {
     expect(hasRunHeader(run)).toBe(false);
   });
 
+  it('times a team turn from its first start to its last reply, one after another or at once', () => {
+    const asked: ChatMessage = { id: 'u', role: 'user', content: '@all check it', timestamp: '2026-12-18T10:00:00Z' };
+    // Teammates in turn: 60s then 10s, each reply with its own time.
+    const inTurn: ChatMessage[] = [
+      asked, tool('t1', 'read_file'),
+      { id: 'a1', role: 'assistant', content: 'Ada: done.', durationMs: 60_000, timestamp: '2026-12-18T10:01:00Z' },
+      tool('t2', 'list_files'),
+      { id: 'a2', role: 'assistant', content: 'Ben: done.', durationMs: 10_000, timestamp: '2026-12-18T10:01:10Z' },
+    ];
+    expect(turnRuns(inTurn, isUserTurn, false)[0].durationMs).toBe(70_000);
+    // Without the person's own time, the first reply's start is the turn's.
+    const unstamped = inTurn.map((m) => (m.id === 'u' ? { ...m, timestamp: undefined } : m));
+    expect(turnRuns(unstamped, isUserTurn, false)[0].durationMs).toBe(70_000);
+    // At the same time: 40s and 30s answers both done 40s in.
+    const together: ChatMessage[] = [
+      asked, tool('t1', 'read_file'),
+      { id: 'a1', role: 'assistant', content: 'Ada: done.', durationMs: 40_000, timestamp: '2026-12-18T10:00:40Z' },
+      { id: 'a2', role: 'assistant', content: 'Ben: done.', durationMs: 30_000, timestamp: '2026-12-18T10:00:40Z' },
+    ];
+    expect(turnRuns(together, isUserTurn, false)[0].durationMs).toBe(40_000);
+  });
+
   it('marks failed and stopped turns', () => {
     const failed = chat.map((m) => (m.id === 'a3' ? { ...m, failed: true } : m));
     expect(turnRuns(failed, isUserTurn, false)[0].failed).toBe(true);
