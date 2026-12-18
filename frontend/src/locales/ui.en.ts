@@ -6194,6 +6194,8 @@ const uiEn = {
   "ui.taskPage.preCheckTimeout": "Timeout (s)",
   "ui.taskPage.preCheckTimeoutRange": "Pre-check timeout must be a whole number from 1 to 120 seconds.",
   "ui.taskPage.readMySavedMemories": "Read my saved memories",
+  "ui.taskPage.recordRuns": "Record video of its runs",
+  "ui.taskPage.recordRunsHint": "Keeps a video of what agents do in your browser or on a computer during each run, for two weeks. Password and card fields are left out.",
   "ui.taskPage.removeStepValue": "Remove step {value}",
   "ui.taskPage.researchCompetitorPricing": "Research competitor pricing",
   "ui.taskPage.runAsASwarm": "Let it call in helpers",

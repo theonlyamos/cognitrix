@@ -3,10 +3,12 @@
 // src/recorder.js (background) and src/offscreen.js (the MediaRecorder).
 
 /** A field whose content shows on screen and must never be in a recording: a password
- *  box, or one the page marks as part of a payment card (autocomplete "cc-…", also as
- *  one of several tokens, as in "billing cc-number"). */
+ *  box (also once a show-password toggle made it plain text), a card field the page names
+ *  as one (`secret`, set by privateFields), or one the page marks as part of a payment card
+ *  (autocomplete "cc-…", also as one of several tokens, as in "billing cc-number"). */
 export function privateInput(field) {
   if (!field || typeof field !== 'object') return false;
+  if (field.secret === true) return true;
   if (String(field.type || '').toLowerCase() === 'password') return true;
   return String(field.autocomplete || '').toLowerCase().split(/\s+/).some((token) => token.startsWith('cc-'));
 }
@@ -31,18 +33,26 @@ export function shouldPause(check) {
 export function privateFields() {
   const out = [];
   const view = window;
-  const isPrivate = (el) => {
+  // Card fields named as such, for checkouts that turn autocomplete off.
+  const CARD = /card.?(num|no)|cc.?(num|no)|cvc|cvv|csc|security.?code|card.?exp|cc.?exp|exp(iry|iration)?.?(date|month|year|mm|yy)/i;
+  // Secret whatever its type now: a password box stays one after "show password".
+  const secret = (el) => {
     if (!el || el.tagName !== 'INPUT') return false;
-    const type = (el.getAttribute('type') || 'text').toLowerCase();
-    return type === 'password' || /cc-/i.test(el.getAttribute('autocomplete') || '');
+    if (el.__cgxSecret) return true;
+    if ((el.getAttribute('type') || '').toLowerCase() === 'password') {
+      el.__cgxSecret = true;
+      return true;
+    }
+    return CARD.test(`${el.getAttribute('name') || ''} ${el.getAttribute('id') || ''}`);
   };
+  const isPrivate = (el) => secret(el) || (!!el && el.tagName === 'INPUT' && /cc-/i.test(el.getAttribute('autocomplete') || ''));
   const holds = (node) => {
     if (!node || node.nodeType !== 1) return false;
     if (isPrivate(node)) return true;
     if (node.querySelector && node.querySelector('input')) {
       for (const el of node.querySelectorAll('input')) if (isPrivate(el)) return true;
     }
-    return !!(node.shadowRoot && holds(node.shadowRoot.firstElementChild));
+    return !!node.shadowRoot && [...(node.shadowRoot.children || [])].some(holds);
   };
   let watch = view.__cgxRecWatch;
   if (!watch || watch.doc !== document) {
@@ -50,7 +60,8 @@ export function privateFields() {
     watch = { doc: document, seen: true };
     view.__cgxRecWatch = watch;
     try {
-      new MutationObserver((changes) => {
+      watch.roots = new WeakSet();
+      watch.observer = new MutationObserver((changes) => {
         for (const change of changes) {
           if (change.type === 'attributes' ? isPrivate(change.target) || holds(change.target)
             : [...change.addedNodes].some(holds)) {
@@ -58,8 +69,10 @@ export function privateFields() {
             return;
           }
         }
-      }).observe(document, { subtree: true, childList: true, attributes: true,
-        attributeFilter: ['type', 'autocomplete', 'style', 'class', 'hidden', 'open'] });
+      });
+      watch.observe = (root) => watch.observer.observe(root, { subtree: true, childList: true, attributes: true,
+        attributeFilter: ['type', 'autocomplete', 'name', 'id', 'style', 'class', 'hidden', 'open'] });
+      watch.observe(document);
       document.addEventListener('focusin', (event) => {
         const target = event.composedPath ? event.composedPath()[0] : event.target;
         if (isPrivate(target)) watch.seen = true;
@@ -82,13 +95,18 @@ export function privateFields() {
   };
   const walk = (root) => {
     for (const el of root.querySelectorAll('*')) {
-      if (el.shadowRoot) walk(el.shadowRoot);
-      if (el.tagName !== 'INPUT') continue;
+      if (el.shadowRoot) {
+        // Changes inside a shadow root never reach the observer on the document.
+        if (watch.observe && !watch.roots.has(el.shadowRoot)) {
+          watch.roots.add(el.shadowRoot);
+          watch.observe(el.shadowRoot);
+        }
+        walk(el.shadowRoot);
+      }
+      if (!isPrivate(el)) continue;
       const type = (el.getAttribute('type') || 'text').toLowerCase();
       const autocomplete = el.getAttribute('autocomplete') || '';
-      if (type === 'password' || /cc-/i.test(autocomplete)) {
-        out.push({ type, autocomplete, focused: el === focused, visible: seen(el) });
-      }
+      out.push({ type, autocomplete, secret: secret(el), focused: el === focused, visible: seen(el) });
     }
   };
   walk(document);

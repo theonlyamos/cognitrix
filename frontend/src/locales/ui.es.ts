@@ -6195,6 +6195,8 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.taskPage.preCheckTimeout": "Límite (s)",
   "ui.taskPage.preCheckTimeoutRange": "El límite de tiempo de la comprobación previa debe ser un número entero entre 1 y 120 segundos.",
   "ui.taskPage.readMySavedMemories": "Leer mis recuerdos guardados",
+  "ui.taskPage.recordRuns": "Grabar vídeo de sus ejecuciones",
+  "ui.taskPage.recordRunsHint": "Guarda durante dos semanas un vídeo de lo que hacen los agentes en tu navegador o en un ordenador en cada ejecución. Los campos de contraseñas y tarjetas quedan fuera.",
   "ui.taskPage.removeStepValue": "Quitar el paso {value}",
   "ui.taskPage.researchCompetitorPricing": "Investigar los precios de la competencia",
   "ui.taskPage.runAsASwarm": "Permitir que llame a ayudantes",

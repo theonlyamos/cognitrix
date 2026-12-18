@@ -45,6 +45,9 @@ last piece and finishes the recording itself."""
 MAX_BYTES = 500 * 1024 * 1024
 """Most one recording may grow to; pieces past it are refused (413)."""
 MAX_CHUNK_BYTES = 16 * 1024 * 1024
+MAX_BYTES_PER_PERSON = 5 * 1024 * 1024 * 1024
+"""Most all of one person's kept recordings may take together; pieces past it
+are refused (413) until older ones are deleted or pruned."""
 SOURCES = ('browser', 'desktop', 'sandbox')
 SCREEN_SOURCES = ('desktop', 'sandbox')
 """Recorded by ffmpeg where the screen is and uploaded whole after it stops
@@ -161,6 +164,14 @@ async def _run_of(user_id: str, run_id: str) -> Any:
     return run if str(user_id) in owners else None
 
 
+async def _task_records(run: Any) -> bool:
+    """Is recording on for the run's task (its ``record`` switch)?"""
+    from cognitrix.tasks.base import Task
+
+    task = await Task.get(run.task_id)
+    return getattr(task, 'record', True) is not False
+
+
 async def _chat_of(user_id: str, chat_id: str) -> Any:
     from cognitrix.sessions.base import Session
 
@@ -174,7 +185,8 @@ async def should_record(user_id: str, run_id: str | None = None, chat_id: str | 
     if not user_id:
         return False
     if run_id:
-        return await _run_of(user_id, run_id) is not None
+        run = await _run_of(user_id, run_id)
+        return run is not None and await _task_records(run)
     if chat_id:
         session = await _chat_of(user_id, chat_id)
         return bool(session is not None and getattr(session, 'record', False))
@@ -204,6 +216,8 @@ async def start(user_id: str, *, source: str, run_id: str | None = None, chat_id
         run = await _run_of(user_id, run_id)
         if run is None:
             raise Refused(404, 'Run not found.')
+        if not await _task_records(run):
+            raise Refused(409, 'Recording is off for this task.')
         task_id = str(run.task_id)
     else:
         session = await _chat_of(user_id, chat_id or '')
@@ -246,6 +260,10 @@ async def append(rec: Recording, n: int, data: bytes) -> Recording:
         raise Refused(400, 'Empty piece.')
     if len(data) > MAX_CHUNK_BYTES or rec.size + len(data) > MAX_BYTES:
         raise Refused(413, 'This recording is full.')
+    # ponytail: sums the person's rows on each piece; keep a running total if that gets slow.
+    used = sum(int(r.size or 0) for r in await Recording.find({'user_id': rec.user_id}) or [])
+    if used + len(data) > MAX_BYTES_PER_PERSON:
+        raise Refused(413, 'Your recordings are using all the space they may; delete some to record more.')
     mime = rec.mime or _mime(data)
     if not mime:
         raise Refused(415, 'Send WebM or MP4 video.')

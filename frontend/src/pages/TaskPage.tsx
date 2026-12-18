@@ -33,6 +33,7 @@ interface TaskData {
   pre_check_timeout?: number | null;
   swarm?: boolean;
   read_memory?: boolean;
+  record?: boolean;
   computer?: string | null;
   done_when?: string | null;
 }
@@ -104,6 +105,7 @@ export default function TaskPage() {
   const [teamId, setTeamId] = useState('');
   const [swarm, setSwarm] = useState(false);
   const [readMemory, setReadMemory] = useState(false);
+  const [record, setRecord] = useState(true);
   const [computer, setComputer] = useState('');
   const [pcs, setPcs] = useState<PairedDevice[]>([]);
   // Linked browsers that let agents work in tabs: a task can be given one, to use the person's own sign-ins.
@@ -148,6 +150,7 @@ export default function TaskPage() {
     setComputer(existing.computer || '');
     setSwarm(!!existing.swarm);
     setReadMemory(!!existing.read_memory);
+    setRecord(existing.record !== false);
     setCronZone(existing.schedule_tz ?? null);
     setPreCheckCommand(existing.pre_check_command || '');
     setPreCheckTimeout(existing.pre_check_timeout != null ? String(existing.pre_check_timeout) : '');
@@ -267,6 +270,7 @@ export default function TaskPage() {
         autostart: !editing && when === 'now',
         swarm,
         read_memory: readMemory,
+        record,
         done_when: doneWhen.trim() || null,
         computer: computer || null,
         // A new task made from a project's Tasks tab belongs to that project.
@@ -536,6 +540,14 @@ export default function TaskPage() {
         <span className="text-sm">
           {tr('ui.taskPage.readMySavedMemories')}
           <span className="block text-[12px] text-fg-dim">{tr('ui.taskPage.runsSeeWhatYourAgents')}</span>
+        </span>
+      </label>
+
+      <label className="flex min-h-11 cursor-pointer items-start gap-2.5 md:min-h-0">
+        <input type="checkbox" checked={record} onChange={(e) => setRecord(e.target.checked)} className="mt-1 accent-[var(--accent)]" />
+        <span className="text-sm">
+          {tr('ui.taskPage.recordRuns')}
+          <span className="block text-[12px] text-fg-dim">{tr('ui.taskPage.recordRunsHint')}</span>
         </span>
       </label>
       </>)}

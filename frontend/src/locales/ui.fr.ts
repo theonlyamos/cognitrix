@@ -6195,6 +6195,8 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.taskPage.preCheckTimeout": "Délai (s)",
   "ui.taskPage.preCheckTimeoutRange": "Le délai de pré-vérification doit être un nombre entier compris entre 1 et 120 secondes.",
   "ui.taskPage.readMySavedMemories": "Lire mes souvenirs enregistrés",
+  "ui.taskPage.recordRuns": "Enregistrer une vidéo de ses exécutions",
+  "ui.taskPage.recordRunsHint": "Conserve pendant deux semaines une vidéo de ce que font les agents dans votre navigateur ou sur un ordinateur à chaque exécution. Les champs de mots de passe et de cartes en sont exclus.",
   "ui.taskPage.removeStepValue": "Supprimer l'étape {value}",
   "ui.taskPage.researchCompetitorPricing": "Étudier les tarifs de la concurrence",
   "ui.taskPage.runAsASwarm": "Autoriser le recours à des assistants",

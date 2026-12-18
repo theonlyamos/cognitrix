@@ -49,6 +49,7 @@ HARD_MAX_S = 3600  # ffmpeg's own limit, so it ends even if nobody stops it
 WATCH_S = 3.0  # how often a recorder checks recording is still on
 RECHECK_S = 10.0  # a turn not recorded asks again after this long
 READ_TRIES = 3
+APPEND_TRIES = 3  # a piece is resent this often before the video is saved as incomplete
 UPLOAD_WAIT_S = 900.0  # how long a worker waits for a run's video to upload before it goes idle
 _DONE_KEPT = 2000
 
@@ -295,15 +296,28 @@ class _Recording:
             offset += len(piece)
             buffer += piece
             while len(buffer) >= UPLOAD_CHUNK:
-                self.rec = await _call(server.append, self.rec, n, buffer[:UPLOAD_CHUNK]) or self.rec
+                self.rec = await self._append(server, n, buffer[:UPLOAD_CHUNK])
                 buffer, n = buffer[UPLOAD_CHUNK:], n + 1
         if buffer:
-            self.rec = await _call(server.append, self.rec, n, buffer) or self.rec
+            self.rec = await self._append(server, n, buffer)
         self._finished = True  # tried once, whatever it answers
         complete = offset >= size
         if not complete:
             logger.warning('Screen video for %s: read %s of %s bytes', self.key, offset, size)
         await _call(server.finish, self.rec, duration_s=duration_s if complete else None, complete=complete)
+
+    async def _append(self, server: Any, n: int, data: bytes) -> Any:
+        """Send one piece, again after a passing failure (a resent piece is not
+        written twice). A refusal (full, finished) is final."""
+        for attempt in range(APPEND_TRIES):
+            try:
+                return await _call(server.append, self.rec, n, data) or self.rec
+            except Exception as exc:
+                status = getattr(exc, 'status', None)
+                if attempt == APPEND_TRIES - 1 or (isinstance(status, int) and 400 <= status < 500):
+                    raise
+                await asyncio.sleep(1.0 * (attempt + 1))
+        return self.rec
 
     @staticmethod
     async def _quietly(fn: Any) -> None:

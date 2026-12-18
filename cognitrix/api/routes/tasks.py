@@ -737,6 +737,8 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
         _check_home_assignment(task, task.home_device, ctx)
     elif stored:
         task.home_device = stored.home_device
+    if stored is not None and 'record' not in task.model_fields_set:
+        task.record = stored.record  # an edit that doesn't mention it keeps the person's choice
     await _check_task_references(ctx, task)
     if task.computer:
         # Only one of the owner's own paired PCs, or one of their linked browsers that lets agents

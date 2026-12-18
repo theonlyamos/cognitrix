@@ -2003,9 +2003,12 @@ async def run(
         except Exception:
             logger.debug("Could not finish the run's recordings", exc_info=True)
         recordings.run_emitters.pop(run_rec.id, None)
-        if lease_entered:
-            await lease_controller.__aexit__(*sys.exc_info())
-        await deliver_completion_notification(run_rec.id)
-        # Its screen videos are uploaded before this returns: a task worker
-        # runs its event loop only while a job runs (bounded, cancellable).
-        await run_video.wait_saved(video_saving)
+        try:
+            if lease_entered:
+                await lease_controller.__aexit__(*sys.exc_info())
+            await deliver_completion_notification(run_rec.id)
+        finally:
+            # Its screen videos are uploaded before this returns, even when the
+            # steps above fail: a task worker runs its event loop only while a
+            # job runs (bounded, cancellable).
+            await run_video.wait_saved(video_saving)
