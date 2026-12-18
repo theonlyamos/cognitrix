@@ -1,0 +1,28 @@
+name: PR base branch
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+
+permissions: {}
+
+jobs:
+  base-branch:
+    name: Base branch is main
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require main as base unless labelled stacked
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          IS_STACKED: ${{ contains(github.event.pull_request.labels.*.name, 'stacked') }}
+        run: |
+          if [ "$BASE_REF" = "main" ]; then
+            echo "Base branch is main."
+            exit 0
+          fi
+          if [ "$IS_STACKED" = "true" ]; then
+            echo "Base branch is '$BASE_REF', allowed because the PR has the 'stacked' label."
+            exit 0
+          fi
+          echo "::error title=PR base is not main::This PR targets '$BASE_REF' instead of 'main'. Change the base branch to main, or add the 'stacked' label if it is intentionally based on another feature branch (then retarget it to main before merging the parent)."
+          exit 1
