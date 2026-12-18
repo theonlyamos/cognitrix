@@ -1,6 +1,8 @@
-import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChatHorizon } from '@/components/ThemeArtwork';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
+import { RunHeader, useRunFolds } from '@/components/RunHeader';
+import { headerRows, runOfToolRow, turnRuns } from '@/lib/turnRuns';
 import { answerWords } from '@/components/ThinkingBlock';
 import { chillStatus, turnThought } from '@/lib/turnThought';
 import { QuoteChips, SelectionReply } from '@/components/SelectionReply';
@@ -3020,6 +3022,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     }
     return hidden;
   }, [messages]);
+  // Turns the agent worked through with tools: a run header above each,
+  // folding its tool steps once it is done.
+  const runs = useMemo(() => turnRuns(messages, isUserTurn, busy), [messages, busy]);
+  const runHeaders = useMemo(() => headerRows(runs, shownFrom), [runs, shownFrom]);
+  const runOfTool = useMemo(() => runOfToolRow(runs), [runs]);
+  const runFolds = useRunFolds();
   let lastReplyIndex = -1;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     if (messages[i].role === 'assistant' && messages[i].content.trim()) {
@@ -4390,9 +4398,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   </button>
                 </div>
               )}
-              {(shownFrom > 0 ? messages.slice(shownFrom) : messages).map((message, offset) => { const index = shownFrom + offset; return (
+              {(shownFrom > 0 ? messages.slice(shownFrom) : messages).map((message, offset) => { const index = shownFrom + offset; const run = runHeaders.get(index); return (
+                <Fragment key={message.id}>
+                {run && <RunHeader run={run} folded={runFolds.folded(run)} onToggle={runFolds.toggle} />}
                 <ChatMessageRow
-                  key={message.id}
                   message={message}
                   isLast={index === messages.length - 1}
                   streaming={streaming && index === messages.length - 1 && message.role === 'assistant'}
@@ -4406,7 +4415,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   supersededCards={supersededCards.get(message.id)}
                   canOpenFile={canOpenChangedFile}
                   onOpenFile={openChangedFile}
+                  foldSteps={message.role === 'tool' && runFolds.folded(runOfTool.get(message.id))}
                 />
+                </Fragment>
               ); })}
 
               {(waiting || (quiet && canGoQuiet)) && (

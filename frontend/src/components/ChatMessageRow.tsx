@@ -69,6 +69,10 @@ interface ChatMessageRowProps {
   canOpenFile?: (path: string) => boolean;
   /** Opens a changed file's diff in the Changes panel. */
   onOpenFile?: (path: string) => void;
+  /** A tool row in a finished turn whose run header is folded: the tool
+   *  chips go, but anything the person sees or acts on (cards, answered
+   *  questions, notices, previews) stays. */
+  foldSteps?: boolean;
 }
 
 /** The person's words, with any quoted reply text shown as a quote above them. */
@@ -153,12 +157,13 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   supersededCards,
   canOpenFile,
   onOpenFile,
+  foldSteps = false,
 }: ChatMessageRowProps) {
   if (message.role === 'tool') {
     if (!message.tools?.length) return null;
     return (
-      <div className="mx-auto w-full max-w-3xl px-4 py-1.5 sm:px-6">
-        <span className="sr-only">{tr('ui.chatMessageRow.toolSteps')}</span>
+      <div className={cn('mx-auto w-full max-w-3xl px-4 sm:px-6', !foldSteps && 'py-1.5')} data-fold-steps={foldSteps ? '' : undefined}>
+        {!foldSteps && <span className="sr-only">{tr('ui.chatMessageRow.toolSteps')}</span>}
         <div className="flex min-w-0 flex-col items-start gap-1.5">
           {message.tools.map((tool, index) => {
             // An answered question stays in the chat as what was asked and chosen.
@@ -171,7 +176,9 @@ export const ChatMessageRow = memo(function ChatMessageRow({
               );
             }
             return (
-            <div key={tool.id || index} className="w-full max-w-2xl space-y-2">
+            // Folded: an empty step (only its chip) takes no room at all.
+            <div key={tool.id || index} className={cn('w-full max-w-2xl space-y-2', foldSteps && 'py-1.5 empty:hidden')}>
+              {!foldSteps && (
               <details className="group w-full">
               <summary className="relative inline-flex min-h-11 list-none cursor-pointer select-none items-center gap-1.5 rounded-full px-1 py-1 text-[12.5px] text-fg-dim transition-colors hover:text-fg sm:min-h-0 [&::-webkit-details-marker]:hidden">
                 {tool.status === 'running' ? (
@@ -209,6 +216,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
                 </div>
               </div>
               </details>
+              )}
               {tool.status !== 'running' && isRefusal(tool.result) && <RefusedNotice result={tool.result} />}
               {tool.status !== 'running' && signInNeeded(tool.result) && <SignInNeededNotice app={signInNeeded(tool.result)!} />}
               {tool.status === 'done' && <MemoryNotice toolName={tool.name} result={tool.result} />}

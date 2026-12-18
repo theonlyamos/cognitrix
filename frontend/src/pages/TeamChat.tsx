@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api, errorMessage } from '@/lib/api';
 import { useEventStream } from '@/hooks/useEventStream';
 import { useGroupedText } from '@/hooks/useGroupedText';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
+import { RunHeader, useRunFolds } from '@/components/RunHeader';
+import { headerRows, runOfToolRow, turnRuns } from '@/lib/turnRuns';
 import { QuestionCard, type QuestionAnswer, type QuestionRequest } from '@/components/QuestionCard';
 import { LoadingState, ErrorState } from '@/components/list-ui';
 import { ChatHorizon } from '@/components/ThemeArtwork';
@@ -61,6 +63,9 @@ let nextId = 0;
 const newId = () => `gc-${Date.now()}-${nextId++}`;
 
 const UPLOAD_NOTE = '[User uploaded files, readable with your file tools:]';
+
+/** A message that starts a turn: the person's own words (not a file note). */
+const isUserTurn = (m: ChatMessage) => m.role === 'user' && !m.steered && !!m.content.trim() && !m.content.startsWith(UPLOAD_NOTE);
 
 function toMessages(entries: BackendChatEntry[]): ChatMessage[] {
   // The note that tells agents where attached files are is shown to the
@@ -441,7 +446,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     baseRef.current = messages;
     // Keep a record of what was attached in the message on screen.
     const shown = files.length ? `${text}${text ? '\n' : ''}📎 ${files.map((a) => a.name).join(', ')}` : text;
-    setMessages([...messages, { id: newId(), role: 'user', content: shown }]);
+    setMessages([...messages, { id: newId(), role: 'user', content: shown, timestamp: new Date().toISOString() }]);
     setInput('');
     setAttachments([]);
     setMention(null);
@@ -516,6 +521,12 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
   }, []);
 
   const members = useMemo(() => info?.members ?? [], [info]);
+  // Turns the agents worked through with tools: a run header above each,
+  // folding its tool steps once it is done (as in Home).
+  const runs = useMemo(() => turnRuns(messages, isUserTurn, running), [messages, running]);
+  const runHeaders = useMemo(() => headerRows(runs), [runs]);
+  const runOfTool = useMemo(() => runOfToolRow(runs), [runs]);
+  const runFolds = useRunFolds();
   const options = useMemo(() => {
     if (!mention) return [];
     const all = members.length > 1 ? [...members, EVERYONE] : members;
@@ -802,14 +813,20 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
             </div>
           ) : (
             <div className="py-4">
-              {messages.map((message, index) => (
-                <ChatMessageRow
-                  key={message.id}
-                  message={message}
-                  isLast={index === messages.length - 1}
-                  streaming={running && index === messages.length - 1 && message.role === 'assistant'}
-                />
-              ))}
+              {messages.map((message, index) => {
+                const run = runHeaders.get(index);
+                return (
+                  <Fragment key={message.id}>
+                    {run && <RunHeader run={run} folded={runFolds.folded(run)} onToggle={runFolds.toggle} />}
+                    <ChatMessageRow
+                      message={message}
+                      isLast={index === messages.length - 1}
+                      streaming={running && index === messages.length - 1 && message.role === 'assistant'}
+                      foldSteps={message.role === 'tool' && runFolds.folded(runOfTool.get(message.id))}
+                    />
+                  </Fragment>
+                );
+              })}
               {running && (
                 <div role="status" className="mx-auto w-full max-w-3xl px-4 py-3 sm:px-6">
                   <div className="flex items-center gap-2.5 text-[13px] text-fg-dim">
