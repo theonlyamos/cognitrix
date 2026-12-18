@@ -95,6 +95,7 @@ _KNOWN_LOW = frozenset({
     # to that branch only, with a pull request the person reviews before merging
     'open_project_repo', 'push_project_repo',
     'switch_model',  # moves this chat to another model, as the chat box picker does
+    # record_screen: turning off is low; turning on always asks the person (below)
     'list_tailnet_devices',  # reads the tailnet's machine list (Run On Tailnet Device always asks, below)
     'run_mcp_tool',  # the MCP action itself is checked in the agent loop
     # always-on agents: notes and alerts go to the run's own owner
@@ -517,6 +518,17 @@ class DestructiveOpDetector:
                 RiskLevel.MEDIUM, ['folder_access'],
                 f"Wants to work in the folder '{params.get('path', '')}'",
             )
+        if name == 'record_screen':
+            if params.get('on', True) in (False, 'false', 0):
+                return RiskAssessment(RiskLevel.LOW, ['recording'], 'Turns recording off for this chat')
+            # Recording what the agent does, maybe a paired computer's whole
+            # screen, is the person's call every time (approval_gate.ALWAYS_ASK_CATEGORIES).
+            why = str(params.get('reason') or '').strip()[:200]
+            return RiskAssessment(
+                RiskLevel.MEDIUM, ['screen_record'],
+                'Records a video of what it does on a computer in this chat (your linked browser tabs, the '
+                "sandbox desktop, or the whole screen of a paired computer it works on, even if that computer's "
+                f'own Record the screen switch is off){": " + why if why else ""}')
         if name == 'request_access':
             # Giving an agent a tool or connected app it doesn't have is the
             # person's call, every time (approval_gate.ALWAYS_ASK_CATEGORIES).

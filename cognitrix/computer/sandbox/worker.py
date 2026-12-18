@@ -56,6 +56,7 @@ class Worker:
         self._local = threading.local()
         self._recorder = None
         self._last_recording: dict | None = None
+        self._video = None  # this desktop's screen video (cognitrix/computer/screen_video.py)
         driver.add_listener(self._on_event)
 
     def _on_event(self, event) -> None:
@@ -150,6 +151,31 @@ class Worker:
         last, self._last_recording = self._last_recording, None
         return last or {'steps': [], 'truncated': False}
 
+    # A run's video of this desktop (cognitrix/computer/run_video.py).
+    def _screen_video(self):
+        if self._video is None:
+            from cognitrix.computer.screen_video import ScreenVideo
+            self._video = ScreenVideo()
+        return self._video
+
+    def video_start(self, max_seconds: float = 0, token: str = '') -> dict:
+        from cognitrix.computer.screen_video import VideoUnavailable
+        try:
+            return self._screen_video().start(float(max_seconds or 0), token=str(token or ''))
+        except VideoUnavailable as exc:
+            raise Unsupported(str(exc)) from None
+
+    def video_stop(self, token: str | None = None) -> dict:
+        return self._screen_video().stop(token)
+
+    def video_read(self, offset: int = 0, length: int = 1 << 20, token: str | None = None) -> dict:
+        import base64
+        data = self._screen_video().read(int(offset), int(length), token)
+        return {'data': base64.b64encode(data).decode(), 'size': len(data)}
+
+    def video_discard(self, token: str | None = None) -> None:
+        self._screen_video().discard(token)
+
     # Code in a page of this desktop's own browser (see sandbox/pages.py).
     def _browser_window(self, window_id: int):
         info = self.driver.backend.window(int(window_id))
@@ -208,7 +234,8 @@ class Worker:
 
     METHODS = frozenset({'list_windows', 'window', 'open', 'look', 'act_on_element', 'set_text', 'click_point',
                          'type_text', 'press_key', 'scroll', 'stop_agent', 'hold', 'release', 'status',
-                         'record_start', 'record_status', 'record_stop', 'page_script', 'page_seal'})
+                         'record_start', 'record_status', 'record_stop', 'page_script', 'page_seal',
+                         'video_start', 'video_stop', 'video_read', 'video_discard'})
 
     def call(self, method: str, args: dict, actor: dict | None) -> dict:
         if method not in self.METHODS:

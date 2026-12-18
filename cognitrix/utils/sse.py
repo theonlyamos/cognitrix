@@ -861,6 +861,7 @@ class SSEManager:
                 history_len=len(getattr(session, 'chat', None) or []),
                 stop=self.stop_current_turn,
             )
+            run.live_emit = emit
             # Tells the person's browsers when the reply is ready. Not for an
             # incognito chat, nor for a task-mode turn (the task's own
             # completion push covers it).

@@ -43,6 +43,8 @@ class ChatIndex(Model):
     settled_at: str = ''
     """ISO UTC timestamp when the thread was settled (empty when active)."""
     incognito: bool = False
+    record: bool = False
+    """Recording of computer work is on for this chat (cognitrix/recordings)."""
     message_count: int = 0
     started: str = ''
     changed: str = ''
@@ -57,7 +59,7 @@ class ChatIndex(Model):
     def _text(cls, value):
         return '' if value is None else str(value)
 
-    @field_validator('pinned', 'archived', 'settled', 'incognito', mode='before')
+    @field_validator('pinned', 'archived', 'settled', 'incognito', 'record', mode='before')
     @classmethod
     def _flag(cls, value):
         return bool(value)
@@ -155,6 +157,7 @@ def _fields(
         'settled': bool(getattr(session, 'settled', False)),
         'settled_at': str(getattr(session, 'settled_at', None) or ''),
         'incognito': bool(getattr(session, 'incognito', False)),
+        'record': bool(getattr(session, 'record', False)),
         'message_count': count,
         'started': str(session.datetime or ''),
         'changed': changed.isoformat() if hasattr(changed, 'isoformat') else str(changed or ''),

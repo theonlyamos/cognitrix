@@ -25,6 +25,7 @@ import { ChatTokenStats, tokenSummary, useChatTokenUsage } from '@/components/Ch
 import { ChatHelpersList, helperSummary, useChatHelpers } from '@/components/ChatHelpers';
 import type { ChangeSource } from '@/lib/fileChanges';
 import { Counts, PathText, StatusBadge, WherePill } from '@/components/changes/DiffParts';
+import { Switch } from '@/components/connections/parts';
 
 export type SidebarSection = 'helpers' | 'swarm' | 'computer' | 'changes' | 'waiting' | 'artifacts' | 'apps' | 'files' | 'activity' | 'folders' | 'tokens' | 'about';
 
@@ -158,6 +159,8 @@ export interface ChatSidebarProps {
   /** Files this chat's agent changed, by where they live. */
   changes?: ChangeSource[];
   onOpenChanges?: (source?: string, path?: string) => void;
+  /** "Record this chat": record the screen (browser or sandbox desktop) while it runs. */
+  record?: { on: boolean; onChange: (on: boolean) => Promise<void> };
   about: {
     agentId: string;
     agentName: string;
@@ -495,7 +498,8 @@ export function ChatSidebar(props: ChatSidebarProps) {
 
         {props.sessionId && section('tokens', tokenSummary(tokenUsage), <ChatTokenStats usage={tokenUsage} />)}
 
-        {section('about', '', (
+        {section('about', props.record?.on ? tr('ui.recordings.recordingOn') : '', (
+          <>
           <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-[12.5px]">
             <dt className={term}>{tr('ui.chatSidebar.agent')}</dt>
             <dd className="min-w-0 truncate">
@@ -507,9 +511,39 @@ export function ChatSidebar(props: ChatSidebarProps) {
             {about.started && (<><dt className={term}>{tr('ui.chatSidebar.started')}</dt><dd className="min-w-0 truncate">{about.started}</dd></>)}
             {about.incognito && (<><dt className={term}>{tr('ui.chatSidebar.mode')}</dt><dd>{tr('ui.chatSidebar.incognito')}</dd></>)}
           </dl>
+          {props.record && <RecordSwitch {...props.record} />}
+          </>
         ))}
       </div>
     </section>
+  );
+}
+
+function RecordSwitch({ on, onChange }: { on: boolean; onChange: (on: boolean) => Promise<void> }) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const change = async (next: boolean) => {
+    setSaving(true);
+    setError('');
+    try {
+      await onChange(next);
+    } catch (e) {
+      setError(e instanceof Error && e.message ? e.message : tr('ui.recordings.couldNotChangeRecording'));
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <div className="mt-3 border-t border-line pt-3">
+      <div className="flex min-h-11 items-center gap-3 md:min-h-0">
+        <div className="min-w-0 flex-1">
+          <p className="text-[12.5px] font-medium">{tr('ui.recordings.recordThisChat')}</p>
+          <p className="text-[12px] leading-snug text-fg-dim">{tr('ui.recordings.recordThisChatHint')}</p>
+        </div>
+        <Switch label={tr('ui.recordings.recordThisChat')} checked={on} disabled={saving} onChange={(next) => void change(next)} />
+      </div>
+      {error && <p role="alert" className="mt-1.5 text-[12px] text-danger-ink">{error}</p>}
+    </div>
   );
 }
 

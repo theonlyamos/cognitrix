@@ -33,7 +33,7 @@ logger = logging.getLogger('cognitrix.devices')
 PREFIX = 'dev:'
 # What a group device can lend: no terminal, no tasks power (tasks have their
 # home device), no linked-browser powers.
-LENDABLE = ('files', 'commands', 'apps')
+LENDABLE = ('files', 'commands', 'apps', 'record')
 OFFER_TIMEOUT_S = 15.0
 CALL_SLACK_S = 30.0
 # An ask that got no answer (the other device was busy sending a long sync) is
@@ -94,9 +94,13 @@ def settings(svc: Any = None) -> dict[str, Any]:
     # A saved folder that is a protected place now (the list of them grew, or
     # the file was edited by hand) is not lent either.
     folders = [f for f in clean_folders(raw.get('folders')) if not _protected(Path(f['path']))]
+    from cognitrix.computer.paired import connector
+
     return {'folders': folders,
             'powers': [p for p in LENDABLE if p in set(raw.get('powers') or [])] if folders else [],
-            'paused': bool(raw.get('paused'))}
+            'paused': bool(raw.get('paused')),
+            # An agent's screen video is being made here right now (shown with a Stop).
+            'recording': connector.screen_recording()}
 
 
 def check_folders(folders: Any) -> list[dict[str, Any]]:
@@ -126,11 +130,17 @@ def check_folders(folders: Any) -> list[dict[str, Any]]:
     return out
 
 
-def save_settings(*, folders: Any = None, powers: Any = None, paused: Any = None, svc: Any = None) -> dict[str, Any]:
+def save_settings(*, folders: Any = None, powers: Any = None, paused: Any = None, stop_recording: bool = False,
+                  svc: Any = None) -> dict[str, Any]:
     """Change this device's offer. Folders must exist here and not be
-    protected places. Returns the new offer."""
+    protected places. Returns the new offer. A pause, the apps or record power
+    switched off, or ``stop_recording`` ends any screen video here at once and
+    deletes it."""
+    from cognitrix.computer.paired import connector
+
     svc = svc or _svc()
     current = settings(svc)
+    current.pop('recording', None)
     if folders is not None:
         current['folders'] = check_folders(folders)
     if powers is not None:
@@ -144,8 +154,10 @@ def save_settings(*, folders: Any = None, powers: Any = None, paused: Any = None
     data = _home(svc).settings()
     data['computer'] = current
     _home(svc).save_settings(data)
+    if stop_recording or current['paused'] or not {'apps', 'record'} <= set(current['powers']):
+        connector.stop_screen_video()
     _tell_peers(svc)
-    return current
+    return {**current, 'recording': connector.screen_recording()}
 
 
 def offer(svc: Any = None) -> dict[str, Any]:
@@ -246,6 +258,7 @@ async def _computer_call(peer: str, args: dict[str, Any], send) -> dict[str, Any
     message = args.get('message') if isinstance(args.get('message'), dict) else {}
     svc = _serving()
     cfg = _config(svc)
+    cfg['peer'] = peer
     if not cfg['folders'] or not await may_lend(svc):
         cfg['powers'] = []  # nothing is lent until a folder is shared, or by someone who may not lend
     return await connector.run_call(cfg, message)
@@ -386,8 +399,11 @@ def _apply(svc: Any, peer: str, lent: dict[str, Any]) -> None:
 
 
 def disconnected(peer: str) -> None:
+    from cognitrix.computer.paired import connector
     from cognitrix.computer.paired.hub import hub
 
+    # A screen video this device was making for that one stops here.
+    connector.link_lost(peer)
     _asking.pop(peer, None)
     conn = hub.get(PREFIX + peer)
     if conn is not None:

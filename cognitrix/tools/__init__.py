@@ -68,6 +68,7 @@ from cognitrix.tools.payments import cancel_payment, pay, request_payment
 from cognitrix.tools.tailnet import list_tailnet_devices, run_on_tailnet_device
 from cognitrix.tools.plan_limits import check_plan_limits
 from cognitrix.tools.switch_model import switch_model
+from cognitrix.tools.recording import record_screen
 from cognitrix.tools.paired import manage_paired_computers
 from cognitrix.tools.project_repos import open_project_repo, push_project_repo
 from cognitrix.tools.projects import (
@@ -163,7 +164,7 @@ __all__ = [
     'join_meeting', 'meeting_transcript', 'say_in_meeting', 'leave_meeting', 'upcoming_calls',
     'steer_meeting', 'search_meetings',
     'request_payment', 'pay', 'cancel_payment',
-    'list_tailnet_devices', 'run_on_tailnet_device', 'check_plan_limits', 'switch_model', 'manage_paired_computers',
+    'list_tailnet_devices', 'run_on_tailnet_device', 'check_plan_limits', 'switch_model', 'record_screen', 'manage_paired_computers',
     'open_project_repo', 'push_project_repo',
     'list_projects', 'get_project', 'create_project', 'update_project', 'delete_project',
     'start_project_chat', 'move_to_project',

@@ -9,5 +9,5 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const { version } = JSON.parse(readFileSync(join(root, 'manifest.json'), 'utf8'));
 const out = `cognitrix-extension-${version}.zip`;
 rmSync(join(root, out), { force: true });
-execFileSync('zip', ['-r', '-q', out, 'manifest.json', 'sidepanel.html', 'options.html', 'style.css', 'icons', 'src'], { cwd: root });
+execFileSync('zip', ['-r', '-q', out, 'manifest.json', 'sidepanel.html', 'options.html', 'offscreen.html', 'style.css', 'icons', 'src'], { cwd: root });
 console.log(out);

@@ -1620,6 +1620,9 @@ async def run(
         error_classifier=_run_error_code,
     )
     emitter = TaskRunEventEmitter(run_rec.id, claim=claim)
+    # Recordings of this run say on its stream when they start and stop (cognitrix/recordings).
+    from cognitrix import recordings
+    recordings.run_emitters[run_rec.id] = emitter
     lease_controller = LeaseController(claim, repository=repository)
     cancel_event = asyncio.Event()
     lease_errors: list[BaseException] = []
@@ -1981,6 +1984,9 @@ async def run(
 
     finally:
         cancel_event.set()
+        # The run's screen video, if it had one, stops and is saved (computer/run_video.py).
+        from cognitrix.computer import run_video
+        video_saving = run_video.end_run(run_rec.id)
         watchers = [
             watcher
             for watcher in (cancellation_watcher, lease_failure_watcher)
@@ -1990,6 +1996,19 @@ async def run(
             watcher.cancel()
         if watchers:
             await asyncio.gather(*watchers, return_exceptions=True)
-        if lease_entered:
-            await lease_controller.__aexit__(*sys.exc_info())
-        await deliver_completion_notification(run_rec.id)
+        try:
+            # A recorder that never said it finished: its recording ends with
+            # the run (before the lease goes, so the stream still takes the event).
+            await recordings.finish_open(run_id=run_rec.id)
+        except Exception:
+            logger.debug("Could not finish the run's recordings", exc_info=True)
+        recordings.run_emitters.pop(run_rec.id, None)
+        try:
+            if lease_entered:
+                await lease_controller.__aexit__(*sys.exc_info())
+            await deliver_completion_notification(run_rec.id)
+        finally:
+            # Its screen videos are uploaded before this returns, even when the
+            # steps above fail: a task worker runs its event loop only while a
+            # job runs (bounded, cancellable).
+            await run_video.wait_saved(video_saving)

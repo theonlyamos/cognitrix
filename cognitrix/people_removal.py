@@ -83,6 +83,7 @@ PRIVATE = (
     ('cognitrix.artifact_pages.models', 'ArtifactData', 'user_id'),
     ('cognitrix.hosted_apps.models', 'HostedAppGrant', 'user_id'),
     ('cognitrix.usage.caps', 'SpendingCap', 'user_id'),
+    ('cognitrix.recordings', 'Recording', 'user_id'),
     ('cognitrix.sessions.resume', 'ChatTurnLease', 'user_id'),
     # Test requests and their answers, and summaries of the people and
     # projects in the person's memories.
@@ -288,6 +289,13 @@ async def remove(user: Any, *, new_owner: str | None) -> dict[str, Any]:
         shots.remove_all(key)
     except Exception:
         logger.debug('Removing a person: could not delete their page pictures', exc_info=True)
+    try:
+        # Recordings of what agents did on a computer (files; their rows go with PRIVATE).
+        from cognitrix import recordings
+
+        await recordings.remove_all(key)
+    except Exception:
+        logger.debug('Removing a person: could not delete their recordings', exc_info=True)
     try:
         from cognitrix.usage import caps
 

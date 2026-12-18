@@ -31,12 +31,16 @@ PROTOCOL = 1
 FILES = 'files'
 COMMANDS = 'commands'
 APPS = 'apps'  # work in app windows on the PC's own screen, in the background
+# Record a video of the PC's whole screen while an agent works there in a
+# recorded run or chat (cognitrix/computer/run_video.py). Off unless the
+# person switches it on for this PC: the video shows everything on screen.
+RECORD = 'record'
 # A linked browser (the Cognitrix extension, cognitrix/browser) is a paired
 # device too. Its powers: the person may send pages they are looking at, and
 # (later) agents may act in tabs on sites the person allowed.
 PAGE = 'page'
 ACT = 'act'
-POWERS = (FILES, COMMANDS, APPS, PAGE, ACT)
+POWERS = (FILES, COMMANDS, APPS, RECORD, PAGE, ACT)
 BROWSER_POWERS = (PAGE, ACT)
 
 # PairedDevice.client: what kind of device it is.
@@ -50,6 +54,9 @@ APP_TOOLS = ('List Windows', 'Open App', 'Look At Window', 'Click Element', 'Set
 BROWSER_TOOLS = APP_TOOLS
 # Not a tool: the web's view of the PC's screen.
 SCREEN = '__screen__'
+# Not a tool: a video of the PC's screen while an agent works there
+# (cognitrix/computer/run_video.py). Needs the apps power, like SCREEN.
+SCREEN_VIDEO = '__screen_video__'
 # Not a tool either: the person's own Settings › Memory reading what the coding
 # agent CLIs on the PC keep about them (cognitrix/memory/harness_sources.py).
 # Needs the files power; reads only those fixed places, never other files.

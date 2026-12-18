@@ -22,6 +22,8 @@ const CHAT_EVENT_TYPES = new Set([
   // A reply step's thinking time and its saved form (sessions/base.py).
   'thinking_time',
   'reply_saved',
+  // A screen recording of this chat started or stopped (cognitrix/recordings).
+  'recording',
 ]);
 
 export interface SSEEvent {
