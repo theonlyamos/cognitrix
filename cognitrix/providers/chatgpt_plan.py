@@ -205,6 +205,24 @@ def session_key() -> str:
     return f"{session.get('subject') or ''}|{session.get('owner_id') or ''}|{session.get('client_id') or ''}"
 
 
+def plan_type() -> str:
+    """The connected account's ChatGPT plan ('pro', 'plus'...), '' when unknown.
+    Read from the sign-in's ID token, whose signature was checked at sign-in."""
+    session = _session()
+    token = (session or {}).get('id_token') or ''
+    if not token:
+        return ''
+    try:
+        import jwt
+
+        claims = jwt.decode(token, options={'verify_signature': False, 'verify_exp': False, 'verify_aud': False})
+    except Exception:  # noqa: BLE001 - an odd token only hides the plan name
+        return ''
+    auth = claims.get('https://api.openai.com/auth')
+    plan = (auth or {}).get('chatgpt_plan_type') if isinstance(auth, dict) else None
+    return str(plan or '').strip().lower()
+
+
 def status() -> dict[str, Any]:
     """What Settings shows. Never a token."""
     data = _read()
