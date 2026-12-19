@@ -259,6 +259,38 @@ async def test_reopen_for_new_message_survives_a_failed_write():
     assert chat.settled is False and chat.settled_at is None
 
 
+async def test_new_message_reopens_a_settled_team_chat(monkeypatch, tmp_path):
+    from cognitrix.api.routes import team_chat as team_routes
+    from cognitrix.sessions.base import Session
+    from cognitrix.sessions.groups import settle_session
+    from cognitrix.teams.base import Team
+
+    await _initialize_routes_db(tmp_path)
+    await Team.create_table_async()
+    team = Team(name='Launch Crew', description='Ship it', owner_id='user-1', assigned_agents=[])
+    await team.save()
+    chat = Session(team_id=str(team.id), user_id='user-1', group_chat=True, chat=_chat('Kickoff'))
+    settle_session(chat)
+    await chat.save()
+    assert (await Session.get(str(chat.id))).settled is True
+
+    async def no_turn(*args, **kwargs):
+        return None
+
+    # Only the start of the turn matters here, not the agents' replies.
+    monkeypatch.setattr(team_routes, '_run_turn', no_turn)
+    run_key = 'user-1'
+    started = await team_routes._start_turn(
+        chat, team, [], 'One more thing', run_key, team_routes.TeamChatMessage(message='One more thing'),
+    )
+    assert started['status'] == 'running'
+
+    stored = await Session.get(str(chat.id))
+    assert stored.settled is False and stored.settled_at is None
+    assert stored.chat[-1]['content'] == 'One more thing'
+    team_routes.chat_runs.stop_run(run_key, str(chat.id))
+
+
 async def test_team_chat_thread_group_endpoints_and_owner_scope(tmp_path):
     from cognitrix.api.routes import sessions as session_routes
     from cognitrix.api.routes import team_chat as team_routes

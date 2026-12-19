@@ -45,7 +45,7 @@ export function ThreadDoneButton({ chat, running }: { chat: DoneChat; running: b
       data-testid="thread-done-button"
       className={cn(
         'inline-flex h-11 min-w-11 flex-none items-center justify-center gap-1.5 rounded-lg text-[13px] font-medium transition-colors',
-        'disabled:cursor-not-allowed disabled:opacity-45 md:h-[34px] md:min-w-0 md:border md:border-line md:bg-panel md:px-[11px]',
+        'disabled:cursor-not-allowed disabled:opacity-45 md:h-9 md:min-w-0 md:border md:border-line md:bg-panel md:px-[11px]',
         done ? 'text-fg-dim hover:bg-panel-2 hover:text-fg' : 'text-fg hover:bg-panel-2',
       )}
     >
