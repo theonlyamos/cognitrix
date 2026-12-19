@@ -1,14 +1,15 @@
 """Where a chat's last turn ran (Session.ran_on), for the chat list's device chip.
 
 - A turn records the place it runs from what it resolved: a paired PC, else
-  the sandbox, else the device-group device the chat is pinned to, else
-  this server.
-- It is written on its own: a stale copy of the chat saved later keeps it.
+  the sandbox, else this device when the install is in a device group
+  (pinned or not), else this server.
+- The list shows the device answering it as the server (no chip): the synced
+  row keeps the device id, the mapping happens when the list is read.
+- It is written on its own: a stale copy of the chat saved later keeps it,
+  in the chat and in the chat list row.
 - The chat list and summaries carry it; chats from before it stay null.
 """
 from __future__ import annotations
-
-import contextlib
 
 import pytest
 
@@ -104,21 +105,54 @@ async def test_a_turn_on_a_paired_pc_records_the_pc_by_name(db, quiet_llm, monke
     assert (ran['kind'], ran['id'], ran['name']) == ('paired', 'pc-1', 'DESKTOP-97FVSRU')
 
 
-async def test_a_turn_on_a_pinned_group_device_records_that_device(db, quiet_llm, monkeypatch):
+def _in_group(monkeypatch, me='mac-1'):
     from cognitrix.devices import turns as device_turns
 
-    @contextlib.asynccontextmanager
-    async def hold(session):
-        # The device running the turn holds the chat (turn_on) while it runs.
-        object.__setattr__(session, 'turn_on', 'mac-1')
-        yield
+    names = {'mac-1': 'Mac mini', 'hz-1': 'cognitrix-hetzner'}
+    monkeypatch.setattr(device_turns, 'this_device', lambda: me)
+    monkeypatch.setattr(device_turns, 'name_of', lambda device: names.get(device, 'another device'))
 
-    monkeypatch.setattr(device_turns, 'hold', hold)
-    monkeypatch.setattr(device_turns, 'name_of', lambda device: {'mac-1': 'Mac mini'}.get(device, 'another device'))
-    session = await _owned(runs_on='mac-1')
+
+async def test_an_unpinned_turn_on_a_group_device_records_that_device(db, quiet_llm, monkeypatch):
+    # A desktop install in Amos's device group: no pin, the turn still runs here.
+    _in_group(monkeypatch, 'mac-1')
+    session = await _owned()
     await _turn(session)
     ran = await _stored(session)
     assert (ran['kind'], ran['id'], ran['name']) == ('device', 'mac-1', 'Mac mini')
+
+
+async def test_a_turn_pinned_to_this_device_records_this_device(db, quiet_llm, monkeypatch):
+    _in_group(monkeypatch, 'hz-1')
+    session = await _owned(runs_on='hz-1')
+    await _turn(session)
+    ran = await _stored(session)
+    assert (ran['kind'], ran['id'], ran['name']) == ('device', 'hz-1', 'cognitrix-hetzner')
+
+
+async def test_the_list_shows_the_device_answering_it_as_the_server(db, monkeypatch):
+    from cognitrix.api.routes import sessions as routes
+    from cognitrix.sessions.index import ChatIndex
+
+    here = await _owned(chat=_chat('Ran here'))
+    there = await _owned(chat=_chat('Ran there'))
+    at = '2026-12-19T10:00:00+00:00'
+    await here.set_ran_on({'kind': 'device', 'id': 'hz-1', 'name': 'cognitrix-hetzner', 'at': at})
+    await there.set_ran_on({'kind': 'device', 'id': 'mac-1', 'name': 'Mac mini', 'at': at})
+    _in_group(monkeypatch, 'hz-1')
+
+    listed = {c['id']: c['ran_on'] for c in await routes.all_chats(_ctx('u1'))}
+    assert listed[str(here.id)] == {'kind': 'server', 'id': '', 'name': '', 'at': at}
+    assert listed[str(there.id)] == {'kind': 'device', 'id': 'mac-1', 'name': 'Mac mini', 'at': at}
+    assert routes._session_summary(here)['ran_on']['kind'] == 'server'
+    agent_rows = {c['id']: c['ran_on'] for c in await routes._agent_chat_rows('a1', _ctx('u1'))}
+    assert agent_rows[str(here.id)]['kind'] == 'server'
+    # The synced row keeps the real device: another device maps it its own way.
+    row = await ChatIndex.find_one({'session_id': str(here.id)})
+    assert row.ran_on['id'] == 'hz-1'
+    _in_group(monkeypatch, 'mac-1')
+    listed = {c['id']: c['ran_on'] for c in await routes.all_chats(_ctx('u1'))}
+    assert listed[str(here.id)]['kind'] == 'device' and listed[str(there.id)]['kind'] == 'server'
 
 
 async def test_only_the_last_place_is_kept(db, quiet_llm, monkeypatch):
@@ -142,6 +176,47 @@ async def test_a_stale_copy_saved_later_keeps_the_recorded_place(db):
     stale.update_history({'role': 'user', 'type': 'text', 'content': 'More'})
     await stale.save()
     assert (await _stored(session))['id'] == 'pc-1'
+    assert stale.ran_on['id'] == 'pc-1'
+    from cognitrix.sessions.index import ChatIndex
+
+    row = await ChatIndex.find_one({'session_id': str(session.id)})
+    assert row.ran_on is not None and row.ran_on['id'] == 'pc-1'
+
+
+async def test_a_synced_save_keeps_it_a_dict(db):
+    from cognitrix.devices import chat_merge
+    from cognitrix.sessions.base import Session
+
+    session = await _owned(chat=_chat('Hi'))
+    place = {'kind': 'paired', 'id': 'pc-1', 'name': 'PC', 'at': 'now'}
+    await session.set_ran_on(place)
+    stale = await Session.get(str(session.id))
+    chat_merge.set_active(True)
+    try:
+        stale.update_history({'role': 'user', 'type': 'text', 'content': 'More'})
+        await stale.save()
+    finally:
+        chat_merge.set_active(False)
+    assert stale.ran_on == place
+
+
+async def test_recording_it_does_not_reload_the_chat(db, monkeypatch):
+    from cognitrix.sessions import index as chat_index
+    from cognitrix.sessions.base import Session
+
+    session = await _owned(chat=_chat('Hi'))
+    before = chat_index.version('u1')
+
+    async def no_reload(*args, **kwargs):
+        raise AssertionError('reloaded the chat')
+
+    monkeypatch.setattr(chat_index, 'refresh', no_reload)
+    monkeypatch.setattr(Session, 'get', no_reload)
+    place = {'kind': 'sandbox', 'id': 'sandbox', 'name': 'Sandbox', 'at': 'now'}
+    await session.set_ran_on(place)
+    row = await chat_index.ChatIndex.find_one({'session_id': str(session.id)})
+    assert row.ran_on == place
+    assert chat_index.version('u1') != before
 
 
 async def test_the_chat_list_and_summaries_carry_it(db):

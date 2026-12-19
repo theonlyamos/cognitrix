@@ -170,7 +170,11 @@ def _fields(
 
 def ran_on(source) -> dict[str, Any] | None:
     """A chat's recorded device (Session.ran_on), or None when not recorded."""
-    value = getattr(source, 'ran_on', None)
+    return normalise_ran_on(getattr(source, 'ran_on', None))
+
+
+def normalise_ran_on(value: Any) -> dict[str, Any] | None:
+    """A stored ran_on value (a dict or its JSON) as a dict, or None when not recorded."""
     if isinstance(value, str):
         import json
 
@@ -182,6 +186,31 @@ def ran_on(source) -> dict[str, Any] | None:
         return None
     return {'kind': value['kind'], 'id': str(value.get('id') or ''),
             'name': str(value.get('name') or ''), 'at': str(value.get('at') or '')}
+
+
+def shown_ran_on(value: Any) -> dict[str, Any] | None:
+    """ran_on as this install's chat list shows it. The chats' usual device
+    (no chip) is the server. The synced device table has no field saying
+    which group device is the headless server, so the device answering the
+    list counts as the server: decided here, never in the synced row."""
+    place = normalise_ran_on(value)
+    if place is not None and place['kind'] == 'device':
+        from cognitrix.devices import turns as device_turns
+
+        me = device_turns.this_device()
+        if me and place['id'] == me:
+            return {'kind': 'server', 'id': '', 'name': '', 'at': place['at']}
+    return place
+
+
+async def set_ran_on(session_id: str, place: dict[str, Any] | None) -> None:
+    """Update only ran_on on a chat's row, without reloading the chat. Never raises."""
+    try:
+        for row in await ChatIndex.find({'session_id': str(session_id)}):
+            await ChatIndex.update_one({'id': row.id}, {'ran_on': place})
+            _bump(row.user_id)
+    except Exception:
+        logger.debug('Could not index where chat %s ran', session_id, exc_info=True)
 
 
 async def _upsert(fields: dict[str, Any]) -> None:

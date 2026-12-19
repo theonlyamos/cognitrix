@@ -238,7 +238,7 @@ def _session_summary(
         'step_title': session.step_title,
         'message_count': count,
         'started_by': _started_by(session),
-        'ran_on': chat_index.ran_on(session),
+        'ran_on': chat_index.shown_ran_on(getattr(session, 'ran_on', None)),
     }
 
 
@@ -572,7 +572,7 @@ async def all_chats(ctx: AuthContext):
                 **group_summary_fields(row),
                 'updated_at': row.changed,
                 'message_count': row.message_count,
-                'ran_on': row.ran_on,
+                'ran_on': chat_index.shown_ran_on(row.ran_on),
                 'kind': 'team',
                 'agent_id': None,
                 'team_id': row.team_id,
@@ -604,7 +604,7 @@ async def all_chats(ctx: AuthContext):
             'step_title': None,
             'message_count': row.message_count,
             'started_by': row.started_by,
-            'ran_on': row.ran_on,
+            'ran_on': chat_index.shown_ran_on(row.ran_on),
             'kind': 'agent',
             'agent_id': row.agent_id or str(binding.agent_id or ''),
             'team_id': None,
@@ -1592,7 +1592,7 @@ async def _agent_chat_rows(agent_id: str, ctx: AuthContext) -> list[dict[str, An
             'step_title': None,
             'message_count': row.message_count,
             'started_by': row.started_by,
-            'ran_on': row.ran_on,
+            'ran_on': chat_index.shown_ran_on(row.ran_on),
         })
     return chats
 

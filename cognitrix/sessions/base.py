@@ -855,6 +855,8 @@ class Session(Model):
                 await session_messages.sync_messages(str(self.id), chat_snapshot)
                 await self._save_keeping(keep, include_chat=False, clear_inline_chat=clear_inline)
             object.__setattr__(self, '_row_has_inline_chat', False)
+            if 'ran_on' in keep:
+                await self._read_back_ran_on()
         object.__setattr__(self, '_saved_runs_on', self.runs_on)
         self._remember_choices(skip=keep)
         if sync_inline:
@@ -1077,6 +1079,10 @@ class Session(Model):
             stored = await db.find_one(self.table_name(), where, projection=sorted(preserve))
             for field in preserve:
                 setattr(self, field, stored[field])
+        from cognitrix.sessions import index as chat_index
+
+        # Read back as stored text on some databases: keep it a dict.
+        self.ran_on = chat_index.normalise_ran_on(self.ran_on)
         await self._run_hooks('after_save')
 
     async def set_folders(self, folders: list[dict[str, Any]] | None) -> None:
@@ -1088,25 +1094,47 @@ class Session(Model):
 
     async def set_ran_on(self, place: dict[str, Any] | None) -> None:
         """Persist where this turn runs immediately, on its own: a checkpoint
-        from an older copy of the chat never writes it back (Session.save)."""
+        from an older copy of the chat never writes it back (Session.save).
+        Only ran_on changes, so the chat list row is updated on its own too,
+        without reloading the whole chat (Session.update_one would)."""
         if getattr(self, 'id', None):
-            await type(self).update_one({'id': str(self.id)}, {'ran_on': place})
+            await super(Session, type(self)).update_one({'id': str(self.id)}, {'ran_on': place})
+            from cognitrix.sessions import index as chat_index
+
+            await chat_index.set_ran_on(str(self.id), place)
         self.ran_on = place
+
+    async def _read_back_ran_on(self) -> None:
+        """Take ran_on as stored: a save of an older copy kept it there, and
+        the chat list row must not get the copy's value either."""
+        db = self._db()
+        try:
+            stored = await db.find_one(self.table_name(), self._where(), projection=['ran_on'])
+        except Exception:  # noqa: BLE001 - keep what this copy has
+            logger.debug('Could not read back where chat %s ran', self.id, exc_info=True)
+            return
+        if stored is not None:
+            from cognitrix.sessions import index as chat_index
+
+            self.ran_on = chat_index.normalise_ran_on(stored.get('ran_on'))
 
     def _ran_on_place(self, turn_device: Any, turn_sandbox: bool) -> dict[str, Any]:
         """Where a turn runs, from what it resolved: a paired PC, else the
-        sandbox, else another device of the person's device group the chat is
-        pinned to (runs_on, the device holding the turn), else this server."""
+        sandbox, else this device when the install is in a device group (pinned
+        or not: a turn always runs on the device executing it), else this
+        server. Which group device counts as the server is decided when the
+        list is shown (chat_index.shown_ran_on), not here: the row syncs."""
         at = datetime.now(timezone.utc).isoformat()
         if isinstance(turn_device, dict) and turn_device.get('id'):
             return {'kind': 'paired', 'id': str(turn_device['id']),
                     'name': str(turn_device.get('name') or ''), 'at': at}
         if turn_sandbox:
             return {'kind': 'sandbox', 'id': 'sandbox', 'name': 'Sandbox', 'at': at}
-        holder = str(getattr(self, 'turn_on', None) or '')
-        if holder and holder == str(getattr(self, 'runs_on', None) or ''):
-            from cognitrix.devices import turns as device_turns
-            return {'kind': 'device', 'id': holder, 'name': device_turns.name_of(holder), 'at': at}
+        from cognitrix.devices import turns as device_turns
+
+        me = device_turns.this_device()
+        if me:
+            return {'kind': 'device', 'id': me, 'name': device_turns.name_of(me), 'at': at}
         return {'kind': 'server', 'id': '', 'name': '', 'at': at}
 
     async def set_runs_on(self, device: str | None) -> None:
