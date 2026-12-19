@@ -487,6 +487,52 @@ describe('SidebarChats', () => {
       expect(JSON.parse(localStorage.getItem('chatList.closedSections') || '[]')).toContain('device:paired:pc-1');
     });
 
+    it('picks each chip and section icon from the device, with the OS only in the tooltip and label', async () => {
+      const LAPTOP = { ...MAC, id: 'mbp-1', name: 'MacBook', platform: 'Darwin', role: 'desktop', form: 'laptop' };
+      const TOWER = { ...MAC, id: 'pc-9', name: 'Tower', platform: 'Windows', role: 'desktop', form: 'desktop' };
+      lists.extraChats = [
+        chat('d-lap', 'On the laptop', '2026-11-05T10:00:00Z', { ran_on: LAPTOP }),
+        chat('d-tow', 'On the tower', '2026-11-05T09:00:00Z', { ran_on: TOWER }),
+        chat('d-mac', 'On the Mac', '2026-11-05T08:00:00Z', { ran_on: MAC }),
+        chat('d-pc', 'On my PC', '2026-11-05T07:00:00Z', { ran_on: PC }),
+        chat('d-sbx', 'In the sandbox', '2026-11-05T06:00:00Z', { ran_on: SANDBOX }),
+      ];
+      const { unmount } = renderList();
+      const icon = (title: string) => rowOf(title).querySelector('[data-device-icon]')?.getAttribute('data-device-icon');
+      expect(icon('On the laptop')).toBe('laptop');
+      expect(icon('On the tower')).toBe('monitor');
+      expect(icon('On the Mac')).toBe('monitor');
+      expect(icon('On my PC')).toBe('monitor');
+      expect(icon('In the sandbox')).toBe('cloud');
+      const lap = within(rowOf('On the laptop')).getByRole('img', { name: 'Ran on MacBook (macOS)' });
+      expect(lap).toHaveAttribute('title', 'Ran on MacBook (macOS)');
+      expect(lap).toHaveTextContent(/^MacBook$/);
+      expect(within(rowOf('On the tower')).getByRole('img', { name: 'Ran on Tower (Windows)' })).toBeInTheDocument();
+      unmount();
+
+      lists.extraChats = [...lists.extraChats, chat('d-srv', 'On the server', '2026-11-05T05:00:00Z', { ran_on: SERVER })];
+      localStorage.setItem('chatList.mode', 'device');
+      const { container } = renderList();
+      const sectionIcons = Object.fromEntries([...container.querySelectorAll('[data-chat-section]')].map((el) => [
+        el.getAttribute('data-chat-section'), el.querySelector('[data-device-icon]')?.getAttribute('data-device-icon')]));
+      expect(sectionIcons).toEqual({
+        'device:server': 'server', 'device:paired:pc-1': 'monitor', 'device:device:mbp-1': 'laptop',
+        'device:device:pc-9': 'monitor', 'device:device:mac-1': 'monitor', 'device:sandbox': 'cloud', 'device:older': 'history',
+      });
+      expect(screen.getByRole('region', { name: 'MacBook chats' })).toBeInTheDocument();
+      expect(container.querySelector('[data-chat-section="device:device:mbp-1"] [title]')).toHaveAttribute('title', 'MacBook (macOS)');
+    });
+
+    it('labels a collapsed device tile with its OS', () => {
+      lists.extraChats = [chat('d-tow', 'Tower job', '2026-11-04T10:00:00Z',
+        { ran_on: { ...MAC, id: 'pc-9', name: 'Tower', platform: 'Windows', role: 'desktop', form: 'desktop' } })];
+      localStorage.setItem('chatList.mode', 'device');
+      renderList(true);
+      const tile = screen.getByRole('button', { name: 'Tower (Windows), 1 chat' });
+      expect(tile.querySelector('[title]')).toHaveAttribute('title', 'Tower (Windows)');
+      expect(tile.querySelector('[data-device-icon]')).toHaveAttribute('data-device-icon', 'monitor');
+    });
+
     it('shows one rail tile per device when collapsed in By device', async () => {
       lists.extraChats = [chat('d-pc', 'PC job', '2026-11-04T10:00:00Z', { ran_on: PC })];
       localStorage.setItem('chatList.mode', 'device');

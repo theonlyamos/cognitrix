@@ -1958,6 +1958,7 @@ const uiEn = {
   "ui.chatChannelsCard.yourChat": "your chat",
   "ui.chatChannelsCard.yourFirstAgent": "Your first agent",
   "ui.chatDevices.anotherDevice": "Another device",
+  "ui.chatDevices.nameOs": "{name} ({os})",
   "ui.chatDevices.olderChats": "Older chats",
   "ui.chatDevices.pairedComputer": "Paired computer",
   "ui.chatDevices.ranOnName": "Ran on {name}",

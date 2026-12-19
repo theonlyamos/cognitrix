@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
-  OLDER_DEVICE_KEY, deviceKey, deviceLabel, groupChatsByDevice, isSectionOpen,
+  OLDER_DEVICE_KEY, deviceIconName, deviceKey, deviceLabel, deviceNameWithOs, groupChatsByDevice, isSectionOpen,
+  platformName,
   ARCHIVED_KEY, PANEL_DEFAULT, PANEL_MAX, PANEL_MIN, clampPanelWidth, formatSnoozeUntil, groupChats,
   isSnoozedChat, loadClosedSections, loadPanelWidth, nextSnoozeWakeMs, saveClosedSections, savePanelWidth,
 } from './chatGroups';
@@ -152,6 +153,36 @@ describe('groupChatsByDevice', () => {
     expect(deviceLabel({ kind: 'paired', id: 'x' })).toBe('Paired computer');
     expect(deviceLabel({ kind: 'device', id: 'x' })).toBe('Another device');
     expect(deviceLabel(null)).toBe('Older chats');
+  });
+
+  it('picks the icon from the kind and, for a group device, its form', () => {
+    expect(deviceIconName('server')).toBe('server');
+    expect(deviceIconName('device', 'laptop')).toBe('laptop');
+    expect(deviceIconName('device', 'desktop')).toBe('monitor');
+    expect(deviceIconName('device', 'unknown')).toBe('monitor');
+    expect(deviceIconName('device')).toBe('monitor');
+    expect(deviceIconName('paired')).toBe('monitor');
+    expect(deviceIconName('sandbox')).toBe('cloud');
+    expect(deviceIconName('older')).toBe('history');
+  });
+
+  it('names the OS for tooltips, and only the three it knows', () => {
+    expect(platformName('Windows')).toBe('Windows');
+    expect(platformName('Darwin')).toBe('macOS');
+    expect(platformName('Linux')).toBe('Linux');
+    expect(platformName('FreeBSD')).toBe('');
+    expect(platformName(null)).toBe('');
+    expect(deviceNameWithOs('Mac mini', 'Darwin')).toBe('Mac mini (macOS)');
+    expect(deviceNameWithOs('Mac mini', '')).toBe('Mac mini');
+  });
+
+  it("gives a device section the newest chat's form and platform", () => {
+    const laptop = { kind: 'device' as const, id: 'mac-1', name: 'MacBook', platform: 'Darwin', role: 'desktop' as const, form: 'laptop' as const };
+    const g = groupChatsByDevice([
+      { id: 'n', kind: 'agent' as const, agent_id: 'a', updated_at: '2026-11-13T11:00:00Z', ran_on: laptop },
+      { id: 'o', kind: 'agent' as const, agent_id: 'a', updated_at: '2026-11-13T10:00:00Z', ran_on: mac },
+    ], { nowMs: NOW });
+    expect(g.groups.map((s) => [s.key, s.form, s.platform])).toEqual([['device:device:mac-1', 'laptop', 'Darwin']]);
   });
 
   it('keeps Older chats closed until opened', () => {

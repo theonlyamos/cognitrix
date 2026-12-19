@@ -184,22 +184,37 @@ def normalise_ran_on(value: Any) -> dict[str, Any] | None:
             return None
     if not isinstance(value, dict) or value.get('kind') not in ('server', 'sandbox', 'paired', 'device'):
         return None
-    return {'kind': value['kind'], 'id': str(value.get('id') or ''),
-            'name': str(value.get('name') or ''), 'at': str(value.get('at') or '')}
+    place = {'kind': value['kind'], 'id': str(value.get('id') or ''),
+             'name': str(value.get('name') or ''), 'at': str(value.get('at') or '')}
+    # A group device's platform, role and form (rows from before have none).
+    for key, allowed in _RAN_ON_TRAITS.items():
+        trait = str(value.get(key) or '')[:40]
+        if trait and (allowed is None or trait in allowed):
+            place[key] = trait
+    return place
+
+
+_RAN_ON_TRAITS: dict[str, tuple[str, ...] | None] = {
+    'platform': None, 'role': ('server', 'desktop'), 'form': ('laptop', 'desktop', 'unknown')}
 
 
 def shown_ran_on(value: Any) -> dict[str, Any] | None:
     """ran_on as this install's chat list shows it. The chats' usual device
-    (no chip) is the server. The synced device table has no field saying
-    which group device is the headless server, so the device answering the
-    list counts as the server: decided here, never in the synced row."""
+    (no chip) is the server: a group device whose recorded role is 'server'
+    shows as the server from every device. A row from before roles were
+    recorded falls back to the device answering the list counting as the
+    server. Decided here, never in the synced row."""
     place = normalise_ran_on(value)
     if place is not None and place['kind'] == 'device':
-        from cognitrix.devices import turns as device_turns
-
-        me = device_turns.this_device()
-        if me and place['id'] == me:
+        role = place.get('role')
+        if role == 'server':
             return {'kind': 'server', 'id': '', 'name': '', 'at': place['at']}
+        if not role:
+            from cognitrix.devices import turns as device_turns
+
+            me = device_turns.this_device()
+            if me and place['id'] == me:
+                return {'kind': 'server', 'id': '', 'name': '', 'at': place['at']}
     return place
 
 

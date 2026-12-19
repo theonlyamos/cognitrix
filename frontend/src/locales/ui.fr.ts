@@ -1959,6 +1959,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.chatChannelsCard.yourChat": "votre discussion",
   "ui.chatChannelsCard.yourFirstAgent": "Votre premier agent",
   "ui.chatDevices.anotherDevice": "Autre appareil",
+  "ui.chatDevices.nameOs": "{name} ({os})",
   "ui.chatDevices.olderChats": "Discussions plus anciennes",
   "ui.chatDevices.pairedComputer": "Ordinateur associé",
   "ui.chatDevices.ranOnName": "Exécutée sur {name}",

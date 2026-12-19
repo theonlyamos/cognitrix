@@ -24,6 +24,8 @@ export interface RailGroup {
   avatar?: AgentAvatar | null;
   /** The device's icon (kind 'device'). */
   icon?: ReactNode;
+  /** The device's name with its OS (kind 'device'), for the tooltip and screen readers. */
+  label?: string;
   chats: RailChat[];
   /** The chat on screen is with this agent. */
   current?: boolean;
@@ -157,10 +159,10 @@ export function ChatRail({
   const groupTile = (g: RailGroup) => tile(
     g.key,
     g.kind === 'device'
-      ? tr('ui.chatRail.deviceChats', { name: g.name, count: g.chats.length, value: g.chats.length === 1 ? tr('ui.chatRail.chat') : tr('ui.chatRail.chats') })
+      ? tr('ui.chatRail.deviceChats', { name: g.label || g.name, count: g.chats.length, value: g.chats.length === 1 ? tr('ui.chatRail.chat') : tr('ui.chatRail.chats') })
       : `${g.name}${g.kind === 'team' ? ' team' : ''}, ${g.chats.length} ${g.chats.length === 1 ? 'chat' : 'chats'}`,
     g.kind === 'device'
-      ? <span aria-hidden title={g.name} className="grid h-7 w-7 place-items-center rounded-[7px] border border-line bg-panel-2 text-fg">{g.icon}</span>
+      ? <span aria-hidden title={g.label || g.name} className="grid h-7 w-7 place-items-center rounded-[7px] border border-line bg-panel-2 text-fg">{g.icon}</span>
       : <AgentBadge name={g.name} team={g.kind === 'team'} avatar={g.avatar} size="lg" />,
     { current: g.current, running: g.chats.some((c) => c.running) },
   );

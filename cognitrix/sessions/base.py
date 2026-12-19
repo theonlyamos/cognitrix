@@ -572,8 +572,8 @@ class Session(Model):
 
     ran_on: dict[str, Any] | None = None
     """Where this chat's last turn ran, for the chat list's device chip and By
-    device view: {kind: 'server'|'sandbox'|'paired'|'device', id, name, at}.
-    Written on its own when a turn starts (set_ran_on); None for chats from
+    device view: {kind: 'server'|'sandbox'|'paired'|'device', id, name, at},
+    plus platform, role and form for a group device. Written on its own when a turn starts (set_ran_on); None for chats from
     before it was recorded."""
 
     project_id: str | None = None
@@ -1134,7 +1134,8 @@ class Session(Model):
 
         me = device_turns.this_device()
         if me:
-            return {'kind': 'device', 'id': me, 'name': device_turns.name_of(me), 'at': at}
+            return {'kind': 'device', 'id': me, 'name': device_turns.name_of(me), 'at': at,
+                    **device_turns.traits_of(me)}
         return {'kind': 'server', 'id': '', 'name': '', 'at': at}
 
     async def set_runs_on(self, device: str | None) -> None:

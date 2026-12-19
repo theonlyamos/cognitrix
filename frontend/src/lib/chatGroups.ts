@@ -8,6 +8,12 @@ export interface ChatRanOn {
   id?: string | null;
   name?: string | null;
   at?: string | null;
+  /** A group device's OS as Python reports it ('Windows', 'Darwin', 'Linux'). */
+  platform?: string | null;
+  /** A group device's role; 'server' ones show as this server. */
+  role?: 'server' | 'desktop' | null;
+  /** A group device's shape, guessed from its battery: picks its icon. */
+  form?: 'laptop' | 'desktop' | 'unknown' | null;
 }
 
 export interface GroupableChat {
@@ -178,6 +184,9 @@ export interface DeviceGroup<T extends GroupableChat> {
   kind: DeviceKind;
   id: string;
   name: string;
+  /** The newest chat's record of the device's shape and OS, for its icon and tooltip. */
+  form?: ChatRanOn['form'];
+  platform?: string | null;
   chats: T[];
   latest: string;
 }
@@ -214,6 +223,32 @@ export function deviceLabel(ran: ChatRanOn | null | undefined): string {
   return ran.kind === 'paired' ? tr('ui.chatDevices.pairedComputer') : tr('ui.chatDevices.anotherDevice');
 }
 
+export type DeviceIconName = 'server' | 'laptop' | 'monitor' | 'cloud' | 'history';
+
+/** A device's icon: the server, a laptop, a monitor (a desktop, a paired PC
+ * or a device whose shape isn't known), the sandbox's cloud, or not recorded. */
+export function deviceIconName(kind: DeviceKind, form?: string | null): DeviceIconName {
+  if (kind === 'server') return 'server';
+  if (kind === 'sandbox') return 'cloud';
+  if (kind === 'older') return 'history';
+  return kind === 'device' && form === 'laptop' ? 'laptop' : 'monitor';
+}
+
+/** The OS name to show for a recorded platform, or '' when it isn't one of the three. */
+export function platformName(platform?: string | null): string {
+  const p = (platform || '').toLowerCase();
+  if (p === 'windows' || p.startsWith('win')) return 'Windows';
+  if (p === 'darwin' || p === 'macos' || p === 'mac') return 'macOS';
+  if (p === 'linux') return 'Linux';
+  return '';
+}
+
+/** A device's name with its OS after it, when known: for tooltips and screen readers only. */
+export function deviceNameWithOs(name: string, platform?: string | null): string {
+  const os = platformName(platform);
+  return os ? tr('ui.chatDevices.nameOs', { name, os }) : name;
+}
+
 /**
  * Like groupChats, but the sections are the devices chats last ran on.
  * Pinned, snoozed, settled and archived chats are split off exactly as there.
@@ -242,6 +277,8 @@ export function groupChatsByDevice<T extends GroupableChat>(
       kind,
       id: ran ? String(ran.id || '') : '',
       name: deviceLabel(ran),
+      form: ran?.form ?? null,
+      platform: ran?.platform ?? null,
       chats: list,
       latest: newest(all.get(key) || list),
     };

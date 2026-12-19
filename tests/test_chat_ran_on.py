@@ -3,8 +3,11 @@
 - A turn records the place it runs from what it resolved: a paired PC, else
   the sandbox, else this device when the install is in a device group
   (pinned or not), else this server.
-- The list shows the device answering it as the server (no chip): the synced
-  row keeps the device id, the mapping happens when the list is read.
+- A group device's turn also records its platform, role and form.
+- The list shows a device whose role is 'server' as the server (no chip),
+  from every device; a row with no role falls back to the device answering
+  the list. The synced row keeps the device id, the mapping happens when
+  the list is read.
 - It is written on its own: a stale copy of the chat saved later keeps it,
   in the chat and in the chat list row.
 - The chat list and summaries carry it; chats from before it stay null.
@@ -251,3 +254,78 @@ def test_an_unknown_or_garbled_value_reads_as_not_recorded():
     assert ran_on(SimpleNamespace(ran_on='not json')) is None
     assert ran_on(SimpleNamespace(ran_on={'kind': 'moon'})) is None
     assert ran_on(SimpleNamespace(ran_on='{"kind": "server"}')) == {'kind': 'server', 'id': '', 'name': '', 'at': ''}
+
+
+def _rows(monkeypatch, rows):
+    from cognitrix.devices import turns as device_turns
+
+    monkeypatch.setattr(device_turns, 'members', lambda: rows)
+
+
+async def test_a_group_turn_records_the_devices_platform_role_and_form(db, quiet_llm, monkeypatch):
+    _in_group(monkeypatch, 'mac-1')
+    _rows(monkeypatch, {'mac-1': {'name': 'Mac mini', 'platform': 'Darwin', 'role': 'desktop', 'form': 'laptop'}})
+    session = await _owned()
+    await _turn(session)
+    ran = await _stored(session)
+    assert (ran['kind'], ran['id'], ran['platform'], ran['role'], ran['form']) == (
+        'device', 'mac-1', 'Darwin', 'desktop', 'laptop')
+
+
+async def test_this_device_fills_in_what_its_row_does_not_say_yet(db, quiet_llm, monkeypatch):
+    import platform
+
+    from cognitrix.devices import service
+
+    _in_group(monkeypatch, 'hz-1')
+    _rows(monkeypatch, {'hz-1': {'name': 'cognitrix-hetzner'}})  # published by an older version
+    monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+    monkeypatch.setattr(service, 'device_form', lambda role=None: 'unknown')
+    session = await _owned()
+    await _turn(session)
+    ran = await _stored(session)
+    assert (ran['role'], ran['form'], ran['platform']) == ('server', 'unknown', platform.system())
+
+
+async def test_a_server_device_is_the_usual_device_seen_from_every_device(db, monkeypatch):
+    from cognitrix.api.routes import sessions as routes
+
+    on_server = await _owned(chat=_chat('Ran on the server'))
+    on_mac = await _owned(chat=_chat('Ran on the Mac'))
+    at = '2026-12-19T10:00:00+00:00'
+    await on_server.set_ran_on({'kind': 'device', 'id': 'hz-1', 'name': 'cognitrix-hetzner', 'at': at,
+                                'platform': 'Linux', 'role': 'server', 'form': 'unknown'})
+    await on_mac.set_ran_on({'kind': 'device', 'id': 'mac-1', 'name': 'Mac mini', 'at': at,
+                             'platform': 'Darwin', 'role': 'desktop', 'form': 'laptop'})
+    mac = {'kind': 'device', 'id': 'mac-1', 'name': 'Mac mini', 'at': at,
+           'platform': 'Darwin', 'role': 'desktop', 'form': 'laptop'}
+    server = {'kind': 'server', 'id': '', 'name': '', 'at': at}
+    for viewer in ('hz-1', 'mac-1'):
+        _in_group(monkeypatch, viewer)
+        listed = {c['id']: c['ran_on'] for c in await routes.all_chats(_ctx('u1'))}
+        assert listed[str(on_server.id)] == server, viewer
+        assert listed[str(on_mac.id)] == mac, viewer
+        assert routes._session_summary(on_server)['ran_on'] == server
+        assert routes._session_summary(on_mac)['ran_on'] == mac
+
+
+async def test_a_row_with_no_role_falls_back_to_the_device_answering(db, monkeypatch):
+    from cognitrix.api.routes import sessions as routes
+
+    session = await _owned(chat=_chat('From before roles'))
+    at = '2026-12-19T10:00:00+00:00'
+    await session.set_ran_on({'kind': 'device', 'id': 'mac-1', 'name': 'Mac mini', 'at': at, 'platform': 'Darwin'})
+    _in_group(monkeypatch, 'mac-1')
+    listed = {c['id']: c['ran_on'] for c in await routes.all_chats(_ctx('u1'))}
+    assert listed[str(session.id)] == {'kind': 'server', 'id': '', 'name': '', 'at': at}
+    _in_group(monkeypatch, 'hz-1')
+    listed = {c['id']: c['ran_on'] for c in await routes.all_chats(_ctx('u1'))}
+    assert listed[str(session.id)] == {'kind': 'device', 'id': 'mac-1', 'name': 'Mac mini', 'at': at,
+                                       'platform': 'Darwin'}
+
+
+def test_an_unknown_role_or_form_is_dropped():
+    from cognitrix.sessions.index import normalise_ran_on
+
+    place = normalise_ran_on({'kind': 'device', 'id': 'x', 'platform': 'Windows', 'role': 'moon', 'form': 'tablet'})
+    assert place == {'kind': 'device', 'id': 'x', 'name': '', 'at': '', 'platform': 'Windows'}

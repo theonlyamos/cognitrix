@@ -17,9 +17,9 @@ import { desktop, isDesktop } from '@/lib/desktop';
 import { exportChat } from '@/lib/chatExport';
 import { fmtRelative } from '@/lib/transcript';
 import {
-  ARCHIVED_KEY, GROUP_PREVIEW, SETTLED_KEY, SNOOZED_KEY, chatDevice, deviceKey, deviceLabel, formatSnoozeUntil,
-  groupChats, groupChatsByDevice, groupKey, isSectionOpen, isSnoozedChat, loadClosedSections, nextSnoozeWakeMs,
-  saveClosedSections, type ChatRanOn, type DeviceKind,
+  ARCHIVED_KEY, GROUP_PREVIEW, SETTLED_KEY, SNOOZED_KEY, chatDevice, deviceIconName, deviceKey, deviceLabel,
+  deviceNameWithOs, formatSnoozeUntil, groupChats, groupChatsByDevice, groupKey, isSectionOpen, isSnoozedChat,
+  loadClosedSections, nextSnoozeWakeMs, saveClosedSections, type ChatRanOn, type DeviceIconName, type DeviceKind,
 } from '@/lib/chatGroups';
 import {
   CHATS_STALE, chatHref, chatsEdited, isPopoutSearch, newChatHref, useChatNav,
@@ -81,10 +81,15 @@ function saveChatListMode(mode: ChatListMode) {
 const modeLabel = (mode: ChatListMode) =>
   mode === 'agent' ? tr('ui.sidebarChats.byAgent') : mode === 'device' ? tr('ui.sidebarChats.byDevice') : tr('ui.sidebarChats.recent');
 
-/** A device's icon: server, sandbox (cloud), paired PC (monitor), group device (laptop), or not recorded. */
-export function DeviceIcon({ kind, size = 12 }: { kind: DeviceKind; size?: number }) {
-  const Icon = kind === 'server' ? Server : kind === 'sandbox' ? Cloud : kind === 'paired' ? Monitor : kind === 'device' ? Laptop : History;
-  return <Icon aria-hidden width={size} height={size} className="flex-none" strokeWidth={2} />;
+const DEVICE_ICONS: Record<DeviceIconName, typeof Server> = {
+  server: Server, laptop: Laptop, monitor: Monitor, cloud: Cloud, history: History,
+};
+
+/** A device's icon: server, laptop, monitor (desktop, paired PC or shape unknown), sandbox (cloud), or not recorded. */
+export function DeviceIcon({ kind, form, size = 12 }: { kind: DeviceKind; form?: string | null; size?: number }) {
+  const name = deviceIconName(kind, form);
+  const Icon = DEVICE_ICONS[name];
+  return <Icon aria-hidden data-device-icon={name} width={size} height={size} className="flex-none" strokeWidth={2} />;
 }
 
 /** The "Recent ▾" menu that picks how the list is laid out. */
@@ -453,7 +458,8 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
       kind: 'device' as const,
       id: g.id,
       name: g.name,
-      icon: <DeviceIcon kind={g.kind} size={14} />,
+      label: deviceNameWithOs(g.name, g.platform),
+      icon: <DeviceIcon kind={g.kind} form={g.form} size={14} />,
       chats: g.chats.map(railChat),
       current: !!activeChat && deviceKey(activeChat) === g.key,
     })) : grouped.groups.map((g) => {
@@ -551,6 +557,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
     // Only a chat that ran somewhere other than this server gets a device chip.
     const device = !opts.hideDevice ? chatDevice(c) : null;
     const deviceName = device && device.kind !== 'server' ? deviceLabel(device) : '';
+    const deviceTip = deviceName ? tr('ui.chatDevices.ranOnName', { name: deviceNameWithOs(deviceName, device?.platform) }) : '';
     // Next to a project or snooze chip it shrinks to its icon, so the title keeps its room.
     const compactDevice = !!(wakeLabel || project);
     return (
@@ -587,15 +594,15 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
           {device && deviceName && (
             <span
               role="img"
-              title={tr('ui.chatDevices.ranOnName', { name: deviceName })}
-              aria-label={tr('ui.chatDevices.ranOnName', { name: deviceName })}
+              title={deviceTip}
+              aria-label={deviceTip}
               data-device-chip={compactDevice ? 'icon' : 'full'}
               className={cn(
                 'inline-flex flex-none items-center rounded border border-line text-[11px] leading-[17px] text-fg-dim',
                 compactDevice ? 'h-[19px] w-[19px] justify-center' : 'min-w-0 max-w-[40%] gap-1 px-1.5',
               )}
             >
-              <DeviceIcon kind={device.kind} size={11} />
+              <DeviceIcon kind={device.kind} form={device.form} size={11} />
               {!compactDevice && <span aria-hidden className="truncate">{deviceName}</span>}
             </span>
           )}
@@ -682,8 +689,8 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
                     className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-lg pl-1.5 pr-2.5 text-left hover:bg-panel-2 md:min-h-[34px]"
                   >
                     <svg aria-hidden width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" className={cn('flex-none text-fg-dim transition-transform', !isOpen && '-rotate-90')}><path d="m6 9 6 6 6-6" /></svg>
-                    <span aria-hidden className={cn('grid h-[18px] w-[18px] flex-none place-items-center rounded border border-line bg-panel-2 text-fg', g.kind === 'older' && 'border-dashed text-fg-dim')}>
-                      <DeviceIcon kind={g.kind} size={12} />
+                    <span aria-hidden title={deviceNameWithOs(g.name, g.platform)} className={cn('grid h-[18px] w-[18px] flex-none place-items-center rounded border border-line bg-panel-2 text-fg', g.kind === 'older' && 'border-dashed text-fg-dim')}>
+                      <DeviceIcon kind={g.kind} form={g.form} size={12} />
                     </span>
                     <span className={cn('min-w-0 flex-1 truncate text-[13.5px] font-semibold', g.kind === 'older' && 'font-medium text-fg-dim')}>{g.name}</span>
                     {busyHere && <span aria-label={tr('ui.sidebarChats.working')} className="h-1.5 w-1.5 flex-none animate-pulse rounded-full bg-accent" />}
