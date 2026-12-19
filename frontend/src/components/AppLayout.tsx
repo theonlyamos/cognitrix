@@ -7,6 +7,7 @@ import AppAlerts from '@/components/AppAlerts';
 import { FileViewerHost } from '@/components/files/FileViewer';
 import AssistantSetup from '@/components/AssistantSetup';
 import WhatsNew from '@/components/WhatsNew';
+import { ThreadDoneToast } from '@/components/ThreadDone';
 import { NotificationsProvider } from '@/context/NotificationsContext';
 import { isPopoutSearch, withPopout } from '@/lib/chatNav';
 import { isDesktop, onDesktopEvent, invokeDesktop } from '@/lib/desktop';
@@ -156,6 +157,8 @@ function AppShell() {
       <main id="main-content" className="flex min-h-0 min-w-0 flex-1 flex-col">
         <Outlet />
       </main>
+      {/* "Marked as done · Undo", from the chat header or a sidebar row. */}
+      <ThreadDoneToast />
       </div>
     </div>
   );
