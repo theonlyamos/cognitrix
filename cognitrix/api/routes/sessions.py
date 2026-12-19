@@ -456,6 +456,17 @@ async def _owned_sessions(
     return sessions
 
 
+def _session_json(session: Session) -> dict:
+    """session.json() with ran_on as the chat list shows it (a server-role
+    device reads as the server), not the raw stored place."""
+    from cognitrix.sessions import index as chat_index
+
+    data = session.json()
+    if 'ran_on' in data:
+        data['ran_on'] = chat_index.shown_ran_on(data['ran_on'])
+    return data
+
+
 @sessions_api.get('')
 async def get_all_sessions(ctx: AuthContext = Depends(get_auth_context)):
     sessions = await _visible_remote_sessions(
@@ -463,7 +474,7 @@ async def get_all_sessions(ctx: AuthContext = Depends(get_auth_context)):
         ctx,
         hydrate_chat=False,
     )
-    return JSONResponse([session.json() for session in sessions
+    return JSONResponse([_session_json(session) for session in sessions
                          if not getattr(session, 'incognito', False) and not is_arena_chat(session)])
 
 
@@ -521,7 +532,7 @@ async def new_session(
         if isinstance(error, OwnershipConflict):
             _raise_ownership_error(error)
         raise
-    return session.json()
+    return _session_json(session)
 
 
 async def all_chats(ctx: AuthContext):
@@ -1046,7 +1057,7 @@ async def get_session(
     ctx: AuthContext = Depends(get_auth_context),
 ):
     _, session = await _load_authorized_session(session_id, ctx)
-    return session.json()
+    return _session_json(session)
 
 
 async def _begin_owned_lifecycle(

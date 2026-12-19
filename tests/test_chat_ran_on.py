@@ -329,3 +329,57 @@ def test_an_unknown_role_or_form_is_dropped():
 
     place = normalise_ran_on({'kind': 'device', 'id': 'x', 'platform': 'Windows', 'role': 'moon', 'form': 'tablet'})
     assert place == {'kind': 'device', 'id': 'x', 'name': '', 'at': '', 'platform': 'Windows'}
+
+
+async def test_the_session_routes_show_ran_on_as_the_list_does(db, monkeypatch):
+    """GET /sessions, GET /sessions/{id} and POST /sessions return ran_on
+    mapped by shown_ran_on, not the raw stored place."""
+    import json
+    from types import SimpleNamespace
+
+    from cognitrix.api.routes import sessions as routes
+    from cognitrix.sessions import index as chat_index
+
+    session = await _owned(chat=_chat('Ran on the server'))
+    at = '2026-12-19T10:00:00+00:00'
+    await session.set_ran_on({'kind': 'device', 'id': 'hz-1', 'name': 'cognitrix-hetzner', 'at': at,
+                              'platform': 'Linux', 'role': 'server', 'form': 'unknown'})
+    server = {'kind': 'server', 'id': '', 'name': '', 'at': at}
+    _in_group(monkeypatch, 'mac-1')
+    assert (await routes.get_session(str(session.id), _ctx('u1')))['ran_on'] == server
+    listed = json.loads((await routes.get_all_sessions(_ctx('u1'))).body)
+    assert [s['ran_on'] for s in listed] == [server]
+
+    # A new chat has nothing recorded yet; its reply still goes through the mapping.
+    seen = []
+
+    def shown(value):
+        seen.append(value)
+        return {'kind': 'server', 'id': '', 'name': '', 'at': 'shown'}
+
+    monkeypatch.setattr(chat_index, 'shown_ran_on', shown)
+    request = SimpleNamespace(state=SimpleNamespace(agent=SimpleNamespace(id='a1')))
+    created = await routes.new_session(request, SimpleNamespace(agent_id='a1', team_id=None), _ctx('u1'))
+    assert created['ran_on'] == {'kind': 'server', 'id': '', 'name': '', 'at': 'shown'} and seen == [None]
+
+
+async def test_recording_it_on_a_chat_not_indexed_yet_waits_for_the_next_save(db):
+    from cognitrix.sessions import index as chat_index
+    from cognitrix.sessions.base import Session
+
+    session = await _owned(chat=_chat('Not in the list yet'))
+    await chat_index.ChatIndex.delete_many({'session_id': str(session.id)})
+    before = chat_index.version('u1')
+    place = {'kind': 'paired', 'id': 'pc-1', 'name': 'PC', 'at': '2026-12-19T10:00:00+00:00'}
+    await session.set_ran_on(place)
+    # No list row is made and the list version stays put...
+    assert await chat_index.ChatIndex.find({'session_id': str(session.id)}) == []
+    assert chat_index.version('u1') == before
+    # ...but the session row holds it,
+    assert (await Session.get(str(session.id))).ran_on == place
+    # and the next save writes the list row with it.
+    session.update_history({'role': 'user', 'type': 'text', 'content': 'More'})
+    await session.save()
+    row = await chat_index.ChatIndex.find_one({'session_id': str(session.id)})
+    assert row is not None and row.ran_on == place
+    assert chat_index.version('u1') != before
