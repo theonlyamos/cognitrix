@@ -417,10 +417,12 @@ async def list_notifications(ctx: AuthContext = Depends(get_auth_context)):
 
 @automations_api.post('/notifications/{notification_id}/read')
 async def read_notification(notification_id: str, ctx: AuthContext = Depends(get_auth_context)):
-    row = await AgentNotification.get(notification_id)
-    if row is None or str(row.user_id) != str(_user_key(ctx)):
-        raise HTTPException(status_code=404, detail='Notification not found')
-    await AgentNotification.update_one({'id': row.id}, {'read_at': utcnow_str()})
+    from cognitrix.assistant.inbox import InboxError, dismiss_alert
+
+    try:
+        await dismiss_alert(str(_user_key(ctx)), notification_id)
+    except InboxError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message) from None
     return {'read': True}
 
 

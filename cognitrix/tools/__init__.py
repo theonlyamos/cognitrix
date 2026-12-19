@@ -63,6 +63,7 @@ from cognitrix.tools.meetings import (
     upcoming_calls,
 )
 from cognitrix.tools.followups import follow_up_later
+from cognitrix.tools.inbox import check_inbox, manage_inbox
 from cognitrix.tools.memory import memory
 from cognitrix.tools.payments import cancel_payment, pay, request_payment
 from cognitrix.tools.tailnet import list_tailnet_devices, run_on_tailnet_device
@@ -168,6 +169,7 @@ __all__ = [
     'open_project_repo', 'push_project_repo',
     'list_projects', 'get_project', 'create_project', 'update_project', 'delete_project',
     'start_project_chat', 'move_to_project',
+    'check_inbox', 'manage_inbox',
     'take_screenshot', 'text_input', 'key_press', 'hot_key',
     'mouse_click', 'mouse_double_click', 'mouse_right_click', 'mouse_scroll',
     'list_windows', 'open_app', 'look_at_window', 'show_screenshot', 'click_element', 'set_text',

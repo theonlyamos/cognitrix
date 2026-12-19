@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from cognitrix.agents import access as agent_access
+from cognitrix.assistant import inbox
 from cognitrix.common.security import AuthContext, get_auth_context, jwt_only
 from cognitrix.sessions import runs as chat_runs
 from cognitrix.skills import drafts
@@ -228,56 +229,28 @@ async def list_offers(ctx: AuthContext = Depends(get_auth_context)):
 
 
 async def _offer(offer_id: str, ctx: AuthContext) -> standing.AgentOffer:
-    row = await standing.AgentOffer.get(offer_id)
-    if row is None or str(row.user_id) != _me(ctx):
-        raise HTTPException(status_code=404, detail='Offer not found')
-    return row
+    try:
+        return await inbox.offer_of(_me(ctx), offer_id)
+    except inbox.InboxError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message) from None
 
 
 @assistant_api.post('/offers/{offer_id}/accept')
 async def accept_offer(offer_id: str, ctx: AuthContext = Depends(get_auth_context)):
     """Start a chat in which the agent does what it offered."""
-    from cognitrix.sessions import agent_chats
-
-    row = await _offer(offer_id, ctx)
-    me = _me(ctx)
-    agent = await agent_access.find_visible_agent(me, agent_id=row.agent_id)
-    if agent is None:
-        raise HTTPException(status_code=409, detail='The agent that made this offer no longer exists')
-    if not await standing.decide_offer(row, standing.OFFER_ACCEPTED):
-        raise HTTPException(status_code=409, detail='This offer was already answered')
     try:
-        from cognitrix.assistant.proactivity import record_feedback
-
-        await record_feedback(me, 'useful', row.title)
-    except Exception:
-        logger.debug('Could not record the acceptance', exc_info=True)
-    try:
-        session = await agent_chats.create_chat(me, agent, {
-            'agent_id': str(agent.id), 'agent_name': str(agent.name or ''), 'session_id': None,
-            'depth': 0, 'report_back': False, 'exchanges': 1, 'offer_id': str(row.id),
-        })
-        agent_chats.send_turn(me, agent, session, standing.accept_prompt(row, agent))
-    except Exception:
-        await standing.AgentOffer.update_one(
-            {'id': row.id}, {'status': standing.OFFER_PENDING, 'decided_at': None})
-        logger.exception('Could not start the chat for offer %s', row.id)
-        raise HTTPException(status_code=500, detail="Couldn't start the chat. Try again.") from None
-    await standing.AgentOffer.update_one({'id': row.id}, {'session_id': str(session.id)})
-    return {'status': standing.OFFER_ACCEPTED, 'session_id': str(session.id), 'agent_id': str(agent.id)}
+        result = await inbox.accept_offer(_me(ctx), offer_id)
+    except inbox.InboxError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message) from None
+    return {k: result[k] for k in ('status', 'session_id', 'agent_id')}
 
 
 @assistant_api.post('/offers/{offer_id}/dismiss')
 async def dismiss_offer(offer_id: str, ctx: AuthContext = Depends(get_auth_context)):
-    row = await _offer(offer_id, ctx)
-    if not await standing.decide_offer(row, standing.OFFER_DISMISSED):
-        raise HTTPException(status_code=409, detail='This offer was already answered')
     try:
-        from cognitrix.assistant.proactivity import record_feedback
-
-        await record_feedback(_me(ctx), 'dismissed', row.title)
-    except Exception:
-        logger.debug('Could not record the dismissal', exc_info=True)
+        await inbox.dismiss_offer(_me(ctx), offer_id)
+    except inbox.InboxError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message) from None
     return {'status': standing.OFFER_DISMISSED}
 
 

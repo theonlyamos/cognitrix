@@ -110,37 +110,15 @@ async def update_coding_cli(key: str, body: CliUpdateBody | None = None,
     return {'job': asdict(job)}
 
 
-def _pending_questions(user_key: str) -> list[dict[str, Any]]:
-    from cognitrix.common.push_alerts import chat_href
-    from cognitrix.questions import broker
-
-    items = []
-    for pending in list(broker._PENDING.values()):
-        if str(pending.context.user_key) != user_key or pending.future.done():
-            continue
-        event = pending.event()
-        items.append({
-            'kind': 'question',
-            'id': pending.request_id,
-            'session_id': pending.context.session_id,
-            'stream_id': pending.context.stream_id,
-            'question': event,
-            'created_at': None,
-            # The chat the question waits in, and who asked.
-            'href': getattr(pending.context, 'href', '') or chat_href(str(pending.context.session_id)),
-            'agent_name': getattr(pending.context, 'agent_name', '') or '',
-        })
-    return items
-
-
 @system_api.get('/inbox')
 async def inbox(ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
     """Everything waiting on the signed-in person: approvals parked by task
     runs (answered with POST /tasks/{task_id}/runs/{run_id}/approvals/{id}),
     approvals from chats that are still waiting (``source: 'chat'``, answered
-    with POST /agents/approval) and questions from chats that are still open."""
-    from cognitrix.tasks import approvals
-    from cognitrix.tasks.base import Task
+    with POST /agents/approval) and questions from chats that are still open.
+    Agents see the same list with Check Inbox (cognitrix/assistant/inbox.py)."""
+    from cognitrix.agents.access import is_admin
+    from cognitrix.assistant.inbox import items_for
 
     user_key = principal_key(ctx.user)
     try:
@@ -152,56 +130,7 @@ async def inbox(ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
         await touch(user_key, client_timezone.get())
     except Exception:
         pass
-    rows = await approvals.TaskApproval.find({'user_id': user_key, 'status': approvals.PENDING}) or []
-    titles: dict[str, str] = {}
-    items: list[dict[str, Any]] = []
-    for row in rows:
-        task_id = row.task_id or ''
-        if task_id and task_id not in titles:
-            task = await Task.get(task_id)
-            titles[task_id] = getattr(task, 'title', '') or ''
-        items.append({
-            'kind': 'approval',
-            **approvals.approval_payload(row),
-            'task_title': titles.get(task_id, ''),
-        })
-    from cognitrix.tasks.automation import public_notification, unread_notifications
-    try:
-        notes = await unread_notifications(user_key)
-    except Exception as exc:
-        if 'no such table' not in str(exc).lower():
-            raise
-        notes = []
-    for row in notes:
-        task_id = row.task_id or ''
-        if task_id and task_id not in titles:
-            task = await Task.get(task_id)
-            titles[task_id] = getattr(task, 'title', '') or ''
-        items.append({
-            'kind': 'notification',
-            **public_notification(row),
-            'task_title': titles.get(task_id, ''),
-        })
-    # Offers from standing assistants, and skills learned from work that
-    # wait for review (an admin reviews everyone's).
-    from cognitrix.agents.access import is_admin
-    from cognitrix.skills import drafts
-    from cognitrix.tasks import standing
-
-    for offer in await standing.offers_for(user_key):
-        if offer.status == standing.OFFER_PENDING:
-            items.append({'kind': 'offer', **standing.public_offer(offer)})
-    admin = await is_admin(ctx.user)
-    for draft in await drafts.drafts_of(user_key):
-        items.append({
-            'kind': 'skill_draft', **drafts.public_draft(draft),
-            'mine': True, 'can_approve': True, 'can_share': admin,
-        })
-    items.sort(key=lambda item: item.get('created_at') or '', reverse=True)
-    from cognitrix.safety.approval_alerts import pending_chat_approvals
-    # Approvals from chats come first: a turn is waiting on them right now.
-    items[:0] = pending_chat_approvals(user_key)
-    items.extend(_pending_questions(user_key))
+    items = await items_for(user_key, admin=await is_admin(ctx.user))
     return {'items': items, 'count': len(items)}
 
 
