@@ -444,3 +444,38 @@ async def test_the_sse_session_list_shows_ran_on_as_the_list_does(db, monkeypatc
     data = json.loads(event['data'])
     assert data['type'] == 'sessions'
     assert [s['ran_on'] for s in data['content']] == [_SHOWN_SERVER]
+
+
+async def test_the_sse_session_get_shows_ran_on_as_the_list_does(db, monkeypatch):
+    import asyncio
+    import json
+    from types import SimpleNamespace
+
+    from cognitrix.utils import sse
+
+    class Request:
+        async def is_disconnected(self):
+            return False
+
+    session = await _owned(chat=_chat('Ran on the server'))
+    await session.set_ran_on(_SERVER_PLACE)
+    _in_group(monkeypatch, 'mac-1')
+    agent = SimpleNamespace(id='a1', name='Ada', llm=None)
+
+    async def get_agent(agent_id):
+        return agent if agent_id == 'a1' else None
+
+    monkeypatch.setattr(sse.Agent, 'get', get_agent)
+    manager = sse.SSEManager(agent)
+    manager.user_key, manager.stream_id = 'u1', 'ran-on-get-test'
+    await manager.action_queue.put({'type': 'sessions', 'action': 'get', 'agent_id': 'a1'})
+    response = await manager.sse_endpoint(Request())
+    try:
+        event = await asyncio.wait_for(anext(response.body_iterator), timeout=5)
+    finally:
+        await response.body_iterator.aclose()
+    data = json.loads(event['data'])
+    assert (data['type'], data['action']) == ('sessions', 'get')
+    assert isinstance(data['content'], dict)
+    assert data['content']['id'] == str(session.id)
+    assert data['content']['ran_on'] == _SHOWN_SERVER

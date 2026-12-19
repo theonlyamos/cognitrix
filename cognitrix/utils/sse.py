@@ -1350,7 +1350,7 @@ class SSEManager:
                                     loaded_agent.id,
                                     self.user_key,
                                 )
-                                yield {'event': 'message', 'data': json.dumps({'type': 'sessions', 'agent_name': self.agent.name, 'content': session.dict(), 'action': 'get'})}
+                                yield {'event': 'message', 'data': json.dumps({'type': 'sessions', 'agent_name': self.agent.name, 'content': session_json(session), 'action': 'get'})}
 
                 elif action['type'] == 'generate':
                     default_prompt = action['prompt']
