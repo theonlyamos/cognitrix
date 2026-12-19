@@ -269,3 +269,28 @@ async def test_call_agent_passes_on_the_answer_without_the_thinking():
     from cognitrix.teams.group_chat import _strip_think
 
     assert _strip_think('<think>long sums</think>\nReady.').strip() == 'Ready.'
+
+
+async def test_setup_puts_specialists_on_their_chosen_engines(db, monkeypatch):  # noqa: F811
+    from cognitrix.api.routes import onboarding
+    from cognitrix.models import Agent
+    from cognitrix.usage import harness_limits
+
+    monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
+    monkeypatch.setattr('cognitrix.providers.harness.find_program',
+                        lambda key: '/usr/bin/codex' if key == 'codex' else None)
+    monkeypatch.setattr(harness_limits, '_chatgpt_is_theirs', lambda owner: False)
+    team = [
+        onboarding.TeamChoice(key='coder', provider='codex', model='gpt-6.2-sol'),
+        # Not installed, not theirs, unknown: each falls back to the assistant's model.
+        onboarding.TeamChoice(key='reviewer', provider='antigravity-cli', model='gemini-4-carbon-high'),
+        onboarding.TeamChoice(key='writer', provider='chatgpt', model='gpt-6.2-sol'),
+        onboarding.TeamChoice(key='nobody', provider='codex', model='gpt-6.2-sol'),
+    ]
+    user, result = await _setup(monkeypatch, team=team)
+    assert result['starter_team'] == 7
+    agents = {a.name: a for a in await Agent.find({'owner_id': user.id})}
+    assert (agents['Coder'].llm.provider, agents['Coder'].llm.model) == ('codex', 'gpt-6.2-sol')
+    assert (agents['Reviewer'].llm.provider, agents['Reviewer'].llm.model) == ('anthropic', 'claude-sonnet-5-5')
+    assert (agents['Writer'].llm.provider, agents['Writer'].llm.model) == ('anthropic', 'claude-haiku-5-5')
+    assert agents['Analyst'].llm.provider == 'anthropic'
