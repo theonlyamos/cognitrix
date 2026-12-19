@@ -518,7 +518,7 @@ def test_approval_previews_hide_secrets():
 def test_inbox_items_link_to_where_they_wait():
     from types import SimpleNamespace
 
-    from cognitrix.api.routes import system
+    from cognitrix.assistant import inbox
     from cognitrix.questions import broker
     from cognitrix.tasks.approvals import approval_payload
 
@@ -543,7 +543,7 @@ def test_inbox_items_link_to_where_they_wait():
         broker._PENDING['question-2'] = pending('question-2', **{})
         broker._PENDING['question-2'].context.href = '/home?team=t&chat=s1'
         broker._PENDING['question-2'].context.agent_name = 'Team A'
-        items = {i['id']: i for i in system._pending_questions('u1')}
+        items = {i['id']: i for i in inbox._pending_questions('u1')}
     finally:
         broker._PENDING.clear()
         broker._PENDING.update(saved)

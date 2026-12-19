@@ -191,6 +191,11 @@ def _needs_person(risk: RiskAssessment) -> bool:
     # own "auto-approve everything" setting is a separate, explicit choice.
     if 'browser_commit' in categories or 'browser_script' in categories:
         return True
+    # Accepting an offer, deciding a skill draft or turning down offers in the
+    # Inbox decides for the person, and the agent asking may be the one that
+    # made the offer or the draft.
+    if 'inbox' in categories:
+        return True
     # A message from a check-in to someone the person never wrote to.
     if 'new_recipient' in categories:
         return True
