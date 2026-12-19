@@ -46,23 +46,47 @@ def room(key: str, windows: list[dict[str, Any]], model: str = '') -> tuple[int 
     return None, None, 'week'
 
 
+def _probe_failed(reading: dict[str, Any]) -> str:
+    """'timeout' or 'error' when the latest limits check failed (its error is
+    newer than its last good reading), else ''. A failed check keeps the
+    plan and windows of the last good one, which no longer prove a sign-in."""
+    from cognitrix.usage.harness_limits import TIMED_OUT, parse_time
+
+    error = str(reading.get('error') or '')
+    if not error:
+        return ''
+    failed_at, checked_at = parse_time(reading.get('error_at')), parse_time(reading.get('checked_at'))
+    # A good reading clears the error, so one still here is the latest
+    # result unless a newer good reading says otherwise.
+    if checked_at and failed_at and failed_at <= checked_at:
+        return ''
+    low = error.lower()
+    return 'timeout' if error == TIMED_OUT or 'timed out' in low or 'timeout' in low else 'error'
+
+
 def cli_engine(key: str, label: str, models: tuple[str, ...] | list[str], *, installed: bool,
-               reading: dict[str, Any] | None, reports_limits: bool, blocked: str | None = None) -> dict[str, Any]:
+               reading: dict[str, Any] | None, reports_limits: bool, blocked: str | None = None,
+               blocked_models: dict[str, str] | None = None) -> dict[str, Any]:
     """One CLI as an engine. ``reading``: its harness_limits.snapshot() row
-    (None when it has none). Signed in: the limits probe returned a plan (or
-    a clean reading of its windows); a CLI that never reports limits
-    (Copilot, OpenCode) is None, unknown."""
+    (None when it has none). Signed in: the latest limits probe returned a
+    plan (or a clean reading of its windows); a failed latest probe is not
+    signed in (unknown when it timed out); a CLI that never reports limits
+    (Copilot, OpenCode) is None, unknown. ``blocked_models``: model -> why,
+    for models whose own limit is used up while others still run; the
+    default model is the first one that isn't."""
     reading = reading or {}
     windows = list(reading.get('windows') or [])
-    default_model = models[0] if models else ''
+    blocked_models = dict(blocked_models or {})
+    default_model = next((m for m in models if m not in blocked_models), models[0] if models else '')
+    failed = _probe_failed(reading)
     if not installed:
         signed_in: bool | None = False
     elif not reports_limits:
         signed_in = None
-    elif reading.get('plan') or (windows and not reading.get('error')):
+    elif failed:
+        signed_in = None if failed == 'timeout' else False
+    elif reading.get('plan') or windows:
         signed_in = True
-    elif reading.get('error'):
-        signed_in = False
     else:
         signed_in = None  # not asked yet
     left, resets_at, _period = room(key, windows, default_model)
@@ -75,6 +99,7 @@ def cli_engine(key: str, label: str, models: tuple[str, ...] | list[str], *, ins
         'resets_at': resets_at,
         'default_model': default_model, 'models': list(models),
         'recommended': False, 'reason': '', 'blocked': blocked,
+        'blocked_models': blocked_models,
     }
 
 
@@ -92,15 +117,18 @@ def chatgpt_engine(*, signed_in: bool, theirs: bool, plan: str, default_model: s
         'default_model': default_model,
         'models': list(models or ([default_model] if default_model else [])),
         'recommended': False, 'reason': '', 'blocked': blocked,
+        'blocked_models': {},
     }
 
 
 def _why_not(e: dict[str, Any]) -> str:
     """Why ``e`` can't run the team at all ('' when it can)."""
-    if not e.get('installed'):
-        return 'Not installed on this computer' if e.get('kind') == 'harness' else 'Not connected'
+    # Blocked first: on a shared server every CLI is also "not installed",
+    # and the reason is that it runs only in the desktop app.
     if e.get('blocked'):
         return f"Not picked: {e['blocked']}"
+    if not e.get('installed'):
+        return 'Not installed on this computer' if e.get('kind') == 'harness' else 'Not connected'
     if e.get('signed_in') is False:
         return 'Not picked: not signed in' if e.get('kind') == 'harness' else 'Not picked: not connected'
     if _is_free(e.get('plan') or ''):
@@ -213,9 +241,13 @@ def team_plan(engines: list[dict[str, Any]], provider: str, model: str) -> dict[
         note = (f"Spread across {', '.join(used[:-1])} and {used[-1]}: heavy work on the one with most room."
                 if len(used) > 1 else f"Everyone uses {used[0]}.")
 
+    from cognitrix.providers import harness
+
     agents = []
     for s in starter_team.SPECIALISTS:
         p, m, why = picks[s.key]
         m, changed = _model_for(s.key, p, m)
-        agents.append({'key': s.key, 'name': s.name, 'provider': p, 'model': m, 'reason': why + changed})
+        agents.append({'key': s.key, 'name': s.name, 'provider': p, 'model': m, 'reason': why + changed,
+                       # What a specialist on a CLI may do there (read_only for review and research).
+                       'harness_mode': starter_team.default_harness_mode(s.key) if harness.is_harness(p) else None})
     return {'agents': agents, 'note': note}
