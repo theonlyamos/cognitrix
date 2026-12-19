@@ -213,21 +213,113 @@ async def test_refused_for_api_keys_and_read_only_turns(db):
     assert (await _call(check_inbox)).status == 'error'
 
 
-def test_risk_matches_the_inbox_page():
+async def test_risk_matches_the_inbox_page(db):
+    from cognitrix.assistant.inbox import items_for
     from cognitrix.safety.destructive_ops import DestructiveOpDetector, RiskLevel
     from cognitrix.safety.permissions import READ_ONLY_TOOLS
+    from cognitrix.skills import drafts
 
+    alert = await _alert('Build failed')
+    offer = await _offer('Tidy downloads')
+    draft = await drafts.create_draft('u1', 'weekly-totals', 'Totals', BODY)
+    await items_for('u1')  # what Check Inbox reads
     detect = DestructiveOpDetector().analyze
     assert detect('check_inbox', {}).risk_level == RiskLevel.LOW
-    assert detect('manage_inbox', {'action': 'dismiss', 'item_ids': ['a']}).risk_level == RiskLevel.LOW
+    # Alerts the agent has seen run, as on the Inbox page.
+    assert detect('manage_inbox', {'action': 'dismiss', 'item_ids': [str(alert.id)]}).risk_level == RiskLevel.LOW
     assert detect('manage_inbox', {'action': 'dismiss_all', 'kind': 'alerts'}).risk_level == RiskLevel.LOW
     for params in ({'action': 'dismiss_all'}, {'action': 'dismiss_all', 'kind': 'offers'},
-                   {'action': 'accept_offer', 'item_ids': ['o']},
-                   {'action': 'approve_skill_draft', 'item_ids': ['d']},
-                   {'action': 'reject_skill_draft', 'item_ids': ['d']}):
+                   {'action': 'dismiss', 'item_ids': [str(alert.id), str(offer.id)]},
+                   {'action': 'dismiss', 'item_ids': ['never-seen']},
+                   {'action': 'accept_offer', 'item_ids': [str(offer.id)]},
+                   {'action': 'approve_skill_draft', 'item_ids': [str(draft.id)]},
+                   {'action': 'reject_skill_draft', 'item_ids': [str(draft.id)]}):
         risk = detect('manage_inbox', params)
         assert risk.risk_level == RiskLevel.MEDIUM and 'inbox' in risk.categories, params
+    # The card names what is being decided.
+    assert 'Tidy downloads' in detect('manage_inbox', {'action': 'accept_offer', 'item_ids': [str(offer.id)]}).details
+    assert 'Tidy downloads' in detect('manage_inbox', {'action': 'dismiss', 'item_ids': [str(offer.id)]}).details
+    assert 'weekly-totals' in detect(
+        'manage_inbox', {'action': 'approve_skill_draft', 'item_ids': [str(draft.id)]}).details
     assert 'check_inbox' in READ_ONLY_TOOLS and 'manage_inbox' not in READ_ONLY_TOOLS
+
+
+async def test_no_card_for_calls_the_tool_refuses(db):
+    from cognitrix.safety.destructive_ops import DestructiveOpDetector, RiskLevel
+
+    detect = DestructiveOpDetector().analyze
+    asking = {'action': 'accept_offer', 'item_ids': ['o']}
+    assert detect('manage_inbox', asking).risk_level == RiskLevel.MEDIUM
+    assert detect('manage_inbox', {'action': 'accept_offer', 'item_ids': ['o', 'p']}).risk_level == RiskLevel.LOW
+    set_execution_context(ToolExecutionContext(user_id='u1', session_id='s1', read_only=True))
+    assert detect('manage_inbox', asking).risk_level == RiskLevel.LOW
+    set_execution_context(ToolExecutionContext())  # nobody signed in
+    assert detect('manage_inbox', asking).risk_level == RiskLevel.LOW
+
+
+def test_a_failing_check_asks(monkeypatch):
+    from cognitrix.safety.destructive_ops import DestructiveOpDetector, RiskLevel
+
+    def broken(params):
+        raise RuntimeError('boom')
+
+    monkeypatch.setattr('cognitrix.tools.inbox.risk_details', broken)
+    risk = DestructiveOpDetector().analyze('manage_inbox', {'action': 'dismiss', 'item_ids': ['a']})
+    assert risk.risk_level == RiskLevel.MEDIUM and 'inbox' in risk.categories
+
+
+def test_the_reviewer_model_never_answers_for_the_inbox(monkeypatch):
+    from cognitrix.safety import action_reviewer
+    from cognitrix.safety.destructive_ops import RiskAssessment, RiskLevel
+
+    monkeypatch.setattr(action_reviewer, 'reviewer_mode', lambda: 'on')
+    risk = RiskAssessment(RiskLevel.MEDIUM, ['inbox'], 'Accepts an offer of help')
+    assert action_reviewer.should_review(risk, 'task') is False
+
+
+async def test_check_inbox_pages_through_one_kind(db, monkeypatch):
+    from cognitrix.tools import inbox as inbox_tools
+    from cognitrix.tools.inbox import check_inbox
+
+    monkeypatch.setattr(inbox_tools, 'MAX_PER_KIND', 2)
+    for n in range(5):
+        await _alert(f'Alert {n}')
+    first = (await _call(check_inbox, kind='alerts')).text
+    assert first.count('\n- ') == 3 and 'offset=2' in first  # two items and the "more" line
+    last = (await _call(check_inbox, kind='alerts', offset=4)).text
+    assert 'items 5–5 of 5' in last and 'more' not in last
+    seen = set()
+    for offset in (0, 2, 4):
+        text = (await _call(check_inbox, kind='alerts', offset=offset)).text
+        seen |= {f'Alert {n}' for n in range(5) if f'Alert {n}' in text}
+    assert seen == {f'Alert {n}' for n in range(5)}
+    assert (await _call(check_inbox, offset=2)).status == 'error'  # offset needs a kind
+    assert 'past the end' in (await _call(check_inbox, kind='alerts', offset=9)).text
+
+
+async def test_dismiss_builds_the_inbox_once(db, monkeypatch):
+    from cognitrix.tools import inbox as inbox_tools
+
+    calls = []
+    real = inbox_tools._items
+
+    async def counted(user_key):
+        calls.append(user_key)
+        return await real(user_key)
+
+    monkeypatch.setattr(inbox_tools, '_items', counted)
+    out = await _call(inbox_tools.manage_inbox, action='dismiss', item_ids=['x1', 'x2', 'x3'])
+    assert out.status == 'error' and len(calls) == 1
+
+
+async def test_an_agents_decision_is_recorded_as_the_agents(db):
+    from cognitrix.skills import drafts
+    from cognitrix.tools.inbox import manage_inbox
+
+    set_execution_context(ToolExecutionContext(user_id='u1', session_id='s1', agent_id='a-main'))
+    row = await drafts.create_draft('u1', 'agent-skill', 'By an agent', BODY)
+    assert (await _call(manage_inbox, action='reject_skill_draft', item_ids=[str(row.id)])).status == 'success'
+    assert (await drafts.SkillDraft.get(row.id)).decided_by == 'agent:a-main'
 
 
 async def test_main_assistant_gets_the_inbox_tools(monkeypatch, tmp_path):

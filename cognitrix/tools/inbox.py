@@ -11,11 +11,12 @@ points to where it waits instead.
 
 Who may call them: the person's own chats and task runs. API keys, chat apps,
 email, shared chats and public links are refused. Check Inbox only looks, so
-read-only check-ins may use it. Dismissing named alerts and offers runs, as
-on the Inbox page; dismissing every offer at once, accepting an offer and
-approving or rejecting a skill draft ask the person first
-(safety/destructive_ops.py, ``risk_details``). The main assistant gets both
-tools (agents/templates.py grant_default_tools).
+read-only check-ins may use it. Dismissing alerts runs, as on the Inbox page;
+turning down offers (by id or all at once), accepting an offer and approving
+or rejecting a skill draft ask the person first, and only the person may
+answer them, never the reviewer model (safety/destructive_ops.py,
+``risk_details``; safety/action_reviewer.py ``_needs_person``). The main
+assistant gets both tools (agents/templates.py grant_default_tools).
 """
 from __future__ import annotations
 
@@ -136,12 +137,19 @@ def _line(item: dict[str, Any]) -> str:
     return f"- {head}{': ' + detail if detail else ''} ({', '.join(tail)})"
 
 
-def describe(items: list[dict[str, Any]], kind: str = '') -> str:
-    """The Inbox as lines an agent can read and act on, grouped by kind."""
+def describe(items: list[dict[str, Any]], kind: str = '', offset: int = 0) -> str:
+    """The Inbox as lines an agent can read and act on, grouped by kind.
+
+    Each kind shows at most MAX_PER_KIND items; with ``kind`` set, ``offset``
+    skips that many so the rest can be read page by page."""
     if kind:
         items = [i for i in items if i.get('kind') == kind]
+    else:
+        offset = 0
     if not items:
         return f'No {_LABELS[kind]}s wait in the Inbox.' if kind else 'The Inbox is empty: nothing waits on the person.'
+    if offset >= len(items):
+        return f'There are only {len(items)} {_LABELS[kind]}s in the Inbox; offset {offset} is past the end.'
     counts: dict[str, int] = {}
     for item in items:
         counts[item.get('kind') or ''] = counts.get(item.get('kind') or '', 0) + 1
@@ -157,9 +165,14 @@ def describe(items: list[dict[str, Any]], kind: str = '') -> str:
                     'question': 'Questions (only the person answers these):',
                     'notification': 'Alerts:', 'offer': 'Offers of help:',
                     'skill_draft': 'Skill drafts waiting for review:'}[k])
-        out.extend(_line(i) for i in rows[:MAX_PER_KIND])
-        if len(rows) > MAX_PER_KIND:
-            out.append(f'- …and {len(rows) - MAX_PER_KIND} more (Check Inbox with kind="{k}" shows them).')
+        page = rows[offset:offset + MAX_PER_KIND]
+        if offset:
+            out.append(f'(items {offset + 1}–{offset + len(page)} of {len(rows)})')
+        out.extend(_line(i) for i in page)
+        left = len(rows) - offset - len(page)
+        if left > 0:
+            out.append(f'- …and {left} more (Check Inbox with kind="{k}" and offset={offset + len(page)} '
+                       'shows the next ones).')
     return '\n'.join(out)
 
 
@@ -172,13 +185,14 @@ async def _items(user_key: str) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------- tools
 
 @tool(category=CATEGORY, retryable=False, max_attempts=1)
-async def check_inbox(kind: str = '') -> ToolOutcome:
+async def check_inbox(kind: str = '', offset: int = 0) -> ToolOutcome:
     """See what waits in the person's Inbox, as the Inbox page shows it: approvals and questions
     agents are waiting on, alerts from agents and tasks, offers of help from standing assistants,
     and skill drafts waiting for review. Each item has its id, for Manage Inbox.
 
     :param kind: Only this kind: "approvals", "questions", "alerts", "offers" or "skill drafts".
         Empty lists everything.
+    :param offset: With kind set, skip this many items of that kind (each kind shows at most 40 at a time).
     """
     why = refusal()
     if why:
@@ -187,11 +201,17 @@ async def check_inbox(kind: str = '') -> ToolOutcome:
     if str(kind or '').strip() and not wanted:
         return ToolOutcome.failure('unknown_kind', 'kind is one of: approvals, questions, alerts, offers, skill drafts.')
     try:
+        offset = max(0, int(offset or 0))
+    except (TypeError, ValueError):
+        return ToolOutcome.failure('bad_offset', 'offset is a whole number (0 or more).')
+    if offset and not wanted:
+        return ToolOutcome.failure('kind_required', 'offset pages through one kind: give kind as well.')
+    try:
         items = await _items(str(current_execution_context().user_id))
     except Exception:  # noqa: BLE001
         logger.exception('Check Inbox could not read the Inbox')
         return ToolOutcome.failure('failed', "Couldn't read the Inbox. Try again in a moment.")
-    return ToolOutcome.success(describe(items, wanted))
+    return ToolOutcome.success(describe(items, wanted, offset))
 
 
 @tool(category=CATEGORY, retryable=False, max_attempts=1)
@@ -243,9 +263,9 @@ async def manage_inbox(action: str, item_ids: list[str] | None = None, kind: str
         return ToolOutcome.failure('failed', "That didn't work. Check Inbox shows what changed.")
 
 
-async def _person_only(user_key: str, item_id: str) -> str:
-    """The refusal for an approval or question with this id, or ''."""
-    for item in await _items(user_key):
+async def _person_only(user_key: str, item_id: str, items: list[dict[str, Any]] | None = None) -> str:
+    """The refusal for an approval or question with this id, or ''. ``items``: the Inbox, if already built."""
+    for item in (items if items is not None else await _items(user_key)):
         if str(item.get('id')) == item_id and item.get('kind') in ('approval', 'question'):
             where = f" at {item['href']}" if item.get('href') else ''
             return PERSON_ONLY.format(where=where)
@@ -260,6 +280,7 @@ async def _dismiss(user_key: str, ids: list[str]) -> ToolOutcome:
 
     done: list[str] = []
     problems: list[str] = []
+    built: list[dict[str, Any]] | None = None  # the Inbox, built once, only if an id needs it
     for item_id in ids[:100]:
         try:
             alert = await AgentNotification.get(item_id)
@@ -276,7 +297,9 @@ async def _dismiss(user_key: str, ids: list[str]) -> ToolOutcome:
             if draft is not None and str(draft.user_id) == user_key:
                 problems.append(f'{item_id} is a skill draft: use approve_skill_draft or reject_skill_draft.')
                 continue
-            refusal_text = await _person_only(user_key, item_id)
+            if built is None:
+                built = await _items(user_key)
+            refusal_text = await _person_only(user_key, item_id, built)
             problems.append(f'{item_id}: {refusal_text}' if refusal_text else f'{item_id}: not in the Inbox.')
         except inbox.InboxError as exc:
             problems.append(f'{item_id}: {exc.message}.')
@@ -337,6 +360,12 @@ async def _accept(user_key: str, offer_id: str) -> ToolOutcome:
         f"(chat id {result['session_id']}); Check Chat shows how it goes.")
 
 
+def _decided_by(user_key: str) -> str:
+    """Who to record as deciding: the agent that made the call, on the person's behalf."""
+    agent_id = current_execution_context().agent_id
+    return f'agent:{agent_id}' if agent_id else user_key
+
+
 async def _review_draft(user_key: str, draft_id: str, *, approve: bool) -> ToolOutcome:
     from cognitrix.assistant import inbox
     from cognitrix.skills import drafts
@@ -349,11 +378,11 @@ async def _review_draft(user_key: str, draft_id: str, *, approve: bool) -> ToolO
             return ToolOutcome.failure('not_a_draft', refusal_text or 'No skill draft with that id in the Inbox.')
         return ToolOutcome.failure(exc.code, exc.message)
     if not approve:
-        if not await drafts.reject(row, user_key):
+        if not await drafts.reject(row, _decided_by(user_key)):
             return ToolOutcome.failure('already_reviewed', 'This draft was already reviewed.')
         return ToolOutcome.success(f'Rejected the skill draft "{row.name}".')
     try:
-        saved = await drafts.approve(row, user_key)
+        saved = await drafts.approve(row, _decided_by(user_key))
     except drafts.DraftError as exc:
         return ToolOutcome.failure('draft_refused', str(exc))
     return ToolOutcome.success(
@@ -361,25 +390,72 @@ async def _review_draft(user_key: str, draft_id: str, *, approve: bool) -> ToolO
         '(Only an admin can share a skill with everyone, from the Inbox page.)')
 
 
+def _named(user_key: str, ids: list[str], noun: str) -> str:
+    """The items on an approval card, by title where the Inbox has been read."""
+    shown = []
+    for item_id in ids[:5]:
+        known = _seen(user_key, item_id)
+        shown.append(f'"{known[1]}"' if known and known[1] else f'{noun} {item_id[:40]}')
+    more = f' and {len(ids) - 5} more' if len(ids) > 5 else ''
+    return ', '.join(shown) + more
+
+
+def _seen(user_key: str, item_id: str) -> tuple[str, str] | None:
+    from cognitrix.assistant.inbox import seen
+
+    return seen(user_key, item_id)
+
+
 def risk_details(params: dict[str, Any]) -> tuple[bool, str]:
     """(asks the person, what the approval card says) for a Manage Inbox call.
 
-    As on the Inbox page: dismissing named alerts and offers runs (an alert
-    stays on the Notifications page), dismissing every offer at once asks,
-    and starting the job an offer describes or saving or rejecting a skill
-    decide something for the person, so those ask too."""
+    Dismissing alerts runs, as on the Inbox page (an alert stays on the
+    Notifications page). Everything that turns down an offer, starts the job
+    an offer describes, or saves or rejects a skill draft decides for the
+    person, so it asks, and the card names the items. A ``dismiss`` asks
+    unless every id is an alert from the last Inbox read, so offers can't be
+    turned down one id at a time without the person. A call the tool will
+    refuse anyway shows no card."""
     params = params if isinstance(params, dict) else {}
+    if refusal():
+        return False, ''
+    ctx = current_execution_context()
+    if ctx.read_only or ctx.device_read_only:
+        return False, ''
+    user_key = str(ctx.user_id)
     action = _key(params.get('action'))
+    ids = _ids(params.get('item_ids'))
     if action == 'dismiss_all':
         wanted = _key(params.get('kind')) or 'all'
-        if kind_of(wanted) == 'notification':
+        if wanted in ('all', 'both'):
+            return True, 'Dismisses every alert and turns down every offer of help in your Inbox'
+        kind = kind_of(wanted)
+        if kind == 'offer':
+            return True, 'Turns down every offer of help in your Inbox'
+        return False, ''  # alerts run; anything else is refused by the tool
+    if action == 'dismiss':
+        if not ids:
             return False, ''
-        return True, ('Dismisses every alert and offer of help in your Inbox' if wanted in ('all', 'both')
-                      else 'Turns down every offer of help in your Inbox')
+        not_alerts = [i for i in ids[:100] if (_seen(user_key, i) or ('', ''))[0] != 'notification']
+        if not not_alerts:
+            return False, ''
+        offers = [i for i in not_alerts if (_seen(user_key, i) or ('', ''))[0] == 'offer']
+        unknown = [i for i in not_alerts if _seen(user_key, i) is None]
+        parts = []
+        if offers:
+            parts.append('Turns down the offer(s) of help ' + _named(user_key, offers, 'offer'))
+        if unknown:
+            parts.append('Dismisses Inbox item(s) not seen in Check Inbox: ' + ', '.join(i[:40] for i in unknown[:5]))
+        if not parts:
+            return False, ''  # approvals, questions and drafts are refused by the tool
+        return True, '; '.join(parts)
+    if len(ids) != 1:
+        return False, ''  # refused by the tool
     if action == 'accept_offer':
-        return True, 'Accepts an offer of help: the agent that offered starts doing it in a new chat'
+        return True, (f'Accepts the offer of help {_named(user_key, ids, "offer")}: the agent that offered starts '
+                      'doing it in a new chat')
     if action == 'approve_skill_draft':
-        return True, 'Saves a skill draft from your Inbox as one of your skills'
+        return True, f'Saves the skill draft {_named(user_key, ids, "draft")} as one of your skills'
     if action == 'reject_skill_draft':
-        return True, 'Turns down a skill draft in your Inbox'
+        return True, f'Turns down the skill draft {_named(user_key, ids, "draft")}'
     return False, ''  # refused by the tool, no card

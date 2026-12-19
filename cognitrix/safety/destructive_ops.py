@@ -481,7 +481,10 @@ class DestructiveOpDetector:
             # accepting one and approving or rejecting a skill draft decide for the person, so they ask.
             from cognitrix.tools.inbox import RISK_CATEGORY as INBOX_RISK
             from cognitrix.tools.inbox import risk_details as inbox_details
-            asks, details = inbox_details(params)
+            try:
+                asks, details = inbox_details(params)
+            except Exception:  # noqa: BLE001 - can't tell what it changes: the person decides
+                asks, details = True, 'Changes items in your Inbox'
             return RiskAssessment(RiskLevel.MEDIUM, [INBOX_RISK], details) if asks else _low()
         if name == 'manage_paired_computers':
             # Listing, pairing steps and renaming run. Moving the chat onto a computer lets the agent into

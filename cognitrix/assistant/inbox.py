@@ -22,6 +22,30 @@ from typing import Any
 logger = logging.getLogger('cognitrix.log')
 
 KINDS = ('approval', 'question', 'notification', 'offer', 'skill_draft')
+SEEN_LABEL_MAX = 120
+
+# The last Inbox built for each person: item id -> (kind, title). The safety
+# check reads it (it can't query the database) to tell alerts from offers and
+# to name the items on an approval card. Replaced on every build, so it holds
+# one Inbox per person.
+_SEEN: dict[str, dict[str, tuple[str, str]]] = {}
+
+
+def _label(item: dict[str, Any]) -> str:
+    kind = item.get('kind')
+    if kind == 'skill_draft':
+        text = item.get('name') or ''
+    elif kind == 'offer':
+        text = f"{item.get('title') or ''} (from {item.get('agent_name') or 'an agent'})"
+    else:
+        text = item.get('title') or item.get('tool_name') or ''
+    text = ' '.join(str(text).split())
+    return text if len(text) <= SEEN_LABEL_MAX else text[:SEEN_LABEL_MAX - 1].rstrip() + '…'
+
+
+def seen(user_key: str, item_id: str) -> tuple[str, str] | None:
+    """(kind, title) of an item in this person's last-built Inbox, or None."""
+    return _SEEN.get(str(user_key), {}).get(str(item_id))
 
 
 class InboxError(Exception):
@@ -111,6 +135,7 @@ async def items_for(user_key: str, *, admin: bool = False) -> list[dict[str, Any
 
     items[:0] = pending_chat_approvals(user_key)
     items.extend(_pending_questions(user_key))
+    _SEEN[user_key] = {str(i.get('id')): (str(i.get('kind') or ''), _label(i)) for i in items if i.get('id')}
     return items
 
 
