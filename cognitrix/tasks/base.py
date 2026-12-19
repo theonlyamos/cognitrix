@@ -47,6 +47,9 @@ class Task(Model):
     autostart: bool = False
     """Automatically start the task when it is ready"""
 
+    record: bool = True
+    """Record video of what its runs do on a computer (cognitrix/recordings)"""
+
     status: TaskStatus = Field(default=TaskStatus.PENDING)
     """Status of the task"""
 

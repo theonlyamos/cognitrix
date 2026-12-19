@@ -81,8 +81,12 @@ export const pendingRunsOnSave = (sessionId: string) => runsOnSaves.get(sessionI
 /** This device lent to the group's other devices as a computer (Use as a computer). */
 export interface LentComputer {
   folders: { path: string; writable: boolean }[];
-  powers: ('files' | 'commands' | 'apps')[];
+  powers: ('files' | 'commands' | 'apps' | 'record')[];
   paused: boolean;
+  /** An agent's screen video is being made on this device now. */
+  recording?: boolean;
+  /** Only sent: stop (and delete) that video now. */
+  stop_recording?: boolean;
 }
 
 export const devicesApi = {

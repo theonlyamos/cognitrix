@@ -35,7 +35,9 @@
     "scripting",
     "alarms",
     "debugger",
-    "tabGroups"
+    "tabGroups",
+    "tabCapture",
+    "offscreen"
   ],
   "optional_host_permissions": [
     "https://*/*",

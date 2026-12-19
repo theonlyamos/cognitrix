@@ -374,7 +374,7 @@ async def test_leaving_the_group_stops_lending(lent):
     await _until(lambda: hub.get(vps))
     await sb.leave('user-b')
     await _until(lambda: hub.get(vps) is None)
-    assert computer.settings(sb) == {'folders': [], 'powers': [], 'paused': False}
+    assert computer.settings(sb) == {'folders': [], 'powers': [], 'paused': False, 'recording': False}
     # Gone from the laptop's group: not even known by name.
     await _until(lambda: computer.record(sa.engine.owner, vps) is None)
 
@@ -399,7 +399,7 @@ async def test_the_lend_settings_api_is_for_the_groups_admin(lent, monkeypatch, 
     written = []
     monkeypatch.setattr(audit, 'record', lambda kind, action, **fields: written.append((kind, fields)))
     ctx = SimpleNamespace(user=SimpleNamespace(id='user-b', email='ama@example.com'))
-    assert await devices.get_computer(ctx) == {'folders': [], 'powers': [], 'paused': False}
+    assert await devices.get_computer(ctx) == {'folders': [], 'powers': [], 'paused': False, 'recording': False}
     out = await devices.put_computer(devices.ComputerBody(folders=[{'path': str(shared)}], powers=['commands']), ctx)
     assert out['powers'] == ['commands'] and out['folders'][0]['path'] == str(shared.resolve())
     assert written and written[0][0] == 'settings' and 'commands' in written[0][1]['detail']

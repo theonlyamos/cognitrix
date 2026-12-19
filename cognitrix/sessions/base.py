@@ -29,7 +29,7 @@ logger = logging.getLogger('cognitrix.log')
 
 # A chat's own choices, picked in the chat box or by an agent and saved on their own
 # (sessions/base.py Session.save keeps a newer stored value over a stale copy).
-CHAT_CHOICES = ('computer', 'run_in_sandbox', 'folders')
+CHAT_CHOICES = ('computer', 'run_in_sandbox', 'folders', 'record', 'record_whole_screen')
 
 # The chat whose turn is running, so a tool that changes one of its fields
 # (Manage Paired Computers 'use') changes the copy the turn saves at its end too.
@@ -630,6 +630,15 @@ class Session(Model):
 
     pinned: bool | None = None
     """Kept at the top of the chat list."""
+
+    record: bool | None = None
+    """Record what agents do on a computer in this chat's turns
+    (cognitrix/recordings). Task runs are always recorded."""
+
+    record_whole_screen: bool | None = None
+    """The person allowed (on the Record Screen card) recording a paired
+    computer's whole screen in this chat, even where that computer's own Record
+    the screen switch is off. Cleared when recording is turned off."""
 
     archived: bool | None = None
     """Hidden from the chat list until the person looks at archived chats."""
@@ -1468,6 +1477,9 @@ class Session(Model):
                         logger.exception('Could not fold in the history summary')
                 return await self._run_turn(message, agent, *args, **kwargs)
         finally:
+            # This turn's screen video, if it had one, stops and is saved (computer/run_video.py).
+            from cognitrix.computer import run_video
+            run_video.end_chat(self.id)
             await self._keep_sandbox_switch()
             turn_llm_override.reset(override_token)
             self.__dict__.pop('_chat_model_pinned_at', None)

@@ -1064,7 +1064,7 @@ class AgentManager:
                 # Request Access too: only a person gives an agent more access.
                 # And a step in the person's browser that sends, pays or deletes.
                 if decision.action == 'run' and {'screen_takeover', 'person_takeover', 'access_request',
-                                                 'browser_commit', 'browser_script'} & set(
+                                                 'browser_commit', 'browser_script', 'screen_record'} & set(
                         decision.risk.categories or []):
                     decision = ToolDecision('ask', decision.risk, decision.source, decision.reason)
                 # A check-in acting on its own never messages someone the

@@ -16,6 +16,8 @@ import { parseCard } from '@/lib/cards';
 import { TaskApprovals } from '@/components/TaskApprovals';
 import { AutomationPanel, type TaskCreator } from '@/components/AutomationPanel';
 import { TaskArtifacts } from '@/components/artifacts/TaskArtifacts';
+import { RecordingCards } from '@/components/RecordingCard';
+import { useRecordings } from '@/hooks/useRecordings';
 import {
   parseChatEntries,
   parseSessionDate,
@@ -647,6 +649,11 @@ export default function TaskDetail() {
   }, [loadChat, loadRunSessions, refetch, refetchRuns, selectedRunId]);
 
   const selectedRunIsLive = !!selectedRun && ACTIVE_RUN.has(selectedRun.status);
+  // Screen recordings the selected run made (browser or sandbox desktop).
+  const { recordings: runRecordings } = useRecordings(
+    { runId: selectedRunId },
+    { live: selectedRunIsLive, refreshKey: selectedRun?.status },
+  );
   const {
     isConnected: runStreamConnected,
     error: runStreamError,
@@ -1474,6 +1481,7 @@ export default function TaskDetail() {
           {selected === 'synthesis' && selectedRun?.done_when_check && (
             <DoneWhenBanner check={selectedRun.done_when_check} />
           )}
+          {selectedRun && <RecordingCards recordings={runRecordings} className="mx-6 mt-4 max-md:mx-4" />}
           {selectedRun?.status === 'queued' && (
             <div role="status" className="mx-6 my-4 flex items-center gap-2.5 rounded border border-line bg-panel-2 px-3 py-2.5 font-mono text-[12px] text-fg-dim">
               <span className="think-bars"><i /><i /><i /><i /></span>

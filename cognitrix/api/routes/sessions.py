@@ -68,6 +68,8 @@ class SessionUpdate(BaseModel):
     title: str | None = Field(default=None, max_length=120)
     pinned: bool | None = None
     archived: bool | None = None
+    # Record what agents do on a computer in this chat (cognitrix/recordings).
+    record: bool | None = None
     # ISO UTC timestamp to snooze until; null or '' unsnoozes.
     snoozed_until: str | None = None
     # True marks settled (records settled_at, clears snooze); False reopens.
@@ -168,6 +170,13 @@ async def cleanup_owned_session_resources(
     except Exception:  # noqa: BLE001 - delivery checks the chat's generation too
         logger.debug('Could not drop held messages for %s', session_id, exc_info=True)
     try:
+        # Recordings of what agents did on a computer in this chat.
+        from cognitrix import recordings
+
+        await recordings.remove_for(chat_id=session_id)
+    except Exception:  # noqa: BLE001 - the retention sweep removes them later
+        logger.debug('Could not delete recordings for %s', session_id, exc_info=True)
+    try:
         # Copies of the chat's attachments made for coding agent CLIs.
         from cognitrix.providers import harness_attach
 
@@ -216,6 +225,7 @@ def _session_summary(
         'title': title,
         'renamed': bool(explicit_title),
         **group_summary_fields(session),
+        'record': bool(getattr(session, 'record', False)),
         'datetime': session.datetime,
         'updated_at': data.get('updated_at'),
         'started_at': session.started_at,
@@ -579,6 +589,7 @@ async def all_chats(ctx: AuthContext):
             'title': row.custom_title or row.title,
             'renamed': bool(row.custom_title),
             **group_summary_fields(row),
+            'record': row.record,
             'datetime': row.started,
             'updated_at': row.changed,
             'started_at': None,
@@ -662,15 +673,20 @@ def _chat_is_running(ctx: AuthContext, session_id: str) -> bool:
     return bool(run and run.running)
 
 
-async def _load_mutable_chat(session_id: str, ctx: AuthContext) -> Session:
+async def _load_mutable_chat(session_id: str, ctx: AuthContext, *, check_running: bool = True) -> Session:
     _, session = await _load_authorized_session(session_id, ctx)
     if session.task_id or session.run_id:
         raise _not_found()
     # A running turn saves its own copy of the chat when it ends and would
     # undo this change.
+    if check_running:
+        _refuse_if_running(ctx, session_id)
+    return session
+
+
+def _refuse_if_running(ctx: AuthContext, session_id: str) -> None:
     if _chat_is_running(ctx, session_id):
         raise HTTPException(status_code=409, detail='This chat is still working. Try again when it finishes.')
-    return session
 
 
 @sessions_api.patch('/{session_id}')
@@ -679,16 +695,37 @@ async def update_session(
     body: SessionUpdate,
     ctx: AuthContext = Depends(get_auth_context),
 ):
-    """Rename, pin, snooze, settle or archive one of the caller's chats."""
-    session = await _load_mutable_chat(session_id, ctx)
+    """Rename, pin, snooze, settle, archive or turn recording on/off for one of the caller's chats."""
+    session = await _load_mutable_chat(session_id, ctx, check_running=False)
     changes = body.model_dump(exclude_unset=True)
+    if set(changes) == {'record'} and changes['record'] is not None:
+        # Saved on its own: a running turn leaves it as stored when it saves
+        # (CHAT_CHOICES), so it can change mid-turn.
+        session.record = bool(changes['record'])
+        data = {'record': session.record}
+        if not session.record:  # a paired computer's whole screen needs asking again
+            data['record_whole_screen'] = False
+        await type(session).update_one({'id': str(session.id)}, data)
+        if not session.record:
+            from cognitrix import recordings
+            await recordings.turned_off(str(session.id))
+        return _session_summary(session)
+    _refuse_if_running(ctx, session_id)
     if 'title' in changes:
         session.title = (changes['title'] or '').strip() or None
     try:
         apply_thread_group_changes(session, changes)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
+    stop_recording = changes.get('record') is False and bool(session.record)
+    if changes.get('record') is not None:
+        session.record = bool(changes['record'])
+        if not session.record:
+            session.record_whole_screen = False
     await session.save()
+    if stop_recording:
+        from cognitrix import recordings
+        await recordings.turned_off(str(session.id))
     return _session_summary(session)
 
 
@@ -1539,6 +1576,7 @@ async def _agent_chat_rows(agent_id: str, ctx: AuthContext) -> list[dict[str, An
             'title': row.custom_title or row.title,
             'renamed': bool(row.custom_title),
             **group_summary_fields(row),
+            'record': row.record,
             'datetime': row.started,
             'updated_at': row.changed,
             'started_at': None,
