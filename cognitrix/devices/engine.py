@@ -103,7 +103,7 @@ SCHEMA = (
     'PRIMARY KEY (tbl, old_id))',
     f'CREATE TABLE IF NOT EXISTS {DEVICES_TABLE} (id TEXT PRIMARY KEY, name TEXT, public_key TEXT, '
     'platform TEXT, version TEXT, addresses TEXT, added_at TEXT, added_by TEXT, removed_at TEXT, '
-    'removed_by TEXT, created_at TEXT, updated_at TEXT)',
+    'removed_by TEXT, created_at TEXT, updated_at TEXT, role TEXT, form TEXT)',
 )
 
 
@@ -273,6 +273,12 @@ class Engine:
                 # The stamp of the change a whole value is asked for: an
                 # older reply mustn't end the wait (see _apply_one).
                 conn.execute("ALTER TABLE syncneeds ADD COLUMN at TEXT NOT NULL DEFAULT ''")
+            device_columns = [r[1] for r in conn.execute(f'PRAGMA table_info({DEVICES_TABLE})')]
+            for column in ('role', 'form'):
+                if column not in device_columns:
+                    # What each device is (server or desktop app, laptop or
+                    # not): the chat list's usual device and icons.
+                    conn.execute(f'ALTER TABLE {DEVICES_TABLE} ADD COLUMN {column} TEXT')
             tables = self._tables(conn)
             if 'tasks' in tables:
                 fresh_join.protect_history(conn)

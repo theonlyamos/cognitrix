@@ -83,6 +83,9 @@ pywinpty = {version = ">=2.0.14", markers = "sys_platform == 'win32'"}
 # Accessibility API for the experimental macOS backend (Quartz comes with pyautogui).
 pyobjc-framework-applicationservices = {version = ">=10", markers = "sys_platform == 'darwin'"}
 pyyaml = "^6.0"
+# Device form for the chat list's icons (cognitrix/devices/service.py:
+# device_form): a battery means a laptop.
+psutil = ">=5.9"
 
 # MCP (Model Context Protocol)
 mcp = "^2.3.0"

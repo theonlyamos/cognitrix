@@ -50,6 +50,8 @@ class ChatIndex(Model):
     changed: str = ''
     """The session's updated_at, ISO."""
     started_by: dict[str, Any] | None = None
+    ran_on: dict[str, Any] | None = None
+    """Where the chat's last turn ran (Session.ran_on), for the device chip."""
 
     @field_validator(
         'user_id', 'agent_id', 'team_id', 'project_id', 'title', 'custom_title',
@@ -72,7 +74,7 @@ class ChatIndex(Model):
         except (TypeError, ValueError):
             return 0
 
-    @field_validator('started_by', mode='before')
+    @field_validator('started_by', 'ran_on', mode='before')
     @classmethod
     def _started_by(cls, value):
         if isinstance(value, str):
@@ -162,7 +164,78 @@ def _fields(
         'started': str(session.datetime or ''),
         'changed': changed.isoformat() if hasattr(changed, 'isoformat') else str(changed or ''),
         'started_by': _started_by(session),
+        'ran_on': ran_on(session),
     }
+
+
+def ran_on(source) -> dict[str, Any] | None:
+    """A chat's recorded device (Session.ran_on), or None when not recorded."""
+    return normalise_ran_on(getattr(source, 'ran_on', None))
+
+
+def normalise_ran_on(value: Any) -> dict[str, Any] | None:
+    """A stored ran_on value (a dict or its JSON) as a dict, or None when not recorded."""
+    if isinstance(value, str):
+        import json
+
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    if not isinstance(value, dict) or value.get('kind') not in ('server', 'sandbox', 'paired', 'device'):
+        return None
+    place = {'kind': value['kind'], 'id': str(value.get('id') or ''),
+             'name': str(value.get('name') or ''), 'at': str(value.get('at') or '')}
+    # A group device's platform, role and form (rows from before have none).
+    for key, allowed in _RAN_ON_TRAITS.items():
+        trait = str(value.get(key) or '')[:40]
+        if trait and (allowed is None or trait in allowed):
+            place[key] = trait
+    return place
+
+
+_RAN_ON_TRAITS: dict[str, tuple[str, ...] | None] = {
+    'platform': None, 'role': ('server', 'desktop'), 'form': ('laptop', 'desktop', 'unknown')}
+
+
+def shown_ran_on(value: Any) -> dict[str, Any] | None:
+    """ran_on as this install's chat list shows it. The chats' usual device
+    (no chip) is the server: a group device whose recorded role is 'server'
+    shows as the server from every device. A row from before roles were
+    recorded falls back to the device answering the list counting as the
+    server. Decided here, never in the synced row."""
+    place = normalise_ran_on(value)
+    if place is not None and place['kind'] == 'device':
+        role = place.get('role')
+        if role == 'server':
+            return {'kind': 'server', 'id': '', 'name': '', 'at': place['at']}
+        if not role:
+            from cognitrix.devices import turns as device_turns
+
+            me = device_turns.this_device()
+            if me and place['id'] == me:
+                return {'kind': 'server', 'id': '', 'name': '', 'at': place['at']}
+    return place
+
+
+def session_json(session: Any) -> dict[str, Any]:
+    """session.json() with ran_on as the chat list shows it (shown_ran_on),
+    not the raw stored place: for every route and push channel that sends a
+    whole session."""
+    data = session.json()
+    if 'ran_on' in data:
+        data['ran_on'] = shown_ran_on(data['ran_on'])
+    return data
+
+
+async def set_ran_on(session_id: str, place: dict[str, Any] | None) -> None:
+    """Update only ran_on on a chat's row, without reloading the chat. Never raises."""
+    try:
+        for row in await ChatIndex.find({'session_id': str(session_id)}):
+            await ChatIndex.update_one({'id': row.id}, {'ran_on': place})
+            _bump(row.user_id)
+    except Exception:
+        logger.debug('Could not index where chat %s ran', session_id, exc_info=True)
 
 
 async def _upsert(fields: dict[str, Any]) -> None:

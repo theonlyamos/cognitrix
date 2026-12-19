@@ -17,10 +17,15 @@ export interface RailChat {
 
 export interface RailGroup {
   key: string;
-  kind: 'agent' | 'team';
+  /** 'device' in the By device view: a device's chats, with no new-chat button. */
+  kind: 'agent' | 'team' | 'device';
   id: string;
   name: string;
   avatar?: AgentAvatar | null;
+  /** The device's icon (kind 'device'). */
+  icon?: ReactNode;
+  /** The device's name with its OS (kind 'device'), for the tooltip and screen readers. */
+  label?: string;
   chats: RailChat[];
   /** The chat on screen is with this agent. */
   current?: boolean;
@@ -150,10 +155,15 @@ export function ChatRail({
 
   const agents = groups.filter((g) => g.kind === 'agent');
   const teams = groups.filter((g) => g.kind === 'team');
+  const devices = groups.filter((g) => g.kind === 'device');
   const groupTile = (g: RailGroup) => tile(
     g.key,
-    `${g.name}${g.kind === 'team' ? ' team' : ''}, ${g.chats.length} ${g.chats.length === 1 ? 'chat' : 'chats'}`,
-    <AgentBadge name={g.name} team={g.kind === 'team'} avatar={g.avatar} size="lg" />,
+    g.kind === 'device'
+      ? tr('ui.chatRail.deviceChats', { name: g.label || g.name, count: g.chats.length, value: g.chats.length === 1 ? tr('ui.chatRail.chat') : tr('ui.chatRail.chats') })
+      : `${g.name}${g.kind === 'team' ? ' team' : ''}, ${g.chats.length} ${g.chats.length === 1 ? 'chat' : 'chats'}`,
+    g.kind === 'device'
+      ? <span aria-hidden title={g.label || g.name} className="grid h-7 w-7 place-items-center rounded-[7px] border border-line bg-panel-2 text-fg">{g.icon}</span>
+      : <AgentBadge name={g.name} team={g.kind === 'team'} avatar={g.avatar} size="lg" />,
     { current: g.current, running: g.chats.some((c) => c.running) },
   );
 
@@ -189,6 +199,7 @@ export function ChatRail({
         {agents.map(groupTile)}
         {agents.length > 0 && teams.length > 0 && <span aria-hidden className="my-0.5 h-px w-6 flex-none bg-line" />}
         {teams.map(groupTile)}
+        {devices.map(groupTile)}
       </div>
       {snoozedCount > 0 && (
         <button
@@ -236,14 +247,16 @@ export function ChatRail({
           className="animate-rise fixed z-50 flex max-h-[min(70vh,480px)] flex-col overflow-hidden rounded-[10px] border border-line bg-panel shadow-[0_12px_32px_rgba(0,0,0,0.18)]"
         >
           <div className="flex flex-none items-center gap-2.5 border-b border-line px-3 py-2.5">
-            {shownGroup
+            {shownGroup?.kind === 'device'
+              ? <span aria-hidden className="grid h-[22px] w-[22px] flex-none place-items-center rounded-[5px] border border-line bg-panel-2">{shownGroup.icon}</span>
+              : shownGroup
               ? <AgentBadge name={shownGroup.name} team={shownGroup.kind === 'team'} avatar={shownGroup.avatar} />
               : <span aria-hidden className="w-[22px] text-center font-mono text-[12px] text-fg-dim">▲</span>}
             <span className="min-w-0 flex-1 truncate text-[13px] font-medium">
               {shownGroup ? shownGroup.name : tr('ui.chatRail.pinned')}
               {shownGroup?.kind === 'team' && <span className="ml-1.5 rounded-[3px] border border-line px-1 align-[1px] font-mono text-[9.5px] font-normal text-fg-dim">{tr('ui.chatRail.team')}</span>}
             </span>
-            {shownGroup && (
+            {shownGroup && shownGroup.kind !== 'device' && (
               <button
                 type="button"
                 onClick={() => { close(); onNewWith(shownGroup); }}
