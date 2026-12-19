@@ -409,9 +409,14 @@ def parse_model(value: str, llm: Any, choices: list[catalog.Choice] | None = Non
         return {'provider': found.provider, 'model': found.model}
     from cognitrix.providers.base import CHAT_MODEL_PROVIDERS
 
+    from cognitrix.providers.harness import harness_key
+
     head, _, tail = value.partition('/')
     if tail and head.lower() in CHAT_MODEL_PROVIDERS:
         return {'provider': head.lower(), 'model': tail}
+    if tail and harness_key(head):
+        # A coding agent CLI's model ('codex/gpt-5.5', 'antigravity-cli/...').
+        return {'provider': harness_key(head), 'model': tail.strip()}
     if choices:
         # A bare name another provider serves ("gemini-4-neon" for an Anthropic lead).
         same = next((c for c in choices if c.model == value and c.provider == provider), None)

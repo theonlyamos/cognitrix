@@ -401,11 +401,16 @@ async def missing_specialists(user_key: str) -> list[Specialist]:
     return [s for s in SPECIALISTS if s.name.lower() not in names]
 
 
-async def create_starter_team(user: Any, llm: Any, leader: Any | None = None) -> dict[str, Any]:
+async def create_starter_team(user: Any, llm: Any, leader: Any | None = None,
+                              overrides: dict[str, Any] | None = None) -> dict[str, Any]:
     """Create the specialists this person lacks, and the team that holds them.
 
     Safe to call again: existing agents with a specialist's name are kept as
     they are, and an existing starter team only gains the new members.
+
+    ``overrides``: specialist key -> an LLM already checked to run for this
+    person (api/routes/onboarding.py _team_llms), used as it is; the others
+    get ``llm`` (through ``_llm_for``).
     """
     from cognitrix.agents import Agent
     from cognitrix.agents import access as agent_access
@@ -413,11 +418,15 @@ async def create_starter_team(user: Any, llm: Any, leader: Any | None = None) ->
 
     user_key = agent_access.owner_key(user)
     created = []
+    overrides = overrides or {}
+    for key in set(overrides) - {s.key for s in SPECIALISTS}:
+        logger.info('Starter team: no specialist called %r; its engine is ignored', key)
     for specialist in await missing_specialists(user_key):
+        own = overrides.get(specialist.key)
         agent = Agent(
             name=specialist.name,
             description=specialist.description,
-            llm=_llm_for(specialist, llm),
+            llm=own.model_copy(deep=True) if own is not None else _llm_for(specialist, llm),
             system_prompt=specialist.render(getattr(user, 'name', None)),
             tools=_tools(specialist.tools),
             owner_id=user_key,

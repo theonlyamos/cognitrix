@@ -12,12 +12,13 @@ re-pointed at another model or deleted from the Agents page later.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from cognitrix.agents import Agent, starter_team
 from cognitrix.agents import access as agent_access
@@ -53,6 +54,13 @@ KEYLESS_PROVIDERS = frozenset({'ollama'})
 SETTINGS_KEY_PROVIDERS = frozenset({'vertex'})
 
 
+class TeamChoice(BaseModel):
+    """One specialist's engine, as GET /onboarding/team-plan proposes it."""
+    key: str = Field(max_length=40)
+    provider: str = Field(max_length=40)
+    model: str = Field(max_length=200)
+
+
 class AssistantSetup(BaseModel):
     name: str = DEFAULT_ASSISTANT_NAME
     provider: str
@@ -67,6 +75,10 @@ class AssistantSetup(BaseModel):
     # Make it the main assistant and let it check in on a starter brief
     # (cognitrix/assistant/setup.py): a morning brief and quiet check-ins.
     proactive: bool = True
+    # Per-specialist engines (GET /onboarding/team-plan). A choice that can't
+    # run (CLI not installed, ChatGPT not theirs, no key) falls back to the
+    # assistant's model.
+    team: list[TeamChoice] | None = Field(default=None, max_length=20)
 
 
 def _has_server_key(provider: str) -> bool:
@@ -240,6 +252,118 @@ def _build_llm(setup: AssistantSetup) -> LLM:
     return llm
 
 
+def _team_llms(setup: AssistantSetup, owner: str) -> dict[str, LLM]:
+    """The specialists' own engines from ``setup.team``, checked as
+    ``_build_llm`` checks the assistant's. One that can't run here (a CLI
+    that isn't installed or can't run on this server, a ChatGPT account
+    that isn't theirs, no key) is left out, so it gets the assistant's model."""
+    from cognitrix.agents import starter_team
+    from cognitrix.providers import harness
+    from cognitrix.usage.harness_limits import _chatgpt_is_theirs
+
+    known = {s.key for s in starter_team.SPECIALISTS}
+    # A key pasted for the assistant also runs its provider's specialists.
+    own_provider = setup.provider.strip().lower()
+    out: dict[str, LLM] = {}
+    for choice in setup.team or []:
+        key = choice.key.strip().lower()
+        provider = choice.provider.strip().lower()
+        if key not in known:
+            logger.info('Setup: no starter specialist called %r; ignored', key)
+            continue
+        why = harness.cannot_run_here(provider) if harness.is_harness(provider) else ''
+        if not why and provider in PLAN_PROVIDERS and not _chatgpt_is_theirs(owner):
+            why = 'the ChatGPT account is not theirs'
+        if not why:
+            try:
+                out[key] = _build_llm(AssistantSetup(
+                    provider=provider, model=choice.model,
+                    api_key=setup.api_key if provider == own_provider else None,
+                    harness_mode=setup.harness_mode if harness.is_harness(provider) else None))
+                continue
+            except HTTPException as exc:
+                why = str(exc.detail)
+        logger.info("Setup: %s can't run on %s (%s); it uses the assistant's model", key, provider, why)
+    return out
+
+
+# --- the setup wizard's engines (agents/engines.py) ------------------------------
+
+ENGINE_REFRESH_TIMEOUT = 12
+"""Seconds GET /onboarding/engines waits for the CLIs' limit readings;
+slower ones finish in the background for the next look."""
+_background: set[asyncio.Future] = set()
+
+
+async def _wait(job: asyncio.Future, timeout: float, *, keep: bool) -> Any:
+    """``job``'s result, or None after ``timeout`` seconds or an error. With
+    ``keep`` a slow job runs on (a CLI probe killed halfway leaves nothing)."""
+    done, _ = await asyncio.wait({job}, timeout=timeout)
+    if not done:
+        if keep:
+            _background.add(job)
+            job.add_done_callback(_background.discard)
+        else:
+            job.cancel()
+        return None
+    try:
+        return job.result()
+    except Exception:  # noqa: BLE001 - a reading we couldn't get is shown as unknown
+        logger.info('Setup: an engine check failed', exc_info=True)
+        return None
+
+
+async def _engines(user: User, refresh: bool = False) -> tuple[list[dict[str, Any]], bool]:
+    """Every coding agent CLI and the ChatGPT account as engines, and whether
+    this is a shared server (where the CLIs don't run for signed-in people)."""
+    from cognitrix.agents import engines as eng
+    from cognitrix.providers import chatgpt_plan, harness
+    from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
+    from cognitrix.usage import harness_limits
+
+    server_mode = signed_in_host_process_mode() == HostProcessMode.DENY
+    owner = agent_access.owner_key(user)
+    # The first scan reads every CLI that has no recent reading (a fresh
+    # install has none), so an unsigned-in or used-up CLI isn't suggested;
+    # ``refresh`` reads them all again.
+    probe = None if server_mode else asyncio.ensure_future(harness_limits.refresh(force=refresh))
+    plan = await asyncio.to_thread(chatgpt_plan.status)
+    theirs = bool(plan.get('signed_in')) and harness_limits._chatgpt_is_theirs(owner)
+    listing = None
+    if theirs:
+        from cognitrix.api.routes.providers import _plan_models
+
+        listing = asyncio.ensure_future(_plan_models(refresh))
+    if probe is not None:
+        await _wait(probe, ENGINE_REFRESH_TIMEOUT, keep=True)
+    models = ((await _wait(listing, 5, keep=False)) or {}).get('models') if listing is not None else None
+
+    readings = {c['key']: c for c in harness_limits.snapshot(local=not server_mode)['clis']}
+    found = {} if server_mode else harness.installed()
+    out = []
+    for key, spec in harness.HARNESSES.items():
+        blocked = None
+        if server_mode:
+            blocked = f'{spec.label} runs only in the desktop app, not on this server'
+        elif key in found:
+            state = harness_limits.blocking(key, spec.models[0] if spec.models else '')
+            if state['blocked']:
+                back = harness_limits.iso(state['back_at'])
+                blocked = (harness_limits.DENIED if state['denied']
+                           else f'Its limit is used up until {back}' if back else 'Its limit is used up')
+        out.append(eng.cli_engine(key, spec.label, spec.models, installed=key in found,
+                                  reading=readings.get(key), reports_limits=key in harness_limits.PROBED,
+                                  blocked=blocked))
+    kind = chatgpt_plan.plan_type() if theirs else ''
+    default = _default_model('chatgpt')
+    out.append(eng.chatgpt_engine(
+        signed_in=bool(plan.get('signed_in')), theirs=theirs,
+        plan=harness_limits.CODEX_PLANS.get(kind, kind.replace('_', ' ').title()) if kind else '',
+        default_model=default, models=list(models or []) or None))
+    eng.recommend(out)
+    return out, server_mode
+
+
 async def _create_assistant(user: User, name: str, llm: LLM) -> Agent:
     agent = Agent(
         name=name,
@@ -282,6 +406,34 @@ async def onboarding_status(ctx: AuthContext = Depends(get_auth_context)) -> dic
     }
 
 
+@onboarding_api.get('/engines')
+async def onboarding_engines(refresh: int = Query(0, ge=0, le=1),
+                             ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    """The coding agent CLIs and the ChatGPT account this person could run
+    their team on, how much of each one's week is left, and the one to
+    suggest. CLIs without a recent reading are read first; ``refresh=1``
+    reads them all again (either waits at most ENGINE_REFRESH_TIMEOUT seconds)."""
+    engines, server_mode = await _engines(ctx.user, bool(refresh))
+    recommended = next((e['id'] for e in engines if e['recommended']), None)
+    return {'engines': engines, 'recommended': recommended, 'server_mode': server_mode}
+
+
+@onboarding_api.get('/team-plan')
+async def onboarding_team_plan(provider: str = Query('', max_length=40), model: str = Query('', max_length=200),
+                               ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    """Which engine and model each starter specialist would get, for an
+    Assistant on ``provider``/``model`` (default: the suggested engine)."""
+    from cognitrix.agents import engines as eng
+
+    engines, _server = await _engines(ctx.user)
+    provider = provider.strip().lower() or next((e['id'] for e in engines if e['recommended']), '') \
+        or _suggested_provider(_provider_options())
+    if not model.strip():
+        row = next((e for e in engines if e['id'] == provider), None)
+        model = row['default_model'] if row else _default_model(provider)
+    return eng.team_plan(engines, provider, model.strip())
+
+
 @onboarding_api.post('/assistant')
 async def create_default_assistant(
     setup: AssistantSetup, ctx: AuthContext = Depends(get_auth_context)
@@ -321,7 +473,8 @@ async def create_default_assistant(
     team_size = 0
     if setup.starter_team:
         try:
-            made = await starter_team.create_starter_team(ctx.user, llm, leader=agent)
+            overrides = _team_llms(setup, agent_access.owner_key(ctx.user)) if setup.team else None
+            made = await starter_team.create_starter_team(ctx.user, llm, leader=agent, overrides=overrides)
             team_size = len(made['agents'])
         except Exception:
             # The assistant is what setup is for; the team can be added later

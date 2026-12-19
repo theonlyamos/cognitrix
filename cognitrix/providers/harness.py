@@ -212,6 +212,18 @@ def is_harness(provider: str | None) -> bool:
     return (provider or '').strip().lower() in HARNESSES
 
 
+HARNESS_ALIASES = {'antigravity': 'antigravity-cli', 'agy': 'antigravity-cli', 'copilot': 'copilot-cli'}
+"""Other names people (and agents) use for a CLI in a 'cli/model' id."""
+
+
+def harness_key(name: str | None) -> str:
+    """The HARNESSES key ``name`` stands for ('codex', 'antigravity' ->
+    'antigravity-cli'), or '' when it names no coding agent CLI."""
+    key = (name or '').strip().lower()
+    key = HARNESS_ALIASES.get(key, key)
+    return key if key in HARNESSES else ''
+
+
 NO_COMMAND_HARNESSES = frozenset({'claude-code', 'copilot-cli', 'opencode'})
 """CLIs whose read-only run also runs no commands (Claude Code with Bash
 disallowed, Copilot without shell permission, OpenCode with bash denied).
