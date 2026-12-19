@@ -218,6 +218,16 @@ def shown_ran_on(value: Any) -> dict[str, Any] | None:
     return place
 
 
+def session_json(session: Any) -> dict[str, Any]:
+    """session.json() with ran_on as the chat list shows it (shown_ran_on),
+    not the raw stored place: for every route and push channel that sends a
+    whole session."""
+    data = session.json()
+    if 'ran_on' in data:
+        data['ran_on'] = shown_ran_on(data['ran_on'])
+    return data
+
+
 async def set_ran_on(session_id: str, place: dict[str, Any] | None) -> None:
     """Update only ran_on on a chat's row, without reloading the chat. Never raises."""
     try:

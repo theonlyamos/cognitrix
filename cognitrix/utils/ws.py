@@ -31,6 +31,7 @@ from cognitrix.session_ownership import (
     resume_lifecycle,
 )
 from cognitrix.sessions.base import Session
+from cognitrix.sessions.index import session_json
 from cognitrix.tasks.handler import handle_multi_step_task
 from cognitrix.tools.base import Tool
 from cognitrix.tools.utils import (
@@ -333,7 +334,7 @@ class WebSocketManager:
 
                     elif query_type == 'sessions':
                         if action == 'list':
-                            sessions = [item.json() for item in await _owned_sessions(user_key)]
+                            sessions = [session_json(item) for item in await _owned_sessions(user_key)]
                             await websocket.send_json({
                                 'type': query_type,
                                 'content': sessions,
@@ -363,7 +364,7 @@ class WebSocketManager:
                             await websocket.send_json({
                                 'type': query_type,
                                 'agent_name': web_agent.name,
-                                'content': session.json(),
+                                'content': session_json(session),
                                 'action': action,
                             })
                         elif action == 'delete':
@@ -378,7 +379,7 @@ class WebSocketManager:
                                 loaded_agent = await _agent_for(token.agent_id, web_agent)
                                 if loaded_agent is not None:
                                     web_agent = loaded_agent
-                            sessions = [item.json() for item in await _owned_sessions(user_key)]
+                            sessions = [session_json(item) for item in await _owned_sessions(user_key)]
                             await websocket.send_json({
                                 'type': query_type,
                                 'content': sessions,

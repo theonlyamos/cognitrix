@@ -384,3 +384,63 @@ async def test_recording_it_on_a_chat_not_indexed_yet_waits_for_the_next_save(db
     row = await chat_index.ChatIndex.find_one({'session_id': str(session.id)})
     assert row is not None and row.ran_on == place
     assert chat_index.version('u1') != before
+
+
+_SERVER_PLACE = {'kind': 'device', 'id': 'hz-1', 'name': 'cognitrix-hetzner', 'at': '2026-12-19T10:00:00+00:00',
+                 'platform': 'Linux', 'role': 'server', 'form': 'unknown'}
+_SHOWN_SERVER = {'kind': 'server', 'id': '', 'name': '', 'at': '2026-12-19T10:00:00+00:00'}
+
+
+async def test_the_websocket_pushes_show_ran_on_as_the_list_does(db, monkeypatch):
+    """The ws session list, single session and list after a delete carry
+    ran_on mapped by shown_ran_on, not the raw stored place."""
+    from cognitrix.utils import ws
+    from tests.test_session_ownership_ws import FakeWebSocket, _manager
+
+    async def no_cleanup(**kwargs):
+        return None
+
+    monkeypatch.setattr(ws, 'cleanup_owned_session_resources', no_cleanup, raising=False)
+    session = await _owned(chat=_chat('Ran on the server'))
+    doomed = await _owned(chat=_chat('Goes away'))
+    await session.set_ran_on(_SERVER_PLACE)
+    _in_group(monkeypatch, 'mac-1')
+    socket = FakeWebSocket(
+        {'type': 'sessions', 'action': 'list'},
+        {'type': 'sessions', 'action': 'get', 'agent_id': 'a1', 'session_id': str(session.id)},
+        {'type': 'sessions', 'action': 'delete', 'session_id': str(doomed.id)},
+    )
+    await _manager('a1').websocket_endpoint(socket, 'u1')
+    sent = [m for m in socket.sent if m.get('type') == 'sessions']
+    listed, single, after_delete = sent[0], sent[1], sent[-1]
+    assert [s['ran_on'] for s in listed['content'] if s['id'] == session.id] == [_SHOWN_SERVER]
+    assert single['content']['id'] == session.id and single['content']['ran_on'] == _SHOWN_SERVER
+    assert after_delete['action'] == 'delete'
+    assert [s['ran_on'] for s in after_delete['content']] == [_SHOWN_SERVER]
+
+
+async def test_the_sse_session_list_shows_ran_on_as_the_list_does(db, monkeypatch):
+    import asyncio
+    import json
+    from types import SimpleNamespace
+
+    from cognitrix.utils import sse
+
+    class Request:
+        async def is_disconnected(self):
+            return False
+
+    session = await _owned(chat=_chat('Ran on the server'))
+    await session.set_ran_on(_SERVER_PLACE)
+    _in_group(monkeypatch, 'mac-1')
+    manager = sse.SSEManager(SimpleNamespace(id='a1', name='Ada', llm=None))
+    manager.user_key, manager.stream_id = 'u1', 'ran-on-test'
+    await manager.action_queue.put({'type': 'sessions', 'action': 'list'})
+    response = await manager.sse_endpoint(Request())
+    try:
+        event = await asyncio.wait_for(anext(response.body_iterator), timeout=5)
+    finally:
+        await response.body_iterator.aclose()
+    data = json.loads(event['data'])
+    assert data['type'] == 'sessions'
+    assert [s['ran_on'] for s in data['content']] == [_SHOWN_SERVER]

@@ -36,6 +36,7 @@ from cognitrix.questions.broker import (
 )
 from cognitrix.sessions import runs as chat_runs
 from cognitrix.sessions.base import Session
+from cognitrix.sessions.index import session_json
 from cognitrix.session_ownership import (
     OwnershipConflict,
     OwnershipNotFound,
@@ -1336,7 +1337,7 @@ class SSEManager:
                             item for item in all_sessions
                             if str(item.id) in owned_ids or str(item.id) in durable_ids
                         ]
-                        sessions = [sess.json() for sess in allowed]
+                        sessions = [session_json(sess) for sess in allowed]
                         yield {'event': 'message', 'data': json.dumps({'type': 'sessions', 'content': sessions, 'action': 'list'})}
 
                     elif action['action'] == 'get':
