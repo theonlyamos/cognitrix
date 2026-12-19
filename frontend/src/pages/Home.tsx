@@ -98,6 +98,8 @@ import { madeInTurn, usedComputer } from '@/lib/chillMade';
 import { ComputerPreview } from '@/components/ComputerPreview';
 import { InfoCard } from '@/components/cards/InfoCard';
 import { FilesShelf } from '@/components/files/FilesShelf';
+import { ThreadDoneBanner, ThreadDoneButton, ThreadDoneHint } from '@/components/ThreadDone';
+import { canMarkDone } from '@/lib/threadDone';
 import { CHILL_PATH, isModeSwitchKey, setUiMode } from '@/lib/uiMode';
 import { indexChangedFiles, matchChangedFile } from '@/lib/changedFileMatch';
 
@@ -3133,6 +3135,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // Fast mode is offered when this chat runs on a CLI that has one.
   const fastProvider = hasFastMode(chatModel?.provider || currentAgent?.llm?.provider);
   const fastOn = fastProvider && (fastChoice ?? currentAgent?.llm?.fast_mode === true);
+  // Mark as done (draft A): saved one-to-one chats only (lib/threadDone.ts).
+  const doneRunning = busy || (!!activeSessionId && runningIds.has(activeSessionId));
+  const doneChat = activeSessionId && activeChat && !picking && canMarkDone(activeChat, { incognito })
+    // A message sent to a done chat reopens it on the server as the turn starts.
+    ? { ...activeChat, settled: !!activeChat.settled && !doneRunning }
+    : null;
   const chatStarted = parseStamp(activeChat?.datetime || activeChat?.updated_at)?.toLocaleString(dateLocale(), { dateStyle: 'medium', timeStyle: 'short' });
 
 
@@ -4326,6 +4334,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                 <svg aria-hidden width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M15 3h6v6" /><path d="M10 14 21 3" /><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></svg>
               </button>
             )}
+            {doneChat && <ThreadDoneButton chat={doneChat} running={doneRunning} />}
             {!picking && (
               <button
                 type="button"
@@ -4438,6 +4447,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             </NewChatGreeting>
           ) : (
             <div className="py-4">
+              {doneChat?.settled && (
+                <div className="sticky top-0 z-10 mx-auto w-full max-w-3xl px-4 pb-3 sm:px-6">
+                  <ThreadDoneBanner chat={doneChat} running={doneRunning} />
+                </div>
+              )}
               {/* A long chat opens from its end; older messages are added above as the reader scrolls up to them. */}
               {(shownFrom > 0 || paginatedChat.hasMore) && (
                 <div ref={setTailTop} className="mx-auto flex w-full max-w-3xl justify-center px-4 pb-3 sm:px-6">
@@ -4538,6 +4552,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               </div>
             )}
             {composer}
+            {doneChat?.settled && <ThreadDoneHint />}
           </div>
         )}
         {terminalOpen && !picking && (

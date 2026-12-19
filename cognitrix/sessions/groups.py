@@ -10,8 +10,11 @@ can be reopened at any time.
 """
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
+
+logger = logging.getLogger(__name__)
 
 ThreadGroup = Literal['archived', 'settled', 'snoozed', 'pinned', 'active']
 SnoozePreset = Literal['1h', '3h', 'tomorrow', 'next_week']
@@ -231,6 +234,25 @@ def settle_session(session: Any, *, now: datetime | None = None) -> str:
 def reopen_session(session: Any) -> None:
     session.settled = False
     session.settled_at = None
+
+
+async def reopen_for_new_message(session: Any) -> bool:
+    """Reopen a settled chat when the person sends it a new message.
+
+    Called at the start of the turn. Writes ``settled`` and ``settled_at``
+    together (one ``THREAD_STATE`` change for device sync) and updates this
+    copy too, so the turn's own save at the end keeps it open. A failed
+    write doesn't stop the turn: that save reopens it then.
+    """
+    if not getattr(session, 'settled', False):
+        return False
+    reopen_session(session)
+    if getattr(session, 'id', None):
+        try:
+            await type(session).update_one({'id': str(session.id)}, {'settled': False, 'settled_at': None})
+        except Exception:
+            logger.warning('Could not reopen chat %s at the start of its turn', session.id, exc_info=True)
+    return True
 
 
 def apply_thread_group_changes(session: Any, changes: dict[str, Any], *, now: datetime | None = None) -> None:
