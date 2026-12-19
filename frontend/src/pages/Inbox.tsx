@@ -8,7 +8,7 @@ import { RecentNotifications } from '@/pages/Notifications';
 import { cn } from '@/lib/utils';
 import { answerApproval } from '@/lib/approvals';
 import { updateMcpServer } from '@/lib/mcp';
-import { tr } from '@/lib/i18n';
+import { tr, trn } from '@/lib/i18n';
 
 function itemTitle(item: InboxItem): string {
   if (item.kind === 'approval') return tr('ui.inbox.runToolName', { tool_name: item.tool_name });
@@ -518,6 +518,62 @@ export default function Inbox() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wanted, inboxLoaded]);
 
+  const dismissable = inbox.filter((i): i is InboxNotification | InboxOffer => i.kind === 'notification' || i.kind === 'offer');
+  const [dismissingAll, setDismissingAll] = useState(false);
+  const [dismissAllError, setDismissAllError] = useState<string | null>(null);
+  const dismissingAllRef = useRef(false);
+  const refocusPage = useRef(false);
+  const pageRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (dismissable.length > 0) return;
+    setDismissAllError(null);
+    // The focused Dismiss all button has just gone; keep keyboard focus on the page.
+    if (refocusPage.current && document.activeElement === document.body) pageRef.current?.focus();
+    refocusPage.current = false;
+  }, [dismissable.length]);
+
+  // Approvals, questions and skill drafts need a real answer, so only alerts and offers go.
+  const dismissAll = async () => {
+    if (dismissingAllRef.current || dismissable.length === 0) return;
+    if (dismissable.some((i) => i.kind === 'offer')
+      && !window.confirm(trn(dismissable.length, 'ui.inbox.dismissAllConfirm_one', 'ui.inbox.dismissAllConfirm_other'))) return;
+    dismissingAllRef.current = true;
+    refocusPage.current = true;
+    setDismissingAll(true);
+    setDismissAllError(null);
+    // One call per item shown, so an alert that arrives meanwhile isn't cleared unseen.
+    const alerts = dismissable.filter((i) => i.kind === 'notification');
+    const offers = dismissable.filter((i) => i.kind === 'offer');
+    const dismissOffers = async () => {
+      // One at a time: each dismissal rewrites the assistant's feedback settings.
+      let failed = false;
+      for (const offer of offers) {
+        try {
+          await api.post(`/offers/${encodeURIComponent(offer.id)}/dismiss`);
+        } catch {
+          failed = true;
+        }
+      }
+      return failed;
+    };
+    const [alertResults, offersFailed] = await Promise.all([
+      Promise.allSettled(alerts.map((item) => api.post(`/notifications/${encodeURIComponent(item.id)}/read`))),
+      dismissOffers(),
+    ]);
+    if (offersFailed || alertResults.some((r) => r.status === 'rejected')) setDismissAllError(tr('ui.inbox.couldNotDismissSome'));
+    const gone = new Set(dismissable.map((i) => i.id));
+    if (opened) gone.add(opened.item.id);
+    setSelectedId((current) => current && gone.has(current) ? null : current);
+    setOpened((current) => current && gone.has(current.item.id) ? null : current);
+    try {
+      await refreshInbox();
+    } finally {
+      dismissingAllRef.current = false;
+      setDismissingAll(false);
+    }
+  };
+
   const done = () => {
     // The user may have opened another request while this answer was being saved.
     const completedId = selected?.id;
@@ -527,7 +583,7 @@ export default function Inbox() {
   };
 
   return (
-    <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-bg text-fg">
+    <div ref={pageRef} tabIndex={-1} className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-bg text-fg outline-none">
       <PageHeader title={tr('ui.inbox.inbox')} subtitle={tr('ui.inbox.questionsAndApprovalsWaitingOn')} />
       <ListToolbar>
         <FilterChips<InboxTab>
@@ -539,7 +595,18 @@ export default function Inbox() {
             { id: 'recent', label: tr('ui.inbox.recent'), count: unread },
           ]}
         />
+        {tab === 'needs' && dismissable.length > 0 && (
+          <button
+            type="button"
+            disabled={dismissingAll}
+            onClick={() => void dismissAll()}
+            className="text-[12.5px] text-fg-dim hover:text-fg disabled:opacity-60"
+          >
+            {dismissingAll ? tr('ui.inbox.dismissing') : tr('ui.inbox.dismissAll')}
+          </button>
+        )}
       </ListToolbar>
+      {dismissAllError && <p role="alert" className="px-4 pt-2 text-[13px] text-danger-ink md:px-6">{dismissAllError}</p>}
       {tab === 'recent' ? (
         <div className="min-h-0 flex-1 overflow-y-auto"><RecentNotifications /></div>
       ) : inboxLoaded && items.length === 0 && !activeId ? (

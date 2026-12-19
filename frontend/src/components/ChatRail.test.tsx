@@ -79,7 +79,7 @@ describe('ChatRail', () => {
     await user.click(screen.getByRole('button', { name: 'Snoozed, 1 chat' }));
     expect(props.onExpand).toHaveBeenCalledWith(SNOOZED_KEY);
 
-    await user.click(screen.getByRole('button', { name: 'Settled, 3 chats' }));
+    await user.click(screen.getByRole('button', { name: 'Done, 3 chats' }));
     expect(props.onExpand).toHaveBeenCalledWith(SETTLED_KEY);
 
     await user.click(screen.getByRole('button', { name: 'Archived, 2 chats' }));
@@ -89,7 +89,7 @@ describe('ChatRail', () => {
   it('omits snoozed and settled rail buttons when counts are 0', () => {
     setup({ snoozedCount: 0, settledCount: 0, archivedCount: 0 });
     expect(screen.queryByRole('button', { name: /^Snoozed,/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /^Settled,/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Done,/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^Archived,/ })).not.toBeInTheDocument();
   });
 

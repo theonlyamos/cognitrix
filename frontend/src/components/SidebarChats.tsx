@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Check, ChevronDown, Clock, Cloud, History, Laptop, Monitor, Pin as PinIcon, Server } from 'lucide-react';
+import { Check, ChevronDown, Clock, Cloud, History, Laptop, Monitor, Pin as PinIcon, RotateCcw, Server } from 'lucide-react';
 import { api, errorMessage } from '@/lib/api';
 import { useResource } from '@/hooks/useResource';
 import { LIGHT } from '@/lib/sharedGet';
@@ -25,6 +25,7 @@ import {
   CHATS_STALE, chatHref, chatsEdited, isPopoutSearch, newChatHref, useChatNav,
 } from '@/lib/chatNav';
 import type { AgentAvatar } from '@/lib/agentAvatar';
+import { markThreadDone, reopenThread } from '@/lib/threadDone';
 import { cn } from '@/lib/utils';
 import { dateLocale, tr } from '@/lib/i18n';
 
@@ -390,23 +391,14 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
     reread();
     chatsEdited();
   };
+  // Both say so with chatsEdited (lib/threadDone.ts); marking done shows the Undo toast.
   const settleChat = async (c: SidebarChat) => {
-    try {
-      await api.post(chatEndpoint(c, '/settle'));
-    } catch {
-      // The list is re-read below and shows what was actually saved.
-    }
+    await markThreadDone(c);
     reread();
-    chatsEdited();
   };
   const reopenChat = async (c: SidebarChat) => {
-    try {
-      await api.post(chatEndpoint(c, '/reopen'));
-    } catch {
-      // The list is re-read below and shows what was actually saved.
-    }
+    await reopenThread(c);
     reread();
-    chatsEdited();
   };
   const popOutChat = (c: SidebarChat) => {
     void desktop.openThreadWindow(c.id, {
@@ -552,6 +544,12 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
       ]),
       { label: tr('ui.sidebarChats.delete'), danger: true, disabled: busy, onSelect: () => void remove(c) },
     ];
+    // One-click ✓ (or Reopen) beside the menu, on hover or focus (wide screens).
+    const quick = c.settled
+      ? { label: tr('ui.sidebarChats.reopenTitle', { title: c.title }), onSelect: () => void reopenChat(c) }
+      : !c.archived
+        ? { label: tr('ui.sidebarChats.markTitleAsDone', { title: c.title }), onSelect: () => void settleChat(c) }
+        : null;
     const wakeLabel = opts.showWakeTime && c.snoozed_until ? formatSnoozeUntil(c.snoozed_until, nowMs, dateLocale()) : '';
     const project = !wakeLabel ? projectName(c.project_id) : undefined;
     // Only a chat that ran somewhere other than this server gets a device chip.
@@ -569,6 +567,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
           title={c.started_by ? tr('ui.sidebarChats.titleStartedByAgentName', { title: c.title, agent_name: c.started_by.agent_name || 'an agent' }) : c.title}
           className={cn(
             'flex min-h-11 w-full items-center gap-2.5 rounded-lg pr-9 text-left text-[13.5px] transition-colors md:min-h-[34px]',
+            quick && 'md:group-focus-within:pr-[3.75rem] md:group-hover:pr-[3.75rem]',
             opts.indent ? 'pl-9' : 'pl-2.5',
             selected ? 'bg-panel-2 font-medium text-fg' : 'text-fg/90 hover:bg-panel-2',
           )}
@@ -610,6 +609,21 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
           {busy && <span aria-label={tr('ui.sidebarChats.working')} title={tr('ui.sidebarChats.working_3b4d')} data-testid={`running-${c.id}`} className="h-1.5 w-1.5 flex-none animate-pulse rounded-full bg-accent" />}
         </button>
         <div className={cn('absolute inset-y-0 right-0 flex items-center transition-opacity', selected ? 'opacity-100' : 'md:opacity-0 md:focus-within:opacity-100 md:group-hover:opacity-100')}>
+          {quick && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={quick.onSelect}
+              aria-label={quick.label}
+              title={quick.label}
+              data-testid={`row-done-${c.id}`}
+              className="mr-0.5 hidden h-6 w-6 place-items-center rounded-md border border-line bg-panel text-fg transition-opacity hover:bg-panel-2 disabled:cursor-not-allowed disabled:opacity-40 md:grid md:opacity-0 md:focus-visible:opacity-100 md:group-focus-within:opacity-100 md:group-hover:opacity-100"
+            >
+              {c.settled
+                ? <RotateCcw aria-hidden className="h-3 w-3" strokeWidth={2.4} />
+                : <Check aria-hidden className="h-3 w-3" strokeWidth={2.6} />}
+            </button>
+          )}
           <ChatRowMenu compact label={tr('ui.sidebarChats.moreActionsForTitle', { title: c.title })} actions={actions} />
         </div>
       </li>

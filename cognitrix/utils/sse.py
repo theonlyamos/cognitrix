@@ -854,6 +854,10 @@ class SSEManager:
                 return
             # This turn takes over anything an earlier one left unread.
             session.pending_messages = None
+            # A new message to a chat marked done reopens it, here on the
+            # server, so the person's other tabs and devices agree.
+            from cognitrix.sessions.groups import reopen_for_new_message
+            await reopen_for_new_message(session)
             run = chat_runs.start_run(
                 str(self.user_key or ''),
                 str(self.agent.id),

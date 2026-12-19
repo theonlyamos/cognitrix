@@ -95,7 +95,7 @@ describe('SidebarChats', () => {
     expect(screen.getByText('Old notes')).toBeInTheDocument();
   });
 
-  it('shows collapsible Snoozed (with wake-up time) and Settled groups and supports snooze, unsnooze, settle, and reopen', async () => {
+  it('shows collapsible Snoozed (with wake-up time) and Done groups and supports snooze, unsnooze, settle, and reopen', async () => {
     const wakeIso = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
     lists.extraChats = [
       { id: 'c-snoozed', title: 'Follow up Friday', message_count: 2, kind: 'agent', agent_id: 'agent-1', team_id: null, updated_at: '2026-11-03T08:00:00Z', snoozed_until: wakeIso },
@@ -103,7 +103,7 @@ describe('SidebarChats', () => {
     ];
     renderList();
 
-    // Snoozed and Settled start collapsed and stay out of Active.
+    // Snoozed and Done start collapsed and stay out of Active.
     expect(screen.queryByText('Follow up Friday')).not.toBeInTheDocument();
     expect(screen.queryByText('Shipped v1')).not.toBeInTheDocument();
 
@@ -117,9 +117,9 @@ describe('SidebarChats', () => {
     await userEvent.click(screen.getByRole('menuitem', { name: 'Unsnooze' }));
     await waitFor(() => expect(apiDelete).toHaveBeenCalledWith('/sessions/c-snoozed/snooze'));
 
-    // Expand Settled -> supports Reopen action.
-    await userEvent.click(screen.getByRole('button', { name: 'Settled (1)' }));
-    const settledList = screen.getByRole('list', { name: 'Settled chats' });
+    // Expand Done -> supports Reopen action.
+    await userEvent.click(screen.getByRole('button', { name: 'Done (1)' }));
+    const settledList = screen.getByRole('list', { name: 'Done chats' });
     expect(within(settledList).getByText('Shipped v1')).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole('button', { name: 'More actions for Shipped v1' }));
@@ -135,7 +135,7 @@ describe('SidebarChats', () => {
 
     // Settle an active team thread -> hits the team chat settle endpoint.
     await userEvent.click(screen.getByRole('button', { name: 'More actions for Launch kickoff' }));
-    await userEvent.click(screen.getByRole('menuitem', { name: 'Mark as settled' }));
+    await userEvent.click(screen.getByRole('menuitem', { name: 'Mark as done' }));
     await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/teams/team-1/chats/c4/settle'));
   });
 
@@ -308,6 +308,27 @@ describe('SidebarChats', () => {
     expect(screen.getByTestId('where')).toHaveTextContent('/home?new=agent%3Aagent-2');
   });
 
+  it('marks a row done with its one-click ✓ and reopens a done row the same way', async () => {
+    lists.extraChats = [
+      { id: 'c-done', title: 'Shipped v1', message_count: 6, kind: 'agent', agent_id: 'agent-1', team_id: null, updated_at: '2026-11-02T08:00:00Z', settled: true, settled_at: '2026-11-03T09:00:00Z' },
+    ];
+    renderList();
+
+    // Active rows get ✓; archived and running rows don't mark done.
+    await userEvent.click(screen.getByRole('button', { name: 'Mark "Trip to Accra" as done' }));
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sessions/c1/settle'));
+    expect(screen.getByRole('button', { name: 'Mark "Blog titles" as done' })).toBeDisabled();
+    // A team chat's ✓ uses the team chat route.
+    await userEvent.click(screen.getByRole('button', { name: 'Mark "Launch kickoff" as done' }));
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/teams/team-1/chats/c4/settle'));
+
+    // A done row offers Reopen in the same spot.
+    await userEvent.click(screen.getByRole('button', { name: 'Done (1)' }));
+    expect(screen.queryByRole('button', { name: 'Mark "Shipped v1" as done' })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Reopen "Shipped v1"' }));
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sessions/c-done/reopen'));
+  });
+
   it('renames, pins, archives and deletes from the row menu and tells the chat page', async () => {
     const edited = vi.fn();
     window.addEventListener(CHATS_EDITED, edited);
@@ -358,9 +379,9 @@ describe('SidebarChats', () => {
     expect(onExpand).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('list', { name: 'Snoozed chats' })).toHaveTextContent('Follow up Friday');
 
-    await userEvent.click(screen.getByRole('button', { name: 'Settled, 1 chat' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Done, 1 chat' }));
     expect(onExpand).toHaveBeenCalledTimes(2);
-    expect(screen.getByRole('list', { name: 'Settled chats' })).toHaveTextContent('Shipped v1');
+    expect(screen.getByRole('list', { name: 'Done chats' })).toHaveTextContent('Shipped v1');
   });
 
   it('preserves popout=1 when opening agent or team chats from a pop-out URL', async () => {
