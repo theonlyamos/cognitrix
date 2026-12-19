@@ -164,3 +164,67 @@ async def test_named_apps_come_with_their_connections(db, monkeypatch):
     assert await _app_servers(main, ['all']) == ['s1', 's2']
     assert await _app_servers(main, ['read']) == []
     assert await _app_servers(None, ['app:outlook']) == []
+
+
+def test_parse_model_reads_coding_agent_cli_ids():
+    from types import SimpleNamespace
+
+    from cognitrix.swarms.service import parse_model
+
+    llm = SimpleNamespace(provider='openai', model='m')
+    assert parse_model('claude-code/claude-sonnet-5-5', llm, []) == {'provider': 'claude-code',
+                                                                     'model': 'claude-sonnet-5-5'}
+    assert parse_model('codex/gpt-5.5', llm, []) == {'provider': 'codex', 'model': 'gpt-5.5'}
+    assert parse_model('antigravity-cli/gemini-4-neon-high', llm, []) == {'provider': 'antigravity-cli',
+                                                                          'model': 'gemini-4-neon-high'}
+    assert parse_model('antigravity/gemini-4-neon-high', llm, [])['provider'] == 'antigravity-cli'
+    # OpenCode's own ids hold a slash: only the first one splits.
+    assert parse_model('opencode/openai/gpt-6.2-sol', llm, []) == {'provider': 'opencode',
+                                                                   'model': 'openai/gpt-6.2-sol'}
+    # A bare name stays on the agent's provider, as before.
+    assert parse_model('gpt-5.5', llm, []) == {'provider': 'openai', 'model': 'gpt-5.5'}
+
+
+@pytest.fixture
+def cli_installed(monkeypatch):
+    from cognitrix.providers import harness
+
+    found = {'codex', 'claude-code', 'antigravity-cli'}
+    monkeypatch.setattr(harness, 'find_program', lambda key: f'/usr/bin/{key}' if key in found else None)
+    return found
+
+
+async def test_update_agent_moves_an_agent_onto_a_coding_agent_cli(db, cli_installed):
+    from cognitrix.agents import Agent
+    from cognitrix.tools.agent_admin import create_agent, update_agent
+
+    main = await _creator()
+    await create_agent.run(name='Coder', description='Codes', parent=main)
+    text = _text(await update_agent.run(agent='Coder', model='codex/gpt-5.5', parent=main))
+    assert 'model codex/gpt-5.5' in text
+    coder = next(a for a in await Agent.all() if a.name == 'Coder')
+    assert coder.llm.provider == 'codex' and coder.llm.model == 'gpt-5.5'
+
+    await update_agent.run(agent='Coder', model='antigravity-cli/gemini-4-neon-high', parent=main)
+    coder = await Agent.get(coder.id)
+    assert (coder.llm.provider, coder.llm.model) == ('antigravity-cli', 'gemini-4-neon-high')
+
+
+
+async def test_coding_agent_cli_must_be_installed(db, cli_installed):
+    from cognitrix.agents import Agent
+    from cognitrix.tools.agent_admin import create_agent, update_agent
+
+    main = await _creator()
+    await create_agent.run(name='Helper', description='Helps', parent=main)
+    text = _text(await update_agent.run(agent='Helper', model='copilot-cli/gpt-6.2-sol', parent=main))
+    assert 'GitHub Copilot CLI is not installed' in text
+    helper = next(a for a in await Agent.all() if a.name == 'Helper')
+    assert helper.llm.provider == 'openai' and helper.llm.model == 'm'
+
+    assert 'not installed' in _text(await create_agent.run(name='Pilot', description='d',
+                                                           model='copilot/gpt-6.2-sol', parent=main))
+    assert not [a for a in await Agent.all() if a.name == 'Pilot']
+    made = _text(await create_agent.run(name='Claude', description='d', model='claude-code/claude-sonnet-5-5',
+                                        parent=main))
+    assert 'on claude-code/claude-sonnet-5-5' in made

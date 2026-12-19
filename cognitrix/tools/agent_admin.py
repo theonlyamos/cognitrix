@@ -178,6 +178,26 @@ def _model(creator: Any, model: str, kind: str, provider: str) -> dict[str, str]
     return own
 
 
+def _harness_llm(choice: dict[str, str]) -> Any:
+    """A new LLM on the coding agent CLI ``choice`` names, or a ToolOutcome
+    failure when that CLI isn't installed on this computer or no model is named."""
+    from cognitrix.providers import harness
+    from cognitrix.providers.base import LLM
+
+    key = choice['provider']
+    spec = harness.HARNESSES[key]
+    if not choice.get('model'):
+        return ToolOutcome.failure('invalid_model', f'Name a {spec.label} model ("{key}/<model>").')
+    if not harness.find_program(key):
+        return ToolOutcome.failure(
+            'not_installed', f'{spec.label} is not installed on this computer, so no agent can run on '
+                             f'{key}/{choice["model"]}. Install it with: {spec.install_hint}.')
+    try:
+        return LLM(provider=key, model=choice['model'], harness_mode=harness.DEFAULT_MODE)
+    except ValueError as exc:
+        return ToolOutcome.failure('invalid_model', str(exc))
+
+
 async def _same_name(name: str, user_key: str | None) -> Any | None:
     from cognitrix.agents import access as agent_access
 
@@ -215,6 +235,7 @@ async def create_agent(name: str, description: str, tools: list[str] | None = No
         str: The new agent's name and id, or why it wasn't made
     """
     from cognitrix.agents import Agent
+    from cognitrix.providers import harness
     from cognitrix.providers.base import LLM
 
     ctx = current_execution_context()
@@ -250,7 +271,12 @@ async def create_agent(name: str, description: str, tools: list[str] | None = No
         return ToolOutcome.failure('invalid_agent', 'Name a model ("provider/model") for the new agent.')
 
     base = getattr(parent, 'llm', None)
-    if base is not None and model_choice['provider'] == str(getattr(base, 'provider', '') or ''):
+    if harness.is_harness(model_choice['provider']) and model_choice['provider'] != str(
+            getattr(base, 'provider', '') or ''):
+        llm = _harness_llm(model_choice)
+        if isinstance(llm, ToolOutcome):
+            return llm
+    elif base is not None and model_choice['provider'] == str(getattr(base, 'provider', '') or ''):
         llm = base.model_copy(deep=True) if hasattr(base, 'model_copy') else LLM.load_llm(model_choice['provider'])
     else:
         llm = LLM.load_llm(model_choice['provider'])
@@ -387,7 +413,14 @@ async def update_agent(agent: str, description: str | None = None, instructions:
             choice = _model(parent, model, '', '')
         except ValueError as exc:
             return ToolOutcome.failure('invalid_model', str(exc))
-        if choice.get('provider') and choice['provider'] != target.llm.provider:
+        from cognitrix.providers import harness
+
+        if harness.is_harness(choice.get('provider')) and choice['provider'] != target.llm.provider:
+            llm = _harness_llm(choice)
+            if isinstance(llm, ToolOutcome):
+                return llm
+            target.llm = llm
+        elif choice.get('provider') and choice['provider'] != target.llm.provider:
             from cognitrix.providers.base import LLM
 
             llm = LLM.load_llm(choice['provider'])
