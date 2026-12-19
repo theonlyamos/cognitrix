@@ -217,3 +217,95 @@ async def test_two_conversations_run_at_once_and_stop_by_session():
     assert json.loads(done['data'])['type'] == 'turn_complete'
     for response in responses:
         await response.body_iterator.aclose()
+
+
+async def _wind_down(manager):
+    """Let the turn's follow-up (closing its lease) finish before the loop ends."""
+    for _ in range(100):
+        if manager.active_task is None:
+            break
+        await asyncio.sleep(0.01)
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_new_message_reopens_a_settled_chat():
+    """Sending to a chat marked done reopens it on the server when the turn starts."""
+    writes: list[tuple[dict, dict]] = []
+
+    class Session:
+        id = 'done-1'
+        chat: list = []
+        settled = True
+        settled_at = '2026-12-18T10:00:00Z'
+        snoozed_until = None
+        settled_during_turn = None
+
+        @classmethod
+        async def update_one(cls, conditions, data):
+            writes.append((conditions, data))
+            return 1
+
+        async def __call__(self, *args, output, **kwargs):
+            self.settled_during_turn = (self.settled, self.settled_at)
+            await output({'type': 'generate', 'content': 'ok', 'action': 'chat_message', 'complete': False})
+
+        async def save(self):
+            return None
+
+    class Request:
+        async def is_disconnected(self):
+            return False
+
+    session = Session()
+    manager = _manager_with_session(session)
+    await manager.action_queue.put({'type': 'chat_message', 'content': 'one more thing', 'session_id': session.id})
+    response = await manager.sse_endpoint(Request())
+    events = response.body_iterator
+    for _ in range(5):
+        event = json.loads((await asyncio.wait_for(anext(events), timeout=1))['data'])
+        if event['type'] == 'turn_complete':
+            break
+    await events.aclose()
+    await _wind_down(manager)
+
+    assert session.settled_during_turn == (False, None)
+    assert writes == [({'id': 'done-1'}, {'settled': False, 'settled_at': None})]
+
+
+@pytest.mark.asyncio
+async def test_new_message_leaves_an_open_chat_alone():
+    writes: list = []
+
+    class Session:
+        id = 'open-1'
+        chat: list = []
+        settled = False
+        settled_at = None
+
+        @classmethod
+        async def update_one(cls, conditions, data):
+            writes.append(data)
+            return 1
+
+        async def __call__(self, *args, output, **kwargs):
+            await output({'type': 'generate', 'content': 'ok', 'action': 'chat_message', 'complete': False})
+
+        async def save(self):
+            return None
+
+    class Request:
+        async def is_disconnected(self):
+            return False
+
+    manager = _manager_with_session(Session())
+    await manager.action_queue.put({'type': 'chat_message', 'content': 'hi', 'session_id': 'open-1'})
+    response = await manager.sse_endpoint(Request())
+    for _ in range(5):
+        event = json.loads((await asyncio.wait_for(anext(response.body_iterator), timeout=1))['data'])
+        if event['type'] == 'turn_complete':
+            break
+    await response.body_iterator.aclose()
+    await _wind_down(manager)
+    assert writes == []

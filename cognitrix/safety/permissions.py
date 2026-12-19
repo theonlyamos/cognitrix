@@ -321,6 +321,8 @@ READ_ONLY_TOOLS = frozenset({
     'list_agents', 'list_tasks', 'get_task', 'list_task_triggers', 'list_mcp_tools', 'list_credentials',
     'load_skill', 'bash_output', 'list_windows', 'look_at_window', 'take_screenshot', 'list_tailnet_devices',
     'check_plan_limits', 'list_projects', 'get_project',
+    # what waits in the person's Inbox (Manage Inbox changes it, so it isn't here)
+    'check_inbox',
     # changes only which model answers this chat, as the chat box picker does
     'switch_model',
     # the check-in's own notes, alerts and offers

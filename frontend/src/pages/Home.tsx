@@ -1,6 +1,8 @@
 import { Fragment, Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChatHorizon } from '@/components/ThemeArtwork';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
+import { RunHeader, useRunFolds } from '@/components/RunHeader';
+import { headerRows, runOfToolRow, turnRuns } from '@/lib/turnRuns';
 import { answerWords } from '@/components/ThinkingBlock';
 import { chillStatus, turnThought } from '@/lib/turnThought';
 import { QuoteChips, SelectionReply } from '@/components/SelectionReply';
@@ -98,6 +100,8 @@ import { madeInTurn, usedComputer } from '@/lib/chillMade';
 import { ComputerPreview } from '@/components/ComputerPreview';
 import { InfoCard } from '@/components/cards/InfoCard';
 import { FilesShelf } from '@/components/files/FilesShelf';
+import { ThreadDoneBanner, ThreadDoneButton, ThreadDoneHint } from '@/components/ThreadDone';
+import { canMarkDone } from '@/lib/threadDone';
 import { CHILL_PATH, isModeSwitchKey, setUiMode } from '@/lib/uiMode';
 import { indexChangedFiles, matchChangedFile } from '@/lib/changedFileMatch';
 
@@ -3059,6 +3063,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     }
     return hidden;
   }, [messages]);
+  // Turns the agent worked through with tools: a run header above each,
+  // folding its tool steps once it is done.
+  const runs = useMemo(() => turnRuns(messages, isUserTurn, busy), [messages, busy]);
+  const runHeaders = useMemo(() => headerRows(runs, shownFrom), [runs, shownFrom]);
+  const runOfTool = useMemo(() => runOfToolRow(runs), [runs]);
+  const runFolds = useRunFolds();
   let lastReplyIndex = -1;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     if (messages[i].role === 'assistant' && messages[i].content.trim()) {
@@ -3133,6 +3143,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // Fast mode is offered when this chat runs on a CLI that has one.
   const fastProvider = hasFastMode(chatModel?.provider || currentAgent?.llm?.provider);
   const fastOn = fastProvider && (fastChoice ?? currentAgent?.llm?.fast_mode === true);
+  // Mark as done (draft A): saved one-to-one chats only (lib/threadDone.ts).
+  const doneRunning = busy || (!!activeSessionId && runningIds.has(activeSessionId));
+  const doneChat = activeSessionId && activeChat && !picking && canMarkDone(activeChat, { incognito })
+    // A message sent to a done chat reopens it on the server as the turn starts.
+    ? { ...activeChat, settled: !!activeChat.settled && !doneRunning }
+    : null;
   const chatStarted = parseStamp(activeChat?.datetime || activeChat?.updated_at)?.toLocaleString(dateLocale(), { dateStyle: 'medium', timeStyle: 'short' });
 
 
@@ -4326,6 +4342,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                 <svg aria-hidden width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M15 3h6v6" /><path d="M10 14 21 3" /><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /></svg>
               </button>
             )}
+            {doneChat && <ThreadDoneButton chat={doneChat} running={doneRunning} />}
             {!picking && (
               <button
                 type="button"
@@ -4438,6 +4455,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             </NewChatGreeting>
           ) : (
             <div className="py-4">
+              {doneChat?.settled && (
+                <div className="sticky top-0 z-10 mx-auto w-full max-w-3xl px-4 pb-3 sm:px-6">
+                  <ThreadDoneBanner chat={doneChat} running={doneRunning} />
+                </div>
+              )}
               {/* A long chat opens from its end; older messages are added above as the reader scrolls up to them. */}
               {(shownFrom > 0 || paginatedChat.hasMore) && (
                 <div ref={setTailTop} className="mx-auto flex w-full max-w-3xl justify-center px-4 pb-3 sm:px-6">
@@ -4451,8 +4473,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   </button>
                 </div>
               )}
-              {(shownFrom > 0 ? messages.slice(shownFrom) : messages).map((message, offset) => { const index = shownFrom + offset; return (
+              {(shownFrom > 0 ? messages.slice(shownFrom) : messages).map((message, offset) => { const index = shownFrom + offset; const run = runHeaders.get(index); return (
                 <Fragment key={message.id}>
+                {run && <RunHeader run={run} folded={runFolds.folded(run)} onToggle={runFolds.toggle} />}
                 <ChatMessageRow
                   message={message}
                   isLast={index === messages.length - 1}
@@ -4467,6 +4490,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   supersededCards={supersededCards.get(message.id)}
                   canOpenFile={canOpenChangedFile}
                   onOpenFile={openChangedFile}
+                  foldSteps={message.role === 'tool' && runFolds.folded(runOfTool.get(message.id))}
                 />
                 {recordingsByMessage.has(message.id) && (
                   <div className="mx-auto w-full max-w-3xl px-4 py-2 sm:px-6">
@@ -4538,6 +4562,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               </div>
             )}
             {composer}
+            {doneChat?.settled && <ThreadDoneHint />}
           </div>
         )}
         {terminalOpen && !picking && (

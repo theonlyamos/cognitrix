@@ -79,7 +79,7 @@ describe('ChatRail', () => {
     await user.click(screen.getByRole('button', { name: 'Snoozed, 1 chat' }));
     expect(props.onExpand).toHaveBeenCalledWith(SNOOZED_KEY);
 
-    await user.click(screen.getByRole('button', { name: 'Settled, 3 chats' }));
+    await user.click(screen.getByRole('button', { name: 'Done, 3 chats' }));
     expect(props.onExpand).toHaveBeenCalledWith(SETTLED_KEY);
 
     await user.click(screen.getByRole('button', { name: 'Archived, 2 chats' }));
@@ -89,7 +89,24 @@ describe('ChatRail', () => {
   it('omits snoozed and settled rail buttons when counts are 0', () => {
     setup({ snoozedCount: 0, settledCount: 0, archivedCount: 0 });
     expect(screen.queryByRole('button', { name: /^Snoozed,/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /^Settled,/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Done,/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^Archived,/ })).not.toBeInTheDocument();
+  });
+
+  it('shows device tiles with their own icon and no new-chat button in their flyout', async () => {
+    const user = userEvent.setup();
+    const props = setup({
+      groups: [{ key: 'device:paired:pc-1', kind: 'device', id: 'pc-1', name: 'DESKTOP-97FVSRU', icon: <svg data-testid="pc-icon" />,
+        chats: [{ id: 'c9', title: 'Fix the build', when: '3m ago' }] }],
+      pinned: [],
+    });
+    const tile = screen.getByRole('button', { name: 'DESKTOP-97FVSRU, 1 chat' });
+    expect(within(tile).getByTestId('pc-icon')).toBeInTheDocument();
+    await user.click(tile);
+    const flyout = screen.getByRole('dialog', { name: 'DESKTOP-97FVSRU chats' });
+    expect(within(flyout).queryByRole('button', { name: /New chat with/ })).not.toBeInTheDocument();
+    await user.click(within(flyout).getByRole('button', { name: /Fix the build/ }));
+    expect(props.onOpenChat).toHaveBeenCalledWith('c9');
+    expect(props.onNewWith).not.toHaveBeenCalled();
   });
 });

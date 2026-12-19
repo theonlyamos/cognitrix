@@ -637,9 +637,10 @@ def _grants() -> dict[str, tuple[str, ...]]:
     after it was made (new assistants get every tool at sign-up). Keyed by a
     grant name that is recorded once given, so a tool the person later takes
     off their assistant stays off."""
+    from cognitrix.tools.inbox import TOOL_NAMES as INBOX_TOOLS
     from cognitrix.tools.projects import TOOL_NAMES as PROJECT_TOOLS
 
-    return {'projects': PROJECT_TOOLS}
+    return {'projects': PROJECT_TOOLS, 'inbox': INBOX_TOOLS}
 
 
 async def grant_default_tools() -> int:

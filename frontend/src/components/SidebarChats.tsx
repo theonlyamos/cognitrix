@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Check, Clock, Pin as PinIcon } from 'lucide-react';
+import { Check, ChevronDown, Clock, Cloud, History, Laptop, Monitor, Pin as PinIcon, RotateCcw, Server } from 'lucide-react';
 import { api, errorMessage } from '@/lib/api';
 import { useResource } from '@/hooks/useResource';
 import { LIGHT } from '@/lib/sharedGet';
@@ -17,13 +17,15 @@ import { desktop, isDesktop } from '@/lib/desktop';
 import { exportChat } from '@/lib/chatExport';
 import { fmtRelative } from '@/lib/transcript';
 import {
-  ARCHIVED_KEY, GROUP_PREVIEW, SETTLED_KEY, SNOOZED_KEY, formatSnoozeUntil, groupChats, groupKey,
-  isSnoozedChat, loadClosedSections, nextSnoozeWakeMs, saveClosedSections,
+  ARCHIVED_KEY, GROUP_PREVIEW, SETTLED_KEY, SNOOZED_KEY, chatDevice, deviceIconName, deviceKey, deviceLabel,
+  deviceNameWithOs, formatSnoozeUntil, groupChats, groupChatsByDevice, groupKey, isSectionOpen, isSnoozedChat,
+  loadClosedSections, nextSnoozeWakeMs, saveClosedSections, type ChatRanOn, type DeviceIconName, type DeviceKind,
 } from '@/lib/chatGroups';
 import {
   CHATS_STALE, chatHref, chatsEdited, isPopoutSearch, newChatHref, useChatNav,
 } from '@/lib/chatNav';
 import type { AgentAvatar } from '@/lib/agentAvatar';
+import { markThreadDone, reopenThread } from '@/lib/threadDone';
 import { cn } from '@/lib/utils';
 import { dateLocale, tr } from '@/lib/i18n';
 
@@ -46,11 +48,14 @@ export interface SidebarChat {
   /** The project the chat is in (projects are managed on the Projects page). */
   project_id?: string | null;
   started_by?: { agent_id: string; agent_name: string } | null;
+  /** Where the chat's last turn ran; null for chats from before that was recorded. */
+  ran_on?: ChatRanOn | null;
 }
 
 interface Named { id: string; name: string; avatar?: AgentAvatar | null }
 
-export type ChatListMode = 'recent' | 'agent';
+export type ChatListMode = 'recent' | 'agent' | 'device';
+const MODES: readonly ChatListMode[] = ['recent', 'agent', 'device'];
 const MODE_KEY = 'chatList.mode';
 /** Chats the Recent list shows before "Show more". */
 const RECENT_PREVIEW = 25;
@@ -59,7 +64,8 @@ const VERSION_POLL_MS = 4_000;
 
 export function loadChatListMode(): ChatListMode {
   try {
-    return localStorage.getItem(MODE_KEY) === 'agent' ? 'agent' : 'recent';
+    const saved = localStorage.getItem(MODE_KEY);
+    return MODES.find((m) => m === saved) ?? 'recent';
   } catch {
     return 'recent';
   }
@@ -71,6 +77,96 @@ function saveChatListMode(mode: ChatListMode) {
   } catch {
     /* ignore */
   }
+}
+
+const modeLabel = (mode: ChatListMode) =>
+  mode === 'agent' ? tr('ui.sidebarChats.byAgent') : mode === 'device' ? tr('ui.sidebarChats.byDevice') : tr('ui.sidebarChats.recent');
+
+const DEVICE_ICONS: Record<DeviceIconName, typeof Server> = {
+  server: Server, laptop: Laptop, monitor: Monitor, cloud: Cloud, history: History,
+};
+
+/** A device's icon: server, laptop, monitor (desktop, paired PC or shape unknown), sandbox (cloud), or not recorded. */
+export function DeviceIcon({ kind, form, size = 12 }: { kind: DeviceKind; form?: string | null; size?: number }) {
+  const name = deviceIconName(kind, form);
+  const Icon = DEVICE_ICONS[name];
+  return <Icon aria-hidden data-device-icon={name} width={size} height={size} className="flex-none" strokeWidth={2} />;
+}
+
+/** The "Recent ▾" menu that picks how the list is laid out. */
+function ChatListModeMenu({ mode, onPick }: { mode: ChatListMode; onPick: (mode: ChatListMode) => void }) {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const items = useRef<(HTMLButtonElement | null)[]>([]);
+
+  const close = useCallback((focusTrigger: boolean) => {
+    setOpen(false);
+    if (focusTrigger) trigger.current?.focus();
+  }, []);
+  useEffect(() => {
+    if (!open) return;
+    items.current[MODES.indexOf(mode)]?.focus();
+    const onDown = (event: MouseEvent) => {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+    // Focus the checked item only when the menu opens.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  const onMenuKey = (event: ReactKeyboardEvent) => {
+    const at = items.current.findIndex((el) => el === document.activeElement);
+    const move = (to: number) => { event.preventDefault(); items.current[(to + MODES.length) % MODES.length]?.focus(); };
+    if (event.key === 'ArrowDown') move(at + 1);
+    else if (event.key === 'ArrowUp') move(at - 1);
+    else if (event.key === 'Home') move(0);
+    else if (event.key === 'End') move(MODES.length - 1);
+    else if (event.key === 'Escape') { event.preventDefault(); close(true); }
+    else if (event.key === 'Tab') close(false);
+  };
+
+  return (
+    <div ref={root} className="relative flex-none">
+      <button
+        ref={trigger}
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={tr('ui.sidebarChats.listChatsByMode', { mode: modeLabel(mode) })}
+        onClick={() => setOpen((v) => !v)}
+        onKeyDown={(e) => { if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setOpen(true); } }}
+        className={cn('flex min-h-8 items-center gap-1 rounded-lg bg-panel-2 pl-2.5 pr-2 text-[12px] font-semibold text-fg md:min-h-6', open && 'ring-2 ring-accent')}
+      >
+        {modeLabel(mode)}
+        <ChevronDown aria-hidden width={11} height={11} strokeWidth={2.6} />
+      </button>
+      {open && (
+        <div role="menu" aria-label={tr('ui.sidebarChats.listChatsBy')} onKeyDown={onMenuKey}
+          className="absolute right-0 top-full z-30 mt-1.5 flex w-44 flex-col rounded-[10px] border border-line bg-panel p-1 shadow-[0_12px_32px_rgba(0,0,0,0.18)]">
+          {MODES.map((m, i) => (
+            <button
+              key={m}
+              ref={(el) => { items.current[i] = el; }}
+              type="button"
+              role="menuitemradio"
+              aria-checked={mode === m}
+              tabIndex={-1}
+              onClick={() => { onPick(m); close(true); }}
+              className={cn('flex min-h-11 items-center gap-2 rounded-[7px] px-2.5 text-left text-[13px] text-fg hover:bg-panel-2 focus:bg-panel-2 focus:outline-none md:min-h-8', mode === m && 'font-semibold')}
+            >
+              {m === 'recent' ? <Clock aria-hidden className="h-3.5 w-3.5 flex-none" />
+                : m === 'agent' ? <svg aria-hidden width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="flex-none"><circle cx="12" cy="8" r="3.6" /><path d="M5 20a7 7 0 0 1 14 0" /></svg>
+                  : <Monitor aria-hidden className="h-3.5 w-3.5 flex-none" />}
+              <span className="min-w-0 flex-1 truncate">{modeLabel(m)}</span>
+              {mode === m && <Check aria-hidden className="h-3.5 w-3.5 flex-none text-accent-ink" />}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 interface SidebarChatsProps {
@@ -234,6 +330,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
   }, [nextWakeMs]);
 
   const grouped = useMemo(() => groupChats(chats, { nowMs }), [chats, nowMs]);
+  const byDevice = useMemo(() => groupChatsByDevice(chats, { nowMs }), [chats, nowMs]);
 
   const nameOf = (c: SidebarChat) =>
     (c.kind === 'team' ? teamById.get(c.team_id || '')?.name : agentById.get(c.agent_id || '')?.name) || '?';
@@ -294,23 +391,14 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
     reread();
     chatsEdited();
   };
+  // Both say so with chatsEdited (lib/threadDone.ts); marking done shows the Undo toast.
   const settleChat = async (c: SidebarChat) => {
-    try {
-      await api.post(chatEndpoint(c, '/settle'));
-    } catch {
-      // The list is re-read below and shows what was actually saved.
-    }
+    await markThreadDone(c);
     reread();
-    chatsEdited();
   };
   const reopenChat = async (c: SidebarChat) => {
-    try {
-      await api.post(chatEndpoint(c, '/reopen'));
-    } catch {
-      // The list is re-read below and shows what was actually saved.
-    }
+    await reopenThread(c);
     reread();
-    chatsEdited();
   };
   const popOutChat = (c: SidebarChat) => {
     void desktop.openThreadWindow(c.id, {
@@ -357,7 +445,16 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
       selected: c.id === activeChatId,
     });
     const activeChat = chats.find((c) => c.id === activeChatId);
-    const groups: RailGroup[] = grouped.groups.map((g) => {
+    const groups: RailGroup[] = mode === 'device' ? byDevice.groups.map((g) => ({
+      key: g.key,
+      kind: 'device' as const,
+      id: g.id,
+      name: g.name,
+      label: deviceNameWithOs(g.name, g.platform),
+      icon: <DeviceIcon kind={g.kind} form={g.form} size={14} />,
+      chats: g.chats.map(railChat),
+      current: !!activeChat && deviceKey(activeChat) === g.key,
+    })) : grouped.groups.map((g) => {
       const named = g.kind === 'team' ? teamById.get(g.id) : agentById.get(g.id);
       return {
         key: g.key,
@@ -382,11 +479,12 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
             if (key === ARCHIVED_KEY) setArchivedOpen(true);
             else if (key === SNOOZED_KEY) setSnoozedOpen(true);
             else if (key === SETTLED_KEY) setSettledOpen(true);
+            else if (key?.startsWith('device:') || (key && mode === 'device')) pickMode('device');
             else if (key) pickMode('agent');
             onExpand();
           }}
           onNew={() => navigate(newChatHref(undefined, { popout }))}
-          onNewWith={(g) => startWith({ kind: g.kind, id: g.id })}
+          onNewWith={(g) => { if (g.kind !== 'device') startWith({ kind: g.kind, id: g.id }); }}
           onOpenChat={(id) => {
             const chat = chats.find((c) => c.id === id);
             if (chat) open(chat);
@@ -397,7 +495,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
   }
 
   // ── Full list ──
-  const row = (c: SidebarChat, opts: { badge: boolean; indent?: boolean; showWakeTime?: boolean }) => {
+  const row = (c: SidebarChat, opts: { badge: boolean; indent?: boolean; showWakeTime?: boolean; hideDevice?: boolean }) => {
     const who = nameOf(c);
     const selected = c.id === activeChatId;
     const busy = isRunning(c);
@@ -446,7 +544,20 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
       ]),
       { label: tr('ui.sidebarChats.delete'), danger: true, disabled: busy, onSelect: () => void remove(c) },
     ];
+    // One-click ✓ (or Reopen) beside the menu, on hover or focus (wide screens).
+    const quick = c.settled
+      ? { label: tr('ui.sidebarChats.reopenTitle', { title: c.title }), onSelect: () => void reopenChat(c) }
+      : !c.archived
+        ? { label: tr('ui.sidebarChats.markTitleAsDone', { title: c.title }), onSelect: () => void settleChat(c) }
+        : null;
     const wakeLabel = opts.showWakeTime && c.snoozed_until ? formatSnoozeUntil(c.snoozed_until, nowMs, dateLocale()) : '';
+    const project = !wakeLabel ? projectName(c.project_id) : undefined;
+    // Only a chat that ran somewhere other than this server gets a device chip.
+    const device = !opts.hideDevice ? chatDevice(c) : null;
+    const deviceName = device && device.kind !== 'server' ? deviceLabel(device) : '';
+    const deviceTip = deviceName ? tr('ui.chatDevices.ranOnName', { name: deviceNameWithOs(deviceName, device?.platform) }) : '';
+    // Next to a project or snooze chip it shrinks to its icon, so the title keeps its room.
+    const compactDevice = !!(wakeLabel || project);
     return (
       <li key={c.id} className="group relative" data-chat-row={c.id}>
         <button
@@ -456,6 +567,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
           title={c.started_by ? tr('ui.sidebarChats.titleStartedByAgentName', { title: c.title, agent_name: c.started_by.agent_name || 'an agent' }) : c.title}
           className={cn(
             'flex min-h-11 w-full items-center gap-2.5 rounded-lg pr-9 text-left text-[13.5px] transition-colors md:min-h-[34px]',
+            quick && 'md:group-focus-within:pr-[3.75rem] md:group-hover:pr-[3.75rem]',
             opts.indent ? 'pl-9' : 'pl-2.5',
             selected ? 'bg-panel-2 font-medium text-fg' : 'text-fg/90 hover:bg-panel-2',
           )}
@@ -472,16 +584,46 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
               <span>{wakeLabel}</span>
             </span>
           )}
-          {!wakeLabel && projectName(c.project_id) && (
-            <span title={tr('ui.sidebarChats.inProject', { name: projectName(c.project_id) ?? '' })}
+          {project && (
+            <span title={tr('ui.sidebarChats.inProject', { name: project })}
               className="max-w-[35%] flex-none truncate rounded border border-line px-1.5 text-[11px] text-fg-dim">
-              {projectName(c.project_id)}
+              {project}
+            </span>
+          )}
+          {device && deviceName && (
+            <span
+              role="img"
+              title={deviceTip}
+              aria-label={deviceTip}
+              data-device-chip={compactDevice ? 'icon' : 'full'}
+              className={cn(
+                'inline-flex flex-none items-center rounded border border-line text-[11px] leading-[17px] text-fg-dim',
+                compactDevice ? 'h-[19px] w-[19px] justify-center' : 'min-w-0 max-w-[40%] gap-1 px-1.5',
+              )}
+            >
+              <DeviceIcon kind={device.kind} form={device.form} size={11} />
+              {!compactDevice && <span aria-hidden className="truncate">{deviceName}</span>}
             </span>
           )}
           {c.pinned && !snoozed && !c.settled && !c.archived && <PinIcon aria-label={tr('ui.sidebarChats.pinned')} className="h-3 w-3 flex-none text-fg-dim" strokeWidth={2} />}
           {busy && <span aria-label={tr('ui.sidebarChats.working')} title={tr('ui.sidebarChats.working_3b4d')} data-testid={`running-${c.id}`} className="h-1.5 w-1.5 flex-none animate-pulse rounded-full bg-accent" />}
         </button>
         <div className={cn('absolute inset-y-0 right-0 flex items-center transition-opacity', selected ? 'opacity-100' : 'md:opacity-0 md:focus-within:opacity-100 md:group-hover:opacity-100')}>
+          {quick && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={quick.onSelect}
+              aria-label={quick.label}
+              title={quick.label}
+              data-testid={`row-done-${c.id}`}
+              className="mr-0.5 hidden h-6 w-6 place-items-center rounded-md border border-line bg-panel text-fg transition-opacity hover:bg-panel-2 disabled:cursor-not-allowed disabled:opacity-40 md:grid md:opacity-0 md:focus-visible:opacity-100 md:group-focus-within:opacity-100 md:group-hover:opacity-100"
+            >
+              {c.settled
+                ? <RotateCcw aria-hidden className="h-3 w-3" strokeWidth={2.4} />
+                : <Check aria-hidden className="h-3 w-3" strokeWidth={2.6} />}
+            </button>
+          )}
           <ChatRowMenu compact label={tr('ui.sidebarChats.moreActionsForTitle', { title: c.title })} actions={actions} />
         </div>
       </li>
@@ -496,19 +638,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
     <div className={cn('flex min-h-0 flex-1 flex-col', collapsed && 'md:hidden')}>
       <div className="flex flex-none items-center justify-between gap-2 px-2.5 pb-1.5 pt-4">
         <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-fg-dim">{tr('ui.sidebarChats.chats')}</span>
-        <div role="group" aria-label={tr('ui.sidebarChats.listChatsBy')} className="flex rounded-lg bg-panel-2 p-0.5 text-[12px]">
-          {(['recent', 'agent'] as const).map((m) => (
-            <button
-              key={m}
-              type="button"
-              aria-pressed={mode === m}
-              onClick={() => pickMode(m)}
-              className={cn('min-h-8 rounded-md px-2.5 transition-colors md:min-h-6', mode === m ? 'bg-panel font-semibold text-fg shadow-sm' : 'text-fg-dim hover:text-fg')}
-            >
-              {m === 'recent' ? tr('ui.sidebarChats.recent') : tr('ui.sidebarChats.byAgent')}
-            </button>
-          ))}
-        </div>
+        <ChatListModeMenu mode={mode} onPick={pickMode} />
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-0.5 pb-2 [scrollbar-width:thin]">
         {chats.length === 0 ? (
@@ -544,6 +674,61 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
                 </ul>
               </section>
             )}
+          </div>
+        ) : mode === 'device' ? (
+          <div className="flex flex-col gap-1">
+            {byDevice.pinned.length > 0 && (
+              <section aria-label={tr('ui.sidebarChats.pinnedChats')}>
+                <div className="px-2.5 pb-0.5 pt-1 text-[10.5px] font-semibold uppercase tracking-[0.08em] text-fg-dim">
+                  {tr('ui.sidebarChats.pinned')}
+                </div>
+                <ul aria-label={tr('ui.sidebarChats.pinnedChats')} className="flex flex-col gap-px">
+                  {byDevice.pinned.map((c) => row(c, { badge: true }))}
+                </ul>
+              </section>
+            )}
+            {byDevice.groups.map((g) => {
+              const isOpen = isSectionOpen(closed, g.key);
+              const limit = expanded.has(g.key) ? Infinity : GROUP_PREVIEW;
+              const shown = g.chats.slice(0, limit);
+              const busyHere = g.chats.some(isRunning);
+              const sectionId = `sidebar-section-${g.key.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+              return (
+                <section key={g.key} aria-label={tr('ui.sidebarChats.nameChats', { name: g.name })} data-chat-section={g.key}>
+                  <button
+                    type="button"
+                    aria-expanded={isOpen}
+                    aria-controls={sectionId}
+                    onClick={() => toggleSection(g.key)}
+                    className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-lg pl-1.5 pr-2.5 text-left hover:bg-panel-2 md:min-h-[34px]"
+                  >
+                    <svg aria-hidden width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" className={cn('flex-none text-fg-dim transition-transform', !isOpen && '-rotate-90')}><path d="m6 9 6 6 6-6" /></svg>
+                    <span aria-hidden title={deviceNameWithOs(g.name, g.platform)} className={cn('grid h-[18px] w-[18px] flex-none place-items-center rounded border border-line bg-panel-2 text-fg', g.kind === 'older' && 'border-dashed text-fg-dim')}>
+                      <DeviceIcon kind={g.kind} form={g.form} size={12} />
+                    </span>
+                    <span className={cn('min-w-0 flex-1 truncate text-[13.5px] font-semibold', g.kind === 'older' && 'font-medium text-fg-dim')}>{g.name}</span>
+                    {busyHere && <span aria-label={tr('ui.sidebarChats.working')} className="h-1.5 w-1.5 flex-none animate-pulse rounded-full bg-accent" />}
+                    <span className="flex-none text-[11.5px] text-fg-dim">{g.chats.length}</span>
+                  </button>
+                  {isOpen && (
+                    <ul id={sectionId} className="flex flex-col gap-px">
+                      {shown.map((c) => row(c, { badge: true, indent: true, hideDevice: true }))}
+                      {g.chats.length > shown.length && (
+                        <li>
+                          <button
+                            type="button"
+                            onClick={() => setExpanded((prev) => new Set(prev).add(g.key))}
+                            className="min-h-9 w-full rounded-lg pl-9 text-left text-[12.5px] text-fg-dim hover:bg-panel-2 hover:text-fg"
+                          >
+                            {tr('ui.sidebarChats.showValueMore', { value: g.chats.length - shown.length })}
+                          </button>
+                        </li>
+                      )}
+                    </ul>
+                  )}
+                </section>
+              );
+            })}
           </div>
         ) : (
           <div className="flex flex-col gap-1">

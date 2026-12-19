@@ -59,6 +59,7 @@ export const ABILITIES: Ability[] = [
       'Add Task Trigger', 'List Task Triggers', 'Update Task Trigger', 'Delete Task Trigger',
       'Start Chat', 'Message Chat', 'Check Chat', 'Spawn Workers', 'Swarm',
       'List Projects', 'Get Project', 'Create Project', 'Update Project', 'Start Project Chat', 'Move To Project',
+      'Check Inbox', 'Manage Inbox',
     ],
   },
 ];

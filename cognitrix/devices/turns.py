@@ -127,6 +127,24 @@ def name_of(device_id: str) -> str:
     return str(row.get('name') or 'another device')
 
 
+def traits_of(device_id: str) -> dict[str, str]:
+    """A group device's platform, role ('server' or 'desktop') and form
+    ('laptop', 'desktop' or 'unknown'), from its synced row. This device fills
+    in what its row doesn't say yet; another device's gaps stay out."""
+    import platform as _platform
+
+    from cognitrix.devices import service
+
+    row = members().get(device_id) or {}
+    traits = {'platform': str(row.get('platform') or ''), 'role': str(row.get('role') or ''),
+              'form': str(row.get('form') or '')}
+    if device_id == this_device():
+        role = traits['role'] or service.device_role()
+        traits = {'platform': traits['platform'] or _platform.system() or '', 'role': role,
+                  'form': traits['form'] or service.device_form(role)}
+    return {k: v for k, v in traits.items() if v}
+
+
 async def _mark(session: Any, device: str | None, *, releasing: str | None = None) -> None:
     from cognitrix.sessions.base import Session
 

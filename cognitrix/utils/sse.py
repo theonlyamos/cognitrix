@@ -36,6 +36,7 @@ from cognitrix.questions.broker import (
 )
 from cognitrix.sessions import runs as chat_runs
 from cognitrix.sessions.base import Session
+from cognitrix.sessions.index import session_json
 from cognitrix.session_ownership import (
     OwnershipConflict,
     OwnershipNotFound,
@@ -853,6 +854,10 @@ class SSEManager:
                 return
             # This turn takes over anything an earlier one left unread.
             session.pending_messages = None
+            # A new message to a chat marked done reopens it, here on the
+            # server, so the person's other tabs and devices agree.
+            from cognitrix.sessions.groups import reopen_for_new_message
+            await reopen_for_new_message(session)
             run = chat_runs.start_run(
                 str(self.user_key or ''),
                 str(self.agent.id),
@@ -1336,7 +1341,7 @@ class SSEManager:
                             item for item in all_sessions
                             if str(item.id) in owned_ids or str(item.id) in durable_ids
                         ]
-                        sessions = [sess.json() for sess in allowed]
+                        sessions = [session_json(sess) for sess in allowed]
                         yield {'event': 'message', 'data': json.dumps({'type': 'sessions', 'content': sessions, 'action': 'list'})}
 
                     elif action['action'] == 'get':
@@ -1349,7 +1354,7 @@ class SSEManager:
                                     loaded_agent.id,
                                     self.user_key,
                                 )
-                                yield {'event': 'message', 'data': json.dumps({'type': 'sessions', 'agent_name': self.agent.name, 'content': session.dict(), 'action': 'get'})}
+                                yield {'event': 'message', 'data': json.dumps({'type': 'sessions', 'agent_name': self.agent.name, 'content': session_json(session), 'action': 'get'})}
 
                 elif action['type'] == 'generate':
                     default_prompt = action['prompt']

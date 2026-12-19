@@ -49,6 +49,7 @@ from cognitrix.sessions.groups import (
     snooze_session,
     unsnooze_session,
 )
+from cognitrix.sessions.index import session_json
 from cognitrix.tasks.run import TaskRun, run_acl_allowed
 
 logger = logging.getLogger('cognitrix.log')
@@ -208,6 +209,8 @@ def _session_summary(
     first_user_message: dict[str, Any] | None = None,
 ) -> dict:
     """Slim projection for list views; transcripts have a dedicated route."""
+    from cognitrix.sessions import index as chat_index
+
     data = session.json()
     explicit_title = (getattr(session, 'title', None) or '').strip()
     auto_title = (getattr(session, 'auto_title', None) or '').strip()
@@ -236,6 +239,7 @@ def _session_summary(
         'step_title': session.step_title,
         'message_count': count,
         'started_by': _started_by(session),
+        'ran_on': chat_index.shown_ran_on(getattr(session, 'ran_on', None)),
     }
 
 
@@ -460,7 +464,7 @@ async def get_all_sessions(ctx: AuthContext = Depends(get_auth_context)):
         ctx,
         hydrate_chat=False,
     )
-    return JSONResponse([session.json() for session in sessions
+    return JSONResponse([session_json(session) for session in sessions
                          if not getattr(session, 'incognito', False) and not is_arena_chat(session)])
 
 
@@ -518,7 +522,7 @@ async def new_session(
         if isinstance(error, OwnershipConflict):
             _raise_ownership_error(error)
         raise
-    return session.json()
+    return session_json(session)
 
 
 async def all_chats(ctx: AuthContext):
@@ -569,6 +573,7 @@ async def all_chats(ctx: AuthContext):
                 **group_summary_fields(row),
                 'updated_at': row.changed,
                 'message_count': row.message_count,
+                'ran_on': chat_index.shown_ran_on(row.ran_on),
                 'kind': 'team',
                 'agent_id': None,
                 'team_id': row.team_id,
@@ -600,6 +605,7 @@ async def all_chats(ctx: AuthContext):
             'step_title': None,
             'message_count': row.message_count,
             'started_by': row.started_by,
+            'ran_on': chat_index.shown_ran_on(row.ran_on),
             'kind': 'agent',
             'agent_id': row.agent_id or str(binding.agent_id or ''),
             'team_id': None,
@@ -1041,7 +1047,7 @@ async def get_session(
     ctx: AuthContext = Depends(get_auth_context),
 ):
     _, session = await _load_authorized_session(session_id, ctx)
-    return session.json()
+    return session_json(session)
 
 
 async def _begin_owned_lifecycle(
@@ -1587,6 +1593,7 @@ async def _agent_chat_rows(agent_id: str, ctx: AuthContext) -> list[dict[str, An
             'step_title': None,
             'message_count': row.message_count,
             'started_by': row.started_by,
+            'ran_on': chat_index.shown_ran_on(row.ran_on),
         })
     return chats
 

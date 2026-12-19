@@ -49,6 +49,44 @@ def _now() -> str:
     return time.strftime('%Y-%m-%d %H:%M:%S')
 
 
+ROLES = ('server', 'desktop')
+FORMS = ('laptop', 'desktop', 'unknown')
+
+
+def device_role() -> str:
+    """COGNITRIX_DEVICE_ROLE when it is 'server' or 'desktop' (say, a laptop
+    running `cognitrix --ui web` for development that isn't the server);
+    else 'desktop' in the desktop app (cognitrix/desktop.py sets
+    COGNITRIX_DESKTOP), else 'server': the group's usual device."""
+    override = os.environ.get('COGNITRIX_DEVICE_ROLE', '').strip().lower()
+    if override in ROLES:
+        return override
+    return 'desktop' if os.environ.get('COGNITRIX_DESKTOP') == '1' else 'server'
+
+
+def device_form(role: str | None = None) -> str:
+    """A guess at the machine's shape, for its icon: 'laptop' when it has a
+    battery, 'desktop' when it reports none, 'unknown' on a server or when
+    it can't tell (psutil missing, no battery support on this platform).
+    A desktop with a UPS can read as a laptop; a laptop without battery
+    support reads as a desktop."""
+    if (role or device_role()) == 'server':
+        return 'unknown'
+    try:
+        import psutil
+
+        battery = psutil.sensors_battery()
+    except Exception:  # noqa: BLE001 - only an icon hint
+        return 'unknown'
+    return 'laptop' if battery is not None else 'desktop'
+
+
+def _clean(value: Any, allowed: tuple[str, ...]) -> str:
+    """A role or form another device sent: one this version knows, else ''."""
+    value = str(value or '')
+    return value if value in allowed else ''
+
+
 def _version() -> str:
     try:
         from cognitrix.config import VERSION
@@ -371,10 +409,15 @@ class DeviceSync:
                            asyncio.create_task(provider_keys.changed_here())]
         self._preparing_group = False
 
+    def _traits(self) -> dict[str, str]:
+        """This device's role and form, for its row in the devices list."""
+        role = device_role()
+        return {'role': role, 'form': device_form(role)}
+
     async def _publish_self(self) -> None:
         me = self.home.identity()
         values = {'name': me.name, 'public_key': me.public_key, 'platform': _platform.system() or '',
-                  'version': _version(), 'addresses': self.my_addresses()}
+                  **self._traits(), 'version': _version(), 'addresses': self.my_addresses()}
         existing = {d['id']: d for d in await asyncio.to_thread(self.engine.devices)}
         row = existing.get(me.id)
         if row is None:
@@ -1342,6 +1385,7 @@ class DeviceSync:
         await asyncio.to_thread(
             self.engine.put_device, peer['device'], name=str(peer.get('name') or '')[:60],
             public_key=peer['pub'], platform=str(peer.get('platform') or '')[:40],
+            role=_clean(peer.get('role'), ROLES), form=_clean(peer.get('form'), FORMS),
             version=str(peer.get('version') or '')[:40], addresses=[a for a in addresses if a],
             added_at=_now(), added_by=self.home.identity().id, removed_at=None, removed_by=None)
         async with self.lock:
@@ -1432,7 +1476,7 @@ class DeviceSync:
             ws = await session.ws_connect(routes.url(address, '/pair'), heartbeat=30, max_msg_size=wire.MAX_MESSAGE,
                                           **routes.dial_options(address))
             pairing = await wire.dial_pair(ws, me, code, {
-                'platform': _platform.system() or '', 'version': _version(),
+                'platform': _platform.system() or '', **self._traits(), 'version': _version(),
                 'addresses': routes.own_addresses(self._port(), str(self._settings().get('public_address') or ''))})
             self.join.update(state='waiting', check=pairing.check, name=str(pairing.peer.get('name') or '')[:60])
             answer = await asyncio.wait_for(pairing.channel.recv(), APPROVE_WAIT_S + 30)
@@ -1500,6 +1544,8 @@ class DeviceSync:
                 continue
             fields = {k: row.get(k) for k in ('name', 'public_key', 'platform', 'version', 'addresses',
                                               'added_at', 'added_by', 'removed_at', 'removed_by')}
+            fields['role'] = _clean(row.get('role'), ROLES)
+            fields['form'] = _clean(row.get('form'), FORMS)
             await asyncio.to_thread(engine.put_device, row['id'], **fields)
         settings = self._settings()
         settings.setdefault('routes', {})[inviter] = [address]

@@ -91,6 +91,7 @@ _KNOWN_LOW = frozenset({
     # a task's triggers: adding, changing, pausing or resuming one (removing one asks)
     'add_task_trigger', 'list_task_triggers', 'update_task_trigger',
     'check_plan_limits',  # reads the coding agent CLIs' plan limits
+    'check_inbox',  # reads what waits in the person's Inbox (Manage Inbox is checked below)
     # a project's GitHub repositories: the chat's own worktree and branch, pushed
     # to that branch only, with a pull request the person reviews before merging
     'open_project_repo', 'push_project_repo',
@@ -475,6 +476,16 @@ class DestructiveOpDetector:
             # Lands the sandbox's changes on the person's computer: always theirs to approve.
             from cognitrix.tools.sandbox_work import copy_back_details
             return RiskAssessment(RiskLevel.HIGH, ['sandbox_copy_back', 'file_overwrite'], copy_back_details(params))
+        if name == 'manage_inbox':
+            # As on the Inbox page: dismissing named alerts and offers runs; dismissing every offer,
+            # accepting one and approving or rejecting a skill draft decide for the person, so they ask.
+            from cognitrix.tools.inbox import RISK_CATEGORY as INBOX_RISK
+            from cognitrix.tools.inbox import risk_details as inbox_details
+            try:
+                asks, details = inbox_details(params)
+            except Exception:  # noqa: BLE001 - can't tell what it changes: the person decides
+                asks, details = True, 'Changes items in your Inbox'
+            return RiskAssessment(RiskLevel.MEDIUM, [INBOX_RISK], details) if asks else _low()
         if name == 'manage_paired_computers':
             # Listing, pairing steps and renaming run. Moving the chat onto a computer lets the agent into
             # its files and unlinking takes a browser away, so those ask. A call the tool refuses outright

@@ -407,6 +407,8 @@ async def _start_turn(
 
     history_len = len(session.chat or [])
     session.update_history(group_chat.transcript_entry(message))
+    # A new message to a group chat marked done reopens it (saved with it).
+    reopen_session(session)
     await session.save()
 
     task: asyncio.Task | None = None
