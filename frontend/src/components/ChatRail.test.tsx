@@ -92,4 +92,21 @@ describe('ChatRail', () => {
     expect(screen.queryByRole('button', { name: /^Settled,/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^Archived,/ })).not.toBeInTheDocument();
   });
+
+  it('shows device tiles with their own icon and no new-chat button in their flyout', async () => {
+    const user = userEvent.setup();
+    const props = setup({
+      groups: [{ key: 'device:paired:pc-1', kind: 'device', id: 'pc-1', name: 'DESKTOP-97FVSRU', icon: <svg data-testid="pc-icon" />,
+        chats: [{ id: 'c9', title: 'Fix the build', when: '3m ago' }] }],
+      pinned: [],
+    });
+    const tile = screen.getByRole('button', { name: 'DESKTOP-97FVSRU, 1 chat' });
+    expect(within(tile).getByTestId('pc-icon')).toBeInTheDocument();
+    await user.click(tile);
+    const flyout = screen.getByRole('dialog', { name: 'DESKTOP-97FVSRU chats' });
+    expect(within(flyout).queryByRole('button', { name: /New chat with/ })).not.toBeInTheDocument();
+    await user.click(within(flyout).getByRole('button', { name: /Fix the build/ }));
+    expect(props.onOpenChat).toHaveBeenCalledWith('c9');
+    expect(props.onNewWith).not.toHaveBeenCalled();
+  });
 });

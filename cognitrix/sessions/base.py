@@ -570,6 +570,12 @@ class Session(Model):
     """The device running a turn of this chat right now, and when it last
     said so (epoch seconds): another device doesn't start one meanwhile."""
 
+    ran_on: dict[str, Any] | None = None
+    """Where this chat's last turn ran, for the chat list's device chip and By
+    device view: {kind: 'server'|'sandbox'|'paired'|'device', id, name, at}.
+    Written on its own when a turn starts (set_ran_on); None for chats from
+    before it was recorded."""
+
     project_id: str | None = None
     """The project this chat belongs to (cognitrix/projects): its
     instructions, folders, knowledge, memories and computer apply."""
@@ -798,6 +804,10 @@ class Session(Model):
                     if merged_inline is not None:
                         self.chat = merged_inline
         keep = self._unchanged_choices() if getattr(self, 'id', None) else set()
+        if getattr(self, 'id', None):
+            # Written on its own when a turn starts (set_ran_on): a stale copy
+            # saved later must not put an older device back.
+            keep.add('ran_on')
         chat_snapshot = list(self.chat or [])
         if sync_inline:
             if self.id is not None:
@@ -1039,7 +1049,8 @@ class Session(Model):
         self.compute_fields()
         self.validate_fields()
         self.updated_at = datetime.now()
-        preserve = {'turn_on', 'turn_at'}
+        # ran_on too: another device may have run a newer turn (synced in).
+        preserve = {'turn_on', 'turn_at', 'ran_on'}
         if self.runs_on == self.__dict__.get('_saved_runs_on'):
             preserve.add('runs_on')
         # The chat's own choices this copy never changed are left as stored, and
@@ -1074,6 +1085,29 @@ class Session(Model):
         await type(self).update_one({'id': str(self.id)}, {'folders': folders})
         self.folders = folders
         self.mark_saved('folders')
+
+    async def set_ran_on(self, place: dict[str, Any] | None) -> None:
+        """Persist where this turn runs immediately, on its own: a checkpoint
+        from an older copy of the chat never writes it back (Session.save)."""
+        if getattr(self, 'id', None):
+            await type(self).update_one({'id': str(self.id)}, {'ran_on': place})
+        self.ran_on = place
+
+    def _ran_on_place(self, turn_device: Any, turn_sandbox: bool) -> dict[str, Any]:
+        """Where a turn runs, from what it resolved: a paired PC, else the
+        sandbox, else another device of the person's device group the chat is
+        pinned to (runs_on, the device holding the turn), else this server."""
+        at = datetime.now(timezone.utc).isoformat()
+        if isinstance(turn_device, dict) and turn_device.get('id'):
+            return {'kind': 'paired', 'id': str(turn_device['id']),
+                    'name': str(turn_device.get('name') or ''), 'at': at}
+        if turn_sandbox:
+            return {'kind': 'sandbox', 'id': 'sandbox', 'name': 'Sandbox', 'at': at}
+        holder = str(getattr(self, 'turn_on', None) or '')
+        if holder and holder == str(getattr(self, 'runs_on', None) or ''):
+            from cognitrix.devices import turns as device_turns
+            return {'kind': 'device', 'id': holder, 'name': device_turns.name_of(holder), 'at': at}
+        return {'kind': 'server', 'id': '', 'name': '', 'at': at}
 
     async def set_runs_on(self, device: str | None) -> None:
         """Persist a device choice immediately, independently of turn checkpoints."""
@@ -1902,6 +1936,12 @@ class Session(Model):
                 turn_browser = None
                 browser_work_id = ''
         turn_sandbox = False if turn_device else self._turn_sandbox(agent, interface, tool_context)
+        if persist_history and getattr(self, 'id', None):
+            # Where this turn runs, for the chat list (device chip, By device).
+            try:
+                await self.set_ran_on(self._ran_on_place(turn_device, turn_sandbox))
+            except Exception:
+                logger.debug('Could not record where the turn runs', exc_info=True)
         sandbox_for_prompt: Any = (
             (agent.id, getattr(tool_context, 'user_id', None) or self.user_id) if turn_sandbox else None)
         if turn_device:

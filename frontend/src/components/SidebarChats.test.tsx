@@ -2,7 +2,7 @@ import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import SidebarChats from './SidebarChats';
+import SidebarChats, { loadChatListMode } from './SidebarChats';
 import { api } from '@/lib/api';
 import { CHATS_EDITED, setChatNav } from '@/lib/chatNav';
 
@@ -33,7 +33,8 @@ vi.mock('@/hooks/useResource', () => ({
   useResource: (path: string | null) => ({
     data: path === '/agents' ? [{ id: 'agent-1', name: 'Agent One' }, { id: 'agent-2', name: 'Writer' }]
       : path === '/teams' ? [{ id: 'team-1', name: 'Launch crew' }]
-        : path === '/sessions/chats' ? (lists.extraChats.length ? [...CHATS, ...lists.extraChats] : CHATS) : [],
+        : path === '/sessions/chats' ? (lists.extraChats.length ? [...CHATS, ...lists.extraChats] : CHATS)
+          : path === '/projects' ? { projects: [{ id: 'p1', name: 'Cognitrix' }] } : [],
     loading: false,
     error: (path && lists.errors[path]) || null,
     loadedPath: path,
@@ -288,7 +289,8 @@ describe('SidebarChats', () => {
 
   it('groups chats by agent and remembers the choice and closed sections', async () => {
     renderList();
-    await userEvent.click(screen.getByRole('button', { name: 'By agent' }));
+    await userEvent.click(screen.getByRole('button', { name: 'List chats by: Recent' }));
+    await userEvent.click(screen.getByRole('menuitemradio', { name: 'By agent' }));
     expect(localStorage.getItem('chatList.mode')).toBe('agent');
     expect(screen.getByRole('region', { name: 'Agent One chats' })).toHaveTextContent('Trip to Accra');
     expect(screen.getByRole('region', { name: 'Launch crew chats' })).toHaveTextContent('Launch kickoff');
@@ -367,5 +369,136 @@ describe('SidebarChats', () => {
     expect(screen.getByTestId('where')).toHaveTextContent('/home?chat=c1&popout=1');
     await userEvent.click(screen.getByRole('button', { name: /^Launch crew: Launch kickoff/ }));
     expect(screen.getByTestId('where')).toHaveTextContent('/home?team=team-1&chat=c4&popout=1');
+  });
+  describe('devices', () => {
+    const PC = { kind: 'paired', id: 'pc-1', name: 'DESKTOP-97FVSRU', at: '2026-11-04T10:00:00Z' };
+    const SERVER = { kind: 'server', id: '', name: '', at: '2026-11-04T10:00:00Z' };
+    const SANDBOX = { kind: 'sandbox', id: 'sandbox', name: 'Sandbox', at: '2026-11-04T10:00:00Z' };
+    const MAC = { kind: 'device', id: 'mac-1', name: 'Mac mini', at: '2026-11-04T10:00:00Z' };
+    const chat = (id: string, title: string, updated: string, extra: Record<string, unknown> = {}) =>
+      ({ id, title, message_count: 2, kind: 'agent', agent_id: 'agent-1', team_id: null, updated_at: updated, ...extra });
+    const rowOf = (title: string) => screen.getByText(title).closest('[data-chat-row]') as HTMLElement;
+
+    it('picks the layout from an accessible "Recent" menu and remembers By device', async () => {
+      const user = userEvent.setup();
+      renderList();
+      const trigger = screen.getByRole('button', { name: 'List chats by: Recent' });
+      expect(trigger).toHaveAttribute('aria-haspopup', 'menu');
+      expect(trigger).toHaveTextContent('Recent');
+      await user.click(trigger);
+      const menu = screen.getByRole('menu', { name: 'List chats by' });
+      expect(within(menu).getAllByRole('menuitemradio').map((el) => el.textContent)).toEqual(['Recent', 'By agent', 'By device']);
+      expect(within(menu).getByRole('menuitemradio', { name: 'Recent' })).toHaveAttribute('aria-checked', 'true');
+      // The checked item takes focus; arrows move it, Enter picks.
+      expect(within(menu).getByRole('menuitemradio', { name: 'Recent' })).toHaveFocus();
+      await user.keyboard('{ArrowDown}{ArrowDown}');
+      expect(within(menu).getByRole('menuitemradio', { name: 'By device' })).toHaveFocus();
+      await user.keyboard('{Enter}');
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+      expect(localStorage.getItem('chatList.mode')).toBe('device');
+      const after = screen.getByRole('button', { name: 'List chats by: By device' });
+      expect(after).toHaveFocus();
+      // Escape closes without changing anything.
+      await user.click(after);
+      await user.keyboard('{Escape}');
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+      expect(localStorage.getItem('chatList.mode')).toBe('device');
+    });
+
+    it('reads a saved device mode back and falls back to Recent for anything else', () => {
+      localStorage.setItem('chatList.mode', 'device');
+      expect(loadChatListMode()).toBe('device');
+      localStorage.setItem('chatList.mode', 'agent');
+      expect(loadChatListMode()).toBe('agent');
+      localStorage.setItem('chatList.mode', 'by-moon');
+      expect(loadChatListMode()).toBe('recent');
+      localStorage.removeItem('chatList.mode');
+      expect(loadChatListMode()).toBe('recent');
+    });
+
+    it('shows a device chip only for chats that ran somewhere other than the server', () => {
+      lists.extraChats = [
+        chat('d-pc', 'On my PC', '2026-11-04T10:00:00Z', { ran_on: PC }),
+        chat('d-server', 'On the server', '2026-11-04T09:00:00Z', { ran_on: SERVER }),
+        chat('d-mac', 'On the Mac', '2026-11-04T08:00:00Z', { ran_on: MAC }),
+      ];
+      renderList();
+      const pc = within(rowOf('On my PC')).getByRole('img', { name: 'Ran on DESKTOP-97FVSRU' });
+      expect(pc).toHaveAttribute('title', 'Ran on DESKTOP-97FVSRU');
+      expect(pc).toHaveAttribute('data-device-chip', 'full');
+      expect(pc).toHaveTextContent('DESKTOP-97FVSRU');
+      expect(within(rowOf('On the Mac')).getByRole('img', { name: 'Ran on Mac mini' })).toBeInTheDocument();
+      expect(rowOf('On the server').querySelector('[data-device-chip]')).toBeNull();
+      // Chats from before devices were recorded get no chip either.
+      expect(rowOf('Trip to Accra').querySelector('[data-device-chip]')).toBeNull();
+    });
+
+    it('shrinks the chip to its icon next to a project or snooze chip, keeping the name for screen readers', async () => {
+      lists.extraChats = [
+        chat('d-proj', 'Project work', '2026-11-04T10:00:00Z', { ran_on: SANDBOX, project_id: 'p1' }),
+        chat('d-snz', 'Later on the PC', '2026-11-04T09:00:00Z', { ran_on: PC, snoozed_until: new Date(Date.now() + 3_600_000).toISOString() }),
+      ];
+      renderList();
+      const proj = within(rowOf('Project work')).getByRole('img', { name: 'Ran on Sandbox' });
+      expect(proj).toHaveAttribute('data-device-chip', 'icon');
+      expect(proj).toHaveAttribute('title', 'Ran on Sandbox');
+      expect(proj).not.toHaveTextContent('Sandbox');
+      expect(rowOf('Project work')).toHaveTextContent('Cognitrix');
+      await userEvent.click(screen.getByRole('button', { name: 'Snoozed (1)' }));
+      const snoozed = within(rowOf('Later on the PC')).getByRole('img', { name: 'Ran on DESKTOP-97FVSRU' });
+      expect(snoozed).toHaveAttribute('data-device-chip', 'icon');
+    });
+
+    it('groups By device: server, paired PCs, other devices, Sandbox, then a closed Older chats', async () => {
+      lists.extraChats = [
+        chat('d-sbx', 'Sandbox job', '2026-11-05T10:00:00Z', { ran_on: SANDBOX }),
+        chat('d-mac', 'Mac job', '2026-11-05T09:00:00Z', { ran_on: MAC }),
+        chat('d-pc', 'PC job', '2026-11-04T10:00:00Z', { ran_on: PC }),
+        chat('d-server', 'Server job', '2026-11-01T10:00:00Z', { ran_on: SERVER }),
+        chat('d-pin', 'Pinned on PC', '2026-11-05T11:00:00Z', { ran_on: PC, pinned: true }),
+      ];
+      localStorage.setItem('chatList.mode', 'device');
+      const { container } = renderList();
+      const keys = [...container.querySelectorAll('[data-chat-section]')].map((el) => el.getAttribute('data-chat-section'));
+      expect(keys).toEqual(['device:server', 'device:paired:pc-1', 'device:device:mac-1', 'device:sandbox', 'device:older']);
+      expect(screen.getByRole('region', { name: 'DESKTOP-97FVSRU chats' })).toHaveTextContent('PC job');
+      expect(screen.getByRole('region', { name: 'This server chats' })).toHaveTextContent('Server job');
+      // Rows under a device show their agent, not the device again.
+      expect(rowOf('PC job').querySelector('[data-device-chip]')).toBeNull();
+      expect(within(rowOf('PC job')).getByRole('button', { name: /^Agent One: PC job/ })).toBeInTheDocument();
+      // Pinned stays on top, outside the device sections, with its chip.
+      expect(pinnedTitles().some((t) => t.includes('Pinned on PC'))).toBe(true);
+      expect(within(rowOf('Pinned on PC')).getByRole('img', { name: 'Ran on DESKTOP-97FVSRU' })).toBeInTheDocument();
+      // Archived stays tucked away as before.
+      expect(screen.getByRole('button', { name: 'Archived (1)' })).toBeInTheDocument();
+
+      // Chats with no recorded device wait in a closed Older chats section.
+      const older = screen.getByRole('region', { name: 'Older chats chats' });
+      const toggle = within(older).getByRole('button', { name: /Older chats/ });
+      expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      expect(screen.queryByText('Trip to Accra')).not.toBeInTheDocument();
+      await userEvent.click(toggle);
+      expect(toggle).toHaveAttribute('aria-expanded', 'true');
+      expect(older).toHaveTextContent('Trip to Accra');
+      expect(older).toHaveTextContent('Launch kickoff');
+      // Other sections close as usual and are remembered.
+      await userEvent.click(screen.getByRole('button', { name: /^DESKTOP-97FVSRU/, expanded: true }));
+      expect(screen.queryByText('PC job')).not.toBeInTheDocument();
+      expect(JSON.parse(localStorage.getItem('chatList.closedSections') || '[]')).toContain('device:paired:pc-1');
+    });
+
+    it('shows one rail tile per device when collapsed in By device', async () => {
+      lists.extraChats = [chat('d-pc', 'PC job', '2026-11-04T10:00:00Z', { ran_on: PC })];
+      localStorage.setItem('chatList.mode', 'device');
+      renderList(true);
+      expect(screen.getByRole('button', { name: 'DESKTOP-97FVSRU, 1 chat' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Older chats, 3 chats' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /^Agent One, / })).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole('button', { name: 'DESKTOP-97FVSRU, 1 chat' }));
+      const flyout = screen.getByRole('dialog', { name: 'DESKTOP-97FVSRU chats' });
+      expect(within(flyout).queryByRole('button', { name: /^New chat with/ })).not.toBeInTheDocument();
+      await userEvent.click(within(flyout).getByRole('button', { name: /PC job/ }));
+      expect(screen.getByTestId('where')).toHaveTextContent('/home?chat=d-pc');
+    });
   });
 });

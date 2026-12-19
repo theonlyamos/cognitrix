@@ -1,5 +1,14 @@
 /** Sorting the chat list into pinned, active, agent/team sections, snoozed,
  * settled, and archived groups. Kept apart from the page so it can be tested alone. */
+import { tr } from '@/lib/i18n';
+
+/** Where a chat's last turn ran (Session.ran_on); null for chats from before it was recorded. */
+export interface ChatRanOn {
+  kind: 'server' | 'sandbox' | 'paired' | 'device';
+  id?: string | null;
+  name?: string | null;
+  at?: string | null;
+}
 
 export interface GroupableChat {
   id: string;
@@ -13,6 +22,7 @@ export interface GroupableChat {
   settled?: boolean;
   settled_at?: string | null;
   running?: boolean;
+  ran_on?: ChatRanOn | null;
 }
 
 export interface ChatGroup<T extends GroupableChat> {
@@ -156,6 +166,96 @@ export function groupChats<T extends GroupableChat>(
   });
   groups.sort((a, b) => b.latest.localeCompare(a.latest));
   return { pinned, active, groups, snoozed, settled, archived };
+}
+
+// ── By device ──
+
+export type DeviceKind = ChatRanOn['kind'] | 'older';
+
+export interface DeviceGroup<T extends GroupableChat> {
+  /** 'device:server', 'device:sandbox', 'device:paired:<id>', 'device:device:<id>' or 'device:older'. */
+  key: string;
+  kind: DeviceKind;
+  id: string;
+  name: string;
+  chats: T[];
+  latest: string;
+}
+
+export interface GroupedByDevice<T extends GroupableChat> extends Omit<GroupedChats<T>, 'groups'> {
+  groups: DeviceGroup<T>[];
+}
+
+/** Chats with no recorded device: a collapsed "Older chats" section. */
+export const OLDER_DEVICE_KEY = 'device:older';
+const DEVICE_KINDS: readonly ChatRanOn['kind'][] = ['server', 'sandbox', 'paired', 'device'];
+/** Section order: this server, paired PCs, other devices, Sandbox, then Older chats. */
+const DEVICE_ORDER: Record<DeviceKind, number> = { server: 0, paired: 1, device: 2, sandbox: 3, older: 4 };
+
+/** A chat's recorded device, or null when it has none (or one this app doesn't know). */
+export function chatDevice(chat: Pick<GroupableChat, 'ran_on'>): ChatRanOn | null {
+  const ran = chat.ran_on;
+  return ran && DEVICE_KINDS.includes(ran.kind) ? ran : null;
+}
+
+export function deviceKey(chat: Pick<GroupableChat, 'ran_on'>): string {
+  const ran = chatDevice(chat);
+  if (!ran) return OLDER_DEVICE_KEY;
+  if (ran.kind === 'server' || ran.kind === 'sandbox') return `device:${ran.kind}`;
+  return `device:${ran.kind}:${ran.id || ran.name || ''}`;
+}
+
+/** What to call a device: its own name for a PC or group device, else the kind's name. */
+export function deviceLabel(ran: ChatRanOn | null | undefined): string {
+  if (!ran || !DEVICE_KINDS.includes(ran.kind)) return tr('ui.chatDevices.olderChats');
+  if (ran.kind === 'server') return tr('ui.chatDevices.thisServer');
+  if (ran.kind === 'sandbox') return tr('ui.chatDevices.sandbox');
+  if (ran.name) return ran.name;
+  return ran.kind === 'paired' ? tr('ui.chatDevices.pairedComputer') : tr('ui.chatDevices.anotherDevice');
+}
+
+/**
+ * Like groupChats, but the sections are the devices chats last ran on.
+ * Pinned, snoozed, settled and archived chats are split off exactly as there.
+ */
+export function groupChatsByDevice<T extends GroupableChat>(
+  chats: T[],
+  opts: { searching?: boolean; nowMs?: number } = {},
+): GroupedByDevice<T> {
+  const { pinned, active, snoozed, settled, archived } = groupChats(chats, opts);
+  const byKey = new Map<string, T[]>();
+  for (const chat of active) {
+    const key = deviceKey(chat);
+    byKey.set(key, [...(byKey.get(key) || []), chat]);
+  }
+  const all = new Map<string, T[]>();
+  for (const chat of chats) {
+    const key = deviceKey(chat);
+    all.set(key, [...(all.get(key) || []), chat]);
+  }
+  const groups = [...byKey.entries()].map(([key, list]) => {
+    // The newest chat names the device: a PC renamed since keeps one section.
+    const ran = chatDevice(list[0]);
+    const kind: DeviceKind = ran ? ran.kind : 'older';
+    return {
+      key,
+      kind,
+      id: ran ? String(ran.id || '') : '',
+      name: deviceLabel(ran),
+      chats: list,
+      latest: newest(all.get(key) || list),
+    };
+  });
+  groups.sort((a, b) => DEVICE_ORDER[a.kind] - DEVICE_ORDER[b.kind] || b.latest.localeCompare(a.latest));
+  return { pinned, active, groups, snoozed, settled, archived };
+}
+
+/** Sections that start closed; for them, being in the saved set means opened. */
+const CLOSED_BY_DEFAULT = new Set([OLDER_DEVICE_KEY]);
+
+/** Whether a section is open, given the saved set of toggled sections. */
+export function isSectionOpen(closed: Set<string>, key: string): boolean {
+  return CLOSED_BY_DEFAULT.has(key) ? closed.has(key) : !closed.has(key);
 }
 
 const STORE = 'chatList.closedSections';

@@ -305,4 +305,5 @@ async def test_legacy_team_session_list_filters_task_run_acl(monkeypatch):
         "step_title": ordinary.step_title,
         "message_count": 1,
         "started_by": None,
+        "ran_on": None,
     }]

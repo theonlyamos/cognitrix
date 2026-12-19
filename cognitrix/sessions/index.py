@@ -50,6 +50,8 @@ class ChatIndex(Model):
     changed: str = ''
     """The session's updated_at, ISO."""
     started_by: dict[str, Any] | None = None
+    ran_on: dict[str, Any] | None = None
+    """Where the chat's last turn ran (Session.ran_on), for the device chip."""
 
     @field_validator(
         'user_id', 'agent_id', 'team_id', 'project_id', 'title', 'custom_title',
@@ -72,7 +74,7 @@ class ChatIndex(Model):
         except (TypeError, ValueError):
             return 0
 
-    @field_validator('started_by', mode='before')
+    @field_validator('started_by', 'ran_on', mode='before')
     @classmethod
     def _started_by(cls, value):
         if isinstance(value, str):
@@ -162,7 +164,24 @@ def _fields(
         'started': str(session.datetime or ''),
         'changed': changed.isoformat() if hasattr(changed, 'isoformat') else str(changed or ''),
         'started_by': _started_by(session),
+        'ran_on': ran_on(session),
     }
+
+
+def ran_on(source) -> dict[str, Any] | None:
+    """A chat's recorded device (Session.ran_on), or None when not recorded."""
+    value = getattr(source, 'ran_on', None)
+    if isinstance(value, str):
+        import json
+
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    if not isinstance(value, dict) or value.get('kind') not in ('server', 'sandbox', 'paired', 'device'):
+        return None
+    return {'kind': value['kind'], 'id': str(value.get('id') or ''),
+            'name': str(value.get('name') or ''), 'at': str(value.get('at') or '')}
 
 
 async def _upsert(fields: dict[str, Any]) -> None:
