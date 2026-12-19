@@ -369,13 +369,14 @@ async def _engines(user: User, refresh: bool = False, *, probe: bool = True) -> 
         elif key in found:
             # A used-up limit of one model (Opus's week) blocks only that
             # model; the CLI is blocked when none of its models can run.
-            models = list(spec.models) or ['']
-            for m in models:
+            # Not ``models``: that is the ChatGPT account's list, used below.
+            cli_models = list(spec.models) or ['']
+            for m in cli_models:
                 state = harness_limits.blocking(key, m)
                 if state['blocked']:
                     held[m] = _limit_reason(state)
-            if len(held) == len(models):
-                blocked, held = held[models[0]], {}
+            if len(held) == len(cli_models):
+                blocked, held = held[cli_models[0]], {}
         out.append(eng.cli_engine(key, spec.label, spec.models, installed=key in found,
                                   reading=readings.get(key), reports_limits=key in harness_limits.PROBED,
                                   blocked=blocked, blocked_models=held))

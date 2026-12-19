@@ -366,6 +366,25 @@ async def test_engines_endpoint_counts_a_chatgpt_account_that_is_theirs(db, desk
     assert chatgpt['signed_in'] is False and chatgpt['blocked'] and out['recommended'] is None
 
 
+async def test_chatgpt_keeps_its_own_models_when_clis_are_installed(db, desktop, monkeypatch):
+    from cognitrix.api.routes import onboarding, providers
+    from cognitrix.providers import chatgpt_plan
+    from cognitrix.usage import harness_limits
+
+    user = await _user()
+    monkeypatch.setattr(chatgpt_plan, 'status', lambda: {'signed_in': True, 'owner_id': user.id})
+    monkeypatch.setattr(chatgpt_plan, 'plan_type', lambda: 'plus')
+    monkeypatch.setattr(harness_limits, '_chatgpt_is_theirs', lambda owner: owner == user.id)
+
+    async def models(refresh):
+        return {'models': ['gpt-6.2-sol', 'gpt-6.1-terra'], 'live': True}
+    monkeypatch.setattr(providers, '_plan_models', models)
+    out = await onboarding.onboarding_engines(refresh=0, ctx=_ctx(user))
+    assert any(e['installed'] for e in out['engines'] if e['kind'] == 'harness')
+    chatgpt = next(e for e in out['engines'] if e['id'] == 'chatgpt')
+    assert chatgpt['models'] == ['gpt-6.2-sol', 'gpt-6.1-terra']
+
+
 async def test_engines_endpoint_on_a_server_offers_no_cli(db, desktop, monkeypatch):
     from cognitrix.api.routes import onboarding
 
