@@ -518,6 +518,28 @@ export default function Inbox() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wanted, inboxLoaded]);
 
+  const dismissable = inbox.filter((i): i is InboxNotification | InboxOffer => i.kind === 'notification' || i.kind === 'offer');
+  const [dismissingAll, setDismissingAll] = useState(false);
+  const [dismissAllError, setDismissAllError] = useState<string | null>(null);
+
+  // Approvals, questions and skill drafts need a real answer, so only alerts and offers go.
+  const dismissAll = async () => {
+    if (dismissingAll || dismissable.length === 0) return;
+    if (dismissable.some((i) => i.kind === 'offer') && !window.confirm(tr('ui.inbox.dismissAllConfirm', { count: dismissable.length }))) return;
+    setDismissingAll(true);
+    setDismissAllError(null);
+    // One call per item shown, so an alert that arrives meanwhile isn't cleared unseen.
+    const results = await Promise.allSettled(dismissable.map((item) => item.kind === 'offer'
+      ? api.post(`/offers/${encodeURIComponent(item.id)}/dismiss`)
+      : api.post(`/notifications/${encodeURIComponent(item.id)}/read`)));
+    if (results.some((r) => r.status === 'rejected')) setDismissAllError(tr('ui.inbox.couldNotDismissSome'));
+    const gone = new Set(dismissable.map((i) => i.id));
+    setSelectedId((current) => current && gone.has(current) ? null : current);
+    setOpened(null);
+    setDismissingAll(false);
+    void refreshInbox();
+  };
+
   const done = () => {
     // The user may have opened another request while this answer was being saved.
     const completedId = selected?.id;
@@ -539,7 +561,18 @@ export default function Inbox() {
             { id: 'recent', label: tr('ui.inbox.recent'), count: unread },
           ]}
         />
+        {tab === 'needs' && dismissable.length > 0 && (
+          <button
+            type="button"
+            disabled={dismissingAll}
+            onClick={() => void dismissAll()}
+            className="text-[12.5px] text-fg-dim hover:text-fg disabled:opacity-60"
+          >
+            {dismissingAll ? tr('ui.inbox.dismissing') : tr('ui.inbox.dismissAll')}
+          </button>
+        )}
       </ListToolbar>
+      {dismissAllError && <p role="alert" className="px-4 pt-2 text-[13px] text-danger-ink md:px-6">{dismissAllError}</p>}
       {tab === 'recent' ? (
         <div className="min-h-0 flex-1 overflow-y-auto"><RecentNotifications /></div>
       ) : inboxLoaded && items.length === 0 && !activeId ? (

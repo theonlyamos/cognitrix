@@ -1,9 +1,10 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import Inbox from './Inbox';
 import type { InboxItem } from '@/context/NotificationsContext';
 import * as approvals from '@/lib/approvals';
+import { api } from '@/lib/api';
 
 const ctx = vi.hoisted(() => ({
   inbox: [] as unknown[],
@@ -83,5 +84,34 @@ describe('Inbox', () => {
 
     expect(ctx.refreshInbox).toHaveBeenCalled();
     expect(newCard).toHaveAttribute('aria-current', 'true');
+  });
+
+  it('dismisses every alert and offer but leaves approvals waiting', async () => {
+    const offer = { kind: 'offer', id: 'o1', title: 'Tidy your downloads', agent_id: 'a1', agent_name: 'Ada', created_at: '2026-11-27T09:00:00Z' };
+    ctx.inbox = [approval, alert, offer];
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ data: {} } as never);
+    renderInbox();
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss all' }));
+    await waitFor(() => expect(ctx.refreshInbox).toHaveBeenCalled());
+    expect(confirmSpy).toHaveBeenCalled();
+    expect(postSpy.mock.calls.map((c) => c[0]).sort()).toEqual(['/notifications/n1/read', '/offers/o1/dismiss']);
+    postSpy.mockRestore();
+    confirmSpy.mockRestore();
+  });
+
+  it('does not ask before dismissing only alerts, and hides the button with nothing to dismiss', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm');
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ data: {} } as never);
+    const view = renderInbox();
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss all' }));
+    await waitFor(() => expect(postSpy).toHaveBeenCalledWith('/notifications/n1/read'));
+    expect(confirmSpy).not.toHaveBeenCalled();
+    view.unmount();
+    ctx.inbox = [approval];
+    renderInbox();
+    expect(screen.queryByRole('button', { name: 'Dismiss all' })).not.toBeInTheDocument();
+    postSpy.mockRestore();
+    confirmSpy.mockRestore();
   });
 });
