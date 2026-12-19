@@ -152,3 +152,80 @@ describe('starter team', () => {
     }));
   });
 });
+
+describe('engine wizard', () => {
+  beforeEach(() => {
+    apiGet.mockReset();
+    apiPost.mockReset();
+    localStorage.clear();
+  });
+
+  const week = (used: number) => ({ id: 'weekly', label: 'Weekly', used, resets_at: null, minutes: 10080, kind: 'weekly' });
+  const engine = (over: Record<string, unknown>) => ({
+    kind: 'harness', installed: true, signed_in: true, plan: '', left: null, windows: [], resets_at: null,
+    default_model: '', models: [], recommended: false, reason: '', blocked: null, ...over,
+  });
+  const scan = (engines: unknown[], recommended: string | null = null) => ({ engines, recommended, server_mode: false });
+  const withChatGPT = () => status({
+    providers: [...status().providers, { id: 'chatgpt', needs_key: true, has_key: false, sign_in: true, default_model: 'gpt-5.5' }],
+    starter_team: [{ key: 'coder', name: 'Coder', description: 'Writes code', missing: true }],
+  });
+
+  function serve(engines: unknown, teamPlan: unknown = { agents: [], note: '' }) {
+    apiGet.mockImplementation((url: string) => {
+      if (url === '/onboarding') return Promise.resolve({ data: withChatGPT() });
+      if (url === '/onboarding/engines') return Promise.resolve({ data: engines });
+      if (url === '/onboarding/team-plan') return Promise.resolve({ data: teamPlan });
+      return Promise.resolve({ data: {} });
+    });
+  }
+
+  it('pre-selects the recommended engine, explains a nearly-out one, and sends the team picks', async () => {
+    serve(
+      scan([
+        engine({ id: 'codex', label: 'Codex', plan: 'ChatGPT Pro', left: 82, default_model: 'gpt-6.2-sol', recommended: true, reason: 'Codex has the most room right now.', windows: [week(18)] }),
+        engine({ id: 'antigravity-cli', label: 'Antigravity CLI', plan: 'Google AI Ultra', left: 4, reason: 'Not picked: 96% of this week is used', windows: [week(96)] }),
+        engine({ id: 'copilot-cli', label: 'GitHub Copilot CLI', signed_in: null, reason: "Not picked: its usage limits aren't reported, and Codex has room" }),
+        engine({ id: 'chatgpt', label: 'ChatGPT account', kind: 'chatgpt', signed_in: false }),
+      ], 'codex'),
+      { agents: [{ key: 'coder', name: 'Coder', provider: 'codex', model: 'gpt-6.2-sol', reason: 'Best at code' }], note: 'One on ChatGPT Pro.' },
+    );
+    apiPost.mockResolvedValue({ data: { agent: { id: 'a9' } } });
+    renderSetup();
+
+    expect(await screen.findByText('Codex has the most room right now.')).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: /^Codex/ })).toBeChecked();
+    expect(screen.getByText('Not picked: 96% of this week is used.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Continue with ChatGPT' })).toBeInTheDocument();
+    // Copilot never reports its plan (signed_in null): still a choice.
+    expect(screen.getByRole('radio', { name: /GitHub Copilot CLI/ })).toBeEnabled();
+    expect(screen.getByRole('radio', { name: /ChatGPT account/ })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Next: team models' }));
+    expect(await screen.findByText('Coder')).toBeInTheDocument();
+    expect(apiGet).toHaveBeenCalledWith('/onboarding/team-plan', { params: { provider: 'codex', model: 'gpt-6.2-sol' } });
+    expect(screen.getByText('One on ChatGPT Pro.')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Create assistant and team' }));
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/onboarding/assistant', {
+      name: 'Assistant', provider: 'codex', model: 'gpt-6.2-sol', harness_mode: 'edit', starter_team: true,
+      team: [{ key: 'coder', provider: 'codex', model: 'gpt-6.2-sol' }], proactive: true,
+    }));
+  });
+
+  it('with nothing found, offers install commands and falls back to an API key', async () => {
+    serve(scan([
+      engine({ id: 'codex', label: 'Codex', installed: false, signed_in: false }),
+      engine({ id: 'chatgpt', label: 'ChatGPT account', kind: 'chatgpt', signed_in: false }),
+    ]));
+    renderSetup();
+    expect(await screen.findByText('No coding agents found on this computer')).toBeInTheDocument();
+    expect(screen.getByText('npm install -g @openai/codex')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Use an API key' }));
+    const provider = screen.getByLabelText(/PROVIDER/);
+    fireEvent.change(provider, { target: { value: 'openai' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Next: team models' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/API key/);
+  });
+});
