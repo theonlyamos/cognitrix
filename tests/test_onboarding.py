@@ -392,6 +392,37 @@ async def test_engines_refresh_never_waits_past_the_timeout(db, desktop, monkeyp
     assert out['recommended'] == 'codex'
 
 
+async def test_first_engine_scan_reads_clis_that_have_no_reading(db, desktop, monkeypatch):
+    from cognitrix.api.routes import onboarding
+    from cognitrix.usage import harness_limits
+
+    calls = []
+
+    async def probe(keys=None, *, force=False):
+        calls.append(force)
+    monkeypatch.setattr(harness_limits, 'refresh', probe)
+    user = await _user()
+    await onboarding.onboarding_engines(refresh=0, ctx=_ctx(user))
+    await onboarding.onboarding_engines(refresh=1, ctx=_ctx(user))
+    # The first scan reads only stale CLIs; Rescan reads them all again.
+    assert calls == [False, True]
+
+
+def test_a_pasted_key_also_runs_the_specialists_on_its_provider(db):
+    from cognitrix.api.routes import onboarding
+
+    setup = onboarding.AssistantSetup(
+        provider='openai', model='gpt-4o', api_key='sk-mine-123456',
+        team=[onboarding.TeamChoice(key='coder', provider='openai', model='gpt-4.1'),
+              onboarding.TeamChoice(key='writer', provider='anthropic', model='claude-haiku-5-5')],
+    )
+    out = onboarding._team_llms(setup, 'someone')
+    assert out['coder'].provider == 'openai' and out['coder'].model == 'gpt-4.1'
+    # The key is for its own provider only: no Anthropic key, so the writer
+    # falls back to the assistant's model.
+    assert 'writer' not in out
+
+
 async def test_team_plan_endpoint_defaults_to_the_suggested_engine(db, desktop):
     from cognitrix.api.routes import onboarding
 

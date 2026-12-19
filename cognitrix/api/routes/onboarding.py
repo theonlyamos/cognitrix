@@ -262,6 +262,8 @@ def _team_llms(setup: AssistantSetup, owner: str) -> dict[str, LLM]:
     from cognitrix.usage.harness_limits import _chatgpt_is_theirs
 
     known = {s.key for s in starter_team.SPECIALISTS}
+    # A key pasted for the assistant also runs its provider's specialists.
+    own_provider = setup.provider.strip().lower()
     out: dict[str, LLM] = {}
     for choice in setup.team or []:
         key = choice.key.strip().lower()
@@ -276,6 +278,7 @@ def _team_llms(setup: AssistantSetup, owner: str) -> dict[str, LLM]:
             try:
                 out[key] = _build_llm(AssistantSetup(
                     provider=provider, model=choice.model,
+                    api_key=setup.api_key if provider == own_provider else None,
                     harness_mode=setup.harness_mode if harness.is_harness(provider) else None))
                 continue
             except HTTPException as exc:
@@ -287,7 +290,7 @@ def _team_llms(setup: AssistantSetup, owner: str) -> dict[str, LLM]:
 # --- the setup wizard's engines (agents/engines.py) ------------------------------
 
 ENGINE_REFRESH_TIMEOUT = 12
-"""Seconds GET /onboarding/engines?refresh=1 waits for the CLIs' limit readings;
+"""Seconds GET /onboarding/engines waits for the CLIs' limit readings;
 slower ones finish in the background for the next look."""
 _background: set[asyncio.Future] = set()
 
@@ -320,7 +323,10 @@ async def _engines(user: User, refresh: bool = False) -> tuple[list[dict[str, An
 
     server_mode = signed_in_host_process_mode() == HostProcessMode.DENY
     owner = agent_access.owner_key(user)
-    probe = asyncio.ensure_future(harness_limits.refresh(force=True)) if refresh and not server_mode else None
+    # The first scan reads every CLI that has no recent reading (a fresh
+    # install has none), so an unsigned-in or used-up CLI isn't suggested;
+    # ``refresh`` reads them all again.
+    probe = None if server_mode else asyncio.ensure_future(harness_limits.refresh(force=refresh))
     plan = await asyncio.to_thread(chatgpt_plan.status)
     theirs = bool(plan.get('signed_in')) and harness_limits._chatgpt_is_theirs(owner)
     listing = None
@@ -405,8 +411,8 @@ async def onboarding_engines(refresh: int = Query(0, ge=0, le=1),
                              ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
     """The coding agent CLIs and the ChatGPT account this person could run
     their team on, how much of each one's week is left, and the one to
-    suggest. ``refresh=1`` reads the CLIs' limits again (waits at most
-    ENGINE_REFRESH_TIMEOUT seconds)."""
+    suggest. CLIs without a recent reading are read first; ``refresh=1``
+    reads them all again (either waits at most ENGINE_REFRESH_TIMEOUT seconds)."""
     engines, server_mode = await _engines(ctx.user, bool(refresh))
     recommended = next((e['id'] for e in engines if e['recommended']), None)
     return {'engines': engines, 'recommended': recommended, 'server_mode': server_mode}

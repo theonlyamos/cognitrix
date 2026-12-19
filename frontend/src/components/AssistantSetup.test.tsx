@@ -213,6 +213,46 @@ describe('engine wizard', () => {
     }));
   });
 
+  it('never sends a team plan made for another engine, and waits for the current one', async () => {
+    let resolveSecond: (v: unknown) => void = () => {};
+    let plans = 0;
+    apiGet.mockImplementation((url: string) => {
+      if (url === '/onboarding') return Promise.resolve({ data: withChatGPT() });
+      if (url === '/onboarding/engines') return Promise.resolve({ data: scan([
+        engine({ id: 'codex', label: 'Codex', left: 82, default_model: 'gpt-6.2-sol', recommended: true }),
+        engine({ id: 'claude-code', label: 'Claude Code', left: 60, default_model: 'claude-sonnet-5-5' }),
+      ], 'codex') });
+      if (url === '/onboarding/team-plan') {
+        plans += 1;
+        if (plans === 1) return Promise.resolve({ data: { agents: [{ key: 'coder', name: 'Coder', provider: 'codex', model: 'gpt-6.2-sol', reason: '' }], note: '' } });
+        return new Promise((resolve) => { resolveSecond = resolve; });
+      }
+      return Promise.resolve({ data: {} });
+    });
+    apiPost.mockResolvedValue({ data: { agent: { id: 'a9' } } });
+    renderSetup();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Next: team models' }));
+    expect(await screen.findByText('Coder')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }));
+    fireEvent.click(screen.getByRole('radio', { name: /^Claude Code/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Next: team models' }));
+
+    // The Codex plan is gone, and creating waits for the Claude Code one.
+    expect(await screen.findByRole('status')).toBeInTheDocument();
+    expect(screen.queryByText('Coder')).not.toBeInTheDocument();
+    const createButton = screen.getByRole('button', { name: /^Create assistant/ });
+    expect(createButton).toBeDisabled();
+    fireEvent.submit(createButton.closest('form')!);
+    expect(apiPost).not.toHaveBeenCalled();
+
+    resolveSecond({ data: { agents: [{ key: 'coder', name: 'Coder', provider: 'claude-code', model: 'claude-sonnet-5-5', reason: '' }], note: '' } });
+    fireEvent.click(await screen.findByRole('button', { name: 'Create assistant and team' }));
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/onboarding/assistant', expect.objectContaining({
+      provider: 'claude-code', team: [{ key: 'coder', provider: 'claude-code', model: 'claude-sonnet-5-5' }],
+    })));
+  });
+
   it('with nothing found, offers install commands and falls back to an API key', async () => {
     serve(scan([
       engine({ id: 'codex', label: 'Codex', installed: false, signed_in: false }),

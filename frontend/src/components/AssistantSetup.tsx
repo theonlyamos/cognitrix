@@ -302,6 +302,9 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
     const wanted = `${provider}\n${model}`;
     if (teamFor.current === wanted) return;
     teamFor.current = wanted;
+    // The old plan was for another engine or model: never send it.
+    setTeam(null);
+    setTeamNote('');
     setTeamLoading(true);
     try {
       const r = await api.get<{ agents: TeamPick[]; note?: string }>('/onboarding/team-plan', { params: { provider, model: model.trim() } });
@@ -327,6 +330,8 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
   const create = async () => {
     const problem = assistantProblem();
     if (problem) return setError(problem);
+    // Wait for the team plan of the engine and model shown.
+    if (phase === 'wizard' && step === 2 && teamLoading) return;
     setError('');
     setBusy('create');
     const sendTeam = phase === 'wizard' && starterTeam && team && team.length > 0;
@@ -520,7 +525,7 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
           {wizard && step === 2 && (
             <div className="flex flex-col-reverse gap-2 sm:flex-row">
               <Button type="button" variant="outline" onClick={() => { setStep(1); setError(''); }} disabled={busy !== null}>{tr('ui.assistantSetup.back')}</Button>
-              <Button type="submit" disabled={busy !== null}>
+              <Button type="submit" disabled={busy !== null || teamLoading}>
                 {busy === 'create' ? tr('ui.assistantSetup.creating') : starterTeam && team?.length ? tr('ui.assistantSetup.createAssistantAndTeam') : tr('ui.assistantSetup.createAssistant')}
               </Button>
             </div>
