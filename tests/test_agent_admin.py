@@ -28,7 +28,8 @@ async def _creator(**kw):
     from cognitrix.tools.base import ToolManager
 
     tools = [ToolManager.get_by_name(n) for n in ('Read', 'Search', 'Write', 'Bash', 'Create Agent')]
-    agent = Agent(name='Main', llm=_llm(), system_prompt='sys', tools=[t for t in tools if t], owner_id='u1', **kw)
+    kw = {'name': 'Main', 'llm': _llm(), **kw}
+    agent = Agent(system_prompt='sys', tools=[t for t in tools if t], owner_id='u1', **kw)
     await agent.save()
     return agent
 
@@ -190,6 +191,7 @@ def cli_installed(monkeypatch):
     from cognitrix.providers import harness
 
     found = {'codex', 'claude-code', 'antigravity-cli'}
+    monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
     monkeypatch.setattr(harness, 'find_program', lambda key: f'/usr/bin/{key}' if key in found else None)
     return found
 
@@ -210,7 +212,6 @@ async def test_update_agent_moves_an_agent_onto_a_coding_agent_cli(db, cli_insta
     assert (coder.llm.provider, coder.llm.model) == ('antigravity-cli', 'gemini-4-neon-high')
 
 
-
 async def test_coding_agent_cli_must_be_installed(db, cli_installed):
     from cognitrix.agents import Agent
     from cognitrix.tools.agent_admin import create_agent, update_agent
@@ -228,3 +229,73 @@ async def test_coding_agent_cli_must_be_installed(db, cli_installed):
     made = _text(await create_agent.run(name='Claude', description='d', model='claude-code/claude-sonnet-5-5',
                                         parent=main))
     assert 'on claude-code/claude-sonnet-5-5' in made
+
+
+def _cli_llm(provider, model, mode):
+    from cognitrix.providers.base import LLM
+
+    return LLM(provider=provider, model=model, harness_mode=mode)
+
+
+async def test_create_agent_on_a_cli_gets_no_more_than_its_creator(db, cli_installed):
+    from cognitrix.agents import Agent
+    from cognitrix.tools.agent_admin import create_agent
+
+    def made(name):
+        return next(a for a in Agent_all if a.name == name)
+
+    # A creator that may edit, on auto: edit, as before.
+    main = await _creator()
+    await create_agent.run(name='Editor', description='d', model='codex/gpt-5.5', parent=main)
+    # A creator on ask, or with no edit or code tools: read only.
+    asker = await _creator(name='Asker', permission_level='ask')
+    await create_agent.run(name='Peeker', description='d', model='codex/gpt-5.5', parent=asker)
+    from cognitrix.tools.base import ToolManager
+    reader = Agent(name='Reader', llm=_llm(), system_prompt='s', owner_id='u1',
+                   tools=[ToolManager.get_by_name('Read'), ToolManager.get_by_name('Create Agent')])
+    await reader.save()
+    await create_agent.run(name='Looker', description='d', model='claude-code/claude-sonnet-5-5', parent=reader)
+    # A creator on a CLI in read_only mode: never looser than that.
+    cli_main = await _creator(name='CliMain', llm=_cli_llm('claude-code', 'claude-sonnet-5-5', 'read_only'))
+    await create_agent.run(name='Quiet', description='d', model='codex/gpt-5.5', parent=cli_main)
+    # On the creator's own CLI, a creator that may not edit hands on no more than read only.
+    asking_cli = await _creator(name='AskingCli', permission_level='ask',
+                                llm=_cli_llm('codex', 'gpt-5.5', 'full'))
+    await create_agent.run(name='Twin', description='d', model='codex/gpt-5.5', parent=asking_cli)
+    Agent_all = await Agent.all()
+    assert made('Twin').llm.harness_mode == 'read_only'
+    assert made('Editor').llm.harness_mode == 'edit'
+    assert made('Peeker').llm.harness_mode == 'read_only'
+    assert made('Looker').llm.harness_mode == 'read_only'
+    assert made('Quiet').llm.harness_mode == 'read_only'
+
+
+async def test_update_agent_keeps_the_mode_between_clis_capped_by_the_creator(db, cli_installed):
+    from cognitrix.agents import Agent
+    from cognitrix.tools.agent_admin import update_agent
+
+    main = await _creator()
+    careful = Agent(name='Careful', llm=_cli_llm('claude-code', 'claude-sonnet-5-5', 'read_only'),
+                    system_prompt='s', tools=[], owner_id='u1')
+    await careful.save()
+    await update_agent.run(agent='Careful', model='codex/gpt-5.5', parent=main)
+    careful = await Agent.get(careful.id)
+    assert (careful.llm.provider, careful.llm.harness_mode) == ('codex', 'read_only')
+
+    wild = Agent(name='Wild', llm=_cli_llm('claude-code', 'claude-sonnet-5-5', 'full'),
+                 system_prompt='s', tools=[], owner_id='u1')
+    await wild.save()
+    await update_agent.run(agent='Wild', model='codex/gpt-5.5', parent=main)
+    wild = await Agent.get(wild.id)
+    assert (wild.llm.provider, wild.llm.harness_mode) == ('codex', 'edit')  # the creator's cap
+
+
+async def test_no_agent_is_put_on_a_cli_on_a_shared_server(db, cli_installed, monkeypatch):
+    from cognitrix.agents import Agent
+    from cognitrix.tools.agent_admin import create_agent
+
+    monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+    main = await _creator()
+    text = _text(await create_agent.run(name='Remote', description='d', model='codex/gpt-5.5', parent=main))
+    assert 'only in the desktop app' in text
+    assert not [a for a in await Agent.all() if a.name == 'Remote']

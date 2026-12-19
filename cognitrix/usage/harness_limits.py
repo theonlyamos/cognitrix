@@ -44,6 +44,7 @@ PROBED = ('claude-code', 'codex', 'antigravity-cli')
 SANDBOX_PROBED = ('claude-code', 'codex')
 """CLIs we can ask for their limits."""
 PROBE_TIMEOUT = 25
+TIMED_OUT = 'The limits check timed out'
 REFRESH_EVERY = 60
 """Seconds before the same CLI is asked again (a refresh asked for sooner reuses the last reading)."""
 HIT_KEEP = 7 * 24 * 3600
@@ -347,6 +348,7 @@ def _rows(data: dict[str, Any], found: set[str], now: datetime, where: str,
             'windows': windows,
             'checked_at': entry.get('checked_at'),
             'error': entry.get('error') or '',
+            'error_at': entry.get('error_at'),
             'hit': hit,
             'where': where,
         })
@@ -756,6 +758,9 @@ async def refresh(keys: list[str] | None = None, *, force: bool = False) -> None
 async def _probe_one(key: str, program: str) -> None:
     try:
         await asyncio.wait_for(_PROBES[key](program), PROBE_TIMEOUT * 2 + 5)
+    except TimeoutError:
+        logger.info('Could not read %s limits: timed out', key)
+        note(key, [], error=TIMED_OUT)
     except Exception as exc:  # noqa: BLE001 - shown as "couldn't check"
         logger.info('Could not read %s limits: %s', key, exc)
         note(key, [], error=str(exc)[:300] or type(exc).__name__)

@@ -374,13 +374,29 @@ def _tools(names: tuple[str, ...]) -> list[Any]:
     return found
 
 
+READ_ONLY_SPECIALISTS = frozenset({'reviewer', 'researcher'})
+"""Specialists that only look and report: on a coding agent CLI they start read only."""
+
+
+def default_harness_mode(key: str) -> str:
+    """A specialist's mode on a coding agent CLI when the person chose none:
+    read_only for review and research, edit for the others (never the
+    Assistant's own, which may be full access)."""
+    return 'read_only' if str(key or '').strip().lower() in READ_ONLY_SPECIALISTS else 'edit'
+
+
 def _llm_for(specialist: Specialist, llm: Any) -> Any:
     """The assistant's model, or the provider's smaller one for a ``fast``
     specialist. One that ``sees`` keeps the assistant's model when the smaller
-    one isn't known to read images (Groq's): it would work blind."""
-    from cognitrix.providers import catalog
+    one isn't known to read images (Groq's): it would work blind. On a coding
+    agent CLI it gets its default mode, never looser than the assistant's."""
+    from cognitrix.providers import catalog, harness
 
     copy = llm.model_copy(deep=True)
+    if harness.is_harness(str(getattr(llm, 'provider', '') or '')):
+        own = harness.normalize_mode(getattr(llm, 'harness_mode', ''))
+        mine = default_harness_mode(specialist.key)
+        copy.harness_mode = mine if harness.MODES.index(mine) <= harness.MODES.index(own) else own
     provider = str(getattr(llm, 'provider', '') or '').lower()
     fast = FAST_MODELS.get(provider)
     if specialist.fast and fast:

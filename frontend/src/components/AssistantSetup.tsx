@@ -9,7 +9,7 @@ import { Field } from '@/components/form';
 import ModelPicker from '@/components/ModelPicker';
 import HarnessNote from '@/components/HarnessNote';
 import { LimitBar } from '@/components/HarnessLimits';
-import { AGENTS_CHANGED_EVENT, HARNESS_INSTALL, HARNESS_PROVIDERS, MODELS, PROVIDER_LABELS } from '@/lib/providers';
+import { AGENTS_CHANGED_EVENT, ASK_HARNESSES, HARNESS_INSTALL, HARNESS_MODES, HARNESS_PROVIDERS, MODELS, PROVIDER_LABELS, isHarness } from '@/lib/providers';
 import { type LimitWindow, resetClock } from '@/lib/harnessLimits';
 import { SignInWaiting, useChatGPTSignIn } from '@/components/settings/ChatGPTPlan';
 import { cn } from '@/lib/utils';
@@ -67,6 +67,8 @@ export interface SetupEngine {
   reason: string;
   /** Why it can't be used at all (e.g. someone else's ChatGPT account), else null. */
   blocked: string | null;
+  /** Models whose own limit is used up (Opus's week) while the others still run: model -> why. */
+  blocked_models?: Record<string, string>;
 }
 
 interface EnginesScan {
@@ -82,7 +84,21 @@ interface TeamPick {
   provider: string;
   model: string;
   reason: string;
+  /** On a coding agent CLI: what it may do there (read_only, ask, edit, full). */
+  harness_mode?: string | null;
 }
+
+/** A specialist that couldn't run on its chosen engine and uses the Assistant's model. */
+interface TeamFallback {
+  key: string;
+  name: string;
+  provider: string;
+  model: string;
+  reason: string;
+}
+
+/** A specialist's default mode on a CLI (starter_team.default_harness_mode). */
+const defaultTeamMode = (key: string) => (key === 'reviewer' || key === 'researcher' ? 'read_only' : 'edit');
 
 function keyNote(option: ProviderOption | undefined): string {
   if (!option) return '';
@@ -177,6 +193,8 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
   const [teamNote, setTeamNote] = useState('');
   const [teamLoading, setTeamLoading] = useState(false);
   const teamFor = useRef('');
+  // Set after creating, when some specialists fell back to the Assistant's model.
+  const [fallbacks, setFallbacks] = useState<{ agentId?: string; items: TeamFallback[] } | null>(null);
 
   const signInProvider = status.providers.find((p) => p.sign_in)?.id || 'chatgpt';
   const engineProvider = (e: SetupEngine) => (e.kind === 'chatgpt' ? signInProvider : e.id);
@@ -280,8 +298,8 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
     if (!name.trim()) return tr('ui.assistantSetup.giveYourAssistantAName');
     if (phase === 'wizard' && source === 'engine') {
       if (!chosenEngine) return tr('ui.assistantSetup.pickAnEngine');
-      if (!chosenEngine.installed) return `${tr('ui.harnessNote.labelIsnTInstalledOn', { label: chosenEngine.label })} ${HARNESS_INSTALL[chosenEngine.id] || ''}`.trim();
       if (chosenEngine.blocked) return chosenEngine.reason || chosenEngine.blocked;
+      if (!chosenEngine.installed) return `${tr('ui.harnessNote.labelIsnTInstalledOn', { label: chosenEngine.label })} ${HARNESS_INSTALL[chosenEngine.id] || ''}`.trim();
       if (chosenEngine.signed_in === false && !(chosenEngine.kind === 'chatgpt' && planConnected)) {
         return chosenEngine.kind === 'chatgpt'
           ? tr('ui.assistantSetup.continueWithChatgptFirstOr')
@@ -289,6 +307,8 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
       }
     }
     if (!model.trim()) return tr('ui.assistantSetup.chooseAModel');
+    const usedUp = chosenEngine?.blocked_models?.[model.trim()];
+    if (usedUp) return tr('ui.assistantSetup.modelUsedUp', { model: model.trim(), reason: usedUp });
     if (needsPlanSignIn) return tr('ui.assistantSetup.continueWithChatgptFirstOr');
     if (option?.harness && !option.installed && !chosenEngine?.installed) {
       return `${tr('ui.harnessNote.labelIsnTInstalledOn', { label: PROVIDER_LABELS[provider] || provider })} ${HARNESS_INSTALL[provider] || ''}`.trim();
@@ -313,7 +333,13 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
       setTeamNote(r.data?.note || '');
     } catch {
       // An older engine: the team runs on the Assistant's provider, as before.
-      if (teamFor.current === wanted) { setTeam(null); setTeamNote(''); }
+      // Forget the failed one, so Back and Next asks again.
+      if (teamFor.current === wanted) {
+        setTeam(null);
+        setTeamNote('');
+        setTeamLoading(false);
+        teamFor.current = '';
+      }
     } finally {
       if (teamFor.current === wanted) setTeamLoading(false);
     }
@@ -343,10 +369,16 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
         ...(askForKey ? { api_key: apiKey.trim() } : {}),
         ...(isHarnessProvider ? { harness_mode: harnessMode } : {}),
         ...(starterAgents.length || (phase === 'wizard' && team?.length) ? { starter_team: starterTeam } : {}),
-        ...(sendTeam ? { team: team!.map((a) => ({ key: a.key, provider: a.provider, model: a.model })) } : {}),
+        ...(sendTeam ? {
+          team: team!.map((a) => ({
+            key: a.key, provider: a.provider, model: a.model, ...(a.harness_mode ? { harness_mode: a.harness_mode } : {}),
+          })),
+        } : {}),
         proactive,
       });
-      finish(res.data?.agent?.id);
+      const fell: TeamFallback[] = Array.isArray(res.data?.team_fallbacks) ? res.data.team_fallbacks : [];
+      if (fell.length) setFallbacks({ agentId: res.data?.agent?.id, items: fell });
+      else finish(res.data?.agent?.id);
     } catch (e) {
       setError(errorMessage(e, tr('ui.assistantSetup.couldNotCreateTheAssistant')));
     } finally {
@@ -403,6 +435,34 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
       {busy === 'skip' ? tr('ui.assistantSetup.skipping') : status.has_agents ? tr('ui.assistantSetup.skipForNow') : tr('ui.assistantSetup.skipAndUseDefaults')}
     </Button>
   );
+
+  if (fallbacks) {
+    return (
+      <div className="fixed inset-0 z-[75] flex items-start justify-center overflow-y-auto bg-[rgba(5,6,7,.6)] p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] sm:items-center">
+        <div role="dialog" aria-modal="true" aria-labelledby={titleId}
+          className="my-8 w-[560px] max-w-full overflow-hidden rounded-2xl border border-line bg-panel shadow-panel">
+          <div className="space-y-2 border-b border-line px-5 pb-5 pt-6 sm:px-6">
+            <h2 id={titleId} className="text-[22px] font-semibold leading-tight">{tr('ui.assistantSetup.yourAssistantIsReady')}</h2>
+            <p className="text-[13.5px] leading-relaxed text-fg-dim">{tr('ui.assistantSetup.someSpecialistsFellBack')}</p>
+          </div>
+          <ul className="space-y-2 px-5 py-5 sm:px-6">
+            {fallbacks.items.map((f) => (
+              <li key={f.key} className="rounded-xl border border-line px-3.5 py-2.5 text-[12.5px] leading-relaxed">
+                <span className="block text-[13.5px] font-medium text-fg">{f.name}</span>
+                <span className="block text-fg-dim">
+                  {tr('ui.assistantSetup.couldNotRunOnEngine', { engine: `${PROVIDER_LABELS[f.provider] || f.provider} · ${f.model}` })}
+                  {f.reason ? ` ${f.reason}` : ''}
+                </span>
+              </li>
+            ))}
+          </ul>
+          <div className="flex justify-end border-t border-line bg-panel-2/60 px-5 py-4 sm:px-6">
+            <Button type="button" onClick={() => finish(fallbacks.agentId)}>{tr('ui.assistantSetup.continue')}</Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   const wizard = phase !== 'legacy';
   const title = !wizard ? tr('ui.assistantSetup.setUpYourAssistant') : step === 1 ? tr('ui.assistantSetup.pickYourEngine') : tr('ui.assistantSetup.yourTeamSModels');
@@ -462,6 +522,7 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
                 planSignIn={planSignIn}
                 planConnected={planConnected}
                 onManual={useManual}
+                serverMode={Boolean(scan?.server_mode)}
               />
             ) : (
               <div className="space-y-4">
@@ -486,6 +547,11 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
                       onChange={(m) => { setModelPicked(true); setModel(m); }} />
                   </Field>
                 </div>
+                {Object.keys(chosenEngine.blocked_models ?? {}).length > 0 && (
+                  <p className="-mt-2 text-[12px] leading-relaxed text-fg-dim">
+                    {tr('ui.assistantSetup.usedUpForNow', { list: Object.keys(chosenEngine.blocked_models ?? {}).join(', ') })}
+                  </p>
+                )}
                 {chosenEngine.kind === 'harness' && <HarnessNote provider={provider} mode={harnessMode} onModeChange={setHarnessMode} />}
               </div>
             )}
@@ -581,7 +647,7 @@ function ScanningList() {
 }
 
 function EngineList({
-  engines, recommended, selected, onPick, planSignIn, planConnected, onManual,
+  engines, recommended, selected, onPick, planSignIn, planConnected, onManual, serverMode = false,
 }: {
   engines: SetupEngine[];
   recommended: string | null;
@@ -590,6 +656,8 @@ function EngineList({
   planSignIn: ReturnType<typeof useChatGPTSignIn>;
   planConnected: boolean;
   onManual: (provider?: string) => void;
+  /** A shared server: no CLI runs here, so there is nothing to install or find. */
+  serverMode?: boolean;
 }) {
   const group = useId();
   const harnesses = engines.filter((e) => e.kind === 'harness');
@@ -612,7 +680,7 @@ function EngineList({
           {rec.reason}
         </p>
       )}
-      {empty && (
+      {empty && !serverMode && (
         <div className="rounded-xl border border-line bg-panel-2 px-3.5 py-3">
           <p className="text-[13.5px] font-medium">{tr('ui.assistantSetup.noCodingAgentsFound')}</p>
           <p className="mt-0.5 text-[12.5px] leading-relaxed text-fg-dim">{tr('ui.assistantSetup.installOneSignInOnce')}</p>
@@ -622,7 +690,7 @@ function EngineList({
         {!empty && installed.map(row)}
         {chatgpt.map(row)}
       </div>
-      {missing.length > 0 && (
+      {missing.length > 0 && !serverMode && (
         <details open={empty} className="group rounded-xl border border-line px-3.5 py-2.5 text-[12.5px]">
           <summary className="cursor-pointer text-fg-dim">
             {tr('ui.assistantSetup.notInstalledCount', { list: missing.map((e) => e.label).join(', ') })}
@@ -782,13 +850,25 @@ function TeamList({
             <span className="relative block">
               <ProviderIcon provider={a.provider} size={16} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2" />
               <Select aria-label={tr('ui.assistantSetup.engineForName', { name: a.name })} value={a.provider}
-                onChange={(e) => update(i, { provider: e.target.value, model: defaultFor(e.target.value) })}
+                onChange={(e) => update(i, {
+                  provider: e.target.value, model: defaultFor(e.target.value),
+                  harness_mode: isHarness(e.target.value) ? (a.harness_mode || defaultTeamMode(a.key)) : null,
+                })}
                 className="pl-9">
                 {choices.map((id) => <option key={id} value={id}>{PROVIDER_LABELS[id] || id}</option>)}
               </Select>
             </span>
             <ModelPicker provider={a.provider} value={a.model} ariaLabel={tr('ui.assistantSetup.modelForName', { name: a.name })}
               onChange={(m) => update(i, { model: m })} />
+            {isHarness(a.provider) && (
+              <Select aria-label={tr('ui.assistantSetup.whatNameCanDo', { name: a.name })}
+                value={a.harness_mode || defaultTeamMode(a.key)}
+                onChange={(e) => update(i, { harness_mode: e.target.value })}>
+                {HARNESS_MODES.filter((m) => m.value !== 'ask' || ASK_HARNESSES.includes(a.provider)).map((m) => (
+                  <option key={m.value} value={m.value}>{m.label}</option>
+                ))}
+              </Select>
+            )}
           </span>
         </li>
       ))}

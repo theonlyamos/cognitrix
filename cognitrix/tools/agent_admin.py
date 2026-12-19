@@ -178,9 +178,42 @@ def _model(creator: Any, model: str, kind: str, provider: str) -> dict[str, str]
     return own
 
 
-def _harness_llm(choice: dict[str, str]) -> Any:
+def _mode_cap(creator: Any) -> str:
+    """The loosest CLI mode an agent made or changed by ``creator`` may get:
+    read_only unless the creator itself holds edit or code tools and runs on
+    auto or allow, and never looser than the creator's own mode when the
+    creator is on a coding agent CLI. No known creator: read_only."""
+    from cognitrix.providers import harness
+    from cognitrix.safety.permissions import tool_level
+
+    if creator is None:
+        return 'read_only'
+    writes = BUNDLES['edit'] | (BUNDLES['code'] - BUNDLES['read'])
+    held = {_key(getattr(t, 'name', '')) for t in (getattr(creator, 'tools', None) or [])
+            if tool_level(creator, getattr(t, 'name', '')) != 'deny'}
+    level = str(getattr(creator, 'permission_level', None) or 'auto').lower()
+    cap = 'edit' if held & writes and level in ('auto', 'allow') else 'read_only'
+    llm = getattr(creator, 'llm', None)
+    if harness.is_harness(str(getattr(llm, 'provider', '') or '')):
+        own = harness.normalize_mode(getattr(llm, 'harness_mode', ''))
+        if harness.MODES.index(own) < harness.MODES.index(cap):
+            cap = own
+    return cap
+
+
+def _capped(mode: Any, creator: Any) -> str:
+    """``mode``, or ``_mode_cap(creator)`` when that is stricter."""
+    from cognitrix.providers import harness
+
+    mode, cap = harness.normalize_mode(mode), _mode_cap(creator)
+    return mode if harness.MODES.index(mode) <= harness.MODES.index(cap) else cap
+
+
+def _harness_llm(choice: dict[str, str], creator: Any, current: Any = None) -> Any:
     """A new LLM on the coding agent CLI ``choice`` names, or a ToolOutcome
-    failure when that CLI isn't installed on this computer or no model is named."""
+    failure when that CLI can't run here (not installed, or a shared server)
+    or no model is named. Its mode is ``current``'s (an agent moving between
+    CLIs keeps its own), else edit, never looser than ``_mode_cap(creator)``."""
     from cognitrix.providers import harness
     from cognitrix.providers.base import LLM
 
@@ -188,12 +221,21 @@ def _harness_llm(choice: dict[str, str]) -> Any:
     spec = harness.HARNESSES[key]
     if not choice.get('model'):
         return ToolOutcome.failure('invalid_model', f'Name a {spec.label} model ("{key}/<model>").')
-    if not harness.find_program(key):
+    from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
+
+    why = harness.cannot_run_here(key)
+    if why and signed_in_host_process_mode() == HostProcessMode.DENY:
+        # A shared server: installing it here wouldn't help.
+        return ToolOutcome.failure('not_here', f'{why}, so no agent can run on {key}/{choice["model"]} here.')
+    if why or not harness.find_program(key):
         return ToolOutcome.failure(
             'not_installed', f'{spec.label} is not installed on this computer, so no agent can run on '
                              f'{key}/{choice["model"]}. Install it with: {spec.install_hint}.')
+    wanted = harness.DEFAULT_MODE
+    if current is not None and harness.is_harness(str(getattr(current, 'provider', '') or '')):
+        wanted = harness.normalize_mode(getattr(current, 'harness_mode', ''))
     try:
-        return LLM(provider=key, model=choice['model'], harness_mode=harness.DEFAULT_MODE)
+        return LLM(provider=key, model=choice['model'], harness_mode=_capped(wanted, creator))
     except ValueError as exc:
         return ToolOutcome.failure('invalid_model', str(exc))
 
@@ -273,11 +315,14 @@ async def create_agent(name: str, description: str, tools: list[str] | None = No
     base = getattr(parent, 'llm', None)
     if harness.is_harness(model_choice['provider']) and model_choice['provider'] != str(
             getattr(base, 'provider', '') or ''):
-        llm = _harness_llm(model_choice)
+        llm = _harness_llm(model_choice, parent)
         if isinstance(llm, ToolOutcome):
             return llm
     elif base is not None and model_choice['provider'] == str(getattr(base, 'provider', '') or ''):
         llm = base.model_copy(deep=True) if hasattr(base, 'model_copy') else LLM.load_llm(model_choice['provider'])
+        if llm is not None and harness.is_harness(model_choice['provider']):
+            # On the creator's own CLI: its mode, still within the cap.
+            llm.harness_mode = _capped(getattr(llm, 'harness_mode', ''), parent)
     else:
         llm = LLM.load_llm(model_choice['provider'])
     if llm is None:
@@ -416,7 +461,7 @@ async def update_agent(agent: str, description: str | None = None, instructions:
         from cognitrix.providers import harness
 
         if harness.is_harness(choice.get('provider')) and choice['provider'] != target.llm.provider:
-            llm = _harness_llm(choice)
+            llm = _harness_llm(choice, parent, target.llm)
             if isinstance(llm, ToolOutcome):
                 return llm
             target.llm = llm

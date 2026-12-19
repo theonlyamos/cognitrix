@@ -294,3 +294,39 @@ async def test_setup_puts_specialists_on_their_chosen_engines(db, monkeypatch): 
     assert (agents['Reviewer'].llm.provider, agents['Reviewer'].llm.model) == ('anthropic', 'claude-sonnet-5-5')
     assert (agents['Writer'].llm.provider, agents['Writer'].llm.model) == ('anthropic', 'claude-haiku-5-5')
     assert agents['Analyst'].llm.provider == 'anthropic'
+    # The ones that fell back are reported, with why.
+    fell = {f['key']: f for f in result['team_fallbacks']}
+    assert set(fell) == {'reviewer', 'writer'}
+    assert fell['reviewer']['name'] == 'Reviewer' and 'not installed' in fell['reviewer']['reason']
+    assert 'ChatGPT account' in fell['writer']['reason']
+    # A specialist on a CLI starts on its own default mode, not the Assistant's.
+    assert agents['Coder'].llm.harness_mode == 'edit'
+
+
+async def test_specialists_on_a_cli_get_their_own_mode_not_the_assistants(db, monkeypatch):  # noqa: F811
+    from cognitrix.api.routes import onboarding
+
+    monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
+    monkeypatch.setattr('cognitrix.providers.harness.find_program', lambda key: f'/usr/bin/{key}')
+    setup = onboarding.AssistantSetup(
+        provider='claude-code', model='claude-sonnet-5-5', harness_mode='full',
+        team=[onboarding.TeamChoice(key='coder', provider='codex', model='gpt-6.2-sol'),
+              onboarding.TeamChoice(key='reviewer', provider='codex', model='gpt-6.2-sol'),
+              onboarding.TeamChoice(key='researcher', provider='codex', model='gpt-6.2-sol'),
+              onboarding.TeamChoice(key='analyst', provider='codex', model='gpt-6.2-sol', harness_mode='ask')])
+    out, fell = onboarding._team_llms(setup, 'someone')
+    assert not fell
+    assert {k: v.harness_mode for k, v in out.items()} == {
+        'coder': 'edit', 'reviewer': 'read_only', 'researcher': 'read_only', 'analyst': 'ask'}
+
+
+def test_a_specialist_falling_back_to_a_cli_assistant_is_never_looser():
+    from cognitrix.agents import starter_team
+    from cognitrix.providers.base import LLM
+
+    by = {s.key: s for s in starter_team.SPECIALISTS}
+    full = LLM(provider='claude-code', model='claude-sonnet-5-5', harness_mode='full')
+    assert starter_team._llm_for(by['coder'], full).harness_mode == 'edit'
+    assert starter_team._llm_for(by['reviewer'], full).harness_mode == 'read_only'
+    looking = LLM(provider='claude-code', model='claude-sonnet-5-5', harness_mode='read_only')
+    assert starter_team._llm_for(by['coder'], looking).harness_mode == 'read_only'

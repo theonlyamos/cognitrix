@@ -59,6 +59,9 @@ class TeamChoice(BaseModel):
     key: str = Field(max_length=40)
     provider: str = Field(max_length=40)
     model: str = Field(max_length=200)
+    # On a coding agent CLI: read_only, ask, edit or full. Empty: the
+    # specialist's default (starter_team.default_harness_mode).
+    harness_mode: str | None = Field(default=None, max_length=20)
 
 
 class AssistantSetup(BaseModel):
@@ -252,23 +255,27 @@ def _build_llm(setup: AssistantSetup) -> LLM:
     return llm
 
 
-def _team_llms(setup: AssistantSetup, owner: str) -> dict[str, LLM]:
+def _team_llms(setup: AssistantSetup, owner: str) -> tuple[dict[str, LLM], list[dict[str, str]]]:
     """The specialists' own engines from ``setup.team``, checked as
-    ``_build_llm`` checks the assistant's. One that can't run here (a CLI
-    that isn't installed or can't run on this server, a ChatGPT account
-    that isn't theirs, no key) is left out, so it gets the assistant's model."""
+    ``_build_llm`` checks the assistant's, and the specialists that fell
+    back. One that can't run here (a CLI that isn't installed or can't run
+    on this server, a ChatGPT account that isn't theirs, no key) is left
+    out, so it gets the assistant's model; it is listed with the reason.
+    A specialist on a CLI gets the mode chosen for it, else its default
+    (read_only for review and research, edit for the others)."""
     from cognitrix.agents import starter_team
     from cognitrix.providers import harness
     from cognitrix.usage.harness_limits import _chatgpt_is_theirs
 
-    known = {s.key for s in starter_team.SPECIALISTS}
+    names = {s.key: s.name for s in starter_team.SPECIALISTS}
     # A key pasted for the assistant also runs its provider's specialists.
     own_provider = setup.provider.strip().lower()
     out: dict[str, LLM] = {}
+    fell_back: list[dict[str, str]] = []
     for choice in setup.team or []:
         key = choice.key.strip().lower()
         provider = choice.provider.strip().lower()
-        if key not in known:
+        if key not in names:
             logger.info('Setup: no starter specialist called %r; ignored', key)
             continue
         why = harness.cannot_run_here(provider) if harness.is_harness(provider) else ''
@@ -279,12 +286,15 @@ def _team_llms(setup: AssistantSetup, owner: str) -> dict[str, LLM]:
                 out[key] = _build_llm(AssistantSetup(
                     provider=provider, model=choice.model,
                     api_key=setup.api_key if provider == own_provider else None,
-                    harness_mode=setup.harness_mode if harness.is_harness(provider) else None))
+                    harness_mode=(choice.harness_mode or starter_team.default_harness_mode(key))
+                    if harness.is_harness(provider) else None))
                 continue
             except HTTPException as exc:
                 why = str(exc.detail)
         logger.info("Setup: %s can't run on %s (%s); it uses the assistant's model", key, provider, why)
-    return out
+        fell_back.append({'key': key, 'name': names[key], 'provider': provider, 'model': choice.model.strip(),
+                          'reason': why})
+    return out, fell_back
 
 
 # --- the setup wizard's engines (agents/engines.py) ------------------------------
@@ -313,9 +323,19 @@ async def _wait(job: asyncio.Future, timeout: float, *, keep: bool) -> Any:
         return None
 
 
-async def _engines(user: User, refresh: bool = False) -> tuple[list[dict[str, Any]], bool]:
+def _limit_reason(state: dict[str, Any]) -> str:
+    from cognitrix.usage import harness_limits
+
+    back = harness_limits.iso(state['back_at'])
+    return (harness_limits.DENIED if state['denied']
+            else f'Its limit is used up until {back}' if back else 'Its limit is used up')
+
+
+async def _engines(user: User, refresh: bool = False, *, probe: bool = True) -> tuple[list[dict[str, Any]], bool]:
     """Every coding agent CLI and the ChatGPT account as engines, and whether
-    this is a shared server (where the CLIs don't run for signed-in people)."""
+    this is a shared server (where the CLIs don't run for signed-in people).
+    ``probe`` False reads only what is already known (the saved limit
+    readings): no CLI is asked and the ChatGPT models aren't listed."""
     from cognitrix.agents import engines as eng
     from cognitrix.providers import chatgpt_plan, harness
     from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
@@ -326,16 +346,16 @@ async def _engines(user: User, refresh: bool = False) -> tuple[list[dict[str, An
     # The first scan reads every CLI that has no recent reading (a fresh
     # install has none), so an unsigned-in or used-up CLI isn't suggested;
     # ``refresh`` reads them all again.
-    probe = None if server_mode else asyncio.ensure_future(harness_limits.refresh(force=refresh))
+    reading = None if server_mode or not probe else asyncio.ensure_future(harness_limits.refresh(force=refresh))
     plan = await asyncio.to_thread(chatgpt_plan.status)
     theirs = bool(plan.get('signed_in')) and harness_limits._chatgpt_is_theirs(owner)
     listing = None
-    if theirs:
+    if theirs and probe:
         from cognitrix.api.routes.providers import _plan_models
 
         listing = asyncio.ensure_future(_plan_models(refresh))
-    if probe is not None:
-        await _wait(probe, ENGINE_REFRESH_TIMEOUT, keep=True)
+    if reading is not None:
+        await _wait(reading, ENGINE_REFRESH_TIMEOUT, keep=True)
     models = ((await _wait(listing, 5, keep=False)) or {}).get('models') if listing is not None else None
 
     readings = {c['key']: c for c in harness_limits.snapshot(local=not server_mode)['clis']}
@@ -343,17 +363,22 @@ async def _engines(user: User, refresh: bool = False) -> tuple[list[dict[str, An
     out = []
     for key, spec in harness.HARNESSES.items():
         blocked = None
+        held: dict[str, str] = {}
         if server_mode:
             blocked = f'{spec.label} runs only in the desktop app, not on this server'
         elif key in found:
-            state = harness_limits.blocking(key, spec.models[0] if spec.models else '')
-            if state['blocked']:
-                back = harness_limits.iso(state['back_at'])
-                blocked = (harness_limits.DENIED if state['denied']
-                           else f'Its limit is used up until {back}' if back else 'Its limit is used up')
+            # A used-up limit of one model (Opus's week) blocks only that
+            # model; the CLI is blocked when none of its models can run.
+            models = list(spec.models) or ['']
+            for m in models:
+                state = harness_limits.blocking(key, m)
+                if state['blocked']:
+                    held[m] = _limit_reason(state)
+            if len(held) == len(models):
+                blocked, held = held[models[0]], {}
         out.append(eng.cli_engine(key, spec.label, spec.models, installed=key in found,
                                   reading=readings.get(key), reports_limits=key in harness_limits.PROBED,
-                                  blocked=blocked))
+                                  blocked=blocked, blocked_models=held))
     kind = chatgpt_plan.plan_type() if theirs else ''
     default = _default_model('chatgpt')
     out.append(eng.chatgpt_engine(
@@ -425,7 +450,9 @@ async def onboarding_team_plan(provider: str = Query('', max_length=40), model: 
     Assistant on ``provider``/``model`` (default: the suggested engine)."""
     from cognitrix.agents import engines as eng
 
-    engines, _server = await _engines(ctx.user)
+    # The wizard scanned a moment ago: build from the saved readings, without
+    # asking every CLI (and the ChatGPT model list) again.
+    engines, _server = await _engines(ctx.user, probe=False)
     provider = provider.strip().lower() or next((e['id'] for e in engines if e['recommended']), '') \
         or _suggested_provider(_provider_options())
     if not model.strip():
@@ -471,17 +498,25 @@ async def create_default_assistant(
     except Exception:
         logger.exception('Could not finish setting up assistant %s as the main one', agent.id)
     team_size = 0
+    fell_back: list[dict[str, str]] = []
     if setup.starter_team:
         try:
-            overrides = _team_llms(setup, agent_access.owner_key(ctx.user)) if setup.team else None
+            overrides = None
+            if setup.team:
+                overrides, fell_back = _team_llms(setup, agent_access.owner_key(ctx.user))
             made = await starter_team.create_starter_team(ctx.user, llm, leader=agent, overrides=overrides)
             team_size = len(made['agents'])
+            new = {str(a.name) for a in made['agents']}
+            fell_back = [f for f in fell_back if f['name'] in new]
         except Exception:
             # The assistant is what setup is for; the team can be added later
             # from the Agents page.
+            fell_back = []
             logger.exception('Could not create the starter team for user %s', agent.owner_id)
     await _mark_onboarded(ctx.user)
-    return {'agent': redact_secrets(agent.json()), 'starter_team': team_size, 'proactive': proactive}
+    return {'agent': redact_secrets(agent.json()), 'starter_team': team_size, 'proactive': proactive,
+            # Specialists whose chosen engine couldn't run: they use the assistant's model.
+            'team_fallbacks': fell_back}
 
 
 @onboarding_api.post('/starter-team')

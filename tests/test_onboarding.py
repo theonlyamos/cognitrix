@@ -328,7 +328,8 @@ async def test_engines_endpoint_lists_every_cli_and_the_chatgpt_account(db, desk
     by = {e['id']: e for e in out['engines']}
     assert set(by) == set(harness.HARNESSES) | {'chatgpt'}
     assert set(by['codex']) == {'id', 'label', 'kind', 'installed', 'signed_in', 'plan', 'left', 'windows',
-                                'resets_at', 'default_model', 'models', 'recommended', 'reason', 'blocked'}
+                                'resets_at', 'default_model', 'models', 'recommended', 'reason', 'blocked',
+                                'blocked_models'}
     assert by['codex']['left'] == 70 and by['codex']['plan'] == 'ChatGPT Pro' and by['codex']['signed_in'] is True
     assert by['claude-code']['plan'] == 'Claude Max' and by['claude-code']['left'] == 4
     assert by['claude-code']['reason'] == 'Not picked: 96% of this week is used'
@@ -373,6 +374,8 @@ async def test_engines_endpoint_on_a_server_offers_no_cli(db, desktop, monkeypat
     assert out['server_mode'] is True and out['recommended'] is None
     clis = [e for e in out['engines'] if e['kind'] == 'harness']
     assert clis and all(not e['installed'] and 'desktop app' in e['blocked'] for e in clis)
+    # The reason says why: the desktop app, not "not installed".
+    assert all('desktop app' in e['reason'] for e in clis)
 
 
 async def test_engines_refresh_never_waits_past_the_timeout(db, desktop, monkeypatch):
@@ -416,8 +419,9 @@ def test_a_pasted_key_also_runs_the_specialists_on_its_provider(db):
         team=[onboarding.TeamChoice(key='coder', provider='openai', model='gpt-4.1'),
               onboarding.TeamChoice(key='writer', provider='anthropic', model='claude-haiku-5-5')],
     )
-    out = onboarding._team_llms(setup, 'someone')
+    out, fell = onboarding._team_llms(setup, 'someone')
     assert out['coder'].provider == 'openai' and out['coder'].model == 'gpt-4.1'
+    assert [f['key'] for f in fell] == ['writer'] and 'No API key' in fell[0]['reason']
     # The key is for its own provider only: no Anthropic key, so the writer
     # falls back to the assistant's model.
     assert 'writer' not in out
@@ -433,6 +437,8 @@ async def test_team_plan_endpoint_defaults_to_the_suggested_engine(db, desktop):
     assert by['reviewer']['provider'] == 'copilot-cli'
     assert 'claude-code' not in {a['provider'] for a in plan['agents']}
     assert plan['note']
+    # Each specialist on a CLI comes with its mode there.
+    assert by['coder']['harness_mode'] == 'edit' and by['reviewer']['harness_mode'] == 'read_only'
 
 
 def test_chatgpt_plan_type_comes_from_the_saved_id_token(monkeypatch):
@@ -447,3 +453,71 @@ def test_chatgpt_plan_type_comes_from_the_saved_id_token(monkeypatch):
     assert chatgpt_plan.plan_type() == ''
     monkeypatch.setattr(chatgpt_plan, '_session', lambda: None)
     assert chatgpt_plan.plan_type() == ''
+
+
+def test_a_blocked_engine_says_so_before_not_installed():
+    from cognitrix.agents.engines import recommend
+
+    engines = [_engine('codex', installed=False, signed_in=False,
+                       blocked='Codex runs only in the desktop app, not on this server')]
+    recommend(engines)
+    assert engines[0]['reason'] == 'Not picked: Codex runs only in the desktop app, not on this server'
+
+
+async def test_team_plan_reads_no_cli_and_lists_no_chatgpt_models(db, desktop, monkeypatch):
+    from cognitrix.api.routes import onboarding, providers
+    from cognitrix.providers import chatgpt_plan
+    from cognitrix.usage import harness_limits
+
+    user = await _user()
+    asked = []
+
+    async def probe(keys=None, *, force=False):
+        asked.append('cli')
+
+    async def models(refresh):
+        asked.append('models')
+        return {'models': []}
+    monkeypatch.setattr(harness_limits, 'refresh', probe)
+    monkeypatch.setattr(providers, '_plan_models', models)
+    monkeypatch.setattr(chatgpt_plan, 'status', lambda: {'signed_in': True})
+    monkeypatch.setattr(harness_limits, '_chatgpt_is_theirs', lambda owner: True)
+    plan = await onboarding.onboarding_team_plan(provider='codex', model='', ctx=_ctx(user))
+    assert plan['agents'] and asked == []
+
+
+def test_a_failed_latest_probe_is_not_a_sign_in():
+    from cognitrix.agents.engines import cli_engine
+
+    def engine(**reading):
+        return cli_engine('codex', 'Codex', ('gpt-6.2-sol',), installed=True, reports_limits=True,
+                          reading={'plan': 'ChatGPT Pro', 'windows': [], **reading})['signed_in']
+
+    assert engine(checked_at='2026-12-18T10:00:00+00:00') is True
+    # An old error, then a good reading: signed in.
+    assert engine(checked_at='2026-12-18T10:00:00+00:00', error='',
+                  error_at='2026-12-18T09:00:00+00:00') is True
+    # The latest check failed: the plan saved before proves nothing.
+    assert engine(checked_at='2026-12-18T10:00:00+00:00', error='Not logged in',
+                  error_at='2026-12-18T11:00:00+00:00') is False
+    # It timed out: unknown.
+    assert engine(checked_at='2026-12-18T10:00:00+00:00', error='The limits check timed out',
+                  error_at='2026-12-18T11:00:00+00:00') is None
+
+
+async def test_a_used_up_model_blocks_only_that_model(db, desktop, monkeypatch):
+    from cognitrix.api.routes import onboarding
+    from cognitrix.usage import harness_limits
+
+    harness_limits.note('claude-code', [
+        harness_limits.window('seven_day', 'Weekly', 40, minutes=7 * 24 * 60),
+        harness_limits.window('seven_day_opus', 'Weekly (Opus)', 100, resets_at='2099-01-01T00:00:00+00:00',
+                              minutes=7 * 24 * 60, scope='opus'),
+    ], plan='Max', replace=True)
+    out = await onboarding.onboarding_engines(refresh=0, ctx=_ctx(await _user()))
+    claude = next(e for e in out['engines'] if e['id'] == 'claude-code')
+    assert claude['blocked'] is None
+    assert list(claude['blocked_models']) == ['claude-opus-5-5']
+    assert 'used up' in claude['blocked_models']['claude-opus-5-5']
+    # Its other models still run, and the default moves to one of them.
+    assert claude['default_model'] == 'claude-sonnet-5-5' and claude['left'] == 60
