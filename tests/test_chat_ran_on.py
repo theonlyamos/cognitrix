@@ -279,6 +279,7 @@ async def test_this_device_fills_in_what_its_row_does_not_say_yet(db, quiet_llm,
 
     _in_group(monkeypatch, 'hz-1')
     _rows(monkeypatch, {'hz-1': {'name': 'cognitrix-hetzner'}})  # published by an older version
+    monkeypatch.delenv('COGNITRIX_DEVICE_ROLE', raising=False)
     monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
     monkeypatch.setattr(service, 'device_form', lambda role=None: 'unknown')
     session = await _owned()

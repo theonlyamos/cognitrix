@@ -34,12 +34,52 @@ def _psutil(monkeypatch, battery=None, error: Exception | None = None):
 def test_the_desktop_app_is_a_desktop_and_anything_else_a_server(monkeypatch):
     from cognitrix.devices import service
 
+    monkeypatch.delenv('COGNITRIX_DEVICE_ROLE', raising=False)
     monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
     assert service.device_role() == 'desktop'
     monkeypatch.setenv('COGNITRIX_DESKTOP', '0')
     assert service.device_role() == 'server'
     monkeypatch.delenv('COGNITRIX_DESKTOP')
     assert service.device_role() == 'server'
+
+
+def test_the_role_can_be_set_outright(monkeypatch):
+    """COGNITRIX_DEVICE_ROLE wins over the desktop-app check: a laptop
+    running `cognitrix --ui web` for development isn't the server."""
+    from cognitrix.devices import service
+
+    monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+    monkeypatch.setenv('COGNITRIX_DEVICE_ROLE', 'desktop')
+    assert service.device_role() == 'desktop'
+    monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
+    monkeypatch.setenv('COGNITRIX_DEVICE_ROLE', 'server')
+    assert service.device_role() == 'server'
+    monkeypatch.setenv('COGNITRIX_DEVICE_ROLE', ' Desktop ')
+    assert service.device_role() == 'desktop'
+
+
+def test_an_unknown_role_setting_is_ignored(monkeypatch):
+    from cognitrix.devices import service
+
+    for value in ('laptop', 'moon', '', '1'):
+        monkeypatch.setenv('COGNITRIX_DEVICE_ROLE', value)
+        monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+        assert service.device_role() == 'server', value
+        monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
+        assert service.device_role() == 'desktop', value
+
+
+def test_the_real_psutil_tells_a_laptop_from_a_desktop():
+    """No fake module: psutil is a dependency, so on a desktop the form is a
+    real answer, never 'unknown' because the import failed."""
+    import importlib
+
+    from cognitrix.devices import service
+
+    assert not isinstance(sys.modules.get('psutil'), types.ModuleType) or hasattr(
+        sys.modules['psutil'], '__file__'), 'a fake psutil leaked in from another test'
+    importlib.import_module('psutil')
+    assert service.device_form('desktop') in ('laptop', 'desktop')
 
 
 def test_a_battery_means_a_laptop_and_none_a_desktop(monkeypatch):
@@ -86,6 +126,7 @@ async def desktop_and_server(tmp_path, template, monkeypatch):  # noqa: F811
     from cognitrix.devices.identity import Home
     from cognitrix.devices.service import DeviceSync
 
+    monkeypatch.delenv('COGNITRIX_DEVICE_ROLE', raising=False)
     monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
     _psutil(monkeypatch, battery=types.SimpleNamespace(percent=55, power_plugged=False))
     a = Device(tmp_path, template, 'laptop', 'user-a')

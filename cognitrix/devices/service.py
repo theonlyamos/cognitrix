@@ -54,8 +54,13 @@ FORMS = ('laptop', 'desktop', 'unknown')
 
 
 def device_role() -> str:
-    """'desktop' in the desktop app (cognitrix/desktop.py sets
+    """COGNITRIX_DEVICE_ROLE when it is 'server' or 'desktop' (say, a laptop
+    running `cognitrix --ui web` for development that isn't the server);
+    else 'desktop' in the desktop app (cognitrix/desktop.py sets
     COGNITRIX_DESKTOP), else 'server': the group's usual device."""
+    override = os.environ.get('COGNITRIX_DEVICE_ROLE', '').strip().lower()
+    if override in ROLES:
+        return override
     return 'desktop' if os.environ.get('COGNITRIX_DESKTOP') == '1' else 'server'
 
 
