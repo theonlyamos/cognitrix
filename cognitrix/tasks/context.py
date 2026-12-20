@@ -71,7 +71,9 @@ class TaskContextManager(BaseContextManager):
         # The saved prompt is frozen with the run; today's date is not part of
         # it, and without it a run has to guess or shell out to find the date.
         # Snapshots made before the name was filled in still carry "{name}".
-        system = f"{date_line()}\n\n" + self.snapshot.system_prompt.replace('{name}', self.snapshot.name)
+        # The date goes last so the frozen prompt before it stays a stable
+        # prefix for the provider's prompt cache across days.
+        system = self.snapshot.system_prompt.replace('{name}', self.snapshot.name) + f"\n\n{date_line()}"
         from cognitrix.providers.base import effective_turn_llm
 
         # The model this prompt goes to: another one when the agent switched

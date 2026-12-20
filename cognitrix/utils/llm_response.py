@@ -15,7 +15,7 @@ logger = logging.getLogger('cognitrix.log')
 # Set by the provider adapters only; a JSON answer never overwrites them.
 _PROVIDER_FIELDS = frozenset({
     'thinking', 'thinking_started', 'thinking_ms', 'thinking_embedded', 'reasoning_done', 'reasoning_done_ms',
-    'chunks', 'reasoning_chunks', 'current_chunk', 'llm_response',
+    'chunks', 'reasoning_chunks', 'current_chunk', 'llm_response', 'timing',
 })
 
 # Chat history keys kept for the chat window only: never part of a model
@@ -45,6 +45,9 @@ class LLMResponse(Model):
     """Set when the response represents a provider/transport error, not a real answer."""
     usage: dict[str, int] | None = None
     """Real token usage from the provider: {'prompt_tokens': N, 'completion_tokens': N}."""
+    timing: dict[str, Any] | None = None
+    """How fast a streamed call answered, in ms (providers/base.py StreamTimer):
+    open_ms, first_event_ms, ttft_ms, stream_ms and, when sent, service_tier."""
     finish_reason: str | None = None
     """Why the model stopped: stop, tool_calls, length (output cut off), ..."""
     tool_calls: list[dict[str, Any]] = []

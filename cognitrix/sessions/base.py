@@ -47,6 +47,16 @@ def format_duration(seconds: float) -> str:
         secs = seconds % 60
         return f"{mins}m {secs:.1f}s"
 
+
+def _computer_timing() -> dict[str, Any]:
+    """This turn's computer-action summary for its turn_timing record
+    (computer/timing.py): {'computer': {actions, looks, action_s, gap_s}}, or
+    nothing when the turn did no computer actions."""
+    from cognitrix.computer import timing as computer_timing
+
+    summary = computer_timing.turn_summary()
+    return {'computer': summary} if summary else {}
+
 # Max tool-call rounds in a single turn before the loop stops (guards against a
 # model that never stops calling tools). 10 was too low for build-style steps
 # (creating several files is >10 tool calls), which cut steps off mid-work;
@@ -1511,6 +1521,9 @@ class Session(Model):
         _work_as = str(_started.get('work_as') or '') if isinstance(_started, dict) else ''
         work_token = _sandbox_work.set_work_as(_work_as) if _work_as else None
         live_token = live_session.set(self)
+        # This turn's computer actions, timed (computer/timing.py).
+        from cognitrix.computer import timing as computer_timing
+        computer_timing_token = computer_timing.start_turn()
         # A model switch made during the turn (the chat's model, Switch Model)
         # ends with it: the next turn reads the chat's model again.
         from cognitrix.providers.base import turn_llm_override
@@ -1547,6 +1560,7 @@ class Session(Model):
             turn_llm_override.reset(override_token)
             self.__dict__.pop('_chat_model_pinned_at', None)
             live_session.reset(live_token)
+            computer_timing.end_turn(computer_timing_token)
             if work_token is not None:
                 _sandbox_work.reset_work_as(work_token)
             project_context.reset(project_token)
@@ -2976,6 +2990,7 @@ class Session(Model):
                                 'prompt_tokens': usage.get('prompt_tokens'),
                                 'completion_tokens': usage.get('completion_tokens'),
                                 **({'files': made} if made else {}),
+                                **_computer_timing(),
                             })
 
                         # Display timing for CLI
@@ -3040,6 +3055,7 @@ class Session(Model):
                     'prompt_tokens': usage.get('prompt_tokens'),
                     'completion_tokens': usage.get('completion_tokens'),
                     **({'files': made} if made else {}),
+                    **_computer_timing(),
                 })
 
             # Display timing for CLI (only if not already displayed)

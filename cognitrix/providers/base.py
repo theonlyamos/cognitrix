@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import time
 import uuid
 from contextvars import ContextVar
 from typing import Any, TypeAlias
@@ -193,6 +194,91 @@ def record_usage(usage: dict | None) -> None:
             sink[key] = sink.get(key, 0) + int(usage.get(key) or 0)
         except (TypeError, ValueError):
             pass
+
+
+class StreamTimer:
+    """How quickly one streamed model call answered, timed with time.monotonic.
+
+    Started just before the request is sent. ``event()`` marks every event or
+    chunk read from the stream and ``text()`` each non-empty answer text delta
+    (not reasoning, not tool arguments). ``finish()`` logs one line on the
+    usage logger and returns the fields, which go out with the call's usage
+    (``record_usage``) and on the reply (``LLMResponse.timing``):
+
+    - ``open_ms``: until the provider accepted the request (headers back)
+    - ``first_event_ms``: until the first event of any kind
+    - ``ttft_ms``: until the first non-empty answer text (None if none came)
+    - ``stream_ms``: the whole call, until the stream ended
+
+    Retries before the stream opened count toward all of them.
+    """
+
+    __slots__ = ('provider', 'model', 'started', 'opened', 'first_event', 'first_text', 'service_tier', 'done')
+
+    def __init__(self, provider: str = '', model: str = ''):
+        from cognitrix import usage as usage_log
+
+        noted_provider, noted_model = usage_log.current_model()
+        self.provider = str(provider or noted_provider or '')
+        self.model = str(model or noted_model or '')
+        self.started = time.monotonic()
+        self.opened: float | None = None
+        self.first_event: float | None = None
+        self.first_text: float | None = None
+        self.service_tier: str | None = None
+        self.done: dict[str, Any] | None = None
+
+    def open(self) -> None:
+        if self.opened is None:
+            self.opened = time.monotonic()
+
+    def event(self) -> None:
+        if self.first_event is None:
+            self.first_event = time.monotonic()
+
+    def text(self) -> None:
+        if self.first_text is None:
+            self.first_text = time.monotonic()
+            if self.first_event is None:
+                self.first_event = self.first_text
+
+    def tier(self, value: Any) -> None:
+        if value and isinstance(value, str):
+            self.service_tier = value
+
+    def _ms(self, at: float | None) -> int | None:
+        return None if at is None else int(round((at - self.started) * 1000))
+
+    def finish(self, error: bool = False) -> dict[str, Any]:
+        """The timing fields; logged once, the first time this is called."""
+        if self.done is not None:
+            return self.done
+        fields: dict[str, Any] = {
+            'open_ms': self._ms(self.opened),
+            'first_event_ms': self._ms(self.first_event),
+            'ttft_ms': self._ms(self.first_text),
+            'stream_ms': self._ms(time.monotonic()),
+        }
+        if self.service_tier:
+            fields['service_tier'] = self.service_tier
+        self.done = fields
+        logger.info(
+            'Model call timing: provider=%s model=%s open_ms=%s first_event_ms=%s ttft_ms=%s stream_ms=%s '
+            'service_tier=%s%s',
+            self.provider, self.model, fields['open_ms'], fields['first_event_ms'], fields['ttft_ms'],
+            fields['stream_ms'], self.service_tier or '-', ' error=1' if error else '',
+        )
+        return fields
+
+    def record(self, response: Any, usage: dict | None) -> None:
+        """Finish, put the fields on ``response`` and record ``usage`` with them."""
+        fields = self.finish()
+        try:
+            response.timing = dict(fields)
+        except Exception:
+            pass
+        if usage:
+            record_usage({**usage, **{k: v for k, v in fields.items() if v is not None}})
 
 
 class ProviderKeyDestinationError(ValueError):
@@ -1654,13 +1740,17 @@ class LLMManager:
     async def _handle_streaming_response(client: Any, params: dict[str, Any]):
         # Read by the error path too: a failure inside a thinking block closes it first.
         in_reasoning = False
+        timer = StreamTimer(model=str(params.get('model') or ''))
         try:
             stream = await _create_with_retry(client, params)
+            timer.open()
             response = LLMResponse()
             finish_reason = None
             # Accumulate partial tool calls by index for streaming
             tool_call_accum: dict[int, dict[str, Any]] = {}
             async for chunk in stream:
+                timer.event()
+                timer.tier(getattr(chunk, 'service_tier', None))
                 chunk_usage = getattr(chunk, 'usage', None)
                 if chunk_usage:
                     response.usage = _usage_counts(chunk_usage)
@@ -1717,6 +1807,7 @@ class LLMManager:
                     in_reasoning = False
                     yield response
                 if content:
+                    timer.text()
                     emit_chunk = content
                     if in_reasoning:
                         emit_chunk = '\n</think>\n' + content
@@ -1751,7 +1842,7 @@ class LLMManager:
                         parsed.append(item)
                 response.tool_calls = parsed
             response.finish_reason = finish_reason
-            record_usage(getattr(response, 'usage', None))
+            timer.record(response, getattr(response, 'usage', None))
             # Final yield delivers tool_calls/finalization only — clear
             # current_chunk so consumers don't print the last chunk twice.
             response.current_chunk = '\n</think>\n' if in_reasoning else ''
@@ -1762,7 +1853,7 @@ class LLMManager:
             detail = _error_text(e)
             logger.exception(f"Error in streaming response: {detail}")
             msg = f"Streaming error: {detail}"
-            err = LLMResponse(llm_response=msg, error=msg)
+            err = LLMResponse(llm_response=msg, error=msg, timing=timer.finish(error=True))
             # Streaming consumers print current_chunk — without it the error
             # is invisible to the user. Outside any open thinking block, so
             # the chat shows it as the reply, not folded into the thought.

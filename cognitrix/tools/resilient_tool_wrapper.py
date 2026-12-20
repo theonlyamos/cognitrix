@@ -99,19 +99,23 @@ class ResilientToolManager:
                     # video, in the background (cognitrix/computer/run_video.py).
                     from cognitrix.computer import run_video
                     run_video.note_window_call(tool.name, validated)
-                    remote = run_remote(tool, validated)
-                    remote_text = await remote
+                    # Computer actions are timed here, wherever they run
+                    # (cognitrix/computer/timing.py); other tools pass through.
+                    from cognitrix.computer import timing as computer_timing
+                    with computer_timing.action(tool.name, validated):
+                        remote_text = await run_remote(tool, validated)
+                        if remote_text is None:
+                            operation = tool.run(**validated)
+                            if accounting is not None:
+                                result = await accounting.wait_within_wall(operation)
+                            else:
+                                result = await operation
                     if remote_text is not None:
                         await step_evidence.note(tool.name, remote_text, said.get('effect'))
                         await file_record.after(watch, file_record.succeeded(remote_text))
                         file_turns.after_call(tool.name, validated, file_record.succeeded(remote_text))
                         return ToolResult(success=True, data=file_turns.with_notes(_with_page(tool.name, remote_text)),
                                           attempts=attempt)
-                    operation = tool.run(**validated)
-                    if accounting is not None:
-                        result = await accounting.wait_within_wall(operation)
-                    else:
-                        result = await operation
                     await step_evidence.note(tool.name, result, said.get('effect'))
                 finally:
                     step_evidence.heard(said, said_token)
