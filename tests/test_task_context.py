@@ -36,9 +36,9 @@ async def test_task_context_uses_only_snapshot_prompt_and_ephemeral_history():
     prompt = await manager.build_prompt(agent, session)
 
     assert prompt[0]["role"] == "system" and prompt[0]["type"] == "text"
-    # The frozen prompt, with today's date in front of it.
-    assert prompt[0]["content"].startswith("Today is ")
-    assert prompt[0]["content"].endswith("\n\nSaved task prompt")
+    # The frozen prompt first (a stable prefix for the prompt cache), then
+    # today's date.
+    assert prompt[0]["content"].startswith("Saved task prompt\n\nToday is ")
     assert prompt[1]["content"] == "do it"
     combined = str(prompt)
     assert "Available Skills" not in combined
@@ -74,7 +74,7 @@ async def test_task_context_respects_small_model_window_without_a_two_thousand_t
     prompt = await manager.build_prompt(agent, session)
 
     assert len(prompt) == 2
-    assert prompt[0]["content"].endswith("Saved task prompt")
+    assert prompt[0]["content"].startswith("Saved task prompt\n\nToday is ")
     assert prompt[1]["content"] == "current request"
 
 

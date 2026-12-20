@@ -994,10 +994,31 @@ def _api_error(exc: Exception) -> tuple[int | None, str, str]:
     return status, code, detail
 
 
-def _client(token: str):
-    from openai import AsyncOpenAI
+# Clients by (access token, event loop). Reusing one keeps its connection
+# open, so each step of a tool loop skips a new TLS handshake. A refreshed
+# token gets a new client and the old token's are dropped (there is one
+# sign-in). A client's connection pool belongs to the loop that first used it,
+# so another loop (separate asyncio.run() calls) gets its own.
+_clients: dict[tuple[str, Any], Any] = {}
 
-    return AsyncOpenAI(api_key=token, base_url=API_BASE, max_retries=0, timeout=600)
+
+def _client(token: str):
+    try:
+        loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    key = (token, loop)
+    with _lock:
+        cached = _clients.get(key)
+        if cached is not None:
+            return cached
+        for old in [k for k in _clients if k[0] != token or (k[1] is not None and k[1].is_closed())]:
+            _clients.pop(old, None)
+        from openai import AsyncOpenAI
+
+        client = AsyncOpenAI(api_key=token, base_url=API_BASE, max_retries=0, timeout=600)
+        _clients[key] = client
+        return client
 
 
 async def _open_stream(params: dict[str, Any], client: Any = None):
@@ -1089,10 +1110,11 @@ async def stream(llm: Any, params: dict[str, Any], client: Any = None) -> AsyncI
     ``client`` sends it on an OpenAI API key instead of the plan (base.py
     does this for OpenAI models that only take tools on the Responses API).
     """
-    from cognitrix.providers.base import _malformed_arguments_error, record_usage
+    from cognitrix.providers.base import StreamTimer, _malformed_arguments_error
 
     # Read by the error paths too: a failure inside a thinking block closes it first.
     in_reasoning = False
+    timer = StreamTimer(model=str(params.get('model') or ''))
     try:
         from cognitrix import usage as usage_log
 
@@ -1100,12 +1122,14 @@ async def stream(llm: Any, params: dict[str, Any], client: Any = None) -> AsyncI
             owner = usage_log._owner.get()
             check_owner((owner or {}).get('user_id'))
         events = await _open_stream(params, client)
+        timer.open()
         response = LLMResponse()
         calls: list[dict[str, Any]] = []
         finish_reason: str | None = None
         completed = False
         failure: str | None = None
         async for event in events:
+            timer.event()
             kind = _field(event, 'type', '')
             if kind in ('response.reasoning_summary_text.delta', 'response.reasoning_text.delta'):
                 delta = _field(event, 'delta', '') or ''
@@ -1117,6 +1141,7 @@ async def stream(llm: Any, params: dict[str, Any], client: Any = None) -> AsyncI
             elif kind == 'response.output_text.delta':
                 delta = _field(event, 'delta', '') or ''
                 if delta:
+                    timer.text()
                     response.add_chunk(delta)
                     response.current_chunk = ('\n</think>\n' + delta) if in_reasoning else delta
                     in_reasoning = False
@@ -1141,6 +1166,7 @@ async def stream(llm: Any, params: dict[str, Any], client: Any = None) -> AsyncI
             elif kind in ('response.completed', 'response.incomplete'):
                 completed = kind == 'response.completed'
                 resp = _field(event, 'response')
+                timer.tier(_field(resp, 'service_tier'))
                 raw_usage = _field(resp, 'usage')
                 if raw_usage is not None:
                     response.usage = _usage(raw_usage)
@@ -1174,15 +1200,14 @@ async def stream(llm: Any, params: dict[str, Any], client: Any = None) -> AsyncI
         if parsed:
             response.tool_calls = parsed
         response.finish_reason = finish_reason or ('tool_calls' if parsed else 'stop')
-        if response.usage:
-            record_usage(response.usage)
+        timer.record(response, response.usage)
         response.current_chunk = '\n</think>\n' if in_reasoning else ''
         yield response
     except ExecutionControlError:
         raise
     except ChatGPTPlanError as exc:
         msg = str(exc)
-        err = LLMResponse(llm_response=msg, error=msg)
+        err = LLMResponse(llm_response=msg, error=msg, timing=timer.finish(error=True))
         err.current_chunk = ('\n</think>\n' if in_reasoning else '') + msg
         yield err
     except Exception as exc:  # noqa: BLE001 - shown in the chat
@@ -1191,7 +1216,7 @@ async def stream(llm: Any, params: dict[str, Any], client: Any = None) -> AsyncI
         detail = _error_text(exc)
         logger.exception('Error in ChatGPT plan response: %s', detail)
         msg = f'Streaming error: {detail}'
-        err = LLMResponse(llm_response=msg, error=msg)
+        err = LLMResponse(llm_response=msg, error=msg, timing=timer.finish(error=True))
         err.current_chunk = ('\n</think>\n' if in_reasoning else '') + msg
         yield err
 
@@ -1215,6 +1240,7 @@ async def respond(llm: Any, params: dict[str, Any], client: Any = None) -> LLMRe
         out.thinking_embedded = True
         out.tool_calls = last.tool_calls
         out.usage = last.usage
+        out.timing = last.timing
         out.finish_reason = last.finish_reason
         return out
     last.current_chunk = ''

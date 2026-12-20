@@ -454,13 +454,14 @@ async def stream(
     import anthropic
 
     from cognitrix.providers import backup, base
-    from cognitrix.providers.base import record_usage
 
     # Read by the error path too: a failure inside a thinking block closes it first.
     in_reasoning = False
+    timer = base.StreamTimer(model=str(params.get('model') or ''))
     try:
         try:
             events = await _create(client, {**params, 'stream': True})
+            timer.open()
         except anthropic.BadRequestError as e:
             if fallback is None or backup.is_billing_or_quota_error(e):
                 if fallback is not None:
@@ -480,9 +481,11 @@ async def stream(
         stop_reason: str | None = None
         last_delta: Any = None
         async for event in events:
+            timer.event()
             kind = event.type
             if kind == 'message_start':
                 start_usage = event.message.usage
+                timer.tier(getattr(start_usage, 'service_tier', None))
             elif kind == 'content_block_start':
                 block = event.content_block
                 if block.type == 'thinking':
@@ -512,6 +515,7 @@ async def stream(
                     in_reasoning = True
                     yield response
                 elif delta.type == 'text_delta' and delta.text:
+                    timer.text()
                     chunk = delta.text
                     response.add_chunk(chunk)
                     response.current_chunk = ('\n</think>\n' + chunk) if in_reasoning else chunk
@@ -533,7 +537,7 @@ async def stream(
         response.finish_reason = _STOP_REASONS.get(stop_reason or '', stop_reason)
         if start_usage is not None:
             response.usage = _usage(start_usage, output_tokens)
-            record_usage(response.usage)
+        timer.record(response, response.usage)
         # The last yield carries tool calls and totals; no repeated text.
         response.current_chunk = closing
         yield response
@@ -543,7 +547,7 @@ async def stream(
         detail = base._error_text(e)
         logger.exception('Error in Anthropic streaming response: %s', detail)
         msg = f'Streaming error: {detail}'
-        err = LLMResponse(llm_response=msg, error=msg)
+        err = LLMResponse(llm_response=msg, error=msg, timing=timer.finish(error=True))
         # Outside any open thinking block, so the chat shows it as the reply.
         err.current_chunk = ('\n</think>\n' if in_reasoning else '') + msg
         yield err

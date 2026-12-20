@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import re
+import time
 from typing import TYPE_CHECKING, Any
 
 from cognitrix.sessions.context import SlidingWindowContextManager
@@ -197,9 +198,19 @@ class HybridContextManager(BaseContextManager):
         """
         prompt_parts = []
 
-        # 1. System prompt with agent configuration
+        # 1. System prompt with agent configuration. Today's date is its last
+        # line (AgentManager.formatted_system_prompt); the part before it is
+        # the same every day, and that is what providers cache on its own.
         system_content = agent.formatted_system_prompt()
         stable = system_content
+        try:
+            from cognitrix.common.clock import date_line
+
+            dated = "\n\n" + date_line()
+            if system_content.endswith(dated):
+                stable = system_content[:-len(dated)]
+        except Exception:
+            logger.debug('Could not split the date from the system prompt', exc_info=True)
 
         # 2. Saved memories about this person (cognitrix/memory/saved.py).
         # The old automatic store (raw messages in Chroma) is no longer read.
@@ -213,38 +224,64 @@ class HybridContextManager(BaseContextManager):
         from cognitrix.swarms.tool_sets import worker_scope
 
         worker = bool((getattr(session, 'started_by', None) or {}).get('swarm_id')) or worker_scope.get() is not None
-        if (user_id and not worker and not getattr(session, 'task_id', None) and not getattr(session, 'incognito', False)
-                and not getattr(session, 'public_link_id', None) and not guest_run.get()):
-            query = ''
+        session_id = str(getattr(session, 'id', '') or '') or None
+        wants_memories = bool(
+            user_id and not worker and not getattr(session, 'task_id', None) and not getattr(session, 'incognito', False)
+            and not getattr(session, 'public_link_id', None) and not guest_run.get())
+        wants_awareness = bool(
+            user_id and not worker and not getattr(session, 'task_id', None)
+            and not getattr(session, 'public_link_id', None) and not guest_run.get())
+        query = ''
+        if wants_memories:
             for m in reversed(session.chat or []):
                 if str(m.get('role', '')).lower() == 'user' and m.get('type', 'text') == 'text':
                     query = str(m.get('content', '') or '')
                     break
+
+        # The lookups read independent stores and change nothing the others
+        # read, so they run at the same time. Each keeps its own error
+        # handling (one failing leaves the others in), and the notes are
+        # added in the same order as before: memories, cards, what's going on.
+        async def _memories() -> str:
+            if not wants_memories:
+                return ''
             try:
                 from cognitrix.memory.saved import prompt_block
 
-                block = await prompt_block(
-                    user_id, agent, query, session_id=str(getattr(session, 'id', '') or '') or None)
-                if block:
-                    system_content += "\n\n" + block
-                from cognitrix.memory import cards
-
-                card_block = await cards.prompt_block(user_id, agent, query)
-                if card_block:
-                    system_content += "\n\n" + card_block
+                return await prompt_block(user_id, agent, query, session_id=session_id) or ''
             except Exception:
                 logger.exception("Could not load saved memories")
-        if (user_id and not worker and not getattr(session, 'task_id', None)
-                and not getattr(session, 'public_link_id', None) and not guest_run.get()):
+                return ''
+
+        async def _cards() -> str:
+            if not wants_memories:
+                return ''
+            try:
+                from cognitrix.memory import cards
+
+                return await cards.prompt_block(user_id, agent, query) or ''
+            except Exception:
+                logger.exception("Could not load the memory cards")
+                return ''
+
+        async def _awareness() -> str:
+            if not wants_awareness:
+                return ''
             try:
                 from cognitrix.assistant.signals import awareness_block
 
-                note = await awareness_block(
-                    user_id, agent, str(getattr(session, 'id', '') or '') or None)
-                if note:
-                    system_content += "\n\n" + note
+                return await awareness_block(user_id, agent, session_id) or ''
             except Exception:
                 logger.exception("Could not build the what's-going-on note")
+                return ''
+
+        started = time.monotonic()
+        notes = await asyncio.gather(_memories(), _cards(), _awareness())
+        if wants_memories or wants_awareness:
+            logger.info('Prompt context lookups took %.0f ms', (time.monotonic() - started) * 1000)
+        for note in notes:
+            if note:
+                system_content += "\n\n" + note
         try:
             from cognitrix.board.service import board_note_ctx
 

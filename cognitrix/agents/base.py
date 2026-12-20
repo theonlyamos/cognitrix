@@ -483,8 +483,7 @@ class AgentManager:
 
         from cognitrix.common.clock import date_line
 
-        prompt = f"{date_line()}\n\n"
-        prompt += self.agent.system_prompt
+        prompt = self.agent.system_prompt
         prompt = prompt.replace("{name}", self.agent.name)
 
         if not self.agent.llm.supports_tool_use:
@@ -495,6 +494,11 @@ class AgentManager:
 
         if skills_str:
             prompt += "\n\n" + skills_str
+
+        # Today's date goes last: it changes daily, and everything before it
+        # stays the same from day to day, so the provider's prompt cache (a
+        # prefix) survives midnight. Per-turn notes (memories) follow it.
+        prompt += "\n\n" + date_line()
 
         return prompt
 
