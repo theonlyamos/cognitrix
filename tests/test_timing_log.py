@@ -136,3 +136,27 @@ async def test_ids_come_from_the_live_session_outside_tool_calls(log_dir):
     await asyncio.create_task(call())
     [record] = _records(log_dir)
     assert record['session'] == 'chat-1' and record['agent'] == 'agent-1'
+
+
+def test_two_processes_sharing_the_file_lose_no_records_across_rotations(tmp_path):
+    # Two handlers on one path stand in for the engine and the task worker.
+    path = tmp_path / timing_log.FILE_NAME
+    fmt = logging.Formatter('%(message)s')
+    handlers = []
+    for _ in range(2):
+        h = timing_log._QuietHandler(path, maxBytes=200, backupCount=50, encoding='utf-8', delay=True)
+        h.setFormatter(fmt)
+        handlers.append(h)
+    sent = [f'{{"n":{i:03d},"pad":"xxxxxxxxxxxxxxxxxxxx"}}' for i in range(60)]
+    for i, line in enumerate(sent):
+        handlers[i % 2].emit(logging.makeLogRecord({'msg': line, 'levelno': logging.INFO}))
+    for h in handlers:
+        h.close()
+    backups = sorted((p for p in tmp_path.glob(timing_log.FILE_NAME + '.*') if p.suffix != '.lock'),
+                     key=lambda p: int(p.suffix[1:]), reverse=True)
+    assert len(backups) > 2
+    # Oldest backup first, live file last: one process writing into a file the
+    # other already rotated away puts records out of order, and once that
+    # backup ages out they are deleted.
+    got = [line for p in [*backups, path] for line in p.read_text(encoding='utf-8').splitlines()]
+    assert got == sent
