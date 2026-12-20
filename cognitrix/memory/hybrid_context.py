@@ -278,7 +278,12 @@ class HybridContextManager(BaseContextManager):
         started = time.monotonic()
         notes = await asyncio.gather(_memories(), _cards(), _awareness())
         if wants_memories or wants_awareness:
-            logger.info('Prompt context lookups took %.0f ms', (time.monotonic() - started) * 1000)
+            lookups_ms = (time.monotonic() - started) * 1000
+            logger.info('Prompt context lookups took %.0f ms', lookups_ms)
+            from cognitrix.common import timing_log
+            timing_log.emit(
+                'prompt_lookups', session=session_id, agent=getattr(agent, 'id', None),
+                lookups_ms=round(lookups_ms, 1), memories=wants_memories, awareness=wants_awareness)
         for note in notes:
             if note:
                 system_content += "\n\n" + note

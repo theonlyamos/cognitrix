@@ -1,0 +1,199 @@
+"""Summarise the latency records in ~/.cognitrix/logs/timing.jsonl (cognitrix/common/timing_log.py).
+
+    python scripts/timing_report.py                  # everything, rotated files included
+    python scripts/timing_report.py --since 2d       # last two days (also 12h, 30m)
+    python scripts/timing_report.py --since 2026-12-20T00:00 --file path/to/timing.jsonl
+
+Model calls: p50/p90/count of ttft_ms and stream_ms per provider/model, and the
+prompt-cache hit rate where token counts exist. Computer use: actions per turn,
+looks per action, p50/p90 of action_ms and gap_ms (the model's thinking time
+between actions).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+DEFAULT_FILE = Path.home() / '.cognitrix' / 'logs' / 'timing.jsonl'
+
+
+def parse_since(text: str, now: datetime | None = None) -> datetime:
+    now = now or datetime.now(timezone.utc)
+    match = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*([mhdw])\s*', text or '')
+    if match:
+        unit = {'m': 'minutes', 'h': 'hours', 'd': 'days', 'w': 'weeks'}[match.group(2)]
+        return now - timedelta(**{unit: float(match.group(1))})
+    when = datetime.fromisoformat(text.strip().replace('Z', '+00:00'))
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def log_files(path: Path) -> list[Path]:
+    """The rotated files (timing.jsonl.5 .. .1) oldest first, then the live one."""
+    rotated = []
+    for candidate in path.parent.glob(path.name + '.*'):
+        suffix = candidate.name[len(path.name) + 1:]
+        if suffix.isdigit():
+            rotated.append((int(suffix), candidate))
+    files = [p for _, p in sorted(rotated, reverse=True)]
+    if path.exists():
+        files.append(path)
+    return files
+
+
+def load(paths: Iterable[Path], since: datetime | None = None) -> list[dict[str, Any]]:
+    records = []
+    for path in paths:
+        try:
+            lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(record, dict) or not record.get('kind'):
+                continue
+            if since is not None:
+                try:
+                    if datetime.fromisoformat(str(record.get('ts'))) < since:
+                        continue
+                except ValueError:
+                    continue
+            records.append(record)
+    return records
+
+
+def percentile(values: list[float], q: float) -> float | None:
+    """Linear interpolation between closest ranks (numpy's default)."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    pos = (len(ordered) - 1) * q
+    low = int(pos)
+    high = min(low + 1, len(ordered) - 1)
+    return ordered[low] + (ordered[high] - ordered[low]) * (pos - low)
+
+
+def _nums(records: Iterable[dict[str, Any]], key: str) -> list[float]:
+    return [float(r[key]) for r in records if isinstance(r.get(key), (int, float)) and not isinstance(r.get(key), bool)]
+
+
+def _stats(values: list[float]) -> dict[str, Any]:
+    return {'count': len(values), 'p50': percentile(values, 0.5), 'p90': percentile(values, 0.9)}
+
+
+def summarise(records: list[dict[str, Any]]) -> dict[str, Any]:
+    by_kind: dict[str, list[dict[str, Any]]] = {}
+    for record in records:
+        by_kind.setdefault(str(record['kind']), []).append(record)
+
+    models: dict[str, dict[str, Any]] = {}
+    calls_by_model: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for call in by_kind.get('model_call', []):
+        calls_by_model.setdefault((str(call.get('provider') or '-'), str(call.get('model') or '-')), []).append(call)
+    for (provider, model), calls in sorted(calls_by_model.items()):
+        with_tokens = [c for c in calls if isinstance(c.get('prompt_tokens'), int) and c['prompt_tokens'] > 0]
+        prompt = sum(c['prompt_tokens'] for c in with_tokens)
+        cached = sum(int(c.get('cached_tokens') or 0) for c in with_tokens)
+        models[f'{provider}/{model}'] = {
+            'calls': len(calls),
+            'errors': sum(1 for c in calls if c.get('error')),
+            'ttft_ms': _stats(_nums(calls, 'ttft_ms')),
+            'stream_ms': _stats(_nums(calls, 'stream_ms')),
+            # Share of prompt tokens read from the cache, over calls that reported tokens.
+            'cache_hit_rate': (cached / prompt) if prompt else None,
+            'calls_with_cache_hit': sum(1 for c in with_tokens if int(c.get('cached_tokens') or 0) > 0),
+            'calls_with_tokens': len(with_tokens),
+        }
+
+    actions = by_kind.get('computer_action', [])
+    computer_turns = [t['computer'] for t in by_kind.get('turn', []) if isinstance(t.get('computer'), dict)]
+    turn_actions = [float(c.get('actions') or 0) for c in computer_turns]
+    total_actions = sum(turn_actions)
+    total_looks = sum(float(c.get('looks') or 0) for c in computer_turns)
+    routes: dict[str, dict[str, Any]] = {}
+    for route in sorted({str(a.get('route') or '-') for a in actions}):
+        chosen = [a for a in actions if str(a.get('route') or '-') == route]
+        routes[route] = {'action_ms': _stats(_nums(chosen, 'action_ms')), 'gap_ms': _stats(_nums(chosen, 'gap_ms'))}
+    computer = {
+        'turns': len(computer_turns),
+        'actions_per_turn': _stats(turn_actions),
+        'looks_per_action': (total_looks / total_actions) if total_actions else None,
+        'action_ms': _stats(_nums(actions, 'action_ms')),
+        'gap_ms': _stats(_nums(actions, 'gap_ms')),
+        'routes': routes,
+    }
+
+    return {
+        'records': len(records),
+        'models': models,
+        'computer': computer,
+        'prompt_lookups_ms': _stats(_nums(by_kind.get('prompt_lookups', []), 'lookups_ms')),
+        'turn_s': _stats(_nums(by_kind.get('turn', []), 'turn_s')),
+    }
+
+
+def _fmt(value: Any, digits: int = 0) -> str:
+    if value is None:
+        return '-'
+    return f'{value:.{digits}f}'
+
+
+def _pct(value: float | None) -> str:
+    return '-' if value is None else f'{value * 100:.1f}%'
+
+
+def render(summary: dict[str, Any]) -> str:
+    out = [f"{summary['records']} records", '', 'Model calls']
+    if not summary['models']:
+        out.append('  (none)')
+    else:
+        out.append(f"  {'provider/model':<44} {'calls':>5} {'err':>4}  {'ttft p50':>8} {'p90':>7} {'n':>4}"
+                   f"  {'stream p50':>10} {'p90':>7}  {'cache hit':>9}")
+        for name, row in summary['models'].items():
+            ttft, stream = row['ttft_ms'], row['stream_ms']
+            out.append(
+                f"  {name:<44} {row['calls']:>5} {row['errors']:>4}  {_fmt(ttft['p50']):>8} {_fmt(ttft['p90']):>7}"
+                f" {ttft['count']:>4}  {_fmt(stream['p50']):>10} {_fmt(stream['p90']):>7}  {_pct(row['cache_hit_rate']):>9}")
+    computer = summary['computer']
+    apt, action, gap = computer['actions_per_turn'], computer['action_ms'], computer['gap_ms']
+    out += [
+        '', 'Computer use',
+        f"  turns with actions: {computer['turns']}",
+        f"  actions per turn: p50 {_fmt(apt['p50'], 1)}  p90 {_fmt(apt['p90'], 1)}",
+        f"  looks per action: {_fmt(computer['looks_per_action'], 2)}",
+        f"  action_ms: p50 {_fmt(action['p50'])}  p90 {_fmt(action['p90'])}  n {action['count']}",
+        f"  gap_ms (model thinking): p50 {_fmt(gap['p50'])}  p90 {_fmt(gap['p90'])}  n {gap['count']}",
+    ]
+    for route, row in computer['routes'].items():
+        out.append(f"    {route:<10} action_ms p50 {_fmt(row['action_ms']['p50'])} p90 {_fmt(row['action_ms']['p90'])}"
+                   f"  gap_ms p50 {_fmt(row['gap_ms']['p50'])} p90 {_fmt(row['gap_ms']['p90'])}"
+                   f"  n {row['action_ms']['count']}")
+    lookups, turns = summary['prompt_lookups_ms'], summary['turn_s']
+    out += [
+        '', f"Prompt context lookups: p50 {_fmt(lookups['p50'])} ms  p90 {_fmt(lookups['p90'])} ms  n {lookups['count']}",
+        f"Turns: p50 {_fmt(turns['p50'], 1)} s  p90 {_fmt(turns['p90'], 1)} s  n {turns['count']}",
+    ]
+    return '\n'.join(out)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument('--file', type=Path, default=DEFAULT_FILE, help='the live timing.jsonl (rotated files next to it are read too)')
+    parser.add_argument('--since', help='ISO time (UTC if no offset) or a span back from now: 30m, 12h, 2d, 1w')
+    parser.add_argument('--json', action='store_true', help='print the summary as JSON')
+    args = parser.parse_args(argv)
+    since = parse_since(args.since) if args.since else None
+    summary = summarise(load(log_files(args.file), since))
+    print(json.dumps(summary, indent=2) if args.json else render(summary))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
