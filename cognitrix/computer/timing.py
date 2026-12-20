@@ -160,5 +160,10 @@ def _note(tool: str, params: dict[str, Any] | None, started: float, ended: float
             f'{gap * 1000.0:.1f}' if gap is not None else '-',
             count if count is not None else '-', looks if looks is not None else '-',
             agent, getattr(ctx, 'session_id', None) or '-', f' error={failed}' if failed else '')
+        from cognitrix.common import timing_log
+        timing_log.emit(
+            'computer_action', session=getattr(ctx, 'session_id', None), agent=getattr(ctx, 'agent_id', None),
+            tool=_key(tool), route=computer, action_ms=round((ended - started) * 1000.0, 1),
+            gap_ms=round(gap * 1000.0, 1) if gap is not None else None, n=count, looks=looks, error=failed)
     except Exception:
         logger.debug('Could not time a computer action', exc_info=True)

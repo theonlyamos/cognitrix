@@ -57,6 +57,14 @@ def _computer_timing() -> dict[str, Any]:
     summary = computer_timing.turn_summary()
     return {'computer': summary} if summary else {}
 
+
+def _log_turn(session: Any, agent: Any, duration: float, rounds: int, computer: dict[str, Any]) -> None:
+    from cognitrix.common import timing_log
+
+    timing_log.emit(
+        'turn', session=getattr(session, 'id', None), agent=getattr(agent, 'id', None),
+        turn_s=round(duration, 3), tool_rounds=rounds, computer=computer.get('computer'))
+
 # Max tool-call rounds in a single turn before the loop stops (guards against a
 # model that never stops calling tools). 10 was too low for build-style steps
 # (creating several files is >10 tool calls), which cut steps off mid-work;
@@ -2981,6 +2989,7 @@ class Session(Model):
                             made = await self._files_made(
                                 agent, interface, output, tool_context, turn_folders, inherited_folders,
                                 turn_sandbox, turn_device, turn_wall_start, tool_rounds)
+                            computer = _computer_timing()
                             self.update_history({
                                 'role': 'system',
                                 'type': 'turn_timing',
@@ -2990,8 +2999,9 @@ class Session(Model):
                                 'prompt_tokens': usage.get('prompt_tokens'),
                                 'completion_tokens': usage.get('completion_tokens'),
                                 **({'files': made} if made else {}),
-                                **_computer_timing(),
+                                **computer,
                             })
+                            _log_turn(self, agent, turn_duration, tool_rounds, computer)
 
                         # Display timing for CLI
                         if interface == 'cli':
@@ -3046,6 +3056,7 @@ class Session(Model):
                 made = await self._files_made(
                     agent, interface, output, tool_context, turn_folders, inherited_folders,
                     turn_sandbox, turn_device, turn_wall_start, tool_rounds)
+                computer = _computer_timing()
                 self.update_history({
                     'role': 'system',
                     'type': 'turn_timing',
@@ -3055,8 +3066,9 @@ class Session(Model):
                     'prompt_tokens': usage.get('prompt_tokens'),
                     'completion_tokens': usage.get('completion_tokens'),
                     **({'files': made} if made else {}),
-                    **_computer_timing(),
+                    **computer,
                 })
+                _log_turn(self, agent, turn_duration, tool_rounds, computer)
 
             # Display timing for CLI (only if not already displayed)
             if interface == 'cli' and called_tools:

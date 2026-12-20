@@ -36,6 +36,12 @@ from cognitrix import tailscale as _tailscale  # noqa: E402
 _TAILSCALE_DIR = Path(tempfile.mkdtemp(prefix='cognitrix-tailscale-'))
 _tailscale.folder = lambda: _TAILSCALE_DIR
 
+# Latency records (common/timing_log.py) too.
+from cognitrix.common import timing_log as _timing_log  # noqa: E402
+
+_TIMING_DIR = Path(tempfile.mkdtemp(prefix='cognitrix-timing-'))
+_timing_log.folder = lambda: _TIMING_DIR
+
 # Providers' saved model lists too (providers/live_models.py).
 from cognitrix.providers import live_models as _live_models  # noqa: E402
 

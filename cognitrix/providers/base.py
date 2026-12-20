@@ -249,7 +249,7 @@ class StreamTimer:
     def _ms(self, at: float | None) -> int | None:
         return None if at is None else int(round((at - self.started) * 1000))
 
-    def finish(self, error: bool = False) -> dict[str, Any]:
+    def finish(self, error: bool = False, usage: dict | None = None) -> dict[str, Any]:
         """The timing fields; logged once, the first time this is called."""
         if self.done is not None:
             return self.done
@@ -268,11 +268,22 @@ class StreamTimer:
             self.provider, self.model, fields['open_ms'], fields['first_event_ms'], fields['ttft_ms'],
             fields['stream_ms'], self.service_tier or '-', ' error=1' if error else '',
         )
+        try:
+            from cognitrix.common import timing_log
+
+            counts = usage if isinstance(usage, dict) else {}
+            timing_log.emit('model_call', **{
+                'provider': self.provider, 'model': self.model, **fields,
+                'service_tier': self.service_tier, 'error': bool(error),
+                **{k: counts.get(k) for k in ('prompt_tokens', 'cached_tokens', 'cache_write_tokens')},
+            })
+        except Exception:
+            pass
         return fields
 
     def record(self, response: Any, usage: dict | None) -> None:
         """Finish, put the fields on ``response`` and record ``usage`` with them."""
-        fields = self.finish()
+        fields = self.finish(usage=usage)
         try:
             response.timing = dict(fields)
         except Exception:
