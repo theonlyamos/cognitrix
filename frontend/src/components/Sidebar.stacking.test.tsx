@@ -1,7 +1,7 @@
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import Sidebar from '@/components/Sidebar';
 import { ThemeProvider } from '@/context/ThemeContext';
 
@@ -16,6 +16,10 @@ vi.mock('@/context/AppContext', () => ({
 }));
 
 describe('Sidebar stacking', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
   // A transform on the wide-screen sidebar makes it a stacking context, and
   // page content (the chat transcript) then covers the collapsed rail's chat
   // flyout and takes its clicks. The drawer transform is for phones only.
@@ -47,5 +51,85 @@ describe('Sidebar stacking', () => {
     await userEvent.click(within(nav).getByRole('button', { name: 'More' }));
     expect(within(scroller).getByRole('link', { name: /Payments/ })).toBeInTheDocument();
     expect(scroller).not.toContainElement(screen.getByText('Test User'));
+  });
+
+  it('shows Home, Agents, and Projects directly and tucks Library, Tasks, and Arena behind More', async () => {
+    render(
+      <MemoryRouter initialEntries={['/home']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <ThemeProvider><Sidebar /></ThemeProvider>
+      </MemoryRouter>,
+    );
+    const nav = screen.getByRole('navigation', { name: 'Main' });
+
+    expect(within(nav).getByRole('link', { name: 'Home' })).toBeInTheDocument();
+    expect(within(nav).getByRole('link', { name: 'Agents' })).toBeInTheDocument();
+    expect(within(nav).getByRole('link', { name: 'Projects' })).toBeInTheDocument();
+    expect(within(nav).queryByRole('link', { name: 'Library' })).not.toBeInTheDocument();
+    expect(within(nav).queryByRole('link', { name: 'Tasks' })).not.toBeInTheDocument();
+    expect(within(nav).queryByRole('link', { name: /^Arena/ })).not.toBeInTheDocument();
+
+    const moreToggle = within(nav).getByRole('button', { name: 'More' });
+    expect(moreToggle).toHaveAttribute('aria-expanded', 'false');
+
+    await userEvent.click(moreToggle);
+
+    expect(moreToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(within(nav).getByRole('link', { name: 'Library' })).toBeInTheDocument();
+    expect(within(nav).getByRole('link', { name: 'Tasks' })).toBeInTheDocument();
+    expect(within(nav).getByRole('link', { name: /^Arena/ })).toBeInTheDocument();
+    const hrefs = within(nav).getAllByRole('link').map((el) => el.getAttribute('href'));
+    expect(hrefs).toEqual([
+      '/dashboard', '/agents', '/projects',
+      '/apps', '/tasks', '/arena', '/board', '/swarms', '/meetings', '/payments',
+    ]);
+  });
+
+  it.each([
+    ['/tasks', 'Tasks'],
+    ['/apps', 'Library'],
+    ['/artifacts', 'Library'],
+    ['/knowledge', 'Library'],
+  ])('auto-opens More and marks the active link when navigating directly to %s', (route, expectedLabel) => {
+    render(
+      <MemoryRouter initialEntries={[route]} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <ThemeProvider><Sidebar /></ThemeProvider>
+      </MemoryRouter>,
+    );
+    const nav = screen.getByRole('navigation', { name: 'Main' });
+    expect(within(nav).getByRole('button', { name: 'More' })).toHaveAttribute('aria-expanded', 'true');
+    expect(within(nav).getByRole('link', { name: expectedLabel })).toHaveAttribute('aria-current', 'page');
+  });
+
+  it('keeps New chat and Search accessible on one expanded row and stacked when collapsed', async () => {
+    const onOpenSearch = vi.fn();
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/home']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <ThemeProvider><Sidebar onOpenSearch={onOpenSearch} /></ThemeProvider>
+      </MemoryRouter>,
+    );
+
+    const newChat = screen.getByRole('button', { name: 'New chat' });
+    const search = screen.getByRole('button', { name: 'Search' });
+    expect(newChat).toHaveClass('flex-1', 'min-h-11');
+    expect(search).toHaveClass('min-h-11', 'w-11', 'md:h-10', 'md:w-10');
+    expect(search).toHaveAttribute('title', 'Search (Ctrl K)');
+    expect(newChat.parentElement).toBe(search.parentElement);
+    expect(newChat.parentElement).toHaveClass('flex-row', 'gap-1.5');
+
+    await userEvent.click(search);
+    expect(onOpenSearch).toHaveBeenCalledOnce();
+    unmount();
+
+    localStorage.setItem('sidebar.collapsed', '1');
+    render(
+      <MemoryRouter initialEntries={['/home']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <ThemeProvider><Sidebar onOpenSearch={onOpenSearch} /></ThemeProvider>
+      </MemoryRouter>,
+    );
+
+    const collapsedNewChat = screen.getByRole('button', { name: 'New chat' });
+    const collapsedSearch = screen.getByRole('button', { name: 'Search' });
+    expect(collapsedNewChat.parentElement).toHaveClass('md:flex-col', 'md:items-center', 'md:px-0');
+    expect(collapsedSearch).toHaveAttribute('title', 'Search (Ctrl K)');
   });
 });
