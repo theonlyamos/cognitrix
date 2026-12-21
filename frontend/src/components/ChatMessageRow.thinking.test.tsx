@@ -84,15 +84,63 @@ describe('finished thinking', () => {
     expect(screen.getByRole('button', { name: /Thought for 1s/ })).toBeTruthy();
   });
 
-  it('still shows the thinking of a step that went straight to its tools', () => {
-    render(
+  it('still shows the thinking of a step that went straight to its tools, without a message timestamp below it', () => {
+    const { container } = render(
       <ChatMessageRow
-        message={{ id: 'a4', role: 'assistant', content: '', thinking: 'Search first', thinkingMs: 3000 }}
+        message={{
+          id: 'a4',
+          role: 'assistant',
+          content: '',
+          thinking: 'Search first',
+          thinkingMs: 3000,
+          timestamp: '2026-12-21T18:11:00.000Z',
+          durationMs: 3000,
+        }}
         isLast={false}
         streaming={false}
       />,
     );
     expect(screen.getByRole('button', { name: /Thought for 3s/ })).toBeTruthy();
+    expect(container.querySelector('time')).toBeNull();
+    expect(screen.queryByText(/took/)).toBeNull();
+  });
+
+  it('hides the message timestamp below a live thought before any reply words arrive', () => {
+    const { container } = render(
+      <ChatMessageRow
+        message={{
+          id: 'a8',
+          role: 'assistant',
+          content: '<think>Weigh the options',
+          timestamp: '2026-12-21T18:11:00.000Z',
+        }}
+        isLast
+        streaming
+      />,
+    );
+    expect(screen.getByRole('button', { name: /Thinking…/ })).toBeTruthy();
+    expect(container.querySelector('time')).toBeNull();
+  });
+
+  it('keeps the message timestamp when a reply has both thinking and words', () => {
+    const { container } = render(
+      <ChatMessageRow
+        message={{
+          id: 'a9',
+          role: 'assistant',
+          content: 'Done.',
+          thinking: 'Check the logs',
+          thinkingMs: 3000,
+          timestamp: '2026-12-21T18:11:00.000Z',
+          durationMs: 4000,
+        }}
+        isLast
+        streaming={false}
+      />,
+    );
+    expect(screen.getByRole('button', { name: /Thought for 3s/ })).toBeTruthy();
+    expect(container.querySelector('time')).toBeTruthy();
+    expect(screen.getByText('took 4.0s')).toBeTruthy();
   });
 });
 
