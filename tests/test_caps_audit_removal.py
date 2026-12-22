@@ -71,6 +71,92 @@ async def test_default_cap_stops_a_member_but_not_the_admin(setup):
     assert await caps.blocked_message(bob)
 
 
+async def test_blocked_message_calls_effective_once_per_cache_miss_and_honours_cache_and_forget(setup, monkeypatch):
+    bob = str(setup.bob.id)
+    assert caps.CACHE_SECONDS == 60.0
+    await caps.save(bob, mode='custom', monthly_tokens=1_000)
+    _spend(bob, 100, 0)
+    await usage.flush()
+    caps.forget()
+
+    now = [1000.0]
+    monkeypatch.setattr(caps.time, 'monotonic', lambda: now[0])
+
+    effective_calls = 0
+    month_used_calls = 0
+    orig_effective = caps.effective
+    orig_month_used = caps.month_used
+
+    async def counted_effective(user_id, *, is_admin=None):
+        nonlocal effective_calls
+        effective_calls += 1
+        return await orig_effective(user_id, is_admin=is_admin)
+
+    async def counted_month_used(user_id):
+        nonlocal month_used_calls
+        month_used_calls += 1
+        return await orig_month_used(user_id)
+
+    monkeypatch.setattr(caps, 'effective', counted_effective)
+    monkeypatch.setattr(caps, 'month_used', counted_month_used)
+
+    # First miss checks effective() once and month_used() once.
+    assert await caps.blocked_message(bob) is None
+    assert (effective_calls, month_used_calls) == (1, 1)
+
+    # Cached for 60s (past the old 15s TTL).
+    now[0] += 30.0
+    assert await caps.blocked_message(bob) is None
+    assert (effective_calls, month_used_calls) == (1, 1)
+
+    # After 60s, the cache expires and effective() runs once more.
+    now[0] += 31.0
+    assert await caps.blocked_message(bob) is None
+    assert (effective_calls, month_used_calls) == (2, 2)
+
+    # Spend past the cap; forget(bob) forces a fresh lookup (still 1 effective() call) and caches the block.
+    _spend(bob, 1_500, 0)
+    await usage.flush()
+    caps.forget(bob)
+    msg = await caps.blocked_message(bob)
+    assert msg and 'spending limit' in msg
+    assert (effective_calls, month_used_calls) == (3, 3)
+
+    # Cached blocked answer does not hit effective() again.
+    now[0] += 10.0
+    assert await caps.blocked_message(bob) == msg
+    assert (effective_calls, month_used_calls) == (3, 3)
+
+    # Raising the cap via save() calls forget() so the new allowance applies immediately.
+    await caps.save(bob, mode='custom', monthly_tokens=10_000)
+    assert await caps.blocked_message(bob) is None
+    assert (effective_calls, month_used_calls) == (4, 4)
+
+
+async def test_effective_skips_admin_lookup_when_no_default_cap(setup, monkeypatch):
+    bob = str(setup.bob.id)
+    admin_checks = 0
+    orig_is_admin = caps._is_admin
+
+    async def counted_is_admin(user_id):
+        nonlocal admin_checks
+        admin_checks += 1
+        return await orig_is_admin(user_id)
+
+    monkeypatch.setattr(caps, '_is_admin', counted_is_admin)
+
+    # No default cap set: _is_admin is skipped entirely.
+    cap = await caps.effective(bob)
+    assert cap == {'source': 'none', 'mode': 'default', 'monthly_cost': 0.0, 'monthly_tokens': 0}
+    assert admin_checks == 0
+
+    # Once a default cap exists, _is_admin runs to exempt admins and cap members.
+    await caps.save(caps.DEFAULT_KEY, mode='custom', monthly_cost=5.0)
+    cap = await caps.effective(bob)
+    assert cap == {'source': 'default', 'mode': 'default', 'monthly_cost': 5.0, 'monthly_tokens': 0}
+    assert admin_checks == 1
+
+
 async def test_a_capped_person_gets_a_message_instead_of_a_model_call(setup, monkeypatch):
     from cognitrix.providers.base import LLM, LLMManager
 
