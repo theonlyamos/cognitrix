@@ -39,19 +39,30 @@ class VideoUnavailable(Exception):
     """This machine can't record its screen (no ffmpeg, no screen, no encoder)."""
 
 
-def screen_input(platform: str | None = None, env: dict[str, str] | None = None) -> list[str]:
+def screen_input(platform: str | None = None, env: dict[str, str] | None = None,
+                 fps: float = FPS) -> list[str]:
     """ffmpeg's input arguments for this machine's whole screen. Raises
     VideoUnavailable where there is none to grab."""
     platform = platform or sys.platform
     env = os.environ if env is None else env
+    rate = str(fps)
     if platform == 'win32':
-        return ['-f', 'gdigrab', '-framerate', str(FPS), '-draw_mouse', '1', '-i', 'desktop']
+        return ['-f', 'gdigrab', '-framerate', rate, '-draw_mouse', '1', '-i', 'desktop']
     if platform.startswith('linux'):
         display = env.get('DISPLAY')
         if not display:
             raise VideoUnavailable('no X display to record')
-        return ['-f', 'x11grab', '-framerate', str(FPS), '-draw_mouse', '1', '-i', display]
+        return ['-f', 'x11grab', '-framerate', rate, '-draw_mouse', '1', '-i', display]
     raise VideoUnavailable(f'screen recording is not supported on {platform}')
+
+
+def live_frame_args(fps: float = FPS, max_width: int = MAX_WIDTH,
+                    platform: str | None = None, env: dict[str, str] | None = None) -> list[str]:
+    """ffmpeg arguments to stream scaled MJPEG frames to stdout for local change detection."""
+    source = screen_input(platform=platform, env=env, fps=fps)
+    scale = f"scale='trunc(min({int(max_width)},iw)/2)*2':-2"
+    return ['-hide_banner', '-loglevel', 'error', *source, '-vf', scale,
+            '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '5', 'pipe:1']
 
 
 def encoder_args(encoders: str, max_seconds: float, max_bytes: int = MAX_BYTES) -> tuple[list[str], str, str]:

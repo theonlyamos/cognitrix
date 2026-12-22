@@ -375,6 +375,45 @@ def _registry() -> list[Setting]:
     add(Setting('COGNITRIX_CSP', 'advanced', g, 'Content security policy',
                 'Leave empty for the built-in policy. Type off to send none.'))
 
+    g = 'Speed and computer use'
+    add(Setting('COGNITRIX_MODEL_SPEED', 'advanced', g, 'Default model speed',
+                'Default speed tier for providers that support priority or fast routing. Agents and individual '
+                'chats can override it.',
+                kind='select', default='standard',
+                options=(('standard', 'Standard'), ('fast', 'Fast'), ('ultrafast', 'Ultrafast'))))
+    add(Setting('COGNITRIX_ACTION_PACING', 'advanced', g, 'Computer action pacing',
+                'Tunes settle waits and action batch size during computer use. Deliberate waits longer; '
+                'Fast acts in tighter loops.',
+                kind='select', default='balanced',
+                options=(('deliberate', 'Deliberate'), ('balanced', 'Balanced'), ('fast', 'Fast'))))
+    add(Setting('COGNITRIX_FAST_HANDS', 'advanced', g, 'Use a fast small model for computer actions',
+                'Let a fast small vision model run tight screenshot-to-action steps while the main model plans '
+                'and handles escalations.',
+                kind=ON_OFF, default='true'))
+    add(Setting('COGNITRIX_FAST_HANDS_MODEL', 'advanced', g, 'Fast hands model override',
+                'Written as provider:model. Leave empty to pick a fast model from your configured providers.',
+                default='', placeholder='anthropic:claude-haiku-5-5'))
+    add(Setting('COGNITRIX_OPENAI_RESPONSES_WS', 'advanced', g, 'Use OpenAI Responses WebSocket mode',
+                'Keep a persistent WebSocket open with previous_response_id on OpenAI API-key tool loops.',
+                kind=ON_OFF, default='true'))
+    add(Setting('COGNITRIX_PREDICTED_OUTPUTS', 'advanced', g, 'Use Predicted Outputs for file & artifact rewrites',
+                'Pass prior file or artifact contents as a prediction on supported Chat Completions models.',
+                kind=ON_OFF, default='true'))
+    add(Setting('COGNITRIX_TEMPLATED_REPLIES', 'advanced', g, 'Skip extra model round for simple confirmations',
+                'Return deterministic confirmations directly for simple tool actions instead of running '
+                'another model round.',
+                kind=ON_OFF, default='true'))
+    add(Setting('COGNITRIX_SPECULATIVE_LOOKUPS', 'advanced', g, 'Start read-only memory lookups speculatively',
+                'Begin read-only memory and knowledge searches early and discard results if unused.',
+                kind=ON_OFF, default='true'))
+    add(Setting('COGNITRIX_SAFETY_COUNTDOWN_S', 'advanced', g, 'Overlay countdown before send/delete (seconds)',
+                'Pause briefly with a cancelable overlay countdown before irreversible computer actions. '
+                'Set 0 to disable.',
+                kind='number', default='3', placeholder='3'))
+    add(Setting('COGNITRIX_SCREEN_STREAM_FPS', 'advanced', g, 'Local screen stream rate (FPS)',
+                'Target frames per second for local change detection and screen streaming during computer use.',
+                kind='number', default='5', placeholder='5'))
+
     g = 'Main assistant'
     add(Setting('COGNITRIX_COORDINATOR_STYLE', 'advanced', g, 'How the main assistant hands work over',
                 'It looks things up itself and hands the doing to helpers. Balanced reminds it after a few '

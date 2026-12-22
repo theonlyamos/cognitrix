@@ -111,11 +111,43 @@ def snapshot_from_dict(d: dict) -> Snapshot:
 
 
 def result_to_dict(r: ActionResult) -> dict:
-    return {'status': r.status, 'message': r.message, 'focus_changed': r.focus_changed}
+    out: dict[str, Any] = {'status': r.status, 'message': r.message, 'focus_changed': r.focus_changed}
+    if r.diff_text:
+        out['diff_text'] = r.diff_text
+    if r.image_b64 is not None:
+        out['image_b64'] = r.image_b64
+        out['image_mime'] = r.image_mime or 'image/jpeg'
+    elif r.image_mime and r.image_mime != 'image/jpeg':
+        out['image_mime'] = r.image_mime
+    if r.settled_ms is not None:
+        out['settled_ms'] = r.settled_ms
+    if r.snapshot_id is not None:
+        out['snapshot_id'] = r.snapshot_id
+    if r.elements_after is not None:
+        out['elements_after'] = [element_to_dict(e) for e in r.elements_after]
+    return out
 
 
 def result_from_dict(d: dict) -> ActionResult:
-    return ActionResult(d['status'], d['message'], bool(d.get('focus_changed')))
+    raw_elements = d.get('elements_after')
+    elements_after = (
+        [element_from_dict(e) for e in raw_elements]
+        if isinstance(raw_elements, list)
+        else None
+    )
+    settled_raw = d.get('settled_ms')
+    settled_ms = float(settled_raw) if settled_raw is not None else None
+    return ActionResult(
+        d['status'],
+        d['message'],
+        bool(d.get('focus_changed')),
+        diff_text=str(d.get('diff_text') or ''),
+        image_b64=d.get('image_b64') if isinstance(d.get('image_b64'), str) else None,
+        image_mime=str(d.get('image_mime') or 'image/jpeg'),
+        settled_ms=settled_ms,
+        snapshot_id=str(d['snapshot_id']) if d.get('snapshot_id') is not None else None,
+        elements_after=elements_after,
+    )
 
 
 def event_to_dict(e: ActionEvent) -> dict:

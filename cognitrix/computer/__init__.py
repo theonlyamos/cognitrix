@@ -16,8 +16,10 @@ Only Windows has a backend today; elsewhere ``get_driver()`` raises
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextvars
 import hashlib
+import io
 import itertools
 import logging
 import sys
@@ -28,6 +30,13 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from cognitrix.computer._app_setting import app_setting
+from cognitrix.computer.diff import ElementDiff, diff_elements, format_diff
+from cognitrix.computer.pacing import (
+    PacingProfile,
+    current_pacing,
+    normalize_pacing,
+    turn_action_pacing,
+)
 
 logger = logging.getLogger('cognitrix.computer')
 
@@ -122,11 +131,19 @@ class ActionResult:
     status: str
     message: str
     focus_changed: bool = False
+    diff_text: str = ''
+    image_b64: str | None = None
+    image_mime: str = 'image/jpeg'
+    settled_ms: float | None = None
+    snapshot_id: str | None = None
+    elements_after: list[Element] | None = None
 
     def text(self) -> str:
         out = f'{self.status}: {self.message}'
         if self.focus_changed:
             out += ' Note: the foreground window changed during this action.'
+        if self.diff_text:
+            out += '\n' + self.diff_text
         return out
 
 
@@ -579,13 +596,25 @@ class Driver:
             return self._locks.setdefault(int(window_id), threading.Lock())
 
     def _act(self, window_id: int, action: str, body: Callable[[WindowInfo], ActionResult],
-             point: tuple[int, int] | None = None) -> ActionResult:
+             point: tuple[int, int] | None = None, *, observe: bool = False,
+             viewer: Any = None, pacing: Any = None) -> ActionResult:
         lock = self._lock(window_id)
         if not lock.acquire(timeout=self.lock_timeout_s):
             raise Busy('Another action is using this window right now. Try again in a moment.')
         try:
             self._check_stopped()
             win = self._window(window_id)
+            before_elements: list[Element] = []
+            focused_before: Element | None = None
+            if observe:
+                snap_before = self._snapshots.get(win.id)
+                before_elements = (
+                    list(snap_before.elements) if snap_before is not None else self.backend.elements(win.id)
+                )
+                try:
+                    focused_before = self.backend.focused_element(win.id)
+                except Exception:
+                    focused_before = None
             if not action.startswith(('element', 'screen:click')) or point:
                 self._announce(win, action, point)
             fg_before = self.backend.foreground()
@@ -605,23 +634,126 @@ class Driver:
                 back = self.backend.give_back_focus(fg_before)
                 result.message += (' The app took focus; it was handed back to your previous window.'
                                     if back else ' The app took focus and it could not be handed back.')
+            if observe and result.status != NEEDS_SCREEN and not self._held_by:
+                result = self._observe_window(
+                    win, before_elements, focused_before, result, viewer=viewer, pacing=pacing
+                )
             logger.info('computer-use %s on %s: %s (focus_changed=%s)',
                         action, win.app, result.status, result.focus_changed)
             return result
         finally:
             lock.release()
 
-    def _settled_fingerprint(self, window_id: int, before: str) -> str:
-        """Poll briefly for the window to change."""
-        win = self.backend.window(window_id)
-        # Web pages can take a few seconds to load after a click.
-        polls = 12 if win is not None and win.kind == 'chromium' else 4
-        after, deadline = before, time.monotonic() + polls * self.settle_s
-        while True:
-            time.sleep(self.settle_s)
+    def _observe_window(
+        self,
+        win: WindowInfo,
+        before_elements: list[Element],
+        focused_before: Element | None,
+        result: ActionResult,
+        *,
+        viewer: Any = None,
+        pacing: Any = None,
+    ) -> ActionResult:
+        """Compute before/after accessibility diff, refresh latest snapshot, and
+        capture a compact JPEG screenshot after an action has settled."""
+        if self._held_by:
+            return result
+        fresh_win = self.backend.window(win.id)
+        if fresh_win is None:
+            self._snapshots.pop(win.id, None)
+            result.elements_after = []
+            result.diff_text = 'Window closed.'
+            return result
+        elements_after = self.backend.elements(win.id)
+        try:
+            focused_after = self.backend.focused_element(win.id)
+        except Exception:
+            focused_after = None
+        diff = diff_elements(
+            before_elements,
+            elements_after,
+            focused_before=focused_before,
+            focused_after=focused_after,
+        )
+        result.elements_after = elements_after
+        result.diff_text = format_diff(diff)
+
+        profile = current_pacing(pacing)
+        max_dim = max(1, int(profile.observe_max_dim))
+        try:
+            image, origin, _cap_note = self.backend.capture(win.id)
+        except Exception:
+            logger.debug('computer-use observe capture failed', exc_info=True)
+            image, origin = None, fresh_win.rect[:2]
+        size = image.size if image is not None else (
+            max(0, fresh_win.rect[2] - fresh_win.rect[0]),
+            max(0, fresh_win.rect[3] - fresh_win.rect[1]),
+        )
+        scale = max(size[0] / max_dim, size[1] / max_dim, 1.0) if (size[0] > 0 and size[1] > 0) else 1.0
+        snap = Snapshot(f's{next(_snapshot_ids)}', win.id, elements_after, origin, size, scale)
+        self._snapshots[win.id] = snap
+        if viewer is not None:
+            self._seen[(viewer, win.id)] = snap.id
+        result.snapshot_id = snap.id
+        if image is not None:
+            obs_img = (
+                image.resize((max(1, round(size[0] / scale)), max(1, round(size[1] / scale))))
+                if scale > 1.0
+                else image
+            )
+            buf = io.BytesIO()
+            obs_img.convert('RGB').save(buf, format='JPEG', quality=75)
+            result.image_b64 = base64.b64encode(buf.getvalue()).decode()
+            result.image_mime = 'image/jpeg'
+        return result
+
+    def _wait_settle(self, window_id: int, before: str, *, pacing: Any = None) -> tuple[str, float]:
+        """Poll window fingerprint until it changes and stays stable, bounded by timeout.
+
+        Returns ``(after_fingerprint, elapsed_ms)``. When ``self.settle_s == 0``
+        and no explicit ``pacing`` override was supplied (test fixtures), checks
+        immediately without sleeping.
+        """
+        started = time.monotonic()
+        if pacing is None and self.settle_s == 0:
             after = self.backend.fingerprint(window_id)
-            if after != before or time.monotonic() >= deadline:
-                return after
+            return after, round((time.monotonic() - started) * 1000.0, 1)
+
+        profile = current_pacing(pacing)
+        poll_s = max(0.0, profile.settle_poll_ms / 1000.0)
+        stable_s = max(0.0, profile.settle_stable_ms / 1000.0)
+        timeout_s = max(0.0, profile.settle_timeout_ms / 1000.0)
+        deadline = started + timeout_s
+        last = before
+        changed = False
+        changed_at = started
+
+        while True:
+            now_fp = self.backend.fingerprint(window_id)
+            now = time.monotonic()
+            if now_fp != last:
+                last = now_fp
+                if now_fp != before:
+                    changed = True
+                changed_at = now
+            if changed and (now - changed_at) >= stable_s:
+                return last, round((now - started) * 1000.0, 1)
+            if now >= deadline:
+                return last, round((now - started) * 1000.0, 1)
+            remaining = deadline - now
+            if changed:
+                until_stable = max(0.0, (changed_at + stable_s) - now)
+                wait = min(poll_s, remaining, until_stable) if poll_s > 0 else min(remaining, until_stable)
+            else:
+                wait = min(poll_s, remaining) if poll_s > 0 else remaining
+            if wait <= 0:
+                return last, round((time.monotonic() - started) * 1000.0, 1)
+            time.sleep(wait)
+
+    def _settled_fingerprint(self, window_id: int, before: str, *, pacing: Any = None) -> str:
+        """Poll briefly for the window to change and settle."""
+        after, _ = self._wait_settle(window_id, before, pacing=pacing)
+        return after
 
     def _with_screen(self, win: WindowInfo, send: Callable[[Callable[[], bool]], bool]) -> ActionResult | None:
         """Bring one window to the front, run `send` with real input, then put
@@ -665,14 +797,18 @@ class Driver:
     # -- actions ----------------------------------------------------------
     def act_on_element(self, window_id: int, index: int, action: str = 'click',
                        snapshot_id: str | None = None, viewer: Any = None,
-                       use_screen: bool = False) -> ActionResult:
-        result = self._act_on_element(window_id, index, action, snapshot_id, viewer, use_screen)
+                       use_screen: bool = False, observe: bool = False,
+                       pacing: Any = None) -> ActionResult:
+        result = self._act_on_element(window_id, index, action, snapshot_id, viewer, use_screen,
+                                      observe=observe, pacing=pacing)
         if self.sandbox and not use_screen and result.status == NEEDS_SCREEN and action == 'click':
-            return self._act_on_element(window_id, index, action, snapshot_id, viewer, True)
+            return self._act_on_element(window_id, index, action, snapshot_id, viewer, True,
+                                        observe=observe, pacing=pacing)
         return result
 
     def _act_on_element(self, window_id: int, index: int, action: str, snapshot_id: str | None,
-                        viewer: Any, use_screen: bool) -> ActionResult:
+                        viewer: Any, use_screen: bool, *, observe: bool = False,
+                        pacing: Any = None) -> ActionResult:
         def body(win: WindowInfo) -> ActionResult:
             snap, element = self._element(win.id, index, snapshot_id, viewer)
             if element.rect[2] > element.rect[0]:
@@ -693,9 +829,12 @@ class Driver:
                 if stopped:
                     return stopped
                 what = f'clicked {element.role} {element.name!r} with the screen'
-                if self._settled_fingerprint(win.id, before_fp) != before_fp:
-                    return ActionResult(CONFIRMED, f'{what}; the window changed.' + SCREEN_USED)
-                return ActionResult(UNVERIFIED, f'{what}, but nothing visible changed.' + SCREEN_USED)
+                after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
+                if after_fp != before_fp:
+                    return ActionResult(CONFIRMED, f'{what}; the window changed.' + SCREEN_USED,
+                                        settled_ms=settled_ms)
+                return ActionResult(UNVERIFIED, f'{what}, but nothing visible changed.' + SCREEN_USED,
+                                    settled_ms=settled_ms)
             chosen = _pick_action(element, action)
             if win.kind == 'chromium' and action == 'click' and element.rect[2] > element.rect[0]:
                 # Chromium pulls its window to the front on accessibility
@@ -713,19 +852,23 @@ class Driver:
                 self.backend.post_click(win.id, cx + dx, cy + dy, 'left', False)
             else:
                 self.backend.perform(element, chosen)
-            after_fp = self._settled_fingerprint(win.id, before_fp)
+            after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
             after = self.backend.element_state(element)
             what = f'{chosen} on {element.role} {element.name!r}'
             if after is not None and _visible(after.state) != _visible(element.state):
-                return ActionResult(CONFIRMED, f'{what}; it is now ' + _state_text(after.state) + '.')
+                return ActionResult(CONFIRMED, f'{what}; it is now ' + _state_text(after.state) + '.',
+                                    settled_ms=settled_ms)
             if after_fp != before_fp:
-                return ActionResult(CONFIRMED, f'{what}; the window changed. Look again to see it.')
+                return ActionResult(CONFIRMED, f'{what}; the window changed. Look again to see it.',
+                                    settled_ms=settled_ms)
             return ActionResult(UNVERIFIED, f'{what} was sent but nothing visible changed. '
-                                'Look at the window to check.')
-        return self._act(window_id, f'{"screen" if use_screen else "element"}:{action}', body)
+                                'Look at the window to check.', settled_ms=settled_ms)
+        return self._act(window_id, f'{"screen" if use_screen else "element"}:{action}', body,
+                         observe=observe, viewer=viewer, pacing=pacing)
 
     def set_text(self, window_id: int, text: str, index: int | None = None,
-                 snapshot_id: str | None = None, viewer: Any = None) -> ActionResult:
+                 snapshot_id: str | None = None, viewer: Any = None,
+                 observe: bool = False, pacing: Any = None) -> ActionResult:
         def body(win: WindowInfo) -> ActionResult:
             if index is None:
                 element = self.backend.focused_element(win.id)
@@ -735,31 +878,38 @@ class Driver:
                 _, element = self._element(win.id, index, snapshot_id, viewer)
             if self.sandbox and element.rect[2] > element.rect[0] and (
                     'set_value' not in element.actions or win.kind == 'chromium'):
-                return self._fill_on_screen(win, element, text, index is None)
+                return self._fill_on_screen(win, element, text, index is None, pacing=pacing)
             if 'set_value' not in element.actions:
                 return ActionResult(FAILED, f'{element.role} {element.name!r} does not accept text directly; '
                                     'use type_in_window instead.')
+            before_fp = self.backend.fingerprint(win.id)
             self.backend.perform(element, 'set_value', text)
-            time.sleep(self.settle_s)
+            _, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
             after = self.backend.element_state(element)
             if after is not None and (after.value or '') == text:
-                return ActionResult(CONFIRMED, f'{element.role} {element.name!r} now holds the text.')
+                return ActionResult(CONFIRMED, f'{element.role} {element.name!r} now holds the text.',
+                                    settled_ms=settled_ms)
             if after is None:
                 # Some fields (e.g. a rename box) disappear once the value is committed.
-                return ActionResult(UNVERIFIED, 'The field closed after the change; look at the window to check.')
+                return ActionResult(UNVERIFIED, 'The field closed after the change; look at the window to check.',
+                                    settled_ms=settled_ms)
             if self.sandbox and element.rect[2] > element.rect[0]:
-                return self._fill_on_screen(win, element, text, index is None)
+                return self._fill_on_screen(win, element, text, index is None, pacing=pacing)
             if win.kind == 'chromium':
                 return ActionResult(NEEDS_SCREEN, 'This app did not accept the text in the background. Use '
-                                    'type_in_window on the field instead.' + SCREEN_RETRY)
-            return ActionResult(FAILED, f'The field reads {(after.value or "")[:80]!r}, not the new text.')
-        return self._act(window_id, 'set_text', body)
+                                    'type_in_window on the field instead.' + SCREEN_RETRY,
+                                    settled_ms=settled_ms)
+            return ActionResult(FAILED, f'The field reads {(after.value or "")[:80]!r}, not the new text.',
+                                settled_ms=settled_ms)
+        return self._act(window_id, 'set_text', body, observe=observe, viewer=viewer, pacing=pacing)
 
-    def _fill_on_screen(self, win: WindowInfo, element: Element, text: str, live: bool) -> ActionResult:
+    def _fill_on_screen(self, win: WindowInfo, element: Element, text: str, live: bool,
+                        *, pacing: Any = None) -> ActionResult:
         """Sandbox only: click the field, select all, type the text with real input.
         `live` means the element was just read, so its position is current."""
         dx, dy = (0, 0) if live else self._moved(win, self._snapshots[win.id])
         cx, cy = _center(element.rect)
+        before_fp = self.backend.fingerprint(win.id)
 
         def send(ok: Callable[[], bool]) -> bool:
             if not self.backend.send_click(cx + dx, cy + dy, 'left', False, ok):
@@ -770,27 +920,32 @@ class Driver:
         stopped = self._with_screen(win, send)
         if stopped:
             return stopped
-        time.sleep(self.settle_s)
+        _, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
         after = self.backend.element_state(element)
         if after is not None and after.value is not None:
             if (after.value or '') == text or (text.strip() and text.strip() in after.value):
-                return ActionResult(CONFIRMED, f'{element.role} {element.name!r} now holds the text.')
+                return ActionResult(CONFIRMED, f'{element.role} {element.name!r} now holds the text.',
+                                    settled_ms=settled_ms)
             if after.value:
                 return ActionResult(FAILED, f'Typed the text, but {element.role} {element.name!r} reads '
-                                    f'{after.value[:80]!r}. Look at the window and try again.')
+                                    f'{after.value[:80]!r}. Look at the window and try again.',
+                                    settled_ms=settled_ms)
         return ActionResult(UNVERIFIED, 'Typed the text into the field; it could not be read back. Look at the '
-                            'window to check.')
+                            'window to check.', settled_ms=settled_ms)
 
     def click_point(self, window_id: int, x: float, y: float, button: str = 'left',
-                    double: bool = False, viewer: Any = None, use_screen: bool = False) -> ActionResult:
+                    double: bool = False, viewer: Any = None, use_screen: bool = False,
+                    observe: bool = False, pacing: Any = None) -> ActionResult:
         """Click at (x, y) in the latest look's image coordinates."""
-        result = self._click_point(window_id, x, y, button, double, viewer, use_screen)
+        result = self._click_point(window_id, x, y, button, double, viewer, use_screen,
+                                   observe=observe, pacing=pacing)
         if self.sandbox and not use_screen and result.status == NEEDS_SCREEN:
-            return self._click_point(window_id, x, y, button, double, viewer, True)
+            return self._click_point(window_id, x, y, button, double, viewer, True,
+                                     observe=observe, pacing=pacing)
         return result
 
     def _click_point(self, window_id: int, x: float, y: float, button: str, double: bool, viewer: Any,
-                     use_screen: bool) -> ActionResult:
+                     use_screen: bool, *, observe: bool = False, pacing: Any = None) -> ActionResult:
         snap = self._snapshot(window_id, viewer)
         px, py = round(x * snap.scale), round(y * snap.scale)
         if not (0 <= px < snap.size[0] and 0 <= py < snap.size[1]):
@@ -806,9 +961,12 @@ class Driver:
                 if stopped:
                     return stopped
                 how = f'{"double-" if double else ""}{button} click at ({x}, {y}) with the screen'
-                if self._settled_fingerprint(win.id, before_fp) != before_fp:
-                    return ActionResult(CONFIRMED, f'{how}; the window changed.' + SCREEN_USED)
-                return ActionResult(UNVERIFIED, f'{how}, but nothing visible changed.' + SCREEN_USED)
+                after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
+                if after_fp != before_fp:
+                    return ActionResult(CONFIRMED, f'{how}; the window changed.' + SCREEN_USED,
+                                        settled_ms=settled_ms)
+                return ActionResult(UNVERIFIED, f'{how}, but nothing visible changed.' + SCREEN_USED,
+                                    settled_ms=settled_ms)
             hit = None if (button != 'left' or double or win.kind == 'chromium') else _hit(snap.elements, sx, sy)
             if hit is not None:
                 live = self.backend.element_state(hit)
@@ -823,19 +981,23 @@ class Driver:
                 dx, dy = self._moved(win, snap)
                 self.backend.post_click(win.id, sx + dx, sy + dy, button, double)
                 how = f'{"double-" if double else ""}{button} click at ({x}, {y})'
-            after_fp = self._settled_fingerprint(win.id, before_fp)
+            after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
             if after_fp != before_fp:
-                return ActionResult(CONFIRMED, f'{how}; the window changed. Look again to see it.')
+                return ActionResult(CONFIRMED, f'{how}; the window changed. Look again to see it.',
+                                    settled_ms=settled_ms)
             return ActionResult(UNVERIFIED, f'{how} was sent but nothing visible changed. Look at the window '
-                                'to check; if it should have reacted, this app may need the screen.' + SCREEN_RETRY)
-        return self._act(window_id, 'screen:click' if use_screen else 'click', body, (sx, sy))
+                                'to check; if it should have reacted, this app may need the screen.' + SCREEN_RETRY,
+                                settled_ms=settled_ms)
+        return self._act(window_id, 'screen:click' if use_screen else 'click', body, (sx, sy),
+                         observe=observe, viewer=viewer, pacing=pacing)
 
     def type_text(self, window_id: int, text: str, x: float | None = None,
-                  y: float | None = None, viewer: Any = None, use_screen: bool = False) -> ActionResult:
+                  y: float | None = None, viewer: Any = None, use_screen: bool = False,
+                  observe: bool = False, pacing: Any = None) -> ActionResult:
         if use_screen or self.sandbox:
-            return self._type_on_screen(window_id, text, x, y, viewer)
+            return self._type_on_screen(window_id, text, x, y, viewer, observe=observe, pacing=pacing)
         if x is not None and y is not None:
-            focus = self.click_point(window_id, x, y, viewer=viewer)
+            focus = self.click_point(window_id, x, y, viewer=viewer, observe=False, pacing=pacing)
             if focus.status == NEEDS_SCREEN:
                 return focus
 
@@ -847,23 +1009,26 @@ class Driver:
             before_value = field_el.value if field_el is not None else None
             before_fp = self.backend.fingerprint(win.id)
             self.backend.post_text(win.id, text)
-            time.sleep(self.settle_s)
+            after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
             after = self.backend.element_state(field_el) if field_el is not None else None
             if after is not None and after.value is not None and before_value is not None:
                 if text.strip() and text.strip() in after.value and text.strip() not in before_value:
-                    return ActionResult(CONFIRMED, f'The text is in {after.role} {after.name!r}.')
+                    return ActionResult(CONFIRMED, f'The text is in {after.role} {after.name!r}.',
+                                        settled_ms=settled_ms)
                 if after.value == before_value:
                     return ActionResult(FAILED, 'The text did not land: the focused field is unchanged. '
-                                        'Click the field first (pass x and y) or use set_text.')
-            if self._settled_fingerprint(win.id, before_fp) != before_fp:
+                                        'Click the field first (pass x and y) or use set_text.',
+                                        settled_ms=settled_ms)
+            if after_fp != before_fp:
                 return ActionResult(UNVERIFIED, 'Typed, and the window changed, but the text could not be '
-                                    'read back. Look at the window to check.')
+                                    'read back. Look at the window to check.', settled_ms=settled_ms)
             return ActionResult(UNVERIFIED, 'Typed, but nothing visible changed. Look at the window to check; '
-                                'click the field first (pass x and y) if it was not focused.')
-        return self._act(window_id, 'type', body)
+                                'click the field first (pass x and y) if it was not focused.',
+                                settled_ms=settled_ms)
+        return self._act(window_id, 'type', body, observe=observe, viewer=viewer, pacing=pacing)
 
     def _type_on_screen(self, window_id: int, text: str, x: float | None, y: float | None,
-                        viewer: Any) -> ActionResult:
+                        viewer: Any, *, observe: bool = False, pacing: Any = None) -> ActionResult:
         point = None
         if x is not None and y is not None:
             snap = self._snapshot(window_id, viewer)
@@ -891,28 +1056,30 @@ class Driver:
             stopped = self._with_screen(win, send)
             if stopped:
                 return stopped
+            after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
             # Text ending in a new line submits it, which usually changes the field again.
             if field_el is not None and not text.endswith('\n'):
                 after = self.backend.element_state(field_el)
                 if after is not None and after.value is not None:
                     if text.strip() in after.value and text.strip() not in (before_value or ''):
                         return ActionResult(CONFIRMED, f'Typed with the screen; the text is in {after.role} '
-                                            f'{after.name!r}.' + SCREEN_USED)
+                                            f'{after.name!r}.' + SCREEN_USED, settled_ms=settled_ms)
                     if after.value != (before_value or ''):
                         # It changed, but not to the text (e.g. characters were lost).
                         return ActionResult(FAILED, f'Typed with the screen, but {after.role} {after.name!r} '
                                             f'reads {after.value[:80]!r}. Look at the window and try again.'
-                                            + SCREEN_USED)
+                                            + SCREEN_USED, settled_ms=settled_ms)
                     # An unchanged value may just be a field that doesn't expose its text
                     # (e.g. VS Code's editor): judge by the window below.
-            if self._settled_fingerprint(win.id, before_fp) != before_fp:
+            if after_fp != before_fp:
                 return ActionResult(CONFIRMED, 'Typed with the screen; the window changed. Look again to check '
-                                    'the text.' + SCREEN_USED)
+                                    'the text.' + SCREEN_USED, settled_ms=settled_ms)
             return ActionResult(UNVERIFIED, 'Typed with the screen, but nothing visible changed. Look at the '
-                                'window to check.' + SCREEN_USED)
-        return self._act(window_id, 'screen:type', body, point)
+                                'window to check.' + SCREEN_USED, settled_ms=settled_ms)
+        return self._act(window_id, 'screen:type', body, point, observe=observe, viewer=viewer, pacing=pacing)
 
-    def press_key(self, window_id: int, keys: str, use_screen: bool = False) -> ActionResult:
+    def press_key(self, window_id: int, keys: str, use_screen: bool = False,
+                  viewer: Any = None, observe: bool = False, pacing: Any = None) -> ActionResult:
         use_screen = use_screen or self.sandbox
         combo = [k.strip().lower() for k in keys.replace(' ', '').split('+') if k.strip()]
         if not combo:
@@ -926,11 +1093,12 @@ class Driver:
                     key, tuple(_KEY_ALIASES.get(m, m) for m in mods), ok))
                 if stopped:
                     return stopped
-                if self._settled_fingerprint(win.id, before_fp) != before_fp:
+                after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
+                if after_fp != before_fp:
                     return ActionResult(CONFIRMED, f'Pressed {keys} with the screen; the window changed.'
-                                        + SCREEN_USED)
+                                        + SCREEN_USED, settled_ms=settled_ms)
                 return ActionResult(UNVERIFIED, f'Pressed {keys} with the screen, but nothing visible changed.'
-                                    + SCREEN_USED)
+                                    + SCREEN_USED, settled_ms=settled_ms)
             if win.kind == 'chromium':
                 return ActionResult(NEEDS_SCREEN, 'Keys can only be pressed in this app (Chromium/Electron) with '
                                     'the screen. Click a control with click_element instead.' + SCREEN_RETRY)
@@ -949,14 +1117,17 @@ class Driver:
             else:
                 self.backend.post_key(win.id, key)
                 how = f'pressed {key}'
-            if self._settled_fingerprint(win.id, before_fp) != before_fp:
-                return ActionResult(CONFIRMED, f'{how}; the window changed.')
-            return ActionResult(UNVERIFIED, f'{how}, but nothing visible changed. Look at the window to check.')
-        return self._act(window_id, f'{"screen:" if use_screen else ""}key:{keys}', body)
+            after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
+            if after_fp != before_fp:
+                return ActionResult(CONFIRMED, f'{how}; the window changed.', settled_ms=settled_ms)
+            return ActionResult(UNVERIFIED, f'{how}, but nothing visible changed. Look at the window to check.',
+                                settled_ms=settled_ms)
+        return self._act(window_id, f'{"screen:" if use_screen else ""}key:{keys}', body,
+                         observe=observe, viewer=viewer, pacing=pacing)
 
     def scroll(self, window_id: int, direction: str = 'down', amount: int = 3,
                index: int | None = None, snapshot_id: str | None = None,
-               viewer: Any = None) -> ActionResult:
+               viewer: Any = None, observe: bool = False, pacing: Any = None) -> ActionResult:
         direction = direction.lower()
         if direction not in ('up', 'down', 'left', 'right'):
             raise DriverError('direction must be up, down, left or right.')
@@ -976,24 +1147,32 @@ class Driver:
             # handed back by _act).
             if target is not None and 'scroll' in target.actions:
                 self.backend.perform(target, f'scroll_{direction}', str(int(amount)))
+                after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
                 after = self.backend.element_state(target)
                 if after is not None and _visible(after.state) != _visible(target.state):
-                    return ActionResult(CONFIRMED, f'Scrolled {direction}; ' + _state_text(after.state) + '.')
-            else:
-                rect = target.rect if target is not None else win.rect
-                cx, cy = _center(rect)
-                latest = self._snapshots.get(win.id)
-                if target is not None and latest is not None:
-                    dx, dy = self._moved(win, latest)
-                    cx, cy = cx + dx, cy + dy
-                # Wheel deltas: positive is up, or right on the horizontal wheel.
-                sign = 1 if direction in ('up', 'right') else -1
-                self.backend.post_scroll(win.id, cx, cy, sign * int(amount), direction in ('left', 'right'))
-            if self._settled_fingerprint(win.id, before_fp) != before_fp:
-                return ActionResult(CONFIRMED, f'Scrolled {direction}; the window changed.')
+                    return ActionResult(CONFIRMED, f'Scrolled {direction}; ' + _state_text(after.state) + '.',
+                                        settled_ms=settled_ms)
+                if after_fp != before_fp:
+                    return ActionResult(CONFIRMED, f'Scrolled {direction}; the window changed.',
+                                        settled_ms=settled_ms)
+                return ActionResult(UNVERIFIED, f'Scrolled {direction}, but nothing visible changed (maybe already at '
+                                    'the end). Look at the window to check.', settled_ms=settled_ms)
+            rect = target.rect if target is not None else win.rect
+            cx, cy = _center(rect)
+            latest = self._snapshots.get(win.id)
+            if target is not None and latest is not None:
+                dx, dy = self._moved(win, latest)
+                cx, cy = cx + dx, cy + dy
+            # Wheel deltas: positive is up, or right on the horizontal wheel.
+            sign = 1 if direction in ('up', 'right') else -1
+            self.backend.post_scroll(win.id, cx, cy, sign * int(amount), direction in ('left', 'right'))
+            after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
+            if after_fp != before_fp:
+                return ActionResult(CONFIRMED, f'Scrolled {direction}; the window changed.',
+                                    settled_ms=settled_ms)
             return ActionResult(UNVERIFIED, f'Scrolled {direction}, but nothing visible changed (maybe already at '
-                                'the end). Look at the window to check.')
-        return self._act(window_id, 'scroll', body)
+                                'the end). Look at the window to check.', settled_ms=settled_ms)
+        return self._act(window_id, 'scroll', body, observe=observe, viewer=viewer, pacing=pacing)
 
 
 def _area(e: Element) -> int:

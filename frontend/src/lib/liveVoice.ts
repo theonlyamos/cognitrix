@@ -37,12 +37,14 @@ export interface LiveVoicePrefs {
   liveProvider: string;
   /** Live model: '' is the service's default. */
   liveModel: string;
+  /** Narrate desktop actions and pre-fetch read-only context while you speak. */
+  desktopMode: boolean;
 }
 
 export type LiveVoiceEngine = 'realtime' | 'classic';
 
 export const LIVE_VOICE_DEFAULTS: LiveVoicePrefs = {
-  interrupt: true, pauseMs: 1100, engine: 'realtime', liveProvider: '', liveModel: '',
+  interrupt: true, pauseMs: 1100, engine: 'realtime', liveProvider: '', liveModel: '', desktopMode: false,
 };
 
 const text = (value: unknown, max = 80) => (typeof value === 'string' && value.length <= max ? value : '');
@@ -59,6 +61,7 @@ export function getLiveVoicePrefs(): LiveVoicePrefs {
       engine: data.engine === 'classic' ? 'classic' : 'realtime',
       liveProvider: ['openai', 'google'].includes(data.liveProvider) ? data.liveProvider : '',
       liveModel: text(data.liveModel),
+      desktopMode: typeof data.desktopMode === 'boolean' ? data.desktopMode : LIVE_VOICE_DEFAULTS.desktopMode,
     };
   } catch {
     return LIVE_VOICE_DEFAULTS;
@@ -236,4 +239,50 @@ export function questionAnswer(spoken: string, q: SpokenQuestion): { option_id: 
     return text ? { text } : null;
   }
   return null;
+}
+
+/** Short spoken progress cue for a desktop or agent action in Desktop mode. */
+export function formatDesktopNarration(toolName: string, label?: string): string {
+  const tool = toolName.trim().toLowerCase().replace(/^mcp__[^_]+__/, '').replace(/[\s-]+/g, '_');
+  const cleanLabel = (label ?? '').replace(/\s+/g, ' ').trim();
+  if (!tool && !cleanLabel) return '';
+
+  switch (tool) {
+    case 'open_app':
+      return `Opening ${cleanLabel || 'the app'}…`;
+    case 'look_at_window':
+      return `Looking at ${cleanLabel || 'the window'}…`;
+    case 'click_element':
+    case 'click_in_window':
+    case 'mouse_click':
+    case 'mouse_double_click':
+    case 'mouse_right_click':
+      return `Clicking ${cleanLabel || 'that element'}…`;
+    case 'run_action_plan':
+      return cleanLabel ? `Running ${cleanLabel}…` : 'Running steps…';
+    case 'do_in_window':
+      return `Working on ${cleanLabel || 'that task'}…`;
+    case 'show_on_screen':
+      return `Pointing to ${cleanLabel || 'the screen'}…`;
+    case 'countdown':
+      return `Pausing before ${cleanLabel || 'continuing'}. Say stop to cancel.`;
+    case 'type_in_window':
+    case 'set_text':
+    case 'text_input':
+      return cleanLabel ? `Typing in ${cleanLabel}…` : 'Typing…';
+    case 'press_key_in_window':
+    case 'key_press':
+    case 'hot_key':
+      return cleanLabel ? `Pressing ${cleanLabel}…` : 'Pressing a key…';
+    case 'scroll_window':
+    case 'mouse_scroll':
+      return cleanLabel ? `Scrolling ${cleanLabel}…` : 'Scrolling…';
+    case 'list_windows':
+      return 'Checking open windows…';
+    case 'take_screenshot':
+      return 'Taking a screenshot…';
+    default:
+      if (cleanLabel) return `Working on ${cleanLabel}…`;
+      return `Running ${humanTool(tool)}…`;
+  }
 }

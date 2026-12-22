@@ -28,6 +28,7 @@ from typing import Any
 import httpx
 
 from cognitrix.computer import (
+    ActionResult,
     Actor,
     Blocked,
     Busy,
@@ -41,6 +42,12 @@ from cognitrix.computer import (
     current_actor,
 )
 from cognitrix.computer._app_setting import app_setting
+from cognitrix.computer.pacing import (
+    PacingProfile,
+    current_pacing,
+    normalize_pacing,
+    turn_action_pacing,
+)
 from cognitrix.computer.sandbox import (
     SERVICE_PORT,
     TOKEN_ENV,
@@ -965,38 +972,148 @@ class RemoteDriver:
         shown = [(i, snap.elements[i]) for i in out.get('shown', []) if 0 <= i < len(snap.elements)]
         return image_from_b64(out.get('image')), snap, shown, out.get('note', '')
 
+    def _sync_observed_snapshot(
+        self,
+        window_id: int,
+        result: ActionResult,
+        *,
+        viewer: Any = None,
+        pacing: str | None = None,
+    ) -> None:
+        if result.diff_text == 'Window closed.' and result.elements_after == []:
+            self._snapshots.pop(window_id, None)
+            return
+        if result.snapshot_id is None or result.elements_after is None:
+            return
+        old = self._snapshots.get(window_id)
+        if old is not None:
+            max_dim = max(1, int(current_pacing(pacing).observe_max_dim))
+            w, h = old.size
+            scale = max(w / max_dim, h / max_dim, 1.0) if (w > 0 and h > 0) else old.scale
+            self._snapshots[window_id] = Snapshot(
+                result.snapshot_id, window_id, list(result.elements_after), old.origin, old.size, scale
+            )
+        if viewer is not None:
+            self._seen[(viewer, window_id)] = result.snapshot_id
+
+    def _call_action(
+        self,
+        method: str,
+        window_id: int,
+        args: dict[str, Any],
+        *,
+        viewer: Any = None,
+        observe: bool = False,
+        pacing: Any = None,
+    ) -> ActionResult:
+        extra: dict[str, Any] = {}
+        if observe:
+            extra['observe'] = True
+        pacing_name = _pacing_name(pacing)
+        if pacing_name is not None:
+            extra['pacing'] = pacing_name
+        if viewer is not None and 'viewer' not in args:
+            extra['viewer'] = _viewer(viewer)
+        try:
+            raw = self._call(method, **args, **extra)
+        except DriverError as exc:
+            if extra and 'unexpected keyword' in str(exc):
+                raw = self._call(method, **args)
+            else:
+                raise
+        result = result_from_dict(raw)
+        if observe:
+            self._sync_observed_snapshot(int(window_id), result, viewer=viewer, pacing=pacing_name)
+        return result
+
     def act_on_element(self, window_id: int, index: int, action: str = 'click', snapshot_id: str | None = None,
-                       viewer: Any = None, use_screen: bool = False):
-        return result_from_dict(self._call('act_on_element', window_id=int(window_id), index=int(index),
-                                           action=action, snapshot_id=snapshot_id, viewer=_viewer(viewer),
-                                           use_screen=use_screen))
+                       viewer: Any = None, use_screen: bool = False, observe: bool = False,
+                       pacing: Any = None) -> ActionResult:
+        return self._call_action(
+            'act_on_element',
+            window_id,
+            {'window_id': int(window_id), 'index': int(index), 'action': action, 'snapshot_id': snapshot_id,
+             'viewer': _viewer(viewer), 'use_screen': use_screen},
+            viewer=viewer,
+            observe=observe,
+            pacing=pacing,
+        )
 
     def set_text(self, window_id: int, text: str, index: int | None = None, snapshot_id: str | None = None,
-                 viewer: Any = None):
-        return result_from_dict(self._call('set_text', window_id=int(window_id), text=text, index=index,
-                                           snapshot_id=snapshot_id, viewer=_viewer(viewer)))
+                 viewer: Any = None, observe: bool = False, pacing: Any = None) -> ActionResult:
+        return self._call_action(
+            'set_text',
+            window_id,
+            {'window_id': int(window_id), 'text': text, 'index': index, 'snapshot_id': snapshot_id,
+             'viewer': _viewer(viewer)},
+            viewer=viewer,
+            observe=observe,
+            pacing=pacing,
+        )
 
     def click_point(self, window_id: int, x: float, y: float, button: str = 'left', double: bool = False,
-                    viewer: Any = None, use_screen: bool = False):
-        return result_from_dict(self._call('click_point', window_id=int(window_id), x=x, y=y, button=button,
-                                           double=double, viewer=_viewer(viewer), use_screen=use_screen))
+                    viewer: Any = None, use_screen: bool = False, observe: bool = False,
+                    pacing: Any = None) -> ActionResult:
+        return self._call_action(
+            'click_point',
+            window_id,
+            {'window_id': int(window_id), 'x': x, 'y': y, 'button': button, 'double': double,
+             'viewer': _viewer(viewer), 'use_screen': use_screen},
+            viewer=viewer,
+            observe=observe,
+            pacing=pacing,
+        )
 
     def type_text(self, window_id: int, text: str, x: float | None = None, y: float | None = None,
-                  viewer: Any = None, use_screen: bool = False):
-        return result_from_dict(self._call('type_text', window_id=int(window_id), text=text, x=x, y=y,
-                                           viewer=_viewer(viewer), use_screen=use_screen))
+                  viewer: Any = None, use_screen: bool = False, observe: bool = False,
+                  pacing: Any = None) -> ActionResult:
+        return self._call_action(
+            'type_text',
+            window_id,
+            {'window_id': int(window_id), 'text': text, 'x': x, 'y': y, 'viewer': _viewer(viewer),
+             'use_screen': use_screen},
+            viewer=viewer,
+            observe=observe,
+            pacing=pacing,
+        )
 
-    def press_key(self, window_id: int, keys: str, use_screen: bool = False):
-        return result_from_dict(self._call('press_key', window_id=int(window_id), keys=keys,
-                                           use_screen=use_screen))
+    def press_key(self, window_id: int, keys: str, use_screen: bool = False, viewer: Any = None,
+                  observe: bool = False, pacing: Any = None) -> ActionResult:
+        return self._call_action(
+            'press_key',
+            window_id,
+            {'window_id': int(window_id), 'keys': keys, 'use_screen': use_screen},
+            viewer=viewer,
+            observe=observe,
+            pacing=pacing,
+        )
 
     def scroll(self, window_id: int, direction: str = 'down', amount: int = 3, index: int | None = None,
-               viewer: Any = None):
-        return result_from_dict(self._call('scroll', window_id=int(window_id), direction=direction,
-                                           amount=int(amount), index=index, viewer=_viewer(viewer)))
+               viewer: Any = None, observe: bool = False, pacing: Any = None) -> ActionResult:
+        return self._call_action(
+            'scroll',
+            window_id,
+            {'window_id': int(window_id), 'direction': direction, 'amount': int(amount), 'index': index,
+             'viewer': _viewer(viewer)},
+            viewer=viewer,
+            observe=observe,
+            pacing=pacing,
+        )
 
     def stop_agent(self, agent_id: str) -> None:
         self._call('stop_agent', agent_id=str(agent_id))
+
+
+def _pacing_name(pacing: Any) -> str | None:
+    if pacing is None:
+        turn_val = turn_action_pacing.get()
+        if turn_val is not None and str(turn_val).strip():
+            return normalize_pacing(turn_val)
+        return None
+    if isinstance(pacing, PacingProfile):
+        return normalize_pacing(pacing)
+    text = str(pacing).strip()
+    return normalize_pacing(text) if text else None
 
 
 def _viewer(viewer: Any) -> Any:

@@ -29,6 +29,7 @@ logger = logging.getLogger('cognitrix.log')
 COMPUTER_TOOLS = frozenset({
     'List Windows', 'Open App', 'Look At Window', 'Click Element', 'Set Text', 'Click In Window',
     'Type In Window', 'Press Key In Window', 'Scroll Window', 'Run Page Script', 'Show Screenshot',
+    'Run Action Plan', 'Show On Screen', 'Do In Window',
 })
 LOOK_TOOLS = frozenset({'Look At Window'})
 # The ones a paired PC runs itself (cognitrix/computer/paired APP_TOOLS) and Show Screenshot, which looks there.

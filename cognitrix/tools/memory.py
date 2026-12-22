@@ -213,7 +213,17 @@ async def memory(action: str, content: str = '', memory_id: str = '', scope: str
         if action == 'search':
             if not str(query or '').strip():
                 return ToolOutcome.failure('query_required', 'Give words to search for.')
-            rows = await saved.search(user_id, parent, query)
+            rows = None
+            try:
+                from cognitrix.memory import speculative
+
+                cached = await speculative.consume_active('memory', query)
+                if isinstance(cached, list):
+                    rows = cached
+            except Exception:
+                rows = None
+            if rows is None:
+                rows = await saved.search(user_id, parent, query)
             if not rows:
                 return ToolOutcome.success('No saved memories match that.')
             return ToolOutcome.success('\n'.join(_line(r) for r in rows))

@@ -1,5 +1,6 @@
 import { folderName, type WorkFolder } from '@/lib/folders';
 import { hasFastMode, isHarness } from '@/lib/providers';
+import { normalizeServiceTier, supportsServiceTier, type ServiceTier } from '@/lib/speed';
 
 import { dateLocale, tr } from '@/lib/i18n';
 export type AgentLevel = 'auto' | 'ask' | 'allow';
@@ -36,6 +37,7 @@ export interface AgentRecord {
     reasoning_effort?: string | null;
     harness_mode?: string | null;
     fast_mode?: boolean | null;
+    service_tier?: string | null;
     backup_provider?: string | null;
     backup_model?: string | null;
   };
@@ -79,6 +81,8 @@ export interface AgentDraft {
   harnessMode: string;
   /** For CLIs with a fast mode (FAST_HARNESSES): run in it. */
   fastMode: boolean;
+  /** Speed tier for direct API providers ('' = app default, standard, fast, ultrafast). */
+  serviceTier: ServiceTier;
   temperature: number;
   maxTokens: string;
   baseUrl: string;
@@ -132,6 +136,7 @@ export function draftFrom(agent: AgentRecord): AgentDraft {
     reasoning: agent.llm?.reasoning_effort || '',
     harnessMode: agent.llm?.harness_mode || 'edit',
     fastMode: agent.llm?.fast_mode === true,
+    serviceTier: normalizeServiceTier(agent.llm?.service_tier),
     temperature: agent.llm?.temperature ?? 0.4,
     maxTokens: agent.llm?.max_tokens ? String(agent.llm.max_tokens) : '',
     baseUrl: agent.llm?.base_url || '',
@@ -211,6 +216,7 @@ export function payloadFrom(id: string, draft: AgentDraft, catalog: ToolInfo[], 
       reasoning_effort: draft.reasoning,
       ...(isHarness(draft.provider) ? { harness_mode: draft.harnessMode } : {}),
       fast_mode: hasFastMode(draft.provider) && draft.fastMode,
+      service_tier: supportsServiceTier(draft.provider) ? normalizeServiceTier(draft.serviceTier) : '',
       ...(draft.baseUrl ? { base_url: draft.baseUrl } : {}),
       backup_provider: draft.backupProvider,
       backup_model: draft.backupProvider && draft.backupProvider !== 'none' ? draft.backupModel.trim() : '',

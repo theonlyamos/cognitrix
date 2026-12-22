@@ -61,6 +61,37 @@ def _default_embed(texts: list[str]) -> list[list[float]]:
     return [list(map(float, model.encode(t))) for t in texts]
 
 
+def _warm_sync() -> bool:
+    global _failed_until
+    if not enabled():
+        return False
+    try:
+        vectors = (_embedder or _default_embed)(['warmup'])
+    except Exception:
+        logger.info('Memory embeddings unavailable during warm-up; using word matching for now', exc_info=True)
+        _failed_until = time.monotonic() + _RETRY_AFTER_S
+        return False
+    return bool(vectors)
+
+
+async def warm_embedder() -> bool:
+    """Pre-load the shared ONNX embedding model off the event loop.
+
+    Runs one tiny embedding call so the ONNX runtime session and tokenizer are
+    initialized before the first user turn. Returns True when ready, False when
+    disabled or unavailable.
+    """
+    if not enabled():
+        return False
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_warm_sync), TIMEOUT_S)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.debug('Background memory embedder warm-up failed', exc_info=True)
+        return False
+
+
 def _key(text: str) -> str:
     return hashlib.sha1(text.strip().lower().encode('utf-8', 'replace')).hexdigest()
 

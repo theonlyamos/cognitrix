@@ -1,17 +1,20 @@
-//! On-screen agent cursor: shows where an agent clicks and types in other apps
-//! (background computer use, cognitrix/computer), with a Stop button.
+//! On-screen agent cursor, "show me" annotations, and safety countdowns:
+//! shows where an agent clicks and types in other apps (background computer
+//! use, cognitrix/computer), lets it point on screen without acting, and
+//! presents a Stop / Cancel pill.
 //!
-//! The engine streams agent actions on /api/v1/computer/overlay/events, guarded
-//! by the token the app gave it (see engine.rs). Two windows draw them:
+//! The engine streams overlay events on /api/v1/computer/overlay/events,
+//! guarded by the token the app gave it (see engine.rs). Two windows draw them:
 //! - "agent-cursor": transparent, click-through, never focused, over every
-//!   monitor; draws a pointer that glides to each action, a click ripple and a
-//!   label like "Researcher · Clicking Save in Notepad".
+//!   monitor; draws a pointer that glides to each action, a click ripple,
+//!   labels like "Researcher · Clicking Save in Notepad", and temporary
+//!   "show me" highlights, circles, and floating notes.
 //! - "agent-stop": a small pill at the top of the main monitor that can be
 //!   clicked without taking focus; Stop keeps the agent off the computer and
-//!   stops its chat turn.
-//! Both hide after a few idle seconds and are left out of screenshots, so the
-//! agent never sees its own cursor. Settings → "Show the agent cursor" turns
-//! them off.
+//!   stops its chat turn, and Cancel aborts an active safety countdown.
+//! Both hide after idle seconds and are left out of screenshots, so the agent
+//! never sees its own overlay. Settings → "Show the agent cursor" turns off
+//! non-safety visuals (safety countdowns still appear so they can be cancelled).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -29,18 +32,36 @@ const CURSOR: &str = "agent-cursor";
 const STOP: &str = "agent-stop";
 const FEED_PATH: &str = "/api/v1/computer/overlay/events";
 const STOP_PATH: &str = "/api/v1/computer/overlay/stop";
+const CANCEL_COUNTDOWN_PATH: &str = "/api/v1/computer/overlay/countdown/cancel";
 /// Hide the cursor and the Stop pill this long after the last action.
 const IDLE_HIDE: Duration = Duration::from_secs(4);
 /// The engine pings every 15 s; no data for this long means the feed died.
 const FEED_TIMEOUT: Duration = Duration::from_secs(45);
-const STOP_WIDTH: f64 = 340.0;
-const STOP_HEIGHT: f64 = 44.0;
+const STOP_WIDTH: f64 = 400.0;
+const STOP_HEIGHT: f64 = 48.0;
 
 #[derive(Deserialize, Clone, Debug)]
 struct Action {
+    #[serde(default)]
     action: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
     x: Option<i32>,
+    #[serde(default)]
     y: Option<i32>,
+    #[serde(default)]
+    width: Option<i32>,
+    #[serde(default)]
+    height: Option<i32>,
+    #[serde(default)]
+    radius: Option<i32>,
+    #[serde(default)]
+    duration_ms: Option<u64>,
+    #[serde(default)]
+    countdown_id: Option<String>,
+    #[serde(default)]
+    seconds: Option<f64>,
     #[serde(default)]
     label: String,
     #[serde(default)]
@@ -49,11 +70,25 @@ struct Action {
     agent_id: String,
 }
 
-/// What the overlay page draws, in its own CSS pixels.
+/// What the overlay pages draw, in CSS pixels.
 #[derive(Serialize)]
 struct Draw<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'a str>,
     x: Option<f64>,
     y: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    width: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    height: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    radius: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    countdown_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seconds: Option<f64>,
     click: bool,
     label: &'a str,
     agent: &'a str,
@@ -62,7 +97,7 @@ struct Draw<'a> {
 
 #[derive(Default)]
 pub struct OverlayState {
-    last_action: Mutex<Option<Instant>>,
+    hide_after: Mutex<Option<Instant>>,
     /// The agent acting most recently: (id, name), for the Stop pill.
     agent: Mutex<Option<(String, String)>>,
 }
@@ -80,9 +115,14 @@ pub fn watch(app: &AppHandle) {
     thread::spawn(move || loop {
         thread::sleep(Duration::from_millis(500));
         let state = idle_app.state::<OverlayState>();
-        let idle = state.last_action.lock().unwrap().map(|t| t.elapsed() > IDLE_HIDE).unwrap_or(false);
-        if idle {
-            *state.last_action.lock().unwrap() = None;
+        let expired = state
+            .hide_after
+            .lock()
+            .unwrap()
+            .map(|deadline| Instant::now() >= deadline)
+            .unwrap_or(false);
+        if expired {
+            *state.hide_after.lock().unwrap() = None;
             hide(&idle_app);
         }
     });
@@ -188,12 +228,59 @@ fn read_some(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>, String> {
     Ok(buf[..read].to_vec())
 }
 
+fn action_hold_duration(action: &Action) -> Duration {
+    match action.kind.as_deref() {
+        Some("highlight" | "circle" | "note") => {
+            let ms = action.duration_ms.unwrap_or(5_000).clamp(250, 60_000);
+            Duration::from_millis(ms.saturating_add(500))
+        }
+        Some("countdown") => {
+            let secs = action.seconds.unwrap_or(3.0);
+            let clamped = if secs.is_finite() { secs.clamp(0.1, 60.0) } else { 3.0 };
+            Duration::from_secs_f64(clamped) + Duration::from_secs(2)
+        }
+        _ => IDLE_HIDE,
+    }
+}
+
+fn build_draw<'a>(action: &'a Action, origin: PhysicalPosition<i32>, scale: f64) -> Draw<'a> {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let to_css = |v: i32, o: i32| v.saturating_sub(o) as f64 / scale;
+    let len_css = |v: i32| v.max(0) as f64 / scale;
+    Draw {
+        kind: action.kind.as_deref(),
+        x: action.x.map(|x| to_css(x, origin.x)),
+        y: action.y.map(|y| to_css(y, origin.y)),
+        width: action.width.map(len_css),
+        height: action.height.map(len_css),
+        radius: action.radius.map(len_css),
+        duration_ms: action.duration_ms,
+        countdown_id: action.countdown_id.as_deref(),
+        seconds: action.seconds,
+        click: action.action.contains("click")
+            || action.action.starts_with("element")
+            || action.action.starts_with("screen"),
+        label: &action.label,
+        agent: &action.agent,
+        agent_id: &action.agent_id,
+    }
+}
+
 fn show_action(app: &AppHandle, action: Action) {
-    if !settings::load(app).agent_cursor {
+    let is_countdown = matches!(action.kind.as_deref(), Some("countdown" | "countdown_end"));
+    if !is_countdown && !settings::load(app).agent_cursor {
         return;
     }
     let state = app.state::<OverlayState>();
-    *state.last_action.lock().unwrap() = Some(Instant::now());
+    let candidate = Instant::now() + action_hold_duration(&action);
+    {
+        let mut guard = state.hide_after.lock().unwrap();
+        *guard = match action.kind.as_deref() {
+            Some("countdown_end") => Some(candidate),
+            Some("clear") => guard.map(|prev| prev.min(candidate)),
+            _ => Some(guard.map_or(candidate, |prev| prev.max(candidate))),
+        };
+    }
     if !action.agent_id.is_empty() {
         *state.agent.lock().unwrap() = Some((action.agent_id.clone(), action.agent.clone()));
     }
@@ -206,21 +293,74 @@ fn show_action(app: &AppHandle, action: Action) {
 }
 
 fn draw(app: &AppHandle, action: &Action) -> tauri::Result<()> {
+    match action.kind.as_deref() {
+        Some("clear") => {
+            if let Some(cursor) = app.get_webview_window(CURSOR) {
+                let origin = cursor.outer_position().unwrap_or(PhysicalPosition::new(0, 0));
+                let scale = cursor.scale_factor().unwrap_or(1.0);
+                let draw = build_draw(action, origin, scale);
+                let json = serde_json::to_string(&draw).unwrap_or_else(|_| "{}".into());
+                let _ = cursor.eval(&format!("window.agentAction && window.agentAction({json})"));
+            }
+            return Ok(());
+        }
+        Some("highlight" | "circle" | "note") => {
+            let cursor = cursor_window(app)?;
+            let origin = cursor.outer_position()?;
+            let scale = cursor.scale_factor()?;
+            let draw = build_draw(action, origin, scale);
+            let json = serde_json::to_string(&draw).unwrap_or_else(|_| "{}".into());
+            show_quietly(&cursor);
+            let _ = cursor.eval(&format!("window.agentAction && window.agentAction({json})"));
+            return Ok(());
+        }
+        Some("countdown") => {
+            let stop = stop_window(app)?;
+            let cursor = if action.x.is_some() && action.y.is_some() {
+                Some(cursor_window(app)?)
+            } else {
+                app.get_webview_window(CURSOR)
+            };
+            let (origin, scale) = match cursor.as_ref() {
+                Some(win) => (
+                    win.outer_position().unwrap_or(PhysicalPosition::new(0, 0)),
+                    win.scale_factor().unwrap_or(1.0),
+                ),
+                None => (PhysicalPosition::new(0, 0), 1.0),
+            };
+            let draw = build_draw(action, origin, scale);
+            let json = serde_json::to_string(&draw).unwrap_or_else(|_| "{}".into());
+            show_quietly(&stop);
+            let _ = stop.eval(&format!("window.agentCountdown && window.agentCountdown({json})"));
+            if action.x.is_some() && action.y.is_some() {
+                if let Some(win) = cursor {
+                    show_quietly(&win);
+                    let _ = win.eval(&format!("window.agentAction && window.agentAction({json})"));
+                }
+            }
+            return Ok(());
+        }
+        Some("countdown_end") => {
+            let draw = build_draw(action, PhysicalPosition::new(0, 0), 1.0);
+            let json = serde_json::to_string(&draw).unwrap_or_else(|_| "{}".into());
+            if let Some(stop) = app.get_webview_window(STOP) {
+                let _ = stop.eval(&format!("window.agentCountdown && window.agentCountdown({json})"));
+            }
+            if let Some(cursor) = app.get_webview_window(CURSOR) {
+                let _ = cursor.eval(&format!("window.agentAction && window.agentAction({json})"));
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
     let cursor = cursor_window(app)?;
     let stop = stop_window(app)?;
 
     // The cursor window spans every monitor; screen pixels -> its CSS pixels.
     let origin = cursor.outer_position()?;
     let scale = cursor.scale_factor()?;
-    let to_css = |v: i32, o: i32| (v - o) as f64 / scale;
-    let draw = Draw {
-        x: action.x.map(|x| to_css(x, origin.x)),
-        y: action.y.map(|y| to_css(y, origin.y)),
-        click: action.action.contains("click") || action.action.starts_with("element") || action.action.starts_with("screen"),
-        label: &action.label,
-        agent: &action.agent,
-        agent_id: &action.agent_id,
-    };
+    let draw = build_draw(action, origin, scale);
     let json = serde_json::to_string(&draw).unwrap_or_else(|_| "{}".into());
     show_quietly(&cursor);
     let _ = cursor.eval(&format!("window.agentAction && window.agentAction({json})"));
@@ -340,23 +480,10 @@ fn show_quietly(window: &WebviewWindow) {
     }
 }
 
-/// Stop the agent shown on the pill (or every agent using the computer).
-/// The cursor and the pill go away at once, whatever the engine answers, so a
-/// slow or finished run can never leave them on screen. Blocks for up to a few
-/// seconds on the engine: don't call it on the main thread.
-pub fn stop(app: &AppHandle, agent_id: Option<String>) -> Result<(), String> {
-    *app.state::<OverlayState>().last_action.lock().unwrap() = None;
-    hide(app);
-    let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(pill) = handle.get_webview_window(STOP) {
-            let _ = pill.eval("window.agentStopped && window.agentStopped()");
-        }
-    });
+fn post_engine(app: &AppHandle, path: &str, body: &str, refusal_msg: &str) -> Result<(), String> {
     let (port, token) = engine_endpoint(app).ok_or("The engine isn't running")?;
-    let body = serde_json::json!({ "agent_id": agent_id }).to_string();
     let request = format!(
-        "POST {STOP_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
          X-Cognitrix-Desktop-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
@@ -366,9 +493,50 @@ pub fn stop(app: &AppHandle, agent_id: Option<String>) -> Result<(), String> {
     let mut head = [0u8; 12];
     stream.read_exact(&mut head).map_err(|e| e.to_string())?;
     if !String::from_utf8_lossy(&head).contains(" 200") {
-        return Err("The engine refused the stop request".into());
+        return Err(refusal_msg.into());
     }
     Ok(())
+}
+
+/// Stop the agent shown on the pill (or every agent using the computer).
+/// The cursor and the pill go away at once, whatever the engine answers, so a
+/// slow or finished run can never leave them on screen. Blocks for up to a few
+/// seconds on the engine: don't call it on the main thread.
+pub fn stop(app: &AppHandle, agent_id: Option<String>) -> Result<(), String> {
+    *app.state::<OverlayState>().hide_after.lock().unwrap() = None;
+    hide(app);
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(pill) = handle.get_webview_window(STOP) {
+            let _ = pill.eval("window.agentStopped && window.agentStopped()");
+        }
+    });
+    let body = serde_json::json!({ "agent_id": agent_id }).to_string();
+    post_engine(app, STOP_PATH, &body, "The engine refused the stop request")
+}
+
+/// Cancel an active safety countdown on the engine (or every active countdown
+/// when `countdown_id` is None). Blocks briefly on the local engine call:
+/// don't call it on the main thread.
+pub fn cancel_countdown(app: &AppHandle, countdown_id: Option<String>) -> Result<(), String> {
+    let handle = app.clone();
+    let ui_cid = countdown_id.clone();
+    let _ = app.run_on_main_thread(move || {
+        let payload = serde_json::json!({
+            "kind": "countdown_end",
+            "countdown_id": ui_cid,
+            "label": "Cancelled",
+        })
+        .to_string();
+        if let Some(pill) = handle.get_webview_window(STOP) {
+            let _ = pill.eval(&format!("window.agentCountdown && window.agentCountdown({payload})"));
+        }
+        if let Some(cursor) = handle.get_webview_window(CURSOR) {
+            let _ = cursor.eval(&format!("window.agentAction && window.agentAction({payload})"));
+        }
+    });
+    let body = serde_json::json!({ "countdown_id": countdown_id }).to_string();
+    post_engine(app, CANCEL_COUNTDOWN_PATH, &body, "The engine refused the cancel request")
 }
 
 /// The agent currently shown on the Stop pill.
@@ -451,5 +619,42 @@ mod native {
 
     pub fn hide(_window: &WebviewWindow) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_legacy_cursor_payload() {
+        let raw = r#"{"window_id":1,"action":"click","x":300,"y":450,"label":"Clicking Save","agent":"Bot","agent_id":"a1"}"#;
+        let parsed: Action = serde_json::from_str(raw).expect("legacy action json");
+        assert_eq!(parsed.action, "click");
+        assert!(parsed.kind.is_none());
+        assert_eq!(parsed.x, Some(300));
+        assert_eq!(parsed.y, Some(450));
+        assert!(parsed.width.is_none());
+        assert!(parsed.countdown_id.is_none());
+    }
+
+    #[test]
+    fn deserializes_showme_and_countdown_payloads_and_scales_css_pixels() {
+        let raw = r#"{"kind":"highlight","action":"overlay:highlight","x":-1720,"y":300,"width":240,"height":88,"duration_ms":6000,"label":"Click Save","agent":"Guide","agent_id":"a2"}"#;
+        let parsed: Action = serde_json::from_str(raw).expect("highlight json");
+        let draw = build_draw(&parsed, PhysicalPosition::new(-1920, 100), 2.0);
+        assert_eq!(draw.kind, Some("highlight"));
+        assert!((draw.x.unwrap() - 100.0).abs() < 1e-6);
+        assert!((draw.y.unwrap() - 100.0).abs() < 1e-6);
+        assert!((draw.width.unwrap() - 120.0).abs() < 1e-6);
+        assert!((draw.height.unwrap() - 44.0).abs() < 1e-6);
+        assert_eq!(draw.duration_ms, Some(6000));
+
+        let cd_raw = r#"{"kind":"countdown","action":"overlay:countdown","countdown_id":"cd-1","seconds":3.0,"label":"Sending email"}"#;
+        let cd: Action = serde_json::from_str(cd_raw).expect("countdown json");
+        assert_eq!(cd.kind.as_deref(), Some("countdown"));
+        assert_eq!(cd.countdown_id.as_deref(), Some("cd-1"));
+        assert_eq!(cd.seconds, Some(3.0));
+        assert!(cd.x.is_none());
     }
 }

@@ -36,10 +36,20 @@ async def search_knowledge(query: str, limit: int = 5, *, parent=None) -> ToolOu
         limit = max(1, min(int(limit or 5), MAX_RESULTS))
     except (TypeError, ValueError):
         limit = 5
+    hits = None
     try:
-        hits = await knowledge.search(owner, collection_ids, query, limit)
+        from cognitrix.memory import speculative
+
+        cached = await speculative.consume_active('knowledge', query)
+        if isinstance(cached, list):
+            hits = cached[:limit]
     except Exception:
-        return ToolOutcome.failure('knowledge_unavailable', 'The document collections could not be searched just now.')
+        hits = None
+    if hits is None:
+        try:
+            hits = await knowledge.search(owner, collection_ids, query, limit)
+        except Exception:
+            return ToolOutcome.failure('knowledge_unavailable', 'The document collections could not be searched just now.')
     if not hits:
         return ToolOutcome.success('Nothing in the document collections matches that.')
     lines = []

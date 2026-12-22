@@ -703,6 +703,8 @@ async def _chat_turn(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
 
     effort = args.get('reasoning_effort')
     fast = args.get('fast_mode')
+    service_tier = args.get('service_tier')
+    action_pacing = args.get('action_pacing')
     timezone = args.get('timezone')
     model = args.get('chat_model') if isinstance(args.get('chat_model'), dict) else None
     if model and agent.llm is not None:
@@ -726,12 +728,28 @@ async def _chat_turn(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
 
     def setup() -> None:
         from cognitrix.common.clock import clean_timezone, client_timezone
-        from cognitrix.providers.base import normalize_reasoning_effort, turn_fast_mode, turn_reasoning_effort
+        from cognitrix.computer.pacing import PACING_NAMES, normalize_pacing, turn_action_pacing
+        from cognitrix.providers.base import (
+            normalize_reasoning_effort,
+            normalize_service_tier,
+            turn_fast_mode,
+            turn_reasoning_effort,
+            turn_service_tier,
+        )
 
         if effort:
             turn_reasoning_effort.set(normalize_reasoning_effort(effort) or None)
         if isinstance(fast, bool):
             turn_fast_mode.set(fast)
+        if service_tier:
+            turn_service_tier.set(normalize_service_tier(service_tier) or None)
+        if action_pacing:
+            pacing_val = (
+                normalize_pacing(action_pacing)
+                if isinstance(action_pacing, str) and action_pacing.strip().lower() in PACING_NAMES
+                else None
+            )
+            turn_action_pacing.set(pacing_val)
         if timezone:
             client_timezone.set(clean_timezone(timezone) or client_timezone.get())
         if attended and args.get('swarm') in (True, 'default'):

@@ -59,6 +59,8 @@ export type AnyLiveVoice = LiveVoice & {
   engine?: { provider: string; model: string } | null;
   /** Why the live model wasn't used this time. */
   fallback?: string | null;
+  /** Whether voice-first desktop mode is active for this live session. */
+  desktopMode?: boolean;
 };
 
 export function LiveVoicePanel({ live, ...props }: Pick<LiveVoiceOptions, 'approvals' | 'question' | 'onExit'> & { live: AnyLiveVoice }) {
@@ -112,6 +114,7 @@ export function LiveVoicePanel({ live, ...props }: Pick<LiveVoiceOptions, 'appro
             <div className="truncate text-[11.5px] text-fg-dim">
               {tr('ui.liveVoice.talkingLiveWith', { service: LIVE_LABELS[live.engine.provider] ?? live.engine.provider })}
               {live.engine.model ? ` · ${live.engine.model}` : ''}
+              {live.desktopMode ? ' · Desktop mode' : ''}
             </div>
           ) : (
             <div className="truncate text-[11.5px] text-fg-dim">{tr('ui.liveVoice.speakNaturallyAShortPause')}</div>
@@ -218,6 +221,20 @@ export function LiveVoicePanel({ live, ...props }: Pick<LiveVoiceOptions, 'appro
               onChange={(e) => setPrefs(setLiveVoicePrefs({ interrupt: e.target.checked }))}
             />
             {tr('ui.liveVoice.talkingCutsInWhileIt')}
+          </label>
+          <label className="flex items-start gap-2">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={prefs.desktopMode}
+              onChange={(e) => setPrefs(setLiveVoicePrefs({ desktopMode: e.target.checked }))}
+            />
+            <span>
+              <span className="font-medium text-fg">Desktop mode</span>
+              <span className="block text-[11px] text-fg-dim">
+                Narrate desktop actions and pre-fetch read-only context while you speak
+              </span>
+            </span>
           </label>
           {prefs.engine === 'classic' && (
             <span className="flex items-center gap-2">

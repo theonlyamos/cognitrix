@@ -736,6 +736,14 @@ async fn overlay_stop(app: AppHandle, agent_id: Option<String>) -> Result<(), St
         .map_err(|e| e.to_string())?
 }
 
+/// The Cancel button on the safety countdown pill (stop.html).
+#[tauri::command]
+async fn overlay_cancel_countdown(app: AppHandle, countdown_id: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || overlay::cancel_countdown(&app, countdown_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn hide_quick_ask(app: AppHandle) {
     if let Some(quick) = app.get_webview_window(QUICK) {
@@ -862,6 +870,7 @@ pub fn run() {
             hide_quick_ask,
             fit_quick_ask,
             overlay_stop,
+            overlay_cancel_countdown,
             terminal_token,
             get_saved_session,
             save_session,

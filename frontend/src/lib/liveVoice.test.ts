@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
   approvalSpeech,
+  formatDesktopNarration,
+  getLiveVoicePrefs,
   isExitCommand,
   isStopCommand,
+  LIVE_VOICE_DEFAULTS,
   matchOption,
   parseApprovalAnswer,
   questionAnswer,
   questionSpeech,
+  setLiveVoicePrefs,
 } from './liveVoice';
 
 describe('parseApprovalAnswer', () => {
@@ -111,5 +115,32 @@ describe('approvalSpeech', () => {
     expect(text.startsWith('The agent wants to run delete files.')).toBe(true);
     expect(text).toMatch(/and more\./);
     expect(text).toMatch(/Say approve/);
+  });
+});
+
+describe('desktop mode prefs and narration', () => {
+  it('defaults desktopMode to false and persists changes', () => {
+    localStorage.removeItem('liveVoicePrefs');
+    expect(LIVE_VOICE_DEFAULTS.desktopMode).toBe(false);
+    expect(getLiveVoicePrefs().desktopMode).toBe(false);
+
+    const updated = setLiveVoicePrefs({ desktopMode: true });
+    expect(updated.desktopMode).toBe(true);
+    expect(getLiveVoicePrefs().desktopMode).toBe(true);
+
+    localStorage.setItem('liveVoicePrefs', JSON.stringify({ desktopMode: 'yes' }));
+    expect(getLiveVoicePrefs().desktopMode).toBe(false);
+  });
+
+  it('formats concise spoken desktop cues', () => {
+    expect(formatDesktopNarration('open_app', 'Gmail')).toBe('Opening Gmail…');
+    expect(formatDesktopNarration('look_at_window', 'Chrome')).toBe('Looking at Chrome…');
+    expect(formatDesktopNarration('click_element', 'Submit')).toBe('Clicking Submit…');
+    expect(formatDesktopNarration('run_action_plan', '3 steps')).toBe('Running 3 steps…');
+    expect(formatDesktopNarration('do_in_window', 'fill form')).toBe('Working on fill form…');
+    expect(formatDesktopNarration('show_on_screen', 'Save')).toBe('Pointing to Save…');
+    expect(formatDesktopNarration('countdown', 'sending')).toBe('Pausing before sending. Say stop to cancel.');
+    expect(formatDesktopNarration('custom_tool')).toBe('Running custom tool…');
+    expect(formatDesktopNarration('')).toBe('');
   });
 });

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import hashlib
 import json
 import logging
@@ -84,6 +85,9 @@ class NotSignedIn(ChatGPTPlanError):
 # --- stored state --------------------------------------------------------------
 
 _lock = threading.RLock()
+# In-memory cache keyed by (path_str, st_mtime_ns, st_size, st_ino) so hot-path
+# token lookups avoid repeated disk reads and decryption when the file is unchanged.
+_state_cache: tuple[str, int, int, int, dict[str, Any]] | None = None
 
 
 def state_file() -> Path:
@@ -97,25 +101,45 @@ def _lock_file() -> Path:
 
 
 def _read() -> dict[str, Any]:
+    global _state_cache
     from cognitrix.common.secret_box import unseal_or_empty
 
-    try:
-        raw = json.loads(state_file().read_text(encoding='utf-8'))
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as exc:
-        logger.warning("Couldn't read the ChatGPT plan sign-in at %s: %s", state_file(), exc)
-        return {}
-    if not isinstance(raw, dict) or not isinstance(raw.get('data'), str):
-        return {}
-    try:
-        data = json.loads(unseal_or_empty(raw['data']) or '{}')
-    except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
+    path = state_file()
+    path_str = str(path)
+    with _lock:
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            if _state_cache is not None and _state_cache[0] == path_str:
+                _state_cache = None
+            return {}
+        except OSError as exc:
+            logger.warning("Couldn't stat the ChatGPT plan sign-in at %s: %s", path, exc)
+            return {}
+        stat_key = (path_str, st.st_mtime_ns, st.st_size, st.st_ino)
+        if _state_cache is not None and _state_cache[:4] == stat_key:
+            return copy.deepcopy(_state_cache[4])
+        try:
+            raw = json.loads(path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            _state_cache = None
+            return {}
+        except (OSError, ValueError) as exc:
+            logger.warning("Couldn't read the ChatGPT plan sign-in at %s: %s", path, exc)
+            return {}
+        if not isinstance(raw, dict) or not isinstance(raw.get('data'), str):
+            return {}
+        try:
+            data = json.loads(unseal_or_empty(raw['data']) or '{}')
+        except ValueError:
+            return {}
+        result = data if isinstance(data, dict) else {}
+        _state_cache = (*stat_key, copy.deepcopy(result))
+        return copy.deepcopy(result)
 
 
 def _write(data: dict[str, Any]) -> None:
+    global _state_cache
     from cognitrix.common.secret_box import seal
 
     path = state_file()
@@ -128,7 +152,13 @@ def _write(data: dict[str, Any]) -> None:
             os.chmod(tmp, 0o600)
         except OSError:
             pass
-        os.replace(tmp, path)
+        with _lock:
+            os.replace(tmp, path)
+            try:
+                st = path.stat()
+                _state_cache = (str(path), st.st_mtime_ns, st.st_size, st.st_ino, copy.deepcopy(data))
+            except OSError:
+                _state_cache = None
     except BaseException:
         try:
             os.unlink(tmp)
@@ -658,11 +688,17 @@ def check_owner(owner_id: str | None) -> None:
         )
 
 
+def _read_session_and_reason() -> tuple[dict[str, Any] | None, Any]:
+    session = _session()
+    if session is not None:
+        return session, None
+    return None, _read().get('needs_sign_in')
+
+
 async def access_token(*, force_refresh: bool = False) -> str:
     """A current access token, refreshed when it is close to expiring."""
-    session = _session()
+    session, reason = await asyncio.to_thread(_read_session_and_reason)
     if session is None:
-        reason = _read().get('needs_sign_in')
         raise NotSignedIn(
             'The ChatGPT sign-in has expired. Sign in again in Settings › Models and keys.' if reason
             else 'No ChatGPT account is connected. Sign in under Settings › Models and keys.'

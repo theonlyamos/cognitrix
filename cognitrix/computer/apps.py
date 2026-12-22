@@ -18,6 +18,7 @@ LOCAL_USER = 'local'  # the CLI, where nobody is signed in
 # Window tools that press, type or change something in an app.
 ACTION_TOOLS = frozenset({
     'click_element', 'set_text', 'click_in_window', 'type_in_window', 'press_key_in_window',
+    'run_action_plan', 'do_in_window',
 })
 
 

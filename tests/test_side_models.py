@@ -272,7 +272,9 @@ def test_background_candidates_preserves_source_credentials_for_same_provider_di
         assert pref.temperature == 0.2
         assert pref.max_tokens == 4096
         assert pref.context_window == 0
-        assert pref.reasoning_effort == 'high'
+        assert pref.reasoning_effort == 'low'
+        assert pref.text_verbosity == 'low'
+        assert source.reasoning_effort == 'high'
         assert pref.extra_headers == {'X-Org': 'team-a'}
         assert pref.extra_body == {'nested': {'k': 1}}
         # Copying must not share mutable dicts or mutate source.
@@ -468,7 +470,7 @@ def test_background_candidates_prioritizes_source_backup_over_global_and_auto_or
             ('openai', 'gpt-6.2-astra'),
             ('groq', 'openai/gpt-oss-20b'),
             ('google', 'gemini-3.6-flash'),
-            ('anthropic', 'claude-sonnet-5-5'),
+            ('anthropic', settings.get_default_model('anthropic')),
         ]
         # AUTO_ORDER must not invent another OpenAI model when none was explicitly picked.
         assert [m for p, m in pairs if p == 'openai'] == ['gpt-6.2-astra']
@@ -485,7 +487,7 @@ def test_background_candidates_prioritizes_source_backup_over_global_and_auto_or
         assert cli_why == ''
         cli_pairs = [(c.provider, c.model) for c in cli_cands]
         assert cli_pairs[:3] == [
-            ('google', 'gemini-3.6-flash'),
+            ('google', settings.get_default_model('google')),
             ('groq', 'openai/gpt-oss-20b'),
             ('anthropic', 'claude-haiku-5-5'),
         ]
@@ -531,7 +533,9 @@ def test_background_candidates_same_provider_backup_preserves_source_credentials
         assert bkp.temperature == 0.2
         assert bkp.max_tokens == 4096
         assert bkp.context_window == 0
-        assert bkp.reasoning_effort == 'high'
+        assert bkp.reasoning_effort == 'low'
+        assert bkp.text_verbosity == 'low'
+        assert source.reasoning_effort == 'high'
         assert bkp.extra_headers == {'X-Org': 'team-a'}
         assert bkp.extra_body == {'nested': {'k': 1}}
 
@@ -713,3 +717,61 @@ def test_background_cli_target_respects_backup_toggle_and_backup_none(monkeypatc
         assert cli_target is cli_lead and cli_why == ''
     finally:
         app_settings.override('COGNITRIX_BACKUP_ON', None)
+
+
+def test_side_llm_clamps_high_effort_and_sets_low_verbosity(monkeypatch):
+    _keys(monkeypatch, 'anthropic', 'openai', 'google', 'groq', 'openrouter')
+
+    for provider, model, high_effort, expected_effort in (
+        ('anthropic', 'claude-opus-5-6', 'max', 'low'),
+        ('openai', 'gpt-6.2-astra', 'xhigh', 'low'),
+        ('google', 'gemini-4-neon', 'high', 'minimal'),
+        ('groq', 'openai/gpt-oss-120b', 'high', 'low'),
+    ):
+        src = LLM(provider=provider, model=model, api_key='k', reasoning_effort=high_effort, text_verbosity='high')
+        small = side.side_llm(src)
+        assert small is not src
+        assert small.model == side.SMALL_MODELS[provider]
+        assert small.reasoning_effort == expected_effort
+        assert small.text_verbosity == 'low'
+        # Source LLM is never mutated.
+        assert src.reasoning_effort == high_effort
+        assert src.text_verbosity == 'high'
+
+    # Even when source is already on the provider's small model, high effort is clamped low.
+    already_small = LLM(provider='openai', model='gpt-5.4-mini', api_key='k', reasoning_effort='xhigh')
+    clamped = side.side_llm(already_small)
+    assert clamped is not already_small
+    assert clamped.model == 'gpt-5.4-mini'
+    assert clamped.reasoning_effort == 'low'
+    assert clamped.text_verbosity == 'low'
+    assert clamped.side_for == ''
+    # Calling side_llm again once already tuned returns the same object.
+    assert side.side_llm(clamped) is clamped
+
+    # Explicit COGNITRIX_SIDE_MODEL also clamps effort and sets text_verbosity='low'.
+    app_settings.override('COGNITRIX_SIDE_MODEL', 'openai:gpt-5.4-mini')
+    try:
+        src = LLM(provider='anthropic', model='claude-opus-5-6', api_key='k', reasoning_effort='max')
+        named = side.side_llm(src)
+        assert (named.provider, named.model) == ('openai', 'gpt-5.4-mini')
+        assert named.reasoning_effort == 'low'
+        assert named.text_verbosity == 'low'
+    finally:
+        app_settings.override('COGNITRIX_SIDE_MODEL', None)
+
+
+def test_low_effort_for_respects_model_support():
+    assert side.low_effort_for('bedrock', 'amazon.ergo-1.0', 'none') == 'low'
+    assert side.low_effort_for('bedrock', 'amazon.ergo-1.0', 'high') == 'low'
+    assert side.low_effort_for('anthropic', 'claude-haiku-5-5', 'max') == 'low'
+    assert side.low_effort_for('anthropic', 'claude-haiku-4-5', 'high') == ''
+    assert side.low_effort_for('openai', 'gpt-5.4-mini', 'xhigh') == 'low'
+    assert side.low_effort_for('openai', 'gpt-5.4-mini', 'none') == 'none'
+    assert side.low_effort_for('openai', 'gpt-6.1-sol', 'none') == 'low'
+    assert side.low_effort_for('openai', 'gpt-4o', 'high') == ''
+    assert side.low_effort_for('google', 'gemini-3.5-flash-lite', 'high') == 'minimal'
+    assert side.low_effort_for('vertex', 'google/gemini-4-hydrogen', 'high') == 'low'
+    assert side.low_effort_for('vertex', 'xai/grok-4.7', 'high') == ''
+    assert side.low_effort_for('ollama', 'llama3.2', 'high') == ''
+

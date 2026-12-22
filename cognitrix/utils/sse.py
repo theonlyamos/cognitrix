@@ -902,8 +902,19 @@ class SSEManager:
 
                 _chat_model.remember(session, self.agent, action['chat_model'] or None)
             if run_on:
-                options = {k: action[k] for k in ('reasoning_effort', 'fast_mode', 'timezone', 'chat_model', 'swarm')
-                           if action.get(k) is not None}
+                options = {
+                    k: action[k]
+                    for k in (
+                        'reasoning_effort',
+                        'fast_mode',
+                        'service_tier',
+                        'action_pacing',
+                        'timezone',
+                        'chat_model',
+                        'swarm',
+                    )
+                    if action.get(k) is not None
+                }
                 options.update(attended=True, caller_limit='', bypass_permissions=bool(action.get('bypass_permissions')))
                 if action.get('device_folders') is not None:
                     # A new chat's folders on the device it runs on, checked there.
@@ -1073,10 +1084,17 @@ class SSEManager:
                     push=not getattr(session, 'incognito', False),
                     agent_name=getattr(self.agent, 'name', '') or '',
                 ))
+                from cognitrix.computer.pacing import (
+                    PACING_NAMES,
+                    normalize_pacing,
+                    turn_action_pacing,
+                )
                 from cognitrix.providers.base import (
                     normalize_reasoning_effort,
+                    normalize_service_tier,
                     turn_fast_mode,
                     turn_reasoning_effort,
+                    turn_service_tier,
                 )
 
                 effort_token = turn_reasoning_effort.set(
@@ -1084,6 +1102,16 @@ class SSEManager:
                 )
                 fast_value = action.get('fast_mode')
                 fast_token = turn_fast_mode.set(fast_value if isinstance(fast_value, bool) else None)
+                tier_token = turn_service_tier.set(
+                    normalize_service_tier(action.get('service_tier')) or None
+                )
+                raw_pacing = action.get('action_pacing')
+                pacing_value = (
+                    normalize_pacing(raw_pacing)
+                    if isinstance(raw_pacing, str) and raw_pacing.strip().lower() in PACING_NAMES
+                    else None
+                )
+                pacing_token = turn_action_pacing.set(pacing_value)
                 # The turn runs in the event stream's context, not in the
                 # request that sent the message, so the person's timezone
                 # travels with the queued message.
@@ -1140,6 +1168,8 @@ class SSEManager:
                     web_turn_ctx.reset(token)
                     turn_reasoning_effort.reset(effort_token)
                     turn_fast_mode.reset(fast_token)
+                    turn_service_tier.reset(tier_token)
+                    turn_action_pacing.reset(pacing_token)
                     client_timezone.reset(timezone_token)
         except (chat_runs.RunBusy, CallError) as exc:
             terminal = {'type': 'error', 'content': str(exc), 'session_id': session.id if session else requested_sid}

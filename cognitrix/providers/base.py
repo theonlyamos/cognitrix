@@ -783,6 +783,16 @@ def _apply_provider_param_rules(llm: 'LLM', params: dict[str, Any]) -> dict[str,
         cache_key = prompt_cache_key_for(llm)
         if cache_key:
             params['prompt_cache_key'] = cache_key
+    if _is_official_openai_api(llm):
+        extra_dict = params.get('extra_body') if isinstance(params.get('extra_body'), dict) else {}
+        if 'service_tier' not in params and 'service_tier' not in extra_dict:
+            api_tier = openai_api_service_tier(llm)
+            if api_tier:
+                params['service_tier'] = api_tier
+        if 'verbosity' not in params and 'verbosity' not in extra_dict:
+            verbosity = resolve_text_verbosity(llm)
+            if verbosity and _supports_openai_verbosity(llm.model):
+                params['verbosity'] = verbosity
     return params
 
 
@@ -889,6 +899,15 @@ def _wants_responses_api(llm: Any) -> bool:
 
 
 REASONING_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+SERVICE_TIERS = ('standard', 'fast', 'ultrafast')
+TEXT_VERBOSITIES = ('low', 'medium', 'high')
+
+_OPENAI_SERVICE_TIERS: dict[str, str] = {
+    'standard': 'default',
+    'fast': 'priority',
+    'ultrafast': 'priority',
+}
+_OPENAI_VERBOSITY_MODEL = re.compile(r'^gpt-(?:[5-9]|\d{2,})(?:\b|[.-])')
 
 # A per-turn override from the chat window; wins over the agent's setting.
 turn_reasoning_effort: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -897,6 +916,14 @@ turn_reasoning_effort: contextvars.ContextVar[str | None] = contextvars.ContextV
 # The chat window's fast mode switch for this turn (None = the agent's setting).
 turn_fast_mode: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
     'turn_fast_mode', default=None
+)
+# Per-turn API speed tier override ('standard', 'fast', 'ultrafast').
+turn_service_tier: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    'turn_service_tier', default=None
+)
+# Per-turn response verbosity override ('low', 'medium', 'high').
+turn_text_verbosity: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    'turn_text_verbosity', default=None
 )
 
 
@@ -1005,6 +1032,8 @@ def build_turn_llm(base: 'LLM', provider: str, model: str) -> 'LLM':
         temperature=base.temperature,
         max_tokens=base.max_tokens,
         reasoning_effort=base.reasoning_effort,
+        service_tier=base.service_tier,
+        text_verbosity=base.text_verbosity,
         # A CLI picked for the chat works with the same permission level.
         harness_mode=base.harness_mode if is_harness(provider) else '',
         # The agent's own choice of backup (or "never switch") goes with it:
@@ -1026,6 +1055,58 @@ def normalize_reasoning_effort(value: Any) -> str:
     """'' for unset or unknown values, else one of REASONING_EFFORTS."""
     text = str(value or '').strip().lower()
     return text if text in REASONING_EFFORTS else ''
+
+
+def normalize_service_tier(val: Any) -> str:
+    """'' for unset or unknown values, else 'standard', 'fast', or 'ultrafast'."""
+    text = str(val or '').strip().lower()
+    return text if text in SERVICE_TIERS else ''
+
+
+def normalize_text_verbosity(val: Any) -> str:
+    """'' for unset or unknown values, else 'low', 'medium', or 'high'."""
+    text = str(val or '').strip().lower()
+    return text if text in TEXT_VERBOSITIES else ''
+
+
+def resolve_service_tier(llm: Any) -> str:
+    """Effective speed tier: turn_service_tier -> llm.service_tier -> COGNITRIX_MODEL_SPEED."""
+    turn_val = normalize_service_tier(turn_service_tier.get())
+    if turn_val:
+        return turn_val
+    llm_val = normalize_service_tier(getattr(llm, 'service_tier', ''))
+    if llm_val:
+        return llm_val
+    return normalize_service_tier(app_setting('COGNITRIX_MODEL_SPEED', ''))
+
+
+def resolve_text_verbosity(llm: Any) -> str:
+    """Effective text verbosity: turn_text_verbosity -> llm.text_verbosity."""
+    turn_val = normalize_text_verbosity(turn_text_verbosity.get())
+    if turn_val:
+        return turn_val
+    return normalize_text_verbosity(getattr(llm, 'text_verbosity', ''))
+
+
+def _supports_openai_verbosity(model: str) -> bool:
+    """GPT-5+ models accept OpenAI's verbosity parameter."""
+    name = (model or '').strip().lower().rsplit('/', 1)[-1]
+    return bool(_OPENAI_VERBOSITY_MODEL.match(name))
+
+
+def openai_api_service_tier(llm: Any) -> str:
+    """OpenAI API ``service_tier`` for official API-key calls, or ''."""
+    if not _is_official_openai_api(llm):
+        return ''
+    return _OPENAI_SERVICE_TIERS.get(resolve_service_tier(llm), '')
+
+
+def _error_mentions(err: BaseException, needle: str) -> bool:
+    needle_l = needle.lower()
+    if needle_l in str(err).lower():
+        return True
+    body = getattr(err, 'body', None)
+    return bool(body and needle_l in repr(body).lower())
 
 
 def _rejects_tools_with_reasoning(err: BaseException) -> bool:
@@ -1140,6 +1221,9 @@ async def _create_with_retry(client: Any, params: dict[str, Any], *, provider: s
     invalid_tool_retries = 0
     clamped_for_credits = False
     credit_token_cap: int | None = None
+    stripped_prediction = False
+    stripped_service_tier = False
+    stripped_verbosity = False
     while True:
         attempt += 1
         if attempt > 1 and accounting is not None:
@@ -1154,6 +1238,45 @@ async def _create_with_retry(client: Any, params: dict[str, Any], *, provider: s
         try:
             return await client.chat.completions.create(**params)
         except openai.BadRequestError as e:
+            if (
+                not stripped_prediction
+                and 'prediction' in params
+                and _error_mentions(e, 'prediction')
+            ):
+                stripped_prediction = True
+                logger.warning('Provider rejected prediction param; stripping and retrying once: %s', e)
+                if accounting is not None:
+                    await accounting.finish_failed_provider_attempt()
+                params = {k: v for k, v in params.items() if k != 'prediction'}
+                continue
+            if (
+                not stripped_service_tier
+                and 'service_tier' in params
+                and _error_mentions(e, 'service_tier')
+            ):
+                stripped_service_tier = True
+                logger.warning(
+                    'Provider rejected service_tier=%r; stripping and retrying once: %s',
+                    params.get('service_tier'), e,
+                )
+                if accounting is not None:
+                    await accounting.finish_failed_provider_attempt()
+                params = {k: v for k, v in params.items() if k != 'service_tier'}
+                continue
+            if (
+                not stripped_verbosity
+                and 'verbosity' in params
+                and _error_mentions(e, 'verbosity')
+            ):
+                stripped_verbosity = True
+                logger.warning(
+                    'Provider rejected verbosity=%r; stripping and retrying once: %s',
+                    params.get('verbosity'), e,
+                )
+                if accounting is not None:
+                    await accounting.finish_failed_provider_attempt()
+                params = {k: v for k, v in params.items() if k != 'verbosity'}
+                continue
             # Groq checks the model's tool calls on its side and answers 400
             # when the model calls a tool that wasn't offered (gpt-oss called
             # 'Shell' instead of 'Bash'). The model usually gets it right on
@@ -1267,6 +1390,10 @@ class LLM(Model):
     fast_mode: bool = False
     """For a coding agent CLI that has a fast mode (harness.FAST_HARNESSES): turn it on.
     Off leaves the CLI on its own setting."""
+    service_tier: str = ''
+    """Opt-in API speed tier: standard, fast, or ultrafast ('' = provider/app default)."""
+    text_verbosity: str = ''
+    """Preferred response verbosity: low, medium, or high ('' = model default)."""
     backup_provider: str = ''
     """Provider to switch to when this one fails (providers/backup.py). Empty = the
     app's choice, 'none' = never switch."""
@@ -1316,6 +1443,9 @@ class LLM(Model):
 
     def get_supported_models(self):
         return LLMManager.get_supported_models(self)
+
+    async def async_get_supported_models(self):
+        return await LLMManager.async_get_supported_models(self)
 
     async def __call__(self, prompt: list[dict[str, Any]], stream: bool = False, tools: Any = None, **kwds: Any):
         override = turn_llm_override.get()
@@ -1702,6 +1832,10 @@ class LLMManager:
         return client.models.list()
 
     @staticmethod
+    async def async_get_supported_models(llm: LLM):
+        return await async_get_supported_models(llm)
+
+    @staticmethod
     async def generate_response(
         llm: LLM, prompt: list[dict[str, Any]], stream: bool = False, tools: Any = None, **kwds: Any
     ):
@@ -1742,10 +1876,22 @@ class LLMManager:
             if harness.is_harness(llm.provider):
                 # A coding agent CLI signed in on this computer runs the turn.
                 effort = normalize_reasoning_effort(turn_reasoning_effort.get() or llm.reasoning_effort)
-                messages = LLMManager.format_query(llm, prompt)
+                harness_llm = llm
+                if turn_fast_mode.get() is not False:
+                    tier = resolve_service_tier(llm)
+                    if tier in ('fast', 'ultrafast') and not getattr(llm, 'fast_mode', False):
+                        model_copy = getattr(llm, 'model_copy', None)
+                        if callable(model_copy):
+                            harness_llm = model_copy(update={'fast_mode': True})
+                        else:
+                            import copy as _copy
+
+                            harness_llm = _copy.copy(llm)
+                            harness_llm.fast_mode = True
+                messages = LLMManager.format_query(harness_llm, prompt)
                 if stream:
-                    return harness.stream(llm, messages, effort)
-                return await harness.respond(llm, messages, effort)
+                    return harness.stream(harness_llm, messages, effort)
+                return await harness.respond(harness_llm, messages, effort)
 
             if llm.provider == 'chatgpt':
                 # A ChatGPT plan: OpenAI's Responses API with the signed-in
@@ -1789,20 +1935,100 @@ class LLMManager:
                 default_headers = dict(llm.extra_headers) if llm.extra_headers else None
                 client = _get_or_create_client(llm.base_url, llm.api_key, default_headers)
 
+            formatted_messages = LLMManager.format_query(llm, prompt)
+            formatted_tools = tools if tools else None
+            response_format = kwds.get('response_format', llm.response_format)
+            effort = normalize_reasoning_effort(turn_reasoning_effort.get() or llm.reasoning_effort)
+
+            from cognitrix.providers import openai_responses, prediction
+
+            prediction_param = (
+                prediction.active_prediction_param(llm, has_tools=bool(formatted_tools))
+                if _is_official_openai_api(llm)
+                else None
+            )
+
+            completion_params: dict[str, Any] = {
+                'model': _current_model(llm.provider, llm.model),
+                'messages': formatted_messages,
+                'max_tokens': output_token_limit(llm) if llm.max_tokens else llm.max_tokens,
+                'temperature': llm.temperature,
+                'stream': stream,
+            }
+            if stream:
+                # Ask for real token usage on the final stream chunk.
+                completion_params['stream_options'] = {'include_usage': True}
+            if formatted_tools:
+                completion_params['tools'] = formatted_tools
+            if response_format:
+                completion_params['response_format'] = response_format
+            if llm.extra_body:
+                completion_params['extra_body'] = llm.extra_body
+            if effort:
+                completion_params['reasoning_effort'] = effort
+            if prediction_param is not None and 'prediction' not in completion_params:
+                completion_params['prediction'] = prediction_param
+            completion_params = _apply_provider_param_rules(llm, completion_params)
+
+            responses_session_key = (
+                openai_responses.active_session_key(llm)
+                if (prediction_param is None and not use_helicone and openai_responses.can_use_responses(llm))
+                else None
+            )
+            if responses_session_key:
+                wants_responses_only = bool(tools and _wants_responses_api(llm))
+                if stream:
+                    fallback_fn = (
+                        None
+                        if wants_responses_only
+                        else (lambda: LLMManager._handle_streaming_response(client, completion_params))
+                    )
+                    return openai_responses.stream(
+                        llm,
+                        formatted_messages,
+                        formatted_tools,
+                        client,
+                        session_key=responses_session_key,
+                        effort=effort,
+                        response_format=response_format,
+                        fallback=fallback_fn,
+                    )
+                fallback_fn = (
+                    None
+                    if wants_responses_only
+                    else (lambda: LLMManager._handle_non_streaming_response(client, completion_params))
+                )
+                return await openai_responses.respond(
+                    llm,
+                    formatted_messages,
+                    formatted_tools,
+                    client,
+                    session_key=responses_session_key,
+                    effort=effort,
+                    response_format=response_format,
+                    fallback=fallback_fn,
+                )
+
             if tools and _wants_responses_api(llm):
                 # Newer OpenAI models only reason while using tools on the
                 # Responses API; chat completions refuses the pair.
                 from cognitrix.providers import chatgpt_plan
 
-                effort = normalize_reasoning_effort(turn_reasoning_effort.get() or llm.reasoning_effort)
                 api_params = chatgpt_plan.build_params(
-                    llm, LLMManager.format_query(llm, prompt), tools, effort,
-                    kwds.get('response_format', llm.response_format),
+                    llm, formatted_messages, tools, effort, response_format,
                 )
                 # The plan route refuses an output limit; a key takes one. It
                 # covers the model's reasoning too, so it is never set tiny.
                 if llm.max_tokens:
                     api_params['max_output_tokens'] = max(output_token_limit(llm), 16)
+                api_tier = openai_api_service_tier(llm)
+                if api_tier:
+                    api_params['service_tier'] = api_tier
+                verbosity = resolve_text_verbosity(llm)
+                if verbosity and _supports_openai_verbosity(llm.model):
+                    text_cfg = dict(api_params.get('text') or {})
+                    text_cfg['verbosity'] = verbosity
+                    api_params['text'] = text_cfg
                 # Route requests sharing a prefix to the same OpenAI cache shard
                 # on API-key Responses calls (never sent on the ChatGPT plan route).
                 extra = llm.extra_body if isinstance(llm.extra_body, dict) else {}
@@ -1819,30 +2045,6 @@ class LLMManager:
                 if stream:
                     return chatgpt_plan.stream(llm, api_params, client)
                 return await chatgpt_plan.respond(llm, api_params, client)
-            formatted_messages = LLMManager.format_query(llm, prompt)
-            formatted_tools = tools if tools else None
-
-            completion_params: dict[str, Any] = {
-                'model': _current_model(llm.provider, llm.model),
-                'messages': formatted_messages,
-                'max_tokens': output_token_limit(llm) if llm.max_tokens else llm.max_tokens,
-                'temperature': llm.temperature,
-                'stream': stream,
-            }
-            if stream:
-                # Ask for real token usage on the final stream chunk.
-                completion_params['stream_options'] = {'include_usage': True}
-            if formatted_tools:
-                completion_params['tools'] = formatted_tools
-            response_format = kwds.get('response_format', llm.response_format)
-            if response_format:
-                completion_params['response_format'] = response_format
-            if llm.extra_body:
-                completion_params['extra_body'] = llm.extra_body
-            effort = normalize_reasoning_effort(turn_reasoning_effort.get() or llm.reasoning_effort)
-            if effort:
-                completion_params['reasoning_effort'] = effort
-            completion_params = _apply_provider_param_rules(llm, completion_params)
 
             from cognitrix.providers import anthropic_native
 
@@ -2077,13 +2279,19 @@ class LLMManager:
 
     @staticmethod
     async def _handle_non_streaming_response(client: Any, params: dict[str, Any]):
+        timer = StreamTimer(model=str(params.get('model') or ''))
         try:
             # Retry transient errors (rate limit / timeout / connection / 5xx) with
             # backoff; other errors (e.g. 400 invalid request) fail fast.
             response = await _create_with_retry(client, params)
+            timer.open()
+            timer.event()
+            timer.tier(getattr(response, 'service_tier', None))
             msg = response.choices[0].message
             finish_reason = getattr(response.choices[0], 'finish_reason', None)
             content = msg.content or ""
+            if content:
+                timer.text()
             reasoning = LLMManager._get_reasoning_from_message(msg)
             native_tool_calls = LLMManager._parse_native_tool_calls(
                 getattr(msg, 'tool_calls', None), truncated=finish_reason == 'length'
@@ -2101,7 +2309,7 @@ class LLMManager:
             resp_usage = getattr(response, 'usage', None)
             if resp_usage:
                 llm_resp.usage = _usage_counts(resp_usage)
-                record_usage(llm_resp.usage)
+            timer.record(llm_resp, llm_resp.usage)
             return llm_resp
         except ExecutionControlError:
             raise
@@ -2109,17 +2317,45 @@ class LLMManager:
             detail = _error_text(e)
             logger.exception(f"Error in non-streaming response: {detail}")
             msg = f"Response error: {detail}"
-            return LLMResponse(llm_response=msg, error=msg)
+            return LLMResponse(llm_response=msg, error=msg, timing=timer.finish(error=True))
+
+
+async def async_get_supported_models(llm: LLM):
+    """Fetch supported models asynchronously without blocking the event loop."""
+    if str(getattr(llm, 'provider', '') or '').strip().lower() == 'openrouter':
+        return await _async_openrouter_list_models(llm.api_key)
+    assert_key_destination_allowed(llm.base_url, llm.api_key)
+    default_headers = dict(llm.extra_headers) if getattr(llm, 'extra_headers', None) else None
+    client = _get_or_create_client(llm.base_url, llm.api_key, default_headers)
+    return await client.models.list()
+
+
+async def _async_openrouter_list_models(api_key: str) -> list[str]:
+    """Fetch model ids from OpenRouter API asynchronously."""
+    try:
+        import httpx
+
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            r = await client.get(
+                'https://openrouter.ai/api/v1/models',
+                headers={'Authorization': f'Bearer {api_key}', 'Content-Type': 'application/json'},
+            )
+        if r.status_code == 200:
+            return [e['id'] for e in r.json().get('data', [])]
+    except Exception as e:
+        logger.exception(e)
+    return []
 
 
 def _openrouter_list_models(api_key: str) -> list[str]:
     """Fetch model ids from OpenRouter API."""
     try:
-        import requests
-        r = requests.get(
+        import httpx
+
+        r = httpx.get(
             'https://openrouter.ai/api/v1/models',
             headers={'Authorization': f'Bearer {api_key}', 'Content-Type': 'application/json'},
-            timeout=10,
+            timeout=10.0,
         )
         if r.status_code == 200:
             return [e['id'] for e in r.json().get('data', [])]

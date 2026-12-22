@@ -80,31 +80,44 @@ class Worker:
                 'shown': [i for i, _ in shown], 'note': note}
 
     def act_on_element(self, window_id: int, index: int, action: str = 'click', snapshot_id: str | None = None,
-                       viewer: Any = None, use_screen: bool = False) -> dict:
+                       viewer: Any = None, use_screen: bool = False, observe: bool = False,
+                       pacing: str | None = None) -> dict:
         return result_to_dict(self.driver.act_on_element(int(window_id), int(index), action, snapshot_id,
-                                                         viewer, bool(use_screen)))
+                                                         viewer, bool(use_screen), observe=bool(observe),
+                                                         pacing=None if pacing is None else str(pacing)))
 
     def set_text(self, window_id: int, text: str, index: int | None = None, snapshot_id: str | None = None,
-                 viewer: Any = None) -> dict:
+                 viewer: Any = None, observe: bool = False, pacing: str | None = None) -> dict:
         return result_to_dict(self.driver.set_text(int(window_id), text, None if index is None else int(index),
-                                                   snapshot_id, viewer))
+                                                   snapshot_id, viewer, observe=bool(observe),
+                                                   pacing=None if pacing is None else str(pacing)))
 
     def click_point(self, window_id: int, x: float, y: float, button: str = 'left', double: bool = False,
-                    viewer: Any = None, use_screen: bool = False) -> dict:
+                    viewer: Any = None, use_screen: bool = False, observe: bool = False,
+                    pacing: str | None = None) -> dict:
         return result_to_dict(self.driver.click_point(int(window_id), float(x), float(y), button, bool(double),
-                                                      viewer, bool(use_screen)))
+                                                      viewer, bool(use_screen), observe=bool(observe),
+                                                      pacing=None if pacing is None else str(pacing)))
 
     def type_text(self, window_id: int, text: str, x: float | None = None, y: float | None = None,
-                  viewer: Any = None, use_screen: bool = False) -> dict:
-        return result_to_dict(self.driver.type_text(int(window_id), text, x, y, viewer, bool(use_screen)))
+                  viewer: Any = None, use_screen: bool = False, observe: bool = False,
+                  pacing: str | None = None) -> dict:
+        return result_to_dict(self.driver.type_text(int(window_id), text, x, y, viewer, bool(use_screen),
+                                                    observe=bool(observe),
+                                                    pacing=None if pacing is None else str(pacing)))
 
-    def press_key(self, window_id: int, keys: str, use_screen: bool = False) -> dict:
-        return result_to_dict(self.driver.press_key(int(window_id), keys, bool(use_screen)))
+    def press_key(self, window_id: int, keys: str, use_screen: bool = False, viewer: Any = None,
+                  observe: bool = False, pacing: str | None = None) -> dict:
+        return result_to_dict(self.driver.press_key(int(window_id), keys, bool(use_screen), viewer=viewer,
+                                                    observe=bool(observe),
+                                                    pacing=None if pacing is None else str(pacing)))
 
     def scroll(self, window_id: int, direction: str = 'down', amount: int = 3, index: int | None = None,
-               viewer: Any = None) -> dict:
+               viewer: Any = None, observe: bool = False, pacing: str | None = None) -> dict:
         return result_to_dict(self.driver.scroll(int(window_id), direction, int(amount),
-                                                 None if index is None else int(index), viewer))
+                                                 None if index is None else int(index), viewer=viewer,
+                                                 observe=bool(observe),
+                                                 pacing=None if pacing is None else str(pacing)))
 
     def stop_agent(self, agent_id: str) -> None:
         self.driver.stop_agent(str(agent_id))

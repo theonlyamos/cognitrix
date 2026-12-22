@@ -4,7 +4,7 @@ export interface PickerAgent {
   id: string;
   name: string;
   description?: string | null;
-  llm?: { provider?: string | null; model?: string | null; fast_mode?: boolean | null } | null;
+  llm?: { provider?: string | null; model?: string | null; fast_mode?: boolean | null; service_tier?: string | null } | null;
   avatar?: { emoji?: string; hue?: number | null } | null;
 }
 

@@ -75,7 +75,7 @@ def live_tools(agent: str) -> list[dict]:
     ]
 
 
-def instructions(agent: str, history: str = '', description: str = '') -> str:
+def instructions(agent: str, history: str = '', description: str = '', *, desktop_mode: bool = False) -> str:
     about = f' {description.strip()}' if description and description.strip() else ''
     parts = [
         f'You are the voice of {agent}, an AI agent, talking with the person live.{about} '
@@ -90,6 +90,13 @@ def instructions(agent: str, history: str = '', description: str = '') -> str:
         f'{ANSWER_APPROVAL} or {ANSWER_QUESTION} with what they said. Never answer those yourself. '
         f'If the person asks to stop the work, call {STOP_AGENT}. If they say goodbye, call {END_VOICE}.',
     ]
+    if desktop_mode:
+        parts.append(
+            'Desktop mode is on: keep replies extra concise and hands-free. While desktop actions run, '
+            'you may receive short progress updates (such as opening an app, looking at a window, or '
+            'clicking a target): narrate them aloud in a few natural words without talking over the '
+            'person, and stop right away if they say stop.'
+        )
     if history.strip():
         parts.append('The chat so far (most recent last):\n' + history.strip()[-HISTORY_CHARS:])
     return '\n\n'.join(parts)
@@ -136,6 +143,9 @@ def openai_to_browser(event: dict) -> list[dict | bytes]:
         return [{'type': 'agent_text', 'delta': str(event.get('delta') or '')}]
     if kind == 'input_audio_buffer.speech_started':
         return [{'type': 'speech_started'}]
+    if kind == 'conversation.item.input_audio_transcription.delta':
+        delta = str(event.get('delta') or '')
+        return [{'type': 'partial_user_text', 'text': delta}] if delta else []
     if kind == 'conversation.item.input_audio_transcription.completed':
         return [{'type': 'user_text', 'text': str(event.get('transcript') or '').strip()}]
     if kind == 'response.output_item.done':
@@ -200,6 +210,7 @@ def gemini_tool_result(call_id: str, name: str, output: str) -> list[dict]:
 class GeminiState:
     handle: str = ''
     going_away: bool = False
+    partial_transcript: str = ''
 
 
 def gemini_to_browser(message: dict, state: GeminiState) -> list[dict | bytes]:
@@ -215,10 +226,28 @@ def gemini_to_browser(message: dict, state: GeminiState) -> list[dict | bytes]:
                     'args': args if isinstance(args, dict) else {}})
     content = message.get('serverContent') or {}
     if content.get('interrupted'):
+        state.partial_transcript = ''
         out.append({'type': 'interrupted'})
-    heard = (content.get('inputTranscription') or {}).get('text')
+    input_tx = content.get('inputTranscription') or {}
+    heard = input_tx.get('text')
+    has_model_output = bool(
+        (content.get('modelTurn') or {}).get('parts')
+        or (content.get('outputTranscription') or {}).get('text')
+        or content.get('turnComplete')
+    )
     if heard:
-        out.append({'type': 'user_text', 'text': str(heard), 'partial': True})
+        heard_str = str(heard)
+        out.append({'type': 'user_text', 'text': heard_str, 'partial': True})
+        is_incremental = input_tx.get('finished') is False or (
+            not input_tx.get('finished') and not has_model_output
+        )
+        if is_incremental:
+            state.partial_transcript += heard_str
+            partial_clean = state.partial_transcript.strip()
+            if partial_clean:
+                out.append({'type': 'partial_user_text', 'text': partial_clean})
+        elif input_tx.get('finished'):
+            state.partial_transcript = ''
     for part in (content.get('modelTurn') or {}).get('parts') or []:
         data = (part.get('inlineData') or {}).get('data')
         if data:
@@ -226,6 +255,8 @@ def gemini_to_browser(message: dict, state: GeminiState) -> list[dict | bytes]:
     words = (content.get('outputTranscription') or {}).get('text')
     if words:
         out.append({'type': 'agent_text', 'delta': str(words)})
+    if has_model_output:
+        state.partial_transcript = ''
     if content.get('turnComplete'):
         out.append({'type': 'turn_done'})
     return out
@@ -242,6 +273,9 @@ class Ticket:
     voice: str
     instructions: str
     tools: list[dict]
+    desktop_mode: bool = False
+    session_id: str = ''
+    agent_id: str = ''
     expires: float = field(default_factory=lambda: time.monotonic() + TICKET_TTL_S)
 
 
@@ -368,6 +402,8 @@ async def relay(websocket: Any, ticket: Ticket) -> None:
     until the page leaves."""
     from fastapi import WebSocketDisconnect
 
+    from cognitrix.sessions import voice_desktop
+
     upstream = Upstream(ticket)
 
     async def tell(event: dict) -> None:
@@ -381,12 +417,37 @@ async def relay(websocket: Any, ticket: Ticket) -> None:
         await websocket.close()
         return
     await tell({'type': 'ready', 'provider': ticket.provider, 'model': ticket.model, 'voice': ticket.voice,
-                'input_rate': INPUT_RATES[ticket.provider], 'output_rate': OUTPUT_RATE})
+                'input_rate': INPUT_RATES[ticket.provider], 'output_rate': OUTPUT_RATE,
+                'desktop_mode': ticket.desktop_mode})
+
+    speculator = (
+        voice_desktop.VoiceDesktopSpeculator(
+            ticket.user_key,
+            session_id=ticket.session_id,
+            agent_id=ticket.agent_id,
+        )
+        if ticket.desktop_mode else None
+    )
+    narrator = (
+        voice_desktop.VoiceProgressNarrator(agent_id=ticket.agent_id)
+        if ticket.desktop_mode else None
+    )
 
     page_gone = asyncio.Event()
     reconnects = 0
+    user_speaking = False
+    partial_buffer = ''
+    gemini_heard_buffer = ''
+
+    async def _finalize_speculation(final_text: str) -> None:
+        if speculator is None:
+            return
+        warm = await speculator.consume_or_discard(final_text)
+        if warm:
+            await tell({'type': 'speculative_ready', 'kinds': sorted(warm.keys())})
 
     async def page_to_model() -> None:
+        nonlocal partial_buffer
         try:
             while True:
                 msg = await websocket.receive()
@@ -398,6 +459,28 @@ async def relay(websocket: Any, ticket: Ticket) -> None:
                     elif msg.get('text') is not None:
                         data = json.loads(msg['text'])
                         if isinstance(data, dict):
+                            kind = data.get('type')
+                            if kind == 'partial_transcript':
+                                if speculator is not None:
+                                    text = str(data.get('text') or '').strip()
+                                    if text:
+                                        partial_buffer = text
+                                        speculator.on_partial_transcript(text)
+                                continue
+                            if kind == 'progress':
+                                if narrator is not None:
+                                    tool = str(data.get('tool') or '').strip()
+                                    label = str(data.get('label') or '').strip()
+                                    raw_details = data.get('details')
+                                    details = raw_details if isinstance(raw_details, dict) else None
+                                    cue = narrator.should_narrate(
+                                        tool, label, details=details, user_speaking=user_speaking,
+                                    )
+                                    if cue:
+                                        if data.get('overlay', True):
+                                            narrator.emit_overlay_note(cue)
+                                        await upstream.from_page({'type': 'say', 'text': cue})
+                                continue
                             await upstream.from_page(data)
                 except (ValueError, TypeError):
                     continue
@@ -409,7 +492,7 @@ async def relay(websocket: Any, ticket: Ticket) -> None:
             page_gone.set()
 
     async def model_to_page() -> None:
-        nonlocal reconnects
+        nonlocal reconnects, user_speaking, partial_buffer, gemini_heard_buffer
         while not page_gone.is_set():
             ws = upstream.ws
             reason = ''
@@ -418,7 +501,54 @@ async def relay(websocket: Any, ticket: Ticket) -> None:
                     for item in upstream.to_page(raw):
                         if isinstance(item, bytes):
                             await websocket.send_bytes(item)
+                            continue
+                        event_type = item.get('type')
+                        if event_type == 'speech_started':
+                            user_speaking = True
+                            partial_buffer = ''
+                            gemini_heard_buffer = ''
+                            await tell(item)
+                        elif event_type == 'interrupted':
+                            user_speaking = True
+                            partial_buffer = ''
+                            gemini_heard_buffer = ''
+                            await tell(item)
+                        elif event_type == 'partial_user_text':
+                            user_speaking = True
+                            raw_text = str(item.get('text') or '')
+                            if ticket.provider == 'openai':
+                                partial_buffer += raw_text
+                                current_partial = partial_buffer.strip()
+                            else:
+                                partial_buffer = raw_text
+                                current_partial = raw_text.strip()
+                            if current_partial:
+                                if speculator is not None:
+                                    speculator.on_partial_transcript(current_partial)
+                                await tell({'type': 'partial_user_text', 'text': current_partial})
+                        elif event_type == 'user_text':
+                            await tell(item)
+                            if item.get('partial'):
+                                user_speaking = True
+                                gemini_heard_buffer += str(item.get('text') or '')
+                            else:
+                                user_speaking = False
+                                final_text = str(item.get('text') or '').strip()
+                                partial_buffer = ''
+                                gemini_heard_buffer = ''
+                                await _finalize_speculation(final_text)
                         else:
+                            if event_type in ('agent_text', 'tool', 'turn_done'):
+                                user_speaking = False
+                                if ticket.provider != 'openai':
+                                    final_text = gemini_heard_buffer.strip() or partial_buffer.strip()
+                                    if final_text:
+                                        gemini_heard_buffer = ''
+                                        partial_buffer = ''
+                                        await _finalize_speculation(final_text)
+                                if event_type == 'turn_done':
+                                    partial_buffer = ''
+                                    gemini_heard_buffer = ''
                             await tell(item)
             except Exception as exc:  # noqa: BLE001 - closed by the provider
                 reason = _closed_reason(exc)
@@ -441,12 +571,15 @@ async def relay(websocket: Any, ticket: Ticket) -> None:
                 await tell({'type': 'error', 'message': message, 'fatal': True})
                 return
             await tell({'type': 'ready', 'provider': ticket.provider, 'model': ticket.model, 'voice': ticket.voice,
-                        'input_rate': INPUT_RATES[ticket.provider], 'output_rate': OUTPUT_RATE, 'resumed': True})
+                        'input_rate': INPUT_RATES[ticket.provider], 'output_rate': OUTPUT_RATE,
+                        'desktop_mode': ticket.desktop_mode, 'resumed': True})
 
     tasks = [asyncio.create_task(page_to_model()), asyncio.create_task(model_to_page())]
     try:
         await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
+        if speculator is not None:
+            speculator.cancel_all()
         for task in tasks:
             task.cancel()
         await upstream.close()
