@@ -47,6 +47,10 @@ async def test_warm_embedder_handles_load_failure_gracefully():
 
 
 async def test_warm_memory_runtime_warms_embedder_and_chroma(tmp_path, monkeypatch):
+    import importlib.machinery
+    import sys
+    import types
+
     from cognitrix.config import settings
     from cognitrix.memory import chroma_store
 
@@ -55,33 +59,100 @@ async def test_warm_memory_runtime_warms_embedder_and_chroma(tmp_path, monkeypat
     app_settings.override('COGNITRIX_MEMORY_EMBEDDINGS', '1')
 
     embedder_calls = []
-    chroma_dirs = []
+    client_calls = []
 
     def fake_embedder(texts):
         embedder_calls.append(list(texts))
         return [[0.5, 0.5] for _ in texts]
 
-    class FakeChroma:
-        def __init__(self, persist_directory=None, **kwargs):
-            chroma_dirs.append(persist_directory)
+    class FakeSettings:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class FakePersistentClient:
+        def __init__(self, *, path=None, settings=None):
+            client_calls.append((path, getattr(settings, 'kwargs', None)))
+
+        def get_or_create_collection(self, *a, **k):
+            raise AssertionError('warm-up must not create any Chroma collection')
+
+        def create_collection(self, *a, **k):
+            raise AssertionError('warm-up must not create any Chroma collection')
+
+    def forbid_chroma_store(*a, **k):
+        raise AssertionError('warm-up must not instantiate ChromaMemoryStore("agent_memory")')
+
+    fake_chromadb = types.ModuleType('chromadb')
+    fake_chromadb.__spec__ = importlib.machinery.ModuleSpec('chromadb', None)
+    fake_chromadb.PersistentClient = FakePersistentClient  # type: ignore[attr-defined]
+    fake_chromadb_config = types.ModuleType('chromadb.config')
+    fake_chromadb_config.__spec__ = importlib.machinery.ModuleSpec('chromadb.config', None)
+    fake_chromadb_config.Settings = FakeSettings  # type: ignore[attr-defined]
 
     semantic.set_embedder(fake_embedder)
-    monkeypatch.setattr(chroma_store, 'ChromaMemoryStore', FakeChroma)
+    monkeypatch.setattr(chroma_store, 'ChromaMemoryStore', forbid_chroma_store)
+    monkeypatch.setitem(sys.modules, 'chromadb', fake_chromadb)
+    monkeypatch.setitem(sys.modules, 'chromadb.config', fake_chromadb_config)
     try:
-        res = await api_main._warm_memory_runtime()
+        res = await api_main._warm_memory_runtime(delay=0)
         assert res == {'embedder': True, 'chroma': True}
         assert embedder_calls == [['warmup']]
-        assert chroma_dirs == [str(tmp_path / 'chroma_db')]
+        assert client_calls == [(str(tmp_path / 'chroma_db'), {'anonymized_telemetry': False})]
 
         # Respects DISABLE_VECTOR_STORE=true
-        chroma_dirs.clear()
+        client_calls.clear()
         monkeypatch.setenv('DISABLE_VECTOR_STORE', 'true')
-        res_no_chroma = await api_main._warm_memory_runtime()
+        res_no_chroma = await api_main._warm_memory_runtime(delay=0)
         assert res_no_chroma == {'embedder': True, 'chroma': False}
-        assert chroma_dirs == []
+        assert client_calls == []
     finally:
         app_settings.override('COGNITRIX_MEMORY_EMBEDDINGS', None)
         semantic.set_embedder(None)
+
+
+async def test_warm_memory_runtime_delays_past_warmup_snapshot_and_cancels_cleanly(monkeypatch):
+    from cognitrix.common import warmup
+
+    assert api_main._MEMORY_WARMUP_DELAY_SECONDS > warmup.LIBRARIES_AFTER_SECONDS
+
+    slept: list[float] = []
+    warmed: list[bool] = []
+
+    async def fake_sleep(seconds: float):
+        slept.append(seconds)
+
+    async def fake_warm_embedder():
+        warmed.append(True)
+        return True
+
+    monkeypatch.setattr(api_main.asyncio, 'sleep', fake_sleep)
+    monkeypatch.setattr(semantic, 'enabled', lambda: True)
+    monkeypatch.setattr(semantic, 'warm_embedder', fake_warm_embedder)
+    monkeypatch.setenv('DISABLE_VECTOR_STORE', 'true')
+
+    res = await api_main._warm_memory_runtime()
+    assert slept == [api_main._MEMORY_WARMUP_DELAY_SECONDS]
+    assert warmed == [True]
+    assert res == {'embedder': True, 'chroma': False}
+
+    # Cancelling during the startup delay aborts cleanly without touching embedder/chroma.
+    warmed.clear()
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def blocking_sleep(_seconds: float):
+        started.set()
+        await never.wait()
+
+    monkeypatch.setattr(api_main.asyncio, 'sleep', blocking_sleep)
+    task = asyncio.create_task(api_main._warm_memory_runtime(delay=10.0))
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    assert warmed == []
 
 
 async def test_lifespan_spawns_nonblocking_memory_warmup_and_cancels_cleanly_on_shutdown(monkeypatch):

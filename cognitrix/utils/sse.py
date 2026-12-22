@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import logging
 import time
@@ -58,6 +59,40 @@ _SSE_RECONNECT_GRACE_SECONDS = 30.0
 _REMOTE_STOP_TIMEOUT_S = 35.0
 _QUEUE_TIMEOUT = object()
 _CONSUMER_GONE = object()
+
+
+def _extract_service_tier(payload: Any) -> str | None:
+    """Extract a provider-returned service_tier string from event, timing, or usage metadata."""
+    if not isinstance(payload, dict):
+        return None
+    timing = payload.get('timing')
+    usage = payload.get('usage')
+    for candidate in (
+        payload.get('service_tier'),
+        timing.get('service_tier') if isinstance(timing, dict) else None,
+        usage.get('service_tier') if isinstance(usage, dict) else None,
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return None
+
+
+def _session_service_tier(session: Any, start_index: int = 0) -> str | None:
+    """Return the latest provider-reported service_tier on a session or its recent history."""
+    direct = getattr(session, 'last_service_tier', None)
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    timing = getattr(session, 'last_timing', None)
+    tier = _extract_service_tier(timing) if isinstance(timing, dict) else None
+    if tier:
+        return tier
+    chat = getattr(session, 'chat', None)
+    if isinstance(chat, list):
+        for entry in reversed(chat[start_index:]):
+            tier = _extract_service_tier(entry)
+            if tier:
+                return tier
+    return None
 _TURN_TERMINAL = object()
 _NO_REPLAY = object()
 _ATTACHMENT_UNAVAILABLE = (
@@ -695,14 +730,21 @@ class SSEManager:
         got_remote_terminal = False
         model_token = None
         swarm_token = None
+        last_service_tier: str | None = None
 
         async def emit(payload):
+            nonlocal last_service_tier
             current_sid = session.id if session is not None else requested_sid
             if isinstance(payload, dict):
+                tier = _extract_service_tier(payload)
+                if tier:
+                    last_service_tier = tier
                 payload = {
                     **payload,
                     'session_id': current_sid,
                 }
+                if tier and not payload.get('service_tier'):
+                    payload['service_tier'] = tier
                 if run is not None:
                     run.record(payload)
             await self._deliver(output_queue, payload, current_sid)
@@ -1062,75 +1104,94 @@ class SSEManager:
                     'session_id': session.id,
                 }
             else:
-                from cognitrix.safety.approval_gate import web_turn_ctx
-                from cognitrix.media.context import (
-                    MediaTurnContext,
-                    reset_media_turn_context,
-                    set_media_turn_context,
-                )
+                history_start = len(getattr(session, 'chat', None) or [])
+                with contextlib.ExitStack() as turn_ctx_stack:
+                    from cognitrix.safety.approval_gate import web_turn_ctx
+                    from cognitrix.media.context import (
+                        MediaTurnContext,
+                        reset_media_turn_context,
+                        set_media_turn_context,
+                    )
 
-                token = web_turn_ctx.set({
-                    'emit': emit,
-                    'session_id': session.id,
-                    'bypass': bypass,
-                    'user_key': self.user_key,
-                    'agent_name': getattr(self.agent, 'name', '') or '',
-                })
-                question_token = question_turn_ctx.set(QuestionTurnContext(
-                    emit=emit,
-                    session_id=str(session.id),
-                    stream_id=str(self.stream_id or 'default'),
-                    user_key=str(self.user_key or ''),
-                    push=not getattr(session, 'incognito', False),
-                    agent_name=getattr(self.agent, 'name', '') or '',
-                ))
-                from cognitrix.computer.pacing import (
-                    PACING_NAMES,
-                    normalize_pacing,
-                    turn_action_pacing,
-                )
-                from cognitrix.providers.base import (
-                    normalize_reasoning_effort,
-                    normalize_service_tier,
-                    turn_fast_mode,
-                    turn_reasoning_effort,
-                    turn_service_tier,
-                )
+                    token = web_turn_ctx.set({
+                        'emit': emit,
+                        'session_id': session.id,
+                        'bypass': bypass,
+                        'user_key': self.user_key,
+                        'agent_name': getattr(self.agent, 'name', '') or '',
+                    })
+                    turn_ctx_stack.callback(web_turn_ctx.reset, token)
 
-                effort_token = turn_reasoning_effort.set(
-                    normalize_reasoning_effort(action.get('reasoning_effort')) or None
-                )
-                fast_value = action.get('fast_mode')
-                fast_token = turn_fast_mode.set(fast_value if isinstance(fast_value, bool) else None)
-                tier_token = turn_service_tier.set(
-                    normalize_service_tier(action.get('service_tier')) or None
-                )
-                raw_pacing = action.get('action_pacing')
-                pacing_value = (
-                    normalize_pacing(raw_pacing)
-                    if isinstance(raw_pacing, str) and raw_pacing.strip().lower() in PACING_NAMES
-                    else None
-                )
-                pacing_token = turn_action_pacing.set(pacing_value)
-                # The turn runs in the event stream's context, not in the
-                # request that sent the message, so the person's timezone
-                # travels with the queued message.
-                from cognitrix.common.clock import clean_timezone, client_timezone
+                    question_token = question_turn_ctx.set(QuestionTurnContext(
+                        emit=emit,
+                        session_id=str(session.id),
+                        stream_id=str(self.stream_id or 'default'),
+                        user_key=str(self.user_key or ''),
+                        push=not getattr(session, 'incognito', False),
+                        agent_name=getattr(self.agent, 'name', '') or '',
+                    ))
+                    turn_ctx_stack.callback(question_turn_ctx.reset, question_token)
 
-                timezone_token = client_timezone.set(
-                    clean_timezone(action.get('timezone')) or client_timezone.get()
-                )
-                media_token = set_media_turn_context(MediaTurnContext(
-                    ownership=ownership,
-                    current_images=[*image_refs, *kept_images],
-                    selected_image=selected_ref or kept_selected_ref,
-                    vision_data_uri_cache={},
-                ))
-                # Messages sent to this chat while it runs are read
-                # between tool rounds (Session._take_steering).
-                run.steerable = True
-                run_token = chat_runs.current_run.set(run)
-                try:
+                    from cognitrix.computer.pacing import (
+                        PACING_NAMES,
+                        normalize_pacing,
+                        turn_action_pacing,
+                    )
+                    from cognitrix.providers.base import (
+                        normalize_reasoning_effort,
+                        normalize_service_tier,
+                        turn_fast_mode,
+                        turn_reasoning_effort,
+                        turn_service_tier,
+                    )
+
+                    effort_token = turn_reasoning_effort.set(
+                        normalize_reasoning_effort(action.get('reasoning_effort')) or None
+                    )
+                    turn_ctx_stack.callback(turn_reasoning_effort.reset, effort_token)
+
+                    fast_value = action.get('fast_mode')
+                    fast_token = turn_fast_mode.set(fast_value if isinstance(fast_value, bool) else None)
+                    turn_ctx_stack.callback(turn_fast_mode.reset, fast_token)
+
+                    tier_token = turn_service_tier.set(
+                        normalize_service_tier(action.get('service_tier')) or None
+                    )
+                    turn_ctx_stack.callback(turn_service_tier.reset, tier_token)
+
+                    raw_pacing = action.get('action_pacing')
+                    pacing_value = (
+                        normalize_pacing(raw_pacing)
+                        if isinstance(raw_pacing, str) and raw_pacing.strip().lower() in PACING_NAMES
+                        else None
+                    )
+                    pacing_token = turn_action_pacing.set(pacing_value)
+                    turn_ctx_stack.callback(turn_action_pacing.reset, pacing_token)
+
+                    # The turn runs in the event stream's context, not in the
+                    # request that sent the message, so the person's timezone
+                    # travels with the queued message.
+                    from cognitrix.common.clock import clean_timezone, client_timezone
+
+                    timezone_token = client_timezone.set(
+                        clean_timezone(action.get('timezone')) or client_timezone.get()
+                    )
+                    turn_ctx_stack.callback(client_timezone.reset, timezone_token)
+
+                    media_token = set_media_turn_context(MediaTurnContext(
+                        ownership=ownership,
+                        current_images=[*image_refs, *kept_images],
+                        selected_image=selected_ref or kept_selected_ref,
+                        vision_data_uri_cache={},
+                    ))
+                    turn_ctx_stack.callback(reset_media_turn_context, media_token)
+
+                    # Messages sent to this chat while it runs are read
+                    # between tool rounds (Session._take_steering).
+                    run.steerable = True
+                    run_token = chat_runs.current_run.set(run)
+                    turn_ctx_stack.callback(chat_runs.current_run.reset, run_token)
+
                     await session(
                         user_prompt,
                         self.agent,
@@ -1151,6 +1212,9 @@ class SSEManager:
                             host_process_mode=signed_in_host_process_mode(),
                         ),
                     )
+                    served_tier = _session_service_tier(session, history_start) or last_service_tier
+                    if served_tier and terminal.get('type') == 'turn_complete' and not terminal.get('service_tier'):
+                        terminal['service_tier'] = served_tier
                     if getattr(session, 'last_turn_error', None):
                         # The turn reported its error in the stream and
                         # ended normally: no "replied" push for it.
@@ -1161,16 +1225,6 @@ class SSEManager:
                         raise MediaValidationError(
                             'Session did not durably adopt promoted attachments'
                         )
-                finally:
-                    chat_runs.current_run.reset(run_token)
-                    reset_media_turn_context(media_token)
-                    question_turn_ctx.reset(question_token)
-                    web_turn_ctx.reset(token)
-                    turn_reasoning_effort.reset(effort_token)
-                    turn_fast_mode.reset(fast_token)
-                    turn_service_tier.reset(tier_token)
-                    turn_action_pacing.reset(pacing_token)
-                    client_timezone.reset(timezone_token)
         except (chat_runs.RunBusy, CallError) as exc:
             terminal = {'type': 'error', 'content': str(exc), 'session_id': session.id if session else requested_sid}
         except asyncio.CancelledError:

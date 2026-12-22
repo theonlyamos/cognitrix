@@ -35,6 +35,7 @@ from cognitrix.computer import (
     current_actor,
 )
 from cognitrix.computer.sandbox import (
+    element_to_dict,
     event_to_dict,
     image_to_b64,
     result_to_dict,
@@ -70,6 +71,55 @@ class Worker:
 
     def window(self, window_id: int) -> dict | None:
         return window_to_dict(self.driver.backend.window(int(window_id)))
+
+    def elements(self, window_id: int, viewer: Any = None, refresh: bool = False) -> dict:
+        """Lightweight read of window info, accessibility elements, and focused control without capturing a PNG."""
+        wid = int(window_id)
+        win = self.driver.backend.window(wid)
+        if win is None:
+            if refresh:
+                self.driver._snapshots.pop(wid, None)
+            return {'window': None, 'elements': [], 'focused_element': None}
+        if self.driver.held_by:
+            return {
+                'window': window_to_dict(win),
+                'elements': [],
+                'focused_element': None,
+                'held_by': self.driver.held_by,
+            }
+        els = self.driver.backend.elements(wid)
+        try:
+            focused = self.driver.backend.focused_element(wid)
+        except Exception:
+            focused = None
+        out: dict[str, Any] = {
+            'window': window_to_dict(win),
+            'elements': [element_to_dict(e) for e in els],
+            'focused_element': element_to_dict(focused) if focused is not None else None,
+        }
+        if refresh:
+            from cognitrix.computer import _SHOT_MAX_H, _SHOT_MAX_W, Snapshot, _snapshot_ids
+
+            old = self.driver._snapshots.get(wid)
+            origin = (int(win.rect[0]), int(win.rect[1]))
+            size = (max(0, int(win.rect[2] - win.rect[0])), max(0, int(win.rect[3] - win.rect[1])))
+            if old is not None and tuple(old.size) == size:
+                scale = old.scale
+            elif size[0] > 0 and size[1] > 0:
+                scale = max(size[0] / _SHOT_MAX_W, size[1] / _SHOT_MAX_H, 1.0)
+            else:
+                scale = old.scale if old is not None else 1.0
+            snap = Snapshot(f's{next(_snapshot_ids)}', wid, list(els), origin, size, scale)
+            self.driver._snapshots[wid] = snap
+            if viewer is not None:
+                self.driver._seen[(viewer, wid)] = snap.id
+            out['snapshot'] = {
+                'id': snap.id,
+                'origin': [origin[0], origin[1]],
+                'size': [size[0], size[1]],
+                'scale': float(scale),
+            }
+        return out
 
     def open(self, target: str, args: str | None = None, timeout_s: float = 12.0) -> dict | None:
         return window_to_dict(self.driver.open(target, timeout_s=float(timeout_s), args=args))
@@ -245,9 +295,9 @@ class Worker:
             raise DriverError(f"Couldn't check the page before typing a saved sign-in: {exc}") from None
         return {'sealed': True}
 
-    METHODS = frozenset({'list_windows', 'window', 'open', 'look', 'act_on_element', 'set_text', 'click_point',
-                         'type_text', 'press_key', 'scroll', 'stop_agent', 'hold', 'release', 'status',
-                         'record_start', 'record_status', 'record_stop', 'page_script', 'page_seal',
+    METHODS = frozenset({'list_windows', 'window', 'elements', 'open', 'look', 'act_on_element', 'set_text',
+                         'click_point', 'type_text', 'press_key', 'scroll', 'stop_agent', 'hold', 'release',
+                         'status', 'record_start', 'record_status', 'record_stop', 'page_script', 'page_seal',
                          'video_start', 'video_stop', 'video_read', 'video_discard'})
 
     def call(self, method: str, args: dict, actor: dict | None) -> dict:

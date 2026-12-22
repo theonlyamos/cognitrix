@@ -24,11 +24,13 @@ import json
 import logging
 import re
 import time
-from collections.abc import Callable
+import uuid
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from PIL import Image, ImageDraw
+if TYPE_CHECKING:
+    from PIL import Image
 
 from cognitrix.computer import (
     CONFIRMED,
@@ -123,7 +125,9 @@ _RAW_SECRET_VALUE_RE = re.compile(
     r'(-----BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY-----|\b(?:sk-(?:live|proj)-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16})\b)'
 )
 
-_LANCZOS = getattr(getattr(Image, 'Resampling', Image), 'LANCZOS')
+DEFAULT_STEP_TIMEOUT_S = 45.0
+DEFAULT_MAX_ELAPSED_S = 180.0
+_MIN_SECRET_SCRUB_LEN = 4
 
 LoopStatus = Literal['done', 'escalated', 'blocked', 'stopped']
 
@@ -192,6 +196,8 @@ class FastHandsConfig:
     history_window: int = 6
     stream_freshness_s: float = 2.0
     countdown_poll_s: float = 0.05
+    step_timeout_s: float = DEFAULT_STEP_TIMEOUT_S
+    max_elapsed_s: float = DEFAULT_MAX_ELAPSED_S
 
 
 @dataclass
@@ -428,6 +434,11 @@ def _clone_llm_with_model(
     else:
         cloned = copy.copy(parent_llm)
 
+    if hasattr(cloned, 'id'):
+        try:
+            cloned.id = str(uuid.uuid4())
+        except Exception:
+            pass
     if hasattr(cloned, 'provider') or isinstance(cloned, object):
         try:
             cloned.provider = provider
@@ -518,6 +529,12 @@ def resolve_fast_hands_llm(parent_llm: Any, *, model_override: str | None = None
     parent_model = str(getattr(parent_llm, 'model', '') or '').strip() if parent_llm is not None else ''
     original_tag = f'{parent_provider}/{parent_model}' if (parent_provider and parent_model) else ''
 
+    try:
+        from cognitrix.providers import harness as _harness
+    except Exception:
+        _harness = None
+    is_parent_harness = bool(_harness is not None and parent_provider and _harness.is_harness(parent_provider))
+
     # 1. Explicit override (argument beats setting).
     raw_override = str(model_override or '').strip()
     if not raw_override:
@@ -527,8 +544,9 @@ def resolve_fast_hands_llm(parent_llm: Any, *, model_override: str | None = None
         ov_provider, ov_model = _parse_model_override(raw_override, parent_provider)
         if ov_provider and not ov_model:
             ov_model = FAST_VISION_MODELS.get(ov_provider, '')
-        if ov_provider and ov_model:
-            if parent_llm is not None and ov_provider == parent_provider:
+        is_ov_harness = bool(_harness is not None and ov_provider and _harness.is_harness(ov_provider))
+        if ov_provider and ov_model and not is_ov_harness:
+            if parent_llm is not None and ov_provider == parent_provider and not is_parent_harness:
                 return _clone_llm_with_model(
                     parent_llm,
                     ov_provider,
@@ -563,17 +581,21 @@ def resolve_fast_hands_llm(parent_llm: Any, *, model_override: str | None = None
         return None
 
     # 2. Coding-agent CLI harnesses cannot run tight API vision loops directly:
-    # resolve an API twin via providers.side.background_llm if available.
-    try:
-        from cognitrix.providers import harness, side
+    # resolve an API twin via providers.side.background_llm if available, else None.
+    if is_parent_harness:
+        try:
+            from cognitrix.providers import side
 
-        if harness.is_harness(parent_provider):
             api_llm, _why = side.background_llm(parent_llm)
-            if api_llm is not None and api_llm is not parent_llm:
+            if (
+                api_llm is not None
+                and api_llm is not parent_llm
+                and not _harness.is_harness(str(getattr(api_llm, 'provider', '') or '').strip().lower())
+            ):
                 return resolve_fast_hands_llm(api_llm)
-            return parent_llm
-    except Exception:
-        pass
+        except Exception:
+            logger.debug('Could not resolve API twin for CLI harness %s', parent_provider, exc_info=True)
+        return None
 
     # 3. Provider-matched fast vision small model.
     candidate_model = FAST_VISION_MODELS.get(parent_provider, '')
@@ -816,6 +838,8 @@ def _paint_hidden_rects(
 ) -> Image.Image:
     if not hidden:
         return image
+    from PIL import ImageDraw
+
     out = image.convert('RGB')
     draw = ImageDraw.Draw(out)
     scale = float(getattr(snap, 'scale', 1.0) or 1.0)
@@ -840,12 +864,133 @@ def _paint_hidden_rects(
 def _coerce_pil_image(raw: Any) -> Image.Image | None:
     if raw is None:
         return None
+    from PIL import Image
+
     if isinstance(raw, Image.Image):
         return raw
     if isinstance(raw, (bytes, bytearray, memoryview)):
         with Image.open(io.BytesIO(bytes(raw))) as opened:
             return opened.copy()
     raise TypeError(f'Unsupported image type: {type(raw).__name__}')
+
+
+def _scrub_secrets_text(text: str, secrets: Iterable[str] | None = None) -> str:
+    """Scrub raw credential patterns and any saved/hidden secret values from text."""
+    if not text:
+        return text
+    cleaned = _RAW_SECRET_VALUE_RE.sub('[saved sign-in hidden]', text)
+    secret_list = [s for s in (secrets or ()) if isinstance(s, str) and len(s) >= _MIN_SECRET_SCRUB_LEN]
+    if not secret_list:
+        return cleaned
+    try:
+        from cognitrix.credentials import redact
+
+        cleaned = redact(cleaned, {s: '[saved sign-in hidden]' for s in secret_list})
+    except Exception:
+        for secret in sorted(set(secret_list), key=len, reverse=True):
+            if secret in cleaned:
+                cleaned = cleaned.replace(secret, '[saved sign-in hidden]')
+    return cleaned
+
+
+def _harvest_hidden_secrets(elements: list[Any], hidden: set[int], out: set[str]) -> None:
+    """Collect sensitive values from hidden elements so history/log messages can be scrubbed."""
+    for idx in hidden:
+        if not (0 <= idx < len(elements)):
+            continue
+        el = elements[idx]
+        val = getattr(el, 'value', None)
+        if isinstance(val, str) and len(val) >= _MIN_SECRET_SCRUB_LEN and val != '[saved sign-in hidden]':
+            out.add(val)
+
+
+def _coords_normalized_for_llm(llm: Any) -> bool:
+    """Whether ``llm`` uses Gemini's 0-1000 normalized coordinate grid
+    (matching ``cognitrix.agents.base._coords_normalized_for`` plus Gemini on OpenRouter)."""
+    if llm is None:
+        return False
+    provider = str(getattr(llm, 'provider', '') or '').strip().lower()
+    model = getattr(llm, 'model', None)
+    try:
+        from cognitrix.providers.base import is_gemini_provider
+
+        if is_gemini_provider(provider, model):
+            return True
+    except Exception:
+        if provider in ('google', 'gemini', 'vertex'):
+            name = str(model or '').strip().lower()
+            if provider != 'vertex' or not name or name.startswith(('gemini', 'google/gemini')):
+                return True
+    model_str = str(model or '').strip().lower()
+    if provider == 'openrouter' and (model_str.startswith('google/gemini') or model_str.startswith('gemini-')):
+        return True
+    return False
+
+
+def _to_image_point(
+    x: float,
+    y: float,
+    snap: Any,
+    image_size: tuple[int, int] | None,
+    *,
+    normalized: bool,
+) -> tuple[float, float]:
+    """Convert model coordinates to screenshot pixels (converting 0-1000 for Gemini models)."""
+    if not normalized:
+        return float(x), float(y)
+    img_w = img_h = 0.0
+    if snap is not None and getattr(snap, 'size', None) and len(snap.size) == 2:
+        scale = float(getattr(snap, 'scale', 1.0) or 1.0)
+        if snap.size[0] > 0 and snap.size[1] > 0:
+            img_w = snap.size[0] / scale
+            img_h = snap.size[1] / scale
+    if (img_w <= 0 or img_h <= 0) and image_size and image_size[0] > 0 and image_size[1] > 0:
+        img_w, img_h = float(image_size[0]), float(image_size[1])
+    if img_w <= 0 or img_h <= 0:
+        return float(x), float(y)
+    return float(x) / 1000.0 * img_w, float(y) / 1000.0 * img_h
+
+
+def _denormalize_action_coords(
+    action: VisionAction,
+    snap: Any,
+    image_size: tuple[int, int] | None,
+    *,
+    normalized: bool,
+) -> VisionAction:
+    """Convert any 0-1000 normalized coordinates on ``action`` (and batch steps) to screenshot pixels."""
+    if not normalized:
+        return action
+    updates: dict[str, Any] = {}
+    if action.x is not None and action.y is not None:
+        px, py = _to_image_point(action.x, action.y, snap, image_size, normalized=True)
+        updates['x'] = px
+        updates['y'] = py
+    if action.action == 'batch' and action.steps:
+        converted_steps: list[dict[str, Any]] = []
+        changed = False
+        for step in action.steps:
+            step_copy = dict(step)
+            if step_copy.get('x') is not None and step_copy.get('y') is not None:
+                px, py = _to_image_point(
+                    float(step_copy['x']), float(step_copy['y']), snap, image_size, normalized=True
+                )
+                step_copy['x'] = px
+                step_copy['y'] = py
+                changed = True
+            converted_steps.append(step_copy)
+        if changed:
+            updates['steps'] = converted_steps
+    return dataclasses.replace(action, **updates) if updates else action
+
+
+def _requests_screen_takeover(action: VisionAction) -> bool:
+    """True when an action (or any step inside a batch) requests ``use_screen=True``."""
+    if bool(action.use_screen):
+        return True
+    if action.action == 'batch':
+        return any(bool(step.get('use_screen')) for step in action.steps)
+    return False
 
 
 def _encode_image(image: Image.Image, *, masked: bool) -> tuple[bytes, str, str]:
@@ -981,7 +1126,10 @@ def _ensure_snapshot_for_stream(
 
     scale_img = max(orig_w / max(1, max_dim), orig_h / max(1, max_dim), 1.0)
     if scale_img > 1.0:
-        resized = image.resize((max(1, round(orig_w / scale_img)), max(1, round(orig_h / scale_img))), _LANCZOS)
+        from PIL import Image
+
+        lanczos = getattr(getattr(Image, 'Resampling', Image), 'LANCZOS')
+        resized = image.resize((max(1, round(orig_w / scale_img)), max(1, round(orig_h / scale_img))), lanczos)
     else:
         resized = image
 
@@ -1023,9 +1171,19 @@ def _packet_is_fresh(stream_monitor: Any, packet: Any, freshness_s: float) -> bo
     return True
 
 
-def _format_controls_list(elements: list[Any], snap: Any, max_elements: int) -> str:
+def _format_controls_list(
+    elements: list[Any],
+    snap: Any,
+    max_elements: int,
+    *,
+    normalized: bool = False,
+) -> str:
     if not elements:
-        return '(no readable controls; use screenshot pixel coordinates)'
+        return (
+            '(no readable controls; use 0-1000 screenshot grid coordinates)'
+            if normalized
+            else '(no readable controls; use screenshot pixel coordinates)'
+        )
     shown = elements[:max(1, int(max_elements))]
     origin = getattr(snap, 'origin', (0, 0)) if snap is not None else (0, 0)
     size = getattr(snap, 'size', (0, 0)) if snap is not None else (0, 0)
@@ -1039,7 +1197,14 @@ def _format_controls_list(elements: list[Any], snap: Any, max_elements: int) -> 
             cx = (r[0] + r[2]) / 2 - origin[0]
             cy = (r[1] + r[3]) / 2 - origin[1]
             if 0 <= cx < size[0] and 0 <= cy < size[1]:
-                at = f' at ({round(cx / scale)},{round(cy / scale)})'
+                px, py = cx / scale, cy / scale
+                if normalized:
+                    img_w = size[0] / scale
+                    img_h = size[1] / scale
+                    if img_w > 0 and img_h > 0:
+                        px = px * 1000.0 / img_w
+                        py = py * 1000.0 / img_h
+                at = f' at ({round(px)},{round(py)})'
         lines.append(f'[{idx}] {desc}{at}')
     if len(elements) > len(shown):
         lines.append(f'... (+{len(elements) - len(shown)} more controls)')
@@ -1065,6 +1230,10 @@ def _resolve_target_element(
     action: VisionAction,
     elements: list[Any],
     snap: Any,
+    *,
+    driver: Any = None,
+    window_id: int | None = None,
+    focused: Any = None,
 ) -> tuple[int | None, Any]:
     """Locate the target control index and Element for safety evaluation and execution."""
     if isinstance(action.element, int) and not isinstance(action.element, bool):
@@ -1095,6 +1264,35 @@ def _resolve_target_element(
             hits.sort(key=lambda item: item[0])
             _, idx, el = hits[0]
             return idx, el
+
+    if (
+        action.action in ('set_text', 'type', 'press_key', 'key')
+        and action.element is None
+        and action.name is None
+        and action.role is None
+        and (action.x is None or action.y is None)
+    ):
+        foc = focused
+        if foc is None and driver is not None and window_id is not None:
+            backend = getattr(driver, 'backend', None)
+            if backend is not None and callable(getattr(backend, 'focused_element', None)):
+                try:
+                    foc = backend.focused_element(int(window_id))
+                except Exception:
+                    foc = None
+        if foc is not None:
+            f_ref = getattr(foc, 'ref', None)
+            for idx, el in enumerate(elements):
+                if (f_ref is not None and getattr(el, 'ref', None) == f_ref) or (
+                    getattr(el, 'role', None) == getattr(foc, 'role', None)
+                    and getattr(el, 'name', None) == getattr(foc, 'name', None)
+                    and getattr(el, 'rect', None) == getattr(foc, 'rect', None)
+                ):
+                    return idx, el
+            return None, foc
+        for idx, el in enumerate(elements):
+            if (getattr(el, 'state', None) or {}).get('focused'):
+                return idx, el
 
     return None, None
 
@@ -1184,14 +1382,19 @@ async def _check_stopped(
     if held:
         return f'{held} has taken over this computer.'
 
-    actor = current_actor.get()
-    if actor and actor.agent_id:
-        stopped_map = getattr(driver, '_stopped', None)
-        stop_hold_s = float(getattr(driver, 'stop_hold_s', 600.0) or 600.0)
-        if isinstance(stopped_map, dict):
-            when = stopped_map.get(str(actor.agent_id))
+    stopped_attr = getattr(driver, '_stopped', False)
+    if isinstance(stopped_attr, bool):
+        if stopped_attr:
+            return 'Stopped by user on the agent cursor.'
+    elif isinstance(stopped_attr, dict):
+        actor = current_actor.get()
+        if actor and actor.agent_id:
+            stop_hold_s = float(getattr(driver, 'stop_hold_s', 600.0) or 600.0)
+            when = stopped_attr.get(str(actor.agent_id))
             if when is not None and (time.monotonic() - float(when)) < stop_hold_s:
                 return 'Stopped by user on the agent cursor.'
+    elif stopped_attr:
+        return 'Stopped by user on the agent cursor.'
 
     return None
 
@@ -1408,6 +1611,19 @@ async def _normalize_safety_verdict(
     return 'block', f'Unrecognized safety verdict type: {type(raw).__name__}.'
 
 
+def _callable_accepts_decision(fn: Callable[..., Any]) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for p in sig.parameters.values():
+        if p.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if p.name.lower() in ('d', 'dec', 'decision'):
+            return True
+    return False
+
+
 async def _evaluate_action_safety(
     *,
     action: VisionAction,
@@ -1419,10 +1635,13 @@ async def _evaluate_action_safety(
     safety_check: Callable[..., Any] | None,
     stop_check: Callable[[], Any] | None,
     poll_s: float,
+    raw_focused: Any = None,
+    approved_countdowns: set[tuple[int, str, str]] | None = None,
+    batch_step_index: int | None = None,
 ) -> tuple[str, str]:
     """Run safety evaluation & gate on a single ``VisionAction`` (or every step of a batch)."""
     if action.action == 'batch':
-        for raw_step in action.steps:
+        for sub_idx, raw_step in enumerate(action.steps):
             step_action = VisionAction.from_dict(raw_step) if raw_step.get('action') != 'wait_for' else None
             if step_action is None:
                 continue
@@ -1436,12 +1655,17 @@ async def _evaluate_action_safety(
                 safety_check=safety_check,
                 stop_check=stop_check,
                 poll_s=poll_s,
+                raw_focused=raw_focused,
+                approved_countdowns=approved_countdowns,
+                batch_step_index=sub_idx,
             )
             if kind != 'allow':
                 return kind, reason
         return 'allow', ''
 
-    _, target_el = _resolve_target_element(action, raw_elements, snap)
+    _, target_el = _resolve_target_element(
+        action, raw_elements, snap, driver=driver, window_id=window_id, focused=raw_focused
+    )
     target_role = str(getattr(target_el, 'role', '') or action.role or '').strip()
     label_parts = [
         p for p in (
@@ -1466,7 +1690,7 @@ async def _evaluate_action_safety(
     takeover_check = _build_takeover_check(driver, stop_check)
 
     if safety_check is not None:
-        return await _run_custom_safety(
+        custom_kind, custom_reason = await _run_custom_safety(
             safety_check,
             decision=decision,
             action=action,
@@ -1480,6 +1704,15 @@ async def _evaluate_action_safety(
             takeover_check=takeover_check,
             poll_s=poll_s,
         )
+        if custom_kind != 'allow' or decision.verdict == 'allow' or _callable_accepts_decision(safety_check):
+            return custom_kind, custom_reason
+
+    sx = sy = None
+    if target_el is not None:
+        rect = getattr(target_el, 'rect', None)
+        if rect and len(rect) == 4 and rect[2] > rect[0] and rect[3] > rect[1]:
+            sx = (int(rect[0]) + int(rect[2])) // 2
+            sy = (int(rect[1]) + int(rect[3])) // 2
 
     gate = await safety.gate_action(
         decision,
@@ -1487,9 +1720,19 @@ async def _evaluate_action_safety(
         takeover_check=takeover_check,
         label=_default_step_label(action, target_el),
         window_id=window_id,
+        x=sx,
+        y=sy,
         poll_s=poll_s,
     )
-    return _interpret_gate_result(gate)
+    kind, reason = _interpret_gate_result(gate)
+    if (
+        kind == 'allow'
+        and decision.verdict == 'countdown'
+        and approved_countdowns is not None
+        and batch_step_index is not None
+    ):
+        approved_countdowns.add((batch_step_index, decision.matched_rule, target_label))
+    return kind, reason
 
 
 # -- Main runner -------------------------------------------------------------
@@ -1526,11 +1769,25 @@ class FastHandsRunner:
                 'reason': 'No vision model is configured for fast hands execution.',
             }
 
+        coords_norm = bool(observation.get('coords_normalized', _coords_normalized_for_llm(llm)))
         user_lines = [
             f"Goal: {observation['goal']}",
             f"Window: {observation['window_title']!r} (id={observation['window_id']})",
             f"Step: {observation['step']} of {observation['max_steps']} (pacing={observation['pacing']}, max_batch_steps={observation['max_batch_steps']})",
         ]
+        image_size = observation.get('image_size')
+        if image_size and len(image_size) == 2 and image_size[0] and image_size[1]:
+            w, h = int(image_size[0]), int(image_size[1])
+            if coords_norm:
+                user_lines.append(
+                    f'Screenshot size: {w}x{h} pixels (give x and y coordinates on a 0-1000 grid of the screenshot).'
+                )
+            else:
+                user_lines.append(
+                    f'Screenshot size: {w}x{h} pixels (give x and y coordinates in screenshot pixels).'
+                )
+        elif coords_norm:
+            user_lines.append('Coordinate grid: give x and y coordinates on a 0-1000 grid of the screenshot.')
         if observation.get('stream_delta'):
             user_lines.append(f"Screen stream delta: {observation['stream_delta']}")
         if observation.get('changed_regions'):
@@ -1548,8 +1805,15 @@ class FastHandsRunner:
             user_lines.append(f"Format error on previous reply: {observation['retry_error']}")
         user_lines.append('Reply with ONLY the next JSON action object.')
 
+        system_prompt = FAST_HANDS_SYSTEM_PROMPT
+        if coords_norm:
+            system_prompt += (
+                '\n5. When giving raw x and y coordinates, express them on a 0-1000 normalized grid '
+                '(0,0 top-left to 1000,1000 bottom-right of the screenshot).'
+            )
+
         messages: list[dict[str, Any]] = [
-            {'role': 'system', 'type': 'text', 'content': FAST_HANDS_SYSTEM_PROMPT},
+            {'role': 'system', 'type': 'text', 'content': system_prompt},
         ]
         if observation.get('image_b64'):
             mime = observation.get('image_mime') or 'image/jpeg'
@@ -1560,18 +1824,51 @@ class FastHandsRunner:
             })
         messages.append({'role': 'user', 'type': 'text', 'content': '\n\n'.join(user_lines)})
 
-        return await llm(messages, stream=False, tools=[])
+        reset_tokens: list[tuple[Any, Any]] = []
+        try:
+            from cognitrix.providers.base import (
+                turn_fast_mode,
+                turn_reasoning_effort,
+                turn_text_verbosity,
+            )
+
+            reset_tokens.append((turn_reasoning_effort, turn_reasoning_effort.set(None)))
+            reset_tokens.append((turn_fast_mode, turn_fast_mode.set(None)))
+            reset_tokens.append((turn_text_verbosity, turn_text_verbosity.set(None)))
+        except Exception:
+            pass
+
+        step_timeout = observation.get('_step_timeout_s')
+        if step_timeout is None:
+            step_timeout = self.config.step_timeout_s
+
+        try:
+            coro = llm(messages, stream=False, tools=[])
+            if step_timeout is not None and float(step_timeout) > 0:
+                return await asyncio.wait_for(coro, timeout=float(step_timeout))
+            return await coro
+        finally:
+            for var, tok in reversed(reset_tokens):
+                try:
+                    var.reset(tok)
+                except Exception:
+                    pass
 
     async def _call_vision_with_retry(
         self,
         caller: Callable[..., Any],
         observation: dict[str, Any],
+        *,
+        timeout_s: float | None = None,
     ) -> tuple[VisionAction | None, str | None]:
         """Call ``caller`` and parse JSON, retrying once on malformed output."""
         last_err = ''
         attempts = 1 + max(0, int(self.config.max_parse_retries))
+        effective_timeout = timeout_s if timeout_s is not None else self.config.step_timeout_s
         for attempt in range(attempts):
             obs = dict(observation)
+            if effective_timeout is not None and float(effective_timeout) > 0:
+                obs['_step_timeout_s'] = float(effective_timeout)
             if attempt > 0:
                 obs['retry_error'] = (
                     f'Previous response could not be parsed ({last_err}). '
@@ -1580,8 +1877,13 @@ class FastHandsRunner:
             try:
                 raw = caller(obs)
                 if inspect.isawaitable(raw):
-                    raw = await raw
+                    if effective_timeout is not None and float(effective_timeout) > 0:
+                        raw = await asyncio.wait_for(raw, timeout=float(effective_timeout))
+                    else:
+                        raw = await raw
                 return parse_vision_action(raw), None
+            except TimeoutError:
+                return None, f'Fast hands step timed out after {float(effective_timeout):g}s.'
             except (ValueError, json.JSONDecodeError, KeyError, TypeError) as exc:
                 last_err = str(exc) or type(exc).__name__
                 continue
@@ -1615,6 +1917,7 @@ class FastHandsRunner:
         mask_controls: Callable[..., Any] | None = None,
         mask_image: Callable[..., Any] | None = None,
         viewer: Any = None,
+        secrets: Sequence[str] | None = None,
     ) -> VisionLoopResult:
         started = time.monotonic()
         clamped_max = _clamp_max_steps(max_steps)
@@ -1624,9 +1927,30 @@ class FastHandsRunner:
         llm_obj = self.get_llm() if vision_caller is None else (self._resolved_llm or self._parent_llm)
         model_name = str(getattr(llm_obj, 'model', '') or '')
         provider_name = str(getattr(llm_obj, 'provider', '') or '')
+        use_normalized_coords = _coords_normalized_for_llm(llm_obj)
+        allow_screen = bool(getattr(driver, 'sandbox', False))
+        known_secrets: set[str] = {
+            str(s) for s in (secrets or ()) if isinstance(s, str) and len(s) >= _MIN_SECRET_SCRUB_LEN
+        }
 
         def _elapsed() -> float:
             return round((time.monotonic() - started) * 1000.0, 1)
+
+        def _remaining_budget_s() -> float | None:
+            limit = self.config.max_elapsed_s
+            if limit is None or float(limit) <= 0:
+                return None
+            return float(limit) - (time.monotonic() - started)
+
+        def _step_timeout_for_budget() -> float | None:
+            rem = _remaining_budget_s()
+            step_lim = self.config.step_timeout_s
+            step_val = float(step_lim) if (step_lim is not None and float(step_lim) > 0) else None
+            if rem is not None and step_val is not None:
+                return min(step_val, max(0.05, rem))
+            if rem is not None:
+                return max(0.05, rem)
+            return step_val
 
         try:
             wid = _coerce_window_id(window_id)
@@ -1797,6 +2121,16 @@ class FastHandsRunner:
             for step_idx in range(clamped_max):
                 step_started = time.monotonic()
 
+                rem_budget = _remaining_budget_s()
+                if rem_budget is not None and rem_budget <= 0:
+                    return _make_result(
+                        'escalated',
+                        escalation_reason=(
+                            f'Fast hands exceeded max_elapsed_s ({float(self.config.max_elapsed_s):g}s) '
+                            'before completing goal.'
+                        ),
+                    )
+
                 # Stop check at start of every iteration.
                 stop_reason = await _check_stopped(driver, stop_check)
                 if stop_reason:
@@ -1826,6 +2160,7 @@ class FastHandsRunner:
                         escalation_reason=f'Failed to mask sensitive controls (fail-closed): {exc}',
                     )
 
+                _harvest_hidden_secrets(raw_elements, hidden_indices, known_secrets)
                 masked_focused = _match_focused_element(raw_focused, raw_elements, masked_elements)
 
                 if baseline_masked_elements is None:
@@ -1864,11 +2199,19 @@ class FastHandsRunner:
                 latest_image_mime = masked_img_mime
                 latest_snapshot_id = getattr(snap, 'id', None) if snap is not None else latest_snapshot_id
 
+                image_size: tuple[int, int] | None = None
+                if raw_image is not None and getattr(raw_image, 'size', None):
+                    image_size = (int(raw_image.size[0]), int(raw_image.size[1]))
+                elif snap is not None and getattr(snap, 'size', None) and len(snap.size) == 2:
+                    s_scale = float(getattr(snap, 'scale', 1.0) or 1.0)
+                    if snap.size[0] > 0 and snap.size[1] > 0:
+                        image_size = (max(1, round(snap.size[0] / s_scale)), max(1, round(snap.size[1] / s_scale)))
+
                 # State key before acting for stuck / no-progress detection.
                 state_before = (window_title, fingerprint_of(window_title, raw_elements))
 
                 controls_text = _format_controls_list(
-                    masked_elements, snap, self.config.max_elements_prompt
+                    masked_elements, snap, self.config.max_elements_prompt, normalized=use_normalized_coords
                 )
                 observation = {
                     'window_id': wid,
@@ -1882,6 +2225,8 @@ class FastHandsRunner:
                     'image_bytes': masked_img_bytes,
                     'image_b64': masked_img_b64,
                     'image_mime': masked_img_mime,
+                    'image_size': image_size,
+                    'coords_normalized': use_normalized_coords,
                     'history': list(recent_history[-self.config.history_window:]),
                     'pacing': profile.name,
                     'max_batch_steps': profile.max_batch_steps,
@@ -1891,9 +2236,29 @@ class FastHandsRunner:
                     'retry_error': None,
                 }
 
-                # 3. Call vision_caller (with 1 retry on malformed JSON).
-                decision_action, call_err = await self._call_vision_with_retry(caller, observation)
+                # 3. Call vision_caller (with 1 retry on malformed JSON and timeout guard).
+                rem_before_call = _remaining_budget_s()
+                if rem_before_call is not None and rem_before_call <= 0:
+                    return _make_result(
+                        'escalated',
+                        escalation_reason=(
+                            f'Fast hands exceeded max_elapsed_s ({float(self.config.max_elapsed_s):g}s) '
+                            'before completing goal.'
+                        ),
+                    )
+                decision_action, call_err = await self._call_vision_with_retry(
+                    caller, observation, timeout_s=_step_timeout_for_budget()
+                )
                 if decision_action is None:
+                    rem_after_call = _remaining_budget_s()
+                    if rem_after_call is not None and rem_after_call <= 0 and call_err and 'timed out' in call_err.lower():
+                        return _make_result(
+                            'escalated',
+                            escalation_reason=(
+                                f'Fast hands exceeded max_elapsed_s ({float(self.config.max_elapsed_s):g}s) '
+                                'before completing goal.'
+                            ),
+                        )
                     return _make_result(
                         'escalated',
                         escalation_reason=call_err or 'Fast hands model produced invalid output.',
@@ -1923,6 +2288,30 @@ class FastHandsRunner:
                         ),
                     )
 
+                # Never allow screen takeover (use_screen=True) on the live desktop inside fast hands.
+                if not allow_screen and _requests_screen_takeover(decision_action):
+                    esc_msg = (
+                        'Screen takeover (use_screen=True) is not allowed inside fast hands on the live desktop; '
+                        'escalating to the main model.'
+                    )
+                    steps_log.append(VisionLoopStep(
+                        step_index=step_idx,
+                        action=decision_action.action,
+                        status='escalated',
+                        message=esc_msg,
+                        label=_scrub_secrets_text(decision_action.label, known_secrets),
+                        ok=False,
+                        safety_verdict='escalate',
+                        elapsed_ms=round((time.monotonic() - step_started) * 1000.0, 1),
+                        used_stream_packet=used_stream,
+                    ))
+                    return _make_result('escalated', escalation_reason=esc_msg)
+
+                # Convert Gemini 0-1000 normalized coordinates to screenshot pixels before safety & execution.
+                decision_action = _denormalize_action_coords(
+                    decision_action, snap, image_size, normalized=use_normalized_coords
+                )
+
                 # 5. Stop & Safety checks BEFORE every action.
                 stop_reason = await _check_stopped(driver, stop_check)
                 if stop_reason:
@@ -1931,7 +2320,7 @@ class FastHandsRunner:
                         action=decision_action.action,
                         status='stopped',
                         message=stop_reason,
-                        label=decision_action.label,
+                        label=_scrub_secrets_text(decision_action.label, known_secrets),
                         ok=False,
                         safety_verdict='stopped',
                         elapsed_ms=round((time.monotonic() - step_started) * 1000.0, 1),
@@ -1939,6 +2328,7 @@ class FastHandsRunner:
                     ))
                     return _make_result('stopped', stopped_reason=stop_reason)
 
+                approved_countdowns: set[tuple[int, str, str]] = set()
                 safety_kind, safety_reason = await _evaluate_action_safety(
                     action=decision_action,
                     raw_elements=raw_elements,
@@ -1949,6 +2339,8 @@ class FastHandsRunner:
                     safety_check=safety_check,
                     stop_check=stop_check,
                     poll_s=self.config.countdown_poll_s,
+                    raw_focused=raw_focused,
+                    approved_countdowns=approved_countdowns,
                 )
                 if safety_kind == 'block':
                     steps_log.append(VisionLoopStep(
@@ -1956,7 +2348,7 @@ class FastHandsRunner:
                         action=decision_action.action,
                         status='blocked',
                         message=safety_reason,
-                        label=decision_action.label,
+                        label=_scrub_secrets_text(decision_action.label, known_secrets),
                         ok=False,
                         safety_verdict='block',
                         elapsed_ms=round((time.monotonic() - step_started) * 1000.0, 1),
@@ -1969,7 +2361,7 @@ class FastHandsRunner:
                         action=decision_action.action,
                         status='escalated',
                         message=safety_reason,
-                        label=decision_action.label,
+                        label=_scrub_secrets_text(decision_action.label, known_secrets),
                         ok=False,
                         safety_verdict='escalate',
                         elapsed_ms=round((time.monotonic() - step_started) * 1000.0, 1),
@@ -1982,7 +2374,7 @@ class FastHandsRunner:
                         action=decision_action.action,
                         status='stopped',
                         message=safety_reason,
-                        label=decision_action.label,
+                        label=_scrub_secrets_text(decision_action.label, known_secrets),
                         ok=False,
                         safety_verdict='stopped',
                         elapsed_ms=round((time.monotonic() - step_started) * 1000.0, 1),
@@ -1991,8 +2383,10 @@ class FastHandsRunner:
                     return _make_result('stopped', stopped_reason=safety_reason)
 
                 # 6. Execute action & emit progress narration.
-                _, target_el = _resolve_target_element(decision_action, masked_elements, snap)
-                step_label = _default_step_label(decision_action, target_el)
+                _, target_el = _resolve_target_element(
+                    decision_action, masked_elements, snap, focused=masked_focused
+                )
+                step_label = _scrub_secrets_text(_default_step_label(decision_action, target_el), known_secrets)
                 await self._emit_progress(on_progress, step_label)
 
                 prev_masked_elements = list(masked_elements)
@@ -2008,23 +2402,66 @@ class FastHandsRunner:
                 post_error_msg: str | None = None
 
                 if decision_action.action == 'batch':
+                    running_loop = asyncio.get_running_loop()
+                    batch_steps_all = [
+                        (dict(s, use_screen=False) if not allow_screen else dict(s))
+                        for s in decision_action.steps
+                    ]
+                    batch_offset = 0
+                    total_batch_completed = 0
+                    last_plan = None
                     batch_escalated: list[str] = []
+                    batch_stopped: list[str] = []
+                    batch_countdown: list[tuple[int, StepSpec, safety.SafetyDecision, Any, str]] = []
 
                     def _sync_batch_stop() -> str | None:
                         if stop_check is not None:
                             try:
                                 val = stop_check()
-                                if not inspect.isawaitable(val) and val:
+                                if inspect.isawaitable(val):
+                                    val = asyncio.run_coroutine_threadsafe(val, running_loop).result(timeout=5.0)
+                                if val:
                                     return val if isinstance(val, str) else 'Stopped by user.'
                             except Exception as exc:
                                 return str(exc) or 'Stopped.'
+
+                        is_stopped_fn = getattr(overlay, 'is_stopped', None)
+                        if callable(is_stopped_fn):
+                            actor = current_actor.get()
+                            agent_id = actor.agent_id if actor else None
+                            try:
+                                arity, has_varargs = _positional_arity(is_stopped_fn)
+                                got = is_stopped_fn(agent_id) if (arity >= 1 or has_varargs) else is_stopped_fn()
+                                if inspect.isawaitable(got):
+                                    got = asyncio.run_coroutine_threadsafe(got, running_loop).result(timeout=5.0)
+                                if got:
+                                    return got if isinstance(got, str) else 'Stopped via desktop overlay.'
+                            except Exception:
+                                logger.debug('overlay.is_stopped check failed in batch', exc_info=True)
+
                         if getattr(driver, 'held_by', None):
                             return f'{driver.held_by} has taken over this computer.'
+
+                        stopped_attr = getattr(driver, '_stopped', False)
+                        if isinstance(stopped_attr, bool):
+                            if stopped_attr:
+                                return 'Stopped by user on the agent cursor.'
+                        elif isinstance(stopped_attr, dict):
+                            actor = current_actor.get()
+                            if actor and actor.agent_id:
+                                stop_hold_s = float(getattr(driver, 'stop_hold_s', 600.0) or 600.0)
+                                when = stopped_attr.get(str(actor.agent_id))
+                                if when is not None and (time.monotonic() - float(when)) < stop_hold_s:
+                                    return 'Stopped by user on the agent cursor.'
+                        elif stopped_attr:
+                            return 'Stopped by user on the agent cursor.'
+
                         return None
 
-                    def _sync_batch_safety(step_spec: StepSpec, _idx: int, win_now: Any) -> str | None:
+                    def _sync_batch_safety(step_spec: StepSpec, rel_idx: int, win_now: Any) -> str | None:
+                        abs_idx = batch_offset + rel_idx
                         w_title = str(getattr(win_now, 'title', '') or window_title)
-                        _, cur_els, _ = _read_window_state_sync(driver, wid)
+                        _, cur_els, cur_focused = _read_window_state_sync(driver, wid)
                         sub_action = VisionAction(
                             action=step_spec.action if step_spec.action in SUPPORTED_LOOP_ACTIONS else 'click',
                             element=step_spec.element,
@@ -2037,53 +2474,180 @@ class FastHandsRunner:
                             label=step_spec.label,
                         )
                         _, el_now = _resolve_target_element(
-                            sub_action, cur_els, (getattr(driver, '_snapshots', None) or {}).get(wid)
+                            sub_action,
+                            cur_els,
+                            (getattr(driver, '_snapshots', None) or {}).get(wid),
+                            driver=driver,
+                            window_id=wid,
+                            focused=cur_focused,
                         )
-                        lbl = ' '.join(
+                        lbl_parts = [
                             p for p in (
                                 step_spec.name,
                                 getattr(el_now, 'name', '') if el_now is not None else '',
                                 step_spec.label,
                             )
                             if p
-                        )
+                        ]
+                        lbl = ' '.join(dict.fromkeys(str(p).strip() for p in lbl_parts if str(p).strip()))
+                        val_text = step_spec.text if step_spec.text is not None else (step_spec.keys or '')
+                        page_url = _extract_page_url(el_now, cur_els)
                         dec = safety.evaluate_action(
                             step_spec.action,
                             label=lbl,
-                            text=step_spec.text if step_spec.text is not None else (step_spec.keys or ''),
+                            text=val_text,
                             element=el_now,
                             window_title=w_title,
-                            url=_extract_page_url(el_now, cur_els),
+                            url=page_url,
                         )
+
+                        if safety_check is not None:
+                            target_role = str(getattr(el_now, 'role', '') or step_spec.role or '').strip()
+                            custom_kind, custom_reason = asyncio.run_coroutine_threadsafe(
+                                _run_custom_safety(
+                                    safety_check,
+                                    decision=dec,
+                                    action=sub_action,
+                                    target_label=lbl,
+                                    target_role=target_role,
+                                    value_text=val_text,
+                                    target_el=el_now,
+                                    window_title=w_title,
+                                    page_url=page_url,
+                                    window_id=wid,
+                                    takeover_check=_build_takeover_check(driver, stop_check),
+                                    poll_s=self.config.countdown_poll_s,
+                                ),
+                                running_loop,
+                            ).result()
+                            if custom_kind == 'block':
+                                return custom_reason or 'Blocked by safety check.'
+                            if custom_kind == 'escalate':
+                                batch_escalated.append(custom_reason or 'Escalated by safety check.')
+                                return custom_reason or 'Escalated by safety check.'
+                            if custom_kind == 'stop':
+                                batch_stopped.append(custom_reason or 'Stopped by safety check.')
+                                return custom_reason or 'Stopped by safety check.'
+                            if dec.verdict == 'allow' or _callable_accepts_decision(safety_check):
+                                return None
+
                         if dec.verdict == 'block':
                             return dec.reason
                         if dec.verdict == 'escalate':
                             batch_escalated.append(dec.reason)
                             return dec.reason
+                        if dec.verdict == 'countdown':
+                            if (abs_idx, dec.matched_rule, lbl) in approved_countdowns:
+                                return None
+                            batch_countdown.append((abs_idx, step_spec, dec, el_now, lbl))
+                            return dec.reason or 'Safety countdown required before executing step.'
                         return None
 
-                    plan = await asyncio.to_thread(
-                        execute_action_plan,
-                        driver,
-                        wid,
-                        decision_action.steps,
-                        pacing=profile,
-                        safety_check=_sync_batch_safety,
-                        stop_check=_sync_batch_stop,
-                        viewer=viewer,
-                    )
-                    batch_completed = plan.steps_completed
-                    post_elements = plan.elements_after
-                    post_image_b64 = plan.image_b64
-                    post_snap_id = plan.snapshot_id
-                    exec_ok = plan.ok
-                    if plan.ok:
+                    while batch_offset < len(batch_steps_all):
+                        batch_escalated.clear()
+                        batch_stopped.clear()
+                        batch_countdown.clear()
+                        remaining_steps = batch_steps_all[batch_offset:]
+                        plan = await asyncio.to_thread(
+                            execute_action_plan,
+                            driver,
+                            wid,
+                            remaining_steps,
+                            pacing=profile,
+                            safety_check=_sync_batch_safety,
+                            stop_check=_sync_batch_stop,
+                            viewer=viewer,
+                        )
+                        last_plan = plan
+                        total_batch_completed += plan.steps_completed
+
+                        if batch_countdown:
+                            cd_abs_idx, cd_step_spec, cd_dec, cd_el, cd_lbl = batch_countdown[0]
+                            sx = sy = None
+                            if cd_el is not None:
+                                rect = getattr(cd_el, 'rect', None)
+                                if rect and len(rect) == 4 and rect[2] > rect[0] and rect[3] > rect[1]:
+                                    sx = (int(rect[0]) + int(rect[2])) // 2
+                                    sy = (int(rect[1]) + int(rect[3])) // 2
+                            gate = await safety.gate_action(
+                                cd_dec,
+                                escalate_check=None,
+                                takeover_check=_build_takeover_check(driver, stop_check),
+                                label=cd_lbl or cd_step_spec.label or cd_dec.reason,
+                                window_id=wid,
+                                x=sx,
+                                y=sy,
+                                poll_s=self.config.countdown_poll_s,
+                            )
+                            cd_kind, cd_reason = _interpret_gate_result(gate)
+                            if cd_kind == 'allow':
+                                stop_after_cd = await _check_stopped(driver, stop_check)
+                                if stop_after_cd:
+                                    steps_log.append(VisionLoopStep(
+                                        step_index=step_idx,
+                                        action='batch',
+                                        status='stopped',
+                                        message=stop_after_cd,
+                                        label=step_label,
+                                        ok=False,
+                                        safety_verdict='stopped',
+                                        elapsed_ms=round((time.monotonic() - step_started) * 1000.0, 1),
+                                        used_stream_packet=used_stream,
+                                        batch_steps_completed=total_batch_completed,
+                                    ))
+                                    return _make_result('stopped', stopped_reason=stop_after_cd)
+                                approved_countdowns.add((cd_abs_idx, cd_dec.matched_rule, cd_lbl))
+                                batch_offset = cd_abs_idx
+                                continue
+                            steps_log.append(VisionLoopStep(
+                                step_index=step_idx,
+                                action='batch',
+                                status='stopped' if cd_kind == 'stop' else ('escalated' if cd_kind == 'escalate' else 'blocked'),
+                                message=cd_reason,
+                                label=step_label,
+                                ok=False,
+                                safety_verdict='stopped' if cd_kind == 'stop' else cd_kind,
+                                elapsed_ms=round((time.monotonic() - step_started) * 1000.0, 1),
+                                used_stream_packet=used_stream,
+                                batch_steps_completed=total_batch_completed,
+                            ))
+                            if cd_kind == 'stop':
+                                return _make_result('stopped', stopped_reason=cd_reason)
+                            if cd_kind == 'escalate':
+                                return _make_result('escalated', escalation_reason=cd_reason)
+                            return _make_result('blocked', blocked_reason=cd_reason)
+
+                        if batch_stopped:
+                            stop_msg = batch_stopped[0]
+                            steps_log.append(VisionLoopStep(
+                                step_index=step_idx,
+                                action='batch',
+                                status='stopped',
+                                message=stop_msg,
+                                label=step_label,
+                                ok=False,
+                                safety_verdict='stopped',
+                                elapsed_ms=round((time.monotonic() - step_started) * 1000.0, 1),
+                                used_stream_packet=used_stream,
+                                batch_steps_completed=total_batch_completed,
+                            ))
+                            return _make_result('stopped', stopped_reason=stop_msg)
+
+                        break
+
+                    plan = last_plan
+                    batch_completed = total_batch_completed
+                    post_elements = plan.elements_after if plan is not None else None
+                    post_image_b64 = plan.image_b64 if plan is not None else None
+                    post_snap_id = plan.snapshot_id if plan is not None else None
+                    exec_ok = bool(plan is not None and plan.ok)
+                    if exec_ok:
                         exec_status = CONFIRMED
-                        exec_message = f'Completed {plan.steps_completed}/{plan.steps_total} batch steps.'
+                        exec_message = f'Completed {total_batch_completed}/{len(batch_steps_all)} batch steps.'
                     else:
-                        last_out = plan.outcomes[-1] if plan.outcomes else None
+                        last_out = plan.outcomes[-1] if (plan is not None and plan.outcomes) else None
                         exec_status = last_out.status if last_out is not None else FAILED
-                        exec_message = plan.stopped_reason or 'Batch action plan stopped.'
+                        exec_message = (plan.stopped_reason if plan is not None else None) or 'Batch action plan stopped.'
                         post_error_msg = exec_message
 
                         if exec_status == 'stopped':
@@ -2091,7 +2655,7 @@ class FastHandsRunner:
                                 step_index=step_idx,
                                 action='batch',
                                 status='stopped',
-                                message=exec_message,
+                                message=_scrub_secrets_text(exec_message, known_secrets),
                                 label=step_label,
                                 ok=False,
                                 safety_verdict='stopped',
@@ -2099,13 +2663,14 @@ class FastHandsRunner:
                                 used_stream_packet=used_stream,
                                 batch_steps_completed=batch_completed,
                             ))
-                            return _make_result('stopped', stopped_reason=exec_message)
+                            return _make_result('stopped', stopped_reason=_scrub_secrets_text(exec_message, known_secrets))
                         if exec_status == 'blocked':
+                            safe_msg = _scrub_secrets_text(exec_message, known_secrets)
                             steps_log.append(VisionLoopStep(
                                 step_index=step_idx,
                                 action='batch',
                                 status='escalated' if batch_escalated else 'blocked',
-                                message=exec_message,
+                                message=safe_msg,
                                 label=step_label,
                                 ok=False,
                                 safety_verdict='escalate' if batch_escalated else 'block',
@@ -2115,10 +2680,11 @@ class FastHandsRunner:
                             ))
                             if batch_escalated:
                                 return _make_result('escalated', escalation_reason=batch_escalated[0])
-                            return _make_result('blocked', blocked_reason=exec_message)
+                            return _make_result('blocked', blocked_reason=safe_msg)
                 else:
                     def _exec_single():
                         act = decision_action.action
+                        effective_use_screen = decision_action.use_screen if allow_screen else False
                         if act == 'click':
                             idx, _ = _resolve_target_element(decision_action, raw_elements, snap)
                             if idx is not None and (
@@ -2132,7 +2698,7 @@ class FastHandsRunner:
                                     idx,
                                     decision_action.element_action,
                                     viewer=viewer,
-                                    use_screen=decision_action.use_screen,
+                                    use_screen=effective_use_screen,
                                     observe=True,
                                     pacing=profile,
                                 )
@@ -2145,7 +2711,7 @@ class FastHandsRunner:
                                     decision_action.button,
                                     decision_action.double,
                                     viewer=viewer,
-                                    use_screen=decision_action.use_screen,
+                                    use_screen=effective_use_screen,
                                     observe=True,
                                     pacing=profile,
                                 )
@@ -2153,14 +2719,18 @@ class FastHandsRunner:
                                 f'No control matching name={decision_action.name!r}, role={decision_action.role!r}.'
                             )
                         if act == 'set_text':
-                            idx, _ = _resolve_target_element(decision_action, raw_elements, snap)
-                            if (
-                                idx is None
-                                and (decision_action.element is not None or decision_action.name is not None or decision_action.role is not None)
-                            ):
-                                raise DriverError(
-                                    f'No control matching name={decision_action.name!r}, role={decision_action.role!r}.'
-                                )
+                            explicit_target = (
+                                decision_action.element is not None
+                                or decision_action.name is not None
+                                or decision_action.role is not None
+                            )
+                            idx = None
+                            if explicit_target:
+                                idx, _ = _resolve_target_element(decision_action, raw_elements, snap)
+                                if idx is None:
+                                    raise DriverError(
+                                        f'No control matching name={decision_action.name!r}, role={decision_action.role!r}.'
+                                    )
                             return _call_with_supported(
                                 driver.set_text,
                                 wid,
@@ -2178,7 +2748,7 @@ class FastHandsRunner:
                                 decision_action.x,
                                 decision_action.y,
                                 viewer=viewer,
-                                use_screen=decision_action.use_screen,
+                                use_screen=effective_use_screen,
                                 observe=True,
                                 pacing=profile,
                             )
@@ -2187,7 +2757,7 @@ class FastHandsRunner:
                                 driver.press_key,
                                 wid,
                                 decision_action.keys,
-                                use_screen=decision_action.use_screen,
+                                use_screen=effective_use_screen,
                                 viewer=viewer,
                                 observe=True,
                                 pacing=profile,
@@ -2260,6 +2830,8 @@ class FastHandsRunner:
                         post_error_msg = exec_message
 
                 # 7. Refresh cached post-action observation & update masked final artifacts.
+                backend = getattr(driver, 'backend', None)
+                has_backend_elements = backend is not None and callable(getattr(backend, 'elements', None))
                 post_win, read_elements, post_focused = await asyncio.to_thread(
                     _read_window_state_sync, driver, wid
                 )
@@ -2275,7 +2847,34 @@ class FastHandsRunner:
                     except Exception:
                         post_pil = None
 
-                if post_elements is not None and post_pil is not None and post_snap is not None:
+                snapshot_refreshed = post_elements is not None or has_backend_elements
+                if not snapshot_refreshed and callable(getattr(driver, 'look', None)):
+                    def _refresh_via_look():
+                        image_l, snap_l, _shown_l, _note_l = driver.look(wid, None, 1_000_000, viewer=viewer)
+                        win_l, _, foc_l = _read_window_state_sync(driver, wid)
+                        title_l = str(getattr(win_l, 'title', '') or window_title)
+                        els_l = list(snap_l.elements) if snap_l is not None else []
+                        if foc_l is None:
+                            foc_l = next((e for e in els_l if (getattr(e, 'state', None) or {}).get('focused')), None)
+                        return title_l, els_l, foc_l, image_l, snap_l
+
+                    try:
+                        (
+                            post_title,
+                            effective_post_elements,
+                            post_focused,
+                            post_pil,
+                            look_snap,
+                        ) = await asyncio.to_thread(_refresh_via_look)
+                        if look_snap is not None:
+                            post_snap = look_snap
+                            post_snap_id = getattr(look_snap, 'id', None) or post_snap_id
+                        snapshot_refreshed = True
+                    except Exception:
+                        logger.debug('Post-action look refresh failed', exc_info=True)
+                        snapshot_refreshed = False
+
+                if snapshot_refreshed and post_pil is not None and post_snap is not None:
                     cached_raw_elements = effective_post_elements
                     cached_focused = post_focused
                     cached_image = post_pil
@@ -2292,6 +2891,7 @@ class FastHandsRunner:
                     post_masked_elements, post_hidden = await _invoke_mask_controls(
                         mask_controls, driver, wid, effective_post_elements
                     )
+                    _harvest_hidden_secrets(effective_post_elements, post_hidden, known_secrets)
                     post_masked_focused = _match_focused_element(
                         post_focused, effective_post_elements, post_masked_elements
                     )
@@ -2320,12 +2920,13 @@ class FastHandsRunner:
                         escalation_reason=f'Failed to mask post-action state (fail-closed): {exc}',
                     )
 
+                safe_exec_message = _scrub_secrets_text(exec_message, known_secrets)
                 step_elapsed = round((time.monotonic() - step_started) * 1000.0, 1)
                 steps_log.append(VisionLoopStep(
                     step_index=step_idx,
                     action=decision_action.action,
                     status=exec_status,
-                    message=exec_message,
+                    message=safe_exec_message,
                     label=step_label,
                     ok=exec_ok,
                     safety_verdict='allow',
@@ -2339,15 +2940,16 @@ class FastHandsRunner:
                     'action': decision_action.action,
                     'label': step_label,
                     'status': exec_status,
-                    'message': exec_message[:160],
+                    'message': safe_exec_message[:160],
                 })
 
                 # 8. Stuck / no-progress & repeated-error detection.
-                state_after = (post_title, fingerprint_of(post_title, effective_post_elements))
-                if state_after == state_before:
-                    no_progress_streak += 1
-                else:
-                    no_progress_streak = 0
+                if snapshot_refreshed:
+                    state_after = (post_title, fingerprint_of(post_title, effective_post_elements))
+                    if state_after == state_before:
+                        no_progress_streak += 1
+                    else:
+                        no_progress_streak = 0
 
                 if post_error_msg:
                     err_sig = (decision_action.action, post_error_msg.strip().lower()[:120])

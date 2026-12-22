@@ -1877,7 +1877,18 @@ class LLMManager:
                 # A coding agent CLI signed in on this computer runs the turn.
                 effort = normalize_reasoning_effort(turn_reasoning_effort.get() or llm.reasoning_effort)
                 harness_llm = llm
-                if turn_fast_mode.get() is not False:
+                explicit_fast = turn_fast_mode.get()
+                if explicit_fast is None and normalize_service_tier(turn_service_tier.get()) == 'standard':
+                    if getattr(llm, 'fast_mode', False):
+                        model_copy = getattr(llm, 'model_copy', None)
+                        if callable(model_copy):
+                            harness_llm = model_copy(update={'fast_mode': False})
+                        else:
+                            import copy as _copy
+
+                            harness_llm = _copy.copy(llm)
+                            harness_llm.fast_mode = False
+                elif explicit_fast is not False:
                     tier = resolve_service_tier(llm)
                     if tier in ('fast', 'ultrafast') and not getattr(llm, 'fast_mode', False):
                         model_copy = getattr(llm, 'model_copy', None)

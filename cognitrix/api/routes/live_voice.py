@@ -71,7 +71,8 @@ async def start_live_voice(body: LiveStart, ctx: AuthContext = Depends(get_auth_
         agent = await agent_access.find_visible_agent(user_key, agent_id=body.agent_id)
     name = str(getattr(agent, 'name', '') or 'the agent')
     description = str(getattr(agent, 'description', '') or '')[:400]
-    resolved_agent_id = str(getattr(agent, 'id', '') or body.agent_id or '')
+    resolved_agent_id = str(getattr(agent, 'id', '') or '')
+    resolved_agent_name = str(getattr(agent, 'name', '') or '')
     ticket = live_voice.issue(live_voice.Ticket(
         user_key=user_key, provider=talker.provider, api_key=talker.api_key, model=talker.model,
         voice=talker.voice,
@@ -79,7 +80,8 @@ async def start_live_voice(body: LiveStart, ctx: AuthContext = Depends(get_auth_
         tools=live_voice.live_tools(name),
         desktop_mode=body.desktop_mode,
         session_id=str(body.session_id or ''),
-        agent_id=resolved_agent_id))
+        agent_id=resolved_agent_id,
+        agent_name=resolved_agent_name))
     return {'path': f'audio/live/socket?ticket={ticket}', 'provider': talker.provider, 'model': talker.model,
             'voice': talker.voice, 'input_rate': live_voice.INPUT_RATES[talker.provider],
             'output_rate': live_voice.OUTPUT_RATE, 'desktop_mode': body.desktop_mode}

@@ -26,6 +26,7 @@ import logging
 import sys
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextvars import ContextVar
@@ -45,6 +46,13 @@ DEFAULT_SESSION_TTL_SECONDS = 30 * 60.0
 DEFAULT_WS_MAX_CONNECTIONS = 64
 DEFAULT_WS_IDLE_TTL_SECONDS = 300.0
 DEFAULT_WS_MAX_SIZE = 16 * 1024 * 1024
+DEFAULT_WS_SEND_TIMEOUT_SECONDS = 30.0
+DEFAULT_WS_RECV_TIMEOUT_SECONDS = 180.0
+
+# Optional parameters rejected by a given (normalized_base_url, model_lower, param)
+# combination (e.g. 'service_tier', 'verbosity'), cached so subsequent turns
+# omit them without burning a round-trip or tearing down the WebSocket.
+_UNSUPPORTED_PARAMS: set[tuple[str, str, str]] = set()
 
 # Explicit per-turn session key override for Responses chaining (used by
 # sessions/callers/tests; falls back to live_session / execution context).
@@ -71,6 +79,12 @@ def can_use_responses(llm: Any) -> bool:
         return False
     if getattr(llm, 'side_for', ''):
         return False
+    extra_body = getattr(llm, 'extra_body', None)
+    if extra_body:
+        if not isinstance(extra_body, dict):
+            return False
+        if any(k != 'prompt_cache_key' for k in extra_body):
+            return False
     api_key = str(getattr(llm, 'api_key', '') or '').strip()
     if not api_key or api_key == 'chatgpt-plan':
         return False
@@ -596,12 +610,20 @@ class ResponsesWebSocketPool:
         self._clock = clock
         # (session_key, ws_url, auth_digest) -> (loop, ws, last_used)
         self._connections: OrderedDict[tuple[str, str, str], tuple[Any, Any, float]] = OrderedDict()
-        # (loop, session_key) -> asyncio.Lock
-        self._locks: dict[tuple[Any, str], asyncio.Lock] = {}
+        # id(ws) -> active checkout count (in-use sockets are never evicted)
+        self._in_use: dict[int, int] = {}
+        # (loop, session_key) -> asyncio.Lock (weakly held so unused sessions do not leak)
+        self._locks: weakref.WeakValueDictionary[tuple[Any, str], asyncio.Lock] = weakref.WeakValueDictionary()
 
     @staticmethod
     def _auth_digest(api_key: str, extra_headers: dict[str, str] | None) -> str:
-        header_items = tuple(sorted((str(k).lower(), str(v)) for k, v in (extra_headers or {}).items()))
+        header_items = tuple(
+            sorted(
+                (str(k).lower(), str(v))
+                for k, v in (extra_headers or {}).items()
+                if str(k).lower() != 'authorization'
+            )
+        )
         payload = json.dumps([api_key, header_items], separators=(',', ':'))
         return hashlib.sha256(payload.encode('utf-8')).hexdigest()[:16]
 
@@ -610,7 +632,7 @@ class ResponsesWebSocketPool:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
-        for old in [k for k in self._locks if k[0] is not None and k[0].is_closed()]:
+        for old in [k for k in list(self._locks.keys()) if k[0] is not None and k[0].is_closed()]:
             self._locks.pop(old, None)
         key = (loop, session_key)
         lock = self._locks.get(key)
@@ -618,6 +640,9 @@ class ResponsesWebSocketPool:
             lock = asyncio.Lock()
             self._locks[key] = lock
         return lock
+
+    def is_in_use(self, ws: Any) -> bool:
+        return self._in_use.get(id(ws), 0) > 0
 
     async def acquire(
         self,
@@ -634,15 +659,19 @@ class ResponsesWebSocketPool:
         auth_digest = self._auth_digest(api_key, extra_headers)
         pool_key = (session_key, ws_url, auth_digest)
 
-        # Drop sockets bound to closed loops or superseded auth/URL for this session.
+        # Drop idle sockets bound to closed loops, expired by TTL, closed, or
+        # superseded auth/URL for this session. Active in-use sockets are never evicted.
         for key in list(self._connections):
             conn_loop, conn_ws, last_used = self._connections[key]
             stale_loop = conn_loop is not None and conn_loop.is_closed()
+            if not stale_loop and self._in_use.get(id(conn_ws), 0) > 0:
+                continue
             expired = (now - last_used) > self.idle_ttl_seconds
             wrong_session_target = key[0] == session_key and key != pool_key
             if stale_loop or expired or wrong_session_target or not _ws_is_open(conn_ws):
                 self._connections.pop(key, None)
-                if not stale_loop:
+                self._in_use.pop(id(conn_ws), None)
+                if conn_loop is loop:
                     await _close_ws(conn_ws)
 
         cached = self._connections.get(pool_key)
@@ -651,12 +680,18 @@ class ResponsesWebSocketPool:
             if conn_loop is loop and _ws_is_open(conn_ws):
                 self._connections[pool_key] = (loop, conn_ws, now)
                 self._connections.move_to_end(pool_key)
+                self._in_use[id(conn_ws)] = self._in_use.get(id(conn_ws), 0) + 1
                 return conn_ws
             self._connections.pop(pool_key, None)
+            self._in_use.pop(id(conn_ws), None)
             if conn_loop is loop:
                 await _close_ws(conn_ws)
 
-        headers = {str(k): str(v) for k, v in (extra_headers or {}).items()}
+        headers = {
+            str(k): str(v)
+            for k, v in (extra_headers or {}).items()
+            if str(k).lower() != 'authorization'
+        }
         headers['Authorization'] = f'Bearer {api_key}'
         connect = self._connect_fn or _default_ws_connect
         ws = await connect(
@@ -669,11 +704,32 @@ class ResponsesWebSocketPool:
         )
         self._connections[pool_key] = (loop, ws, now)
         self._connections.move_to_end(pool_key)
-        while len(self._connections) > self.max_connections:
-            _evicted_key, (ev_loop, ev_ws, _ev_used) = self._connections.popitem(last=False)
-            if ev_loop is loop:
-                await _close_ws(ev_ws)
+        self._in_use[id(ws)] = self._in_use.get(id(ws), 0) + 1
+        if len(self._connections) > self.max_connections:
+            for ev_key in list(self._connections):
+                if len(self._connections) <= self.max_connections:
+                    break
+                if ev_key == pool_key:
+                    continue
+                ev_loop, ev_ws, _ev_used = self._connections[ev_key]
+                if self._in_use.get(id(ev_ws), 0) > 0:
+                    continue
+                self._connections.pop(ev_key, None)
+                self._in_use.pop(id(ev_ws), None)
+                if ev_loop is loop:
+                    await _close_ws(ev_ws)
         return ws
+
+    def release(self, session_key: str, ws: Any) -> None:
+        if ws is None:
+            return
+        ws_id = id(ws)
+        count = self._in_use.get(ws_id, 0)
+        if count <= 1:
+            self._in_use.pop(ws_id, None)
+        else:
+            self._in_use[ws_id] = count - 1
+        self.touch(session_key, ws)
 
     def touch(self, session_key: str, ws: Any) -> None:
         now = self._clock()
@@ -684,25 +740,50 @@ class ResponsesWebSocketPool:
                 return
 
     async def discard(self, session_key: str, ws: Any = None) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
         to_close = []
+        matched_explicit = False
         for key in list(self._connections):
             if key[0] != session_key:
                 continue
-            _loop, conn_ws, _last = self._connections[key]
+            conn_loop, conn_ws, _last = self._connections[key]
             if ws is None or conn_ws is ws:
+                if conn_ws is ws:
+                    matched_explicit = True
                 self._connections.pop(key, None)
-                to_close.append(conn_ws)
-        if ws is not None and ws not in to_close:
-            to_close.append(ws)
+                self._in_use.pop(id(conn_ws), None)
+                if conn_loop is loop or conn_loop is None:
+                    to_close.append(conn_ws)
+        if ws is not None:
+            self._in_use.pop(id(ws), None)
+            if not matched_explicit and ws not in to_close:
+                to_close.append(ws)
         for sock in to_close:
             await _close_ws(sock)
 
     async def close_session(self, session_key: str) -> None:
         await self.discard(session_key, ws=None)
+        for key in list(self._locks.keys()):
+            if key[1] == session_key:
+                lock = self._locks.get(key)
+                if lock is None or not lock.locked():
+                    self._locks.pop(key, None)
 
     async def close_all(self) -> None:
-        sockets = [ws for _loop, ws, _last in self._connections.values()]
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        sockets = [
+            ws
+            for conn_loop, ws, _last in self._connections.values()
+            if conn_loop is loop or conn_loop is None
+        ]
         self._connections.clear()
+        self._in_use.clear()
         self._locks.clear()
         for sock in sockets:
             await _close_ws(sock)
@@ -751,6 +832,11 @@ def _text_format(response_format: Any) -> dict[str, Any] | None:
     return None
 
 
+def _param_cache_key(llm: Any, model: str, param: str) -> tuple[str, str, str]:
+    base_url = str(getattr(llm, 'base_url', '') or '').strip().rstrip('/').lower() or 'https://api.openai.com/v1'
+    return (base_url, str(model or '').strip().lower(), param)
+
+
 def build_request_params(
     llm: Any,
     input_items: list[dict[str, Any]],
@@ -785,7 +871,7 @@ def build_request_params(
 
     is_reasoning = base._is_openai_reasoning_model(model)
     mapped_effort = _EFFORTS.get(effort)
-    if is_reasoning or mapped_effort:
+    if is_reasoning:
         reasoning: dict[str, Any] = {'summary': 'auto'}
         if mapped_effort:
             reasoning['effort'] = mapped_effort
@@ -798,13 +884,17 @@ def build_request_params(
     if fmt:
         text_cfg['format'] = fmt
     verbosity = base.resolve_text_verbosity(llm)
-    if verbosity and base._supports_openai_verbosity(model):
+    if (
+        verbosity
+        and base._supports_openai_verbosity(model)
+        and _param_cache_key(llm, model, 'verbosity') not in _UNSUPPORTED_PARAMS
+    ):
         text_cfg['verbosity'] = verbosity
     if text_cfg:
         params['text'] = text_cfg
 
     tier = base.openai_api_service_tier(llm)
-    if tier:
+    if tier and _param_cache_key(llm, model, 'service_tier') not in _UNSUPPORTED_PARAMS:
         params['service_tier'] = tier
 
     extra = llm.extra_body if isinstance(getattr(llm, 'extra_body', None), dict) else {}
@@ -893,11 +983,27 @@ def _finalize_calls(calls: list[dict[str, Any]], truncated: bool) -> list[dict[s
 
 
 class _ResponsesEventError(RuntimeError):
-    def __init__(self, code: str, message: str, status: int | None = None) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        status: int | None = None,
+        param: str = '',
+    ) -> None:
         super().__init__(message or code or 'OpenAI Responses error')
         self.code = code
         self.message = message
         self.status_code = status
+        self.param = param
+
+
+def _event_error_mentions(exc: _ResponsesEventError, needle: str) -> bool:
+    needle_l = needle.lower()
+    return (
+        needle_l in (exc.message or '').lower()
+        or needle_l in (exc.code or '').lower()
+        or needle_l in (exc.param or '').lower()
+    )
 
 
 class _EventAccumulator:
@@ -993,6 +1099,7 @@ class _EventAccumulator:
                 str(_field(err, 'code', '') or ''),
                 str(_field(err, 'message', '') or 'The OpenAI response failed.'),
                 _field(err, 'status'),
+                str(_field(err, 'param', '') or ''),
             )
 
         if kind == 'error':
@@ -1001,6 +1108,7 @@ class _EventAccumulator:
                 str(_field(err, 'code', '') or _field(event, 'code', '') or ''),
                 str(_field(err, 'message', '') or _field(event, 'message', '') or 'OpenAI WebSocket error.'),
                 _field(event, 'status') or _field(err, 'status'),
+                str(_field(err, 'param', '') or _field(event, 'param', '') or ''),
             )
 
         return False, False
@@ -1033,11 +1141,13 @@ async def stream(
 ) -> AsyncIterator[LLMResponse]:
     """Stream an OpenAI API-key turn via Responses WS -> HTTP Responses -> optional fallback."""
     from cognitrix.providers import backup, base
+    from cognitrix.tasks.accounting import current_task_accounting
 
     store = store if store is not None else _default_store
     pool = pool if pool is not None else _default_pool
     model = base._current_model(llm.provider, llm.model)
     timer = base.StreamTimer(provider=str(getattr(llm, 'provider', '') or 'openai'), model=model)
+    accounting = current_task_accounting()
 
     async with pool.session_lock(session_key):
         (
@@ -1054,8 +1164,13 @@ async def stream(
         retried_full = False
         stripped_tier = False
         stripped_verbosity = False
+        needs_retry_reservation = False
+        retry_max_output_tokens: int | None = None
+        http_transient_attempt = 0
         active_ws: Any = None
+        ws_acquired = False
         ws_in_flight = False
+        ws_sent = False
         acc = _EventAccumulator(timer)
 
         def _make_params(*, for_http: bool) -> dict[str, Any]:
@@ -1069,6 +1184,8 @@ async def stream(
                 previous_response_id=prev_id,
                 stream=for_http,
             )
+            if retry_max_output_tokens is not None and 'max_output_tokens' in p:
+                p['max_output_tokens'] = retry_max_output_tokens
             if stripped_tier:
                 p.pop('service_tier', None)
             if stripped_verbosity and isinstance(p.get('text'), dict):
@@ -1087,12 +1204,25 @@ async def stream(
             store.invalidate(session_key)
             input_items = convert_messages_to_items(conv_messages, with_tools=bool(converted_tools))
 
+        async def _mark_failed_for_retry() -> None:
+            nonlocal needs_retry_reservation
+            if accounting is not None:
+                await accounting.finish_failed_provider_attempt()
+                needs_retry_reservation = True
+
         try:
             while True:
+                if needs_retry_reservation and accounting is not None:
+                    retry_tokens = await accounting.begin_provider_retry()
+                    if retry_tokens is not None:
+                        retry_max_output_tokens = retry_tokens
+                    needs_retry_reservation = False
+
                 acc = _EventAccumulator(timer)
                 if use_ws:
                     ws_params = _make_params(for_http=False)
                     ws_url = ws_url_for(llm)
+                    ws_sent = False
                     try:
                         active_ws = await pool.acquire(
                             session_key,
@@ -1100,14 +1230,23 @@ async def stream(
                             llm.api_key,
                             getattr(llm, 'extra_headers', None),
                         )
+                        ws_acquired = True
                         ws_payload = {'type': 'response.create', **ws_params}
+                        payload_str = json.dumps(ws_payload)
                         ws_in_flight = True
-                        await active_ws.send(json.dumps(ws_payload))
+                        ws_sent = True
+                        await asyncio.wait_for(
+                            active_ws.send(payload_str),
+                            timeout=DEFAULT_WS_SEND_TIMEOUT_SECONDS,
+                        )
                         timer.open()
 
                         terminal = False
                         while not terminal:
-                            raw_msg = await active_ws.recv()
+                            raw_msg = await asyncio.wait_for(
+                                active_ws.recv(),
+                                timeout=DEFAULT_WS_RECV_TIMEOUT_SECONDS,
+                            )
                             if isinstance(raw_msg, bytes):
                                 raw_msg = raw_msg.decode('utf-8', 'replace')
                             event = json.loads(raw_msg)
@@ -1115,16 +1254,21 @@ async def stream(
                             if should_yield:
                                 yield acc.response
                         ws_in_flight = False
-                        pool.touch(session_key, active_ws)
+                        pool.release(session_key, active_ws)
+                        ws_acquired = False
                     except ExecutionControlError:
                         ws_in_flight = False
                         await pool.discard(session_key, active_ws)
+                        ws_acquired = False
+                        active_ws = None
                         store.invalidate(session_key)
                         raise
                     except _ResponsesEventError as exc:
                         ws_in_flight = False
                         if acc.emitted_any:
                             await pool.discard(session_key, active_ws)
+                            ws_acquired = False
+                            active_ws = None
                             store.invalidate(session_key)
                             msg = f'Streaming error: {exc.message}'
                             err = LLMResponse(llm_response=msg, error=msg, timing=timer.finish(error=True))
@@ -1132,6 +1276,9 @@ async def stream(
                             yield err
                             return
                         if backup.is_billing_or_quota_error(exc):
+                            if ws_acquired and active_ws is not None:
+                                pool.release(session_key, active_ws)
+                                ws_acquired = False
                             store.invalidate(session_key)
                             msg = f'Streaming error: {exc.message}'
                             err = LLMResponse(llm_response=msg, error=msg, timing=timer.finish(error=True))
@@ -1140,29 +1287,82 @@ async def stream(
                             return
                         if prev_id and not retried_full and _is_previous_response_error(exc.code, exc.message, exc.status_code):
                             logger.info('OpenAI WS previous_response_id rejected; invalidating chain and retrying full input')
+                            if ws_acquired and active_ws is not None:
+                                pool.release(session_key, active_ws)
+                                ws_acquired = False
+                            await _mark_failed_for_retry()
                             _switch_to_full_input()
+                            continue
+                        if (
+                            not stripped_tier
+                            and 'service_tier' in ws_params
+                            and exc.status_code in (None, 400)
+                            and _event_error_mentions(exc, 'service_tier')
+                        ):
+                            stripped_tier = True
+                            _UNSUPPORTED_PARAMS.add(_param_cache_key(llm, model, 'service_tier'))
+                            logger.warning(
+                                'OpenAI WS rejected service_tier=%r; stripping and retrying over WS: %s',
+                                ws_params.get('service_tier'), exc.message,
+                            )
+                            if ws_acquired and active_ws is not None:
+                                pool.release(session_key, active_ws)
+                                ws_acquired = False
+                            await _mark_failed_for_retry()
+                            continue
+                        if (
+                            not stripped_verbosity
+                            and isinstance(ws_params.get('text'), dict)
+                            and 'verbosity' in ws_params['text']
+                            and exc.status_code in (None, 400)
+                            and _event_error_mentions(exc, 'verbosity')
+                        ):
+                            stripped_verbosity = True
+                            _UNSUPPORTED_PARAMS.add(_param_cache_key(llm, model, 'verbosity'))
+                            logger.warning(
+                                'OpenAI WS rejected text.verbosity=%r; stripping and retrying over WS: %s',
+                                ws_params['text'].get('verbosity'), exc.message,
+                            )
+                            if ws_acquired and active_ws is not None:
+                                pool.release(session_key, active_ws)
+                                ws_acquired = False
+                            await _mark_failed_for_retry()
                             continue
                         logger.warning('OpenAI Responses WebSocket error (%s); falling back to HTTP streaming', exc.message)
                         await pool.discard(session_key, active_ws)
+                        ws_acquired = False
                         active_ws = None
+                        await _mark_failed_for_retry()
                         use_ws = False
                         continue
                     except Exception as exc:
                         ws_in_flight = False
                         await pool.discard(session_key, active_ws)
+                        ws_acquired = False
                         active_ws = None
                         if acc.emitted_any:
                             store.invalidate(session_key)
-                            detail = base._error_text(exc)
+                            detail = (
+                                'OpenAI Responses WebSocket timed out'
+                                if isinstance(exc, TimeoutError)
+                                else base._error_text(exc)
+                            )
                             msg = f'Streaming error: {detail}'
                             err = LLMResponse(llm_response=msg, error=msg, timing=timer.finish(error=True))
                             err.current_chunk = ('\n</think>\n' if acc.in_reasoning else '') + msg
                             yield err
                             return
-                        logger.warning(
-                            'OpenAI Responses WebSocket unavailable (%s: %s); falling back to HTTP streaming',
-                            type(exc).__name__, exc,
-                        )
+                        if ws_sent:
+                            await _mark_failed_for_retry()
+                        if isinstance(exc, TimeoutError):
+                            logger.warning(
+                                'OpenAI Responses WebSocket timed out; falling back to HTTP streaming'
+                            )
+                        else:
+                            logger.warning(
+                                'OpenAI Responses WebSocket unavailable (%s: %s); falling back to HTTP streaming',
+                                type(exc).__name__, exc,
+                            )
                         use_ws = False
                         continue
                 else:
@@ -1192,11 +1392,54 @@ async def stream(
                             return
                         if prev_id and not retried_full and _is_previous_response_error(exc.code, exc.message, exc.status_code):
                             logger.info('OpenAI HTTP previous_response_id rejected; invalidating chain and retrying full input')
+                            await _mark_failed_for_retry()
                             _switch_to_full_input()
                             continue
+                        if (
+                            not stripped_tier
+                            and 'service_tier' in http_params
+                            and exc.status_code in (None, 400)
+                            and _event_error_mentions(exc, 'service_tier')
+                        ):
+                            stripped_tier = True
+                            _UNSUPPORTED_PARAMS.add(_param_cache_key(llm, model, 'service_tier'))
+                            await _mark_failed_for_retry()
+                            continue
+                        if (
+                            not stripped_verbosity
+                            and isinstance(http_params.get('text'), dict)
+                            and 'verbosity' in http_params['text']
+                            and exc.status_code in (None, 400)
+                            and _event_error_mentions(exc, 'verbosity')
+                        ):
+                            stripped_verbosity = True
+                            _UNSUPPORTED_PARAMS.add(_param_cache_key(llm, model, 'verbosity'))
+                            await _mark_failed_for_retry()
+                            continue
+                        if (
+                            (exc.status_code == 429 or (exc.status_code is not None and exc.status_code >= 500))
+                            and not backup.is_billing_or_quota_error(exc)
+                        ):
+                            http_transient_attempt += 1
+                            limit = base._MAX_RATE_LIMIT_ATTEMPTS if exc.status_code == 429 else base._MAX_ATTEMPTS
+                            if http_transient_attempt < limit:
+                                await _mark_failed_for_retry()
+                                delay = base._retry_delay(exc, http_transient_attempt)
+                                logger.warning(
+                                    'Transient OpenAI Responses HTTP event error (attempt %s, retrying in %.1fs): %s',
+                                    http_transient_attempt, delay, exc.message,
+                                )
+                                if accounting is not None:
+                                    await accounting.wait_within_wall(asyncio.sleep(delay))
+                                else:
+                                    await asyncio.sleep(delay)
+                                continue
                         store.invalidate(session_key)
                         if fallback is not None and exc.status_code != 401 and not backup.is_billing_or_quota_error(exc):
                             logger.warning('OpenAI Responses HTTP failed (%s); falling back to Chat Completions', exc.message)
+                            if accounting is not None:
+                                await accounting.finish_failed_provider_attempt()
+                                await accounting.begin_provider_retry()
                             async for item in fallback():
                                 yield item
                             return
@@ -1216,20 +1459,59 @@ async def stream(
                             return
                         if prev_id and not retried_full and _is_previous_response_error(code, detail, status):
                             logger.info('OpenAI HTTP previous_response_id rejected (%s); retrying full input', detail)
+                            await _mark_failed_for_retry()
                             _switch_to_full_input()
                             continue
-                        if not stripped_tier and 'service_tier' in http_params and status == 400 and 'service_tier' in detail.lower():
+                        if (
+                            not stripped_tier
+                            and 'service_tier' in http_params
+                            and status == 400
+                            and (base._error_mentions(exc, 'service_tier') or 'service_tier' in detail.lower())
+                        ):
                             stripped_tier = True
+                            _UNSUPPORTED_PARAMS.add(_param_cache_key(llm, model, 'service_tier'))
+                            await _mark_failed_for_retry()
                             continue
-                        if not stripped_verbosity and 'text' in http_params and status == 400 and 'verbosity' in detail.lower():
+                        if (
+                            not stripped_verbosity
+                            and isinstance(http_params.get('text'), dict)
+                            and 'verbosity' in http_params['text']
+                            and status == 400
+                            and (base._error_mentions(exc, 'verbosity') or 'verbosity' in detail.lower())
+                        ):
                             stripped_verbosity = True
+                            _UNSUPPORTED_PARAMS.add(_param_cache_key(llm, model, 'verbosity'))
+                            await _mark_failed_for_retry()
                             continue
+                        is_rate_limit = status == 429 or isinstance(exc, base.openai.RateLimitError)
+                        is_transient = (
+                            isinstance(exc, base._transient_errors())
+                            or (status is not None and (status >= 500 or status == 429))
+                        )
+                        if is_transient and not backup.is_billing_or_quota_error(exc):
+                            http_transient_attempt += 1
+                            limit = base._MAX_RATE_LIMIT_ATTEMPTS if is_rate_limit else base._MAX_ATTEMPTS
+                            if http_transient_attempt < limit:
+                                await _mark_failed_for_retry()
+                                delay = base._retry_delay(exc, http_transient_attempt)
+                                logger.warning(
+                                    'Transient OpenAI Responses HTTP error (attempt %s, retrying in %.1fs): %s',
+                                    http_transient_attempt, delay, detail or exc,
+                                )
+                                if accounting is not None:
+                                    await accounting.wait_within_wall(asyncio.sleep(delay))
+                                else:
+                                    await asyncio.sleep(delay)
+                                continue
                         store.invalidate(session_key)
                         if fallback is not None and status != 401 and not backup.is_billing_or_quota_error(exc):
                             logger.warning(
                                 'OpenAI Responses HTTP error (%s); falling back to Chat Completions',
                                 detail or exc,
                             )
+                            if accounting is not None:
+                                await accounting.finish_failed_provider_attempt()
+                                await accounting.begin_provider_retry()
                             async for item in fallback():
                                 yield item
                             return
@@ -1263,7 +1545,11 @@ async def stream(
         finally:
             if ws_in_flight and active_ws is not None:
                 await pool.discard(session_key, active_ws)
+                ws_acquired = False
                 store.invalidate(session_key)
+            elif ws_acquired and active_ws is not None:
+                pool.release(session_key, active_ws)
+                ws_acquired = False
 
 
 async def respond(

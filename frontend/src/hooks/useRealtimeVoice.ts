@@ -490,6 +490,7 @@ export function useRealtimeVoice(opts: RealtimeVoiceOptions) {
   // Forward active desktop/agent tool progress while Desktop mode is on and busy.
   const activeToolName = opts.activeTool?.name ?? '';
   const activeToolLabel = opts.activeTool?.label ?? '';
+  const activeToolDetailsKey = opts.activeTool?.details ? JSON.stringify(opts.activeTool.details) : '';
   useEffect(() => {
     if (!opts.enabled || !ready) return;
     const frame = buildDesktopProgressFrame(optsRef.current.activeTool, {
@@ -500,11 +501,11 @@ export function useRealtimeVoice(opts: RealtimeVoiceOptions) {
       if (!opts.busy || !activeToolName) lastProgressKey.current = '';
       return;
     }
-    const key = `${frame.tool}\0${frame.label}`;
+    const key = `${frame.tool}\0${frame.label}\0${activeToolDetailsKey}`;
     if (key === lastProgressKey.current) return;
     lastProgressKey.current = key;
     send(frame);
-  }, [opts.enabled, ready, desktopMode, opts.busy, activeToolName, activeToolLabel, send]);
+  }, [opts.enabled, ready, desktopMode, opts.busy, activeToolName, activeToolLabel, activeToolDetailsKey, send]);
 
   // When the agent's turn ends, its reply goes to the live model to say.
   const wasBusy = useRef(opts.busy);

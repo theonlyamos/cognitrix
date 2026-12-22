@@ -25,7 +25,7 @@ export const ACTION_PACING_LEVELS: readonly SpeedOption<'deliberate' | 'balanced
 ];
 
 /** Direct API providers that support a service_tier / speed tier request parameter. */
-export const SERVICE_TIER_PROVIDERS = ['openai', 'anthropic', 'chatgpt', 'groq'] as const;
+export const SERVICE_TIER_PROVIDERS = ['openai', 'anthropic'] as const;
 
 const VALID_SERVICE_TIERS = new Set<string>(SERVICE_TIERS.map((t) => t.value));
 const VALID_ACTION_PACING = new Set<string>(ACTION_PACING_LEVELS.map((p) => p.value));

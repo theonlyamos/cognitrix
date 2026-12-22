@@ -108,13 +108,34 @@ class ChangeEvent:
         }
 
 
+def _encode_pil_image(
+    img: Image.Image,
+    fmt: str = 'jpeg',
+    *,
+    quality: int = 75,
+    max_width: int = MAX_WIDTH,
+) -> tuple[bytes, str]:
+    """Encode a PIL image for model / realtime video transport."""
+    if max_width and img.width > max_width:
+        scale = max_width / float(img.width)
+        new_h = max(1, round(img.height * scale))
+        img = img.resize((int(max_width), new_h), _LANCZOS)
+    buf = io.BytesIO()
+    fmt_lower = (fmt or 'jpeg').strip().lower()
+    if fmt_lower in ('jpg', 'jpeg'):
+        img.convert('RGB').save(buf, format='JPEG', quality=int(quality), optimize=True)
+        return buf.getvalue(), 'image/jpeg'
+    img.convert('RGB').save(buf, format='PNG')
+    return buf.getvalue(), 'image/png'
+
+
 @dataclass
 class StreamFrame:
     """A single masked frame stored in the monitor's rolling buffer."""
     seq: int
     timestamp: float
     window_id: int | None
-    image: Image.Image
+    image: Image.Image | None
     size: tuple[int, int]
     pixel_delta: float = 0.0
     changed_regions: list[Region] = field(default_factory=list)
@@ -125,18 +146,9 @@ class StreamFrame:
 
     def encode(self, fmt: str = 'jpeg', *, quality: int = 75, max_width: int = MAX_WIDTH) -> tuple[bytes, str]:
         """Encode the masked frame for model / realtime video transport."""
-        img = self.image
-        if max_width and img.width > max_width:
-            scale = max_width / float(img.width)
-            new_h = max(1, round(img.height * scale))
-            img = img.resize((int(max_width), new_h), _LANCZOS)
-        buf = io.BytesIO()
-        fmt_lower = (fmt or 'jpeg').strip().lower()
-        if fmt_lower in ('jpg', 'jpeg'):
-            img.convert('RGB').save(buf, format='JPEG', quality=int(quality), optimize=True)
-            return buf.getvalue(), 'image/jpeg'
-        img.convert('RGB').save(buf, format='PNG')
-        return buf.getvalue(), 'image/png'
+        if self.image is None:
+            raise ValueError('StreamFrame image has been released after being superseded.')
+        return _encode_pil_image(self.image, fmt, quality=quality, max_width=max_width)
 
 
 @dataclass
@@ -503,17 +515,91 @@ class ScreenStreamMonitor:
         *,
         fps: float | None = None,
         mask_frame: Callable[..., Any] | None = None,
+        viewer: Any = None,
         **kwargs: Any,
     ) -> ScreenStreamMonitor:
-        """Build a monitor backed by a ``cognitrix.computer.Driver`` instance."""
+        """Build a monitor backed by a ``Driver`` or ``RemoteDriver`` instance.
+
+        Respects ``driver.held_by`` (skips capture while a human holds control)
+        and falls back to ``driver.look`` when ``backend.capture`` is absent
+        (e.g. ``RemoteDriver``). Raises ``Unsupported`` when neither capture nor
+        ``look`` is available.
+        """
+        backend = getattr(driver, 'backend', None)
+        has_capture = backend is not None and callable(getattr(backend, 'capture', None))
+        has_fingerprint = backend is not None and callable(getattr(backend, 'fingerprint', None))
+        has_look = callable(getattr(driver, 'look', None))
+
+        if not has_capture and not has_look:
+            from cognitrix.computer import Unsupported
+
+            raise Unsupported('Driver does not support screen capture or look() for screen streaming.')
+
+        look_cache: dict[int, Any] = {}
+        stream_viewer = viewer if viewer is not None else ('screen_stream', id(driver))
+
+        def _is_held() -> bool:
+            return bool(getattr(driver, 'held_by', None))
+
+        def _call_look(target: int) -> tuple[Any, Any]:
+            look_fn = driver.look
+            try:
+                sig = inspect.signature(look_fn)
+                params = sig.parameters
+                has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+                pos = [
+                    p for p in params.values()
+                    if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                ]
+            except (TypeError, ValueError):
+                params = {}
+                has_varkw = False
+                pos = []
+
+            kw: dict[str, Any] = {}
+            if 'viewer' in params or has_varkw:
+                kw['viewer'] = stream_viewer
+            if len(pos) >= 3:
+                out = look_fn(target, None, 1_000_000, **kw)
+            else:
+                out = look_fn(target, **kw)
+            if isinstance(out, tuple) and len(out) >= 2:
+                return out[0], out[1]
+            return out, None
+
         def _capture(wid: int | None) -> Any:
-            target = window_id if wid is None else wid
-            image, _origin, _note = driver.backend.capture(int(target))
+            if _is_held():
+                return None
+            target = int(window_id if wid is None else wid)
+            if has_capture:
+                image, _origin, _note = backend.capture(target)
+                return image
+            image, snap = _call_look(target)
+            if snap is not None:
+                title = ''
+                if backend is not None and callable(getattr(backend, 'window', None)):
+                    try:
+                        win = backend.window(target)
+                        if win is not None:
+                            title = str(getattr(win, 'title', '') or '')
+                    except Exception:
+                        title = ''
+                elements = list(getattr(snap, 'elements', None) or [])
+                look_cache[target] = (title, elements) if title else elements
             return image
 
-        def _a11y(wid: int | None) -> str:
-            target = window_id if wid is None else wid
-            return str(driver.backend.fingerprint(int(target)) or '')
+        def _a11y(wid: int | None) -> Any:
+            if _is_held():
+                return None
+            target = int(window_id if wid is None else wid)
+            if has_fingerprint:
+                return str(backend.fingerprint(target) or '')
+            if target in look_cache:
+                return look_cache.pop(target)
+            snap = (getattr(driver, '_snapshots', None) or {}).get(target)
+            if snap is not None:
+                return list(getattr(snap, 'elements', None) or [])
+            return ''
 
         return cls(
             frame_source=_capture,
@@ -623,24 +709,28 @@ class ScreenStreamMonitor:
             return None
         wid = self.default_window_id if window_id is None else window_id
         raw_frame = await self._run_callable(self._frame_source, self._frame_argc, wid)
+        if raw_frame is None:
+            return None
         raw_a11y = None
         if self._a11y_source is not None:
             raw_a11y = await self._run_callable(self._a11y_source, self._a11y_argc, wid)
-        image = _coerce_image(raw_frame)
+        image = await asyncio.to_thread(_coerce_image, raw_frame)
         if image is None:
             return None
         masked_flag = False
         if self._mask_frame is not None:
             try:
                 masked_out = await self._run_mask(image, wid)
-                image = _coerce_image(masked_out)
+                if masked_out is None:
+                    return None
+                image = await asyncio.to_thread(_coerce_image, masked_out)
                 if image is None:
                     return None
                 masked_flag = True
             except Exception:
                 logger.warning('mask_frame failed; dropping frame to avoid leaking unmasked pixels', exc_info=True)
                 return None
-        return self._ingest(image, wid, raw_a11y, masked=masked_flag)
+        return await asyncio.to_thread(self._ingest, image, wid, raw_a11y, masked=masked_flag)
 
     async def _run_callable(self, fn: Callable[..., Any], argc: int | None, wid: int | None) -> Any:
         if inspect.iscoroutinefunction(fn):
@@ -753,6 +843,8 @@ class ScreenStreamMonitor:
                 a11y_summary=a11y_summary,
                 masked=masked,
             )
+            if st.frames:
+                st.frames[-1].image = None
             st.frames.append(frame)
 
         self._notify_waiters()
@@ -825,6 +917,21 @@ class ScreenStreamMonitor:
         with self._lock:
             st = self._resolve_state(window_id)
             return list(st.frames) if st is not None else []
+
+    def drop_window(self, window_id: int | None) -> bool:
+        """Release buffered frames and diff state for ``window_id``."""
+        with self._lock:
+            st = self._windows.pop(window_id, None)
+            if st is None:
+                return False
+            for frame in st.frames:
+                frame.image = None
+            st.frames.clear()
+            st.changes.clear()
+            st.recent_visual_changes.clear()
+            st.prev_gray = None
+            st.prev_a11y_map = None
+            return True
 
     # -- decision packet ------------------------------------------------------
 
@@ -935,6 +1042,7 @@ class ScreenStreamMonitor:
         last_seen_seq = 0
         last_emitted_at: float | None = None
         pending_frame: StreamFrame | None = None
+        pending_image: Image.Image | None = None
         pending_max_delta = 0.0
         pending_regions: list[Region] = []
         pending_a11y = False
@@ -942,13 +1050,16 @@ class ScreenStreamMonitor:
         try:
             while True:
                 event.clear()
-                new_frames: list[StreamFrame] = []
+                new_frames: list[tuple[StreamFrame, Image.Image | None]] = []
+                latest_img: Image.Image | None = None
                 with self._lock:
                     st = self._resolve_state(window_id)
                     if st is not None:
-                        new_frames = [f for f in st.frames if f.seq > last_seen_seq]
+                        new_frames = [(f, f.image) for f in st.frames if f.seq > last_seen_seq]
+                        if st.frames:
+                            latest_img = st.frames[-1].image
 
-                for frame in new_frames:
+                for frame, frame_img in new_frames:
                     last_seen_seq = frame.seq
                     is_first = last_emitted_at is None and include_initial
                     triggered = (
@@ -958,6 +1069,10 @@ class ScreenStreamMonitor:
                     )
                     if triggered:
                         pending_frame = frame
+                        if frame_img is not None:
+                            pending_image = frame_img
+                        elif latest_img is not None:
+                            pending_image = latest_img
                         pending_max_delta = max(pending_max_delta, frame.pixel_delta)
                         pending_regions.extend(frame.changed_regions)
                         pending_a11y = pending_a11y or frame.a11y_changed
@@ -970,15 +1085,32 @@ class ScreenStreamMonitor:
                     and last_emitted_at is not None
                     and now - last_emitted_at >= heartbeat_s
                 ):
-                    latest = self.latest_frame(window_id)
-                    if latest is not None:
-                        pending_frame = latest
+                    with self._lock:
+                        st = self._resolve_state(window_id)
+                        if st is not None and st.frames:
+                            pending_frame = st.frames[-1]
+                            pending_image = st.frames[-1].image
 
                 if pending_frame is not None:
                     elapsed = min_interval if last_emitted_at is None else max(0.0, now - last_emitted_at)
                     if elapsed >= min_interval:
+                        emit_image = pending_image or pending_frame.image
+                        if emit_image is None:
+                            with self._lock:
+                                st = self._resolve_state(window_id)
+                                if st is not None and st.frames:
+                                    emit_image = st.frames[-1].image
+                        if emit_image is None:
+                            pending_frame = None
+                            pending_image = None
+                            pending_max_delta = 0.0
+                            pending_regions = []
+                            pending_a11y = False
+                            continue
                         merged = tuple(merge_regions(pending_regions))
-                        data, mime = pending_frame.encode(fmt, quality=quality, max_width=max_width)
+                        data, mime = await asyncio.to_thread(
+                            _encode_pil_image, emit_image, fmt, quality=quality, max_width=max_width
+                        )
                         summary = (
                             f'initial frame ({pending_frame.size[0]}x{pending_frame.size[1]})'
                             if last_emitted_at is None
@@ -988,7 +1120,7 @@ class ScreenStreamMonitor:
                             seq=pending_frame.seq,
                             timestamp=pending_frame.timestamp,
                             window_id=pending_frame.window_id,
-                            image=pending_frame.image,
+                            image=emit_image,
                             data=data,
                             mime_type=mime,
                             pixel_delta=pending_max_delta,
@@ -998,6 +1130,7 @@ class ScreenStreamMonitor:
                         )
                         last_emitted_at = max(now, pending_frame.timestamp)
                         pending_frame = None
+                        pending_image = None
                         pending_max_delta = 0.0
                         pending_regions = []
                         pending_a11y = False

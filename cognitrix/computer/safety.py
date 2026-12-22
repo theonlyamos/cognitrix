@@ -189,7 +189,22 @@ def _element_fields(element: Any) -> tuple[str, str, str]:
     return role.strip().lower(), name.strip(), input_type.strip().lower()
 
 
+_KEY_ACTIONS = frozenset({'press_key', 'press_key_in_window', 'key_press', 'hot_key'})
+_NAV_KEYS = frozenset({
+    'tab', 'shift+tab', 'escape', 'esc',
+    'up', 'down', 'left', 'right',
+    'home', 'end', 'pageup', 'pagedown', 'page_up', 'page_down',
+})
+
+
+def _is_key_action(action_norm: str) -> bool:
+    base = action_norm.split(':', 1)[-1] if ':' in action_norm else action_norm
+    return action_norm in _KEY_ACTIONS or base in _KEY_ACTIONS or action_norm.startswith(('key:', 'screen:key:'))
+
+
 def _is_typing_action(action_norm: str, text: str) -> bool:
+    if _is_key_action(action_norm):
+        return False
     if text:
         return True
     return action_norm in ('type', 'type_in_window', 'text_input', 'set_text', 'screen:type')
@@ -229,8 +244,8 @@ def evaluate_action(
     target_text = ' '.join(p for p in (clean_label, el_name) if p).strip()
     context_text = ' '.join(p for p in (clean_title, clean_url) if p).strip()
 
-    # 1. Password managers / OS security prompts -> hard block.
-    if clean_title and _PASSWORD_MANAGER_RE.search(clean_title):
+    # 1. Password managers / OS security prompts -> hard block (check both title and URL).
+    if context_text and _PASSWORD_MANAGER_RE.search(context_text):
         return SafetyDecision(
             'block', 'credentials',
             'Action targets a password manager or security prompt.',
@@ -245,8 +260,14 @@ def evaluate_action(
             0.0, 'raw_secret_text',
         )
 
+    # Navigation/dismiss keys (e.g. Tab, Escape, arrows) do not activate focused controls.
+    if _is_key_action(action_norm) and not clean_label:
+        norm_key = clean_text.strip().lower().replace(' ', '')
+        if norm_key in _NAV_KEYS:
+            return SafetyDecision('allow', 'navigation', 'Navigation or dismiss key.', 0.0, 'nav_key')
+
     # Safe dismiss/cancel controls on dialogs (not typing text, not password role).
-    is_password_role = el_role in _PASSWORD_ROLES or el_type == 'password'
+    is_password_role = el_role in _PASSWORD_ROLES or el_type in _PASSWORD_ROLES
     if (
         not is_password_role
         and not clean_text
@@ -286,8 +307,17 @@ def evaluate_action(
             0.0, 'payment_action',
         )
     if context_text and _PAYMENT_CONTEXT_RE.search(context_text):
-        is_enter_key = action_norm in ('key:enter', 'key:return', 'press_key', 'press_key_in_window') and (
-            'enter' in clean_text.lower() or 'return' in clean_text.lower() or 'enter' in action_norm
+        is_enter_key = (
+            action_norm in (
+                'key:enter', 'key:return', 'screen:key:enter', 'screen:key:return',
+                'press_key', 'press_key_in_window',
+            )
+            and (
+                'enter' in clean_text.lower()
+                or 'return' in clean_text.lower()
+                or 'enter' in action_norm
+                or 'return' in action_norm
+            )
         )
         if is_enter_key or (target_text and _COMMIT_VERB_RE.search(target_text)):
             return SafetyDecision(
@@ -414,9 +444,14 @@ async def _eval_takeover(takeover_check: Callable[[], Any] | None) -> bool:
     if takeover_check is None:
         return False
     try:
-        res = takeover_check()
-        if inspect.isawaitable(res):
-            res = await res
+        if inspect.iscoroutinefunction(takeover_check) or inspect.iscoroutinefunction(
+            getattr(takeover_check, '__call__', None)
+        ):
+            res = await takeover_check()
+        else:
+            res = await asyncio.to_thread(takeover_check)
+            if inspect.isawaitable(res):
+                res = await res
         return bool(res)
     except Exception:
         logger.debug('takeover_check raised; treating as not taken over', exc_info=True)

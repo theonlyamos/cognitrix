@@ -26,6 +26,9 @@ import { clearModelCache } from '@/lib/liveModels';
 
 const harness = vi.hoisted(() => ({
   resources: new Map<string, { data?: unknown; loading?: boolean; error?: string | null }>(),
+  emptyList: [] as unknown[],
+  refetch: vi.fn(),
+  setData: vi.fn(),
   onMessage: null as null | ((event: Record<string, unknown>) => void),
   apiGet: vi.fn(),
   apiPost: vi.fn(),
@@ -38,12 +41,12 @@ vi.mock('@/hooks/useResource', () => ({
   useResource: (path: string | null) => {
     const state = path ? harness.resources.get(path) : undefined;
     return {
-      data: state?.data ?? (path?.startsWith('/sessions/agents/') ? [] : undefined),
+      data: state?.data ?? (path?.startsWith('/sessions/agents/') ? harness.emptyList : undefined),
       loading: state?.loading ?? false,
       error: state?.error ?? null,
       loadedPath: path,
-      refetch: vi.fn(),
-      setData: vi.fn(),
+      refetch: harness.refetch,
+      setData: harness.setData,
     };
   },
 }));
@@ -87,9 +90,9 @@ describe('speed helpers (lib/speed.ts)', () => {
     expect(supportsServiceTier('openai')).toBe(true);
     expect(supportsServiceTier('OPENAI')).toBe(true);
     expect(supportsServiceTier('anthropic')).toBe(true);
-    expect(supportsServiceTier('chatgpt')).toBe(true);
-    expect(supportsServiceTier('groq')).toBe(true);
 
+    expect(supportsServiceTier('chatgpt')).toBe(false);
+    expect(supportsServiceTier('groq')).toBe(false);
     expect(supportsServiceTier('ollama')).toBe(false);
     expect(supportsServiceTier('vertex')).toBe(false);
     expect(supportsServiceTier('google')).toBe(false);
@@ -242,6 +245,12 @@ describe('Speed & pacing UI integration', () => {
 
     const speedSelect = screen.getByLabelText('Speed tier');
     expect(speedSelect).toHaveValue('standard');
+    // Speed tier lives inside the Model card alongside Reasoning (not above Identity).
+    const modelHeading = screen.getByRole('heading', { name: 'Model' });
+    const modelCard = modelHeading.closest('section') ?? modelHeading.parentElement?.parentElement;
+    expect(modelCard).toContainElement(speedSelect);
+    expect(modelCard).toContainElement(screen.getByLabelText(/^Reasoning/i));
+
     await userEvent.selectOptions(speedSelect, 'ultrafast');
     await userEvent.click(screen.getByRole('button', { name: 'Save changes' }));
 
@@ -252,16 +261,16 @@ describe('Speed & pacing UI integration', () => {
       }),
     ));
 
-    // Switching to an unsupported provider hides the Speed tier picker.
+    // Switching to an unsupported provider hides the Speed tier picker and resets service_tier to ''.
     await userEvent.selectOptions(screen.getByLabelText('Provider'), 'ollama');
     expect(screen.queryByLabelText('Speed tier')).not.toBeInTheDocument();
   });
 
-  it('shows service_tier picker in AgentPage and submits it on agent creation', async () => {
+  it('shows service_tier picker in AgentPage and submits it on agent creation (and clears for unsupported providers)', async () => {
     harness.resources.set('/tools', { data: [] });
     harness.resources.set('/agents', { data: [] });
 
-    render(
+    const { unmount } = render(
       h(
         MemoryRouter,
         { initialEntries: ['/agents/new'], future: { v7_relativeSplatPath: true, v7_startTransition: true } },
@@ -289,9 +298,39 @@ describe('Speed & pacing UI integration', () => {
         llm: expect.objectContaining({ provider: 'openai', service_tier: 'fast' }),
       }),
     ));
+
+    unmount();
+    harness.apiPost.mockClear();
+
+    render(
+      h(
+        MemoryRouter,
+        { initialEntries: ['/agents/new'], future: { v7_relativeSplatPath: true, v7_startTransition: true } },
+        h(
+          Routes,
+          null,
+          h(Route, { path: '/agents/new', element: h(AgentPage) }),
+          h(Route, { path: '/agents/:agentId', element: h('div', null, 'Created') }),
+        ),
+      ),
+    );
+
+    await userEvent.type(screen.getByPlaceholderText('Research Assistant'), 'Local Helper');
+    await userEvent.type(screen.getByLabelText('What is it for?'), 'Runs locally.');
+    await userEvent.click(screen.getByRole('button', { name: 'Change model' }));
+    await userEvent.selectOptions(screen.getByLabelText(/Provider/i), 'ollama');
+    expect(screen.queryByLabelText('Speed tier')).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: /Create agent/ }));
+
+    await waitFor(() => expect(harness.apiPost).toHaveBeenCalledWith(
+      '/agents',
+      expect.objectContaining({
+        llm: expect.objectContaining({ provider: 'ollama', service_tier: '' }),
+      }),
+    ));
   });
 
-  it('sends per-turn service_tier and action_pacing from Home composer and renders returned tier badge', async () => {
+  it('sends per-turn service_tier and action_pacing from Home composer, supports keyboard nav, highlights explicit standard/balanced, and renders returned tier badge', async () => {
     const chats = [{ id: 'c1', title: 'Speed chat', message_count: 2, kind: 'agent', agent_id: 'agent-1', team_id: null }];
     harness.resources.set('/agents', {
       data: [{ id: 'agent-1', name: 'OpenAI Agent', llm: { provider: 'openai', model: 'gpt-6.2-sol' } }],
@@ -314,6 +353,9 @@ describe('Speed & pacing UI integration', () => {
     localStorage.setItem('selectedAgentId', 'agent-1');
     localStorage.setItem('chatSession:agent-1', 'c1');
 
+    // Warm the lazy MarkdownMessage module before mounting Home so Suspense doesn't swap mid-assertion.
+    await import('@/components/MarkdownMessage');
+
     render(
       h(
         MemoryRouter,
@@ -322,15 +364,48 @@ describe('Speed & pacing UI integration', () => {
       ),
     );
 
-    expect(await screen.findByText('Prior answer')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText('Prior answer')).toBeInTheDocument(), { timeout: 5000 });
     // Default tier does not render a badge.
     expect(screen.queryByTestId('service-tier-badge')).not.toBeInTheDocument();
 
+    // Keyboard navigation, aria-controls, phone-safe bottom-sheet classes, and Escape focus return.
+    const speedTrigger = screen.getByTestId('speed-dial');
+    await userEvent.click(speedTrigger);
+    const listbox = screen.getByRole('listbox', { name: 'Model speed' });
+    expect(speedTrigger).toHaveAttribute('aria-controls', listbox.id);
+    expect(listbox.className).toContain('fixed');
+    expect(listbox.className).toContain('inset-x-0');
+    expect(listbox.className).toContain('bottom-0');
+
+    const options = screen.getAllByRole('option');
+    expect(document.activeElement).toBe(options[0]);
+    await userEvent.keyboard('{ArrowDown}');
+    expect(document.activeElement).toBe(options[1]);
+    await userEvent.keyboard('{End}');
+    expect(document.activeElement).toBe(options[options.length - 1]);
+    await userEvent.keyboard('{Home}');
+    expect(document.activeElement).toBe(options[0]);
+    await userEvent.keyboard('{ArrowUp}');
+    expect(document.activeElement).toBe(options[options.length - 1]);
+    await userEvent.keyboard('{Escape}');
+    expect(screen.queryByRole('listbox', { name: 'Model speed' })).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(speedTrigger);
+
+    // Explicit Standard / Balanced overrides still highlight their dials.
+    await userEvent.click(speedTrigger);
+    await userEvent.click(screen.getByRole('option', { name: /^Standard\b/i }));
+    expect(speedTrigger.className).toContain('bg-accent/10');
+
+    const pacingTrigger = screen.getByTestId('pacing-dial');
+    await userEvent.click(pacingTrigger);
+    await userEvent.click(screen.getByRole('option', { name: /^Balanced\b/i }));
+    expect(pacingTrigger.className).toContain('bg-accent/10');
+
     // Pick Fast speed and Fast action pacing from the composer dials.
-    await userEvent.click(screen.getByTestId('speed-dial'));
+    await userEvent.click(speedTrigger);
     await userEvent.click(screen.getByRole('option', { name: /^Fast\b/i }));
 
-    await userEvent.click(screen.getByTestId('pacing-dial'));
+    await userEvent.click(pacingTrigger);
     await userEvent.click(screen.getByRole('option', { name: /^Fast\b/i }));
 
     await userEvent.type(screen.getByRole('combobox', { name: 'Message the agent' }), 'Go quickly');
@@ -343,7 +418,7 @@ describe('Speed & pacing UI integration', () => {
         service_tier: 'fast',
         action_pacing: 'fast',
       }),
-    ));
+    ), { timeout: 5000 });
 
     // Returned non-default service_tier surfaces as a subtle badge on the assistant turn.
     act(() => {
@@ -351,7 +426,7 @@ describe('Speed & pacing UI integration', () => {
       harness.onMessage!({ type: 'turn_complete', session_id: 'c1', service_tier: 'priority' });
     });
 
-    const badge = await screen.findByTestId('service-tier-badge');
+    const badge = await screen.findByTestId('service-tier-badge', {}, { timeout: 5000 });
     expect(badge).toHaveTextContent('Priority');
   });
 });

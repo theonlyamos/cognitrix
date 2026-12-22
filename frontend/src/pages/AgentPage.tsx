@@ -248,7 +248,7 @@ export default function AgentPage() {
           reasoning_effort: reasoning,
           ...(isHarness(provider) ? { harness_mode: harnessMode } : {}),
           ...(hasFastMode(provider) ? { fast_mode: fastMode } : {}),
-          ...(supportsServiceTier(provider) ? { service_tier: serviceTier } : {}),
+          service_tier: supportsServiceTier(provider) ? serviceTier : '',
           ...(baseUrl ? { base_url: baseUrl } : {}),
           ...(maxTokens ? { max_tokens: Number(maxTokens) } : {}),
         },
@@ -410,14 +410,14 @@ export default function AgentPage() {
       <PlanNote provider={provider} />
       <HarnessNote provider={provider} mode={harnessMode} onModeChange={setHarnessMode} fast={fastMode} onFastChange={setFastMode} selectClass="h-11 w-full rounded border border-line bg-bg px-3 text-sm font-normal text-fg md:h-10" />
       {supportsServiceTier(provider) && (
-        <Field label="Speed tier">
-          <Select aria-label="Speed tier" value={serviceTier} onChange={(e) => setServiceTier(normalizeServiceTier(e.target.value))}>
-            <option value="">App default</option>
+        <Field label={tr('ui.agentPage.speedTier')}>
+          <Select aria-label={tr('ui.agentPage.speedTier')} value={serviceTier} onChange={(e) => setServiceTier(normalizeServiceTier(e.target.value))}>
+            <option value="">{tr('ui.agentPage.appDefault')}</option>
             {SERVICE_TIERS.map((tier) => <option key={tier.value} value={tier.value}>{tier.label}</option>)}
           </Select>
           <p className="mt-1.5 text-[12px] text-fg-dim">
             {SERVICE_TIERS.find((tier) => tier.value === serviceTier)?.detail
-              ?? 'Follows the app-wide Default model speed setting. Higher speed tiers can cost more.'}
+              ?? tr('ui.agentPage.followsTheAppWideDefault')}
           </p>
         </Field>
       )}
@@ -466,14 +466,14 @@ export default function AgentPage() {
       </Field>
 
       {!showModel && supportsServiceTier(provider) && (
-        <Field label="Speed tier">
-          <Select aria-label="Speed tier" value={serviceTier} onChange={(e) => setServiceTier(normalizeServiceTier(e.target.value))}>
-            <option value="">App default</option>
+        <Field label={tr('ui.agentPage.speedTier')}>
+          <Select aria-label={tr('ui.agentPage.speedTier')} value={serviceTier} onChange={(e) => setServiceTier(normalizeServiceTier(e.target.value))}>
+            <option value="">{tr('ui.agentPage.appDefault')}</option>
             {SERVICE_TIERS.map((tier) => <option key={tier.value} value={tier.value}>{tier.label}</option>)}
           </Select>
           <p className="mt-1.5 text-[12px] text-fg-dim">
             {SERVICE_TIERS.find((tier) => tier.value === serviceTier)?.detail
-              ?? 'Follows the app-wide Default model speed setting. Higher speed tiers can cost more.'}
+              ?? tr('ui.agentPage.followsTheAppWideDefault')}
           </p>
         </Field>
       )}

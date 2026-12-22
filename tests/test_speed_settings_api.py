@@ -216,7 +216,8 @@ def test_save_agent_normalizes_service_tier_and_keeps_fast_mode_compatible(api_c
     expected_persisted = 'fast' if 'service_tier' in providers_base.LLM.model_fields else ''
     assert fetched.json()['llm']['service_tier'] == expected_persisted
 
-    # Updating without mentioning service_tier preserves an existing agent's service_tier.
+    # Updating without mentioning service_tier preserves an existing agent's service_tier
+    # only when the provider did not change.
     if 'service_tier' in providers_base.LLM.model_fields:
         preserved = api_client.post('/agents', json=_agent_payload(
             id=body['id'],
@@ -225,6 +226,22 @@ def test_save_agent_normalizes_service_tier_and_keeps_fast_mode_compatible(api_c
         ))
         assert preserved.status_code == 200, preserved.text
         assert preserved.json()['llm']['service_tier'] == 'fast'
+
+        # Changing provider without mentioning service_tier must NOT carry over the old tier.
+        switched = api_client.post('/agents', json=_agent_payload(
+            id=body['id'],
+            name='Speed Helper Switched',
+            llm=_llm_payload(provider='ollama', model='llama3'),
+        ))
+        assert switched.status_code == 200, switched.text
+        assert switched.json()['llm']['service_tier'] == ''
+
+        # Restore openai for the remaining update assertions below.
+        restored = api_client.post('/agents', json=_agent_payload(
+            id=body['id'],
+            llm=_llm_payload(service_tier='fast'),
+        ))
+        assert restored.status_code == 200, restored.text
 
     updated = api_client.post('/agents', json=_agent_payload(
         id=body['id'],

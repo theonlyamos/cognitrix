@@ -141,22 +141,38 @@ def _call_driver(fn: Any, *args: Any, **kwargs: Any) -> Any:
 def _pre_state(driver: Any, window_id: int) -> tuple[list[Any] | None, Any]:
     """Snapshot the window's controls and focused control before an action so
     masked diffs can be recomputed safely without exposing saved sign-in values."""
+    wid = int(window_id)
+    snap = (getattr(driver, '_snapshots', None) or {}).get(wid)
+    if snap is None and callable(getattr(driver, 'elements', None)):
+        try:
+            state = driver.elements(wid)
+            if isinstance(state, dict):
+                return list(state.get('elements') or []), state.get('focused_element')
+        except Exception:
+            pass
     backend = getattr(driver, 'backend', None)
     focused = None
     if backend is not None and callable(getattr(backend, 'focused_element', None)):
         try:
-            focused = backend.focused_element(int(window_id))
+            focused = backend.focused_element(wid)
         except Exception:
             focused = None
-    snap = (getattr(driver, '_snapshots', None) or {}).get(int(window_id))
     if snap is not None:
         return list(snap.elements), focused
     if backend is not None and callable(getattr(backend, 'elements', None)):
         try:
-            return list(backend.elements(int(window_id))), focused
+            return list(backend.elements(wid)), focused
         except Exception:
             return None, focused
     return None, focused
+
+
+def _redact_text(text: str, secrets: list[str]) -> str:
+    if not text or not secrets:
+        return text
+    from cognitrix.credentials import redact
+
+    return redact(text, {s: 'saved sign-in' for s in secrets})
 
 
 def _match_masked_focused(raw_focused: Any, raw_elements: list[Any], masked_elements: list[Any]) -> Any:
@@ -285,9 +301,8 @@ def _action_outcome(
         return ToolOutcome.success(head)
 
     secrets = _saved_values()
-    if not sign_in and secrets and _secret_overlap(head, secrets):
-        from cognitrix.credentials import redact
-        head = redact(head, {s: 'saved sign-in' for s in secrets})
+    if not sign_in and secrets:
+        head = _redact_text(head, secrets)
     elements_after = getattr(result, 'elements_after', None)
     raw_diff = getattr(result, 'diff_text', '') or ''
     diff_text, hidden_after = _safe_diff_text(
@@ -520,9 +535,15 @@ def _snapshot_element(
     backend = getattr(driver, 'backend', None)
     if backend is not None and callable(getattr(backend, 'focused_element', None)):
         try:
-            return backend.focused_element(int(window_id))
+            focused = backend.focused_element(int(window_id))
+            if focused is not None:
+                return focused
         except Exception:
-            return None
+            pass
+    for el in elements:
+        state = getattr(el, 'state', None)
+        if isinstance(state, dict) and state.get('focused'):
+            return el
     return None
 
 
@@ -541,7 +562,7 @@ def _step_element(driver: Any, window_id: int, step: Any) -> Any:
         return None
     if step.x is not None and step.y is not None:
         return _snapshot_element(driver, window_id, point=(step.x, step.y))
-    if step.action in ('set_text', 'type'):
+    if step.action in ('set_text', 'type', 'press_key'):
         return _snapshot_element(driver, window_id)
     return None
 
@@ -595,6 +616,8 @@ def _safety_gate(
     point: tuple[int, int] | None = None,
     parent: Any = None,
     verified_sign_in: bool = False,
+    approved: bool = False,
+    escalate_check: Any = None,
 ) -> ToolOutcome | None:
     """Run local microsecond safety evaluation; only invoke gate_action on non-allow verdicts.
 
@@ -632,9 +655,11 @@ def _safety_gate(
 
     display_label = label or str(getattr(element, 'name', '') or '') or decision.reason
     timeout = max(30.0, float(decision.countdown_s) + 15.0)
+    effective_escalate = escalate_check if escalate_check is not None else (lambda _decision: bool(approved))
     result = run_on_calling_loop(
         safety.gate_action(
             decision,
+            escalate_check=effective_escalate,
             takeover_check=_takeover_check(driver),
             label=display_label,
             window_id=int(window_id),
@@ -652,7 +677,26 @@ def _safety_gate(
     if result.cancelled or result.taken_over or result.verdict == 'countdown':
         return ToolOutcome.failure('safety_cancelled', result.reason or 'Action cancelled.')
     if result.verdict == 'escalate' or result.escalated:
-        return ToolOutcome.failure('safety_escalated', result.reason or decision.reason)
+        if result.reason and 'fail-closed' in result.reason:
+            msg = result.reason
+        elif getattr(driver, 'sandbox', False):
+            if decision.category == 'credentials':
+                msg = (
+                    f'{decision.reason} Explicit human approval or takeover is required. '
+                    'Use saved sign-ins ({{secret:NAME...}} via list_credentials or ask_for_sign_in), '
+                    'or ask the person to take over with ask_to_take_over.'
+                )
+            else:
+                msg = (
+                    f'{decision.reason} Explicit human approval or takeover is required before proceeding. '
+                    'Ask the person to confirm in chat or take over with ask_to_take_over.'
+                )
+        else:
+            msg = (
+                f'{decision.reason} Explicit human approval is required before performing this action. '
+                'Ask the person to explicitly approve this call (or take over) before retrying.'
+            )
+        return ToolOutcome.failure('safety_escalated', msg)
     return ToolOutcome.failure('safety_blocked', result.reason or decision.reason)
 
 
@@ -876,7 +920,7 @@ async def show_screenshot(window_id: int, caption: str = '', computer: str = AGE
 
 @tool(category='system')
 def click_element(window_id: int, element: int, action: str = 'click', use_screen: bool = False, computer: str = AGENT,
-                  observe: bool = True, *, parent: Any | None = None):
+                  observe: bool = True, *, parent: Any | None = None, approved: bool = False):
     """Act on a control from your latest look_at_window of that window, in the background.
     action "click" presses buttons and links and opens list items; use "select" to only select an item,
     "toggle" for checkboxes, "expand" to open or close menus, dropdowns and tree nodes.
@@ -893,7 +937,9 @@ def click_element(window_id: int, element: int, action: str = 'click', use_scree
     """
     def go(driver):
         el = _snapshot_element(driver, window_id, index=element)
-        blocked = _safety_gate(driver, window_id, 'click_element', element=el, parent=parent)
+        blocked = _safety_gate(
+            driver, window_id, 'click_element', element=el, parent=parent, approved=approved
+        )
         if blocked is not None:
             return blocked
         before = _pre_state(driver, window_id) if observe else (None, None)
@@ -912,7 +958,7 @@ def click_element(window_id: int, element: int, action: str = 'click', use_scree
 
 @tool(category='system')
 def set_text(window_id: int, text: str, element: int | None = None, computer: str = AGENT,
-             observe: bool = True, *, parent: Any | None = None):
+             observe: bool = True, *, parent: Any | None = None, approved: bool = False):
     """Put text into a text field in the background, replacing what it holds. Prefer this over typing.
     When observe=true (default), returns the settled control diff, refreshes control numbers, and attaches a
     compact masked screenshot.
@@ -939,6 +985,7 @@ def set_text(window_id: int, text: str, element: int | None = None, computer: st
             element=el,
             parent=parent,
             verified_sign_in=is_sign_in,
+            approved=approved,
         )
         if blocked is not None:
             return blocked
@@ -960,7 +1007,7 @@ def set_text(window_id: int, text: str, element: int | None = None, computer: st
 @tool(category='system')
 def click_in_window(window_id: int, x: int, y: int, button: str = 'left', double: bool = False,
                     use_screen: bool = False, computer: str = AGENT, observe: bool = True, *,
-                    parent: Any | None = None):
+                    parent: Any | None = None, approved: bool = False):
     """Click a point in a window's latest look_at_window screenshot, in the background. Use click_element
     when the target is in the control list.
     Args:
@@ -979,7 +1026,8 @@ def click_in_window(window_id: int, x: int, y: int, button: str = 'left', double
         el = _snapshot_element(driver, window_id, point=(ix, iy))
         screen_pt = _screen_point(driver, window_id, ix, iy)
         blocked = _safety_gate(
-            driver, window_id, 'click_in_window', element=el, point=screen_pt, parent=parent
+            driver, window_id, 'click_in_window', element=el, point=screen_pt, parent=parent,
+            approved=approved,
         )
         if blocked is not None:
             return blocked
@@ -1002,7 +1050,7 @@ def click_in_window(window_id: int, x: int, y: int, button: str = 'left', double
 @tool(category='system')
 def type_in_window(window_id: int, text: str, x: int | None = None, y: int | None = None,
                    use_screen: bool = False, computer: str = AGENT, observe: bool = True, *,
-                   parent: Any | None = None):
+                   parent: Any | None = None, approved: bool = False):
     """Type text into a window in the background, at its focused field or after clicking (x, y) in its
     screenshot. Use set_text instead when the field is in the control list. Browsers and Electron apps need
     use_screen=true to type; end the text with a new line (or press_key_in_window "enter") to submit.
@@ -1040,6 +1088,7 @@ def type_in_window(window_id: int, text: str, x: int | None = None, y: int | Non
             point=screen_pt,
             parent=parent,
             verified_sign_in=is_sign_in,
+            approved=approved,
         )
         if blocked is not None:
             return blocked
@@ -1062,7 +1111,7 @@ def type_in_window(window_id: int, text: str, x: int | None = None, y: int | Non
 
 @tool(category='system')
 def press_key_in_window(window_id: int, keys: str, use_screen: bool = False, computer: str = AGENT,
-                        observe: bool = True, *, parent: Any | None = None):
+                        observe: bool = True, *, parent: Any | None = None, approved: bool = False):
     """Press a key or shortcut in a window in the background, e.g. "enter", "tab", "down", "ctrl+s", "ctrl+w".
     Prefer a shortcut over opening a menu (menus in modern apps take the screen). Browsers and Electron apps
     need use_screen=true for keys; clicking their controls works in the background.
@@ -1075,8 +1124,10 @@ def press_key_in_window(window_id: int, keys: str, use_screen: bool = False, com
         observe (bool, optional): Return settled control diff, refreshed snapshot, and compact screenshot (default true).
     """
     def go(driver):
+        el = _snapshot_element(driver, window_id)
         blocked = _safety_gate(
-            driver, window_id, 'press_key_in_window', text=keys, parent=parent
+            driver, window_id, 'press_key_in_window', text=keys, element=el, parent=parent,
+            approved=approved,
         )
         if blocked is not None:
             return blocked
@@ -1122,22 +1173,38 @@ def scroll_window(window_id: int, direction: str = 'down', amount: int = 3, elem
 
 @tool(category='system')
 def run_action_plan(window_id: int, steps: list[dict[str, Any]], pacing: str | None = None,
-                    computer: str = AGENT, *, parent: Any | None = None):
+                    computer: str = AGENT, *, parent: Any | None = None, approved: bool = False):
     """Run a short multi-step UI plan in one call with per-step accessibility checks, returning only on
     completion or the first mismatch/error, along with a step trace, final control diff, and masked screenshot.
     Supported step actions: click, set_text, type, press_key, scroll, wait_for (element/name/role/text/title).
     Each step may include an ``expect`` dict with assertions: exists, not_exists, value_contains, focused,
     title_contains. Saved sign-in placeholders ({{secret:...}}) are not allowed here; use set_text or
-    type_in_window one field per call for sign-ins.
+    type_in_window one field per call for sign-ins. Not supported in a linked browser or on a paired PC.
     Args:
         window_id (int): Window id from list_windows or open_app.
         steps (list[dict]): Ordered list of step dicts (bounded by pacing's max_batch_steps: deliberate=4,
             balanced=8, fast=12). Example: [{"action": "set_text", "element": 1, "text": "hello",
             "expect": {"value_contains": "hello"}}, {"action": "press_key", "keys": "enter"}].
         pacing (str, optional): Optional pacing override: 'deliberate', 'balanced', or 'fast'.
-        computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
+        computer (str, optional): 'agent' (default) or 'person' (not supported on 'browser' or paired PCs).
     """
+    from cognitrix.browser.act import browser_now, names_browser
     from cognitrix.computer import saved_sign_ins
+    from cognitrix.tools.utils import current_execution_context
+
+    ctx = current_execution_context()
+    if names_browser(computer) or (browser_now(ctx) and which_computer(computer) != PERSON):
+        return ToolOutcome.failure(
+            'unsupported',
+            'run_action_plan is not supported in a linked browser. Use the individual window tools '
+            '(look_at_window, click_element, set_text, type_in_window, press_key_in_window, scroll_window) instead.',
+        )
+    if getattr(ctx, 'device', None):
+        return ToolOutcome.failure(
+            'unsupported',
+            'run_action_plan is not supported on a paired PC. Use the individual window tools '
+            '(look_at_window, click_element, set_text, type_in_window, press_key_in_window, scroll_window) instead.',
+        )
 
     def go(driver):
         if not isinstance(steps, list) or not steps:
@@ -1153,14 +1220,15 @@ def run_action_plan(window_id: int, steps: list[dict[str, Any]], pacing: str | N
                     'Saved sign-in placeholders ({{secret:...}}) cannot be used in run_action_plan. '
                     'Use set_text or type_in_window one field per call instead.',
                 )
-            step_copy = dict(raw)
-            if coords_normalized.get() and step_copy.get('x') is not None and step_copy.get('y') is not None:
-                ix, iy = _image_point(driver, window_id, step_copy['x'], step_copy['y'])
-                step_copy['x'], step_copy['y'] = ix, iy
-            prepared.append(step_copy)
+            prepared.append(dict(raw))
 
+        secrets = _saved_values()
         before_elements, focused_before = _pre_state(driver, window_id)
         safety_failure: list[ToolOutcome | None] = [None]
+
+        def mask_plan_elements(elements: list[Any]) -> list[Any]:
+            hidden = _hidden_controls(driver, window_id, elements, secrets)
+            return _mask_elements(elements, hidden, secrets)
 
         def step_safety(step, _step_index, win):
             if step.action == 'wait_for':
@@ -1183,21 +1251,28 @@ def run_action_plan(window_id: int, steps: list[dict[str, Any]], pacing: str | N
                 win=win,
                 point=screen_pt,
                 parent=parent,
+                approved=approved,
             )
             if blocked is not None:
                 safety_failure[0] = blocked
                 return blocked.text
             return None
 
+        resolve_pt = (
+            (lambda x, y: _image_point(driver, window_id, x, y))
+            if coords_normalized.get()
+            else None
+        )
         plan = execute_action_plan(
             driver,
             window_id,
             prepared,
             pacing=pacing,
             safety_check=step_safety,
+            mask_elements=mask_plan_elements,
+            resolve_point=resolve_pt,
             viewer=_viewer(parent),
         )
-        secrets = _saved_values()
         diff_text, hidden_after = _safe_diff_text(
             driver,
             window_id,
@@ -1243,7 +1318,7 @@ def run_action_plan(window_id: int, steps: list[dict[str, Any]], pacing: str | N
                         lines.append('Screenshot attached.')
                 else:
                     lines.append('(This chat cannot show images; use the control diff.)')
-        text = '\n'.join(lines)
+        text = _redact_text('\n'.join(lines), secrets)
         if plan.ok:
             return ToolOutcome.success(text)
         if safety_failure[0] is not None:

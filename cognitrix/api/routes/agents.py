@@ -780,7 +780,11 @@ async def save_agent(request: Request, agent: Any = None,
             llm_data['fast_mode'] = llm_data['fast_mode'] is True
         if 'service_tier' in llm_data:
             llm_data['service_tier'] = normalize_service_tier(llm_data['service_tier'])
-        elif existing is not None and existing.llm is not None:
+        elif (
+            existing is not None
+            and existing.llm is not None
+            and (existing.llm.provider or '').strip().lower() == llm_data['provider'].strip().lower()
+        ):
             existing_tier = normalize_service_tier(getattr(existing.llm, 'service_tier', ''))
             if existing_tier:
                 llm_data['service_tier'] = existing_tier

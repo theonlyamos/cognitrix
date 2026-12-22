@@ -177,6 +177,7 @@ class _PrepEntry:
     kind: str
     partial_text: str
     task: asyncio.Task[tuple[bool, Any]]
+    launched_query: str = ''
 
 
 class VoiceDesktopSpeculator:
@@ -246,21 +247,27 @@ class VoiceDesktopSpeculator:
             from cognitrix.memory.speculative import readonly_knowledge_search
 
             col_ids: list[str] = []
+            scoped = False
+            knowledge_owner = self.user_key
             if self.agent_id:
                 try:
                     from cognitrix.agents import access as agent_access
 
                     agent = await agent_access.find_visible_agent(self.user_key, agent_id=self.agent_id)
-                    raw_cols = getattr(agent, 'knowledge_collections', None) or []
-                    col_ids = [str(c) for c in raw_cols if c]
+                    if agent is not None:
+                        knowledge_owner = str(getattr(agent, 'owner_id', None) or self.user_key)
+                        raw_cols = getattr(agent, 'knowledge', None)
+                        if raw_cols is not None:
+                            scoped = True
+                            col_ids = [str(c) for c in raw_cols if c]
                 except Exception:
                     col_ids = []
-            if not col_ids:
+            if not scoped:
                 cols = await knowledge.collections(self.user_key)
                 col_ids = [str(c.id) for c in cols if getattr(c, 'id', None)]
             if not col_ids:
                 return []
-            return await readonly_knowledge_search(self.user_key, col_ids, query, limit=5)
+            return await readonly_knowledge_search(knowledge_owner, col_ids, query, limit=5)
         except Exception:
             logger.debug('Voice desktop speculative knowledge lookup failed', exc_info=True)
             return []
@@ -276,7 +283,8 @@ class VoiceDesktopSpeculator:
 
     async def _run_loader(self, kind: str, loader: Callable[..., Any], query: str) -> tuple[bool, Any]:
         try:
-            value = await asyncio.wait_for(_invoke_loader(loader, query), timeout=_LOADER_HARD_TIMEOUT_S)
+            async with asyncio.timeout(_LOADER_HARD_TIMEOUT_S):
+                value = await _invoke_loader(loader, query)
             return True, value
         except asyncio.CancelledError:
             raise
@@ -315,11 +323,13 @@ class VoiceDesktopSpeculator:
         if not kinds:
             return []
 
-        # Keep existing entries' partial text aligned while the same kind remains relevant.
+        # Keep query-independent window entries aligned while windows remain relevant;
+        # never overwrite query-dependent memory/knowledge launched queries on later partials.
         for kind in kinds:
-            existing = self._entries.get(kind)
-            if existing is not None:
-                existing.partial_text = cleaned
+            if kind == PREP_WINDOWS:
+                existing = self._entries.get(kind)
+                if existing is not None:
+                    existing.partial_text = cleaned
 
         now = self._clock()
         if (
@@ -350,7 +360,12 @@ class VoiceDesktopSpeculator:
                 name=f'voice-desktop-spec:{kind}',
             )
             task.add_done_callback(_consume_task_exception)
-            self._entries[kind] = _PrepEntry(kind=kind, partial_text=cleaned, task=task)
+            self._entries[kind] = _PrepEntry(
+                kind=kind,
+                partial_text=cleaned,
+                task=task,
+                launched_query=cleaned if kind in (PREP_MEMORY, PREP_KNOWLEDGE) else '',
+            )
             self._launched += 1
             launched.append(kind)
 
@@ -389,7 +404,8 @@ class VoiceDesktopSpeculator:
         matched: dict[str, _PrepEntry] = {}
         unmatched: list[asyncio.Task[Any]] = []
         for kind, entry in entries.items():
-            if jaccard_overlap(entry.partial_text, final) >= self.min_overlap:
+            validation_query = entry.launched_query or entry.partial_text
+            if jaccard_overlap(validation_query, final) >= self.min_overlap:
                 matched[kind] = entry
             else:
                 if not entry.task.done():

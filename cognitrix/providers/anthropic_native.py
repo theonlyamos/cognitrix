@@ -362,7 +362,16 @@ async def _create(client: Any, params: dict[str, Any]):
                 async with client.messages.stream(**params) as events:
                     return await events.get_final_message()
         except anthropic.BadRequestError as e:
-            if not stripped_service_tier and 'service_tier' in params and not backup.is_billing_or_quota_error(e):
+            if (
+                not stripped_service_tier
+                and 'service_tier' in params
+                and not backup.is_billing_or_quota_error(e)
+                and (
+                    base._error_mentions(e, 'service_tier')
+                    or base._error_mentions(e, 'priority tier')
+                    or base._error_mentions(e, 'standard_only')
+                )
+            ):
                 stripped_service_tier = True
                 logger.warning(
                     'Anthropic rejected request with service_tier=%r; retrying cleanly without it: %s',

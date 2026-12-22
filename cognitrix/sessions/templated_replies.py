@@ -61,12 +61,13 @@ _ABBREV_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Multi-step, analytical, or extra-question indicators anywhere in unquoted user_text.
+# Multi-step, analytical, open-ended/broad-scope, or extra-question indicators anywhere in unquoted user_text.
 _COMPLEX_INTENT_RE = re.compile(
     r'\b(?:'
-    r'and\s+then|then|after\s+that|afterwards?|followed\s+by|'
+    r'and\s+then|then|after\s+that|afterwards?|after|followed\s+by|'
     r'once\s+(?:done|finished|that\'?s\s+done)|when\s+(?:done|finished|that\'?s\s+done)|'
-    r'before\s+(?:you|that)|also|plus|in\s+addition|as\s+well\s+as|finally|'
+    r'before\s+(?:you|that)|before|also|plus|in\s+addition|as\s+well\s+as|finally|'
+    r'throughout|everywhere|all\s+files|across|entire|whole|project|codebase|repo|repository|remaining|'
     r'explain|why|'
     r'should\s+i|what\s+do\s+you\s+think|do\s+you\s+think|'
     r'tell\s+me\s+(?:why|how|whether|if|about|which)|'
@@ -79,12 +80,16 @@ _COMPLEX_INTENT_RE = re.compile(
     r'and\s+(?:explain|tell|show|check|verify|test|run|send|email|search|find|'
     r'compare|review|analy[sz]e|summari[sz]e|debug|diagnos(?:e|is)|investigate|'
     r'recommend|suggest|advise|prioriti[sz]e|audit|open|read|list|'
-    r'delete|update|create|write|edit|notify|remind|ask|report|give|'
+    r'delete|remove|add|update|create|write|edit|notify|remind|ask|report|give|'
     r'help|fix|deploy|build|commit|push|let\s+me\s+know|'
+    r'draft|restart|book|schedule|cancel|call|translate|format|post|share|publish|copy|move|install|'
     r'what|why|how|when|where|who|which|if|whether|can\s+you|could\s+you|please)'
     r')\b',
     re.IGNORECASE,
 )
+
+# Team/agent @mention handles (ignores email addresses like alice@example.com).
+_MENTION_RE = re.compile(r'(?<!\w)@[A-Za-z0-9_][\w-]*')
 
 # Analytical verbs when used as the primary requested action (not e.g. "set DEBUG = False"
 # or "Create a task to review Q4 budget").
@@ -189,6 +194,8 @@ def is_simple_single_intent(user_text: str) -> bool:
     unquoted = _QUOTED_RE.sub(' ', text)
     cleaned = _ABBREV_RE.sub(' ', unquoted)
 
+    if _MENTION_RE.search(cleaned):
+        return False
     if _COMPLEX_INTENT_RE.search(cleaned):
         return False
     if _ANALYTICAL_LEAD_RE.search(cleaned):
@@ -222,6 +229,9 @@ def _is_call_allowlisted(tool_call: dict[str, Any]) -> tuple[str | None, dict[st
     if canonical == 'memory':
         action = _normalize_subaction(args.get('action'))
         if action not in _MEMORY_ALLOWED_ACTIONS:
+            return None, {}
+    elif canonical == 'app_status':
+        if str(args.get('app_id') or '').strip():
             return None, {}
     elif canonical == 'manage_inbox':
         action = _normalize_subaction(args.get('action'))
@@ -359,6 +369,54 @@ def _first_entity_id(outcome: dict[str, Any] | None, entity_type: str) -> str:
     return ''
 
 
+def _user_names_file(user_text: str, file_path: Any) -> bool:
+    """Return True when ``user_text`` explicitly names ``file_path`` (or a trailing path/basename suffix)."""
+    raw = str(file_path or '').strip()
+    if not raw or not isinstance(user_text, str) or not user_text.strip():
+        return False
+    norm = raw.replace('\\', '/')
+    stripped = re.sub(r'^(?:\./)+', '', norm)
+    parts = [p for p in stripped.split('/') if p]
+    if not parts:
+        return False
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for cand in (raw, norm, stripped, *('/'.join(parts[i:]) for i in range(len(parts)))):
+        if cand and cand not in seen:
+            seen.add(cand)
+            candidates.append(cand)
+    # Check longest path forms first so suffix matching stays exact.
+    candidates.sort(key=len, reverse=True)
+    for cand in candidates:
+        pattern = rf'(?<![A-Za-z0-9_./\\-]){re.escape(cand)}(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])'
+        if re.search(pattern, user_text, re.IGNORECASE):
+            return True
+    return False
+
+
+def _split_sandbox_path(raw_path: str) -> tuple[str, str]:
+    """Separate an optional trailing `` (sandbox)`` marker so it renders outside backticks."""
+    path = raw_path.strip()
+    if path.endswith(' (sandbox)'):
+        return path[:-len(' (sandbox)')].rstrip(), ' (sandbox)'
+    return path, ''
+
+
+def _append_benign_warnings(rendered: str, outcome: dict[str, Any] | None) -> str:
+    """Append any benign ``outcome['warnings']`` notes not already present in ``rendered``."""
+    if not isinstance(outcome, dict):
+        return rendered
+    warnings = [
+        str(w or '').strip()
+        for w in (outcome.get('warnings') or ())
+        if str(w or '').strip()
+    ]
+    extra = [w for w in warnings if w not in rendered]
+    if not extra:
+        return rendered
+    return rendered + '\n' + '\n'.join(extra)
+
+
 def _format_single_confirmation(
     canonical: str,
     args: dict[str, Any],
@@ -370,6 +428,9 @@ def _format_single_confirmation(
     lines = [line.strip() for line in clean_text.splitlines() if line.strip()]
     first_line = lines[0] if lines else clean_text
 
+    def _finish(rendered: str) -> str:
+        return _append_benign_warnings(rendered, outcome)
+
     if canonical == 'create_task':
         task_id = _first_entity_id(outcome, 'task')
         m = re.fullmatch(r"Task '(.+)' created\.", first_line)
@@ -377,27 +438,27 @@ def _format_single_confirmation(
             id_part = f' (`{task_id}`)' if task_id else ''
             extra = lines[1:]
             head = f'Created task **{m.group(1)}**{id_part}.'
-            return head if not extra else head + '\n' + '\n'.join(f'- {line}' for line in extra)
-        return clean_text
+            return _finish(head if not extra else head + '\n' + '\n'.join(f'- {line}' for line in extra))
+        return _finish(clean_text)
 
     if canonical == 'update_task':
         task_id = _first_entity_id(outcome, 'task')
         m = re.fullmatch(r"Task '(.+)' updated\.", first_line)
         if m:
             id_part = f' (`{task_id}`)' if task_id else ''
-            return f'Updated task **{m.group(1)}**{id_part}.'
-        return clean_text
+            return _finish(f'Updated task **{m.group(1)}**{id_part}.')
+        return _finish(clean_text)
 
     if canonical == 'delete_task':
         task_id = _first_entity_id(outcome, 'task')
         m = re.fullmatch(r"Task '(.+)' deleted\.", first_line)
         if m:
             id_part = f' (`{task_id}`)' if task_id else ''
-            return f'Deleted task **{m.group(1)}**{id_part}.'
-        return clean_text
+            return _finish(f'Deleted task **{m.group(1)}**{id_part}.')
+        return _finish(clean_text)
 
     if canonical == 'cancel_task_run':
-        return clean_text
+        return _finish(clean_text)
 
     if canonical == 'follow_up_later':
         cleaned = re.sub(
@@ -406,22 +467,22 @@ def _format_single_confirmation(
             clean_text,
             flags=re.IGNORECASE,
         ).strip()
-        return cleaned or clean_text
+        return _finish(cleaned or clean_text)
 
     if canonical == 'memory':
         m_saved = re.fullmatch(r'Memory saved \(id ([^,]+),\s*([^)]+)\):\s*(.+)', first_line)
         if m_saved:
-            return f'Saved to memory (`{m_saved.group(1)}`, {m_saved.group(2)}): {m_saved.group(3)}'
+            return _finish(f'Saved to memory (`{m_saved.group(1)}`, {m_saved.group(2)}): {m_saved.group(3)}')
         m_updated = re.fullmatch(r'Memory updated \(id ([^,]+),\s*([^)]+)\):\s*(.+)', first_line)
         if m_updated:
-            return f'Updated memory (`{m_updated.group(1)}`, {m_updated.group(2)}): {m_updated.group(3)}'
+            return _finish(f'Updated memory (`{m_updated.group(1)}`, {m_updated.group(2)}): {m_updated.group(3)}')
         m_already = re.match(r'Already remembered \(id ([^)]+)\):\s*(.+?)(?:\.\s*Use action "update".*)?$', first_line)
         if m_already:
-            return f'Already in memory (`{m_already.group(1)}`): {m_already.group(2).rstrip(".")}'
+            return _finish(f'Already in memory (`{m_already.group(1)}`): {m_already.group(2).rstrip(".")}')
         m_forgot = re.fullmatch(r'Memory forgotten \(id ([^)]+)\):\s*(.+)', first_line)
         if m_forgot:
-            return f'Forgotten from memory (`{m_forgot.group(1)}`): {m_forgot.group(2)}'
-        return clean_text
+            return _finish(f'Forgotten from memory (`{m_forgot.group(1)}`): {m_forgot.group(2)}')
+        return _finish(clean_text)
 
     if canonical == 'write_file':
         m_written = re.match(
@@ -431,46 +492,49 @@ def _format_single_confirmation(
         )
         if m_written:
             verb = 'Appended to' if m_written.group(1).lower().startswith('append') else 'Saved'
-            path = m_written.group(2).strip()
+            path, sandbox_suffix = _split_sandbox_path(m_written.group(2))
             size = (m_written.group(3) or '').strip()
-            return f'{verb} `{path}` ({size}).' if size else f'{verb} `{path}`.'
-        return clean_text
+            rendered = f'{verb} `{path}`{sandbox_suffix} ({size}).' if size else f'{verb} `{path}`{sandbox_suffix}.'
+            return _finish(rendered)
+        return _finish(clean_text)
 
     if canonical == 'edit_file':
         m_rep = re.fullmatch(r'Replaced (\d+) occurrence\(s\) in:\s*(.+)', first_line)
         if m_rep:
             count = int(m_rep.group(1))
             noun = 'occurrence' if count == 1 else 'occurrences'
-            return f'Updated `{m_rep.group(2).strip()}` (replaced {count} {noun}).'
+            path, sandbox_suffix = _split_sandbox_path(m_rep.group(2))
+            return _finish(f'Updated `{path}`{sandbox_suffix} (replaced {count} {noun}).')
         m_created = re.fullmatch(r'Created file with content:\s*(.+)', first_line)
         if m_created:
-            return f'Created `{m_created.group(1).strip()}`.'
-        return clean_text
+            path, sandbox_suffix = _split_sandbox_path(m_created.group(1))
+            return _finish(f'Created `{path}`{sandbox_suffix}.')
+        return _finish(clean_text)
 
     if canonical == 'set_theme':
         # Strip internal JSON undo payload (" Previous: {...}") meant for ThemeNotice.
         cleaned = re.sub(r'\s*Previous:\s*\{[\s\S]*$', '', clean_text).strip()
         m_theme = re.fullmatch(r'Theme changed:\s*(.+?)\s*\((.+)\)\.?$', cleaned)
         if m_theme:
-            return f'Updated theme to **{m_theme.group(1)}** ({m_theme.group(2)}).'
-        return cleaned or clean_text
+            return _finish(f'Updated theme to **{m_theme.group(1)}** ({m_theme.group(2)}).')
+        return _finish(cleaned or clean_text)
 
     if canonical == 'notify_me':
         title = str(args.get('title') or '').strip()
         msg = str(args.get('message') or '').strip()
         if title and msg:
-            return f'Notification sent: **{title}** — {msg}'
+            return _finish(f'Notification sent: **{title}** — {msg}')
         if title:
-            return f'Notification sent: **{title}**.'
-        return clean_text
+            return _finish(f'Notification sent: **{title}**.')
+        return _finish(clean_text)
 
     if canonical == 'manage_inbox':
-        return clean_text
+        return _finish(clean_text)
 
     if canonical in ('list_tasks', 'get_task', 'app_status'):
-        return clean_text
+        return _finish(clean_text)
 
-    return clean_text
+    return _finish(clean_text)
 
 
 def maybe_template_reply(
@@ -502,6 +566,10 @@ def maybe_template_reply(
         canonical, args = _is_call_allowlisted(call)
         if canonical is None:
             return None
+        if canonical in ('edit_file', 'write_file'):
+            target_path = args.get('file_path') or args.get('path')
+            if len(tool_calls) != 1 or not _user_names_file(user_text, target_path):
+                return None
         ok, text, outcome = _extract_result_parts(res)
         if not ok or not _output_is_clean(canonical, args, text, outcome):
             return None

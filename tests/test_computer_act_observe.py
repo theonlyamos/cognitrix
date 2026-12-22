@@ -268,9 +268,10 @@ def test_current_pacing_precedence(monkeypatch):
 
 def test_computer_modules_are_sandbox_safe():
     root = pathlib.Path(__file__).resolve().parents[1] / 'cognitrix' / 'computer'
-    for name in ('pacing.py', 'diff.py', 'batch.py'):
+    for name in ('pacing.py', 'safety.py', 'diff.py', 'batch.py'):
         src = (root / name).read_text(encoding='utf-8')
         assert 'os.getenv' not in src, name
+        assert 'os.environ' not in src, name
         assert 'cognitrix.app_settings' not in src, name
 
 
@@ -585,3 +586,162 @@ async def test_observed_actions_strictly_mask_saved_sign_ins_in_diff_and_screens
         assert img2.getpixel((250, 450)) == (255, 255, 255)
     finally:
         misc.end_image_collection(token)
+
+
+# ── Audit Regressions: H6 (RemoteDriver geometry), M10 (observe errors), L7 (diff O(N)) ──
+
+
+def test_remote_driver_sync_observed_snapshot_geometry_and_pacing_setting(monkeypatch):
+    from cognitrix import app_settings
+    from cognitrix.computer.sandbox import result_from_dict, result_to_dict
+    from cognitrix.computer.sandbox.client import RemoteDriver
+    from cognitrix.computer.sandbox.worker import Worker
+
+    # 1. Wire round-trip preserves authoritative snapshot geometry fields.
+    wire = result_to_dict(
+        ActionResult(
+            CONFIRMED,
+            'ok',
+            snapshot_id='s42',
+            elements_after=[Element('Button', 'Go')],
+            snapshot_origin=(120, 80),
+            snapshot_size=(1600, 900),
+            snapshot_scale=2.5,
+        )
+    )
+    decoded = result_from_dict(wire)
+    assert decoded.snapshot_origin == (120, 80)
+    assert decoded.snapshot_size == (1600, 900)
+    assert decoded.snapshot_scale == pytest.approx(2.5)
+
+    # 2. RemoteDriver forwards engine COGNITRIX_ACTION_PACING and adopts moved/resized geometry,
+    # even when no prior look() ran (old is None).
+    backend = ObserveFakeBackend()
+    sandboxed = Driver(backend, sandbox=True)
+    sandboxed.settle_s = 0
+    worker = Worker(sandboxed)
+    seen_calls: list[tuple[str, dict]] = []
+
+    class Box:
+        def request(self, method, path, body=None, timeout=None):
+            seen_calls.append((body['method'], dict(body.get('args') or {})))
+            return worker.call(body['method'], body.get('args') or {}, body.get('actor'))
+
+        def desktop(self, name):
+            return {'name': name}
+
+    remote = RemoteDriver(Box(), 'agent-geom')
+    app_settings.override('COGNITRIX_ACTION_PACING', 'fast')
+    try:
+        assert RemoteDriver._pacing_name(None) == 'fast'
+        # No prior look() on window 2 -> old is None; observed press_key must populate _snapshots[2].
+        backend.windows[2].rect = (100, 50, 1380, 850)  # 1280x800 at (100, 50)
+        res_first = remote.press_key(2, 'ctrl+s', viewer='v1', observe=True)
+        assert seen_calls[-1][1]['pacing'] == 'fast'
+        assert res_first.snapshot_origin == (100, 50)
+        assert res_first.snapshot_size == (1280, 800)
+        assert res_first.snapshot_scale == pytest.approx(2.0)  # 1280 / FAST.observe_max_dim(640)
+        assert 2 in remote._snapshots
+        snap = remote._snapshots[2]
+        assert snap.origin == (100, 50) and snap.size == (1280, 800) and snap.scale == pytest.approx(2.0)
+
+        # Window moves and resizes during next observed action -> client snapshot tracks worker exactly.
+        def move_and_resize():
+            backend.windows[2].rect = (250, 120, 1050, 720)  # 800x600 at (250, 120)
+
+        backend.effects[(2, 'Save')] = move_and_resize
+        res_second = remote.act_on_element(2, 1, viewer='v1', observe=True)
+        worker_snap = sandboxed._snapshots[2]
+        client_snap = remote._snapshots[2]
+        assert res_second.snapshot_origin == (250, 120)
+        assert client_snap.origin == worker_snap.origin == (250, 120)
+        assert client_snap.size == worker_snap.size == (800, 600)
+        assert client_snap.scale == pytest.approx(worker_snap.scale)
+    finally:
+        app_settings.override('COGNITRIX_ACTION_PACING', None)
+
+    # 3. Older worker omitting geometry fields still populates snapshot when old is None via backend.window().
+    class OldWorkerBox:
+        def request(self, method, path, body=None, timeout=None):
+            m = body['method']
+            if m == 'window':
+                return {'ok': True, 'result': {'id': 9, 'title': 'Old', 'app': 'old', 'pid': 1,
+                                               'rect': [10, 20, 810, 620]}}
+            return {
+                'ok': True,
+                'result': {
+                    'status': CONFIRMED,
+                    'message': 'ok',
+                    'focus_changed': False,
+                    'snapshot_id': 's99',
+                    'elements_after': [{'role': 'Button', 'name': 'OK', 'rect': [20, 30, 80, 60]}],
+                },
+            }
+
+    old_remote = RemoteDriver(OldWorkerBox(), 'agent-old')
+    old_remote.press_key(9, 'enter', viewer='v1', observe=True, pacing='balanced')
+    assert 9 in old_remote._snapshots
+    assert old_remote._snapshots[9].origin == (10, 20)
+    assert old_remote._snapshots[9].size == (800, 600)
+
+
+def test_driver_observe_exceptions_return_already_succeeded_result(monkeypatch):
+    backend = ObserveFakeBackend()
+    driver = Driver(backend)
+    driver.settle_s = 0
+    driver.look(2)
+
+    # 1. Post-action backend.elements() raises COM/AT-SPI error -> action still succeeds cleanly.
+    orig_elements = backend.elements
+    calls = {'n': 0}
+
+    def flaky_elements(wid):
+        calls['n'] += 1
+        raise RuntimeError('AT-SPI peer vanished')
+
+    monkeypatch.setattr(backend, 'elements', flaky_elements)
+    res = driver.set_text(2, 'persisted', 0, observe=True)
+    assert res.status == CONFIRMED
+    assert backend.trees[2][0].value == 'persisted'
+    assert calls['n'] >= 1
+
+    # 2. Pre-action backend.elements() raises when no snapshot cached -> action still executes.
+    driver._snapshots.pop(2, None)
+    res2 = driver.press_key(2, 'enter', observe=True)
+    assert res2.status in (CONFIRMED, UNVERIFIED)
+
+    # 3. Post-action backend.window() raises inside _observe_window -> returns original result.
+    monkeypatch.setattr(backend, 'elements', orig_elements)
+    driver.look(2)
+    orig_window = backend.window
+    window_calls = {'n': 0}
+
+    def flaky_window(wid):
+        window_calls['n'] += 1
+        if window_calls['n'] >= 2:
+            raise OSError('X11 BadWindow')
+        return orig_window(wid)
+
+    monkeypatch.setattr(backend, 'window', flaky_window)
+    res3 = driver.set_text(2, 'still-ok', 0, observe=True)
+    assert res3.status == CONFIRMED
+    assert backend.trees[2][0].value == 'still-ok'
+
+
+def test_diff_pair_bucket_scales_linearly_on_dense_duplicate_controls():
+    before = [
+        Element('Text', '', value=f'row-{i % 5}', rect=(0, i * 20, 200, (i + 1) * 20))
+        for i in range(300)
+    ]
+    after = [
+        Element('Text', '', value=f'row-{i % 5}', rect=(0, i * 20, 200, (i + 1) * 20))
+        for i in range(300)
+    ]
+    after[150] = Element('Text', '', value='row-edited', rect=(0, 150 * 20, 200, 151 * 20))
+
+    t0 = time.perf_counter()
+    diff = diff_elements(before, after)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert not diff.added and not diff.removed
+    assert len(diff.changed) == 1 and diff.changed[0].index == 150
+    assert elapsed_ms < 250.0

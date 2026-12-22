@@ -1020,3 +1020,523 @@ async def test_fast_hands_custom_safety_check_and_max_steps_exhaustion():
     assert res_max.steps_taken == 2
     assert 'Reached max_steps limit (2)' in (res_max.escalation_reason or '')
 
+
+# ── Audit fix regressions (B1, H2, H3/Codex P1 #2, H13, M14, L8) ────────
+
+
+def test_vision_loop_modules_do_not_eagerly_import_pil():
+    import subprocess
+    import sys
+
+    code = (
+        'import json, sys\n'
+        'import cognitrix.computer.vision_loop\n'
+        'import cognitrix.tools.vision_loop\n'
+        "print(json.dumps([m for m in ('PIL', 'PIL.Image', 'PIL.ImageDraw') if m in sys.modules]))\n"
+    )
+    out = subprocess.run([sys.executable, '-W', 'ignore', '-c', code], capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr[-1000:]
+    assert json.loads(out.stdout.strip().splitlines()[-1]) == []
+
+
+async def test_h2_disallows_use_screen_on_live_desktop_and_rejects_browser_or_paired_pc(monkeypatch):
+    # 1. Single action use_screen=True on live desktop (sandbox=False) escalates without acting.
+    driver, backend = _make_driver(sandbox=False)
+    res_single = await FastHandsRunner().run(
+        driver,
+        1,
+        'Click Go with screen',
+        vision_caller=lambda obs: {'action': 'click', 'element': 1, 'use_screen': True},
+    )
+    assert res_single.status == 'escalated'
+    assert 'use_screen' in (res_single.escalation_reason or '')
+    assert backend.actions_executed == []
+
+    # 2. Batch with any step use_screen=True on live desktop escalates before step 0!
+    driver2, backend2 = _make_driver(sandbox=False)
+    res_batch = await FastHandsRunner().run(
+        driver2,
+        1,
+        'Fill search and press enter on screen',
+        vision_caller=lambda obs: {
+            'action': 'batch',
+            'steps': [
+                {'action': 'set_text', 'element': 0, 'text': 'hello'},
+                {'action': 'press_key', 'keys': 'enter', 'use_screen': True},
+            ],
+        },
+    )
+    assert res_batch.status == 'escalated'
+    assert 'use_screen' in (res_batch.escalation_reason or '')
+    assert backend2.actions_executed == []
+
+    # 3. Sandbox desktop (sandbox=True) permits use_screen=True.
+    driver3, backend3 = _make_driver(sandbox=True)
+    replies = iter([
+        {'action': 'press_key', 'keys': 'enter', 'use_screen': True},
+        {'action': 'done', 'summary': 'Pressed enter in sandbox'},
+    ])
+    res_sb = await FastHandsRunner().run(driver3, 1, 'Press enter', vision_caller=lambda obs: next(replies))
+    assert res_sb.status == 'done'
+
+    # 4. do_in_window fails clearly for linked browser or paired PC turns.
+    called_driver = []
+    monkeypatch.setattr(computer_tools, '_driver', lambda actor, computer='agent': called_driver.append(computer) or driver)
+    monkeypatch.setattr(computer_tools, '_saved_values', lambda: [])
+
+    res_browser_arg = await do_in_window.run(window_id='1', goal='Click Go', computer='browser')
+    assert res_browser_arg.outcome is not None and res_browser_arg.outcome.error.code == 'unsupported'
+    assert 'browser' in res_browser_arg.content.lower()
+
+    set_execution_context(ToolExecutionContext(user_id='u1', browser='ext-browser-1'))
+    try:
+        res_browser_ctx = await do_in_window.run(window_id='1', goal='Click Go', computer='person')
+    finally:
+        set_execution_context(ToolExecutionContext())
+    assert res_browser_ctx.outcome is not None and res_browser_ctx.outcome.error.code == 'unsupported'
+
+    set_execution_context(ToolExecutionContext(user_id='u1', device='dev:paired-pc'))
+    try:
+        res_paired_ctx = await do_in_window.run(window_id='1', goal='Click Go')
+    finally:
+        set_execution_context(ToolExecutionContext())
+    assert res_paired_ctx.outcome is not None and res_paired_ctx.outcome.error.code == 'unsupported'
+    assert 'paired pc' in res_paired_ctx.content.lower()
+    assert called_driver == []
+
+
+async def test_h3_focused_element_safety_and_mid_batch_countdown_stop_and_custom_safety(monkeypatch):
+    from cognitrix.computer.vision_loop import _resolve_target_element
+
+    # 1. Focused password field blocks raw typing / set_text with element=None (both via backend.focused_element and elements state).
+    driver, backend = _make_driver()
+    backend.focused[7] = 'Password'
+    res_pw_type = await FastHandsRunner().run(
+        driver,
+        7,
+        'Type password',
+        vision_caller=lambda obs: {'action': 'type', 'text': 'super-secret-raw'},
+    )
+    assert res_pw_type.status == 'blocked'
+    assert backend.actions_executed == []
+
+    # Fallback to focused item in elements when backend.focused_element is absent (RemoteDriver-style).
+    els_with_focus = [
+        Element('entry', 'Search', rect=(0, 0, 100, 30)),
+        Element('password text', 'Password', state={'focused': True}, rect=(0, 40, 100, 70)),
+    ]
+    idx, el = _resolve_target_element(VisionAction(action='set_text', text='raw'), els_with_focus, None)
+    assert idx == 1 and el is els_with_focus[1]
+
+    # Focused payment button escalates press_key('enter')!
+    driver_pay, backend_pay = _make_driver()
+    backend_pay.focused[1] = 'Pay $49.00'
+    res_pay_key = await FastHandsRunner().run(
+        driver_pay,
+        1,
+        'Confirm payment',
+        vision_caller=lambda obs: {'action': 'press_key', 'keys': 'enter'},
+    )
+    assert res_pay_key.status == 'escalated'
+    assert backend_pay.actions_executed == []
+
+    # 2. Codex P1 #2: Mid-batch countdown revealed AFTER step 0 halts cleanly before step 1 and runs cancelable countdown!
+    driver_cd, backend_cd = _make_driver()
+
+    def reveal_send_button():
+        backend_cd.trees[1][2] = Element('Button', 'Send Email', actions=['invoke'], rect=(20, 80, 160, 120))
+
+    backend_cd.effects[(1, 'Go')] = reveal_send_button
+    app_settings.override('COGNITRIX_SAFETY_COUNTDOWN_S', '5')
+    queue = overlay.hub.subscribe()
+    try:
+        runner = FastHandsRunner(config=FastHandsConfig(countdown_poll_s=0.02))
+        task = asyncio.create_task(
+            runner.run(
+                driver_cd,
+                1,
+                'Open compose and send',
+                vision_caller=lambda obs: {
+                    'action': 'batch',
+                    'steps': [
+                        {'action': 'click', 'element': 1},  # clicks Go -> reveals Send Email at [2]
+                        {'action': 'click', 'element': 2},  # now Send Email -> mid-batch countdown!
+                    ],
+                },
+            )
+        )
+        ev = None
+        for _ in range(10):
+            cand = await asyncio.wait_for(queue.get(), timeout=2.0)
+            if cand.get('kind') == 'countdown':
+                ev = cand
+                break
+        assert ev is not None and ev['kind'] == 'countdown'
+        overlay.cancel_countdown(ev['countdown_id'])
+        res_mid_cancel = await asyncio.wait_for(task, timeout=2.0)
+    finally:
+        overlay.hub.unsubscribe(queue)
+        app_settings.override('COGNITRIX_SAFETY_COUNTDOWN_S', None)
+
+    assert res_mid_cancel.status == 'stopped'
+    # Step 0 (Go) ran, step 1 (Send Email) NEVER ran!
+    assert any(ref == (1, 'Go') for ref, _, _ in backend_cd.actions_executed)
+    assert not any(ref == (1, 'Send Email') for ref, _, _ in backend_cd.actions_executed)
+
+    # Same mid-batch countdown, when NOT cancelled (short duration), resumes and executes step 1!
+    driver_cd_ok, backend_cd_ok = _make_driver()
+    backend_cd_ok.effects[(1, 'Go')] = lambda: backend_cd_ok.trees[1].__setitem__(
+        2, Element('Button', 'Send Email', actions=['invoke'], rect=(20, 80, 160, 120))
+    )
+    app_settings.override('COGNITRIX_SAFETY_COUNTDOWN_S', '0.05')
+    try:
+        replies = iter([
+            {
+                'action': 'batch',
+                'steps': [
+                    {'action': 'click', 'element': 1},
+                    {'action': 'click', 'element': 2},
+                ],
+            },
+            {'action': 'done', 'summary': 'Sent after countdown'},
+        ])
+        res_mid_ok = await FastHandsRunner(config=FastHandsConfig(countdown_poll_s=0.01)).run(
+            driver_cd_ok, 1, 'Open and send', vision_caller=lambda obs: next(replies)
+        )
+    finally:
+        app_settings.override('COGNITRIX_SAFETY_COUNTDOWN_S', None)
+
+    assert res_mid_ok.status == 'done'
+    assert res_mid_ok.steps[0].batch_steps_completed == 2
+    assert any(ref == (1, 'Send Email') for ref, _, _ in backend_cd_ok.actions_executed)
+
+    # 3. Caller-provided safety_check enforced mid-batch (when step 0 reveals target matching custom rule).
+    driver_cs, backend_cs = _make_driver()
+    backend_cs.effects[(1, 'Go')] = lambda: backend_cs.trees[1].__setitem__(
+        2, Element('Button', 'Forbidden Action', actions=['invoke'], rect=(20, 80, 160, 120))
+    )
+
+    async def custom_policy(action, label):
+        if 'Forbidden Action' in label:
+            return ('block', 'Blocked by custom mid-batch policy')
+        return 'allow'
+
+    res_cs = await FastHandsRunner().run(
+        driver_cs,
+        1,
+        'Click Go then forbidden',
+        safety_check=custom_policy,
+        vision_caller=lambda obs: {
+            'action': 'batch',
+            'steps': [
+                {'action': 'click', 'element': 1},
+                {'action': 'click', 'element': 2},
+            ],
+        },
+    )
+    assert res_cs.status == 'blocked'
+    assert 'custom mid-batch policy' in (res_cs.blocked_reason or '')
+    assert not any(ref == (1, 'Forbidden Action') for ref, _, _ in backend_cs.actions_executed)
+
+    # 4. _sync_batch_stop checks overlay.is_stopped() AND driver._stopped mid-batch!
+    driver_st, backend_st = _make_driver()
+    stopped_flag = [False]
+    backend_st.effects[(1, 'Go')] = lambda: stopped_flag.__setitem__(0, True)
+    monkeypatch.setattr(overlay, 'is_stopped', lambda agent_id=None: stopped_flag[0], raising=False)
+    res_ov_batch = await FastHandsRunner().run(
+        driver_st,
+        1,
+        'Two clicks',
+        vision_caller=lambda obs: {
+            'action': 'batch',
+            'steps': [
+                {'action': 'click', 'element': 1},
+                {'action': 'click', 'element': 3},
+            ],
+        },
+    )
+    assert res_ov_batch.status == 'stopped'
+    assert not any(ref == (1, 'No-Op') for ref, _, _ in backend_st.actions_executed)
+    monkeypatch.delattr(overlay, 'is_stopped', raising=False)
+
+    driver_ds, backend_ds = _make_driver()
+    backend_ds.effects[(1, 'Go')] = lambda: setattr(driver_ds, '_stopped', True)
+    res_ds_batch = await FastHandsRunner().run(
+        driver_ds,
+        1,
+        'Two clicks with driver._stopped',
+        vision_caller=lambda obs: {
+            'action': 'batch',
+            'steps': [
+                {'action': 'click', 'element': 1},
+                {'action': 'click', 'element': 3},
+            ],
+        },
+    )
+    assert res_ds_batch.status == 'stopped'
+    assert not any(ref == (1, 'No-Op') for ref, _, _ in backend_ds.actions_executed)
+
+
+async def test_h13_screenshot_size_in_prompt_and_gemini_normalized_coords():
+    driver, backend = _make_driver()
+
+    class FakeGeminiLLM:
+        def __init__(self) -> None:
+            self.provider = 'google'
+            self.model = 'gemini-3.5-flash-lite'
+            self.prompts: list[list[dict]] = []
+            self._replies = iter([
+                json.dumps({'action': 'click', 'x': 500, 'y': 500}),
+                json.dumps({
+                    'action': 'batch',
+                    'steps': [
+                        {'action': 'click', 'x': 250, 'y': 500},
+                        {'action': 'type', 'text': 'hi', 'x': 500, 'y': 250},
+                    ],
+                }),
+                json.dumps({'action': 'done', 'summary': 'Clicked converted coords'}),
+            ])
+
+        async def __call__(self, prompt, stream=False, tools=None, **kwds):
+            self.prompts.append(prompt)
+            return LLMResponse(chunks=[next(self._replies)])
+
+    gemini_llm = FakeGeminiLLM()
+    res = await FastHandsRunner(llm=gemini_llm).run(driver, 1, 'Click center and type', max_steps=5)
+    assert res.status == 'done'
+
+    # Prompt includes Screenshot size: 800x600 pixels and 0-1000 instructions.
+    first_user_text = next(m['content'] for m in gemini_llm.prompts[0] if m['role'] == 'user' and m['type'] == 'text')
+    assert 'Screenshot size: 800x600 pixels' in first_user_text
+    assert '0-1000' in first_user_text
+
+    # Click at (500, 500) normalized on 800x600 -> pixel (400, 300)!
+    # Batch click at (250, 500) -> (200, 300); batch type click at (500, 250) -> (400, 150)!
+    clicks = [(entry[2], entry[3]) for entry in backend.posted if entry[0] == 'click']
+    assert (400, 300) in clicks
+    assert (200, 300) in clicks
+    assert (400, 150) in clicks
+
+    # Non-Gemini (e.g. OpenAI / Vertex Grok) keeps raw pixel coordinates.
+    driver2, backend2 = _make_driver()
+
+    class FakeOpenAILLM:
+        def __init__(self) -> None:
+            self.provider = 'openai'
+            self.model = 'gpt-5.4-mini'
+            self.prompts: list[list[dict]] = []
+            self._replies = iter([
+                json.dumps({'action': 'click', 'x': 123, 'y': 234}),
+                json.dumps({'action': 'done', 'summary': 'Clicked raw pixels'}),
+            ])
+
+        async def __call__(self, prompt, stream=False, tools=None, **kwds):
+            self.prompts.append(prompt)
+            return LLMResponse(chunks=[next(self._replies)])
+
+    oai_llm = FakeOpenAILLM()
+    res2 = await FastHandsRunner(llm=oai_llm).run(driver2, 1, 'Click pixel', max_steps=4)
+    assert res2.status == 'done'
+    oai_text = next(m['content'] for m in oai_llm.prompts[0] if m['role'] == 'user' and m['type'] == 'text')
+    assert 'Screenshot size: 800x600 pixels' in oai_text
+    assert '0-1000' not in oai_text
+    oai_clicks = [(entry[2], entry[3]) for entry in backend2.posted if entry[0] == 'click']
+    assert (123, 234) in oai_clicks
+
+
+async def test_m14_clone_uuid_turn_overrides_harness_none_timeouts_and_remote_progress(monkeypatch):
+    from cognitrix.computer import CONFIRMED, ActionResult, Snapshot
+    from cognitrix.providers import side
+    from cognitrix.providers.base import turn_fast_mode, turn_reasoning_effort
+
+    # 1. Cloned LLM gets a fresh UUID id so turn_llm_override cannot hijack it.
+    parent = LLM(provider='google', model='gemini-4-neon', api_key='g-key', reasoning_effort='high')
+    cloned = resolve_fast_hands_llm(parent)
+    assert cloned is not parent
+    assert cloned.id != parent.id
+    assert len(cloned.id) >= 32
+
+    # 2. CLI harness with no API twin returns None (never spawns a CLI subprocess).
+    monkeypatch.setattr(side, 'background_llm', lambda llm: (None, 'no api key'))
+    cli_parent = LLM(provider='claude-code', model='claude-sonnet-5-5')
+    assert resolve_fast_hands_llm(cli_parent) is None
+
+    # 3. _default_vision_call resets turn_reasoning_effort and turn_fast_mode around await llm(...).
+    observed_turn_state: list[tuple] = []
+
+    class InspectingLLM:
+        provider = 'openai'
+        model = 'gpt-5.4-mini'
+
+        async def __call__(self, prompt, stream=False, tools=None, **kwds):
+            observed_turn_state.append((turn_reasoning_effort.get(), turn_fast_mode.get()))
+            return LLMResponse(chunks=[json.dumps({'action': 'done', 'summary': 'ok'})])
+
+    driver, _ = _make_driver()
+    t_eff = turn_reasoning_effort.set('xhigh')
+    t_fast = turn_fast_mode.set(True)
+    try:
+        res_ctx = await FastHandsRunner(llm=InspectingLLM()).run(driver, 1, 'Check turn contextvars')
+        assert res_ctx.status == 'done'
+        assert observed_turn_state == [(None, None)]
+        # Restored cleanly afterward.
+        assert turn_reasoning_effort.get() == 'xhigh'
+        assert turn_fast_mode.get() is True
+    finally:
+        turn_reasoning_effort.reset(t_eff)
+        turn_fast_mode.reset(t_fast)
+
+    # 4. step_timeout_s and max_elapsed_s guards.
+    default_cfg = FastHandsConfig()
+    assert default_cfg.step_timeout_s == 45.0
+    assert default_cfg.max_elapsed_s == 180.0
+
+    async def slow_caller(obs):
+        await asyncio.sleep(0.5)
+        return {'action': 'done'}
+
+    res_step_to = await FastHandsRunner(config=FastHandsConfig(step_timeout_s=0.05)).run(
+        driver, 1, 'Hang step', vision_caller=slow_caller
+    )
+    assert res_step_to.status == 'escalated'
+    assert 'timed out' in (res_step_to.escalation_reason or '').lower()
+
+    async def slightly_slow_step(obs):
+        await asyncio.sleep(0.04)
+        return {'action': 'set_text', 'element': 0, 'text': f"step-{obs['step']}"}
+
+    res_total_to = await FastHandsRunner(
+        config=FastHandsConfig(step_timeout_s=5.0, max_elapsed_s=0.07)
+    ).run(driver, 1, 'Exceed total duration', max_steps=10, vision_caller=slightly_slow_step)
+    assert res_total_to.status == 'escalated'
+    assert 'max_elapsed_s' in (res_total_to.escalation_reason or '')
+
+    # 5. RemoteDriver without backend.elements and with elements_after=None refreshes via driver.look
+    # instead of falsely tripping no_progress_streak.
+    class LegacyRemoteDriver:
+        sandbox = True
+
+        def __init__(self) -> None:
+            self.backend = SimpleNamespace(window=lambda wid: WindowInfo(wid, 'Remote App', 'app', 1, rect=(0, 0, 400, 300)))
+            self._snapshots: dict[int, Snapshot] = {}
+            self._seen: dict = {}
+            self.counter = 0
+
+        def look(self, wid, query=None, limit=60, viewer=None):
+            img = Image.new('RGB', (400, 300), (255, 255, 255))
+            els = [
+                Element('Button', 'Next', actions=['invoke'], rect=(10, 10, 100, 40)),
+                Element('Text', f'Step {self.counter}', rect=(10, 50, 150, 80)),
+            ]
+            snap = Snapshot(f's{self.counter}', wid, els, (0, 0), (400, 300), 1.0)
+            self._snapshots[wid] = snap
+            return img, snap, list(enumerate(els)), ''
+
+        def act_on_element(self, wid, idx, action='click', **kwargs):
+            self.counter += 1
+            # Legacy worker returns ActionResult without elements_after!
+            return ActionResult(CONFIRMED, f'Clicked step {self.counter}')
+
+    legacy_remote = LegacyRemoteDriver()
+    steps_seen = [0]
+
+    def drive_four_steps(obs):
+        steps_seen[0] += 1
+        if steps_seen[0] <= 4:
+            return {'action': 'click', 'element': 0}
+        return {'action': 'done', 'summary': 'Completed 4 remote steps'}
+
+    res_remote = await FastHandsRunner().run(
+        legacy_remote, 1, 'Advance 4 steps on legacy remote', max_steps=6, vision_caller=drive_four_steps
+    )
+    assert res_remote.status == 'done'
+    assert res_remote.steps_taken == 4
+
+
+async def test_l8_scrubs_saved_secrets_from_recent_history_and_steps():
+    driver, backend = _make_driver(sandbox=True)
+    secret_val = 'MyUltraSecretPass99!'
+
+    # Simulate a driver whose set_text message echoes a secret value back.
+    orig_set_text = driver.set_text
+
+    def leaky_set_text(*args, **kwargs):
+        res = orig_set_text(*args, **kwargs)
+        res.message = f"The field reads '{secret_val}', not the expected text."
+        return res
+
+    driver.set_text = leaky_set_text
+
+    seen_histories: list[list[dict]] = []
+
+    def caller(obs):
+        seen_histories.append(obs['history'])
+        if obs['step'] == 1:
+            return {'action': 'set_text', 'element': 0, 'text': 'benign'}
+        return {'action': 'done', 'summary': 'Finished'}
+
+    res = await FastHandsRunner().run(
+        driver,
+        1,
+        'Update search field',
+        secrets=[secret_val],
+        vision_caller=caller,
+    )
+    assert res.status == 'done'
+    assert len(seen_histories) == 2
+    assert len(seen_histories[1]) == 1
+    assert secret_val not in seen_histories[1][0]['message']
+    assert '[saved sign-in hidden]' in seen_histories[1][0]['message']
+    assert secret_val not in res.trace_text()
+
+
+async def test_m15_do_in_window_wires_optional_screen_stream_with_clean_teardown(monkeypatch):
+    from cognitrix.computer.screen_stream import ScreenStreamMonitor
+
+    driver, _ = _make_driver(sandbox=True)
+    monkeypatch.setattr(computer_tools, '_driver', lambda actor, computer='agent': driver)
+    monkeypatch.setattr(computer_tools, '_saved_values', lambda: [])
+
+    events: list[str] = []
+    orig_start = ScreenStreamMonitor.start
+    orig_stop = ScreenStreamMonitor.stop
+    orig_drop = ScreenStreamMonitor.drop_window
+
+    async def tracked_start(self, window_id=None):
+        events.append('start')
+        return await orig_start(self, window_id)
+
+    async def tracked_stop(self):
+        events.append('stop')
+        return await orig_stop(self)
+
+    def tracked_drop(self, window_id):
+        events.append('drop')
+        return orig_drop(self, window_id)
+
+    monkeypatch.setattr(ScreenStreamMonitor, 'start', tracked_start)
+    monkeypatch.setattr(ScreenStreamMonitor, 'stop', tracked_stop)
+    monkeypatch.setattr(ScreenStreamMonitor, 'drop_window', tracked_drop)
+
+    class OneShotLLM:
+        provider = 'custom-fast'
+        model = 'fast-vision-test'
+
+        async def __call__(self, prompt, stream=False, tools=None, **kwds):
+            return LLMResponse(chunks=[json.dumps({'action': 'done', 'summary': 'All done'})])
+
+    parent = SimpleNamespace(id='agent-ss', name='Helper', llm=OneShotLLM())
+    app_settings.override('COGNITRIX_SCREEN_STREAM_FPS', '5')
+    try:
+        out = await do_in_window.run(window_id='1', goal='Finish', parent=parent)
+        assert out.outcome is not None and out.outcome.status == 'success'
+        assert events == ['start', 'stop', 'drop']
+
+        # When COGNITRIX_SCREEN_STREAM_FPS is 0, stream monitor is skipped.
+        events.clear()
+        app_settings.override('COGNITRIX_SCREEN_STREAM_FPS', '0')
+        out2 = await do_in_window.run(window_id='1', goal='Finish without stream', parent=parent)
+        assert out2.outcome is not None and out2.outcome.status == 'success'
+        assert events == []
+    finally:
+        app_settings.override('COGNITRIX_SCREEN_STREAM_FPS', None)

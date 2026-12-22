@@ -155,6 +155,9 @@ async def memory(action: str, content: str = '', memory_id: str = '', scope: str
                 grown = await saved.grow_into(user_id, content, scope=chosen, agent_id=agent_id,
                                               kind=_kind(kind), valid_until=valid_until)
                 if grown is not None:
+                    from cognitrix.memory import speculative
+
+                    speculative.invalidate_active(speculative.KIND_MEMORY)
                     return ToolOutcome.success(
                         f'Memory updated (id {saved.short_id(grown)}, {grown.scope}): {grown.content}\n'
                         'It said part of this already, so it now holds the whole fact.')
@@ -162,6 +165,10 @@ async def memory(action: str, content: str = '', memory_id: str = '', scope: str
                 user_id, content, scope=chosen, agent_id=agent_id,
                 source='agent', session_id=str(ctx.session_id or ''), pending=bool(reason),
                 kind=_kind(kind), valid_until=valid_until)
+            if created:
+                from cognitrix.memory import speculative
+
+                speculative.invalidate_active(speculative.KIND_MEMORY)
             if not created:
                 if row.pending:
                     return ToolOutcome.success(
@@ -188,6 +195,9 @@ async def memory(action: str, content: str = '', memory_id: str = '', scope: str
                     'not_found', f'No memory with id {memory_id!r}. Use action "search" to find its id.')
             if action == 'forget':
                 await saved.delete(row)
+                from cognitrix.memory import speculative
+
+                speculative.invalidate_active(speculative.KIND_MEMORY)
                 return ToolOutcome.success(f'Memory forgotten (id {saved.short_id(row)}): {row.content}')
             reason = _proposal_reason(settings)
             if reason:
@@ -196,6 +206,10 @@ async def memory(action: str, content: str = '', memory_id: str = '', scope: str
                     project_id=row.project_id, source='agent',
                     session_id=str(ctx.session_id or ''), pending=True, replaces=str(row.id),
                     kind=_kind(kind) or row.kind, valid_until=valid_until or row.valid_until)
+                if _created:
+                    from cognitrix.memory import speculative
+
+                    speculative.invalidate_active(speculative.KIND_MEMORY)
                 if not proposal.pending:
                     return ToolOutcome.success(
                         f'Already remembered (id {saved.short_id(proposal)}): {proposal.content}.')
@@ -208,22 +222,29 @@ async def memory(action: str, content: str = '', memory_id: str = '', scope: str
             if not str(content or '').strip() and not extra:
                 return ToolOutcome.failure('content_required', 'Give the new content, kind or valid_until.')
             row = await saved.update(row, content=content or None, **extra)
+            from cognitrix.memory import speculative
+
+            speculative.invalidate_active(speculative.KIND_MEMORY)
             return ToolOutcome.success(f'Memory updated (id {saved.short_id(row)}, {row.scope}): {row.content}')
 
         if action == 'search':
             if not str(query or '').strip():
                 return ToolOutcome.failure('query_required', 'Give words to search for.')
             rows = None
+            from_speculative = False
             try:
                 from cognitrix.memory import speculative
 
-                cached = await speculative.consume_active('memory', query)
+                cached = await speculative.consume_active('memory', query, user_id=user_id)
                 if isinstance(cached, list):
                     rows = cached
+                    from_speculative = True
             except Exception:
                 rows = None
             if rows is None:
                 rows = await saved.search(user_id, parent, query)
+            elif from_speculative and rows:
+                await saved.mark_used(rows)
             if not rows:
                 return ToolOutcome.success('No saved memories match that.')
             return ToolOutcome.success('\n'.join(_line(r) for r in rows))

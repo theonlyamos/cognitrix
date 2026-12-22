@@ -496,24 +496,31 @@ async def _run_turn(
             run.record(enriched)
 
     async def run_agent(agent: Agent, scratch: Session, trigger: str, out) -> None:
-        await scratch(
-            trigger,
-            agent,
-            interface='web',
-            stream=True,
-            output=out,
-            wsquery={'type': 'generate', 'action': 'chat_message'},
-            record_history=True,
-            persist_history=False,
-            compact_history=False,
-            tool_context=ToolExecutionContext(
-                session_id=session_id,
-                user_id=run_key,
-                agent_id=str(agent.id),
-                document_capabilities=uploads.capabilities,
-                host_process_mode=signed_in_host_process_mode(),
-            ),
-        )
+        nonlocal last_service_tier
+        scratch_start = len(getattr(scratch, 'chat', None) or [])
+        try:
+            await scratch(
+                trigger,
+                agent,
+                interface='web',
+                stream=True,
+                output=out,
+                wsquery={'type': 'generate', 'action': 'chat_message'},
+                record_history=True,
+                persist_history=False,
+                compact_history=False,
+                tool_context=ToolExecutionContext(
+                    session_id=session_id,
+                    user_id=run_key,
+                    agent_id=str(agent.id),
+                    document_capabilities=uploads.capabilities,
+                    host_process_mode=signed_in_host_process_mode(),
+                ),
+            )
+        finally:
+            scratch_tier = _session_service_tier(scratch, scratch_start)
+            if scratch_tier:
+                last_service_tier = scratch_tier
 
     terminal: dict[str, Any] = {'type': 'turn_complete', 'content': '', 'session_id': session_id}
     # What the person attached belongs to the chat, not to one agent: every

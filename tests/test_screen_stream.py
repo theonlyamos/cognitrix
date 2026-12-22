@@ -403,3 +403,108 @@ def test_from_driver_factory():
     assert frame.a11y_fingerprint == 'fp-42'
     pkt = mon.get_decision_packet(42)
     assert pkt.frame is img and pkt.a11y_fingerprint == 'fp-42'
+
+
+def test_from_driver_supports_remote_driver_held_by_and_unsupported():
+    from cognitrix.computer import Snapshot, Unsupported
+
+    # 1. RemoteDriver-like object (no backend.capture / backend.fingerprint; uses driver.look once per tick).
+    look_calls = [0]
+    img1 = _blank(200, 100)
+    img2 = _with_box((10, 10, 90, 60), width=200, height=100)
+    trees = [
+        [Element('Text', 'State', value='v1')],
+        [Element('Text', 'State', value='v2')],
+    ]
+
+    class FakeRemoteDriver:
+        def __init__(self) -> None:
+            self.backend = SimpleNamespace(window=lambda wid: SimpleNamespace(title='Remote'))
+            self.held_by = None
+            self._snapshots = {}
+
+        def look(self, wid, query=None, limit=60, viewer=None):
+            idx = min(look_calls[0], 1)
+            look_calls[0] += 1
+            snap = Snapshot(f's{look_calls[0]}', wid, trees[idx], (0, 0), (200, 100), 1.0)
+            self._snapshots[wid] = snap
+            return (img1 if idx == 0 else img2), snap, [], ''
+
+    remote = FakeRemoteDriver()
+    mon = ScreenStreamMonitor.from_driver(remote, window_id=10, offload_sync=False)
+    f1 = mon.capture_once()
+    assert f1 is not None and f1.image is img1 and f1.a11y_fingerprint != ''
+    assert look_calls[0] == 1  # single look() call feeds both frame and a11y!
+
+    # Respects driver.held_by (skips capture while a human holds control).
+    remote.held_by = 'Amos'
+    assert mon.capture_once() is None
+    assert look_calls[0] == 1
+
+    remote.held_by = None
+    f2 = mon.capture_once()
+    assert f2 is not None and f2.a11y_changed is True and f2.pixel_delta > 0.0
+    assert look_calls[0] == 2
+
+    # 2. Driver with neither backend.capture nor look raises Unsupported.
+    with pytest.raises(Unsupported):
+        ScreenStreamMonitor.from_driver(SimpleNamespace(backend=SimpleNamespace()), window_id=1)
+
+
+def test_superseded_frames_strip_image_and_drop_window_clears_state():
+    now = [0.0]
+    imgs = [_blank(160, 90), _with_box((10, 10, 60, 50), width=160, height=90), _with_box((80, 20, 140, 70), width=160, height=90)]
+    i = [0]
+
+    def src(wid):
+        cur = imgs[min(i[0], len(imgs) - 1)]
+        i[0] += 1
+        return cur
+
+    mon = ScreenStreamMonitor(frame_source=src, window_id=7, buffer_size=5, clock=lambda: now[0])
+    for _ in range(3):
+        mon.capture_once()
+        now[0] += 0.2
+
+    buffered = mon.frames(7)
+    assert len(buffered) == 3
+    assert buffered[0].image is None
+    assert buffered[1].image is None
+    assert buffered[2].image is imgs[2]
+    with pytest.raises(ValueError, match='superseded'):
+        buffered[0].encode()
+
+    # Decision packet still carries the latest image.
+    assert mon.get_decision_packet(7).frame is imgs[2]
+
+    # drop_window releases all window state and returns True once.
+    assert mon.drop_window(7) is True
+    assert mon.drop_window(7) is False
+    assert mon.frames(7) == []
+    assert mon.latest_frame(7) is None
+
+
+async def test_acapture_once_and_iter_live_frames_offload_pillow_to_thread(monkeypatch):
+    to_thread_calls: list[str] = []
+    real_to_thread = asyncio.to_thread
+
+    async def spy_to_thread(func, *args, **kwargs):
+        to_thread_calls.append(getattr(func, '__name__', repr(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, 'to_thread', spy_to_thread)
+
+    now = [0.0]
+    img = _blank(200, 120)
+    mon = ScreenStreamMonitor(frame_source=lambda wid: img, window_id=3, clock=lambda: now[0])
+    frame = await mon.acapture_once()
+    assert frame is not None
+    assert '_coerce_image' in to_thread_calls
+    assert '_ingest' in to_thread_calls
+
+    got = []
+    async for lf in mon.iter_live_frames(window_id=3, min_delta=0.01, max_fps=5.0):
+        got.append(lf)
+        break
+    assert len(got) == 1
+    assert '_encode_pil_image' in to_thread_calls

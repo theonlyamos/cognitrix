@@ -1076,11 +1076,16 @@ async def _open_stream(params: dict[str, Any], client: Any = None):
 
     accounting = current_task_accounting()
     attempt = 0
+    transient_attempt = 0
     refreshed = False
+    stripped_service_tier = False
+    stripped_verbosity = False
     while True:
         attempt += 1
         if attempt > 1 and accounting is not None:
-            await accounting.begin_provider_retry()
+            retry_output_tokens = await accounting.begin_provider_retry()
+            if retry_output_tokens is not None and 'max_output_tokens' in params:
+                params = {**params, 'max_output_tokens': retry_output_tokens}
         try:
             if client is not None:
                 return await client.responses.create(**params)
@@ -1097,11 +1102,48 @@ async def _open_stream(params: dict[str, Any], client: Any = None):
             continue
         except openai.APIStatusError as exc:
             status, code, detail = _api_error(exc)
+            if client is not None and status == 400 and not backup.is_billing_or_quota_error(exc):
+                if (
+                    not stripped_service_tier
+                    and 'service_tier' in params
+                    and (base._error_mentions(exc, 'service_tier') or 'service_tier' in detail.lower())
+                ):
+                    stripped_service_tier = True
+                    logger.warning(
+                        'OpenAI Responses rejected service_tier=%r; stripping and retrying once: %s',
+                        params.get('service_tier'), detail or exc,
+                    )
+                    if accounting is not None:
+                        await accounting.finish_failed_provider_attempt()
+                    params = {k: v for k, v in params.items() if k != 'service_tier'}
+                    continue
+                text_cfg = params.get('text')
+                if (
+                    not stripped_verbosity
+                    and isinstance(text_cfg, dict)
+                    and 'verbosity' in text_cfg
+                    and (base._error_mentions(exc, 'verbosity') or 'verbosity' in detail.lower())
+                ):
+                    stripped_verbosity = True
+                    logger.warning(
+                        'OpenAI Responses rejected text.verbosity=%r; stripping and retrying once: %s',
+                        text_cfg.get('verbosity'), detail or exc,
+                    )
+                    if accounting is not None:
+                        await accounting.finish_failed_provider_attempt()
+                    new_text = {k: v for k, v in text_cfg.items() if k != 'verbosity'}
+                    if new_text:
+                        params = {**params, 'text': new_text}
+                    else:
+                        params = {k: v for k, v in params.items() if k != 'text'}
+                    continue
             is_billing = code in _USAGE_LIMIT_CODES or backup.is_billing_or_quota_error(exc)
             transient = (not is_billing) and (
                 (status is not None and status >= 500) or status == 429
             )
-            if not transient or attempt >= base._MAX_ATTEMPTS:
+            transient_attempt += 1
+            limit = base._MAX_RATE_LIMIT_ATTEMPTS if status == 429 else base._MAX_ATTEMPTS
+            if not transient or transient_attempt >= limit:
                 if is_billing:
                     logger.warning(
                         'Non-transient %s billing/quota error; not retrying: %s',
@@ -1113,19 +1155,24 @@ async def _open_stream(params: dict[str, Any], client: Any = None):
                 raise ChatGPTPlanError(_error_message(code, detail, client)) from exc
             if accounting is not None:
                 await accounting.finish_failed_provider_attempt()
-            delay = base._retry_delay(exc, attempt)
-            logger.warning('ChatGPT plan request failed (attempt %s, retrying in %.1fs): %s', attempt, delay, exc)
+            delay = base._retry_delay(exc, transient_attempt)
+            logger.warning('ChatGPT plan request failed (attempt %s, retrying in %.1fs): %s', transient_attempt, delay, exc)
             if accounting is not None:
                 await accounting.wait_within_wall(asyncio.sleep(delay))
             else:
                 await asyncio.sleep(delay)
         except (openai.APIConnectionError, openai.APITimeoutError) as exc:
-            if attempt >= base._MAX_ATTEMPTS:
+            transient_attempt += 1
+            if transient_attempt >= base._MAX_ATTEMPTS:
                 who = 'OpenAI' if client is not None else 'ChatGPT'
                 raise ChatGPTPlanError(f"Couldn't reach {who}: {type(exc).__name__}.") from exc
             if accounting is not None:
                 await accounting.finish_failed_provider_attempt()
-            await asyncio.sleep(base._retry_delay(exc, attempt))
+            delay = base._retry_delay(exc, transient_attempt)
+            if accounting is not None:
+                await accounting.wait_within_wall(asyncio.sleep(delay))
+            else:
+                await asyncio.sleep(delay)
 
 
 def _field(obj: Any, name: str, default: Any = None) -> Any:

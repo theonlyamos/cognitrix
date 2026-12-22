@@ -770,3 +770,297 @@ def test_screen_stream_fps_setting_and_tauri_overlay_cancel_capability(monkeypat
 
     overlay_cap = json.loads((ROOT / 'desktop/src-tauri/capabilities/overlay.json').read_text(encoding='utf-8'))
     assert 'allow-overlay-cancel-countdown' in overlay_cap['permissions']
+
+
+# ── Slice 2 audit regressions: H14, M1, M7 ──────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_h14_real_session_propagates_service_tier_through_sse_and_team_chat(monkeypatch):
+    from cognitrix.api.routes import team_chat as team_chat_routes
+    from cognitrix.devices import turns as device_turns
+    from cognitrix.models import Agent
+    from cognitrix.providers.base import LLM
+    from cognitrix.sessions import groups as session_groups
+    from cognitrix.sessions import resume as chat_resume
+    from cognitrix.sessions import runs as chat_runs
+    from cognitrix.sessions.base import Session
+    from cognitrix.teams.base import Team
+    from cognitrix.utils import sse as sse_mod
+    from cognitrix.utils.llm_response import LLMResponse
+
+    async def noop(*_a, **_k):
+        return None
+
+    async def fake_build_prompt(self, agent, session):
+        return [
+            {'role': 'system', 'type': 'text', 'content': 'SYS'},
+            {'role': 'User', 'type': 'text', 'content': 'hello'},
+        ]
+
+    monkeypatch.setattr('cognitrix.memory.hybrid_context.HybridContextManager.build_prompt', fake_build_prompt)
+    monkeypatch.setattr(Session, 'set_ran_on', noop)
+    monkeypatch.setattr(Session, '_checkpoint', noop)
+    monkeypatch.setattr(Session, '_save_default_folders', noop)
+    monkeypatch.setattr(Session, 'save', noop)
+    monkeypatch.setattr(Session, '_turn_sandbox', lambda self, a, i, ctx=None: False)
+    monkeypatch.setattr('cognitrix.file_changes.turns.start', noop)
+    monkeypatch.setattr('cognitrix.providers.harness._wait_exited', noop)
+    monkeypatch.setattr('cognitrix.tools.code_mode.turn_tools', lambda _a: [])
+    monkeypatch.setattr('cognitrix.computer.sandbox.client.sandbox_mode', lambda: '')
+    monkeypatch.setattr('cognitrix.sessions.titles.schedule', lambda *a, **k: None)
+    monkeypatch.setattr(session_groups, 'reopen_for_new_message', noop)
+    monkeypatch.setattr(chat_resume, 'track', lambda *a, **k: None)
+    monkeypatch.setattr(device_turns, 'runs_elsewhere', lambda _s: None)
+    monkeypatch.setattr(device_turns, 'held_elsewhere', lambda _s: None)
+    monkeypatch.setattr(sse_mod, 'load_turn_document_capabilities', lambda *_a, **_k: asyncio.sleep(0, result=()))
+
+    llm = LLM(provider='openai', base_url='http://example.invalid/v1', api_key='sk-test', model='gpt-4.1')
+    agent = Agent(id='agent-h14', name='SpeedBot', llm=llm, system_prompt='sys', tools=[], owner_id='u-h14')
+
+    async def fake_generate(_llm, prompt, stream=False, tools=None, **kw):
+        resp = LLMResponse()
+        resp.add_chunk('Fast answer!')
+        resp.timing = {'open_ms': 8, 'first_event_ms': 14, 'ttft_ms': 18, 'stream_ms': 35, 'service_tier': 'priority'}
+        if stream:
+            async def _gen():
+                yield resp
+            return _gen()
+        return resp
+
+    monkeypatch.setattr('cognitrix.providers.base.LLMManager.generate_response', staticmethod(fake_generate))
+
+    # 1. Real Session via SSEManager -> turn_timing, reply_saved, session attrs, and turn_complete all have service_tier.
+    sess = Session(id='sess-h14-sse', agent_id='agent-h14', user_id='u-h14')
+    mgr = sse_mod.SSEManager(agent)
+    mgr.user_key = 'u-h14'
+    mgr.stream_id = 'stream-h14'
+    monkeypatch.setattr(mgr, '_resolve_session', lambda *_a, **_k: asyncio.sleep(0, result=sess))
+
+    q: asyncio.Queue = asyncio.Queue()
+    done_ev = asyncio.Event()
+    mgr.turn_output_queue = q
+    mgr.turn_terminal_event = done_ev
+    task = asyncio.create_task(
+        mgr._process_chat_action(
+            {'session_id': 'sess-h14-sse', 'content': 'hello', 'service_tier': 'fast'},
+            q,
+            done_ev,
+        )
+    )
+    mgr.active_task = task
+    await task
+    emitted: list[dict] = []
+    while not q.empty():
+        emitted.append(q.get_nowait())
+
+    assert sess.last_service_tier == 'priority'
+    assert isinstance(sess.last_timing, dict) and sess.last_timing.get('service_tier') == 'priority'
+    timing_row = next(m for m in sess.chat if m.get('type') == 'turn_timing')
+    assert timing_row['service_tier'] == 'priority'
+    assert any(ev.get('type') == 'reply_saved' and ev.get('service_tier') == 'priority' for ev in emitted)
+    assert done_ev.is_set()
+    assert mgr.turn_terminal is not None
+    assert mgr.turn_terminal.get('type') == 'turn_complete'
+    assert mgr.turn_terminal.get('service_tier') == 'priority'
+    sse_run = chat_runs.get_run('u-h14', 'sess-h14-sse')
+    assert sse_run is not None
+    assert any(ev.get('type') == 'turn_complete' and ev.get('service_tier') == 'priority' for ev in sse_run.events)
+    chat_runs._RUNS.pop(('u-h14', 'sess-h14-sse'), None)
+
+    # 2. Real team_chat._run_turn -> real group_chat.run_group_turn -> real Session (no mock on run_group_turn).
+    team_sess = Session(
+        id='sess-h14-team',
+        team_id='team-h14',
+        user_id='u-h14',
+        group_chat=True,
+        chat=[{'role': 'User', 'type': 'text', 'content': 'hi team', 'speaker_id': 'user', 'speaker': 'You'}],
+    )
+    team = Team(id='team-h14', name='SpeedTeam', description='Test', assigned_agents=['agent-h14'], leader_id='agent-h14')
+    team_run = chat_runs.start_run('u-h14', 'team:team-h14', 'sess-h14-team', prompt='hi team', history_len=1)
+    try:
+        await team_chat_routes._run_turn(
+            team_sess,
+            team,
+            [agent],
+            'hi team',
+            run=team_run,
+            run_key='u-h14',
+            effort=None,
+            fast_mode=None,
+            service_tier='fast',
+            action_pacing=None,
+        )
+    finally:
+        chat_runs._RUNS.pop(('u-h14', 'sess-h14-team'), None)
+
+    assert any(ev.get('type') == 'reply_saved' and ev.get('service_tier') == 'priority' for ev in team_run.events)
+    assert any(ev.get('type') == 'turn_complete' and ev.get('service_tier') == 'priority' for ev in team_run.events)
+    assert any(m.get('type') == 'turn_timing' and m.get('service_tier') == 'priority' for m in team_sess.chat)
+
+
+@pytest.mark.asyncio
+async def test_m7_sse_resets_all_contextvars_on_mid_setup_exception(monkeypatch):
+    from cognitrix.devices import turns as device_turns
+    from cognitrix.media import context as media_ctx
+    from cognitrix.providers.base import turn_fast_mode, turn_reasoning_effort
+    from cognitrix.questions.broker import question_turn_ctx
+    from cognitrix.safety.approval_gate import web_turn_ctx
+    from cognitrix.sessions import groups as session_groups
+    from cognitrix.sessions import resume as chat_resume
+    from cognitrix.sessions import runs as chat_runs
+    from cognitrix.utils import sse as sse_mod
+
+    async def noop(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(session_groups, 'reopen_for_new_message', noop)
+    monkeypatch.setattr(chat_resume, 'track', lambda *a, **k: None)
+    monkeypatch.setattr(device_turns, 'runs_elsewhere', lambda _s: None)
+    monkeypatch.setattr(device_turns, 'held_elsewhere', lambda _s: None)
+    monkeypatch.setattr(sse_mod, 'load_turn_document_capabilities', lambda *_a, **_k: asyncio.sleep(0, result=()))
+
+    # Raise right after the first 7 ContextVars are .set(), before session() starts.
+    def explode_media(_ctx):
+        raise RuntimeError('media context setup failed')
+
+    monkeypatch.setattr(media_ctx, 'set_media_turn_context', explode_media)
+
+    fake_session = SimpleNamespace(
+        id='sess-m7-err',
+        agent_id='agent-m7',
+        user_id='u-m7',
+        chat=[],
+        incognito=False,
+        computer=None,
+        pending_messages=None,
+        last_turn_error=None,
+    )
+    agent = SimpleNamespace(id='agent-m7', name='Agent', llm=None)
+    mgr = sse_mod.SSEManager(agent)
+    mgr.user_key = 'u-m7'
+    mgr.stream_id = 'stream-m7'
+    monkeypatch.setattr(mgr, '_resolve_session', lambda *_a, **_k: asyncio.sleep(0, result=fake_session))
+
+    try:
+        await mgr._process_chat_action(
+            {
+                'session_id': 'sess-m7-err',
+                'content': 'hello',
+                'reasoning_effort': 'high',
+                'fast_mode': True,
+                'service_tier': 'fast',
+                'action_pacing': 'fast',
+                'timezone': 'UTC',
+            },
+            asyncio.Queue(),
+            asyncio.Event(),
+        )
+    finally:
+        chat_runs._RUNS.pop(('u-m7', 'sess-m7-err'), None)
+
+    # Every ContextVar bound before the exception must be cleanly reset.
+    assert web_turn_ctx.get() is None
+    assert question_turn_ctx.get() is None
+    assert turn_reasoning_effort.get() is None
+    assert turn_fast_mode.get() is None
+    assert turn_service_tier.get() is None
+    assert turn_action_pacing.get() is None
+    assert chat_runs.current_run.get() is None
+
+
+@pytest.mark.asyncio
+async def test_m1_session_wires_predicted_output_on_no_tool_turns_and_falls_back(monkeypatch):
+    from cognitrix.models import Agent
+    from cognitrix.models.tool import Tool
+    from cognitrix.providers import prediction
+    from cognitrix.providers.base import LLM
+    from cognitrix.sessions.base import Session
+    from cognitrix.utils.llm_response import LLMResponse
+
+    async def noop(*_a, **_k):
+        return None
+
+    async def fake_build_prompt(self, agent, session):
+        return [
+            {'role': 'system', 'type': 'text', 'content': 'SYS'},
+            {'role': 'User', 'type': 'text', 'content': 'Rewrite this file:\n```python\nprint(1)\n```'},
+        ]
+
+    monkeypatch.setattr('cognitrix.memory.hybrid_context.HybridContextManager.build_prompt', fake_build_prompt)
+    monkeypatch.setattr(Session, 'set_ran_on', noop)
+    monkeypatch.setattr(Session, '_checkpoint', noop)
+    monkeypatch.setattr(Session, '_save_default_folders', noop)
+    monkeypatch.setattr(Session, 'save', noop)
+    monkeypatch.setattr(Session, '_turn_sandbox', lambda self, a, i, ctx=None: False)
+    monkeypatch.setattr('cognitrix.file_changes.turns.start', noop)
+    monkeypatch.setattr('cognitrix.providers.harness._wait_exited', noop)
+    monkeypatch.setattr('cognitrix.tools.code_mode.turn_tools', lambda _a: [])
+    monkeypatch.setattr('cognitrix.computer.sandbox.client.sandbox_mode', lambda: '')
+    monkeypatch.setattr('cognitrix.sessions.titles.schedule', lambda *a, **k: None)
+
+    seen_predictions: list[str | None] = []
+
+    async def fake_generate(_llm, prompt, stream=False, tools=None, **kw):
+        seen_predictions.append(prediction.turn_prediction_content.get())
+        resp = LLMResponse()
+        resp.add_chunk('print(2)')
+        return resp
+
+    monkeypatch.setattr('cognitrix.providers.base.LLMManager.generate_response', staticmethod(fake_generate))
+
+    # 1. Graceful fallback when extract_rewrite_source is not present on prediction module.
+    monkeypatch.delattr(prediction, 'extract_rewrite_source', raising=False)
+    no_tool_llm = LLM(
+        provider='openai',
+        base_url='https://api.openai.com/v1',
+        api_key='sk-test',
+        model='gpt-4.1',
+        supports_tool_use=False,
+    )
+    no_tool_agent = Agent(id='a-m1-no-tools', name='Rewriter', llm=no_tool_llm, system_prompt='sys', tools=[])
+    s1 = Session(id='sess-m1-fallback', agent_id='a-m1-no-tools')
+    await s1('Rewrite this file', no_tool_agent, interface='cli', stream=False, output=lambda *a, **k: None)
+    assert seen_predictions == [None]
+    assert prediction.turn_prediction_content.get() is None
+
+    # 2. When extract_rewrite_source is present: bound on no-tool turns, skipped on tool turns.
+    extractor_calls: list[Any] = []
+
+    def fake_extract(messages, *, prior_reply=None):
+        extractor_calls.append(messages)
+        if isinstance(messages, list) and messages and messages[-1].get('role') == 'user':
+            return 'print(1)\n'
+        return None
+
+    monkeypatch.setattr(prediction, 'extract_rewrite_source', fake_extract, raising=False)
+
+    seen_predictions.clear()
+    s2 = Session(id='sess-m1-active', agent_id='a-m1-no-tools')
+    await s2('Rewrite this file', no_tool_agent, interface='cli', stream=False, output=lambda *a, **k: None)
+    assert seen_predictions == ['print(1)\n']
+    assert len(extractor_calls) == 1
+    assert prediction.turn_prediction_content.get() is None
+
+    # Tool-enabled turn must NOT invoke extract_rewrite_source or bind prediction.
+    tool_llm = LLM(
+        provider='openai',
+        base_url='https://api.openai.com/v1',
+        api_key='sk-test',
+        model='gpt-4.1',
+        supports_tool_use=True,
+    )
+    tool_agent = Agent(
+        id='a-m1-tools',
+        name='ToolAgent',
+        llm=tool_llm,
+        system_prompt='sys',
+        tools=[Tool(name='Ping', description='Ping', parameters={})],
+    )
+    seen_predictions.clear()
+    extractor_calls.clear()
+    s3 = Session(id='sess-m1-tools', agent_id='a-m1-tools')
+    await s3('Rewrite this file', tool_agent, interface='cli', stream=False, output=lambda *a, **k: None)
+    assert seen_predictions == [None]
+    assert extractor_calls == []
+    assert prediction.turn_prediction_content.get() is None

@@ -6,7 +6,7 @@ refreshed snapshot. Private driver state keys (starting with ``_``) are ignored.
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -189,29 +189,34 @@ def _pair_bucket(
     b_sigs = [(_signature(el), _rect(el)) for _, el in before_items]
     a_sigs = [(_signature(el), _rect(el)) for _, el in after_items]
 
-    # Pass 1: exact signature + rect
-    for bi, (bsig, brect) in enumerate(b_sigs):
-        for ai, (asig, arect) in enumerate(a_sigs):
-            if ai in matched_a:
-                continue
-            if bsig == asig and brect == arect:
-                matched_b.add(bi)
-                matched_a.add(ai)
-                pairs.append((before_items[bi], after_items[ai]))
-                break
+    # Pass 1: exact signature + rect (O(N) hash index)
+    by_sig_rect: dict[tuple[Any, tuple[int, int, int, int]], deque[int]] = defaultdict(deque)
+    for ai, (asig, arect) in enumerate(a_sigs):
+        by_sig_rect[(asig, arect)].append(ai)
 
-    # Pass 2: exact signature (value/enabled/state)
+    for bi, (bsig, brect) in enumerate(b_sigs):
+        bucket = by_sig_rect.get((bsig, brect))
+        if bucket:
+            ai = bucket.popleft()
+            matched_b.add(bi)
+            matched_a.add(ai)
+            pairs.append((before_items[bi], after_items[ai]))
+
+    # Pass 2: exact signature (value/enabled/state, O(N) hash index)
+    by_sig: dict[Any, deque[int]] = defaultdict(deque)
+    for ai, (asig, _) in enumerate(a_sigs):
+        if ai not in matched_a:
+            by_sig[asig].append(ai)
+
     for bi, (bsig, _) in enumerate(b_sigs):
         if bi in matched_b:
             continue
-        for ai, (asig, _) in enumerate(a_sigs):
-            if ai in matched_a:
-                continue
-            if bsig == asig:
-                matched_b.add(bi)
-                matched_a.add(ai)
-                pairs.append((before_items[bi], after_items[ai]))
-                break
+        bucket = by_sig.get(bsig)
+        if bucket:
+            ai = bucket.popleft()
+            matched_b.add(bi)
+            matched_a.add(ai)
+            pairs.append((before_items[bi], after_items[ai]))
 
     # Pass 3: pair remaining by closest rect (preserving order on ties)
     rem_b = [bi for bi in range(len(before_items)) if bi not in matched_b]

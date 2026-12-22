@@ -1,4 +1,4 @@
-import { Fragment, Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { ChatHorizon } from '@/components/ThemeArtwork';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
 import { RunHeader, useRunFolds } from '@/components/RunHeader';
@@ -37,7 +37,7 @@ import {
   type ActionPacing,
   type ServiceTier,
 } from '@/lib/speed';
-import { composerBtn } from '@/components/composerStyles';
+import { composerBtn, composerPopover } from '@/components/composerStyles';
 import { cn } from '@/lib/utils';
 import { parseChatEntries, toChatMessages } from '@/lib/transcript';
 import { Button } from '@/lib/components/ui/button';
@@ -66,7 +66,7 @@ import { QuestionCard, type QuestionAnswer, type QuestionRequest } from '@/compo
 import { MicButton, VoiceBar, VoiceNotice, useVoiceInput } from '@/components/VoiceInput';
 import { LiveVoiceButton, LiveVoicePanel } from '@/components/LiveVoice';
 import { useLiveVoice, type LiveVoiceOptions } from '@/hooks/useLiveVoice';
-import { useRealtimeVoice } from '@/hooks/useRealtimeVoice';
+import { useRealtimeVoice, type RealtimeActiveTool } from '@/hooks/useRealtimeVoice';
 import { getLiveVoicePrefs } from '@/lib/liveVoice';
 import { SideQuestionButton, SideQuestionsPanel } from '@/components/SideQuestions';
 import { insertTranscript } from '@/lib/voice';
@@ -239,14 +239,43 @@ function ComposerDial({
   testId?: string;
 }) {
   const [open, setOpen] = useState(false);
+  const listboxId = useId();
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const pendingFocusRef = useRef<number | null>(null);
+  const selectedIndex = Math.max(0, options.findIndex((o) => o.value === value));
+
+  const focusOption = (index: number) => {
+    const clamped = Math.max(0, Math.min(options.length - 1, index));
+    optionRefs.current[clamped]?.focus();
+  };
+
+  const openMenu = (index = selectedIndex) => {
+    pendingFocusRef.current = index;
+    setOpen(true);
+  };
+
+  const closeMenu = (restoreFocus: boolean) => {
+    setOpen(false);
+    if (restoreFocus) triggerRef.current?.focus();
+  };
+
   useEffect(() => {
     if (!open) return;
+    const target = pendingFocusRef.current ?? selectedIndex;
+    pendingFocusRef.current = null;
+    optionRefs.current[Math.max(0, Math.min(options.length - 1, target))]?.focus();
     const onDown = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
     };
     document.addEventListener('mousedown', onDown);
     document.addEventListener('keydown', onKey);
@@ -254,15 +283,57 @@ function ComposerDial({
       document.removeEventListener('mousedown', onDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [open]);
+  }, [open, options.length, selectedIndex]);
+
+  const onTriggerKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      openMenu(open ? (selectedIndex + 1) % options.length : selectedIndex);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      openMenu(open ? (selectedIndex - 1 + options.length) % options.length : options.length - 1);
+    } else if (e.key === 'Home' && open) {
+      e.preventDefault();
+      focusOption(0);
+    } else if (e.key === 'End' && open) {
+      e.preventDefault();
+      focusOption(options.length - 1);
+    }
+  };
+
+  const onOptionKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      focusOption((index + 1) % options.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      focusOption((index - 1 + options.length) % options.length);
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      focusOption(0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      focusOption(options.length - 1);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMenu(true);
+    } else if (e.key === 'Tab') {
+      closeMenu(false);
+    }
+  };
+
   return (
     <div ref={rootRef} className="relative flex-none">
       <button
+        ref={triggerRef}
         type="button"
         data-testid={testId}
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => (open ? closeMenu(false) : openMenu(selectedIndex))}
+        onKeyDown={onTriggerKeyDown}
         aria-haspopup="listbox"
         aria-expanded={open}
+        aria-controls={open ? listboxId : undefined}
         aria-label={ariaLabel}
         title={title}
         className={cn(
@@ -275,46 +346,53 @@ function ComposerDial({
         <span className="text-[12px] font-medium">{chipLabel}</span>
       </button>
       {open && (
-        <div
-          role="listbox"
-          aria-label={listboxLabel}
-          className="absolute bottom-full left-0 z-50 mb-2 min-w-[12.5rem] rounded-xl border border-line bg-panel p-1 shadow-lg"
-        >
-          {options.map((opt) => {
-            const on = opt.value === value;
-            return (
-              <button
-                key={opt.value || 'default'}
-                type="button"
-                role="option"
-                aria-selected={on}
-                onClick={() => { onChange(opt.value); setOpen(false); }}
-                className={cn(
-                  'flex w-full items-start gap-2 rounded-md px-2.5 py-2 text-left text-[12px] hover:bg-panel-2 md:py-1.5',
-                  on ? 'text-accent-ink' : 'text-fg-dim hover:text-fg',
-                )}
-              >
-                <span aria-hidden className="mt-0.5 w-2.5 flex-none font-mono">{on ? '✓' : ''}</span>
-                <span className="min-w-0 flex-1">
-                  <span className="block font-medium text-fg">{opt.label}</span>
-                  {opt.detail && <span className="block text-[11px] text-fg-dim">{opt.detail}</span>}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+        <>
+          <div aria-hidden className="fixed inset-0 z-40 bg-black/40 md:hidden" onClick={() => closeMenu(false)} />
+          <div
+            id={listboxId}
+            role="listbox"
+            aria-label={listboxLabel}
+            className={cn(composerPopover, 'md:min-w-[12.5rem] md:w-56 md:max-w-[calc(100vw-2rem)] md:p-1')}
+          >
+            <div aria-hidden className="mx-auto mb-2 h-1 w-9 rounded-full bg-line md:hidden" />
+            {options.map((opt, idx) => {
+              const on = opt.value === value;
+              return (
+                <button
+                  key={opt.value || 'default'}
+                  ref={(el) => { optionRefs.current[idx] = el; }}
+                  type="button"
+                  role="option"
+                  aria-selected={on}
+                  onKeyDown={(e) => onOptionKeyDown(e, idx)}
+                  onClick={() => { onChange(opt.value); closeMenu(true); }}
+                  className={cn(
+                    'flex w-full items-start gap-2 rounded-md px-2.5 py-2 text-left text-[12px] hover:bg-panel-2 focus-visible:bg-panel-2 focus-visible:outline-none md:py-1.5',
+                    on ? 'text-accent-ink' : 'text-fg-dim hover:text-fg',
+                  )}
+                >
+                  <span aria-hidden className="mt-0.5 w-2.5 flex-none font-mono">{on ? '✓' : ''}</span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block font-medium text-fg">{opt.label}</span>
+                    {opt.detail && <span className="block text-[11px] text-fg-dim">{opt.detail}</span>}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </>
       )}
     </div>
   );
 }
 
 const SPEED_DIAL_OPTIONS: readonly ComposerDialOption[] = [
-  { value: '', label: 'Default', detail: 'Follow agent or app speed setting.' },
+  { value: '', get label() { return tr('ui.home.default'); }, get detail() { return tr('ui.home.followAgentOrAppSpeed'); } },
   ...SERVICE_TIERS.map((tier) => ({ value: tier.value, label: tier.label, detail: tier.detail })),
 ];
 
 const PACING_DIAL_OPTIONS: readonly ComposerDialOption[] = [
-  { value: '', label: 'Default', detail: 'Follow app computer action pacing.' },
+  { value: '', get label() { return tr('ui.home.default'); }, get detail() { return tr('ui.home.followAppComputerActionPacing'); } },
   ...ACTION_PACING_LEVELS.map((level) => ({ value: level.value, label: level.label, detail: level.detail })),
 ];
 
@@ -3460,9 +3538,44 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     },
     onExit: () => setLiveVoice(false),
   };
+  const activeRealtimeTool = useMemo<RealtimeActiveTool | null>(() => {
+    if (!busy) return null;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const msg = messages[i];
+      if (msg.role === 'user' && !msg.steered) break;
+      if (msg.role !== 'tool' || !msg.tools?.length) continue;
+      for (let j = msg.tools.length - 1; j >= 0; j -= 1) {
+        const tool = msg.tools[j];
+        if (tool.status !== 'running') continue;
+        let details: Record<string, unknown> | undefined;
+        if (tool.params) {
+          try {
+            const parsed = JSON.parse(tool.params);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              details = parsed as Record<string, unknown>;
+            }
+          } catch { /* non-JSON params */ }
+        }
+        let label = '';
+        if (details) {
+          for (const key of ['label', 'app', 'window', 'title', 'target', 'element', 'goal', 'task', 'action', 'field', 'key', 'keys', 'direction', 'name']) {
+            const val = details[key];
+            if (typeof val === 'string' && val.trim()) {
+              label = val.trim().slice(0, 80);
+              break;
+            }
+          }
+        }
+        return { name: tool.name, label, ...(details ? { details } : {}) };
+      }
+    }
+    return null;
+  }, [busy, messages]);
+
   const realtimeOn = liveVoice && liveEngine === 'realtime' && liveFallback === null;
   const realtimeLive = useRealtimeVoice({
     ...liveOptions, enabled: realtimeOn, sessionId: activeSessionId, agentId: currentAgent?.id ?? null,
+    activeTool: activeRealtimeTool,
     onFallback: (reason) => setLiveFallback(reason),
   });
   const classicLive = useLiveVoice({ ...liveOptions, enabled: liveVoice && !realtimeOn });
@@ -3895,11 +4008,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               <ComposerDial
                 testId="speed-dial"
                 value={serviceTier}
-                chipLabel={serviceTier ? serviceTierShort(serviceTier) : (effectiveAgentTier && effectiveAgentTier !== 'standard' ? serviceTierShort(effectiveAgentTier) : 'Speed')}
-                ariaLabel={`Model speed: ${serviceTier ? serviceTierLabel(serviceTier) : 'Default'}`}
-                listboxLabel="Model speed"
-                title={`Model speed: ${serviceTier ? serviceTierLabel(serviceTier) : (effectiveAgentTier ? `${serviceTierLabel(effectiveAgentTier)} (agent default)` : 'Default')}`}
-                active={Boolean(serviceTier && serviceTier !== 'standard')}
+                chipLabel={serviceTier ? serviceTierShort(serviceTier) : (effectiveAgentTier && effectiveAgentTier !== 'standard' ? serviceTierShort(effectiveAgentTier) : tr('ui.home.speed'))}
+                ariaLabel={tr('ui.home.modelSpeedValue', { value: serviceTier ? serviceTierLabel(serviceTier) : 'Default' })}
+                listboxLabel={tr('ui.home.modelSpeed')}
+                title={tr('ui.home.modelSpeedValue', { value: serviceTier ? serviceTierLabel(serviceTier) : (effectiveAgentTier ? `${serviceTierLabel(effectiveAgentTier)} (agent default)` : 'Default') })}
+                active={Boolean(serviceTier)}
                 options={SPEED_DIAL_OPTIONS}
                 onChange={changeServiceTier}
                 icon={(
@@ -3912,11 +4025,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             <ComposerDial
               testId="pacing-dial"
               value={actionPacing}
-              chipLabel={actionPacing ? actionPacingShort(actionPacing) : 'Pacing'}
-              ariaLabel={`Action pacing: ${actionPacing ? actionPacingLabel(actionPacing) : 'Default'}`}
-              listboxLabel="Action pacing"
-              title={`Computer action pacing: ${actionPacing ? actionPacingLabel(actionPacing) : 'Default (Balanced)'}`}
-              active={Boolean(actionPacing && actionPacing !== 'balanced')}
+              chipLabel={actionPacing ? actionPacingShort(actionPacing) : tr('ui.home.pacing')}
+              ariaLabel={tr('ui.home.actionPacingValue', { value: actionPacing ? actionPacingLabel(actionPacing) : 'Default' })}
+              listboxLabel={tr('ui.home.actionPacing')}
+              title={tr('ui.home.computerActionPacingValue', { value: actionPacing ? actionPacingLabel(actionPacing) : 'Default (Balanced)' })}
+              active={Boolean(actionPacing)}
               options={PACING_DIAL_OPTIONS}
               onChange={changeActionPacing}
               icon={(
@@ -4726,8 +4839,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                       <div className="mx-auto -mt-1 flex w-full max-w-3xl items-center px-4 pb-1 sm:px-6">
                         <span
                           data-testid="service-tier-badge"
-                          aria-label={`Served tier: ${badge}`}
-                          title={`Served on ${servedTiers[message.id]} tier`}
+                          aria-label={tr('ui.home.servedTierBadge', { badge })}
+                          title={tr('ui.home.servedOnItemTier', { item: servedTiers[message.id] })}
                           className="inline-flex items-center gap-1 rounded-full border border-line bg-panel-2/70 px-2 py-0.5 font-mono text-[10.5px] text-fg-dim"
                         >
                           <svg aria-hidden width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">

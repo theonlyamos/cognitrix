@@ -7,6 +7,7 @@ returning a structured trace together with a single final diff and screenshot.
 """
 from __future__ import annotations
 
+import dataclasses
 import inspect
 import logging
 import time
@@ -23,6 +24,16 @@ SUPPORTED_ACTIONS = frozenset({'click', 'set_text', 'type', 'press_key', 'scroll
 SUPPORTED_EXPECTS = frozenset({'exists', 'not_exists', 'value_contains', 'focused', 'title_contains'})
 
 _MAX_WAIT_FOR_MS = 30_000
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value).strip().lower() in ('true', '1', 'yes')
 
 
 @dataclass
@@ -80,11 +91,11 @@ class StepSpec:
             x=x_val,
             y=y_val,
             button=str(raw.get('button') or 'left'),
-            double=bool(raw.get('double', False)),
+            double=_as_bool(raw.get('double', False)),
             direction=str(raw.get('direction') or 'down'),
             amount=amount_val,
             title=str(raw['title']) if raw.get('title') is not None else None,
-            use_screen=bool(raw.get('use_screen', False)),
+            use_screen=_as_bool(raw.get('use_screen', False)),
             element_action=str(element_action),
             timeout_ms=timeout_ms,
             expect=raw.get('expect'),
@@ -237,64 +248,138 @@ def _run_safety(
     return _interpret_safety(verdict)
 
 
+def _read_window_state_with_sync(
+    driver: Any,
+    window_id: int,
+    viewer: Any = None,
+    *,
+    refresh: bool = False,
+) -> tuple[Any, list[Any], Any, bool]:
+    """Read (window_info, elements, focused_element, snapshot_synced) without capturing a screenshot when possible."""
+    wid = int(window_id)
+    remote_elements = getattr(driver, 'elements', None)
+    if callable(remote_elements):
+        try:
+            state = _call_with_supported(remote_elements, wid, viewer=viewer, refresh=refresh)
+            if isinstance(state, dict):
+                return (
+                    state.get('window'),
+                    list(state.get('elements') or []),
+                    state.get('focused_element'),
+                    bool(state.get('snapshot_synced', False)),
+                )
+        except Exception:
+            logger.debug('batch remote elements read failed; falling back', exc_info=True)
+    backend = getattr(driver, 'backend', None)
+    win = None
+    if backend is not None and callable(getattr(backend, 'window', None)):
+        try:
+            win = backend.window(wid)
+        except Exception:
+            win = None
+    if backend is not None and callable(getattr(backend, 'elements', None)):
+        elements = list(backend.elements(wid)) if win is not None else []
+        focused = None
+        if win is not None and callable(getattr(backend, 'focused_element', None)):
+            try:
+                focused = backend.focused_element(wid)
+            except Exception:
+                focused = None
+        return win, elements, focused, False
+    # Fallback path without direct backend.elements()
+    if callable(getattr(driver, 'look', None)):
+        _, snap, _, _ = driver.look(wid, None, 1_000_000, viewer=viewer)
+        elements = list(snap.elements) if snap is not None else []
+        focused = next((e for e in elements if (getattr(e, 'state', None) or {}).get('focused')), None)
+        return win, elements, focused, True
+    snap = (getattr(driver, '_snapshots', None) or {}).get(wid)
+    elements = list(snap.elements) if snap is not None else []
+    focused = next((e for e in elements if (getattr(e, 'state', None) or {}).get('focused')), None)
+    return win, elements, focused, False
+
+
 def _read_window_state(
     driver: Any,
     window_id: int,
     viewer: Any = None,
 ) -> tuple[Any, list[Any], Any]:
     """Read (window_info, elements, focused_element) without capturing a screenshot when possible."""
-    backend = getattr(driver, 'backend', None)
-    win = None
-    if backend is not None and callable(getattr(backend, 'window', None)):
-        try:
-            win = backend.window(int(window_id))
-        except Exception:
-            win = None
-    if backend is not None and callable(getattr(backend, 'elements', None)):
-        elements = list(backend.elements(int(window_id))) if win is not None else []
-        focused = None
-        if win is not None and callable(getattr(backend, 'focused_element', None)):
-            try:
-                focused = backend.focused_element(int(window_id))
-            except Exception:
-                focused = None
-        return win, elements, focused
-    # RemoteDriver / fallback path without direct backend.elements()
-    if callable(getattr(driver, 'look', None)):
-        _, snap, _, _ = driver.look(int(window_id), None, 1_000_000, viewer=viewer)
-        elements = list(snap.elements) if snap is not None else []
-        focused = next((e for e in elements if (getattr(e, 'state', None) or {}).get('focused')), None)
-        return win, elements, focused
-    snap = (getattr(driver, '_snapshots', None) or {}).get(int(window_id))
-    elements = list(snap.elements) if snap is not None else []
-    focused = next((e for e in elements if (getattr(e, 'state', None) or {}).get('focused')), None)
+    win, elements, focused, _ = _read_window_state_with_sync(driver, window_id, viewer=viewer)
     return win, elements, focused
 
 
-def _refresh_snapshot_elements(driver: Any, window_id: int, elements: list[Any], viewer: Any = None) -> None:
-    """Keep the driver's snapshot elements current between steps without re-capturing screenshots."""
+def _refresh_snapshot_elements(
+    driver: Any,
+    window_id: int,
+    elements: list[Any],
+    viewer: Any = None,
+    *,
+    win: Any = None,
+) -> None:
+    """Keep the driver's snapshot elements and geometry current between steps without re-capturing screenshots."""
     snapshots = getattr(driver, '_snapshots', None)
     if not isinstance(snapshots, dict):
         return
-    from cognitrix.computer import Snapshot, _snapshot_ids
+    from cognitrix.computer import _SHOT_MAX_H, _SHOT_MAX_W, Snapshot, _snapshot_ids
 
-    old = snapshots.get(int(window_id))
-    if old is not None:
+    wid = int(window_id)
+    old = snapshots.get(wid)
+    if win is None:
+        backend = getattr(driver, 'backend', None)
+        if backend is not None and callable(getattr(backend, 'window', None)):
+            try:
+                win = backend.window(wid)
+            except Exception:
+                win = None
+
+    rect = getattr(win, 'rect', None) if win is not None else None
+    if isinstance(rect, (list, tuple)) and len(rect) == 4:
+        origin = (int(rect[0]), int(rect[1]))
+        size = (max(0, int(rect[2] - rect[0])), max(0, int(rect[3] - rect[1])))
+        if old is not None and tuple(old.size) == size:
+            scale = old.scale
+        elif size[0] > 0 and size[1] > 0:
+            scale = max(size[0] / _SHOT_MAX_W, size[1] / _SHOT_MAX_H, 1.0)
+        else:
+            scale = old.scale if old is not None else 1.0
+    elif old is not None:
         origin, size, scale = old.origin, old.size, old.scale
     else:
-        backend = getattr(driver, 'backend', None)
-        win = backend.window(int(window_id)) if backend is not None and callable(getattr(backend, 'window', None)) else None
-        if win is None:
-            return
-        origin = (int(win.rect[0]), int(win.rect[1]))
-        size = (max(0, int(win.rect[2] - win.rect[0])), max(0, int(win.rect[3] - win.rect[1])))
-        scale = 1.0
+        return
 
-    new_snap = Snapshot(f's{next(_snapshot_ids)}', int(window_id), list(elements), origin, size, scale)
-    snapshots[int(window_id)] = new_snap
+    new_snap = Snapshot(f's{next(_snapshot_ids)}', wid, list(elements), origin, size, scale)
+    snapshots[wid] = new_snap
     seen = getattr(driver, '_seen', None)
     if viewer is not None and isinstance(seen, dict):
-        seen[(viewer, int(window_id))] = new_snap.id
+        seen[(viewer, wid)] = new_snap.id
+
+
+def _apply_mask(
+    mask_elements: Callable[[list[Any]], list[Any]] | None,
+    elements: list[Any],
+    focused: Any,
+) -> tuple[list[Any], Any]:
+    """Apply optional secret-masking hook to elements and focused element before assertions."""
+    if mask_elements is None:
+        return elements, focused
+    masked = list(mask_elements(list(elements)))
+    if focused is None:
+        return masked, None
+    f_ref = getattr(focused, 'ref', None)
+    if f_ref is not None:
+        for idx, el in enumerate(elements):
+            if getattr(el, 'ref', None) == f_ref and idx < len(masked):
+                return masked, masked[idx]
+    for idx, el in enumerate(elements):
+        if (
+            getattr(el, 'role', None) == getattr(focused, 'role', None)
+            and getattr(el, 'name', None) == getattr(focused, 'name', None)
+            and getattr(el, 'rect', None) == getattr(focused, 'rect', None)
+            and idx < len(masked)
+        ):
+            return masked, masked[idx]
+    masked_single = list(mask_elements([focused]))
+    return masked, (masked_single[0] if masked_single else None)
 
 
 def _element_matches(el: Any, spec: Any) -> bool:
@@ -379,13 +464,30 @@ def _focused_matches(focused: Any, elements: list[Any], spec: Any) -> tuple[bool
                 break
     else:
         f_ref = getattr(actual, 'ref', None)
-        for idx, el in enumerate(elements):
-            if (f_ref is not None and getattr(el, 'ref', None) == f_ref) or (
-                str(getattr(el, 'role', '')).lower() == str(getattr(actual, 'role', '')).lower()
-                and str(getattr(el, 'name', '')) == str(getattr(actual, 'name', ''))
-            ):
-                actual_idx = idx
-                break
+        if f_ref is not None:
+            for idx, el in enumerate(elements):
+                if getattr(el, 'ref', None) == f_ref:
+                    actual_idx = idx
+                    break
+        if actual_idx is None:
+            a_rect = getattr(actual, 'rect', None)
+            if isinstance(a_rect, (list, tuple)) and len(a_rect) == 4 and a_rect[2] > a_rect[0] and a_rect[3] > a_rect[1]:
+                for idx, el in enumerate(elements):
+                    if (
+                        str(getattr(el, 'role', '')).lower() == str(getattr(actual, 'role', '')).lower()
+                        and str(getattr(el, 'name', '')) == str(getattr(actual, 'name', ''))
+                        and getattr(el, 'rect', None) == a_rect
+                    ):
+                        actual_idx = idx
+                        break
+        if actual_idx is None:
+            for idx, el in enumerate(elements):
+                if (
+                    str(getattr(el, 'role', '')).lower() == str(getattr(actual, 'role', '')).lower()
+                    and str(getattr(el, 'name', '')) == str(getattr(actual, 'name', ''))
+                ):
+                    actual_idx = idx
+                    break
 
     actual_desc = (
         f'[{actual_idx}] {actual.role} {actual.name!r}'
@@ -493,6 +595,7 @@ def _run_wait_for(
     profile: PacingProfile,
     stop_check: Callable[[], Any] | None,
     viewer: Any,
+    mask_elements: Callable[[list[Any]], list[Any]] | None = None,
 ) -> tuple[str, str, float]:
     """Poll until the wait_for target (element/text/title/expect) appears or timeout expires."""
     from cognitrix.computer import CONFIRMED, FAILED
@@ -553,16 +656,22 @@ def _run_wait_for(
             return 'stopped', stopped, (time.monotonic() - started) * 1000.0
         if getattr(driver, 'held_by', None):
             return 'stopped', f'{driver.held_by} has taken over this computer.', (time.monotonic() - started) * 1000.0
-        win, elements, focused = _read_window_state(driver, window_id, viewer=viewer)
-        if win is not None:
-            _refresh_snapshot_elements(driver, window_id, elements, viewer=viewer)
-        met, reason = _condition_met(win, elements, focused)
+        win, elements, focused, synced = _read_window_state_with_sync(driver, window_id, viewer=viewer, refresh=False)
+        eval_elements, eval_focused = _apply_mask(mask_elements, elements, focused)
+        met, reason = _condition_met(win, eval_elements, eval_focused)
         elapsed_ms = (time.monotonic() - started) * 1000.0
         if met:
+            if win is not None:
+                if callable(getattr(driver, 'elements', None)):
+                    _read_window_state_with_sync(driver, window_id, viewer=viewer, refresh=True)
+                elif not synced:
+                    _refresh_snapshot_elements(driver, window_id, elements, viewer=viewer, win=win)
             return CONFIRMED, f'Wait condition met in {round(elapsed_ms)}ms.', elapsed_ms
         last_reason = reason
         now = time.monotonic()
         if now >= deadline:
+            if win is not None and not synced and not callable(getattr(driver, 'elements', None)):
+                _refresh_snapshot_elements(driver, window_id, elements, viewer=viewer, win=win)
             return FAILED, f'Timed out after {timeout_ms}ms waiting: {last_reason}.', elapsed_ms
         remaining = deadline - now
         if poll_s > 0:
@@ -574,6 +683,7 @@ def _resolve_step_element_index(
     window_id: int,
     step: StepSpec,
     viewer: Any,
+    mask_elements: Callable[[list[Any]], list[Any]] | None = None,
 ) -> tuple[int | None, str | None]:
     """Resolve an element index from step.element (int or name str) or step.name/role."""
     if isinstance(step.element, int) and not isinstance(step.element, bool):
@@ -581,11 +691,13 @@ def _resolve_step_element_index(
     name = step.element if isinstance(step.element, str) else step.name
     if name is None and step.role is None:
         return None, None
-    _, elements, _ = _read_window_state(driver, window_id, viewer=viewer)
-    idx = _find_matching_index(elements, name=name, role=step.role)
+    win, elements, _, synced = _read_window_state_with_sync(driver, window_id, viewer=viewer, refresh=True)
+    eval_elements, _ = _apply_mask(mask_elements, elements, None)
+    idx = _find_matching_index(eval_elements, name=name, role=step.role)
     if idx is None:
         return None, f'No control matching name={name!r}, role={step.role!r}.'
-    _refresh_snapshot_elements(driver, window_id, elements, viewer=viewer)
+    if not synced:
+        _refresh_snapshot_elements(driver, window_id, elements, viewer=viewer, win=win)
     return idx, None
 
 
@@ -597,15 +709,16 @@ def _execute_one_step(
     step_pacing: PacingProfile | None,
     stop_check: Callable[[], Any] | None,
     viewer: Any,
+    mask_elements: Callable[[list[Any]], list[Any]] | None = None,
 ) -> tuple[str, str, float | None]:
     from cognitrix.computer import FAILED
 
     action = step.action
     if action == 'wait_for':
-        return _run_wait_for(driver, window_id, step, profile, stop_check, viewer)
+        return _run_wait_for(driver, window_id, step, profile, stop_check, viewer, mask_elements=mask_elements)
 
     if action == 'click':
-        idx, err = _resolve_step_element_index(driver, window_id, step, viewer)
+        idx, err = _resolve_step_element_index(driver, window_id, step, viewer, mask_elements=mask_elements)
         if err is not None:
             return FAILED, err, None
         if idx is not None:
@@ -639,7 +752,7 @@ def _execute_one_step(
     if action == 'set_text':
         if step.text is None:
             return FAILED, 'set_text step requires text.', None
-        idx, err = _resolve_step_element_index(driver, window_id, step, viewer)
+        idx, err = _resolve_step_element_index(driver, window_id, step, viewer, mask_elements=mask_elements)
         if err is not None:
             return FAILED, err, None
         res = _call_with_supported(
@@ -684,7 +797,7 @@ def _execute_one_step(
         return res.status, res.message, getattr(res, 'settled_ms', None)
 
     if action == 'scroll':
-        idx, err = _resolve_step_element_index(driver, window_id, step, viewer)
+        idx, err = _resolve_step_element_index(driver, window_id, step, viewer, mask_elements=mask_elements)
         if err is not None:
             return FAILED, err, None
         res = _call_with_supported(
@@ -759,22 +872,11 @@ def _final_observe(
             )
             image_b64 = None
             if image is not None:
-                w, h = image.size
-                extra_scale = max(w / max(1, profile.observe_max_dim), h / max(1, profile.observe_max_dim), 1.0)
-                obs = (
-                    image.resize((max(1, round(w / extra_scale)), max(1, round(h / extra_scale))))
-                    if extra_scale > 1.0
-                    else image
-                )
-                if snap is not None and extra_scale > 1.0:
-                    from cognitrix.computer import Snapshot
-                    snapshots = getattr(driver, '_snapshots', None)
-                    if isinstance(snapshots, dict):
-                        snapshots[int(window_id)] = Snapshot(
-                            snap.id, snap.window_id, snap.elements, snap.origin, snap.size, snap.scale * extra_scale
-                        )
+                # Keep driver.look()'s image dimensions and snapshot scale untouched:
+                # for RemoteDriver, the worker owns the authoritative snapshot scale
+                # and mutating client-only scale causes click/masking offsets.
                 buf = io.BytesIO()
-                obs.convert('RGB').save(buf, format='JPEG', quality=75)
+                image.convert('RGB').save(buf, format='JPEG', quality=75)
                 image_b64 = base64.b64encode(buf.getvalue()).decode()
             return (
                 format_diff(diff),
@@ -807,6 +909,8 @@ def execute_action_plan(
     pacing: str | PacingProfile | None = None,
     safety_check: Callable[..., Any] | None = None,
     stop_check: Callable[[], Any] | None = None,
+    mask_elements: Callable[[list[Any]], list[Any]] | None = None,
+    resolve_point: Callable[[float, float], tuple[float, float]] | None = None,
     viewer: Any = None,
 ) -> BatchPlanResult:
     """Execute a short multi-step UI plan locally with per-step a11y checks.
@@ -850,7 +954,7 @@ def execute_action_plan(
     for idx, raw in enumerate(raw_steps):
         try:
             spec = StepSpec.from_dict(raw)
-        except ValueError as exc:
+        except (ValueError, TypeError) as exc:
             return BatchPlanResult(
                 ok=False,
                 steps_completed=0,
@@ -903,6 +1007,18 @@ def execute_action_plan(
             stopped_reason = msg
             break
 
+        # Convert normalized step coordinates lazily against the current snapshot right before each step runs.
+        exec_step = step
+        if resolve_point is not None and step.x is not None and step.y is not None:
+            try:
+                ix, iy = resolve_point(step.x, step.y)
+            except Exception as exc:
+                msg = str(exc) or type(exc).__name__
+                outcomes.append(StepOutcome(idx, step.action, FAILED, msg, ok=False, label=step.label))
+                stopped_reason = f'Step {idx + 1} ({step.action}) error: {msg}'
+                break
+            exec_step = dataclasses.replace(step, x=ix, y=iy)
+
         win_now = None
         backend = getattr(driver, 'backend', None)
         if backend is not None and callable(getattr(backend, 'window', None)):
@@ -911,7 +1027,7 @@ def execute_action_plan(
             except Exception:
                 win_now = None
 
-        safety_msg = _run_safety(safety_check, step, idx, win_now)
+        safety_msg = _run_safety(safety_check, exec_step, idx, win_now)
         if safety_msg:
             outcomes.append(StepOutcome(idx, step.action, 'blocked', safety_msg, ok=False, label=step.label))
             stopped_reason = safety_msg
@@ -919,7 +1035,14 @@ def execute_action_plan(
 
         try:
             status, message, settled_ms = _execute_one_step(
-                driver, int(window_id), step, profile, step_pacing, stop_check, viewer
+                driver,
+                int(window_id),
+                exec_step,
+                profile,
+                step_pacing,
+                stop_check,
+                viewer,
+                mask_elements=mask_elements,
             )
         except Exception as exc:
             msg = str(exc) or type(exc).__name__
@@ -947,11 +1070,14 @@ def execute_action_plan(
         # Refresh elements after the step for assertions or subsequent steps.
         needs_state = (step.expect is not None and step.action != 'wait_for') or (idx + 1 < total)
         if needs_state:
-            win_after, elements_after, focused_after = _read_window_state(driver, window_id, viewer=viewer)
-            if win_after is not None:
-                _refresh_snapshot_elements(driver, window_id, elements_after, viewer=viewer)
+            win_after, elements_after, focused_after, synced = _read_window_state_with_sync(
+                driver, window_id, viewer=viewer, refresh=True
+            )
+            if win_after is not None and not synced:
+                _refresh_snapshot_elements(driver, window_id, elements_after, viewer=viewer, win=win_after)
             if step.expect is not None and step.action != 'wait_for':
-                assertion_err = check_expect(step.expect, elements_after, focused_after, win_after)
+                eval_elements, eval_focused = _apply_mask(mask_elements, elements_after, focused_after)
+                assertion_err = check_expect(step.expect, eval_elements, eval_focused, win_after)
                 assertion_ok = assertion_err is None
                 if not assertion_ok:
                     outcomes.append(

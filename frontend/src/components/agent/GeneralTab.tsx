@@ -9,6 +9,7 @@ import { BASE_URLS, HARNESS_PROVIDERS, MODELS, PROVIDERS, PROVIDER_LABELS, ignor
 import HarnessNote from '@/components/HarnessNote';
 import PlanNote from '@/components/PlanNote';
 import { REASONING_LEVELS } from '@/lib/reasoning';
+import { SERVICE_TIERS, normalizeServiceTier, supportsServiceTier } from '@/lib/speed';
 import { handleFor, payloadFrom, promptSummary, type TabProps } from '@/lib/agentDraft';
 import { Card, Check, Eyebrow, buttonClass, inputClass, linkButtonClass } from '@/components/agent/ui';
 import { cn } from '@/lib/utils';
@@ -19,14 +20,19 @@ const labelClass = 'flex flex-col gap-1.5 text-[13px] font-medium';
 
 export default function GeneralTab({ agent, draft, update, overview, catalog, remove }: TabProps) {
   const navigate = useNavigate();
-  const ids = { name: useId(), desc: useId(), provider: useId(), model: useId(), reasoning: useId(), temp: useId(), max: useId(), base: useId(), backup: useId(), backupModel: useId(), prompt: useId() };
+  const ids = { name: useId(), desc: useId(), provider: useId(), model: useId(), reasoning: useId(), speedTier: useId(), temp: useId(), max: useId(), base: useId(), backup: useId(), backupModel: useId(), prompt: useId() };
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const noTemperature = ignoresTemperature(draft.provider, draft.model);
   const words = draft.systemPrompt.trim() ? draft.systemPrompt.trim().split(/\s+/).length : 0;
 
   const changeProvider = (next: string) => {
-    update({ provider: next, model: MODELS[next]?.[0] || '', baseUrl: BASE_URLS[next] || '' });
+    update({
+      provider: next,
+      model: MODELS[next]?.[0] || '',
+      baseUrl: BASE_URLS[next] || '',
+      ...(supportsServiceTier(next) ? {} : { serviceTier: '' }),
+    });
   };
 
   const teams = overview?.teams || [];
@@ -161,6 +167,27 @@ export default function GeneralTab({ agent, draft, update, overview, catalog, re
             </select>
             <span className="text-[12px] font-normal text-fg-dim">{tr('ui.agent.generalTab.howHardItThinksBefore')}</span>
           </label>
+          {supportsServiceTier(draft.provider) && (
+            <label htmlFor={ids.speedTier} className={labelClass}>
+              {tr('ui.agent.generalTab.speedTier')}
+              <select
+                id={ids.speedTier}
+                aria-label={tr('ui.agent.generalTab.speedTier')}
+                value={draft.serviceTier}
+                onChange={(e) => update({ serviceTier: normalizeServiceTier(e.target.value) })}
+                className={inputClass}
+              >
+                <option value="">{tr('ui.agent.generalTab.appDefault')}</option>
+                {SERVICE_TIERS.map((tier) => (
+                  <option key={tier.value} value={tier.value}>{tier.label}</option>
+                ))}
+              </select>
+              <span className="text-[12px] font-normal text-fg-dim">
+                {SERVICE_TIERS.find((tier) => tier.value === draft.serviceTier)?.detail
+                  ?? tr('ui.agent.generalTab.followsTheAppWideDefault')}
+              </span>
+            </label>
+          )}
         </div>
         <details className="mt-4">
           <summary className="cursor-pointer text-[13px] text-fg-dim hover:text-fg">{tr('ui.agent.generalTab.advancedTemperatureMaxTokensCustom')}</summary>

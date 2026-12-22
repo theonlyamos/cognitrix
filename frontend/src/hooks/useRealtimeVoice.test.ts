@@ -4,6 +4,8 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { api } from '@/lib/api';
 import { LiveVoicePanel } from '@/components/LiveVoice';
+import { SessionProvider } from '@/context/SessionContext';
+import Home from '@/pages/Home';
 import {
   approvalToolResult,
   buildDesktopProgressFrame,
@@ -12,6 +14,41 @@ import {
   useRealtimeVoice,
 } from '@/hooks/useRealtimeVoice';
 import { getLiveVoicePrefs, setLiveVoicePrefs } from '@/lib/liveVoice';
+
+const homeHarness = vi.hoisted(() => ({
+  onMessage: null as null | ((event: Record<string, unknown>) => void),
+  emptyList: [] as unknown[],
+  refetch: vi.fn(),
+  setData: vi.fn(),
+  agents: [{ id: 'agent-1', name: 'Ada', llm: { provider: 'openai', model: 'gpt-6.2-sol' } }],
+  chats: [{ id: 'c1', title: 'Voice Desktop', message_count: 2, kind: 'agent', agent_id: 'agent-1', team_id: null }],
+}));
+
+vi.mock('@/hooks/useResource', () => ({
+  useResource: (path: string | null) => ({
+    data: path === '/agents'
+      ? homeHarness.agents
+      : path === '/sessions/chats' || path?.startsWith('/sessions/agents/')
+        ? homeHarness.chats
+        : homeHarness.emptyList,
+    loading: false,
+    error: null,
+    loadedPath: path,
+    refetch: homeHarness.refetch,
+    setData: homeHarness.setData,
+  }),
+}));
+
+vi.mock('@/hooks/useSSE', () => ({
+  useSSE: ({ onMessage }: { onMessage: (event: Record<string, unknown>) => void }) => {
+    homeHarness.onMessage = onMessage;
+    return { isConnected: true, error: null, reconnect: vi.fn(), streamId: 'stream-1' };
+  },
+}));
+
+vi.mock('@/components/MarkdownMessage', () => ({
+  default: ({ content }: { content: string }) => createElement('div', null, content),
+}));
 
 class FakeWebSocket {
   static OPEN = 1;
@@ -226,5 +263,107 @@ describe('realtime voice', () => {
     fireEvent.click(checkbox);
     expect(checkbox.checked).toBe(true);
     expect(getLiveVoicePrefs().desktopMode).toBe(true);
+  });
+
+  it('wires active running tool from Home SSE events to realtime Desktop mode progress frames', async () => {
+    makeFakeAudioEnv();
+    setLiveVoicePrefs({ engine: 'realtime', desktopMode: true });
+    localStorage.setItem('selectedAgentId', 'agent-1');
+    localStorage.setItem('chatSession:agent-1', 'c1');
+    Element.prototype.scrollTo = vi.fn();
+    Element.prototype.scrollIntoView = vi.fn();
+    vi.stubGlobal('IntersectionObserver', class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+      takeRecords() { return []; }
+    });
+
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === '/sessions/c1/chat') {
+        return { data: [{ role: 'user', type: 'text', content: 'Open Gmail' }] } as never;
+      }
+      if (path === '/sessions/c1/model') return { data: { chat_model: {} } } as never;
+      return { data: [] } as never;
+    });
+    vi.spyOn(api, 'post').mockImplementation(async (path: string) => {
+      if (path === '/audio/live') {
+        return {
+          data: {
+            path: 'audio/live/socket?ticket=t-home',
+            provider: 'openai',
+            model: 'gpt-realtime',
+            voice: 'marin',
+            input_rate: 24000,
+            output_rate: 24000,
+            desktop_mode: true,
+          },
+        } as never;
+      }
+      return { data: { session_id: 'c1' } } as never;
+    });
+
+    await import('@/components/MarkdownMessage');
+
+    render(
+      createElement(
+        MemoryRouter,
+        { initialEntries: ['/home?chat=c1'], future: { v7_relativeSplatPath: true, v7_startTransition: true } },
+        createElement(SessionProvider, null, createElement(Home)),
+      ),
+    );
+
+    await waitFor(() => expect(screen.getByText('Open Gmail')).toBeInTheDocument(), { timeout: 5000 });
+
+    // Start live voice mode from the composer button.
+    fireEvent.click(screen.getByRole('button', { name: 'Live voice mode' }));
+    await waitFor(() => expect(FakeWebSocket.instances.length).toBe(1), { timeout: 5000 });
+    const ws = FakeWebSocket.instances[0];
+
+    act(() => {
+      ws.emitJson({
+        type: 'ready',
+        provider: 'openai',
+        model: 'gpt-realtime',
+        input_rate: 24000,
+        output_rate: 24000,
+        desktop_mode: true,
+      });
+    });
+
+    // Simulate the live model invoking ask_agent so Home becomes busy, then a tool starts via SSE.
+    act(() => {
+      ws.emitJson({
+        type: 'tool',
+        call_id: 'call-1',
+        name: 'ask_agent',
+        args: { request: 'Open Gmail for me' },
+      });
+    });
+
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith(
+      '/agents/chat',
+      expect.objectContaining({ message: 'Open Gmail for me' }),
+    ), { timeout: 5000 });
+
+    act(() => {
+      homeHarness.onMessage?.({
+        type: 'tool',
+        session_id: 'c1',
+        status: 'started',
+        tool_name: 'open_app',
+        tool_call_id: 'tc-1',
+        params: JSON.stringify({ app: 'Gmail' }),
+      });
+    });
+
+    await waitFor(() => {
+      expect(ws.sent).toContain(JSON.stringify({
+        type: 'progress',
+        tool: 'open_app',
+        label: 'Gmail',
+        details: { app: 'Gmail' },
+      }));
+    }, { timeout: 5000 });
   });
 });

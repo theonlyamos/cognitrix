@@ -12,7 +12,9 @@ from cognitrix.providers import base, prediction
 from cognitrix.providers.base import LLM, LLMManager
 from cognitrix.providers.prediction import (
     MAX_PREDICTION_CHARS,
+    MIN_PREDICTION_CHARS,
     build_prediction_param,
+    extract_rewrite_source,
     supports_predicted_outputs,
     turn_prediction_content,
     with_predicted_output,
@@ -158,3 +160,103 @@ async def test_create_with_retry_strips_rejected_prediction_and_retries_once():
     assert len(seen_params) == 2
     assert 'prediction' in seen_params[0]
     assert 'prediction' not in seen_params[1]
+
+
+# --- M1: extract_rewrite_source helper ----------------------------------------
+
+
+_LONG_CODE = (
+    'def compute_invoice_total(line_items, tax_rate=0.08):\n'
+    '    subtotal = sum(item["qty"] * item["price"] for item in line_items)\n'
+    '    tax = round(subtotal * tax_rate, 2)\n'
+    '    return {"subtotal": subtotal, "tax": tax, "total": round(subtotal + tax, 2)}\n'
+)
+assert len(_LONG_CODE) >= MIN_PREDICTION_CHARS
+
+_LONG_DOC = (
+    'Hi team,\n\n'
+    'Thanks for joining the Q3 roadmap review earlier today. '
+    'We agreed to ship the new indexing pipeline by Friday and complete the security audit early next week.'
+)
+assert len(_LONG_DOC) >= MIN_PREDICTION_CHARS
+
+
+def test_extract_rewrite_source_prefers_valid_prior_reply():
+    assert extract_rewrite_source([], prior_reply='Previous draft reply') == 'Previous draft reply'
+    assert extract_rewrite_source(None, prior_reply='<think>internal thoughts</think>\nFinal draft') == 'Final draft'
+
+    # Invalid/empty/thinking-only/oversized prior_reply falls through to messages.
+    prompt = [{'role': 'user', 'content': f'Please refactor this function:\n```python\n{_LONG_CODE}\n```'}]
+    assert extract_rewrite_source(prompt, prior_reply='') == _LONG_CODE
+    assert extract_rewrite_source(prompt, prior_reply='   \n ') == _LONG_CODE
+    assert extract_rewrite_source(prompt, prior_reply='<think>only thoughts</think>') == _LONG_CODE
+    assert extract_rewrite_source(prompt, prior_reply='x' * (MAX_PREDICTION_CHARS + 1)) == _LONG_CODE
+
+
+def test_extract_rewrite_source_extracts_single_substantial_block_on_rewrite_intent():
+    # Fenced backtick block (instruction before)
+    msgs_fence = [{'role': 'user', 'content': f'Fix the rounding bug in this code:\n\n```python\n{_LONG_CODE}\n```'}]
+    assert extract_rewrite_source(msgs_fence) == _LONG_CODE
+
+    # Fenced tilde block (instruction after)
+    msgs_tilde = [{'role': 'user', 'content': f'~~~python\n{_LONG_CODE}\n~~~\nPlease update this to handle discounts.'}]
+    assert extract_rewrite_source(msgs_tilde) == _LONG_CODE
+
+    # Tagged document block
+    msgs_tag = [{'role': 'user', 'content': f'Rewrite this draft to sound more formal:\n<draft>\n{_LONG_DOC}\n</draft>'}]
+    assert extract_rewrite_source(msgs_tag) == _LONG_DOC
+
+    # Horizontal-rule separated document
+    msgs_hr = [{'role': 'user', 'content': f'Edit and polish this email:\n---\n{_LONG_DOC}'}]
+    assert extract_rewrite_source(msgs_hr) == _LONG_DOC
+
+    # Colon-delimited header followed by document body
+    msgs_colon = [{'role': 'user', 'content': f'Proofread and fix grammar in this message:\n\n{_LONG_DOC}'}]
+    assert extract_rewrite_source(msgs_colon) == _LONG_DOC
+
+    # Plain string messages and list-of-parts content
+    assert extract_rewrite_source(f'Refactor this helper:\n```python\n{_LONG_CODE}\n```') == _LONG_CODE
+    msgs_parts = [{'role': 'user', 'content': [{'type': 'text', 'text': f'Update this:\n```python\n{_LONG_CODE}\n```'}]}]
+    assert extract_rewrite_source(msgs_parts) == _LONG_CODE
+
+    # Trailing system note does not hide the latest user message
+    msgs_with_sys = [
+        {'role': 'user', 'content': f'Refactor this:\n```python\n{_LONG_CODE}\n```'},
+        {'role': 'system', 'content': 'Keep output concise.'},
+    ]
+    assert extract_rewrite_source(msgs_with_sys) == _LONG_CODE
+
+
+def test_extract_rewrite_source_rejects_ambiguous_short_or_non_rewrite_prompts():
+    # Too short (< 120 chars)
+    assert extract_rewrite_source([{'role': 'user', 'content': 'Fix this:\n```python\nx = 1\n```'}]) is None
+
+    # Multiple blocks -> ambiguous
+    two_blocks = f'Refactor both:\n```python\n{_LONG_CODE}\n```\n```python\n{_LONG_CODE}\n```'
+    assert extract_rewrite_source([{'role': 'user', 'content': two_blocks}]) is None
+
+    # Oversized block (> MAX_PREDICTION_CHARS)
+    huge = 'x' * (MAX_PREDICTION_CHARS + 10)
+    assert extract_rewrite_source([{'role': 'user', 'content': f'Rewrite this:\n```\n{huge}\n```'}]) is None
+
+    # Non-rewrite intents (explain, summarize, review)
+    for verb in ('Explain what this function does:', 'Summarize this code:', 'Review this for security bugs:'):
+        assert extract_rewrite_source([{'role': 'user', 'content': f'{verb}\n```python\n{_LONG_CODE}\n```'}]) is None
+
+    # Negated rewrite
+    neg = f"Don't rewrite the whole file, just tell me which line is buggy:\n```python\n{_LONG_CODE}\n```"
+    assert extract_rewrite_source([{'role': 'user', 'content': neg}]) is None
+
+    # "update me" is a status request, not a document edit
+    status_q = f'Can you update me on the deployment status:\n\n{_LONG_DOC}'
+    assert extract_rewrite_source([{'role': 'user', 'content': status_q}]) is None
+
+    # Latest non-system message is assistant or tool -> None
+    assert extract_rewrite_source([
+        {'role': 'user', 'content': f'Refactor this:\n```python\n{_LONG_CODE}\n```'},
+        {'role': 'assistant', 'content': 'Working on it.'},
+    ]) is None
+    assert extract_rewrite_source([
+        {'role': 'user', 'content': f'Refactor this:\n```python\n{_LONG_CODE}\n```'},
+        {'role': 'tool', 'tool_call_id': 'c1', 'content': 'ok'},
+    ]) is None

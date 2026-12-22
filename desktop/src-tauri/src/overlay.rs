@@ -23,7 +23,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{
+    webview::PageLoadEvent, AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
+};
 
 use crate::engine::{self, Status};
 use crate::settings;
@@ -96,8 +99,69 @@ struct Draw<'a> {
 }
 
 #[derive(Default)]
+struct DeliveryState {
+    cursor_ready: bool,
+    stop_ready: bool,
+    pending_cursor_js: Vec<String>,
+    pending_stop_js: Vec<String>,
+}
+
+impl DeliveryState {
+    const MAX_PENDING: usize = 16;
+
+    fn reset_cursor(&mut self) {
+        self.cursor_ready = false;
+        self.pending_cursor_js.clear();
+    }
+
+    fn reset_stop(&mut self) {
+        self.stop_ready = false;
+        self.pending_stop_js.clear();
+    }
+
+    fn queue_or_ready_cursor(&mut self, script: String) -> Option<String> {
+        if self.cursor_ready {
+            return Some(script);
+        }
+        if self.pending_cursor_js.len() >= Self::MAX_PENDING {
+            self.pending_cursor_js.remove(0);
+        }
+        self.pending_cursor_js.push(script);
+        None
+    }
+
+    fn queue_or_ready_stop(&mut self, script: String) -> Option<String> {
+        if self.stop_ready {
+            return Some(script);
+        }
+        if self.pending_stop_js.len() >= Self::MAX_PENDING {
+            self.pending_stop_js.remove(0);
+        }
+        self.pending_stop_js.push(script);
+        None
+    }
+
+    fn mark_cursor_ready(&mut self) -> Vec<String> {
+        self.cursor_ready = true;
+        std::mem::take(&mut self.pending_cursor_js)
+    }
+
+    fn mark_stop_ready(&mut self) -> Vec<String> {
+        self.stop_ready = true;
+        std::mem::take(&mut self.pending_stop_js)
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending_cursor_js.clear();
+        self.pending_stop_js.clear();
+    }
+}
+
+#[derive(Default)]
 pub struct OverlayState {
-    hide_after: Mutex<Option<Instant>>,
+    cursor_hide_after: Mutex<Option<Instant>>,
+    stop_hide_after: Mutex<Option<Instant>>,
+    delivery: Mutex<DeliveryState>,
     /// The agent acting most recently: (id, name), for the Stop pill.
     agent: Mutex<Option<(String, String)>>,
 }
@@ -114,16 +178,28 @@ pub fn watch(app: &AppHandle) {
     let idle_app = app.clone();
     thread::spawn(move || loop {
         thread::sleep(Duration::from_millis(500));
+        let now = Instant::now();
         let state = idle_app.state::<OverlayState>();
-        let expired = state
-            .hide_after
-            .lock()
-            .unwrap()
-            .map(|deadline| Instant::now() >= deadline)
-            .unwrap_or(false);
-        if expired {
-            *state.hide_after.lock().unwrap() = None;
-            hide(&idle_app);
+        let hide_cursor = {
+            let mut guard = state.cursor_hide_after.lock().unwrap();
+            if guard.is_some_and(|deadline| now >= deadline) {
+                *guard = None;
+                true
+            } else {
+                false
+            }
+        };
+        let hide_stop = {
+            let mut guard = state.stop_hide_after.lock().unwrap();
+            if guard.is_some_and(|deadline| now >= deadline) {
+                *guard = None;
+                true
+            } else {
+                false
+            }
+        };
+        if hide_cursor || hide_stop {
+            hide_windows(&idle_app, hide_cursor, hide_stop);
         }
     });
 }
@@ -266,33 +342,115 @@ fn build_draw<'a>(action: &'a Action, origin: PhysicalPosition<i32>, scale: f64)
     }
 }
 
+fn update_hide_deadlines(
+    cursor_hide_after: &mut Option<Instant>,
+    stop_hide_after: &mut Option<Instant>,
+    action: &Action,
+    cursor_enabled: bool,
+    now: Instant,
+) {
+    let candidate = now + action_hold_duration(action);
+    match action.kind.as_deref() {
+        Some("highlight" | "circle" | "note") => {
+            *cursor_hide_after = Some(cursor_hide_after.map_or(candidate, |prev| prev.max(candidate)));
+        }
+        Some("clear") => {
+            *cursor_hide_after = cursor_hide_after.map(|prev| prev.min(candidate));
+        }
+        Some("countdown") => {
+            *stop_hide_after = Some(stop_hide_after.map_or(candidate, |prev| prev.max(candidate)));
+            if action.x.is_some() && action.y.is_some() {
+                *cursor_hide_after = Some(cursor_hide_after.map_or(candidate, |prev| prev.max(candidate)));
+            }
+        }
+        Some("countdown_end") => {
+            if cursor_enabled {
+                *stop_hide_after = Some(now + IDLE_HIDE);
+            } else {
+                *stop_hide_after = None;
+                *cursor_hide_after = None;
+            }
+        }
+        _ => {
+            *cursor_hide_after = Some(cursor_hide_after.map_or(candidate, |prev| prev.max(candidate)));
+            *stop_hide_after = Some(stop_hide_after.map_or(candidate, |prev| prev.max(candidate)));
+        }
+    }
+}
+
+fn eval_cursor(app: &AppHandle, window: &WebviewWindow, script: String) {
+    let ready_script = {
+        let state = app.state::<OverlayState>();
+        let mut guard = state.delivery.lock().unwrap();
+        guard.queue_or_ready_cursor(script)
+    };
+    if let Some(js) = ready_script {
+        let _ = window.eval(&js);
+    }
+}
+
+fn eval_stop(app: &AppHandle, window: &WebviewWindow, script: String) {
+    let ready_script = {
+        let state = app.state::<OverlayState>();
+        let mut guard = state.delivery.lock().unwrap();
+        guard.queue_or_ready_stop(script)
+    };
+    if let Some(js) = ready_script {
+        let _ = window.eval(&js);
+    }
+}
+
+fn flush_cursor(window: &WebviewWindow) {
+    let pending = {
+        let Some(state) = window.app_handle().try_state::<OverlayState>() else {
+            return;
+        };
+        let mut guard = state.delivery.lock().unwrap();
+        guard.mark_cursor_ready()
+    };
+    for script in pending {
+        let _ = window.eval(&script);
+    }
+}
+
+fn flush_stop(window: &WebviewWindow) {
+    let pending = {
+        let Some(state) = window.app_handle().try_state::<OverlayState>() else {
+            return;
+        };
+        let mut guard = state.delivery.lock().unwrap();
+        guard.mark_stop_ready()
+    };
+    for script in pending {
+        let _ = window.eval(&script);
+    }
+}
+
 fn show_action(app: &AppHandle, action: Action) {
+    let cursor_enabled = settings::load(app).agent_cursor;
     let is_countdown = matches!(action.kind.as_deref(), Some("countdown" | "countdown_end"));
-    if !is_countdown && !settings::load(app).agent_cursor {
+    if !is_countdown && !cursor_enabled {
         return;
     }
     let state = app.state::<OverlayState>();
-    let candidate = Instant::now() + action_hold_duration(&action);
+    let now = Instant::now();
     {
-        let mut guard = state.hide_after.lock().unwrap();
-        *guard = match action.kind.as_deref() {
-            Some("countdown_end") => Some(candidate),
-            Some("clear") => guard.map(|prev| prev.min(candidate)),
-            _ => Some(guard.map_or(candidate, |prev| prev.max(candidate))),
-        };
+        let mut cursor_guard = state.cursor_hide_after.lock().unwrap();
+        let mut stop_guard = state.stop_hide_after.lock().unwrap();
+        update_hide_deadlines(&mut cursor_guard, &mut stop_guard, &action, cursor_enabled, now);
     }
     if !action.agent_id.is_empty() {
         *state.agent.lock().unwrap() = Some((action.agent_id.clone(), action.agent.clone()));
     }
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        if let Err(e) = draw(&handle, &action) {
+        if let Err(e) = draw(&handle, &action, cursor_enabled) {
             log::warn!("agent cursor: {e}");
         }
     });
 }
 
-fn draw(app: &AppHandle, action: &Action) -> tauri::Result<()> {
+fn draw(app: &AppHandle, action: &Action, cursor_enabled: bool) -> tauri::Result<()> {
     match action.kind.as_deref() {
         Some("clear") => {
             if let Some(cursor) = app.get_webview_window(CURSOR) {
@@ -300,7 +458,7 @@ fn draw(app: &AppHandle, action: &Action) -> tauri::Result<()> {
                 let scale = cursor.scale_factor().unwrap_or(1.0);
                 let draw = build_draw(action, origin, scale);
                 let json = serde_json::to_string(&draw).unwrap_or_else(|_| "{}".into());
-                let _ = cursor.eval(&format!("window.agentAction && window.agentAction({json})"));
+                eval_cursor(app, &cursor, format!("window.agentAction && window.agentAction({json})"));
             }
             return Ok(());
         }
@@ -311,7 +469,7 @@ fn draw(app: &AppHandle, action: &Action) -> tauri::Result<()> {
             let draw = build_draw(action, origin, scale);
             let json = serde_json::to_string(&draw).unwrap_or_else(|_| "{}".into());
             show_quietly(&cursor);
-            let _ = cursor.eval(&format!("window.agentAction && window.agentAction({json})"));
+            eval_cursor(app, &cursor, format!("window.agentAction && window.agentAction({json})"));
             return Ok(());
         }
         Some("countdown") => {
@@ -331,11 +489,11 @@ fn draw(app: &AppHandle, action: &Action) -> tauri::Result<()> {
             let draw = build_draw(action, origin, scale);
             let json = serde_json::to_string(&draw).unwrap_or_else(|_| "{}".into());
             show_quietly(&stop);
-            let _ = stop.eval(&format!("window.agentCountdown && window.agentCountdown({json})"));
+            eval_stop(app, &stop, format!("window.agentCountdown && window.agentCountdown({json})"));
             if action.x.is_some() && action.y.is_some() {
                 if let Some(win) = cursor {
                     show_quietly(&win);
-                    let _ = win.eval(&format!("window.agentAction && window.agentAction({json})"));
+                    eval_cursor(app, &win, format!("window.agentAction && window.agentAction({json})"));
                 }
             }
             return Ok(());
@@ -344,10 +502,16 @@ fn draw(app: &AppHandle, action: &Action) -> tauri::Result<()> {
             let draw = build_draw(action, PhysicalPosition::new(0, 0), 1.0);
             let json = serde_json::to_string(&draw).unwrap_or_else(|_| "{}".into());
             if let Some(stop) = app.get_webview_window(STOP) {
-                let _ = stop.eval(&format!("window.agentCountdown && window.agentCountdown({json})"));
+                eval_stop(app, &stop, format!("window.agentCountdown && window.agentCountdown({json})"));
+                if !cursor_enabled {
+                    hide_window(&stop);
+                }
             }
             if let Some(cursor) = app.get_webview_window(CURSOR) {
-                let _ = cursor.eval(&format!("window.agentAction && window.agentAction({json})"));
+                eval_cursor(app, &cursor, format!("window.agentAction && window.agentAction({json})"));
+                if !cursor_enabled {
+                    hide_window(&cursor);
+                }
             }
             return Ok(());
         }
@@ -363,21 +527,30 @@ fn draw(app: &AppHandle, action: &Action) -> tauri::Result<()> {
     let draw = build_draw(action, origin, scale);
     let json = serde_json::to_string(&draw).unwrap_or_else(|_| "{}".into());
     show_quietly(&cursor);
-    let _ = cursor.eval(&format!("window.agentAction && window.agentAction({json})"));
+    eval_cursor(app, &cursor, format!("window.agentAction && window.agentAction({json})"));
     show_quietly(&stop);
-    let _ = stop.eval(&format!("window.agentActive && window.agentActive({json})"));
+    eval_stop(app, &stop, format!("window.agentActive && window.agentActive({json})"));
     Ok(())
 }
 
-fn hide(app: &AppHandle) {
+fn hide_windows(app: &AppHandle, hide_cursor: bool, hide_stop: bool) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        for label in [CURSOR, STOP] {
-            if let Some(window) = handle.get_webview_window(label) {
+        if hide_cursor {
+            if let Some(window) = handle.get_webview_window(CURSOR) {
+                hide_window(&window);
+            }
+        }
+        if hide_stop {
+            if let Some(window) = handle.get_webview_window(STOP) {
                 hide_window(&window);
             }
         }
     });
+}
+
+fn hide(app: &AppHandle) {
+    hide_windows(app, true, true);
 }
 
 /// Hide a window shown by show_quietly. On Windows that showed it behind the
@@ -410,6 +583,7 @@ fn cursor_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let window = match app.get_webview_window(CURSOR) {
         Some(window) => window,
         None => {
+            app.state::<OverlayState>().delivery.lock().unwrap().reset_cursor();
             let builder = WebviewWindowBuilder::new(app, CURSOR, WebviewUrl::App("overlay.html".into()));
             let window = see_through(builder)
                 .title("Cognitrix agent cursor")
@@ -421,6 +595,11 @@ fn cursor_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
                 .focused(false)
                 .visible(false)
                 .additional_browser_args(crate::BROWSER_ARGS)
+                .on_page_load(|window, payload| {
+                    if matches!(payload.event(), PageLoadEvent::Finished) && payload.url().scheme() != "about" {
+                        flush_cursor(&window);
+                    }
+                })
                 .build()?;
             window.set_ignore_cursor_events(true)?;
             native::make_overlay(&window, true);
@@ -438,6 +617,7 @@ fn stop_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     if let Some(window) = app.get_webview_window(STOP) {
         return Ok(window);
     }
+    app.state::<OverlayState>().delivery.lock().unwrap().reset_stop();
     let builder = WebviewWindowBuilder::new(app, STOP, WebviewUrl::App("stop.html".into()));
     let window = see_through(builder)
         .title("Cognitrix agent")
@@ -450,6 +630,11 @@ fn stop_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .focused(false)
         .visible(false)
         .additional_browser_args(crate::BROWSER_ARGS)
+        .on_page_load(|window, payload| {
+            if matches!(payload.event(), PageLoadEvent::Finished) && payload.url().scheme() != "about" {
+                flush_stop(&window);
+            }
+        })
         .build()?;
     // Top centre of the main monitor, below its top edge.
     if let Ok(Some(monitor)) = window.primary_monitor() {
@@ -503,12 +688,17 @@ fn post_engine(app: &AppHandle, path: &str, body: &str, refusal_msg: &str) -> Re
 /// slow or finished run can never leave them on screen. Blocks for up to a few
 /// seconds on the engine: don't call it on the main thread.
 pub fn stop(app: &AppHandle, agent_id: Option<String>) -> Result<(), String> {
-    *app.state::<OverlayState>().hide_after.lock().unwrap() = None;
+    {
+        let state = app.state::<OverlayState>();
+        *state.cursor_hide_after.lock().unwrap() = None;
+        *state.stop_hide_after.lock().unwrap() = None;
+        state.delivery.lock().unwrap().clear_pending();
+    }
     hide(app);
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(pill) = handle.get_webview_window(STOP) {
-            let _ = pill.eval("window.agentStopped && window.agentStopped()");
+            eval_stop(&handle, &pill, "window.agentStopped && window.agentStopped()".into());
         }
     });
     let body = serde_json::json!({ "agent_id": agent_id }).to_string();
@@ -516,11 +706,29 @@ pub fn stop(app: &AppHandle, agent_id: Option<String>) -> Result<(), String> {
 }
 
 /// Cancel an active safety countdown on the engine (or every active countdown
-/// when `countdown_id` is None). Blocks briefly on the local engine call:
-/// don't call it on the main thread.
+/// when `countdown_id` is None). Only emits `countdown_end` to the overlay
+/// windows after the engine confirms cancellation so transient failures can be
+/// retried. Blocks briefly on the local engine call: don't call it on the main
+/// thread.
 pub fn cancel_countdown(app: &AppHandle, countdown_id: Option<String>) -> Result<(), String> {
+    let body = serde_json::json!({ "countdown_id": countdown_id }).to_string();
+    post_engine(app, CANCEL_COUNTDOWN_PATH, &body, "The engine refused the cancel request")?;
+
+    let cursor_enabled = settings::load(app).agent_cursor;
+    {
+        let state = app.state::<OverlayState>();
+        let mut cursor_guard = state.cursor_hide_after.lock().unwrap();
+        let mut stop_guard = state.stop_hide_after.lock().unwrap();
+        if cursor_enabled {
+            *stop_guard = Some(Instant::now() + IDLE_HIDE);
+        } else {
+            *stop_guard = None;
+            *cursor_guard = None;
+        }
+    }
+
     let handle = app.clone();
-    let ui_cid = countdown_id.clone();
+    let ui_cid = countdown_id;
     let _ = app.run_on_main_thread(move || {
         let payload = serde_json::json!({
             "kind": "countdown_end",
@@ -529,14 +737,19 @@ pub fn cancel_countdown(app: &AppHandle, countdown_id: Option<String>) -> Result
         })
         .to_string();
         if let Some(pill) = handle.get_webview_window(STOP) {
-            let _ = pill.eval(&format!("window.agentCountdown && window.agentCountdown({payload})"));
+            eval_stop(&handle, &pill, format!("window.agentCountdown && window.agentCountdown({payload})"));
+            if !cursor_enabled {
+                hide_window(&pill);
+            }
         }
         if let Some(cursor) = handle.get_webview_window(CURSOR) {
-            let _ = cursor.eval(&format!("window.agentAction && window.agentAction({payload})"));
+            eval_cursor(&handle, &cursor, format!("window.agentAction && window.agentAction({payload})"));
+            if !cursor_enabled {
+                hide_window(&cursor);
+            }
         }
     });
-    let body = serde_json::json!({ "countdown_id": countdown_id }).to_string();
-    post_engine(app, CANCEL_COUNTDOWN_PATH, &body, "The engine refused the cancel request")
+    Ok(())
 }
 
 /// The agent currently shown on the Stop pill.
@@ -656,5 +869,40 @@ mod tests {
         assert_eq!(cd.countdown_id.as_deref(), Some("cd-1"));
         assert_eq!(cd.seconds, Some(3.0));
         assert!(cd.x.is_none());
+    }
+
+    #[test]
+    fn buffers_pending_scripts_until_webview_ready() {
+        let mut delivery = DeliveryState::default();
+        assert!(delivery.queue_or_ready_stop("cd1".into()).is_none());
+        assert!(delivery.queue_or_ready_cursor("note1".into()).is_none());
+        assert_eq!(delivery.mark_stop_ready(), vec!["cd1".to_string()]);
+        assert_eq!(delivery.mark_cursor_ready(), vec!["note1".to_string()]);
+        assert_eq!(delivery.queue_or_ready_stop("cd2".into()), Some("cd2".to_string()));
+        assert_eq!(delivery.queue_or_ready_cursor("note2".into()), Some("note2".to_string()));
+    }
+
+    #[test]
+    fn independent_hide_deadlines_preserve_notes_and_hide_stop_when_cursor_off() {
+        let now = Instant::now();
+        let mut cursor_hide = None;
+        let mut stop_hide = None;
+        let note: Action = serde_json::from_str(
+            r#"{"kind":"note","x":100,"y":100,"duration_ms":15000,"label":"Keep watching"}"#,
+        )
+        .unwrap();
+        update_hide_deadlines(&mut cursor_hide, &mut stop_hide, &note, true, now);
+        let note_deadline = cursor_hide.expect("cursor deadline set");
+        assert!(stop_hide.is_none());
+
+        let cd_end: Action = serde_json::from_str(r#"{"kind":"countdown_end","countdown_id":"c1"}"#).unwrap();
+        update_hide_deadlines(&mut cursor_hide, &mut stop_hide, &cd_end, true, now + Duration::from_secs(1));
+        assert_eq!(cursor_hide, Some(note_deadline), "countdown_end must not clip active show_on_screen note");
+        assert!(stop_hide.is_some());
+
+        // When agent_cursor is OFF, countdown_end clears both deadlines so stop hides immediately.
+        update_hide_deadlines(&mut cursor_hide, &mut stop_hide, &cd_end, false, now + Duration::from_secs(2));
+        assert!(stop_hide.is_none());
+        assert!(cursor_hide.is_none());
     }
 }

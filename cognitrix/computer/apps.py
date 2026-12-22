@@ -36,11 +36,39 @@ def app_label(app: Any) -> str:
     return name[:1].upper() + name[1:] if name else 'this app'
 
 
+def _truthy_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value).strip().lower() in ('true', '1', 'yes')
+
+
+def uses_screen_param(params: dict | None) -> bool:
+    """True when a window tool call requests real-screen input either via
+    top-level ``use_screen`` or on any step dict inside ``params.get('steps')``."""
+    if not isinstance(params, dict):
+        return False
+    if _truthy_flag(params.get('use_screen')):
+        return True
+    steps = params.get('steps')
+    if isinstance(steps, (list, tuple)):
+        for step in steps:
+            if isinstance(step, dict):
+                if _truthy_flag(step.get('use_screen')):
+                    return True
+            elif _truthy_flag(getattr(step, 'use_screen', False)):
+                return True
+    return False
+
+
 def app_of_call(tool_name: Any, params: dict | None) -> str | None:
     """The app a background window action would act in, or None when the call
     isn't one, takes over the screen, or the window can't be found."""
     params = params if isinstance(params, dict) else {}
-    if params.get('use_screen'):
+    if uses_screen_param(params):
         return None
     window = window_of_call(tool_name, params)
     return app_key(getattr(window, 'app', '')) or None

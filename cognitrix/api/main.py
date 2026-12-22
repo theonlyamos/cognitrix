@@ -31,16 +31,22 @@ from .routes.base import API_PREFIX
 from .routes.openai_compat import openai_api
 
 _MCP_SHUTDOWN_TIMEOUT = 10.0
+# Wait slightly past common/warmup.py's LIBRARIES_AFTER_SECONDS (2.5s) so startup
+# page loads have uncontested GIL and warmup.py's module snapshot is not skewed.
+_MEMORY_WARMUP_DELAY_SECONDS = 3.0
 
 
-async def _warm_memory_runtime() -> dict[str, bool]:
-    """Warm the ONNX embedder and ChromaMemoryStore off the event loop at startup."""
+async def _warm_memory_runtime(*, delay: float | None = None) -> dict[str, bool]:
+    """Warm the ONNX embedder and Chroma persistent client off the event loop at startup."""
     import logging
     from importlib.util import find_spec
     from pathlib import Path
 
     log = logging.getLogger('cognitrix.log')
     result = {'embedder': False, 'chroma': False}
+    wait = _MEMORY_WARMUP_DELAY_SECONDS if delay is None else float(delay)
+    if wait > 0:
+        await asyncio.sleep(wait)
     try:
         from ..memory import semantic
 
@@ -64,16 +70,20 @@ async def _warm_memory_runtime() -> dict[str, bool]:
         persist_dir = str(Path(settings.workdir) / 'chroma_db')
 
         def _init_chroma() -> bool:
-            from ..memory.chroma_store import ChromaMemoryStore
+            import chromadb
+            from chromadb.config import Settings
 
-            ChromaMemoryStore(persist_directory=persist_dir)
+            chromadb.PersistentClient(
+                path=persist_dir,
+                settings=Settings(anonymized_telemetry=False),
+            )
             return True
 
         result['chroma'] = bool(await asyncio.to_thread(_init_chroma))
     except asyncio.CancelledError:
         raise
     except Exception:
-        log.debug('Background ChromaMemoryStore warm-up skipped', exc_info=True)
+        log.debug('Background Chroma warm-up skipped', exc_info=True)
     return result
 
 

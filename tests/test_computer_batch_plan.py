@@ -464,3 +464,277 @@ async def test_timing_includes_new_skydive_computer_tools(monkeypatch):
         set_execution_context(ToolExecutionContext())
 
     assert summary is not None and summary['actions'] == 1 and summary['looks'] == 0
+
+
+# ── Audit Regressions: H1, H3/M12a, H4, H6, M11, M13, L6 ────────────────
+
+
+async def test_run_action_plan_rejects_linked_browser_and_paired_pc(monkeypatch):
+    called = []
+    monkeypatch.setattr(tools, '_driver', lambda actor, computer='agent': called.append(computer))
+
+    # Explicit computer='browser' fails clearly without touching any driver.
+    r_browser_arg = await tools.run_action_plan.run(
+        window_id=1,
+        steps=[{'action': 'scroll', 'direction': 'down'}],
+        computer='browser',
+    )
+    assert r_browser_arg.outcome is not None and r_browser_arg.outcome.status == 'error'
+    assert r_browser_arg.outcome.error is not None and r_browser_arg.outcome.error.code == 'unsupported'
+    assert 'linked browser' in r_browser_arg.content.lower()
+
+    # Active linked browser context fails clearly.
+    set_execution_context(ToolExecutionContext(user_id='u1', browser='br-1'))
+    try:
+        r_browser_ctx = await tools.run_action_plan.run(
+            window_id=1,
+            steps=[{'action': 'scroll', 'direction': 'down'}],
+        )
+    finally:
+        set_execution_context(ToolExecutionContext())
+    assert r_browser_ctx.outcome is not None and r_browser_ctx.outcome.error.code == 'unsupported'
+    assert 'linked browser' in r_browser_ctx.content.lower()
+
+    # Active paired PC context fails clearly.
+    set_execution_context(ToolExecutionContext(user_id='u1', device='pc-1'))
+    try:
+        r_pc_ctx = await tools.run_action_plan.run(
+            window_id=1,
+            steps=[{'action': 'scroll', 'direction': 'down'}],
+        )
+    finally:
+        set_execution_context(ToolExecutionContext())
+    assert r_pc_ctx.outcome is not None and r_pc_ctx.outcome.error.code == 'unsupported'
+    assert 'paired pc' in r_pc_ctx.content.lower()
+    assert called == []
+
+
+def test_remote_driver_elements_rpc_batch_plan_no_png_no_scale_drift_and_held_by():
+    from cognitrix.computer.sandbox.client import RemoteDriver
+    from cognitrix.computer.sandbox.worker import Worker
+
+    backend = BatchFakeBackend()
+    backend.windows[1].rect = (0, 0, 1280, 800)
+    sandboxed = Driver(backend, sandbox=True)
+    sandboxed.settle_s = 0
+    worker = Worker(sandboxed)
+    rpc_methods: list[str] = []
+
+    class RecordingBox:
+        def request(self, method, path, body=None, timeout=None):
+            rpc_methods.append(body['method'])
+            return worker.call(body['method'], body.get('args') or {}, body.get('actor'))
+
+        def desktop(self, name):
+            return {'name': name}
+
+    remote = RemoteDriver(RecordingBox(), 'agent-batch')
+    remote.look(1, viewer='v1')
+    rpc_methods.clear()
+
+    def spawn_button():
+        def later():
+            time.sleep(0.02)
+            backend.trees[1].append(Element('Button', 'Continue', actions=['invoke'], rect=(20, 200, 140, 240)))
+
+        threading.Thread(target=later, daemon=True).start()
+
+    backend.effects[(1, 'Go')] = spawn_button
+    clicked_continue = []
+    backend.effects[(1, 'Continue')] = lambda: clicked_continue.append(True)
+
+    res = execute_action_plan(
+        remote,
+        1,
+        [
+            {'action': 'click', 'name': 'Go'},
+            {'action': 'wait_for', 'name': 'Continue', 'timeout_ms': 600},
+            {'action': 'click', 'name': 'Continue'},
+        ],
+        pacing='fast',
+        viewer='v1',
+    )
+    assert res.ok is True
+    assert clicked_continue == [True]
+    # Intermediate reads & wait_for polling used lightweight 'elements' RPC (no PNGs); only _final_observe called 'look'.
+    assert rpc_methods.count('elements') >= 3
+    assert rpc_methods.count('look') == 1
+    # _final_observe did NOT rescale or desync engine snapshot scale from worker snapshot scale.
+    assert remote._snapshots[1].scale == sandboxed._snapshots[1].scale == 1.0
+    assert res.image_b64 is not None
+    obs_img = Image.open(io.BytesIO(base64.b64decode(res.image_b64)))
+    assert obs_img.size == (1280, 800)
+
+    # Worker hold -> RemoteDriver.held_by reports holder and halts batch plan before executing.
+    sandboxed.hold('Amos')
+    try:
+        assert remote.held_by == 'Amos'
+        stopped = execute_action_plan(remote, 1, [{'action': 'scroll', 'direction': 'down'}], viewer='v1')
+        assert stopped.ok is False
+        assert stopped.outcomes[0].status == 'stopped'
+        assert 'Amos' in (stopped.stopped_reason or '')
+    finally:
+        sandboxed.release()
+    assert remote.held_by is None
+
+    # Older sandbox worker without 'elements' RPC degrades cleanly to look() fallback.
+    class LegacyElementsBox:
+        def request(self, method, path, body=None, timeout=None):
+            if body['method'] == 'elements':
+                return {'ok': False, 'error': 'bad_method', 'message': "unknown method 'elements'"}
+            return worker.call(body['method'], body.get('args') or {}, body.get('actor'))
+
+    legacy_remote = RemoteDriver(LegacyElementsBox(), 'agent-legacy')
+    legacy_remote.look(1, viewer='v1')
+    state = legacy_remote.elements(1, viewer='v1', refresh=True)
+    assert state['window'] is not None and len(state['elements']) >= 4
+
+
+async def test_run_action_plan_blocks_secret_substring_oracle_and_redacts_output(monkeypatch):
+    driver, backend = _driver()
+    secret = 'glpat-not-for-browsers'
+    monkeypatch.setattr(tools, '_driver', lambda actor, computer='agent': driver)
+    monkeypatch.setattr(tools, '_saved_values', lambda: [secret])
+    driver.look(7)
+
+    # 1. value_contains oracle on hidden field MUST fail and never quote the raw secret.
+    probe = await tools.run_action_plan.run(
+        window_id=7,
+        steps=[
+            {
+                'action': 'set_text',
+                'element': 1,
+                'text': 'ok',
+                'expect': {'value_contains': {'element': 0, 'text': 'glpat'}},
+            }
+        ],
+    )
+    assert probe.outcome is not None and probe.outcome.status == 'error'
+    assert 'glpat-not-for' not in probe.content
+    assert '[saved sign-in hidden]' in probe.content
+
+    # 2. wait_for(text=...) cannot probe hidden secret values either (times out instead of matching).
+    wait_probe = await tools.run_action_plan.run(
+        window_id=7,
+        steps=[{'action': 'wait_for', 'text': 'glpat-not', 'timeout_ms': 30}],
+    )
+    assert wait_probe.outcome is not None and wait_probe.outcome.status == 'error'
+    assert 'Timed out' in wait_probe.content
+
+    # 3. Any secret echoed into window title / head / assertion_error is redacted in final formatted output.
+    backend.windows[7].title = f'Token={secret}'
+    title_fail = await tools.run_action_plan.run(
+        window_id=7,
+        steps=[
+            {
+                'action': 'set_text',
+                'element': 1,
+                'text': 'ok2',
+                'expect': {'title_contains': 'OtherTitle'},
+            }
+        ],
+    )
+    assert title_fail.outcome is not None and title_fail.outcome.status == 'error'
+    assert secret not in title_fail.content
+    assert '[saved sign-in hidden]' in title_fail.content
+
+
+async def test_run_action_plan_lazy_normalized_coords_and_move_resize_refresh(monkeypatch):
+    driver, backend = _driver()
+    monkeypatch.setattr(tools, '_driver', lambda actor, computer='agent': driver)
+    monkeypatch.setattr(tools, '_saved_values', lambda: [])
+    driver.look(1)  # initial rect (0, 0, 1000, 700), scale 1.0
+
+    # Step 1 resizes and moves the window; Step 2 clicks normalized (500, 500) -> center of NEW rect!
+    def resize_and_move():
+        backend.windows[1].rect = (200, 100, 1800, 900)  # origin=(200, 100), size=(1600, 800)
+        # Keep controls outside center (1000, 500) so post_click receives the raw screen point.
+        backend.trees[1][1].rect = (220, 120, 300, 150)
+
+    backend.effects[(1, 'Go')] = resize_and_move
+
+    tok = misc.coords_normalized.set(True)
+    try:
+        res = await tools.run_action_plan.run(
+            window_id=1,
+            steps=[
+                {'action': 'click', 'name': 'Go'},
+                {'action': 'click', 'x': 500, 'y': 500},
+            ],
+        )
+    finally:
+        misc.coords_normalized.reset(tok)
+
+    assert res.outcome is not None and res.outcome.status == 'success', res.content
+    clicks = [p for p in backend.posted if p[0] == 'click']
+    assert len(clicks) == 1
+    # Center of (200..1800, 100..900) is (1000, 500) — NOT stale (500, 350) and NOT double-offset!
+    assert (clicks[0][2], clicks[0][3]) == (1000, 500)
+
+
+def test_batch_refresh_snapshot_updates_origin_size_no_double_offset_on_element_click():
+    driver, backend = _driver()
+    driver.look(1)  # rect (0, 0, 1000, 700)
+
+    def move_window():
+        backend.windows[1].rect = (300, 200, 1300, 900)
+        for el in backend.trees[1]:
+            r = el.rect
+            el.rect = (r[0] + 300, r[1] + 200, r[2] + 300, r[3] + 200)
+        # Force chromium-like pixel click on element [1] to observe exact screen coords.
+        backend.windows[1].kind = 'chromium'
+
+    backend.effects[(1, 'Search')] = move_window
+    res = execute_action_plan(
+        driver,
+        1,
+        [
+            {'action': 'set_text', 'element': 0, 'text': 'moved'},
+            {'action': 'click', 'element': 1},
+        ],
+    )
+    assert res.ok is True
+    # Element [1] moved from (320, 20, 400, 50) to (620, 220, 700, 250) -> center (660, 235), NOT (960, 435).
+    clicks = [p for p in backend.posted if p[0] == 'click']
+    assert len(clicks) == 1
+    assert (clicks[0][2], clicks[0][3]) == (660, 235)
+
+
+def test_timing_excludes_local_only_tools_from_pc_and_browser_and_evidence_tracks_them():
+    from cognitrix.tasks import evidence
+
+    for name in ('Run Action Plan', 'Show On Screen', 'Do In Window'):
+        assert name not in timing._PC_TOOLS
+        assert name not in timing._BROWSER_TOOLS
+        assert timing.which(name, {}, SimpleNamespace(browser='br-1', device=None)) == timing.SANDBOX
+        assert timing.which(name, {'computer': 'person'}, SimpleNamespace(browser='br-1', device=None)) == timing.LOCAL
+        assert timing.which(name, {}, SimpleNamespace(browser=None, device='pc-1')) == timing.SANDBOX
+
+    assert timing.which('Click Element', {}, SimpleNamespace(browser='br-1', device=None)) == timing.BROWSER
+    assert timing.which('Click Element', {}, SimpleNamespace(browser=None, device='pc-1')) == timing.PAIRED_PC
+
+    assert evidence.is_screen_action('run_action_plan')
+    assert evidence.is_screen_action('Run Action Plan')
+    assert evidence.is_screen_action('do_in_window')
+    assert evidence.is_screen_action('Do In Window')
+
+
+def test_focused_matches_prefers_ref_and_invalid_step_types_handled():
+    from cognitrix.computer.batch import check_expect
+
+    els = [
+        Element('entry', 'Field', value='a', rect=(0, 0, 100, 30), ref='ref-0'),
+        Element('entry', 'Field', value='b', rect=(0, 40, 100, 70), ref='ref-1'),
+    ]
+    assert check_expect({'focused': 1}, els, els[1], None) is None
+    assert check_expect({'focused': 0}, els, els[1], None) is not None
+
+    # Non-numeric dict in x / timeout_ms raises TypeError inside StepSpec.from_dict -> caught cleanly.
+    driver, _ = _driver()
+    driver.look(1)
+    bad = execute_action_plan(driver, 1, [{'action': 'click', 'x': {}, 'y': 10}])
+    assert bad.ok is False and 'Step 1 invalid:' in (bad.stopped_reason or '')
+
+    # String 'false' for use_screen / double parses as False, not bool('false') == True.
+    spec = StepSpec.from_dict({'action': 'click', 'element': 0, 'use_screen': 'false', 'double': 'false'})
+    assert spec.use_screen is False and spec.double is False

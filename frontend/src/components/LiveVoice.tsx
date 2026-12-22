@@ -114,7 +114,7 @@ export function LiveVoicePanel({ live, ...props }: Pick<LiveVoiceOptions, 'appro
             <div className="truncate text-[11.5px] text-fg-dim">
               {tr('ui.liveVoice.talkingLiveWith', { service: LIVE_LABELS[live.engine.provider] ?? live.engine.provider })}
               {live.engine.model ? ` · ${live.engine.model}` : ''}
-              {live.desktopMode ? ' · Desktop mode' : ''}
+              {live.desktopMode ? tr('ui.liveVoice.desktopMode') : ''}
             </div>
           ) : (
             <div className="truncate text-[11.5px] text-fg-dim">{tr('ui.liveVoice.speakNaturallyAShortPause')}</div>
@@ -230,9 +230,9 @@ export function LiveVoicePanel({ live, ...props }: Pick<LiveVoiceOptions, 'appro
               onChange={(e) => setPrefs(setLiveVoicePrefs({ desktopMode: e.target.checked }))}
             />
             <span>
-              <span className="font-medium text-fg">Desktop mode</span>
+              <span className="font-medium text-fg">{tr('ui.liveVoice.desktopMode_6498')}</span>
               <span className="block text-[11px] text-fg-dim">
-                Narrate desktop actions and pre-fetch read-only context while you speak
+                {tr('ui.liveVoice.narrateDesktopActionsAndPre')}
               </span>
             </span>
           </label>

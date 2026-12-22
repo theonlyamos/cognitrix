@@ -137,6 +137,9 @@ class ActionResult:
     settled_ms: float | None = None
     snapshot_id: str | None = None
     elements_after: list[Element] | None = None
+    snapshot_origin: tuple[int, int] | None = None
+    snapshot_size: tuple[int, int] | None = None
+    snapshot_scale: float | None = None
 
     def text(self) -> str:
         out = f'{self.status}: {self.message}'
@@ -608,9 +611,14 @@ class Driver:
             focused_before: Element | None = None
             if observe:
                 snap_before = self._snapshots.get(win.id)
-                before_elements = (
-                    list(snap_before.elements) if snap_before is not None else self.backend.elements(win.id)
-                )
+                if snap_before is not None:
+                    before_elements = list(snap_before.elements)
+                else:
+                    try:
+                        before_elements = list(self.backend.elements(win.id))
+                    except Exception:
+                        logger.debug('computer-use pre-action elements read failed on %s', win.app, exc_info=True)
+                        before_elements = []
                 try:
                     focused_before = self.backend.focused_element(win.id)
                 except Exception:
@@ -635,9 +643,12 @@ class Driver:
                 result.message += (' The app took focus; it was handed back to your previous window.'
                                     if back else ' The app took focus and it could not be handed back.')
             if observe and result.status != NEEDS_SCREEN and not self._held_by:
-                result = self._observe_window(
-                    win, before_elements, focused_before, result, viewer=viewer, pacing=pacing
-                )
+                try:
+                    result = self._observe_window(
+                        win, before_elements, focused_before, result, viewer=viewer, pacing=pacing
+                    )
+                except Exception:
+                    logger.warning('computer-use post-action observe failed on %s', win.app, exc_info=True)
             logger.info('computer-use %s on %s: %s (focus_changed=%s)',
                         action, win.app, result.status, result.focus_changed)
             return result
@@ -658,13 +669,28 @@ class Driver:
         capture a compact JPEG screenshot after an action has settled."""
         if self._held_by:
             return result
-        fresh_win = self.backend.window(win.id)
+        try:
+            fresh_win = self.backend.window(win.id)
+        except Exception:
+            logger.warning('computer-use observe window lookup failed on %s', win.app, exc_info=True)
+            return result
         if fresh_win is None:
             self._snapshots.pop(win.id, None)
             result.elements_after = []
             result.diff_text = 'Window closed.'
             return result
-        elements_after = self.backend.elements(win.id)
+        try:
+            elements_after = self.backend.elements(win.id)
+        except Exception:
+            logger.warning('computer-use observe elements read failed on %s', win.app, exc_info=True)
+            try:
+                if self.backend.window(win.id) is None:
+                    self._snapshots.pop(win.id, None)
+                    result.elements_after = []
+                    result.diff_text = 'Window closed.'
+            except Exception:
+                pass
+            return result
         try:
             focused_after = self.backend.focused_element(win.id)
         except Exception:
@@ -695,16 +721,22 @@ class Driver:
         if viewer is not None:
             self._seen[(viewer, win.id)] = snap.id
         result.snapshot_id = snap.id
+        result.snapshot_origin = (int(origin[0]), int(origin[1]))
+        result.snapshot_size = (int(size[0]), int(size[1]))
+        result.snapshot_scale = float(scale)
         if image is not None:
-            obs_img = (
-                image.resize((max(1, round(size[0] / scale)), max(1, round(size[1] / scale))))
-                if scale > 1.0
-                else image
-            )
-            buf = io.BytesIO()
-            obs_img.convert('RGB').save(buf, format='JPEG', quality=75)
-            result.image_b64 = base64.b64encode(buf.getvalue()).decode()
-            result.image_mime = 'image/jpeg'
+            try:
+                obs_img = (
+                    image.resize((max(1, round(size[0] / scale)), max(1, round(size[1] / scale))))
+                    if scale > 1.0
+                    else image
+                )
+                buf = io.BytesIO()
+                obs_img.convert('RGB').save(buf, format='JPEG', quality=75)
+                result.image_b64 = base64.b64encode(buf.getvalue()).decode()
+                result.image_mime = 'image/jpeg'
+            except Exception:
+                logger.warning('computer-use observe image encode failed on %s', win.app, exc_info=True)
         return result
 
     def _wait_settle(self, window_id: int, before: str, *, pacing: Any = None) -> tuple[str, float]:

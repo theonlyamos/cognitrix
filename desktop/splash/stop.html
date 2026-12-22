@@ -47,6 +47,7 @@
   let lastDotColour = '#c6f24e';
   let activeCountdownId = null;
   let countdownTimer = null;
+  let cancelErrorUntil = 0;
   const pill = document.getElementById('pill');
   const text = document.getElementById('text');
   const dot = document.getElementById('dot');
@@ -67,6 +68,7 @@
       countdownTimer = null;
     }
     activeCountdownId = null;
+    cancelErrorUntil = 0;
     pill.classList.remove('countdown');
     cancelBtn.hidden = true;
     cancelBtn.disabled = false;
@@ -101,7 +103,12 @@
     const totalMs = Math.max(100, Math.round((Number(c.seconds) || 3) * 1000));
     if (countdownTimer !== null) clearInterval(countdownTimer);
     activeCountdownId = c.countdown_id || 'active';
+    cancelErrorUntil = 0;
     if (c.agent_id) agentId = c.agent_id;
+    if (c.agent) {
+      lastDotColour = colour(c.agent_id || c.agent);
+      lastAgentText = `${c.agent} is using the computer`;
+    }
     const baseLabel = c.label || 'Action';
     const started = performance.now();
     const endsAt = started + totalMs;
@@ -113,10 +120,13 @@
     progressTrack.hidden = false;
 
     const tick = () => {
-      const leftMs = Math.max(0, endsAt - performance.now());
+      const now = performance.now();
+      const leftMs = Math.max(0, endsAt - now);
       const frac = Math.max(0, Math.min(1, leftMs / totalMs));
       const secs = Math.max(0, Math.ceil(leftMs / 1000));
-      text.textContent = `${baseLabel} (${secs}s)`;
+      if (now >= cancelErrorUntil) {
+        text.textContent = `${baseLabel} (${secs}s)`;
+      }
       progressBar.style.transform = `scaleX(${frac})`;
       if (leftMs <= 0) {
         clearInterval(countdownTimer);
@@ -136,15 +146,22 @@
 
   cancelBtn.addEventListener('click', async () => {
     const cid = activeCountdownId;
+    if (!cid) return;
     cancelBtn.disabled = true;
     cancelBtn.textContent = 'Cancelling…';
     try {
       await window.__TAURI_INTERNALS__.invoke('overlay_cancel_countdown', { countdownId: cid });
-      clearCountdownUi();
+      if (activeCountdownId === cid) {
+        clearCountdownUi();
+      }
     } catch (e) {
-      cancelBtn.disabled = false;
-      cancelBtn.textContent = 'Cancel';
-      text.textContent = "Couldn't cancel: " + e;
+      if (activeCountdownId === cid) {
+        cancelBtn.hidden = false;
+        cancelBtn.disabled = false;
+        cancelBtn.textContent = 'Cancel';
+        cancelErrorUntil = performance.now() + 2000;
+        text.textContent = "Couldn't cancel: " + e;
+      }
     }
   });
 

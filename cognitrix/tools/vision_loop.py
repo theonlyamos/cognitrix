@@ -13,22 +13,19 @@ import contextlib
 import inspect
 import logging
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cognitrix.computer import (
     AGENT,
     Actor,
     DriverError,
+    Snapshot,
     Unsupported,
     current_actor,
     saved_sign_ins,
 )
 from cognitrix.computer import timing as computer_timing
-from cognitrix.computer.vision_loop import (
-    FastHandsRunner,
-    VisionLoopResult,
-    fast_hands_enabled,
-)
+from cognitrix.computer._app_setting import app_setting
 from cognitrix.tools import computer as _computer_tools
 from cognitrix.tools.computer import (
     _hidden_controls,
@@ -38,6 +35,9 @@ from cognitrix.tools.computer import (
 from cognitrix.tools.misc import coords_normalized
 from cognitrix.tools.tool import tool
 from cognitrix.tools.utils import ToolOutcome
+
+if TYPE_CHECKING:
+    from cognitrix.computer.vision_loop import VisionLoopResult
 
 logger = logging.getLogger('cognitrix.computer.vision_loop')
 
@@ -176,6 +176,58 @@ def _build_outcome(result: VisionLoopResult, secrets: list[str]) -> ToolOutcome:
     return ToolOutcome.failure('vision_loop_escalated', text)
 
 
+def _screen_stream_enabled() -> bool:
+    raw = str(app_setting('COGNITRIX_SCREEN_STREAM_FPS', '5') or '').strip().lower()
+    if not raw or raw in ('false', 'off', 'no'):
+        return False
+    try:
+        return float(raw) > 0.0
+    except ValueError:
+        return True
+
+
+async def _maybe_start_stream_monitor(driver: Any, window_id: int, secrets: list[str]) -> Any:
+    """Optionally start a local ``ScreenStreamMonitor`` for local backends with
+    fail-closed saved-sign-in masking. Skips remote HTTP drivers to avoid
+    extra RPC load while keeping ``ScreenStreamMonitor`` wired in production."""
+    if not _screen_stream_enabled():
+        return None
+    backend = getattr(driver, 'backend', None)
+    if backend is None or not callable(getattr(backend, 'capture', None)):
+        return None
+    try:
+        from cognitrix.computer.screen_stream import ScreenStreamMonitor
+        from cognitrix.computer.vision_loop import _builtin_hidden_indices
+    except Exception:
+        return None
+
+    def _mask_stream_frame(image: Any, target_wid: int | None) -> Any:
+        wid = int(window_id if target_wid is None else target_wid)
+        win = backend.window(wid) if callable(getattr(backend, 'window', None)) else None
+        elements = list(backend.elements(wid)) if callable(getattr(backend, 'elements', None)) else []
+        hidden = _hidden_controls(driver, wid, elements, secrets) | _builtin_hidden_indices(driver, wid, elements)
+        if not hidden:
+            return image
+        if win is not None and getattr(win, 'rect', None) and len(win.rect) == 4:
+            origin = (int(win.rect[0]), int(win.rect[1]))
+            win_w = max(1, int(win.rect[2] - win.rect[0]))
+            win_h = max(1, int(win.rect[3] - win.rect[1]))
+        else:
+            origin = (0, 0)
+            win_w, win_h = max(1, image.width), max(1, image.height)
+        scale = max(win_w / max(1, image.width), win_h / max(1, image.height), 1.0)
+        snap = Snapshot('stream', wid, elements, origin, (win_w, win_h), scale)
+        return _mask_image(image, snap, elements, hidden)
+
+    try:
+        monitor = ScreenStreamMonitor.from_driver(driver, window_id, mask_frame=_mask_stream_frame)
+        await monitor.start(window_id)
+        return monitor
+    except Exception:
+        logger.debug('Could not start ScreenStreamMonitor for do_in_window', exc_info=True)
+        return None
+
+
 @tool(category='system')
 async def do_in_window(
     window_id: str | int,
@@ -204,12 +256,30 @@ async def do_in_window(
         computer (str, optional): 'agent' (default) for your sandboxed computer, or 'person'
             only when the person explicitly asked you to work on their computer.
     """
+    from cognitrix.computer.vision_loop import FastHandsRunner, fast_hands_enabled
+    from cognitrix.tools.utils import current_execution_context
+
     if not fast_hands_enabled():
         return ToolOutcome.failure(
             'fast_hands_disabled',
             'Fast hands vision loop is disabled (COGNITRIX_FAST_HANDS is off). '
             'Use run_action_plan or individual window tools (look_at_window, click_element, '
             'set_text, type_in_window) instead.',
+        )
+
+    computer_norm = str(computer or '').strip().lower().replace('_', ' ')
+    ctx = current_execution_context()
+    if computer_norm in ('browser', 'linked browser') or getattr(ctx, 'browser', None):
+        return ToolOutcome.failure(
+            'unsupported',
+            'do_in_window is not supported for a linked browser; use individual window tools '
+            '(look_at_window, click_element, set_text, type_in_window) instead.',
+        )
+    if getattr(ctx, 'device', None):
+        return ToolOutcome.failure(
+            'unsupported',
+            'do_in_window is not supported on a paired PC; use individual window tools '
+            '(look_at_window, click_element, set_text, type_in_window) instead.',
         )
 
     clean_goal = str(goal or '').strip()
@@ -239,6 +309,7 @@ async def do_in_window(
     secrets = await _load_saved_values()
 
     token = current_actor.set(actor)
+    stream_monitor = None
     try:
         try:
             driver = await asyncio.to_thread(_driver_for, actor, computer)
@@ -257,6 +328,7 @@ async def do_in_window(
         def _mask_image_cb(image: Any, snap: Any, elements: list[Any], hidden: set[int]) -> Any:
             return _mask_image(image, snap, elements, hidden)
 
+        stream_monitor = await _maybe_start_stream_monitor(driver, wid, secrets)
         runner = FastHandsRunner(llm=_resolve_parent_llm(parent))
 
         with _timing_context(wid, computer):
@@ -266,14 +338,21 @@ async def do_in_window(
                 clean_goal,
                 max_steps=max_steps,
                 pacing=pacing,
+                stream_monitor=stream_monitor,
                 mask_controls=_mask_controls_cb,
                 mask_image=_mask_image_cb,
                 viewer=viewer,
+                secrets=secrets,
             )
 
         _emit_loop_timing(result, wid, computer)
         return _build_outcome(result, secrets)
     finally:
+        if stream_monitor is not None:
+            try:
+                await stream_monitor.stop()
+            finally:
+                stream_monitor.drop_window(wid)
         current_actor.reset(token)
 
 

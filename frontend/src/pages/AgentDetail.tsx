@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Link, Navigate, useNavigate, useParams } from 'react-router-dom';
 import { useResource } from '@/hooks/useResource';
 import { api, errorMessage } from '@/lib/api';
@@ -24,8 +24,8 @@ import {
   type TabProps,
   type ToolInfo,
 } from '@/lib/agentDraft';
-import { Card, Pill, buttonClass, inputClass, primaryButtonClass } from '@/components/agent/ui';
-import { SERVICE_TIERS, normalizeServiceTier, serviceTierLabel, supportsServiceTier } from '@/lib/speed';
+import { Pill, buttonClass, primaryButtonClass } from '@/components/agent/ui';
+import { normalizeServiceTier, serviceTierLabel, supportsServiceTier } from '@/lib/speed';
 import OverviewTab from '@/components/agent/OverviewTab';
 import CheckinsTab from '@/components/agent/CheckinsTab';
 import GeneralTab from '@/components/agent/GeneralTab';
@@ -71,7 +71,6 @@ export default function AgentDetail() {
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
   const [notice, setNotice] = useState('');
-  const speedTierId = useId();
   const tabRefs = useRef<Record<string, HTMLButtonElement | null>>({});
 
   useEffect(() => {
@@ -273,35 +272,9 @@ export default function AgentDetail() {
           <div id="agent-tab-panel" role="tabpanel" aria-labelledby={`agent-tab-${tab}`} className="mt-5 md:mt-6">
             {group.parts.map((id, index) => {
               const View = TAB_VIEWS[id];
-              const selectedTierDetail = SERVICE_TIERS.find((tier) => tier.value === draft.serviceTier)?.detail
-                ?? 'Follows the app-wide Default model speed setting. Individual chats can also override it.';
               return (
                 <section key={id} id={`agent-part-${id}`} className={cn(index > 0 && 'mt-10 border-t border-line pt-7')}>
                   {group.parts.length > 1 && <h2 className="mb-4 text-[16px] font-semibold tracking-tight">{partLabel(id)}</h2>}
-                  {id === 'general' && supportsServiceTier(draft.provider) && (
-                    <Card
-                      title="Speed tier"
-                      description="Opt into faster priority routing on providers that support service tiers."
-                      className="mb-[18px]"
-                    >
-                      <label htmlFor={speedTierId} className="flex max-w-sm flex-col gap-1.5 text-[13px] font-medium">
-                        Speed tier
-                        <select
-                          id={speedTierId}
-                          aria-label="Speed tier"
-                          value={draft.serviceTier}
-                          onChange={(e) => update({ serviceTier: normalizeServiceTier(e.target.value) })}
-                          className={inputClass}
-                        >
-                          <option value="">App default</option>
-                          {SERVICE_TIERS.map((tier) => (
-                            <option key={tier.value} value={tier.value}>{tier.label}</option>
-                          ))}
-                        </select>
-                        <span className="text-[12px] font-normal text-fg-dim">{selectedTierDetail}</span>
-                      </label>
-                    </Card>
-                  )}
                   <View {...props} />
                 </section>
               );
