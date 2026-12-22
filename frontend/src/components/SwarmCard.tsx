@@ -142,7 +142,17 @@ function RunCard({ swarm, compact = false, onStop, onStopWorker, onMerge, onOpen
                   </div>
                   <div className={cn('text-[12px] leading-snug text-fg-dim [overflow-wrap:anywhere]', compact ? 'line-clamp-2' : 'line-clamp-3')}>{detail(w)}</div>
                   {w.review === 'failed' && (
-                    <div className="text-[11.5px] leading-snug text-warn-ink">{tr('ui.swarmCard.notReviewed')}</div>
+                    <div
+                      title={w.review_notes || undefined}
+                      className="text-[11.5px] leading-snug text-warn-ink [overflow-wrap:anywhere]"
+                    >
+                      <div>{tr('ui.swarmCard.notReviewed')}</div>
+                      {w.review_notes && (
+                        <div className={cn('text-[11px] text-fg-dim', compact ? 'line-clamp-2' : 'line-clamp-3')}>
+                          {w.review_notes}
+                        </div>
+                      )}
+                    </div>
                   )}
                   {w.fallback && (
                     <div className="text-[11.5px] leading-snug text-warn-ink [overflow-wrap:anywhere]">

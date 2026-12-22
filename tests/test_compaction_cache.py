@@ -1007,3 +1007,51 @@ async def test_api_fallback_failure_falls_back_to_isolated_cli(tmp_path, monkeyp
     assert api_attempts == ['openai']
     assert await codex_session._take_compaction() is False
     assert await ReadyCompaction.find_one({'session_id': 'cli-secondary-codex'}) is None
+
+
+@pytest.mark.asyncio
+async def test_cli_background_summarize_reject_on_error_discards_partial_opencode_output(tmp_path, monkeypatch):
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+    cli_llm = LLM(provider='opencode', model='anthropic/claude-sonnet-5-5')
+    prompt = [{'role': 'user', 'content': 'Check this work'}]
+
+    # 1. Partial text followed by an OpenCode error event (even with exit code 0).
+    err_events = [
+        {'type': 'text', 'sessionID': 'tmp-err', 'part': {'text': 'I will check the result against the brief'}},
+        {'type': 'error', 'sessionID': 'tmp-err', 'error': {'data': {'message': 'Upstream stream interrupted'}}},
+    ]
+    fake_err_bin = _make_fake_cli(
+        tmp_path,
+        'fake-opencode-err',
+        f"""
+        import json, sys
+        _ = sys.stdin.read()
+        for ev in {err_events!r}:
+            print(json.dumps(ev), flush=True)
+        """,
+    )
+    monkeypatch.setattr(harness, 'find_program', lambda k: fake_err_bin if k == 'opencode' else None)
+
+    assert await harness.background_summarize(cli_llm, prompt) == 'I will check the result against the brief'
+    assert await harness.background_summarize(cli_llm, prompt, reject_on_error=True) == ''
+
+    # 2. Partial text followed by a non-zero exit code without an error event.
+    exit_events = [
+        {'type': 'text', 'sessionID': 'tmp-exit', 'part': {'text': 'PASS'}},
+    ]
+    fake_exit_bin = _make_fake_cli(
+        tmp_path,
+        'fake-opencode-exit',
+        f"""
+        import json, sys
+        _ = sys.stdin.read()
+        for ev in {exit_events!r}:
+            print(json.dumps(ev), flush=True)
+        sys.stderr.write('unexpected disconnect\\n')
+        sys.exit(1)
+        """,
+    )
+    monkeypatch.setattr(harness, 'find_program', lambda k: fake_exit_bin if k == 'opencode' else None)
+
+    assert await harness.background_summarize(cli_llm, prompt) == 'PASS'
+    assert await harness.background_summarize(cli_llm, prompt, reject_on_error=True) == ''

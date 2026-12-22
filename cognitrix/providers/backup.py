@@ -177,9 +177,10 @@ def is_billing_or_quota_error(error: BaseException | str | None) -> bool:
     """True when ``error`` indicates non-transient billing, credit, or quota exhaustion.
 
     Matches HTTP 402 (including bare/empty-body 402s), explicit structured billing error
-    codes on HTTP 429, and explicit credit/balance exhaustion messages on 400/402/403 or
-    plain text. Does NOT match transient RPM/TPM/RPD 429 rate limits (including Gemini's
-    RESOURCE_EXHAUSTED / per-minute quota messages) or unrelated 400 validation errors.
+    codes or explicit credit/balance exhaustion messages on HTTP 429, and explicit
+    credit/balance exhaustion messages on 400/402/403 or plain text. Does NOT match
+    transient RPM/TPM/RPD 429 rate limits (including Gemini's RESOURCE_EXHAUSTED /
+    per-minute quota messages) or unrelated 400 validation errors.
     """
     if error is None:
         return False
@@ -190,7 +191,7 @@ def is_billing_or_quota_error(error: BaseException | str | None) -> bool:
         if 'resource_exhausted' in codes or (text and _RATE_LIMIT_SIGNAL.search(text)):
             return False
         if status == 429:
-            return bool(codes & _BILLING_ERROR_CODES)
+            return bool((codes & _BILLING_ERROR_CODES) or (text and _CREDIT_TEXT.search(text)))
         if codes & _BILLING_ERROR_CODES:
             return True
         if status in (None, 400, 402, 403):
@@ -207,7 +208,7 @@ def is_billing_or_quota_error(error: BaseException | str | None) -> bool:
     if _HTTP_402.search(text):
         return True
     if _HTTP_429.search(text):
-        return bool(_BILLING_CODE_RE.search(text))
+        return bool(_BILLING_CODE_RE.search(text) or _CREDIT_TEXT.search(text))
     return bool(_CREDIT_TEXT.search(text))
 
 

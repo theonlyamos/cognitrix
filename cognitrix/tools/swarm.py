@@ -268,6 +268,9 @@ async def spawn_workers(
     except SwarmError as exc:
         return _failure(exc)
 
+    review_warning = await service.review_preflight_warning(user_key, parent) if review else ''
+    warning_tail = f'\n\n{review_warning}' if review_warning else ''
+
     if swarm.status == 'planned':
         rows = await service.workers_of(str(swarm.id))
         lines = [f'- {w.name}: {w.role or "you"}' + (f', after {", ".join(w.depends_on)}' if w.depends_on else '')
@@ -277,7 +280,7 @@ async def spawn_workers(
             + '\n'.join(lines)
             + '\nNothing runs yet. The person sees the plan on a card in the chat, can change who does each part, '
             'and presses Start; the combined report then comes to you here. Tell them the plan in a few lines '
-            'and end your turn.',
+            'and end your turn.' + warning_tail,
             entities=[EntityRef(type='swarm', id=str(swarm.id), name=swarm.title)])
 
     rows = await service.workers_of(str(swarm.id))
@@ -288,7 +291,8 @@ async def spawn_workers(
         f'Started the swarm "{swarm.title}" (swarm id {swarm.id}) with {len(rows)} worker(s): {names}. '
         f'Up to {at_once} run at the same time. One combined report will be sent to you here when they are '
         'done. Tell the person in a line or two what is running, then end your turn, or call Swarm '
-        '(action "wait") to hold on briefly for a quick job. Do not do the workers\' jobs yourself meanwhile.',
+        '(action "wait") to hold on briefly for a quick job. Do not do the workers\' jobs yourself meanwhile.'
+        + warning_tail,
         entities=[EntityRef(type='swarm', id=str(swarm.id), name=swarm.title)])
 
 

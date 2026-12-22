@@ -63,6 +63,19 @@ def test_billing_vs_transient_error_classification():
     assert backup.is_billing_or_quota_error(no_credits) is True
     assert backup.failure_reason(no_credits) == backup.CREDIT
 
+    # Stringified OpenAI 429 zero-credit error (as produced by _handle_non_streaming_response) -> CREDIT, not RATE
+    str_no_credits = 'Response error: Error code: 429 - You have no credits remaining. Please add credits.'
+    assert backup.is_billing_or_quota_error(str_no_credits) is True
+    assert backup.failure_reason(str_no_credits) == backup.CREDIT
+
+    # OpenAI 429 zero-credit exception without structured insufficient_quota code -> still CREDIT
+    no_credits_no_code = _openai_status_error(
+        429, 'Error code: 429 - You have no credits remaining',
+        body={'error': {'message': 'You have no credits remaining'}},
+    )
+    assert backup.is_billing_or_quota_error(no_credits_no_code) is True
+    assert backup.failure_reason(no_credits_no_code) == backup.CREDIT
+
     quota_code_only = _openai_status_error(
         429, '', body={'error': {'code': 'insufficient_quota', 'type': 'insufficient_quota'}},
     )
@@ -76,6 +89,9 @@ def test_billing_vs_transient_error_classification():
     )
     assert backup.is_billing_or_quota_error(transient_429) is False
     assert backup.failure_reason(transient_429) == backup.RATE
+    assert backup.failure_reason(
+        'Response error: Error code: 429 - Rate limit reached for gpt-5.4 on tokens per min (TPM)'
+    ) == backup.RATE
 
     # Anthropic 400 credit balance -> CREDIT
     anthropic_credit = _anthropic_error(

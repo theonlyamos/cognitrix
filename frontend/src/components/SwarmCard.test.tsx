@@ -175,10 +175,17 @@ describe('SwarmCard', () => {
     unmount();
     const ran = swarm({ workers: [worker('cli', { status: 'done', model: 'claude-sonnet-5-5',
       instead_of: 'Claude Code runs only in the desktop app, not on this server' })] });
-    render(<SwarmCard swarm={{ ...ran, workers: [...ran.workers, worker('raw', { status: 'done', review: 'failed' })] }}
+    render(<SwarmCard swarm={{ ...ran, workers: [
+      ...ran.workers,
+      worker('raw', { status: 'done', review: 'failed' }),
+      worker('detailed', { status: 'done', review: 'failed', review_notes: 'The review could not run: Google is out of credit.' }),
+    ] }}
       onStop={vi.fn()} onStopWorker={vi.fn()} />);
     expect(screen.getByText('Worked on claude-sonnet-5-5: Claude Code runs only in the desktop app, not on this server.')).toBeInTheDocument();
-    expect(screen.getByText('Not checked: the review could not run.')).toBeInTheDocument();
+    expect(screen.getAllByText('Not checked: the review could not run.')).toHaveLength(2);
+    const reason = screen.getByText('The review could not run: Google is out of credit.');
+    expect(reason).toBeInTheDocument();
+    expect(reason.parentElement).toHaveAttribute('title', 'The review could not run: Google is out of credit.');
   });
 
   it('shows each helper\'s model, effort and cost, a fallback, a cap, and lets a plan change model and effort', async () => {

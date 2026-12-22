@@ -1830,12 +1830,13 @@ async def _board_decisions(swarm: SwarmRun) -> list[str]:
         return []
 
 
-def _stand_in(agent: Any, *, look_only: bool = False) -> tuple[Any, str, str]:
+def _stand_in(agent: Any, *, look_only: bool = False, rules: dict[str, Any] | None = None) -> tuple[Any, str, str]:
     """``(agent, why, failure)`` for a worker turn. An agent on a coding CLI
     that can't run here (a web server, CLI not installed) works on an API
     model instead (the same one the chat review and memory tidy use): the
     agent returned is a copy on that model and ``why`` says why. ``failure``
     is set (and the agent None) when there is no API model either."""
+    from cognitrix.providers import backup
     from cognitrix.providers.harness import cannot_run_here
     from cognitrix.providers.side import background_llm
 
@@ -1843,7 +1844,12 @@ def _stand_in(agent: Any, *, look_only: bool = False) -> tuple[Any, str, str]:
     why = cannot_run_here(getattr(llm, 'provider', ''), look_only=look_only)
     if not why:
         return agent, '', ''
-    candidate, _missing = background_llm(llm)
+    token = backup.worker_rules.set(rules or None) if rules is not None else None
+    try:
+        candidate, _missing = background_llm(llm)
+    finally:
+        if token is not None:
+            backup.worker_rules.reset(token)
     if candidate is None:
         return None, why, (f'{why}, and there is no API model to use instead. Add a key in Settings, Models and '
                            'keys, or give this part to another agent.')
@@ -2007,7 +2013,7 @@ def _launch(live: _Live, worker: SwarmWorker, agent: Any) -> tuple[Any, dict[str
             except ValueError as exc:
                 return None, {}, str(exc), None
         return agent, model, '', None
-    stand_in, why, failure = _stand_in(agent, look_only=look_only)
+    stand_in, why, failure = _stand_in(agent, look_only=look_only, rules=rules)
     if stand_in is None:
         return None, {}, failure, None
     noted = _note_stand_in(worker, stand_in if why else None, why)
@@ -2687,20 +2693,46 @@ async def _turn_messages(worker: SwarmWorker, since: int | None) -> list[dict[st
 
 
 @contextlib.contextmanager
-def _outside_worker():
+def _outside_worker(rules: dict[str, Any] | None = None):
     """A helper model call made while a worker's turn ends (writing its result
     up, reviewing it): on the helper's own model, never the model or effort
-    picked for the worker, and not counted against the worker's token cap."""
+    picked for the worker, and not counted against the worker's token cap.
+
+    Explicitly sets and resets ``backup.worker_rules`` so helper calls obey
+    the swarm's own provider rules (or none when omitted) and never inherit
+    a stale worker context."""
     from cognitrix import usage
+    from cognitrix.providers import backup
     from cognitrix.providers.base import turn_llm_override, turn_reasoning_effort
 
-    tokens = (usage.set_sink(None), turn_llm_override.set(None), turn_reasoning_effort.set(None))
+    tokens = (
+        usage.set_sink(None),
+        turn_llm_override.set(None),
+        turn_reasoning_effort.set(None),
+        backup.worker_rules.set(rules or None),
+    )
     try:
         yield
     finally:
+        backup.worker_rules.reset(tokens[3])
         turn_reasoning_effort.reset(tokens[2])
         turn_llm_override.reset(tokens[1])
         usage.reset_sink(tokens[0])
+
+
+async def _helper_settings_and_rules(swarm: SwarmRun) -> tuple[SwarmSettings | None, dict[str, Any]]:
+    """Current swarm settings and provider rules for helper calls (review, judge,
+    salvage, digest), refreshing ``live.rules`` when the swarm is active."""
+    live = _LIVE.get(str(swarm.id))
+    try:
+        settings = await get_settings(swarm.user_id)
+        rules = provider_rules(settings)
+        if live is not None:
+            live.rules = rules
+        return settings, rules
+    except Exception:
+        logger.debug('Could not read the swarm settings of %s', getattr(swarm, 'user_id', ''), exc_info=True)
+        return None, dict(live.rules or {}) if live is not None else {}
 
 
 async def _salvage(swarm: SwarmRun, worker: SwarmWorker, messages: list[dict[str, Any]], partial: str,
@@ -2722,7 +2754,8 @@ async def _salvage(swarm: SwarmRun, worker: SwarmWorker, messages: list[dict[str
               'what it had not finished or checked. Do not make anything up. If it had not done any of the job '
               f'yet, reply with exactly {NOTHING_DONE}.')
     try:
-        with _outside_worker():
+        _settings, rules = await _helper_settings_and_rules(swarm)
+        with _outside_worker(rules):
             llm = await _judge_llm(swarm)
             if llm is None:
                 return ''
@@ -3079,29 +3112,106 @@ async def _ask(llm: Any, system: str, prompt: str, failed: list[str] | None = No
     return _strip_think(getattr(response, 'llm_response', '') or '')
 
 
+async def _reviewer_source_llms(swarm: SwarmRun) -> tuple[Any, Any]:
+    """``(primary_llm, lead_fallback_llm)`` for review: the configured
+    Reviewer agent's LLM (with the lead's LLM as a fallback), else the lead's."""
+    live = _LIVE.get(str(swarm.id))
+    lead = (live.lead if live is not None else None) or await _lead_agent(swarm)
+    lead_llm = getattr(lead, 'llm', None)
+    if live is not None and live.inline:
+        return lead_llm, None
+    from cognitrix.agents.access import find_visible_agent
+
+    reviewer = await find_visible_agent(swarm.user_id, name='Reviewer')
+    if reviewer is not None and getattr(reviewer, 'llm', None) is not None:
+        return reviewer.llm, lead_llm
+    return lead_llm, None
+
+
+async def _reviewer_source_llm(swarm: SwarmRun) -> Any:
+    """The configured Reviewer agent's LLM, else the lead's own."""
+    primary, _fallback = await _reviewer_source_llms(swarm)
+    return primary
+
+
+def _parse_review_preference(named: str, raw_llm: Any, rules: dict[str, Any]) -> tuple[str, str] | None:
+    """Parse ``swarm_settings.worker_models['review']`` into ``(provider, model)`` or None."""
+    text = str(named or '').strip()
+    if not text or text.lower() in ('auto', 'same', 'default', 'inherit'):
+        return None
+    from cognitrix.providers import backup
+    from cognitrix.providers.base import CHAT_MODEL_PROVIDERS
+    from cognitrix.providers.harness import harness_key
+
+    lower = text.lower()
+    if lower in CHAT_MODEL_PROVIDERS:
+        return lower, ''
+    bare_cli = harness_key(lower)
+    if bare_cli:
+        return bare_cli, ''
+    head, sep, _tail = text.partition(':')
+    if sep and '/' not in head:
+        prov, mod = backup.parse_choice(text)
+        if prov and (prov in CHAT_MODEL_PROVIDERS or harness_key(prov)):
+            return harness_key(prov) or prov, mod
+    try:
+        choices = catalog.menu(raw_llm, rules=rules)
+        parsed = parse_model(text, raw_llm, choices)
+    except ValueError:
+        p, s, m = text.partition('/')
+        if s and (p.strip().lower() in CHAT_MODEL_PROVIDERS or harness_key(p)):
+            return (harness_key(p) or p.strip().lower()), m.strip()
+        return None
+    prov = str(parsed.get('provider') or '').strip().lower()
+    mod = str(parsed.get('model') or '').strip()
+    return (prov, mod) if prov else None
+
+
+def _resolve_review_models(
+    raw_llm: Any,
+    rules: dict[str, Any],
+    preferred: tuple[str, str] | None,
+    *,
+    fallback_llm: Any = None,
+) -> tuple[list[Any], str, Any, str]:
+    """Return ``(api_candidates, api_why, cli_target, cli_why)`` for review."""
+    from cognitrix.providers import side
+
+    if side.background_llm is not side._default_background_llm:
+        with _outside_worker(rules):
+            usable, missing = side.background_llm(raw_llm)
+        api_candidates = [usable] if usable is not None else []
+        api_why = '' if usable is not None else missing
+    else:
+        api_candidates, api_why = side.background_candidates(raw_llm, rules=rules, preferred=preferred)
+    cli_target, cli_why = side.background_cli_target(
+        raw_llm, rules=rules, preferred=preferred, fallback_llm=fallback_llm,
+    )
+    return api_candidates, api_why, cli_target, cli_why
+
+
 async def _judge_llm(swarm: SwarmRun, why: list[str] | None = None) -> Any:
     """The model that reviews and judges: the person's Reviewer agent when
     they have one, else the lead's own. A coding CLI only runs inside a chat
     turn, so one gets an API model instead (``side.background_llm``); None
     (and why in ``why``) when there is nothing to use."""
-    from cognitrix.providers.side import background_llm
+    from cognitrix.providers import side
 
-    live = _LIVE.get(str(swarm.id))
-    if live is not None and live.inline:
-        llm = getattr(live.lead, 'llm', None)
-    else:
-        from cognitrix.agents.access import find_visible_agent
-
-        reviewer = await find_visible_agent(swarm.user_id, name='Reviewer')
-        if reviewer is not None and getattr(reviewer, 'llm', None) is not None:
-            llm = reviewer.llm
+    settings, rules = await _helper_settings_and_rules(swarm)
+    llm = await _reviewer_source_llm(swarm)
+    named = str((settings.worker_models or {}).get('review') or '') if settings is not None else ''
+    preferred = _parse_review_preference(named, llm, rules)
+    with _outside_worker(rules):
+        if side.background_llm is not side._default_background_llm:
+            usable, missing = side.background_llm(llm)
         else:
-            lead = (live.lead if live is not None else None) or await _lead_agent(swarm)
-            llm = getattr(lead, 'llm', None)
-    usable, missing = background_llm(llm)
+            usable, missing = side.background_llm(llm, rules=rules, preferred=preferred)
     if usable is None and why is not None:
         why.append(missing)
     return usable
+
+
+_DEFAULT_JUDGE_LLM = _judge_llm
 
 
 async def _with_owner(swarm: SwarmRun, coro_fn):
@@ -3115,19 +3225,178 @@ async def _with_owner(swarm: SwarmRun, coro_fn):
         usage.reset_owner(token)
 
 
+_REVIEW_ACTION_HINT = (
+    'Configure or unblock an API provider, or set worker_models["review"] in Settings > Swarms '
+    'to enable automatic review.'
+)
+
+
+def _format_review_failure(
+    api_why: str,
+    cli_why: str,
+    tried: list[str],
+    raw_llm: Any,
+) -> str:
+    """Build a clear, actionable failure note when automatic review could not run."""
+    from cognitrix.providers.harness import NO_COMMAND_HARNESSES, is_harness
+
+    provider = str(getattr(raw_llm, 'provider', '') or '').strip().lower() if raw_llm is not None else ''
+    needs_hint = is_harness(provider) and provider not in NO_COMMAND_HARNESSES
+    parts: list[str] = []
+    if tried:
+        parts.append(f'all allowed reviewers failed ({"; ".join(tried)})')
+    elif api_why:
+        parts.append(api_why.rstrip('.'))
+    if cli_why and cli_why not in ' '.join(parts):
+        parts.append(cli_why.rstrip('.'))
+    detail = '; '.join(parts) if parts else 'there is no model for it'
+    note = f'The review could not run: {detail}.'
+    if needs_hint or (cli_why and not tried):
+        note = f'{note} {_REVIEW_ACTION_HINT}'
+    return note
+
+
+async def review_preflight_warning(user_key: str, lead: Any, *, inline: bool = False) -> str:
+    """Short non-blocking warning for ``spawn_workers(..., review=True)`` when
+    no usable reviewer (allowed healthy API model or tool-free CLI) is
+    available right now, or '' when review can run."""
+    try:
+        settings = await get_settings(user_key)
+        rules = provider_rules(settings)
+    except Exception:
+        settings, rules = None, {}
+    lead_llm = getattr(lead, 'llm', None)
+    raw_llm = lead_llm
+    fallback_llm: Any = None
+    if not inline:
+        try:
+            from cognitrix.agents.access import find_visible_agent
+
+            reviewer = await find_visible_agent(user_key, name='Reviewer')
+            if reviewer is not None and getattr(reviewer, 'llm', None) is not None:
+                raw_llm = reviewer.llm
+                fallback_llm = lead_llm
+        except Exception:
+            logger.debug('Could not check Reviewer agent during preflight', exc_info=True)
+    named = str((settings.worker_models or {}).get('review') or '') if settings is not None else ''
+    preferred = _parse_review_preference(named, raw_llm, rules)
+    api_candidates, api_why, cli_target, cli_why = _resolve_review_models(
+        raw_llm, rules, preferred, fallback_llm=fallback_llm,
+    )
+    if api_candidates or cli_target is not None:
+        return ''
+    reason = _format_review_failure(api_why, cli_why, [], raw_llm)
+    return (
+        f'Warning: automatic review is enabled, but no usable reviewer is available right now. '
+        f'{reason} Workers will still run, and reviews will be marked failed unless a reviewer becomes available.'
+    )
+
+
+_CLI_REVIEW_GUARD = (
+    'Do not call any tools, read or modify any files, or run any commands. '
+    'Rely only on the text provided below and reply strictly in the requested PASS / REVISE format.'
+)
+_REVIEW_VERDICT_RE = re.compile(r'^(?:PASS|REVISE)(?:\b|$)')
+
+
+async def _ask_cli_review(
+    swarm: SwarmRun,
+    cli_target: Any,
+    system: str,
+    prompt: str,
+    rules: dict[str, Any],
+    tried: list[str],
+) -> str:
+    """Run a strictly tool-free headless CLI review via ``harness.background_summarize``."""
+    from cognitrix.providers import harness
+
+    key = str(getattr(cli_target, 'provider', '') or '').strip().lower()
+    info = harness.HARNESSES.get(key)
+    label = info.label if info is not None else (key or 'CLI')
+    messages = [
+        {'role': 'system', 'content': system},
+        {'role': 'user', 'content': prompt},
+    ]
+    try:
+        with _outside_worker(rules):
+            raw = await _with_owner(
+                swarm,
+                lambda: harness.background_summarize(
+                    cli_target,
+                    messages,
+                    timeout=180.0,
+                    guard=_CLI_REVIEW_GUARD,
+                    reject_on_error=True,
+                ),
+            )
+    except TimeoutError:
+        tried.append(f'{label} (timed out)')
+        return ''
+    except Exception as exc:
+        logger.exception('Headless CLI review (%s) failed', label)
+        tried.append(f'{label} ({str(exc)[:120] or type(exc).__name__})')
+        return ''
+    cleaned = _strip_think(raw).strip() if raw else ''
+    if not cleaned:
+        tried.append(f'{label} (gave no answer)')
+        return ''
+    first = cleaned.splitlines()[0].strip().strip('*`').strip().upper()
+    if not _REVIEW_VERDICT_RE.match(first):
+        tried.append(f'{label} (incomplete or invalid review output)')
+        return ''
+    return cleaned
+
+
 async def _review(swarm: SwarmRun, worker: SwarmWorker, reply: str) -> tuple[str, str]:
     """('pass' | 'revise' | 'failed', notes). A review that could not run is
-    'failed' with the reason: the work goes on, and the lead is told."""
-    why: list[str] = []
+    'failed' with the reason: the work goes on, and the lead is told.
+
+    Iterates through all healthy allowed API candidates inside
+    ``backup.using_backup()`` (marking failed providers down immediately so a
+    single review call fails over cleanly without burning one worker per
+    depleted provider) and falls back to a strictly tool-free headless CLI
+    when available and allowed."""
+    from cognitrix.providers import backup, harness
+
+    settings, rules = await _helper_settings_and_rules(swarm)
+    raw_llm: Any = None
+    api_candidates: list[Any] = []
+    api_why = ''
+    cli_target: Any = None
+    cli_why = ''
+    prefer_cli_first = False
+
     try:
-        with _outside_worker():
-            llm = await _judge_llm(swarm, why)
+        if _judge_llm is not _DEFAULT_JUDGE_LLM:
+            why: list[str] = []
+            with _outside_worker(rules):
+                picked = await _judge_llm(swarm, why)
+            if picked is not None:
+                api_candidates = [picked]
+            else:
+                api_why = why[0] if why else ''
+        else:
+            raw_llm, fallback_llm = await _reviewer_source_llms(swarm)
+            named = str((settings.worker_models or {}).get('review') or '') if settings is not None else ''
+            preferred = _parse_review_preference(named, raw_llm, rules)
+            api_candidates, api_why, cli_target, cli_why = _resolve_review_models(
+                raw_llm, rules, preferred, fallback_llm=fallback_llm,
+            )
+            if (
+                preferred
+                and harness.is_harness(preferred[0])
+                and cli_target is not None
+                and str(getattr(cli_target, 'provider', '') or '').strip().lower() == preferred[0]
+            ):
+                prefer_cli_first = True
     except Exception as exc:
         logger.exception('Could not find the reviewer for swarm %s', swarm.id)
         return 'failed', f'The review could not run: {exc}.'
-    if llm is None:
-        return 'failed', f'The review could not run: {why[0] if why else "there is no model for it"}.'
-    failed: list[str] = []
+
+    if not api_candidates and cli_target is None:
+        return 'failed', _format_review_failure(api_why, cli_why, [], raw_llm)
+
+    system = 'You are a strict but fair reviewer of work done by another agent. Reply exactly as instructed.'
     prompt = (
         f'A worker was given this job:\n\n{worker.brief[:4000]}\n\n'
         f'This is its result:\n\n{reply[:16000]}\n\n'
@@ -3135,13 +3404,43 @@ async def _review(swarm: SwarmRun, worker: SwarmWorker, reply: str) -> tuple[str
         'Reply with the single word PASS on the first line if it can go to the lead as it is. Otherwise reply '
         'REVISE on the first line, then a short list of exactly what must be fixed. Do not ask for polish.'
     )
-    with _outside_worker():
-        text = await _with_owner(swarm, lambda: _ask(
-            llm, 'You are a strict but fair reviewer of work done by another agent. Reply exactly as instructed.',
-            prompt, failed))
+
+    tried: list[str] = []
+    text = ''
+
+    if prefer_cli_first and cli_target is not None:
+        text = await _ask_cli_review(swarm, cli_target, system, prompt, rules, tried)
+
+    if not text.strip() and api_candidates:
+        with _outside_worker(rules):
+            with backup.using_backup():
+                for candidate in api_candidates:
+                    if backup.known_down(candidate):
+                        continue
+                    failed: list[str] = []
+                    text = await _with_owner(
+                        swarm,
+                        lambda cand=candidate, err_box=failed: _ask(cand, system, prompt, err_box),
+                    )
+                    if text.strip():
+                        break
+                    err_msg = failed[0] if failed else 'no answer'
+                    prov = str(getattr(candidate, 'provider', '') or '')
+                    prov_label = backup.provider_label(prov) if prov else 'Reviewer'
+                    reason = backup.failure_reason(err_msg)
+                    if reason:
+                        backup.mark_down(candidate, reason)
+                        tried.append(f'{prov_label} {backup.REASON_TEXT.get(reason, reason)}')
+                    else:
+                        tried.append(f'{prov_label} ({err_msg[:120]})')
+
+    if not text.strip() and cli_target is not None and not prefer_cli_first:
+        text = await _ask_cli_review(swarm, cli_target, system, prompt, rules, tried)
+
     if not text.strip():
-        return 'failed', f'The review could not run: {failed[0] if failed else "the reviewer gave no answer"}.'
-    first = text.strip().splitlines()[0].strip().upper()
+        return 'failed', _format_review_failure(api_why, cli_why, tried, raw_llm)
+
+    first = text.strip().splitlines()[0].strip().strip('*`').strip().upper()
     if first.startswith('REVISE'):
         return 'revise', text.strip().split('\n', 1)[1].strip() if '\n' in text.strip() else 'Check the result against the brief.'
     return 'pass', ''
@@ -3154,7 +3453,7 @@ async def _judge(swarm: SwarmRun, workers: list[SwarmWorker]) -> None:
     if len(done) == 1:
         judge = {'winner': done[0].name, 'verdict': 'Only one attempt finished.'}
     elif len(done) > 1:
-        llm = await _judge_llm(swarm)
+        _settings, rules = await _helper_settings_and_rules(swarm)
         parts = []
         for w in done:
             body = await asyncio.to_thread(_read_text, w.result_path, 8000)
@@ -3165,8 +3464,10 @@ async def _judge(swarm: SwarmRun, workers: list[SwarmWorker]) -> None:
             + '\n\nPick the attempt that does the job best. Reply with "WINNER: <attempt name>" on the first line, '
               'then two to five lines on why, and anything the other attempts got right that the winner missed.'
         )
-        text = await _with_owner(swarm, lambda: _ask(
-            llm, 'You judge competing attempts at one job. Reply exactly as instructed.', prompt)) if llm else ''
+        with _outside_worker(rules):
+            llm = await _judge_llm(swarm)
+            text = await _with_owner(swarm, lambda: _ask(
+                llm, 'You judge competing attempts at one job. Reply exactly as instructed.', prompt)) if llm else ''
         match = re.search(r'WINNER:\s*"?([A-Za-z0-9_.-]+)', text or '')
         names = {w.name for w in done}
         winner = match.group(1) if match and match.group(1) in names else done[0].name
@@ -3400,15 +3701,17 @@ async def _digest(swarm: SwarmRun, fresh: list[SwarmWorker]) -> str:
     try:
         from cognitrix.providers.side import background_llm, side_llm
 
+        _settings, rules = await _helper_settings_and_rules(swarm)
         live = _LIVE.get(str(swarm.id))
         lead = (live.lead if live is not None else None) or await _lead_agent(swarm)
-        llm, _why = background_llm(getattr(lead, 'llm', None))
-        llm = side_llm(llm) if llm is not None else None
-        if llm is None:
-            return ''
-        body = '\n\n'.join(f'## {w.name}\n{w.summary or "(no summary)"}' for w in done)
-        room = REPORT_SUMMARY_CHARS // 2
-        text = await _with_owner(swarm, lambda: _ask(llm, DIGEST_PROMPT.format(room=room), body))
+        with _outside_worker(rules):
+            llm, _why = background_llm(getattr(lead, 'llm', None))
+            llm = side_llm(llm) if llm is not None else None
+            if llm is None:
+                return ''
+            body = '\n\n'.join(f'## {w.name}\n{w.summary or "(no summary)"}' for w in done)
+            room = REPORT_SUMMARY_CHARS // 2
+            text = await _with_owner(swarm, lambda: _ask(llm, DIGEST_PROMPT.format(room=room), body))
         return str(text or '')[:room].strip()
     except Exception:
         logger.debug('Could not merge the summaries of swarm %s', swarm.id, exc_info=True)
@@ -4026,6 +4329,7 @@ def public_worker(worker: SwarmWorker, live: _Live | None = None, *, full_brief:
         'chat_id': worker.chat_id, 'summary': worker.summary, 'error': worker.error,
         'tokens': live.raw.get(worker.name, worker.tokens) if live else worker.tokens,
         'review': (worker.review or {}).get('verdict') or '',
+        'review_notes': (worker.review or {}).get('notes') or '',
         'changed': len(tree.get('changed') or []), 'branch': tree.get('branch') or '',
         'merged': bool(tree.get('merged')), 'added_by': worker.added_by,
         'last_step': _last_step(run),
@@ -4261,6 +4565,15 @@ def board_text(swarm: SwarmRun, workers: list[SwarmWorker], *, me: str = '') -> 
             bits.append(f'cut short at {w.cut_short}' if w.cut_short else 'cut short at token cap')
         elif cap_state == 1:
             bits.append('hit soft token cap')
+        review = w.review or {}
+        verdict = str(review.get('verdict') or '').strip().lower()
+        review_notes = ' '.join(str(review.get('notes') or '').split())
+        if verdict == 'failed':
+            bits.append(f'review failed: {review_notes[:120]}' if review_notes else 'review failed')
+        elif verdict == 'revise':
+            bits.append(f'review: revise ({review_notes[:120]})' if review_notes else 'review: revise')
+        elif verdict == 'pass':
+            bits.append('reviewed: pass')
         mark = ' (you)' if me and w.name == me else ''
         lines.append(f'- {w.name}{mark}: {"; ".join(bits)}. Job: {w.brief[:160].strip()}')
     return '\n'.join(lines)
