@@ -41,6 +41,7 @@
     "allow-set-app-tray",
     "allow-app-notify",
     "allow-hide-quick-ask",
+    "allow-hide-quick-ask-and-focus",
     "allow-fit-quick-ask",
     "allow-get-saved-session",
     "allow-save-session",

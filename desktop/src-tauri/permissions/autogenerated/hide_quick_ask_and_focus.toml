@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-hide-quick-ask-and-focus"
+description = "Enables the hide_quick_ask_and_focus command without any pre-configured scope."
+commands.allow = ["hide_quick_ask_and_focus"]
+
+[[permission]]
+identifier = "deny-hide-quick-ask-and-focus"
+description = "Denies the hide_quick_ask_and_focus command without any pre-configured scope."
+commands.deny = ["hide_quick_ask_and_focus"]

@@ -955,7 +955,13 @@ async def _direct_skydive_worker(
         if DIRECT_SETTLE_SECONDS > 0:
             await asyncio.sleep(DIRECT_SETTLE_SECONDS)
 
-        short_goal = _clean_single_line(goal, limit=70)
+        try:
+            from cognitrix.computer.vision_loop import _scrub_overlay_text
+
+            safe_goal = _scrub_overlay_text(goal)
+        except Exception:
+            safe_goal = re.sub(r'\{\{\s*secret:[^}]*\}\}', '[hidden]', str(goal or ''), flags=re.IGNORECASE)
+        short_goal = _clean_single_line(safe_goal, limit=70)
         start_label = (
             f'Fast Hands · Starting · {short_goal}'
             if kind == 'do'

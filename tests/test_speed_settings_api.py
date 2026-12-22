@@ -90,6 +90,10 @@ EXPECTED_SETTINGS = {
     'COGNITRIX_SPECULATIVE_LOOKUPS': ('toggle', 'true', ()),
     'COGNITRIX_SAFETY_COUNTDOWN_S': ('number', '3', ()),
     'COGNITRIX_SCREEN_STREAM_FPS': ('number', '5', ()),
+    'COGNITRIX_QUICK_ASK_FAST_MODEL': ('toggle', 'true', ()),
+    'COGNITRIX_QUICK_ASK_MODEL': ('text', '', ()),
+    'COGNITRIX_QUICK_ASK_DIRECT_COMPUTER': ('toggle', 'true', ()),
+    'COGNITRIX_QUICK_ASK_AUTO_ESCALATE_VISION': ('toggle', 'true', ()),
 }
 
 
