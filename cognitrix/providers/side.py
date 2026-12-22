@@ -236,7 +236,10 @@ def background_candidates(
     When ``rules`` is ``None``, defaults to ``backup.worker_rules.get()`` so
     provider rules (``blocked`` / ``only``) are enforced consistently. When
     ``preferred`` is set (e.g. ``worker_models['review']``), it is checked
-    first if allowed and usable.
+    first if allowed and usable. A source LLM's configured ``backup_provider`` /
+    ``backup_model`` is respected ahead of ``COGNITRIX_BACKUP_MODEL`` and
+    ``backup.AUTO_ORDER`` (and ``backup_provider='none'`` on an API source
+    suppresses step-3 automatic backup fallbacks).
     """
     from cognitrix import app_settings
     from cognitrix.config import settings
@@ -251,6 +254,14 @@ def background_candidates(
     provider = str(getattr(llm, 'provider', '') or '').strip().lower() if llm is not None else ''
     cli = is_harness(provider)
     own_model = _normalize_model(provider, getattr(llm, 'model', '')) if (llm is not None and not cli) else ''
+    own_backup = (
+        (
+            str(getattr(llm, 'backup_provider', '') or '').strip().lower(),
+            str(getattr(llm, 'backup_model', '') or '').strip(),
+        )
+        if llm is not None
+        else ('', '')
+    )
 
     candidates: list[Any] = []
     seen: set[tuple[str, str]] = set()
@@ -315,30 +326,44 @@ def background_candidates(
             else:
                 candidates.append(llm)
 
-    # 3. Remaining API candidates: CLI's API twin, configured backup model, then AUTO_ORDER.
+    # 3. Remaining API candidates: CLI's API twin, source LLM's configured backup,
+    # global COGNITRIX_BACKUP_MODEL, then AUTO_ORDER (skipped when an API source
+    # explicitly sets backup_provider='none').
     choices: list[tuple[str, str]] = []
-    if cli:
-        guess = _api_guess(provider, getattr(llm, 'model', ''))
-        if guess[0]:
-            choices.append(guess)
-    named = backup.parse_choice(app_settings.get('COGNITRIX_BACKUP_MODEL', ''))
-    if named[0]:
-        choices.append(named)
-    choices.extend((p, '') for p in backup.AUTO_ORDER)
+    if cli or own_backup[0] != 'none':
+        if cli:
+            guess = _api_guess(provider, getattr(llm, 'model', ''))
+            if guess[0]:
+                choices.append(guess)
+        if own_backup[0] and own_backup[0] != 'none':
+            choices.append(own_backup)
+        named = backup.parse_choice(app_settings.get('COGNITRIX_BACKUP_MODEL', ''))
+        if named[0]:
+            choices.append(named)
+        choices.extend((p, '') for p in backup.AUTO_ORDER)
 
     for api, picked in choices:
         api = str(api or '').strip().lower()
         if not api or is_harness(api):
+            continue
+        # Match backup.backup_for(): only try the source's own provider when a
+        # specific model was picked on purpose.
+        if not cli and api == provider and not picked:
             continue
         if not catalog.allowed(api, active_rules):
             if api_usable(api):
                 note_blocked(api)
             continue
         model = _normalize_model(api, picked or settings.get_default_model(api))
-        if not model or (api, model) in seen or not backup._usable(api):
+        if not model or (api, model) in seen or not api_usable(api):
             continue
         seen.add((api, model))
-        candidate = _build_background_candidate(llm, api, model)
+        candidate = _build_background_candidate(
+            llm,
+            api,
+            model,
+            preserve_source=(llm is not None and not cli and api == provider),
+        )
         if candidate is None:
             continue
         reason = backup.known_down(candidate)

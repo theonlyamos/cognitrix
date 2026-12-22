@@ -382,3 +382,225 @@ def test_background_candidates_cross_provider_does_not_leak_source_credentials(t
         assert fallback_cands[0].api_key == 'sk-global-anthropic'
     finally:
         backup.reset()
+
+
+def test_background_candidates_includes_source_backup_ollama_and_enforces_rules(tmp_path, monkeypatch):
+    from cognitrix.config import settings
+    from cognitrix.providers import backup, catalog, saved_keys
+
+    monkeypatch.setattr(settings, 'workdir', tmp_path)
+    monkeypatch.setattr(saved_keys, '_cache', None)
+    backup.reset()
+    try:
+        _keys(monkeypatch)  # zero global API keys
+        source = LLM(
+            provider='openai',
+            model='gpt-6.2-astra',
+            api_key='sk-agent-openai',
+            base_url='https://agent-endpoint.example/v1',
+            backup_provider='ollama',
+            backup_model='llama3.2',
+        )
+
+        cands, why = side.background_candidates(source)
+        assert why == ''
+        assert [(c.provider, c.model) for c in cands] == [('openai', 'gpt-6.2-astra'), ('ollama', 'llama3.2')]
+        assert cands[0] is source
+        assert cands[1].api_key != 'sk-agent-openai'
+        assert cands[1].base_url != 'https://agent-endpoint.example/v1'
+
+        # When OpenAI is depleted, the source's configured Ollama backup is still offered.
+        backup.mark_down(source, backup.CREDIT)
+        down_cands, down_why = side.background_candidates(source)
+        assert down_why == ''
+        assert [(c.provider, c.model) for c in down_cands] == [('ollama', 'llama3.2')]
+
+        # Provider rules ('blocked' and 'only') still disallow Ollama when configured.
+        blocked_cands, blocked_why = side.background_candidates(source, rules={'blocked': ['ollama'], 'only': []})
+        assert blocked_cands == []
+        assert 'OpenAI is out of credit' in blocked_why
+        assert 'Ollama' in blocked_why and 'blocked by provider rules' in blocked_why
+
+        only_cands, only_why = side.background_candidates(source, rules={'blocked': [], 'only': ['openai']})
+        assert only_cands == []
+        assert 'OpenAI is out of credit' in only_why
+        assert 'Ollama' in only_why and 'blocked by provider rules' in only_why
+
+        # A signed-in ChatGPT plan configured as backup_provider is also accepted via api_usable().
+        monkeypatch.setattr(catalog, '_signed_in', lambda p: p == 'chatgpt')
+        chatgpt_source = LLM(
+            provider='openai',
+            model='gpt-6.2-astra',
+            api_key='sk-agent-openai',
+            backup_provider='chatgpt',
+            backup_model='gpt-6.2-sol',
+        )
+        backup.mark_down(chatgpt_source, backup.CREDIT)
+        cg_cands, cg_why = side.background_candidates(chatgpt_source)
+        assert cg_why == ''
+        assert [(c.provider, c.model) for c in cg_cands] == [('chatgpt', 'gpt-6.2-sol')]
+    finally:
+        backup.reset()
+
+
+def test_background_candidates_prioritizes_source_backup_over_global_and_auto_order(tmp_path, monkeypatch):
+    from cognitrix.config import settings
+    from cognitrix.providers import backup, saved_keys
+
+    monkeypatch.setattr(settings, 'workdir', tmp_path)
+    monkeypatch.setattr(saved_keys, '_cache', None)
+    backup.reset()
+    app_settings.override('COGNITRIX_BACKUP_MODEL', 'google:gemini-3.6-flash')
+    try:
+        _keys(monkeypatch, 'openai', 'anthropic', 'google', 'groq')
+        source = LLM(
+            provider='openai',
+            model='gpt-6.2-astra',
+            api_key='sk-openai',
+            backup_provider='groq',
+            backup_model='openai/gpt-oss-20b',
+        )
+
+        cands, why = side.background_candidates(source)
+        assert why == ''
+        pairs = [(c.provider, c.model) for c in cands]
+        assert pairs[:4] == [
+            ('openai', 'gpt-6.2-astra'),
+            ('groq', 'openai/gpt-oss-20b'),
+            ('google', 'gemini-3.6-flash'),
+            ('anthropic', 'claude-sonnet-5-5'),
+        ]
+        # AUTO_ORDER must not invent another OpenAI model when none was explicitly picked.
+        assert [m for p, m in pairs if p == 'openai'] == ['gpt-6.2-astra']
+
+        # For a CLI source, own_backup runs right after _api_guess and before COGNITRIX_BACKUP_MODEL / AUTO_ORDER.
+        cli_source = LLM(
+            provider='antigravity-cli',
+            model='gemini-4-carbon-high',
+            backup_provider='groq',
+            backup_model='openai/gpt-oss-20b',
+        )
+        app_settings.override('COGNITRIX_BACKUP_MODEL', 'anthropic:claude-haiku-5-5')
+        cli_cands, cli_why = side.background_candidates(cli_source)
+        assert cli_why == ''
+        cli_pairs = [(c.provider, c.model) for c in cli_cands]
+        assert cli_pairs[:3] == [
+            ('google', 'gemini-3.6-flash'),
+            ('groq', 'openai/gpt-oss-20b'),
+            ('anthropic', 'claude-haiku-5-5'),
+        ]
+    finally:
+        app_settings.override('COGNITRIX_BACKUP_MODEL', None)
+        backup.reset()
+
+
+def test_background_candidates_same_provider_backup_preserves_source_credentials(tmp_path, monkeypatch):
+    from cognitrix.config import settings
+    from cognitrix.providers import backup, saved_keys
+
+    monkeypatch.setattr(settings, 'workdir', tmp_path)
+    monkeypatch.setattr(saved_keys, '_cache', None)
+    backup.reset()
+    try:
+        _keys(monkeypatch)  # zero global API keys
+        source = LLM(
+            provider='openai',
+            model='gpt-6.2-astra',
+            api_key='sk-agent-openai',
+            base_url='https://agent-endpoint.example/v1',
+            temperature=0.2,
+            max_tokens=4096,
+            context_window=200_000,
+            reasoning_effort='high',
+            extra_headers={'X-Org': 'team-a'},
+            extra_body={'nested': {'k': 1}},
+            backup_provider='openai',
+            backup_model='gpt-5.4-mini',
+        )
+
+        cands, why = side.background_candidates(source)
+        assert why == ''
+        assert len(cands) == 2
+        assert cands[0] is source
+        bkp = cands[1]
+        assert bkp is not source
+        assert bkp.id != source.id
+        assert (bkp.provider, bkp.model) == ('openai', 'gpt-5.4-mini')
+        assert bkp.api_key == 'sk-agent-openai'
+        assert bkp.base_url == 'https://agent-endpoint.example/v1'
+        assert bkp.temperature == 0.2
+        assert bkp.max_tokens == 4096
+        assert bkp.context_window == 0
+        assert bkp.reasoning_effort == 'high'
+        assert bkp.extra_headers == {'X-Org': 'team-a'}
+        assert bkp.extra_body == {'nested': {'k': 1}}
+
+        # When primary is rate-limited (model-scoped cooldown), the same-provider backup stays healthy.
+        backup.mark_down(source, backup.RATE)
+        rate_cands, rate_why = side.background_candidates(source)
+        assert rate_why == ''
+        assert len(rate_cands) == 1
+        assert (rate_cands[0].provider, rate_cands[0].model) == ('openai', 'gpt-5.4-mini')
+        assert rate_cands[0].api_key == 'sk-agent-openai'
+        assert rate_cands[0].base_url == 'https://agent-endpoint.example/v1'
+
+        # A bare same-provider backup (no model picked) and AUTO_ORDER do not invent another model on the same provider.
+        backup.reset()
+        _keys(monkeypatch, 'openai')
+        bare = LLM(
+            provider='openai',
+            model='gpt-6.2-astra',
+            api_key='sk-agent-openai',
+            backup_provider='openai',
+            backup_model='',
+        )
+        bare_cands, bare_why = side.background_candidates(bare)
+        assert bare_why == ''
+        assert bare_cands == [bare]
+    finally:
+        backup.reset()
+
+
+def test_background_candidates_backup_provider_none_suppresses_automatic_fallbacks(tmp_path, monkeypatch):
+    from cognitrix.config import settings
+    from cognitrix.providers import backup, saved_keys
+
+    monkeypatch.setattr(settings, 'workdir', tmp_path)
+    monkeypatch.setattr(saved_keys, '_cache', None)
+    backup.reset()
+    app_settings.override('COGNITRIX_BACKUP_MODEL', 'anthropic:claude-haiku-5-5')
+    try:
+        _keys(monkeypatch, 'openai', 'anthropic', 'google')
+        source = LLM(
+            provider='openai',
+            model='gpt-6.2-astra',
+            api_key='sk-openai',
+            backup_provider='none',
+        )
+
+        # When healthy, only the source itself is returned (no global backup or AUTO_ORDER).
+        cands, why = side.background_candidates(source)
+        assert why == ''
+        assert cands == [source]
+
+        # Explicit preferred still works alongside source, while step-3 fallbacks stay suppressed.
+        pref_cands, pref_why = side.background_candidates(source, preferred=('google', 'gemini-3.6-flash'))
+        assert pref_why == ''
+        assert [(c.provider, c.model) for c in pref_cands] == [
+            ('google', 'gemini-3.6-flash'),
+            ('openai', 'gpt-6.2-astra'),
+        ]
+
+        # When source is down and no preferred is set, step-3 fallbacks are NOT used.
+        backup.mark_down(source, backup.CREDIT)
+        down_cands, down_why = side.background_candidates(source)
+        assert down_cands == []
+        assert 'OpenAI is out of credit' in down_why
+
+        # When source is down and explicit preferred is set, only preferred is returned.
+        down_pref_cands, down_pref_why = side.background_candidates(source, preferred=('google', 'gemini-3.6-flash'))
+        assert down_pref_why == ''
+        assert [(c.provider, c.model) for c in down_pref_cands] == [('google', 'gemini-3.6-flash')]
+    finally:
+        app_settings.override('COGNITRIX_BACKUP_MODEL', None)
+        backup.reset()

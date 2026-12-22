@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from cognitrix import app_settings
 from cognitrix.providers import backup, harness
 from cognitrix.providers.base import LLM
 from cognitrix.swarms import service
@@ -498,3 +499,208 @@ async def test_review_headless_cli_sends_review_neutral_stdin(
     assert 'Added up migration only.' in stdin_text
     assert 'output only the summary' not in stdin_text.lower()
     assert 'do not write a summary' not in stdin_text.lower()
+
+
+async def test_review_uses_api_reviewers_configured_ollama_backup_and_respects_rules(db, world, monkeypatch):
+    """An API Reviewer configured with backup_provider='ollama' falls back to Ollama
+    when OpenAI is depleted (with zero other API keys), and obeys blocked/only rules."""
+    _set_keys(monkeypatch)  # zero global API keys
+    reviewer = _agent('a-rev', 'Reviewer')
+    reviewer.llm = LLM(
+        provider='openai',
+        model='gpt-6.2-astra',
+        api_key='sk-reviewer-openai',
+        base_url='https://reviewer-gateway.example/v1',
+        backup_provider='ollama',
+        backup_model='llama3.2',
+    )
+    monkeypatch.setitem(AGENTS, reviewer.id, reviewer)
+
+    seen_llms: list[LLM] = []
+
+    async def fake_ask(llm, system, prompt, failed=None):
+        seen_llms.append(llm)
+        assert backup.active() is True
+        if llm.provider == 'openai':
+            if failed is not None:
+                failed.append('Response error: Error code: 429 - insufficient_quota')
+            return ''
+        if llm.provider == 'ollama':
+            return 'PASS'
+        raise AssertionError(f'Unexpected provider {llm.provider}')
+
+    monkeypatch.setattr(service, '_ask', fake_ask)
+
+    swarm = SwarmRun(user_id='u1', agent_id=BOSS.id, title='Ollama Backup', review=True)
+    await swarm.save()
+    w1 = SwarmWorker(swarm_id=str(swarm.id), user_id='u1', name='w1', brief='check code')
+    w2 = SwarmWorker(swarm_id=str(swarm.id), user_id='u1', name='w2', brief='check tests')
+
+    verdict1, notes1 = await service._review(swarm, w1, 'Summary: done')
+    assert verdict1 == 'pass' and notes1 == ''
+    assert [(llm.provider, llm.model) for llm in seen_llms] == [
+        ('openai', 'gpt-6.2-astra'),
+        ('ollama', 'llama3.2'),
+    ]
+    assert seen_llms[1].api_key != 'sk-reviewer-openai'
+    assert seen_llms[1].base_url != 'https://reviewer-gateway.example/v1'
+
+    # Second worker skips the cooled-down OpenAI key and goes directly to Ollama.
+    seen_llms.clear()
+    verdict2, notes2 = await service._review(swarm, w2, 'Summary: done')
+    assert verdict2 == 'pass' and notes2 == ''
+    assert [(llm.provider, llm.model) for llm in seen_llms] == [('ollama', 'llama3.2')]
+
+    # When Ollama is blocked by user rules, _review must not call it and reports why.
+    seen_llms.clear()
+    await service.save_settings('u1', {'blocked_providers': ['ollama']})
+    verdict_blocked, notes_blocked = await service._review(swarm, w2, 'Summary: done')
+    assert verdict_blocked == 'failed'
+    assert seen_llms == []
+    assert 'OpenAI is out of credit' in notes_blocked
+    assert 'Ollama' in notes_blocked and 'blocked by provider rules' in notes_blocked
+
+    # When admin_providers ('only') excludes Ollama, _review also refuses to call it.
+    seen_llms.clear()
+    await service.save_settings('u1', {'blocked_providers': []})
+    await service.save_settings('u1', {'admin_providers': ['openai']}, admin=True)
+    verdict_only, notes_only = await service._review(swarm, w2, 'Summary: done')
+    assert verdict_only == 'failed'
+    assert seen_llms == []
+    assert 'OpenAI is out of credit' in notes_only
+    assert 'Ollama' in notes_only and 'blocked by provider rules' in notes_only
+
+
+async def test_review_prioritizes_agent_backup_over_global_and_auto_order(db, world, monkeypatch):
+    _set_keys(monkeypatch, 'openai', 'anthropic', 'google', 'groq')
+    app_settings.override('COGNITRIX_BACKUP_MODEL', 'google:gemini-3.6-flash')
+    try:
+        reviewer = _agent('a-rev', 'Reviewer')
+        reviewer.llm = LLM(
+            provider='openai',
+            model='gpt-6.2-astra',
+            api_key='sk-openai',
+            backup_provider='groq',
+            backup_model='openai/gpt-oss-20b',
+        )
+        monkeypatch.setitem(AGENTS, reviewer.id, reviewer)
+
+        calls: list[tuple[str, str]] = []
+
+        async def fake_ask(llm, system, prompt, failed=None):
+            calls.append((llm.provider, llm.model))
+            if llm.provider in ('openai', 'groq'):
+                if failed is not None:
+                    failed.append('Response error: Error code: 402')
+                return ''
+            if llm.provider == 'google':
+                return 'PASS'
+            raise AssertionError(f'Should have succeeded on google before reaching {llm.provider}')
+
+        monkeypatch.setattr(service, '_ask', fake_ask)
+
+        swarm = SwarmRun(user_id='u1', agent_id=BOSS.id, title='Backup Priority', review=True)
+        await swarm.save()
+        worker = SwarmWorker(swarm_id=str(swarm.id), user_id='u1', name='w1', brief='check priority')
+
+        verdict, notes = await service._review(swarm, worker, 'Summary: done')
+        assert verdict == 'pass' and notes == ''
+        assert calls == [
+            ('openai', 'gpt-6.2-astra'),
+            ('groq', 'openai/gpt-oss-20b'),
+            ('google', 'gemini-3.6-flash'),
+        ]
+    finally:
+        app_settings.override('COGNITRIX_BACKUP_MODEL', None)
+
+
+async def test_review_same_provider_backup_model_preserves_agent_credentials(db, world, monkeypatch):
+    """A same-provider backup_model on an API Reviewer with agent-specific credentials
+    (and zero global keys) is tried on model-scoped failure with the Reviewer's key/endpoint."""
+    _set_keys(monkeypatch)  # zero global API keys
+    reviewer = _agent('a-rev', 'Reviewer')
+    reviewer.llm = LLM(
+        provider='openai',
+        model='gpt-6.2-astra',
+        api_key='sk-reviewer-private',
+        base_url='https://reviewer-gateway.example/v1',
+        backup_provider='openai',
+        backup_model='gpt-5.4-mini',
+    )
+    monkeypatch.setitem(AGENTS, reviewer.id, reviewer)
+
+    seen_llms: list[LLM] = []
+
+    async def fake_ask(llm, system, prompt, failed=None):
+        seen_llms.append(llm)
+        if llm.model == 'gpt-6.2-astra':
+            if failed is not None:
+                failed.append('Response error: Error code: 429 - Rate limit reached for model')
+            return ''
+        if llm.model == 'gpt-5.4-mini':
+            return 'PASS'
+        raise AssertionError(f'Unexpected candidate {llm.provider}:{llm.model}')
+
+    monkeypatch.setattr(service, '_ask', fake_ask)
+
+    swarm = SwarmRun(user_id='u1', agent_id=BOSS.id, title='Same Provider Backup', review=True)
+    await swarm.save()
+    worker = SwarmWorker(swarm_id=str(swarm.id), user_id='u1', name='w1', brief='check creds')
+
+    verdict, notes = await service._review(swarm, worker, 'Summary: done')
+    assert verdict == 'pass' and notes == ''
+    assert [(llm.provider, llm.model) for llm in seen_llms] == [
+        ('openai', 'gpt-6.2-astra'),
+        ('openai', 'gpt-5.4-mini'),
+    ]
+    assert seen_llms[0] is reviewer.llm
+    assert seen_llms[1] is not reviewer.llm
+    assert seen_llms[1].api_key == 'sk-reviewer-private'
+    assert seen_llms[1].base_url == 'https://reviewer-gateway.example/v1'
+    assert reviewer.llm.model == 'gpt-6.2-astra'
+
+
+async def test_review_backup_provider_none_disables_automatic_fallback(db, world, monkeypatch):
+    """backup_provider='none' on an API Reviewer disables automatic step-3 fallbacks,
+    while still permitting an explicit worker_models['review'] preference."""
+    _set_keys(monkeypatch, 'openai', 'anthropic', 'google')
+    app_settings.override('COGNITRIX_BACKUP_MODEL', 'anthropic:claude-haiku-5-5')
+    try:
+        reviewer = _agent('a-rev', 'Reviewer')
+        reviewer.llm = LLM(
+            provider='openai',
+            model='gpt-6.2-astra',
+            api_key='sk-openai',
+            backup_provider='none',
+        )
+        monkeypatch.setitem(AGENTS, reviewer.id, reviewer)
+
+        calls: list[tuple[str, str]] = []
+
+        async def fake_ask(llm, system, prompt, failed=None):
+            calls.append((llm.provider, llm.model))
+            if llm.provider == 'openai':
+                if failed is not None:
+                    failed.append('Response error: Error code: 429 - insufficient_quota')
+                return ''
+            return 'PASS'
+
+        monkeypatch.setattr(service, '_ask', fake_ask)
+
+        swarm = SwarmRun(user_id='u1', agent_id=BOSS.id, title='No Auto Backup', review=True)
+        await swarm.save()
+        worker = SwarmWorker(swarm_id=str(swarm.id), user_id='u1', name='w1', brief='check no backup')
+
+        verdict, notes = await service._review(swarm, worker, 'Summary: done')
+        assert verdict == 'failed'
+        assert calls == [('openai', 'gpt-6.2-astra')]
+        assert 'OpenAI is out of credit' in notes
+
+        # Explicit worker_models['review'] preference still runs even when backup_provider='none'.
+        calls.clear()
+        await service.save_settings('u1', {'worker_models': {'review': 'google/gemini-3.6-flash'}})
+        verdict_pref, notes_pref = await service._review(swarm, worker, 'Summary: done')
+        assert verdict_pref == 'pass' and notes_pref == ''
+        assert calls == [('google', 'gemini-3.6-flash')]
+    finally:
+        app_settings.override('COGNITRIX_BACKUP_MODEL', None)
