@@ -670,6 +670,14 @@ async def _agent_view(agent: Agent, ctx: AuthContext) -> dict:
     data['my_role'] = role
     given = agent_access.shares(agent)
     data['shared'] = bool(given)
+    try:
+        from cognitrix.sessions.quick_ask import is_main_assistant_agent
+
+        data['is_main_assistant'] = bool(
+            await is_main_assistant_agent(agent, agent_access.owner_key(ctx.user))
+        )
+    except Exception:
+        data['is_main_assistant'] = False
     if role != 'owner':
         # Who else it is shared with, and what it watches for its owner,
         # are the owner's business.

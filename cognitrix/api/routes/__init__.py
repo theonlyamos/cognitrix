@@ -45,6 +45,7 @@ from ...api.routes.providers import providers_api
 from ...api.routes.public import public_api
 from ...api.routes.public_agents import public_agent_api, public_links_api
 from ...api.routes.push import push_api
+from ...api.routes.quick_ask import quick_ask_api
 from ...api.routes.recordings import recordings_api
 from ...api.routes.server_setup import server_setup_api
 from ...api.routes.sessions import sessions_api
@@ -77,6 +78,7 @@ api_router.include_router(github_hooks_api)
 api_router.include_router(assistant_api)
 api_router.include_router(agent_bench_api)
 api_router.include_router(proactive_api)
+api_router.include_router(quick_ask_api)
 api_router.include_router(agents_invoke_api)
 api_router.include_router(agents_api)
 api_router.include_router(tools_api)
