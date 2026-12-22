@@ -6,14 +6,17 @@ Groq and Ollama: direct. Others: route through Helicone.
 """
 import asyncio
 import contextvars
+import hashlib
 import json
 import logging
 import os
 import re
+import sys
 import time
 import uuid
 from contextvars import ContextVar
 from typing import Any, TypeAlias
+from urllib.parse import urlsplit
 
 from pydantic import Field
 
@@ -275,7 +278,7 @@ class StreamTimer:
             timing_log.emit('model_call', **{
                 'provider': self.provider, 'model': self.model, **fields,
                 'service_tier': self.service_tier, 'error': bool(error),
-                **{k: counts.get(k) for k in ('prompt_tokens', 'cached_tokens', 'cache_write_tokens')},
+                **{k: counts.get(k) for k in ('prompt_tokens', 'completion_tokens', 'cached_tokens', 'cache_write_tokens')},
             })
         except Exception:
             pass
@@ -578,15 +581,136 @@ def _anthropic_rejects_temperature(model: str) -> bool:
     return (major, minor) >= (4, 7)
 
 
+_OPENAI_API_HOST = re.compile(r'^(?:[a-z0-9-]+\.)?api\.openai\.com$')
+_PROMPT_CACHE_KEY_MAX = 64
+_PROMPT_CACHE_KEY_DIGEST_HEX = 32
+
+
+def _is_official_openai_api(llm: Any) -> bool:
+    """True when ``llm`` targets OpenAI's official API with an API key.
+
+    Excludes the ChatGPT plan provider (``chatgpt``), every non-OpenAI
+    provider, and custom OpenAI-compatible third-party base URLs.
+    """
+    if str(getattr(llm, 'provider', '') or '').strip().lower() != 'openai':
+        return False
+    base = _normalize_base_url(getattr(llm, 'base_url', ''))
+    if not base:
+        return False
+    if base == _DEFAULT_BASE_URLS['openai']:
+        return True
+    try:
+        parsed = urlsplit(base)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme != 'https' or port not in (None, 443):
+        return False
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return False
+    host = (parsed.hostname or '').lower()
+    if not _OPENAI_API_HOST.match(host):
+        return False
+    return parsed.path.rstrip('/') == '/v1'
+
+
+def _prompt_cache_scope() -> tuple[str, str, str]:
+    """(scope_kind, primary_id, owner_id) for the active turn, or ('', '', '').
+
+    Prefers the active agent (isolated by owner when present) so chats and
+    tool-loop rounds of the same agent share its system-prompt and tool-list
+    cache shard, falling back to the active session when no agent id is set.
+    Public-link sessions shard by session id so independent anonymous visitors
+    do not contend on one cache shard. An explicit agent-less usage owner
+    (``usage.set_owner(user_id, None)``) never inherits an outer
+    ``live_session`` or execution context.
+    Reads ``sessions.base`` and ``tools.utils`` only if already loaded so
+    provider code never introduces circular imports.
+    """
+    from cognitrix import usage as usage_log
+
+    sessions_mod = sys.modules.get('cognitrix.sessions.base')
+    live_var = getattr(sessions_mod, 'live_session', None)
+    live = live_var.get() if live_var is not None else None
+
+    owner = usage_log.current_owner()
+    if owner is not None:
+        user_id = str(owner.get('user_id') or '').strip()
+        agent_id = str(owner.get('agent_id') or '').strip()
+        if not agent_id:
+            return '', '', ''
+        if live is not None and getattr(live, 'public_link_id', None):
+            live_agent_id = str(getattr(live, 'agent_id', '') or '').strip()
+            live_user_id = str(getattr(live, 'user_id', '') or '').strip()
+            if (not live_agent_id or live_agent_id == agent_id) and (
+                not live_user_id or live_user_id == user_id
+            ):
+                live_session_id = str(getattr(live, 'id', '') or '').strip()
+                return ('s', live_session_id, user_id) if live_session_id else ('', '', '')
+        return 'a', agent_id, user_id
+
+    user_id = ''
+    agent_id = ''
+    session_id = ''
+
+    if live is not None:
+        session_id = str(getattr(live, 'id', '') or '').strip()
+        user_id = str(getattr(live, 'user_id', '') or '').strip()
+        if getattr(live, 'public_link_id', None):
+            return ('s', session_id, user_id) if session_id else ('', '', '')
+        agent_id = str(getattr(live, 'agent_id', '') or '').strip()
+
+    if not (agent_id and user_id):
+        tools_mod = sys.modules.get('cognitrix.tools.utils')
+        ctx_fn = getattr(tools_mod, 'current_execution_context', None)
+        if callable(ctx_fn):
+            try:
+                ctx = ctx_fn()
+            except Exception:
+                ctx = None
+            if ctx is not None:
+                if not agent_id:
+                    agent_id = str(getattr(ctx, 'agent_id', '') or '').strip()
+                if not session_id:
+                    session_id = str(getattr(ctx, 'session_id', '') or '').strip()
+                if not user_id:
+                    user_id = str(getattr(ctx, 'user_id', '') or '').strip()
+
+    if agent_id:
+        return 'a', agent_id, user_id
+    if session_id:
+        return 's', session_id, user_id
+    return '', '', ''
+
+
+def prompt_cache_key_for(llm: Any) -> str | None:
+    """Deterministic OpenAI ``prompt_cache_key`` (<= 64 chars, no raw PII), or None.
+
+    Only populated for official OpenAI API-key requests when a stable agent or
+    session context is active. Always hashed so arbitrarily long or sensitive
+    identifiers stay bounded and opaque.
+    """
+    if not _is_official_openai_api(llm):
+        return None
+    scope, primary_id, user_id = _prompt_cache_scope()
+    if not scope or not primary_id:
+        return None
+    payload = json.dumps([scope, primary_id, user_id], separators=(',', ':'), ensure_ascii=True)
+    digest = hashlib.sha256(payload.encode('utf-8')).hexdigest()[:_PROMPT_CACHE_KEY_DIGEST_HEX]
+    return f'cognitrix:{scope}:{digest}'[:_PROMPT_CACHE_KEY_MAX]
+
+
 def _apply_provider_param_rules(llm: 'LLM', params: dict[str, Any]) -> dict[str, Any]:
     """Adapt request params to what the provider's API accepts.
 
     OpenAI deprecated `max_tokens` in favour of `max_completion_tokens`, and
     GPT-5.x / o-series models reject `max_tokens` outright. They also only
-    accept the default temperature, so it is left out for them. Newer Claude
-    models reject `temperature` too, and Anthropic rejects `json_object`.
-    Amazon Ergo can't stop reasoning, so 'none'/'minimal' become its lightest
-    level, 'low'. Bedrock's endpoint takes `max_completion_tokens`.
+    accept the default temperature, so it is left out for them. Official
+    OpenAI API-key requests also get a bounded `prompt_cache_key` when a
+    stable agent/session context is active. Newer Claude models reject
+    `temperature` too, and Anthropic rejects `json_object`. Amazon Ergo can't
+    stop reasoning, so 'none'/'minimal' become its lightest level, 'low'.
+    Bedrock's endpoint takes `max_completion_tokens`.
     """
     if is_ergo_model(llm.model) and params.get('reasoning_effort') in ('none', 'minimal'):
         params['reasoning_effort'] = 'low'
@@ -609,12 +733,29 @@ def _apply_provider_param_rules(llm: 'LLM', params: dict[str, Any]) -> dict[str,
         if isinstance(fmt, dict) and fmt.get('type') == 'json_object':
             params.pop('response_format')
         return params
-    if llm.provider != 'openai':
+    if str(getattr(llm, 'provider', '') or '').strip().lower() != 'openai':
         return params
     if 'max_tokens' in params:
         params['max_completion_tokens'] = params.pop('max_tokens')
     if _is_openai_reasoning_model(llm.model):
         params.pop('temperature', None)
+    extra = params.get('extra_body')
+    if isinstance(extra, dict) and 'prompt_cache_key' in extra:
+        explicit = extra['prompt_cache_key']
+        cleaned = explicit.strip() if isinstance(explicit, str) else ''
+        updated_extra = dict(extra)
+        if cleaned and len(cleaned) <= _PROMPT_CACHE_KEY_MAX:
+            updated_extra['prompt_cache_key'] = cleaned
+        else:
+            updated_extra.pop('prompt_cache_key', None)
+        if updated_extra:
+            params['extra_body'] = updated_extra
+        else:
+            params.pop('extra_body', None)
+    elif 'prompt_cache_key' not in params:
+        cache_key = prompt_cache_key_for(llm)
+        if cache_key:
+            params['prompt_cache_key'] = cache_key
     return params
 
 
@@ -713,9 +854,7 @@ def _wants_responses_api(llm: Any) -> bool:
     is off, and some (gpt-6.1-sol) can't turn it off at all. Any model seen
     refusing the pair is sent this way too, so it keeps reasoning.
     """
-    if str(llm.provider).lower() != 'openai':
-        return False
-    if (llm.base_url or '').rstrip('/') != _DEFAULT_BASE_URLS['openai']:
+    if not _is_official_openai_api(llm):
         return False
     model = str(llm.model or '').lower()
     match = _OPENAI_GPT.match(model)
@@ -1623,6 +1762,19 @@ class LLMManager:
                 # covers the model's reasoning too, so it is never set tiny.
                 if llm.max_tokens:
                     api_params['max_output_tokens'] = max(output_token_limit(llm), 16)
+                # Route requests sharing a prefix to the same OpenAI cache shard
+                # on API-key Responses calls (never sent on the ChatGPT plan route).
+                extra = llm.extra_body if isinstance(llm.extra_body, dict) else {}
+                if 'prompt_cache_key' in extra:
+                    explicit = extra['prompt_cache_key']
+                    if isinstance(explicit, str) and explicit.strip():
+                        cleaned = explicit.strip()
+                        if len(cleaned) <= _PROMPT_CACHE_KEY_MAX:
+                            api_params['prompt_cache_key'] = cleaned
+                else:
+                    cache_key = prompt_cache_key_for(llm)
+                    if cache_key:
+                        api_params['prompt_cache_key'] = cache_key
                 if stream:
                     return chatgpt_plan.stream(llm, api_params, client)
                 return await chatgpt_plan.respond(llm, api_params, client)

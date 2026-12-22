@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
-import { API_BASE, browserTimezone } from '@/lib/api';
+import { API_BASE, browserTimezone, detailText } from '@/lib/api';
 import { useResource } from '@/hooks/useResource';
 import { LIGHT } from '@/lib/sharedGet';
 import { noteServerChange } from '@/lib/serverChanges';
@@ -367,18 +367,26 @@ export default function QuickAsk() {
       }
       if (!response.ok) {
         const body = await response.json().catch(() => ({}));
-        throw new Error(body.detail || tr('ui.quickAsk.requestFailedStatus', { status: response.status }));
+        throw new Error(detailText((body as { detail?: unknown } | null)?.detail) || tr('ui.quickAsk.requestFailedStatus', { status: response.status }));
       }
       await readSse(response, (event, data) => {
-        let payload: Record<string, string> = {};
+        let payload: Record<string, unknown> = {};
         try {
-          payload = JSON.parse(data);
+          const parsed: unknown = JSON.parse(data);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+          payload = parsed as Record<string, unknown>;
         } catch {
           return;
         }
-        if (event === 'chunk' && payload.content) updateTurn(id, (t) => ({ answer: t.answer + payload.content }));
-        else if (event === 'error') updateTurn(id, () => ({ error: payload.detail || tr('ui.quickAsk.somethingWentWrong') }));
-        if (payload.session_id && current()) setSessionId(payload.session_id);
+        if (event === 'chunk' && typeof payload.content === 'string' && payload.content) {
+          const content = payload.content;
+          updateTurn(id, (t) => ({ answer: t.answer + content }));
+        } else if (event === 'error') {
+          updateTurn(id, () => ({ error: detailText(payload.detail) || tr('ui.quickAsk.somethingWentWrong') }));
+        }
+        if (typeof payload.session_id === 'string' && payload.session_id && current()) {
+          setSessionId(payload.session_id);
+        }
       });
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {

@@ -86,9 +86,8 @@ def test_a_finished_model_call_is_recorded_once_with_its_tokens(log_dir):
     assert call['kind'] == 'model_call'
     assert call['provider'] == 'openai' and call['model'] == 'gpt-x'
     assert call['service_tier'] == 'priority' and call['error'] is False
-    assert call['prompt_tokens'] == 1000 and call['cached_tokens'] == 800
+    assert call['prompt_tokens'] == 1000 and call['cached_tokens'] == 800 and call['completion_tokens'] == 5
     assert set(call) >= {'open_ms', 'first_event_ms', 'ttft_ms', 'stream_ms'}
-    assert 'completion_tokens' not in call
 
 
 async def test_a_failed_stream_is_recorded_without_content(log_dir):

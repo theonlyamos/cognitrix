@@ -189,3 +189,68 @@ describe('FileViewer selection quoting', () => {
     expect(screen.queryByRole('button', { name: 'Quote' })).toBeNull();
   });
 });
+
+describe('FileViewer error normalization', () => {
+  beforeEach(() => {
+    mocks.loadDetails.mockReset();
+    mocks.getPreview.mockReset();
+    mocks.getFile.mockReset();
+    mocks.downloadFile.mockReset();
+    mocks.forgetDetails.mockReset();
+  });
+
+  it('normalizes array detail errors when loading a file fails', async () => {
+    mocks.loadDetails.mockRejectedValueOnce({
+      isAxiosError: true,
+      response: {
+        status: 422,
+        data: {
+          detail: [{ type: 'value_error', loc: ['path', 'id'], msg: 'Value error, Bad file id' }],
+        },
+      },
+    });
+
+    render(<FileViewer fileId="file-1" onClose={vi.fn()} />);
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Bad file id');
+    expect(alert.textContent).not.toContain('[object Object]');
+  });
+
+  it('normalizes object detail errors when previewing fails', async () => {
+    mocks.loadDetails.mockResolvedValueOnce(makeFile());
+    mocks.getPreview.mockRejectedValueOnce({
+      isAxiosError: true,
+      response: {
+        status: 409,
+        data: { detail: { message: 'File preview is locked.' } },
+      },
+    });
+
+    render(<FileViewer fileId="file-1" onClose={vi.fn()} />);
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('File preview is locked.');
+  });
+
+  it('normalizes unknown-shape detail errors when downloading fails', async () => {
+    mocks.loadDetails.mockResolvedValueOnce(makeFile());
+    mocks.getPreview.mockResolvedValueOnce({ kind: 'text', text: 'hello' } satisfies FilePreview);
+    mocks.downloadFile.mockRejectedValueOnce({
+      isAxiosError: true,
+      response: {
+        status: 503,
+        data: { detail: { code: 'E_TEMP' } },
+      },
+    });
+
+    render(<FileViewer fileId="file-1" onClose={vi.fn()} />);
+    await waitFor(() => expect(document.querySelector('[data-file-line="1"]')).not.toBeNull());
+
+    fireEvent.click(screen.getByRole('button', { name: /Download/i }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Request failed (503).');
+    expect(alert.textContent).not.toContain('[object Object]');
+  });
+});

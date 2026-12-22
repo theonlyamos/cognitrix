@@ -51,10 +51,38 @@ api.interceptors.response.use(undefined, (error) => {
   return Promise.reject(error);
 });
 
+/** Normalize a backend error `detail` payload (string, validation array, or object) into plain text. */
+export function detailText(detail: unknown): string {
+  if (typeof detail === 'string') return detail.trim() ? detail : '';
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) => {
+        if (typeof item === 'string') return item.trim();
+        if (item && typeof item === 'object') {
+          const rec = item as { msg?: unknown; message?: unknown };
+          const raw = typeof rec.msg === 'string' ? rec.msg : typeof rec.message === 'string' ? rec.message : '';
+          return raw.replace(/^Value error,\s*/i, '').trim();
+        }
+        return '';
+      })
+      .filter(Boolean);
+    return Array.from(new Set(parts)).join('; ');
+  }
+  if (detail && typeof detail === 'object') {
+    const rec = detail as { message?: unknown; detail?: unknown };
+    if (typeof rec.message === 'string' && rec.message.trim()) return rec.message;
+    if (typeof rec.detail === 'string' && rec.detail.trim()) return rec.detail;
+  }
+  return '';
+}
+
 /** Normalize an axios/network error into a human-readable message. */
 export function errorMessage(err: unknown, fallback = 'Something went wrong.'): string {
   if (axios.isAxiosError(err)) {
-    if (err.response) return (err.response.data as { detail?: string })?.detail || `Request failed (${err.response.status}).`;
+    if (err.response) {
+      const detail = detailText((err.response.data as { detail?: unknown } | undefined)?.detail);
+      return detail || `Request failed (${err.response.status}).`;
+    }
     return 'Unable to reach the server. Check your connection and try again.';
   }
   return fallback;

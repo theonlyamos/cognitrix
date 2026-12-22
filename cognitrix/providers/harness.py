@@ -1678,12 +1678,110 @@ def _stderr_hint(proc: subprocess.Popen) -> str:
     return lines[-1].strip()[:300] if lines else ''
 
 
+class _CliTimer:
+    """Outer timing for one coding-agent CLI turn, paralleling base.StreamTimer.
+
+    Marks process/driver start (``open_ms``), first CLI event
+    (``first_event_ms``), first visible assistant text chunk (``ttft_ms``) and
+    total duration (``stream_ms``). ``whole_message`` records whether visible
+    text arrived buffered as a complete message (``pending`` / ``final_text``)
+    rather than streamed incrementally. ``finish()`` logs once on
+    ``cognitrix.log`` and writes one ``model_call`` record to ``timing.jsonl``
+    (tagged ``cli=True`` and including ``completion_tokens`` when the CLI
+    reported usage).
+    """
+
+    __slots__ = (
+        'provider', 'model', 'session', 'started', 'opened', 'first_event',
+        'first_text', 'whole_message', 'service_tier', 'done',
+    )
+
+    def __init__(self, provider: str, model: str = '', session: str | None = None):
+        self.provider = str(provider or '')
+        self.model = str(model or '')
+        self.session = str(session) if session else None
+        self.started = time.monotonic()
+        self.opened: float | None = None
+        self.first_event: float | None = None
+        self.first_text: float | None = None
+        self.whole_message: bool = False
+        self.service_tier: str | None = None
+        self.done: dict[str, Any] | None = None
+
+    def open(self) -> None:
+        if self.opened is None:
+            self.opened = time.monotonic()
+
+    def event(self, at: float | None = None) -> None:
+        if self.first_event is None:
+            self.first_event = time.monotonic() if at is None else at
+
+    def text(self, at: float | None = None, *, whole_message: bool = False) -> None:
+        if self.first_text is None:
+            self.first_text = time.monotonic() if at is None else at
+            self.whole_message = bool(whole_message)
+            if self.first_event is None:
+                self.first_event = self.first_text
+
+    def tier(self, value: Any) -> None:
+        if value and isinstance(value, str):
+            self.service_tier = value
+
+    def _ms(self, at: float | None) -> int | None:
+        return None if at is None else max(0, int(round((at - self.started) * 1000)))
+
+    def finish(
+        self, *, error: bool = False, usage: dict[str, Any] | None = None, model: str = '',
+    ) -> dict[str, Any]:
+        """The timing fields; logged and emitted once, the first time called."""
+        if self.done is not None:
+            return self.done
+        resolved_model = str(model or self.model or '')
+        fields: dict[str, Any] = {
+            'open_ms': self._ms(self.opened),
+            'first_event_ms': self._ms(self.first_event),
+            'ttft_ms': self._ms(self.first_text),
+            'stream_ms': self._ms(time.monotonic()),
+        }
+        if self.service_tier:
+            fields['service_tier'] = self.service_tier
+        if self.whole_message:
+            fields['whole_message'] = True
+        self.done = fields
+        logger.info(
+            'Model call timing: provider=%s model=%s open_ms=%s first_event_ms=%s ttft_ms=%s stream_ms=%s '
+            'service_tier=%s%s%s',
+            self.provider, resolved_model, fields['open_ms'], fields['first_event_ms'], fields['ttft_ms'],
+            fields['stream_ms'], self.service_tier or '-',
+            ' whole_message=1' if self.whole_message else '',
+            ' error=1' if error else '',
+        )
+        try:
+            from cognitrix.common import timing_log
+
+            counts = usage if isinstance(usage, dict) else {}
+            timing_log.emit('model_call', session=self.session, **{
+                'provider': self.provider, 'model': resolved_model, **fields,
+                'service_tier': self.service_tier, 'error': bool(error),
+                'cli': True, 'whole_message': bool(self.whole_message),
+                **{k: counts.get(k) for k in (
+                    'prompt_tokens', 'completion_tokens', 'cached_tokens', 'cache_write_tokens',
+                )},
+            })
+        except Exception:
+            pass
+        return fields
+
+
 async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> AsyncIterator[LLMResponse]:
     """Run one chat turn on the CLI, yielded like base.py's stream handler."""
     from cognitrix.providers.base import record_usage
 
     key = str(llm.provider).lower()
     harness = HARNESSES[key]
+    raw_model = str(getattr(llm, 'model', '') or '').strip()
+    model = '' if (raw_model in ('default', 'auto') and key != 'copilot-cli') else raw_model
+    timer = _CliTimer(key, model)
     response = LLMResponse()
     proc: subprocess.Popen | None = None
     driver: Any = None
@@ -1700,9 +1798,22 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
     answered = False
     """Claude Code gave its result and was told nothing more is coming."""
     chat_id: str | None = None
+    usage: dict[str, int] | None = None
+    by_model: dict[str, dict[str, int]] | None = None
+    step_models: dict[str, dict[str, int]] = {}
+    used_model = ''
+
+    def _resolved_model() -> str:
+        main = used_model or model
+        split = by_model or (step_models or None)
+        if split:
+            biggest = max(split, key=lambda m: split[m].get('prompt_tokens', 0))
+            return (main if main in split else biggest) or main
+        return main
 
     def fail(msg: str) -> LLMResponse:
-        err = LLMResponse(llm_response=msg, error=msg)
+        fields = timer.finish(error=True, usage=usage, model=_resolved_model())
+        err = LLMResponse(llm_response=msg, error=msg, timing=dict(fields))
         err.current_chunk = msg
         return err
 
@@ -1716,6 +1827,8 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             # Only this call reads the person's messages: not a side call made
             # later in the same turn (a summary of the chat on the same CLI).
             steer, info.steer = info.steer, None
+            if info.chat or info.session_id:
+                timer.session = str(info.chat or info.session_id)
         ctx_now = current_execution_context()
         host_mode = info.host_process_mode if info is not None else ctx_now.host_process_mode
         # The turn's own restriction comes with the turn (a background turn's
@@ -1780,9 +1893,6 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             in_reasoning = True
             yield response
 
-        model = str(getattr(llm, 'model', '') or '').strip()
-        if model in ('default', 'auto') and key != 'copilot-cli':
-            model = ''
         chat_id = info.session_id if info is not None else None
         instructions, earlier, new_message, users = split_prompt(messages)
         # Files and images the person attached this turn (the server's grants,
@@ -1965,6 +2075,8 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                 text = note + text
 
         fast = fast_mode_for(llm)
+        if fast:
+            timer.tier('fast')
         fast_file = None
         if fast and key == 'claude-code':
             _store_file().parent.mkdir(parents=True, exist_ok=True)
@@ -1995,8 +2107,13 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         proc = _spawn(argv, None if rpc else stdin_message(key, text, attached), cwd, env_extra, loop, queue,
                       keep_open=stdin_open)
         if rpc:
+            def _emit_rpc(batch: list[Event]) -> None:
+                if batch:
+                    timer.event()
+                events.put_nowait(batch)
+
             driver = harness_rpc.driver_for(
-                key, label=harness.label, emit=events.put_nowait, approve=turn_approver,
+                key, label=harness.label, emit=_emit_rpc, approve=turn_approver,
                 lent=frozenset(t['name'] for t in lent), event_type=Event, mode=mode)
             peer = harness_rpc.Peer(proc, queue, jsonrpc=key != 'codex', on_request=driver.on_request,
                                     on_notification=driver.on_notification)
@@ -2047,6 +2164,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                             break
                         parsed = parse_line(key, line)
                         if parsed:
+                            timer.event()
                             events.put_nowait(parsed)
                 except Exception as exc:  # noqa: BLE001 - shown in the chat
                     logger.exception('Could not read %s output', harness.label)
@@ -2055,16 +2173,13 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                     events.put_nowait(None)
 
             helpers.append(loop.create_task(pump()))
+        timer.open()
         # ACP streams text in pieces even for CLIs whose one-shot output is whole messages.
         whole = key in WHOLE_MESSAGES and not (rpc and key in harness_rpc.ACP_KEYS)
         session = resume or new_session or ''
-        usage: dict[str, int] | None = None
-        by_model: dict[str, dict[str, int]] | None = None
         windows: dict[str, int] = {}
-        step_models: dict[str, dict[str, int]] = {}
         step_context: dict[str, int] = {}
         """Per-call usage added up by the model each call used (Copilot)."""
-        used_model = ''
         context = 0
         window = 0
         calls = 0
@@ -2072,7 +2187,9 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         limit_out: Event | None = None
         typed_other = False
         final_text = ''
+        final_text_at: float | None = None
         pending = ''
+        pending_at: float | None = None
         # The chat's tool cards for the CLI's own calls (sessions/base.py); without
         # them (the command line) a call shows as one line of the reasoning.
         show_tool = info.show_tool if info is not None else None
@@ -2183,6 +2300,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                         if pending:
                             note = pending.strip() + '\n'
                             pending = ''
+                            pending_at = None
                             response.add_reasoning_chunk(note)
                             response.current_chunk = note if in_reasoning else '<think>' + note
                             in_reasoning = True
@@ -2232,11 +2350,13 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                         # on "Still working…" meanwhile). It exits on its own
                         # in the background (_exit_later).
                         answered = True
+                buffered_text = False
                 if event.final_text and key == 'claude-code':
                     # Each of its turns ends with a result; one that streamed
                     # nothing has its answer only there.
                     if not streamed and event.final_text.strip():
                         event.text = event.final_text.strip()
+                        buffered_text = True
                     streamed = False
                     event.final_text = ''
                 if event.usage:
@@ -2273,6 +2393,8 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                         limit_out = event
                 if event.final_text:
                     final_text = event.final_text
+                    if final_text.strip() and final_text_at is None:
+                        final_text_at = time.monotonic()
                 if event.tool is not None:
                     call = event.tool
                     if (call['id'] and call['id'] in lent_ids) or call['raw_name'] in harness_tools.HIDDEN \
@@ -2291,6 +2413,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                             # Text followed by more work was a progress note, not the answer.
                             note = pending.strip() + '\n'
                             pending = ''
+                            pending_at = None
                             response.add_reasoning_chunk(note)
                             response.current_chunk = note if in_reasoning else '<think>' + note
                             in_reasoning = True
@@ -2312,6 +2435,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                         # note: it goes above the call's card, not after it.
                         note = pending.strip() + '\n'
                         pending = ''
+                        pending_at = None
                         response.add_reasoning_chunk(note)
                         response.current_chunk = note if in_reasoning else '<think>' + note
                         in_reasoning = True
@@ -2327,7 +2451,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                 if event.activity:
                     if pending:
                         # Text followed by more work was a progress note, not the answer.
-                        event.activity, pending = pending.strip() + '\n' + event.activity, ''
+                        event.activity, pending, pending_at = pending.strip() + '\n' + event.activity, '', None
                     if not in_reasoning:
                         event.activity = event.activity.lstrip('\n')
                         if not event.activity.strip():
@@ -2349,10 +2473,11 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                         fresh_row = False
                         yield response
                     pending = event.text
+                    pending_at = time.monotonic() if pending.strip() else None
                     continue
                 if event.text:
                     chunk = event.text
-                    if chunk.strip():
+                    if chunk.strip() and not buffered_text:
                         streamed = True
                     if not response.llm_response or fresh_row:
                         chunk = chunk.lstrip()
@@ -2361,6 +2486,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                         if response.llm_response and not response.llm_response.endswith('\n\n'):
                             # Keep the saved reply's paragraphs apart across tool calls.
                             response.llm_response = response.llm_response.rstrip() + '\n\n'
+                    timer.text(whole_message=buffered_text)
                     response.add_chunk(chunk)
                     response.current_chunk = ('\n</think>\n' + chunk) if in_reasoning else chunk
                     in_reasoning = False
@@ -2383,13 +2509,14 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                 if show_tool is not None:
                     await show_tool({**card, 'status': status, 'result': fallback})
 
-        def record() -> None:
+        def record(timing_fields: dict[str, Any] | None = None) -> None:
             # What the turn cost, under the model the CLI really used when it says
             # (the agent may leave the model to the CLI), split by model when it can.
             if not usage:
                 return
             from cognitrix import usage as usage_log
 
+            extra_timing = {k: v for k, v in (timing_fields or {}).items() if v is not None}
             # How full the CLI's context is: its latest model call's input when it
             # says; else the turn's own count when the turn was one call.
             # 0 means not known: the chat shows no meter rather than a guess.
@@ -2406,15 +2533,17 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                 for name, counts in split.items():
                     usage_log.note_model_name(name)
                     # Helper models' calls count, but say nothing about the context.
-                    record_usage({**counts, **(fill if name == lead else {'context_skip': True})})
+                    record_usage({**counts, **(fill if name == lead else {'context_skip': True}),
+                                  **(extra_timing if name == lead else {})})
                 return
             own_window = windows.get(main) or window or (max(windows.values()) if len(windows) == 1 else 0)
             fill = {'context_tokens': seen, **({'context_window': own_window} if own_window else {})}
             if main != model:
                 usage_log.note_model_name(main)
-            record_usage({**usage, **fill})
+            record_usage({**usage, **fill, **extra_timing})
 
         if pending.strip():
+            timer.text(at=pending_at, whole_message=True)
             chunk = pending.strip()
             response.add_chunk(chunk)
             response.current_chunk = ('\n</think>\n' + chunk) if in_reasoning else chunk
@@ -2422,12 +2551,14 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             yield response
         closing = '\n</think>\n' if in_reasoning else ''
         if not (response.llm_response or '').strip() and final_text.strip():
+            timer.text(at=final_text_at, whole_message=True)
             response.add_chunk(final_text.strip())
             closing += final_text.strip()
         if errors or (code not in (0, None) and not (response.llm_response or '').strip()):
             detail = errors[-1] if errors else (_stderr_hint(proc) or f'it exited with code {code}')
             await close_cards('error', detail)
-            record()
+            err_fields = timer.finish(error=True, usage=usage, model=_resolved_model())
+            record(err_fields)
             msg = f'{harness.label} failed: {detail}'
             if limit_out is not None or (not typed_other and _limits().limit_hit(detail)):
                 msg = _out_of_usage(key, harness.label, detail, limit_out, model)
@@ -2448,9 +2579,11 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                  rpc=rpc, tools_dir=saved_tools_dir)
         response.llm_response = (response.llm_response or '').rstrip()
         response.finish_reason = 'stop'
+        fields = timer.finish(error=False, usage=usage, model=_resolved_model())
+        response.timing = dict(fields)
         if usage:
             response.usage = {k: v for k, v in usage.items() if k != 'context_tokens'}
-            record()
+            record(fields)
         response.current_chunk = closing
         yield response
     except ExecutionControlError:
@@ -2461,6 +2594,8 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         logger.exception('Coding agent turn failed: %s', exc)
         yield fail(f'{harness.label} failed: {exc}')
     finally:
+        if timer.done is None:
+            timer.finish(error=True, usage=usage, model=_resolved_model())
         # Handed over but never shown taken: not known to be read, so they wait
         # again (the turn's end returns them unsent).
         for messages_taken, _t in handed:

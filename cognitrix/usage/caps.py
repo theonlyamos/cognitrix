@@ -30,7 +30,7 @@ DEFAULT_KEY = '*'
 """The row holding the default cap for members."""
 
 WARN_AT = 0.8
-CACHE_SECONDS = 15.0
+CACHE_SECONDS = 60.0
 
 MODES = ('default', 'custom', 'none')
 
@@ -70,11 +70,23 @@ class SpendingCap(Model):
         return '' if value is None else str(value)
 
 
+_CACHE_MAX_ENTRIES = 1024
 _cache: dict[str, tuple[float, str | None]] = {}
+_cache_gen: int = 0
+
+
+def _prune_cache(now: float) -> None:
+    expired = [k for k, (ts, _) in _cache.items() if now - ts >= CACHE_SECONDS]
+    for k in expired:
+        _cache.pop(k, None)
+    while len(_cache) > _CACHE_MAX_ENTRIES:
+        _cache.pop(next(iter(_cache)), None)
 
 
 def forget(user_id: str | None = None) -> None:
     """Drop cached answers (after a cap changes)."""
+    global _cache_gen
+    _cache_gen += 1
     if user_id is None:
         _cache.clear()
     else:
@@ -127,14 +139,16 @@ async def effective(user_id: str, *, is_admin: bool | None = None) -> dict[str, 
         return {'source': 'own', 'mode': mode, **_limits(own)}
     if mode == 'none':
         return {'source': 'none', 'mode': mode, **_limits(None)}
-    if is_admin is None:
-        is_admin = await _is_admin(user_id)
-    if is_admin:
+    if is_admin is True:
         # The default is for members; an admin is capped only by their own.
         return {'source': 'none', 'mode': 'default', **_limits(None)}
     default = await get_row(DEFAULT_KEY)
-    return {'source': 'default' if default is not None and (default.monthly_cost or default.monthly_tokens) else 'none',
-            'mode': 'default', **_limits(default)}
+    if default is None or not (default.monthly_cost or default.monthly_tokens):
+        return {'source': 'none', 'mode': 'default', **_limits(default)}
+    if is_admin is None and await _is_admin(user_id):
+        # The default is for members; an admin is capped only by their own.
+        return {'source': 'none', 'mode': 'default', **_limits(None)}
+    return {'source': 'default', 'mode': 'default', **_limits(default)}
 
 
 async def _is_admin(user_id: str) -> bool:
@@ -182,9 +196,7 @@ def _fraction(cap: dict[str, Any], used: dict[str, Any]) -> float:
     return max(parts) if parts else 0.0
 
 
-async def status(user_id: str, *, is_admin: bool | None = None) -> dict[str, Any]:
-    """The cap, this month's usage, and whether new model calls are stopped."""
-    cap = await effective(user_id, is_admin=is_admin)
+async def _status_for_cap(user_id: str, cap: dict[str, Any]) -> dict[str, Any]:
     used = await month_used(user_id)
     fraction = _fraction(cap, used)
     return {
@@ -195,6 +207,12 @@ async def status(user_id: str, *, is_admin: bool | None = None) -> dict[str, Any
         'month': month(),
         'resets_on': resets_on(),
     }
+
+
+async def status(user_id: str, *, is_admin: bool | None = None) -> dict[str, Any]:
+    """The cap, this month's usage, and whether new model calls are stopped."""
+    cap = await effective(user_id, is_admin=is_admin)
+    return await _status_for_cap(user_id, cap)
 
 
 def reached_message(state: dict[str, Any]) -> str:
@@ -213,8 +231,9 @@ def reached_message(state: dict[str, Any]) -> str:
 
 async def blocked_message(user_id: str | None) -> str | None:
     """A message to show instead of a model call when the person is over
-    their cap, else None. Answers are cached for a few seconds, so a burst of
-    calls (a swarm) reads the database once. A failure to check never blocks."""
+    their cap, else None. Answers are cached briefly, so a burst of calls
+    (a tool loop or swarm) reads the database once. A failure to check never
+    blocks."""
     if not user_id:
         return None
     key = str(user_id)
@@ -222,19 +241,24 @@ async def blocked_message(user_id: str | None) -> str | None:
     hit = _cache.get(key)
     if hit is not None and now - hit[0] < CACHE_SECONDS:
         return hit[1]
+    gen = _cache_gen
     message: str | None = None
     try:
         cap = await effective(key)
         if cap['monthly_cost'] or cap['monthly_tokens']:
-            state = await status(key)
+            state = await _status_for_cap(key, cap)
             if state['reached']:
                 message = reached_message(state)
             elif state['fraction'] >= WARN_AT:
                 await _warn_once(key, state)
     except Exception:
         logger.debug('Could not check the spending cap for %s', key, exc_info=True)
-        message = None
-    _cache[key] = (now, message)
+        return None
+    if _cache_gen == gen:
+        _cache.pop(key, None)
+        _cache[key] = (now, message)
+        if len(_cache) > _CACHE_MAX_ENTRIES:
+            _prune_cache(now)
     return message
 
 

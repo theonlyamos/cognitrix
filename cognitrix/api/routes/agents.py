@@ -4,10 +4,11 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sse_starlette.sse import EventSourceResponse
 from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -560,13 +561,42 @@ async def list_agents_route(light: bool = False, ctx: AuthContext = Depends(get_
     return json_response(await list_agents(ctx, light))
 
 
-@agents_api.post('')
-async def save_agent(request: Request, agent: Agent,
+def _validation_detail(exc: ValidationError, fallback: str) -> str:
+    parts = [
+        str(err.get('msg') or '').removeprefix('Value error, ').strip()
+        for err in exc.errors()
+        if err.get('msg')
+    ]
+    return '; '.join(dict.fromkeys(p for p in parts if p)) or fallback
+
+
+async def save_agent(request: Request, agent: Any = None,
                      ctx: AuthContext = Depends(get_auth_context)):
-    data = await request.json()
+    if isinstance(agent, dict):
+        raw: Any = agent
+    elif agent is None or isinstance(agent, Agent):
+        try:
+            raw = await request.json()
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail='Request body must be a JSON object') from exc
+    else:
+        raw = agent
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=400, detail='Request body must be a JSON object')
+    data = dict(raw)
     user_key = agent_access.owner_key(ctx.user)
 
-    existing = await Agent.find_one({'id': agent.id}) if agent.id else None
+    agent_id = agent.id if isinstance(agent, Agent) else data.get('id')
+    if agent_id is not None and not isinstance(agent_id, str):
+        raise HTTPException(status_code=400, detail='Invalid agent id')
+    if isinstance(agent_id, str):
+        agent_id = agent_id.strip() or None
+    if not isinstance(agent, Agent):
+        if agent_id is None:
+            data.pop('id', None)
+        else:
+            data['id'] = agent_id
+    existing = await Agent.find_one({'id': agent_id}) if agent_id else None
     if existing is not None:
         if not agent_access.can_view(existing, user_key):
             raise HTTPException(status_code=404, detail="Agent not found")
@@ -575,35 +605,24 @@ async def save_agent(request: Request, agent: Agent,
                 status_code=403,
                 detail="You can chat with this agent but not change it" if existing.owner_id
                 else "Only an admin can change a shared agent")
-        # Ownership and sharing never move through this endpoint.
-        agent.owner_id = existing.owner_id
-        agent.shared_with = dict(existing.shared_with or {})
-        if not await agent_access.can_manage(existing, ctx.user):
-            for field in _OWNER_ONLY_FIELDS:
-                data.pop(field, None)
-                setattr(agent, field, getattr(existing, field))
+        can_manage = await agent_access.can_manage(existing, ctx.user)
     else:
-        agent.owner_id = user_key
-        agent.shared_with = {}
+        can_manage = True
 
-    await _check_mcp_servers(agent)
-    if agent.knowledge:
-        # Only the owner's own document collections can be given to an agent.
-        from cognitrix import knowledge as knowledge_base
-
-        owned = {str(row.id) for row in await knowledge_base.collections(str(agent.owner_id or user_key))}
-        agent.knowledge = [c for c in dict.fromkeys(agent.knowledge) if c in owned]
-    _check_folders(agent, data, existing)
-    _check_policy(agent, data, existing)
-    try:
-        agent.permission_level = normalize_agent_level(agent.permission_level)
-        agent.tool_permissions = normalize_tool_permissions(agent.tool_permissions)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    llm_data = dict(data.get('llm') or {})
-    if not llm_data.get('provider'):
+    llm_raw = data.get('llm')
+    if llm_raw is not None and not isinstance(llm_raw, dict):
+        raise HTTPException(status_code=400, detail='llm must be a JSON object')
+    llm_data = dict(llm_raw) if isinstance(llm_raw, dict) else {}
+    provider = llm_data.get('provider')
+    if provider is not None and not isinstance(provider, str):
+        raise HTTPException(status_code=400, detail='llm.provider must be a string')
+    if not provider or not provider.strip():
         raise HTTPException(status_code=400, detail="llm.provider is required")
+    llm_data['provider'] = provider.strip()
+    for field_name in ('model', 'base_url', 'api_key'):
+        value = llm_data.get(field_name)
+        if value is not None and not isinstance(value, str):
+            raise HTTPException(status_code=400, detail=f'llm.{field_name} must be a string')
     # GET /agents redacts api_key to '***'. Saving that back means "keep the
     # key I already have", but only while the endpoint stays the same.
     if llm_data.get('api_key') == '***':
@@ -629,12 +648,59 @@ async def save_agent(request: Request, agent: Agent,
         if llm_data.get('harness_mode') is not None:
             from ...providers.harness import normalize_mode
             llm_data['harness_mode'] = normalize_mode(llm_data['harness_mode'])
+        llm_data.pop('self', None)
         llm = LLM(**llm_data)
     except ProviderKeyDestinationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=_validation_detail(exc, 'Invalid LLM configuration'),
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     llm.provider = llm_data['provider']
+
+    if not isinstance(agent, Agent):
+        agent_data = dict(data)
+        agent_data['llm'] = llm
+        if existing is not None and not can_manage:
+            for field in (*_OWNER_ONLY_FIELDS, 'owner_id', 'shared_with'):
+                agent_data.pop(field, None)
+        try:
+            agent = Agent.model_validate(agent_data)
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=_validation_detail(exc, 'Invalid agent data'),
+            ) from exc
+
+    if existing is not None:
+        # Ownership and sharing never move through this endpoint.
+        agent.owner_id = existing.owner_id
+        agent.shared_with = dict(existing.shared_with or {})
+        if not can_manage:
+            for field in _OWNER_ONLY_FIELDS:
+                data.pop(field, None)
+                setattr(agent, field, getattr(existing, field))
+    else:
+        agent.owner_id = user_key
+        agent.shared_with = {}
+
+    await _check_mcp_servers(agent)
+    if agent.knowledge:
+        # Only the owner's own document collections can be given to an agent.
+        from cognitrix import knowledge as knowledge_base
+
+        owned = {str(row.id) for row in await knowledge_base.collections(str(agent.owner_id or user_key))}
+        agent.knowledge = [c for c in dict.fromkeys(agent.knowledge) if c in owned]
+    _check_folders(agent, data, existing)
+    _check_policy(agent, data, existing)
+    try:
+        agent.permission_level = normalize_agent_level(agent.permission_level)
+        agent.tool_permissions = normalize_tool_permissions(agent.tool_permissions)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     agent.llm = llm
     await agent.save()
@@ -646,6 +712,11 @@ async def save_agent(request: Request, agent: Agent,
     # Return the dict directly so FastAPI's encoder handles datetime/UUID;
     # wrapping in JSONResponse uses stdlib json and raises on datetime.
     return await _agent_view(agent, ctx)
+
+
+@agents_api.post('', name='save_agent')
+async def save_agent_route(request: Request, ctx: AuthContext = Depends(get_auth_context)):
+    return await save_agent(request, None, ctx)
 
 # Browser-session plumbing: these two run full tool-enabled agent turns via
 # the SSE action queue, so API keys (which must pass 'chat' scope + agent
