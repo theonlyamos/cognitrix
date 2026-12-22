@@ -252,10 +252,14 @@ def _probe_vertex(model: str) -> dict[str, Any]:
 
     async def ask() -> Any:
         client = vertex.VertexClient()
-        return await client.chat.completions.create(
-            model=vertex.model_name(model), messages=[{'role': 'user', 'content': 'Say OK.'}],
-            max_tokens=256, reasoning_effort='minimal', timeout=TEST_TIMEOUT,
-        )
+        params = vertex.apply_param_rules({
+            'model': model,
+            'messages': [{'role': 'user', 'content': 'Say OK.'}],
+            'max_tokens': 256,
+            'reasoning_effort': 'minimal',
+            'timeout': TEST_TIMEOUT,
+        })
+        return await client.chat.completions.create(**params)
 
     try:
         asyncio.run(ask())

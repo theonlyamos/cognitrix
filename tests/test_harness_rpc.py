@@ -463,6 +463,43 @@ def test_effort_survives_protocol_mode():
                                                         effort='minimal')
 
 
+def test_max_effort_in_acp_protocol_mode():
+    argv = rpc.acp_argv('copilot-cli', 'copilot', model='claude-opus-5.6', extra_dirs=[], effort='max')
+    assert '--reasoning-effort=xhigh' in argv
+    rpc_argv, _, _ = h.rpc_command('copilot-cli', 'copilot', model='claude-opus-5.6', effort='max',
+                                   cwd='/w', tools_url=None, extra_dirs=[])
+    assert '--reasoning-effort=xhigh' in rpc_argv
+    agy_argv = rpc.acp_argv('antigravity-cli', 'agy', model='gemini-4-hydrogen', extra_dirs=[], effort='max')
+    assert agy_argv[agy_argv.index('--effort') + 1] == 'max'
+    assert '--effort' not in rpc.acp_argv('antigravity-cli', 'agy', model='gemini-4-hydrogen-max',
+                                          extra_dirs=[], effort='max')
+
+
+@pytest.mark.asyncio
+async def test_codex_rpc_normalizes_max_effort_to_xhigh():
+    sent: dict = {}
+
+    class FakePeer:
+        closed = False
+
+        async def request(self, method, params, timeout=None):
+            sent[method] = params
+            if method == 'thread/start':
+                return {'thread': {'id': 'T'}}
+            if method == 'turn/start':
+                turn.on_notification('turn/completed', {'turn': {'status': 'completed'}})
+                return {'turn': {'id': 'U'}}
+            return {}
+
+        def notify(self, *a):
+            pass
+
+    turn = rpc.CodexTurn(label='Codex', emit=lambda e: None, approve=None, event_type=h.Event)
+    await turn.run(FakePeer(), cwd='/w', extra_dirs=[], model='gpt-6.2-sol', effort='max',
+                   resume=None, text='hi', full_text='hi', mcp_servers=[])
+    assert sent['turn/start']['effort'] == 'xhigh'
+
+
 @pytest.mark.parametrize('refuse', [False, True])
 @pytest.mark.asyncio
 async def test_codex_gets_attached_images_as_local_images(refuse):

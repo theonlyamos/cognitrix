@@ -325,15 +325,32 @@ class VertexClient:
 # ── request params ──────────────────────────────────────────────────────────
 
 # Vertex's reasoning_effort takes minimal, low, medium or high.
-_EFFORTS = {'none': 'minimal', 'xhigh': 'high'}
+_EFFORTS = {'none': 'minimal', 'xhigh': 'high', 'max': 'high'}
+# Gemini 4 and 3.8 Flash reject 'minimal' on Vertex (HTTP 400); their lowest level is 'low'.
+_NO_MINIMAL_EFFORTS = {'none': 'low', 'minimal': 'low', 'xhigh': 'high', 'max': 'high'}
+
+
+def _no_minimal_effort(model: str) -> bool:
+    lower = model.lower()
+    return (
+        lower.startswith('google/gemini-4-')
+        or lower == 'google/gemini-3.8-flash'
+        or lower.startswith('google/gemini-3.8-flash-')
+    )
 
 
 def apply_param_rules(params: dict[str, Any]) -> dict[str, Any]:
     """Shape a chat.completions request for Vertex."""
-    params['model'] = model_name(str(params.get('model') or ''))
-    effort = params.get('reasoning_effort')
-    if effort:
-        params['reasoning_effort'] = _EFFORTS.get(effort, effort)
+    model = model_name(str(params.get('model') or ''))
+    params['model'] = model
+    if model.lower().startswith('xai/grok-'):
+        # Vertex Grok models do not support reasoning_effort.
+        params.pop('reasoning_effort', None)
+    else:
+        effort = params.get('reasoning_effort')
+        if effort:
+            efforts = _NO_MINIMAL_EFFORTS if _no_minimal_effort(model) else _EFFORTS
+            params['reasoning_effort'] = efforts.get(effort, effort)
     # Vertex refuses reasoning_effort together with a thinking_config.
     extra = params.get('extra_body')
     google = extra.get('google') if isinstance(extra, dict) else None

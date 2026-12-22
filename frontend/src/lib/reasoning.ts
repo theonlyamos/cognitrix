@@ -7,6 +7,7 @@ export const REASONING_LEVELS: { value: string; label: string; short: string }[]
   { value: 'medium', label: 'Medium', short: 'M' },
   { value: 'high', label: 'High', short: 'H' },
   { value: 'xhigh', label: 'Extra high', short: 'XH' },
+  { value: 'max', label: 'Max', short: 'Mx' },
 ];
 
 /** One or two letters for the compact effort chip in the chat box (M, H, XH). */

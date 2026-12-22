@@ -12,7 +12,11 @@ ROOT = Path(__file__).resolve().parent.parent
 def test_current_swaps_retired_and_keeps_prefix():
     assert google_models.current('gemini-2.5-pro') == 'gemini-3.8-flash'
     assert google_models.current('gemini-2.5-flash') == 'gemini-3.5-flash-lite'
-    assert google_models.current('models/gemini-2.0-flash') == 'models/gemini-3.6-flash'
+    assert google_models.current('models/gemini-2.0-flash') == 'models/gemini-4-hydrogen'
+    assert google_models.current('gemini-2.0-flash-001') == 'gemini-4-hydrogen'
+    assert google_models.current('gemini-2.5-flash-preview-05-20') == 'gemini-4-hydrogen'
+    assert google_models.current('gemini-3-flash-preview') == 'gemini-4-hydrogen'
+    assert google_models.current('gemini-3.5-flash') == 'gemini-4-hydrogen'
     assert google_models.current('google/gemini-3.1-flash-lite') == 'google/gemini-3.5-flash-lite'
     assert google_models.current('gemini-2.5-flash-native-audio-preview-09-2025') == 'gemini-3.8-live'
     assert google_models.current('gemini-2.5-flash-preview-tts') == 'gemini-3.8-flash-tts'

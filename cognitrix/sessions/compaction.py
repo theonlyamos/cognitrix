@@ -472,7 +472,7 @@ def provider_cache_ttl(llm: Any) -> float:
         return OPENAI_CACHE_TTL_S
     from cognitrix.providers.base import is_gemini_provider
 
-    if is_gemini_provider(provider) or provider == 'antigravity-cli':
+    if is_gemini_provider(provider, model) or provider == 'antigravity-cli':
         return GOOGLE_CACHE_TTL_S
     if provider in ('openrouter', 'opencode'):
         vendor = model.partition('/')[0] if '/' in model else ''

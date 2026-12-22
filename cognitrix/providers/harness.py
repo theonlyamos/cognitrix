@@ -172,7 +172,7 @@ HARNESSES: dict[str, Harness] = {
     'claude-code': Harness(
         'claude-code', 'Claude Code', 'claude',
         'npm install -g @anthropic-ai/claude-code, then run `claude` once and sign in',
-        ('claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'), False),
+        ('claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-fable-5-2'), False),
     'codex': Harness(
         'codex', 'Codex', 'codex',
         'npm install -g @openai/codex, then run `codex login` (Sign in with ChatGPT)',
@@ -180,11 +180,11 @@ HARNESSES: dict[str, Harness] = {
     'copilot-cli': Harness(
         'copilot-cli', 'GitHub Copilot CLI', 'copilot',
         'npm install -g @github/copilot, then run `copilot login` (needs a Copilot plan)',
-        ('auto', 'claude-sonnet-5-5', 'gpt-6.2-sol'), True),
+        ('auto', 'claude-sonnet-5.6', 'claude-opus-5.6', 'gpt-6.2-sol'), True),
     'opencode': Harness(
         'opencode', 'OpenCode', 'opencode',
         'npm install -g opencode-ai, then run `opencode auth login`',
-        ('openai/gpt-6.2-sol', 'anthropic/claude-sonnet-5-5', 'github-copilot/gpt-5.5'), False),
+        ('openai/gpt-6.2-sol', 'anthropic/claude-sonnet-5-6', 'anthropic/claude-opus-5-6', 'github-copilot/gpt-5.5'), False),
     # Google's Antigravity CLI. A native binary (no npm package); `agy models`
     # lists the slugs a signed-in account can use.
     'antigravity-cli': Harness(
@@ -787,6 +787,15 @@ def remember(chat_id: str | None, key: str, model: str, cwd: str, session: str, 
 # --- command lines ---------------------------------------------------------------
 
 _EFFORT_SUFFIX = re.compile(r'-(?:minimal|low|medium|high|xhigh|max)$')
+# Codex and Copilot CLI clamp 'max' to 'xhigh', matching OpenAI / ChatGPT plan rules.
+_CODEX_EFFORTS = {
+    'minimal': 'minimal', 'low': 'low', 'medium': 'medium',
+    'high': 'high', 'xhigh': 'xhigh', 'max': 'xhigh',
+}
+_COPILOT_EFFORTS = {
+    'none': 'none', 'minimal': 'minimal', 'low': 'low', 'medium': 'medium',
+    'high': 'high', 'xhigh': 'xhigh', 'max': 'xhigh',
+}
 
 def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
                   resume: str | None, new_session: str | None, cwd: str,
@@ -876,8 +885,9 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
             argv = [program, 'exec', '--json', '--skip-git-repo-check', '--sandbox', sandbox, '-C', cwd, *dirs]
         if model:
             argv += ['-m', model]
-        if effort in ('minimal', 'low', 'medium', 'high', 'xhigh'):
-            argv += ['-c', f'model_reasoning_effort="{effort}"']
+        codex_effort = _CODEX_EFFORTS.get(effort)
+        if codex_effort:
+            argv += ['-c', f'model_reasoning_effort="{codex_effort}"']
         if fast:
             # No quotes (see below): Codex reads a bare word as a string.
             argv += ['-c', 'service_tier=fast']
@@ -907,8 +917,9 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
                 argv += ['--allow-tool', SERVER_NAME]
         if model:
             argv += ['--model', model]
-        if effort in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh'):
-            argv += ['--reasoning-effort', effort]
+        copilot_effort = _COPILOT_EFFORTS.get(effort)
+        if copilot_effort:
+            argv += ['--reasoning-effort', copilot_effort]
         return argv, env
     if key == 'opencode':
         permission = {

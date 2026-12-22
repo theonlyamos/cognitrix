@@ -88,7 +88,7 @@ export default function AgentPage() {
   const [moreOpen, setMoreOpen] = useState(false);
   const modelTouched = useRef(false);
   const [provider, setProvider] = useState('google');
-  const [model, setModel] = useState('gemini-3.6-flash');
+  const [model, setModel] = useState('gemini-4-hydrogen');
   const [temperature, setTemperature] = useState(0.4);
   const [reasoning, setReasoning] = useState('');
   const [harnessMode, setHarnessMode] = useState('edit');

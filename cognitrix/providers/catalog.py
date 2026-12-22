@@ -51,8 +51,8 @@ def _n(provider: str, model: str, size: str, tags: str = '', efforts: tuple[str,
 NOTES: tuple[Note, ...] = (
     # Anthropic
     _n('anthropic', 'claude-haiku-5-5', 'small', 'fast cheap coding vision'),
-    _n('anthropic', 'claude-sonnet-5-5', 'medium', 'coding writing vision long'),
-    _n('anthropic', 'claude-opus-5-5', 'large', 'reasoning coding writing vision long'),
+    _n('anthropic', 'claude-sonnet-5-6', 'medium', 'coding writing vision long'),
+    _n('anthropic', 'claude-opus-5-6', 'large', 'reasoning coding writing vision long'),
     _n('anthropic', 'claude-fable-5-2', 'large', 'reasoning coding writing vision long'),
     # OpenAI
     _n('openai', 'gpt-5.4-mini', 'small', 'fast cheap vision'),
@@ -60,16 +60,24 @@ NOTES: tuple[Note, ...] = (
     _n('openai', 'gpt-6.2-astra', 'large', 'reasoning coding vision long'),
     # Google
     _n('google', 'gemini-3.5-flash-lite', 'small', 'fast cheap long vision'),
-    _n('google', 'gemini-3.6-flash', 'small', 'fast cheap long vision'),
     _n('google', 'gemini-4-hydrogen', 'small', 'fast coding long vision'),
+    _n('google', 'gemini-3.8-flash', 'small', 'fast cheap long vision'),
+    _n('google', 'gemini-helium', 'medium', 'fast coding reasoning long vision'),
     _n('google', 'gemini-4-neon', 'medium', 'coding reasoning long vision'),
     _n('google', 'gemini-4-argon', 'medium', 'reasoning long', ('low', 'medium', 'high')),
     _n('google', 'gemini-4-carbon', 'large', 'reasoning coding long', ('low', 'medium', 'high')),
-    # Gemini on Google Vertex AI (publisher/model names)
-    _n('vertex', 'google/gemini-3.6-flash', 'small', 'fast cheap long vision', ('low', 'medium', 'high')),
+    # Gemini and MaaS/partner models on Google Vertex AI (publisher/model names)
+    _n('vertex', 'google/gemini-3.5-flash-lite', 'small', 'fast cheap long vision', ('low', 'medium', 'high')),
     _n('vertex', 'google/gemini-4-hydrogen', 'small', 'fast coding long vision', ('low', 'medium', 'high')),
+    _n('vertex', 'google/gemini-3.8-flash', 'small', 'fast cheap long vision', ('low', 'medium', 'high')),
+    _n('vertex', 'google/gemini-helium', 'medium', 'fast coding reasoning long vision', ('low', 'medium', 'high')),
     _n('vertex', 'google/gemini-4-neon', 'medium', 'coding reasoning long vision', ('low', 'medium', 'high')),
+    _n('vertex', 'google/gemini-4-argon', 'medium', 'reasoning long', ('low', 'medium', 'high')),
     _n('vertex', 'google/gemini-4-carbon', 'large', 'reasoning coding long', ('low', 'medium', 'high')),
+    _n('vertex', 'deepseek-ai/deepseek-v4.1-flash-maas', 'small', 'cheap coding long', ('low', 'medium', 'high')),
+    _n('vertex', 'zai-org/glm-5.2-maas', 'medium', 'coding reasoning long', ('low', 'medium', 'high')),
+    _n('vertex', 'openai/gpt-oss-120b-maas', 'medium', 'fast cheap reasoning', ('low', 'medium', 'high')),
+    _n('vertex', 'xai/grok-4.7', 'large', 'reasoning', ()),
     # Fast open models
     _n('groq', 'openai/gpt-oss-20b', 'small', 'fast cheap', ('low', 'medium', 'high')),
     _n('groq', 'openai/gpt-oss-120b', 'medium', 'fast cheap reasoning', ('low', 'medium', 'high')),
@@ -115,7 +123,7 @@ def kind_effort(kind: str) -> str:
 
 
 def _openrouter_name(note: Note) -> str:
-    """OpenRouter's name for a maker's model: claude-sonnet-5-5 -> anthropic/claude-sonnet-5.5."""
+    """OpenRouter's name for a maker's model: claude-sonnet-5-6 -> anthropic/claude-sonnet-5.6."""
     import re
 
     model = note.model

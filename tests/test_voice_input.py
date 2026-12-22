@@ -165,6 +165,11 @@ async def test_transcription_uses_the_users_provider_model_and_key(db, monkeypat
 async def test_gemini_gets_long_clips_in_pieces(db, monkeypatch):
     from cognitrix.providers import transcription
 
+    assert transcription.VOICE_PROVIDERS['google'].default_model == 'gemini-4-hydrogen'
+    assert transcription.VOICE_PROVIDERS['google'].models == (
+        'gemini-4-hydrogen', 'gemini-3.5-transcribe', 'gemini-3.5-flash-lite',
+    )
+
     sent = []
 
     async def fake_chat(**kwargs):

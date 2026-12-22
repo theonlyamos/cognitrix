@@ -37,7 +37,8 @@ def test_other_providers_unchanged(provider):
 
 
 @pytest.mark.parametrize('model', ['claude-opus-4-7', 'claude-opus-4-8', 'claude-sonnet-5', 'claude-sonnet-5-5',
-                                   'claude-opus-5-5', 'claude-haiku-5-5', 'claude-fable-5-1', 'anthropic/claude-opus-5'])
+                                   'claude-opus-5-5', 'claude-sonnet-5-6', 'claude-opus-5-6', 'claude-sonnet-5.6',
+                                   'claude-mythos-5-2', 'claude-haiku-5-5', 'claude-fable-5-1', 'anthropic/claude-opus-5'])
 def test_new_claude_models_drop_temperature(model):
     out = _apply_provider_param_rules(_llm('anthropic', model), _params())
     assert 'temperature' not in out
@@ -61,3 +62,31 @@ def test_anthropic_keeps_json_schema_response_format():
     fmt = {'type': 'json_schema', 'json_schema': {'name': 'x', 'strict': True, 'schema': {'type': 'object'}}}
     out = _apply_provider_param_rules(_llm('anthropic', 'claude-sonnet-4-6'), {**_params(), 'response_format': fmt})
     assert out['response_format'] == fmt
+
+
+def test_max_reasoning_effort_normalized_and_clamped_per_provider():
+    from cognitrix.providers import chatgpt_plan
+    from cognitrix.providers.base import normalize_reasoning_effort
+
+    assert normalize_reasoning_effort('max') == 'max'
+    assert normalize_reasoning_effort(' MAX ') == 'max'
+
+    # OpenAI (Chat Completions + Responses / ChatGPT plan) clamps 'max' -> 'xhigh'.
+    openai_out = _apply_provider_param_rules(_llm('openai', 'gpt-6.2-sol'), {**_params(), 'reasoning_effort': 'max'})
+    assert openai_out['reasoning_effort'] == 'xhigh'
+    plan_params = chatgpt_plan.build_params(
+        _llm('openai', 'gpt-6.2-sol'), [{'role': 'user', 'content': 'hi'}], None, 'max',
+    )
+    assert plan_params['reasoning'] == {'summary': 'auto', 'effort': 'xhigh'}
+
+    # Other OpenAI-compatible providers (including Anthropic compat fallback) clamp 'max' -> 'high'.
+    for provider, model in (
+        ('bedrock', 'global.amazon.ergo-1.0'),
+        ('google', 'gemini-4-hydrogen'),
+        ('groq', 'openai/gpt-oss-120b'),
+        ('cerebras', 'gpt-oss-120b'),
+        ('openrouter', 'anthropic/claude-sonnet-5.6'),
+        ('anthropic', 'claude-sonnet-5-6'),
+    ):
+        out = _apply_provider_param_rules(_llm(provider, model), {**_params(), 'reasoning_effort': 'max'})
+        assert out['reasoning_effort'] == 'high', provider

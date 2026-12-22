@@ -1504,3 +1504,32 @@ def test_codex_defaults_to_gpt_6_3_astra_and_catalog_excludes_it(monkeypatch):
     # OpenAI and ChatGPT API defaults remain unchanged.
     assert settings.get_default_model('openai') == 'gpt-6.2-sol'
     assert settings.get_default_model('chatgpt') == 'gpt-6.2-sol'
+
+
+def test_claude_5_6_and_copilot_dotted_harness_models():
+    assert h.HARNESSES['claude-code'].models == (
+        'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-fable-5-2',
+    )
+    assert h.HARNESSES['copilot-cli'].models == (
+        'auto', 'claude-sonnet-5.6', 'claude-opus-5.6', 'gpt-6.2-sol',
+    )
+    assert h.HARNESSES['opencode'].models == (
+        'openai/gpt-6.2-sol', 'anthropic/claude-sonnet-5-6', 'anthropic/claude-opus-5-6', 'github-copilot/gpt-5.5',
+    )
+
+
+def test_copilot_cli_normalizes_max_effort_to_xhigh():
+    argv, _ = _cmd('copilot-cli', new_session='cid', effort='max')
+    assert argv[argv.index('--reasoning-effort') + 1] == 'xhigh'
+
+
+def test_codex_one_shot_normalizes_max_effort_to_xhigh():
+    argv, _ = _cmd('codex', effort='max', model='gpt-6.2-sol')
+    assert 'model_reasoning_effort="xhigh"' in argv
+
+
+def test_antigravity_cli_preserves_max_effort():
+    argv, _ = _cmd('antigravity-cli', model='gemini-4-hydrogen', effort='max')
+    assert argv[argv.index('--effort') + 1] == 'max'
+    slug_argv, _ = _cmd('antigravity-cli', model='gemini-4-hydrogen-max', effort='max')
+    assert '--effort' not in slug_argv

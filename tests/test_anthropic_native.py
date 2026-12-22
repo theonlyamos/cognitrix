@@ -92,6 +92,8 @@ def test_request_carries_cache_breakpoints_and_no_sampling_params():
 
 
 def test_context_window_follows_the_model():
+    assert _llm('claude-opus-5-6').get_context_window() == 1_000_000
+    assert _llm('claude-sonnet-5-6').get_context_window() == 1_000_000
     assert _llm('claude-opus-5-5').get_context_window() == 1_000_000
     assert _llm('claude-sonnet-4-6').get_context_window() == 1_000_000
     assert _llm('claude-haiku-4-5').get_context_window() == 200_000
@@ -100,18 +102,46 @@ def test_context_window_follows_the_model():
 
 def test_1m_claude_models_compact_at_400k():
     # Anthropic's tuned compaction level for its 1M models is 400k.
-    for model in ('claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2', 'claude-sonnet-4-6'):
+    for model in (
+        'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-5-5', 'claude-sonnet-5-5',
+        'claude-haiku-5-5', 'claude-fable-5-2', 'claude-sonnet-4-6',
+    ):
         assert _llm(model).get_compact_window() == 400_000, model
     # 200k models, and windows set smaller by hand, compact at their window.
     assert _llm('claude-haiku-4-5').get_compact_window() == 200_000
-    assert _llm('claude-opus-5-5', context_window=150_000).get_compact_window() == 150_000
+    assert _llm('claude-opus-5-6', context_window=150_000).get_compact_window() == 150_000
     # Other providers are unchanged, 1M Gemini included.
     gemini = LLM(provider='google', model='gemini-4-neon', api_key='k', base_url='http://x')
     assert gemini.get_compact_window() == 1_000_000
     # Dotted spellings are the same models.
+    assert _llm('claude-sonnet-5.6').get_compact_window() == 400_000
+    assert _llm('claude-sonnet-5.6').get_context_window() == 1_000_000
+    assert _llm('claude-opus-5.6').get_compact_window() == 400_000
+    assert _llm('claude-opus-5.6').get_context_window() == 1_000_000
     assert _llm('claude-sonnet-4.6').get_compact_window() == 400_000
     assert _llm('claude-sonnet-4.6').get_context_window() == 1_000_000
     assert _llm('claude-haiku-5.5').get_compact_window() == 400_000
+
+
+def test_claude_5_6_defaults_adaptive_thinking_and_max_effort():
+    from cognitrix.config import settings
+    from cognitrix.providers.base import LARGE_MAX_TOKENS, output_token_limit
+
+    assert settings.get_default_model('anthropic') == 'claude-sonnet-5-6'
+    for model in ('claude-sonnet-5-6', 'claude-opus-5-6'):
+        llm = _llm(model)
+        assert output_token_limit(llm) == LARGE_MAX_TOKENS
+        params = native.build_params(llm, [{'role': 'user', 'content': 'Hi'}], None, 'max')
+        assert params['model'] == model
+        assert params['thinking'] == {'type': 'adaptive', 'display': 'summarized'}
+        assert params['output_config'] == {'effort': 'max'}
+    dotted = native.build_params(_llm('claude-sonnet-5.6'), [{'role': 'user', 'content': 'Hi'}], None, 'max')
+    assert dotted['model'] == 'claude-sonnet-5-6' and dotted['output_config'] == {'effort': 'max'}
+    # Models older than 4.7 clamp both xhigh and max to high.
+    for effort in ('xhigh', 'max'):
+        clamped = native.build_params(_llm('claude-sonnet-4-6'), [{'role': 'user', 'content': 'Hi'}], None, effort)
+        assert clamped['thinking'] == {'type': 'adaptive', 'display': 'summarized'}
+        assert clamped['output_config'] == {'effort': 'high'}
 
 
 class _Events:
@@ -267,3 +297,54 @@ def test_the_agents_own_prompt_is_cached_apart_from_the_chat_notes():
     # Tools, two system blocks and the conversation: the four markers the API allows.
     marks = sum(1 for b in one['system'] if 'cache_control' in b) + 1
     assert marks <= 3
+
+
+@pytest.mark.asyncio
+async def test_generate_response_passes_max_effort_to_anthropic_native_client(monkeypatch):
+    from cognitrix.config import settings
+    from cognitrix.providers import base
+
+    message = NS(
+        content=[NS(type='text', text='OK')],
+        stop_reason='end_turn',
+        usage=NS(input_tokens=4, cache_read_input_tokens=0, cache_creation_input_tokens=0, output_tokens=2),
+    )
+    client = _Client(result=message)
+    monkeypatch.setattr(type(settings), 'has_api_key', lambda self, name: False)
+    monkeypatch.setattr(base, 'assert_key_destination_allowed', lambda *a, **k: None)
+    monkeypatch.setattr(base, '_get_or_create_client', lambda *a, **k: object())
+    monkeypatch.setattr(native, '_client', lambda *a, **k: client)
+
+    llm = _llm('claude-sonnet-5-6', reasoning_effort='max')
+    reply = await base.LLMManager.generate_response(llm, [{'role': 'user', 'content': 'Hi'}])
+    assert not reply.error, reply.error
+    assert reply.llm_response == 'OK'
+    assert client.calls[0]['model'] == 'claude-sonnet-5-6'
+    assert client.calls[0]['output_config'] == {'effort': 'max'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stop_reason,expected', [
+    ('model_context_window_exceeded', 'length'),
+    ('schema_enforcement_failed', 'stop'),
+])
+async def test_newer_stop_reasons_map_in_respond_and_stream(stop_reason, expected):
+    message = NS(
+        content=[NS(type='text', text='Done')],
+        stop_reason=stop_reason,
+        usage=NS(input_tokens=3, cache_read_input_tokens=0, cache_creation_input_tokens=0, output_tokens=4),
+    )
+    reply = await native.respond(_Client(result=message), {'model': 'm', 'messages': []})
+    assert reply.finish_reason == expected
+
+    events = _Events([
+        NS(type='message_start', message=NS(usage=NS(
+            input_tokens=3, cache_read_input_tokens=0, cache_creation_input_tokens=0, output_tokens=1))),
+        NS(type='content_block_start', index=0, content_block=NS(type='text')),
+        NS(type='content_block_delta', index=0, delta=NS(type='text_delta', text='Done')),
+        NS(type='message_delta', delta=NS(stop_reason=stop_reason), usage=NS(output_tokens=4)),
+    ])
+    last = None
+    async for item in native.stream(_Client(result=events), {'model': 'm', 'messages': []}):
+        last = item
+    assert last.finish_reason == expected

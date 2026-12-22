@@ -24,22 +24,22 @@ RETIRED: dict[str, str] = {
     'gemini-2.5-computer-use-preview-10-2025': 'gemini-3.8-flash',
     # Gemini 2.5 Flash: shut Dec 1 2026, calls route to 3.5 Flash-Lite.
     'gemini-2.5-flash': 'gemini-3.5-flash-lite',
-    'gemini-2.5-flash-preview-05-20': 'gemini-3.6-flash',
+    'gemini-2.5-flash-preview-05-20': 'gemini-4-hydrogen',
     'gemini-2.5-flash-preview-09-2025': 'gemini-3.5-flash-lite',
     'gemini-2.5-flash-lite-preview-09-2025': 'gemini-3.5-flash-lite',
     # Gemini 2.0: shut Jun 1 2026.
-    'gemini-2.0-flash': 'gemini-3.6-flash',
-    'gemini-2.0-flash-001': 'gemini-3.6-flash',
+    'gemini-2.0-flash': 'gemini-4-hydrogen',
+    'gemini-2.0-flash-001': 'gemini-4-hydrogen',
     'gemini-2.0-flash-lite': 'gemini-3.5-flash-lite',
     'gemini-2.0-flash-lite-001': 'gemini-3.5-flash-lite',
     'gemini-2.0-flash-lite-preview': 'gemini-3.5-flash-lite',
     'gemini-2.0-flash-lite-preview-02-05': 'gemini-3.5-flash-lite',
     # Gemini 3.
     'gemini-3-pro-preview': 'gemini-3.1-pro-preview',  # shut Mar 9 2026
-    'gemini-3-flash-preview': 'gemini-3.6-flash',  # replacement named
+    'gemini-3-flash-preview': 'gemini-4-hydrogen',  # replacement named
     'gemini-3.1-flash-lite-preview': 'gemini-3.5-flash-lite',  # shut May 25 2026
     'gemini-3.1-flash-lite': 'gemini-3.5-flash-lite',  # shuts May 7 2027
-    'gemini-3.5-flash': 'gemini-3.6-flash',  # out of AI Studio, routed
+    'gemini-3.5-flash': 'gemini-4-hydrogen',  # out of AI Studio, routed
     'gemini-3.7-flash': 'gemini-3.8-flash',  # out of AI Studio, routed
     # Voices (text to speech): previews shut Dec 18 2026.
     'gemini-2.5-flash-preview-tts': 'gemini-3.8-flash-tts',

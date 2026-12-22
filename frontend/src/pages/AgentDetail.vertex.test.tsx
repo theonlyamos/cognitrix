@@ -56,7 +56,7 @@ const VERTEX_422_ERROR = {
           type: 'value_error',
           loc: ['body', 'llm'],
           msg: "Value error, Missing service-account key file for provider 'vertex'. Add it in Settings, Models and keys.",
-          input: { provider: 'vertex', model: 'google/gemini-3.6-flash' },
+          input: { provider: 'vertex', model: 'google/gemini-4-hydrogen' },
           ctx: { error: {} },
         },
       ],
@@ -141,7 +141,7 @@ describe('Google Vertex AI agent provider flows', () => {
     await userEvent.selectOptions(providerSelect, 'vertex');
 
     expect(providerSelect).toHaveValue('vertex');
-    expect(screen.getByLabelText('Model')).toHaveValue('google/gemini-3.6-flash');
+    expect(screen.getByLabelText('Model')).toHaveValue('google/gemini-4-hydrogen');
 
     await userEvent.click(screen.getByRole('button', { name: 'Save changes' }));
 
@@ -165,7 +165,7 @@ describe('Google Vertex AI agent provider flows', () => {
     expect(providerSelect).toHaveValue('vertex');
 
     const modelSelect = screen.getByLabelText(/Model/i);
-    expect(modelSelect).toHaveValue('google/gemini-3.6-flash');
+    expect(modelSelect).toHaveValue('google/gemini-4-hydrogen');
 
     await userEvent.click(screen.getByRole('button', { name: /Create agent/ }));
 
@@ -183,7 +183,7 @@ describe('Google Vertex AI agent provider flows', () => {
         system_prompt: 'Be precise.',
         llm: {
           provider: 'vertex',
-          model: 'google/gemini-3.6-flash',
+          model: 'google/gemini-4-hydrogen',
           base_url: 'https://aiplatform.googleapis.com/v1/projects/demo/locations/global/endpoints/openapi',
           temperature: 0.4,
         },
@@ -194,13 +194,13 @@ describe('Google Vertex AI agent provider flows', () => {
 
     expect(screen.getByRole('heading', { name: 'Vertex Agent' })).toBeInTheDocument();
     expect(screen.getByLabelText('Provider')).toHaveValue('vertex');
-    expect(screen.getByLabelText('Model')).toHaveValue('google/gemini-3.6-flash');
+    expect(screen.getByLabelText('Model')).toHaveValue('google/gemini-4-hydrogen');
 
     await userEvent.click(screen.getByRole('tab', { name: 'Overview' }));
-    expect(screen.getByText(/Google Vertex AI · google\/gemini-3.6-flash/)).toBeInTheDocument();
+    expect(screen.getByText(/Google Vertex AI · google\/gemini-4-hydrogen/)).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole('tab', { name: 'Work' }));
     await userEvent.click(screen.getByRole('radio', { name: /A specific Google Vertex AI model/ }));
-    await waitFor(() => expect(screen.getByLabelText('Sub-agent model', { selector: 'select' })).toHaveValue('google/gemini-3.6-flash'));
+    await waitFor(() => expect(screen.getByLabelText('Sub-agent model', { selector: 'select' })).toHaveValue('google/gemini-4-hydrogen'));
   });
 });

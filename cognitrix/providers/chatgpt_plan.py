@@ -900,7 +900,10 @@ def convert_messages(messages: list[dict[str, Any]], with_tools: bool) -> tuple[
     return '\n\n'.join(instructions), items
 
 
-_EFFORTS = {'none', 'minimal', 'low', 'medium', 'high', 'xhigh'}
+_EFFORTS = {
+    'none': 'none', 'minimal': 'minimal', 'low': 'low', 'medium': 'medium',
+    'high': 'high', 'xhigh': 'xhigh', 'max': 'xhigh',
+}
 
 
 def _text_format(response_format: Any) -> dict[str, Any] | None:
@@ -941,8 +944,9 @@ def build_params(llm: Any, messages: list[dict[str, Any]], tools: list[dict[str,
     if namespaced:
         params['tools'] = namespaced
     reasoning: dict[str, Any] = {'summary': 'auto'}
-    if effort in _EFFORTS:
-        reasoning['effort'] = effort
+    mapped_effort = _EFFORTS.get(effort)
+    if mapped_effort:
+        reasoning['effort'] = mapped_effort
     params['reasoning'] = reasoning
     fmt = _text_format(response_format)
     if fmt:

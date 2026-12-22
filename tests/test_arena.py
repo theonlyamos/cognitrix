@@ -514,7 +514,7 @@ async def test_a_contender_turn_stays_on_its_model_through_tool_steps_and_follow
                   llm=base.LLM(provider='openai', base_url='http://example.invalid', api_key='k', model='gpt-6.2-sol'))
     session = Session(agent_id=str(agent.id))
     # The other fake provider, set as the chat's model.
-    session.chat_model = {'provider': 'anthropic', 'model': 'claude-opus-5-5', 'agent_id': ''}
+    session.chat_model = {'provider': 'anthropic', 'model': 'claude-opus-5-6', 'agent_id': ''}
     seen: list[tuple[str, str]] = []
     offered: list[bool] = []
     results: list[str] = []
@@ -530,7 +530,7 @@ async def test_a_contender_turn_stays_on_its_model_through_tool_steps_and_follow
         if step == 1:
             # Tries to move up anyway (a tool it isn't offered).
             response.tool_calls = [{'name': 'switch_model', 'tool_call_id': f'c{len(seen)}',
-                                    'arguments': {'model': 'anthropic/claude-opus-5-5', 'reason': 'hard'}}]
+                                    'arguments': {'model': 'anthropic/claude-opus-5-6', 'reason': 'hard'}}]
         elif step == 2:
             response.tool_calls = [{'name': 'switch_model', 'tool_call_id': f'd{len(seen)}',
                                     'arguments': {'model': 'stronger'}}]
@@ -557,11 +557,11 @@ async def test_a_contender_turn_stays_on_its_model_through_tool_steps_and_follow
     assert len(seen) == 6
     assert set(seen) == {('openai', 'gpt-6.2-sol')}
     assert not any(offered)
-    assert session.chat_model['model'] == 'claude-opus-5-5'  # the chat's pick is left as it was, just not followed
+    assert session.chat_model['model'] == 'claude-opus-5-6'  # the chat's pick is left as it was, just not followed
 
     # Outside an Arena turn the same chat follows its model again (control).
     await session('normal chat', agent, 'cli', False, lambda *a, **k: None, None, True)
-    assert seen[6:] and set(seen[6:]) == {('anthropic', 'claude-opus-5-5')}
+    assert seen[6:] and set(seen[6:]) == {('anthropic', 'claude-opus-5-6')}
 
 
 @pytest.mark.asyncio

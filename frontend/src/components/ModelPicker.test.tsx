@@ -73,7 +73,7 @@ describe('ModelPicker', () => {
     apiGet.mockResolvedValue({ data: { models: ['openai/gpt-6.3-astra'], retired: { 'x-ai/grok-4.7': '2027-01-01' }, live: true } });
     render(<Harness provider="openrouter" initial="" />);
     expect(await screen.findByRole('option', { name: 'GPT-6.3 Astra' })).toBeInTheDocument();
-    expect(screen.getByRole('option', { name: 'Gemini 3.6 Flash' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'Gemini 4 Hydrogen' })).toBeInTheDocument();
     expect(screen.queryByRole('option', { name: 'Grok 4.7' })).not.toBeInTheDocument();
   });
 

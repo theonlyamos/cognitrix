@@ -52,7 +52,7 @@ async def switch_model(model: str = '', reason: str = '', *, parent: Any | None 
     it), and your saved model stays the same. Between API models it takes effect from your next
     step; to or from a coding agent CLI it takes effect from the next message.
 
-    model: "provider/model" from the list (e.g. "anthropic/claude-opus-5-5"), or one word:
+    model: "provider/model" from the list (e.g. "anthropic/claude-opus-5-6"), or one word:
            "stronger", "cheaper" or "medium" to pick by size, "default" to go back to your own
            model. Empty: list the models you can switch to.
     reason: a few words on why, shown in the chat.

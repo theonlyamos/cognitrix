@@ -88,9 +88,9 @@ export function providerLabel(provider: string | null | undefined): string {
 // Settings.get_default_model in cognitrix/config.py.
 export const MODELS: Record<string, string[]> = {
   openrouter: [
-    'google/gemini-3.6-flash', 'anthropic/claude-sonnet-5.5', 'openai/gpt-6.2-sol',
-    'anthropic/claude-opus-5.5', 'anthropic/claude-fable-5.2', 'google/gemini-4-neon',
-    'google/gemini-4-hydrogen', 'google/gemini-4-carbon', 'openai/gpt-6.2-astra', 'x-ai/grok-4.7',
+    'google/gemini-4-hydrogen', 'anthropic/claude-sonnet-5.6', 'openai/gpt-6.2-sol',
+    'anthropic/claude-opus-5.6', 'anthropic/claude-fable-5.2', 'google/gemini-helium',
+    'google/gemini-4-neon', 'google/gemini-4-carbon', 'openai/gpt-6.2-astra', 'x-ai/grok-4.7',
     'openai/gpt-6.1-terra', 'qwen/qwen4-max', 'deepseek/deepseek-v4.1-flash', 'moonshotai/kimi-k3.1-pro',
     'amazon/ergo-1.0', 'nvidia/nemotron-3.5-super-vl', 'nvidia/nemotron-3.5-lightning',
     'nvidia/nemotron-3-ultra-550b-a55b', 'openai/gpt-oss-120b',
@@ -102,17 +102,19 @@ export const MODELS: Record<string, string[]> = {
   // The live list (your plan's models) is added by the model picker.
   chatgpt: ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna', 'gpt-5.6-sol', 'gpt-5.5'],
   anthropic: [
-    'claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-haiku-5-5', 'claude-fable-5-1',
-    'claude-opus-5', 'claude-sonnet-5', 'claude-opus-4-8', 'claude-sonnet-4-6',
+    'claude-sonnet-5-6', 'claude-opus-5-6', 'claude-fable-5-2', 'claude-haiku-5-5', 'claude-sonnet-5-5',
+    'claude-opus-5-5', 'claude-fable-5-1', 'claude-opus-5', 'claude-sonnet-5', 'claude-opus-4-8', 'claude-sonnet-4-6',
   ],
   google: [
-    'gemini-3.6-flash', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-4-argon',
+    'gemini-4-hydrogen', 'gemini-helium', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-4-argon',
     'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-pro-preview',
   ],
-  // Gemini on Google Vertex AI, named publisher/model.
+  // Gemini and partner/MaaS models on Google Vertex AI, named publisher/model.
   vertex: [
-    'google/gemini-3.6-flash', 'google/gemini-4-neon', 'google/gemini-4-hydrogen', 'google/gemini-4-carbon',
+    'google/gemini-4-hydrogen', 'google/gemini-helium', 'google/gemini-4-neon', 'google/gemini-4-carbon',
     'google/gemini-4-argon', 'google/gemini-3.8-flash', 'google/gemini-3.5-flash-lite',
+    'deepseek-ai/deepseek-v4.1-flash-maas', 'zai-org/glm-5.2-maas', 'openai/gpt-oss-120b-maas',
+    'google/gemma-4-26b-a4b-it-maas', 'xai/grok-4.7', 'xai/grok-4.6',
   ],
   // Amazon Ergo through Bedrock's inference profiles: global routes to any
   // region, us. keeps requests in the US (10% dearer).
@@ -123,10 +125,10 @@ export const MODELS: Record<string, string[]> = {
   // Coding agent CLIs: an empty model uses the CLI's own default.
   // Full names, so the picker matches HARNESSES in harness.py. Fast mode
   // works on Opus and Fable only.
-  'claude-code': ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'],
+  'claude-code': ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-fable-5-2'],
   codex: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-5.5'],
-  'copilot-cli': ['auto', 'claude-sonnet-5-5', 'gpt-6.2-sol'],
-  opencode: ['openai/gpt-6.2-sol', 'anthropic/claude-sonnet-5-5', 'github-copilot/gpt-5.5'],
+  'copilot-cli': ['auto', 'claude-sonnet-5.6', 'claude-opus-5.6', 'gpt-6.2-sol'],
+  opencode: ['openai/gpt-6.2-sol', 'anthropic/claude-sonnet-5-6', 'anthropic/claude-opus-5-6', 'github-copilot/gpt-5.5'],
   // `agy models` lists what a signed-in account can use; the slug carries the effort.
   'antigravity-cli': ['gemini-3.8-flash-medium', 'gemini-4-carbon-high', 'gemini-4-hydrogen-high', 'gemini-3.1-pro-high'],
 };
@@ -163,7 +165,7 @@ export function ignoresTemperature(provider: string, model: string): boolean {
   // The ChatGPT plan route and the coding agent CLIs take no temperature.
   if (provider === 'chatgpt' || HARNESS_PROVIDERS.includes(provider)) return true;
   if (provider !== 'anthropic') return false;
-  const m = /^claude-(?:opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2}))?(?!\d)/.exec(
+  const m = /^claude-(?:opus|sonnet|haiku|fable|mythos)-(\d+)(?:[-.](\d{1,2}))?(?!\d)/.exec(
     model.trim().toLowerCase().split('/').pop() || '',
   );
   if (!m) return false;

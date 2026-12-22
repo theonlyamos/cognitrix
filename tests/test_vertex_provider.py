@@ -168,7 +168,7 @@ def test_config_comes_from_the_key_file_with_a_placeholder_key(vertex_env):
     assert llm.provider == 'vertex'
     assert llm.api_key == vertex.TOKEN_PLACEHOLDER
     assert llm.base_url == vertex.base_url('demo-project-123', 'global')
-    assert llm.model == 'google/gemini-3.6-flash'
+    assert llm.model == 'google/gemini-4-hydrogen'
     assert llm.get_context_window() == 1_000_000
 
 
@@ -262,15 +262,63 @@ def test_vertex_is_listed_wherever_providers_are():
     for names in (SETUP_PROVIDERS, KEY_PROVIDERS, CHAT_MODEL_PROVIDERS, health.MODEL_PROVIDERS, backup.AUTO_ORDER):
         assert 'vertex' in names
     assert health.LABELS['vertex'] == backup.provider_label('vertex') == 'Google Vertex AI'
-    assert settings.get_default_model('vertex') == 'google/gemini-3.6-flash'
+    assert settings.get_default_model('vertex') == 'google/gemini-4-hydrogen'
+    assert settings.get_default_model('google') == 'gemini-4-hydrogen'
+    assert settings.get_default_model('openrouter') == 'google/gemini-4-hydrogen'
     assert helicone_base_for(SimpleNamespace(provider='vertex')) == ''
 
 
 def test_vertex_gemini_is_priced_as_gemini():
     from cognitrix.usage import pricing
 
+    assert 'google/gemini-4-hydrogen' in pricing._candidates('vertex', 'google/gemini-4-hydrogen')
+    assert pricing._candidates('vertex', 'gemini-4-hydrogen') == ['google/gemini-4-hydrogen']
     assert 'google/gemini-3.6-flash' in pricing._candidates('vertex', 'google/gemini-3.6-flash')
     assert pricing._candidates('vertex', 'gemini-3.6-flash') == ['google/gemini-3.6-flash']
+
+
+@pytest.mark.parametrize('vertex_model,expected_slug', [
+    ('xai/grok-4.7', 'x-ai/grok-4.7'),
+    ('xai/grok-4.6', 'x-ai/grok-4.6'),
+    ('deepseek-ai/deepseek-v4.1-flash-maas', 'deepseek/deepseek-v4.1-flash'),
+    ('openai/gpt-oss-120b-maas', 'openai/gpt-oss-120b'),
+    ('zai-org/glm-5.2-maas', 'z-ai/glm-5.2'),
+    ('google/gemma-4-26b-a4b-it-maas', 'google/gemma-4-26b-a4b-it'),
+])
+def test_vertex_maas_and_partner_pricing_candidates(vertex_model, expected_slug):
+    from cognitrix.usage import pricing
+
+    candidates = pricing._candidates('vertex', vertex_model)
+    assert vertex_model in candidates
+    assert expected_slug in candidates
+    # Non-Vertex providers do not get Vertex MaaS rewrites.
+    assert expected_slug not in pricing._candidates('openrouter', vertex_model)
+
+
+@pytest.mark.parametrize('unprefixed_model,expected_slug', [
+    ('deepseek-v4.1-flash-maas', 'deepseek/deepseek-v4.1-flash'),
+    ('glm-5.2-maas', 'z-ai/glm-5.2'),
+    ('gpt-oss-120b-maas', 'openai/gpt-oss-120b'),
+    ('gemma-4-26b-a4b-it-maas', 'google/gemma-4-26b-a4b-it'),
+    ('grok-4.7', 'x-ai/grok-4.7'),
+])
+def test_vertex_unprefixed_maas_and_partner_pricing_candidates(unprefixed_model, expected_slug):
+    from cognitrix.usage import pricing
+
+    candidates = pricing._candidates('vertex', unprefixed_model)
+    assert expected_slug in candidates
+    assert expected_slug not in pricing._candidates('openrouter', unprefixed_model)
+
+
+def test_prefixed_anthropic_dashed_and_dated_pricing_candidates():
+    from cognitrix.usage import pricing
+
+    assert 'anthropic/claude-sonnet-5.6' in pricing._candidates('opencode', 'anthropic/claude-sonnet-5-6')
+    assert 'anthropic/claude-opus-5.6' in pricing._candidates('openrouter', 'anthropic/claude-opus-5-6-20261201')
+    assert 'anthropic/claude-sonnet-5.6' in pricing._candidates('openrouter', 'anthropic/claude-sonnet-5-6:nitro')
+    prices = {'anthropic/claude-sonnet-5.6': {'prompt': 3e-6, 'completion': 15e-6}}
+    counts = {'prompt_tokens': 1_000_000, 'completion_tokens': 100_000}
+    assert pricing.list_cost(prices, 'opencode', 'anthropic/claude-sonnet-5-6', counts) == pytest.approx(4.5)
 
 
 # ── access tokens ───────────────────────────────────────────────────────────
@@ -450,12 +498,106 @@ def test_reasoning_effort_and_thinking_config_are_never_sent_together():
     from cognitrix.providers import vertex
 
     params = vertex.apply_param_rules({'model': 'gemini-4-neon', 'reasoning_effort': 'none'})
-    assert params == {'model': 'google/gemini-4-neon', 'reasoning_effort': 'minimal'}
+    assert params == {'model': 'google/gemini-4-neon', 'reasoning_effort': 'low'}
     params = vertex.apply_param_rules({
         'model': 'google/gemini-4-neon', 'reasoning_effort': 'low',
         'extra_body': {'google': {'thinking_config': {'thinking_budget': 0}}},
     })
     assert 'reasoning_effort' not in params
+
+
+@pytest.mark.parametrize('model,effort,expected', [
+    ('google/gemini-4-hydrogen', 'none', 'low'),
+    ('google/gemini-4-hydrogen', 'minimal', 'low'),
+    ('google/gemini-4-hydrogen', 'xhigh', 'high'),
+    ('google/gemini-4-hydrogen', 'max', 'high'),
+    ('google/gemini-4-neon', 'minimal', 'low'),
+    ('google/gemini-4-neon', 'max', 'high'),
+    ('google/gemini-3.8-flash', 'none', 'low'),
+    ('google/gemini-3.8-flash', 'minimal', 'low'),
+    ('gemini-3.8-flash', 'minimal', 'low'),
+    ('google/gemini-3.8-flash', 'xhigh', 'high'),
+    ('google/gemini-3.8-flash', 'max', 'high'),
+    ('google/gemini-helium', 'none', 'minimal'),
+    ('google/gemini-helium', 'minimal', 'minimal'),
+    ('google/gemini-helium', 'xhigh', 'high'),
+    ('google/gemini-helium', 'max', 'high'),
+    ('google/gemini-3.5-flash-lite', 'none', 'minimal'),
+    ('google/gemini-3.5-flash-lite', 'xhigh', 'high'),
+    ('google/gemini-3.5-flash-lite', 'max', 'high'),
+])
+def test_vertex_apply_param_rules_reasoning_effort_by_model(model, effort, expected):
+    from cognitrix.providers import vertex
+
+    out = vertex.apply_param_rules({'model': model, 'reasoning_effort': effort})
+    assert out['reasoning_effort'] == expected
+
+
+@pytest.mark.parametrize('model', ['xai/grok-4.7', 'xai/grok-4.6'])
+def test_vertex_apply_param_rules_strips_reasoning_effort_for_grok(model):
+    from cognitrix.providers import vertex
+
+    for effort in ('none', 'low', 'medium', 'high', 'xhigh', 'max'):
+        out = vertex.apply_param_rules({'model': model, 'reasoning_effort': effort})
+        assert out['model'] == model
+        assert 'reasoning_effort' not in out
+
+
+@pytest.mark.parametrize('model,expected_effort', [
+    ('google/gemini-4-hydrogen', 'low'),
+    ('google/gemini-3.8-flash', 'low'),
+    ('google/gemini-3.5-flash-lite', 'minimal'),
+    ('xai/grok-4.7', None),
+])
+def test_probe_vertex_applies_param_rules(vertex_env, fake_openai, model, expected_effort):
+    from cognitrix.api.routes import providers
+
+    result = providers._probe_vertex(model)
+    assert result['ok'] is True
+    assert len(fake_openai.calls) == 1
+    _, params = fake_openai.calls[0]
+    assert params['model'] == model
+    assert params['messages'] == [{'role': 'user', 'content': 'Say OK.'}]
+    assert params['max_tokens'] == 256
+    assert params['timeout'] == providers.TEST_TIMEOUT
+    if expected_effort is None:
+        assert 'reasoning_effort' not in params
+    else:
+        assert params['reasoning_effort'] == expected_effort
+
+
+def test_vertex_maas_and_partner_context_windows_and_helium_output_limit(vertex_env):
+    from cognitrix.providers.base import LARGE_MAX_TOKENS, LLM, output_token_limit
+
+    assert output_token_limit(LLM(provider='google', model='gemini-helium', api_key='k')) == LARGE_MAX_TOKENS
+    assert output_token_limit(LLM(provider='vertex', model='google/gemini-helium')) == LARGE_MAX_TOKENS
+    assert LLM(provider='vertex', model='openai/gpt-oss-120b-maas').get_context_window() == 131_072
+    assert LLM(provider='vertex', model='google/gemma-4-26b-a4b-it-maas').get_context_window() == 262_144
+    assert LLM(provider='vertex', model='xai/grok-4.7').get_context_window() == 524_288
+    assert LLM(provider='vertex', model='xai/grok-4.6').get_context_window() == 524_288
+    assert LLM(provider='vertex', model='deepseek-ai/deepseek-v4.1-flash-maas').get_context_window() == 1_000_000
+    assert LLM(provider='vertex', model='zai-org/glm-5.2-maas').get_context_window() == 1_000_000
+    assert LLM(provider='vertex', model='google/gemini-helium').get_context_window() == 1_000_000
+
+
+def test_vertex_catalog_notes_and_efforts():
+    from cognitrix.providers import catalog
+
+    assert catalog.note_for('vertex', 'google/gemini-3.6-flash') is None
+    assert catalog.note_for('google', 'gemini-3.6-flash') is None
+    assert catalog.note_for('vertex', 'xai/grok-4.7').efforts == ()
+    for model in (
+        'google/gemini-3.5-flash-lite', 'google/gemini-4-hydrogen', 'google/gemini-3.8-flash',
+        'google/gemini-helium', 'google/gemini-4-neon', 'google/gemini-4-argon', 'google/gemini-4-carbon',
+        'deepseek-ai/deepseek-v4.1-flash-maas', 'zai-org/glm-5.2-maas', 'openai/gpt-oss-120b-maas',
+    ):
+        note = catalog.note_for('vertex', model)
+        assert note is not None and note.efforts == ('low', 'medium', 'high'), model
+    for model in (
+        'gemini-3.5-flash-lite', 'gemini-4-hydrogen', 'gemini-3.8-flash',
+        'gemini-helium', 'gemini-4-neon', 'gemini-4-argon', 'gemini-4-carbon',
+    ):
+        assert catalog.note_for('google', model) is not None, model
 
 
 # ── settings ────────────────────────────────────────────────────────────────
@@ -490,6 +632,15 @@ def test_gemini_providers_include_vertex():
     for provider in ('openai', 'openrouter', 'antigravity-cli', 'bedrock', '', None):
         assert not is_gemini_provider(provider), provider
 
+    # Model-aware Vertex checks: Gemini models return True, partner/MaaS models return False.
+    for model in (None, '', 'google/gemini-4-hydrogen', 'google/gemini-helium', 'gemini-4-neon'):
+        assert is_gemini_provider('vertex', model), model
+    for model in (
+        'xai/grok-4.7', 'xai/grok-4.6', 'deepseek-ai/deepseek-v4.1-flash-maas',
+        'zai-org/glm-5.2-maas', 'openai/gpt-oss-120b-maas', 'google/gemma-4-26b-a4b-it-maas',
+    ):
+        assert not is_gemini_provider('vertex', model), model
+
 
 def test_thought_signatures_are_sent_back_to_vertex(vertex_env):
     from cognitrix.providers.base import LLM, LLMManager
@@ -499,8 +650,11 @@ def test_thought_signatures_are_sent_back_to_vertex(vertex_env):
         'role': 'assistant', 'type': 'tool_calls', 'content': '',
         'tool_calls': [{'name': 'Read', 'arguments': {}, 'tool_call_id': '1', 'extra_content': sig}],
     }]
-    vertex_tc = LLMManager.format_query(LLM(provider='vertex', model='gemini-3.6-flash'), chat)[0]['tool_calls'][0]
+    vertex_tc = LLMManager.format_query(LLM(provider='vertex', model='google/gemini-4-hydrogen'), chat)[0]['tool_calls'][0]
     assert vertex_tc['extra_content'] == sig
+    for non_gemini in ('xai/grok-4.7', 'deepseek-ai/deepseek-v4.1-flash-maas', 'google/gemma-4-26b-a4b-it-maas'):
+        non_gemini_tc = LLMManager.format_query(LLM(provider='vertex', model=non_gemini), chat)[0]['tool_calls'][0]
+        assert 'extra_content' not in non_gemini_tc, non_gemini
     openai_llm = LLM(provider='openai', base_url='http://x', api_key='k', model='m')
     assert 'extra_content' not in LLMManager.format_query(openai_llm, chat)[0]['tool_calls'][0]
 
@@ -509,9 +663,21 @@ def test_desktop_clicks_use_gemini_coordinates_on_vertex():
     from cognitrix.agents.base import _coords_normalized_for
 
     assert _coords_normalized_for(SimpleNamespace(provider='vertex'))
+    assert _coords_normalized_for(SimpleNamespace(provider='vertex', model='google/gemini-4-hydrogen'))
     assert _coords_normalized_for(SimpleNamespace(provider='google'))
+    assert not _coords_normalized_for(SimpleNamespace(provider='vertex', model='xai/grok-4.7'))
+    assert not _coords_normalized_for(SimpleNamespace(provider='vertex', model='google/gemma-4-26b-a4b-it-maas'))
     assert not _coords_normalized_for(SimpleNamespace(provider='openai'))
     assert not _coords_normalized_for(SimpleNamespace())
+
+
+def test_compaction_cache_ttl_only_applies_to_gemini_on_vertex():
+    from cognitrix.sessions import compaction
+
+    assert compaction.provider_cache_ttl(SimpleNamespace(provider='vertex', model='google/gemini-4-hydrogen')) == 300.0
+    assert compaction.provider_cache_ttl(SimpleNamespace(provider='vertex', model='')) == 300.0
+    assert compaction.provider_cache_ttl(SimpleNamespace(provider='vertex', model='xai/grok-4.7')) == 0.0
+    assert compaction.provider_cache_ttl(SimpleNamespace(provider='vertex', model='google/gemma-4-26b-a4b-it-maas')) == 0.0
 
 
 def test_save_agent_returns_400_string_detail_when_vertex_key_is_missing(monkeypatch):

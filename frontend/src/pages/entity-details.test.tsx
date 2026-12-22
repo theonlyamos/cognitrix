@@ -446,9 +446,9 @@ describe('entity detail routes', () => {
     await userEvent.selectOptions(providerSelect, 'anthropic');
 
     const modelSelect = screen.getAllByRole('combobox').find((el) =>
-      Array.from((el as HTMLSelectElement).options).some((o) => o.value === 'claude-opus-5-5'),
+      Array.from((el as HTMLSelectElement).options).some((o) => o.value === 'claude-opus-5-6'),
     ) as HTMLSelectElement;
-    expect(modelSelect).toHaveValue('claude-sonnet-5-5');
+    expect(modelSelect).toHaveValue('claude-sonnet-5-6');
     expect(screen.getByLabelText('Creativity')).toBeDisabled();
 
     await userEvent.selectOptions(modelSelect, '__custom__');
