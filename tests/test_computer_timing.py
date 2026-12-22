@@ -1,7 +1,9 @@
 """Per-action timing of computer use (cognitrix/computer/timing.py), through
 the real tool wrapper with a fake driver."""
+import asyncio
 import logging
 import time
+import types
 
 import pytest
 
@@ -151,9 +153,13 @@ def test_looks_are_counted_and_overlapping_calls_have_no_negative_gap():
     assert gap == 0.0 and (count, looks) == (2, 1)
     gap, _, _ = stats.record('a', 'Look At Window', 3.2, 3.5)
     assert gap == pytest.approx(2.0)
-    # Another agent in the same turn has gaps of its own.
-    assert stats.record('b', 'Scroll Window', 4.0, 4.1)[0] is None
-    assert stats.summary() == {'actions': 4, 'looks': 2, 'action_s': pytest.approx(2.1), 'gap_s': pytest.approx(2.0)}
+    # Another agent in the same turn gets its own counts/gaps without inflating the lead's totals.
+    assert stats.record('b', 'Scroll Window', 4.0, 4.1) == (None, 1, 0)
+    assert stats.record('b', 'Look At Window', 4.6, 4.8) == (pytest.approx(0.5), 2, 1)
+    assert stats.summary() == {'actions': 3, 'looks': 2, 'action_s': pytest.approx(2.0), 'gap_s': pytest.approx(2.0)}
+    assert stats.helper_summary() == {
+        'b': {'actions': 2, 'looks': 1, 'action_s': pytest.approx(0.3), 'gap_s': pytest.approx(0.5)},
+    }
 
 
 def test_computer_tool_names():
@@ -175,3 +181,95 @@ async def test_the_turn_record_gets_a_computer_summary():
         assert _computer_timing()['computer']['looks'] == 1
     finally:
         timing.end_turn(token)
+
+
+async def test_helper_actions_inheriting_lead_turn_do_not_leak_into_lead_totals(driver, context, caplog):
+    caplog.set_level(logging.INFO, logger='cognitrix.log')
+    set_execution_context(ToolExecutionContext(user_id='u1', session_id='s-lead', agent_id='a-lead'))
+    token = timing.start_turn()
+    try:
+        await _call(tools.press_key_in_window, window_id=1, keys='a')
+
+        # Helper runs inside the lead's turn via an inherited ContextVar (no start_turn()).
+        async def run_helper():
+            set_execution_context(ToolExecutionContext(user_id='u1', session_id='s-helper', agent_id='a-helper'))
+            await _call(tools.press_key_in_window, window_id=2, keys='b')
+            await _call(tools.scroll_window, window_id=2, direction='down')
+
+        await asyncio.create_task(run_helper())
+        await _call(tools.scroll_window, window_id=1, direction='up')
+        lead_summary = timing.turn_summary()
+    finally:
+        timing.end_turn(token)
+
+    assert lead_summary is not None
+    assert lead_summary['actions'] == 2
+    assert lead_summary['looks'] == 0
+
+    lines = _lines(caplog)
+    assert len(lines) == 4
+    lead_lines = [ln for ln in lines if _field(ln, 'agent') == 'a-lead']
+    helper_lines = [ln for ln in lines if _field(ln, 'agent') == 'a-helper']
+    assert [_field(ln, 'n') for ln in lead_lines] == ['1', '2']
+    assert [_field(ln, 'n') for ln in helper_lines] == ['1', '2']
+    assert _field(helper_lines[0], 'gap_ms') == '-'
+    assert float(_field(helper_lines[1], 'gap_ms')) >= 0
+
+
+async def test_lead_with_no_computer_actions_stays_none_when_only_helper_acts(driver, context):
+    set_execution_context(ToolExecutionContext(user_id='u1', session_id='s-lead', agent_id='a-lead'))
+    token = timing.start_turn()
+    try:
+        async def run_helper():
+            set_execution_context(ToolExecutionContext(user_id='u1', session_id='s-helper', agent_id='a-helper'))
+            await _call(tools.press_key_in_window, window_id=2, keys='x')
+
+        await asyncio.create_task(run_helper())
+        assert timing.turn_summary() is None
+    finally:
+        timing.end_turn(token)
+
+
+async def test_nested_helper_turn_via_live_session_and_bind_turn_are_isolated(driver, context):
+    from cognitrix.sessions.base import live_session
+
+    # Simulate Session.__call__ for lead, then nested Session.__call__ for helper
+    # (where execution context still holds the lead's ids when start_turn runs).
+    lead_live = live_session.set(types.SimpleNamespace(id='s-lead', agent_id='a-lead'))
+    set_execution_context(ToolExecutionContext(user_id='u1', session_id='s-lead', agent_id='a-lead'))
+    lead_token = timing.start_turn()
+    try:
+        await _call(tools.press_key_in_window, window_id=1, keys='a')
+
+        async def nested_session_helper():
+            helper_live = live_session.set(types.SimpleNamespace(id='s-helper', agent_id='a-helper'))
+            helper_token = timing.start_turn()
+            try:
+                set_execution_context(ToolExecutionContext(user_id='u1', session_id='s-helper', agent_id='a-helper'))
+                await _call(tools.press_key_in_window, window_id=2, keys='b')
+                await _call(tools.scroll_window, window_id=2, direction='down')
+                return timing.turn_summary()
+            finally:
+                timing.end_turn(helper_token)
+                live_session.reset(helper_live)
+
+        helper_summary = await asyncio.create_task(nested_session_helper())
+
+        # Also simulate a forked skill with an anonymous delegated_execution_context using bind_turn.
+        skill_stats = timing.TurnStats(agent='skill:demo')
+        anon_ctx = set_execution_context(ToolExecutionContext(user_id='u1'))
+        try:
+            with timing.bind_turn(skill_stats):
+                await _call(tools.press_key_in_window, window_id=3, keys='c')
+        finally:
+            set_execution_context(ToolExecutionContext(user_id='u1', session_id='s-lead', agent_id='a-lead'))
+            del anon_ctx
+
+        lead_summary = timing.turn_summary()
+    finally:
+        timing.end_turn(lead_token)
+        live_session.reset(lead_live)
+
+    assert helper_summary['actions'] == 2
+    assert skill_stats.summary()['actions'] == 1
+    assert lead_summary['actions'] == 1
