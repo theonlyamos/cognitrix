@@ -46,7 +46,10 @@ async def _warm_memory_runtime(*, delay: float | None = None) -> dict[str, bool]
     result = {'embedder': False, 'chroma': False}
     wait = _MEMORY_WARMUP_DELAY_SECONDS if delay is None else float(delay)
     if wait > 0:
-        await asyncio.sleep(wait)
+        sleep = getattr(asyncio, 'sleep', None)
+        if sleep is None:
+            from asyncio import sleep
+        await sleep(wait)
     try:
         from ..memory import semantic
 
@@ -79,7 +82,10 @@ async def _warm_memory_runtime(*, delay: float | None = None) -> dict[str, bool]
             )
             return True
 
-        result['chroma'] = bool(await asyncio.to_thread(_init_chroma))
+        to_thread = getattr(asyncio, 'to_thread', None)
+        if to_thread is None:
+            from asyncio import to_thread
+        result['chroma'] = bool(await to_thread(_init_chroma))
     except asyncio.CancelledError:
         raise
     except Exception:

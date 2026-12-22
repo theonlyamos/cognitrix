@@ -547,9 +547,11 @@ async def test_h10_stopwords_negation_and_subset_matching_reject_collisions():
 
 @pytest.mark.asyncio
 async def test_h10_invalidate_and_invalidate_active_cancel_and_discard():
+    started = asyncio.Event()
     cancelled = asyncio.Event()
 
     async def slow_mem():
+        started.set()
         try:
             await asyncio.sleep(10)
             return ['stale']
@@ -560,13 +562,13 @@ async def test_h10_invalidate_and_invalidate_active_cancel_and_discard():
     cache = SpeculativeLookupCache()
     cache.start(KIND_MEMORY, 'postgres migration decision notes', slow_mem)
     cache.start(KIND_KNOWLEDGE, 'onboarding handbook vacation policy', lambda: asyncio.sleep(0, result=[{'text': 'ok'}]))
-    await asyncio.sleep(0)
+    await asyncio.wait_for(started.wait(), timeout=2)
 
     tok = active_speculative_cache.set(cache)
     try:
         # Invalidate only memory -> knowledge remains consumable.
         assert invalidate_active(KIND_MEMORY) == 1
-        await asyncio.sleep(0)
+        await asyncio.wait_for(cancelled.wait(), timeout=2)
         assert cancelled.is_set()
         assert await consume_active(KIND_MEMORY, 'postgres migration decision notes') is None
         assert await consume_active(KIND_KNOWLEDGE, 'onboarding handbook vacation policy') == [{'text': 'ok'}]
