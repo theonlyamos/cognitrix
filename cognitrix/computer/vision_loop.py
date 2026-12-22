@@ -1345,6 +1345,109 @@ def _default_step_label(action: VisionAction, target_el: Any) -> str:
     return action.action
 
 
+_OVERLAY_LABEL_MAX_LEN = 80
+_ESCALATING_STATUS_LABEL = 'Escalating to full agent…'
+
+
+def _truncate_overlay_label(text: str, max_len: int = _OVERLAY_LABEL_MAX_LEN) -> str:
+    collapsed = ' '.join(str(text or '').split())
+    if len(collapsed) <= max_len:
+        return collapsed
+    if max_len <= 1:
+        return collapsed[:max_len]
+    return collapsed[: max_len - 1].rstrip() + '…'
+
+
+def _scrub_overlay_text(text: str, secrets: Iterable[str] | None = None) -> str:
+    if not text:
+        return ''
+    cleaned = _SECRET_PLACEHOLDER_RE.sub('[hidden]', str(text))
+    return _scrub_secrets_text(cleaned, secrets)
+
+
+def _action_typed_texts(action: VisionAction) -> list[str]:
+    texts: list[str] = []
+    if action.action in ('set_text', 'type') and action.text:
+        texts.append(str(action.text))
+    if action.action == 'batch':
+        for step in action.steps:
+            if str(step.get('action') or '').strip().lower() in ('set_text', 'type'):
+                raw_val = step.get('text') if step.get('text') is not None else step.get('value')
+                if raw_val:
+                    texts.append(str(raw_val))
+    return texts
+
+
+def _safe_overlay_start_label(goal: str, secrets: Iterable[str] | None = None) -> str:
+    prefix = 'Starting · '
+    cleaned_goal = _scrub_overlay_text(goal, secrets)
+    short_goal = _truncate_overlay_label(cleaned_goal, max_len=_OVERLAY_LABEL_MAX_LEN - len(prefix))
+    return f'{prefix}{short_goal}' if short_goal else 'Starting'
+
+
+def _safe_overlay_step_label(
+    action: VisionAction,
+    target_el: Any,
+    secrets: Iterable[str] | None = None,
+) -> str:
+    """Build a concise (<=80 char) status label safe for the desktop overlay.
+
+    Never contains secret values, ``{{secret:...}}`` placeholders, credential
+    field contents, or raw typed text from ``set_text`` / ``type`` actions.
+    """
+    typed_values = _action_typed_texts(action)
+    target_role = str(getattr(target_el, 'role', '') or action.role or '').strip().lower()
+    target_name = str(
+        getattr(target_el, 'name', '')
+        or action.name
+        or (action.element if isinstance(action.element, str) else '')
+        or ''
+    ).strip()
+    target_is_sensitive = (
+        target_role in _PASSWORD_ROLES
+        or bool(target_name and _CREDENTIAL_FIELD_RE.search(target_name))
+    )
+
+    def _generic_label() -> str:
+        if action.action == 'set_text':
+            if target_name and not target_is_sensitive:
+                return f'Setting text in {target_name!r}'
+            return 'Setting text'
+        if action.action == 'type':
+            return 'Typing text'
+        if action.action == 'batch':
+            return f'Running {len(action.steps)}-step batch'
+        return _default_step_label(dataclasses.replace(action, label=''), target_el)
+
+    raw_label = action.label.strip() if action.label else ''
+    if raw_label:
+        low_label = raw_label.lower()
+        leaks_typed = any(
+            t.strip() and t.strip().lower() in low_label
+            for t in typed_values
+        )
+        leaks_secret_pattern = (
+            _has_secret_placeholder(raw_label)
+            or bool(_RAW_SECRET_VALUE_RE.search(raw_label))
+            or bool(target_is_sensitive and action.action in ('set_text', 'type'))
+        )
+        leaks_known_secret = any(
+            isinstance(s, str) and len(s) >= _MIN_SECRET_SCRUB_LEN and s in raw_label
+            for s in (secrets or ())
+        )
+        candidate = _generic_label() if (leaks_typed or leaks_secret_pattern or leaks_known_secret) else raw_label
+    else:
+        candidate = _generic_label()
+
+    cleaned = _scrub_overlay_text(candidate, secrets)
+    for typed in sorted(set(typed_values), key=len, reverse=True):
+        t = typed.strip()
+        if len(t) >= 3 and t.lower() in cleaned.lower():
+            cleaned = _scrub_overlay_text(_generic_label(), secrets)
+            break
+    return _truncate_overlay_label(cleaned)
+
+
 # -- Stop & Safety evaluation ------------------------------------------------
 
 async def _check_stopped(
@@ -1918,6 +2021,7 @@ class FastHandsRunner:
         mask_image: Callable[..., Any] | None = None,
         viewer: Any = None,
         secrets: Sequence[str] | None = None,
+        emit_overlay_status: bool | None = None,
     ) -> VisionLoopResult:
         started = time.monotonic()
         clamped_max = _clamp_max_steps(max_steps)
@@ -1932,6 +2036,16 @@ class FastHandsRunner:
         known_secrets: set[str] = {
             str(s) for s in (secrets or ()) if isinstance(s, str) and len(s) >= _MIN_SECRET_SCRUB_LEN
         }
+        actor = current_actor.get()
+        actor_name = actor.agent if actor is not None else None
+        actor_id = actor.agent_id if actor is not None else None
+        if emit_overlay_status is None:
+            # Emit live desktop status when running on the person's desktop with an active actor
+            # (all production do_in_window(..., computer='person') runs), keeping sandbox runs
+            # and unbound direct unit tests quiet unless explicitly opted in.
+            should_emit_overlay = (not allow_screen) and (actor is not None)
+        else:
+            should_emit_overlay = bool(emit_overlay_status)
 
         def _elapsed() -> float:
             return round((time.monotonic() - started) * 1000.0, 1)
@@ -2022,6 +2136,31 @@ class FastHandsRunner:
         no_progress_streak = 0
         error_streak = 0
         last_error_sig: tuple[str, str] | None = None
+        current_step = 0
+        escalating_status_emitted = False
+
+        def _emit_overlay_status(label: str, *, step: int | None = None) -> None:
+            if not should_emit_overlay:
+                return
+            try:
+                overlay.emit_status(
+                    label,
+                    step=step,
+                    max_steps=clamped_max,
+                    window_id=wid,
+                    agent=actor_name,
+                    agent_id=actor_id,
+                )
+            except Exception:
+                logger.debug('overlay.emit_status failed', exc_info=True)
+
+        def _clear_overlay_status() -> None:
+            if not should_emit_overlay:
+                return
+            try:
+                overlay.clear_status(agent_id=actor_id)
+            except Exception:
+                logger.debug('overlay.clear_status failed', exc_info=True)
 
         def _final_diff() -> str:
             if baseline_masked_elements is None or latest_masked_elements is None:
@@ -2042,6 +2181,10 @@ class FastHandsRunner:
             blocked_reason: str | None = None,
             stopped_reason: str | None = None,
         ) -> VisionLoopResult:
+            nonlocal escalating_status_emitted
+            if status == 'escalated' and not escalating_status_emitted:
+                escalating_status_emitted = True
+                _emit_overlay_status(_ESCALATING_STATUS_LABEL, step=current_step)
             return VisionLoopResult(
                 status=status,
                 summary=summary,
@@ -2118,7 +2261,9 @@ class FastHandsRunner:
             return title, elements, focused, image, snap, '', [], False
 
         try:
+            _emit_overlay_status(_safe_overlay_start_label(clean_goal, known_secrets), step=0)
             for step_idx in range(clamped_max):
+                current_step = step_idx + 1
                 step_started = time.monotonic()
 
                 rem_budget = _remaining_budget_s()
@@ -2387,6 +2532,10 @@ class FastHandsRunner:
                     decision_action, masked_elements, snap, focused=masked_focused
                 )
                 step_label = _scrub_secrets_text(_default_step_label(decision_action, target_el), known_secrets)
+                _emit_overlay_status(
+                    _safe_overlay_step_label(decision_action, target_el, known_secrets),
+                    step=step_idx + 1,
+                )
                 await self._emit_progress(on_progress, step_label)
 
                 prev_masked_elements = list(masked_elements)
@@ -2977,6 +3126,8 @@ class FastHandsRunner:
                 'escalated',
                 escalation_reason=f'Fast hands error ({type(exc).__name__}): {exc}',
             )
+        finally:
+            _clear_overlay_status()
 
 
 __all__ = [

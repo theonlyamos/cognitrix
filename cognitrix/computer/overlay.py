@@ -299,6 +299,47 @@ def clear_annotations(agent_id: str | None = None) -> dict[str, Any]:
     })
 
 
+# -- live status badge ------------------------------------------------------
+
+def emit_status(
+    label: str,
+    *,
+    step: int | None = None,
+    max_steps: int | None = None,
+    window_id: int | None = None,
+    agent: str | None = None,
+    agent_id: str | None = None,
+) -> dict[str, Any]:
+    """Show or update a live status badge on the desktop overlay."""
+    actor_name, actor_id = _resolve_actor(agent, agent_id)
+    return hub.emit_overlay({
+        'kind': 'status',
+        'action': 'overlay:status',
+        'window_id': int(window_id or 0),
+        'x': None,
+        'y': None,
+        'step': int(step) if step is not None else None,
+        'max_steps': int(max_steps) if max_steps is not None else None,
+        'label': str(label or ''),
+        'agent': actor_name,
+        'agent_id': actor_id,
+    })
+
+
+def clear_status(agent_id: str | None = None) -> dict[str, Any]:
+    """Clear the live status badge on the desktop overlay."""
+    return hub.emit_overlay({
+        'kind': 'status_clear',
+        'action': 'overlay:status_clear',
+        'window_id': 0,
+        'x': None,
+        'y': None,
+        'label': '',
+        'agent': '',
+        'agent_id': str(agent_id or ''),
+    })
+
+
 # -- cancelable safety countdown ---------------------------------------------
 
 def cancel_countdown(countdown_id: str | None = None, *, reason: str = 'cancelled') -> list[str]:
