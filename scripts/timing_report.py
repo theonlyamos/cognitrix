@@ -12,6 +12,8 @@ coding-agent CLI outer turns (``cli: true``) include the CLI's own tool
 execution wall time inside ``stream_ms`` and ``ttft_ms``.
 Computer use: actions per turn, looks per action, p50/p90/p95 of action_ms and
 gap_ms (the model's thinking time between actions).
+Quick Ask: request count, escalation rate, and p50/p90/p95 of ttft_ms,
+elapsed_ms and launch_ms overall and per path (when quick_ask records exist).
 """
 from __future__ import annotations
 
@@ -156,6 +158,21 @@ def _output_tok_s(calls: Iterable[dict[str, Any]]) -> list[float]:
     return rates
 
 
+def _qa_path(record: dict[str, Any]) -> str:
+    raw = record.get('path')
+    if raw is None or str(raw).strip() == '':
+        raw = record.get('mode')
+    text = str(raw or '').strip()
+    return text or '-'
+
+
+def _qa_escalated(record: dict[str, Any]) -> bool:
+    escalated = record.get('escalated')
+    if escalated is not None:
+        return bool(escalated)
+    return bool(str(record.get('escalation_reason') or '').strip())
+
+
 def summarise(records: list[dict[str, Any]]) -> dict[str, Any]:
     by_kind: dict[str, list[dict[str, Any]]] = {}
     for record in records:
@@ -201,13 +218,39 @@ def summarise(records: list[dict[str, Any]]) -> dict[str, Any]:
         'routes': routes,
     }
 
-    return {
+    summary: dict[str, Any] = {
         'records': len(records),
         'models': models,
         'computer': computer,
         'prompt_lookups_ms': _stats(_nums(by_kind.get('prompt_lookups', []), 'lookups_ms')),
         'turn_s': _stats(_nums(by_kind.get('turn', []), 'turn_s')),
     }
+
+    quick_ask_records = by_kind.get('quick_ask', [])
+    if quick_ask_records:
+        escalated_count = sum(1 for r in quick_ask_records if _qa_escalated(r))
+        by_path_groups: dict[str, list[dict[str, Any]]] = {}
+        for r in quick_ask_records:
+            by_path_groups.setdefault(_qa_path(r), []).append(r)
+        by_path: dict[str, dict[str, Any]] = {}
+        for path_name, group in sorted(by_path_groups.items()):
+            by_path[path_name] = {
+                'count': len(group),
+                'ttft_ms': _stats(_nums(group, 'ttft_ms')),
+                'elapsed_ms': _stats(_nums(group, 'elapsed_ms')),
+                'launch_ms': _stats(_nums(group, 'launch_ms')),
+            }
+        summary['quick_ask'] = {
+            'count': len(quick_ask_records),
+            'ttft_ms': _stats(_nums(quick_ask_records, 'ttft_ms')),
+            'elapsed_ms': _stats(_nums(quick_ask_records, 'elapsed_ms')),
+            'launch_ms': _stats(_nums(quick_ask_records, 'launch_ms')),
+            'escalated_count': escalated_count,
+            'escalation_rate': escalated_count / len(quick_ask_records),
+            'by_path': by_path,
+        }
+
+    return summary
 
 
 def _fmt(value: Any, digits: int = 0) -> str:
@@ -279,6 +322,31 @@ def render(summary: dict[str, Any]) -> str:
         f"Turns: p50 {_fmt(turns['p50'], 1)} s  p90 {_fmt(turns['p90'], 1)} s"
         f"  p95 {_fmt(turns['p95'], 1)} s  n {turns['count']}",
     ]
+    quick_ask = summary.get('quick_ask')
+    if quick_ask and quick_ask.get('count'):
+        qa_ttft = quick_ask['ttft_ms']
+        qa_elapsed = quick_ask['elapsed_ms']
+        qa_launch = quick_ask['launch_ms']
+        out += [
+            '', 'Quick Ask',
+            f"  requests: {quick_ask['count']}  escalated: {quick_ask['escalated_count']} ({_pct(quick_ask['escalation_rate'])})",
+            f"  ttft_ms: p50 {_fmt(qa_ttft['p50'])}  p90 {_fmt(qa_ttft['p90'])}  p95 {_fmt(qa_ttft['p95'])}  n {qa_ttft['count']}",
+            f"  elapsed_ms: p50 {_fmt(qa_elapsed['p50'])}  p90 {_fmt(qa_elapsed['p90'])}  p95 {_fmt(qa_elapsed['p95'])}  n {qa_elapsed['count']}",
+            f"  launch_ms: p50 {_fmt(qa_launch['p50'])}  p90 {_fmt(qa_launch['p90'])}  p95 {_fmt(qa_launch['p95'])}  n {qa_launch['count']}",
+        ]
+        for path_name, row in (quick_ask.get('by_path') or {}).items():
+            line = (
+                f"    {path_name:<16}"
+                f" n {row['count']:<4}"
+                f" ttft_ms p50 {_fmt(row['ttft_ms']['p50'])} p90 {_fmt(row['ttft_ms']['p90'])} p95 {_fmt(row['ttft_ms']['p95'])}"
+                f"  elapsed_ms p50 {_fmt(row['elapsed_ms']['p50'])} p90 {_fmt(row['elapsed_ms']['p90'])} p95 {_fmt(row['elapsed_ms']['p95'])}"
+            )
+            if row['launch_ms']['count']:
+                line += (
+                    f"  launch_ms p50 {_fmt(row['launch_ms']['p50'])}"
+                    f" p90 {_fmt(row['launch_ms']['p90'])} p95 {_fmt(row['launch_ms']['p95'])}"
+                )
+            out.append(line)
     return '\n'.join(out)
 
 
