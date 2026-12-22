@@ -4,10 +4,11 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sse_starlette.sse import EventSourceResponse
 from starlette.datastructures import UploadFile
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -561,12 +562,16 @@ async def list_agents_route(light: bool = False, ctx: AuthContext = Depends(get_
 
 
 @agents_api.post('')
-async def save_agent(request: Request, agent: Agent,
+async def save_agent(request: Request, agent: dict[str, Any] | None = Body(default=None),
                      ctx: AuthContext = Depends(get_auth_context)):
-    data = await request.json()
+    raw = agent if isinstance(agent, dict) else await request.json()
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=400, detail='Request body must be a JSON object')
+    data = dict(raw)
     user_key = agent_access.owner_key(ctx.user)
 
-    existing = await Agent.find_one({'id': agent.id}) if agent.id else None
+    agent_id = agent.id if isinstance(agent, Agent) else data.get('id')
+    existing = await Agent.find_one({'id': agent_id}) if agent_id else None
     if existing is not None:
         if not agent_access.can_view(existing, user_key):
             raise HTTPException(status_code=404, detail="Agent not found")
@@ -575,33 +580,12 @@ async def save_agent(request: Request, agent: Agent,
                 status_code=403,
                 detail="You can chat with this agent but not change it" if existing.owner_id
                 else "Only an admin can change a shared agent")
-        # Ownership and sharing never move through this endpoint.
-        agent.owner_id = existing.owner_id
-        agent.shared_with = dict(existing.shared_with or {})
-        if not await agent_access.can_manage(existing, ctx.user):
-            for field in _OWNER_ONLY_FIELDS:
-                data.pop(field, None)
-                setattr(agent, field, getattr(existing, field))
+        can_manage = await agent_access.can_manage(existing, ctx.user)
     else:
-        agent.owner_id = user_key
-        agent.shared_with = {}
+        can_manage = True
 
-    await _check_mcp_servers(agent)
-    if agent.knowledge:
-        # Only the owner's own document collections can be given to an agent.
-        from cognitrix import knowledge as knowledge_base
-
-        owned = {str(row.id) for row in await knowledge_base.collections(str(agent.owner_id or user_key))}
-        agent.knowledge = [c for c in dict.fromkeys(agent.knowledge) if c in owned]
-    _check_folders(agent, data, existing)
-    _check_policy(agent, data, existing)
-    try:
-        agent.permission_level = normalize_agent_level(agent.permission_level)
-        agent.tool_permissions = normalize_tool_permissions(agent.tool_permissions)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    llm_data = dict(data.get('llm') or {})
+    llm_raw = data.get('llm')
+    llm_data = dict(llm_raw) if isinstance(llm_raw, dict) else {}
     if not llm_data.get('provider'):
         raise HTTPException(status_code=400, detail="llm.provider is required")
     # GET /agents redacts api_key to '***'. Saving that back means "keep the
@@ -635,6 +619,49 @@ async def save_agent(request: Request, agent: Agent,
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     llm.provider = llm_data['provider']
+
+    if not isinstance(agent, Agent):
+        agent_data = dict(data)
+        agent_data['llm'] = llm
+        if existing is not None and not can_manage:
+            for field in (*_OWNER_ONLY_FIELDS, 'owner_id', 'shared_with'):
+                agent_data.pop(field, None)
+        try:
+            agent = Agent.model_validate(agent_data)
+        except ValidationError as exc:
+            parts = [
+                str(err.get('msg') or '').removeprefix('Value error, ')
+                for err in exc.errors()
+                if err.get('msg')
+            ]
+            raise HTTPException(status_code=400, detail='; '.join(parts) or 'Invalid agent data') from exc
+
+    if existing is not None:
+        # Ownership and sharing never move through this endpoint.
+        agent.owner_id = existing.owner_id
+        agent.shared_with = dict(existing.shared_with or {})
+        if not can_manage:
+            for field in _OWNER_ONLY_FIELDS:
+                data.pop(field, None)
+                setattr(agent, field, getattr(existing, field))
+    else:
+        agent.owner_id = user_key
+        agent.shared_with = {}
+
+    await _check_mcp_servers(agent)
+    if agent.knowledge:
+        # Only the owner's own document collections can be given to an agent.
+        from cognitrix import knowledge as knowledge_base
+
+        owned = {str(row.id) for row in await knowledge_base.collections(str(agent.owner_id or user_key))}
+        agent.knowledge = [c for c in dict.fromkeys(agent.knowledge) if c in owned]
+    _check_folders(agent, data, existing)
+    _check_policy(agent, data, existing)
+    try:
+        agent.permission_level = normalize_agent_level(agent.permission_level)
+        agent.tool_permissions = normalize_tool_permissions(agent.tool_permissions)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     agent.llm = llm
     await agent.save()
