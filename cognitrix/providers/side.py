@@ -236,10 +236,12 @@ def background_candidates(
     When ``rules`` is ``None``, defaults to ``backup.worker_rules.get()`` so
     provider rules (``blocked`` / ``only``) are enforced consistently. When
     ``preferred`` is set (e.g. ``worker_models['review']``), it is checked
-    first if allowed and usable. A source LLM's configured ``backup_provider`` /
-    ``backup_model`` is respected ahead of ``COGNITRIX_BACKUP_MODEL`` and
-    ``backup.AUTO_ORDER`` (and ``backup_provider='none'`` on an API source
-    suppresses step-3 automatic backup fallbacks).
+    first if allowed and usable. For API sources, step-3 automatic backup
+    fallbacks (source LLM's ``backup_provider`` / ``backup_model``,
+    ``COGNITRIX_BACKUP_MODEL``, and ``backup.AUTO_ORDER``) are gated on
+    ``backup.enabled()`` (``COGNITRIX_BACKUP_ON``) and skipped when
+    ``backup_provider='none'``. CLI sources still resolve an API background
+    model regardless of ``COGNITRIX_BACKUP_ON``.
     """
     from cognitrix import app_settings
     from cognitrix.config import settings
@@ -327,10 +329,10 @@ def background_candidates(
                 candidates.append(llm)
 
     # 3. Remaining API candidates: CLI's API twin, source LLM's configured backup,
-    # global COGNITRIX_BACKUP_MODEL, then AUTO_ORDER (skipped when an API source
-    # explicitly sets backup_provider='none').
+    # global COGNITRIX_BACKUP_MODEL, then AUTO_ORDER (gated on backup.enabled()
+    # / COGNITRIX_BACKUP_ON and backup_provider != 'none' for API sources).
     choices: list[tuple[str, str]] = []
-    if cli or own_backup[0] != 'none':
+    if cli or (backup.enabled() and own_backup[0] != 'none'):
         if cli:
             guess = _api_guess(provider, getattr(llm, 'model', ''))
             if guess[0]:
@@ -438,8 +440,12 @@ def background_cli_target(
 
     Checks ``preferred`` (when it names a CLI), then ``llm``, then
     ``fallback_llm`` (e.g. the swarm lead when ``Reviewer`` is on a CLI without
-    a tool-free headless mode). Only CLIs in ``harness.NO_COMMAND_HARNESSES``
-    that also pass ``harness.cannot_run_here(..., look_only=True)``,
+    a tool-free headless mode). When ``llm`` is an API source and automatic
+    backups are disabled (``COGNITRIX_BACKUP_ON=0`` or
+    ``backup_provider='none'``), automatic fallback to ``fallback_llm`` is
+    skipped while explicit ``preferred`` CLI targets are still honored. Only
+    CLIs in ``harness.NO_COMMAND_HARNESSES`` that also pass
+    ``harness.cannot_run_here(..., look_only=True)``,
     ``harness.can_background_summarize(...)``, and ``catalog.allowed(..., rules)``
     are accepted.
     """
@@ -453,9 +459,10 @@ def background_cli_target(
     targets: list[Any] = []
     seen: set[tuple[str, str]] = set()
 
+    llm_provider = str(getattr(llm, 'provider', '') or '').strip().lower() if llm is not None else ''
+    llm_model = str(getattr(llm, 'model', '') or '').strip() if llm is not None else ''
+
     if pref_key:
-        llm_provider = str(getattr(llm, 'provider', '') or '').strip().lower() if llm is not None else ''
-        llm_model = str(getattr(llm, 'model', '') or '').strip() if llm is not None else ''
         if llm is not None and llm_provider == pref_key and (not pref_model or pref_model == llm_model):
             targets.append(llm)
             seen.add((pref_key, llm_model))
@@ -466,7 +473,14 @@ def background_cli_target(
             except Exception:
                 logger.debug('Could not build CLI target %s:%s', pref_key, pref_model, exc_info=True)
 
-    for source in (llm, fallback_llm):
+    api_source = llm is not None and not harness.is_harness(llm_provider)
+    api_backup_disabled = api_source and (
+        not backup.enabled()
+        or str(getattr(llm, 'backup_provider', '') or '').strip().lower() == 'none'
+    )
+    sources = (llm,) if api_backup_disabled else (llm, fallback_llm)
+
+    for source in sources:
         if source is None:
             continue
         source_provider = str(getattr(source, 'provider', '') or '').strip().lower()

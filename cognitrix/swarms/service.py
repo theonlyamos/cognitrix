@@ -3296,6 +3296,7 @@ _CLI_REVIEW_GUARD = (
     'Do not call any tools, read or modify any files, or run any commands. '
     'Rely only on the text provided below and reply strictly in the requested PASS / REVISE format.'
 )
+_REVIEW_VERDICT_RE = re.compile(r'^(?:PASS|REVISE)(?:\b|$)')
 
 
 async def _ask_cli_review(
@@ -3325,6 +3326,7 @@ async def _ask_cli_review(
                     messages,
                     timeout=180.0,
                     guard=_CLI_REVIEW_GUARD,
+                    reject_on_error=True,
                 ),
             )
     except TimeoutError:
@@ -3334,10 +3336,15 @@ async def _ask_cli_review(
         logger.exception('Headless CLI review (%s) failed', label)
         tried.append(f'{label} ({str(exc)[:120] or type(exc).__name__})')
         return ''
-    if raw and raw.strip():
-        return _strip_think(raw)
-    tried.append(f'{label} (gave no answer)')
-    return ''
+    cleaned = _strip_think(raw).strip() if raw else ''
+    if not cleaned:
+        tried.append(f'{label} (gave no answer)')
+        return ''
+    first = cleaned.splitlines()[0].strip().strip('*`').strip().upper()
+    if not _REVIEW_VERDICT_RE.match(first):
+        tried.append(f'{label} (incomplete or invalid review output)')
+        return ''
+    return cleaned
 
 
 async def _review(swarm: SwarmRun, worker: SwarmWorker, reply: str) -> tuple[str, str]:
@@ -3433,7 +3440,7 @@ async def _review(swarm: SwarmRun, worker: SwarmWorker, reply: str) -> tuple[str
     if not text.strip():
         return 'failed', _format_review_failure(api_why, cli_why, tried, raw_llm)
 
-    first = text.strip().splitlines()[0].strip().strip('*').upper()
+    first = text.strip().splitlines()[0].strip().strip('*`').strip().upper()
     if first.startswith('REVISE'):
         return 'revise', text.strip().split('\n', 1)[1].strip() if '\n' in text.strip() else 'Check the result against the brief.'
     return 'pass', ''

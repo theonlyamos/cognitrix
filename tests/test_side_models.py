@@ -604,3 +604,112 @@ def test_background_candidates_backup_provider_none_suppresses_automatic_fallbac
     finally:
         app_settings.override('COGNITRIX_BACKUP_MODEL', None)
         backup.reset()
+
+
+def test_background_candidates_respects_global_backup_toggle(tmp_path, monkeypatch):
+    from cognitrix.config import settings
+    from cognitrix.providers import backup, saved_keys
+
+    monkeypatch.setattr(settings, 'workdir', tmp_path)
+    monkeypatch.setattr(saved_keys, '_cache', None)
+    backup.reset()
+    app_settings.override('COGNITRIX_BACKUP_ON', '0')
+    app_settings.override('COGNITRIX_BACKUP_MODEL', 'anthropic:claude-haiku-5-5')
+    try:
+        _keys(monkeypatch, 'openai', 'anthropic', 'google', 'groq')
+        source = LLM(
+            provider='openai',
+            model='gpt-6.2-astra',
+            api_key='sk-openai',
+            backup_provider='groq',
+            backup_model='openai/gpt-oss-20b',
+        )
+
+        # With COGNITRIX_BACKUP_ON=0, an API source does not add own_backup, COGNITRIX_BACKUP_MODEL, or AUTO_ORDER.
+        cands, why = side.background_candidates(source)
+        assert why == ''
+        assert cands == [source]
+
+        # Explicit preferred is still honored alongside the source LLM.
+        pref_cands, pref_why = side.background_candidates(source, preferred=('google', 'gemini-3.6-flash'))
+        assert pref_why == ''
+        assert [(c.provider, c.model) for c in pref_cands] == [
+            ('google', 'gemini-3.6-flash'),
+            ('openai', 'gpt-6.2-astra'),
+        ]
+
+        # When the API source is down, no automatic backups are offered (including local Ollama).
+        ollama_source = LLM(
+            provider='openai',
+            model='gpt-6.2-astra',
+            api_key='sk-openai',
+            backup_provider='ollama',
+            backup_model='llama3.2',
+        )
+        backup.mark_down(source, backup.CREDIT)
+        down_cands, down_why = side.background_candidates(source)
+        assert down_cands == []
+        assert 'OpenAI is out of credit' in down_why
+
+        down_ollama_cands, down_ollama_why = side.background_candidates(ollama_source)
+        assert down_ollama_cands == []
+        assert 'OpenAI is out of credit' in down_ollama_why
+
+        # Explicit preferred still works when the API source is down and COGNITRIX_BACKUP_ON=0.
+        down_pref_cands, down_pref_why = side.background_candidates(source, preferred=('google', 'gemini-3.6-flash'))
+        assert down_pref_why == ''
+        assert [(c.provider, c.model) for c in down_pref_cands] == [('google', 'gemini-3.6-flash')]
+
+        # CLI sources still resolve an API background model even when COGNITRIX_BACKUP_ON=0.
+        cli_source = _cli('antigravity-cli', 'gemini-4-carbon-high')
+        cli_cands, cli_why = side.background_candidates(cli_source)
+        assert cli_why == ''
+        assert cli_cands and cli_cands[0].provider == 'google'
+    finally:
+        app_settings.override('COGNITRIX_BACKUP_ON', None)
+        app_settings.override('COGNITRIX_BACKUP_MODEL', None)
+        backup.reset()
+
+
+def test_background_cli_target_respects_backup_toggle_and_backup_none(monkeypatch):
+    from cognitrix.providers import harness
+    from cognitrix.tools.utils import HostProcessMode
+
+    monkeypatch.setattr(harness, 'find_program', lambda k: f'/fake/{k}')
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+
+    api_source = LLM(provider='openai', model='gpt-6.2-astra', api_key='sk-openai')
+    api_none = LLM(provider='openai', model='gpt-6.2-astra', api_key='sk-openai', backup_provider='none')
+    cli_lead = _cli('claude-code', 'claude-sonnet-5-5')
+    cli_reviewer = _cli('antigravity-cli', 'gemini-4-carbon-high')
+
+    # Baseline (backups on): API source without backup_provider='none' can fall back to CLI lead.
+    app_settings.override('COGNITRIX_BACKUP_ON', '1')
+    try:
+        target, why = side.background_cli_target(api_source, fallback_llm=cli_lead)
+        assert target is cli_lead and why == ''
+
+        # backup_provider='none' on an API source blocks automatic fallback to CLI lead,
+        # while still honoring an explicit preferred CLI.
+        none_target, none_why = side.background_cli_target(api_none, fallback_llm=cli_lead)
+        assert none_target is None and none_why == ''
+        pref_none, pref_none_why = side.background_cli_target(
+            api_none, preferred=('opencode', ''), fallback_llm=cli_lead,
+        )
+        assert pref_none is not None and pref_none.provider == 'opencode' and pref_none_why == ''
+
+        # COGNITRIX_BACKUP_ON=0 also blocks automatic fallback to CLI lead for an API source,
+        # while still honoring explicit preferred CLI and CLI-source -> CLI-lead fallback.
+        app_settings.override('COGNITRIX_BACKUP_ON', '0')
+        off_target, off_why = side.background_cli_target(api_source, fallback_llm=cli_lead)
+        assert off_target is None and off_why == ''
+
+        pref_off, pref_off_why = side.background_cli_target(
+            api_source, preferred=('opencode', ''), fallback_llm=cli_lead,
+        )
+        assert pref_off is not None and pref_off.provider == 'opencode' and pref_off_why == ''
+
+        cli_target, cli_why = side.background_cli_target(cli_reviewer, fallback_llm=cli_lead)
+        assert cli_target is cli_lead and cli_why == ''
+    finally:
+        app_settings.override('COGNITRIX_BACKUP_ON', None)

@@ -2661,6 +2661,7 @@ async def background_summarize(
     *,
     timeout: float = 300.0,
     guard: str | None = None,
+    reject_on_error: bool = False,
 ) -> str | None:
     """Run a one-shot, isolated, strictly tool-free summarization (or other
     tool-free background prompt) on supported CLIs (Claude Code, OpenCode).
@@ -2674,7 +2675,10 @@ async def background_summarize(
 
     Pass ``guard`` to replace the default compaction summary guard with a
     task-specific tool-free instruction for non-summary background calls (such
-    as swarm reviews).
+    as swarm reviews). Pass ``reject_on_error=True`` to return ``''`` whenever
+    an error event is emitted or the CLI exits with a non-zero status code,
+    even if partial text was collected first (leaving ``False`` preserves
+    partial summaries for background compaction).
     """
     from cognitrix import usage as usage_log
     from cognitrix.providers.base import record_usage
@@ -2769,10 +2773,10 @@ async def background_summarize(
         summary = (last_whole_text.strip() or final_text.strip()) if whole else (
             ''.join(streamed_parts).strip() or final_text.strip()
         )
-        if errors and not summary:
+        if errors and (reject_on_error or not summary):
             logger.warning('Background CLI compaction (%s) failed: %s', harness.label, errors[-1])
             return ''
-        if code not in (0, None) and not summary:
+        if code not in (0, None) and (reject_on_error or not summary):
             hint = _stderr_hint(proc) or f'exited with code {code}'
             logger.warning('Background CLI compaction (%s) failed: %s', harness.label, hint)
             return ''

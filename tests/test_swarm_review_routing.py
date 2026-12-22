@@ -77,7 +77,8 @@ async def test_review_enforces_blocked_providers_and_fails_fast_without_touching
 
     cli_called: list[str] = []
 
-    async def fake_cli(llm, messages, *, timeout=300.0, guard=None):
+    async def fake_cli(llm, messages, *, timeout=300.0, guard=None, reject_on_error=False):
+        assert reject_on_error is True
         cli_called.append(llm.provider)
         return 'PASS'
 
@@ -261,7 +262,8 @@ async def test_review_falls_back_to_tool_free_headless_cli_when_no_api_available
 
     cli_calls: list[tuple[str, list[dict], str | None]] = []
 
-    async def fake_cli(llm, messages, *, timeout=300.0, guard=None):
+    async def fake_cli(llm, messages, *, timeout=300.0, guard=None, reject_on_error=False):
+        assert reject_on_error is True
         cli_calls.append((llm.provider, messages, guard))
         return 'REVISE\n- Missing citation.'
 
@@ -309,7 +311,8 @@ async def test_review_falls_back_to_leads_tool_free_cli_and_bare_cli_preference(
     cli_providers: list[str] = []
     cli_guards: list[str | None] = []
 
-    async def fake_cli(llm, messages, *, timeout=300.0, guard=None):
+    async def fake_cli(llm, messages, *, timeout=300.0, guard=None, reject_on_error=False):
+        assert reject_on_error is True
         cli_providers.append(llm.provider)
         cli_guards.append(guard)
         return 'PASS'
@@ -704,3 +707,250 @@ async def test_review_backup_provider_none_disables_automatic_fallback(db, world
         assert calls == [('google', 'gemini-3.6-flash')]
     finally:
         app_settings.override('COGNITRIX_BACKUP_MODEL', None)
+
+
+async def test_review_honors_global_backup_toggle_off_for_api_reviewer(db, world, monkeypatch):
+    """When COGNITRIX_BACKUP_ON=0, an API Reviewer failure returns 'failed' without calling
+    backup_provider, COGNITRIX_BACKUP_MODEL, AUTO_ORDER, or a CLI lead, while still honoring
+    explicit worker_models['review'] preferences."""
+    _set_keys(monkeypatch, 'openai', 'anthropic', 'google', 'groq')
+    monkeypatch.setattr(harness, 'find_program', lambda k: f'/fake/{k}')
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+    app_settings.override('COGNITRIX_BACKUP_ON', '0')
+    app_settings.override('COGNITRIX_BACKUP_MODEL', 'anthropic:claude-haiku-5-5')
+    try:
+        lead_agent = _agent('a-cli-lead-toggle', 'Lead')
+        lead_agent.llm = LLM(provider='claude-code', model='claude-sonnet-5-5')
+        reviewer = _agent('a-rev', 'Reviewer')
+        reviewer.llm = LLM(
+            provider='openai',
+            model='gpt-6.2-astra',
+            api_key='sk-openai',
+            backup_provider='groq',
+            backup_model='openai/gpt-oss-20b',
+        )
+        monkeypatch.setitem(AGENTS, lead_agent.id, lead_agent)
+        monkeypatch.setitem(AGENTS, reviewer.id, reviewer)
+
+        api_calls: list[tuple[str, str]] = []
+        cli_calls: list[str] = []
+
+        async def fake_ask(llm, system, prompt, failed=None):
+            api_calls.append((llm.provider, llm.model))
+            if llm.provider == 'openai':
+                if failed is not None:
+                    failed.append('Response error: Error code: 429 - insufficient_quota')
+                return ''
+            return 'PASS'
+
+        async def fake_cli(llm, messages, *, timeout=300.0, guard=None, reject_on_error=False):
+            assert reject_on_error is True
+            cli_calls.append(llm.provider)
+            return 'PASS'
+
+        monkeypatch.setattr(service, '_ask', fake_ask)
+        monkeypatch.setattr(harness, 'background_summarize', fake_cli)
+
+        swarm = SwarmRun(user_id='u1', agent_id=lead_agent.id, title='Global Backup Off', review=True)
+        await swarm.save()
+        worker = SwarmWorker(swarm_id=str(swarm.id), user_id='u1', name='w1', brief='check backup toggle')
+
+        verdict, notes = await service._review(swarm, worker, 'Summary: done')
+        assert verdict == 'failed'
+        assert api_calls == [('openai', 'gpt-6.2-astra')]
+        assert cli_calls == []
+        assert 'OpenAI is out of credit' in notes
+
+        # Explicit API worker_models['review'] is still honored when COGNITRIX_BACKUP_ON=0.
+        api_calls.clear()
+        await service.save_settings('u1', {'worker_models': {'review': 'google/gemini-3.6-flash'}})
+        verdict_pref, notes_pref = await service._review(swarm, worker, 'Summary: done')
+        assert verdict_pref == 'pass' and notes_pref == ''
+        assert api_calls == [('google', 'gemini-3.6-flash')]
+        assert cli_calls == []
+
+        # Explicit CLI worker_models['review'] is still honored when COGNITRIX_BACKUP_ON=0.
+        api_calls.clear()
+        await service.save_settings('u1', {'worker_models': {'review': 'opencode'}})
+        verdict_cli_pref, notes_cli_pref = await service._review(swarm, worker, 'Summary: done')
+        assert verdict_cli_pref == 'pass' and notes_cli_pref == ''
+        assert cli_calls == ['opencode']
+        assert api_calls == []
+
+        # With COGNITRIX_BACKUP_ON=1, backup_provider='none' also blocks fallback to the CLI lead.
+        app_settings.override('COGNITRIX_BACKUP_ON', '1')
+        backup.reset()
+        api_calls.clear()
+        cli_calls.clear()
+        await service.save_settings('u1', {'worker_models': {}})
+        reviewer.llm = LLM(
+            provider='openai',
+            model='gpt-6.2-astra',
+            api_key='sk-openai',
+            backup_provider='none',
+        )
+        verdict_none, notes_none = await service._review(swarm, worker, 'Summary: done')
+        assert verdict_none == 'failed'
+        assert api_calls == [('openai', 'gpt-6.2-astra')]
+        assert cli_calls == []
+        assert 'OpenAI is out of credit' in notes_none
+    finally:
+        app_settings.override('COGNITRIX_BACKUP_ON', None)
+        app_settings.override('COGNITRIX_BACKUP_MODEL', None)
+
+
+@pytest.mark.parametrize(
+    'events,exit_code',
+    [
+        (
+            [
+                {'type': 'text', 'sessionID': 'tmp-r', 'part': {'text': 'I will check the result against the brief'}},
+                {'type': 'error', 'sessionID': 'tmp-r', 'error': {'data': {'message': 'stream aborted'}}},
+            ],
+            0,
+        ),
+        (
+            [
+                {'type': 'text', 'sessionID': 'tmp-r', 'part': {'text': 'PASS'}},
+            ],
+            1,
+        ),
+    ],
+)
+async def test_review_rejects_opencode_partial_output_on_error_or_nonzero_exit(
+    db, world, monkeypatch, events, exit_code,
+):
+    """Interrupted OpenCode output (error event or non-zero exit) is discarded via
+    reject_on_error=True so _review() fails over to API when preferred or returns
+    'failed' when no API candidate is available (never 'pass')."""
+    monkeypatch.setattr(harness, 'find_program', lambda k: f'/fake/{k}')
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+    monkeypatch.setattr(
+        harness,
+        'can_background_summarize',
+        lambda provider: (True, f'/fake/{provider}') if provider == 'opencode' else (False, 'unsupported'),
+    )
+
+    class _FakeProc:
+        stderr_lines: list[str] = ['opencode aborted']
+        detached: bool = False
+
+        def poll(self) -> int:
+            return exit_code
+
+        def wait(self, timeout: float | None = None) -> int:
+            return exit_code
+
+    def fake_spawn(argv, stdin_text, cwd, env_extra, loop, queue, *, keep_open=False):
+        for ev in events:
+            queue.put_nowait(json.dumps(ev) + '\n')
+        queue.put_nowait(None)
+        return _FakeProc()
+
+    monkeypatch.setattr(harness, '_spawn', fake_spawn)
+
+    reviewer = _agent('a-rev', 'Reviewer')
+    reviewer.llm = LLM(provider='opencode', model='anthropic/claude-sonnet-5-5')
+    monkeypatch.setitem(AGENTS, reviewer.id, reviewer)
+
+    swarm = SwarmRun(user_id='u1', agent_id=BOSS.id, title='OpenCode Partial Failure', review=True)
+    await swarm.save()
+    worker = SwarmWorker(swarm_id=str(swarm.id), user_id='u1', name='w1', brief='audit output')
+
+    # 1. With no API keys, interrupted OpenCode output must fail (never silently pass).
+    _set_keys(monkeypatch)
+    verdict_no_api, notes_no_api = await service._review(swarm, worker, 'Summary: done')
+    assert verdict_no_api == 'failed'
+    assert 'OpenCode' in notes_no_api
+
+    # 2. When OpenCode is preferred and an API candidate is available, _review() fails over to API.
+    _set_keys(monkeypatch, 'anthropic')
+    await service.save_settings('u1', {'worker_models': {'review': 'opencode'}})
+    api_calls: list[str] = []
+
+    async def fake_ask(llm, system, prompt, failed=None):
+        api_calls.append(llm.provider)
+        return 'REVISE\n- Missing validation.'
+
+    monkeypatch.setattr(service, '_ask', fake_ask)
+    verdict_failover, notes_failover = await service._review(swarm, worker, 'Summary: done')
+    assert verdict_failover == 'revise'
+    assert 'Missing validation.' in notes_failover
+    assert api_calls == ['anthropic']
+
+
+async def test_review_rejects_non_verdict_cli_output_and_accepts_valid_verdicts(db, world, monkeypatch):
+    """_ask_cli_review() rejects non-verdict CLI output so it fails over to API or returns
+    'failed' (never 'pass'), while still accepting PASS, **PASS**, `PASS`, and REVISE verdicts."""
+    monkeypatch.setattr(harness, 'find_program', lambda k: f'/fake/{k}')
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+
+    reviewer = _agent('a-rev', 'Reviewer')
+    reviewer.llm = LLM(provider='opencode', model='anthropic/claude-sonnet-5-5')
+    monkeypatch.setitem(AGENTS, reviewer.id, reviewer)
+
+    swarm = SwarmRun(user_id='u1', agent_id=BOSS.id, title='CLI Verdict Validation', review=True)
+    await swarm.save()
+    worker = SwarmWorker(swarm_id=str(swarm.id), user_id='u1', name='w1', brief='verify output')
+
+    reply_box = {'text': 'I will check the result against the brief'}
+    reject_flags: list[bool] = []
+
+    async def fake_cli(llm, messages, *, timeout=300.0, guard=None, reject_on_error=False):
+        reject_flags.append(reject_on_error)
+        return reply_box['text']
+
+    monkeypatch.setattr(harness, 'background_summarize', fake_cli)
+
+    # 1. Non-verdict CLI output with no API available -> 'failed' (never 'pass').
+    _set_keys(monkeypatch)
+    verdict_bad, notes_bad = await service._review(swarm, worker, 'Summary: done')
+    assert verdict_bad == 'failed'
+    assert 'incomplete or invalid review output' in notes_bad
+    assert reject_flags == [True]
+
+    # Think-only CLI output yields empty cleaned text -> 'failed' (never 'pass').
+    reply_box['text'] = '<think>Only internal thoughts, no verdict</think>'
+    verdict_think_only, notes_think_only = await service._review(swarm, worker, 'Summary: done')
+    assert verdict_think_only == 'failed'
+    assert 'gave no answer' in notes_think_only
+
+    # Non-verdict word sharing prefix ("PASSED ...") must not match PASS verdict regex.
+    reply_box['text'] = 'PASSED the initial sniff check, still reading...'
+    verdict_prefix, notes_prefix = await service._review(swarm, worker, 'Summary: done')
+    assert verdict_prefix == 'failed'
+    assert 'incomplete or invalid review output' in notes_prefix
+
+    # 2. Non-verdict CLI output when CLI was preferred -> fails over to API candidate.
+    reply_box['text'] = 'I will check the result against the brief'
+    _set_keys(monkeypatch, 'anthropic')
+    await service.save_settings('u1', {'worker_models': {'review': 'opencode'}})
+    api_calls: list[str] = []
+
+    async def fake_ask(llm, system, prompt, failed=None):
+        api_calls.append(llm.provider)
+        return 'REVISE\n- Add regression test.'
+
+    monkeypatch.setattr(service, '_ask', fake_ask)
+    verdict_failover, notes_failover = await service._review(swarm, worker, 'Summary: done')
+    assert verdict_failover == 'revise'
+    assert 'Add regression test.' in notes_failover
+    assert api_calls == ['anthropic']
+
+    # 3. Valid PASS / REVISE formats are still accepted without falling back to API.
+    _set_keys(monkeypatch)
+    await service.save_settings('u1', {'worker_models': {}})
+    for raw_text, expected_verdict, expected_notes in (
+        ('PASS', 'pass', ''),
+        ('**PASS**', 'pass', ''),
+        ('`PASS`', 'pass', ''),
+        ('<think>checking carefully</think>\nPASS', 'pass', ''),
+        ('REVISE\n- fix X', 'revise', '- fix X'),
+        ('**REVISE**\n- fix Y', 'revise', '- fix Y'),
+        ('`REVISE`\n- fix Z', 'revise', '- fix Z'),
+    ):
+        reply_box['text'] = raw_text
+        verdict_ok, notes_ok = await service._review(swarm, worker, 'Summary: done')
+        assert verdict_ok == expected_verdict, f'Failed for {raw_text!r}'
+        assert notes_ok == expected_notes, f'Unexpected notes for {raw_text!r}'
+    assert reject_flags and all(reject_flags)
