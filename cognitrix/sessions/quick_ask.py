@@ -71,7 +71,7 @@ _FAST_HISTORY_MAX_TURNS = 8
 
 _DO_PREFIX_RE = re.compile(r'^\s*/do(?:\s+(.*))?$', re.IGNORECASE | re.DOTALL)
 _SHOW_PREFIX_RE = re.compile(r'^\s*/show(?:\s+(.*))?$', re.IGNORECASE | re.DOTALL)
-_SECRET_PLACEHOLDER_RE = re.compile(r'\{\{\s*secret:[^}]*\}\}', re.IGNORECASE)
+_SECRET_PLACEHOLDER_RE = re.compile(r'\{\{[ \t]{0,16}secret:[^}{]{0,256}\}\}', re.IGNORECASE)
 
 MAX_QUICK_ASK_MESSAGE_CHARS = 32_000
 MAX_QUICK_ASK_APP_CHARS = 256

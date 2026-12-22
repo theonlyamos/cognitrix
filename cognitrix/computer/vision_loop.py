@@ -114,7 +114,7 @@ _TEXT_ROLES = frozenset({
     'entry', 'text', 'password text', 'password', 'passwordbox', 'password_text',
     'textbox', 'edit', 'combo box', 'spin button',
 })
-_SECRET_PLACEHOLDER_RE = re.compile(r'\{\{\s*secret:[^}]*\}\}', re.IGNORECASE)
+_SECRET_PLACEHOLDER_RE = re.compile(r'\{\{[ \t]{0,16}secret:[^}{]{0,256}\}\}', re.IGNORECASE)
 _CREDENTIAL_FIELD_RE = re.compile(
     r'\b(password|passphrase|passcode|pin\s*code|secret\s*key|private\s*key|'
     r'api\s*key|api\s*token|access\s*token|auth\s*token|bearer\s*token|'
@@ -122,7 +122,7 @@ _CREDENTIAL_FIELD_RE = re.compile(
     re.IGNORECASE,
 )
 _RAW_SECRET_VALUE_RE = re.compile(
-    r'(-----BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY-----|\b(?:sk-(?:live|proj)-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16})\b)'
+    r'(-----BEGIN[ \t]{1,4}(?:[A-Z0-9]{1,32}[ \t]{1,4}){0,4}PRIVATE[ \t]{1,4}KEY-----|\b(?:sk-(?:live|proj)-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16})\b)'
 )
 
 DEFAULT_STEP_TIMEOUT_S = 45.0
@@ -2365,7 +2365,7 @@ class FastHandsRunner:
                     )
                 except Exception as exc:
                     safe_exc = _scrub_secrets_text(str(exc), known_secrets)
-                    logger.warning('Fast hands mask_controls failed (fail-closed): %s', safe_exc)
+                    logger.warning('Fast hands mask_controls failed (fail-closed): %s', type(exc).__name__)
                     return _make_result(
                         'escalated',
                         escalation_reason=f'Failed to mask sensitive controls (fail-closed): {safe_exc}',
@@ -2399,7 +2399,7 @@ class FastHandsRunner:
                     )
                 except Exception as exc:
                     safe_exc = _scrub_secrets_text(str(exc), known_secrets)
-                    logger.warning('Fast hands mask_image failed (fail-closed): %s', safe_exc)
+                    logger.warning('Fast hands mask_image failed (fail-closed): %s', type(exc).__name__)
                     return _make_result(
                         'escalated',
                         escalation_reason=f'Failed to mask screenshot (fail-closed): {safe_exc}',
@@ -3151,7 +3151,7 @@ class FastHandsRunner:
                         latest_image_mime = mime_after
                 except Exception as exc:
                     safe_exc = _scrub_secrets_text(str(exc), known_secrets)
-                    logger.warning('Post-action masking failed (fail-closed): %s', safe_exc)
+                    logger.warning('Post-action masking failed (fail-closed): %s', type(exc).__name__)
                     latest_image_b64 = None
                     return _make_result(
                         'escalated',
@@ -3211,7 +3211,7 @@ class FastHandsRunner:
             )
         except Exception as exc:
             safe_exc = _scrub_secrets_text(str(exc), known_secrets)
-            logger.warning('FastHandsRunner unexpected error: %s', safe_exc)
+            logger.warning('FastHandsRunner unexpected error: %s', type(exc).__name__)
             return _make_result(
                 'escalated',
                 escalation_reason=f'Fast hands error ({type(exc).__name__}): {safe_exc}',

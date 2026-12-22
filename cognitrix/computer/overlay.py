@@ -30,9 +30,9 @@ DEFAULT_DURATION_MS = 5000
 MIN_DURATION_MS = 250
 MAX_DURATION_MS = 60_000
 
-_SECRET_PLACEHOLDER_RE = re.compile(r'\{\{\s*secret:[^}]*\}\}', re.IGNORECASE)
+_SECRET_PLACEHOLDER_RE = re.compile(r'\{\{[ \t]{0,16}secret:[^}{]{0,256}\}\}', re.IGNORECASE)
 _RAW_SECRET_VALUE_RE = re.compile(
-    r'(-----BEGIN\s+[A-Z0-9 ]*PRIVATE\s+KEY-----|'
+    r'(-----BEGIN[ \t]{1,4}(?:[A-Z0-9]{1,32}[ \t]{1,4}){0,4}PRIVATE[ \t]{1,4}KEY-----|'
     r'\b(?:sk-(?:live|proj|ant)-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9]{20,}|'
     r'gh[po]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|'
     r'glpat-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|'
