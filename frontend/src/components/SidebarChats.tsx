@@ -636,7 +636,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate }: Sideba
     <>
     {rail}
     <div className={cn('flex min-h-0 flex-1 flex-col', collapsed && 'md:hidden')}>
-      <div className="flex flex-none items-center justify-between gap-2 px-2.5 pb-1.5 pt-4">
+      <div className="flex flex-none items-center justify-between gap-2 px-2.5 pb-1.5 pt-2.5">
         <span className="text-[11px] font-semibold uppercase tracking-[0.08em] text-fg-dim">{tr('ui.sidebarChats.chats')}</span>
         <ChatListModeMenu mode={mode} onPick={pickMode} />
       </div>
