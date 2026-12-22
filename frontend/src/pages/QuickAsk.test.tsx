@@ -85,9 +85,16 @@ vi.mock('@/components/VoiceInput', async (importOriginal) => {
 });
 
 const desktopEvents = vi.hoisted(() => new Map<string, (payload?: unknown) => void>());
+const desktopEventControl = vi.hoisted(() => ({
+  deferNext: false,
+  pendingResolvers: [] as Array<() => void>,
+  unsubscribed: [] as string[],
+}));
 const desktopSpies = vi.hoisted(() => ({
   hideQuickAsk: vi.fn(async () => null),
-  hideQuickAskAndFocus: vi.fn(async () => null),
+  hideQuickAskAndFocus: vi.fn<(...args: unknown[]) => Promise<boolean | null>>(async () => true),
+  takeQuickAskOpen: vi.fn<() => Promise<unknown>>(async () => null),
+  setQuickAskMode: vi.fn<(computerMode: boolean) => Promise<null>>(async () => null),
   showMain: vi.fn(async () => null),
   fitQuickAsk: vi.fn(async () => null),
 }));
@@ -100,12 +107,25 @@ vi.mock('@/lib/desktop', async (importOriginal) => {
       ...actual.desktop,
       hideQuickAsk: desktopSpies.hideQuickAsk,
       hideQuickAskAndFocus: desktopSpies.hideQuickAskAndFocus,
+      takeQuickAskOpen: desktopSpies.takeQuickAskOpen,
+      setQuickAskMode: desktopSpies.setQuickAskMode,
       showMain: desktopSpies.showMain,
       fitQuickAsk: desktopSpies.fitQuickAsk,
     },
-    onDesktopEvent: async (event: string, handler: (payload?: unknown) => void) => {
-      desktopEvents.set(event, handler);
-      return () => desktopEvents.delete(event);
+    onDesktopEvent: (event: string, handler: (payload?: unknown) => void) => {
+      const register = () => {
+        desktopEvents.set(event, handler);
+        return () => {
+          desktopEventControl.unsubscribed.push(event);
+          if (desktopEvents.get(event) === handler) desktopEvents.delete(event);
+        };
+      };
+      if (desktopEventControl.deferNext) {
+        return new Promise<() => void>((resolve) => {
+          desktopEventControl.pendingResolvers.push(() => resolve(register()));
+        });
+      }
+      return Promise.resolve(register());
     },
   };
 });
@@ -156,10 +176,15 @@ describe('QuickAsk', () => {
     real.recorderStart.mockClear();
     real.recorderCancel.mockClear();
     desktopEvents.clear();
-    desktopSpies.hideQuickAsk.mockClear();
-    desktopSpies.hideQuickAskAndFocus.mockClear();
-    desktopSpies.showMain.mockClear();
-    desktopSpies.fitQuickAsk.mockClear();
+    desktopEventControl.deferNext = false;
+    desktopEventControl.pendingResolvers.length = 0;
+    desktopEventControl.unsubscribed.length = 0;
+    desktopSpies.hideQuickAsk.mockReset().mockResolvedValue(null);
+    desktopSpies.hideQuickAskAndFocus.mockReset().mockResolvedValue(true);
+    desktopSpies.takeQuickAskOpen.mockReset().mockResolvedValue(null);
+    desktopSpies.setQuickAskMode.mockReset().mockResolvedValue(null);
+    desktopSpies.showMain.mockReset().mockResolvedValue(null);
+    desktopSpies.fitQuickAsk.mockReset().mockResolvedValue(null);
   });
   afterEach(() => {
     setDesktopRuntime(false);
@@ -637,5 +662,401 @@ describe('QuickAsk', () => {
       await waitFor(() => expect(real.recorderStart).toHaveBeenCalled());
       expect(real.recorderStart).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it('parses SSE events when CRLF splits across chunks, handles lone CR, and flushes EOF blocks', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    const chunks = [
+      'event: chunk\r\ndata: {"content":"Hello "}\r\n\r',
+      '\nevent: chunk\rdata: {"content":"from "}\r\r',
+      'event: chunk\r\ndata: {"content":"EOF!"}',
+    ];
+    const fetchMock = vi.fn(async () => new Response(new ReadableStream({
+      start(controller) {
+        const enc = new TextEncoder();
+        for (const piece of chunks) controller.enqueue(enc.encode(piece));
+        controller.close();
+      },
+    }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Test SSE' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+
+    expect(await screen.findByText('Hello from EOF!')).toBeInTheDocument();
+  });
+
+  it('clears fast preamble text on upgrading, handoff, and computer_started, and hides default sentinel reason', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(sse(
+        ['meta', { session_id: 's-1', mode: 'fast', model: 'fast-mini' }],
+        ['chunk', { content: 'Discarded fast preamble.' }],
+        ['upgrading', { reason: 'Switching to full model', model: 'full-pro' }],
+        ['chunk', { content: 'Real upgraded answer.' }],
+        ['done', { session_id: 's-1', escalated: true }],
+      ))
+      .mockResolvedValueOnce(sse(
+        ['chunk', { content: 'Discarded handoff preamble.' }],
+        ['handoff', { session_id: 's-1', run_id: 'r-1', summary: 'Running in background', agent_name: 'Assistant' }],
+        ['done', { session_id: 's-1', escalated: true }],
+      ))
+      .mockResolvedValueOnce(sse(
+        ['chunk', { content: 'Discarded skydive preamble.' }],
+        ['computer_started', { session_id: 's-1', window_id: 55, app: 'Chrome', goal: 'Open tab', kind: 'do' }],
+        ['done', { session_id: 's-1', escalated: false }],
+      ));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'First' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(await screen.findByText('Real upgraded answer.')).toBeInTheDocument();
+    expect(screen.queryByText(/Discarded fast preamble/)).toBeNull();
+    expect(screen.getByText('Upgraded to full-pro')).toBeInTheDocument();
+    expect(screen.queryByText(/· Switching to full model/)).toBeNull();
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Second' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(await screen.findByText('Running in background')).toBeInTheDocument();
+    expect(screen.queryByText(/Discarded handoff preamble/)).toBeNull();
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Third' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(await screen.findByText('Working in Chrome')).toBeInTheDocument();
+    expect(screen.queryByText(/Discarded skydive preamble/)).toBeNull();
+  });
+
+  it('ignores stale SSE events and session updates after switching agents mid-stream', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    setDesktopRuntime(true);
+    mockAgents.value = [
+      { id: 'agent-1', name: 'Assistant', is_main_assistant: true },
+      { id: 'agent-2', name: 'Coder', is_main_assistant: false },
+    ];
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let firstSignal: AbortSignal | undefined;
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (!streamController) {
+        firstSignal = init?.signal ?? undefined;
+        return new Response(new ReadableStream({
+          start(controller) {
+            streamController = controller;
+          },
+        }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      return sse(['chunk', { content: 'Coder reply.' }], ['done', { session_id: 'coder-sess' }]);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Slow ask' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(streamController).not.toBeNull());
+
+    // Switch to Coder while Agent 1's stream is still open
+    fireEvent.click(screen.getByRole('button', { name: /change agent/i }));
+    fireEvent.click(screen.getByRole('option', { name: 'Coder' }));
+    expect(firstSignal?.aborted).toBe(true);
+
+    // Emit stale events on Agent 1's stream
+    await act(async () => {
+      const enc = new TextEncoder();
+      streamController?.enqueue(enc.encode(
+        'event: chunk\ndata: {"content":"Stale reply","session_id":"stale-sess"}\n\n' +
+        'event: computer_started\ndata: {"window_id":999,"app":"Chrome","goal":"Stale","kind":"do","session_id":"stale-sess"}\n\n' +
+        'event: done\ndata: {"session_id":"stale-sess"}\n\n',
+      ));
+      streamController?.close();
+    });
+
+    expect(screen.queryByText(/Stale reply/)).toBeNull();
+    expect(desktopSpies.hideQuickAskAndFocus).not.toHaveBeenCalled();
+
+    // New ask on Coder must start a fresh session (session_id: null)
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Build it' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(await screen.findByText('Coder reply.')).toBeInTheDocument();
+    expect(fetchBody(fetchMock.mock.calls[1]).session_id).toBeNull();
+  });
+
+  it('cancels active voice on quick-ask-open and preserves draft, turns, and session on visible computer toggle', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(sse(['chunk', { content: 'Prior answer.' }], ['done', { session_id: 'keep-sess' }]))
+      .mockResolvedValueOnce(sse(['chunk', { content: 'Follow-up done.' }], ['done', { session_id: 'keep-sess' }]));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+    await waitFor(() => expect(desktopEvents.has('quick-ask-open')).toBe(true));
+
+    // Create a turn so turns + sessionId are populated
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'First question' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(await screen.findByText('Prior answer.')).toBeInTheDocument();
+
+    // Type a draft before toggling Computer Mode via quick-ask-open while visible
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Draft command' } });
+    voice.cancel.mockClear();
+
+    await act(async () => desktopEvents.get('quick-ask-open')?.({
+      mode: 'computer',
+      target: { window_id: 77, app: 'Slack', title: 'General' },
+    }));
+
+    expect(voice.cancel).toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: /computer mode/i })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('Prior answer.')).toBeInTheDocument();
+    expect(screen.getByRole('textbox')).toHaveValue('Draft command');
+    expect(screen.getByText('Slack')).toBeInTheDocument();
+
+    // Submitting continues the preserved session in computer mode
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(await screen.findByText('Follow-up done.')).toBeInTheDocument();
+    expect(fetchBody(fetchMock.mock.calls[1])).toMatchObject({
+      message: 'Draft command',
+      session_id: 'keep-sess',
+      mode: 'computer',
+      target_window: { window_id: 77, app: 'Slack', title: 'General' },
+    });
+  });
+
+  it('applies pending takeQuickAskOpen on mount, syncs setQuickAskMode, and cleans up late desktop listeners', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    setDesktopRuntime(true);
+    desktopSpies.takeQuickAskOpen.mockResolvedValueOnce({
+      mode: 'computer',
+      target: { window_id: 88, app: 'Notes', title: 'Todo' },
+    });
+
+    const { unmount } = render(<QuickAsk />);
+    expect(await screen.findByText('Notes')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /computer mode/i })).toHaveAttribute('aria-pressed', 'true');
+    await waitFor(() => expect(desktopSpies.setQuickAskMode).toHaveBeenCalledWith(true));
+
+    // Toggle Computer Mode off via button -> syncs false
+    fireEvent.click(screen.getByRole('button', { name: /computer mode/i }));
+    await waitFor(() => expect(desktopSpies.setQuickAskMode).toHaveBeenCalledWith(false));
+    unmount();
+
+    // Late-resolving onDesktopEvent listener unsubscribes immediately on unmount
+    desktopEventControl.deferNext = true;
+    const second = render(<QuickAsk />);
+    second.unmount();
+    await act(async () => {
+      for (const resolve of desktopEventControl.pendingResolvers) resolve();
+    });
+    expect(desktopEventControl.unsubscribed).toEqual(expect.arrayContaining(['quick-ask-open', 'quick-ask-hide']));
+  });
+
+  it('falls back to hideQuickAsk if hideQuickAskAndFocus rejects, validates window_id, and skips desktop hide in browser mode', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+
+    // Browser mode: computer_started does not invoke desktop hide helpers
+    const browserFetch = vi.fn(async () => sse(
+      ['computer_started', { session_id: 's-web', window_id: 321, app: 'Figma', goal: 'Align layers', kind: 'do' }],
+      ['done', { session_id: 's-web' }],
+    ));
+    vi.stubGlobal('fetch', browserFetch);
+    const { unmount } = render(<QuickAsk />);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '/do Align layers' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(await screen.findByText('Working in Figma')).toBeInTheDocument();
+    expect(desktopSpies.hideQuickAskAndFocus).not.toHaveBeenCalled();
+    expect(desktopSpies.hideQuickAsk).not.toHaveBeenCalled();
+    unmount();
+
+    // Desktop mode: invalid window_id coerces to null, and rejection falls back to hideQuickAsk
+    setDesktopRuntime(true);
+    desktopSpies.hideQuickAskAndFocus.mockRejectedValueOnce(new Error('unknown command'));
+    const desktopFetch = vi.fn(async () => sse(
+      ['computer_started', { session_id: 's-desk', window_id: -5, app: 'Chrome', goal: 'Click save', kind: 'do' }],
+      ['done', { session_id: 's-desk' }],
+    ));
+    vi.stubGlobal('fetch', desktopFetch);
+    render(<QuickAsk />);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '/do Click save' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(await screen.findByText('Working in Chrome')).toBeInTheDocument();
+    await waitFor(() => expect(desktopSpies.hideQuickAskAndFocus).toHaveBeenCalledWith(null));
+    await waitFor(() => expect(desktopSpies.hideQuickAsk).toHaveBeenCalledTimes(1));
+  });
+
+  it('strictly validates target window ids and falls back to #window_id when app and title are empty', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      windows: [
+        { window_id: 0, app: 'Zero', title: 'Invalid' },
+        { window_id: -1, app: 'Neg', title: 'Invalid' },
+        { window_id: 1.5, app: 'Float', title: 'Invalid' },
+        { window_id: '1e2', app: 'Sci', title: 'Invalid' },
+        { window_id: true, app: 'Bool', title: 'Invalid' },
+        { window_id: '', app: 'Empty', title: 'Invalid' },
+        { window_id: '9007199254740993', app: 'Unsafe', title: 'Invalid' },
+        { window_id: '42', app: '', title: '' },
+        { window_id: 99, app: 'Safari', title: 'Docs' },
+      ],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+    await waitFor(() => expect(desktopEvents.has('quick-ask-open')).toBe(true));
+
+    // Invalid target on quick-ask-open is rejected (shows Pick window)
+    await act(async () => desktopEvents.get('quick-ask-open')?.({
+      mode: 'computer',
+      target: { window_id: 0 as number, app: 'Bad', title: 'Bad' },
+    }));
+    expect(screen.getByRole('button', { name: /pick window/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /pick window/i }));
+    const listbox = await screen.findByRole('listbox', { name: /open windows/i });
+    const options = within(listbox).getAllByRole('option');
+    expect(options).toHaveLength(2);
+    expect(options[0]).toHaveTextContent('#42');
+    expect(options[1]).toHaveTextContent('Safari');
+  });
+
+  it('supports Escape closing window picker with focus restore, arrow navigation, click-outside, ARIA states, and voice Tab guard', async () => {
+    mockAgents.value = [
+      { id: 'agent-1', name: 'Assistant', is_main_assistant: true },
+      { id: 'agent-2', name: 'Coder', is_main_assistant: false },
+    ];
+    let resolveWindows: (res: Response) => void = () => undefined;
+    const fetchMock = vi.fn(() => new Promise<Response>((resolve) => { resolveWindows = resolve; }));
+    vi.stubGlobal('fetch', fetchMock);
+    setDesktopRuntime(true);
+    render(<QuickAsk />);
+
+    // Voice mode: Tab does NOT switch to keyboard when focus is on a control
+    const fastBtn = screen.getByRole('button', { name: /fast mode/i });
+    fastBtn.focus();
+    fireEvent.keyDown(fastBtn, { key: 'Tab' });
+    expect(screen.queryByRole('textbox')).toBeNull();
+
+    // Open Agent popover: role="none" on <li>, ArrowDown/Up navigation, Escape restores trigger focus
+    const agentTrigger = screen.getByRole('button', { name: /change agent/i });
+    fireEvent.click(agentTrigger);
+    const agentListbox = screen.getByRole('listbox', { name: /agent/i });
+    expect(agentListbox.querySelectorAll('li[role="none"]')).toHaveLength(2);
+    const assistantOpt = within(agentListbox).getByRole('option', { name: 'Assistant' });
+    const coderOpt = within(agentListbox).getByRole('option', { name: 'Coder' });
+    expect(document.activeElement).toBe(assistantOpt);
+    fireEvent.keyDown(document, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(coderOpt);
+    fireEvent.keyDown(document, { key: 'ArrowUp' });
+    expect(document.activeElement).toBe(assistantOpt);
+
+    // Tab while popover open does not switch to keyboard
+    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(screen.queryByRole('textbox')).toBeNull();
+
+    // Escape closes Agent popover and restores focus without hiding QuickAsk
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('listbox', { name: /agent/i })).toBeNull();
+    expect(document.activeElement).toBe(agentTrigger);
+    expect(desktopSpies.hideQuickAsk).not.toHaveBeenCalled();
+
+    // Enable computer mode and open Window Picker
+    fireEvent.click(screen.getByRole('button', { name: /computer mode/i }));
+    const pickTrigger = screen.getByRole('button', { name: /pick window/i });
+    fireEvent.click(pickTrigger);
+
+    // Loading status sits outside role="listbox" and container reports aria-busy="true"
+    const loadingStatus = screen.getByText(/loading windows/i);
+    expect(loadingStatus).toHaveAttribute('role', 'status');
+    expect(loadingStatus.closest('[role="listbox"]')).toBeNull();
+    expect(loadingStatus.parentElement).toHaveAttribute('aria-busy', 'true');
+
+    await act(async () => {
+      resolveWindows(new Response(JSON.stringify({
+        windows: [
+          { window_id: 10, app: 'Chrome', title: 'PR' },
+          { window_id: 20, app: 'Terminal', title: 'bash' },
+        ],
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    });
+
+    const winListbox = await screen.findByRole('listbox', { name: /open windows/i });
+    expect(winListbox.parentElement).toHaveAttribute('aria-busy', 'false');
+    const chromeOpt = within(winListbox).getByRole('option', { name: /Chrome/i });
+    const termOpt = within(winListbox).getByRole('option', { name: /Terminal/i });
+    expect(document.activeElement).toBe(chromeOpt);
+    fireEvent.keyDown(document, { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(termOpt);
+
+    // Escape closes Window Picker and restores focus to trigger without hiding QuickAsk
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('listbox', { name: /open windows/i })).toBeNull();
+    expect(document.activeElement).toBe(pickTrigger);
+    expect(desktopSpies.hideQuickAsk).not.toHaveBeenCalled();
+
+    // Click outside dismisses Agent popover
+    fireEvent.click(agentTrigger);
+    expect(screen.getByRole('listbox', { name: /agent/i })).toBeInTheDocument();
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByRole('listbox', { name: /agent/i })).toBeNull();
+
+    // Voice mode: Tab with body focus and no popover switches to keyboard mode
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(screen.getByRole('textbox')).toBeInTheDocument();
+  });
+
+  it('guards Shift+Enter deep retry when input has text, turn is busy, popover is open, or turn is not fast', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let finishFirst: (() => void) | null = null;
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(async () => new Response(new ReadableStream({
+        start(controller) {
+          const enc = new TextEncoder();
+          controller.enqueue(enc.encode('event: meta\ndata: {"session_id":"s1","mode":"fast","model":"mini"}\n\n'));
+          controller.enqueue(enc.encode('event: chunk\ndata: {"content":"Fast answer."}\n\n'));
+          finishFirst = () => {
+            controller.enqueue(enc.encode('event: done\ndata: {"session_id":"s1","escalated":false}\n\n'));
+            controller.close();
+          };
+        },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }))
+      .mockResolvedValueOnce(sse(
+        ['meta', { session_id: 's1', mode: 'deep', model: 'opus' }],
+        ['chunk', { content: 'Deep answer.' }],
+        ['done', { session_id: 's1', escalated: false }],
+      ));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'Check guards' } });
+    fireEvent.submit(input.closest('form')!);
+    expect(await screen.findByText('Fast answer.')).toBeInTheDocument();
+
+    // 1. Busy turn: Shift+Enter must NOT retry
+    fireEvent.keyDown(document, { key: 'Enter', shiftKey: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Finish stream
+    await act(async () => finishFirst?.());
+    await waitFor(() => expect(screen.getByRole('button', { name: /deep retry/i })).toBeInTheDocument());
+
+    // 2. Non-empty input: Shift+Enter must NOT retry
+    fireEvent.change(input, { target: { value: 'Draft follow-up' } });
+    fireEvent.keyDown(document, { key: 'Enter', shiftKey: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    fireEvent.change(input, { target: { value: '' } });
+
+    // 3. Open popover: Shift+Enter must NOT retry
+    fireEvent.click(screen.getByRole('button', { name: /change agent/i }));
+    fireEvent.keyDown(document, { key: 'Enter', shiftKey: true });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    // 4. Valid Shift+Enter retries in deep mode
+    fireEvent.keyDown(document, { key: 'Enter', shiftKey: true });
+    expect(await screen.findByText('Deep answer.')).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // 5. Already deep turn: Shift+Enter must NOT retry again
+    fireEvent.keyDown(document, { key: 'Enter', shiftKey: true });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

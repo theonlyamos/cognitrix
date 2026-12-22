@@ -15,6 +15,7 @@ pub struct ForegroundWindow {
 }
 
 /// Returns `true` when `pid` is a valid non-zero process other than our own.
+#[allow(dead_code)]
 pub(crate) fn is_external_pid(pid: u32, own_pid: u32) -> bool {
     pid != 0 && pid != own_pid
 }
@@ -247,29 +248,32 @@ mod platform {
 
     #[link(name = "user32")]
     extern "system" {
-        fn GetForegroundWindow() -> isize;
-        fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
-        fn GetWindowTextW(hwnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
-        fn GetClassNameW(hwnd: isize, lp_class_name: *mut u16, n_max_count: i32) -> i32;
-        fn IsWindow(hwnd: isize) -> i32;
-        fn IsIconic(hwnd: isize) -> i32;
-        fn ShowWindow(hwnd: isize, n_cmd_show: i32) -> i32;
-        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn GetForegroundWindow() -> usize;
+        fn GetWindowThreadProcessId(hwnd: usize, lpdw_process_id: *mut u32) -> u32;
+        fn GetWindowTextW(hwnd: usize, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn GetClassNameW(hwnd: usize, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn IsWindow(hwnd: usize) -> i32;
+        fn IsIconic(hwnd: usize) -> i32;
+        fn ShowWindow(hwnd: usize, n_cmd_show: i32) -> i32;
+        fn BringWindowToTop(hwnd: usize) -> i32;
+        fn SetForegroundWindow(hwnd: usize) -> i32;
+        fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
     }
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        fn GetCurrentThreadId() -> u32;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> usize;
         fn QueryFullProcessImageNameW(
-            h_process: isize,
+            h_process: usize,
             dw_flags: u32,
             lp_exe_name: *mut u16,
             lpdw_size: *mut u32,
         ) -> i32;
-        fn CloseHandle(h_object: isize) -> i32;
+        fn CloseHandle(h_object: usize) -> i32;
     }
 
-    fn window_text(hwnd: isize) -> String {
+    fn window_text(hwnd: usize) -> String {
         let mut buf = [0u16; 512];
         let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
         if len <= 0 {
@@ -279,7 +283,7 @@ mod platform {
         String::from_utf16_lossy(&buf[..n]).trim().to_string()
     }
 
-    fn window_class(hwnd: isize) -> String {
+    fn window_class(hwnd: usize) -> String {
         let mut buf = [0u16; 256];
         let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
         if len <= 0 {
@@ -309,9 +313,12 @@ mod platform {
 
     pub fn capture_foreground_window() -> Option<ForegroundWindow> {
         let hwnd = unsafe { GetForegroundWindow() };
-        if hwnd <= 0 {
+        if hwnd == 0 {
             return None;
         }
+        let Ok(window_id) = i64::try_from(hwnd) else {
+            return None;
+        };
         let mut pid: u32 = 0;
         unsafe {
             GetWindowThreadProcessId(hwnd, &mut pid);
@@ -329,24 +336,52 @@ mod platform {
             return None;
         }
         Some(ForegroundWindow {
-            window_id: hwnd as i64,
+            window_id,
             app,
             title,
         })
     }
 
     pub fn restore_focus(window_id: i64) -> bool {
-        let Ok(hwnd) = isize::try_from(window_id) else {
+        let Ok(hwnd) = usize::try_from(window_id) else {
             return false;
         };
+        if hwnd == 0 {
+            return false;
+        }
         unsafe {
             if IsWindow(hwnd) == 0 {
+                return false;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if !is_external_pid(pid, std::process::id()) {
                 return false;
             }
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
             }
-            SetForegroundWindow(hwnd) != 0
+            if SetForegroundWindow(hwnd) != 0 {
+                return true;
+            }
+            // Fallback: attach to the foreground thread's input queue so Windows
+            // grants foreground activation, then always detach.
+            let fg = GetForegroundWindow();
+            if fg == 0 {
+                return false;
+            }
+            let fg_tid = GetWindowThreadProcessId(fg, std::ptr::null_mut());
+            let cur_tid = GetCurrentThreadId();
+            if fg_tid == 0 || fg_tid == cur_tid {
+                return false;
+            }
+            if AttachThreadInput(cur_tid, fg_tid, 1) == 0 {
+                return false;
+            }
+            let _ = BringWindowToTop(hwnd);
+            let focused = SetForegroundWindow(hwnd) != 0;
+            let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+            focused
         }
     }
 }
@@ -631,9 +666,61 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use std::process::{Command, Stdio};
+    use std::io::Read;
+    use std::process::{Command, Output, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use super::{build_x11_foreground, parse_x11_active_window, ForegroundWindow};
+
+    const X11_CMD_TIMEOUT: Duration = Duration::from_millis(400);
+    const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+    pub(super) fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Option<Output> {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().ok()?;
+        let stdout_handle = child.stdout.take().map(|mut pipe| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break None;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    thread::sleep(remaining.min(POLL_INTERVAL));
+                }
+                Err(_) => break None,
+            }
+        };
+
+        let Some(status) = status else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+
+        let stdout = match stdout_handle {
+            Some(handle) => handle.join().unwrap_or_default(),
+            None => Vec::new(),
+        };
+        Some(Output {
+            status,
+            stdout,
+            stderr: Vec::new(),
+        })
+    }
 
     fn has_x11_display() -> bool {
         let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
@@ -655,30 +742,24 @@ mod platform {
         if !has_x11_display() {
             return None;
         }
-        let active = Command::new("xprop")
-            .args(["-root", "_NET_ACTIVE_WINDOW"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
+        let mut active_cmd = Command::new("xprop");
+        active_cmd.args(["-root", "_NET_ACTIVE_WINDOW"]);
+        let active = run_command_with_timeout(active_cmd, X11_CMD_TIMEOUT)?;
         if !active.status.success() {
             return None;
         }
         let window_id = parse_x11_active_window(&String::from_utf8_lossy(&active.stdout))?;
         let hex_id = format!("0x{window_id:x}");
-        let props = Command::new("xprop")
-            .args([
-                "-id",
-                &hex_id,
-                "_NET_WM_PID",
-                "_NET_WM_NAME",
-                "WM_NAME",
-                "WM_CLASS",
-            ])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
+        let mut props_cmd = Command::new("xprop");
+        props_cmd.args([
+            "-id",
+            &hex_id,
+            "_NET_WM_PID",
+            "_NET_WM_NAME",
+            "WM_NAME",
+            "WM_CLASS",
+        ]);
+        let props = run_command_with_timeout(props_cmd, X11_CMD_TIMEOUT)?;
         if !props.status.success() {
             return None;
         }
@@ -690,30 +771,25 @@ mod platform {
     }
 
     pub fn restore_focus(window_id: i64) -> bool {
-        if !has_x11_display() {
+        let Ok(xid) = u32::try_from(window_id) else {
+            return false;
+        };
+        if xid == 0 || !has_x11_display() {
             return false;
         }
-        let dec_id = window_id.to_string();
-        if let Ok(status) = Command::new("xdotool")
-            .args(["windowactivate", &dec_id])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-        {
-            if status.success() {
+        let dec_id = xid.to_string();
+        let mut xdotool_cmd = Command::new("xdotool");
+        xdotool_cmd.args(["windowactivate", &dec_id]);
+        if let Some(output) = run_command_with_timeout(xdotool_cmd, X11_CMD_TIMEOUT) {
+            if output.status.success() {
                 return true;
             }
         }
-        let hex_id = format!("0x{window_id:x}");
-        if let Ok(status) = Command::new("wmctrl")
-            .args(["-i", "-a", &hex_id])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-        {
-            if status.success() {
+        let hex_id = format!("0x{xid:x}");
+        let mut wmctrl_cmd = Command::new("wmctrl");
+        wmctrl_cmd.args(["-i", "-a", &hex_id]);
+        if let Some(output) = run_command_with_timeout(wmctrl_cmd, X11_CMD_TIMEOUT) {
+            if output.status.success() {
                 return true;
             }
         }
@@ -865,5 +941,35 @@ WM_CLASS(STRING) = "cognitrix-desktop", "Cognitrix-desktop"
     fn restore_focus_rejects_non_positive_ids() {
         assert!(!restore_focus(0));
         assert!(!restore_focus(-42));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restore_focus_rejects_out_of_range_xid() {
+        assert!(!restore_focus(i64::from(u32::MAX) + 1));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_command_with_timeout_captures_output_and_bounds_slow_process() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        let mut fast = Command::new("sh");
+        fast.args(["-c", "printf hello"]);
+        let out = platform::run_command_with_timeout(fast, Duration::from_millis(400))
+            .expect("fast command completes");
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"hello");
+
+        let mut slow = Command::new("sleep");
+        slow.arg("5");
+        let started = Instant::now();
+        let timed_out = platform::run_command_with_timeout(slow, Duration::from_millis(80));
+        assert!(timed_out.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let missing = Command::new("cognitrix-nonexistent-x11-helper-binary");
+        assert!(platform::run_command_with_timeout(missing, Duration::from_millis(100)).is_none());
     }
 }

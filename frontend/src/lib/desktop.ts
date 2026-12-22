@@ -22,7 +22,7 @@ export interface ForegroundWindow {
 }
 
 export interface QuickAskOpenPayload {
-  mode?: 'default' | 'computer';
+  mode?: string;
   target?: ForegroundWindow | null;
 }
 
@@ -127,7 +127,12 @@ export const desktop = {
   hideQuickAsk: () => invokeDesktop<void>('hide_quick_ask'),
   /** Hide quick ask and optionally restore OS focus to `windowId`. */
   hideQuickAskAndFocus: (windowId?: number | null) =>
-    invokeDesktop<void>('hide_quick_ask_and_focus', { windowId: windowId ?? null }),
+    invokeDesktop<boolean>('hide_quick_ask_and_focus', { windowId: windowId ?? null }),
+  /** Consume any pending quick-ask-open payload stored while `/quick` loaded. */
+  takeQuickAskOpen: () => invokeDesktop<QuickAskOpenPayload | null>('take_quick_ask_open'),
+  /** Keep the desktop shell's Computer Mode flag aligned with in-window toggles. */
+  setQuickAskMode: (computerMode: boolean) =>
+    invokeDesktop<void>('set_quick_ask_mode', { computerMode }),
   /** Quick ask sizes its window to its content (CSS pixels); it stays docked above the taskbar. */
   fitQuickAsk: (height: number) => invokeDesktop<void>('fit_quick_ask', { height }),
   checkForUpdate: () => invokeDesktop<UpdateInfo>('check_for_update'),

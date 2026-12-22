@@ -4253,6 +4253,7 @@ const uiEn = {
   "ui.quickAsk.requestFailedStatus": "Request failed ({status})",
   "ui.quickAsk.sayWhatToDoInApp": "Say what to do in {app}…",
   "ui.quickAsk.setUpVoice": "Set up voice to talk",
+  "ui.quickAsk.shiftEnterKey": "Shift+Enter",
   "ui.quickAsk.showingInApp": "Showing in {app}",
   "ui.quickAsk.showingOnScreen": "Showing on screen",
   "ui.quickAsk.somethingWentWrong": "Something went wrong.",

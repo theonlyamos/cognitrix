@@ -135,6 +135,10 @@
     if (s.agent_id) agentId = s.agent_id;
     const statusColour = (s.agent_id || s.agent) ? colour(s.agent_id || s.agent) : lastDotColour;
     if (s.agent_id || s.agent) lastDotColour = statusColour;
+    const agentName = typeof s.agent === 'string' ? s.agent.trim() : '';
+    if (agentName) {
+      lastAgentText = `${agentName} is using the computer`;
+    }
     activeStatus = {
       text: formatStatusText(s),
       colour: statusColour,

@@ -658,7 +658,51 @@ _OWNER_ONLY_FIELDS = (
 )
 
 
-async def _agent_view(agent: Agent, ctx: AuthContext) -> dict:
+_MAIN_ASSISTANT_UNSET = object()
+
+
+def _resolve_main_assistant_id(agents: list[Agent], owner_key: str) -> str | None:
+    """Resolve the user's main assistant id from already-fetched visible agents.
+
+    Matches ``cognitrix.assistant.setup.main_assistant`` without issuing extra
+    ``Agent.all()`` database queries.
+    """
+    owner = str(owner_key or '').strip()
+    if not owner:
+        return None
+    try:
+        from cognitrix.agents.starter_team import SPECIALISTS
+        from cognitrix.tasks import standing
+    except Exception:
+        return None
+
+    own_non_sub = [
+        a for a in agents
+        if str(getattr(a, 'owner_id', '') or '') == owner and not getattr(a, 'is_sub_agent', False)
+    ]
+    for agent in own_non_sub:
+        if standing.settings_of(agent)['primary']:
+            return str(getattr(agent, 'id', '') or '').strip() or None
+    specialists = {s.name.lower() for s in SPECIALISTS}
+    own = [
+        a for a in own_non_sub
+        if str(getattr(a, 'name', '') or '').strip().lower() not in specialists
+    ]
+    if not own:
+        return None
+    chosen = min(
+        own,
+        key=lambda a: (str(getattr(a, 'created_at', '') or ''), str(getattr(a, 'id', '') or '')),
+    )
+    return str(getattr(chosen, 'id', '') or '').strip() or None
+
+
+async def _agent_view(
+    agent: Agent,
+    ctx: AuthContext,
+    *,
+    main_assistant_id: Any = _MAIN_ASSISTANT_UNSET,
+) -> dict:
     """An agent as the API returns it, with what this person may do with it."""
     data = redact_secrets(agent.json())
     if not isinstance(data, dict):
@@ -670,14 +714,20 @@ async def _agent_view(agent: Agent, ctx: AuthContext) -> dict:
     data['my_role'] = role
     given = agent_access.shares(agent)
     data['shared'] = bool(given)
-    try:
-        from cognitrix.sessions.quick_ask import is_main_assistant_agent
+    if main_assistant_id is _MAIN_ASSISTANT_UNSET:
+        try:
+            from cognitrix.sessions.quick_ask import is_main_assistant_agent
 
+            data['is_main_assistant'] = bool(
+                await is_main_assistant_agent(agent, agent_access.owner_key(ctx.user))
+            )
+        except Exception:
+            data['is_main_assistant'] = False
+    else:
+        agent_id = str(getattr(agent, 'id', '') or '').strip()
         data['is_main_assistant'] = bool(
-            await is_main_assistant_agent(agent, agent_access.owner_key(ctx.user))
+            agent_id and main_assistant_id and agent_id == main_assistant_id
         )
-    except Exception:
-        data['is_main_assistant'] = False
     if role != 'owner':
         # Who else it is shared with, and what it watches for its owner,
         # are the owner's business.
@@ -692,10 +742,14 @@ async def list_agents(ctx: AuthContext, light: bool = False) -> list[dict]:
     definitions and prompt, for the many places that only show who is there."""
     user_key = agent_access.owner_key(ctx.user)
     if not light:
-        return [await _agent_view(agent, ctx) for agent in await agent_access.visible_agents(user_key)]
+        agents = await agent_access.visible_agents(user_key)
+        main_id = _resolve_main_assistant_id(agents, user_key)
+        return [await _agent_view(agent, ctx, main_assistant_id=main_id) for agent in agents]
+    agents = await agent_access.visible_agents_light(user_key)
+    main_id = _resolve_main_assistant_id(agents, user_key)
     views = []
-    for agent in await agent_access.visible_agents_light(user_key):
-        view = await _agent_view(agent, ctx)
+    for agent in agents:
+        view = await _agent_view(agent, ctx, main_assistant_id=main_id)
         if isinstance(view, dict):
             for name in agent_access.LIGHT_LEAVES_OUT:
                 view.pop(name, None)

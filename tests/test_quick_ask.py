@@ -162,7 +162,14 @@ def fast_settle(monkeypatch):
 
 @pytest.fixture
 def clean_runs():
+    from cognitrix.agents.base import AgentManager
+    from cognitrix.safety import approval_gate
+
     chat_runs._RUNS.clear()
+    qa._ACTIVE_QUICK_ASK_TURNS.clear()
+    AgentManager.approval_gate.session_cache.clear()
+    AgentManager.approval_gate.session_denied.clear()
+    approval_gate._WEB_PENDING.clear()
     yield
     for run in list(chat_runs._RUNS.values()):
         if run.running and run.stop:
@@ -171,6 +178,10 @@ def clean_runs():
             except Exception:
                 pass
     chat_runs._RUNS.clear()
+    qa._ACTIVE_QUICK_ASK_TURNS.clear()
+    AgentManager.approval_gate.session_cache.clear()
+    AgentManager.approval_gate.session_denied.clear()
+    approval_gate._WEB_PENDING.clear()
 
 
 @pytest.fixture
@@ -281,11 +292,15 @@ async def test_is_main_assistant_agent_and_agent_view(tmp_path):
     assert main_view['is_main_assistant'] is True
     assert coder_view['is_main_assistant'] is False
 
-    # Fallback to name == 'assistant' when user has no personal main assistant.
-    fallback_asst = _make_agent(agent_id='shared-asst', name='Assistant', owner_id='')
-    fallback_spec = _make_agent(agent_id='shared-rev', name='Reviewer', owner_id='')
-    assert await qa.is_main_assistant_agent(fallback_asst, 'u-no-agents') is True
-    assert await qa.is_main_assistant_agent(fallback_spec, 'u-no-agents') is False
+    # Fallback requires owner match: shared / other-owner agents are NOT misclassified.
+    shared_asst = _make_agent(agent_id='shared-asst', name='Assistant', owner_id='')
+    other_asst = _make_agent(agent_id='other-asst', name='Assistant', owner_id='u2')
+    own_unsaved_asst = _make_agent(agent_id='own-unsaved', name='Assistant', owner_id='u-no-agents')
+    own_unsaved_spec = _make_agent(agent_id='own-spec', name='Reviewer', owner_id='u-no-agents')
+    assert await qa.is_main_assistant_agent(shared_asst, 'u-no-agents') is False
+    assert await qa.is_main_assistant_agent(other_asst, 'u-no-agents') is False
+    assert await qa.is_main_assistant_agent(own_unsaved_asst, 'u-no-agents') is True
+    assert await qa.is_main_assistant_agent(own_unsaved_spec, 'u-no-agents') is False
 
 
 # ── 3. resolve_quick_ask_llm ─────────────────────────────────────────────────
@@ -492,6 +507,7 @@ async def test_direct_do_0hop_emits_computer_started_and_survives_disconnect(
         name='Assistant',
         owner_id='u1',
         tools=[_make_tool('Do In Window'), _make_tool('Show On Screen')],
+        tool_permissions={'Do In Window': 'allow'},
     )
     await agent.save()
 
@@ -570,6 +586,8 @@ async def test_direct_do_0hop_emits_computer_started_and_survives_disconnect(
     qa_timings = [r for r in timing_records if r['kind'] == 'quick_ask']
     assert qa_timings and qa_timings[-1]['path'] == 'direct_computer'
     assert qa_timings[-1]['launch_ms'] is not None
+    assert qa_timings[-1]['ttft_ms'] is None
+    assert 'escalation_reason' not in qa_timings[-1]
 
 
 @pytest.mark.asyncio
@@ -717,6 +735,7 @@ async def test_stuck_fast_hands_boomerang_on_and_off(
         name='Assistant',
         owner_id='u1',
         tools=[_make_tool('Do In Window')],
+        tool_permissions={'Do In Window': 'allow'},
     )
     await agent.save()
 
@@ -725,11 +744,10 @@ async def test_stuck_fast_hands_boomerang_on_and_off(
 
     monkeypatch.setattr(qa, '_run_do_in_window', fake_stuck_do)
 
-    full_agent_calls: list[str] = []
+    full_agent_calls: list[tuple[Any, str]] = []
 
     async def fake_session_call(self, message, ag, *, output=None, **kwargs):
-        full_agent_calls.append(str(message))
-        self.update_history({'role': 'User', 'type': 'text', 'content': str(message)})
+        full_agent_calls.append((message, ag.system_prompt))
         self.update_history({'role': 'assistant', 'name': ag.name, 'type': 'text', 'content': 'Full agent completed it.'})
         await self.save()
         if output:
@@ -743,7 +761,7 @@ async def test_stuck_fast_hands_boomerang_on_and_off(
             f'/agents/{agent.id}/quick-ask',
             json={
                 'message': '/do Export CSV',
-                'target_window': {'window_id': 555, 'app': 'Chrome', 'title': 'App'},
+                'target_window': {'window_id': 555, 'app': 'Chrome', 'title': 'UNTRUSTED_TITLE_INJECTION'},
             },
         )
     assert resp.status_code == 200
@@ -755,15 +773,24 @@ async def test_stuck_fast_hands_boomerang_on_and_off(
         if not run.running:
             break
         await asyncio.sleep(0.02)
-    assert run.status == 'complete'
 
     if auto_escalate:
+        from cognitrix.sessions.resume import ContinueTurn
+
+        assert run.status == 'complete'
         assert len(full_agent_calls) == 1
-        assert 'Stuck after 3 steps' in full_agent_calls[0]
+        esc_msg, esc_sys_prompt = full_agent_calls[0]
+        assert isinstance(esc_msg, ContinueTurn)
+        assert 'Stuck after 3 steps' in esc_sys_prompt
+        assert 'UNTRUSTED_TITLE_INJECTION' not in esc_sys_prompt
         saved = await Session.get(started['session_id'])
         assert saved is not None
         assert any('Full agent completed it.' in str(m.get('content', '')) for m in saved.chat)
+        user_turns = [m for m in saved.chat if str(m.get('role', '')).lower() == 'user']
+        assert len(user_turns) == 1
+        assert 'UNTRUSTED_TITLE_INJECTION' not in json.dumps(saved.chat)
     else:
+        assert run.status == 'error'
         assert full_agent_calls == []
         saved = await Session.get(started['session_id'])
         assert saved is not None
@@ -969,6 +996,7 @@ async def test_natural_skydive_from_fast_triage_detaches_onto_chat_runs(
         name='Assistant',
         owner_id='u1',
         tools=[_make_tool('Do In Window')],
+        tool_permissions={'Do In Window': 'allow'},
     )
     await agent.save()
 
@@ -1521,3 +1549,1339 @@ async def test_run_direct_show_vision_locator_and_control_fallback(monkeypatch):
     assert shown_calls[-1]['y'] == 188.0
     assert shown_calls[-1]['window_id'] == 42
 
+
+
+# ── 13. Audit & Codex regression tests (H1-H12, M1-M10, L2) ─────────────────
+
+
+class _StaticWindowBackend:
+    def __init__(self, windows: dict[int, WindowInfo], fg: int = 0):
+        self._windows = windows
+        self._fg = fg
+
+    def list_windows(self) -> list[WindowInfo]:
+        return list(self._windows.values())
+
+    def window(self, wid: int) -> WindowInfo | None:
+        return self._windows.get(int(wid))
+
+    def foreground(self) -> int:
+        return self._fg
+
+
+class _StaticDriver:
+    def __init__(self, windows: dict[int, WindowInfo], fg: int = 0):
+        self.backend = _StaticWindowBackend(windows, fg=fg)
+
+    def list_windows(self) -> list[WindowInfo]:
+        return self.backend.list_windows()
+
+
+async def _wait_run_done(run: chat_runs.ChatRun, timeout: float = 2.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while run.running and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_h1_api_key_rejected_for_direct_and_natural_skydive(
+    quick_ask_app, fast_settle, monkeypatch
+):
+    app, state = quick_ask_app
+    agent = _make_agent(
+        agent_id='asst-apikey-sky',
+        name='Assistant',
+        owner_id='u1',
+        tools=[_make_tool('Do In Window'), _make_tool('Show On Screen'), _make_tool('Look At Window')],
+        tool_permissions={'Do In Window': 'allow'},
+    )
+    await agent.save()
+
+    api_key = SimpleNamespace(
+        id='key-chat-1',
+        scopes=['chat'],
+        allowed_agents=None,
+        allowed_teams=None,
+        has_scope=lambda s: s == 'chat',
+        agent_allowed=lambda aid: True,
+    )
+    state['ctx'] = _make_ctx('u1', api_key=api_key)
+
+    do_called = False
+
+    async def fake_do(*a, **kw):
+        nonlocal do_called
+        do_called = True
+        return ToolOutcome.success('Should not run')
+
+    monkeypatch.setattr(qa, '_run_do_in_window', fake_do)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        # 1. Explicit 0-hop /do rejected for API key.
+        resp_do = await client.post(
+            '/agents/asst-apikey-sky/quick-ask',
+            json={
+                'message': '/do Click Send',
+                'target_window': {'window_id': 111, 'app': 'chrome.exe', 'title': 'Mail'},
+            },
+        )
+        assert resp_do.status_code == 200
+        ev_do = _parse_sse(resp_do.text)
+        err_do = next(p for ev, p in ev_do if ev == 'error')
+        assert err_do.get('code') == 'api_key_forbidden'
+        assert not any(ev == 'computer_started' for ev, _ in ev_do)
+
+        # 2. Explicit 0-hop /show rejected for API key.
+        resp_show = await client.post(
+            '/agents/asst-apikey-sky/quick-ask',
+            json={
+                'message': '/show Settings',
+                'target_window': {'window_id': 111, 'app': 'chrome.exe', 'title': 'Mail'},
+            },
+        )
+        assert resp_show.status_code == 200
+        ev_show = _parse_sse(resp_show.text)
+        err_show = next(p for ev, p in ev_show if ev == 'error')
+        assert err_show.get('code') == 'api_key_forbidden'
+
+        # 3. Natural Skydive do_in_window(..., computer='person') blocked for API key.
+        round_n = 0
+
+        async def fast_call(prompt, stream=True, tools=None):
+            nonlocal round_n
+            round_n += 1
+            # Direct-computer tools must not even be offered to API-key callers.
+            offered = {t['function']['name'].lower() for t in (tools or [])}
+            assert 'do_in_window' not in offered
+            assert 'show_on_screen' not in offered
+
+            async def gen():
+                if round_n == 1:
+                    yield LLMResponse(
+                        tool_calls=[{
+                            'tool_call_id': 'tc-api-sky',
+                            'name': 'Do_In_Window',
+                            'arguments': {'window_id': 111, 'goal': 'Click Send', 'computer': 'person'},
+                        }],
+                    )
+                else:
+                    yield LLMResponse(current_chunk='Cannot use desktop.', llm_response='Cannot use desktop.')
+            return gen()
+
+        monkeypatch.setattr(qa, 'resolve_quick_ask_llm', lambda *a, **kw: (_FakeFastLLM(fast_call), True))
+        resp_nat = await client.post(
+            '/agents/asst-apikey-sky/quick-ask',
+            json={
+                'message': 'Click Send on my screen',
+                'target_window': {'window_id': 111, 'app': 'chrome.exe', 'title': 'Mail'},
+            },
+        )
+        assert resp_nat.status_code == 200
+        ev_nat = _parse_sse(resp_nat.text)
+        assert not any(ev == 'computer_started' for ev, _ in ev_nat)
+
+    assert do_called is False
+
+
+@pytest.mark.asyncio
+async def test_h1_direct_skydive_enforces_decide_tool_call_approval_gate_and_audit(
+    quick_ask_app, fast_settle, monkeypatch
+):
+    from cognitrix import audit
+    from cognitrix.safety.approval_gate import _WEB_PENDING, resolve_web_approval
+
+    app, _state = quick_ask_app
+    audit_events: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        audit,
+        'record_tool',
+        lambda ag, tool_name, args, outcome, **kw: audit_events.append((tool_name, outcome)),
+    )
+
+    import cognitrix.computer as computer_pkg
+
+    driver = _StaticDriver({
+        501: WindowInfo(id=501, title='Chrome', app='chrome.exe', pid=10),
+        502: WindowInfo(id=502, title='Outlook', app='outlook.exe', pid=11),
+        503: WindowInfo(id=503, title='1Password', app='1password.exe', pid=12, blocked='it is a password manager'),
+        504: WindowInfo(id=504, title='Cognitrix', app='cognitrix-desktop.exe', pid=13, own=True),
+    })
+    monkeypatch.setattr(computer_pkg, 'get_driver', lambda: driver)
+
+    do_calls: list[int] = []
+
+    async def fake_do(window_id, goal, *, agent, computer='person'):
+        do_calls.append(window_id)
+        return ToolOutcome.success(f'Acted on {window_id}')
+
+    monkeypatch.setattr(qa, '_run_do_in_window', fake_do)
+
+    # 1. Per-tool 'handoff' leaves Inbox item and refuses without running do_in_window.
+    handoff_agent = _make_agent(
+        agent_id='asst-handoff',
+        name='Assistant',
+        owner_id='u1',
+        tools=[_make_tool('Do In Window')],
+        tool_permissions={'Do In Window': 'handoff'},
+    )
+    await handoff_agent.save()
+    handoff_notified: list[str] = []
+    from cognitrix.agents.base import AgentManager
+
+    async def fake_hand_off(self, tool, args, interface):
+        handoff_notified.append(str(tool.name))
+
+    monkeypatch.setattr(AgentManager, '_hand_off', fake_hand_off)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        resp_ho = await client.post(
+            '/agents/asst-handoff/quick-ask',
+            json={'message': '/do Export CSV', 'target_window': {'window_id': 501, 'app': 'chrome.exe', 'title': 'Chrome'}},
+        )
+        assert resp_ho.status_code == 200
+        started_ho = next(p for ev, p in _parse_sse(resp_ho.text) if ev == 'computer_started')
+        run_ho = chat_runs.get_run('u1', started_ho['session_id'])
+        assert run_ho is not None
+        await _wait_run_done(run_ho)
+        assert run_ho.status == 'error'
+        assert do_calls == []
+        assert handoff_notified == ['Do In Window']
+        assert ('Do In Window', 'blocked') in audit_events
+
+        # 2. Per-tool 'ask' (and agent permission_level='ask') goes through ApprovalGate:
+        #    denying refuses; approving executes and records audit 'ok'.
+        ask_agent = _make_agent(
+            agent_id='asst-ask-gate',
+            name='Assistant',
+            owner_id='u1',
+            tools=[_make_tool('Do In Window')],
+            tool_permissions={'Do In Window': 'ask'},
+        )
+        await ask_agent.save()
+        await computer_apps.set_level('u1', 'chrome.exe', 'allow')
+
+        # 2a: Deny approval -> refused!
+        resp_deny = await client.post(
+            '/agents/asst-ask-gate/quick-ask',
+            json={'message': '/do Click Save', 'target_window': {'window_id': 501, 'app': 'chrome.exe', 'title': 'Chrome'}},
+        )
+        started_deny = next(p for ev, p in _parse_sse(resp_deny.text) if ev == 'computer_started')
+        run_deny = chat_runs.get_run('u1', started_deny['session_id'])
+        assert run_deny is not None
+        for _ in range(100):
+            if _WEB_PENDING:
+                break
+            await asyncio.sleep(0.01)
+        assert _WEB_PENDING, 'Expected pending ApprovalGate card for per-tool ask'
+        req_id = next(iter(_WEB_PENDING))
+        assert resolve_web_approval(req_id, approved=False, user_key='u1') is True
+        await _wait_run_done(run_deny)
+        assert run_deny.status == 'error'
+        assert do_calls == []
+        assert ('Do In Window', 'denied') in audit_events
+
+        # 2b: Approve -> runs do_in_window!
+        resp_ok = await client.post(
+            '/agents/asst-ask-gate/quick-ask',
+            json={'message': '/do Click Save', 'target_window': {'window_id': 501, 'app': 'chrome.exe', 'title': 'Chrome'}},
+        )
+        started_ok = next(p for ev, p in _parse_sse(resp_ok.text) if ev == 'computer_started')
+        run_ok = chat_runs.get_run('u1', started_ok['session_id'])
+        assert run_ok is not None
+        for _ in range(100):
+            if _WEB_PENDING:
+                break
+            await asyncio.sleep(0.01)
+        assert _WEB_PENDING
+        req_id2 = next(iter(_WEB_PENDING))
+        assert resolve_web_approval(req_id2, approved=True, user_key='u1') is True
+        await _wait_run_done(run_ok)
+        assert run_ok.status == 'complete'
+        assert do_calls == [501]
+        assert ('Do In Window', 'ok') in audit_events
+
+        # 3. Spoofed client target_app ('notepad.exe' allowed) CANNOT bypass driver's
+        #    outlook.exe 'deny', blocked password manager (503), or own_app (504).
+        await computer_apps.set_level('u1', 'notepad.exe', 'allow')
+        await computer_apps.set_level('u1', 'outlook.exe', 'deny')
+        allow_agent = _make_agent(
+            agent_id='asst-allow-spoof',
+            name='Assistant',
+            owner_id='u1',
+            tools=[_make_tool('Do In Window')],
+            tool_permissions={'Do In Window': 'allow'},
+        )
+        await allow_agent.save()
+
+        # 3a. Spoofed notepad.exe targeting outlook.exe (502) -> denied!
+        resp_sp = await client.post(
+            '/agents/asst-allow-spoof/quick-ask',
+            json={'message': '/do Send', 'target_window': {'window_id': 502, 'app': 'notepad.exe', 'title': 'Fake'}},
+        )
+        started_sp = next(p for ev, p in _parse_sse(resp_sp.text) if ev == 'computer_started')
+        run_sp = chat_runs.get_run('u1', started_sp['session_id'])
+        assert run_sp is not None
+        await _wait_run_done(run_sp)
+        assert run_sp.status == 'error'
+        assert 502 not in do_calls
+
+        # 3b. Spoofed notepad.exe targeting blocked 1Password (503) -> refused!
+        resp_blk = await client.post(
+            '/agents/asst-allow-spoof/quick-ask',
+            json={'message': '/do Copy', 'target_window': {'window_id': 503, 'app': 'notepad.exe', 'title': 'Fake'}},
+        )
+        started_blk = next(p for ev, p in _parse_sse(resp_blk.text) if ev == 'computer_started')
+        run_blk = chat_runs.get_run('u1', started_blk['session_id'])
+        assert run_blk is not None
+        await _wait_run_done(run_blk)
+        assert run_blk.status == 'error'
+        assert 503 not in do_calls
+
+        # 3c. Spoofed notepad.exe targeting own Cognitrix window (504) -> forces ApprovalGate!
+        resp_own = await client.post(
+            '/agents/asst-allow-spoof/quick-ask',
+            json={'message': '/do Open Settings', 'target_window': {'window_id': 504, 'app': 'notepad.exe', 'title': 'Fake'}},
+        )
+        started_own = next(p for ev, p in _parse_sse(resp_own.text) if ev == 'computer_started')
+        run_own = chat_runs.get_run('u1', started_own['session_id'])
+        assert run_own is not None
+        for _ in range(100):
+            if _WEB_PENDING:
+                break
+            await asyncio.sleep(0.01)
+        assert _WEB_PENDING, 'own_app MUST ask person even when Do In Window is allow and target_app is spoofed'
+        own_req = next(iter(_WEB_PENDING))
+        resolve_web_approval(own_req, approved=False, user_key='u1')
+        await _wait_run_done(run_own)
+        assert run_own.status == 'error'
+        assert 504 not in do_calls
+
+
+def test_h1_natural_skydive_requires_matching_target_window(settings_store):
+    agent = _make_agent(tools=[_make_tool('Do In Window'), _make_tool('Show On Screen')])
+    target = qa.QuickAskTargetWindow(window_id=321, app='Chrome', title='Tab')
+
+    # Missing target_window -> no Natural Skydive auto-bypass.
+    assert qa._extract_natural_skydive_call(
+        [{'name': 'do_in_window', 'arguments': {'window_id': 321, 'goal': 'Click', 'computer': 'person'}}],
+        agent=agent,
+        target_window=None,
+        fallback_goal='Click',
+    ) is None
+
+    # Mismatched window_id -> no Natural Skydive auto-bypass.
+    assert qa._extract_natural_skydive_call(
+        [{'name': 'do_in_window', 'arguments': {'window_id': 999, 'goal': 'Click', 'computer': 'person'}}],
+        agent=agent,
+        target_window=target,
+        fallback_goal='Click',
+    ) is None
+
+    # Matching window_id -> allowed into detached worker (where ApprovalGate runs).
+    matched = qa._extract_natural_skydive_call(
+        [{'name': 'do_in_window', 'arguments': {'window_id': 321, 'goal': 'Click', 'computer': 'person'}}],
+        agent=agent,
+        target_window=target,
+        fallback_goal='Click',
+    )
+    assert matched is not None and matched['window_id'] == 321
+
+
+@pytest.mark.asyncio
+async def test_h2_direct_show_requires_look_at_window_permissions_blocked_and_secret_rejection(
+    quick_ask_app, fast_settle, monkeypatch
+):
+    import cognitrix.computer as computer_pkg
+    from cognitrix.tools import computer as computer_tools
+
+    app, _state = quick_ask_app
+
+    # 1. Agent with show_on_screen ONLY (missing look_at_window) cannot use 0-hop /show.
+    show_only = _make_agent(
+        agent_id='asst-show-only',
+        name='Assistant',
+        owner_id='u1',
+        tools=[_make_tool('Show On Screen')],
+    )
+    await show_only.save()
+
+    async def fast_reply(prompt, stream=True, tools=None):
+        async def gen():
+            yield LLMResponse(current_chunk='I cannot look at windows.', llm_response='I cannot look at windows.')
+        return gen()
+
+    monkeypatch.setattr(qa, 'resolve_quick_ask_llm', lambda *a, **kw: (_FakeFastLLM(fast_reply), True))
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        resp_no_look = await client.post(
+            '/agents/asst-show-only/quick-ask',
+            json={'message': '/show Webhook', 'target_window': {'window_id': 701, 'app': 'chrome.exe', 'title': 'Settings'}},
+        )
+        assert resp_no_look.status_code == 200
+        assert not any(ev == 'computer_started' for ev, _ in _parse_sse(resp_no_look.text))
+
+        # 2. Agent with look_at_window='handoff' or blocked/denied window refuses BEFORE look_at_window.
+        look_called = False
+
+        def fake_look(**kw):
+            nonlocal look_called
+            look_called = True
+            return ToolOutcome.success('Should not be called')
+
+        monkeypatch.setattr(computer_tools, 'look_at_window', fake_look)
+        driver = _StaticDriver({
+            701: WindowInfo(id=701, title='Chrome', app='chrome.exe', pid=1),
+            702: WindowInfo(id=702, title='1Password', app='1password.exe', pid=2, blocked='it is a password manager'),
+            703: WindowInfo(id=703, title='Outlook', app='outlook.exe', pid=3),
+        })
+        monkeypatch.setattr(computer_pkg, 'get_driver', lambda: driver)
+        await computer_apps.set_level('u1', 'outlook.exe', 'deny')
+
+        ho_show = _make_agent(
+            agent_id='asst-show-ho',
+            name='Assistant',
+            owner_id='u1',
+            tools=[_make_tool('Show On Screen'), _make_tool('Look At Window')],
+            tool_permissions={'Look At Window': 'handoff'},
+        )
+        await ho_show.save()
+        resp_ho = await client.post(
+            '/agents/asst-show-ho/quick-ask',
+            json={'message': '/show Button', 'target_window': {'window_id': 701, 'app': 'chrome.exe', 'title': 'Chrome'}},
+        )
+        started_ho = next(p for ev, p in _parse_sse(resp_ho.text) if ev == 'computer_started')
+        run_ho = chat_runs.get_run('u1', started_ho['session_id'])
+        assert run_ho is not None
+        await _wait_run_done(run_ho)
+        assert run_ho.status == 'error'
+        assert look_called is False
+
+        ok_show = _make_agent(
+            agent_id='asst-show-checks',
+            name='Assistant',
+            owner_id='u1',
+            tools=[_make_tool('Show On Screen'), _make_tool('Look At Window')],
+        )
+        await ok_show.save()
+
+        # 2b. win.blocked window refused before look_at_window.
+        resp_blk = await client.post(
+            '/agents/asst-show-checks/quick-ask',
+            json={'message': '/show Vault', 'target_window': {'window_id': 702, 'app': 'chrome.exe', 'title': 'Fake'}},
+        )
+        started_blk = next(p for ev, p in _parse_sse(resp_blk.text) if ev == 'computer_started')
+        run_blk = chat_runs.get_run('u1', started_blk['session_id'])
+        assert run_blk is not None
+        await _wait_run_done(run_blk)
+        assert run_blk.status == 'error'
+        assert look_called is False
+
+        # 2c. Per-app 'deny' refused before look_at_window.
+        resp_deny = await client.post(
+            '/agents/asst-show-checks/quick-ask',
+            json={'message': '/show Inbox', 'target_window': {'window_id': 703, 'app': 'chrome.exe', 'title': 'Fake'}},
+        )
+        started_deny = next(p for ev, p in _parse_sse(resp_deny.text) if ev == 'computer_started')
+        run_deny = chat_runs.get_run('u1', started_deny['session_id'])
+        assert run_deny is not None
+        await _wait_run_done(run_deny)
+        assert run_deny.status == 'error'
+        assert look_called is False
+
+    # 3. _run_direct_show rejects {{ secret:... }} before calling look_at_window or locator_llm.
+    locator_called = False
+
+    async def fail_locator(*a, **kw):
+        nonlocal locator_called
+        locator_called = True
+        return LLMResponse(chunks=['{}'])
+
+    out_secret = await qa._run_direct_show(
+        ok_show,
+        701,
+        'Highlight {{ secret:BANK.password }} field',
+        fast_llm=_FakeFastLLM(fail_locator),
+    )
+    assert out_secret.status != 'success'
+    assert out_secret.error is not None and out_secret.error.code == 'sign_in'
+    assert look_called is False
+    assert locator_called is False
+
+
+@pytest.mark.asyncio
+async def test_h3_h4_fast_triage_and_full_turn_bind_memory_guard_and_web_turn_ctx(
+    quick_ask_app, monkeypatch
+):
+    from cognitrix.memory import guard as memory_guard
+    from cognitrix.safety.approval_gate import web_turn_ctx
+
+    app, _state = quick_ask_app
+    search_tool = _make_tool('Search')
+    search_tool.category = 'web'
+    agent = _make_agent(
+        agent_id='asst-ctx',
+        name='Assistant',
+        owner_id='u1',
+        tools=[search_tool],
+    )
+    await agent.save()
+
+    observed_fast: dict[str, Any] = {}
+    round_n = 0
+
+    async def fast_call(prompt, stream=True, tools=None):
+        nonlocal round_n
+        round_n += 1
+
+        async def gen():
+            if round_n == 1:
+                yield LLMResponse(
+                    tool_calls=[{'tool_call_id': 'tc-s1', 'name': 'Search', 'arguments': {'arg': 'news'}}],
+                )
+            else:
+                observed_fast['reads_after_tool'] = memory_guard.untrusted_reads()
+                yield LLMResponse(current_chunk='Here is the news.', llm_response='Here is the news.')
+        return gen()
+
+    monkeypatch.setattr(qa, 'resolve_quick_ask_llm', lambda *a, **kw: (_FakeFastLLM(fast_call), True))
+
+    async def spy_call_tools(self, tool_calls, interface='web'):
+        memory_guard.note_tool(search_tool)
+        observed_fast['web_ctx'] = dict(web_turn_ctx.get(None) or {})
+        observed_fast['guard_active'] = memory_guard._turn.get() is not None
+        return {
+            'type': 'tool_calls_result',
+            'result': [{'tool_call_id': 'tc-s1', 'data': 'Search result', 'success': True}],
+        }
+
+    monkeypatch.setattr(Agent, 'call_tools', spy_call_tools)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        resp = await client.post('/agents/asst-ctx/quick-ask', json={'message': 'Latest news?'})
+    assert resp.status_code == 200
+    assert observed_fast['guard_active'] is True
+    assert 'Search' in observed_fast['reads_after_tool']
+    assert observed_fast['web_ctx']['user_key'] == 'u1'
+    assert observed_fast['web_ctx']['agent_name'] == 'Assistant'
+    assert observed_fast['web_ctx']['bypass'] is False
+    assert callable(observed_fast['web_ctx']['emit'])
+    assert memory_guard._turn.get() is None
+    assert web_turn_ctx.get(None) is None
+
+    # Full session turn (deep mode) also binds and resets web_turn_ctx.
+    monkeypatch.setattr(qa, 'resolve_quick_ask_llm', lambda ag, **kw: (ag.llm, False))
+    observed_full: dict[str, Any] = {}
+
+    async def fake_session_call(self, message, ag, *, output=None, **kwargs):
+        observed_full['web_ctx'] = dict(web_turn_ctx.get(None) or {})
+        if output:
+            await output({'type': 'generate', 'content': 'Deep reply'})
+
+    monkeypatch.setattr(Session, '__call__', fake_session_call)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        resp2 = await client.post('/agents/asst-ctx/quick-ask', json={'message': 'Go deep', 'mode': 'deep'})
+    assert resp2.status_code == 200
+    assert observed_full['web_ctx']['user_key'] == 'u1'
+    assert observed_full['web_ctx']['bypass'] is False
+    assert callable(observed_full['web_ctx']['emit'])
+    assert web_turn_ctx.get(None) is None
+
+
+@pytest.mark.asyncio
+async def test_h6_direct_skydive_scrubs_saved_secrets_and_placeholder_variants(
+    quick_ask_app, fast_settle, monkeypatch
+):
+    from cognitrix import credentials
+
+    app, _state = quick_ask_app
+    agent = _make_agent(
+        agent_id='asst-scrub',
+        name='Assistant',
+        owner_id='u1',
+        tools=[_make_tool('Do In Window')],
+        tool_permissions={'Do In Window': 'allow'},
+    )
+    await agent.save()
+
+    async def fake_redaction_map(owner: str):
+        return {'SuperSecretValue99': 'BANK.password'}
+
+    monkeypatch.setattr(credentials, 'redaction_map_for', fake_redaction_map)
+
+    status_labels: list[str] = []
+    monkeypatch.setattr(overlay, 'emit_status', lambda **kw: status_labels.append(str(kw.get('label', ''))), raising=False)
+    monkeypatch.setattr(overlay, 'clear_status', lambda **kw: None, raising=False)
+    monkeypatch.setattr(qa, '_run_do_in_window', lambda *a, **kw: ToolOutcome.success('Done with SuperSecretValue99'))
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        resp = await client.post(
+            '/agents/asst-scrub/quick-ask',
+            json={
+                'message': '/do Enter SuperSecretValue99 and {{ secret:BANK.password }} and {{ SECRET:API.key }}',
+                'target_window': {'window_id': 808, 'app': 'chrome.exe', 'title': 'Login'},
+            },
+        )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+    started = next(p for ev, p in events if ev == 'computer_started')
+    assert 'SuperSecretValue99' not in started['goal']
+    assert 'BANK.password' not in started['goal']
+    assert 'API.key' not in started['goal']
+
+    run = chat_runs.get_run('u1', started['session_id'])
+    assert run is not None
+    await _wait_run_done(run)
+    assert 'SuperSecretValue99' not in run.prompt
+    assert 'BANK.password' not in run.prompt
+    assert all('SuperSecretValue99' not in lbl and 'BANK.password' not in lbl for lbl in status_labels)
+    assert all('SuperSecretValue99' not in json.dumps(ev) for ev in run.events)
+
+
+@pytest.mark.asyncio
+async def test_h10_sse_disconnect_full_queue_no_deadlock_and_detached_tracking(
+    quick_ask_app, monkeypatch
+):
+    app, state = quick_ask_app
+    agent = _make_agent(agent_id='asst-h10', name='Assistant', owner_id='u1')
+    await agent.save()
+
+    # 1. Flood >512 events so the bounded queue fills, then close the SSE generator mid-stream.
+    #    Must NOT deadlock on producer finally `queue.put(None)` or on full queue emit.
+    queue_full_reached = asyncio.Event()
+    cancelled_evt = asyncio.Event()
+
+    async def flood_turn(**kwargs):
+        emit = kwargs['emit']
+        try:
+            for i in range(600):
+                if i == 513:
+                    queue_full_reached.set()
+                await emit('chunk', {'content': f'c{i}'})
+        except asyncio.CancelledError:
+            cancelled_evt.set()
+            raise
+
+    monkeypatch.setattr(quick_ask_routes, 'run_quick_ask_turn', flood_turn)
+
+    req_scope = {'type': 'http', 'method': 'POST', 'path': '/agents/asst-h10/quick-ask', 'headers': []}
+    from starlette.requests import Request as StarletteRequest
+
+    fake_req = StarletteRequest(req_scope)
+    sse_resp = await quick_ask_routes.quick_ask(
+        agent_id='asst-h10',
+        request=fake_req,
+        body=quick_ask_routes.QuickAskRequest(message='flood'),
+        ctx=state['ctx'],
+    )
+    gen = sse_resp.body_iterator
+    # Pull the first chunk so the async generator enters its try/finally block,
+    # then stop consuming while the producer fills all 512 queue slots and blocks.
+    first_chunk = await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+    assert 'c0' in json.dumps(first_chunk)
+    await asyncio.wait_for(queue_full_reached.wait(), timeout=2.0)
+    # Give producer one tick to block on the 514th item while queue is at maxsize=512.
+    await asyncio.sleep(0.02)
+    # Closing the SSE stream MUST unwind cleanly without deadlocking!
+    await asyncio.wait_for(gen.aclose(), timeout=2.0)
+    await asyncio.wait_for(cancelled_evt.wait(), timeout=2.0)
+
+    # 2. Detached task is tracked in _DETACHED_TASKS, never blocks on emit after disconnect,
+    #    and is discarded from _DETACHED_TASKS upon completion.
+    release_detached = asyncio.Event()
+    detached_started = asyncio.Event()
+
+    async def detached_turn(**kwargs):
+        kwargs['mark_detached']()
+        await kwargs['emit']('handoff', {'session_id': kwargs['session'].id, 'run_id': 'r-det'})
+        detached_started.set()
+        await release_detached.wait()
+        # Emitting after SSE close must be a non-blocking no-op even for >600 events.
+        for i in range(600):
+            await kwargs['emit']('chunk', {'content': f'post-{i}'})
+
+    monkeypatch.setattr(quick_ask_routes, 'run_quick_ask_turn', detached_turn)
+
+    sse_resp2 = await quick_ask_routes.quick_ask(
+        agent_id='asst-h10',
+        request=fake_req,
+        body=quick_ask_routes.QuickAskRequest(message='detach'),
+        ctx=state['ctx'],
+    )
+    gen2 = sse_resp2.body_iterator
+    first_item = await asyncio.wait_for(gen2.__anext__(), timeout=2.0)
+    assert 'r-det' in json.dumps(first_item)
+    await asyncio.wait_for(detached_started.wait(), timeout=2.0)
+    await asyncio.wait_for(gen2.aclose(), timeout=2.0)
+    assert len(quick_ask_routes._DETACHED_TASKS) >= 1
+
+    release_detached.set()
+    for _ in range(100):
+        if not quick_ask_routes._DETACHED_TASKS:
+            break
+        await asyncio.sleep(0.01)
+    assert len(quick_ask_routes._DETACHED_TASKS) == 0
+
+
+@pytest.mark.asyncio
+async def test_h11_mutual_exclusion_and_no_dangling_tool_calls_on_cancel(
+    quick_ask_app, monkeypatch
+):
+    app, _state = quick_ask_app
+    agent = _make_agent(
+        agent_id='asst-h11',
+        name='Assistant',
+        owner_id='u1',
+        tools=[_make_tool('Memory')],
+    )
+    await agent.save()
+
+    # Create a session owned by u1 via an initial quick-ask or direct helper.
+    from cognitrix.session_ownership import claim_new
+
+    sess = Session(id='sess-h11', agent_id='asst-h11', user_id='u1', chat=[{'role': 'User', 'type': 'text', 'content': 'init'}])
+    await sess.save()
+    await claim_new('sess-h11', 'u1', 'asst-h11')
+
+    # 1. Active non-steerable chat_runs run blocks BOTH fast and deep Quick Ask paths with run_busy.
+    busy_run = chat_runs.start_run('u1', 'asst-h11', 'sess-h11', prompt='existing')
+    assert busy_run.running is True
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        for mode in ('auto', 'deep'):
+            resp = await client.post(
+                '/agents/asst-h11/quick-ask',
+                json={'message': 'Should be busy', 'session_id': 'sess-h11', 'mode': mode},
+            )
+            assert resp.status_code == 200
+            err = next(p for ev, p in _parse_sse(resp.text) if ev == 'error')
+            assert err.get('code') == 'run_busy'
+
+    busy_run.finish({'type': 'turn_complete', 'content': '', 'session_id': 'sess-h11'})
+    reloaded = await Session.get('sess-h11')
+    assert reloaded is not None and len(reloaded.chat) == 1
+
+    # 2. Mid-tool cancellation must NOT persist a dangling assistant tool_calls entry.
+    tool_entered = asyncio.Event()
+
+    async def fast_tool_call(prompt, stream=True, tools=None):
+        async def gen():
+            yield LLMResponse(
+                tool_calls=[{'tool_call_id': 'tc-hang', 'name': 'Memory', 'arguments': {'arg': 'x'}}],
+            )
+        return gen()
+
+    async def hanging_call_tools(self, tool_calls, interface='web'):
+        tool_entered.set()
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(qa, 'resolve_quick_ask_llm', lambda *a, **kw: (_FakeFastLLM(fast_tool_call), True))
+    monkeypatch.setattr(Agent, 'call_tools', hanging_call_tools)
+
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    async def _emit(ev: str, payload: dict[str, Any]):
+        emitted.append((ev, payload))
+
+    task = asyncio.create_task(
+        qa.run_quick_ask_turn(
+            session=reloaded,
+            agent=agent,
+            message='Save something',
+            user_key='u1',
+            owner_key='u1',
+            tool_context=None,
+            emit=_emit,
+            mark_detached=lambda: None,
+        )
+    )
+    await asyncio.wait_for(tool_entered.wait(), timeout=2.0)
+
+    # Concurrent Quick Ask on same session while non-detached turn is active -> run_busy!
+    emitted2: list[tuple[str, dict[str, Any]]] = []
+    await qa.run_quick_ask_turn(
+        session=reloaded,
+        agent=agent,
+        message='Concurrent turn',
+        user_key='u1',
+        owner_key='u1',
+        tool_context=None,
+        emit=lambda ev, p: asyncio.sleep(0, result=emitted2.append((ev, p))),
+        mark_detached=lambda: None,
+    )
+    assert any(ev == 'error' and p.get('code') == 'run_busy' for ev, p in emitted2)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await reloaded.save()
+    final_sess = await Session.get('sess-h11')
+    assert final_sess is not None
+    assert not any(m.get('type') == 'tool_calls' for m in final_sess.chat)
+
+
+@pytest.mark.asyncio
+async def test_h12_list_agents_no_n_plus_one_queries(quick_ask_app, monkeypatch):
+    app, _state = quick_ask_app
+
+    main_a = _make_agent(agent_id='m-1', name='Assistant', owner_id='u1')
+    main_a.automation = {'standing': {'primary': True}}
+    await main_a.save()
+    for idx in range(5):
+        a = _make_agent(agent_id=f'spec-{idx}', name=f'Specialist {idx}', owner_id='u1')
+        await a.save()
+
+    all_calls = 0
+    orig_all = Agent.all
+
+    async def counted_all(*args, **kwargs):
+        nonlocal all_calls
+        all_calls += 1
+        return await orig_all(*args, **kwargs)
+
+    monkeypatch.setattr(Agent, 'all', counted_all)
+
+    ctx = _make_ctx('u1', 'admin')
+    light_views = await agent_routes.list_agents(ctx, light=True)
+    assert all_calls == 0, f'Expected 0 Agent.all() queries for light=True, got {all_calls}'
+    by_id_light = {v['id']: v['is_main_assistant'] for v in light_views}
+    assert by_id_light['m-1'] is True
+    assert all(by_id_light[f'spec-{i}'] is False for i in range(5))
+
+    full_views = await agent_routes.list_agents(ctx, light=False)
+    assert all_calls == 1, f'Expected 1 Agent.all() query for light=False, got {all_calls}'
+    by_id_full = {v['id']: v['is_main_assistant'] for v in full_views}
+    assert by_id_full['m-1'] is True
+    assert all(by_id_full[f'spec-{i}'] is False for i in range(5))
+
+
+@pytest.mark.asyncio
+async def test_m1_fast_triage_stream_timeout_and_direct_show_locator_timeout(
+    quick_ask_app, monkeypatch
+):
+    from cognitrix.tools import computer as computer_tools
+
+    app, _state = quick_ask_app
+    agent = _make_agent(agent_id='asst-m1', name='Assistant', owner_id='u1')
+    await agent.save()
+
+    # 1. Stream consumption hangs inside async for -> bounded by timeout.
+    async def slow_stream(prompt, stream=True, tools=None):
+        async def gen():
+            yield LLMResponse(current_chunk='Start...', llm_response='Start...')
+            await asyncio.sleep(5.0)
+            yield LLMResponse(current_chunk='Never', llm_response='Start...Never')
+        return gen()
+
+    monkeypatch.setattr(qa, 'resolve_quick_ask_llm', lambda *a, **kw: (_FakeFastLLM(slow_stream), True))
+    sess = Session(id='sess-m1', agent_id='asst-m1', user_id='u1')
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    with pytest.raises(TimeoutError):
+        await qa.run_quick_ask_turn(
+            session=sess,
+            agent=agent,
+            message='Stream slowly',
+            user_key='u1',
+            owner_key='u1',
+            tool_context=None,
+            emit=lambda ev, p: asyncio.sleep(0, result=emitted.append((ev, p))),
+            mark_detached=lambda: None,
+            timeout=0.05,
+        )
+
+    # 2. _run_direct_show locator LLM hangs -> times out and falls back to control matching.
+    monkeypatch.setattr(
+        computer_tools,
+        'look_at_window',
+        lambda **kw: ToolOutcome.success("Window 42 'App', snapshot s1.\n[0] Button 'Export' at (200,100)\n"),
+    )
+    shown: list[dict[str, Any]] = []
+
+    async def fake_show(*, parent, **kw):
+        shown.append(kw)
+        return ToolOutcome.success('Showing highlight.')
+
+    monkeypatch.setattr(qa, '_run_show_on_screen', fake_show)
+
+    async def hanging_locator(prompt, stream=False, tools=None):
+        await asyncio.sleep(5.0)
+        return LLMResponse(chunks=['{}'])
+
+    out = await qa._run_direct_show(
+        agent,
+        42,
+        'Export',
+        fast_llm=_FakeFastLLM(hanging_locator),
+        timeout=0.05,
+    )
+    assert out.status == 'success'
+    assert shown and shown[-1]['x'] == 140.0 and shown[-1]['y'] == 78.0
+
+
+@pytest.mark.asyncio
+async def test_m2_multi_round_escalate_saves_round0_and_does_not_duplicate_user_or_persist_brief(
+    quick_ask_app, monkeypatch
+):
+    from cognitrix.sessions.resume import ContinueTurn
+
+    app, _state = quick_ask_app
+    agent = _make_agent(
+        agent_id='asst-m2',
+        name='Assistant',
+        owner_id='u1',
+        tools=[_make_tool('Memory')],
+    )
+    await agent.save()
+
+    for esc_mode in ('inline', 'background'):
+        round_n = 0
+
+        async def fast_two_rounds(prompt, stream=True, tools=None):
+            nonlocal round_n
+            round_n += 1
+
+            async def gen():
+                if round_n == 1:
+                    yield LLMResponse(
+                        tool_calls=[{'tool_call_id': 'tc-r0', 'name': 'Memory', 'arguments': {'arg': 'lookup'}}],
+                    )
+                else:
+                    yield LLMResponse(
+                        tool_calls=[{
+                            'tool_call_id': 'tc-esc',
+                            'name': 'escalate_to_agent',
+                            'arguments': {
+                                'mode': esc_mode,
+                                'reason': 'Needs deeper analysis',
+                                'brief': 'INTERNAL_BRIEF_NEVER_USER',
+                            },
+                        }],
+                    )
+            return gen()
+
+        async def fake_call_tools(self, tool_calls, interface='web'):
+            return {
+                'type': 'tool_calls_result',
+                'result': [{'tool_call_id': 'tc-r0', 'data': 'Round 0 result', 'success': True}],
+            }
+
+        monkeypatch.setattr(qa, 'resolve_quick_ask_llm', lambda *a, **kw: (_FakeFastLLM(fast_two_rounds), True))
+        monkeypatch.setattr(Agent, 'call_tools', fake_call_tools)
+
+        captured_full: list[tuple[Any, str, int]] = []
+
+        async def fake_session_call(self, message, ag, *, output=None, **kwargs):
+            persisted = await Session.get(self.id)
+            captured_full.append((message, ag.system_prompt, len(persisted.chat) if persisted else 0))
+            self.update_history({'role': 'assistant', 'name': ag.name, 'type': 'text', 'content': 'Full done.'})
+            await self.save()
+            if output:
+                await output({'type': 'generate', 'content': 'Full done.'})
+
+        monkeypatch.setattr(Session, '__call__', fake_session_call)
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+            resp = await client.post(
+                '/agents/asst-m2/quick-ask',
+                json={'message': 'Original user prompt'},
+            )
+        assert resp.status_code == 200
+        events = _parse_sse(resp.text)
+        sid = next(p['session_id'] for ev, p in events if ev == 'meta')
+        if esc_mode == 'background':
+            run = chat_runs.get_run('u1', sid)
+            assert run is not None
+            await _wait_run_done(run)
+
+        assert len(captured_full) == 1
+        passed_msg, passed_sys_prompt, persisted_len_at_start = captured_full[0]
+        assert isinstance(passed_msg, ContinueTurn)
+        assert 'INTERNAL_BRIEF_NEVER_USER' in passed_sys_prompt
+        # Round-0 tool history (user + tool_calls + tool result) was saved BEFORE handoff!
+        assert persisted_len_at_start >= 3
+
+        saved = await Session.get(sid)
+        assert saved is not None
+        user_msgs = [m for m in saved.chat if str(m.get('role', '')).lower() == 'user']
+        assert len(user_msgs) == 1
+        assert user_msgs[0]['content'] == 'Original user prompt'
+        assert 'INTERNAL_BRIEF_NEVER_USER' not in json.dumps(saved.chat)
+
+
+def test_m3_quick_targets_excludes_blocked_clears_missing_fg_and_guards_multi_user(
+    quick_ask_app, monkeypatch
+):
+    import cognitrix.computer as computer_pkg
+
+    app, state = quick_ask_app
+    driver = _StaticDriver(
+        {
+            10: WindowInfo(id=10, title='Cognitrix', app='cognitrix-desktop.exe', pid=1, own=True),
+            11: WindowInfo(id=11, title='1Password', app='1password.exe', pid=2, blocked='it is a password manager'),
+            12: WindowInfo(id=12, title='Docs', app='chrome.exe', pid=3),
+        },
+        fg=11,  # Blocked window is foreground -> must be cleared to None!
+    )
+    monkeypatch.setattr(computer_pkg, 'get_driver', lambda: driver)
+    monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+
+    client = TestClient(app)
+
+    # 1. Admin receives only non-own, non-blocked windows and fg=None since fg(11) was excluded.
+    state['ctx'] = _make_ctx('u1', role='admin')
+    res = client.get('/computer/quick-targets')
+    assert res.status_code == 200
+    body = res.json()
+    assert body['windows'] == [{'window_id': 12, 'app': 'chrome.exe', 'title': 'Docs'}]
+    assert body['foreground_window_id'] is None
+
+    # 2. Foreground id not present in returned windows -> cleared to None.
+    driver.backend._fg = 9999
+    res_missing = client.get('/computer/quick-targets')
+    assert res_missing.status_code == 200
+    assert res_missing.json()['foreground_window_id'] is None
+
+    # 3. Non-admin member on multi-user server -> 403.
+    state['ctx'] = _make_ctx('u2', role='member')
+    res_member = client.get('/computer/quick-targets')
+    assert res_member.status_code == 403
+
+    # 4. Local desktop mode (COGNITRIX_DESKTOP=1) -> allowed even without admin role.
+    monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
+    res_desktop = client.get('/computer/quick-targets')
+    assert res_desktop.status_code == 200
+    assert len(res_desktop.json()['windows']) == 1
+
+
+@pytest.mark.asyncio
+async def test_m4_natural_show_coords_normalized_validation_and_safe_direct_show_coercion(
+    quick_ask_app, fast_settle, monkeypatch
+):
+    from cognitrix.tools import computer as computer_tools
+    from cognitrix.tools import misc as misc_tools
+
+    app, _state = quick_ask_app
+    agent = _make_agent(
+        agent_id='asst-m4',
+        name='Assistant',
+        owner_id='u1',
+        tools=[_make_tool('Show On Screen')],
+    )
+    await agent.save()
+    target = qa.QuickAskTargetWindow(window_id=612, app='Chrome', title='Page')
+
+    # 1. arguments_error skips Natural Skydive.
+    assert qa._extract_natural_skydive_call(
+        [{'name': 'show_on_screen', 'arguments': {'kind': 'circle', 'x': 10, 'y': 20}, 'arguments_error': 'bad json'}],
+        agent=agent,
+        target_window=target,
+        fallback_goal='Show',
+    ) is None
+
+    # 2. Invalid/unknown kwargs rejected by validate_parameters; 'parent' stripped cleanly.
+    assert qa._extract_natural_skydive_call(
+        [{'name': 'show_on_screen', 'arguments': {'kind': 'circle', 'x': 10, 'y': 20, 'bogus_kw': 1}}],
+        agent=agent,
+        target_window=target,
+        fallback_goal='Show',
+    ) is None
+
+    valid_with_parent = qa._extract_natural_skydive_call(
+        [{'name': 'show_on_screen', 'arguments': {'kind': 'circle', 'x': 500, 'y': 300, 'window_id': 612, 'parent': 'evil'}}],
+        agent=agent,
+        target_window=target,
+        fallback_goal='Show',
+    )
+    assert valid_with_parent is not None
+    assert 'parent' not in valid_with_parent['show_args']
+
+    # 3. Gemini fast_llm propagates coords_normalized=True into _direct_skydive_worker!
+    async def gemini_fast_call(prompt, stream=True, tools=None):
+        async def gen():
+            yield LLMResponse(
+                tool_calls=[{
+                    'tool_call_id': 'tc-gem-show',
+                    'name': 'Show_On_Screen',
+                    'arguments': {'kind': 'circle', 'x': 500, 'y': 500, 'label': 'Center', 'window_id': 612},
+                }],
+            )
+        return gen()
+
+    gemini_fast = _FakeFastLLM(gemini_fast_call, provider='google', model='gemini-3.5-flash-lite')
+    monkeypatch.setattr(qa, 'resolve_quick_ask_llm', lambda *a, **kw: (gemini_fast, True))
+
+    observed_norm: list[bool] = []
+
+    async def spy_show(*, parent, **kwargs):
+        observed_norm.append(misc_tools.coords_normalized.get())
+        return ToolOutcome.success('Shown.')
+
+    monkeypatch.setattr(qa, '_run_show_on_screen', spy_show)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        resp = await client.post(
+            '/agents/asst-m4/quick-ask',
+            json={'message': 'Show center', 'target_window': {'window_id': 612, 'app': 'Chrome', 'title': 'Page'}},
+        )
+    assert resp.status_code == 200
+    started = next(p for ev, p in _parse_sse(resp.text) if ev == 'computer_started')
+    run = chat_runs.get_run('u1', started['session_id'])
+    assert run is not None
+    await _wait_run_done(run)
+    assert run.status == 'complete'
+    assert observed_norm == [True]
+
+    # 4. _run_direct_show safely coerces bad numeric coords (no ValueError crash).
+    monkeypatch.setattr(
+        computer_tools,
+        'look_at_window',
+        lambda **kw: ToolOutcome.success("Window 42 'App', snapshot s1.\n[0] Button 'Save' at (150,90)\n"),
+    )
+    shown_direct: list[dict[str, Any]] = []
+    monkeypatch.setattr(qa, '_run_show_on_screen', lambda *, parent, **kw: asyncio.sleep(0, result=(shown_direct.append(kw) or ToolOutcome.success('OK'))))
+
+    async def bad_coords_locator(prompt, stream=False, tools=None):
+        return LLMResponse(chunks=['{"kind":"highlight","x":"not-a-num","y":"NaN","width":"bad","label":"Save"}'])
+
+    out = await qa._run_direct_show(agent, 42, 'Save', fast_llm=_FakeFastLLM(bad_coords_locator))
+    assert out.status == 'success'
+    assert shown_direct and shown_direct[-1]['x'] == 90.0 and shown_direct[-1]['y'] == 68.0
+
+
+@pytest.mark.asyncio
+async def test_m5_direct_skydive_stopped_vs_failed_terminal_status(
+    quick_ask_app, fast_settle, monkeypatch
+):
+    app, _state = quick_ask_app
+    agent = _make_agent(
+        agent_id='asst-m5',
+        name='Assistant',
+        owner_id='u1',
+        tools=[_make_tool('Do In Window')],
+        tool_permissions={'Do In Window': 'allow'},
+    )
+    await agent.save()
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        # vision_loop_blocked -> terminal 'error' (run.status == 'error')
+        monkeypatch.setattr(qa, '_run_do_in_window', lambda *a, **kw: asyncio.sleep(0, result=ToolOutcome.failure('vision_loop_blocked', 'Blocked by safety')))
+        resp_b = await client.post(
+            '/agents/asst-m5/quick-ask',
+            json={'message': '/do Delete all', 'target_window': {'window_id': 91, 'app': 'chrome.exe', 'title': 'App'}},
+        )
+        sid_b = next(p['session_id'] for ev, p in _parse_sse(resp_b.text) if ev == 'computer_started')
+        run_b = chat_runs.get_run('u1', sid_b)
+        assert run_b is not None
+        await _wait_run_done(run_b)
+        assert run_b.status == 'error'
+        assert run_b.events[-1]['type'] == 'error'
+
+        # vision_loop_stopped -> terminal 'turn_stopped' (run.status == 'stopped')
+        monkeypatch.setattr(qa, '_run_do_in_window', lambda *a, **kw: asyncio.sleep(0, result=ToolOutcome.failure('vision_loop_stopped', 'User clicked Stop')))
+        resp_s = await client.post(
+            '/agents/asst-m5/quick-ask',
+            json={'message': '/do Click', 'target_window': {'window_id': 92, 'app': 'chrome.exe', 'title': 'App'}},
+        )
+        sid_s = next(p['session_id'] for ev, p in _parse_sse(resp_s.text) if ev == 'computer_started')
+        run_s = chat_runs.get_run('u1', sid_s)
+        assert run_s is not None
+        await _wait_run_done(run_s)
+        assert run_s.status == 'stopped'
+        assert run_s.events[-1]['type'] == 'turn_stopped'
+
+
+@pytest.mark.asyncio
+async def test_m6_caller_limit_steering_and_request_payload_bounds(
+    quick_ask_app, fast_settle, monkeypatch
+):
+    app, _state = quick_ask_app
+    agent = _make_agent(
+        agent_id='asst-m6',
+        name='Assistant',
+        owner_id='u1',
+        tools=[_make_tool('Do In Window')],
+        tool_permissions={'Do In Window': 'allow'},
+    )
+    await agent.save()
+
+    # 1. start_background_handoff checks existing.can_steer_report(caller_limit).
+    sess = Session(id='sess-m6', agent_id='asst-m6', user_id='u1')
+    existing = chat_runs.start_run('u1', 'asst-m6', 'sess-m6', prompt='first')
+    existing.steerable = True
+    existing.caller_limit = ''  # Unrestricted run owned by person
+
+    with pytest.raises(chat_runs.RunBusy):
+        qa.start_background_handoff(
+            user_key='u1',
+            agent=agent,
+            session=sess,
+            message='Restricted follow-up',
+            tool_context=SimpleNamespace(api_key_id='k-restricted'),
+        )
+    existing.finish({'type': 'turn_complete', 'content': '', 'session_id': 'sess-m6'})
+
+    # 2. start_direct_skydive sets run.caller_limit.
+    monkeypatch.setattr(qa, '_run_do_in_window', lambda *a, **kw: asyncio.sleep(0, result=ToolOutcome.success('OK')))
+    sess2 = Session(id='sess-m6-sky', agent_id='asst-m6', user_id='u1', caller_limit='channel:slack')
+    run_sky = qa.start_direct_skydive(
+        user_key='u1',
+        agent=agent,
+        session=sess2,
+        tool_context=None,
+        window_id=77,
+        goal='Click OK',
+    )
+    assert run_sky.caller_limit == 'channel:slack'
+    await _wait_run_done(run_sky)
+
+    # 3. Pydantic bounds (window_id <= 0, oversized message/app/title) and MAX_CHAT_PAYLOAD_BYTES.
+    client = TestClient(app)
+    assert client.post(
+        '/agents/asst-m6/quick-ask',
+        json={'message': 'hi', 'target_window': {'window_id': 0, 'app': 'Chrome', 'title': 'Tab'}},
+    ).status_code == 422
+    assert client.post(
+        '/agents/asst-m6/quick-ask',
+        json={'message': 'hi', 'target_window': {'window_id': -5, 'app': 'Chrome', 'title': 'Tab'}},
+    ).status_code == 422
+    assert client.post(
+        '/agents/asst-m6/quick-ask',
+        json={'message': 'x' * (qa.MAX_QUICK_ASK_MESSAGE_CHARS + 1)},
+    ).status_code == 422
+    assert client.post(
+        '/agents/asst-m6/quick-ask',
+        json={'message': 'hi', 'target_window': {'window_id': 5, 'app': 'a' * 300, 'title': 'Tab'}},
+    ).status_code == 422
+    assert client.post(
+        '/agents/asst-m6/quick-ask',
+        json={'message': 'hi', 'target_window': {'window_id': 5, 'app': 'Chrome', 'title': 't' * 600}},
+    ).status_code == 422
+
+    # Body > MAX_CHAT_PAYLOAD_BYTES (256 KiB) -> 413 Payload Too Large.
+    oversized = json.dumps({'message': 'a' * (agent_routes.MAX_CHAT_PAYLOAD_BYTES + 1024)})
+    assert client.post(
+        '/agents/asst-m6/quick-ask',
+        content=oversized,
+        headers={'content-type': 'application/json'},
+    ).status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_m7_side_models_independent_and_none_llm_id_invokes_fast_llm(
+    settings_store, quick_ask_app, monkeypatch
+):
+    # 1. COGNITRIX_SIDE_MODELS=False does NOT disable Quick Ask fast model!
+    app_settings.set_many({
+        'COGNITRIX_SIDE_MODELS': False,
+        'COGNITRIX_QUICK_ASK_FAST_MODEL': True,
+    })
+    base_llm = _make_llm('openai', 'gpt-5.4', reasoning_effort='high')
+    agent = _make_agent(agent_id='asst-m7', name='Assistant', owner_id='u1', llm=base_llm)
+    resolved, used_fast = qa.resolve_quick_ask_llm(agent, mode='auto', is_main=True)
+    assert used_fast is True
+    assert resolved is not base_llm
+    assert resolved.model == provider_side.SMALL_MODELS['openai']
+    assert resolved.reasoning_effort == 'low'
+    assert resolved.text_verbosity == 'low'
+
+    # 2. When agent.llm.id is None, run_quick_ask_turn invokes fast_llm directly (NOT agent.llm).
+    agent.llm.id = None
+    fast_called = False
+
+    async def fast_handler(prompt, stream=True, tools=None):
+        nonlocal fast_called
+        fast_called = True
+
+        async def gen():
+            yield LLMResponse(current_chunk='Fast reply!', llm_response='Fast reply!')
+        return gen()
+
+    async def slow_handler(*a, **kw):
+        raise AssertionError('agent.llm must NOT be called when fast_llm is resolved and agent.llm.id is None')
+
+    monkeypatch.setattr(LLM, '__call__', slow_handler)
+    monkeypatch.setattr(qa, 'resolve_quick_ask_llm', lambda *a, **kw: (_FakeFastLLM(fast_handler), True))
+
+    sess = Session(id='sess-m7', agent_id='asst-m7', user_id='u1')
+    emitted: list[tuple[str, dict[str, Any]]] = []
+    outcome = await qa.run_quick_ask_turn(
+        session=sess,
+        agent=agent,
+        message='Quick question',
+        user_key='u1',
+        owner_key='u1',
+        tool_context=None,
+        emit=lambda ev, p: asyncio.sleep(0, result=emitted.append((ev, p))),
+        mark_detached=lambda: None,
+    )
+    assert fast_called is True
+    assert outcome.path == 'fast'
+    assert ''.join(p['content'] for ev, p in emitted if ev == 'chunk') == 'Fast reply!'
+
+
+@pytest.mark.asyncio
+async def test_l2_max_fast_tool_rounds_exhaustion_and_unmocked_tool_denial(
+    quick_ask_app, monkeypatch
+):
+    app, _state = quick_ask_app
+    # Agent owns Bash and Memory; Bash is NOT in Quick Ask allowlist.
+    agent = _make_agent(
+        agent_id='asst-l2',
+        name='Assistant',
+        owner_id='u1',
+        tools=[_make_tool('Memory'), _make_tool('Bash')],
+    )
+    await agent.save()
+
+    # 1. Unmocked agent_copy.call_tools denies hallucinated Bash call.
+    seen_tool_results: list[str] = []
+    round_n = 0
+
+    async def hallucinate_bash(prompt, stream=True, tools=None):
+        nonlocal round_n
+        round_n += 1
+        if round_n == 2:
+            for msg in prompt:
+                if msg.get('role') == 'tool':
+                    seen_tool_results.append(str(msg.get('content', '')))
+
+        async def gen():
+            if round_n == 1:
+                yield LLMResponse(
+                    tool_calls=[{'tool_call_id': 'tc-bash', 'name': 'Bash', 'arguments': {'command': 'whoami'}}],
+                )
+            else:
+                yield LLMResponse(current_chunk='Denied.', llm_response='Denied.')
+        return gen()
+
+    monkeypatch.setattr(qa, 'resolve_quick_ask_llm', lambda *a, **kw: (_FakeFastLLM(hallucinate_bash), True))
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        resp_bash = await client.post('/agents/asst-l2/quick-ask', json={'message': 'Run whoami'})
+    assert resp_bash.status_code == 200
+    assert any('not assigned' in r.lower() for r in seen_tool_results)
+
+    # 2. Exhausting MAX_FAST_TOOL_ROUNDS without plain text emits clear fallback error.
+    async def infinite_tools(prompt, stream=True, tools=None):
+        async def gen():
+            yield LLMResponse(
+                tool_calls=[{'tool_call_id': 'tc-loop', 'name': 'Bash', 'arguments': {'command': 'echo hi'}}],
+            )
+        return gen()
+
+    monkeypatch.setattr(qa, 'resolve_quick_ask_llm', lambda *a, **kw: (_FakeFastLLM(infinite_tools), True))
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        resp_loop = await client.post('/agents/asst-l2/quick-ask', json={'message': 'Loop forever'})
+    assert resp_loop.status_code == 200
+    events_loop = _parse_sse(resp_loop.text)
+    err_loop = next(p for ev, p in events_loop if ev == 'error')
+    assert err_loop.get('code') == 'max_tool_rounds'

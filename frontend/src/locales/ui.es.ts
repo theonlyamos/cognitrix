@@ -4254,6 +4254,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.quickAsk.requestFailedStatus": "Error en la solicitud ({status})",
   "ui.quickAsk.sayWhatToDoInApp": "Di qué hacer en {app}…",
   "ui.quickAsk.setUpVoice": "Configura la voz para hablar",
+  "ui.quickAsk.shiftEnterKey": "Mayús+Intro",
   "ui.quickAsk.showingInApp": "Mostrando en {app}",
   "ui.quickAsk.showingOnScreen": "Mostrando en pantalla",
   "ui.quickAsk.somethingWentWrong": "Algo salió mal.",

@@ -114,7 +114,7 @@ _TEXT_ROLES = frozenset({
     'entry', 'text', 'password text', 'password', 'passwordbox', 'password_text',
     'textbox', 'edit', 'combo box', 'spin button',
 })
-_SECRET_PLACEHOLDER_RE = re.compile(r'\{\{secret:[^}]+\}\}')
+_SECRET_PLACEHOLDER_RE = re.compile(r'\{\{\s*secret:[^}]*\}\}', re.IGNORECASE)
 _CREDENTIAL_FIELD_RE = re.compile(
     r'\b(password|passphrase|passcode|pin\s*code|secret\s*key|private\s*key|'
     r'api\s*key|api\s*token|access\s*token|auth\s*token|bearer\s*token|'
@@ -162,7 +162,7 @@ def fast_hands_enabled() -> bool:
 
 
 def _has_secret_placeholder(text: Any) -> bool:
-    if not isinstance(text, str) or '{{secret:' not in text:
+    if not isinstance(text, str):
         return False
     return bool(_SECRET_PLACEHOLDER_RE.search(text))
 
@@ -1346,7 +1346,46 @@ def _default_step_label(action: VisionAction, target_el: Any) -> str:
 
 
 _OVERLAY_LABEL_MAX_LEN = 80
-_ESCALATING_STATUS_LABEL = 'Escalating to full agent…'
+
+_OVERLAY_OVERLAP_STOPWORDS = frozenset({
+    'the', 'and', 'for', 'with', 'into', 'from', 'that', 'this', 'now',
+    'text', 'type', 'typing', 'enter', 'entering', 'fill', 'filling',
+    'setting', 'set', 'value', 'input', 'field', 'box', 'step', 'steps',
+    'batch', 'running', 'run', 'click', 'clicking', 'press', 'pressing',
+    'search', 'query',
+})
+
+
+def _leaks_typed_text(text: str, typed_values: Sequence[str]) -> bool:
+    """True when ``text`` contains any typed value, typed token, or significant partial overlap."""
+    if not text or not typed_values:
+        return False
+    low_text = text.lower()
+    text_tokens = [
+        tok for tok in re.findall(r'[a-z0-9]+', low_text)
+        if len(tok) >= 4 and tok not in _OVERLAY_OVERLAP_STOPWORDS
+    ]
+    for raw_typed in typed_values:
+        t = str(raw_typed or '').strip().lower()
+        if not t:
+            continue
+        if len(t) >= 3:
+            if t in low_text:
+                return True
+        elif re.search(rf'(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])', low_text):
+            return True
+        for tok in re.findall(r'[a-z0-9]+', t):
+            if len(tok) < 3 or tok in _OVERLAY_OVERLAP_STOPWORDS:
+                continue
+            if len(tok) >= 4:
+                if tok in low_text:
+                    return True
+            elif re.search(rf'(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])', low_text):
+                return True
+        for ltok in text_tokens:
+            if ltok in t:
+                return True
+    return False
 
 
 def _truncate_overlay_label(text: str, max_len: int = _OVERLAY_LABEL_MAX_LEN) -> str:
@@ -1408,6 +1447,15 @@ def _safe_overlay_step_label(
         or bool(target_name and _CREDENTIAL_FIELD_RE.search(target_name))
     )
 
+    def _static_label() -> str:
+        if action.action == 'set_text':
+            return 'Setting text'
+        if action.action == 'type':
+            return 'Typing text'
+        if action.action == 'batch':
+            return f'Running {len(action.steps)}-step batch'
+        return action.action
+
     def _generic_label() -> str:
         if action.action == 'set_text':
             if target_name and not target_is_sensitive:
@@ -1421,11 +1469,7 @@ def _safe_overlay_step_label(
 
     raw_label = action.label.strip() if action.label else ''
     if raw_label:
-        low_label = raw_label.lower()
-        leaks_typed = any(
-            t.strip() and t.strip().lower() in low_label
-            for t in typed_values
-        )
+        leaks_typed = _leaks_typed_text(raw_label, typed_values)
         leaks_secret_pattern = (
             _has_secret_placeholder(raw_label)
             or bool(_RAW_SECRET_VALUE_RE.search(raw_label))
@@ -1440,11 +1484,8 @@ def _safe_overlay_step_label(
         candidate = _generic_label()
 
     cleaned = _scrub_overlay_text(candidate, secrets)
-    for typed in sorted(set(typed_values), key=len, reverse=True):
-        t = typed.strip()
-        if len(t) >= 3 and t.lower() in cleaned.lower():
-            cleaned = _scrub_overlay_text(_generic_label(), secrets)
-            break
+    if _leaks_typed_text(cleaned, typed_values):
+        cleaned = _scrub_overlay_text(_static_label(), secrets)
     return _truncate_overlay_label(cleaned)
 
 
@@ -1554,6 +1595,8 @@ async def _run_custom_safety(
     window_id: int,
     takeover_check: Callable[[], Any],
     poll_s: float,
+    countdown_label: str = '',
+    known_secrets: Iterable[str] | None = None,
 ) -> tuple[str, str]:
     """Invoke a caller-supplied ``safety_check`` flexibly and normalize its verdict."""
     step_spec = StepSpec(
@@ -1632,8 +1675,9 @@ async def _run_custom_safety(
         raw,
         takeover_check=takeover_check,
         window_id=window_id,
-        label=target_label,
+        label=countdown_label or _scrub_overlay_text(target_label, known_secrets),
         poll_s=poll_s,
+        known_secrets=known_secrets,
     )
 
 
@@ -1644,6 +1688,7 @@ async def _normalize_safety_verdict(
     window_id: int,
     label: str,
     poll_s: float,
+    known_secrets: Iterable[str] | None = None,
 ) -> tuple[str, str]:
     if raw is None or raw is True:
         return 'allow', ''
@@ -1652,11 +1697,12 @@ async def _normalize_safety_verdict(
     if isinstance(raw, safety.GateResult):
         return _interpret_gate_result(raw)
     if isinstance(raw, safety.SafetyDecision):
+        safe_cd_label = _scrub_overlay_text(label or raw.reason, known_secrets)
         gate = await safety.gate_action(
             raw,
             escalate_check=None,
             takeover_check=takeover_check,
-            label=label or raw.reason,
+            label=safe_cd_label,
             window_id=window_id,
             poll_s=poll_s,
         )
@@ -1681,7 +1727,12 @@ async def _normalize_safety_verdict(
         if isinstance(first, bool):
             return ('allow', '') if first else ('block', reason or 'Blocked by safety check.')
         kind, default_reason = await _normalize_safety_verdict(
-            first, takeover_check=takeover_check, window_id=window_id, label=label, poll_s=poll_s
+            first,
+            takeover_check=takeover_check,
+            window_id=window_id,
+            label=label,
+            poll_s=poll_s,
+            known_secrets=known_secrets,
         )
         return kind, reason or default_reason
     if isinstance(raw, dict):
@@ -1700,9 +1751,10 @@ async def _normalize_safety_verdict(
         if verdict == 'countdown':
             cd_s = float(raw.get('countdown_s', safety.DEFAULT_COUNTDOWN_S))
             dec = safety.SafetyDecision('countdown', 'custom', reason or label, cd_s)
+            safe_cd_label = _scrub_overlay_text(label or dec.reason, known_secrets)
             gate = await safety.gate_action(
                 dec, escalate_check=None, takeover_check=takeover_check,
-                label=label or dec.reason, window_id=window_id, poll_s=poll_s,
+                label=safe_cd_label, window_id=window_id, poll_s=poll_s,
             )
             return _interpret_gate_result(gate)
         if raw.get('blocked') is True:
@@ -1741,6 +1793,7 @@ async def _evaluate_action_safety(
     raw_focused: Any = None,
     approved_countdowns: set[tuple[int, str, str]] | None = None,
     batch_step_index: int | None = None,
+    known_secrets: Iterable[str] | None = None,
 ) -> tuple[str, str]:
     """Run safety evaluation & gate on a single ``VisionAction`` (or every step of a batch)."""
     if action.action == 'batch':
@@ -1761,6 +1814,7 @@ async def _evaluate_action_safety(
                 raw_focused=raw_focused,
                 approved_countdowns=approved_countdowns,
                 batch_step_index=sub_idx,
+                known_secrets=known_secrets,
             )
             if kind != 'allow':
                 return kind, reason
@@ -1791,6 +1845,10 @@ async def _evaluate_action_safety(
         url=page_url,
     )
     takeover_check = _build_takeover_check(driver, stop_check)
+    countdown_label = (
+        _safe_overlay_step_label(action, target_el, known_secrets)
+        or _scrub_overlay_text(decision.reason, known_secrets)
+    )
 
     if safety_check is not None:
         custom_kind, custom_reason = await _run_custom_safety(
@@ -1806,6 +1864,8 @@ async def _evaluate_action_safety(
             window_id=window_id,
             takeover_check=takeover_check,
             poll_s=poll_s,
+            countdown_label=countdown_label,
+            known_secrets=known_secrets,
         )
         if custom_kind != 'allow' or decision.verdict == 'allow' or _callable_accepts_decision(safety_check):
             return custom_kind, custom_reason
@@ -1821,7 +1881,7 @@ async def _evaluate_action_safety(
         decision,
         escalate_check=None,  # Fail-closed: never auto-approve passwords/payments/permanent deletes.
         takeover_check=takeover_check,
-        label=_default_step_label(action, target_el),
+        label=countdown_label,
         window_id=window_id,
         x=sx,
         y=sy,
@@ -2136,8 +2196,6 @@ class FastHandsRunner:
         no_progress_streak = 0
         error_streak = 0
         last_error_sig: tuple[str, str] | None = None
-        current_step = 0
-        escalating_status_emitted = False
 
         def _emit_overlay_status(label: str, *, step: int | None = None) -> None:
             if not should_emit_overlay:
@@ -2181,19 +2239,27 @@ class FastHandsRunner:
             blocked_reason: str | None = None,
             stopped_reason: str | None = None,
         ) -> VisionLoopResult:
-            nonlocal escalating_status_emitted
-            if status == 'escalated' and not escalating_status_emitted:
-                escalating_status_emitted = True
-                _emit_overlay_status(_ESCALATING_STATUS_LABEL, step=current_step)
             return VisionLoopResult(
                 status=status,
-                summary=summary,
+                summary=_scrub_secrets_text(summary, known_secrets) if summary else '',
                 steps=steps_log,
                 steps_taken=len(steps_log),
                 max_steps=clamped_max,
-                escalation_reason=escalation_reason,
-                blocked_reason=blocked_reason,
-                stopped_reason=stopped_reason,
+                escalation_reason=(
+                    _scrub_secrets_text(escalation_reason, known_secrets)
+                    if escalation_reason is not None
+                    else None
+                ),
+                blocked_reason=(
+                    _scrub_secrets_text(blocked_reason, known_secrets)
+                    if blocked_reason is not None
+                    else None
+                ),
+                stopped_reason=(
+                    _scrub_secrets_text(stopped_reason, known_secrets)
+                    if stopped_reason is not None
+                    else None
+                ),
                 diff_text=_final_diff(),
                 final_image_b64=latest_image_b64,
                 final_image_mime=latest_image_mime,
@@ -2263,7 +2329,6 @@ class FastHandsRunner:
         try:
             _emit_overlay_status(_safe_overlay_start_label(clean_goal, known_secrets), step=0)
             for step_idx in range(clamped_max):
-                current_step = step_idx + 1
                 step_started = time.monotonic()
 
                 rem_budget = _remaining_budget_s()
@@ -2299,10 +2364,11 @@ class FastHandsRunner:
                         mask_controls, driver, wid, raw_elements
                     )
                 except Exception as exc:
-                    logger.warning('Fast hands mask_controls failed (fail-closed): %s', exc)
+                    safe_exc = _scrub_secrets_text(str(exc), known_secrets)
+                    logger.warning('Fast hands mask_controls failed (fail-closed): %s', safe_exc)
                     return _make_result(
                         'escalated',
-                        escalation_reason=f'Failed to mask sensitive controls (fail-closed): {exc}',
+                        escalation_reason=f'Failed to mask sensitive controls (fail-closed): {safe_exc}',
                     )
 
                 _harvest_hidden_secrets(raw_elements, hidden_indices, known_secrets)
@@ -2332,10 +2398,11 @@ class FastHandsRunner:
                         mask_image, raw_image, snap, raw_elements, hidden_indices
                     )
                 except Exception as exc:
-                    logger.warning('Fast hands mask_image failed (fail-closed): %s', exc)
+                    safe_exc = _scrub_secrets_text(str(exc), known_secrets)
+                    logger.warning('Fast hands mask_image failed (fail-closed): %s', safe_exc)
                     return _make_result(
                         'escalated',
-                        escalation_reason=f'Failed to mask screenshot (fail-closed): {exc}',
+                        escalation_reason=f'Failed to mask screenshot (fail-closed): {safe_exc}',
                     )
 
                 latest_masked_elements = list(masked_elements)
@@ -2411,12 +2478,18 @@ class FastHandsRunner:
 
                 # 4. Handle terminal model decisions.
                 if decision_action.action == 'done':
-                    summary = decision_action.summary or f'Completed goal: {clean_goal}'
+                    summary = _scrub_secrets_text(
+                        decision_action.summary or f'Completed goal: {clean_goal}',
+                        known_secrets,
+                    )
                     await self._emit_progress(on_progress, f'Done: {summary}')
                     return _make_result('done', summary=summary)
 
                 if decision_action.action == 'escalate':
-                    reason = decision_action.reason or 'Fast hands model requested escalation.'
+                    reason = _scrub_secrets_text(
+                        decision_action.reason or 'Fast hands model requested escalation.',
+                        known_secrets,
+                    )
                     await self._emit_progress(on_progress, f'Escalating: {reason}')
                     return _make_result('escalated', escalation_reason=reason)
 
@@ -2486,46 +2559,48 @@ class FastHandsRunner:
                     poll_s=self.config.countdown_poll_s,
                     raw_focused=raw_focused,
                     approved_countdowns=approved_countdowns,
+                    known_secrets=known_secrets,
                 )
+                safe_safety_reason = _scrub_secrets_text(safety_reason, known_secrets)
                 if safety_kind == 'block':
                     steps_log.append(VisionLoopStep(
                         step_index=step_idx,
                         action=decision_action.action,
                         status='blocked',
-                        message=safety_reason,
+                        message=safe_safety_reason,
                         label=_scrub_secrets_text(decision_action.label, known_secrets),
                         ok=False,
                         safety_verdict='block',
                         elapsed_ms=round((time.monotonic() - step_started) * 1000.0, 1),
                         used_stream_packet=used_stream,
                     ))
-                    return _make_result('blocked', blocked_reason=safety_reason)
+                    return _make_result('blocked', blocked_reason=safe_safety_reason)
                 if safety_kind == 'escalate':
                     steps_log.append(VisionLoopStep(
                         step_index=step_idx,
                         action=decision_action.action,
                         status='escalated',
-                        message=safety_reason,
+                        message=safe_safety_reason,
                         label=_scrub_secrets_text(decision_action.label, known_secrets),
                         ok=False,
                         safety_verdict='escalate',
                         elapsed_ms=round((time.monotonic() - step_started) * 1000.0, 1),
                         used_stream_packet=used_stream,
                     ))
-                    return _make_result('escalated', escalation_reason=safety_reason)
+                    return _make_result('escalated', escalation_reason=safe_safety_reason)
                 if safety_kind == 'stop':
                     steps_log.append(VisionLoopStep(
                         step_index=step_idx,
                         action=decision_action.action,
                         status='stopped',
-                        message=safety_reason,
+                        message=safe_safety_reason,
                         label=_scrub_secrets_text(decision_action.label, known_secrets),
                         ok=False,
                         safety_verdict='stopped',
                         elapsed_ms=round((time.monotonic() - step_started) * 1000.0, 1),
                         used_stream_packet=used_stream,
                     ))
-                    return _make_result('stopped', stopped_reason=safety_reason)
+                    return _make_result('stopped', stopped_reason=safe_safety_reason)
 
                 # 6. Execute action & emit progress narration.
                 _, target_el = _resolve_target_element(
@@ -2561,7 +2636,7 @@ class FastHandsRunner:
                     last_plan = None
                     batch_escalated: list[str] = []
                     batch_stopped: list[str] = []
-                    batch_countdown: list[tuple[int, StepSpec, safety.SafetyDecision, Any, str]] = []
+                    batch_countdown: list[tuple[int, StepSpec, safety.SafetyDecision, Any, str, str]] = []
 
                     def _sync_batch_stop() -> str | None:
                         if stop_check is not None:
@@ -2650,6 +2725,11 @@ class FastHandsRunner:
                             url=page_url,
                         )
 
+                        sub_countdown_label = (
+                            _safe_overlay_step_label(sub_action, el_now, known_secrets)
+                            or _scrub_overlay_text(dec.reason, known_secrets)
+                        )
+
                         if safety_check is not None:
                             target_role = str(getattr(el_now, 'role', '') or step_spec.role or '').strip()
                             custom_kind, custom_reason = asyncio.run_coroutine_threadsafe(
@@ -2666,6 +2746,8 @@ class FastHandsRunner:
                                     window_id=wid,
                                     takeover_check=_build_takeover_check(driver, stop_check),
                                     poll_s=self.config.countdown_poll_s,
+                                    countdown_label=sub_countdown_label,
+                                    known_secrets=known_secrets,
                                 ),
                                 running_loop,
                             ).result()
@@ -2688,7 +2770,7 @@ class FastHandsRunner:
                         if dec.verdict == 'countdown':
                             if (abs_idx, dec.matched_rule, lbl) in approved_countdowns:
                                 return None
-                            batch_countdown.append((abs_idx, step_spec, dec, el_now, lbl))
+                            batch_countdown.append((abs_idx, step_spec, dec, el_now, lbl, sub_countdown_label))
                             return dec.reason or 'Safety countdown required before executing step.'
                         return None
 
@@ -2711,24 +2793,29 @@ class FastHandsRunner:
                         total_batch_completed += plan.steps_completed
 
                         if batch_countdown:
-                            cd_abs_idx, cd_step_spec, cd_dec, cd_el, cd_lbl = batch_countdown[0]
+                            cd_abs_idx, cd_step_spec, cd_dec, cd_el, cd_lbl, cd_safe_lbl = batch_countdown[0]
                             sx = sy = None
                             if cd_el is not None:
                                 rect = getattr(cd_el, 'rect', None)
                                 if rect and len(rect) == 4 and rect[2] > rect[0] and rect[3] > rect[1]:
                                     sx = (int(rect[0]) + int(rect[2])) // 2
                                     sy = (int(rect[1]) + int(rect[3])) // 2
+                            gate_label = cd_safe_lbl or _scrub_overlay_text(
+                                cd_lbl or cd_step_spec.label or cd_dec.reason,
+                                known_secrets,
+                            )
                             gate = await safety.gate_action(
                                 cd_dec,
                                 escalate_check=None,
                                 takeover_check=_build_takeover_check(driver, stop_check),
-                                label=cd_lbl or cd_step_spec.label or cd_dec.reason,
+                                label=gate_label,
                                 window_id=wid,
                                 x=sx,
                                 y=sy,
                                 poll_s=self.config.countdown_poll_s,
                             )
                             cd_kind, cd_reason = _interpret_gate_result(gate)
+                            safe_cd_reason = _scrub_secrets_text(cd_reason, known_secrets)
                             if cd_kind == 'allow':
                                 stop_after_cd = await _check_stopped(driver, stop_check)
                                 if stop_after_cd:
@@ -2752,7 +2839,7 @@ class FastHandsRunner:
                                 step_index=step_idx,
                                 action='batch',
                                 status='stopped' if cd_kind == 'stop' else ('escalated' if cd_kind == 'escalate' else 'blocked'),
-                                message=cd_reason,
+                                message=safe_cd_reason,
                                 label=step_label,
                                 ok=False,
                                 safety_verdict='stopped' if cd_kind == 'stop' else cd_kind,
@@ -2761,13 +2848,13 @@ class FastHandsRunner:
                                 batch_steps_completed=total_batch_completed,
                             ))
                             if cd_kind == 'stop':
-                                return _make_result('stopped', stopped_reason=cd_reason)
+                                return _make_result('stopped', stopped_reason=safe_cd_reason)
                             if cd_kind == 'escalate':
-                                return _make_result('escalated', escalation_reason=cd_reason)
-                            return _make_result('blocked', blocked_reason=cd_reason)
+                                return _make_result('escalated', escalation_reason=safe_cd_reason)
+                            return _make_result('blocked', blocked_reason=safe_cd_reason)
 
                         if batch_stopped:
-                            stop_msg = batch_stopped[0]
+                            stop_msg = _scrub_secrets_text(batch_stopped[0], known_secrets)
                             steps_log.append(VisionLoopStep(
                                 step_index=step_idx,
                                 action='batch',
@@ -2936,20 +3023,21 @@ class FastHandsRunner:
                         if not exec_ok:
                             post_error_msg = exec_message or exec_status
                     except HumanControl as exc:
+                        msg = _scrub_secrets_text(str(exc), known_secrets)
                         steps_log.append(VisionLoopStep(
                             step_index=step_idx,
                             action=decision_action.action,
                             status='stopped',
-                            message=str(exc),
+                            message=msg,
                             label=step_label,
                             ok=False,
                             safety_verdict='stopped',
                             elapsed_ms=round((time.monotonic() - step_started) * 1000.0, 1),
                             used_stream_packet=used_stream,
                         ))
-                        return _make_result('stopped', stopped_reason=str(exc))
+                        return _make_result('stopped', stopped_reason=msg)
                     except Blocked as exc:
-                        msg = str(exc)
+                        msg = _scrub_secrets_text(str(exc), known_secrets)
                         is_stop = 'pressed stop' in msg.lower()
                         steps_log.append(VisionLoopStep(
                             step_index=step_idx,
@@ -2967,14 +3055,14 @@ class FastHandsRunner:
                         return _make_result('blocked', blocked_reason=msg)
                     except Stale as exc:
                         exec_status = FAILED
-                        exec_message = str(exc)
+                        exec_message = _scrub_secrets_text(str(exc), known_secrets)
                         exec_ok = False
                         post_error_msg = exec_message
                         cached_raw_elements = None
                         cached_snap = None
                     except DriverError as exc:
                         exec_status = FAILED
-                        exec_message = str(exc)
+                        exec_message = _scrub_secrets_text(str(exc), known_secrets)
                         exec_ok = False
                         post_error_msg = exec_message
 
@@ -3062,11 +3150,12 @@ class FastHandsRunner:
                         latest_image_b64 = b64_after
                         latest_image_mime = mime_after
                 except Exception as exc:
-                    logger.warning('Post-action masking failed (fail-closed): %s', exc)
+                    safe_exc = _scrub_secrets_text(str(exc), known_secrets)
+                    logger.warning('Post-action masking failed (fail-closed): %s', safe_exc)
                     latest_image_b64 = None
                     return _make_result(
                         'escalated',
-                        escalation_reason=f'Failed to mask post-action state (fail-closed): {exc}',
+                        escalation_reason=f'Failed to mask post-action state (fail-closed): {safe_exc}',
                     )
 
                 safe_exec_message = _scrub_secrets_text(exec_message, known_secrets)
@@ -3121,10 +3210,11 @@ class FastHandsRunner:
                 escalation_reason=f'Reached max_steps limit ({clamped_max}) before completing goal.',
             )
         except Exception as exc:
-            logger.warning('FastHandsRunner unexpected error: %s', exc, exc_info=True)
+            safe_exc = _scrub_secrets_text(str(exc), known_secrets)
+            logger.warning('FastHandsRunner unexpected error: %s', safe_exc)
             return _make_result(
                 'escalated',
-                escalation_reason=f'Fast hands error ({type(exc).__name__}): {exc}',
+                escalation_reason=f'Fast hands error ({type(exc).__name__}): {safe_exc}',
             )
         finally:
             _clear_overlay_status()

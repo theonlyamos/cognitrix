@@ -330,11 +330,12 @@ fn dock_quick(window: &WebviewWindow, height: Option<f64>, monitor: Option<tauri
 /// The page reports how tall its pill and cards are; the window follows,
 /// keeping its bottom edge where it is.
 #[tauri::command]
-fn fit_quick_ask(app: AppHandle, height: f64) {
-    if let Some(quick) = app.get_webview_window(QUICK) {
-        let monitor = quick.current_monitor().ok().flatten();
-        dock_quick(&quick, Some(height), monitor);
+fn fit_quick_ask(window: WebviewWindow, height: f64) {
+    if window.label() != QUICK {
+        return;
     }
+    let monitor = window.current_monitor().ok().flatten();
+    dock_quick(&window, Some(height), monitor);
 }
 
 /// Called by the engine module once the engine answers on its port.
@@ -453,12 +454,63 @@ struct QuickAskOpenPayload {
 struct QuickAskState {
     computer_mode: bool,
     target: Option<foreground::ForegroundWindow>,
+    pending_open: Option<QuickAskOpenPayload>,
+    hiding: bool,
+    hide_seq: u64,
 }
 
 static QUICK_ASK_STATE: std::sync::Mutex<QuickAskState> = std::sync::Mutex::new(QuickAskState {
     computer_mode: false,
     target: None,
+    pending_open: None,
+    hiding: false,
+    hide_seq: 0,
 });
+
+struct QuickAskHideGuard {
+    seq: u64,
+}
+
+impl QuickAskHideGuard {
+    fn is_current(&self) -> bool {
+        let state = QUICK_ASK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        state.hiding && state.hide_seq == self.seq
+    }
+}
+
+impl Drop for QuickAskHideGuard {
+    fn drop(&mut self) {
+        let mut state = QUICK_ASK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if state.hide_seq == self.seq {
+            state.hiding = false;
+        }
+    }
+}
+
+fn clear_quick_ask_state_locked(state: &mut QuickAskState) {
+    state.computer_mode = false;
+    state.target = None;
+    state.pending_open = None;
+}
+
+fn begin_quick_ask_hide() -> QuickAskHideGuard {
+    let mut state = QUICK_ASK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    clear_quick_ask_state_locked(&mut state);
+    state.hiding = true;
+    state.hide_seq = state.hide_seq.wrapping_add(1);
+    QuickAskHideGuard { seq: state.hide_seq }
+}
+
+fn set_quick_ask_mode_in_state(state: &mut QuickAskState, computer_mode: bool) {
+    state.computer_mode = computer_mode;
+    if let Some(pending) = state.pending_open.as_mut() {
+        pending.mode = if computer_mode {
+            QUICK_ASK_MODE_COMPUTER
+        } else {
+            QUICK_ASK_MODE_DEFAULT
+        };
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum QuickAskAction {
@@ -475,32 +527,42 @@ fn next_quick_ask_action(
     if visible {
         if computer_mode && !state.computer_mode {
             state.computer_mode = true;
-            return QuickAskAction::Open(QuickAskOpenPayload {
+            let payload = QuickAskOpenPayload {
                 mode: QUICK_ASK_MODE_COMPUTER,
                 target: state.target.clone(),
-            });
+            };
+            state.pending_open = Some(payload.clone());
+            state.hiding = false;
+            state.hide_seq = state.hide_seq.wrapping_add(1);
+            return QuickAskAction::Open(payload);
         }
-        state.computer_mode = false;
-        state.target = None;
+        clear_quick_ask_state_locked(state);
         return QuickAskAction::Hide;
     }
     let target = capture();
     state.computer_mode = computer_mode;
     state.target = target.clone();
-    QuickAskAction::Open(QuickAskOpenPayload {
+    let payload = QuickAskOpenPayload {
         mode: if computer_mode {
             QUICK_ASK_MODE_COMPUTER
         } else {
             QUICK_ASK_MODE_DEFAULT
         },
         target,
-    })
+    };
+    state.pending_open = Some(payload.clone());
+    state.hiding = false;
+    state.hide_seq = state.hide_seq.wrapping_add(1);
+    QuickAskAction::Open(payload)
 }
 
-fn clear_quick_ask_state() {
-    let mut state = QUICK_ASK_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    state.computer_mode = false;
-    state.target = None;
+fn hide_quick_window(quick: &WebviewWindow) {
+    let _guard = begin_quick_ask_hide();
+    let was_visible = quick.is_visible().unwrap_or(true);
+    let _ = quick.hide();
+    if was_visible {
+        let _ = quick.emit("quick-ask-hide", ());
+    }
 }
 
 pub(crate) fn toggle_quick_ask(app: &AppHandle) {
@@ -513,7 +575,12 @@ pub(crate) fn toggle_quick_ask_mode(app: &AppHandle, computer_mode: bool) {
         show_main(app, None);
         return;
     };
-    let visible = quick.is_visible().unwrap_or(false);
+    let window_visible = quick.is_visible().unwrap_or(false);
+    let is_hiding = QUICK_ASK_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .hiding;
+    let visible = window_visible && !is_hiding;
     // CRITICAL: capture the foreground window BEFORE quick.show()/set_focus() steals OS focus.
     let captured = if !visible {
         foreground::capture_foreground_window()
@@ -526,11 +593,10 @@ pub(crate) fn toggle_quick_ask_mode(app: &AppHandle, computer_mode: bool) {
     };
     match action {
         QuickAskAction::Hide => {
-            let _ = quick.hide();
-            let _ = quick.emit("quick-ask-hide", ());
+            hide_quick_window(&quick);
         }
         QuickAskAction::Open(payload) => {
-            if !visible {
+            if !quick.is_visible().unwrap_or(false) {
                 // It may have been sent to the sign-in page (or on to /home after
                 // signing in there); always open on quick ask.
                 if let Ok(mut url) = quick.url() {
@@ -834,26 +900,72 @@ async fn overlay_cancel_countdown(app: AppHandle, countdown_id: Option<String>) 
         .map_err(|e| e.to_string())?
 }
 
+/// The Quick Ask page asks once it mounts for an open payload (`mode`, `target`)
+/// that may have been emitted while `quick.navigate(url)` was reloading `/quick`.
 #[tauri::command]
-fn hide_quick_ask(app: AppHandle) {
-    clear_quick_ask_state();
-    if let Some(quick) = app.get_webview_window(QUICK) {
-        let _ = quick.hide();
-        let _ = quick.emit("quick-ask-hide", ());
+fn take_quick_ask_open(window: WebviewWindow) -> Option<QuickAskOpenPayload> {
+    if window.label() != QUICK {
+        return None;
     }
+    QUICK_ASK_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending_open
+        .take()
+}
+
+/// Syncs in-window Computer Mode toggles (`Alt+S` / chip) back to Rust so the
+/// global `Alt+Shift+Space` shortcut knows whether Quick Ask is in Computer Mode.
+#[tauri::command]
+fn set_quick_ask_mode(window: WebviewWindow, computer_mode: bool) {
+    if window.label() != QUICK {
+        return;
+    }
+    let mut state = QUICK_ASK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    set_quick_ask_mode_in_state(&mut state, computer_mode);
 }
 
 #[tauri::command]
-fn hide_quick_ask_and_focus(app: AppHandle, window_id: Option<i64>) -> bool {
-    clear_quick_ask_state();
-    if let Some(quick) = app.get_webview_window(QUICK) {
-        let _ = quick.hide();
-        let _ = quick.emit("quick-ask-hide", ());
+fn hide_quick_ask(window: WebviewWindow) {
+    if window.label() != QUICK {
+        return;
     }
-    match window_id {
+    hide_quick_window(&window);
+}
+
+#[tauri::command]
+async fn hide_quick_ask_and_focus(window: WebviewWindow, window_id: Option<i64>) -> bool {
+    if window.label() != QUICK {
+        return false;
+    }
+    let was_visible = window.is_visible().unwrap_or(true);
+    let guard = begin_quick_ask_hide();
+
+    // Restore OS focus BEFORE hiding Quick Ask while Cognitrix still holds
+    // foreground ownership (required on Windows and macOS 14+ cooperative activation).
+    #[cfg(target_os = "linux")]
+    let focused = match window_id {
+        Some(wid) if wid > 0 => {
+            tauri::async_runtime::spawn_blocking(move || foreground::restore_focus(wid))
+                .await
+                .unwrap_or(false)
+        }
+        _ => false,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let focused = match window_id {
         Some(wid) if wid > 0 => foreground::restore_focus(wid),
         _ => false,
+    };
+
+    if guard.is_current() {
+        let _ = window.hide();
+        if was_visible {
+            let _ = window.emit("quick-ask-hide", ());
+        }
     }
+    drop(guard);
+    focused
 }
 
 pub fn run() {
@@ -955,10 +1067,16 @@ pub fn run() {
                 threads::on_window_geometry_change(window.app_handle(), window.label());
             }
             WindowEvent::Focused(false) if window.label() == QUICK => {
-                clear_quick_ask_state();
-                let _ = window.hide();
-                // The page closes the microphone on this.
-                let _ = window.emit("quick-ask-hide", ());
+                let hiding = QUICK_ASK_STATE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .hiding;
+                if !hiding && window.is_visible().unwrap_or(false) {
+                    let _guard = begin_quick_ask_hide();
+                    let _ = window.hide();
+                    // The page closes the microphone on this.
+                    let _ = window.emit("quick-ask-hide", ());
+                }
             }
             _ => {}
         })
@@ -984,6 +1102,8 @@ pub fn run() {
             installed::app_notify,
             hide_quick_ask,
             hide_quick_ask_and_focus,
+            take_quick_ask_open,
+            set_quick_ask_mode,
             fit_quick_ask,
             overlay_stop,
             overlay_cancel_countdown,
@@ -1110,6 +1230,13 @@ mod tests {
                 target: Some(win.clone()),
             })
         );
+        assert_eq!(
+            state.pending_open,
+            Some(QuickAskOpenPayload {
+                mode: QUICK_ASK_MODE_DEFAULT,
+                target: Some(win.clone()),
+            })
+        );
 
         // Visible in default mode + Alt+Shift+Space -> switch to computer mode, keeping captured target.
         let switch_computer = next_quick_ask_action(true, true, &mut state, || {
@@ -1122,17 +1249,43 @@ mod tests {
                 target: Some(win.clone()),
             })
         );
+        assert_eq!(
+            state.pending_open,
+            Some(QuickAskOpenPayload {
+                mode: QUICK_ASK_MODE_COMPUTER,
+                target: Some(win.clone()),
+            })
+        );
 
-        // Visible in computer mode + Alt+Shift+Space -> hide and reset state.
+        // Visible in computer mode + Alt+Shift+Space -> hide and reset state (including pending_open).
         let hide_from_computer = next_quick_ask_action(true, true, &mut state, || None);
         assert_eq!(hide_from_computer, QuickAskAction::Hide);
         assert!(!state.computer_mode);
         assert!(state.target.is_none());
+        assert!(state.pending_open.is_none());
 
         // Hidden + Alt+Shift+Space -> capture foreground and open computer mode directly.
         let open_computer = next_quick_ask_action(false, true, &mut state, || Some(win.clone()));
         assert_eq!(
             open_computer,
+            QuickAskAction::Open(QuickAskOpenPayload {
+                mode: QUICK_ASK_MODE_COMPUTER,
+                target: Some(win.clone()),
+            })
+        );
+
+        // In-window toggle turns computer mode off -> Alt+Shift+Space switches back to computer mode.
+        set_quick_ask_mode_in_state(&mut state, false);
+        assert!(!state.computer_mode);
+        assert_eq!(
+            state.pending_open.as_ref().map(|p| p.mode),
+            Some(QUICK_ASK_MODE_DEFAULT)
+        );
+        let re_enable = next_quick_ask_action(true, true, &mut state, || {
+            panic!("must not re-capture when re-enabling computer mode")
+        });
+        assert_eq!(
+            re_enable,
             QuickAskAction::Open(QuickAskOpenPayload {
                 mode: QUICK_ASK_MODE_COMPUTER,
                 target: Some(win),
@@ -1144,5 +1297,37 @@ mod tests {
         assert_eq!(hide_with_default, QuickAskAction::Hide);
         assert!(!state.computer_mode);
         assert!(state.target.is_none());
+        assert!(state.pending_open.is_none());
+    }
+
+    #[test]
+    fn quick_ask_hide_guard_tracks_in_flight_hide_and_resets_on_drop() {
+        let guard = begin_quick_ask_hide();
+        assert!(guard.is_current());
+        assert!(QUICK_ASK_STATE.lock().unwrap().hiding);
+
+        // Re-opening while a hide is in flight invalidates the guard so the
+        // completing hide won't close the newly opened window.
+        {
+            let mut state = QUICK_ASK_STATE.lock().unwrap();
+            let action = next_quick_ask_action(false, true, &mut state, || None);
+            assert_eq!(
+                action,
+                QuickAskAction::Open(QuickAskOpenPayload {
+                    mode: QUICK_ASK_MODE_COMPUTER,
+                    target: None,
+                })
+            );
+            assert!(!state.hiding);
+        }
+        assert!(!guard.is_current());
+        drop(guard);
+
+        // Normal guard sets hiding = true and clears it on drop.
+        let guard2 = begin_quick_ask_hide();
+        assert!(guard2.is_current());
+        assert!(QUICK_ASK_STATE.lock().unwrap().pending_open.is_none());
+        drop(guard2);
+        assert!(!QUICK_ASK_STATE.lock().unwrap().hiding);
     }
 }

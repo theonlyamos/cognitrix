@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-quick-ask-mode"
+description = "Enables the set_quick_ask_mode command without any pre-configured scope."
+commands.allow = ["set_quick_ask_mode"]
+
+[[permission]]
+identifier = "deny-set-quick-ask-mode"
+description = "Denies the set_quick_ask_mode command without any pre-configured scope."
+commands.deny = ["set_quick_ask_mode"]

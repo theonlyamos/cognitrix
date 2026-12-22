@@ -24,6 +24,8 @@ const COMMANDS: &[&str] = &[
     "app_notify",
     "hide_quick_ask",
     "hide_quick_ask_and_focus",
+    "take_quick_ask_open",
+    "set_quick_ask_mode",
     "fit_quick_ask",
     "overlay_stop",
     "overlay_cancel_countdown",

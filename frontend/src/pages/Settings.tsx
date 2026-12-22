@@ -542,13 +542,17 @@ function DesktopSection() {
               <kbd className="rounded border border-line px-2 py-0.5 font-mono text-[11.5px]">
                 {prefs.quick_ask_shortcut.replace(/\+/g, ' ')}
               </kbd>
-              <span className="text-[11.5px] text-fg-dim">{tr('ui.settings.quickAskComputerLabel')}</span>
-              <kbd
-                className="rounded border border-line px-2 py-0.5 font-mono text-[11.5px]"
-                title={tr('ui.settings.quickAskComputerHotkey')}
-              >
-                {(prefs.quick_ask_computer_shortcut || 'Alt+Shift+Space').replace(/\+/g, ' ')}
-              </kbd>
+              {prefs.quick_ask_computer_shortcut && (
+                <>
+                  <span className="text-[11.5px] text-fg-dim">{tr('ui.settings.quickAskComputerLabel')}</span>
+                  <kbd
+                    className="rounded border border-line px-2 py-0.5 font-mono text-[11.5px]"
+                    title={tr('ui.settings.quickAskComputerHotkey')}
+                  >
+                    {prefs.quick_ask_computer_shortcut.replace(/\+/g, ' ')}
+                  </kbd>
+                </>
+              )}
             </div>
           </SettingRow>
           <UpdateRow />

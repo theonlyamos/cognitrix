@@ -39,6 +39,7 @@ interface Turn {
   busy: boolean;
   mode?: QuickAskRequestMode;
   model?: string;
+  upgrading?: boolean;
   upgradingReason?: string | null;
   handoff?: TurnHandoff | null;
   computerStarted?: TurnComputerStarted | null;
@@ -52,6 +53,9 @@ const MODE_KEY = 'quickAskMode';
 const PAUSE_MS = 1000;
 /** Listening this long without hearing anyone stops the mic. */
 const IDLE_MS = 45_000;
+const DIGITS_RE = /^\d+$/;
+// i18n-ignore
+const DEFAULT_UPGRADING_REASON = 'Switching to full model';
 
 function readQuickAskMode(): QuickAskMode {
   try {
@@ -86,9 +90,15 @@ function normalizeTarget(raw: unknown): ForegroundWindow | null {
   if (!raw || typeof raw !== 'object') return null;
   const rec = raw as Record<string, unknown>;
   const rawId = rec.window_id ?? rec.id;
-  if (rawId === null || rawId === undefined || rawId === '') return null;
-  const windowId = typeof rawId === 'number' ? rawId : Number(rawId);
-  if (!Number.isFinite(windowId)) return null;
+  let windowId: number;
+  if (typeof rawId === 'number') {
+    windowId = rawId;
+  } else if (typeof rawId === 'string' && DIGITS_RE.test(rawId)) {
+    windowId = Number(rawId);
+  } else {
+    return null;
+  }
+  if (!Number.isSafeInteger(windowId) || windowId <= 0) return null;
   return {
     window_id: windowId,
     app: typeof rec.app === 'string' ? rec.app : '',
@@ -100,7 +110,7 @@ function isRequestMode(value: unknown): value is QuickAskRequestMode {
   return value === 'fast' || value === 'deep' || value === 'computer' || value === 'show';
 }
 
-function isRetryableFastTurn(turn: Turn | undefined): boolean {
+function isRetryableFastTurn(turn: Turn | undefined): turn is Turn {
   if (!turn) return false;
   return (
     !turn.busy &&
@@ -113,29 +123,61 @@ function isRetryableFastTurn(turn: Turn | undefined): boolean {
   );
 }
 
+function moveOptionFocus(container: HTMLElement | null, delta: 1 | -1) {
+  if (!container) return;
+  const options = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="option"]'));
+  if (options.length === 0) return;
+  const activeIndex = options.findIndex((el) => el === document.activeElement);
+  let nextIndex: number;
+  if (activeIndex === -1) {
+    const selectedIndex = options.findIndex((el) => el.getAttribute('aria-selected') === 'true');
+    nextIndex = selectedIndex !== -1 ? selectedIndex : delta === 1 ? 0 : options.length - 1;
+  } else {
+    nextIndex = (activeIndex + delta + options.length) % options.length;
+  }
+  options[nextIndex]?.focus();
+}
+
 /** Read an SSE response body, calling onEvent for each (event, data) pair. */
 async function readSse(response: Response, onEvent: (event: string, data: string) => void) {
   const reader = response.body?.getReader();
   if (!reader) return;
   const decoder = new TextDecoder();
   let buffer = '';
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+  const emitBlock = (block: string) => {
+    let event = 'message';
+    const data: string[] = [];
+    for (const line of block.split('\n')) {
+      if (line.startsWith('event:')) event = line.slice(6).trim();
+      else if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
+    }
+    if (data.length) onEvent(event, data.join('\n'));
+  };
+  const drain = (flush: boolean) => {
+    buffer = buffer.replace(/\r\n/g, '\n');
+    buffer = flush ? buffer.replace(/\r/g, '\n') : buffer.replace(/\r(?!$)/g, '\n');
     let split = buffer.indexOf('\n\n');
     while (split !== -1) {
       const block = buffer.slice(0, split);
       buffer = buffer.slice(split + 2);
-      let event = 'message';
-      const data: string[] = [];
-      for (const line of block.split('\n')) {
-        if (line.startsWith('event:')) event = line.slice(6).trim();
-        else if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
-      }
-      if (data.length) onEvent(event, data.join('\n'));
+      emitBlock(block);
       split = buffer.indexOf('\n\n');
     }
+    if (flush && buffer) {
+      const rest = buffer;
+      buffer = '';
+      emitBlock(rest);
+    }
+  };
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) {
+      buffer += decoder.decode();
+      drain(true);
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+    drain(false);
   }
 }
 
@@ -192,6 +234,12 @@ export default function QuickAsk() {
 
   // The desktop window loads hidden; the mic only opens while it is showing.
   const [shown, setShown] = useState(() => !isDesktop() || document.hasFocus());
+  const shownRef = useRef(shown);
+  shownRef.current = shown;
+  const setShownSync = useCallback((next: boolean) => {
+    shownRef.current = next;
+    setShown(next);
+  }, []);
   // Voice mode, not listening: nobody spoke for a while, or a voice error.
   const [paused, setPaused] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -202,6 +250,9 @@ export default function QuickAsk() {
   const scrollRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const chipRef = useRef<HTMLDivElement>(null);
+  const agentWrapRef = useRef<HTMLDivElement>(null);
+  const agentTriggerRef = useRef<HTMLButtonElement>(null);
+  const windowTriggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLUListElement>(null);
   const pickerRef = useRef<HTMLDivElement>(null);
   const turnId = useRef(0);
@@ -319,10 +370,10 @@ export default function QuickAsk() {
     setMenuOpen(false);
     setWindowPickerOpen(false);
     if (isDesktop()) {
-      setShown(false);
+      setShownSync(false);
       void desktop.hideQuickAsk();
     }
-  }, []);
+  }, [setShownSync]);
 
   const openInChat = useCallback(
     (path = '/home') => {
@@ -389,16 +440,58 @@ export default function QuickAsk() {
     }
   };
 
+  // Keep the desktop shell's computer_mode flag aligned with in-window toggles.
+  const prevComputerModeRef = useRef(computerMode);
   useEffect(() => {
+    if (prevComputerModeRef.current === computerMode) return;
+    prevComputerModeRef.current = computerMode;
+    if (!isDesktop()) return;
+    void desktop.setQuickAskMode(computerMode).catch(() => {});
+  }, [computerMode]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let receivedOpenEvent = false;
     const stops: Array<() => void> = [];
-    void onDesktopEvent<QuickAskOpenPayload | null | undefined>('quick-ask-open', (payload) => {
-      // A fresh Alt+Space (or Alt+Shift+Space) starts a new chat. A reply still
-      // streaming keeps going into its own chat, it just no longer shows here.
-      conversation.current += 1;
-      abortRef.current = null;
+    const register = <T,>(event: string, handler: (payload: T) => void) => {
+      void onDesktopEvent<T>(event, handler).then((fn) => {
+        if (cancelled) fn();
+        else stops.push(fn);
+      }).catch(() => {});
+    };
+
+    const applyOpenPayload = (payload: QuickAskOpenPayload | null | undefined) => {
       const openPayload = payload && typeof payload === 'object' ? payload : null;
       const nextComputerMode = openPayload?.mode === 'computer';
       const nextTarget = normalizeTarget(openPayload?.target);
+      const hasTargetField = Boolean(openPayload && 'target' in openPayload);
+
+      voiceRef.current.cancel();
+      stoppingRef.current = false;
+      setStopping(false);
+      vad.current = null;
+      heard.current = false;
+      idleMs.current = 0;
+      setMenuOpen(false);
+      setWindowPickerOpen(false);
+
+      if (shownRef.current && nextComputerMode) {
+        // Already visible and switching into Computer Mode: preserve draft, turns, and sessionId.
+        setComputerMode(true);
+        if (hasTargetField) setTargetWindow(nextTarget);
+        setPaused(false);
+        voiceRef.current.dismiss();
+        void voiceRef.current.refreshSettings?.();
+        if (readQuickAskMode() === 'keyboard') {
+          inputRef.current?.focus();
+        }
+        return;
+      }
+
+      // A fresh Alt+Space (or Alt+Shift+Space while hidden) starts a new chat. A reply still
+      // streaming keeps going into its own chat, it just no longer shows here.
+      conversation.current += 1;
+      abortRef.current = null;
       const list = agentsRef.current;
       const activeId = agentIdRef.current || list?.[0]?.id || '';
       const activeAgent = list?.find((a) => a.id === activeId);
@@ -406,12 +499,10 @@ export default function QuickAsk() {
       setTurns([]);
       setOpened(new Set());
       setQuestion('');
-      setMenuOpen(false);
-      setWindowPickerOpen(false);
       setComputerMode(nextComputerMode);
       setTargetWindow(nextTarget);
       setFastEnabled(defaultFastForAgent(activeAgent, list));
-      setShown(true);
+      setShownSync(true);
       setPaused(false);
       voiceRef.current.dismiss();
       void voiceRef.current.refreshSettings?.();
@@ -419,32 +510,90 @@ export default function QuickAsk() {
         inputRef.current?.focus();
         inputRef.current?.select();
       }
-    }).then((fn) => stops.push(fn));
-    void onDesktopEvent('quick-ask-hide', () => {
-      setShown(false);
+    };
+
+    register<QuickAskOpenPayload | null | undefined>('quick-ask-open', (payload) => {
+      receivedOpenEvent = true;
+      applyOpenPayload(payload);
+    });
+    register('quick-ask-hide', () => {
+      setShownSync(false);
       setMenuOpen(false);
       setWindowPickerOpen(false);
       voiceRef.current.cancel();
-    }).then((fn) => stops.push(fn));
+      stoppingRef.current = false;
+      setStopping(false);
+      vad.current = null;
+      heard.current = false;
+      idleMs.current = 0;
+    });
+
+    if (isDesktop()) {
+      void desktop.takeQuickAskOpen().catch(() => null).then((pending) => {
+        if (!cancelled && !receivedOpenEvent && pending) {
+          applyOpenPayload(pending);
+        }
+      });
+    }
+
     // The open event can be missed while the page is (re)loading; focus means it's up.
     const onFocus = () => {
-      setShown(true);
+      setShownSync(true);
       void voiceRef.current.refreshSettings?.();
     };
     // The desktop hides quick ask when it loses focus; never keep listening then.
     const onBlur = () => {
       if (!isDesktop()) return;
-      setShown(false);
+      setShownSync(false);
       voiceRef.current.cancel();
     };
     window.addEventListener('focus', onFocus);
     window.addEventListener('blur', onBlur);
     return () => {
+      cancelled = true;
       stops.forEach((fn) => fn());
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('blur', onBlur);
     };
-  }, []);
+  }, [setShownSync]);
+
+  // Dismiss open popovers on outside click.
+  useEffect(() => {
+    if (!menuOpen && !windowPickerOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (menuOpen && agentWrapRef.current && !agentWrapRef.current.contains(target)) {
+        setMenuOpen(false);
+      }
+      if (windowPickerOpen && chipRef.current && !chipRef.current.contains(target)) {
+        setWindowPickerOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [menuOpen, windowPickerOpen]);
+
+  // Move focus into the Agent popover when opened so Arrow keys work immediately.
+  useEffect(() => {
+    if (!menuOpen) return;
+    const container = menuRef.current;
+    if (!container) return;
+    const target =
+      container.querySelector<HTMLButtonElement>('[role="option"][aria-selected="true"]') ??
+      container.querySelector<HTMLButtonElement>('[role="option"]');
+    target?.focus();
+  }, [menuOpen]);
+
+  // Move focus into the Window Picker listbox once options finish loading.
+  useEffect(() => {
+    if (!windowPickerOpen || loadingWindows) return;
+    const container = pickerRef.current;
+    if (!container) return;
+    const target =
+      container.querySelector<HTMLButtonElement>('[role="option"][aria-selected="true"]') ??
+      container.querySelector<HTMLButtonElement>('[role="option"]');
+    target?.focus();
+  }, [windowPickerOpen, loadingWindows, availableWindows.length]);
 
   useEffect(() => {
     if (effectiveMode === 'keyboard') inputRef.current?.focus();
@@ -452,57 +601,81 @@ export default function QuickAsk() {
 
   const latest = turns[turns.length - 1];
 
-  // Keys that work anywhere in the window.
-  useEffect(() => {
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        if (menuOpen) setMenuOpen(false);
-        else if (windowPickerOpen) setWindowPickerOpen(false);
-        else hide();
-        return;
+  // Keys that work anywhere in the window (bound once via ref to avoid rebinding per keystroke/chunk).
+  const keyHandlerRef = useRef<(e: globalThis.KeyboardEvent) => void>(() => undefined);
+  keyHandlerRef.current = (e: globalThis.KeyboardEvent) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (menuOpen) {
+        setMenuOpen(false);
+        agentTriggerRef.current?.focus();
+      } else if (windowPickerOpen) {
+        setWindowPickerOpen(false);
+        windowTriggerRef.current?.focus();
+      } else {
+        hide();
       }
-      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-        e.preventDefault();
-        openInChat();
-        return;
-      }
-      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.key.toLowerCase() === 's' || e.code === 'KeyS')) {
-        e.preventDefault();
-        setComputerMode((on) => !on);
-        return;
-      }
-      if (e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        if (!busy && isRetryableFastTurn(latest) && !question.trim()) {
+      return;
+    }
+    if ((menuOpen || windowPickerOpen) && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End')) {
+      const container = menuOpen ? menuRef.current : pickerRef.current;
+      if (container) {
+        const options = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="option"]'));
+        if (options.length > 0) {
           e.preventDefault();
-          retryDeepRef.current(latest);
-          return;
+          if (e.key === 'Home') options[0]?.focus();
+          else if (e.key === 'End') options[options.length - 1]?.focus();
+          else moveOptionFocus(container, e.key === 'ArrowDown' ? 1 : -1);
         }
       }
-      if (effectiveMode !== 'voice') return;
-      if (e.target instanceof Element && e.target.closest('select, input, textarea')) return;
-      if (e.key === 'Enter' && voiceRef.current.status === 'recording' && heard.current) {
-        // Send now instead of waiting for the pause.
+      return;
+    }
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      openInChat();
+      return;
+    }
+    if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.key.toLowerCase() === 's' || e.code === 'KeyS')) {
+      e.preventDefault();
+      setComputerMode((on) => !on);
+      return;
+    }
+    if (e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (!busy && !menuOpen && !windowPickerOpen && isRetryableFastTurn(latest) && !question.trim()) {
         e.preventDefault();
-        stoppingRef.current = true;
-        setStopping(true);
-        void voiceRef.current.stop().finally(() => {
-          stoppingRef.current = false;
-          setStopping(false);
-        });
-      } else if (e.key === 'Tab') {
+        retryDeepRef.current(latest);
+        return;
+      }
+    }
+    if (effectiveMode !== 'voice') return;
+    if (e.target instanceof Element && e.target.closest('select, input, textarea')) return;
+    if (e.key === 'Enter' && voiceRef.current.status === 'recording' && heard.current) {
+      // Send now instead of waiting for the pause.
+      e.preventDefault();
+      stoppingRef.current = true;
+      setStopping(true);
+      void voiceRef.current.stop().finally(() => {
+        stoppingRef.current = false;
+        setStopping(false);
+      });
+    } else if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (!menuOpen && !windowPickerOpen && (document.activeElement === null || document.activeElement === document.body)) {
         e.preventDefault();
-        setMode('keyboard');
-      } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && e.key !== ' ') {
-        // Just start typing: the letter lands in the box.
-        e.preventDefault();
-        setQuestion((q) => q + e.key);
         setMode('keyboard');
       }
-    };
+    } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey && e.key !== ' ') {
+      // Just start typing: the letter lands in the box.
+      e.preventDefault();
+      setQuestion((q) => q + e.key);
+      setMode('keyboard');
+    }
+  };
+
+  useEffect(() => {
+    const onKey = (e: globalThis.KeyboardEvent) => keyHandlerRef.current(e);
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [effectiveMode, menuOpen, windowPickerOpen, hide, openInChat, setMode, busy, latest, question]);
+  }, []);
 
   const updateTurn = (id: number, patch: (t: Turn) => Partial<Turn>) =>
     setTurns((all) => all.map((t) => (t.id === id ? { ...t, ...patch(t) } : t)));
@@ -540,6 +713,7 @@ export default function QuickAsk() {
         busy: true,
         mode: requestMode,
         model: undefined,
+        upgrading: false,
         upgradingReason: null,
         handoff: null,
         computerStarted: null,
@@ -555,6 +729,7 @@ export default function QuickAsk() {
           error: null,
           busy: true,
           mode: requestMode,
+          upgrading: false,
           upgradingReason: null,
           handoff: null,
           computerStarted: null,
@@ -589,17 +764,20 @@ export default function QuickAsk() {
         });
       };
       let response = await send(sessionId);
+      if (!current()) return;
       // The quick ask chat was deleted (or belongs to another agent now):
       // start a new one instead of failing every question until a restart.
       if (response.status === 404 && sessionId) {
-        if (current()) setSessionId(null);
+        setSessionId(null);
         response = await send(null);
+        if (!current()) return;
       }
       if (!response.ok) {
         const body = await response.json().catch(() => ({}));
         throw new Error(detailText((body as { detail?: unknown } | null)?.detail) || tr('ui.quickAsk.requestFailedStatus', { status: response.status }));
       }
       await readSse(response, (event, data) => {
+        if (!current()) return;
         let payload: Record<string, unknown> = {};
         try {
           const parsed: unknown = JSON.parse(data);
@@ -619,14 +797,14 @@ export default function QuickAsk() {
           const content = payload.content;
           updateTurn(id, (t) => ({ answer: t.answer + content }));
         } else if (event === 'upgrading') {
-          const reason = typeof payload.reason === 'string' && payload.reason.trim()
-            ? payload.reason.trim()
-            : tr('ui.quickAsk.switchingToFullModel');
+          const rawReason = typeof payload.reason === 'string' ? payload.reason.trim() : '';
           const nextModel = typeof payload.model === 'string' && payload.model.trim() ? payload.model.trim() : undefined;
           updateTurn(id, (t) => ({
+            answer: '',
             mode: 'deep',
             escalated: true,
-            upgradingReason: reason,
+            upgrading: true,
+            upgradingReason: rawReason || null,
             model: nextModel ?? t.model,
           }));
         } else if (event === 'handoff') {
@@ -638,12 +816,13 @@ export default function QuickAsk() {
               ? tr('ui.quickAsk.handedToAgentInBackground', { agentName: handoffAgent })
               : tr('ui.quickAsk.handedOffInBackground');
           updateTurn(id, () => ({
+            answer: '',
             escalated: true,
             handoff: { runId, summary, agentName: handoffAgent },
           }));
         } else if (event === 'computer_started') {
           const rawWinId = payload.window_id;
-          const focusWindowId = typeof rawWinId === 'number' && Number.isFinite(rawWinId)
+          const focusWindowId = typeof rawWinId === 'number' && Number.isSafeInteger(rawWinId) && rawWinId > 0
             ? rawWinId
             : (targetWindow?.window_id ?? null);
           const windowId = focusWindowId ?? 0;
@@ -651,6 +830,7 @@ export default function QuickAsk() {
           const goal = typeof payload.goal === 'string' && payload.goal.trim() ? payload.goal.trim() : message;
           const kind: 'do' | 'show' = payload.kind === 'show' ? 'show' : 'do';
           updateTurn(id, () => ({
+            answer: '',
             mode: kind === 'show' ? 'show' : 'computer',
             computerStarted: { windowId, app, goal, kind },
           }));
@@ -658,8 +838,8 @@ export default function QuickAsk() {
             voiceRef.current.cancel();
             setMenuOpen(false);
             setWindowPickerOpen(false);
-            setShown(false);
-            void desktop.hideQuickAskAndFocus(focusWindowId);
+            setShownSync(false);
+            void desktop.hideQuickAskAndFocus(focusWindowId).catch(() => desktop.hideQuickAsk()).catch(() => {});
           }
         } else if (event === 'done') {
           const escalated = typeof payload.escalated === 'boolean' ? payload.escalated : undefined;
@@ -675,12 +855,13 @@ export default function QuickAsk() {
         }
       });
     } catch (err) {
-      if ((err as Error).name !== 'AbortError') {
+      if ((err as Error).name !== 'AbortError' && current()) {
         updateTurn(id, () => ({ error: (err as Error).message || tr('ui.quickAsk.couldNotReachTheEngine') }));
       }
     } finally {
       noteServerChange(); // and once the turn is over, for reads made while it ran
-      updateTurn(id, () => ({ busy: false }));
+      if (abortRef.current === controller) abortRef.current = null;
+      if (current()) updateTurn(id, () => ({ busy: false }));
     }
   };
   askRef.current = (message) => void ask(message);
@@ -750,6 +931,7 @@ export default function QuickAsk() {
     latest?.busy &&
     !latest.answer &&
     !latest.error &&
+    !latest.upgrading &&
     !latest.upgradingReason &&
     !latest.handoff &&
     !latest.computerStarted,
@@ -766,8 +948,9 @@ export default function QuickAsk() {
   );
 
   const avatar = (
-    <div className="relative flex-none">
+    <div ref={agentWrapRef} className="relative flex-none">
       <button
+        ref={agentTriggerRef}
         type="button"
         onClick={() => {
           setWindowPickerOpen(false);
@@ -789,7 +972,7 @@ export default function QuickAsk() {
           className="absolute bottom-12 left-0 z-10 max-h-64 w-56 overflow-y-auto rounded-xl border border-line bg-panel p-1 shadow-xl"
         >
           {(agents ?? []).map((a) => (
-            <li key={a.id}>
+            <li key={a.id} role="none">
               <button
                 type="button"
                 role="option"
@@ -797,7 +980,9 @@ export default function QuickAsk() {
                 onClick={() => {
                   setMenuOpen(false);
                   if (a.id === resolvedAgentId) return;
+                  conversation.current += 1;
                   abortRef.current?.abort();
+                  abortRef.current = null;
                   setAgentId(a.id);
                   setSessionId(null);
                   setTurns([]);
@@ -904,8 +1089,11 @@ export default function QuickAsk() {
               const upgradingLabel = turn.busy && !turn.answer
                 ? (turn.model ? tr('ui.quickAsk.switchingToModel', { model: turn.model }) : tr('ui.quickAsk.switchingToFullModel'))
                 : (turn.model ? tr('ui.quickAsk.upgradedToModel', { model: turn.model }) : tr('ui.quickAsk.upgradedToFullModel'));
+              const normalizedReason = turn.upgradingReason?.trim() ?? '';
               const showReasonDetail = Boolean(
-                turn.upgradingReason && turn.upgradingReason !== tr('ui.quickAsk.switchingToFullModel'),
+                normalizedReason &&
+                normalizedReason !== DEFAULT_UPGRADING_REASON &&
+                normalizedReason !== tr('ui.quickAsk.switchingToFullModel'),
               );
               const showFastFooter = isRetryableFastTurn(turn);
 
@@ -913,7 +1101,7 @@ export default function QuickAsk() {
                 <article key={turn.id} className="w-full overflow-hidden rounded-2xl border border-line bg-panel shadow-lg">
                   <div className="px-5 py-3.5 text-[14px] leading-relaxed">
                     <p className="mb-2 font-semibold">{turn.question}</p>
-                    {turn.upgradingReason && (
+                    {(turn.upgrading || turn.upgradingReason) && (
                       <div
                         role="status"
                         className="mb-2.5 flex items-center gap-2 rounded-lg border border-accent/40 bg-accent/10 px-3 py-1.5 text-[12px] text-accent-ink"
@@ -925,9 +1113,9 @@ export default function QuickAsk() {
                             turn.busy && !turn.answer && 'animate-pulse',
                           )}
                         />
-                        <span className="flex-none font-medium">{upgradingLabel}</span>
+                        <span className="min-w-0 truncate font-medium">{upgradingLabel}</span>
                         {showReasonDetail && (
-                          <span className="min-w-0 truncate text-fg-dim">· {turn.upgradingReason}</span>
+                          <span className="min-w-0 truncate text-fg-dim">· {normalizedReason}</span>
                         )}
                       </div>
                     )}
@@ -975,25 +1163,25 @@ export default function QuickAsk() {
                       </div>
                     )}
                     {turn.answer && <MarkdownMessage content={turn.answer} />}
-                    {turn.busy && !turn.answer && !turn.error && !turn.upgradingReason && !turn.handoff && !turn.computerStarted && (
+                    {turn.busy && !turn.answer && !turn.error && !turn.upgrading && !turn.upgradingReason && !turn.handoff && !turn.computerStarted && (
                       <p className="text-fg-dim">{tr('ui.quickAsk.thinking')}</p>
                     )}
                     {turn.error && <p role="alert" className="text-danger-ink">{turn.error}</p>}
                     {showFastFooter && (
                       <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-line/60 pt-2 text-[11.5px]">
-                        <span className="inline-flex items-center gap-1 font-mono text-fg-dim">
-                          <span aria-hidden="true">⚡</span>
-                          <span>{turn.model || tr('ui.quickAsk.fastModel')}</span>
+                        <span className="inline-flex min-w-0 items-center gap-1 font-mono text-fg-dim">
+                          <span aria-hidden="true" className="flex-none">⚡</span>
+                          <span className="min-w-0 truncate">{turn.model || tr('ui.quickAsk.fastModel')}</span>
                         </span>
                         <button
                           type="button"
                           disabled={busy}
                           onClick={() => retryDeepRef.current(turn)}
                           title={newest ? tr('ui.quickAsk.deepRetryShortcut') : tr('ui.quickAsk.deepRetry')}
-                          className="inline-flex items-center gap-1.5 rounded-md border border-line bg-bg/70 px-2 py-0.5 font-mono text-[11px] text-fg-dim transition hover:border-accent/50 hover:text-fg disabled:opacity-50"
+                          className="inline-flex flex-none items-center gap-1.5 rounded-md border border-line bg-bg/70 px-2 py-0.5 font-mono text-[11px] text-fg-dim transition hover:border-accent/50 hover:text-fg disabled:opacity-50"
                         >
                           <span>{tr('ui.quickAsk.deepRetry')}</span>
-                          {newest && <kbd className="text-[10px] opacity-75">Shift+Enter</kbd>}
+                          {newest && <kbd className="text-[10px] opacity-75">{tr('ui.quickAsk.shiftEnterKey')}</kbd>}
                         </button>
                       </div>
                     )}
@@ -1032,6 +1220,7 @@ export default function QuickAsk() {
                   <MonitorIcon />
                 </span>
                 <button
+                  ref={windowTriggerRef}
                   type="button"
                   onClick={() => void toggleWindowPicker()}
                   aria-haspopup="listbox"
@@ -1041,7 +1230,7 @@ export default function QuickAsk() {
                 >
                   {targetWindow ? (
                     <>
-                      {targetWindow.app && <span className="flex-none font-medium text-fg">{targetWindow.app}</span>}
+                      {targetWindow.app && <span className="max-w-[180px] truncate font-medium text-fg">{targetWindow.app}</span>}
                       {targetWindow.app && targetWindow.title && targetWindow.title !== targetWindow.app && (
                         <span aria-hidden="true" className="flex-none text-fg-dim">·</span>
                       )}
@@ -1075,43 +1264,45 @@ export default function QuickAsk() {
               {windowPickerOpen && (
                 <div
                   ref={pickerRef}
-                  role="listbox"
-                  aria-label={tr('ui.quickAsk.targetWindows')}
+                  aria-busy={loadingWindows}
                   className="absolute bottom-full left-1/2 z-20 mb-1.5 max-h-56 w-72 max-w-[calc(100vw-2.5rem)] -translate-x-1/2 overflow-y-auto rounded-xl border border-line bg-panel p-1 shadow-xl"
                 >
                   {loadingWindows ? (
-                    <p className="px-2.5 py-2 text-[12px] text-fg-dim">{tr('ui.quickAsk.loadingWindows')}</p>
+                    <p role="status" className="px-2.5 py-2 text-[12px] text-fg-dim">{tr('ui.quickAsk.loadingWindows')}</p>
                   ) : availableWindows.length === 0 ? (
-                    <p className="px-2.5 py-2 text-[12px] text-fg-dim">{tr('ui.quickAsk.noOpenWindows')}</p>
+                    <p role="status" className="px-2.5 py-2 text-[12px] text-fg-dim">{tr('ui.quickAsk.noOpenWindows')}</p>
                   ) : (
-                    availableWindows.map((win) => {
-                      const selected = win.window_id === targetWindow?.window_id;
-                      return (
-                        <button
-                          key={win.window_id}
-                          type="button"
-                          role="option"
-                          aria-selected={selected}
-                          onClick={() => {
-                            setTargetWindow(win);
-                            setWindowPickerOpen(false);
-                          }}
-                          className={cn(
-                            'flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] hover:bg-panel-2',
-                            selected && 'bg-panel-2 font-medium',
-                          )}
-                        >
-                          <span className="flex-none text-fg-dim"><MonitorIcon /></span>
-                          <span className="min-w-0 flex-1 truncate">
-                            {win.app && <span className="font-medium text-fg">{win.app}</span>}
-                            {win.app && win.title && win.title !== win.app && (
-                              <span className="text-fg-dim"> · {win.title}</span>
+                    <div role="listbox" aria-label={tr('ui.quickAsk.targetWindows')}>
+                      {availableWindows.map((win) => {
+                        const selected = win.window_id === targetWindow?.window_id;
+                        return (
+                          <button
+                            key={win.window_id}
+                            type="button"
+                            role="option"
+                            aria-selected={selected}
+                            onClick={() => {
+                              setTargetWindow(win);
+                              setWindowPickerOpen(false);
+                            }}
+                            className={cn(
+                              'flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] hover:bg-panel-2',
+                              selected && 'bg-panel-2 font-medium',
                             )}
-                            {!win.app && <span className="text-fg">{win.title}</span>}
-                          </span>
-                        </button>
-                      );
-                    })
+                          >
+                            <span className="flex-none text-fg-dim"><MonitorIcon /></span>
+                            <span className="min-w-0 flex-1 truncate">
+                              {win.app && <span className="font-medium text-fg">{win.app}</span>}
+                              {win.app && win.title && win.title !== win.app && (
+                                <span className="text-fg-dim"> · {win.title}</span>
+                              )}
+                              {!win.app && win.title && <span className="text-fg">{win.title}</span>}
+                              {!win.app && !win.title && <span className="font-medium text-fg">#{win.window_id}</span>}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   )}
                 </div>
               )}
