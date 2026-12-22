@@ -1683,14 +1683,17 @@ class _CliTimer:
 
     Marks process/driver start (``open_ms``), first CLI event
     (``first_event_ms``), first visible assistant text chunk (``ttft_ms``) and
-    total duration (``stream_ms``). ``finish()`` logs once on ``cognitrix.log``
-    and writes one ``model_call`` record to ``timing.jsonl`` (including
-    ``completion_tokens`` when the CLI reported usage).
+    total duration (``stream_ms``). ``whole_message`` records whether visible
+    text arrived buffered as a complete message (``pending`` / ``final_text``)
+    rather than streamed incrementally. ``finish()`` logs once on
+    ``cognitrix.log`` and writes one ``model_call`` record to ``timing.jsonl``
+    (tagged ``cli=True`` and including ``completion_tokens`` when the CLI
+    reported usage).
     """
 
     __slots__ = (
         'provider', 'model', 'session', 'started', 'opened', 'first_event',
-        'first_text', 'service_tier', 'done',
+        'first_text', 'whole_message', 'service_tier', 'done',
     )
 
     def __init__(self, provider: str, model: str = '', session: str | None = None):
@@ -1701,6 +1704,7 @@ class _CliTimer:
         self.opened: float | None = None
         self.first_event: float | None = None
         self.first_text: float | None = None
+        self.whole_message: bool = False
         self.service_tier: str | None = None
         self.done: dict[str, Any] | None = None
 
@@ -1712,9 +1716,10 @@ class _CliTimer:
         if self.first_event is None:
             self.first_event = time.monotonic() if at is None else at
 
-    def text(self, at: float | None = None) -> None:
+    def text(self, at: float | None = None, *, whole_message: bool = False) -> None:
         if self.first_text is None:
             self.first_text = time.monotonic() if at is None else at
+            self.whole_message = bool(whole_message)
             if self.first_event is None:
                 self.first_event = self.first_text
 
@@ -1740,12 +1745,16 @@ class _CliTimer:
         }
         if self.service_tier:
             fields['service_tier'] = self.service_tier
+        if self.whole_message:
+            fields['whole_message'] = True
         self.done = fields
         logger.info(
             'Model call timing: provider=%s model=%s open_ms=%s first_event_ms=%s ttft_ms=%s stream_ms=%s '
-            'service_tier=%s%s',
+            'service_tier=%s%s%s',
             self.provider, resolved_model, fields['open_ms'], fields['first_event_ms'], fields['ttft_ms'],
-            fields['stream_ms'], self.service_tier or '-', ' error=1' if error else '',
+            fields['stream_ms'], self.service_tier or '-',
+            ' whole_message=1' if self.whole_message else '',
+            ' error=1' if error else '',
         )
         try:
             from cognitrix.common import timing_log
@@ -1754,6 +1763,7 @@ class _CliTimer:
             timing_log.emit('model_call', session=self.session, **{
                 'provider': self.provider, 'model': resolved_model, **fields,
                 'service_tier': self.service_tier, 'error': bool(error),
+                'cli': True, 'whole_message': bool(self.whole_message),
                 **{k: counts.get(k) for k in (
                     'prompt_tokens', 'completion_tokens', 'cached_tokens', 'cache_write_tokens',
                 )},
@@ -1794,14 +1804,12 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
     used_model = ''
 
     def _resolved_model() -> str:
-        if used_model:
-            return used_model
-        if model:
-            return model
+        main = used_model or model
         split = by_model or (step_models or None)
         if split:
-            return max(split, key=lambda m: split[m].get('prompt_tokens', 0))
-        return ''
+            biggest = max(split, key=lambda m: split[m].get('prompt_tokens', 0))
+            return (main if main in split else biggest) or main
+        return main
 
     def fail(msg: str) -> LLMResponse:
         fields = timer.finish(error=True, usage=usage, model=_resolved_model())
@@ -2342,11 +2350,13 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                         # on "Still working…" meanwhile). It exits on its own
                         # in the background (_exit_later).
                         answered = True
+                buffered_text = False
                 if event.final_text and key == 'claude-code':
                     # Each of its turns ends with a result; one that streamed
                     # nothing has its answer only there.
                     if not streamed and event.final_text.strip():
                         event.text = event.final_text.strip()
+                        buffered_text = True
                     streamed = False
                     event.final_text = ''
                 if event.usage:
@@ -2467,7 +2477,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                     continue
                 if event.text:
                     chunk = event.text
-                    if chunk.strip():
+                    if chunk.strip() and not buffered_text:
                         streamed = True
                     if not response.llm_response or fresh_row:
                         chunk = chunk.lstrip()
@@ -2476,7 +2486,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                         if response.llm_response and not response.llm_response.endswith('\n\n'):
                             # Keep the saved reply's paragraphs apart across tool calls.
                             response.llm_response = response.llm_response.rstrip() + '\n\n'
-                    timer.text()
+                    timer.text(whole_message=buffered_text)
                     response.add_chunk(chunk)
                     response.current_chunk = ('\n</think>\n' + chunk) if in_reasoning else chunk
                     in_reasoning = False
@@ -2533,7 +2543,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             record_usage({**usage, **fill, **extra_timing})
 
         if pending.strip():
-            timer.text(at=pending_at)
+            timer.text(at=pending_at, whole_message=True)
             chunk = pending.strip()
             response.add_chunk(chunk)
             response.current_chunk = ('\n</think>\n' + chunk) if in_reasoning else chunk
@@ -2541,7 +2551,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             yield response
         closing = '\n</think>\n' if in_reasoning else ''
         if not (response.llm_response or '').strip() and final_text.strip():
-            timer.text(at=final_text_at)
+            timer.text(at=final_text_at, whole_message=True)
             response.add_chunk(final_text.strip())
             closing += final_text.strip()
         if errors or (code not in (0, None) and not (response.llm_response or '').strip()):
@@ -2584,6 +2594,8 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         logger.exception('Coding agent turn failed: %s', exc)
         yield fail(f'{harness.label} failed: {exc}')
     finally:
+        if timer.done is None:
+            timer.finish(error=True, usage=usage, model=_resolved_model())
         # Handed over but never shown taken: not known to be read, so they wait
         # again (the turn's end returns them unsent).
         for messages_taken, _t in handed:

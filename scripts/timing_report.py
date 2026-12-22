@@ -6,6 +6,10 @@
 
 Model calls: p50/p90/p95/count of ttft_ms, stream_ms and output tok/s per
 provider/model, and the prompt-cache hit rate where token counts exist.
+Note: buffered/whole-message calls and tiny (< 50 ms) decode spans use full
+``stream_ms`` for ``output_tok_s`` instead of ``stream_ms - ttft_ms``, and
+coding-agent CLI outer turns (``cli: true``) include the CLI's own tool
+execution wall time inside ``stream_ms`` and ``ttft_ms``.
 Computer use: actions per turn, looks per action, p50/p90/p95 of action_ms and
 gap_ms (the model's thinking time between actions).
 """
@@ -20,6 +24,11 @@ from pathlib import Path
 from typing import Any, Iterable
 
 DEFAULT_FILE = Path.home() / '.cognitrix' / 'logs' / 'timing.jsonl'
+# Minimum (stream_ms - ttft_ms) span in ms treated as a genuine multi-chunk
+# decode window; smaller spans (single-chunk responses or teardown jitter)
+# fall back to full stream_ms so output_tok_s does not spike.
+MIN_DECODE_SPAN_MS = 50.0
+_CLI_PROVIDERS = frozenset({'claude-code', 'codex', 'copilot-cli', 'opencode', 'antigravity-cli'})
 
 
 def parse_since(text: str, now: datetime | None = None) -> datetime:
@@ -103,14 +112,35 @@ def _output_tokens(record: dict[str, Any]) -> float | None:
     return None
 
 
+def _is_whole_message(record: dict[str, Any]) -> bool:
+    return bool(record.get('whole_message') or record.get('buffered'))
+
+
+def _is_cli_call(record: dict[str, Any]) -> bool:
+    return bool(record.get('cli')) or str(record.get('provider') or '').strip().lower() in _CLI_PROVIDERS
+
+
 def _gen_duration_s(record: dict[str, Any]) -> float | None:
-    """Generation duration in seconds: (stream_ms - ttft_ms)/1000 when ttft_ms < stream_ms, else stream_ms/1000."""
+    """Generation duration in seconds for ``output_tok_s``.
+
+    Uses ``(stream_ms - ttft_ms) / 1000`` for streamed calls when the decode
+    span is at least ``MIN_DECODE_SPAN_MS`` (50 ms). For whole-message/buffered
+    calls (where ``ttft_ms`` marks arrival of the complete reply right before
+    exit) and tiny/single-chunk spans (< 50 ms), falls back to full
+    ``stream_ms / 1000`` so teardown time never inflates ``output_tok_s``.
+    CLI outer-turn records (``cli: true``) include internal tool wall time in
+    ``stream_ms``.
+    """
     stream = record.get('stream_ms')
     if not isinstance(stream, (int, float)) or isinstance(stream, bool) or stream <= 0:
         return None
+    if _is_whole_message(record):
+        return float(stream) / 1000.0
     ttft = record.get('ttft_ms')
     if isinstance(ttft, (int, float)) and not isinstance(ttft, bool) and 0 <= ttft < stream:
-        return (float(stream) - float(ttft)) / 1000.0
+        span = float(stream) - float(ttft)
+        if span >= MIN_DECODE_SPAN_MS:
+            return span / 1000.0
     return float(stream) / 1000.0
 
 
@@ -149,6 +179,8 @@ def summarise(records: list[dict[str, Any]]) -> dict[str, Any]:
             'cache_hit_rate': (cached / prompt) if prompt else None,
             'calls_with_cache_hit': sum(1 for c in with_tokens if int(c.get('cached_tokens') or 0) > 0),
             'calls_with_tokens': len(with_tokens),
+            'cli_calls': sum(1 for c in calls if _is_cli_call(c)),
+            'whole_message_calls': sum(1 for c in calls if _is_whole_message(c)),
         }
 
     actions = by_kind.get('computer_action', [])
@@ -210,6 +242,18 @@ def render(summary: dict[str, Any]) -> str:
                 f"  {_fmt(tok_s['p50'], 1):>9} {_fmt(tok_s['p90'], 1):>7} {_fmt(tok_s['p95'], 1):>7}"
                 f"  {_pct(row['cache_hit_rate']):>9}"
             )
+        has_cli = any(
+            row.get('cli_calls') or name.split('/', 1)[0].lower() in _CLI_PROVIDERS
+            for name, row in summary['models'].items()
+        )
+        has_whole = any(row.get('whole_message_calls') for row in summary['models'].values())
+        if has_cli:
+            out.append(
+                '  Note: coding-agent CLI turns include tool wall time in stream_ms/ttft_ms; '
+                'whole-message and <50 ms spans use full stream_ms for tok/s.'
+            )
+        elif has_whole:
+            out.append('  Note: whole-message/buffered calls and <50 ms spans use full stream_ms for tok/s.')
     computer = summary['computer']
     apt, action, gap = computer['actions_per_turn'], computer['action_ms'], computer['gap_ms']
     out += [

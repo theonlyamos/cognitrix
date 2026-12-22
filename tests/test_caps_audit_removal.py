@@ -157,6 +157,136 @@ async def test_effective_skips_admin_lookup_when_no_default_cap(setup, monkeypat
     assert admin_checks == 1
 
 
+async def test_blocked_message_does_not_cache_transient_db_errors(setup, monkeypatch):
+    bob = str(setup.bob.id)
+    await caps.save(bob, mode='custom', monthly_tokens=10)
+    _spend(bob, 100, 0)
+    await usage.flush()
+    caps.forget()
+
+    now = [2000.0]
+    monkeypatch.setattr(caps.time, 'monotonic', lambda: now[0])
+
+    orig_effective = caps.effective
+    should_fail = [True]
+
+    async def flaky_effective(user_id, *, is_admin=None):
+        if should_fail[0]:
+            raise RuntimeError('transient sqlite error')
+        return await orig_effective(user_id, is_admin=is_admin)
+
+    monkeypatch.setattr(caps, 'effective', flaky_effective)
+
+    # Transient failure fails open (returns None) without writing to _cache.
+    assert await caps.blocked_message(bob) is None
+    assert bob not in caps._cache
+
+    # Next call at the exact same timestamp retries immediately and enforces the cap.
+    should_fail[0] = False
+    msg = await caps.blocked_message(bob)
+    assert msg and 'spending limit' in msg
+    assert bob in caps._cache
+
+
+async def test_in_flight_blocked_message_does_not_resurrect_entry_after_forget(setup, monkeypatch):
+    import asyncio
+
+    bob = str(setup.bob.id)
+    await caps.save(bob, mode='custom', monthly_tokens=1_000)
+    _spend(bob, 100, 0)
+    await usage.flush()
+    caps.forget()
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    orig_effective = caps.effective
+    pause_first = [True]
+
+    async def slow_effective(user_id, *, is_admin=None):
+        res = await orig_effective(user_id, is_admin=is_admin)
+        if pause_first[0]:
+            pause_first[0] = False
+            entered.set()
+            await release.wait()
+        return res
+
+    monkeypatch.setattr(caps, 'effective', slow_effective)
+
+    # Start an in-flight check that reads the old unblocked cap.
+    in_flight = asyncio.create_task(caps.blocked_message(bob))
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+    # Lower the cap while the check is in flight (save() calls forget() and bumps _cache_gen).
+    await caps.save(bob, mode='custom', monthly_tokens=50)
+    release.set()
+
+    # The stale in-flight coroutine returns its old result but must not cache it.
+    assert await in_flight is None
+    assert bob not in caps._cache
+
+    # The very next call sees the lowered cap immediately.
+    msg = await caps.blocked_message(bob)
+    assert msg and 'spending limit' in msg
+
+
+async def test_admin_role_change_invalidates_spending_cap_cache(setup):
+    from cognitrix.api.routes import admin
+    from cognitrix.models import User
+
+    ada, bob = str(setup.ada.id), str(setup.bob.id)
+    await caps.save(caps.DEFAULT_KEY, mode='custom', monthly_cost=1.0)
+    _spend(ada, 300_000, 0)  # $1.50 > $1.00 default cap
+    _spend(bob, 300_000, 0)  # $1.50 > $1.00 default cap
+    await usage.flush()
+    caps.forget()
+
+    # Warm the cache: member Bob is blocked, admin Ada is exempt.
+    assert await caps.blocked_message(bob) is not None
+    assert await caps.blocked_message(ada) is None
+
+    # Promoting Bob to admin drops Bob's cached block immediately.
+    ada_ctx = await admin.admin_only(_ctx(setup.ada))
+    await admin.update_user(bob, admin.UserUpdate(role='admin'), ada_ctx)
+    assert bob not in caps._cache
+    assert await caps.blocked_message(bob) is None
+
+    # Demoting Ada to member drops Ada's cached exemption immediately.
+    bob_ctx = await admin.admin_only(_ctx(await User.get(bob)))
+    await admin.update_user(ada, admin.UserUpdate(role='member'), bob_ctx)
+    assert ada not in caps._cache
+    msg = await caps.blocked_message(ada)
+    assert msg and 'spending limit' in msg
+
+
+async def test_caps_cache_prunes_expired_entries_and_stays_bounded(setup, monkeypatch):
+    bob = str(setup.bob.id)
+    caps.forget()
+
+    now = [5000.0]
+    monkeypatch.setattr(caps.time, 'monotonic', lambda: now[0])
+
+    # Populate >1024 entries: 1020 expired + 5 fresh.
+    for i in range(1020):
+        caps._cache[f'expired-{i}'] = (now[0] - caps.CACHE_SECONDS - 1.0, None)
+    for i in range(5):
+        caps._cache[f'fresh-{i}'] = (now[0] - 5.0, None)
+
+    assert await caps.blocked_message(bob) is None
+    assert len(caps._cache) == 6
+    assert bob in caps._cache
+    for i in range(5):
+        assert f'fresh-{i}' in caps._cache
+    assert 'expired-0' not in caps._cache
+
+    # Even if all entries are unexpired, _cache stays bounded at _CACHE_MAX_ENTRIES.
+    caps.forget()
+    for i in range(caps._CACHE_MAX_ENTRIES + 10):
+        caps._cache[f'active-{i}'] = (now[0] - 1.0, None)
+    assert await caps.blocked_message(bob) is None
+    assert len(caps._cache) <= caps._CACHE_MAX_ENTRIES
+    assert bob in caps._cache
+
+
 async def test_a_capped_person_gets_a_message_instead_of_a_model_call(setup, monkeypatch):
     from cognitrix.providers.base import LLM, LLMManager
 

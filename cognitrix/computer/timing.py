@@ -110,19 +110,23 @@ class TurnStats:
 
     @property
     def actions(self) -> int:
-        return self._own.actions
+        with self._lock:
+            return self._own.actions
 
     @property
     def looks(self) -> int:
-        return self._own.looks
+        with self._lock:
+            return self._own.looks
 
     @property
     def action_s(self) -> float:
-        return self._own.action_s
+        with self._lock:
+            return self._own.action_s
 
     @property
     def gap_s(self) -> float:
-        return self._own.gap_s
+        with self._lock:
+            return self._own.gap_s
 
     def _belongs_to_owner(self, agent: str | None, session: str | None) -> bool:
         if self.session is not None and session is not None and session != self.session:
@@ -170,8 +174,15 @@ class TurnStats:
                 if snap is None:
                     continue
                 label = aid or sid or '-'
-                if label in out and sid:
-                    label = f'{aid or "-"}@{sid}'
+                if label in out:
+                    candidate = f'{aid or "-"}@{sid}' if sid else label
+                    if candidate not in out:
+                        label = candidate
+                    else:
+                        suffix = 2
+                        while f'{candidate}#{suffix}' in out:
+                            suffix += 1
+                        label = f'{candidate}#{suffix}'
                 out[label] = snap
             return out
 

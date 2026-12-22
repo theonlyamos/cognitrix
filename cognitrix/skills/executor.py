@@ -797,7 +797,7 @@ class SkillExecutor:
 
         sub_manager = AgentManager(agent)
         from cognitrix.computer import timing as computer_timing
-        skill_timing = computer_timing.TurnStats(agent=str(agent.id))
+        skill_timing = computer_timing.TurnStats(agent=agent.id or agent.name)
         messages: list[dict[str, Any]] = [
             {'role': 'system', 'content': sub_manager.formatted_system_prompt()},
             {'role': 'user', 'content': prompt},

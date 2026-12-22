@@ -35,6 +35,13 @@ CHAT_CHOICES = ('computer', 'run_in_sandbox', 'folders', 'record', 'record_whole
 # (Manage Paired Computers 'use') changes the copy the turn saves at its end too.
 live_session: ContextVar[Any] = ContextVar('live_session', default=None)
 
+# Per-turn single-flight cache for swarms.service.get_settings(user_key), bound
+# only while setup_tasks and context_tasks run so _lookup_swarm_rules,
+# _lookup_swarm_category, and _team_note read the row at most once per turn.
+_turn_swarm_settings: ContextVar[dict[str, asyncio.Task[Any]] | None] = ContextVar(
+    '_turn_swarm_settings', default=None,
+)
+
 
 def format_duration(seconds: float) -> str:
     """Format duration in human-readable format."""
@@ -431,6 +438,26 @@ async def _team_ready() -> bool:
         return False
 
 
+async def _load_turn_swarm_settings(user_key: str) -> Any:
+    """Read swarm settings, sharing one in-flight/cached lookup per user_key during turn setup."""
+    from cognitrix.swarms.service import get_settings as swarm_settings
+
+    key = str(user_key or '')
+    cache = _turn_swarm_settings.get()
+    if cache is None:
+        return await swarm_settings(key)
+    task = cache.get(key)
+    if task is None:
+        task = asyncio.create_task(swarm_settings(key))
+        cache[key] = task
+    try:
+        return await task
+    except Exception:
+        if cache.get(key) is task:
+            cache.pop(key, None)
+        raise
+
+
 async def _team_note(agent: Any) -> str:
     """Project team: the lead is told who its team is and how to run a feature."""
     from cognitrix.projects.context import get as turn_project
@@ -442,9 +469,7 @@ async def _team_note(agent: Any) -> str:
     agents = await team_agents(project, project.user_id)
     if not can_lead(project, agents):
         return ''
-    from cognitrix.swarms.service import get_settings as swarm_settings
-
-    if not (await swarm_settings(project.user_id)).enabled:
+    if not (await _load_turn_swarm_settings(project.user_id)).enabled:
         return ('## Project team\nProject team is on, but swarms are turned off in Settings > Swarms, so you '
                 'cannot hand work to the other project agents. Do the work yourself and tell the person once.')
     return team_note(project, agents, agent)
@@ -1706,9 +1731,10 @@ class Session(Model):
         # Run independent turn-setup lookups concurrently, then apply their
         # tools and ContextVar updates in the exact original order on this task.
         owner = self.user_id or getattr(tool_context, 'user_id', None)
-        supports_tools = getattr(agent.llm, 'supports_tool_use', True)
+        supports_tools = getattr(getattr(agent, 'llm', None), 'supports_tool_use', True)
         incognito = bool(getattr(self, 'incognito', False))
         restricted = bool(getattr(tool_context, 'restricted', False))
+        agent_tools = getattr(agent, 'tools', None) or ()
         try:
             from cognitrix.board.service import board_note_ctx
 
@@ -1720,7 +1746,7 @@ class Session(Model):
         wants_payment_tools = bool(interface in ('web', 'ws', 'task') and owner and supports_tools)
         wants_mail_tools = bool(
             interface in ('web', 'ws', 'task') and owner and supports_tools
-            and not any(str(getattr(t, 'name', '')).lower() == 'send email' for t in agent.tools)
+            and not any(str(getattr(t, 'name', '')).lower() == 'send email' for t in agent_tools)
         )
         wants_swarm_tools = bool(
             interface in ('web', 'ws') and owner and not self.task_id and not self.group_chat
@@ -1740,7 +1766,7 @@ class Session(Model):
             and not getattr(tool_context, 'device_host', False)
         )
         has_window_tools = bool(
-            {str(getattr(t, 'name', '')).lower().replace('_', ' ') for t in agent.tools} & _WINDOW_TOOL_NAMES
+            {str(getattr(t, 'name', '')).lower().replace('_', ' ') for t in agent_tools} & _WINDOW_TOOL_NAMES
         )
         wants_browser_offer = bool(
             interface in ('web', 'ws', 'task') and not restricted
@@ -1756,15 +1782,23 @@ class Session(Model):
                 _rp_err = exc
         _repo_owner = getattr(tool_context, 'user_id', None) if tool_context is not None else self.user_id
         wants_repo_token = bool(
-            _rp is not None and _rp.repos and _repo_owner and str(_repo_owner) == str(_rp.user_id)
+            _rp is not None and getattr(_rp, 'repos', None) and _repo_owner
+            and str(_repo_owner) == str(getattr(_rp, 'user_id', ''))
         )
 
         async def _lookup_swarm_rules():
             # The Swarm-on note lists only models the person's provider rules allow.
-            from cognitrix.tools.swarm import load_swarm_rules, swarm_rules
+            from cognitrix.swarms import service as swarms_service
+            from cognitrix.tools.swarm import load_swarm_rules, swarm_requested, swarm_rules
 
+            rules_user = str(self.user_id or '')
+            if owner and rules_user == str(owner):
+                if not swarm_requested.get():
+                    return False, swarm_rules.get()
+                settings = await _load_turn_swarm_settings(rules_user)
+                return True, swarms_service.provider_rules(settings)
             before = swarm_rules.get()
-            await load_swarm_rules(str(self.user_id or ''))
+            await load_swarm_rules(rules_user)
             after = swarm_rules.get()
             return (after is not before), after
 
@@ -1790,9 +1824,7 @@ class Session(Model):
                     _team_on(self) and await _team_ready()):
                 # Project team is on for this chat (by default, or by the person),
                 # and its project still has a team (two agents or more).
-                from cognitrix.swarms.service import get_settings as swarm_settings
-
-                if (await swarm_settings(str(owner))).enabled:
+                if (await _load_turn_swarm_settings(str(owner))).enabled:
                     return SWARM_TOOL_CATEGORY
             return None
 
@@ -1878,7 +1910,17 @@ class Session(Model):
         if wants_repo_token:
             setup_tasks['repo_token'] = _lookup_repo_token()
 
-        setup_results = await _gather_named(setup_tasks)
+        swarm_settings_cache: dict[str, asyncio.Task[Any]] = {}
+        swarm_settings_tok = _turn_swarm_settings.set(swarm_settings_cache)
+        try:
+            setup_results = await _gather_named(setup_tasks)
+        except BaseException:
+            for t in swarm_settings_cache.values():
+                if not t.done():
+                    t.cancel()
+            raise
+        finally:
+            _turn_swarm_settings.reset(swarm_settings_tok)
 
         swarm_rules_res = setup_results['swarm_rules']
         if isinstance(swarm_rules_res, Exception):
@@ -2457,7 +2499,10 @@ class Session(Model):
 
         from cognitrix.agents import right_now as _right_now
 
-        wants_artifacts = any(str(getattr(t, 'name', '')).lower() == 'publish artifact' for t in agent.tools)
+        wants_artifacts = any(
+            str(getattr(t, 'name', '')).lower() == 'publish artifact'
+            for t in (getattr(agent, 'tools', None) or ())
+        )
         started = getattr(self, 'started_by', None) or {}
         wants_team_note = bool(_team_on(self) and (not started or started.get('project_team')))
         wants_right_now = bool(interface in ('web', 'ws', 'cli') and not getattr(self, 'started_by', None))
@@ -2487,14 +2532,31 @@ class Session(Model):
             after = stable_system_prefix.get()
             return built, (after is not before), after
 
+        async def _persist_turn_metadata():
+            # Sequence set_ran_on before _save_default_folders so Session.update_one's
+            # chat_index.refresh reads the updated ran_on instead of racing and
+            # clobbering ChatIndex.ran_on back to None (and avoids SQLite write-lock
+            # contention between the two writes).
+            ran_on_err: Exception | None = None
+            folders_err: Exception | None = None
+            if needs_ran_on:
+                try:
+                    await self.set_ran_on(ran_on_place)
+                except Exception as exc:
+                    ran_on_err = exc
+            if folders_defaulted:
+                try:
+                    await self._save_default_folders()
+                except Exception as exc:
+                    folders_err = exc
+            return ran_on_err, folders_err
+
         # Pre-call prompt and context lookups are independent (and read the
         # updated history + ContextVars already applied above), so run them at
         # the same time.
         context_tasks: dict[str, Any] = {'prompt': _lookup_prompt()}
-        if needs_ran_on:
-            context_tasks['ran_on'] = self.set_ran_on(ran_on_place)
-        if folders_defaulted:
-            context_tasks['default_folders'] = self._save_default_folders()
+        if needs_ran_on or folders_defaulted:
+            context_tasks['turn_metadata'] = _persist_turn_metadata()
         if wants_artifacts:
             context_tasks['artifact_block'] = _lookup_artifact_block()
         if wants_team_note:
@@ -2502,12 +2564,27 @@ class Session(Model):
         if wants_right_now:
             context_tasks['right_now'] = _lookup_right_now()
 
-        context_results = await _gather_named(context_tasks)
+        swarm_settings_tok = _turn_swarm_settings.set(swarm_settings_cache)
+        try:
+            context_results = await _gather_named(context_tasks)
+        except BaseException:
+            for t in swarm_settings_cache.values():
+                if not t.done():
+                    t.cancel()
+            raise
+        finally:
+            _turn_swarm_settings.reset(swarm_settings_tok)
 
-        if needs_ran_on and isinstance(context_results['ran_on'], Exception):
-            logger.debug('Could not record where the turn runs', exc_info=context_results['ran_on'])
-        if folders_defaulted and isinstance(context_results['default_folders'], Exception):
-            logger.debug('Could not keep the chat default folders', exc_info=context_results['default_folders'])
+        if needs_ran_on or folders_defaulted:
+            meta_res = context_results['turn_metadata']
+            if isinstance(meta_res, Exception):
+                logger.debug('Could not persist turn metadata', exc_info=meta_res)
+            else:
+                ran_on_err, folders_err = meta_res
+                if ran_on_err is not None:
+                    logger.debug('Could not record where the turn runs', exc_info=ran_on_err)
+                if folders_err is not None:
+                    logger.debug('Could not keep the chat default folders', exc_info=folders_err)
 
         # Artifacts: how and when to deliver work as an artifact, and the ones
         # this chat or task already made (artifact_pages/guidance.py). Only

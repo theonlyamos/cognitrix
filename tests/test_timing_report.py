@@ -156,3 +156,54 @@ def test_main_prints_the_report(report, log_file, capsys):
 def test_main_on_a_missing_file(report, tmp_path, capsys):
     assert report.main(['--file', str(tmp_path / 'none.jsonl'), '--json']) == 0
     assert json.loads(capsys.readouterr().out)['records'] == 0
+
+
+def test_whole_message_and_tiny_decode_spans_fall_back_to_stream_ms(report):
+    records = [
+        # Whole-message CLI call: even with 200 ms teardown (>= 50 ms), must use full stream_ms (5.0 s -> 100 tok/s).
+        {**_call('2026-12-20T10:00:00+00:00', 4800, 5000, prompt=100, completion=500, model='gpt-6.2-sol'),
+         'provider': 'codex', 'cli': True, 'whole_message': True},
+        # Legacy/alternate buffered flag: 5 ms teardown -> full stream_ms (2.0 s -> 50 tok/s).
+        {**_call('2026-12-20T10:00:01+00:00', 1995, 2000, prompt=100, completion=100, model='gpt-6.2-sol'),
+         'provider': 'codex', 'buffered': True},
+        # Single-chunk API response (1 ms decode span < 50 ms, no whole_message flag): full stream_ms (2.0 s -> 100 tok/s).
+        _call('2026-12-20T10:00:02+00:00', 1999, 2000, prompt=100, completion=200, model='single-chunk'),
+        # 49 ms span (< 50 ms): still falls back to full stream_ms (1.0 s -> 80 tok/s).
+        _call('2026-12-20T10:00:03+00:00', 951, 1000, prompt=100, completion=80, model='single-chunk'),
+        # Exact 50 ms boundary (not whole_message): uses decode span 0.05 s -> 1000 tok/s.
+        _call('2026-12-20T10:00:04+00:00', 1950, 2000, prompt=100, completion=50, model='boundary'),
+    ]
+    summary = report.summarise(records)
+
+    codex = summary['models']['codex/gpt-6.2-sol']
+    assert codex['output_tok_s']['count'] == 2
+    assert codex['output_tok_s']['p50'] == pytest.approx(75.0)
+    assert codex['output_tok_s']['p95'] == pytest.approx(97.5)
+    assert codex['cli_calls'] == 2
+    assert codex['whole_message_calls'] == 2
+
+    single = summary['models']['openai/single-chunk']
+    assert single['output_tok_s']['count'] == 2
+    assert single['output_tok_s']['p50'] == pytest.approx(90.0)
+    assert single['output_tok_s']['p95'] == pytest.approx(99.0)
+    assert single['cli_calls'] == 0
+    assert single['whole_message_calls'] == 0
+
+    boundary = summary['models']['openai/boundary']
+    assert boundary['output_tok_s']['p50'] == pytest.approx(1000.0)
+
+    rendered = report.render(summary)
+    assert 'coding-agent CLI turns include tool wall time' in rendered
+
+
+def test_render_notes_whole_message_without_cli_and_omits_note_for_plain_api(report):
+    plain = report.summarise([
+        _call('2026-12-20T10:00:00+00:00', 200, 1200, prompt=100, completion=50, model='m1'),
+    ])
+    assert 'Note:' not in report.render(plain)
+
+    buffered_api = report.summarise([
+        {**_call('2026-12-20T10:00:00+00:00', 1100, 1200, prompt=100, completion=60, model='m1'),
+         'whole_message': True},
+    ])
+    assert 'whole-message/buffered calls' in report.render(buffered_api)

@@ -70,11 +70,23 @@ class SpendingCap(Model):
         return '' if value is None else str(value)
 
 
+_CACHE_MAX_ENTRIES = 1024
 _cache: dict[str, tuple[float, str | None]] = {}
+_cache_gen: int = 0
+
+
+def _prune_cache(now: float) -> None:
+    expired = [k for k, (ts, _) in _cache.items() if now - ts >= CACHE_SECONDS]
+    for k in expired:
+        _cache.pop(k, None)
+    while len(_cache) > _CACHE_MAX_ENTRIES:
+        _cache.pop(next(iter(_cache)), None)
 
 
 def forget(user_id: str | None = None) -> None:
     """Drop cached answers (after a cap changes)."""
+    global _cache_gen
+    _cache_gen += 1
     if user_id is None:
         _cache.clear()
     else:
@@ -229,6 +241,7 @@ async def blocked_message(user_id: str | None) -> str | None:
     hit = _cache.get(key)
     if hit is not None and now - hit[0] < CACHE_SECONDS:
         return hit[1]
+    gen = _cache_gen
     message: str | None = None
     try:
         cap = await effective(key)
@@ -240,8 +253,12 @@ async def blocked_message(user_id: str | None) -> str | None:
                 await _warn_once(key, state)
     except Exception:
         logger.debug('Could not check the spending cap for %s', key, exc_info=True)
-        message = None
-    _cache[key] = (now, message)
+        return None
+    if _cache_gen == gen:
+        _cache.pop(key, None)
+        _cache[key] = (now, message)
+        if len(_cache) > _CACHE_MAX_ENTRIES:
+            _prune_cache(now)
     return message
 
 

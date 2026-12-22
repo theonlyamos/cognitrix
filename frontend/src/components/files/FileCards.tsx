@@ -3,6 +3,7 @@ import {
   Box, Download, File, FileArchive, FileAudio, FileCode, FileImage, FileSpreadsheet, FileText, FileVideo,
   Loader2, Maximize2, Pause, Play, Presentation, Type,
 } from 'lucide-react';
+import { errorMessage } from '@/lib/api';
 import {
   downloadFile, fileMeta, fileSrc, fmtDuration, loadDetails, requestOpenFile,
   type FileKind, type ProducedFileDetails, type ProducedFileRef,
@@ -257,8 +258,7 @@ export function FileCard({ file }: { file: ProducedFileRef }) {
     try {
       await downloadFile(file.id);
     } catch (err) {
-      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
-      setError(detail || tr('ui.producedFiles.downloadFailed'));
+      setError(errorMessage(err, tr('ui.producedFiles.downloadFailed')));
     } finally {
       setDownloading(false);
     }

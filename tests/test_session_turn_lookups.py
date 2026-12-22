@@ -209,12 +209,10 @@ async def test_setup_lookups_run_concurrently_and_apply_context_and_tools(monkey
     _stub_turn_environment(monkeypatch, llm_capture=capture)
     _patch_default_lookups(monkeypatch)
 
-    # All 8 independent setup lookups must reach the barrier concurrently.
-    arrive = _barrier(8)
-
-    async def fake_load_swarm_rules(user_key: str):
-        await arrive()
-        swarm_tools.swarm_rules.set({'blocked': ['groq'], 'only': []})
+    # All 7 independent setup lookups must reach the barrier concurrently
+    # (swarm_rules and swarm_category share one swarms.service.get_settings call).
+    arrive = _barrier(7)
+    swarm_settings_calls = 0
 
     async def fake_mem_settings(user_key: str):
         await arrive()
@@ -229,8 +227,10 @@ async def test_setup_lookups_run_concurrently_and_apply_context_and_tools(monkey
         return True
 
     async def fake_swarm_settings(user_key: str):
+        nonlocal swarm_settings_calls
+        swarm_settings_calls += 1
         await arrive()
-        return SimpleNamespace(enabled=True)
+        return SimpleNamespace(enabled=True, blocked_providers=['groq'], admin_providers=[])
 
     async def fake_board_settings(user_key: str):
         await arrive()
@@ -247,7 +247,6 @@ async def test_setup_lookups_run_concurrently_and_apply_context_and_tools(monkey
         await arrive()
         return []
 
-    monkeypatch.setattr(swarm_tools, 'load_swarm_rules', fake_load_swarm_rules)
     monkeypatch.setattr(memory_saved, 'get_settings', fake_mem_settings)
     monkeypatch.setattr(payments_service, 'agent_may_ask', fake_agent_may_ask)
     monkeypatch.setattr(agent_mail, 'agent_has_address', fake_agent_has_address)
@@ -265,6 +264,7 @@ async def test_setup_lookups_run_concurrently_and_apply_context_and_tools(monkey
     session = _session()
     ctx = ToolExecutionContext(user_id='u1', session_id='sess-1', agent_id='agent-1')
 
+    req_tok = swarm_tools.swarm_requested.set(True)
     rules_tok = swarm_tools.swarm_rules.set(None)
     board_tok = board_service.board_note_ctx.set('')
     skills_tok = personal_skills.personal_skills_ctx.set(())
@@ -272,10 +272,13 @@ async def test_setup_lookups_run_concurrently_and_apply_context_and_tools(monkey
         await session._run_turn('hello', agent, interface='web', stream=False, output=_noop_output,
                                 save_history=False, tool_context=ctx)
     finally:
+        swarm_tools.swarm_requested.reset(req_tok)
         swarm_tools.swarm_rules.reset(rules_tok)
         board_service.board_note_ctx.reset(board_tok)
         personal_skills.personal_skills_ctx.reset(skills_tok)
 
+    # Shared swarm settings fetched only once across swarm_rules and swarm_category.
+    assert swarm_settings_calls == 1
     # ContextVars propagated onto the turn task and visible to the LLM call.
     assert capture['swarm_rules'] == {'blocked': ['groq'], 'only': []}
     assert capture['board_note'] == 'BOARD_DIGEST'
@@ -436,8 +439,11 @@ async def test_individual_lookup_failures_stay_isolated(monkeypatch):
     async def ok_team_note(_agent):
         return 'SURVIVING_TEAM_NOTE'
 
+    def boom_sync(*_a, **_k):
+        raise RuntimeError('lookup exploded')
+
     # Fail several lookups across both phases; the rest must still succeed.
-    monkeypatch.setattr(swarm_tools, 'load_swarm_rules', boom)
+    monkeypatch.setattr(swarms_service, 'provider_rules', boom_sync)
     monkeypatch.setattr(payments_service, 'agent_may_ask', boom)
     monkeypatch.setattr(board_service, 'get_settings', boom)
     monkeypatch.setattr(art_guidance, 'context_block', boom)
@@ -453,12 +459,14 @@ async def test_individual_lookup_failures_stay_isolated(monkeypatch):
     agent = _agent()
     ctx = ToolExecutionContext(user_id='u1', session_id='sess-1', agent_id='agent-1')
 
+    req_tok = swarm_tools.swarm_requested.set(True)
     board_tok = board_service.board_note_ctx.set('STALE_BOARD')
     skills_tok = personal_skills.personal_skills_ctx.set(())
     try:
         await session._run_turn('hello', agent, interface='web', stream=False, output=_noop_output,
                                 save_history=False, tool_context=ctx)
     finally:
+        swarm_tools.swarm_requested.reset(req_tok)
         board_service.board_note_ctx.reset(board_tok)
         personal_skills.personal_skills_ctx.reset(skills_tok)
 
@@ -469,6 +477,7 @@ async def test_individual_lookup_failures_stay_isolated(monkeypatch):
     tool_names = {t['function']['name'].lower().replace('_', ' ') for t in (capture['tools'] or [])}
     assert 'memory' in tool_names
     assert 'send email' in tool_names
+    assert 'spawn workers' in tool_names
     assert 'board' not in tool_names
     assert 'pay' not in tool_names
 
@@ -689,3 +698,258 @@ async def test_incognito_guest_public_link_and_task_semantics_preserved(monkeypa
     names = {t['function']['name'].lower().replace('_', ' ') for t in (capture['tools'] or [])}
     assert 'load skill' not in names and 'set theme' not in names and 'propose skill' not in names
     assert 'board' in names and 'send email' in names
+
+
+@pytest.mark.asyncio
+async def test_ran_on_sequenced_before_default_folders_and_parallel_with_context_lookups(monkeypatch):
+    from cognitrix.agents import right_now
+    from cognitrix.artifact_pages import guidance as art_guidance
+    from cognitrix.sessions import base as session_base
+
+    capture: dict[str, Any] = {}
+    _stub_turn_environment(monkeypatch, llm_capture=capture)
+    _patch_default_lookups(monkeypatch)
+
+    events: list[str] = []
+    # Metadata coroutine runs concurrently with build_prompt, artifacts, team_note, right_now.
+    arrive = _barrier(5)
+
+    async def fake_set_ran_on(self, place):
+        events.append('ran_on_start')
+        await arrive()
+        await asyncio.sleep(0.01)
+        events.append('ran_on_end')
+
+    async def fake_save_default_folders(self):
+        events.append('folders_start')
+        await asyncio.sleep(0.01)
+        events.append('folders_end')
+
+    async def fake_artifacts(*_a, **_k):
+        await arrive()
+        return 'ARTS'
+
+    async def fake_team_note(_agent):
+        await arrive()
+        return 'TEAM'
+
+    async def fake_right_now(*_a, **_k):
+        await arrive()
+        return ''
+
+    async def fake_build_prompt(self, agent, session):
+        await arrive()
+        return [
+            {'role': 'system', 'type': 'text', 'content': 'SYS'},
+            {'role': 'user', 'type': 'text', 'content': 'hello'},
+        ]
+
+    monkeypatch.setattr(Session, 'set_ran_on', fake_set_ran_on)
+    monkeypatch.setattr(Session, '_save_default_folders', fake_save_default_folders)
+    monkeypatch.setattr(art_guidance, 'context_block', fake_artifacts)
+    monkeypatch.setattr(session_base, '_team_note', fake_team_note)
+    monkeypatch.setattr(right_now, 'note', fake_right_now)
+    monkeypatch.setattr('cognitrix.memory.hybrid_context.HybridContextManager.build_prompt', fake_build_prompt)
+
+    session = _session(project_id='proj-1', project_team=True, folders=None)
+    agent = _agent()
+    ctx = ToolExecutionContext(user_id='u1', session_id='sess-1', agent_id='agent-1')
+    await session._run_turn('hello', agent, interface='web', stream=False, output=_noop_output,
+                            save_history=True, tool_context=ctx)
+
+    assert events == ['ran_on_start', 'ran_on_end', 'folders_start', 'folders_end']
+
+    # Failure in set_ran_on must not stop _save_default_folders from running, and vice versa.
+    ran_calls: list[str] = []
+
+    async def failing_ran_on(self, place):
+        ran_calls.append('ran_on_boom')
+        raise RuntimeError('ran_on failed')
+
+    async def failing_folders(self):
+        ran_calls.append('folders_boom')
+        raise RuntimeError('folders failed')
+
+    monkeypatch.setattr(Session, 'set_ran_on', failing_ran_on)
+    monkeypatch.setattr(Session, '_save_default_folders', failing_folders)
+    monkeypatch.setattr(art_guidance, 'context_block', lambda *_a, **_k: asyncio.sleep(0, result=''))
+    monkeypatch.setattr(session_base, '_team_note', lambda _a: asyncio.sleep(0, result=''))
+    monkeypatch.setattr(right_now, 'note', lambda *_a, **_k: asyncio.sleep(0, result=''))
+    monkeypatch.setattr(
+        'cognitrix.memory.hybrid_context.HybridContextManager.build_prompt',
+        lambda self, a, s: asyncio.sleep(0, result=[
+            {'role': 'system', 'type': 'text', 'content': 'SYS'},
+            {'role': 'user', 'type': 'text', 'content': 'hello'},
+        ]),
+    )
+
+    session2 = _session(folders=None)
+    await session2._run_turn('hello', _agent(), interface='web', stream=False, output=_noop_output,
+                             save_history=True, tool_context=ctx)
+    assert ran_calls == ['ran_on_boom', 'folders_boom']
+
+
+@pytest.mark.asyncio
+async def test_first_turn_preserves_chat_index_ran_on_when_default_folders_saved(tmp_path, monkeypatch):
+    from cognitrix.session_ownership import claim_new
+    from cognitrix.sessions.index import ChatIndex
+    from tests.test_session_ownership_routes import _initialize_routes_db
+
+    await _initialize_routes_db(tmp_path)
+    _patch_default_lookups(monkeypatch)
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kw):
+        resp = LLMResponse()
+        resp.add_chunk('done')
+        return resp
+
+    monkeypatch.setattr('cognitrix.providers.base.LLMManager.generate_response', staticmethod(fake_generate))
+
+    session = Session(agent_id='agent-1', user_id='u1', folders=None)
+    await session.save()
+    await claim_new(str(session.id), 'u1', 'agent-1')
+
+    # Slow down set_ran_on slightly so an unsequenced _save_default_folders would
+    # have read ran_on=None and clobbered ChatIndex.ran_on back to None.
+    orig_set_ran_on = Session.set_ran_on
+
+    async def slow_set_ran_on(self, place):
+        await asyncio.sleep(0.02)
+        await orig_set_ran_on(self, place)
+
+    monkeypatch.setattr(Session, 'set_ran_on', slow_set_ran_on)
+
+    ctx = ToolExecutionContext(user_id='u1', session_id=str(session.id), agent_id='agent-1')
+    await session('hello', _agent(), interface='web', stream=False, output=_noop_output, tool_context=ctx)
+
+    stored = await Session.get(str(session.id))
+    row = await ChatIndex.find_one({'session_id': str(session.id)})
+    assert stored is not None and stored.ran_on is not None and stored.ran_on['kind'] == 'server'
+    assert stored.folders is not None and len(stored.folders) >= 1
+    assert row is not None and row.ran_on is not None and row.ran_on['kind'] == 'server'
+
+
+@pytest.mark.asyncio
+async def test_swarm_settings_deduplicated_across_rules_category_and_team_note(monkeypatch):
+    import importlib
+
+    from cognitrix.projects import context as project_context
+    from cognitrix.projects import team as project_team
+    from cognitrix.swarms import service as swarms_service
+
+    swarm_tools = importlib.import_module('cognitrix.tools.swarm')
+
+    capture: dict[str, Any] = {}
+    _stub_turn_environment(monkeypatch, llm_capture=capture)
+    _patch_default_lookups(monkeypatch)
+
+    calls: list[str] = []
+
+    async def counted_get_settings(user_key: str):
+        calls.append(user_key)
+        await asyncio.sleep(0.01)
+        return SimpleNamespace(enabled=True, blocked_providers=['groq'], admin_providers=['anthropic'])
+
+    teammate = _agent(id='agent-2', name='Reviewer')
+    lead = _agent(id='agent-1', name='Lead')
+
+    async def fake_team_agents(_project, _owner):
+        return [lead, teammate]
+
+    monkeypatch.setattr(swarms_service, 'get_settings', counted_get_settings)
+    monkeypatch.setattr(project_team, 'team_agents', fake_team_agents)
+
+    project = SimpleNamespace(
+        id='proj-1', name='App', user_id='u1', repos=[], instructions='',
+        knowledge=[], folders=[], shared_sandbox=False, team_lead='agent-1',
+        agents=['agent-1', 'agent-2'],
+    )
+    proj_tok = project_context.set_project(project)
+    req_tok = swarm_tools.swarm_requested.set(True)
+    rules_tok = swarm_tools.swarm_rules.set(None)
+    try:
+        ctx = ToolExecutionContext(user_id='u1', session_id='sess-1', agent_id='agent-1')
+        await _session(project_id='proj-1', project_team=True)._run_turn(
+            'build feature', lead, interface='web', stream=False, output=_noop_output,
+            save_history=False, tool_context=ctx,
+        )
+    finally:
+        swarm_tools.swarm_rules.reset(rules_tok)
+        swarm_tools.swarm_requested.reset(req_tok)
+        project_context.reset(proj_tok)
+
+    # One single DB read across _lookup_swarm_rules, _lookup_swarm_category, and _team_note.
+    assert calls == ['u1']
+    assert capture['swarm_rules'] == {'blocked': ['groq'], 'only': ['anthropic']}
+    tool_names = {t['function']['name'].lower().replace('_', ' ') for t in (capture['tools'] or [])}
+    assert 'spawn workers' in tool_names
+    assert 'Reviewer' in capture['prompt'][0]['content']
+
+    # Different project owner still fetches that project owner's settings separately.
+    calls.clear()
+    capture.clear()
+    other_project = SimpleNamespace(
+        id='proj-2', name='Other', user_id='u2', repos=[], instructions='',
+        knowledge=[], folders=[], shared_sandbox=False, team_lead='agent-1',
+        agents=['agent-1', 'agent-2'],
+    )
+    proj_tok = project_context.set_project(other_project)
+    req_tok = swarm_tools.swarm_requested.set(True)
+    rules_tok = swarm_tools.swarm_rules.set(None)
+    try:
+        ctx = ToolExecutionContext(user_id='u1', session_id='sess-1', agent_id='agent-1')
+        await _session(project_id='proj-2', project_team=True)._run_turn(
+            'build feature', lead, interface='web', stream=False, output=_noop_output,
+            save_history=False, tool_context=ctx,
+        )
+    finally:
+        swarm_tools.swarm_rules.reset(rules_tok)
+        swarm_tools.swarm_requested.reset(req_tok)
+        project_context.reset(proj_tok)
+
+    assert calls == ['u1', 'u2']
+
+    # Transient failure in get_settings stays isolated and is not cached across turns.
+    calls.clear()
+    capture.clear()
+
+    async def failing_get_settings(user_key: str):
+        calls.append(user_key)
+        raise RuntimeError('db blip')
+
+    monkeypatch.setattr(swarms_service, 'get_settings', failing_get_settings)
+    req_tok = swarm_tools.swarm_requested.set(True)
+    rules_tok = swarm_tools.swarm_rules.set(None)
+    try:
+        ctx = ToolExecutionContext(user_id='u1', session_id='sess-1', agent_id='agent-1')
+        await _session()._run_turn(
+            'hi', _agent(), interface='web', stream=False, output=_noop_output,
+            save_history=False, tool_context=ctx,
+        )
+    finally:
+        swarm_tools.swarm_rules.reset(rules_tok)
+        swarm_tools.swarm_requested.reset(req_tok)
+
+    assert calls == ['u1']
+    assert capture['prompt'] is not None
+    assert capture['swarm_rules'] is None
+
+
+@pytest.mark.asyncio
+async def test_minimal_agent_without_llm_or_tools_does_not_crash_turn_setup(monkeypatch):
+    _patch_default_lookups(monkeypatch)
+    seen = []
+
+    class Context:
+        async def build_prompt(self, _agent, current):
+            seen.append(list(current.chat))
+            raise RuntimeError('reached build_prompt')
+
+    minimal_agent = SimpleNamespace(
+        process_prompt=lambda prompt: {'role': 'User', 'type': 'text', 'content': prompt},
+        get_context_manager=lambda: Context(),
+    )
+    session = Session(agent_id='agent-1')
+    with pytest.raises(RuntimeError, match='reached build_prompt'):
+        await session._run_turn('hi', minimal_agent, interface='cli', save_history=False)
+    assert len(seen) == 1

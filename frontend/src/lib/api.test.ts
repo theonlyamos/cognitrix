@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AxiosAdapter } from 'axios';
 import { serverChanges } from '@/lib/serverChanges';
-import { api, errorMessage } from './api';
+import { api, detailText, errorMessage } from './api';
 
 const answered: AxiosAdapter = async (config) => ({ data: null, status: 200, statusText: 'OK', headers: {}, config });
 
@@ -63,5 +63,25 @@ describe('errorMessage', () => {
     expect(errorMessage(axiosError(409, { detail: { message: 'Claude Code is busy.', busy: true } }))).toBe('Claude Code is busy.');
     expect(errorMessage(axiosError(422, { detail: [] }))).toBe('Request failed (422).');
     expect(errorMessage(axiosError(500, { detail: { code: 123 } }))).toBe('Request failed (500).');
+  });
+});
+
+describe('detailText', () => {
+  it('normalizes strings, validation arrays, and object payloads without leaking [object Object]', () => {
+    expect(detailText('Plain detail')).toBe('Plain detail');
+    expect(detailText('   ')).toBe('');
+    expect(detailText([
+      { msg: 'Value error, First error' },
+      { message: 'Second error' },
+      { msg: 'Value error, First error' },
+      'Third error',
+    ])).toBe('First error; Second error; Third error');
+    expect(detailText({ message: 'Object message' })).toBe('Object message');
+    expect(detailText({ detail: 'Nested detail' })).toBe('Nested detail');
+    expect(detailText({ code: 42 })).toBe('');
+    expect(detailText([])).toBe('');
+    expect(detailText(null)).toBe('');
+    expect(detailText(undefined)).toBe('');
+    expect(detailText(123)).toBe('');
   });
 });

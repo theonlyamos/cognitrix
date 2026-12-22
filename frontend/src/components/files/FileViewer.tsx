@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Download, Loader2, Maximize2, Minimize2, X } from 'lucide-react';
 import { KindIcon } from '@/components/files/FileCards';
 import { SelectionReply } from '@/components/SelectionReply';
+import { errorMessage } from '@/lib/api';
 import {
   downloadFile, fileMeta, fileSrc, fmtSize, forgetDetails, getFile, getPreview, loadDetails, onOpenFileElsewhere, sourceLabel,
   type FilePreview, type ProducedFileDetails,
@@ -14,9 +15,6 @@ import { tr } from '@/lib/i18n';
 const MarkdownMessage = lazy(() => import('@/components/MarkdownMessage'));
 
 const iconButton = 'grid h-9 w-9 flex-none place-items-center rounded-md text-fg-dim hover:bg-panel-2 hover:text-fg md:h-8 md:w-8';
-
-const errorText = (err: unknown, fallback: string) =>
-  (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail || fallback;
 
 /** Sheets: a grid per tab. */
 function SheetView({ preview }: { preview: FilePreview }) {
@@ -154,7 +152,7 @@ function Body({ file }: { file: ProducedFileDetails }) {
     setPreview(null);
     setError('');
     getPreview(file.id).then((p) => { if (alive) setPreview(p); })
-      .catch((err) => { if (alive) setError(errorText(err, tr('ui.producedFiles.previewFailed'))); });
+      .catch((err) => { if (alive) setError(errorMessage(err, tr('ui.producedFiles.previewFailed'))); });
     return () => { alive = false; };
   }, [file.id, wantsPreview]);
   const url = file.url ? fileSrc(file.url) : '';
@@ -225,11 +223,11 @@ export function FileViewer({ fileId, onClose, onBack, expanded, onToggleExpand, 
         forgetDetails(fileId);
         if (alive) setFile(fetched);
       } catch (err) {
-        if (alive) setError(errorText(err, tr('ui.producedFiles.notAvailable')));
+        if (alive) setError(errorMessage(err, tr('ui.producedFiles.notAvailable')));
       } finally {
         if (alive) setCopying(false);
       }
-    }).catch((err) => { if (alive) setError(errorText(err, tr('ui.producedFiles.notFound'))); });
+    }).catch((err) => { if (alive) setError(errorMessage(err, tr('ui.producedFiles.notFound'))); });
     return () => { alive = false; };
   }, [fileId]);
 
@@ -238,7 +236,7 @@ export function FileViewer({ fileId, onClose, onBack, expanded, onToggleExpand, 
     try {
       await downloadFile(fileId);
     } catch (err) {
-      setError(errorText(err, tr('ui.producedFiles.downloadFailed')));
+      setError(errorMessage(err, tr('ui.producedFiles.downloadFailed')));
     } finally {
       setDownloading(false);
     }

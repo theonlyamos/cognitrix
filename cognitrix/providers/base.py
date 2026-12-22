@@ -599,8 +599,12 @@ def _is_official_openai_api(llm: Any) -> bool:
         return False
     if base == _DEFAULT_BASE_URLS['openai']:
         return True
-    parsed = urlsplit(base)
-    if parsed.scheme != 'https' or parsed.port not in (None, 443):
+    try:
+        parsed = urlsplit(base)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme != 'https' or port not in (None, 443):
         return False
     if parsed.username or parsed.password or parsed.query or parsed.fragment:
         return False
@@ -616,27 +620,45 @@ def _prompt_cache_scope() -> tuple[str, str, str]:
     Prefers the active agent (isolated by owner when present) so chats and
     tool-loop rounds of the same agent share its system-prompt and tool-list
     cache shard, falling back to the active session when no agent id is set.
+    Public-link sessions shard by session id so independent anonymous visitors
+    do not contend on one cache shard. An explicit agent-less usage owner
+    (``usage.set_owner(user_id, None)``) never inherits an outer
+    ``live_session`` or execution context.
     Reads ``sessions.base`` and ``tools.utils`` only if already loaded so
     provider code never introduces circular imports.
     """
     from cognitrix import usage as usage_log
 
-    owner = usage_log.current_owner() or {}
-    user_id = str(owner.get('user_id') or '').strip()
-    agent_id = str(owner.get('agent_id') or '').strip()
+    sessions_mod = sys.modules.get('cognitrix.sessions.base')
+    live_var = getattr(sessions_mod, 'live_session', None)
+    live = live_var.get() if live_var is not None else None
+
+    owner = usage_log.current_owner()
+    if owner is not None:
+        user_id = str(owner.get('user_id') or '').strip()
+        agent_id = str(owner.get('agent_id') or '').strip()
+        if not agent_id:
+            return '', '', ''
+        if live is not None and getattr(live, 'public_link_id', None):
+            live_agent_id = str(getattr(live, 'agent_id', '') or '').strip()
+            live_user_id = str(getattr(live, 'user_id', '') or '').strip()
+            if (not live_agent_id or live_agent_id == agent_id) and (
+                not live_user_id or live_user_id == user_id
+            ):
+                live_session_id = str(getattr(live, 'id', '') or '').strip()
+                return ('s', live_session_id, user_id) if live_session_id else ('', '', '')
+        return 'a', agent_id, user_id
+
+    user_id = ''
+    agent_id = ''
     session_id = ''
 
-    if not (agent_id and user_id):
-        sessions_mod = sys.modules.get('cognitrix.sessions.base')
-        live_var = getattr(sessions_mod, 'live_session', None)
-        live = live_var.get() if live_var is not None else None
-        if live is not None:
-            if not agent_id:
-                agent_id = str(getattr(live, 'agent_id', '') or '').strip()
-            if not session_id:
-                session_id = str(getattr(live, 'id', '') or '').strip()
-            if not user_id:
-                user_id = str(getattr(live, 'user_id', '') or '').strip()
+    if live is not None:
+        session_id = str(getattr(live, 'id', '') or '').strip()
+        user_id = str(getattr(live, 'user_id', '') or '').strip()
+        if getattr(live, 'public_link_id', None):
+            return ('s', session_id, user_id) if session_id else ('', '', '')
+        agent_id = str(getattr(live, 'agent_id', '') or '').strip()
 
     if not (agent_id and user_id):
         tools_mod = sys.modules.get('cognitrix.tools.utils')
@@ -718,7 +740,19 @@ def _apply_provider_param_rules(llm: 'LLM', params: dict[str, Any]) -> dict[str,
     if _is_openai_reasoning_model(llm.model):
         params.pop('temperature', None)
     extra = params.get('extra_body')
-    if 'prompt_cache_key' not in params and not (isinstance(extra, dict) and 'prompt_cache_key' in extra):
+    if isinstance(extra, dict) and 'prompt_cache_key' in extra:
+        explicit = extra['prompt_cache_key']
+        cleaned = explicit.strip() if isinstance(explicit, str) else ''
+        updated_extra = dict(extra)
+        if cleaned and len(cleaned) <= _PROMPT_CACHE_KEY_MAX:
+            updated_extra['prompt_cache_key'] = cleaned
+        else:
+            updated_extra.pop('prompt_cache_key', None)
+        if updated_extra:
+            params['extra_body'] = updated_extra
+        else:
+            params.pop('extra_body', None)
+    elif 'prompt_cache_key' not in params:
         cache_key = prompt_cache_key_for(llm)
         if cache_key:
             params['prompt_cache_key'] = cache_key

@@ -474,7 +474,161 @@ async def test_extra_body_override_and_opt_out_are_respected(monkeypatch):
     assert 'prompt_cache_key' not in captured[0][1]
     assert captured[0][1]['extra_body'] == {'prompt_cache_key': 'custom-key'}
     assert 'prompt_cache_key' not in captured[1][1]
+    assert 'extra_body' not in captured[1][1]
     assert captured[2][1]['prompt_cache_key'].startswith('cognitrix:a:')
     assert captured[3][1]['prompt_cache_key'] == 'custom-resp-key'
     assert 'prompt_cache_key' not in captured[4][1]
     assert 'prompt_cache_key' not in captured[5][1]
+
+
+@pytest.mark.parametrize('malformed_url', [
+    'https://api.openai.com:99999/v1',
+    'https://api.openai.com:abc/v1',
+    'https://[::1/v1',
+    'https://api.openai.com]/v1',
+])
+def test_malformed_openai_base_urls_return_false_without_raising(malformed_url):
+    tok = usage.set_owner('user-1', 'agent-1')
+    try:
+        llm = _openai_llm(model='gpt-6.1-sol', base_url=malformed_url)
+        assert _is_official_openai_api(llm) is False
+        assert base._wants_responses_api(llm) is False
+        assert prompt_cache_key_for(llm) is None
+    finally:
+        usage.reset_owner(tok)
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_extra_body_prompt_cache_key_sanitized_without_mutating_llm(monkeypatch):
+    captured = _stub_openai_transport(monkeypatch)
+    tok = usage.set_owner('user-1', 'agent-1')
+    try:
+        cases = [
+            {'prompt_cache_key': None},
+            {'prompt_cache_key': ''},
+            {'prompt_cache_key': '   '},
+            {'prompt_cache_key': 12345},
+            {'prompt_cache_key': 'k' * 65},
+            {'prompt_cache_key': None, 'prompt_cache_retention': '24h'},
+            {'prompt_cache_key': '', 'prompt_cache_retention': '24h'},
+            {'prompt_cache_key': 'k' * 65, 'prompt_cache_retention': '24h'},
+            {'prompt_cache_key': '  trimmed-key  ', 'prompt_cache_retention': '24h'},
+        ]
+        originals = [dict(c) for c in cases]
+        llms = [_openai_llm(model='gpt-5.4', extra_body=c) for c in cases]
+        for llm in llms:
+            await LLMManager.generate_response(llm, [{'role': 'user', 'content': 'hi'}])
+    finally:
+        usage.reset_owner(tok)
+
+    # Never mutates llm.extra_body.
+    for llm, original in zip(llms, originals, strict=True):
+        assert llm.extra_body == original
+
+    # Pure opt-out / invalid / oversized cases: neither top-level prompt_cache_key nor extra_body serialized.
+    for idx in range(5):
+        params = captured[idx][1]
+        assert 'prompt_cache_key' not in params
+        assert 'extra_body' not in params
+
+    # Mixed opt-out / invalid / oversized with other extra_body keys: invalid prompt_cache_key stripped, others kept.
+    for idx in (5, 6, 7):
+        params = captured[idx][1]
+        assert 'prompt_cache_key' not in params
+        assert params['extra_body'] == {'prompt_cache_retention': '24h'}
+        assert 'prompt_cache_key' not in params['extra_body']
+
+    # Valid string trimmed in shallow copy; no top-level duplicate.
+    assert 'prompt_cache_key' not in captured[8][1]
+    assert captured[8][1]['extra_body'] == {
+        'prompt_cache_key': 'trimmed-key',
+        'prompt_cache_retention': '24h',
+    }
+
+
+def test_agentless_side_call_does_not_inherit_outer_live_session_or_execution_context():
+    llm = _openai_llm()
+
+    # Outer turn sets both live_session and execution context.
+    sess_tok = live_session.set(types.SimpleNamespace(id='sess-outer', agent_id='agent-outer', user_id='user-1'))
+    ctx_tok = set_execution_context(ToolExecutionContext(user_id='user-1', agent_id='agent-outer', session_id='sess-outer'))
+    try:
+        # Sanity check: with owner=None, fallback to live_session works.
+        assert prompt_cache_key_for(llm) is not None
+
+        # Explicit agent-less side call must NOT inherit outer live_session or execution context.
+        side_tok = usage.set_owner('user-1', None)
+        try:
+            assert prompt_cache_key_for(llm) is None
+        finally:
+            usage.reset_owner(side_tok)
+    finally:
+        reset_execution_context(ctx_tok)
+        live_session.reset(sess_tok)
+
+    # Also holds when outer live_session is a public-link session.
+    pub_tok = live_session.set(
+        types.SimpleNamespace(id='pub-sess', agent_id='agent-1', user_id='owner-1', public_link_id='link-1'),
+    )
+    try:
+        side_tok = usage.set_owner('owner-1', None)
+        try:
+            assert prompt_cache_key_for(llm) is None
+        finally:
+            usage.reset_owner(side_tok)
+    finally:
+        live_session.reset(pub_tok)
+
+
+def test_public_link_sessions_shard_by_visitor_session_not_shared_agent():
+    llm = _openai_llm()
+    owner_tok = usage.set_owner('owner-1', 'agent-1')
+    try:
+        # Owner's own private chat uses agent shard.
+        priv_tok = live_session.set(
+            types.SimpleNamespace(id='priv-1', agent_id='agent-1', user_id='owner-1', public_link_id=None),
+        )
+        key_owner = prompt_cache_key_for(llm)
+        live_session.reset(priv_tok)
+
+        # Two independent public-link visitors get distinct session-scoped shards.
+        v1_tok = live_session.set(
+            types.SimpleNamespace(id='visitor-1', agent_id='agent-1', user_id='owner-1', public_link_id='link-1'),
+        )
+        key_v1_a = prompt_cache_key_for(llm)
+        key_v1_b = prompt_cache_key_for(llm)
+        live_session.reset(v1_tok)
+
+        v2_tok = live_session.set(
+            types.SimpleNamespace(id='visitor-2', agent_id='agent-1', user_id='owner-1', public_link_id='link-1'),
+        )
+        key_v2 = prompt_cache_key_for(llm)
+        live_session.reset(v2_tok)
+
+        # Unsaved public-link session without an id omits key instead of sharing owner's agent shard.
+        unsaved_tok = live_session.set(
+            types.SimpleNamespace(id=None, agent_id='agent-1', user_id='owner-1', public_link_id='link-1'),
+        )
+        key_unsaved = prompt_cache_key_for(llm)
+        live_session.reset(unsaved_tok)
+    finally:
+        usage.reset_owner(owner_tok)
+
+    assert key_owner is not None and key_owner.startswith('cognitrix:a:')
+    assert key_v1_a is not None and _KEY_PATTERN.match(key_v1_a) and key_v1_a.startswith('cognitrix:s:')
+    assert key_v1_a == key_v1_b
+    assert key_v2 is not None and _KEY_PATTERN.match(key_v2) and key_v2.startswith('cognitrix:s:')
+    assert key_v1_a != key_v2
+    assert key_v1_a != key_owner
+    assert key_v2 != key_owner
+    assert key_unsaved is None
+
+    # Public-link fallback when usage.current_owner() is None also shards by session id.
+    v1_tok = live_session.set(
+        types.SimpleNamespace(id='visitor-1', agent_id='agent-1', user_id='owner-1', public_link_id='link-1'),
+    )
+    try:
+        key_v1_no_owner = prompt_cache_key_for(llm)
+    finally:
+        live_session.reset(v1_tok)
+    assert key_v1_no_owner == key_v1_a

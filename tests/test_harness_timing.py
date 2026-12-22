@@ -146,6 +146,9 @@ def test_claude_stream_records_timing_ttft_and_tokens(workdir, log_dir, tmp_path
     assert record['model'] == 'claude-sonnet-5-5'
     assert record['session'] == 'chat-1'
     assert record['error'] is False
+    assert record['cli'] is True
+    assert record['whole_message'] is False
+    assert 'whole_message' not in last.timing
     for key in ('open_ms', 'first_event_ms', 'ttft_ms', 'stream_ms'):
         assert record[key] == last.timing[key]
     assert record['prompt_tokens'] == 550
@@ -192,6 +195,9 @@ def test_codex_whole_message_records_ttft_on_final_answer_and_tokens(workdir, lo
     assert record['provider'] == 'codex'
     assert record['model'] == 'gpt-6.2-sol'
     assert record['error'] is False
+    assert record['cli'] is True
+    assert record['whole_message'] is True
+    assert last.timing['whole_message'] is True
     assert record['prompt_tokens'] == 200
     assert record['completion_tokens'] == 30
     assert record['cached_tokens'] == 50
@@ -241,15 +247,15 @@ OTHER_CLI_SCRIPTS = {
 
 
 @pytest.mark.parametrize(
-    ('provider', 'model', 'expected_model', 'expected_tokens'),
+    ('provider', 'model', 'expected_model', 'expected_tokens', 'expected_whole'),
     [
-        ('copilot-cli', 'auto', 'gpt-6.2-sol', (120, 15, 20)),
-        ('opencode', 'openai/gpt-6.2-sol', 'openai/gpt-6.2-sol', (100, 15, 40)),
-        ('antigravity-cli', 'gemini-3.8-flash-medium', 'gemini-3.8-flash-medium', (300, 40, 100)),
+        ('copilot-cli', 'auto', 'gpt-6.2-sol', (120, 15, 20), False),
+        ('opencode', 'openai/gpt-6.2-sol', 'openai/gpt-6.2-sol', (100, 15, 40), True),
+        ('antigravity-cli', 'gemini-3.8-flash-medium', 'gemini-3.8-flash-medium', (300, 40, 100), True),
     ],
 )
 def test_other_cli_harnesses_emit_model_call_records(
-    workdir, log_dir, tmp_path, monkeypatch, provider, model, expected_model, expected_tokens,
+    workdir, log_dir, tmp_path, monkeypatch, provider, model, expected_model, expected_tokens, expected_whole,
 ):
     _install_fake_cli(tmp_path, monkeypatch, provider, OTHER_CLI_SCRIPTS[provider])
     folder = Folder(str(tmp_path), WRITE, 'work', True)
@@ -265,6 +271,9 @@ def test_other_cli_harnesses_emit_model_call_records(
     assert record['provider'] == provider
     assert record['model'] == expected_model
     assert record['error'] is False
+    assert record['cli'] is True
+    assert record['whole_message'] is expected_whole
+    assert bool(last.timing.get('whole_message')) is expected_whole
     assert (record['prompt_tokens'], record['completion_tokens'], record['cached_tokens']) == expected_tokens
 
 
@@ -416,5 +425,209 @@ def test_rpc_protocol_turn_records_timing_and_tokens(workdir, log_dir, tmp_path,
     assert record['provider'] == 'codex'
     assert record['model'] == 'gpt-6.2-sol'
     assert record['error'] is False
+    assert record['cli'] is True
+    assert record['whole_message'] is True
     assert (record['prompt_tokens'], record['completion_tokens'], record['cached_tokens']) == (80, 20, 10)
+
+
+def _load_timing_report():
+    script = Path(__file__).resolve().parents[1] / 'scripts' / 'timing_report.py'
+    spec = importlib.util.spec_from_file_location('timing_report_for_harness_test', script)
+    report = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(report)
+    return report
+
+
+def test_non_streamed_claude_result_marks_whole_message_and_avoids_inflated_tok_s(
+    workdir, log_dir, tmp_path, monkeypatch,
+):
+    # Claude Code turn with no text_delta events: the reply arrives only in the
+    # final `result` event right before exit, so stream_ms - ttft_ms is tiny.
+    script = '''\
+        import json, sys, time
+        sys.stdin.readline()
+        def out(o):
+            print(json.dumps(o), flush=True)
+        out({'type': 'system', 'subtype': 'init', 'session_id': 'sess-buf', 'model': 'claude-sonnet-5-5'})
+        time.sleep(0.15)
+        out({'type': 'result', 'subtype': 'success', 'session_id': 'sess-buf', 'result': 'Buffered reply.',
+             'usage': {'input_tokens': 100, 'output_tokens': 400}})
+    '''
+    _install_fake_cli(tmp_path, monkeypatch, 'claude-code', script)
+    folder = Folder(str(tmp_path), WRITE, 'work', True)
+    llm = LLM(provider='claude-code', model='sonnet')
+    out = asyncio.run(_run_respond(llm, [{'role': 'user', 'content': 'Hi'}], folder))
+
+    assert out.error is None
+    assert out.llm_response == 'Buffered reply.'
+    assert out.timing['whole_message'] is True
+
+    [record] = _records(log_dir)
+    assert record['cli'] is True
+    assert record['whole_message'] is True
+    assert record['stream_ms'] >= 120
+
+    report = _load_timing_report()
+    summary = report.summarise(report.load(report.log_files(log_dir / timing_log.FILE_NAME)))
+    row = summary['models']['claude-code/claude-sonnet-5-5']
+    expected_rate = 400 / (record['stream_ms'] / 1000.0)
+    assert row['output_tok_s']['p50'] == pytest.approx(expected_rate)
+    assert row['output_tok_s']['p50'] < 5000  # never inflated by 1-5 ms teardown
+    assert row['cli_calls'] == 1
+    assert row['whole_message_calls'] == 1
+
+
+def test_codex_whole_message_with_long_teardown_uses_stream_ms_in_report(
+    workdir, log_dir, tmp_path, monkeypatch,
+):
+    # Even when teardown after agent_message exceeds 50 ms, whole_message=True
+    # tells timing_report.py not to subtract ttft_ms.
+    script = '''\
+        import json, sys, time
+        sys.stdin.read()
+        def out(o):
+            print(json.dumps(o), flush=True)
+        out({'type': 'thread.started', 'thread_id': 'th-slow-exit'})
+        time.sleep(0.15)
+        out({'type': 'item.completed', 'item': {'id': 'm1', 'type': 'agent_message', 'text': 'Done.'}})
+        out({'type': 'turn.completed', 'usage': {'input_tokens': 200, 'output_tokens': 100}})
+        time.sleep(0.08)
+    '''
+    _install_fake_cli(tmp_path, monkeypatch, 'codex', script)
+    folder = Folder(str(tmp_path), WRITE, 'work', True)
+    llm = LLM(provider='codex', model='gpt-6.2-sol')
+    out = asyncio.run(_run_respond(llm, [{'role': 'user', 'content': 'Go'}], folder))
+
+    assert out.error is None
+    assert out.timing['whole_message'] is True
+    [record] = _records(log_dir)
+    assert record['whole_message'] is True
+    assert record['stream_ms'] - record['ttft_ms'] >= 60
+
+    report = _load_timing_report()
+    summary = report.summarise(report.load(report.log_files(log_dir / timing_log.FILE_NAME)))
+    row = summary['models']['codex/gpt-6.2-sol']
+    assert row['output_tok_s']['p50'] == pytest.approx(100 / (record['stream_ms'] / 1000.0))
+
+
+def test_cancelled_cli_turn_still_finishes_timer_with_error(workdir, log_dir, tmp_path, monkeypatch):
+    script = '''\
+        import json, sys, time
+        sys.stdin.readline()
+        print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 's-cancel', 'model': 'claude-sonnet-5-5'}), flush=True)
+        time.sleep(30)
+    '''
+    _install_fake_cli(tmp_path, monkeypatch, 'claude-code', script)
+    folder = Folder(str(tmp_path), WRITE, 'work', True)
+    llm = LLM(provider='claude-code', model='sonnet')
+
+    async def run_and_cancel():
+        token = h.turn.set(h.TurnInfo(
+            session_id='chat-cancel', folders=(folder,),
+            host_process_mode=HostProcessMode.TRUSTED_LOCAL, chat='chat-cancel',
+        ))
+        try:
+            async def consume():
+                async for _ in h.stream(llm, [{'role': 'user', 'content': 'Wait'}]):
+                    pass
+
+            task = asyncio.create_task(consume())
+            await asyncio.sleep(0.15)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            h.turn.reset(token)
+
+    asyncio.run(run_and_cancel())
+    [record] = _records(log_dir)
+    assert record['kind'] == 'model_call'
+    assert record['provider'] == 'claude-code'
+    assert record['model'] == 'claude-sonnet-5-5'
+    assert record['session'] == 'chat-cancel'
+    assert record['error'] is True
+    assert record['cli'] is True
+    assert record['open_ms'] is not None
+    assert record['first_event_ms'] is not None
+    assert record['ttft_ms'] is None
+    assert record['stream_ms'] >= record['first_event_ms']
+
+
+def test_execution_control_error_finishes_timer_with_error(workdir, log_dir, tmp_path, monkeypatch):
+    from cognitrix.errors import ExecutionControlError
+
+    script = '''\
+        import json, sys, time
+        sys.stdin.readline()
+        def out(o):
+            print(json.dumps(o), flush=True)
+        out({'type': 'system', 'subtype': 'init', 'session_id': 's-ctrl', 'model': 'claude-sonnet-5-5'})
+        out({'type': 'assistant', 'message': {'content': [
+            {'type': 'tool_use', 'id': 'tu-1', 'name': 'Bash', 'input': {'command': 'echo hi'}}
+        ]}})
+        time.sleep(5)
+    '''
+    _install_fake_cli(tmp_path, monkeypatch, 'claude-code', script)
+    folder = Folder(str(tmp_path), WRITE, 'work', True)
+    llm = LLM(provider='claude-code', model='sonnet')
+
+    async def abort_on_tool(_card):
+        raise ExecutionControlError('paused by user')
+
+    async def run_control_abort():
+        token = h.turn.set(h.TurnInfo(
+            session_id='chat-ctrl', folders=(folder,),
+            host_process_mode=HostProcessMode.TRUSTED_LOCAL, chat='chat-ctrl',
+            show_tool=abort_on_tool,
+        ))
+        try:
+            with pytest.raises(ExecutionControlError, match='paused by user'):
+                async for _ in h.stream(llm, [{'role': 'user', 'content': 'Run'}]):
+                    pass
+        finally:
+            h.turn.reset(token)
+
+    asyncio.run(run_control_abort())
+    [record] = _records(log_dir)
+    assert record['kind'] == 'model_call'
+    assert record['provider'] == 'claude-code'
+    assert record['model'] == 'claude-sonnet-5-5'
+    assert record['error'] is True
+    assert record['cli'] is True
+    assert record['open_ms'] is not None
+    assert record['stream_ms'] >= record['open_ms']
+
+
+def test_resolved_model_prefers_concrete_by_model_over_alias_and_keeps_matching_main(
+    workdir, log_dir, tmp_path, monkeypatch,
+):
+    # No system/init model -> used_model stays empty; modelUsage has concrete IDs.
+    script = '''\
+        import json, sys
+        sys.stdin.readline()
+        def out(o):
+            print(json.dumps(o), flush=True)
+        out({'type': 'stream_event', 'event': {'type': 'content_block_delta',
+             'delta': {'type': 'text_delta', 'text': 'Answer'}}})
+        out({'type': 'result', 'subtype': 'success', 'session_id': 'sess-m1', 'result': 'Answer',
+             'usage': {'input_tokens': 100, 'output_tokens': 20},
+             'modelUsage': {
+                 'claude-sonnet-5-5-20260101': {'inputTokens': 500, 'outputTokens': 15},
+                 'claude-haiku-4-5': {'inputTokens': 50, 'outputTokens': 5},
+             }})
+    '''
+    _install_fake_cli(tmp_path, monkeypatch, 'claude-code', script)
+    folder = Folder(str(tmp_path), WRITE, 'work', True)
+
+    # Alias 'sonnet' is not in modelUsage -> resolves to biggest concrete model ID.
+    llm_alias = LLM(provider='claude-code', model='sonnet')
+    asyncio.run(_run_respond(llm_alias, [{'role': 'user', 'content': 'Hi'}], folder))
+
+    # Concrete configured model present in modelUsage -> kept even if another model had more tokens.
+    llm_concrete = LLM(provider='claude-code', model='claude-haiku-4-5')
+    asyncio.run(_run_respond(llm_concrete, [{'role': 'user', 'content': 'Hi again'}], folder, chat='chat-2'))
+
+    first, second = _records(log_dir)
+    assert first['model'] == 'claude-sonnet-5-5-20260101'
+    assert second['model'] == 'claude-haiku-4-5'
 

@@ -51,7 +51,8 @@ api.interceptors.response.use(undefined, (error) => {
   return Promise.reject(error);
 });
 
-function detailText(detail: unknown): string {
+/** Normalize a backend error `detail` payload (string, validation array, or object) into plain text. */
+export function detailText(detail: unknown): string {
   if (typeof detail === 'string') return detail.trim() ? detail : '';
   if (Array.isArray(detail)) {
     const parts = detail
