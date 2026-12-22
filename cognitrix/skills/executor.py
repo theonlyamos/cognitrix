@@ -796,6 +796,8 @@ class SkillExecutor:
             ]
 
         sub_manager = AgentManager(agent)
+        from cognitrix.computer import timing as computer_timing
+        skill_timing = computer_timing.TurnStats(agent=str(agent.id))
         messages: list[dict[str, Any]] = [
             {'role': 'system', 'content': sub_manager.formatted_system_prompt()},
             {'role': 'user', 'content': prompt},
@@ -825,7 +827,8 @@ class SkillExecutor:
             logger.info(f"Skill '{manifest.name}' (forked) executing tools: {[tc.get('name') for tc in tool_calls]}")
             token = set_execution_context(child_context)
             try:
-                result = await sub_manager.call_tools(tool_calls)
+                with computer_timing.bind_turn(skill_timing):
+                    result = await sub_manager.call_tools(tool_calls)
             finally:
                 reset_execution_context(token)
 
