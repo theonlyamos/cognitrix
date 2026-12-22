@@ -284,6 +284,16 @@ def _swarm_markdown(swarm: Any, workers: list[Any]) -> str:
         if status != 'done':
             lines += [f'_{status or "not finished"}_: {getattr(worker, "error", "") or "no result"}', '']
             continue
+        review = getattr(worker, 'review', None) or {}
+        if isinstance(review, dict):
+            verdict = str(review.get('verdict') or '').strip().lower()
+            notes = ' '.join(str(review.get('notes') or '').split())
+            if verdict == 'failed':
+                detail = f': {notes[:300]}' if notes else ''
+                lines += [f'_Review failed{detail}_', '']
+            elif verdict == 'revise':
+                detail = f': {notes[:300]}' if notes else ''
+                lines += [f'_Review requested revisions{detail}_', '']
         lines += [(_worker_result(worker) or str(getattr(worker, 'summary', '') or '(no summary)')).strip(), '']
     judge = getattr(swarm, 'judge', None) or {}
     if _plain(getattr(swarm, 'mode', '')) == 'best_of' and judge:

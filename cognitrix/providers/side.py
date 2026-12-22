@@ -43,6 +43,7 @@ def side_llm(llm: Any) -> Any:
     if llm is None or not enabled():
         return llm
     from cognitrix import app_settings
+    from cognitrix.providers import backup, catalog
     from cognitrix.providers.backup import _usable, parse_choice
     from cognitrix.providers.harness import is_harness
 
@@ -52,7 +53,8 @@ def side_llm(llm: Any) -> Any:
     original = f'{provider}/{llm.model}'
     named_provider, named_model = parse_choice(app_settings.get('COGNITRIX_SIDE_MODEL', ''))
     try:
-        if named_provider and named_model and _usable(named_provider):
+        if (named_provider and named_model and _usable(named_provider)
+                and catalog.allowed(named_provider, backup.worker_rules.get())):
             if named_provider == provider:
                 if named_model == llm.model:
                     return llm
@@ -118,57 +120,283 @@ def _api_guess(provider: str, model: str) -> tuple[str, str]:
     return _HARNESS_API.get(provider, ''), ''
 
 
-def background_llm(llm: Any) -> tuple[Any, str]:
+def _parse_preferred(preferred: tuple[str, str] | str | None) -> tuple[str, str]:
+    """Normalize an optional preferred ``(provider, model)`` or ``provider/model`` choice."""
+    if not preferred:
+        return '', ''
+    if isinstance(preferred, (tuple, list)) and len(preferred) == 2:
+        return str(preferred[0] or '').strip().lower(), str(preferred[1] or '').strip()
+    text = str(preferred).strip()
+    if not text:
+        return '', ''
+    from cognitrix.providers import backup
+
+    head, sep, tail = text.partition(':')
+    if sep and '/' not in head:
+        return backup.parse_choice(text)
+    if '/' in text:
+        prov, _, model = text.partition('/')
+        return prov.strip().lower(), model.strip()
+    return text.lower(), ''
+
+
+def _build_background_candidate(llm: Any, provider: str, model: str) -> Any | None:
+    from cognitrix.providers.base import LLM
+
+    kwargs: dict[str, Any] = {'provider': provider, 'model': model}
+    temp = getattr(llm, 'temperature', None) if llm is not None else None
+    if temp is not None:
+        kwargs['temperature'] = temp
+    max_tok = getattr(llm, 'max_tokens', None) if llm is not None else None
+    if max_tok is not None:
+        kwargs['max_tokens'] = max_tok
+    try:
+        return LLM(**kwargs)
+    except Exception:
+        logger.debug('Could not build %s:%s for background work', provider, model, exc_info=True)
+        return None
+
+
+def background_candidates(
+    llm: Any,
+    *,
+    rules: dict[str, Any] | None = None,
+    preferred: tuple[str, str] | str | None = None,
+) -> tuple[list[Any], str]:
+    """Healthy, allowed API models for background work (reviews, chat review,
+    memory tidy), in priority order, plus why when none is available.
+
+    When ``rules`` is ``None``, defaults to ``backup.worker_rules.get()`` so
+    provider rules (``blocked`` / ``only``) are enforced consistently. When
+    ``preferred`` is set (e.g. ``worker_models['review']``), it is checked
+    first if allowed and usable.
+    """
+    from cognitrix import app_settings
+    from cognitrix.config import settings
+    from cognitrix.providers import backup, catalog
+    from cognitrix.providers.harness import HARNESSES, is_harness
+
+    active_rules = backup.worker_rules.get() if rules is None else rules
+    pref_api, pref_model = _parse_preferred(preferred)
+    if llm is None and not pref_api:
+        return [], 'There is no assistant model.'
+
+    provider = str(getattr(llm, 'provider', '') or '').strip().lower() if llm is not None else ''
+    cli = is_harness(provider)
+
+    candidates: list[Any] = []
+    seen: set[tuple[str, str]] = set()
+    down_notes: list[str] = []
+    blocked_notes: list[str] = []
+
+    def note_down(api: str, reason: str) -> None:
+        msg = f'{backup.provider_label(api)} {backup.REASON_TEXT.get(reason, "failed")}'
+        if msg not in down_notes:
+            down_notes.append(msg)
+
+    def note_blocked(api: str) -> None:
+        label = backup.provider_label(api)
+        if label not in blocked_notes:
+            blocked_notes.append(label)
+
+    def api_usable(api: str) -> bool:
+        return backup._usable(api) or catalog._signed_in(api)
+
+    # 1. Explicit preference (e.g. swarm_settings.worker_models['review']) first if API + allowed.
+    if pref_api and not is_harness(pref_api):
+        if not catalog.allowed(pref_api, active_rules):
+            note_blocked(pref_api)
+        else:
+            model = pref_model or settings.get_default_model(pref_api)
+            if model and api_usable(pref_api):
+                seen.add((pref_api, model))
+                candidate = _build_background_candidate(llm, pref_api, model)
+                if candidate is not None:
+                    reason = backup.known_down(candidate)
+                    if reason:
+                        note_down(pref_api, reason)
+                    else:
+                        candidates.append(candidate)
+
+    # 2. If the source llm is already an API model, include it as-is when allowed and healthy.
+    if llm is not None and not cli:
+        own_model = str(getattr(llm, 'model', '') or '')
+        if provider and not catalog.allowed(provider, active_rules):
+            note_blocked(provider)
+        else:
+            reason = backup.known_down(llm)
+            if reason:
+                note_down(provider, reason)
+                seen.add((provider, own_model))
+            elif (provider, own_model) not in seen:
+                seen.add((provider, own_model))
+                candidates.append(llm)
+
+    # 3. Remaining API candidates: CLI's API twin, configured backup model, then AUTO_ORDER.
+    choices: list[tuple[str, str]] = []
+    if cli:
+        guess = _api_guess(provider, getattr(llm, 'model', ''))
+        if guess[0]:
+            choices.append(guess)
+    named = backup.parse_choice(app_settings.get('COGNITRIX_BACKUP_MODEL', ''))
+    if named[0]:
+        choices.append(named)
+    choices.extend((p, '') for p in backup.AUTO_ORDER)
+
+    for api, picked in choices:
+        api = str(api or '').strip().lower()
+        if not api or is_harness(api):
+            continue
+        if not catalog.allowed(api, active_rules):
+            if api_usable(api):
+                note_blocked(api)
+            continue
+        model = picked or settings.get_default_model(api)
+        if not model or (api, model) in seen or not backup._usable(api):
+            continue
+        seen.add((api, model))
+        candidate = _build_background_candidate(llm, api, model)
+        if candidate is None:
+            continue
+        reason = backup.known_down(candidate)
+        if reason:
+            note_down(api, reason)
+            continue
+        candidates.append(candidate)
+
+    if candidates:
+        return candidates, ''
+
+    if cli:
+        label = HARNESSES[provider].label
+        if down_notes and blocked_notes:
+            return [], (
+                f'Your main assistant runs on {label}, which only works inside a chat; '
+                f'{", ".join(down_notes)}; blocked by provider rules: {", ".join(blocked_notes)}.'
+            )
+        if down_notes:
+            return [], f'Your main assistant runs on {label}, which only works inside a chat, and {", ".join(down_notes)}.'
+        if blocked_notes:
+            return [], (
+                f'Your main assistant runs on {label}, which only works inside a chat, and configured API '
+                f'providers ({", ".join(blocked_notes)}) are blocked by provider rules.'
+            )
+        return [], (f'Your main assistant runs on {label}, which only works inside a chat. '
+                    'Add a key for a model provider in Settings > Models and keys so this can run in the background.')
+
+    if down_notes and blocked_notes:
+        return [], f'{", ".join(down_notes)}; blocked by provider rules: {", ".join(blocked_notes)}.'
+    if down_notes:
+        return [], f'{", ".join(down_notes)}.'
+    if blocked_notes:
+        return [], f'Configured API providers ({", ".join(blocked_notes)}) are blocked by provider rules.'
+    return [], 'No allowed API model is available. Add a key for a model provider in Settings > Models and keys.'
+
+
+def background_llm(
+    llm: Any,
+    *,
+    rules: dict[str, Any] | None = None,
+    preferred: tuple[str, str] | str | None = None,
+) -> tuple[Any, str]:
     """``llm`` for a job with nobody in the chat (chat review, memory tidy).
 
     A coding agent CLI (Claude Code, Codex...) only runs inside a chat turn on
     this computer, so a background call to it fails straight away. Such an
     agent gets an API model instead: the same model on its own provider when
     there is a key, else the backup model, else the first provider with a key.
+    Respects ``rules`` (defaulting to active ``backup.worker_rules``).
     Returns ``(llm, '')``, or ``(None, why)`` when there is nothing to use.
     """
-    if llm is None:
-        return None, 'There is no assistant model.'
-    from cognitrix.providers.harness import HARNESSES, is_harness
+    candidates, why = background_candidates(llm, rules=rules, preferred=preferred)
+    if candidates:
+        return candidates[0], ''
+    return None, why
 
-    provider = str(getattr(llm, 'provider', '') or '').lower()
-    if not is_harness(provider):
-        return llm, ''
-    from cognitrix import app_settings
-    from cognitrix.config import settings
-    from cognitrix.providers import backup
+
+# Reference used internally to detect when tests monkeypatch ``side.background_llm``.
+_default_background_llm = background_llm
+
+
+def background_cli_target(
+    llm: Any,
+    *,
+    rules: dict[str, Any] | None = None,
+    preferred: tuple[str, str] | str | None = None,
+    fallback_llm: Any = None,
+) -> tuple[Any, str]:
+    """Return a strictly tool-free headless CLI target for background work, or
+    ``(None, why)`` when none is allowed/available.
+
+    Checks ``preferred`` (when it names a CLI), then ``llm``, then
+    ``fallback_llm`` (e.g. the swarm lead when ``Reviewer`` is on a CLI without
+    a tool-free headless mode). Only CLIs in ``harness.NO_COMMAND_HARNESSES``
+    that also pass ``harness.cannot_run_here(..., look_only=True)``,
+    ``harness.can_background_summarize(...)``, and ``catalog.allowed(..., rules)``
+    are accepted.
+    """
+    from cognitrix.providers import backup, catalog, harness
     from cognitrix.providers.base import LLM
 
-    choices: list[tuple[str, str]] = [_api_guess(provider, getattr(llm, 'model', ''))]
-    named = backup.parse_choice(app_settings.get('COGNITRIX_BACKUP_MODEL', ''))
-    if named[0]:
-        choices.append(named)
-    choices.extend((p, '') for p in backup.AUTO_ORDER)
+    active_rules = backup.worker_rules.get() if rules is None else rules
+    pref_provider, pref_model = _parse_preferred(preferred)
+    pref_key = harness.harness_key(pref_provider) if pref_provider else ''
+
+    targets: list[Any] = []
     seen: set[tuple[str, str]] = set()
-    down = ''
-    for api, picked in choices:
-        model = picked or (settings.get_default_model(api) if api else '')
-        if not model or (api, model) in seen or not backup._usable(api):
+
+    if pref_key:
+        llm_provider = str(getattr(llm, 'provider', '') or '').strip().lower() if llm is not None else ''
+        llm_model = str(getattr(llm, 'model', '') or '').strip() if llm is not None else ''
+        if llm is not None and llm_provider == pref_key and (not pref_model or pref_model == llm_model):
+            targets.append(llm)
+            seen.add((pref_key, llm_model))
+        else:
+            try:
+                targets.append(LLM(provider=pref_key, model=pref_model))
+                seen.add((pref_key, pref_model))
+            except Exception:
+                logger.debug('Could not build CLI target %s:%s', pref_key, pref_model, exc_info=True)
+
+    for source in (llm, fallback_llm):
+        if source is None:
             continue
-        seen.add((api, model))
-        try:
-            candidate = LLM(provider=api, model=model, temperature=llm.temperature, max_tokens=llm.max_tokens)
-        except Exception:
-            logger.debug('Could not build %s:%s for background work', api, model, exc_info=True)
+        source_provider = str(getattr(source, 'provider', '') or '').strip().lower()
+        if harness.is_harness(source_provider):
+            source_model = str(getattr(source, 'model', '') or '').strip()
+            if (source_provider, source_model) not in seen:
+                targets.append(source)
+                seen.add((source_provider, source_model))
+
+    reasons: list[str] = []
+    for target in targets:
+        key = str(getattr(target, 'provider', '') or '').strip().lower()
+        label = harness.HARNESSES[key].label
+        if not catalog.allowed(key, active_rules):
+            msg = f'{label} is blocked by provider rules'
+            if msg not in reasons:
+                reasons.append(msg)
             continue
-        reason = backup.known_down(candidate)
-        if reason:
-            down = down or f'{backup.provider_label(api)} {backup.REASON_TEXT.get(reason, "failed")}'
+        if key not in harness.NO_COMMAND_HARNESSES:
+            msg = f'{label} does not have a verified tool-free headless review mode'
+            if msg not in reasons:
+                reasons.append(msg)
             continue
-        return candidate, ''
-    label = HARNESSES[provider].label
-    if down:
-        return None, f'Your main assistant runs on {label}, which only works inside a chat, and {down}.'
-    return None, (f'Your main assistant runs on {label}, which only works inside a chat. '
-                  'Add a key for a model provider in Settings > Models and keys so this can run in the background.')
+        cannot = harness.cannot_run_here(key, look_only=True)
+        if cannot:
+            if cannot not in reasons:
+                reasons.append(cannot)
+            continue
+        ok, cli_reason = harness.can_background_summarize(key)
+        if ok:
+            return target, ''
+        if cli_reason and cli_reason not in reasons:
+            reasons.append(cli_reason)
+
+    return None, '; '.join(reasons)
 
 
-def background_compaction_target(llm: Any) -> tuple[Any, str, str]:
+def background_compaction_target(llm: Any, *, rules: dict[str, Any] | None = None) -> tuple[Any, str, str]:
     """Resolve how background compaction should summarize for ``llm``.
 
     Keeps the API fallback first whenever a configured provider key is healthy
@@ -180,14 +408,18 @@ def background_compaction_target(llm: Any) -> tuple[Any, str, str]:
     Returns ``(target_llm, mode, why)`` where ``mode`` is ``'api'``, ``'cli'``,
     or ``'none'``.
     """
-    use, why = background_llm(llm)
+    use, why = background_llm(llm) if rules is None else background_llm(llm, rules=rules)
     if use is not None:
         return use, 'api', ''
     if llm is None:
         return None, 'none', why
-    from cognitrix.providers import harness
+    from cognitrix.providers import backup, catalog, harness
 
+    active_rules = backup.worker_rules.get() if rules is None else rules
     provider = str(getattr(llm, 'provider', '') or '').strip().lower()
+    if provider and not catalog.allowed(provider, active_rules):
+        msg = f'{provider} is blocked by provider rules.'
+        return None, 'none', f'{why} ({msg})' if why else msg
     ok, cli_reason = harness.can_background_summarize(provider)
     if ok:
         return llm, 'cli', ''

@@ -20,6 +20,7 @@ export interface SwarmWorker {
   error: string;
   tokens: number;
   review: string;
+  review_notes?: string;
   changed: number;
   branch: string;
   merged: boolean;

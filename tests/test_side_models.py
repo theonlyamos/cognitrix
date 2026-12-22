@@ -57,7 +57,7 @@ def _keys(monkeypatch, *providers):
     """Only these providers have a saved key."""
     from cognitrix.config import settings
 
-    monkeypatch.setattr(settings, 'get_api_key', lambda p: 'k' if p in providers else '')
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: 'k' if p in providers else '')
 
 
 def _cli(provider='claude-code', model='claude-sonnet-5-5'):
@@ -96,3 +96,71 @@ def test_dotted_claude_ids_become_api_ids():
     assert api_model_id('claude-sonnet-5-5') == 'claude-sonnet-5-5'
     assert api_model_id('claude-opus-4.10') == 'claude-opus-4-10'
     assert api_model_id('gpt-5.4-mini') == 'gpt-5.4-mini'
+
+
+def test_background_candidates_enforces_provider_rules_and_preferred(monkeypatch):
+    from cognitrix.providers import backup
+
+    backup.reset()
+    try:
+        _keys(monkeypatch, 'google', 'anthropic', 'openai', 'openrouter', 'groq')
+        rules = {'blocked': ['openai', 'openrouter', 'groq'], 'only': []}
+        cands, why = side.background_candidates(_cli('antigravity-cli', 'gemini-4-carbon-high'), rules=rules)
+        assert why == ''
+        providers = [c.provider for c in cands]
+        assert providers == ['google', 'anthropic']
+        assert set(providers).isdisjoint({'openai', 'openrouter', 'groq'})
+
+        # Defaults to active backup.worker_rules when rules is omitted.
+        token = backup.worker_rules.set({'blocked': ['google', 'openai', 'openrouter', 'groq'], 'only': []})
+        try:
+            usable, why = side.background_llm(_cli('antigravity-cli', 'gemini-4-carbon-high'))
+            assert why == '' and usable.provider == 'anthropic'
+            # Even an API primary on a blocked provider is skipped in favor of allowed providers.
+            blocked_api = LLM(provider='groq', model='openai/gpt-oss-120b', api_key='k')
+            usable_api, why_api = side.background_llm(blocked_api)
+            assert why_api == '' and usable_api.provider == 'anthropic'
+        finally:
+            backup.worker_rules.reset(token)
+
+        # Preferred choice is checked first when allowed, and rejected when blocked.
+        pref_cands, why = side.background_candidates(
+            _cli('antigravity-cli', 'gemini-4-carbon-high'),
+            rules=rules,
+            preferred=('anthropic', 'claude-haiku-5-5'),
+        )
+        assert why == '' and (pref_cands[0].provider, pref_cands[0].model) == ('anthropic', 'claude-haiku-5-5')
+
+        blocked_pref, _ = side.background_candidates(
+            _cli('antigravity-cli', 'gemini-4-carbon-high'),
+            rules=rules,
+            preferred=('groq', 'openai/gpt-oss-120b'),
+        )
+        assert all(c.provider != 'groq' for c in blocked_pref)
+
+        # Admin "only" restriction limits candidates strictly to the allowlist.
+        only_cands, why = side.background_candidates(
+            _cli('antigravity-cli', 'gemini-4-carbon-high'),
+            rules={'blocked': [], 'only': ['anthropic']},
+        )
+        assert why == '' and [c.provider for c in only_cands] == ['anthropic']
+    finally:
+        backup.reset()
+
+
+def test_background_cli_target_allows_only_tool_free_harnesses_and_respects_rules(monkeypatch):
+    from cognitrix.providers import harness
+    from cognitrix.tools.utils import HostProcessMode
+
+    monkeypatch.setattr(harness, 'find_program', lambda k: f'/fake/{k}')
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+
+    for ok_cli in ('claude-code', 'opencode'):
+        target, why = side.background_cli_target(_cli(ok_cli, 'm'))
+        assert target is not None and target.provider == ok_cli and why == ''
+        blocked, why = side.background_cli_target(_cli(ok_cli, 'm'), rules={'blocked': [ok_cli], 'only': []})
+        assert blocked is None and 'blocked' in why
+
+    for unsafe_cli in ('antigravity-cli', 'codex', 'copilot-cli'):
+        target, why = side.background_cli_target(_cli(unsafe_cli, 'm'))
+        assert target is None and why

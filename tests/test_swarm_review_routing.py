@@ -1,0 +1,330 @@
+# ruff: noqa: F811  (pytest fixtures imported from test_swarms)
+"""Focused tests for automatic swarm review routing, failover, CLI support, and visibility."""
+from __future__ import annotations
+
+import pytest
+
+from cognitrix.providers import backup, harness
+from cognitrix.providers.base import LLM
+from cognitrix.swarms import service
+from cognitrix.swarms.models import SwarmRun, SwarmWorker
+from cognitrix.tools.utils import HostProcessMode
+from tests.test_swarms import AGENTS, BOSS, _agent, _call, _lead, _settle, db, world  # noqa: F401
+
+
+@pytest.fixture(autouse=True)
+def _reset_backup_state():
+    backup.reset()
+    token = backup.worker_rules.set(None)
+    yield
+    backup.worker_rules.reset(token)
+    backup.reset()
+
+
+def _set_keys(monkeypatch, *providers: str) -> None:
+    from cognitrix.config import settings
+
+    monkeypatch.setattr(type(settings), 'has_api_key', lambda self, p: p in providers)
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: f'sk-{p}' if p in providers else '')
+
+
+def test_outside_worker_explicitly_sets_and_resets_worker_rules():
+    stale = {'blocked': ['openai'], 'only': []}
+    swarm_rules = {'blocked': ['groq', 'openrouter'], 'only': []}
+    outer = backup.worker_rules.set(stale)
+    try:
+        with service._outside_worker():
+            assert backup.worker_rules.get() is None
+        assert backup.worker_rules.get() == stale
+
+        with service._outside_worker(swarm_rules):
+            assert backup.worker_rules.get() == swarm_rules
+        assert backup.worker_rules.get() == stale
+    finally:
+        backup.worker_rules.reset(outer)
+
+
+async def test_review_enforces_blocked_providers_and_fails_fast_without_touching_blocked(db, world, monkeypatch):
+    """Reproduces the swarm a11c261d failure mode: antigravity-cli Reviewer,
+    google/anthropic depleted, openai/openrouter/groq blocked. Blocked providers
+    must NEVER be called, both allowed providers fail over in one review call,
+    and subsequent workers fail fast with 0 calls."""
+    _set_keys(monkeypatch, 'google', 'anthropic', 'openai', 'openrouter', 'groq')
+    reviewer = _agent('a-rev', 'Reviewer')
+    reviewer.llm = LLM(provider='antigravity-cli', model='gemini-4-carbon-high')
+    monkeypatch.setitem(AGENTS, reviewer.id, reviewer)
+    await service.save_settings('u1', {
+        'blocked_providers': ['openrouter', 'ollama', 'bedrock', 'cerebras', 'openai', 'chatgpt', 'groq'],
+    })
+
+    called: list[str] = []
+
+    async def fake_ask(llm, system, prompt, failed=None):
+        called.append(llm.provider)
+        assert backup.active() is True
+        if llm.provider == 'google':
+            if failed is not None:
+                failed.append('Response error: Error code: 402')
+            return ''
+        if llm.provider == 'anthropic':
+            if failed is not None:
+                failed.append('Response error: Your credit balance is too low to access the Anthropic API.')
+            return ''
+        raise AssertionError(f'Blocked provider {llm.provider} must never be called')
+
+    cli_called: list[str] = []
+
+    async def fake_cli(llm, messages, *, timeout=300.0):
+        cli_called.append(llm.provider)
+        return 'PASS'
+
+    monkeypatch.setattr(service, '_ask', fake_ask)
+    monkeypatch.setattr(harness, 'background_summarize', fake_cli)
+
+    swarm = SwarmRun(user_id='u1', agent_id=BOSS.id, title='Audit', review=True)
+    await swarm.save()
+    w1 = SwarmWorker(swarm_id=str(swarm.id), user_id='u1', name='w1', brief='audit PR')
+    w2 = SwarmWorker(swarm_id=str(swarm.id), user_id='u1', name='w2', brief='audit tests')
+
+    verdict1, notes1 = await service._review(swarm, w1, 'Summary: done')
+    assert verdict1 == 'failed'
+    assert called == ['google', 'anthropic']
+    assert cli_called == []
+    assert 'Google' in notes1 and 'Anthropic' in notes1
+    assert 'Antigravity CLI' in notes1
+    assert 'worker_models' in notes1
+
+    # Second worker immediately afterward: both allowed providers are already cooled down -> 0 calls.
+    verdict2, notes2 = await service._review(swarm, w2, 'Summary: done')
+    assert verdict2 == 'failed'
+    assert called == ['google', 'anthropic']
+    assert 'Google is out of credit' in notes2
+    assert 'Anthropic is out of credit' in notes2
+    assert 'blocked by provider rules' in notes2
+
+
+async def test_review_multi_candidate_failover_succeeds_in_one_call_and_caches_down_providers(db, world, monkeypatch):
+    """Multiple depleted API providers fail over within ONE _review() call
+    instead of burning one worker per depleted provider."""
+    _set_keys(monkeypatch, 'google', 'anthropic', 'openai', 'openrouter')
+    reviewer = _agent('a-rev', 'Reviewer')
+    reviewer.llm = LLM(provider='antigravity-cli', model='gemini-4-carbon-high')
+    monkeypatch.setitem(AGENTS, reviewer.id, reviewer)
+
+    calls: list[tuple[str, str]] = []
+
+    async def fake_ask(llm, system, prompt, failed=None):
+        calls.append((llm.provider, llm.model))
+        if llm.provider == 'google':
+            failed.append('Response error: Error code: 402')
+            return ''
+        if llm.provider == 'anthropic':
+            failed.append('Response error: Your credit balance is too low to access the Anthropic API.')
+            return ''
+        if llm.provider == 'openai':
+            # Stringified 429 zero-credit error must trip account-wide CREDIT cooldown.
+            failed.append('Response error: Error code: 429 - You have no credits remaining')
+            return ''
+        if llm.provider == 'openrouter':
+            return 'PASS'
+        return ''
+
+    monkeypatch.setattr(service, '_ask', fake_ask)
+
+    swarm = SwarmRun(user_id='u1', agent_id=BOSS.id, title='Failover', review=True)
+    await swarm.save()
+    w1 = SwarmWorker(swarm_id=str(swarm.id), user_id='u1', name='w1', brief='part 1')
+    w2 = SwarmWorker(swarm_id=str(swarm.id), user_id='u1', name='w2', brief='part 2')
+
+    verdict1, notes1 = await service._review(swarm, w1, 'Summary: good')
+    assert verdict1 == 'pass' and notes1 == ''
+    assert [p for p, _ in calls] == ['google', 'anthropic', 'openai', 'openrouter']
+    # OpenAI 429 zero-credit put the entire OpenAI key on CREDIT cooldown (sibling model also down).
+    assert backup.known_down(LLM(provider='openai', model='gpt-5.4-mini', api_key='sk-openai')) == backup.CREDIT
+
+    # Second worker skips google/anthropic/openai and goes straight to openrouter.
+    calls.clear()
+    verdict2, notes2 = await service._review(swarm, w2, 'Summary: good')
+    assert verdict2 == 'pass' and notes2 == ''
+    assert [p for p, _ in calls] == ['openrouter']
+
+
+async def test_review_honors_preferred_worker_models_review_when_allowed(db, world, monkeypatch):
+    _set_keys(monkeypatch, 'google', 'anthropic', 'openrouter', 'groq')
+    reviewer = _agent('a-rev', 'Reviewer')
+    reviewer.llm = LLM(provider='antigravity-cli', model='gemini-4-carbon-high')
+    monkeypatch.setitem(AGENTS, reviewer.id, reviewer)
+    await service.save_settings('u1', {
+        'worker_models': {'review': 'anthropic/claude-haiku-5-5'},
+        'blocked_providers': ['groq'],
+    })
+
+    seen: list[tuple[str, str]] = []
+
+    async def fake_ask(llm, system, prompt, failed=None):
+        seen.append((llm.provider, llm.model))
+        return 'REVISE\n- Add edge-case test.'
+
+    monkeypatch.setattr(service, '_ask', fake_ask)
+    swarm = SwarmRun(user_id='u1', agent_id=BOSS.id, title='Preferred', review=True)
+    await swarm.save()
+    worker = SwarmWorker(swarm_id=str(swarm.id), user_id='u1', name='w1', brief='implement feature')
+
+    verdict, notes = await service._review(swarm, worker, 'Summary: done')
+    assert verdict == 'revise' and 'Add edge-case test.' in notes
+    assert seen == [('anthropic', 'claude-haiku-5-5')]
+
+    # If worker_models['review'] names a blocked provider, it is rejected in favor of allowed providers.
+    seen.clear()
+    await service.save_settings('u1', {
+        'worker_models': {'review': 'groq/openai/gpt-oss-120b'},
+        'blocked_providers': ['groq'],
+    })
+    verdict2, _ = await service._review(swarm, worker, 'Summary: done')
+    assert verdict2 == 'revise'
+    assert seen and seen[0][0] != 'groq'
+
+
+@pytest.mark.parametrize('cli_provider', ['claude-code', 'opencode'])
+async def test_review_falls_back_to_tool_free_headless_cli_when_no_api_available(db, world, monkeypatch, cli_provider):
+    _set_keys(monkeypatch)  # zero API keys
+    monkeypatch.setattr(harness, 'find_program', lambda k: f'/fake/{k}')
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+
+    reviewer = _agent('a-rev', 'Reviewer')
+    reviewer.llm = LLM(provider=cli_provider, model='claude-sonnet-5-5')
+    monkeypatch.setitem(AGENTS, reviewer.id, reviewer)
+
+    cli_calls: list[tuple[str, list[dict]]] = []
+
+    async def fake_cli(llm, messages, *, timeout=300.0):
+        cli_calls.append((llm.provider, messages))
+        return 'REVISE\n- Missing citation.'
+
+    monkeypatch.setattr(harness, 'background_summarize', fake_cli)
+
+    swarm = SwarmRun(user_id='u1', agent_id=BOSS.id, title='CLI Review', review=True)
+    await swarm.save()
+    worker = SwarmWorker(swarm_id=str(swarm.id), user_id='u1', name='w1', brief='cite sources')
+
+    verdict, notes = await service._review(swarm, worker, 'Summary: claim without source')
+    assert verdict == 'revise' and 'Missing citation.' in notes
+    assert len(cli_calls) == 1 and cli_calls[0][0] == cli_provider
+    assert any('cite sources' in m['content'] for m in cli_calls[0][1])
+
+    # Respects provider_rules: when admin_providers excludes the CLI, it must NOT run.
+    cli_calls.clear()
+    await service.save_settings('u1', {'admin_providers': ['google']}, admin=True)
+    verdict_blocked, notes_blocked = await service._review(swarm, worker, 'Summary: claim')
+    assert verdict_blocked == 'failed' and cli_calls == []
+    assert 'blocked by provider rules' in notes_blocked
+
+
+async def test_review_falls_back_to_leads_tool_free_cli_and_bare_cli_preference(db, world, monkeypatch):
+    """When Reviewer is on an unsupported CLI (antigravity-cli) and no API keys exist,
+    a tool-free CLI on the lead (or named bare in worker_models['review']) can run the review."""
+    from cognitrix.tools.swarm import spawn_workers
+
+    _set_keys(monkeypatch)
+    monkeypatch.setattr(harness, 'find_program', lambda k: f'/fake/{k}')
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+
+    reviewer = _agent('a-rev', 'Reviewer')
+    reviewer.llm = LLM(provider='antigravity-cli', model='gemini-4-carbon-high')
+    lead_agent = _agent('a-cli-lead', 'Lead')
+    lead_agent.llm = LLM(provider='claude-code', model='claude-sonnet-5-5')
+    monkeypatch.setitem(AGENTS, reviewer.id, reviewer)
+    monkeypatch.setitem(AGENTS, lead_agent.id, lead_agent)
+
+    cli_providers: list[str] = []
+
+    async def fake_cli(llm, messages, *, timeout=300.0):
+        cli_providers.append(llm.provider)
+        return 'PASS'
+
+    monkeypatch.setattr(harness, 'background_summarize', fake_cli)
+
+    # Preflight sees the lead's tool-free CLI, so no warning is emitted.
+    assert await service.review_preflight_warning('u1', lead_agent) == ''
+
+    swarm = SwarmRun(user_id='u1', agent_id=lead_agent.id, title='Lead CLI Fallback', review=True)
+    await swarm.save()
+    worker = SwarmWorker(swarm_id=str(swarm.id), user_id='u1', name='w1', brief='verify')
+    verdict, notes = await service._review(swarm, worker, 'Summary: verified')
+    assert verdict == 'pass' and notes == ''
+    assert cli_providers == ['claude-code']
+
+    # Bare CLI harness name in worker_models['review'] is parsed as a CLI target, not a model on antigravity-cli.
+    cli_providers.clear()
+    await service.save_settings('u1', {'worker_models': {'review': 'opencode'}})
+    verdict2, notes2 = await service._review(swarm, worker, 'Summary: verified')
+    assert verdict2 == 'pass' and notes2 == ''
+    assert cli_providers == ['opencode']
+
+    # Also verify spawn_workers preflight produces no warning when a tool-free CLI preference is set.
+    await _lead()
+    outcome = await _call(spawn_workers, title='Bare CLI Pref', review=True, workers=[{'name': 'w2', 'brief': 'check'}])
+    assert outcome.status == 'success'
+    assert 'Warning: automatic review is enabled' not in outcome.text
+    await _settle()
+
+
+async def test_spawn_workers_review_preflight_warns_when_no_usable_reviewer(db, world, monkeypatch):
+    from cognitrix.tools.swarm import spawn_workers
+
+    _set_keys(monkeypatch, 'groq')
+    reviewer = _agent('a-rev', 'Reviewer')
+    reviewer.llm = LLM(provider='antigravity-cli', model='gemini-4-carbon-high')
+    monkeypatch.setitem(AGENTS, reviewer.id, reviewer)
+    await service.save_settings('u1', {'blocked_providers': ['groq']})
+
+    await _lead()
+    outcome = await _call(spawn_workers, title='Preflight', review=True, workers=[{'name': 'w1', 'brief': 'check'}])
+    assert outcome.status == 'success'
+    assert 'Warning: automatic review is enabled, but no usable reviewer is available right now.' in outcome.text
+    assert 'Antigravity CLI' in outcome.text
+    await _settle()
+
+    # No warning when a healthy allowed API reviewer exists.
+    _set_keys(monkeypatch, 'google', 'groq')
+    outcome_ok = await _call(spawn_workers, title='Preflight OK', review=True, workers=[{'name': 'w2', 'brief': 'check'}])
+    assert outcome_ok.status == 'success'
+    assert 'Warning: automatic review is enabled' not in outcome_ok.text
+    await _settle()
+
+
+def test_review_verdicts_and_notes_surface_in_board_public_worker_and_artifact_markdown():
+    from cognitrix.artifact_pages.guidance import _swarm_markdown
+
+    swarm = SwarmRun(user_id='u1', title='Release Audit', review=True)
+    w_fail = SwarmWorker(
+        swarm_id=str(swarm.id), user_id='u1', name='w-fail', role='Coder', status='done', position=1,
+        brief='check api', summary='Found 2 bugs.',
+        review={'verdict': 'failed', 'notes': 'The review could not run: Google is out of credit.', 'rounds': 1},
+    )
+    w_revise = SwarmWorker(
+        swarm_id=str(swarm.id), user_id='u1', name='w-revise', role='Tester', status='done', position=2,
+        brief='check tests', summary='Ran tests.',
+        review={'verdict': 'revise', 'notes': 'Missing edge case.', 'rounds': 2},
+    )
+    w_pass = SwarmWorker(
+        swarm_id=str(swarm.id), user_id='u1', name='w-pass', role='Reviewer', status='done', position=3,
+        brief='check docs', summary='Docs look good.',
+        review={'verdict': 'pass', 'notes': '', 'rounds': 1},
+    )
+
+    board = service.board_text(swarm, [w_fail, w_revise, w_pass])
+    assert 'review failed: The review could not run: Google is out of credit.' in board
+    assert 'review: revise (Missing edge case.)' in board
+    assert 'reviewed: pass' in board
+
+    pub_fail = service.public_worker(w_fail)
+    assert pub_fail['review'] == 'failed'
+    assert pub_fail['review_notes'] == 'The review could not run: Google is out of credit.'
+    assert service.public_worker(w_pass)['review_notes'] == ''
+
+    md = _swarm_markdown(swarm, [w_fail, w_revise, w_pass])
+    assert '_Review failed: The review could not run: Google is out of credit._' in md
+    assert '_Review requested revisions: Missing edge case._' in md
+    # Passed worker does not emit a warning line.
+    assert '## w-pass (Reviewer)\nDocs look good.' in md
