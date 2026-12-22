@@ -51,3 +51,14 @@ class StopBody(BaseModel):
 async def overlay_stop(body: StopBody):
     stopped = await asyncio.to_thread(overlay.stop, body.agent_id or None)
     return {'stopped': stopped}
+
+
+class CancelCountdownBody(BaseModel):
+    countdown_id: str | None = Field(default=None, max_length=200)
+
+
+@overlay_api.post('/countdown/cancel', dependencies=[Depends(_desktop_app)])
+async def overlay_cancel_countdown(body: CancelCountdownBody | None = None):
+    countdown_id = (body.countdown_id or None) if body is not None else None
+    cancelled = overlay.cancel_countdown(countdown_id)
+    return {'cancelled': cancelled}

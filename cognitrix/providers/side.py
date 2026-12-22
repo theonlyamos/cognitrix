@@ -39,19 +39,75 @@ def small_model(provider: str) -> str:
     return SMALL_MODELS.get(str(provider or '').lower(), '') if enabled() else ''
 
 
+def low_effort_for(provider: str, model: str, current: str = '') -> str:
+    """Clamp reasoning effort to a low level supported by ``provider``/``model``.
+
+    Never propagates ``medium``, ``high``, ``xhigh``, or ``max`` onto side or
+    background jobs. Preserves an already-low setting when the target model
+    supports it, otherwise picks the model's safe low level (``'low'``,
+    ``'minimal'``, or ``''`` for non-reasoning models).
+    """
+    from cognitrix.providers import anthropic_native, base
+
+    prov = str(provider or '').strip().lower()
+    mod = str(model or '').strip().lower()
+    bare = mod.rsplit('/', 1)[-1]
+    cur = base.normalize_reasoning_effort(current)
+
+    if base.is_ergo_model(mod):
+        return 'low'
+    if bare.startswith('grok-') or mod.startswith('xai/grok-'):
+        return ''
+    if prov == 'anthropic' or bare.startswith('claude-'):
+        ver = anthropic_native._version(mod)
+        return 'low' if (ver is not None and ver >= (4, 6)) else ''
+    if prov in ('openai', 'chatgpt') or bare.startswith(('gpt-', 'o1', 'o3', 'o4')):
+        if bare.startswith('gpt-oss-'):
+            return 'low'
+        if base._is_openai_reasoning_model(mod):
+            if cur in ('none', 'minimal', 'low'):
+                if bare.startswith(('o1', 'o3', 'o4', 'gpt-6')):
+                    return 'low'
+                return cur
+            return 'low'
+        return ''
+    if prov in ('google', 'gemini', 'vertex') or bare.startswith('gemini-'):
+        if bare.startswith(('gemini-4', 'gemini-3.8-flash')):
+            return 'low'
+        if bare.startswith(('gemini-2.5', 'gemini-3')):
+            return 'low' if cur == 'low' else 'minimal'
+        return ''
+    if cur in ('none', 'minimal', 'low'):
+        return cur
+    return ''
+
+
+def _apply_side_tuning(copy_llm: Any, source_effort: Any) -> Any:
+    """Apply low reasoning effort and low text verbosity to a side/background LLM."""
+    copy_llm.reasoning_effort = low_effort_for(
+        getattr(copy_llm, 'provider', ''),
+        getattr(copy_llm, 'model', ''),
+        str(source_effort or ''),
+    )
+    copy_llm.text_verbosity = 'low'
+    return copy_llm
+
+
 def side_llm(llm: Any) -> Any:
     """``llm`` for side work: the named small model, else its provider's own.
-    The same object comes back when there is nothing smaller to use."""
+    Clamps reasoning effort low and sets ``text_verbosity='low'``.
+    The same object comes back when there is nothing smaller or lighter to use."""
     if llm is None or not enabled():
         return llm
     from cognitrix import app_settings
-    from cognitrix.providers import backup, catalog
+    from cognitrix.providers import backup, base, catalog
     from cognitrix.providers.backup import _usable, parse_choice
     from cognitrix.providers.harness import is_harness
 
     provider = str(getattr(llm, 'provider', '') or '').lower()
     if is_harness(provider) or getattr(llm, 'side_for', ''):
         return llm
+    source_effort = getattr(llm, 'reasoning_effort', '')
     original = f'{provider}/{llm.model}'
     named_provider, named_model = parse_choice(app_settings.get('COGNITRIX_SIDE_MODEL', ''))
     try:
@@ -59,24 +115,52 @@ def side_llm(llm: Any) -> Any:
                 and catalog.allowed(named_provider, backup.worker_rules.get())):
             if named_provider == provider:
                 if named_model == llm.model:
-                    return llm
-                copy = llm.model_copy(deep=True)
-                copy.model = named_model
+                    target_effort = low_effort_for(provider, llm.model, source_effort)
+                    if (
+                        getattr(llm, 'reasoning_effort', '') == target_effort
+                        and getattr(llm, 'text_verbosity', '') == 'low'
+                    ):
+                        return llm
+                    cloned = llm.model_copy(deep=True)
+                    return _apply_side_tuning(cloned, source_effort)
+                cloned = llm.model_copy(deep=True)
+                cloned.model = named_model
+                cloned.context_window = 0
+                _apply_side_tuning(cloned, source_effort)
             else:
                 from cognitrix.providers.base import LLM
 
-                copy = LLM(provider=named_provider, model=named_model, temperature=llm.temperature,
-                           max_tokens=llm.max_tokens)
-            copy.side_for = original
-            return copy
+                cloned = LLM(
+                    provider=named_provider,
+                    model=named_model,
+                    temperature=llm.temperature,
+                    max_tokens=llm.max_tokens,
+                    reasoning_effort=low_effort_for(named_provider, named_model, source_effort),
+                    text_verbosity='low',
+                )
+            cloned.side_for = original
+            return cloned
         small = SMALL_MODELS.get(provider)
-        if not small or small == llm.model:
+        if not small:
+            if base.normalize_reasoning_effort(source_effort) in ('medium', 'high', 'xhigh', 'max'):
+                cloned = llm.model_copy(deep=True)
+                return _apply_side_tuning(cloned, source_effort)
             return llm
-        copy = llm.model_copy(deep=True)
-        copy.model = small
-        copy.context_window = 0
-        copy.side_for = original
-        return copy
+        if small == llm.model:
+            target_effort = low_effort_for(provider, small, source_effort)
+            if (
+                getattr(llm, 'reasoning_effort', '') == target_effort
+                and getattr(llm, 'text_verbosity', '') == 'low'
+            ):
+                return llm
+            cloned = llm.model_copy(deep=True)
+            return _apply_side_tuning(cloned, source_effort)
+        cloned = llm.model_copy(deep=True)
+        cloned.model = small
+        cloned.context_window = 0
+        _apply_side_tuning(cloned, source_effort)
+        cloned.side_for = original
+        return cloned
     except Exception:
         logger.debug('Could not switch to a small model', exc_info=True)
         return llm
@@ -165,6 +249,8 @@ def _build_background_candidate(
         return None
 
     source_provider = str(getattr(llm, 'provider', '') or '').strip().lower() if llm is not None else ''
+    source_effort = getattr(llm, 'reasoning_effort', '') if llm is not None else ''
+    clamped_effort = low_effort_for(provider, resolved_model, source_effort)
     same_api_source = (
         preserve_source
         and llm is not None
@@ -179,6 +265,8 @@ def _build_background_candidate(
                 'id': str(uuid.uuid4()),
                 'model': resolved_model,
                 'context_window': 0,
+                'reasoning_effort': clamped_effort,
+                'text_verbosity': 'low',
             }
             extra_headers = getattr(llm, 'extra_headers', None)
             if isinstance(extra_headers, dict):
@@ -195,7 +283,12 @@ def _build_background_candidate(
                 logger.debug('Could not copy %s:%s for background work', provider, resolved_model, exc_info=True)
                 return None
 
-    kwargs: dict[str, Any] = {'provider': provider, 'model': resolved_model}
+    kwargs: dict[str, Any] = {
+        'provider': provider,
+        'model': resolved_model,
+        'reasoning_effort': clamped_effort,
+        'text_verbosity': 'low',
+    }
     if llm is not None:
         temp = getattr(llm, 'temperature', None)
         if temp is not None:
@@ -204,7 +297,7 @@ def _build_background_candidate(
         if max_tok is not None:
             kwargs['max_tokens'] = max_tok
         if same_api_source:
-            for attr in ('api_key', 'base_url', 'reasoning_effort', 'backup_provider', 'backup_model'):
+            for attr in ('api_key', 'base_url', 'backup_provider', 'backup_model'):
                 val = getattr(llm, attr, None)
                 if val is not None and val != '':
                     kwargs[attr] = val

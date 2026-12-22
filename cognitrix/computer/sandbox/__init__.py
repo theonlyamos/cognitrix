@@ -111,11 +111,66 @@ def snapshot_from_dict(d: dict) -> Snapshot:
 
 
 def result_to_dict(r: ActionResult) -> dict:
-    return {'status': r.status, 'message': r.message, 'focus_changed': r.focus_changed}
+    out: dict[str, Any] = {'status': r.status, 'message': r.message, 'focus_changed': r.focus_changed}
+    if r.diff_text:
+        out['diff_text'] = r.diff_text
+    if r.image_b64 is not None:
+        out['image_b64'] = r.image_b64
+        out['image_mime'] = r.image_mime or 'image/jpeg'
+    elif r.image_mime and r.image_mime != 'image/jpeg':
+        out['image_mime'] = r.image_mime
+    if r.settled_ms is not None:
+        out['settled_ms'] = r.settled_ms
+    if r.snapshot_id is not None:
+        out['snapshot_id'] = r.snapshot_id
+    if r.elements_after is not None:
+        out['elements_after'] = [element_to_dict(e) for e in r.elements_after]
+    if r.snapshot_origin is not None:
+        out['snapshot_origin'] = [int(r.snapshot_origin[0]), int(r.snapshot_origin[1])]
+    if r.snapshot_size is not None:
+        out['snapshot_size'] = [int(r.snapshot_size[0]), int(r.snapshot_size[1])]
+    if r.snapshot_scale is not None:
+        out['snapshot_scale'] = float(r.snapshot_scale)
+    return out
 
 
 def result_from_dict(d: dict) -> ActionResult:
-    return ActionResult(d['status'], d['message'], bool(d.get('focus_changed')))
+    raw_elements = d.get('elements_after')
+    elements_after = (
+        [element_from_dict(e) for e in raw_elements]
+        if isinstance(raw_elements, list)
+        else None
+    )
+    settled_raw = d.get('settled_ms')
+    settled_ms = float(settled_raw) if settled_raw is not None else None
+    raw_origin = d.get('snapshot_origin')
+    snapshot_origin = (
+        (int(raw_origin[0]), int(raw_origin[1]))
+        if isinstance(raw_origin, (list, tuple)) and len(raw_origin) == 2
+        else None
+    )
+    raw_size = d.get('snapshot_size')
+    snapshot_size = (
+        (int(raw_size[0]), int(raw_size[1]))
+        if isinstance(raw_size, (list, tuple)) and len(raw_size) == 2
+        else None
+    )
+    raw_scale = d.get('snapshot_scale')
+    snapshot_scale = float(raw_scale) if raw_scale is not None else None
+    return ActionResult(
+        d['status'],
+        d['message'],
+        bool(d.get('focus_changed')),
+        diff_text=str(d.get('diff_text') or ''),
+        image_b64=d.get('image_b64') if isinstance(d.get('image_b64'), str) else None,
+        image_mime=str(d.get('image_mime') or 'image/jpeg'),
+        settled_ms=settled_ms,
+        snapshot_id=str(d['snapshot_id']) if d.get('snapshot_id') is not None else None,
+        elements_after=elements_after,
+        snapshot_origin=snapshot_origin,
+        snapshot_size=snapshot_size,
+        snapshot_scale=snapshot_scale,
+    )
 
 
 def event_to_dict(e: ActionEvent) -> dict:

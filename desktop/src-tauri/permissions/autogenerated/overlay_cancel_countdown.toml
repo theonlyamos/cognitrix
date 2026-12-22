@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-overlay-cancel-countdown"
+description = "Enables the overlay_cancel_countdown command without any pre-configured scope."
+commands.allow = ["overlay_cancel_countdown"]
+
+[[permission]]
+identifier = "deny-overlay-cancel-countdown"
+description = "Denies the overlay_cancel_countdown command without any pre-configured scope."
+commands.deny = ["overlay_cancel_countdown"]

@@ -28,10 +28,12 @@ from typing import Any
 import httpx
 
 from cognitrix.computer import (
+    ActionResult,
     Actor,
     Blocked,
     Busy,
     DriverError,
+    Element,
     HumanControl,
     Snapshot,
     Stale,
@@ -41,11 +43,18 @@ from cognitrix.computer import (
     current_actor,
 )
 from cognitrix.computer._app_setting import app_setting
+from cognitrix.computer.pacing import (
+    PacingProfile,
+    current_pacing,
+    normalize_pacing,
+    turn_action_pacing,
+)
 from cognitrix.computer.sandbox import (
     SERVICE_PORT,
     TOKEN_ENV,
     VIEWER_PORT,
     desktop_name,
+    element_from_dict,
     event_from_dict,
     image_from_b64,
     result_from_dict,
@@ -884,6 +893,15 @@ class _RemoteBackend:
     def window(self, window_id: int) -> WindowInfo | None:
         return window_from_dict(self._driver._call('window', window_id=int(window_id)))
 
+    def elements_state(self, window_id: int, *, viewer: Any = None, refresh: bool = False) -> dict[str, Any]:
+        return self._driver.elements(window_id, viewer=viewer, refresh=refresh)
+
+    def elements(self, window_id: int) -> list[Element]:
+        return list(self._driver.elements(window_id).get('elements') or [])
+
+    def focused_element(self, window_id: int) -> Element | None:
+        return self._driver.elements(window_id).get('focused_element')
+
 
 class RemoteDriver:
     """Same calls as ``Driver``, run on one desktop of a user's sandbox."""
@@ -897,6 +915,98 @@ class RemoteDriver:
         self._snapshots: dict[int, Snapshot] = {}
         # Who saw which snapshot (the worker keeps its own copy for actions).
         self._seen: dict[tuple[Any, int], str] = {}
+
+    @property
+    def held_by(self) -> str | None:
+        """Who currently holds control of this sandbox desktop, or None."""
+        call_fn = getattr(self.box, 'call', None)
+        if callable(call_fn):
+            try:
+                out = call_fn('GET', '/desktops', timeout=5, quiet=True)
+                if isinstance(out, dict) and out.get('ok'):
+                    for desk in out.get('desktops') or ():
+                        if isinstance(desk, dict) and desk.get('name') == self.desktop:
+                            return desk.get('held_by') or None
+            except Exception:
+                pass
+        desktops_fn = getattr(self.box, 'desktops', None)
+        if callable(desktops_fn):
+            try:
+                for desk in desktops_fn() or ():
+                    if isinstance(desk, dict) and desk.get('name') == self.desktop:
+                        return desk.get('held_by') or None
+            except Exception:
+                pass
+        try:
+            st = self._call('status') or {}
+            return st.get('held_by') or None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _pacing_name(pacing: Any) -> str:
+        return current_pacing(pacing).name
+
+    def elements(self, window_id: int, *, viewer: Any = None, refresh: bool = False) -> dict[str, Any]:
+        """Lightweight RPC returning {'window', 'elements', 'focused_element'} without a PNG screenshot.
+        Falls back cleanly on older sandbox workers that do not implement 'elements'."""
+        wid = int(window_id)
+        call_args: dict[str, Any] = {'window_id': wid}
+        if refresh:
+            call_args['refresh'] = True
+            if viewer is not None:
+                call_args['viewer'] = _viewer(viewer)
+        try:
+            raw = self._call('elements', **call_args) or {}
+        except Unsupported:
+            return self._elements_legacy_fallback(wid, viewer=viewer, refresh=refresh)
+        except DriverError as exc:
+            if refresh and 'unexpected keyword' in str(exc):
+                raw = self._call('elements', window_id=wid) or {}
+            else:
+                raise
+        win = window_from_dict(raw.get('window'))
+        els = [element_from_dict(e) for e in (raw.get('elements') or [])]
+        raw_focused = raw.get('focused_element')
+        focused = element_from_dict(raw_focused) if isinstance(raw_focused, dict) else None
+        if focused is None:
+            focused = next((e for e in els if (e.state or {}).get('focused')), None)
+        synced = False
+        if refresh:
+            if win is None:
+                self._snapshots.pop(wid, None)
+                synced = True
+            elif isinstance(raw.get('snapshot'), dict):
+                snap_meta = raw['snapshot']
+                raw_origin = snap_meta.get('origin') or (0, 0)
+                raw_size = snap_meta.get('size') or (0, 0)
+                origin = (int(raw_origin[0]), int(raw_origin[1]))
+                size = (int(raw_size[0]), int(raw_size[1]))
+                scale = float(snap_meta.get('scale') or 1.0)
+                snap_id = str(snap_meta['id'])
+                self._snapshots[wid] = Snapshot(snap_id, wid, list(els), origin, size, scale)
+                if viewer is not None:
+                    self._seen[(viewer, wid)] = snap_id
+                synced = True
+        return {'window': win, 'elements': els, 'focused_element': focused, 'snapshot_synced': synced}
+
+    def _elements_legacy_fallback(self, wid: int, *, viewer: Any = None, refresh: bool = False) -> dict[str, Any]:
+        """Fallback for older sandbox workers without the lightweight 'elements' RPC."""
+        win = self.backend.window(wid)
+        if win is None:
+            if refresh:
+                self._snapshots.pop(wid, None)
+            return {'window': None, 'elements': [], 'focused_element': None, 'snapshot_synced': bool(refresh)}
+        if not refresh and viewer is None:
+            snap = self._snapshots.get(wid)
+            if snap is not None:
+                els = list(snap.elements)
+                focused = next((e for e in els if (e.state or {}).get('focused')), None)
+                return {'window': win, 'elements': els, 'focused_element': focused, 'snapshot_synced': False}
+        _, snap, _, _ = self.look(wid, None, 1_000_000, viewer=viewer)
+        els = list(snap.elements) if snap is not None else []
+        focused = next((e for e in els if (e.state or {}).get('focused')), None)
+        return {'window': win, 'elements': els, 'focused_element': focused, 'snapshot_synced': True}
 
     def _call(self, method: str, **args: Any) -> Any:
         actor = current_actor.get()
@@ -965,38 +1075,180 @@ class RemoteDriver:
         shown = [(i, snap.elements[i]) for i in out.get('shown', []) if 0 <= i < len(snap.elements)]
         return image_from_b64(out.get('image')), snap, shown, out.get('note', '')
 
+    def _sync_observed_snapshot(
+        self,
+        window_id: int,
+        result: ActionResult,
+        *,
+        viewer: Any = None,
+        pacing: str | None = None,
+    ) -> None:
+        if result.diff_text == 'Window closed.' and result.elements_after == []:
+            self._snapshots.pop(window_id, None)
+            return
+        if result.snapshot_id is None or result.elements_after is None:
+            return
+        old = self._snapshots.get(window_id)
+        if (
+            result.snapshot_origin is not None
+            and result.snapshot_size is not None
+            and result.snapshot_scale is not None
+        ):
+            origin = result.snapshot_origin
+            size = result.snapshot_size
+            scale = float(result.snapshot_scale)
+        elif old is not None:
+            origin = result.snapshot_origin if result.snapshot_origin is not None else old.origin
+            size = result.snapshot_size if result.snapshot_size is not None else old.size
+            if result.snapshot_scale is not None:
+                scale = float(result.snapshot_scale)
+            else:
+                max_dim = max(1, int(current_pacing(pacing).observe_max_dim))
+                w, h = size
+                scale = max(w / max_dim, h / max_dim, 1.0) if (w > 0 and h > 0) else old.scale
+        else:
+            origin = result.snapshot_origin
+            size = result.snapshot_size
+            if origin is None or size is None:
+                win = None
+                try:
+                    win = self.backend.window(int(window_id))
+                except Exception:
+                    win = None
+                if win is not None:
+                    if origin is None:
+                        origin = (int(win.rect[0]), int(win.rect[1]))
+                    if size is None:
+                        size = (
+                            max(0, int(win.rect[2] - win.rect[0])),
+                            max(0, int(win.rect[3] - win.rect[1])),
+                        )
+            if origin is None:
+                origin = (0, 0)
+            if size is None:
+                size = (0, 0)
+            if result.snapshot_scale is not None:
+                scale = float(result.snapshot_scale)
+            else:
+                max_dim = max(1, int(current_pacing(pacing).observe_max_dim))
+                w, h = size
+                scale = max(w / max_dim, h / max_dim, 1.0) if (w > 0 and h > 0) else 1.0
+        self._snapshots[window_id] = Snapshot(
+            result.snapshot_id, window_id, list(result.elements_after), origin, size, scale
+        )
+        if viewer is not None:
+            self._seen[(viewer, window_id)] = result.snapshot_id
+
+    def _call_action(
+        self,
+        method: str,
+        window_id: int,
+        args: dict[str, Any],
+        *,
+        viewer: Any = None,
+        observe: bool = False,
+        pacing: Any = None,
+    ) -> ActionResult:
+        extra: dict[str, Any] = {}
+        if observe:
+            extra['observe'] = True
+        pacing_name = self._pacing_name(pacing)
+        if pacing_name is not None:
+            extra['pacing'] = pacing_name
+        if viewer is not None and 'viewer' not in args:
+            extra['viewer'] = _viewer(viewer)
+        try:
+            raw = self._call(method, **args, **extra)
+        except DriverError as exc:
+            if extra and 'unexpected keyword' in str(exc):
+                raw = self._call(method, **args)
+            else:
+                raise
+        result = result_from_dict(raw)
+        if observe:
+            self._sync_observed_snapshot(int(window_id), result, viewer=viewer, pacing=pacing_name)
+        return result
+
     def act_on_element(self, window_id: int, index: int, action: str = 'click', snapshot_id: str | None = None,
-                       viewer: Any = None, use_screen: bool = False):
-        return result_from_dict(self._call('act_on_element', window_id=int(window_id), index=int(index),
-                                           action=action, snapshot_id=snapshot_id, viewer=_viewer(viewer),
-                                           use_screen=use_screen))
+                       viewer: Any = None, use_screen: bool = False, observe: bool = False,
+                       pacing: Any = None) -> ActionResult:
+        return self._call_action(
+            'act_on_element',
+            window_id,
+            {'window_id': int(window_id), 'index': int(index), 'action': action, 'snapshot_id': snapshot_id,
+             'viewer': _viewer(viewer), 'use_screen': use_screen},
+            viewer=viewer,
+            observe=observe,
+            pacing=pacing,
+        )
 
     def set_text(self, window_id: int, text: str, index: int | None = None, snapshot_id: str | None = None,
-                 viewer: Any = None):
-        return result_from_dict(self._call('set_text', window_id=int(window_id), text=text, index=index,
-                                           snapshot_id=snapshot_id, viewer=_viewer(viewer)))
+                 viewer: Any = None, observe: bool = False, pacing: Any = None) -> ActionResult:
+        return self._call_action(
+            'set_text',
+            window_id,
+            {'window_id': int(window_id), 'text': text, 'index': index, 'snapshot_id': snapshot_id,
+             'viewer': _viewer(viewer)},
+            viewer=viewer,
+            observe=observe,
+            pacing=pacing,
+        )
 
     def click_point(self, window_id: int, x: float, y: float, button: str = 'left', double: bool = False,
-                    viewer: Any = None, use_screen: bool = False):
-        return result_from_dict(self._call('click_point', window_id=int(window_id), x=x, y=y, button=button,
-                                           double=double, viewer=_viewer(viewer), use_screen=use_screen))
+                    viewer: Any = None, use_screen: bool = False, observe: bool = False,
+                    pacing: Any = None) -> ActionResult:
+        return self._call_action(
+            'click_point',
+            window_id,
+            {'window_id': int(window_id), 'x': x, 'y': y, 'button': button, 'double': double,
+             'viewer': _viewer(viewer), 'use_screen': use_screen},
+            viewer=viewer,
+            observe=observe,
+            pacing=pacing,
+        )
 
     def type_text(self, window_id: int, text: str, x: float | None = None, y: float | None = None,
-                  viewer: Any = None, use_screen: bool = False):
-        return result_from_dict(self._call('type_text', window_id=int(window_id), text=text, x=x, y=y,
-                                           viewer=_viewer(viewer), use_screen=use_screen))
+                  viewer: Any = None, use_screen: bool = False, observe: bool = False,
+                  pacing: Any = None) -> ActionResult:
+        return self._call_action(
+            'type_text',
+            window_id,
+            {'window_id': int(window_id), 'text': text, 'x': x, 'y': y, 'viewer': _viewer(viewer),
+             'use_screen': use_screen},
+            viewer=viewer,
+            observe=observe,
+            pacing=pacing,
+        )
 
-    def press_key(self, window_id: int, keys: str, use_screen: bool = False):
-        return result_from_dict(self._call('press_key', window_id=int(window_id), keys=keys,
-                                           use_screen=use_screen))
+    def press_key(self, window_id: int, keys: str, use_screen: bool = False, viewer: Any = None,
+                  observe: bool = False, pacing: Any = None) -> ActionResult:
+        return self._call_action(
+            'press_key',
+            window_id,
+            {'window_id': int(window_id), 'keys': keys, 'use_screen': use_screen},
+            viewer=viewer,
+            observe=observe,
+            pacing=pacing,
+        )
 
     def scroll(self, window_id: int, direction: str = 'down', amount: int = 3, index: int | None = None,
-               viewer: Any = None):
-        return result_from_dict(self._call('scroll', window_id=int(window_id), direction=direction,
-                                           amount=int(amount), index=index, viewer=_viewer(viewer)))
+               viewer: Any = None, observe: bool = False, pacing: Any = None) -> ActionResult:
+        return self._call_action(
+            'scroll',
+            window_id,
+            {'window_id': int(window_id), 'direction': direction, 'amount': int(amount), 'index': index,
+             'viewer': _viewer(viewer)},
+            viewer=viewer,
+            observe=observe,
+            pacing=pacing,
+        )
 
     def stop_agent(self, agent_id: str) -> None:
         self._call('stop_agent', agent_id=str(agent_id))
+
+
+def _pacing_name(pacing: Any) -> str:
+    return RemoteDriver._pacing_name(pacing)
 
 
 def _viewer(viewer: Any) -> Any:

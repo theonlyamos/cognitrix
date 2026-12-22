@@ -127,8 +127,8 @@ _KNOWN_LOW = frozenset({
     'app_status', 'check_app', 'test_app',
     # asking the person a question, images, screenshots
     'ask_user', 'ask_question', 'generate_image', 'take_screenshot',
-    # background computer use: looking and scrolling
-    'list_windows', 'look_at_window', 'show_screenshot', 'scroll_window',
+    # background computer use: looking, scrolling, and overlay annotations
+    'list_windows', 'look_at_window', 'show_screenshot', 'scroll_window', 'show_on_screen',
     # background shells: reading output or stopping a shell the agent started
     'bash_output', 'kill_shell',
     # live calls: following and leaving one the person already let it join
@@ -154,6 +154,7 @@ _DESKTOP_CONTROL = frozenset({
     'text_input', 'key_press', 'hot_key', 'mouse_click',
     'mouse_double_click', 'mouse_right_click', 'mouse_scroll',
     'click_element', 'set_text', 'click_in_window', 'type_in_window', 'press_key_in_window',
+    'run_action_plan', 'do_in_window',
     # open_app starts any program or script, like a shell command would
     'open_app',
 })
@@ -163,6 +164,17 @@ _DESKTOP_CONTROL = frozenset({
 _SANDBOX_WINDOW_TOOLS = frozenset({
     'click_element', 'set_text', 'click_in_window', 'type_in_window', 'press_key_in_window', 'open_app',
     'scroll_window', 'look_at_window', 'show_screenshot', 'list_windows', 'run_page_script',
+    'run_action_plan', 'do_in_window',
+})
+
+# The window tools actually intercepted by a linked browser turn (matching
+# cognitrix.computer.paired.BROWSER_TOOLS plus run_page_script). Excludes
+# run_action_plan and do_in_window so they never bypass desktop_control
+# approval during browser turns.
+_BROWSER_WINDOW_TOOLS = frozenset({
+    'list_windows', 'open_app', 'look_at_window', 'click_element', 'set_text',
+    'click_in_window', 'type_in_window', 'press_key_in_window', 'scroll_window',
+    'run_page_script',
 })
 
 
@@ -293,6 +305,14 @@ def _project_risk(name: str, params: dict) -> RiskAssessment:
 
 def _truthy(value: Any) -> bool:
     return value is True or str(value).strip().lower() in ('true', '1', 'yes')
+
+
+def uses_screen_param(params: dict | None) -> bool:
+    """True when a desktop tool call requests real-screen input at the top level
+    or on any step inside ``params.get('steps')``."""
+    from cognitrix.computer.apps import uses_screen_param as _uses_screen_param
+
+    return _uses_screen_param(params)
 
 
 def _normalise(name: str) -> str:
@@ -560,7 +580,7 @@ class DestructiveOpDetector:
                 RiskLevel.MEDIUM, ['person_takeover'],
                 f"Needs you to take over its computer: {reason}. Press Take over, do it on the screen, then "
                 'press Hand back; the agent waits until you do')
-        if name in _SANDBOX_WINDOW_TOOLS and _in_browser_turn(name, params):
+        if name in _BROWSER_WINDOW_TOOLS and _in_browser_turn(name, params):
             # The person's own browser tab, on a site they allowed. A step that
             # sends, pays, deletes or submits came back for their OK first
             # (cognitrix/browser/act.py): this is that step, asked again.
@@ -580,7 +600,7 @@ class DestructiveOpDetector:
             # The agents' own computer in a container, not the person's screen.
             return RiskAssessment(RiskLevel.LOW, ['sandbox_computer'],
                                   f"'{tool_name}' works in the agent's sandboxed computer")
-        if name in _DESKTOP_CONTROL and _truthy(params.get('use_screen')):
+        if name in _DESKTOP_CONTROL and uses_screen_param(params):
             # Takes over the person's real mouse and keyboard for a moment.
             # Never covered by a per-app "always allow".
             own = ['own_app'] if _in_own_app(tool_name, params) else []

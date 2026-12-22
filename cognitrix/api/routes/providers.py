@@ -243,14 +243,36 @@ def _probe_bedrock(client: Any, model: str) -> dict[str, Any]:
     return {'ok': True, 'message': f'Works. {model} answered.'}
 
 
-def _probe_vertex(model: str) -> dict[str, Any]:
-    """Get an access token for the saved key file and ask the default model
-    for one word: Vertex has no model list on this endpoint."""
+async def _async_probe_bedrock(client: Any, model: str) -> dict[str, Any]:
+    """Async Bedrock probe: send the smallest request when /models is unavailable."""
+    try:
+        await client.chat.completions.create(
+            model=model, messages=[{'role': 'user', 'content': 'Say OK.'}],
+            max_completion_tokens=1024, reasoning_effort='low',
+        )
+    except Exception as exc:  # noqa: BLE001 - any failure is reported to the user
+        status = getattr(exc, 'status_code', None)
+        if status in (401, 403):
+            return {'ok': False, 'message': 'Amazon Bedrock rejected this key, or the key has no access to '
+                    f'{model} in this region.'}
+        if status == 400:
+            return {'ok': True, 'message': 'Key accepted.'}
+        if status == 404:
+            return {'ok': False, 'message': f'Amazon Bedrock has no {model} in this region. '
+                    'Check the Amazon Bedrock address in Settings.'}
+        if status == 429:
+            return {'ok': True, 'message': 'Key accepted, but Bedrock is rate limiting it right now.'}
+        return {'ok': False, 'message': f"Couldn't reach Amazon Bedrock: {type(exc).__name__}."}
+    return {'ok': True, 'message': f'Works. {model} answered.'}
+
+
+async def _async_probe_vertex(model: str) -> dict[str, Any]:
+    """Async Vertex probe: get an access token and ask the default model for one word."""
     import openai
 
     from cognitrix.providers import vertex
 
-    async def ask() -> Any:
+    try:
         client = vertex.VertexClient()
         params = vertex.apply_param_rules({
             'model': model,
@@ -259,10 +281,7 @@ def _probe_vertex(model: str) -> dict[str, Any]:
             'reasoning_effort': 'minimal',
             'timeout': TEST_TIMEOUT,
         })
-        return await client.chat.completions.create(**params)
-
-    try:
-        asyncio.run(ask())
+        await client.chat.completions.create(**params)
     except vertex.VertexError as exc:
         return {'ok': False, 'message': str(exc)}
     except openai.APIStatusError as exc:
@@ -283,10 +302,56 @@ def _probe_vertex(model: str) -> dict[str, Any]:
     return {'ok': True, 'message': f'Works. {model} answered.'}
 
 
+def _probe_vertex(model: str) -> dict[str, Any]:
+    """Sync wrapper kept for existing callers/tests."""
+    return asyncio.run(_async_probe_vertex(model))
+
+
+async def _async_probe(provider: str) -> dict[str, Any]:
+    """Async probe using AsyncOpenAI (never blocks the event loop)."""
+    from cognitrix.providers.base import AsyncOpenAI, _resolve_runtime_config
+
+    try:
+        config = _resolve_runtime_config(provider)
+    except ValueError as exc:
+        return {'ok': False, 'message': str(exc)}
+    if provider == 'vertex':
+        return await _async_probe_vertex(config['model'])
+    headers = {'x-api-key': config['api_key'], 'anthropic-version': '2023-06-01'} if provider == 'anthropic' else None
+    client = AsyncOpenAI(
+        api_key=config['api_key'],
+        base_url=config['base_url'],
+        timeout=TEST_TIMEOUT,
+        max_retries=0,
+        default_headers=headers,
+    )
+    try:
+        try:
+            models = await client.models.list()
+            count = len(list(getattr(models, 'data', []) or []))
+        except Exception as exc:  # noqa: BLE001 - any failure is reported to the user
+            status = getattr(exc, 'status_code', None)
+            if provider == 'bedrock' and status not in (401, 403):
+                return await _async_probe_bedrock(client, config['model'])
+            if status in (401, 403):
+                return {'ok': False, 'message': 'The provider rejected this key.'}
+            if provider in KEYLESS:
+                return {'ok': False, 'message': f"Couldn't reach Ollama at {config['base_url']}. Is it running?"}
+            return {'ok': False, 'message': f"Couldn't reach {provider}: {type(exc).__name__}."}
+        return {'ok': True, 'message': f'Works. {count} models available.' if count else 'Works.'}
+    finally:
+        closer = getattr(client, 'close', None)
+        if callable(closer):
+            try:
+                await closer()
+            except Exception:
+                pass
+
+
 @providers_api.post('/keys/{provider}/test')
 async def test_provider_key(provider: str, _ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
     provider = _known(provider)
-    return await asyncio.to_thread(_probe, provider)
+    return await _async_probe(provider)
 
 
 _MODELS_TTL = 600
@@ -386,7 +451,7 @@ async def _plan_models(refresh: bool) -> dict[str, Any]:
 
     from cognitrix.providers import chatgpt_plan
 
-    plan = chatgpt_plan.session_key()
+    plan = await asyncio.to_thread(chatgpt_plan.session_key)
     cached = _models_cache.get('chatgpt')
     # Only the connected plan's own list, never one from before a sign-out,
     # an expired session or another account.
@@ -405,7 +470,7 @@ async def _plan_models(refresh: bool) -> dict[str, Any]:
             out['models'] = cached[1]
             out['fetched_at'] = datetime.fromtimestamp(cached[2], UTC).isoformat()
         return out
-    if chatgpt_plan.session_key() == plan:
+    if await asyncio.to_thread(chatgpt_plan.session_key) == plan:
         _models_cache['chatgpt'] = (time.monotonic(), models, time.time(), plan)
     return {'models': models, 'live': True}
 

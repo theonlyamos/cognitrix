@@ -24,7 +24,8 @@ import {
   type TabProps,
   type ToolInfo,
 } from '@/lib/agentDraft';
-import { buttonClass, primaryButtonClass } from '@/components/agent/ui';
+import { Pill, buttonClass, primaryButtonClass } from '@/components/agent/ui';
+import { normalizeServiceTier, serviceTierLabel, supportsServiceTier } from '@/lib/speed';
 import OverviewTab from '@/components/agent/OverviewTab';
 import CheckinsTab from '@/components/agent/CheckinsTab';
 import GeneralTab from '@/components/agent/GeneralTab';
@@ -221,6 +222,12 @@ export default function AgentDetail() {
                 <span>
                   {PROVIDER_LABELS[agent.llm?.provider || ''] || agent.llm?.provider || '—'} · <span title={agent.llm?.model || undefined}>{agent.llm?.model ? modelName(agent.llm.model) : '—'}</span>
                 </span>
+                {(() => {
+                  const savedTier = normalizeServiceTier(agent.llm?.service_tier);
+                  return supportsServiceTier(agent.llm?.provider) && savedTier && savedTier !== 'standard'
+                    ? <Pill tone="accent">{serviceTierLabel(savedTier)}</Pill>
+                    : null;
+                })()}
                 {running > 0 && (
                   <span className="inline-flex items-center gap-1.5 text-ok">
                     <span aria-hidden className="h-[7px] w-[7px] rounded-full bg-ok" />

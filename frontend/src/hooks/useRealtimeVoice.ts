@@ -13,9 +13,19 @@ import {
 } from '@/lib/liveVoice';
 import type { LivePhase, LiveVoiceOptions } from '@/hooks/useLiveVoice';
 
+export interface RealtimeActiveTool {
+  name: string;
+  label?: string;
+  details?: Record<string, unknown>;
+}
+
 export interface RealtimeVoiceOptions extends LiveVoiceOptions {
   sessionId?: string | null;
   agentId?: string | null;
+  /** Override the saved Desktop mode preference for this session. */
+  desktopMode?: boolean;
+  /** Currently running desktop/agent tool to narrate aloud in Desktop mode. */
+  activeTool?: RealtimeActiveTool | null;
   /** The live model can't be used (no key, refused): use the other engine. */
   onFallback: (reason: string) => void;
 }
@@ -27,6 +37,7 @@ interface LiveStart {
   voice: string;
   input_rate: number;
   output_rate: number;
+  desktop_mode?: boolean;
 }
 
 type ToolCall = { call_id: string; name: string; args: Record<string, unknown> };
@@ -88,6 +99,25 @@ export function approvalToolResult(approve: boolean, heard: string, risk = ''): 
   return { result: said, output: said === 'yes' ? 'Approved.' : 'Denied.' };
 }
 
+/** Build a desktop progress websocket frame when Desktop mode is active and busy. */
+export function buildDesktopProgressFrame(
+  activeTool: RealtimeActiveTool | null | undefined,
+  opts: { desktopMode: boolean; busy: boolean },
+): { type: 'progress'; tool: string; label: string; details?: Record<string, unknown> } | null {
+  if (!opts.desktopMode || !opts.busy || !activeTool) return null;
+  const tool = String(activeTool.name ?? '').trim();
+  if (!tool) return null;
+  const frame: { type: 'progress'; tool: string; label: string; details?: Record<string, unknown> } = {
+    type: 'progress',
+    tool,
+    label: String(activeTool.label ?? '').trim(),
+  };
+  if (activeTool.details && typeof activeTool.details === 'object') {
+    frame.details = activeTool.details;
+  }
+  return frame;
+}
+
 /**
  * Live voice mode on a realtime speech-to-speech model (OpenAI Realtime or
  * Gemini Live). The model talks with the person and hands real work to the
@@ -102,11 +132,16 @@ export function useRealtimeVoice(opts: RealtimeVoiceOptions) {
   const [error, setError] = useState<string | null>(null);
   const [analyser, setAnalyser] = useState<AnalyserNode | null>(null);
   const [engine, setEngine] = useState<{ provider: string; model: string } | null>(null);
+  const [desktopMode, setDesktopMode] = useState<boolean>(
+    () => (typeof opts.desktopMode === 'boolean' ? opts.desktopMode : getLiveVoicePrefs().desktopMode),
+  );
 
   const optsRef = useRef(opts);
   optsRef.current = opts;
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
+  const desktopModeRef = useRef(desktopMode);
+  desktopModeRef.current = desktopMode;
   const wsRef = useRef<WebSocket | null>(null);
   const inputRate = useRef(16000);
   const playRef = useRef<{ ctx: AudioContext; next: number; sources: Set<AudioBufferSourceNode> } | null>(null);
@@ -116,6 +151,7 @@ export function useRealtimeVoice(opts: RealtimeVoiceOptions) {
   const saidTurn = useRef('');
   const announced = useRef(new Set<string>());
   const spokenReplies = useRef(new Set<string>());
+  const lastProgressKey = useRef('');
   const fellBack = useRef(false);
   /** Hand over to the other engine, once, with the first reason given. */
   const fallBack = useCallback((reason: string) => {
@@ -225,6 +261,10 @@ export function useRealtimeVoice(opts: RealtimeVoiceOptions) {
         f.reconnecting = false;
         inputRate.current = Number(event.input_rate) || 16000;
         setEngine({ provider: String(event.provider ?? ''), model: String(event.model ?? '') });
+        if (typeof event.desktop_mode === 'boolean') {
+          desktopModeRef.current = event.desktop_mode;
+          setDesktopMode(event.desktop_mode);
+        }
         setError(null);
         break;
       case 'reconnecting':
@@ -234,6 +274,17 @@ export function useRealtimeVoice(opts: RealtimeVoiceOptions) {
       case 'interrupted':
         flushPlayback();
         f.hearing = event.type === 'speech_started';
+        break;
+      case 'partial_user_text': {
+        const text = String(event.text ?? '').trim();
+        if (text) {
+          lastHeard.current = text;
+          setHeard(text);
+        }
+        f.hearing = true;
+        break;
+      }
+      case 'speculative_ready':
         break;
       case 'user_text': {
         const text = String(event.text ?? '');
@@ -294,15 +345,22 @@ export function useRealtimeVoice(opts: RealtimeVoiceOptions) {
     setEngine(null);
     announced.current = new Set();
     spokenReplies.current = new Set(optsRef.current.lastReply ? [optsRef.current.lastReply.id] : []);
+    lastProgressKey.current = '';
 
     (async () => {
       const prefs = getLiveVoicePrefs();
+      const effectiveDesktopMode = typeof optsRef.current.desktopMode === 'boolean'
+        ? optsRef.current.desktopMode
+        : prefs.desktopMode;
+      desktopModeRef.current = effectiveDesktopMode;
+      setDesktopMode(effectiveDesktopMode);
       let start: LiveStart;
       try {
         const o = optsRef.current;
         const { data } = await api.post<LiveStart>('/audio/live', {
           session_id: o.sessionId || null, agent_id: o.sessionId ? null : (o.agentId || null),
           provider: prefs.liveProvider, model: prefs.liveModel,
+          desktop_mode: effectiveDesktopMode,
         });
         start = data;
       } catch (err) {
@@ -310,6 +368,10 @@ export function useRealtimeVoice(opts: RealtimeVoiceOptions) {
         return;
       }
       if (cancelled) return;
+      if (typeof start.desktop_mode === 'boolean') {
+        desktopModeRef.current = start.desktop_mode;
+        setDesktopMode(start.desktop_mode);
+      }
       try {
         if (!navigator.mediaDevices?.getUserMedia) throw new Error('unsupported');
         stream = await navigator.mediaDevices.getUserMedia({
@@ -425,6 +487,26 @@ export function useRealtimeVoice(opts: RealtimeVoiceOptions) {
     }
   }, [opts.enabled, approvalId, questionId, ready, tellModel]);
 
+  // Forward active desktop/agent tool progress while Desktop mode is on and busy.
+  const activeToolName = opts.activeTool?.name ?? '';
+  const activeToolLabel = opts.activeTool?.label ?? '';
+  const activeToolDetailsKey = opts.activeTool?.details ? JSON.stringify(opts.activeTool.details) : '';
+  useEffect(() => {
+    if (!opts.enabled || !ready) return;
+    const frame = buildDesktopProgressFrame(optsRef.current.activeTool, {
+      desktopMode,
+      busy: opts.busy,
+    });
+    if (!frame) {
+      if (!opts.busy || !activeToolName) lastProgressKey.current = '';
+      return;
+    }
+    const key = `${frame.tool}\0${frame.label}\0${activeToolDetailsKey}`;
+    if (key === lastProgressKey.current) return;
+    lastProgressKey.current = key;
+    send(frame);
+  }, [opts.enabled, ready, desktopMode, opts.busy, activeToolName, activeToolLabel, activeToolDetailsKey, send]);
+
   // When the agent's turn ends, its reply goes to the live model to say.
   const wasBusy = useRef(opts.busy);
   useEffect(() => {
@@ -467,6 +549,6 @@ export function useRealtimeVoice(opts: RealtimeVoiceOptions) {
 
   return {
     phase, muted, heard, said, error, needsSetup: false, analyser, toggleMute, interrupt, retry, say,
-    engine, fallback: null as string | null,
+    engine, fallback: null as string | null, desktopMode,
   };
 }

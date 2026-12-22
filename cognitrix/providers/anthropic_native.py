@@ -31,6 +31,7 @@ HELICONE_ANTHROPIC_BASE = 'https://anthropic.helicone.ai'
 
 _CLAUDE_VERSION = re.compile(r'^claude-(?:opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d{1,2}))?(?!\d)')
 _EFFORTS = {'minimal': 'low', 'low': 'low', 'medium': 'medium', 'high': 'high', 'xhigh': 'xhigh', 'max': 'max'}
+_SERVICE_TIERS = {'standard': 'standard_only', 'fast': 'auto', 'ultrafast': 'auto'}
 _STOP_REASONS = {
     'end_turn': 'stop', 'stop_sequence': 'stop', 'tool_use': 'tool_calls',
     'max_tokens': 'length', 'model_context_window_exceeded': 'length',
@@ -275,9 +276,13 @@ def system_blocks(system: str) -> list[dict[str, Any]]:
 
 
 def build_params(
-    llm: Any, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, effort: str = '',
+    llm: Any,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    effort: str = '',
+    service_tier: str = '',
 ) -> dict[str, Any]:
-    from cognitrix.providers.base import output_token_limit
+    from cognitrix.providers.base import normalize_service_tier, output_token_limit, resolve_service_tier
 
     system, converted = convert_messages(messages)
     ctrl = cache_control()
@@ -307,6 +312,10 @@ def build_params(
             mapped = 'high'
         if mapped:
             params['output_config'] = {'effort': mapped}
+    resolved_tier = normalize_service_tier(service_tier) if service_tier else resolve_service_tier(llm)
+    mapped_tier = _SERVICE_TIERS.get(resolved_tier)
+    if mapped_tier:
+        params['service_tier'] = mapped_tier
     # No temperature: the current Messages API takes no sampling parameters.
     return params
 
@@ -335,6 +344,7 @@ async def _create(client: Any, params: dict[str, Any]):
 
     accounting = current_task_accounting()
     attempt = 0
+    stripped_service_tier = False
     while True:
         attempt += 1
         if attempt > 1 and accounting is not None:
@@ -351,6 +361,27 @@ async def _create(client: Any, params: dict[str, Any]):
                     raise
                 async with client.messages.stream(**params) as events:
                     return await events.get_final_message()
+        except anthropic.BadRequestError as e:
+            if (
+                not stripped_service_tier
+                and 'service_tier' in params
+                and not backup.is_billing_or_quota_error(e)
+                and (
+                    base._error_mentions(e, 'service_tier')
+                    or base._error_mentions(e, 'priority tier')
+                    or base._error_mentions(e, 'standard_only')
+                )
+            ):
+                stripped_service_tier = True
+                logger.warning(
+                    'Anthropic rejected request with service_tier=%r; retrying cleanly without it: %s',
+                    params.get('service_tier'), base._error_text(e),
+                )
+                if accounting is not None:
+                    await accounting.finish_failed_provider_attempt()
+                params = {k: v for k, v in params.items() if k != 'service_tier'}
+                continue
+            raise
         except (anthropic.RateLimitError, anthropic.APITimeoutError,
                 anthropic.APIConnectionError, anthropic.InternalServerError) as e:
             if accounting is not None:
@@ -402,11 +433,13 @@ async def respond(client: Any, params: dict[str, Any], fallback: Fallback | None
     import anthropic
 
     from cognitrix.providers import backup, base
-    from cognitrix.providers.base import record_usage
 
+    timer = base.StreamTimer(model=str(params.get('model') or ''))
     try:
         try:
             message = await _create(client, params)
+            timer.open()
+            timer.event()
         except anthropic.BadRequestError as e:
             if fallback is None or backup.is_billing_or_quota_error(e):
                 if fallback is not None:
@@ -430,6 +463,8 @@ async def respond(client: Any, params: dict[str, Any], fallback: Fallback | None
                 calls[i] = {'id': block.id, 'name': block.name, 'json': block.input}
         if message.stop_reason == 'refusal' and not text:
             text = _refusal_text(message)
+        if text:
+            timer.text()
         response.finish_reason = _STOP_REASONS.get(message.stop_reason or '', message.stop_reason)
         if reasoning:
             response.add_whole_reasoning(reasoning)
@@ -438,8 +473,10 @@ async def respond(client: Any, params: dict[str, Any], fallback: Fallback | None
             response.tool_calls = _finish_tool_calls(
                 calls, message.stop_reason in ('max_tokens', 'model_context_window_exceeded'),
             )
+        tier = getattr(getattr(message, 'usage', None), 'service_tier', None) or getattr(message, 'service_tier', None)
+        timer.tier(tier)
         response.usage = _usage(message.usage, None)
-        record_usage(response.usage)
+        timer.record(response, response.usage)
         return response
     except ExecutionControlError:
         raise
@@ -447,7 +484,7 @@ async def respond(client: Any, params: dict[str, Any], fallback: Fallback | None
         detail = base._error_text(e)
         logger.exception('Error in Anthropic response: %s', detail)
         msg = f'Response error: {detail}'
-        return LLMResponse(llm_response=msg, error=msg)
+        return LLMResponse(llm_response=msg, error=msg, timing=timer.finish(error=True))
 
 
 async def stream(
@@ -530,6 +567,7 @@ async def stream(
                 last_delta = event.delta
                 stop_reason = event.delta.stop_reason or stop_reason
                 output_tokens = getattr(event.usage, 'output_tokens', output_tokens)
+                timer.tier(getattr(event.usage, 'service_tier', None))
         closing = '\n</think>\n' if in_reasoning else ''
         if stop_reason == 'refusal' and not response.llm_response:
             notice = _refusal_text(last_delta)

@@ -31,6 +31,66 @@ from .routes.base import API_PREFIX
 from .routes.openai_compat import openai_api
 
 _MCP_SHUTDOWN_TIMEOUT = 10.0
+# Wait slightly past common/warmup.py's LIBRARIES_AFTER_SECONDS (2.5s) so startup
+# page loads have uncontested GIL and warmup.py's module snapshot is not skewed.
+_MEMORY_WARMUP_DELAY_SECONDS = 3.0
+
+
+async def _warm_memory_runtime(*, delay: float | None = None) -> dict[str, bool]:
+    """Warm the ONNX embedder and Chroma persistent client off the event loop at startup."""
+    import logging
+    from importlib.util import find_spec
+    from pathlib import Path
+
+    log = logging.getLogger('cognitrix.log')
+    result = {'embedder': False, 'chroma': False}
+    wait = _MEMORY_WARMUP_DELAY_SECONDS if delay is None else float(delay)
+    if wait > 0:
+        sleep = getattr(asyncio, 'sleep', None)
+        if sleep is None:
+            from asyncio import sleep
+        await sleep(wait)
+    try:
+        from ..memory import semantic
+
+        if not semantic.enabled():
+            return result
+        result['embedder'] = bool(await semantic.warm_embedder())
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.debug('Background memory embedder warm-up skipped', exc_info=True)
+
+    if os.environ.get('DISABLE_VECTOR_STORE', '').strip().lower() == 'true':
+        return result
+    try:
+        if find_spec('chromadb') is None:
+            return result
+    except (ImportError, ValueError):
+        return result
+
+    try:
+        persist_dir = str(Path(settings.workdir) / 'chroma_db')
+
+        def _init_chroma() -> bool:
+            import chromadb
+            from chromadb.config import Settings
+
+            chromadb.PersistentClient(
+                path=persist_dir,
+                settings=Settings(anonymized_telemetry=False),
+            )
+            return True
+
+        to_thread = getattr(asyncio, 'to_thread', None)
+        if to_thread is None:
+            from asyncio import to_thread
+        result['chroma'] = bool(await to_thread(_init_chroma))
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.debug('Background Chroma warm-up skipped', exc_info=True)
+    return result
 
 
 @asynccontextmanager
@@ -47,6 +107,7 @@ async def lifespan(app: FastAPI):
     held_sender = None
     worker_rest = None
     housekeeping = None
+    memory_warmup = None
     maintenance_started = False
     try:
         try:
@@ -211,6 +272,7 @@ async def lifespan(app: FastAPI):
             )
 
         housekeeping = asyncio.create_task(after_start())
+        memory_warmup = asyncio.create_task(_warm_memory_runtime())
         try:
             # Libraries and route details that start no longer waits for are
             # loaded in the background from here (cognitrix/common/warmup.py).
@@ -284,8 +346,15 @@ async def lifespan(app: FastAPI):
                     )
         except BaseException as exc:
             cleanup_errors.append(exc)
-        tasks = tuple(task for task in (scheduler, recovery, app_sleeper, knowledge_refresher, chat_resumer, held_sender, worker_rest)
-                      if task is not None)
+        try:
+            responses_mod = sys.modules.get('cognitrix.providers.openai_responses')
+            if responses_mod is not None:
+                await responses_mod.close_default_pool()
+        except BaseException as exc:
+            cleanup_errors.append(exc)
+        tasks = tuple(task for task in (
+            scheduler, recovery, app_sleeper, knowledge_refresher, chat_resumer, held_sender, worker_rest, memory_warmup
+        ) if task is not None)
         for task in tasks:
             task.cancel()
         for task in tasks:

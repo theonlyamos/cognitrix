@@ -65,12 +65,42 @@ def _computer_timing() -> dict[str, Any]:
     return {'computer': summary} if summary else {}
 
 
-def _log_turn(session: Any, agent: Any, duration: float, rounds: int, computer: dict[str, Any]) -> None:
+def _log_turn(
+    session: Any,
+    agent: Any,
+    duration: float,
+    rounds: int,
+    computer: dict[str, Any],
+    *,
+    templated_reply: bool = False,
+    speculative_lookups: dict[str, int] | None = None,
+    service_tier: str | None = None,
+) -> None:
     from cognitrix.common import timing_log
 
+    extra: dict[str, Any] = {}
+    if templated_reply:
+        extra['templated_reply'] = True
+    if speculative_lookups:
+        extra['speculative_lookups'] = speculative_lookups
+    if service_tier:
+        extra['service_tier'] = service_tier
     timing_log.emit(
         'turn', session=getattr(session, 'id', None), agent=getattr(agent, 'id', None),
-        turn_s=round(duration, 3), tool_rounds=rounds, computer=computer.get('computer'))
+        turn_s=round(duration, 3), tool_rounds=rounds, computer=computer.get('computer'),
+        **extra)
+
+
+def _turn_user_text(message: Any) -> str:
+    """Extract plain user request text for speculative lookups and templated replies."""
+    if isinstance(message, str):
+        return message.strip()
+    if isinstance(message, dict):
+        for key in ('content', 'text', 'message', 'query'):
+            val = message.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ''
 
 # Max tool-call rounds in a single turn before the loop stops (guards against a
 # model that never stops calling tools). 10 was too low for build-style steps
@@ -324,7 +354,7 @@ class _ShownText:
         return re.sub(r'<think>\s*</think>', '', joined).strip()
 
 
-def _saved_reply_event(entry: dict[str, Any]) -> dict[str, Any]:
+def _saved_reply_event(entry: dict[str, Any], *, service_tier: str | None = None) -> dict[str, Any]:
     """Tells a live chat window the step it is showing was saved, as saved:
     the words apart from the thinking (which streamed inline in <think> tags).
     It closes that step's row, so the next words start a new one. No
@@ -334,6 +364,9 @@ def _saved_reply_event(entry: dict[str, Any]) -> dict[str, Any]:
         event['thinking'] = entry['reasoning']
     if entry.get('reasoning_ms'):
         event['ms'] = entry['reasoning_ms']
+    tier = service_tier or entry.get('service_tier')
+    if isinstance(tier, str) and tier.strip():
+        event['service_tier'] = tier.strip()
     return event
 
 
@@ -1643,6 +1676,8 @@ class Session(Model):
         turn_wall_start = time.time()
         self.__dict__['_last_turn_error'] = None
         self.__dict__['_empty_nudged'] = False
+        self.__dict__['last_service_tier'] = None
+        self.__dict__['last_timing'] = None
 
         # Every agent can invoke skills: ensure the load_skill meta-tool is present
         # for this turn. UI/API-created agents only carry their configured tools,
@@ -2726,6 +2761,50 @@ class Session(Model):
         stop_turn = False
         wrap_up_requested = False
         cutoff_continues = 0
+        templated_reply_used = False
+        turn_service_tier_served: str | None = None
+        turn_last_timing: dict[str, Any] | None = None
+
+        def _capture_response_timing(resp: Any) -> None:
+            nonlocal turn_service_tier_served, turn_last_timing
+            timing = getattr(resp, 'timing', None)
+            if isinstance(timing, dict) and timing:
+                turn_last_timing = dict(timing)
+                self.__dict__['last_timing'] = dict(timing)
+            raw_tier = timing.get('service_tier') if isinstance(timing, dict) else None
+            if not (isinstance(raw_tier, str) and raw_tier.strip()):
+                usage_obj = getattr(resp, 'usage', None)
+                raw_tier = usage_obj.get('service_tier') if isinstance(usage_obj, dict) else None
+            if isinstance(raw_tier, str) and raw_tier.strip():
+                turn_service_tier_served = raw_tier.strip()
+                self.__dict__['last_service_tier'] = turn_service_tier_served
+
+        turn_user_text = '' if continuing else _turn_user_text(message)
+        from cognitrix import browser as _browser_pages
+        has_turn_attachments = bool(
+            (attachments and (
+                attachments.get('images') or attachments.get('files') or attachments.get('image_selection')
+            ))
+            or _browser_pages.has_page(message)
+            or (isinstance(message, dict) and message.get('type') == 'image')
+        )
+        from cognitrix.memory import speculative as _speculative
+        speculative_cache: _speculative.SpeculativeLookupCache | None = None
+        speculative_token: Any = None
+        speculative_stats: dict[str, int] | None = None
+
+        async def _finalize_speculative() -> dict[str, int] | None:
+            nonlocal speculative_stats
+            if speculative_cache is None:
+                return speculative_stats
+            try:
+                stats = await speculative_cache.cancel_all()
+                if stats.get('started', 0) > 0:
+                    speculative_stats = stats
+            except Exception:
+                logger.debug('Could not finalize speculative lookups', exc_info=True)
+            return speculative_stats
+
         # The chat's folders on a real computer, as they are before the turn:
         # compared again when it ends, so the changes view also shows what
         # shell commands and coding agent CLIs changed (file_changes/turns.py).
@@ -2738,6 +2817,109 @@ class Session(Model):
             await _harness._wait_exited(str(self.id))
             file_snapshot = await _file_snapshots.start(self, agent, interface, tool_context, turn_folders,
                                                         inherited_folders, turn_sandbox, turn_device)
+            # Part 1 #12: strictly read-only speculative lookups started while
+            # the LLM generates its first decision; always cancelled in finally.
+            if not continuing and turn_user_text and _speculative.is_enabled():
+                try:
+                    from cognitrix.safety.permissions import guest_run as _guest_run
+
+                    _visible_names = {
+                        str(getattr(t, 'name', '')).lower()
+                        for t in visible_tools(agent, agent.tools)
+                    }
+                    _is_worker = bool((started.get('swarm_id') and started.get('worker')) or scope is not None)
+                    _mem_res = setup_results.get('memory_settings')
+                    _mem_ok = bool(
+                        wants_memory_tools
+                        and not isinstance(_mem_res, Exception)
+                        and getattr(_mem_res, 'enabled', False)
+                        and owner
+                        and not incognito
+                        and not self.task_id
+                        and not getattr(self, 'public_link_id', None)
+                        and not _is_worker
+                        and not _guest_run.get()
+                        and 'memory' in _visible_names
+                    )
+                    _kb_owner = str(getattr(agent, 'owner_id', None) or owner or '')
+                    _kb_ids = (
+                        [str(c) for c in (getattr(agent, 'knowledge', None) or []) if c]
+                        if _kb_owner and 'search knowledge' in _visible_names
+                        else []
+                    )
+                    _voice_warm = (
+                        _speculative.pop_voice_warm(str(owner), str(self.id))
+                        if owner and getattr(self, 'id', None)
+                        else None
+                    )
+                    if _mem_ok or _kb_ids:
+                        speculative_cache = _speculative.SpeculativeLookupCache()
+                        speculative_token = _speculative.active_speculative_cache.set(speculative_cache)
+                        _seeded_kinds: set[str] = set()
+                        _warm_covers_turn = False
+                        if _voice_warm is not None:
+                            _warm_query, _warm_data = _voice_warm
+                            _warm_compatible = (
+                                not _warm_query
+                                or (
+                                    _speculative.has_negation(_warm_query) == _speculative.has_negation(turn_user_text)
+                                    and (
+                                        _speculative.normalize_query(_warm_query) == _speculative.normalize_query(turn_user_text)
+                                        or _speculative.jaccard_overlap(_warm_query, turn_user_text) >= 0.5
+                                    )
+                                )
+                            )
+                            if _warm_compatible and isinstance(_warm_data, dict):
+                                _seed_query = _warm_query or turn_user_text
+                                _turn_tokens = _speculative.query_tokens(turn_user_text)
+                                _warm_tokens = _speculative.query_tokens(_warm_query) if _warm_query else _turn_tokens
+                                _warm_covers_turn = (
+                                    not _warm_query
+                                    or _speculative.normalize_query(_warm_query) == _speculative.normalize_query(turn_user_text)
+                                    or (bool(_turn_tokens) and _turn_tokens <= _warm_tokens)
+                                )
+                                if (
+                                    _mem_ok
+                                    and _speculative.KIND_MEMORY in _warm_data
+                                    and isinstance(_warm_data[_speculative.KIND_MEMORY], list)
+                                ):
+                                    if speculative_cache.seed(
+                                        _speculative.KIND_MEMORY,
+                                        _seed_query,
+                                        _warm_data[_speculative.KIND_MEMORY],
+                                        user_id=str(owner),
+                                    ):
+                                        _seeded_kinds.add(_speculative.KIND_MEMORY)
+                                if (
+                                    _kb_ids
+                                    and _kb_owner == str(owner)
+                                    and _speculative.KIND_KNOWLEDGE in _warm_data
+                                    and isinstance(_warm_data[_speculative.KIND_KNOWLEDGE], list)
+                                ):
+                                    _warm_kb = _warm_data[_speculative.KIND_KNOWLEDGE]
+                                    if speculative_cache.seed(
+                                        _speculative.KIND_KNOWLEDGE,
+                                        _seed_query,
+                                        _warm_kb,
+                                        user_id=_kb_owner,
+                                        collection_ids=_kb_ids,
+                                        limit=max(5, len(_warm_kb)),
+                                    ):
+                                        _seeded_kinds.add(_speculative.KIND_KNOWLEDGE)
+                        speculative_cache.start_default_lookups(
+                            turn_user_text,
+                            user_id=str(owner) if owner else None,
+                            knowledge_user_id=_kb_owner,
+                            agent=agent,
+                            memory_enabled=_mem_ok and not (_warm_covers_turn and _speculative.KIND_MEMORY in _seeded_kinds),
+                            knowledge_collection_ids=(
+                                ()
+                                if (_warm_covers_turn and _speculative.KIND_KNOWLEDGE in _seeded_kinds)
+                                else _kb_ids
+                            ),
+                        )
+                except Exception:
+                    logger.debug('Could not start speculative lookups', exc_info=True)
             while True:  # The loop now primarily handles tool calls, not initial message processing
                 if MAX_TOOL_ROUNDS and tool_rounds >= MAX_TOOL_ROUNDS and not wrap_up_requested and agent.llm.supports_tool_use:
                     # One last call without tools, so the user gets a summary
@@ -2838,7 +3020,35 @@ class Session(Model):
                     # The prompt is now a complete history, not a single message
                     from cognitrix.providers import chat_model as _chat_model
                     _called_model = _chat_model.running(agent)
-                    llm_result = await agent.llm(prompt, stream=stream, tools=_sent_tools())
+                    _round_tools = _sent_tools()
+                    _predicted_source: str | None = None
+                    if not _round_tools:
+                        try:
+                            from cognitrix.providers import prediction as _prediction
+
+                            if _prediction.enabled() and not _prediction.turn_prediction_content.get():
+                                _extractor = getattr(_prediction, 'extract_rewrite_source', None)
+                                if callable(_extractor):
+                                    _pred_messages = (
+                                        [
+                                            ({**m, 'role': str(m.get('role') or '').lower()} if isinstance(m, dict) else m)
+                                            for m in prompt
+                                        ]
+                                        if isinstance(prompt, list)
+                                        else prompt
+                                    )
+                                    _candidate = _extractor(_pred_messages)
+                                    if isinstance(_candidate, str) and _candidate.strip():
+                                        _predicted_source = _candidate
+                        except Exception:
+                            logger.debug('Could not extract predicted output source', exc_info=True)
+                    if _predicted_source is not None:
+                        from cognitrix.providers import prediction as _prediction
+
+                        with _prediction.with_predicted_output(_predicted_source):
+                            llm_result = await agent.llm(prompt, stream=stream, tools=_round_tools)
+                    else:
+                        llm_result = await agent.llm(prompt, stream=stream, tools=_round_tools)
 
                     if stream:
                         async_iter = llm_result  # type: ignore[arg-type]
@@ -2853,6 +3063,7 @@ class Session(Model):
                     # CLI, whose words are saved with its tool cards).
                     live_api_steps = stream and interface != 'cli' and shown_text is None
                     async for response in async_iter:  # type: ignore[misc]
+                        _capture_response_timing(response)
                         thought_ms: int | None = None
                         if shown_text is not None:
                             # A coding agent CLI: one clock per chat row, timed
@@ -2908,7 +3119,7 @@ class Session(Model):
                                 }
                                 self.update_history(step_entry)
                                 if live_api_steps:
-                                    await output(_saved_reply_event(step_entry))
+                                    await output(_saved_reply_event(step_entry, service_tier=turn_service_tier_served))
                                 # Saved before the tools run: after a restart
                                 # the turn knows these were started, and marks
                                 # them interrupted instead of silently
@@ -3071,6 +3282,8 @@ class Session(Model):
                                 _misc.end_image_collection(images_token)
                             called_tools = True
                             tool_rounds += 1
+                            if speculative_cache is not None and tool_rounds == 1:
+                                speculative_cache.invalidate()
                             is_tool_result = (
                                 isinstance(result, dict)
                                 and result.get('type') == 'tool_calls_result'
@@ -3129,8 +3342,9 @@ class Session(Model):
                                 # go in now, after the tool results and before
                                 # compaction, so they are the newest thing the
                                 # model reads and are never folded away.
+                                steered = False
                                 if record_history:
-                                    await self._take_steering(interface, output, wsquery)
+                                    steered = await self._take_steering(interface, output, wsquery)
 
                                 # A model switch made in this round (Switch Model)
                                 # applies now, so compaction and the next prompt
@@ -3139,6 +3353,58 @@ class Session(Model):
                                     _chat_model.follow(self, agent, mid_turn=True)
                                 except Exception:
                                     logger.debug('Could not follow the chat model', exc_info=True)
+
+                                # Part 1 #10: deterministic confirmation short-circuit
+                                # skips an extra LLM round when every call in round 0
+                                # is allowlisted, clean, and single-intent in direct user chats.
+                                _can_template = (
+                                    interface in ('web', 'ws', 'cli')
+                                    and not self.task_id
+                                    and not self.team_id
+                                    and not getattr(self, 'group_chat', None)
+                                    and not getattr(tool_context, 'document_capabilities', None)
+                                    and not getattr(tool_context, 'selected_image_artifact_id', None)
+                                    and not steered
+                                    and not round_images
+                                    and not continuing
+                                    and not has_turn_attachments
+                                )
+                                if _can_template:
+                                    from cognitrix.sessions.templated_replies import maybe_template_reply
+
+                                    templated = maybe_template_reply(
+                                        turn_user_text,
+                                        response.tool_calls,
+                                        result['result'],
+                                        round_index=tool_rounds - 1,
+                                    )
+                                    if templated is not None:
+                                        if interface == 'cli':
+                                            if stream:
+                                                output(f"{templated}", end="")
+                                            else:
+                                                output(f"\n{agent.name}:", templated)
+                                        else:
+                                            await output({
+                                                'type': wsquery.get('type'),
+                                                'content': templated,
+                                                'action': wsquery.get('action'),
+                                                'complete': False,
+                                            })
+                                        if record_history:
+                                            reply_entry = {
+                                                'role': 'assistant',
+                                                'name': agent.name,
+                                                'type': 'text',
+                                                'content': templated,
+                                                'templated_reply': True,
+                                            }
+                                            self.update_history(reply_entry)
+                                            if live_api_steps:
+                                                await output(_saved_reply_event(reply_entry, service_tier=turn_service_tier_served))
+                                        templated_reply_used = True
+                                        stop_turn = True
+                                        break
 
                                 if record_history:
                                     try:
@@ -3172,6 +3438,10 @@ class Session(Model):
                         # Cooperative yield point (no artificial delay): a fixed
                         # 10ms sleep here added ~seconds per streamed answer.
                         await asyncio.sleep(0)
+
+                    # Capture timing after stream completes (in case finalized on exit).
+                    if response is not None:
+                        _capture_response_timing(response)
 
                     # Deny-loop breaker fired inside the stream loop: end the turn.
                     if stop_turn:
@@ -3219,7 +3489,7 @@ class Session(Model):
                             self.update_history(thought_entry)
                             if live_api_steps:
                                 # Ends this round's row: the retry writes a new one.
-                                await output(_saved_reply_event(thought_entry))
+                                await output(_saved_reply_event(thought_entry, service_tier=turn_service_tier_served))
                         self.update_history({
                             'role': 'User', 'type': 'text',
                             'content': '[System: your last reply was empty. Continue the task, '
@@ -3252,7 +3522,7 @@ class Session(Model):
                             response_dict.update(shown_text.take_reasoning())
                         self.update_history(response_dict)
                         if live_api_steps:
-                            await output(_saved_reply_event(response_dict))
+                            await output(_saved_reply_event(response_dict, service_tier=turn_service_tier_served))
 
                     if (
                         not called_tools
@@ -3296,6 +3566,7 @@ class Session(Model):
                         # Calculate turn duration
                         turn_duration = time.monotonic() - turn_start_time
                         duration_str = format_duration(turn_duration)
+                        spec_stats = await _finalize_speculative()
 
                         # Store timing + token usage in history
                         if record_history:
@@ -3314,8 +3585,14 @@ class Session(Model):
                                 'completion_tokens': usage.get('completion_tokens'),
                                 **({'files': made} if made else {}),
                                 **computer,
+                                **({'service_tier': turn_service_tier_served} if turn_service_tier_served else {}),
+                                **({'speculative_lookups': spec_stats} if spec_stats else {}),
                             })
-                            _log_turn(self, agent, turn_duration, tool_rounds, computer)
+                            _log_turn(
+                                self, agent, turn_duration, tool_rounds, computer,
+                                speculative_lookups=spec_stats,
+                                service_tier=turn_service_tier_served,
+                            )
 
                         # Display timing for CLI
                         if interface == 'cli':
@@ -3366,6 +3643,7 @@ class Session(Model):
 
             # Store timing in history (only if not already stored in 'not called_tools' block)
             if record_history and called_tools:
+                spec_stats = await _finalize_speculative()
                 usage = (getattr(response, 'usage', None) or {}) if response else {}
                 made = await self._files_made(
                     agent, interface, output, tool_context, turn_folders, inherited_folders,
@@ -3381,8 +3659,16 @@ class Session(Model):
                     'completion_tokens': usage.get('completion_tokens'),
                     **({'files': made} if made else {}),
                     **computer,
+                    **({'templated_reply': True} if templated_reply_used else {}),
+                    **({'service_tier': turn_service_tier_served} if turn_service_tier_served else {}),
+                    **({'speculative_lookups': spec_stats} if spec_stats else {}),
                 })
-                _log_turn(self, agent, turn_duration, tool_rounds, computer)
+                _log_turn(
+                    self, agent, turn_duration, tool_rounds, computer,
+                    templated_reply=templated_reply_used,
+                    speculative_lookups=spec_stats,
+                    service_tier=turn_service_tier_served,
+                )
 
             # Display timing for CLI (only if not already displayed)
             if interface == 'cli' and called_tools:
@@ -3424,6 +3710,15 @@ class Session(Model):
             if not self.last_turn_error:
                 self.__dict__['_last_turn_error'] = f"Error: the turn failed ({type(e).__name__}: {e})"
         finally:
+            try:
+                if speculative_cache is not None:
+                    try:
+                        await speculative_cache.cancel_all()
+                    except Exception:
+                        logger.debug('Could not cancel speculative lookups', exc_info=True)
+            finally:
+                if speculative_token is not None:
+                    _speculative.active_speculative_cache.reset(speculative_token)
             _code_mode.loaded_this_turn.reset(loaded_token)
             _offer_act.leave_offer(offer_token)
             if browser_offer is not None:

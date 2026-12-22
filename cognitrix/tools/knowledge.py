@@ -36,10 +36,26 @@ async def search_knowledge(query: str, limit: int = 5, *, parent=None) -> ToolOu
         limit = max(1, min(int(limit or 5), MAX_RESULTS))
     except (TypeError, ValueError):
         limit = 5
+    hits = None
     try:
-        hits = await knowledge.search(owner, collection_ids, query, limit)
+        from cognitrix.memory import speculative
+
+        cached = await speculative.consume_active(
+            'knowledge',
+            query,
+            user_id=owner,
+            collection_ids=collection_ids,
+            limit=limit,
+        )
+        if isinstance(cached, list):
+            hits = cached[:limit]
     except Exception:
-        return ToolOutcome.failure('knowledge_unavailable', 'The document collections could not be searched just now.')
+        hits = None
+    if hits is None:
+        try:
+            hits = await knowledge.search(owner, collection_ids, query, limit)
+        except Exception:
+            return ToolOutcome.failure('knowledge_unavailable', 'The document collections could not be searched just now.')
     if not hits:
         return ToolOutcome.success('Nothing in the document collections matches that.')
     lines = []
@@ -96,6 +112,9 @@ async def learn_from_website(url: str, collection: str = '', max_pages: int = 1,
         row = await knowledge.add_url(chosen, url, max_pages=pages)
     except knowledge.KnowledgeError as exc:
         return ToolOutcome.failure('cannot_add', str(exc))
+    from cognitrix.memory import speculative
+
+    speculative.invalidate_active(speculative.KIND_KNOWLEDGE)
     # Reading happens in the background; wait a while so the pages can be
     # searched straight away, and say so when it takes longer.
     loop = asyncio.get_running_loop()
@@ -107,6 +126,7 @@ async def learn_from_website(url: str, collection: str = '', max_pages: int = 1,
         if current.status == 'failed':
             return ToolOutcome.failure('read_failed', f'Could not read {url}: {current.error or "unknown error"}')
         if current.status == 'ready':
+            speculative.invalidate_active(speculative.KIND_KNOWLEDGE)
             extra = f' ({current.error})' if current.error else ''
             return ToolOutcome.success(
                 f'Added "{current.name}" to {chosen.name}: {current.pages_read} page'

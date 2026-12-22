@@ -11,6 +11,7 @@ import { LoadingState } from '@/components/list-ui';
 import { Field, PageForm } from '@/components/form';
 import { cn } from '@/lib/utils';
 import { REASONING_LEVELS } from '@/lib/reasoning';
+import { SERVICE_TIERS, normalizeServiceTier, supportsServiceTier, type ServiceTier } from '@/lib/speed';
 import { BASE_URLS, HARNESS_PROVIDERS, MODELS, PROVIDERS, PROVIDER_LABELS, hasFastMode, ignoresTemperature, isHarness } from '@/lib/providers';
 import HarnessNote from '@/components/HarnessNote';
 import PlanNote from '@/components/PlanNote';
@@ -59,7 +60,7 @@ interface AgentData {
   name?: string;
   description?: string;
   system_prompt?: string;
-  llm?: { provider?: string; model?: string; temperature?: number; base_url?: string; max_tokens?: number; reasoning_effort?: string; harness_mode?: string; fast_mode?: boolean };
+  llm?: { provider?: string; model?: string; temperature?: number; base_url?: string; max_tokens?: number; reasoning_effort?: string; harness_mode?: string; fast_mode?: boolean; service_tier?: string };
   tools?: Tool[];
   mcp_servers?: string[];
   folders?: WorkFolder[] | null;
@@ -93,6 +94,7 @@ export default function AgentPage() {
   const [reasoning, setReasoning] = useState('');
   const [harnessMode, setHarnessMode] = useState('edit');
   const [fastMode, setFastMode] = useState(false);
+  const [serviceTier, setServiceTier] = useState<ServiceTier>('');
   const [systemPrompt, setSystemPrompt] = useState('');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [maxTokens, setMaxTokens] = useState('');
@@ -126,6 +128,7 @@ export default function AgentPage() {
     setReasoning(existing.llm?.reasoning_effort || '');
     setHarnessMode(existing.llm?.harness_mode || 'edit');
     setFastMode(existing.llm?.fast_mode === true);
+    setServiceTier(normalizeServiceTier(existing.llm?.service_tier));
     setSystemPrompt(existing.system_prompt || '');
     // Agents that manage tasks also have the trigger tools unless one was turned off:
     // show what the agent really gets.
@@ -196,6 +199,7 @@ export default function AgentPage() {
     setProvider(next);
     setModel(MODELS[next]?.[0] || '');
     setBaseUrl(BASE_URLS[next] || '');
+    if (!supportsServiceTier(next)) setServiceTier('');
   };
 
   const noTemperature = ignoresTemperature(provider, model);
@@ -244,6 +248,7 @@ export default function AgentPage() {
           reasoning_effort: reasoning,
           ...(isHarness(provider) ? { harness_mode: harnessMode } : {}),
           ...(hasFastMode(provider) ? { fast_mode: fastMode } : {}),
+          service_tier: supportsServiceTier(provider) ? serviceTier : '',
           ...(baseUrl ? { base_url: baseUrl } : {}),
           ...(maxTokens ? { max_tokens: Number(maxTokens) } : {}),
         },
@@ -404,6 +409,18 @@ export default function AgentPage() {
       </div>
       <PlanNote provider={provider} />
       <HarnessNote provider={provider} mode={harnessMode} onModeChange={setHarnessMode} fast={fastMode} onFastChange={setFastMode} selectClass="h-11 w-full rounded border border-line bg-bg px-3 text-sm font-normal text-fg md:h-10" />
+      {supportsServiceTier(provider) && (
+        <Field label={tr('ui.agentPage.speedTier')}>
+          <Select aria-label={tr('ui.agentPage.speedTier')} value={serviceTier} onChange={(e) => setServiceTier(normalizeServiceTier(e.target.value))}>
+            <option value="">{tr('ui.agentPage.appDefault')}</option>
+            {SERVICE_TIERS.map((tier) => <option key={tier.value} value={tier.value}>{tier.label}</option>)}
+          </Select>
+          <p className="mt-1.5 text-[12px] text-fg-dim">
+            {SERVICE_TIERS.find((tier) => tier.value === serviceTier)?.detail
+              ?? tr('ui.agentPage.followsTheAppWideDefault')}
+          </p>
+        </Field>
+      )}
       </>
       )}
 
@@ -447,6 +464,19 @@ export default function AgentPage() {
           {tr('ui.agentPage.howHardTheModelThinks')}
         </p>
       </Field>
+
+      {!showModel && supportsServiceTier(provider) && (
+        <Field label={tr('ui.agentPage.speedTier')}>
+          <Select aria-label={tr('ui.agentPage.speedTier')} value={serviceTier} onChange={(e) => setServiceTier(normalizeServiceTier(e.target.value))}>
+            <option value="">{tr('ui.agentPage.appDefault')}</option>
+            {SERVICE_TIERS.map((tier) => <option key={tier.value} value={tier.value}>{tier.label}</option>)}
+          </Select>
+          <p className="mt-1.5 text-[12px] text-fg-dim">
+            {SERVICE_TIERS.find((tier) => tier.value === serviceTier)?.detail
+              ?? tr('ui.agentPage.followsTheAppWideDefault')}
+          </p>
+        </Field>
+      )}
 
       <Field label={tr('ui.agentPage.individualTools', { size: selected.size })} composite>
         <div role="group" className="max-h-72 overflow-y-auto rounded border border-line">

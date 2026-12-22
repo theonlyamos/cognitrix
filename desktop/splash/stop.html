@@ -4,34 +4,57 @@
 <meta charset="utf-8">
 <title>Cognitrix agent</title>
 <style>
-  /* The agent cursor's Stop pill (src-tauri/src/overlay.rs). Clicking it doesn't
-     take focus from the app you're in. The app calls window.agentActive(a). */
+  /* The agent cursor's Stop & safety-countdown pill (src-tauri/src/overlay.rs).
+     Clicking it doesn't take focus from the app you're in. The app calls
+     window.agentActive(a) and window.agentCountdown(c). */
   :root { color-scheme: dark; }
   html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
   body { font-family: 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif; display: flex; }
-  .pill { flex: 1; margin: 2px; display: flex; align-items: center; gap: 10px; padding: 0 6px 0 14px;
-          border-radius: 20px; background: #111315; border: 1px solid rgba(255, 255, 255, .12); color: #f4f4f2;
-          font-size: 13px; box-shadow: 0 4px 14px rgba(0, 0, 0, .45); user-select: none; }
+  .pill { position: relative; overflow: hidden; flex: 1; margin: 2px; display: flex; align-items: center;
+          gap: 8px; padding: 0 6px 0 14px; border-radius: 22px; background: #111315;
+          border: 1px solid rgba(255, 255, 255, .12); color: #f4f4f2; font-size: 13px;
+          box-shadow: 0 4px 14px rgba(0, 0, 0, .45); user-select: none; }
+  .pill.countdown { border-color: rgba(255, 176, 32, .65); }
   .dot { width: 9px; height: 9px; border-radius: 50%; background: #c6f24e; flex: none; }
+  .pill.countdown .dot { background: #ffb020; }
   .text { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  button { height: 30px; padding: 0 14px; border-radius: 15px; border: 0; background: #ff6b5e; color: #0b0c0e;
-           font: inherit; font-weight: 600; cursor: pointer; }
-  button:hover { background: #ff8a80; }
+  button { height: 30px; padding: 0 14px; border-radius: 15px; border: 0; font: inherit; font-weight: 600;
+           cursor: pointer; flex: none; }
+  button.stop { background: #ff6b5e; color: #0b0c0e; }
+  button.stop:hover { background: #ff8a80; }
+  button.cancel { background: #ffb020; color: #0b0c0e; }
+  button.cancel:hover { background: #ffc44d; }
   button:focus-visible { outline: 2px solid #f4f4f2; outline-offset: 2px; }
   button:disabled { opacity: .6; cursor: default; }
+  .progress-track { position: absolute; left: 0; right: 0; bottom: 0; height: 3px;
+                    background: rgba(255, 255, 255, .1); pointer-events: none; }
+  .progress-bar { height: 100%; width: 100%; background: #ffb020; transform-origin: left center; }
 </style>
 </head>
 <body>
-<div class="pill" role="status">
+<div class="pill" id="pill" role="status" aria-live="polite">
   <span class="dot" id="dot"></span>
   <span class="text" id="text">An agent is using the computer</span>
-  <button type="button" id="stop">Stop</button>
+  <button type="button" id="cancel" class="cancel" hidden>Cancel</button>
+  <button type="button" id="stop" class="stop">Stop</button>
+  <div class="progress-track" id="progressTrack" hidden>
+    <div class="progress-bar" id="progressBar"></div>
+  </div>
 </div>
 <script>
   let agentId = null;
+  let lastAgentText = 'An agent is using the computer';
+  let lastDotColour = '#c6f24e';
+  let activeCountdownId = null;
+  let countdownTimer = null;
+  let cancelErrorUntil = 0;
+  const pill = document.getElementById('pill');
   const text = document.getElementById('text');
   const dot = document.getElementById('dot');
-  const stop = document.getElementById('stop');
+  const stopBtn = document.getElementById('stop');
+  const cancelBtn = document.getElementById('cancel');
+  const progressTrack = document.getElementById('progressTrack');
+  const progressBar = document.getElementById('progressBar');
 
   function colour(key) {
     let h = 0;
@@ -39,28 +62,118 @@
     return `hsl(${h} 85% 62%)`;
   }
 
+  function clearCountdownUi() {
+    if (countdownTimer !== null) {
+      clearInterval(countdownTimer);
+      countdownTimer = null;
+    }
+    activeCountdownId = null;
+    cancelErrorUntil = 0;
+    pill.classList.remove('countdown');
+    cancelBtn.hidden = true;
+    cancelBtn.disabled = false;
+    cancelBtn.textContent = 'Cancel';
+    progressTrack.hidden = true;
+    progressBar.style.transform = 'scaleX(1)';
+    dot.style.background = lastDotColour;
+    text.textContent = lastAgentText;
+  }
+
   window.agentActive = function (a) {
     agentId = a.agent_id || null;
-    dot.style.background = colour(a.agent_id || a.agent);
-    text.textContent = `${a.agent || 'An agent'} is using the computer`;
-    stop.disabled = false;
-    stop.textContent = 'Stop';
+    lastDotColour = colour(a.agent_id || a.agent);
+    lastAgentText = `${a.agent || 'An agent'} is using the computer`;
+    stopBtn.disabled = false;
+    stopBtn.textContent = 'Stop';
+    if (!activeCountdownId) {
+      dot.style.background = lastDotColour;
+      text.textContent = lastAgentText;
+    }
+  };
+
+  window.agentCountdown = function (c) {
+    if (!c || typeof c !== 'object') return;
+    if (c.kind === 'countdown_end') {
+      if (!c.countdown_id || c.countdown_id === activeCountdownId) {
+        clearCountdownUi();
+      }
+      return;
+    }
+    if (c.kind !== 'countdown') return;
+    const totalMs = Math.max(100, Math.round((Number(c.seconds) || 3) * 1000));
+    if (countdownTimer !== null) clearInterval(countdownTimer);
+    activeCountdownId = c.countdown_id || 'active';
+    cancelErrorUntil = 0;
+    if (c.agent_id) agentId = c.agent_id;
+    if (c.agent) {
+      lastDotColour = colour(c.agent_id || c.agent);
+      lastAgentText = `${c.agent} is using the computer`;
+    }
+    const baseLabel = c.label || 'Action';
+    const started = performance.now();
+    const endsAt = started + totalMs;
+
+    pill.classList.add('countdown');
+    cancelBtn.hidden = false;
+    cancelBtn.disabled = false;
+    cancelBtn.textContent = 'Cancel';
+    progressTrack.hidden = false;
+
+    const tick = () => {
+      const now = performance.now();
+      const leftMs = Math.max(0, endsAt - now);
+      const frac = Math.max(0, Math.min(1, leftMs / totalMs));
+      const secs = Math.max(0, Math.ceil(leftMs / 1000));
+      if (now >= cancelErrorUntil) {
+        text.textContent = `${baseLabel} (${secs}s)`;
+      }
+      progressBar.style.transform = `scaleX(${frac})`;
+      if (leftMs <= 0) {
+        clearInterval(countdownTimer);
+        countdownTimer = null;
+      }
+    };
+    tick();
+    countdownTimer = setInterval(tick, 50);
   };
 
   // The app hid the pill: be ready for the next time it shows.
   window.agentStopped = function () {
-    stop.disabled = false;
-    stop.textContent = 'Stop';
+    clearCountdownUi();
+    stopBtn.disabled = false;
+    stopBtn.textContent = 'Stop';
   };
 
-  stop.addEventListener('click', async () => {
-    stop.disabled = true;
-    stop.textContent = 'Stopping…';
+  cancelBtn.addEventListener('click', async () => {
+    const cid = activeCountdownId;
+    if (!cid) return;
+    cancelBtn.disabled = true;
+    cancelBtn.textContent = 'Cancelling…';
+    try {
+      await window.__TAURI_INTERNALS__.invoke('overlay_cancel_countdown', { countdownId: cid });
+      if (activeCountdownId === cid) {
+        clearCountdownUi();
+      }
+    } catch (e) {
+      if (activeCountdownId === cid) {
+        cancelBtn.hidden = false;
+        cancelBtn.disabled = false;
+        cancelBtn.textContent = 'Cancel';
+        cancelErrorUntil = performance.now() + 2000;
+        text.textContent = "Couldn't cancel: " + e;
+      }
+    }
+  });
+
+  stopBtn.addEventListener('click', async () => {
+    stopBtn.disabled = true;
+    stopBtn.textContent = 'Stopping…';
     try {
       await window.__TAURI_INTERNALS__.invoke('overlay_stop', { agentId });
+      clearCountdownUi();
     } catch (e) {
-      stop.disabled = false;
-      stop.textContent = 'Stop';
+      stopBtn.disabled = false;
+      stopBtn.textContent = 'Stop';
       text.textContent = "Couldn't stop it: " + e;
     }
   });

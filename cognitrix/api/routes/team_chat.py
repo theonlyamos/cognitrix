@@ -318,6 +318,9 @@ class TeamChatMessage(BaseModel):
     message: str = ''
     session_id: str | None = None
     reasoning_effort: str | None = None
+    fast_mode: bool | None = None
+    service_tier: str | None = None
+    action_pacing: str | None = None
     upload_ids: list[str] | None = None
 
 
@@ -403,6 +406,7 @@ async def _start_turn(
 ) -> dict[str, Any]:
     """Save the user's message and register the run before anything can yield
     to a second send for the same chat (the caller holds its lock)."""
+    from cognitrix.api.routes.agents import normalize_action_pacing, normalize_service_tier
     from cognitrix.providers.base import normalize_reasoning_effort
 
     history_len = len(session.chat or [])
@@ -436,6 +440,9 @@ async def _start_turn(
         run=run,
         run_key=run_key,
         effort=normalize_reasoning_effort(body.reasoning_effort) or None,
+        fast_mode=body.fast_mode if isinstance(body.fast_mode, bool) else None,
+        service_tier=normalize_service_tier(body.service_tier) or None,
+        action_pacing=normalize_action_pacing(body.action_pacing) or None,
         staged=staged,
     ))
     _TASKS.add(task)
@@ -452,8 +459,16 @@ async def _run_turn(
     run: chat_runs.ChatRun,
     run_key: str,
     effort: str | None,
+    fast_mode: bool | None = None,
+    service_tier: str | None = None,
+    action_pacing: str | None = None,
     staged: Any = None,
 ) -> None:
+    from cognitrix.api.routes.agents import (
+        _extract_service_tier,
+        _session_service_tier,
+        _turn_speed_context,
+    )
     from cognitrix.media import MediaOwnership
     from cognitrix.media.context import (
         MediaTurnContext,
@@ -467,30 +482,45 @@ async def _run_turn(
     from cognitrix.tools.utils import ToolExecutionContext, signed_in_host_process_mode
 
     session_id = str(session.id)
+    last_service_tier: str | None = None
 
     async def emit(payload: dict[str, Any]) -> None:
+        nonlocal last_service_tier
         if isinstance(payload, dict):
-            run.record({**payload, 'session_id': session_id})
+            tier = _extract_service_tier(payload)
+            if tier:
+                last_service_tier = tier
+            enriched = {**payload, 'session_id': session_id}
+            if tier and not enriched.get('service_tier'):
+                enriched['service_tier'] = tier
+            run.record(enriched)
 
     async def run_agent(agent: Agent, scratch: Session, trigger: str, out) -> None:
-        await scratch(
-            trigger,
-            agent,
-            interface='web',
-            stream=True,
-            output=out,
-            wsquery={'type': 'generate', 'action': 'chat_message'},
-            record_history=True,
-            persist_history=False,
-            compact_history=False,
-            tool_context=ToolExecutionContext(
-                session_id=session_id,
-                user_id=run_key,
-                agent_id=str(agent.id),
-                document_capabilities=uploads.capabilities,
-                host_process_mode=signed_in_host_process_mode(),
-            ),
-        )
+        nonlocal last_service_tier
+        scratch_start = len(getattr(scratch, 'chat', None) or [])
+        try:
+            await scratch(
+                trigger,
+                agent,
+                interface='web',
+                stream=True,
+                output=out,
+                wsquery={'type': 'generate', 'action': 'chat_message'},
+                record_history=True,
+                persist_history=False,
+                compact_history=False,
+                tool_context=ToolExecutionContext(
+                    session_id=session_id,
+                    user_id=run_key,
+                    agent_id=str(agent.id),
+                    document_capabilities=uploads.capabilities,
+                    host_process_mode=signed_in_host_process_mode(),
+                ),
+            )
+        finally:
+            scratch_tier = _session_service_tier(scratch, scratch_start)
+            if scratch_tier:
+                last_service_tier = scratch_tier
 
     terminal: dict[str, Any] = {'type': 'turn_complete', 'content': '', 'session_id': session_id}
     # What the person attached belongs to the chat, not to one agent: every
@@ -521,21 +551,30 @@ async def _run_turn(
     effort_token = turn_reasoning_effort.set(effort)
     media_token = None
     try:
-        if staged is not None:
-            await _take_in_uploads(session, staged, ownership, uploads, emit)
-        media_token = set_media_turn_context(MediaTurnContext(
-            ownership=ownership,
-            current_images=list(uploads.images),
-            selected_image=None,
-            vision_data_uri_cache={},
-        ))
-        before = len(session.chat or [])
-        await group_chat.run_group_turn(
-            session, team, members, message, emit=emit, run_agent=run_agent,
-        )
-        if not _anyone_replied((session.chat or [])[before:]):
-            # Every member failed (or nobody spoke): no "replied" push.
-            run.failed = True
+        with _turn_speed_context(
+            service_tier=service_tier,
+            action_pacing=action_pacing,
+            fast_mode=fast_mode,
+        ):
+            if staged is not None:
+                await _take_in_uploads(session, staged, ownership, uploads, emit)
+            media_token = set_media_turn_context(MediaTurnContext(
+                ownership=ownership,
+                current_images=list(uploads.images),
+                selected_image=None,
+                vision_data_uri_cache={},
+            ))
+            before = len(session.chat or [])
+            await group_chat.run_group_turn(
+                session, team, members, message, emit=emit, run_agent=run_agent,
+            )
+            if not last_service_tier:
+                last_service_tier = _session_service_tier(session, before)
+            if last_service_tier:
+                terminal['service_tier'] = last_service_tier
+            if not _anyone_replied((session.chat or [])[before:]):
+                # Every member failed (or nobody spoke): no "replied" push.
+                run.failed = True
     except asyncio.CancelledError:
         terminal = {'type': 'turn_stopped', 'content': '', 'session_id': session_id}
     except Exception as exc:

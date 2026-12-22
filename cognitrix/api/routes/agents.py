@@ -1,8 +1,9 @@
 
 import asyncio
+import importlib
 import json
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 from typing import Any
 
@@ -61,6 +62,141 @@ from ...providers import LLM
 from ...providers.base import ProviderKeyDestinationError, normalize_reasoning_effort
 
 logger = logging.getLogger('cognitrix.log')
+
+SERVICE_TIERS = ('standard', 'fast', 'ultrafast')
+ACTION_PACING_LEVELS = ('deliberate', 'balanced', 'fast')
+
+
+def normalize_service_tier(value: Any) -> str:
+    """'' for unset or unknown values, else one of SERVICE_TIERS."""
+    if not isinstance(value, str):
+        return ''
+    try:
+        from ...providers import base as providers_base
+        fn = getattr(providers_base, 'normalize_service_tier', None)
+        if callable(fn):
+            normalized = str(fn(value) or '').strip().lower()
+            if normalized == '' or normalized in SERVICE_TIERS:
+                return normalized
+    except Exception:
+        pass
+    text = value.strip().lower()
+    return text if text in SERVICE_TIERS else ''
+
+
+def normalize_action_pacing(value: Any) -> str:
+    """'' for unset or unknown values, else one of ACTION_PACING_LEVELS."""
+    if not isinstance(value, str):
+        return ''
+    text = value.strip().lower()
+    if not text:
+        return ''
+    try:
+        computer_pacing = importlib.import_module('cognitrix.computer.pacing')
+        allowed = tuple(getattr(computer_pacing, 'PACING_NAMES', ACTION_PACING_LEVELS))
+        fn = getattr(computer_pacing, 'normalize_action_pacing', None)
+        if callable(fn):
+            normalized = str(fn(value) or '').strip().lower()
+            if normalized == '' or normalized in allowed:
+                return normalized
+        fn = getattr(computer_pacing, 'normalize_pacing', None)
+        if callable(fn) and text in allowed:
+            normalized = str(fn(text) or '').strip().lower()
+            if normalized in allowed:
+                return normalized
+    except ImportError:
+        pass
+    except Exception:
+        pass
+    return text if text in ACTION_PACING_LEVELS else ''
+
+
+def _get_turn_service_tier_var():
+    try:
+        from ...providers import base as providers_base
+        var = getattr(providers_base, 'turn_service_tier', None)
+        return var if hasattr(var, 'set') and hasattr(var, 'reset') else None
+    except Exception:
+        return None
+
+
+def _get_turn_action_pacing_var():
+    try:
+        computer_pacing = importlib.import_module('cognitrix.computer.pacing')
+        var = getattr(computer_pacing, 'turn_action_pacing', None)
+        return var if hasattr(var, 'set') and hasattr(var, 'reset') else None
+    except ImportError:
+        return None
+    except Exception:
+        return None
+
+
+@contextmanager
+def _turn_speed_context(
+    *,
+    service_tier: str | None = None,
+    action_pacing: str | None = None,
+    reasoning_effort: str | None = None,
+    fast_mode: bool | None = None,
+):
+    """Bind per-turn speed and pacing ContextVars safely, falling back if a module isn't present yet."""
+    tokens: list[tuple[Any, Any]] = []
+    try:
+        if reasoning_effort is not None:
+            from ...providers.base import turn_reasoning_effort
+            tokens.append((turn_reasoning_effort, turn_reasoning_effort.set(reasoning_effort or None)))
+        if fast_mode is not None:
+            from ...providers.base import turn_fast_mode
+            tokens.append((turn_fast_mode, turn_fast_mode.set(fast_mode)))
+        if service_tier is not None:
+            tier_var = _get_turn_service_tier_var()
+            if tier_var is not None:
+                tokens.append((tier_var, tier_var.set(service_tier or None)))
+        if action_pacing is not None:
+            pacing_var = _get_turn_action_pacing_var()
+            if pacing_var is not None:
+                tokens.append((pacing_var, pacing_var.set(action_pacing or None)))
+        yield
+    finally:
+        for var, token in reversed(tokens):
+            try:
+                var.reset(token)
+            except Exception:
+                pass
+
+
+def _extract_service_tier(payload: Any) -> str | None:
+    """Extract a provider-returned service_tier string from event, timing, or usage metadata."""
+    if not isinstance(payload, dict):
+        return None
+    timing = payload.get('timing')
+    usage = payload.get('usage')
+    for candidate in (
+        payload.get('service_tier'),
+        timing.get('service_tier') if isinstance(timing, dict) else None,
+        usage.get('service_tier') if isinstance(usage, dict) else None,
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    return None
+
+
+def _session_service_tier(session: Any, start_index: int = 0) -> str | None:
+    """Return the latest provider-reported service_tier on a session or its recent history."""
+    direct = getattr(session, 'last_service_tier', None)
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    timing = getattr(session, 'last_timing', None)
+    tier = _extract_service_tier(timing) if isinstance(timing, dict) else None
+    if tier:
+        return tier
+    chat = getattr(session, 'chat', None)
+    if isinstance(chat, list):
+        for entry in reversed(chat[start_index:]):
+            tier = _extract_service_tier(entry)
+            if tier:
+                return tier
+    return None
 
 CHAT_TIMEOUT = float(app_setting('COGNITRIX_API_CHAT_TIMEOUT', '300'))
 
@@ -527,6 +663,9 @@ async def _agent_view(agent: Agent, ctx: AuthContext) -> dict:
     data = redact_secrets(agent.json())
     if not isinstance(data, dict):
         return data
+    if isinstance(data.get('llm'), dict) and 'service_tier' not in data['llm']:
+        llm_tier = normalize_service_tier(getattr(getattr(agent, 'llm', None), 'service_tier', ''))
+        data['llm'] = {**data['llm'], 'service_tier': llm_tier}
     role = await agent_access.my_role(agent, ctx.user)
     data['my_role'] = role
     given = agent_access.shares(agent)
@@ -639,6 +778,16 @@ async def save_agent(request: Request, agent: Any = None,
             llm_data['reasoning_effort'] = normalize_reasoning_effort(llm_data['reasoning_effort'])
         if 'fast_mode' in llm_data:
             llm_data['fast_mode'] = llm_data['fast_mode'] is True
+        if 'service_tier' in llm_data:
+            llm_data['service_tier'] = normalize_service_tier(llm_data['service_tier'])
+        elif (
+            existing is not None
+            and existing.llm is not None
+            and (existing.llm.provider or '').strip().lower() == llm_data['provider'].strip().lower()
+        ):
+            existing_tier = normalize_service_tier(getattr(existing.llm, 'service_tier', ''))
+            if existing_tier:
+                llm_data['service_tier'] = existing_tier
         for field_name in ('backup_provider', 'backup_model'):
             if field_name in llm_data:
                 llm_data[field_name] = str(llm_data[field_name] or '').strip()[:200]
@@ -765,12 +914,21 @@ async def follow_chat_run(request: Request, session_id: str,
         yield {'event': 'message', 'data': json.dumps({
             'type': 'run_attached', **run.summary(),
         })}
+        last_tier: str | None = None
         async for item in run.follow():
             if await request.is_disconnected():
                 return
             if item is chat_runs.IDLE:
                 yield {'event': 'ping', 'data': ''}
                 continue
+            if isinstance(item, dict):
+                tier = _extract_service_tier(item)
+                if tier:
+                    last_tier = tier
+                if tier and not item.get('service_tier'):
+                    item = {**item, 'service_tier': tier}
+                elif item.get('type') in ('turn_complete', 'reply_saved') and last_tier and not item.get('service_tier'):
+                    item = {**item, 'service_tier': last_tier}
             yield {'event': 'message', 'data': json.dumps(item)}
 
     return EventSourceResponse(events())
@@ -929,6 +1087,8 @@ async def chat_endpoint(request: Request, user=Depends(get_current_user)):
                     user_key=_user_key(user),
                     stream_id=stream_id or 'default',
                 )
+            service_tier = normalize_service_tier(data.get('service_tier'))
+            action_pacing = normalize_action_pacing(data.get('action_pacing'))
             await manager.action_queue.put({
                 'type': 'chat_message',
                 'content': data.get('message', ''),
@@ -942,6 +1102,8 @@ async def chat_endpoint(request: Request, user=Depends(get_current_user)):
                 **({'swarm': True if data.get('swarm') is True else 'default'} if data.get('swarm') else {}),
                 'reasoning_effort': normalize_reasoning_effort(data.get('reasoning_effort')),
                 **({'fast_mode': data['fast_mode']} if isinstance(data.get('fast_mode'), bool) else {}),
+                **({'service_tier': service_tier} if service_tier else {}),
+                **({'action_pacing': action_pacing} if action_pacing else {}),
                 **({'chat_model': chat_model} if chat_model is not None else {}),
                 'execution_mode': execution_mode.value,
                 'timezone': _request_timezone(),
@@ -1189,6 +1351,10 @@ class GenerateRequest(BaseModel):
     message: str
     session_id: str | None = None
     stream: bool = False
+    reasoning_effort: str | None = None
+    fast_mode: bool | None = None
+    service_tier: str | None = None
+    action_pacing: str | None = None
 
 
 def _raise_session_ownership_error(error: Exception) -> None:
@@ -1266,23 +1432,48 @@ async def generate(agent_id: str, body: GenerateRequest,
         agent_id=binding.agent_id,
     )
 
+    effort = normalize_reasoning_effort(body.reasoning_effort) if body.reasoning_effort is not None else None
+    fast_mode = body.fast_mode if isinstance(body.fast_mode, bool) else None
+    service_tier = normalize_service_tier(body.service_tier) if body.service_tier is not None else None
+    action_pacing = normalize_action_pacing(body.action_pacing) if body.action_pacing is not None else None
+
     if body.stream:
-        return _stream_generate(session, agent, body.message, tool_context)
+        return _stream_generate(
+            session,
+            agent,
+            body.message,
+            tool_context,
+            reasoning_effort=effort,
+            fast_mode=fast_mode,
+            service_tier=service_tier,
+            action_pacing=action_pacing,
+        )
 
     captured = ''
+    served_tier: str | None = None
+    history_start = len(getattr(session, 'chat', None) or [])
 
     async def capture(payload=None, *args, **kwargs):
-        nonlocal captured
+        nonlocal captured, served_tier
+        tier = _extract_service_tier(payload)
+        if tier:
+            served_tier = tier
         content = payload.get('content', '') if isinstance(payload, dict) else (str(payload) if payload else '')
         if content:
             captured += content
 
     try:
-        await asyncio.wait_for(
-            session(body.message, agent, interface='web', stream=True, output=capture,
-                    wsquery={}, tool_context=tool_context),
-            timeout=CHAT_TIMEOUT,
-        )
+        with _turn_speed_context(
+            reasoning_effort=effort,
+            fast_mode=fast_mode,
+            service_tier=service_tier,
+            action_pacing=action_pacing,
+        ):
+            await asyncio.wait_for(
+                session(body.message, agent, interface='web', stream=True, output=capture,
+                        wsquery={}, tool_context=tool_context),
+                timeout=CHAT_TIMEOUT,
+            )
     except asyncio.TimeoutError:
         # The turn unwinds without persisting — save what we have so the
         # session survives (user message + any partial history).
@@ -1292,31 +1483,61 @@ async def generate(agent_id: str, body: GenerateRequest,
             logger.exception("Could not save session %s after generate timeout", session.id)
         raise HTTPException(status_code=504, detail="Generation timed out")
 
+    if not served_tier:
+        served_tier = _session_service_tier(session, history_start)
     answer = captured.strip()
     if 'Streaming error:' in answer:
         raise HTTPException(status_code=502, detail="Provider error during generation")
-    return {'reply': answer, 'session_id': session.id}
+    response_body: dict[str, Any] = {'reply': answer, 'session_id': session.id}
+    if served_tier:
+        response_body['service_tier'] = served_tier
+    return response_body
 
 
-def _stream_generate(session: Session, agent: Agent, message: str, tool_context) -> EventSourceResponse:
+def _stream_generate(
+    session: Session,
+    agent: Agent,
+    message: str,
+    tool_context,
+    *,
+    reasoning_effort: str | None = None,
+    fast_mode: bool | None = None,
+    service_tier: str | None = None,
+    action_pacing: str | None = None,
+) -> EventSourceResponse:
     """SSE bridge: a producer task runs the turn pushing chunks into a bounded
     queue; the generator drains it. Session.__call__ has no end-of-stream
     signal — the sentinel goes in after the awaited turn returns."""
     queue: asyncio.Queue = asyncio.Queue(maxsize=512)
     error: dict = {}
+    meta: dict[str, str] = {}
+    history_start = len(getattr(session, 'chat', None) or [])
 
     async def push(payload=None, *args, **kwargs):
+        tier = _extract_service_tier(payload)
+        if tier:
+            meta['service_tier'] = tier
         content = payload.get('content', '') if isinstance(payload, dict) else (str(payload) if payload else '')
         if content:
             await queue.put(str(content))
 
     async def producer():
         try:
-            await asyncio.wait_for(
-                session(message, agent, interface='web', stream=True, output=push,
-                        wsquery={}, tool_context=tool_context),
-                timeout=CHAT_TIMEOUT,
-            )
+            with _turn_speed_context(
+                reasoning_effort=reasoning_effort,
+                fast_mode=fast_mode,
+                service_tier=service_tier,
+                action_pacing=action_pacing,
+            ):
+                await asyncio.wait_for(
+                    session(message, agent, interface='web', stream=True, output=push,
+                            wsquery={}, tool_context=tool_context),
+                    timeout=CHAT_TIMEOUT,
+                )
+            if 'service_tier' not in meta:
+                tier = _session_service_tier(session, history_start)
+                if tier:
+                    meta['service_tier'] = tier
         except asyncio.TimeoutError:
             error['detail'] = 'Generation timed out'
         except Exception:
@@ -1340,7 +1561,10 @@ def _stream_generate(session: Session, agent: Agent, message: str, tool_context)
             if error:
                 yield {'event': 'error', 'data': json.dumps(error)}
             else:
-                yield {'event': 'done', 'data': json.dumps({'session_id': session.id})}
+                done_payload: dict[str, Any] = {'session_id': session.id}
+                if meta.get('service_tier'):
+                    done_payload['service_tier'] = meta['service_tier']
+                yield {'event': 'done', 'data': json.dumps(done_payload)}
         finally:
             # Client disconnect (or timeout) — stop the turn and persist what
             # exists; a cancelled turn never reaches its own save.

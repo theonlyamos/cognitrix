@@ -38,7 +38,7 @@ WITHHELD = '[not kept: the saved credentials could not be checked against this t
 # Tools that change what is on a screen or in a tab, and the ones that only look.
 SCREEN_ACTIONS = frozenset({
     'open app', 'click element', 'set text', 'click in window', 'type in window',
-    'press key in window', 'run page script',
+    'press key in window', 'run page script', 'run action plan', 'do in window',
 })
 SCREEN_READS = frozenset({'list windows', 'look at window', 'scroll window'})
 

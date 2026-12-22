@@ -29,10 +29,15 @@ logger = logging.getLogger('cognitrix.log')
 COMPUTER_TOOLS = frozenset({
     'List Windows', 'Open App', 'Look At Window', 'Click Element', 'Set Text', 'Click In Window',
     'Type In Window', 'Press Key In Window', 'Scroll Window', 'Run Page Script', 'Show Screenshot',
+    'Run Action Plan', 'Show On Screen', 'Do In Window',
 })
 LOOK_TOOLS = frozenset({'Look At Window'})
+# Tools that only run locally/in-sandbox (never forwarded to a paired PC or linked browser).
+_LOCAL_ONLY_TOOLS = frozenset({'Run Action Plan', 'Show On Screen', 'Do In Window'})
 # The ones a paired PC runs itself (cognitrix/computer/paired APP_TOOLS) and Show Screenshot, which looks there.
-_PC_TOOLS = COMPUTER_TOOLS - {'Run Page Script'}
+_PC_TOOLS = COMPUTER_TOOLS - {'Run Page Script'} - _LOCAL_ONLY_TOOLS
+# The ones a linked browser runs itself (paired BROWSER_TOOLS + Run Page Script + Show Screenshot).
+_BROWSER_TOOLS = COMPUTER_TOOLS - _LOCAL_ONLY_TOOLS
 
 SANDBOX, LOCAL, PAIRED_PC, BROWSER = 'sandbox', 'local', 'paired_pc', 'browser'
 
@@ -257,10 +262,11 @@ def which(name: str, params: dict[str, Any] | None, ctx: Any = None) -> str:
     if ctx is None:
         from cognitrix.tools.utils import current_execution_context
         ctx = current_execution_context()
+    canonical = tool_name(name) or name
     device = getattr(ctx, 'device', None)
-    if getattr(ctx, 'browser', None) and not device:
+    if getattr(ctx, 'browser', None) and not device and canonical in _BROWSER_TOOLS:
         return BROWSER
-    if device and name in _PC_TOOLS:
+    if device and canonical in _PC_TOOLS:
         return PAIRED_PC
     from cognitrix.computer import PERSON, which_computer
     return LOCAL if which_computer((params or {}).get('computer')) == PERSON else SANDBOX

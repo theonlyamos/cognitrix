@@ -6,6 +6,7 @@
     "agent-stop"
   ],
   "permissions": [
-    "allow-overlay-stop"
+    "allow-overlay-stop",
+    "allow-overlay-cancel-countdown"
   ]
 }
