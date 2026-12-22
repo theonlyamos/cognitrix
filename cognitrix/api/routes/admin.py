@@ -162,6 +162,10 @@ async def update_user(user_id: str, body: UserUpdate, ctx: AuthContext = Depends
         _audit(ctx, 'changed swarm limits for', user.email)
     if changes:
         await User.update_one({'id': user.id}, changes)
+        if body.role is not None:
+            from cognitrix.usage import caps as spending_caps
+
+            spending_caps.forget(agent_access.owner_key(user))
         _audit(ctx, 'changed ' + ', '.join(k for k in changes if k not in ('tokens_valid_after',)), user.email)
         if changes.get('disabled'):
             # Their linked chat apps act as them without a password.

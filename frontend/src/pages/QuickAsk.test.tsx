@@ -92,7 +92,7 @@ vi.mock('@/lib/desktop', async (importOriginal) => ({
 
 import QuickAsk from './QuickAsk';
 
-function sse(...events: Array<[string, Record<string, string>]>) {
+function sse(...events: Array<[string, Record<string, unknown>]>) {
   const body = events.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join('');
   return new Response(new ReadableStream({
     start(controller) {
@@ -213,6 +213,51 @@ describe('QuickAsk', () => {
 
     act(() => { window.dispatchEvent(new Event('focus')); });
     expect(voice.refreshSettings).toHaveBeenCalledTimes(2);
+  });
+
+  it('normalizes object and array detail payloads from HTTP error responses', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        detail: [{ type: 'value_error', loc: ['body', 'message'], msg: 'Value error, Message is too long' }],
+      }), { status: 422, headers: { 'Content-Type': 'application/json' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        detail: { message: 'Agent is busy right now.' },
+      }), { status: 409, headers: { 'Content-Type': 'application/json' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        detail: { code: 503 },
+      }), { status: 503, headers: { 'Content-Type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    await act(async () => voice.onText?.('First'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Message is too long');
+    expect(screen.queryByText(/\[object Object\]/)).toBeNull();
+
+    await act(async () => voice.onText?.('Second'));
+    expect(await screen.findByText('Agent is busy right now.')).toBeInTheDocument();
+
+    await act(async () => voice.onText?.('Third'));
+    expect(await screen.findByText(/503/)).toBeInTheDocument();
+    expect(screen.queryByText(/\[object Object\]/)).toBeNull();
+  });
+
+  it('normalizes object and array detail payloads from SSE error events without crashing React', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(sse(['error', { detail: [{ msg: 'Value error, Rate limit hit' }] }]))
+      .mockResolvedValueOnce(sse(['error', { detail: { message: 'Provider unavailable' } }]))
+      .mockResolvedValueOnce(sse(['error', { detail: { code: 99 } }]));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    await act(async () => voice.onText?.('One'));
+    expect(await screen.findByText('Rate limit hit')).toBeInTheDocument();
+
+    await act(async () => voice.onText?.('Two'));
+    expect(await screen.findByText('Provider unavailable')).toBeInTheDocument();
+
+    await act(async () => voice.onText?.('Three'));
+    expect(await screen.findByText(/Something went wrong/i)).toBeInTheDocument();
+    expect(screen.queryByText(/\[object Object\]/)).toBeNull();
   });
 
   describe('with the real voice input', () => {

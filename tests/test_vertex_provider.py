@@ -678,3 +678,62 @@ def test_compaction_cache_ttl_only_applies_to_gemini_on_vertex():
     assert compaction.provider_cache_ttl(SimpleNamespace(provider='vertex', model='')) == 300.0
     assert compaction.provider_cache_ttl(SimpleNamespace(provider='vertex', model='xai/grok-4.7')) == 0.0
     assert compaction.provider_cache_ttl(SimpleNamespace(provider='vertex', model='google/gemma-4-26b-a4b-it-maas')) == 0.0
+
+
+def test_save_agent_returns_400_string_detail_when_vertex_key_is_missing(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from cognitrix.api.routes.agents import agents_api
+    from cognitrix.common.security import AuthContext, get_auth_context
+
+    monkeypatch.delenv('VERTEX_API_KEY', raising=False)
+    app = FastAPI()
+    app.include_router(agents_api)
+    ctx = AuthContext(user=SimpleNamespace(id='u1', email='u1@example.com', role='admin'), api_key=None)
+    app.dependency_overrides[get_auth_context] = lambda: ctx
+
+    response = TestClient(app).post('/agents', json={
+        'name': 'Vertex Helper',
+        'system_prompt': 'Be helpful.',
+        'llm': {'provider': 'vertex', 'model': 'google/gemini-3.6-flash'},
+    })
+    assert response.status_code == 400
+    body = response.json()
+    assert isinstance(body['detail'], str)
+    assert "Missing service-account key file for provider 'vertex'" in body['detail']
+
+
+def test_save_agent_succeeds_with_vertex_when_key_file_is_saved(vertex_env, tmp_path, monkeypatch):
+    import asyncio
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from odbms import DBMS
+
+    from cognitrix.api.routes.agents import agents_api
+    from cognitrix.common.security import AuthContext, get_auth_context
+    from cognitrix.config import _ensure_schema
+    from cognitrix.providers import vertex
+
+    async def init_db():
+        await DBMS.initialize_async('sqlite', database=str(tmp_path / 'agents.db'))
+        await _ensure_schema()
+
+    asyncio.run(init_db())
+    app = FastAPI()
+    app.include_router(agents_api)
+    ctx = AuthContext(user=SimpleNamespace(id='u1', email='u1@example.com', role='admin'), api_key=None)
+    app.dependency_overrides[get_auth_context] = lambda: ctx
+
+    response = TestClient(app).post('/agents', json={
+        'name': 'Vertex Helper',
+        'system_prompt': 'Be helpful.',
+        'llm': {'provider': 'vertex', 'model': 'google/gemini-3.6-flash', 'temperature': 0.4},
+    })
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body['name'] == 'Vertex Helper'
+    assert body['llm']['provider'] == 'vertex'
+    assert body['llm']['model'] == 'google/gemini-3.6-flash'
+    assert body['llm']['base_url'] == vertex.base_url('demo-project-123', 'global')

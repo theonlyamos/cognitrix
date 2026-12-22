@@ -1,8 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Check, RotateCcw } from 'lucide-react';
 import { Button } from '@/lib/components/ui/button';
-import { parseStamp } from '@/lib/artifactPages';
-import { dateLocale, tr } from '@/lib/i18n';
+import { tr } from '@/lib/i18n';
 import {
   TOAST_MS, dismissDoneToast, markThreadDone, reopenThread, useDoneToast, type DoneTarget,
 } from '@/lib/threadDone';
@@ -13,9 +12,6 @@ export interface DoneChat extends DoneTarget {
   settled?: boolean;
   settled_at?: string | null;
 }
-
-const doneDate = (stamp?: string | null) =>
-  parseStamp(stamp)?.toLocaleString(dateLocale(), { dateStyle: 'medium', timeStyle: 'short' }) ?? '';
 
 /**
  * ✓ Done in the chat header; Reopen once the thread is done. Desktop shows
@@ -54,38 +50,6 @@ export function ThreadDoneButton({ chat, running }: { chat: DoneChat; running: b
         : <Check aria-hidden className="h-3.5 w-3.5 flex-none" strokeWidth={2.4} />}
       <span className="hidden md:inline">{label}</span>
     </button>
-  );
-}
-
-/** "Done · {date} · Reopen" at the top of a done thread. */
-export function ThreadDoneBanner({ chat, running }: { chat: DoneChat; running: boolean }) {
-  const [saving, setSaving] = useState(false);
-  if (!chat.settled) return null;
-  const when = doneDate(chat.settled_at);
-  return (
-    <div
-      role="status"
-      data-testid="thread-done-banner"
-      className="flex items-center gap-2 rounded-[10px] border border-ok/45 bg-ok/10 py-2 pl-3 pr-2 text-[13.5px] text-fg"
-    >
-      <Check aria-hidden className="h-3.5 w-3.5 flex-none text-ok" strokeWidth={2.4} />
-      <span className="min-w-0 flex-1 truncate">
-        <b className="font-semibold">{tr('ui.threadDone.done')}</b>
-        {when && <> · {when}</>}
-      </span>
-      <Button
-        type="button"
-        variant="outline"
-        size="sm"
-        disabled={running || saving}
-        onClick={() => {
-          setSaving(true);
-          void reopenThread(chat).finally(() => setSaving(false));
-        }}
-      >
-        {tr('ui.threadDone.reopen')}
-      </Button>
-    </div>
   );
 }
 

@@ -26,12 +26,12 @@ const NAV: NavItem[] = [
   { path: '/dashboard', label: 'nav.dashboard', icon: DashboardIcon },
   { path: '/agents', label: 'nav.agents', icon: BotIcon },
   { path: '/projects', label: 'nav.projects', icon: ProjectsIcon },
-  { path: '/apps', label: 'nav.apps', icon: LibraryIcon },
-  { path: '/tasks', label: 'nav.tasks', icon: ListChecksIcon },
-  { path: '/arena', label: 'nav.arena', icon: ArenaIcon, badge: 'nav.new' },
 ];
 // Behind "More".
 const MORE: NavItem[] = [
+  { path: '/apps', label: 'nav.apps', icon: LibraryIcon },
+  { path: '/tasks', label: 'nav.tasks', icon: ListChecksIcon },
+  { path: '/arena', label: 'nav.arena', icon: ArenaIcon, badge: 'nav.new' },
   { path: '/board', label: 'nav.board', icon: BoardIcon },
   { path: '/swarms', label: 'nav.swarms', icon: SwarmsIcon },
   { path: '/meetings', label: 'nav.meetings', icon: MicIcon },
@@ -174,31 +174,27 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
           usable height of its own and scrolls inside that. */}
       <div data-testid="sidebar-scroll" className="relative flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain [scrollbar-width:thin]">
       {/* New chat and search */}
-      <div className={cn('relative flex flex-none flex-col gap-1 px-2.5', slim('md:items-center md:px-0'))}>
+      <div className={cn('relative flex flex-none flex-row gap-1.5 px-2.5', slim('md:flex-col md:items-center md:px-0'))}>
         <button
           type="button"
           onClick={() => { onNavigate?.(); navigate(newChatHref()); }}
           title={collapsed ? t('nav.newChat') : undefined}
           className={cn(
-            'flex min-h-11 items-center gap-2.5 rounded-xl border border-line bg-bg px-3 text-[14px] font-medium transition-colors hover:border-fg-dim md:min-h-10',
-            slim('md:h-10 md:w-10 md:justify-center md:px-0'),
+            'flex min-h-11 min-w-0 flex-1 items-center gap-2.5 rounded-xl border border-line bg-bg px-3 text-[14px] font-medium transition-colors hover:border-fg-dim md:min-h-10',
+            slim('md:h-10 md:w-10 md:flex-none md:justify-center md:px-0'),
           )}
         >
           <PlusIcon className="h-4 w-4 flex-none" strokeWidth={2.2} aria-hidden="true" />
-          <span className={cn('flex-1 text-left', slim('md:sr-only'))}>{t('nav.newChat')}</span>
+          <span className={cn('min-w-0 flex-1 truncate text-left', slim('md:sr-only'))}>{t('nav.newChat')}</span>
         </button>
         <button
           type="button"
           onClick={() => { onNavigate?.(); onOpenSearch?.(); }}
-          title={collapsed ? tr('ui.sidebar.tCtrlK', { t: t('nav.search') }) : undefined}
-          className={cn(
-            'flex min-h-11 items-center gap-2.5 rounded-lg px-3 text-[14px] text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:min-h-9',
-            slim('md:h-10 md:w-10 md:justify-center md:px-0'),
-          )}
+          aria-label={t('nav.search')}
+          title={tr('ui.sidebar.tCtrlK', { t: t('nav.search') })}
+          className="flex min-h-11 w-11 flex-none items-center justify-center rounded-xl border border-line bg-bg text-fg-dim transition-colors hover:border-fg-dim hover:text-fg md:h-10 md:min-h-10 md:w-10"
         >
           <SearchIcon className="h-4 w-4 flex-none" strokeWidth={1.9} aria-hidden="true" />
-          <span className={cn('flex-1 text-left', slim('md:sr-only'))}>{t('nav.search')}</span>
-          <kbd className={cn('hidden rounded border border-line px-1.5 font-mono text-[10.5px] md:inline', slim('md:!hidden'))}>Ctrl K</kbd>
         </button>
       </div>
 

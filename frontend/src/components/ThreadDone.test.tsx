@@ -1,7 +1,7 @@
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ThreadDoneBanner, ThreadDoneButton, ThreadDoneHint, ThreadDoneToast } from './ThreadDone';
+import { ThreadDoneButton, ThreadDoneHint, ThreadDoneToast } from './ThreadDone';
 import { TOAST_MS, canMarkDone, dismissDoneToast } from '@/lib/threadDone';
 
 const apiPost = vi.hoisted(() => vi.fn());
@@ -97,24 +97,7 @@ describe('Mark as done in the chat header', () => {
   });
 });
 
-describe('Done banner and hint', () => {
-  beforeEach(() => {
-    apiPost.mockReset().mockResolvedValue({ data: {} });
-  });
-
-  it('shows "Done · {date} · Reopen" and reopens', async () => {
-    render(<ThreadDoneBanner chat={{ ...CHAT, settled: true, settled_at: '2026-12-18T10:00:00Z' }} running={false} />);
-    const banner = screen.getByTestId('thread-done-banner');
-    expect(banner).toHaveTextContent(/^Done · .*2026.*Reopen$/);
-    await userEvent.click(screen.getByRole('button', { name: 'Reopen' }));
-    expect(apiPost).toHaveBeenCalledWith('/sessions/c1/reopen');
-  });
-
-  it('shows nothing for an open thread', () => {
-    render(<ThreadDoneBanner chat={CHAT} running={false} />);
-    expect(screen.queryByTestId('thread-done-banner')).not.toBeInTheDocument();
-  });
-
+describe('Done hint', () => {
   it('tells the person that sending reopens the thread', () => {
     render(<ThreadDoneHint />);
     expect(screen.getByText('Sending a message reopens this thread.')).toBeInTheDocument();

@@ -35,6 +35,13 @@ CHAT_CHOICES = ('computer', 'run_in_sandbox', 'folders', 'record', 'record_whole
 # (Manage Paired Computers 'use') changes the copy the turn saves at its end too.
 live_session: ContextVar[Any] = ContextVar('live_session', default=None)
 
+# Per-turn single-flight cache for swarms.service.get_settings(user_key), bound
+# only while setup_tasks and context_tasks run so _lookup_swarm_rules,
+# _lookup_swarm_category, and _team_note read the row at most once per turn.
+_turn_swarm_settings: ContextVar[dict[str, asyncio.Task[Any]] | None] = ContextVar(
+    '_turn_swarm_settings', default=None,
+)
+
 
 def format_duration(seconds: float) -> str:
     """Format duration in human-readable format."""
@@ -394,6 +401,22 @@ def _with_folder_prompt(prompt, folders, sandbox: tuple | None = None, session_i
     return [{'role': 'system', 'content': note}, *prompt]
 
 
+async def _gather_named(tasks: dict[str, Any]) -> dict[str, Any]:
+    """Run independent named coroutines concurrently with return_exceptions=True.
+
+    Non-Exception BaseExceptions (such as CancelledError) propagate immediately,
+    while each Exception stays isolated under its own key.
+    """
+    if not tasks:
+        return {}
+    keys = list(tasks)
+    results = await asyncio.gather(*(tasks[k] for k in keys), return_exceptions=True)
+    for res in results:
+        if isinstance(res, BaseException) and not isinstance(res, Exception):
+            raise res
+    return dict(zip(keys, results, strict=True))
+
+
 def _team_on(session: Any) -> bool:
     from cognitrix.projects.team import team_on
 
@@ -415,6 +438,26 @@ async def _team_ready() -> bool:
         return False
 
 
+async def _load_turn_swarm_settings(user_key: str) -> Any:
+    """Read swarm settings, sharing one in-flight/cached lookup per user_key during turn setup."""
+    from cognitrix.swarms.service import get_settings as swarm_settings
+
+    key = str(user_key or '')
+    cache = _turn_swarm_settings.get()
+    if cache is None:
+        return await swarm_settings(key)
+    task = cache.get(key)
+    if task is None:
+        task = asyncio.create_task(swarm_settings(key))
+        cache[key] = task
+    try:
+        return await task
+    except Exception:
+        if cache.get(key) is task:
+            cache.pop(key, None)
+        raise
+
+
 async def _team_note(agent: Any) -> str:
     """Project team: the lead is told who its team is and how to run a feature."""
     from cognitrix.projects.context import get as turn_project
@@ -426,9 +469,7 @@ async def _team_note(agent: Any) -> str:
     agents = await team_agents(project, project.user_id)
     if not can_lead(project, agents):
         return ''
-    from cognitrix.swarms.service import get_settings as swarm_settings
-
-    if not (await swarm_settings(project.user_id)).enabled:
+    if not (await _load_turn_swarm_settings(project.user_id)).enabled:
         return ('## Project team\nProject team is on, but swarms are turned off in Settings > Swarms, so you '
                 'cannot hand work to the other project agents. Do the work yourself and tell the person once.')
     return team_note(project, agents, agent)
@@ -1602,13 +1643,6 @@ class Session(Model):
         turn_wall_start = time.time()
         self.__dict__['_last_turn_error'] = None
         self.__dict__['_empty_nudged'] = False
-        try:
-            # The Swarm-on note lists only models the person's provider rules allow.
-            from cognitrix.tools.swarm import load_swarm_rules
-
-            await load_swarm_rules(str(self.user_id or ''))
-        except Exception:
-            logger.debug('Could not load the swarm provider rules', exc_info=True)
 
         # Every agent can invoke skills: ensure the load_skill meta-tool is present
         # for this turn. UI/API-created agents only carry their configured tools,
@@ -1694,42 +1728,248 @@ class Session(Model):
             except Exception:
                 logger.debug('Switch Model tool unavailable', exc_info=True)
 
+        # Run independent turn-setup lookups concurrently, then apply their
+        # tools and ContextVar updates in the exact original order on this task.
+        owner = self.user_id or getattr(tool_context, 'user_id', None)
+        supports_tools = getattr(getattr(agent, 'llm', None), 'supports_tool_use', True)
+        incognito = bool(getattr(self, 'incognito', False))
+        restricted = bool(getattr(tool_context, 'restricted', False))
+        agent_tools = getattr(agent, 'tools', None) or ()
+        try:
+            from cognitrix.board.service import board_note_ctx
+
+            board_note_ctx.set('')
+        except Exception:
+            pass
+
+        wants_memory_tools = bool(interface in ('web', 'ws') and owner and not self.task_id)
+        wants_payment_tools = bool(interface in ('web', 'ws', 'task') and owner and supports_tools)
+        wants_mail_tools = bool(
+            interface in ('web', 'ws', 'task') and owner and supports_tools
+            and not any(str(getattr(t, 'name', '')).lower() == 'send email' for t in agent_tools)
+        )
+        wants_swarm_tools = bool(
+            interface in ('web', 'ws') and owner and not self.task_id and not self.group_chat
+            and not incognito and supports_tools
+        )
+        is_swarm_worker = bool((self.started_by or {}).get('swarm_id'))
+        wants_board_tools = bool(
+            interface in ('web', 'ws', 'task') and owner and not incognito
+            and not getattr(self, 'public_link_id', None) and supports_tools and not restricted
+        )
+        wants_chat_device = bool(
+            self.computer and interface in ('web', 'ws', 'task') and not restricted
+            and not getattr(tool_context, 'sandbox', False)
+        )
+        wants_device_view = bool(
+            not wants_chat_device and getattr(tool_context, 'device', None)
+            and not getattr(tool_context, 'device_host', False)
+        )
+        has_window_tools = bool(
+            {str(getattr(t, 'name', '')).lower().replace('_', ' ') for t in agent_tools} & _WINDOW_TOOL_NAMES
+        )
+        wants_browser_offer = bool(
+            interface in ('web', 'ws', 'task') and not restricted
+            and not getattr(tool_context, 'browser', None) and has_window_tools
+        )
+        _rp = None
+        _rp_err: Exception | None = None
+        if interface in ('web', 'ws', 'task') and not restricted:
+            try:
+                from cognitrix.projects.context import get as _repo_project
+                _rp = _repo_project()
+            except Exception as exc:
+                _rp_err = exc
+        _repo_owner = getattr(tool_context, 'user_id', None) if tool_context is not None else self.user_id
+        wants_repo_token = bool(
+            _rp is not None and getattr(_rp, 'repos', None) and _repo_owner
+            and str(_repo_owner) == str(getattr(_rp, 'user_id', ''))
+        )
+
+        async def _lookup_swarm_rules():
+            # The Swarm-on note lists only models the person's provider rules allow.
+            from cognitrix.swarms import service as swarms_service
+            from cognitrix.tools.swarm import load_swarm_rules, swarm_requested, swarm_rules
+
+            rules_user = str(self.user_id or '')
+            if owner and rules_user == str(owner):
+                if not swarm_requested.get():
+                    return False, swarm_rules.get()
+                settings = await _load_turn_swarm_settings(rules_user)
+                return True, swarms_service.provider_rules(settings)
+            before = swarm_rules.get()
+            await load_swarm_rules(rules_user)
+            after = swarm_rules.get()
+            return (after is not before), after
+
+        async def _lookup_memory_settings():
+            from cognitrix.memory.saved import get_settings
+
+            return await get_settings(str(owner))
+
+        async def _lookup_payments():
+            from cognitrix.payments.service import agent_may_ask
+
+            return await agent_may_ask(str(owner), str(getattr(agent, 'id', '') or ''))
+
+        async def _lookup_mail():
+            from cognitrix.tools.agent_mail import agent_has_address
+
+            return await agent_has_address(str(owner), str(agent.id))
+
+        async def _lookup_swarm_category():
+            from cognitrix.tools.swarm import SWARM_TOOL_CATEGORY
+
+            if getattr(agent, 'can_create_sub_agents', True) is not False or (
+                    _team_on(self) and await _team_ready()):
+                # Project team is on for this chat (by default, or by the person),
+                # and its project still has a team (two agents or more).
+                if (await _load_turn_swarm_settings(str(owner))).enabled:
+                    return SWARM_TOOL_CATEGORY
+            return None
+
+        async def _lookup_board():
+            from cognitrix.safety.permissions import guest_run
+
+            if guest_run.get():
+                return False, ''
+            return await self._board_turn_data(agent, str(owner), tool_context)
+
+        async def _lookup_personal_skills():
+            from cognitrix.safety.permissions import guest_run
+            from cognitrix.skills import personal
+
+            # Not for a guest: someone else asking in a shared channel.
+            return [] if guest_run.get() else await personal.summaries(str(owner))
+
+        async def _lookup_computer():
+            dev_user = getattr(tool_context, 'user_id', None) or self.user_id
+            device = None
+            browser = None
+            browsers = None
+            browsers_err: Exception | None = None
+            if wants_chat_device:
+                try:
+                    from cognitrix.computer.paired.turn import chat_device
+                    device = await chat_device(self, dev_user)
+                except Exception:
+                    logger.debug('Could not load the paired PC', exc_info=True)
+            elif wants_device_view:
+                # A helper agent of a chat on a paired PC: it looks at that PC, or
+                # works there like its caller when the caller shared it (Call
+                # Agent's share_folders). The PC's own folders and powers still apply.
+                try:
+                    from cognitrix.computer.paired.turn import device_view
+                    device = await device_view(
+                        dev_user, tool_context.device,
+                        read_only=bool(getattr(tool_context, 'device_read_only', False)))
+                except Exception:
+                    logger.debug('Could not load the paired PC', exc_info=True)
+            if device:
+                try:
+                    # The AGENTS.md in the PC's first shared folder, read there.
+                    from cognitrix.common.agents_md import pc_instructions
+                    device = {**device, 'agents_md': await pc_instructions(device)}
+                except Exception:
+                    logger.debug('Could not read AGENTS.md on the PC', exc_info=True)
+            elif wants_chat_device:
+                try:
+                    from cognitrix.browser import act as _browser_act
+                    browser = await _browser_act.chat_browser(self, dev_user)
+                except Exception:
+                    logger.debug('Could not load the linked browser', exc_info=True)
+                    browser = None
+            if browser is None and device is None and wants_browser_offer:
+                try:
+                    from cognitrix.browser import act as _browser_act
+                    browsers = await _browser_act.usable_browsers(dev_user)
+                except Exception as exc:
+                    browsers_err = exc
+            return device, browser, browsers, browsers_err
+
+        async def _lookup_repo_token():
+            from cognitrix.projects.repos import prime_token
+
+            return await prime_token(_rp.user_id)
+
+        setup_tasks: dict[str, Any] = {'swarm_rules': _lookup_swarm_rules()}
+        if wants_memory_tools:
+            setup_tasks['memory_settings'] = _lookup_memory_settings()
+        if wants_payment_tools:
+            setup_tasks['payments'] = _lookup_payments()
+        if wants_mail_tools:
+            setup_tasks['mail'] = _lookup_mail()
+        if wants_swarm_tools and not is_swarm_worker:
+            setup_tasks['swarm_category'] = _lookup_swarm_category()
+        if wants_board_tools:
+            setup_tasks['board'] = _lookup_board()
+        if owner:
+            setup_tasks['personal_skills'] = _lookup_personal_skills()
+        if wants_chat_device or wants_device_view or wants_browser_offer:
+            setup_tasks['computer'] = _lookup_computer()
+        if wants_repo_token:
+            setup_tasks['repo_token'] = _lookup_repo_token()
+
+        swarm_settings_cache: dict[str, asyncio.Task[Any]] = {}
+        swarm_settings_tok = _turn_swarm_settings.set(swarm_settings_cache)
+        try:
+            setup_results = await _gather_named(setup_tasks)
+        except BaseException:
+            for t in swarm_settings_cache.values():
+                if not t.done():
+                    t.cancel()
+            raise
+        finally:
+            _turn_swarm_settings.reset(swarm_settings_tok)
+
+        swarm_rules_res = setup_results['swarm_rules']
+        if isinstance(swarm_rules_res, Exception):
+            logger.debug('Could not load the swarm provider rules', exc_info=swarm_rules_res)
+        elif swarm_rules_res[0]:
+            try:
+                from cognitrix.tools.swarm import swarm_rules
+
+                swarm_rules.set(swarm_rules_res[1])
+            except Exception:
+                logger.debug('Could not load the swarm provider rules', exc_info=True)
+
         # Memory (save, update, forget what the agent remembers about the
         # person) and Search Chats / Read Chat (look through past chats) are
         # added per turn for signed-in chats while their switches are on, and
         # never in an incognito chat.
-        owner = self.user_id or getattr(tool_context, 'user_id', None)
-        if interface in ('web', 'ws') and owner and not self.task_id:
-            try:
-                from cognitrix.memory.saved import get_settings
-                from cognitrix.tools.base import ToolManager
+        if wants_memory_tools:
+            mem_res = setup_results['memory_settings']
+            if isinstance(mem_res, Exception):
+                logger.debug('Memory tools unavailable', exc_info=mem_res)
+            else:
+                try:
+                    from cognitrix.tools.base import ToolManager
 
-                settings = await get_settings(str(owner))
-                incognito = bool(getattr(self, 'incognito', False))
-                wanted = {
-                    'memory': settings.enabled and not incognito,
-                    'search chats': settings.history_enabled and not incognito,
-                    'read chat': settings.history_enabled and not incognito,
-                    # Come back to this chat later (cognitrix/assistant/followups.py).
-                    'follow up later': not incognito and getattr(agent.llm, 'supports_tool_use', True),
-                }
-                tools = [t for t in agent.tools
-                         if wanted.get(str(getattr(t, 'name', '')).lower(), True)]
-                names = {str(getattr(t, 'name', '')).lower() for t in tools}
-                for name, on in wanted.items():
-                    if on and name not in names:
-                        extra = ToolManager.get_by_name(name.replace(' ', '_'))
-                        if extra:
-                            tools.append(extra)
-                if len(tools) != len(agent.tools) or any(a is not b for a, b in zip(tools, agent.tools, strict=False)):
-                    agent = agent.model_copy(update={'tools': tools})
-            except Exception:
-                logger.debug('Memory tools unavailable', exc_info=True)
+                    settings = mem_res
+                    wanted = {
+                        'memory': settings.enabled and not incognito,
+                        'search chats': settings.history_enabled and not incognito,
+                        'read chat': settings.history_enabled and not incognito,
+                        # Come back to this chat later (cognitrix/assistant/followups.py).
+                        'follow up later': not incognito and supports_tools,
+                    }
+                    tools = [t for t in agent.tools
+                             if wanted.get(str(getattr(t, 'name', '')).lower(), True)]
+                    names = {str(getattr(t, 'name', '')).lower() for t in tools}
+                    for name, on in wanted.items():
+                        if on and name not in names:
+                            extra = ToolManager.get_by_name(name.replace(' ', '_'))
+                            if extra:
+                                tools.append(extra)
+                    if len(tools) != len(agent.tools) or any(a is not b for a, b in zip(tools, agent.tools, strict=False)):
+                        agent = agent.model_copy(update={'tools': tools})
+                except Exception:
+                    logger.debug('Memory tools unavailable', exc_info=True)
 
         # Artifacts: pages the agent publishes beside the chat (Publish
         # Artifact, Read Artifact, Artifact Comments). Signed-in turns only:
         # a page belongs to a person. Tool-less models don't get them.
-        if interface in ('web', 'ws', 'task') and owner and getattr(agent.llm, 'supports_tool_use', True):
+        if interface in ('web', 'ws', 'task') and owner and supports_tools:
             try:
                 from cognitrix.tools.artifact_pages import ARTIFACT_TOOL_CATEGORY
                 from cognitrix.tools.base import ToolManager
@@ -1748,7 +1988,7 @@ class Session(Model):
         # Live calls (cognitrix/meetings/live.py): Join Meeting and friends,
         # while the agents' sandboxed computer is on (the call runs in its browser).
         # Searching and reading past meetings works without it.
-        if interface in ('web', 'ws', 'task') and owner and getattr(agent.llm, 'supports_tool_use', True):
+        if interface in ('web', 'ws', 'task') and owner and supports_tools:
             try:
                 from cognitrix.computer.sandbox.client import sandbox_mode
                 from cognitrix.tools.base import ToolManager
@@ -1766,11 +2006,12 @@ class Session(Model):
 
         # Payments (cognitrix/payments): Request Payment, Pay and Cancel
         # Payment, only when the person turned payments on and allows this agent.
-        if interface in ('web', 'ws', 'task') and owner and getattr(agent.llm, 'supports_tool_use', True):
-            try:
-                from cognitrix.payments.service import agent_may_ask
-
-                if await agent_may_ask(str(owner), str(getattr(agent, 'id', '') or '')):
+        if wants_payment_tools:
+            pay_res = setup_results['payments']
+            if isinstance(pay_res, Exception):
+                logger.debug('Payment tools unavailable', exc_info=pay_res)
+            elif pay_res:
+                try:
                     from cognitrix.tools.base import ToolManager
                     from cognitrix.tools.payments import PAYMENT_TOOL_CATEGORY
 
@@ -1779,12 +2020,12 @@ class Session(Model):
                              if t.name.lower() not in names]
                     if extra:
                         agent = agent.model_copy(update={'tools': [*agent.tools, *extra]})
-            except Exception:
-                logger.debug('Payment tools unavailable', exc_info=True)
+                except Exception:
+                    logger.debug('Payment tools unavailable', exc_info=True)
 
         # Show Card: numbers, a table, a chart and buttons drawn in the chat
         # (cognitrix/cards). Any chat or task run with a tool-capable model.
-        if interface in ('web', 'ws', 'task') and getattr(agent.llm, 'supports_tool_use', True):
+        if interface in ('web', 'ws', 'task') and supports_tools:
             try:
                 from cognitrix.tools.base import ToolManager
 
@@ -1796,7 +2037,7 @@ class Session(Model):
                 logger.debug('Show Card tool unavailable', exc_info=True)
         # Set Theme lets an agent change the app's colours for the person
         # (cognitrix/tools/theme.py); the chat shows each change with Undo.
-        if interface in ('web', 'ws') and owner and not self.task_id and getattr(agent.llm, 'supports_tool_use', True):
+        if interface in ('web', 'ws') and owner and not self.task_id and supports_tools:
             try:
                 if not any(str(getattr(t, 'name', '')).lower() == 'set theme' for t in agent.tools):
                     from cognitrix.tools.base import ToolManager
@@ -1808,39 +2049,37 @@ class Session(Model):
 
         # Send Email: an agent with its own email address (agent email,
         # cognitrix/agent_email) can write from it. Asks before each send.
-        if interface in ('web', 'ws', 'task') and owner and getattr(agent.llm, 'supports_tool_use', True):
-            try:
-                if not any(str(getattr(t, 'name', '')).lower() == 'send email' for t in agent.tools):
-                    from cognitrix.tools.agent_mail import agent_has_address
-                    from cognitrix.tools.base import ToolManager
-
-                    if await agent_has_address(str(owner), str(agent.id)):
+        if wants_mail_tools:
+            mail_res = setup_results['mail']
+            if isinstance(mail_res, Exception):
+                logger.debug('Send Email tool unavailable', exc_info=mail_res)
+            elif mail_res:
+                try:
+                    if not any(str(getattr(t, 'name', '')).lower() == 'send email' for t in agent.tools):
+                        from cognitrix.tools.base import ToolManager
                         mail_tool = ToolManager.get_by_name('send_email')
                         if mail_tool:
                             agent = agent.model_copy(update={'tools': [*agent.tools, mail_tool]})
-            except Exception:
-                logger.debug('Send Email tool unavailable', exc_info=True)
+                except Exception:
+                    logger.debug('Send Email tool unavailable', exc_info=True)
 
         # Swarms (cognitrix/swarms): a chat's agent can start workers with
         # Spawn Workers and steer them with Swarm; a worker's own chat gets
         # Swarm Team instead. Added per turn, not stored on the agent.
-        if (interface in ('web', 'ws') and owner and not self.task_id and not self.group_chat
-                and not getattr(self, 'incognito', False) and getattr(agent.llm, 'supports_tool_use', True)):
+        if wants_swarm_tools:
             try:
                 from cognitrix.tools.base import ToolManager
-                from cognitrix.tools.swarm import SWARM_TOOL_CATEGORY, SWARM_WORKER_TOOL_CATEGORY
+                from cognitrix.tools.swarm import SWARM_WORKER_TOOL_CATEGORY
 
                 category = None
-                if (self.started_by or {}).get('swarm_id'):
+                if is_swarm_worker:
                     category = SWARM_WORKER_TOOL_CATEGORY
-                elif getattr(agent, 'can_create_sub_agents', True) is not False or (
-                        _team_on(self) and await _team_ready()):
-                    # Project team is on for this chat (by default, or by the person),
-                    # and its project still has a team (two agents or more).
-                    from cognitrix.swarms.service import get_settings as swarm_settings
-
-                    if (await swarm_settings(str(owner))).enabled:
-                        category = SWARM_TOOL_CATEGORY
+                else:
+                    swarm_res = setup_results['swarm_category']
+                    if isinstance(swarm_res, Exception):
+                        logger.debug('Swarm tools unavailable', exc_info=swarm_res)
+                    else:
+                        category = swarm_res
                 if category:
                     names = {str(getattr(t, 'name', '')).lower() for t in agent.tools}
                     extra = [t for t in ToolManager.get_tools_by_category(category)
@@ -1869,26 +2108,28 @@ class Session(Model):
 
         # The message board (cognitrix/board): the Board tool, and a short
         # note of what's on the board for this agent at the start of the turn.
-        try:
-            from cognitrix.board.service import board_note_ctx
+        if wants_board_tools:
+            board_res = setup_results['board']
+            if isinstance(board_res, Exception):
+                logger.debug('Message board unavailable', exc_info=board_res)
+            else:
+                try:
+                    board_enabled, board_note = board_res
+                    if board_enabled:
+                        from cognitrix.board import service as board
+                        from cognitrix.tools.base import ToolManager
 
-            board_note_ctx.set('')
-        except Exception:
-            pass
-        if (interface in ('web', 'ws', 'task') and owner and not getattr(self, 'incognito', False)
-                and not getattr(self, 'public_link_id', None) and getattr(agent.llm, 'supports_tool_use', True)
-                and not getattr(tool_context, 'restricted', False)):
-            try:
-                from cognitrix.safety.permissions import guest_run
-
-                if not guest_run.get():
-                    agent = await self._board_turn(agent, str(owner), tool_context)
-            except Exception:
-                logger.debug('Message board unavailable', exc_info=True)
+                        if not any(str(getattr(t, 'name', '')).lower() == 'board' for t in agent.tools):
+                            board_tool = ToolManager.get_by_name('board')
+                            if board_tool:
+                                agent = agent.model_copy(update={'tools': [*agent.tools, board_tool]})
+                        board.board_note_ctx.set(board_note)
+                except Exception:
+                    logger.debug('Message board unavailable', exc_info=True)
 
         # Propose Skill lets an agent suggest saving how it did a job; the
         # person reviews the draft before it is used (skills/drafts.py).
-        if interface in ('web', 'ws') and owner and not self.task_id and not getattr(self, 'incognito', False):
+        if interface in ('web', 'ws') and owner and not self.task_id and not incognito:
             try:
                 if not any(str(getattr(t, 'name', '')).lower() == 'propose skill' for t in agent.tools):
                     from cognitrix.tools.base import ToolManager
@@ -1901,15 +2142,16 @@ class Session(Model):
         # The person's own skills are listed next to the shared ones in the
         # system prompt for this turn (skills/personal.py).
         if owner:
-            try:
-                from cognitrix.safety.permissions import guest_run
-                from cognitrix.skills import personal
+            skills_res = setup_results['personal_skills']
+            if isinstance(skills_res, Exception):
+                logger.debug('Personal skills unavailable', exc_info=skills_res)
+            else:
+                try:
+                    from cognitrix.skills import personal
 
-                # Not for a guest: someone else asking in a shared channel.
-                personal.personal_skills_ctx.set(
-                    [] if guest_run.get() else await personal.summaries(str(owner)))
-            except Exception:
-                logger.debug('Personal skills unavailable', exc_info=True)
+                    personal.personal_skills_ctx.set(skills_res)
+                except Exception:
+                    logger.debug('Personal skills unavailable', exc_info=True)
 
         # Search Knowledge is offered only to agents that were given at least
         # one document collection (their own, or their project's).
@@ -1936,72 +2178,54 @@ class Session(Model):
         # when the agent doesn't have them; nothing there reaches this machine.
         # A paired PC picked for this chat (the computer chip): the shell and
         # file tools run there instead, so the sandbox sits this turn out.
-        turn_device = None
-        if self.computer and interface in ('web', 'ws', 'task') and not getattr(tool_context, 'restricted', False) \
-                and not getattr(tool_context, 'sandbox', False):
-            try:
-                from cognitrix.computer.paired.turn import chat_device
-                turn_device = await chat_device(self, getattr(tool_context, 'user_id', None) or self.user_id)
-            except Exception:
-                logger.debug('Could not load the paired PC', exc_info=True)
-        elif getattr(tool_context, 'device', None) and not getattr(tool_context, 'device_host', False):
-            # A helper agent of a chat on a paired PC: it looks at that PC, or
-            # works there like its caller when the caller shared it (Call
-            # Agent's share_folders). The PC's own folders and powers still apply.
-            try:
-                from cognitrix.computer.paired.turn import device_view
-                turn_device = await device_view(getattr(tool_context, 'user_id', None) or self.user_id,
-                                                tool_context.device,
-                                                read_only=bool(getattr(tool_context, 'device_read_only', False)))
-            except Exception:
-                logger.debug('Could not load the paired PC', exc_info=True)
+        comp_res = setup_results.get('computer', (None, None, None, None))
+        if isinstance(comp_res, Exception):
+            logger.debug('Could not load the turn computer', exc_info=comp_res)
+            turn_device, turn_browser, offer_browsers, offer_browsers_err = None, None, None, None
+        else:
+            turn_device, turn_browser, offer_browsers, offer_browsers_err = comp_res
         # The person's linked browser picked for this chat: the window tools
         # work in its tabs (cognitrix/browser/act.py). Everything else stays
         # where it is, so the sandbox carries on as usual. A task run whose task was
         # given the browser works there too, on the sites the browser always allows.
-        turn_browser = None
         browser_turn = ''
         browser_work_id = ''
-        if self.computer and turn_device is None and interface in ('web', 'ws', 'task') \
-                and not getattr(tool_context, 'restricted', False) and not getattr(tool_context, 'sandbox', False):
+        if turn_browser:
             try:
+                import uuid as _uuid
                 from cognitrix.browser import act as _browser_act
-                turn_browser = await _browser_act.chat_browser(
-                    self, getattr(tool_context, 'user_id', None) or self.user_id)
-                if turn_browser:
-                    import uuid as _uuid
-                    from cognitrix.tools.base import ToolManager
-                    have = {str(getattr(t, 'name', '')).lower() for t in agent.tools}
-                    extra = [t for t in (ToolManager.get_by_name(n) for n in _browser_act.tool_keys())
-                             if t is not None and t.name.lower() not in have]
-                    if extra:
-                        agent = agent.model_copy(update={'tools': [*agent.tools, *extra]})
-                    browser_work_id = (
-                        _browser_act.work_id(self) or _browser_act.work_id(tool_context) or _uuid.uuid4().hex
-                    )
-                    browser_turn = _browser_act.begin_turn(
-                        browser_work_id, turn_browser['id'], getattr(agent, 'name', ''),
-                        _browser_act.chat_sites(getattr(self, 'granted_access', None)))
+                from cognitrix.tools.base import ToolManager
+                have = {str(getattr(t, 'name', '')).lower() for t in agent.tools}
+                extra = [t for t in (ToolManager.get_by_name(n) for n in _browser_act.tool_keys())
+                         if t is not None and t.name.lower() not in have]
+                if extra:
+                    agent = agent.model_copy(update={'tools': [*agent.tools, *extra]})
+                browser_work_id = (
+                    _browser_act.work_id(self) or _browser_act.work_id(tool_context) or _uuid.uuid4().hex
+                )
+                browser_turn = _browser_act.begin_turn(
+                    browser_work_id, turn_browser['id'], getattr(agent, 'name', ''),
+                    _browser_act.chat_sites(getattr(self, 'granted_access', None)))
             except Exception:
                 logger.debug('Could not load the linked browser', exc_info=True)
                 turn_browser = None
                 browser_work_id = ''
         turn_sandbox = False if turn_device else self._turn_sandbox(agent, interface, tool_context)
-        if persist_history and getattr(self, 'id', None):
-            # Where this turn runs, for the chat list (device chip, By device).
+        from cognitrix.sessions.resume import ContinueTurn
+
+        continuing = isinstance(message, ContinueTurn)
+        needs_ran_on = bool(persist_history and getattr(self, 'id', None))
+        ran_on_place = self._ran_on_place(turn_device, turn_sandbox) if needs_ran_on else None
+        if needs_ran_on and record_history and not continuing and attachments and callable(attachments.get('_on_adopted')):
+            # Where this turn runs, persisted before attachment adoption calls self.save().
             try:
-                await self.set_ran_on(self._ran_on_place(turn_device, turn_sandbox))
+                await self.set_ran_on(ran_on_place)
             except Exception:
                 logger.debug('Could not record where the turn runs', exc_info=True)
+            needs_ran_on = False
         sandbox_for_prompt: Any = (
             (agent.id, getattr(tool_context, 'user_id', None) or self.user_id) if turn_sandbox else None)
         if turn_device:
-            try:
-                # The AGENTS.md in the PC's first shared folder, read there.
-                from cognitrix.common.agents_md import pc_instructions
-                turn_device = {**turn_device, 'agents_md': await pc_instructions(turn_device)}
-            except Exception:
-                logger.debug('Could not read AGENTS.md on the PC', exc_info=True)
             sandbox_for_prompt = {'device': turn_device}
             try:
                 from cognitrix.computer.paired.turn import tools_for
@@ -2047,26 +2271,24 @@ class Session(Model):
         # A project with GitHub repositories: every agent in it can open its own
         # checkout and push it (cognitrix/projects/repos.py), and git/gh in the
         # sandbox are signed in with the person's GitHub connection.
-        if interface in ('web', 'ws', 'task') and not getattr(tool_context, 'restricted', False):
-            try:
-                from cognitrix.projects.context import get as _repo_project
-                _rp = _repo_project()
-                if _rp is not None and _rp.repos:
-                    from cognitrix.projects.repos import prime_token
-                    from cognitrix.tools.base import ToolManager
-                    from cognitrix.tools.project_repos import TOOL_NAMES as _REPO_TOOLS
-                    # The GitHub sign-in is the project owner's, for their own turns only.
-                    _repo_owner = getattr(tool_context, 'user_id', None) if tool_context is not None \
-                        else self.user_id
-                    if _repo_owner and str(_repo_owner) == str(_rp.user_id):
-                        await prime_token(_rp.user_id)
-                    have = {str(getattr(t, 'name', '')).lower() for t in agent.tools}
-                    extra = [t for t in (ToolManager.get_by_name(n) for n in _REPO_TOOLS)
-                             if t is not None and t.name.lower() not in have]
-                    if extra:
-                        agent = agent.model_copy(update={'tools': [*agent.tools, *extra]})
-            except Exception:
-                logger.debug('Project repository tools unavailable', exc_info=True)
+        if interface in ('web', 'ws', 'task') and not restricted:
+            if _rp_err is not None:
+                logger.debug('Project repository tools unavailable', exc_info=_rp_err)
+            elif _rp is not None and _rp.repos:
+                repo_token_res = setup_results.get('repo_token')
+                if isinstance(repo_token_res, Exception):
+                    logger.debug('Project repository tools unavailable', exc_info=repo_token_res)
+                else:
+                    try:
+                        from cognitrix.tools.base import ToolManager
+                        from cognitrix.tools.project_repos import TOOL_NAMES as _REPO_TOOLS
+                        have = {str(getattr(t, 'name', '')).lower() for t in agent.tools}
+                        extra = [t for t in (ToolManager.get_by_name(n) for n in _REPO_TOOLS)
+                                 if t is not None and t.name.lower() not in have]
+                        if extra:
+                            agent = agent.model_copy(update={'tools': [*agent.tools, *extra]})
+                    except Exception:
+                        logger.debug('Project repository tools unavailable', exc_info=True)
 
         # The person's own linked browser, when this chat doesn't already work in one:
         # the window tools follow the agent into its tabs by themselves (cognitrix/browser/act.py,
@@ -2075,13 +2297,18 @@ class Session(Model):
         browser_offer: dict[str, Any] | None = None
         browser_offer_note = ''
         if turn_browser is None and turn_device is None and interface in ('web', 'ws', 'task') \
-                and not getattr(tool_context, 'restricted', False) and not getattr(tool_context, 'browser', None):
+                and not restricted and not getattr(tool_context, 'browser', None):
             try:
                 have = {str(getattr(t, 'name', '')).lower().replace('_', ' ') for t in agent.tools}
                 if have & _WINDOW_TOOL_NAMES:
                     from cognitrix.browser import act as _browser_act
-                    offer_user = getattr(tool_context, 'user_id', None) or self.user_id
-                    browsers = await _browser_act.usable_browsers(offer_user)
+                    if offer_browsers_err is not None:
+                        raise offer_browsers_err
+                    if offer_browsers is None:
+                        offer_user = getattr(tool_context, 'user_id', None) or self.user_id
+                        browsers = await _browser_act.usable_browsers(offer_user)
+                    else:
+                        browsers = list(offer_browsers)
                     # A helper of a chat that worked in the person's browser carries on in that one.
                     callers = str((getattr(self, 'started_by', None) or {}).get('browser') or '')
                     browsers.sort(key=lambda b: str(b['id']) != callers)
@@ -2152,9 +2379,6 @@ class Session(Model):
         # Add the new message to the history before building the prompt
         if wsquery is None:
             wsquery = {}
-        from cognitrix.sessions.resume import ContinueTurn
-
-        continuing = isinstance(message, ContinueTurn)
         if record_history and not continuing:
             entry = agent.process_prompt(message)
             # Regenerate or edit of a turn that keeps its uploads: the message
@@ -2258,8 +2482,7 @@ class Session(Model):
         # a copy of the agent's defaults. A delegated turn keeps the folders
         # its parent passed down (read only).
         turn_folders = self._turn_folders(agent, interface)
-        if self.__dict__.pop('_folders_defaulted', False):
-            await self._save_default_folders()
+        folders_defaulted = bool(self.__dict__.pop('_folders_defaulted', False))
         inherited_folders = tuple(getattr(tool_context, 'folders', ()) or ())
         try:
             from cognitrix.produced_files.service import turn_key, turn_started
@@ -2267,24 +2490,112 @@ class Session(Model):
         except Exception:
             logger.debug('Could not note when the turn started', exc_info=True)
 
+        turn_note = ''
+        try:
+            from cognitrix.projects.context import prompt_note
+            turn_note = prompt_note()
+        except Exception:
+            logger.debug('Project note unavailable', exc_info=True)
+
+        from cognitrix.agents import right_now as _right_now
+
+        wants_artifacts = any(
+            str(getattr(t, 'name', '')).lower() == 'publish artifact'
+            for t in (getattr(agent, 'tools', None) or ())
+        )
+        started = getattr(self, 'started_by', None) or {}
+        wants_team_note = bool(_team_on(self) and (not started or started.get('project_team')))
+        wants_right_now = bool(interface in ('web', 'ws', 'cli') and not getattr(self, 'started_by', None))
+
+        async def _lookup_artifact_block():
+            from cognitrix.artifact_pages.guidance import context_block
+            from cognitrix.projects.library import turn_may_see_library
+
+            turn_task = str(getattr(tool_context, 'task_id', '') or self.task_id or '')
+            return await context_block(
+                str(owner) if owner else None,
+                session_id='' if turn_task else str(self.id or ''), task_id=turn_task,
+                # A guest, a public visitor or an outside caller never sees what the
+                # project's other chats made.
+                library=turn_may_see_library(tool_context))
+
+        async def _lookup_right_now():
+            return await _right_now.note(
+                agent, str(self.id), getattr(tool_context, 'user_id', None) or self.user_id,
+                tool_context=tool_context, session=self)
+
+        async def _lookup_prompt():
+            from cognitrix.providers.base import stable_system_prefix
+
+            before = stable_system_prefix.get()
+            built = await agent.get_context_manager().build_prompt(agent, self)
+            after = stable_system_prefix.get()
+            return built, (after is not before), after
+
+        async def _persist_turn_metadata():
+            # Sequence set_ran_on before _save_default_folders so Session.update_one's
+            # chat_index.refresh reads the updated ran_on instead of racing and
+            # clobbering ChatIndex.ran_on back to None (and avoids SQLite write-lock
+            # contention between the two writes).
+            ran_on_err: Exception | None = None
+            folders_err: Exception | None = None
+            if needs_ran_on:
+                try:
+                    await self.set_ran_on(ran_on_place)
+                except Exception as exc:
+                    ran_on_err = exc
+            if folders_defaulted:
+                try:
+                    await self._save_default_folders()
+                except Exception as exc:
+                    folders_err = exc
+            return ran_on_err, folders_err
+
+        # Pre-call prompt and context lookups are independent (and read the
+        # updated history + ContextVars already applied above), so run them at
+        # the same time.
+        context_tasks: dict[str, Any] = {'prompt': _lookup_prompt()}
+        if needs_ran_on or folders_defaulted:
+            context_tasks['turn_metadata'] = _persist_turn_metadata()
+        if wants_artifacts:
+            context_tasks['artifact_block'] = _lookup_artifact_block()
+        if wants_team_note:
+            context_tasks['team_note'] = _team_note(agent)
+        if wants_right_now:
+            context_tasks['right_now'] = _lookup_right_now()
+
+        swarm_settings_tok = _turn_swarm_settings.set(swarm_settings_cache)
+        try:
+            context_results = await _gather_named(context_tasks)
+        except BaseException:
+            for t in swarm_settings_cache.values():
+                if not t.done():
+                    t.cancel()
+            raise
+        finally:
+            _turn_swarm_settings.reset(swarm_settings_tok)
+
+        if needs_ran_on or folders_defaulted:
+            meta_res = context_results['turn_metadata']
+            if isinstance(meta_res, Exception):
+                logger.debug('Could not persist turn metadata', exc_info=meta_res)
+            else:
+                ran_on_err, folders_err = meta_res
+                if ran_on_err is not None:
+                    logger.debug('Could not record where the turn runs', exc_info=ran_on_err)
+                if folders_err is not None:
+                    logger.debug('Could not keep the chat default folders', exc_info=folders_err)
+
         # Artifacts: how and when to deliver work as an artifact, and the ones
         # this chat or task already made (artifact_pages/guidance.py). Only
         # for agents that have the artifact tools this turn.
         artifact_block = ''
-        if any(str(getattr(t, 'name', '')).lower() == 'publish artifact' for t in agent.tools):
-            try:
-                from cognitrix.artifact_pages.guidance import context_block
-                from cognitrix.projects.library import turn_may_see_library
-
-                turn_task = str(getattr(tool_context, 'task_id', '') or self.task_id or '')
-                artifact_block = await context_block(
-                    str(owner) if owner else None,
-                    session_id='' if turn_task else str(self.id or ''), task_id=turn_task,
-                    # A guest, a public visitor or an outside caller never sees what the
-                    # project's other chats made.
-                    library=turn_may_see_library(tool_context))
-            except Exception:
-                logger.debug('Artifact guidance unavailable', exc_info=True)
+        if wants_artifacts:
+            art_res = context_results['artifact_block']
+            if isinstance(art_res, Exception):
+                logger.debug('Artifact guidance unavailable', exc_info=art_res)
+            else:
+                artifact_block = art_res
 
         # Ask User: questions for the person go on a question card, not in
         # the reply text (questions/guidance.py).
@@ -2293,32 +2604,35 @@ class Session(Model):
         if interface == 'web' and has_ask_user(_visible(agent, agent.tools)):
             artifact_block = f'{artifact_block}\n\n{_ask_guidance}' if artifact_block else _ask_guidance
 
-        # Build the context-aware prompt using the manager
-        turn_note = ''
-        try:
-            from cognitrix.projects.context import prompt_note
-            turn_note = prompt_note()
-        except Exception:
-            logger.debug('Project note unavailable', exc_info=True)
         # A chat an agent started leads a team only when Start Project Chat asked for one.
-        started = getattr(self, 'started_by', None) or {}
-        if _team_on(self) and (not started or started.get('project_team')):
-            try:
-                turn_note = '\n\n'.join(filter(None, (turn_note, await _team_note(agent))))
-            except Exception:
-                logger.debug('Project team note unavailable', exc_info=True)
+        if wants_team_note:
+            team_res = context_results['team_note']
+            if isinstance(team_res, Exception):
+                logger.debug('Project team note unavailable', exc_info=team_res)
+            else:
+                turn_note = '\n\n'.join(filter(None, (turn_note, team_res)))
+
         # What is going on for the person right now (main assistant only): on
         # their latest message, worked out once per turn (agents/right_now.py).
-        from cognitrix.agents import right_now as _right_now
         right_now_note = ''
-        if interface in ('web', 'ws', 'cli') and not getattr(self, 'started_by', None):
+        if wants_right_now:
+            rn_res = context_results['right_now']
+            if isinstance(rn_res, Exception):
+                logger.debug('Right-now note unavailable', exc_info=rn_res)
+            else:
+                right_now_note = rn_res
+
+        prompt_res = context_results['prompt']
+        if isinstance(prompt_res, Exception):
+            raise prompt_res
+        prompt, stable_changed, stable_val = prompt_res
+        if stable_changed:
             try:
-                right_now_note = await _right_now.note(
-                    agent, str(self.id), getattr(tool_context, 'user_id', None) or self.user_id,
-                    tool_context=tool_context, session=self)
+                from cognitrix.providers.base import stable_system_prefix
+
+                stable_system_prefix.set(stable_val)
             except Exception:
-                logger.debug('Right-now note unavailable', exc_info=True)
-        prompt = await agent.get_context_manager().build_prompt(agent, self)
+                logger.debug('No stable prompt prefix', exc_info=True)
         prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn, browser_offer_note))
         prompt = _right_now.with_user_note(prompt, right_now_note)
 
@@ -3148,47 +3462,75 @@ class Session(Model):
         except Exception:
             logger.warning('Could not save chat %s mid-turn', self.id, exc_info=True)
 
-    async def _board_turn(self, agent: 'Agent', owner: str, tool_context: Any) -> 'Agent':
-        """Give this turn the Board tool and the board note (board/service.py)."""
+    async def _board_turn_data(self, agent: 'Agent', owner: str, tool_context: Any) -> tuple[bool, str]:
+        """Look up whether the Board tool is enabled and build the turn's board note."""
         from cognitrix.board import service as board
-        from cognitrix.tools.base import ToolManager
 
         if not (await board.get_settings(owner)).enabled:
-            return agent
-        if not any(str(getattr(t, 'name', '')).lower() == 'board' for t in agent.tools):
-            board_tool = ToolManager.get_by_name('board')
-            if board_tool:
-                agent = agent.model_copy(update={'tools': [*agent.tools, board_tool]})
+            return False, ''
         started_by = self.started_by or {}
         sid = str(self.id or '')
-        notes = []
+        notes: list[str] = []
         if started_by.get('swarm_id') and started_by.get('worker'):
             notes.append(await board.digest(
                 owner, str(agent.id), str(agent.name), board=board.swarm_board(str(started_by['swarm_id'])),
                 worker=str(started_by['worker']), chat_id=sid))
         else:
-            notes.append(await board.digest(owner, str(agent.id), str(agent.name)))
-            # The project's channel too, with this task's thread first (board/channels.py).
-            try:
-                from cognitrix.projects.context import get as _turn_project
+            async def _agents_digest() -> str:
+                return await board.digest(owner, str(agent.id), str(agent.name))
 
-                project = _turn_project()
-                project_id = project.id if project is not None else str(self.project_id or '')
-                if project_id and str(getattr(project, 'user_id', owner) or owner) == str(owner):
-                    thread = f'task:{self.task_id}' if self.task_id else ''
-                    notes.append(await board.digest(owner, str(agent.id), str(agent.name),
-                                                    board=board.project_board(project_id), thread=thread))
-            except Exception:
-                logger.debug('Project channel note unavailable', exc_info=True)
-            if sid and not self.task_id and not getattr(tool_context, 'run_id', None):
-                from cognitrix.swarms import service as swarms
+            async def _project_digest() -> str:
+                # The project's channel too, with this task's thread first (board/channels.py).
+                try:
+                    from cognitrix.projects.context import get as _turn_project
 
-                led = await swarms.latest_for_chat(owner, sid)
-                if led is not None and led.status == 'running':
-                    notes.append(await board.digest(
-                        owner, str(agent.id), str(agent.name), board=board.swarm_board(str(led.id)),
-                        worker='lead', chat_id=sid))
-        board.board_note_ctx.set('\n\n'.join(n for n in notes if n))
+                    project = _turn_project()
+                    project_id = project.id if project is not None else str(self.project_id or '')
+                    if project_id and str(getattr(project, 'user_id', owner) or owner) == str(owner):
+                        thread = f'task:{self.task_id}' if self.task_id else ''
+                        return await board.digest(owner, str(agent.id), str(agent.name),
+                                                  board=board.project_board(project_id), thread=thread)
+                except Exception:
+                    logger.debug('Project channel note unavailable', exc_info=True)
+                return ''
+
+            async def _swarm_lead_digest() -> str:
+                if sid and not self.task_id and not getattr(tool_context, 'run_id', None):
+                    from cognitrix.swarms import service as swarms
+
+                    led = await swarms.latest_for_chat(owner, sid)
+                    if led is not None and led.status == 'running':
+                        return await board.digest(
+                            owner, str(agent.id), str(agent.name), board=board.swarm_board(str(led.id)),
+                            worker='lead', chat_id=sid)
+                return ''
+
+            results = await _gather_named({
+                'agents': _agents_digest(),
+                'project': _project_digest(),
+                'swarm_lead': _swarm_lead_digest(),
+            })
+            for key in ('agents', 'project', 'swarm_lead'):
+                res = results[key]
+                if isinstance(res, Exception):
+                    raise res
+                if res:
+                    notes.append(res)
+        return True, '\n\n'.join(n for n in notes if n)
+
+    async def _board_turn(self, agent: 'Agent', owner: str, tool_context: Any) -> 'Agent':
+        """Give this turn the Board tool and the board note (board/service.py)."""
+        from cognitrix.board import service as board
+        from cognitrix.tools.base import ToolManager
+
+        enabled, note = await self._board_turn_data(agent, owner, tool_context)
+        if not enabled:
+            return agent
+        if not any(str(getattr(t, 'name', '')).lower() == 'board' for t in agent.tools):
+            board_tool = ToolManager.get_by_name('board')
+            if board_tool:
+                agent = agent.model_copy(update={'tools': [*agent.tools, board_tool]})
+        board.board_note_ctx.set(note)
         return agent
 
     def _steering_run(self):

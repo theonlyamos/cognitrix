@@ -100,7 +100,7 @@ import { madeInTurn, usedComputer } from '@/lib/chillMade';
 import { ComputerPreview } from '@/components/ComputerPreview';
 import { InfoCard } from '@/components/cards/InfoCard';
 import { FilesShelf } from '@/components/files/FilesShelf';
-import { ThreadDoneBanner, ThreadDoneButton, ThreadDoneHint } from '@/components/ThreadDone';
+import { ThreadDoneButton, ThreadDoneHint } from '@/components/ThreadDone';
 import { canMarkDone } from '@/lib/threadDone';
 import { CHILL_PATH, isModeSwitchKey, setUiMode } from '@/lib/uiMode';
 import { indexChangedFiles, matchChangedFile } from '@/lib/changedFileMatch';
@@ -4455,11 +4455,6 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             </NewChatGreeting>
           ) : (
             <div className="py-4">
-              {doneChat?.settled && (
-                <div className="sticky top-0 z-10 mx-auto w-full max-w-3xl px-4 pb-3 sm:px-6">
-                  <ThreadDoneBanner chat={doneChat} running={doneRunning} />
-                </div>
-              )}
               {/* A long chat opens from its end; older messages are added above as the reader scrolls up to them. */}
               {(shownFrom > 0 || paginatedChat.hasMore) && (
                 <div ref={setTailTop} className="mx-auto flex w-full max-w-3xl justify-center px-4 pb-3 sm:px-6">

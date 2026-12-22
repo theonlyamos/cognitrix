@@ -292,6 +292,9 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   const guestAuthor = guest?.author ?? null;
   // A reply ending "Next step: …" gets a one-tap yes (the latest reply only).
   const step = !isUser && onNextStep && !(isLast && streaming) ? nextStep(reply) : null;
+  // A thought-only assistant step (before tool calls, or still thinking) has no
+  // reply of its own, so it shouldn't show a message timestamp underneath.
+  const thoughtOnly = !isUser && !reply.trim() && !filesMade.length;
   return (
     <div className={cn('group/msg mx-auto flex w-full max-w-3xl flex-col px-4 py-2.5 sm:px-6', isUser && 'items-end')}>
       {isUser && guestAuthor ? (
@@ -317,7 +320,15 @@ export const ChatMessageRow = memo(function ChatMessageRow({
           </>
         ) : isLast && streaming ? (
           <>
-            {(reasoning || thinkingNow) && <ThinkingBlock text={reasoning} live={thinkingNow && thinkingLive(message)} ms={message.thinkingMs} clockKey={`${message.id}:${thinkBlocks(message.content)}`} />}
+            {(reasoning || thinkingNow) && (
+              <ThinkingBlock
+                text={reasoning}
+                live={thinkingNow && thinkingLive(message)}
+                ms={message.thinkingMs}
+                clockKey={`${message.id}:${thinkBlocks(message.content)}`}
+                className={thoughtOnly && thinkingNow ? 'mb-0' : undefined}
+              />
+            )}
             {(reply || !thinkingNow) && (
               <div className="whitespace-pre-wrap break-words leading-relaxed" data-reply-source="">
                 {reply}
@@ -327,12 +338,21 @@ export const ChatMessageRow = memo(function ChatMessageRow({
           </>
         ) : (
           <>
-            {reasoning && <ThinkingBlock text={reasoning} live={false} ms={message.thinkingMs} />}
-            <div className="md break-words" data-reply-source="">
-              <Suspense fallback={<div className="whitespace-pre-wrap break-words leading-relaxed">{reply}</div>}>
-                <MarkdownMessage content={step ? step.rest : reply} canOpenFile={canOpenFile} onOpenFile={onOpenFile} />
-              </Suspense>
-            </div>
+            {reasoning && (
+              <ThinkingBlock
+                text={reasoning}
+                live={false}
+                ms={message.thinkingMs}
+                className={thoughtOnly ? 'mb-0' : undefined}
+              />
+            )}
+            {reply.trim() && (
+              <div className="md break-words" data-reply-source="">
+                <Suspense fallback={<div className="whitespace-pre-wrap break-words leading-relaxed">{reply}</div>}>
+                  <MarkdownMessage content={step ? step.rest : reply} canOpenFile={canOpenFile} onOpenFile={onOpenFile} />
+                </Suspense>
+              </div>
+            )}
           </>
         )}
         {step && onNextStep && (
@@ -368,7 +388,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
           </div>
         ))}
       </div>
-      {(message.timestamp || message.durationMs !== undefined || (reply.trim() && !(isLast && streaming))) && (
+      {!thoughtOnly && (message.timestamp || message.durationMs !== undefined || (reply.trim() && !(isLast && streaming))) && (
         <div className="mt-1 flex flex-wrap items-center gap-3 opacity-100 transition-opacity md:opacity-0 md:group-hover/msg:opacity-100 md:group-focus-within/msg:opacity-100">
           {(message.timestamp || (!isUser && message.durationMs !== undefined)) && (
             <span className="font-mono text-[10.5px] text-fg-dim">
