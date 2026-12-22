@@ -38,6 +38,8 @@ const STOP_PATH: &str = "/api/v1/computer/overlay/stop";
 const CANCEL_COUNTDOWN_PATH: &str = "/api/v1/computer/overlay/countdown/cancel";
 /// Hide the cursor and the Stop pill this long after the last action.
 const IDLE_HIDE: Duration = Duration::from_secs(4);
+/// Keep live status updates visible on the Stop pill this long between updates.
+const STATUS_HIDE: Duration = Duration::from_secs(15);
 /// The engine pings every 15 s; no data for this long means the feed died.
 const FEED_TIMEOUT: Duration = Duration::from_secs(45);
 const STOP_WIDTH: f64 = 400.0;
@@ -65,6 +67,10 @@ struct Action {
     countdown_id: Option<String>,
     #[serde(default)]
     seconds: Option<f64>,
+    #[serde(default)]
+    step: Option<u32>,
+    #[serde(default)]
+    max_steps: Option<u32>,
     #[serde(default)]
     label: String,
     #[serde(default)]
@@ -96,6 +102,19 @@ struct Draw<'a> {
     label: &'a str,
     agent: &'a str,
     agent_id: &'a str,
+}
+
+/// Live status payload shown inside the Stop pill (stop.html).
+#[derive(Serialize)]
+struct StatusDraw<'a> {
+    label: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_steps: Option<u32>,
+    agent: &'a str,
+    agent_id: &'a str,
+    clear: bool,
 }
 
 #[derive(Default)]
@@ -304,8 +323,24 @@ fn read_some(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>, String> {
     Ok(buf[..read].to_vec())
 }
 
+fn effective_kind(action: &Action) -> Option<&str> {
+    action.kind.as_deref().or_else(|| match action.action.as_str() {
+        "overlay:status" => Some("status"),
+        "overlay:status_clear" => Some("status_clear"),
+        _ => None,
+    })
+}
+
+fn should_process_action(action: &Action, cursor_enabled: bool) -> bool {
+    cursor_enabled
+        || matches!(
+            effective_kind(action),
+            Some("countdown" | "countdown_end" | "status" | "status_clear")
+        )
+}
+
 fn action_hold_duration(action: &Action) -> Duration {
-    match action.kind.as_deref() {
+    match effective_kind(action) {
         Some("highlight" | "circle" | "note") => {
             let ms = action.duration_ms.unwrap_or(5_000).clamp(250, 60_000);
             Duration::from_millis(ms.saturating_add(500))
@@ -315,7 +350,19 @@ fn action_hold_duration(action: &Action) -> Duration {
             let clamped = if secs.is_finite() { secs.clamp(0.1, 60.0) } else { 3.0 };
             Duration::from_secs_f64(clamped) + Duration::from_secs(2)
         }
+        Some("status") => STATUS_HIDE,
         _ => IDLE_HIDE,
+    }
+}
+
+fn build_status_draw<'a>(action: &'a Action, clear: bool) -> StatusDraw<'a> {
+    StatusDraw {
+        label: &action.label,
+        step: action.step,
+        max_steps: action.max_steps,
+        agent: &action.agent,
+        agent_id: &action.agent_id,
+        clear,
     }
 }
 
@@ -350,7 +397,7 @@ fn update_hide_deadlines(
     now: Instant,
 ) {
     let candidate = now + action_hold_duration(action);
-    match action.kind.as_deref() {
+    match effective_kind(action) {
         Some("highlight" | "circle" | "note") => {
             *cursor_hide_after = Some(cursor_hide_after.map_or(candidate, |prev| prev.max(candidate)));
         }
@@ -369,6 +416,16 @@ fn update_hide_deadlines(
             } else {
                 *stop_hide_after = None;
                 *cursor_hide_after = None;
+            }
+        }
+        Some("status") => {
+            *stop_hide_after = Some(stop_hide_after.map_or(candidate, |prev| prev.max(candidate)));
+        }
+        Some("status_clear") => {
+            if cursor_enabled {
+                *stop_hide_after = Some(now + IDLE_HIDE);
+            } else {
+                *stop_hide_after = None;
             }
         }
         _ => {
@@ -428,8 +485,7 @@ fn flush_stop(window: &WebviewWindow) {
 
 fn show_action(app: &AppHandle, action: Action) {
     let cursor_enabled = settings::load(app).agent_cursor;
-    let is_countdown = matches!(action.kind.as_deref(), Some("countdown" | "countdown_end"));
-    if !is_countdown && !cursor_enabled {
+    if !should_process_action(&action, cursor_enabled) {
         return;
     }
     let state = app.state::<OverlayState>();
@@ -451,7 +507,7 @@ fn show_action(app: &AppHandle, action: Action) {
 }
 
 fn draw(app: &AppHandle, action: &Action, cursor_enabled: bool) -> tauri::Result<()> {
-    match action.kind.as_deref() {
+    match effective_kind(action) {
         Some("clear") => {
             if let Some(cursor) = app.get_webview_window(CURSOR) {
                 let origin = cursor.outer_position().unwrap_or(PhysicalPosition::new(0, 0));
@@ -511,6 +567,25 @@ fn draw(app: &AppHandle, action: &Action, cursor_enabled: bool) -> tauri::Result
                 eval_cursor(app, &cursor, format!("window.agentAction && window.agentAction({json})"));
                 if !cursor_enabled {
                     hide_window(&cursor);
+                }
+            }
+            return Ok(());
+        }
+        Some("status") => {
+            let stop = stop_window(app)?;
+            let status = build_status_draw(action, false);
+            let json = serde_json::to_string(&status).unwrap_or_else(|_| "{}".into());
+            show_quietly(&stop);
+            eval_stop(app, &stop, format!("window.agentStatus && window.agentStatus({json})"));
+            return Ok(());
+        }
+        Some("status_clear") => {
+            if let Some(stop) = app.get_webview_window(STOP) {
+                let status = build_status_draw(action, true);
+                let json = serde_json::to_string(&status).unwrap_or_else(|_| "{}".into());
+                eval_stop(app, &stop, format!("window.agentStatus && window.agentStatus({json})"));
+                if !cursor_enabled {
+                    hide_window(&stop);
                 }
             }
             return Ok(());
@@ -904,5 +979,96 @@ mod tests {
         update_hide_deadlines(&mut cursor_hide, &mut stop_hide, &cd_end, false, now + Duration::from_secs(2));
         assert!(stop_hide.is_none());
         assert!(cursor_hide.is_none());
+    }
+
+    #[test]
+    fn deserializes_status_and_status_clear_payloads() {
+        let raw = r#"{"kind":"status","action":"overlay:status","step":2,"max_steps":12,"label":"Clicking Export…","agent":"Fast Hands","agent_id":"a1"}"#;
+        let parsed: Action = serde_json::from_str(raw).expect("status json");
+        assert_eq!(effective_kind(&parsed), Some("status"));
+        assert_eq!(parsed.step, Some(2));
+        assert_eq!(parsed.max_steps, Some(12));
+        assert!(should_process_action(&parsed, false));
+
+        let draw = serde_json::to_value(build_status_draw(&parsed, false)).expect("status draw json");
+        assert_eq!(
+            draw,
+            serde_json::json!({
+                "label": "Clicking Export…",
+                "step": 2,
+                "max_steps": 12,
+                "agent": "Fast Hands",
+                "agent_id": "a1",
+                "clear": false,
+            })
+        );
+
+        let clear_raw = r#"{"kind":"status_clear","action":"overlay:status_clear","agent_id":"a1"}"#;
+        let clear: Action = serde_json::from_str(clear_raw).expect("status_clear json");
+        assert_eq!(effective_kind(&clear), Some("status_clear"));
+        assert!(clear.step.is_none());
+        assert!(clear.max_steps.is_none());
+        assert!(should_process_action(&clear, false));
+        let clear_draw = serde_json::to_value(build_status_draw(&clear, true)).expect("status_clear draw json");
+        assert_eq!(
+            clear_draw,
+            serde_json::json!({
+                "label": "",
+                "agent": "",
+                "agent_id": "a1",
+                "clear": true,
+            })
+        );
+
+        // Action-only status payload (missing `kind`) still resolves to status.
+        let action_only: Action =
+            serde_json::from_str(r#"{"action":"overlay:status","label":"Starting…"}"#).unwrap();
+        assert_eq!(effective_kind(&action_only), Some("status"));
+        assert!(should_process_action(&action_only, false));
+
+        // Regular cursor action stays gated behind agent_cursor.
+        let click: Action = serde_json::from_str(r#"{"action":"click","x":10,"y":20}"#).unwrap();
+        assert!(!should_process_action(&click, false));
+        assert!(should_process_action(&click, true));
+    }
+
+    #[test]
+    fn status_and_status_clear_update_stop_deadline_without_touching_cursor() {
+        let now = Instant::now();
+        let mut cursor_hide = None;
+        let mut stop_hide = None;
+
+        let note: Action = serde_json::from_str(
+            r#"{"kind":"note","x":100,"y":100,"duration_ms":20000,"label":"Watch here"}"#,
+        )
+        .unwrap();
+        update_hide_deadlines(&mut cursor_hide, &mut stop_hide, &note, true, now);
+        let note_deadline = cursor_hide.expect("cursor deadline set");
+        assert!(stop_hide.is_none());
+
+        let status: Action = serde_json::from_str(
+            r#"{"kind":"status","action":"overlay:status","step":1,"max_steps":10,"label":"Inspecting"}"#,
+        )
+        .unwrap();
+        update_hide_deadlines(&mut cursor_hide, &mut stop_hide, &status, true, now);
+        assert_eq!(stop_hide, Some(now + STATUS_HIDE));
+        assert_eq!(cursor_hide, Some(note_deadline));
+
+        let clear: Action =
+            serde_json::from_str(r#"{"kind":"status_clear","action":"overlay:status_clear"}"#).unwrap();
+        let t1 = now + Duration::from_secs(1);
+        update_hide_deadlines(&mut cursor_hide, &mut stop_hide, &clear, true, t1);
+        assert_eq!(stop_hide, Some(t1 + IDLE_HIDE));
+        assert_eq!(cursor_hide, Some(note_deadline));
+
+        // When agent_cursor is OFF, status still keeps stop alive for 15s and status_clear clears it.
+        let t2 = now + Duration::from_secs(2);
+        update_hide_deadlines(&mut cursor_hide, &mut stop_hide, &status, false, t2);
+        assert_eq!(stop_hide, Some(t2 + STATUS_HIDE));
+
+        let t3 = now + Duration::from_secs(3);
+        update_hide_deadlines(&mut cursor_hide, &mut stop_hide, &clear, false, t3);
+        assert!(stop_hide.is_none());
+        assert_eq!(cursor_hide, Some(note_deadline));
     }
 }
