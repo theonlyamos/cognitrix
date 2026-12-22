@@ -281,8 +281,10 @@ def acp_argv(key: str, program: str, *, model: str, extra_dirs: list[str] | tupl
         if model:
             argv += [f'--model={model}']
         # The same efforts its one-shot command takes (harness.build_command).
-        if effort in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh'):
-            argv += [f'--reasoning-effort={effort}']
+        from cognitrix.providers.harness import _COPILOT_EFFORTS
+        copilot_effort = _COPILOT_EFFORTS.get(effort)
+        if copilot_effort:
+            argv += [f'--reasoning-effort={copilot_effort}']
         return argv + [f'--add-dir={d}' for d in extra_dirs]
     if key == 'opencode':
         return [program, 'acp']
@@ -805,7 +807,12 @@ class AcpTurn:
 
 # --- Codex app-server ---------------------------------------------------------
 
-CODEX_EFFORTS = frozenset({'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'})
+# Codex clamps 'max' to 'xhigh' across one-shot and RPC, matching OpenAI / ChatGPT plan rules.
+_CODEX_EFFORT_MAP = {
+    'none': 'none', 'minimal': 'minimal', 'low': 'low', 'medium': 'medium',
+    'high': 'high', 'xhigh': 'xhigh', 'max': 'xhigh',
+}
+CODEX_EFFORTS = frozenset(_CODEX_EFFORT_MAP)
 # Codex asks (on-request), the person answers (not Codex's own auto reviewer).
 _CODEX_ASKING = {'approvalPolicy': 'on-request', 'approvalsReviewer': 'user'}
 _CODEX_NEVER = {'approvalPolicy': 'never'}
@@ -1014,11 +1021,12 @@ class CodexTurn:
                     raise RpcError('Codex did not start a thread')
                 text = full_text
             self.emit([self.Event(session=self.thread_id)])
+            codex_effort = _CODEX_EFFORT_MAP.get(effort)
             turn_opts = {
                 'threadId': self.thread_id,
                 **asking,
                 'sandboxPolicy': policy,
-                **({'effort': effort} if effort in CODEX_EFFORTS else {}),
+                **({'effort': codex_effort} if codex_effort else {}),
             }
             pictures = [{'type': 'localImage', 'path': i.path} for i in images if getattr(i, 'inline', False)]
             try:
