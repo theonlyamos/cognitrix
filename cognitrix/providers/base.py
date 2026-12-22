@@ -278,7 +278,7 @@ class StreamTimer:
             timing_log.emit('model_call', **{
                 'provider': self.provider, 'model': self.model, **fields,
                 'service_tier': self.service_tier, 'error': bool(error),
-                **{k: counts.get(k) for k in ('prompt_tokens', 'cached_tokens', 'cache_write_tokens')},
+                **{k: counts.get(k) for k in ('prompt_tokens', 'completion_tokens', 'cached_tokens', 'cache_write_tokens')},
             })
         except Exception:
             pass
