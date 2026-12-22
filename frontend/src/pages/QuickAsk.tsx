@@ -4,7 +4,7 @@ import { useResource } from '@/hooks/useResource';
 import { LIGHT } from '@/lib/sharedGet';
 import { noteServerChange } from '@/lib/serverChanges';
 import MarkdownMessage from '@/components/MarkdownMessage';
-import { desktop, isDesktop, onDesktopEvent } from '@/lib/desktop';
+import { desktop, isDesktop, onDesktopEvent, type ForegroundWindow, type QuickAskOpenPayload } from '@/lib/desktop';
 import { Waveform, useVoiceInput } from '@/components/VoiceInput';
 import { VoiceActivityDetector } from '@/lib/vad';
 import { cn } from '@/lib/utils';
@@ -13,6 +13,22 @@ import { tr } from '@/lib/i18n';
 interface AgentLite {
   id: string;
   name: string;
+  is_main_assistant?: boolean;
+}
+
+type QuickAskRequestMode = 'fast' | 'deep' | 'computer' | 'show';
+
+interface TurnHandoff {
+  runId?: string;
+  summary: string;
+  agentName?: string;
+}
+
+interface TurnComputerStarted {
+  windowId: number;
+  app: string;
+  goal: string;
+  kind: 'do' | 'show';
 }
 
 interface Turn {
@@ -21,6 +37,12 @@ interface Turn {
   answer: string;
   error: string | null;
   busy: boolean;
+  mode?: QuickAskRequestMode;
+  model?: string;
+  upgradingReason?: string | null;
+  handoff?: TurnHandoff | null;
+  computerStarted?: TurnComputerStarted | null;
+  escalated?: boolean;
 }
 
 export type QuickAskMode = 'voice' | 'keyboard';
@@ -50,6 +72,45 @@ function saveQuickAskMode(mode: QuickAskMode) {
 /** The quick ask window is see-through on Windows and Linux (macOS keeps an opaque window). */
 function seeThrough(): boolean {
   return isDesktop() && !/Mac/i.test(navigator.userAgent);
+}
+
+/** Fast triage defaults ON for the main Assistant and OFF for explicit specialist agents. */
+function defaultFastForAgent(agent: AgentLite | undefined, allAgents: AgentLite[] | undefined): boolean {
+  if (!agent) return true;
+  if (typeof agent.is_main_assistant === 'boolean') return agent.is_main_assistant;
+  if (agent.name.trim().toLowerCase() === 'assistant') return true;
+  return (allAgents?.length ?? 0) === 1;
+}
+
+function normalizeTarget(raw: unknown): ForegroundWindow | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  const rawId = rec.window_id ?? rec.id;
+  if (rawId === null || rawId === undefined || rawId === '') return null;
+  const windowId = typeof rawId === 'number' ? rawId : Number(rawId);
+  if (!Number.isFinite(windowId)) return null;
+  return {
+    window_id: windowId,
+    app: typeof rec.app === 'string' ? rec.app : '',
+    title: typeof rec.title === 'string' ? rec.title : '',
+  };
+}
+
+function isRequestMode(value: unknown): value is QuickAskRequestMode {
+  return value === 'fast' || value === 'deep' || value === 'computer' || value === 'show';
+}
+
+function isRetryableFastTurn(turn: Turn | undefined): boolean {
+  if (!turn) return false;
+  return (
+    !turn.busy &&
+    !turn.error &&
+    !turn.handoff &&
+    !turn.computerStarted &&
+    !turn.escalated &&
+    turn.mode === 'fast' &&
+    Boolean(turn.answer)
+  );
 }
 
 /** Read an SSE response body, calling onEvent for each (event, data) pair. */
@@ -84,6 +145,12 @@ const KeyboardIcon = () => (
 const MicIcon = () => (
   <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" /></svg>
 );
+const BoltIcon = () => (
+  <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round"><path d="M13 2 3 14h8l-1 8 10-12h-8l1-8z" /></svg>
+);
+const MonitorIcon = () => (
+  <svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="2.5" y="4" width="19" height="13" rx="2" /><path d="M8 20h8M12 17v3" /></svg>
+);
 
 /** Three bouncing dots: transcribing, then waiting for the first words of the answer. */
 function ThinkingDots() {
@@ -105,12 +172,24 @@ function ThinkingDots() {
 export default function QuickAsk() {
   const { data: agents } = useResource<AgentLite[]>('/agents', LIGHT);
   const [agentId, setAgentId] = useState(() => localStorage.getItem('selectedAgentId') || '');
+  const resolvedAgentId = agentId || agents?.[0]?.id || '';
+  const selectedAgent = agents?.find((a) => a.id === resolvedAgentId);
+
   const [mode, setModeState] = useState<QuickAskMode>(readQuickAskMode);
   const [question, setQuestion] = useState('');
   const [turns, setTurns] = useState<Turn[]>([]);
   const [opened, setOpened] = useState<Set<number>>(new Set());
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [targetWindow, setTargetWindow] = useState<ForegroundWindow | null>(null);
+  const [windowPickerOpen, setWindowPickerOpen] = useState(false);
+  const [availableWindows, setAvailableWindows] = useState<ForegroundWindow[]>([]);
+  const [loadingWindows, setLoadingWindows] = useState(false);
+  const [fastEnabled, setFastEnabled] = useState<boolean>(() =>
+    defaultFastForAgent(selectedAgent, agents ?? undefined),
+  );
+  const [computerMode, setComputerMode] = useState(false);
+
   // The desktop window loads hidden; the mic only opens while it is showing.
   const [shown, setShown] = useState(() => !isDesktop() || document.hasFocus());
   // Voice mode, not listening: nobody spoke for a while, or a voice error.
@@ -121,14 +200,26 @@ export default function QuickAsk() {
   const contentRef = useRef<HTMLDivElement>(null);
   const cardsRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const chipRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLUListElement>(null);
+  const pickerRef = useRef<HTMLDivElement>(null);
   const turnId = useRef(0);
   // Bumped on every Alt+Space: each opening is a new conversation (a new chat).
   const conversation = useRef(0);
+  const windowsReqRef = useRef(0);
   const vad = useRef<VoiceActivityDetector | null>(null);
   const heard = useRef(false);
   const idleMs = useRef(0);
   const askRef = useRef<(message: string) => void>(() => undefined);
+  const retryDeepRef = useRef<(turn: Turn) => void>(() => undefined);
+  const agentsRef = useRef<AgentLite[] | undefined>(agents ?? undefined);
+  agentsRef.current = agents ?? undefined;
+  const agentIdRef = useRef(resolvedAgentId);
+  agentIdRef.current = resolvedAgentId;
+  const fastAgentKeyRef = useRef<string>(
+    selectedAgent ? `${selectedAgent.id}:${selectedAgent.is_main_assistant ?? ''}:${agents?.length ?? 0}` : '',
+  );
   const stoppingRef = useRef(false);
   const busy = turns.some((t) => t.busy);
 
@@ -171,6 +262,15 @@ export default function QuickAsk() {
     if (!agentId && agents?.length) setAgentId(agents[0].id);
   }, [agents, agentId]);
 
+  // Auto-update Fast triage default when the selected agent changes or finishes loading.
+  useEffect(() => {
+    if (!selectedAgent) return;
+    const key = `${selectedAgent.id}:${selectedAgent.is_main_assistant ?? ''}:${agents?.length ?? 0}`;
+    if (fastAgentKeyRef.current === key) return;
+    fastAgentKeyRef.current = key;
+    setFastEnabled(defaultFastForAgent(selectedAgent, agents ?? undefined));
+  }, [selectedAgent, agents]);
+
   // See-through page so the pill and cards float on the desktop.
   useEffect(() => {
     if (!seeThrough()) return;
@@ -199,6 +299,7 @@ export default function QuickAsk() {
     setModeState(next);
     saveQuickAskMode(next);
     setMenuOpen(false);
+    setWindowPickerOpen(false);
     if (next === 'keyboard') {
       voiceRef.current.cancel();
       requestAnimationFrame(() => inputRef.current?.focus());
@@ -216,6 +317,7 @@ export default function QuickAsk() {
   const hide = useCallback(() => {
     voiceRef.current.cancel();
     setMenuOpen(false);
+    setWindowPickerOpen(false);
     if (isDesktop()) {
       setShown(false);
       void desktop.hideQuickAsk();
@@ -224,17 +326,18 @@ export default function QuickAsk() {
 
   const openInChat = useCallback(
     (path = '/home') => {
-      if (!agentId) return;
+      const targetAgent = agentId || agents?.[0]?.id || '';
+      if (!targetAgent) return;
       try {
-        localStorage.setItem('selectedAgentId', agentId);
-        if (sessionId) localStorage.setItem(`chatSession:${agentId}`, sessionId);
+        localStorage.setItem('selectedAgentId', targetAgent);
+        if (sessionId) localStorage.setItem(`chatSession:${targetAgent}`, sessionId);
       } catch {
         /* ignore */
       }
       hide();
       void desktop.showMain(path);
     },
-    [agentId, sessionId, hide],
+    [agentId, agents, sessionId, hide],
   );
 
   const openVoiceSettings = () => {
@@ -242,18 +345,72 @@ export default function QuickAsk() {
     void desktop.showMain('/settings/voice');
   };
 
+  const toggleWindowPicker = async () => {
+    if (windowPickerOpen) {
+      setWindowPickerOpen(false);
+      return;
+    }
+    setMenuOpen(false);
+    setWindowPickerOpen(true);
+    setLoadingWindows(true);
+    const reqId = ++windowsReqRef.current;
+    try {
+      const response = await fetch(`${API_BASE}/computer/quick-targets`, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${localStorage.getItem('token') ?? ''}`,
+          ...(browserTimezone() ? { 'X-Timezone': browserTimezone() } : {}),
+        },
+      });
+      if (windowsReqRef.current !== reqId) return;
+      if (!response.ok) {
+        setAvailableWindows([]);
+        return;
+      }
+      const data: unknown = await response.json().catch(() => null);
+      if (windowsReqRef.current !== reqId) return;
+      const rawList = Array.isArray(data)
+        ? data
+        : data && typeof data === 'object'
+          ? Array.isArray((data as { windows?: unknown }).windows)
+            ? (data as { windows: unknown[] }).windows
+            : Array.isArray((data as { targets?: unknown }).targets)
+              ? (data as { targets: unknown[] }).targets
+              : []
+          : [];
+      setAvailableWindows(
+        rawList.map(normalizeTarget).filter((w): w is ForegroundWindow => w !== null),
+      );
+    } catch {
+      if (windowsReqRef.current === reqId) setAvailableWindows([]);
+    } finally {
+      if (windowsReqRef.current === reqId) setLoadingWindows(false);
+    }
+  };
+
   useEffect(() => {
     const stops: Array<() => void> = [];
-    void onDesktopEvent('quick-ask-open', () => {
-      // A fresh Alt+Space starts a new chat. A reply still streaming keeps
-      // going into its own chat, it just no longer shows here.
+    void onDesktopEvent<QuickAskOpenPayload | null | undefined>('quick-ask-open', (payload) => {
+      // A fresh Alt+Space (or Alt+Shift+Space) starts a new chat. A reply still
+      // streaming keeps going into its own chat, it just no longer shows here.
       conversation.current += 1;
       abortRef.current = null;
+      const openPayload = payload && typeof payload === 'object' ? payload : null;
+      const nextComputerMode = openPayload?.mode === 'computer';
+      const nextTarget = normalizeTarget(openPayload?.target);
+      const list = agentsRef.current;
+      const activeId = agentIdRef.current || list?.[0]?.id || '';
+      const activeAgent = list?.find((a) => a.id === activeId);
       setSessionId(null);
       setTurns([]);
       setOpened(new Set());
       setQuestion('');
       setMenuOpen(false);
+      setWindowPickerOpen(false);
+      setComputerMode(nextComputerMode);
+      setTargetWindow(nextTarget);
+      setFastEnabled(defaultFastForAgent(activeAgent, list));
       setShown(true);
       setPaused(false);
       voiceRef.current.dismiss();
@@ -265,6 +422,8 @@ export default function QuickAsk() {
     }).then((fn) => stops.push(fn));
     void onDesktopEvent('quick-ask-hide', () => {
       setShown(false);
+      setMenuOpen(false);
+      setWindowPickerOpen(false);
       voiceRef.current.cancel();
     }).then((fn) => stops.push(fn));
     // The open event can be missed while the page is (re)loading; focus means it's up.
@@ -291,12 +450,15 @@ export default function QuickAsk() {
     if (effectiveMode === 'keyboard') inputRef.current?.focus();
   }, [effectiveMode]);
 
+  const latest = turns[turns.length - 1];
+
   // Keys that work anywhere in the window.
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         if (menuOpen) setMenuOpen(false);
+        else if (windowPickerOpen) setWindowPickerOpen(false);
         else hide();
         return;
       }
@@ -304,6 +466,18 @@ export default function QuickAsk() {
         e.preventDefault();
         openInChat();
         return;
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.key.toLowerCase() === 's' || e.code === 'KeyS')) {
+        e.preventDefault();
+        setComputerMode((on) => !on);
+        return;
+      }
+      if (e.key === 'Enter' && e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (!busy && isRetryableFastTurn(latest) && !question.trim()) {
+          e.preventDefault();
+          retryDeepRef.current(latest);
+          return;
+        }
       }
       if (effectiveMode !== 'voice') return;
       if (e.target instanceof Element && e.target.closest('select, input, textarea')) return;
@@ -328,36 +502,92 @@ export default function QuickAsk() {
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [effectiveMode, menuOpen, hide, openInChat, setMode]);
+  }, [effectiveMode, menuOpen, windowPickerOpen, hide, openInChat, setMode, busy, latest, question]);
 
   const updateTurn = (id: number, patch: (t: Turn) => Partial<Turn>) =>
     setTurns((all) => all.map((t) => (t.id === id ? { ...t, ...patch(t) } : t)));
 
-  const ask = async (text: string) => {
+  const ask = async (text: string, opts?: { retryFull?: boolean; replaceTurnId?: number }) => {
     const message = text.trim();
-    if (!message || !agentId || busy) return;
+    const activeAgentId = agentId || agents?.[0]?.id || '';
+    if (!message || !activeAgentId || busy) return;
+    if (!agentId) setAgentId(activeAgentId);
+
+    const retryFull = Boolean(opts?.retryFull);
+    const lower = message.toLowerCase();
+    const requestMode: QuickAskRequestMode = retryFull
+      ? 'deep'
+      : lower.startsWith('/show ')
+        ? 'show'
+        : computerMode || lower.startsWith('/do ')
+          ? 'computer'
+          : fastEnabled
+            ? 'fast'
+            : 'deep';
+
     const thisConversation = conversation.current;
     const current = () => conversation.current === thisConversation;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
-    const id = ++turnId.current;
-    setTurns((all) => [...all, { id, question: message, answer: '', error: null, busy: true }]);
-    setQuestion('');
+    setWindowPickerOpen(false);
+
+    const id = opts?.replaceTurnId ?? ++turnId.current;
+    if (opts?.replaceTurnId !== undefined) {
+      updateTurn(id, () => ({
+        answer: '',
+        error: null,
+        busy: true,
+        mode: requestMode,
+        model: undefined,
+        upgradingReason: null,
+        handoff: null,
+        computerStarted: null,
+        escalated: false,
+      }));
+    } else {
+      setTurns((all) => [
+        ...all,
+        {
+          id,
+          question: message,
+          answer: '',
+          error: null,
+          busy: true,
+          mode: requestMode,
+          upgradingReason: null,
+          handoff: null,
+          computerStarted: null,
+          escalated: false,
+        },
+      ]);
+      setQuestion('');
+    }
+
     try {
       // A raw fetch skips api.ts, so say a change is on its way here: the chat
       // list read before it is not handed out again (lib/sharedGet.ts).
-      const send = (session: string | null) => { noteServerChange(); return fetch(`${API_BASE}/agents/${agentId}/generate`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'text/event-stream',
-          Authorization: `Bearer ${localStorage.getItem('token') ?? ''}`,
-          ...(browserTimezone() ? { 'X-Timezone': browserTimezone() } : {}),
-        },
-        body: JSON.stringify({ message, stream: true, session_id: session }),
-        signal: controller.signal,
-      }); };
+      const send = (session: string | null) => {
+        noteServerChange();
+        return fetch(`${API_BASE}/agents/${activeAgentId}/quick-ask`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream',
+            Authorization: `Bearer ${localStorage.getItem('token') ?? ''}`,
+            ...(browserTimezone() ? { 'X-Timezone': browserTimezone() } : {}),
+          },
+          body: JSON.stringify({
+            message,
+            session_id: session,
+            mode: requestMode,
+            input_source: effectiveMode,
+            target_window: targetWindow,
+            retry_full: retryFull,
+          }),
+          signal: controller.signal,
+        });
+      };
       let response = await send(sessionId);
       // The quick ask chat was deleted (or belongs to another agent now):
       // start a new one instead of failing every question until a restart.
@@ -378,9 +608,65 @@ export default function QuickAsk() {
         } catch {
           return;
         }
-        if (event === 'chunk' && typeof payload.content === 'string' && payload.content) {
+        if (event === 'meta') {
+          const metaMode = isRequestMode(payload.mode) ? payload.mode : undefined;
+          const metaModel = typeof payload.model === 'string' && payload.model.trim() ? payload.model.trim() : undefined;
+          updateTurn(id, (t) => ({
+            mode: metaMode ?? t.mode,
+            model: metaModel ?? t.model,
+          }));
+        } else if (event === 'chunk' && typeof payload.content === 'string' && payload.content) {
           const content = payload.content;
           updateTurn(id, (t) => ({ answer: t.answer + content }));
+        } else if (event === 'upgrading') {
+          const reason = typeof payload.reason === 'string' && payload.reason.trim()
+            ? payload.reason.trim()
+            : tr('ui.quickAsk.switchingToFullModel');
+          const nextModel = typeof payload.model === 'string' && payload.model.trim() ? payload.model.trim() : undefined;
+          updateTurn(id, (t) => ({
+            mode: 'deep',
+            escalated: true,
+            upgradingReason: reason,
+            model: nextModel ?? t.model,
+          }));
+        } else if (event === 'handoff') {
+          const runId = typeof payload.run_id === 'string' && payload.run_id ? payload.run_id : undefined;
+          const handoffAgent = typeof payload.agent_name === 'string' && payload.agent_name ? payload.agent_name : undefined;
+          const summary = typeof payload.summary === 'string' && payload.summary.trim()
+            ? payload.summary.trim()
+            : handoffAgent
+              ? tr('ui.quickAsk.handedToAgentInBackground', { agentName: handoffAgent })
+              : tr('ui.quickAsk.handedOffInBackground');
+          updateTurn(id, () => ({
+            escalated: true,
+            handoff: { runId, summary, agentName: handoffAgent },
+          }));
+        } else if (event === 'computer_started') {
+          const rawWinId = payload.window_id;
+          const focusWindowId = typeof rawWinId === 'number' && Number.isFinite(rawWinId)
+            ? rawWinId
+            : (targetWindow?.window_id ?? null);
+          const windowId = focusWindowId ?? 0;
+          const app = typeof payload.app === 'string' && payload.app.trim() ? payload.app.trim() : (targetWindow?.app ?? '');
+          const goal = typeof payload.goal === 'string' && payload.goal.trim() ? payload.goal.trim() : message;
+          const kind: 'do' | 'show' = payload.kind === 'show' ? 'show' : 'do';
+          updateTurn(id, () => ({
+            mode: kind === 'show' ? 'show' : 'computer',
+            computerStarted: { windowId, app, goal, kind },
+          }));
+          if (isDesktop() && current()) {
+            voiceRef.current.cancel();
+            setMenuOpen(false);
+            setWindowPickerOpen(false);
+            setShown(false);
+            void desktop.hideQuickAskAndFocus(focusWindowId);
+          }
+        } else if (event === 'done') {
+          const escalated = typeof payload.escalated === 'boolean' ? payload.escalated : undefined;
+          updateTurn(id, () => ({
+            busy: false,
+            ...(escalated !== undefined ? { escalated } : {}),
+          }));
         } else if (event === 'error') {
           updateTurn(id, () => ({ error: detailText(payload.detail) || tr('ui.quickAsk.somethingWentWrong') }));
         }
@@ -398,6 +684,7 @@ export default function QuickAsk() {
     }
   };
   askRef.current = (message) => void ask(message);
+  retryDeepRef.current = (turn) => void ask(turn.question, { retryFull: true, replaceTurnId: turn.id });
 
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -411,7 +698,9 @@ export default function QuickAsk() {
     }
   };
 
-  // The window is as tall as the pill and cards, and stays docked at the bottom.
+  const showTargetChip = Boolean(targetWindow) || computerMode;
+
+  // The window is as tall as the pill, target chip, popovers, and cards, and stays docked at the bottom.
   useLayoutEffect(() => {
     const content = contentRef.current;
     const cards = cardsRef.current;
@@ -421,22 +710,34 @@ export default function QuickAsk() {
       const style = getComputedStyle(content);
       const pad = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
       const gap = parseFloat(style.rowGap) || 0;
-      const bottom = content.lastElementChild as HTMLElement | null;
-      // The agent menu opens above the pill; make room for it when the cards are shorter.
+      const bottom = bottomRef.current ?? (content.lastElementChild as HTMLElement | null);
+      // The agent menu and window picker open above the pill/chip; make room for them when the cards are shorter.
       const menu = menuRef.current?.offsetHeight ?? 0;
-      const above = Math.max(cards.scrollHeight + gap, menu ? menu + 12 : 0);
+      const picker = pickerRef.current?.offsetHeight ?? 0;
+      const above = Math.max(
+        cards.scrollHeight + gap,
+        menu ? menu + 12 : 0,
+        picker ? picker + 12 : 0,
+      );
       const height = Math.ceil(above + (bottom?.offsetHeight ?? 0) + pad);
       if (Math.abs(height - last) < 1) return;
       last = height;
       void desktop.fitQuickAsk(height);
     };
+    if (typeof ResizeObserver === 'undefined') {
+      report();
+      return;
+    }
     const observer = new ResizeObserver(report);
     observer.observe(cards);
-    if (content.lastElementChild) observer.observe(content.lastElementChild);
+    if (bottomRef.current) observer.observe(bottomRef.current);
+    else if (content.lastElementChild) observer.observe(content.lastElementChild);
+    if (chipRef.current) observer.observe(chipRef.current);
     if (menuRef.current) observer.observe(menuRef.current);
+    if (pickerRef.current) observer.observe(pickerRef.current);
     report();
     return () => observer.disconnect();
-  }, [menuOpen]);
+  }, [menuOpen, windowPickerOpen, showTargetChip, availableWindows.length]);
 
   // Keep the newest answer in view as it streams in.
   useEffect(() => {
@@ -444,9 +745,15 @@ export default function QuickAsk() {
     if (el) el.scrollTop = el.scrollHeight;
   }, [turns]);
 
-  const agentName = agents?.find((a) => a.id === agentId)?.name ?? '';
-  const latest = turns[turns.length - 1];
-  const waiting = latest?.busy && !latest.answer && !latest.error;
+  const agentName = selectedAgent?.name ?? '';
+  const waiting = Boolean(
+    latest?.busy &&
+    !latest.answer &&
+    !latest.error &&
+    !latest.upgradingReason &&
+    !latest.handoff &&
+    !latest.computerStarted,
+  );
   const thinking = waiting || voice.status === 'transcribing' || stopping;
   const noAgents = agents && agents.length === 0;
 
@@ -462,7 +769,10 @@ export default function QuickAsk() {
     <div className="relative flex-none">
       <button
         type="button"
-        onClick={() => setMenuOpen((open) => !open)}
+        onClick={() => {
+          setWindowPickerOpen(false);
+          setMenuOpen((open) => !open);
+        }}
         aria-haspopup="listbox"
         aria-expanded={menuOpen}
         aria-label={tr('ui.quickAsk.changeAgent', { agentName })}
@@ -483,21 +793,24 @@ export default function QuickAsk() {
               <button
                 type="button"
                 role="option"
-                aria-selected={a.id === agentId}
+                aria-selected={a.id === resolvedAgentId}
                 onClick={() => {
                   setMenuOpen(false);
-                  if (a.id === agentId) return;
+                  if (a.id === resolvedAgentId) return;
                   abortRef.current?.abort();
                   setAgentId(a.id);
                   setSessionId(null);
                   setTurns([]);
+                  setOpened(new Set());
+                  setFastEnabled(defaultFastForAgent(a, agents ?? undefined));
+                  fastAgentKeyRef.current = `${a.id}:${a.is_main_assistant ?? ''}:${agents?.length ?? 0}`;
                 }}
                 className={cn(
                   'flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] hover:bg-panel-2',
-                  a.id === agentId && 'bg-panel-2 font-medium',
+                  a.id === resolvedAgentId && 'bg-panel-2 font-medium',
                 )}
               >
-                <span className="grid h-5 w-5 flex-none place-items-center rounded-full bg-accent text-[10px] font-bold text-accent-foreground">{a.name.slice(0, 1).toUpperCase()}</span>
+                <span aria-hidden="true" className="grid h-5 w-5 flex-none place-items-center rounded-full bg-accent text-[10px] font-bold text-accent-foreground">{a.name.slice(0, 1).toUpperCase()}</span>
                 <span className="truncate">{a.name}</span>
               </button>
             </li>
@@ -506,6 +819,55 @@ export default function QuickAsk() {
       )}
     </div>
   );
+
+  const modeControls = (
+    <div className="flex flex-none items-center gap-1">
+      <button
+        type="button"
+        onClick={() => setFastEnabled((on) => !on)}
+        aria-pressed={fastEnabled}
+        aria-label={fastEnabled ? tr('ui.quickAsk.fastModeOn') : tr('ui.quickAsk.fastModeOff')}
+        title={fastEnabled ? tr('ui.quickAsk.fastModeOnHint') : tr('ui.quickAsk.fastModeOffHint')}
+        className={cn(
+          'grid h-8 w-8 flex-none place-items-center rounded-full transition',
+          fastEnabled
+            ? 'bg-accent/20 text-accent-ink ring-1 ring-accent/50 hover:bg-accent/30'
+            : 'bg-panel-2 text-fg-dim hover:text-fg',
+        )}
+      >
+        <BoltIcon />
+      </button>
+      <button
+        type="button"
+        onClick={() => setComputerMode((on) => !on)}
+        aria-pressed={computerMode}
+        aria-label={computerMode ? tr('ui.quickAsk.computerModeOn') : tr('ui.quickAsk.computerModeOff')}
+        title={tr('ui.quickAsk.computerModeHint')}
+        className={cn(
+          'grid h-8 w-8 flex-none place-items-center rounded-full transition',
+          computerMode
+            ? 'bg-accent text-accent-foreground hover:brightness-105'
+            : 'bg-panel-2 text-fg-dim hover:text-fg',
+        )}
+      >
+        <MonitorIcon />
+      </button>
+    </div>
+  );
+
+  const inputPlaceholder = computerMode
+    ? targetWindow?.app
+      ? tr('ui.quickAsk.doInApp', { app: targetWindow.app })
+      : tr('ui.quickAsk.doOnScreen')
+    : turns.length
+      ? tr('ui.quickAsk.askAFollowUp')
+      : agentName
+        ? tr('ui.quickAsk.askAgentAnything', { agentName })
+        : tr('ui.quickAsk.askAnything');
+
+  const voicePrompt = computerMode && targetWindow?.app
+    ? tr('ui.quickAsk.sayWhatToDoInApp', { app: targetWindow.app })
+    : tr('ui.quickAsk.tapToTalk');
 
   // What sits right above the pill besides the answer cards.
   let note: { text: string; tone: 'dim' | 'danger'; action?: () => void } | null = null;
@@ -539,15 +901,104 @@ export default function QuickAsk() {
                   </button>
                 );
               }
+              const upgradingLabel = turn.busy && !turn.answer
+                ? (turn.model ? tr('ui.quickAsk.switchingToModel', { model: turn.model }) : tr('ui.quickAsk.switchingToFullModel'))
+                : (turn.model ? tr('ui.quickAsk.upgradedToModel', { model: turn.model }) : tr('ui.quickAsk.upgradedToFullModel'));
+              const showReasonDetail = Boolean(
+                turn.upgradingReason && turn.upgradingReason !== tr('ui.quickAsk.switchingToFullModel'),
+              );
+              const showFastFooter = isRetryableFastTurn(turn);
+
               return (
                 <article key={turn.id} className="w-full overflow-hidden rounded-2xl border border-line bg-panel shadow-lg">
                   <div className="px-5 py-3.5 text-[14px] leading-relaxed">
                     <p className="mb-2 font-semibold">{turn.question}</p>
+                    {turn.upgradingReason && (
+                      <div
+                        role="status"
+                        className="mb-2.5 flex items-center gap-2 rounded-lg border border-accent/40 bg-accent/10 px-3 py-1.5 text-[12px] text-accent-ink"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={cn(
+                            'h-1.5 w-1.5 flex-none rounded-full bg-accent-ink',
+                            turn.busy && !turn.answer && 'animate-pulse',
+                          )}
+                        />
+                        <span className="flex-none font-medium">{upgradingLabel}</span>
+                        {showReasonDetail && (
+                          <span className="min-w-0 truncate text-fg-dim">· {turn.upgradingReason}</span>
+                        )}
+                      </div>
+                    )}
+                    {turn.handoff && (
+                      <div className="mt-1 rounded-xl border border-line bg-bg/70 p-3">
+                        <p className="text-[13px] font-medium text-fg">{turn.handoff.summary}</p>
+                        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => openInChat()}
+                            className="inline-flex h-8 items-center rounded-lg bg-accent px-3 text-[12px] font-medium text-accent-foreground transition hover:brightness-105"
+                          >
+                            {tr('ui.quickAsk.openLiveChatShortcut')}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={hide}
+                            className="inline-flex h-8 items-center rounded-lg border border-line bg-panel px-3 text-[12px] text-fg-dim transition hover:bg-panel-2 hover:text-fg"
+                          >
+                            {tr('ui.quickAsk.dismissShortcut')}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {turn.computerStarted && (
+                      <div
+                        role="status"
+                        className="mt-1 flex items-start gap-2.5 rounded-xl border border-accent/40 bg-accent/10 px-3 py-2.5 text-[13px]"
+                      >
+                        <span className="mt-0.5 flex-none text-accent-ink"><MonitorIcon /></span>
+                        <div className="min-w-0 flex-1">
+                          <p className="font-medium text-fg">
+                            {turn.computerStarted.kind === 'show'
+                              ? (turn.computerStarted.app
+                                ? tr('ui.quickAsk.showingInApp', { app: turn.computerStarted.app })
+                                : tr('ui.quickAsk.showingOnScreen'))
+                              : (turn.computerStarted.app
+                                ? tr('ui.quickAsk.workingInApp', { app: turn.computerStarted.app })
+                                : tr('ui.quickAsk.workingOnScreen'))}
+                          </p>
+                          {turn.computerStarted.goal && (
+                            <p className="truncate text-[12px] text-fg-dim">{turn.computerStarted.goal}</p>
+                          )}
+                        </div>
+                      </div>
+                    )}
                     {turn.answer && <MarkdownMessage content={turn.answer} />}
-                    {turn.busy && !turn.answer && !turn.error && <p className="text-fg-dim">{tr('ui.quickAsk.thinking')}</p>}
+                    {turn.busy && !turn.answer && !turn.error && !turn.upgradingReason && !turn.handoff && !turn.computerStarted && (
+                      <p className="text-fg-dim">{tr('ui.quickAsk.thinking')}</p>
+                    )}
                     {turn.error && <p role="alert" className="text-danger-ink">{turn.error}</p>}
+                    {showFastFooter && (
+                      <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-line/60 pt-2 text-[11.5px]">
+                        <span className="inline-flex items-center gap-1 font-mono text-fg-dim">
+                          <span aria-hidden="true">⚡</span>
+                          <span>{turn.model || tr('ui.quickAsk.fastModel')}</span>
+                        </span>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => retryDeepRef.current(turn)}
+                          title={newest ? tr('ui.quickAsk.deepRetryShortcut') : tr('ui.quickAsk.deepRetry')}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-line bg-bg/70 px-2 py-0.5 font-mono text-[11px] text-fg-dim transition hover:border-accent/50 hover:text-fg disabled:opacity-50"
+                        >
+                          <span>{tr('ui.quickAsk.deepRetry')}</span>
+                          {newest && <kbd className="text-[10px] opacity-75">Shift+Enter</kbd>}
+                        </button>
+                      </div>
+                    )}
                   </div>
-                  {newest && hints}
+                  {newest && !turn.handoff && hints}
                 </article>
               );
             })}
@@ -568,70 +1019,185 @@ export default function QuickAsk() {
           </div>
         </div>
 
-        <div className="flex w-full flex-none justify-center">
-          {effectiveMode === 'voice' ? (
-            <div data-tauri-drag-region className="flex h-14 w-[420px] max-w-full items-center gap-2.5 rounded-full border border-line bg-panel pl-2.5 pr-2 shadow-xl">
-              {avatar}
-              {thinking ? (
-                <ThinkingDots />
-              ) : voice.needsSetup ? (
+        <div ref={bottomRef} className="flex w-full flex-none flex-col items-center gap-2">
+          {showTargetChip && (
+            <div ref={chipRef} className="relative flex max-w-full justify-center">
+              <div
+                className={cn(
+                  'flex max-w-full items-center gap-1.5 rounded-full border bg-panel px-2.5 py-1 text-[12px] shadow-md transition',
+                  computerMode ? 'border-accent text-fg' : 'border-line text-fg-dim',
+                )}
+              >
+                <span className={cn('flex-none', computerMode ? 'text-accent-ink' : 'text-fg-dim')}>
+                  <MonitorIcon />
+                </span>
                 <button
                   type="button"
-                  onClick={openVoiceSettings}
-                  title={tr('ui.quickAsk.voiceNeedsSetup')}
-                  className="h-10 min-w-0 flex-1 truncate rounded-full px-3 text-[13px] text-fg-dim hover:bg-panel-2 hover:text-fg"
+                  onClick={() => void toggleWindowPicker()}
+                  aria-haspopup="listbox"
+                  aria-expanded={windowPickerOpen}
+                  aria-label={targetWindow ? tr('ui.quickAsk.switchTargetWindow') : tr('ui.quickAsk.pickWindow')}
+                  className="flex min-w-0 items-center gap-1.5 text-left transition hover:text-fg"
                 >
-                  {tr('ui.quickAsk.setUpVoice')}
+                  {targetWindow ? (
+                    <>
+                      {targetWindow.app && <span className="flex-none font-medium text-fg">{targetWindow.app}</span>}
+                      {targetWindow.app && targetWindow.title && targetWindow.title !== targetWindow.app && (
+                        <span aria-hidden="true" className="flex-none text-fg-dim">·</span>
+                      )}
+                      {targetWindow.title && targetWindow.title !== targetWindow.app && (
+                        <span className="max-w-[240px] truncate text-fg-dim">{targetWindow.title}</span>
+                      )}
+                      {!targetWindow.app && !targetWindow.title && (
+                        <span className="font-medium text-fg">#{targetWindow.window_id}</span>
+                      )}
+                    </>
+                  ) : (
+                    <span className="font-medium text-fg">{tr('ui.quickAsk.pickWindow')}</span>
+                  )}
+                  <span aria-hidden="true" className="flex-none text-[10px] text-fg-dim">▾</span>
                 </button>
-              ) : listening ? (
-                <div className="min-w-0 flex-1" role="status" aria-label={tr('ui.quickAsk.listening')}>
-                  <Waveform analyser={voice.analyser} className="h-8 text-accent-ink" />
+                {targetWindow && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTargetWindow(null);
+                      setWindowPickerOpen(false);
+                    }}
+                    aria-label={tr('ui.quickAsk.clearTargetWindow')}
+                    title={tr('ui.quickAsk.clearTargetWindow')}
+                    className="grid h-4 w-4 flex-none place-items-center rounded-full text-[12px] leading-none text-fg-dim transition hover:bg-panel-2 hover:text-fg"
+                  >
+                    <span aria-hidden="true">×</span>
+                  </button>
+                )}
+              </div>
+              {windowPickerOpen && (
+                <div
+                  ref={pickerRef}
+                  role="listbox"
+                  aria-label={tr('ui.quickAsk.targetWindows')}
+                  className="absolute bottom-full left-1/2 z-20 mb-1.5 max-h-56 w-72 max-w-[calc(100vw-2.5rem)] -translate-x-1/2 overflow-y-auto rounded-xl border border-line bg-panel p-1 shadow-xl"
+                >
+                  {loadingWindows ? (
+                    <p className="px-2.5 py-2 text-[12px] text-fg-dim">{tr('ui.quickAsk.loadingWindows')}</p>
+                  ) : availableWindows.length === 0 ? (
+                    <p className="px-2.5 py-2 text-[12px] text-fg-dim">{tr('ui.quickAsk.noOpenWindows')}</p>
+                  ) : (
+                    availableWindows.map((win) => {
+                      const selected = win.window_id === targetWindow?.window_id;
+                      return (
+                        <button
+                          key={win.window_id}
+                          type="button"
+                          role="option"
+                          aria-selected={selected}
+                          onClick={() => {
+                            setTargetWindow(win);
+                            setWindowPickerOpen(false);
+                          }}
+                          className={cn(
+                            'flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] hover:bg-panel-2',
+                            selected && 'bg-panel-2 font-medium',
+                          )}
+                        >
+                          <span className="flex-none text-fg-dim"><MonitorIcon /></span>
+                          <span className="min-w-0 flex-1 truncate">
+                            {win.app && <span className="font-medium text-fg">{win.app}</span>}
+                            {win.app && win.title && win.title !== win.app && (
+                              <span className="text-fg-dim"> · {win.title}</span>
+                            )}
+                            {!win.app && <span className="text-fg">{win.title}</span>}
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
                 </div>
-              ) : (
+              )}
+            </div>
+          )}
+
+          <div className="flex w-full justify-center">
+            {effectiveMode === 'voice' ? (
+              <div
+                data-tauri-drag-region
+                className={cn(
+                  'flex h-14 w-[440px] max-w-full items-center gap-2 rounded-full border bg-panel pl-2.5 pr-2 shadow-xl transition',
+                  computerMode ? 'border-accent' : 'border-line',
+                )}
+              >
+                {avatar}
+                {thinking ? (
+                  <ThinkingDots />
+                ) : voice.needsSetup ? (
+                  <button
+                    type="button"
+                    onClick={openVoiceSettings}
+                    title={tr('ui.quickAsk.voiceNeedsSetup')}
+                    className="h-10 min-w-0 flex-1 truncate rounded-full px-3 text-[13px] text-fg-dim hover:bg-panel-2 hover:text-fg"
+                  >
+                    {tr('ui.quickAsk.setUpVoice')}
+                  </button>
+                ) : listening ? (
+                  <div className="min-w-0 flex-1" role="status" aria-label={tr('ui.quickAsk.listening')}>
+                    <Waveform analyser={voice.analyser} className="h-8 text-accent-ink" />
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={resume}
+                    disabled={voice.status === 'starting'}
+                    className="h-10 min-w-0 flex-1 truncate rounded-full px-3 text-[13px] text-fg-dim hover:bg-panel-2 hover:text-fg"
+                  >
+                    {voice.status === 'starting' ? tr('ui.quickAsk.listening') : voicePrompt}
+                  </button>
+                )}
+                {modeControls}
                 <button
                   type="button"
-                  onClick={resume}
-                  disabled={voice.status === 'starting'}
-                  className="h-10 min-w-0 flex-1 truncate rounded-full px-3 text-[13px] text-fg-dim hover:bg-panel-2 hover:text-fg"
+                  onClick={() => setMode('keyboard')}
+                  aria-label={tr('ui.quickAsk.typeInstead')}
+                  title={tr('ui.quickAsk.typeInstead')}
+                  className="grid h-[38px] w-[38px] flex-none place-items-center rounded-full bg-panel-2 text-fg transition hover:brightness-110"
                 >
-                  {voice.status === 'starting' ? tr('ui.quickAsk.listening') : tr('ui.quickAsk.tapToTalk')}
+                  <KeyboardIcon />
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setMode('keyboard')}
-                aria-label={tr('ui.quickAsk.typeInstead')}
-                title={tr('ui.quickAsk.typeInstead')}
-                className="grid h-[38px] w-[38px] flex-none place-items-center rounded-full bg-panel-2 text-fg transition hover:brightness-110"
+              </div>
+            ) : (
+              <form
+                onSubmit={onSubmit}
+                data-tauri-drag-region
+                className={cn(
+                  'flex h-14 w-full items-center gap-2 rounded-2xl border bg-panel pl-2.5 pr-2 shadow-xl transition',
+                  computerMode ? 'border-accent' : 'border-line',
+                )}
               >
-                <KeyboardIcon />
-              </button>
-            </div>
-          ) : (
-            <form onSubmit={onSubmit} data-tauri-drag-region className="flex h-14 w-full items-center gap-2.5 rounded-2xl border border-line bg-panel pl-2.5 pr-2 shadow-xl">
-              {avatar}
-              <label htmlFor="quick-ask-input" className="sr-only">{tr('ui.quickAsk.askCognitrix')}</label>
-              <input
-                id="quick-ask-input"
-                ref={inputRef}
-                value={question}
-                onChange={(e) => setQuestion(e.target.value)}
-                onKeyDown={onInputKey}
-                placeholder={turns.length ? tr('ui.quickAsk.askAFollowUp') : agentName ? tr('ui.quickAsk.askAgentAnything', { agentName }) : tr('ui.quickAsk.askAnything')}
-                autoComplete="off"
-                className="min-w-0 flex-1 border-0 bg-transparent text-[17px] outline-none placeholder:text-fg-dim"
-              />
-              <button
-                type="button"
-                onClick={() => setMode('voice')}
-                aria-label={tr('ui.quickAsk.talkInstead')}
-                title={tr('ui.quickAsk.talkInstead')}
-                className="grid h-[38px] w-[38px] flex-none place-items-center rounded-full bg-accent text-accent-foreground transition hover:brightness-105"
-              >
-                <MicIcon />
-              </button>
-            </form>
-          )}
+                {avatar}
+                <label htmlFor="quick-ask-input" className="sr-only">{tr('ui.quickAsk.askCognitrix')}</label>
+                <input
+                  id="quick-ask-input"
+                  ref={inputRef}
+                  value={question}
+                  onChange={(e) => setQuestion(e.target.value)}
+                  onKeyDown={onInputKey}
+                  placeholder={inputPlaceholder}
+                  autoComplete="off"
+                  className="min-w-0 flex-1 border-0 bg-transparent text-[17px] outline-none placeholder:text-fg-dim"
+                />
+                {modeControls}
+                <button
+                  type="button"
+                  onClick={() => setMode('voice')}
+                  aria-label={tr('ui.quickAsk.talkInstead')}
+                  title={tr('ui.quickAsk.talkInstead')}
+                  className="grid h-[38px] w-[38px] flex-none place-items-center rounded-full bg-accent text-accent-foreground transition hover:brightness-105"
+                >
+                  <MicIcon />
+                </button>
+              </form>
+            )}
+          </div>
         </div>
       </div>
     </div>

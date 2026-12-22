@@ -15,6 +15,17 @@ export interface EngineStatus {
   external: boolean;
 }
 
+export interface ForegroundWindow {
+  window_id: number;
+  app: string;
+  title: string;
+}
+
+export interface QuickAskOpenPayload {
+  mode?: 'default' | 'computer';
+  target?: ForegroundWindow | null;
+}
+
 export interface DesktopSettings {
   close_to_tray: boolean;
   notify_desktop: boolean;
@@ -24,6 +35,7 @@ export interface DesktopSettings {
   working_folder: string;
   data_folder: string;
   quick_ask_shortcut: string;
+  quick_ask_computer_shortcut?: string;
   version: string;
 }
 
@@ -113,6 +125,9 @@ export const desktop = {
   saveSession: (token: string) => invokeDesktop<void>('save_session', { token }),
   clearSession: () => invokeDesktop<void>('clear_session'),
   hideQuickAsk: () => invokeDesktop<void>('hide_quick_ask'),
+  /** Hide quick ask and optionally restore OS focus to `windowId`. */
+  hideQuickAskAndFocus: (windowId?: number | null) =>
+    invokeDesktop<void>('hide_quick_ask_and_focus', { windowId: windowId ?? null }),
   /** Quick ask sizes its window to its content (CSS pixels); it stays docked above the taskbar. */
   fitQuickAsk: (height: number) => invokeDesktop<void>('fit_quick_ask', { height }),
   checkForUpdate: () => invokeDesktop<UpdateInfo>('check_for_update'),
