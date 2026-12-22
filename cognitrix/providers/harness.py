@@ -2625,7 +2625,17 @@ def build_background_summary_command(
     raise HarnessError(f'{key!r} does not support isolated background summarization.')
 
 
-def _background_summary_stdin(prompt: list[dict[str, Any]]) -> str:
+_DEFAULT_BACKGROUND_SUMMARY_GUARD = (
+    'Do not call any tools, read or modify any files, or run any commands. '
+    'Rely only on the conversation text provided below and output only the summary.'
+)
+
+
+def _background_summary_stdin(
+    prompt: list[dict[str, Any]],
+    *,
+    guard: str | None = None,
+) -> str:
     system_parts: list[str] = []
     user_parts: list[str] = []
     for msg in prompt:
@@ -2637,11 +2647,8 @@ def _background_summary_stdin(prompt: list[dict[str, Any]]) -> str:
             system_parts.append(content)
         else:
             user_parts.append(content)
-    guard = (
-        'Do not call any tools, read or modify any files, or run any commands. '
-        'Rely only on the conversation text provided below and output only the summary.'
-    )
-    header = '\n\n'.join([*system_parts, guard]).strip()
+    effective_guard = _DEFAULT_BACKGROUND_SUMMARY_GUARD if guard is None else guard.strip()
+    header = '\n\n'.join([*system_parts, *([effective_guard] if effective_guard else [])]).strip()
     body = '\n\n'.join(user_parts).strip()
     if header and body:
         return f'{header}\n\n{body}'
@@ -2653,9 +2660,10 @@ async def background_summarize(
     prompt: list[dict[str, Any]],
     *,
     timeout: float = 300.0,
+    guard: str | None = None,
 ) -> str | None:
-    """Run a one-shot, isolated, strictly tool-free summarization on supported
-    CLIs (Claude Code, OpenCode).
+    """Run a one-shot, isolated, strictly tool-free summarization (or other
+    tool-free background prompt) on supported CLIs (Claude Code, OpenCode).
 
     Returns ``None`` without spawning when the provider has no verified
     tool-free mode (such as Codex CLI) or cannot run locally, so compaction
@@ -2663,6 +2671,10 @@ async def background_summarize(
     with no-tools/no-settings flags, no session persistence, no workspace
     access, and non-blocking process/tempdir cleanup on completion, timeout, or
     cancellation.
+
+    Pass ``guard`` to replace the default compaction summary guard with a
+    task-specific tool-free instruction for non-summary background calls (such
+    as swarm reviews).
     """
     from cognitrix import usage as usage_log
     from cognitrix.providers.base import record_usage
@@ -2692,7 +2704,7 @@ async def background_summarize(
             logger.warning('Background CLI compaction disabled for %s: no tool-free mode', harness.label)
             return None
         argv, env_extra = built
-        stdin_text = _background_summary_stdin(prompt)
+        stdin_text = _background_summary_stdin(prompt, guard=guard)
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue()
         proc = _spawn(argv, stdin_text, tmp_dir, env_extra, loop, queue, keep_open=False)

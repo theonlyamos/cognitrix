@@ -3292,6 +3292,12 @@ async def review_preflight_warning(user_key: str, lead: Any, *, inline: bool = F
     )
 
 
+_CLI_REVIEW_GUARD = (
+    'Do not call any tools, read or modify any files, or run any commands. '
+    'Rely only on the text provided below and reply strictly in the requested PASS / REVISE format.'
+)
+
+
 async def _ask_cli_review(
     swarm: SwarmRun,
     cli_target: Any,
@@ -3308,19 +3314,18 @@ async def _ask_cli_review(
     label = info.label if info is not None else (key or 'CLI')
     messages = [
         {'role': 'system', 'content': system},
-        {
-            'role': 'user',
-            'content': (
-                'Follow the exact PASS / REVISE review instructions below (do not write a summary).\n\n'
-                + prompt
-            ),
-        },
+        {'role': 'user', 'content': prompt},
     ]
     try:
         with _outside_worker(rules):
             raw = await _with_owner(
                 swarm,
-                lambda: harness.background_summarize(cli_target, messages, timeout=180.0),
+                lambda: harness.background_summarize(
+                    cli_target,
+                    messages,
+                    timeout=180.0,
+                    guard=_CLI_REVIEW_GUARD,
+                ),
             )
     except TimeoutError:
         tried.append(f'{label} (timed out)')

@@ -2,6 +2,8 @@
 """Focused tests for automatic swarm review routing, failover, CLI support, and visibility."""
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from cognitrix.providers import backup, harness
@@ -74,7 +76,7 @@ async def test_review_enforces_blocked_providers_and_fails_fast_without_touching
 
     cli_called: list[str] = []
 
-    async def fake_cli(llm, messages, *, timeout=300.0):
+    async def fake_cli(llm, messages, *, timeout=300.0, guard=None):
         cli_called.append(llm.provider)
         return 'PASS'
 
@@ -256,10 +258,10 @@ async def test_review_falls_back_to_tool_free_headless_cli_when_no_api_available
     reviewer.llm = LLM(provider=cli_provider, model='claude-sonnet-5-5')
     monkeypatch.setitem(AGENTS, reviewer.id, reviewer)
 
-    cli_calls: list[tuple[str, list[dict]]] = []
+    cli_calls: list[tuple[str, list[dict], str | None]] = []
 
-    async def fake_cli(llm, messages, *, timeout=300.0):
-        cli_calls.append((llm.provider, messages))
+    async def fake_cli(llm, messages, *, timeout=300.0, guard=None):
+        cli_calls.append((llm.provider, messages, guard))
         return 'REVISE\n- Missing citation.'
 
     monkeypatch.setattr(harness, 'background_summarize', fake_cli)
@@ -272,6 +274,12 @@ async def test_review_falls_back_to_tool_free_headless_cli_when_no_api_available
     assert verdict == 'revise' and 'Missing citation.' in notes
     assert len(cli_calls) == 1 and cli_calls[0][0] == cli_provider
     assert any('cite sources' in m['content'] for m in cli_calls[0][1])
+    assert not any('do not write a summary' in m['content'].lower() for m in cli_calls[0][1])
+    review_guard = cli_calls[0][2]
+    assert review_guard is not None
+    assert 'Do not call any tools' in review_guard
+    assert 'PASS' in review_guard and 'REVISE' in review_guard
+    assert 'summary' not in review_guard.lower()
 
     # Respects provider_rules: when admin_providers excludes the CLI, it must NOT run.
     cli_calls.clear()
@@ -298,9 +306,11 @@ async def test_review_falls_back_to_leads_tool_free_cli_and_bare_cli_preference(
     monkeypatch.setitem(AGENTS, lead_agent.id, lead_agent)
 
     cli_providers: list[str] = []
+    cli_guards: list[str | None] = []
 
-    async def fake_cli(llm, messages, *, timeout=300.0):
+    async def fake_cli(llm, messages, *, timeout=300.0, guard=None):
         cli_providers.append(llm.provider)
+        cli_guards.append(guard)
         return 'PASS'
 
     monkeypatch.setattr(harness, 'background_summarize', fake_cli)
@@ -314,13 +324,20 @@ async def test_review_falls_back_to_leads_tool_free_cli_and_bare_cli_preference(
     verdict, notes = await service._review(swarm, worker, 'Summary: verified')
     assert verdict == 'pass' and notes == ''
     assert cli_providers == ['claude-code']
+    assert len(cli_guards) == 1 and cli_guards[0] is not None
+    assert 'PASS' in cli_guards[0] and 'REVISE' in cli_guards[0]
+    assert 'summary' not in cli_guards[0].lower()
 
     # Bare CLI harness name in worker_models['review'] is parsed as a CLI target, not a model on antigravity-cli.
     cli_providers.clear()
+    cli_guards.clear()
     await service.save_settings('u1', {'worker_models': {'review': 'opencode'}})
     verdict2, notes2 = await service._review(swarm, worker, 'Summary: verified')
     assert verdict2 == 'pass' and notes2 == ''
     assert cli_providers == ['opencode']
+    assert len(cli_guards) == 1 and cli_guards[0] is not None
+    assert 'PASS' in cli_guards[0] and 'REVISE' in cli_guards[0]
+    assert 'summary' not in cli_guards[0].lower()
 
     # Also verify spawn_workers preflight produces no warning when a tool-free CLI preference is set.
     await _lead()
@@ -389,3 +406,95 @@ def test_review_verdicts_and_notes_surface_in_board_public_worker_and_artifact_m
     assert '_Review requested revisions: Missing edge case._' in md
     # Passed worker does not emit a warning line.
     assert '## w-pass (Reviewer)\nDocs look good.' in md
+
+
+def test_background_summary_stdin_default_and_custom_guard():
+    """Default guard keeps compaction summary wording; custom guard replaces it."""
+    messages = [
+        {'role': 'system', 'content': 'Follow the instructions.'},
+        {'role': 'user', 'content': 'Payload text.'},
+    ]
+
+    default_stdin = harness._background_summary_stdin(messages)
+    assert 'Do not call any tools, read or modify any files, or run any commands.' in default_stdin
+    assert 'output only the summary' in default_stdin
+    assert 'Follow the instructions.' in default_stdin
+    assert 'Payload text.' in default_stdin
+
+    custom_guard = (
+        'Do not call any tools, read or modify any files, or run any commands. '
+        'Rely only on the text provided below and reply strictly in the requested PASS / REVISE format.'
+    )
+    custom_stdin = harness._background_summary_stdin(messages, guard=custom_guard)
+    assert custom_guard in custom_stdin
+    assert 'Follow the instructions.' in custom_stdin
+    assert 'Payload text.' in custom_stdin
+    assert 'output only the summary' not in custom_stdin
+
+
+@pytest.mark.parametrize(
+    'cli_provider,event_payload',
+    [
+        (
+            'claude-code',
+            {'type': 'result', 'subtype': 'success', 'result': 'REVISE\n- Missing rollback step.'},
+        ),
+        (
+            'opencode',
+            {'type': 'text', 'sessionID': 'tmp-review', 'part': {'text': 'REVISE\n- Missing rollback step.'}},
+        ),
+    ],
+)
+async def test_review_headless_cli_sends_review_neutral_stdin(
+    db, world, monkeypatch, cli_provider, event_payload,
+):
+    """End-to-end headless CLI review sends a tool-free PASS/REVISE prompt on stdin
+    without the contradictory compaction summary guard."""
+    _set_keys(monkeypatch)
+    monkeypatch.setattr(harness, 'find_program', lambda k: f'/fake/{k}')
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+    monkeypatch.setattr(
+        harness,
+        'can_background_summarize',
+        lambda provider: (True, f'/fake/{provider}') if provider == cli_provider else (False, 'unsupported'),
+    )
+
+    reviewer = _agent('a-rev', 'Reviewer')
+    reviewer.llm = LLM(provider=cli_provider, model='claude-sonnet-5-5')
+    monkeypatch.setitem(AGENTS, reviewer.id, reviewer)
+
+    captured_stdin: list[str] = []
+
+    class _FakeProc:
+        stderr_lines: list[str] = []
+        detached: bool = False
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def fake_spawn(argv, stdin_text, cwd, env_extra, loop, queue, *, keep_open=False):
+        captured_stdin.append(stdin_text or '')
+        queue.put_nowait(json.dumps(event_payload) + '\n')
+        queue.put_nowait(None)
+        return _FakeProc()
+
+    monkeypatch.setattr(harness, '_spawn', fake_spawn)
+
+    swarm = SwarmRun(user_id='u1', agent_id=BOSS.id, title='Headless Stdin Check', review=True)
+    await swarm.save()
+    worker = SwarmWorker(swarm_id=str(swarm.id), user_id='u1', name='w1', brief='write migration with rollback')
+
+    verdict, notes = await service._review(swarm, worker, 'Added up migration only.')
+    assert verdict == 'revise'
+    assert 'Missing rollback step.' in notes
+    assert len(captured_stdin) == 1
+    stdin_text = captured_stdin[0]
+    assert 'Do not call any tools, read or modify any files, or run any commands.' in stdin_text
+    assert 'PASS' in stdin_text and 'REVISE' in stdin_text
+    assert 'write migration with rollback' in stdin_text
+    assert 'Added up migration only.' in stdin_text
+    assert 'output only the summary' not in stdin_text.lower()
+    assert 'do not write a summary' not in stdin_text.lower()
