@@ -923,8 +923,10 @@ def build_params(llm: Any, messages: list[dict[str, Any]], tools: list[dict[str,
                  effort: str = '', response_format: Any = None) -> dict[str, Any]:
     """A Responses request that keeps to the plan route's rules.
 
-    No temperature, max_output_tokens, metadata or previous_response_id: the
-    plan route rejects them. store=false and stream=true are required.
+    No temperature, max_output_tokens, metadata, previous_response_id or
+    prompt_cache_key: the plan route rejects undocumented fields (API-key
+    Responses calls attach max_output_tokens and prompt_cache_key in base.py).
+    store=false and stream=true are required.
     """
     namespaced = convert_tools(tools)
     instructions, items = convert_messages(messages, with_tools=bool(namespaced))
