@@ -33,10 +33,10 @@ def keys(monkeypatch):
     monkeypatch.setattr(catalog, '_usable', lambda provider, model='': provider in usable)
     prices = {
         'anthropic/claude-haiku-5.5': {'prompt': 1e-6, 'completion': 5e-6, 'cache_read': 1e-7},
-        'anthropic/claude-sonnet-5.5': {'prompt': 3e-6, 'completion': 15e-6, 'cache_read': 3e-7},
-        'anthropic/claude-opus-5.5': {'prompt': 5e-6, 'completion': 25e-6, 'cache_read': 5e-7},
+        'anthropic/claude-sonnet-5.6': {'prompt': 3e-6, 'completion': 15e-6, 'cache_read': 3e-7},
+        'anthropic/claude-opus-5.6': {'prompt': 5e-6, 'completion': 25e-6, 'cache_read': 5e-7},
         'google/gemini-3.5-flash-lite': {'prompt': 1e-7, 'completion': 4e-7},
-        'google/gemini-3.6-flash': {'prompt': 3e-7, 'completion': 2.5e-6},
+        'google/gemini-4-hydrogen': {'prompt': 3e-7, 'completion': 2.5e-6},
         'google/gemini-4-carbon': {'prompt': 4e-6, 'completion': 20e-6},
         'google/gemini-4-neon': {'prompt': 3e-6, 'completion': 15e-6},
     }
@@ -58,13 +58,13 @@ def picked(monkeypatch):
 def test_the_menu_lists_only_what_can_run_and_prefers_the_makers_route(keys):
     from cognitrix.providers import catalog
 
-    lead = SimpleNamespace(provider='anthropic', model='claude-opus-5-5')
+    lead = SimpleNamespace(provider='anthropic', model='claude-opus-5-6')
     menu = catalog.menu(lead)
     names = [c.name for c in menu]
     assert 'anthropic/claude-haiku-5-5' in names and 'google/gemini-4-neon' in names
     assert not any(n.startswith('openai/') for n in names)
     # OpenRouter's copy of a maker's model only when the maker can't be used.
-    assert 'openrouter/anthropic/claude-sonnet-5.5' not in names
+    assert 'openrouter/anthropic/claude-sonnet-5.6' not in names
     assert 'openrouter/x-ai/grok-4.7' in names
     haiku = next(c for c in menu if c.model == 'claude-haiku-5-5')
     assert haiku.price_in == 1.0 and haiku.price_out == 5.0
@@ -97,15 +97,15 @@ def test_parse_model_takes_sizes_other_providers_and_bare_names(keys):
     from cognitrix.providers import catalog
     from cognitrix.swarms import service
 
-    llm = SimpleNamespace(provider='anthropic', model='claude-opus-5-5')
+    llm = SimpleNamespace(provider='anthropic', model='claude-opus-5-6')
     menu = catalog.menu(llm)
     assert service.parse_model('same', llm, menu) == {}
     small = service.parse_model('small', llm, menu)
-    assert small['model'] in ('gemini-3.5-flash-lite', 'gemini-3.6-flash', 'claude-haiku-5-5')
+    assert small['model'] in ('gemini-3.5-flash-lite', 'gemini-4-hydrogen', 'claude-haiku-5-5')
     assert service.parse_model('google/gemini-4-carbon', llm, menu) == {'provider': 'google', 'model': 'gemini-4-carbon'}
     # A bare name another provider serves goes to that provider.
     assert service.parse_model('gemini-4-neon', llm, menu) == {'provider': 'google', 'model': 'gemini-4-neon'}
-    assert service.parse_model('claude-sonnet-5-5', llm, menu) == {'provider': 'anthropic', 'model': 'claude-sonnet-5-5'}
+    assert service.parse_model('claude-sonnet-5-6', llm, menu) == {'provider': 'anthropic', 'model': 'claude-sonnet-5-6'}
 
 
 def test_effort_follows_kind_and_what_the_model_takes():
@@ -287,8 +287,8 @@ def test_budget_counts_cache_reads_at_their_price_and_scales_to_the_lead(keys):
     from cognitrix.swarms import service
 
     usage = {'prompt_tokens': 10_000, 'cached_tokens': 9_000, 'completion_tokens': 500}
-    opus = SimpleNamespace(provider='anthropic', model='claude-opus-5-5')
-    raw, weighted, dollars = service.budget_tokens(usage, 'anthropic', 'claude-opus-5-5', opus)
+    opus = SimpleNamespace(provider='anthropic', model='claude-opus-5-6')
+    raw, weighted, dollars = service.budget_tokens(usage, 'anthropic', 'claude-opus-5-6', opus)
     assert raw == 10_500
     assert weighted == 1_000 + 900 + 500  # cache reads at a tenth
     assert dollars == pytest.approx(1_000 * 5e-6 + 9_000 * 5e-7 + 500 * 25e-6)

@@ -172,7 +172,7 @@ HARNESSES: dict[str, Harness] = {
     'claude-code': Harness(
         'claude-code', 'Claude Code', 'claude',
         'npm install -g @anthropic-ai/claude-code, then run `claude` once and sign in',
-        ('claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'), False),
+        ('claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-fable-5-2'), False),
     'codex': Harness(
         'codex', 'Codex', 'codex',
         'npm install -g @openai/codex, then run `codex login` (Sign in with ChatGPT)',
@@ -180,11 +180,11 @@ HARNESSES: dict[str, Harness] = {
     'copilot-cli': Harness(
         'copilot-cli', 'GitHub Copilot CLI', 'copilot',
         'npm install -g @github/copilot, then run `copilot login` (needs a Copilot plan)',
-        ('auto', 'claude-sonnet-5-5', 'gpt-6.2-sol'), True),
+        ('auto', 'claude-sonnet-5.6', 'claude-opus-5.6', 'gpt-6.2-sol'), True),
     'opencode': Harness(
         'opencode', 'OpenCode', 'opencode',
         'npm install -g opencode-ai, then run `opencode auth login`',
-        ('openai/gpt-6.2-sol', 'anthropic/claude-sonnet-5-5', 'github-copilot/gpt-5.5'), False),
+        ('openai/gpt-6.2-sol', 'anthropic/claude-sonnet-5-6', 'anthropic/claude-opus-5-6', 'github-copilot/gpt-5.5'), False),
     # Google's Antigravity CLI. A native binary (no npm package); `agy models`
     # lists the slugs a signed-in account can use.
     'antigravity-cli': Harness(

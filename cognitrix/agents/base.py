@@ -254,7 +254,7 @@ def _approval_owner(interface: str) -> str | None:
 def _coords_normalized_for(llm: Any) -> bool:
     """Whether desktop tools read the model's x/y as Gemini's 0-1000 grid
     (tools/misc.py coords_normalized): any provider serving Gemini directly."""
-    return is_gemini_provider(getattr(llm, 'provider', ''))
+    return is_gemini_provider(getattr(llm, 'provider', ''), getattr(llm, 'model', None))
 
 
 _DESKTOP_TOOL_NAMES = frozenset({

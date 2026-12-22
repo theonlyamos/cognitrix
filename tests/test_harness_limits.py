@@ -133,10 +133,14 @@ def test_clock_reset_is_the_next_one():
 
 
 def test_api_model_for_each_cli():
+    assert hl.api_model_for('claude-code', 'opus') == ('anthropic', 'claude-opus-5-6')
+    assert hl.api_model_for('claude-code', 'sonnet') == ('anthropic', 'claude-sonnet-5-6')
+    assert hl.api_model_for('claude-code', 'haiku') == ('anthropic', 'claude-haiku-5-5')
     assert hl.api_model_for('claude-code', 'fable') == ('anthropic', 'claude-fable-5-2')
+    assert hl.api_model_for('copilot-cli', 'claude-sonnet-5.6') == ('anthropic', 'claude-sonnet-5.6')
     assert hl.api_model_for('codex', 'gpt-6.2-sol') == ('openai', 'gpt-6.2-sol')
     assert hl.api_model_for('antigravity-cli', 'gemini-4-carbon-high') == ('google', 'gemini-4-carbon')
-    assert hl.api_model_for('opencode', 'anthropic/claude-sonnet-5-5') == ('anthropic', 'claude-sonnet-5-5')
+    assert hl.api_model_for('opencode', 'anthropic/claude-sonnet-5-6') == ('anthropic', 'claude-sonnet-5-6')
     assert hl.api_model_for('opencode', 'github-copilot/gpt-5.5') == ('', '')
 
 

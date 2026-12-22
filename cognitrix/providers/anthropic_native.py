@@ -30,10 +30,11 @@ ANTHROPIC_HOST = 'api.anthropic.com'
 HELICONE_ANTHROPIC_BASE = 'https://anthropic.helicone.ai'
 
 _CLAUDE_VERSION = re.compile(r'^claude-(?:opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d{1,2}))?(?!\d)')
-_EFFORTS = {'minimal': 'low', 'low': 'low', 'medium': 'medium', 'high': 'high', 'xhigh': 'xhigh'}
+_EFFORTS = {'minimal': 'low', 'low': 'low', 'medium': 'medium', 'high': 'high', 'xhigh': 'xhigh', 'max': 'max'}
 _STOP_REASONS = {
     'end_turn': 'stop', 'stop_sequence': 'stop', 'tool_use': 'tool_calls',
-    'max_tokens': 'length', 'refusal': 'content_filter', 'pause_turn': 'stop',
+    'max_tokens': 'length', 'model_context_window_exceeded': 'length',
+    'refusal': 'content_filter', 'pause_turn': 'stop', 'schema_enforcement_failed': 'stop',
 }
 _CACHE = {'type': 'ephemeral'}
 EPHEMERAL_TTL_SECONDS = 300.0
@@ -302,7 +303,7 @@ def build_params(
         # 'summarized' so the chat window can show reasoning as it streams.
         params['thinking'] = {'type': 'adaptive', 'display': 'summarized'}
         mapped = _EFFORTS.get(effort)
-        if mapped == 'xhigh' and version < (4, 7):
+        if mapped in ('xhigh', 'max') and version < (4, 7):
             mapped = 'high'
         if mapped:
             params['output_config'] = {'effort': mapped}
@@ -434,7 +435,9 @@ async def respond(client: Any, params: dict[str, Any], fallback: Fallback | None
             response.add_whole_reasoning(reasoning)
         response.add_chunk(text)
         if calls:
-            response.tool_calls = _finish_tool_calls(calls, message.stop_reason == 'max_tokens')
+            response.tool_calls = _finish_tool_calls(
+                calls, message.stop_reason in ('max_tokens', 'model_context_window_exceeded'),
+            )
         response.usage = _usage(message.usage, None)
         record_usage(response.usage)
         return response
@@ -533,7 +536,9 @@ async def stream(
             response.add_chunk(notice)
             closing += notice
         if calls:
-            response.tool_calls = _finish_tool_calls(calls, stop_reason == 'max_tokens')
+            response.tool_calls = _finish_tool_calls(
+                calls, stop_reason in ('max_tokens', 'model_context_window_exceeded'),
+            )
         response.finish_reason = _STOP_REASONS.get(stop_reason or '', stop_reason)
         if start_usage is not None:
             response.usage = _usage(start_usage, output_tokens)

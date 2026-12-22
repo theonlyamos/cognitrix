@@ -146,8 +146,8 @@ describe('ChatModelPicker', () => {
   it('shows for agents on a coding agent CLI and picks another of its models', async () => {
     const user = userEvent.setup();
     const onChange = vi.fn();
-    render(<ChatModelPicker agentLlm={{ provider: 'claude-code', model: 'claude-sonnet-5-5' }} value={null} onChange={onChange} />);
-    await user.click(screen.getByRole('button', { name: 'Model: claude-sonnet-5-5 (agent default). Change' }));
+    render(<ChatModelPicker agentLlm={{ provider: 'claude-code', model: 'claude-sonnet-5-6' }} value={null} onChange={onChange} />);
+    await user.click(screen.getByRole('button', { name: 'Model: claude-sonnet-5-6 (agent default). Change' }));
     expect(await screen.findByRole('tab', { name: 'Claude Code' })).toHaveAttribute('aria-selected', 'true');
     // The rail: the CLIs first, then the API keys, each with its logo.
     const tabs = screen.getAllByRole('tab').map((t) => t.getAttribute('aria-label'));
@@ -161,8 +161,8 @@ describe('ChatModelPicker', () => {
     expect(screen.getByRole('tab', { name: tabs[1]! })).toHaveFocus();
     await user.keyboard('{ArrowUp}');
     expect(screen.getByRole('tab', { name: 'Claude Code' })).toHaveAttribute('aria-selected', 'true');
-    await user.click(screen.getByRole('option', { name: 'Claude Opus 5.5' }));
-    expect(onChange).toHaveBeenCalledWith({ provider: 'claude-code', model: 'claude-opus-5-5' });
+    await user.click(screen.getByRole('option', { name: 'Claude Opus 5.6' }));
+    expect(onChange).toHaveBeenCalledWith({ provider: 'claude-code', model: 'claude-opus-5-6' });
   });
 
   it("names the CLI when the agent uses the CLI's own default model", () => {

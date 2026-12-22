@@ -115,7 +115,7 @@ def _registry() -> list[Setting]:
                 kind=ON_OFF, default='1'))
     add(Setting('COGNITRIX_BACKUP_MODEL', 'models', g, 'Backup model',
                 'Written as provider:model. Leave empty to use the first other provider with a key. '
-                'An agent can name its own on its page.', placeholder='anthropic:claude-sonnet-5-5'))
+                'An agent can name its own on its page.', placeholder='anthropic:claude-sonnet-5-6'))
     add(Setting('COGNITRIX_SIDE_MODELS', 'models', g, 'Use a small model for side work',
                 "Chat titles, memory tidy-ups, routine check-ins and reading pasted text run on the provider's "
                 'small model. The Usage page shows what this saved.', kind=ON_OFF, default='1'))

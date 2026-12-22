@@ -125,18 +125,18 @@ async def test_the_tool_switches_tells_the_chat_box_and_goes_back():
     try:
         listed = await _call(parent=agent)
         assert 'Now on: openai/gpt-6.2-sol (your own model)' in listed.text
-        assert 'anthropic/claude-opus-5-5' in listed.text and 'claude-code/<model>' in listed.text
+        assert 'anthropic/claude-opus-5-6' in listed.text and 'claude-code/<model>' in listed.text
 
-        out = await _call(model='anthropic/claude-opus-5-5', reason='hard proof', parent=agent)
+        out = await _call(model='anthropic/claude-opus-5-6', reason='hard proof', parent=agent)
         assert out.status == 'success' and 'from your next step' in out.text
-        assert session.chat_model['model'] == 'claude-opus-5-5'
+        assert session.chat_model['model'] == 'claude-opus-5-6'
         assert events[-1] == {'type': 'chat_model', 'session_id': 's1',
-                              'chat_model': {'provider': 'anthropic', 'model': 'claude-opus-5-5'}}
+                              'chat_model': {'provider': 'anthropic', 'model': 'claude-opus-5-6'}}
         # The next model call in this turn goes to it.
         chat_model.follow(session, agent, mid_turn=True)
-        assert _now(agent) == ('anthropic', 'claude-opus-5-5')
+        assert _now(agent) == ('anthropic', 'claude-opus-5-6')
 
-        again = await _call(model='anthropic/claude-opus-5-5', parent=agent)
+        again = await _call(model='anthropic/claude-opus-5-6', parent=agent)
         assert 'Already on' in again.text
 
         back = await _call(model='default', parent=agent)
@@ -220,10 +220,10 @@ async def test_a_turn_moves_to_the_new_model_at_its_next_step_and_keeps_it(monke
 
 def test_size_words_never_go_the_wrong_way(monkeypatch):
     rows = [catalog.Choice('anthropic', 'claude-haiku-5-5', 'small', price_in=1, price_out=5),
-            catalog.Choice('anthropic', 'claude-opus-5-5', 'large', price_in=5, price_out=25)]
+            catalog.Choice('anthropic', 'claude-opus-5-6', 'large', price_in=5, price_out=25)]
     monkeypatch.setattr(catalog, 'menu', lambda *a, **k: list(rows))
     agent = _agent('ollama', 'llama-local')  # no catalog rows of its own
-    small, large = ('anthropic', 'claude-haiku-5-5'), ('anthropic', 'claude-opus-5-5')
+    small, large = ('anthropic', 'claude-haiku-5-5'), ('anthropic', 'claude-opus-5-6')
     assert 'already the cheapest' in chat_model.resolve('cheaper', agent, small)
     assert 'already the strongest' in chat_model.resolve('stronger', agent, large)
     assert chat_model.resolve('stronger', agent, small) == large

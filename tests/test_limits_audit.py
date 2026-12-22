@@ -41,8 +41,9 @@ def test_reply_length_grows_only_on_models_that_allow_it():
     def llm(model, max_tokens=DEFAULT_MAX_TOKENS):
         return SimpleNamespace(model=model, max_tokens=max_tokens)
 
-    for model in ('claude-opus-5-5', 'anthropic/claude-sonnet-4.5', 'gpt-5.2', 'openai/gpt-6.2-sol',
-                  'o3-mini', 'gemini-2.5-pro', 'google/gemini-4-neon'):
+    for model in ('claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-5-5', 'anthropic/claude-sonnet-4.5', 'gpt-5.2',
+                  'openai/gpt-6.2-sol', 'o3-mini', 'gemini-2.5-pro', 'google/gemini-4-neon', 'gemini-helium',
+                  'google/gemini-helium'):
         assert output_token_limit(llm(model)) == LARGE_MAX_TOKENS, model
     for model in ('gpt-4o', 'claude-3-5-haiku-latest', 'llama-3.3-70b', 'gemini-2.0-flash', ''):
         assert output_token_limit(llm(model)) == DEFAULT_MAX_TOKENS, model

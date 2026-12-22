@@ -1504,3 +1504,15 @@ def test_codex_defaults_to_gpt_6_3_astra_and_catalog_excludes_it(monkeypatch):
     # OpenAI and ChatGPT API defaults remain unchanged.
     assert settings.get_default_model('openai') == 'gpt-6.2-sol'
     assert settings.get_default_model('chatgpt') == 'gpt-6.2-sol'
+
+
+def test_claude_5_6_and_copilot_dotted_harness_models():
+    assert h.HARNESSES['claude-code'].models == (
+        'claude-opus-5-6', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-fable-5-2',
+    )
+    assert h.HARNESSES['copilot-cli'].models == (
+        'auto', 'claude-sonnet-5.6', 'claude-opus-5.6', 'gpt-6.2-sol',
+    )
+    assert h.HARNESSES['opencode'].models == (
+        'openai/gpt-6.2-sol', 'anthropic/claude-sonnet-5-6', 'anthropic/claude-opus-5-6', 'github-copilot/gpt-5.5',
+    )

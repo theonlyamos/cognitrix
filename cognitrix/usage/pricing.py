@@ -133,6 +133,62 @@ def _bedrock_name(model: str) -> str:
     return f'{vendor}/{rest}' if rest else ''
 
 
+def _name_variants(name: str) -> list[str]:
+    """``name`` plus dashed->dotted version and undated snapshot forms."""
+    names = [name]
+    # Anthropic writes versions with dashes (claude-opus-5-6), the list with a dot.
+    dotted = re.sub(r'-(\d)-(\d)(?=$|-)', r'-\1.\2', name)
+    if dotted != name:
+        names.append(dotted)
+    # Dated snapshots (…-20260101, …-2026-01-01) cost what the undated name costs.
+    for item in list(names):
+        undated = re.sub(r'-(\d{8}|\d{4}-\d{2}-\d{2})$', '', item)
+        if undated != item:
+            for candidate in (undated, re.sub(r'-(\d)-(\d)(?=$|-)', r'-\1.\2', undated)):
+                if candidate not in names:
+                    names.append(candidate)
+    return names
+
+
+def _vertex_extra_candidates(model: str) -> list[str]:
+    """OpenRouter-style pricing slugs for Vertex AI partner and MaaS models."""
+    base = model.split(':')[0]
+    vendor, sep, rest = base.partition('/')
+    if sep:
+        if not rest:
+            return []
+        if vendor == 'xai':
+            return [f'x-ai/{rest}']
+        if rest.endswith('-maas'):
+            stripped = rest[:-len('-maas')]
+            mapped = {
+                'deepseek-ai': 'deepseek',
+                'openai': 'openai',
+                'zai-org': 'z-ai',
+                'google': 'google',
+            }.get(vendor)
+            if mapped and stripped:
+                return [f'{mapped}/{stripped}']
+        return []
+    # Unprefixed Vertex partner/MaaS names (e.g. deepseek-v4.1-flash-maas,
+    # glm-5.2-maas, gpt-oss-120b-maas, gemma-4-26b-a4b-it-maas).
+    if base.startswith('grok-'):
+        return [f'x-ai/{base}']
+    if base.endswith('-maas'):
+        stripped = base[:-len('-maas')]
+        if not stripped:
+            return []
+        if stripped.startswith('deepseek'):
+            return [f'deepseek/{stripped}']
+        if stripped.startswith('glm'):
+            return [f'z-ai/{stripped}']
+        if stripped.startswith(('gpt-', 'o1', 'o3', 'o4')):
+            return [f'openai/{stripped}']
+        if stripped.startswith(('gemma', 'gemini')):
+            return [f'google/{stripped}']
+    return []
+
+
 def _candidates(provider: str, model: str) -> list[str]:
     provider, model = (provider or '').lower(), (model or '').lower()
     if not model:
@@ -141,22 +197,30 @@ def _candidates(provider: str, model: str) -> list[str]:
         name = _bedrock_name(model)
         return [name] if name else []
     if provider == 'openrouter' or '/' in model:
-        return [model, model.split(':')[0]]
+        base = model.split(':')[0]
+        out = [model]
+        if base not in out:
+            out.append(base)
+        if '/' in base:
+            vendor, _, rest = base.partition('/')
+            for variant in _name_variants(rest):
+                slug = f'{vendor}/{variant}'
+                if slug not in out:
+                    out.append(slug)
+        if provider == 'vertex':
+            for extra in _vertex_extra_candidates(model):
+                if extra not in out:
+                    out.append(extra)
+        return out
     prefix = _PREFIX.get(provider)
     if not prefix:
         return []
-    names = [model]
-    # Anthropic writes versions with dashes (claude-opus-5-5), the list with a dot.
-    dotted = re.sub(r'-(\d)-(\d)(?=$|-)', r'-\1.\2', model)
-    if dotted != model:
-        names.append(dotted)
-    # Dated snapshots (…-20260101, …-2026-01-01) cost what the undated name costs.
-    for name in list(names):
-        undated = re.sub(r'-(\d{8}|\d{4}-\d{2}-\d{2})$', '', name)
-        if undated != name:
-            names.append(undated)
-            names.append(re.sub(r'-(\d)-(\d)(?=$|-)', r'-\1.\2', undated))
-    return [f'{prefix}/{name}' for name in names]
+    out = [f'{prefix}/{name}' for name in _name_variants(model)]
+    if provider == 'vertex':
+        for extra in _vertex_extra_candidates(model):
+            if extra not in out:
+                out.append(extra)
+    return out
 
 
 # Plans and coding agent CLIs: which API's list price their models carry.

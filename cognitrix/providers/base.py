@@ -57,7 +57,7 @@ DEFAULT_MAX_TOKENS = 8192
 # a large file write: the call was cut off and tried again.
 LARGE_MAX_TOKENS = 32_000
 _LARGE_OUTPUT_MODEL = re.compile(
-    r'(^|/)(claude-[a-z]+-[4-9]|gpt-[5-9]|o[3-9](-|$)|gemini-(2\.5|[3-9]))', re.I)
+    r'(^|/)(claude-[a-z]+-[4-9]|gpt-[5-9]|o[3-9](-|$)|gemini-(2\.5|[3-9]|helium\b))', re.I)
 
 
 def output_token_limit(llm: Any) -> int:
@@ -534,18 +534,33 @@ def _claude_name(model: str) -> str:
     return _CLAUDE_DOTTED.sub(r'\1-\2', (model or '').strip().lower().rsplit('/', 1)[-1])
 
 
+# Vertex AI MaaS / partner models whose context window differs from Vertex's 1M Gemini default.
+_VERTEX_MODEL_CONTEXT: dict[str, int] = {
+    'openai/gpt-oss-120b-maas': 131_072,
+    'google/gemma-4-26b-a4b-it-maas': 262_144,
+    'xai/grok-4.7': 524_288,
+    'xai/grok-4.6': 524_288,
+}
+
+
 def _model_context_window(provider: str, model: str) -> int:
     """Context window for models known to differ from their provider's default.
 
     0 when the model is not recognised, so the provider default applies.
     Claude Opus/Sonnet 4.6 and later, and every 5.x model, read 1M tokens;
     older ones (Haiku 4.5, Sonnet 4.5, claude-3) stay at 200k. Amazon Ergo
-    reads 1M wherever it is served; NVIDIA Nemotron per _NEMOTRON_CONTEXT.
+    reads 1M wherever it is served; NVIDIA Nemotron per _NEMOTRON_CONTEXT;
+    Vertex MaaS/partner models per _VERTEX_MODEL_CONTEXT.
     """
     if is_ergo_model(model):
         return 1_000_000
     if _nemotron_name(model) in _NEMOTRON_CONTEXT:
         return _NEMOTRON_CONTEXT[_nemotron_name(model)]
+    if (provider or '').strip().lower() == 'vertex':
+        key = (model or '').strip().lower()
+        if key and '/' not in key:
+            key = f'google/{key}'
+        return _VERTEX_MODEL_CONTEXT.get(key, 0)
     if provider != 'anthropic':
         return 0
     name = _claude_name(model)
@@ -587,6 +602,8 @@ def _apply_provider_param_rules(llm: 'LLM', params: dict[str, Any]) -> dict[str,
     models reject `temperature` too, and Anthropic rejects `json_object`.
     Amazon Ergo can't stop reasoning, so 'none'/'minimal' become its lightest
     level, 'low'. Bedrock's endpoint takes `max_completion_tokens`.
+    'max' effort is native to Anthropic's Messages API; OpenAI clamps it to
+    'xhigh', Vertex applies its own rules, and other providers clamp to 'high'.
     """
     if is_ergo_model(llm.model) and params.get('reasoning_effort') in ('none', 'minimal'):
         params['reasoning_effort'] = 'low'
@@ -597,10 +614,16 @@ def _apply_provider_param_rules(llm: 'LLM', params: dict[str, Any]) -> dict[str,
     if llm.provider == 'bedrock':
         if 'max_tokens' in params:
             params['max_completion_tokens'] = params.pop('max_tokens')
+        if params.get('reasoning_effort') == 'max':
+            params['reasoning_effort'] = 'high'
         return params
     if llm.provider == 'anthropic':
         if _anthropic_rejects_temperature(llm.model):
             params.pop('temperature', None)
+        if params.get('reasoning_effort') == 'max':
+            # Native Messages API handles 'max' directly (anthropic_native.build_params);
+            # the OpenAI-compatible fallback endpoint caps at 'high'.
+            params['reasoning_effort'] = 'high'
         # Anthropic's OpenAI-compatible endpoint only accepts strict
         # `json_schema` formats and rejects `json_object` with a 400. Callers
         # that ask for json_object already parse JSON out of the text, so
@@ -609,12 +632,16 @@ def _apply_provider_param_rules(llm: 'LLM', params: dict[str, Any]) -> dict[str,
         if isinstance(fmt, dict) and fmt.get('type') == 'json_object':
             params.pop('response_format')
         return params
-    if llm.provider != 'openai':
+    if llm.provider == 'openai':
+        if 'max_tokens' in params:
+            params['max_completion_tokens'] = params.pop('max_tokens')
+        if _is_openai_reasoning_model(llm.model):
+            params.pop('temperature', None)
+        if params.get('reasoning_effort') == 'max':
+            params['reasoning_effort'] = 'xhigh'
         return params
-    if 'max_tokens' in params:
-        params['max_completion_tokens'] = params.pop('max_tokens')
-    if _is_openai_reasoning_model(llm.model):
-        params.pop('temperature', None)
+    if params.get('reasoning_effort') == 'max':
+        params['reasoning_effort'] = 'high'
     return params
 
 
@@ -722,7 +749,7 @@ def _wants_responses_api(llm: Any) -> bool:
     return bool(match and int(match.group(1)) >= 6) or model in _NO_REASONING_WITH_TOOLS
 
 
-REASONING_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh')
+REASONING_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 
 # A per-turn override from the chat window; wins over the agent's setting.
 turn_reasoning_effort: contextvars.ContextVar[str | None] = contextvars.ContextVar(
@@ -759,12 +786,24 @@ CHAT_MODEL_PROVIDERS = (
 GEMINI_PROVIDERS = frozenset({'google', 'gemini', 'vertex'})
 
 
-def is_gemini_provider(provider: str | None) -> bool:
+def is_gemini_provider(provider: str | None, model: str | None = None) -> bool:
     """True when ``provider`` serves Gemini directly: Google AI Studio
     ('google', or its old name 'gemini') or Google Vertex AI ('vertex').
+    When ``model`` is provided for Vertex, returns True only for Gemini
+    models (not partner/MaaS models such as xai/grok-* or google/gemma-*).
     Gemini-only behaviour (thought signatures, 0-1000 screen coordinates,
     retired-model mapping) keys off this, not off a list at each call site."""
-    return str(provider or '').strip().lower() in GEMINI_PROVIDERS
+    prov = str(provider or '').strip().lower()
+    if prov not in GEMINI_PROVIDERS:
+        return False
+    if prov == 'vertex' and model is not None:
+        name = str(model).strip().lower()
+        if not name:
+            return True
+        if '/' in name:
+            return name.startswith('google/gemini')
+        return name.startswith('gemini')
+    return True
 
 
 def _current_model(provider: str, model: str) -> str:
@@ -772,7 +811,9 @@ def _current_model(provider: str, model: str) -> str:
     (providers/google_models.py). Saved agents keep working past a shutdown."""
     from cognitrix.providers import google_models
 
-    if is_gemini_provider(provider) or str(model or '').startswith('google/'):
+    if is_gemini_provider(provider, model) or (
+        str(provider or '').strip().lower() != 'vertex' and str(model or '').startswith('google/')
+    ):
         return google_models.current(model)
     return model
 
@@ -1082,7 +1123,7 @@ class LLM(Model):
     harness_mode: str = ''
     """For a coding agent CLI provider (harness.py): read_only, edit (default) or full."""
     reasoning_effort: str = ''
-    """How hard the model thinks: none, minimal, low, medium, high or xhigh.
+    """How hard the model thinks: none, minimal, low, medium, high, xhigh or max.
     Empty = the provider's default. Sent as the OpenAI `reasoning_effort` param."""
     fast_mode: bool = False
     """For a coding agent CLI that has a fast mode (harness.FAST_HARNESSES): turn it on.
@@ -1436,7 +1477,7 @@ class LLMManager:
                             # Vertex); other providers can reject unknown fields
                             # in tool_calls.
                             **({'extra_content': tc['extra_content']}
-                               if tc.get('extra_content') and is_gemini_provider(llm.provider) else {}),
+                               if tc.get('extra_content') and is_gemini_provider(llm.provider, llm.model) else {}),
                         }
                         for i, tc in enumerate(tool_calls)
                     ],

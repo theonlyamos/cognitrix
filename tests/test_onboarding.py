@@ -536,7 +536,7 @@ async def test_a_used_up_model_blocks_only_that_model(db, desktop, monkeypatch):
     out = await onboarding.onboarding_engines(refresh=0, ctx=_ctx(await _user()))
     claude = next(e for e in out['engines'] if e['id'] == 'claude-code')
     assert claude['blocked'] is None
-    assert list(claude['blocked_models']) == ['claude-opus-5-5']
-    assert 'used up' in claude['blocked_models']['claude-opus-5-5']
+    assert list(claude['blocked_models']) == ['claude-opus-5-6']
+    assert 'used up' in claude['blocked_models']['claude-opus-5-6']
     # Its other models still run, and the default moves to one of them.
-    assert claude['default_model'] == 'claude-sonnet-5-5' and claude['left'] == 60
+    assert claude['default_model'] == 'claude-sonnet-5-6' and claude['left'] == 60
