@@ -6,6 +6,7 @@
 //! desktop shell and turns on the title bar, tray and notification features.
 
 mod engine;
+mod foreground;
 mod installed;
 mod notify;
 mod overlay;
@@ -42,6 +43,10 @@ pub(crate) const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,ms
 
 fn quick_ask_shortcut() -> Shortcut {
     Shortcut::new(Some(Modifiers::ALT), Code::Space)
+}
+
+fn quick_ask_computer_shortcut() -> Shortcut {
+    Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::Space)
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -435,29 +440,112 @@ fn take_pending_link() -> Option<String> {
     PENDING_LINK.lock().ok().and_then(|mut pending| pending.take())
 }
 
+const QUICK_ASK_MODE_DEFAULT: &str = "default";
+const QUICK_ASK_MODE_COMPUTER: &str = "computer";
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+struct QuickAskOpenPayload {
+    mode: &'static str,
+    target: Option<foreground::ForegroundWindow>,
+}
+
+#[derive(Default)]
+struct QuickAskState {
+    computer_mode: bool,
+    target: Option<foreground::ForegroundWindow>,
+}
+
+static QUICK_ASK_STATE: std::sync::Mutex<QuickAskState> = std::sync::Mutex::new(QuickAskState {
+    computer_mode: false,
+    target: None,
+});
+
+#[derive(Debug, PartialEq, Eq)]
+enum QuickAskAction {
+    Hide,
+    Open(QuickAskOpenPayload),
+}
+
+fn next_quick_ask_action(
+    visible: bool,
+    computer_mode: bool,
+    state: &mut QuickAskState,
+    capture: impl FnOnce() -> Option<foreground::ForegroundWindow>,
+) -> QuickAskAction {
+    if visible {
+        if computer_mode && !state.computer_mode {
+            state.computer_mode = true;
+            return QuickAskAction::Open(QuickAskOpenPayload {
+                mode: QUICK_ASK_MODE_COMPUTER,
+                target: state.target.clone(),
+            });
+        }
+        state.computer_mode = false;
+        state.target = None;
+        return QuickAskAction::Hide;
+    }
+    let target = capture();
+    state.computer_mode = computer_mode;
+    state.target = target.clone();
+    QuickAskAction::Open(QuickAskOpenPayload {
+        mode: if computer_mode {
+            QUICK_ASK_MODE_COMPUTER
+        } else {
+            QUICK_ASK_MODE_DEFAULT
+        },
+        target,
+    })
+}
+
+fn clear_quick_ask_state() {
+    let mut state = QUICK_ASK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.computer_mode = false;
+    state.target = None;
+}
+
 pub(crate) fn toggle_quick_ask(app: &AppHandle) {
+    toggle_quick_ask_mode(app, false);
+}
+
+pub(crate) fn toggle_quick_ask_mode(app: &AppHandle, computer_mode: bool) {
     let Some(quick) = app.get_webview_window(QUICK) else {
         // Engine not ready yet: open the main window, which shows progress.
         show_main(app, None);
         return;
     };
-    if quick.is_visible().unwrap_or(false) {
-        let _ = quick.hide();
-        let _ = quick.emit("quick-ask-hide", ());
+    let visible = quick.is_visible().unwrap_or(false);
+    // CRITICAL: capture the foreground window BEFORE quick.show()/set_focus() steals OS focus.
+    let captured = if !visible {
+        foreground::capture_foreground_window()
     } else {
-        // It may have been sent to the sign-in page (or on to /home after
-        // signing in there); always open on quick ask.
-        if let Ok(mut url) = quick.url() {
-            if url.path() != "/quick" {
-                url.set_path("/quick");
-                url.set_query(None);
-                let _ = quick.navigate(url);
-            }
+        None
+    };
+    let action = {
+        let mut state = QUICK_ASK_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        next_quick_ask_action(visible, computer_mode, &mut state, || captured)
+    };
+    match action {
+        QuickAskAction::Hide => {
+            let _ = quick.hide();
+            let _ = quick.emit("quick-ask-hide", ());
         }
-        dock_quick(&quick, None, None);
-        let _ = quick.show();
-        let _ = quick.set_focus();
-        let _ = quick.emit("quick-ask-open", ());
+        QuickAskAction::Open(payload) => {
+            if !visible {
+                // It may have been sent to the sign-in page (or on to /home after
+                // signing in there); always open on quick ask.
+                if let Ok(mut url) = quick.url() {
+                    if url.path() != "/quick" {
+                        url.set_path("/quick");
+                        url.set_query(None);
+                        let _ = quick.navigate(url);
+                    }
+                }
+                dock_quick(&quick, None, None);
+                let _ = quick.show();
+            }
+            let _ = quick.set_focus();
+            let _ = quick.emit("quick-ask-open", payload);
+        }
     }
 }
 
@@ -563,6 +651,7 @@ struct DesktopSettingsView {
     working_folder: String,
     data_folder: String,
     quick_ask_shortcut: String,
+    quick_ask_computer_shortcut: String,
     version: String,
     agent_cursor: bool,
 }
@@ -576,6 +665,7 @@ fn settings_view(app: &AppHandle) -> DesktopSettingsView {
         working_folder: settings::working_folder(app, &prefs).display().to_string(),
         data_folder: settings::data_folder(app).display().to_string(),
         quick_ask_shortcut: "Alt+Space".into(),
+        quick_ask_computer_shortcut: "Alt+Shift+Space".into(),
         version: app.package_info().version.to_string(),
         agent_cursor: prefs.agent_cursor,
     }
@@ -746,9 +836,23 @@ async fn overlay_cancel_countdown(app: AppHandle, countdown_id: Option<String>) 
 
 #[tauri::command]
 fn hide_quick_ask(app: AppHandle) {
+    clear_quick_ask_state();
     if let Some(quick) = app.get_webview_window(QUICK) {
         let _ = quick.hide();
         let _ = quick.emit("quick-ask-hide", ());
+    }
+}
+
+#[tauri::command]
+fn hide_quick_ask_and_focus(app: AppHandle, window_id: Option<i64>) -> bool {
+    clear_quick_ask_state();
+    if let Some(quick) = app.get_webview_window(QUICK) {
+        let _ = quick.hide();
+        let _ = quick.emit("quick-ask-hide", ());
+    }
+    match window_id {
+        Some(wid) if wid > 0 => foreground::restore_focus(wid),
+        _ => false,
     }
 }
 
@@ -784,8 +888,13 @@ pub fn run() {
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
-                    if event.state() == ShortcutState::Pressed && *shortcut == quick_ask_shortcut() {
-                        toggle_quick_ask(app);
+                    if event.state() != ShortcutState::Pressed {
+                        return;
+                    }
+                    if *shortcut == quick_ask_shortcut() {
+                        toggle_quick_ask_mode(app, false);
+                    } else if *shortcut == quick_ask_computer_shortcut() {
+                        toggle_quick_ask_mode(app, true);
                     }
                 })
                 .build(),
@@ -819,6 +928,11 @@ pub fn run() {
             if let Err(e) = handle.global_shortcut().register(quick_ask_shortcut()) {
                 log::warn!("Alt+Space is taken by another app, quick ask has no hotkey: {e}");
             }
+            if let Err(e) = handle.global_shortcut().register(quick_ask_computer_shortcut()) {
+                log::warn!(
+                    "Alt+Shift+Space is taken by another app, quick ask computer mode has no hotkey: {e}"
+                );
+            }
             watch_links(&handle);
             engine::start(&handle);
             overlay::watch(&handle);
@@ -841,6 +955,7 @@ pub fn run() {
                 threads::on_window_geometry_change(window.app_handle(), window.label());
             }
             WindowEvent::Focused(false) if window.label() == QUICK => {
+                clear_quick_ask_state();
                 let _ = window.hide();
                 // The page closes the microphone on this.
                 let _ = window.emit("quick-ask-hide", ());
@@ -868,6 +983,7 @@ pub fn run() {
             installed::set_app_tray,
             installed::app_notify,
             hide_quick_ask,
+            hide_quick_ask_and_focus,
             fit_quick_ask,
             overlay_stop,
             overlay_cancel_countdown,
@@ -927,5 +1043,106 @@ mod tests {
 
         assert!(parse_frontend_dev_url_warn_once("https://evil.example", &warned).is_none());
         assert!(warned.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn quick_ask_shortcuts_are_distinct_and_match_spec() {
+        let default_sc = quick_ask_shortcut();
+        let computer_sc = quick_ask_computer_shortcut();
+        assert_eq!(default_sc, Shortcut::new(Some(Modifiers::ALT), Code::Space));
+        assert_eq!(
+            computer_sc,
+            Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::Space)
+        );
+        assert_ne!(default_sc, computer_sc);
+    }
+
+    #[test]
+    fn serializes_quick_ask_open_payload() {
+        let default_payload = QuickAskOpenPayload {
+            mode: QUICK_ASK_MODE_DEFAULT,
+            target: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&default_payload).expect("default payload json"),
+            serde_json::json!({
+                "mode": "default",
+                "target": null,
+            })
+        );
+
+        let computer_payload = QuickAskOpenPayload {
+            mode: QUICK_ASK_MODE_COMPUTER,
+            target: Some(foreground::ForegroundWindow {
+                window_id: 98765,
+                app: "chrome.exe".into(),
+                title: "GitHub — Pull Request #366".into(),
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(&computer_payload).expect("computer payload json"),
+            serde_json::json!({
+                "mode": "computer",
+                "target": {
+                    "window_id": 98765,
+                    "app": "chrome.exe",
+                    "title": "GitHub — Pull Request #366",
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn toggle_quick_ask_switches_to_computer_mode_keeping_target() {
+        let mut state = QuickAskState::default();
+        let win = foreground::ForegroundWindow {
+            window_id: 42,
+            app: "Chrome".into(),
+            title: "Docs".into(),
+        };
+
+        // Hidden + Alt+Space -> capture foreground and open default mode.
+        let open_default = next_quick_ask_action(false, false, &mut state, || Some(win.clone()));
+        assert_eq!(
+            open_default,
+            QuickAskAction::Open(QuickAskOpenPayload {
+                mode: QUICK_ASK_MODE_DEFAULT,
+                target: Some(win.clone()),
+            })
+        );
+
+        // Visible in default mode + Alt+Shift+Space -> switch to computer mode, keeping captured target.
+        let switch_computer = next_quick_ask_action(true, true, &mut state, || {
+            panic!("must not re-capture while quick ask is visible")
+        });
+        assert_eq!(
+            switch_computer,
+            QuickAskAction::Open(QuickAskOpenPayload {
+                mode: QUICK_ASK_MODE_COMPUTER,
+                target: Some(win.clone()),
+            })
+        );
+
+        // Visible in computer mode + Alt+Shift+Space -> hide and reset state.
+        let hide_from_computer = next_quick_ask_action(true, true, &mut state, || None);
+        assert_eq!(hide_from_computer, QuickAskAction::Hide);
+        assert!(!state.computer_mode);
+        assert!(state.target.is_none());
+
+        // Hidden + Alt+Shift+Space -> capture foreground and open computer mode directly.
+        let open_computer = next_quick_ask_action(false, true, &mut state, || Some(win.clone()));
+        assert_eq!(
+            open_computer,
+            QuickAskAction::Open(QuickAskOpenPayload {
+                mode: QUICK_ASK_MODE_COMPUTER,
+                target: Some(win),
+            })
+        );
+
+        // Visible in computer mode + Alt+Space -> hide and reset state.
+        let hide_with_default = next_quick_ask_action(true, false, &mut state, || None);
+        assert_eq!(hide_with_default, QuickAskAction::Hide);
+        assert!(!state.computer_mode);
+        assert!(state.target.is_none());
     }
 }

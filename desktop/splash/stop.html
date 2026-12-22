@@ -6,7 +6,7 @@
 <style>
   /* The agent cursor's Stop & safety-countdown pill (src-tauri/src/overlay.rs).
      Clicking it doesn't take focus from the app you're in. The app calls
-     window.agentActive(a) and window.agentCountdown(c). */
+     window.agentActive(a), window.agentStatus(s) and window.agentCountdown(c). */
   :root { color-scheme: dark; }
   html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
   body { font-family: 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif; display: flex; }
@@ -45,6 +45,7 @@
   let agentId = null;
   let lastAgentText = 'An agent is using the computer';
   let lastDotColour = '#c6f24e';
+  let activeStatus = null;
   let activeCountdownId = null;
   let countdownTimer = null;
   let cancelErrorUntil = 0;
@@ -62,6 +63,34 @@
     return `hsl(${h} 85% 62%)`;
   }
 
+  function formatStatusText(s) {
+    const parts = [];
+    const agentName = typeof s.agent === 'string' ? s.agent.trim() : '';
+    if (agentName) parts.push(agentName);
+    const step = s.step === null || s.step === undefined ? NaN : Number(s.step);
+    const maxSteps = s.max_steps === null || s.max_steps === undefined ? NaN : Number(s.max_steps);
+    if (Number.isFinite(step) && step > 0) {
+      if (Number.isFinite(maxSteps) && maxSteps >= step) {
+        parts.push(`Step ${Math.trunc(step)}/${Math.trunc(maxSteps)}`);
+      } else {
+        parts.push(`Step ${Math.trunc(step)}`);
+      }
+    }
+    const label = typeof s.label === 'string' ? s.label.trim() : '';
+    if (label) parts.push(label);
+    return parts.join(' · ') || lastAgentText;
+  }
+
+  function renderIdleUi() {
+    if (activeStatus) {
+      dot.style.background = activeStatus.colour;
+      text.textContent = activeStatus.text;
+    } else {
+      dot.style.background = lastDotColour;
+      text.textContent = lastAgentText;
+    }
+  }
+
   function clearCountdownUi() {
     if (countdownTimer !== null) {
       clearInterval(countdownTimer);
@@ -75,19 +104,46 @@
     cancelBtn.textContent = 'Cancel';
     progressTrack.hidden = true;
     progressBar.style.transform = 'scaleX(1)';
-    dot.style.background = lastDotColour;
-    text.textContent = lastAgentText;
+    renderIdleUi();
   }
 
   window.agentActive = function (a) {
     agentId = a.agent_id || null;
     lastDotColour = colour(a.agent_id || a.agent);
     lastAgentText = `${a.agent || 'An agent'} is using the computer`;
+    if (activeStatus && a.agent_id && activeStatus.agentId && a.agent_id !== activeStatus.agentId) {
+      activeStatus = null;
+    }
     stopBtn.disabled = false;
     stopBtn.textContent = 'Stop';
     if (!activeCountdownId) {
-      dot.style.background = lastDotColour;
-      text.textContent = lastAgentText;
+      renderIdleUi();
+    }
+  };
+
+  window.agentStatus = function (s) {
+    if (!s || typeof s !== 'object') return;
+    if (s.clear) {
+      if (!s.agent_id || !activeStatus || !activeStatus.agentId || s.agent_id === activeStatus.agentId) {
+        activeStatus = null;
+      }
+      if (!activeCountdownId) {
+        renderIdleUi();
+      }
+      return;
+    }
+    if (s.agent_id) agentId = s.agent_id;
+    const statusColour = (s.agent_id || s.agent) ? colour(s.agent_id || s.agent) : lastDotColour;
+    if (s.agent_id || s.agent) lastDotColour = statusColour;
+    activeStatus = {
+      text: formatStatusText(s),
+      colour: statusColour,
+      agentId: s.agent_id || '',
+    };
+    stopBtn.disabled = false;
+    stopBtn.textContent = 'Stop';
+    if (!activeCountdownId) {
+      renderIdleUi();
     }
   };
 
@@ -139,6 +195,7 @@
 
   // The app hid the pill: be ready for the next time it shows.
   window.agentStopped = function () {
+    activeStatus = null;
     clearCountdownUi();
     stopBtn.disabled = false;
     stopBtn.textContent = 'Stop';
@@ -170,6 +227,7 @@
     stopBtn.textContent = 'Stopping…';
     try {
       await window.__TAURI_INTERNALS__.invoke('overlay_stop', { agentId });
+      activeStatus = null;
       clearCountdownUi();
     } catch (e) {
       stopBtn.disabled = false;
