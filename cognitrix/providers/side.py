@@ -12,7 +12,9 @@ say what the switch saved.
 """
 from __future__ import annotations
 
+import copy
 import logging
+import uuid
 from typing import Any
 
 logger = logging.getLogger('cognitrix.log')
@@ -140,20 +142,85 @@ def _parse_preferred(preferred: tuple[str, str] | str | None) -> tuple[str, str]
     return text.lower(), ''
 
 
-def _build_background_candidate(llm: Any, provider: str, model: str) -> Any | None:
-    from cognitrix.providers.base import LLM
+def _normalize_model(provider: str, model: str) -> str:
+    from cognitrix.providers.base import _current_model
 
-    kwargs: dict[str, Any] = {'provider': provider, 'model': model}
-    temp = getattr(llm, 'temperature', None) if llm is not None else None
-    if temp is not None:
-        kwargs['temperature'] = temp
-    max_tok = getattr(llm, 'max_tokens', None) if llm is not None else None
-    if max_tok is not None:
-        kwargs['max_tokens'] = max_tok
+    name = str(model or '').strip()
+    return _current_model(provider, name) if name else ''
+
+
+def _build_background_candidate(
+    llm: Any,
+    provider: str,
+    model: str,
+    *,
+    preserve_source: bool = False,
+) -> Any | None:
+    from cognitrix.providers.base import LLM
+    from cognitrix.providers.harness import is_harness
+
+    provider = str(provider or '').strip().lower()
+    resolved_model = _normalize_model(provider, model)
+    if not provider or not resolved_model:
+        return None
+
+    source_provider = str(getattr(llm, 'provider', '') or '').strip().lower() if llm is not None else ''
+    same_api_source = (
+        preserve_source
+        and llm is not None
+        and not is_harness(provider)
+        and source_provider == provider
+    )
+
+    if same_api_source:
+        model_copy = getattr(llm, 'model_copy', None)
+        if callable(model_copy) and str(getattr(llm, 'api_key', '') or '').strip():
+            update: dict[str, Any] = {
+                'id': str(uuid.uuid4()),
+                'model': resolved_model,
+                'context_window': 0,
+            }
+            extra_headers = getattr(llm, 'extra_headers', None)
+            if isinstance(extra_headers, dict):
+                update['extra_headers'] = dict(extra_headers)
+            extra_body = getattr(llm, 'extra_body', None)
+            if isinstance(extra_body, dict):
+                update['extra_body'] = copy.deepcopy(extra_body)
+            resp_fmt = getattr(llm, 'response_format', None)
+            if isinstance(resp_fmt, dict):
+                update['response_format'] = copy.deepcopy(resp_fmt)
+            try:
+                return model_copy(update=update)
+            except Exception:
+                logger.debug('Could not copy %s:%s for background work', provider, resolved_model, exc_info=True)
+                return None
+
+    kwargs: dict[str, Any] = {'provider': provider, 'model': resolved_model}
+    if llm is not None:
+        temp = getattr(llm, 'temperature', None)
+        if temp is not None:
+            kwargs['temperature'] = temp
+        max_tok = getattr(llm, 'max_tokens', None)
+        if max_tok is not None:
+            kwargs['max_tokens'] = max_tok
+        if same_api_source:
+            for attr in ('api_key', 'base_url', 'reasoning_effort', 'backup_provider', 'backup_model'):
+                val = getattr(llm, attr, None)
+                if val is not None and val != '':
+                    kwargs[attr] = val
+            extra_headers = getattr(llm, 'extra_headers', None)
+            if isinstance(extra_headers, dict) and extra_headers:
+                kwargs['extra_headers'] = dict(extra_headers)
+            extra_body = getattr(llm, 'extra_body', None)
+            if isinstance(extra_body, dict) and extra_body:
+                kwargs['extra_body'] = copy.deepcopy(extra_body)
+            resp_fmt = getattr(llm, 'response_format', None)
+            if resp_fmt is not None:
+                kwargs['response_format'] = copy.deepcopy(resp_fmt) if isinstance(resp_fmt, dict) else resp_fmt
     try:
         return LLM(**kwargs)
     except Exception:
-        logger.debug('Could not build %s:%s for background work', provider, model, exc_info=True)
+        logger.debug('Could not build %s:%s for background work', provider, resolved_model, exc_info=True)
         return None
 
 
@@ -183,6 +250,7 @@ def background_candidates(
 
     provider = str(getattr(llm, 'provider', '') or '').strip().lower() if llm is not None else ''
     cli = is_harness(provider)
+    own_model = _normalize_model(provider, getattr(llm, 'model', '')) if (llm is not None and not cli) else ''
 
     candidates: list[Any] = []
     seen: set[tuple[str, str]] = set()
@@ -199,37 +267,52 @@ def background_candidates(
         if label not in blocked_notes:
             blocked_notes.append(label)
 
+    def source_carries_credentials(api: str) -> bool:
+        if llm is None or cli or not api or api != provider or api in ('chatgpt', 'vertex'):
+            return False
+        return bool(str(getattr(llm, 'api_key', '') or '').strip())
+
     def api_usable(api: str) -> bool:
-        return backup._usable(api) or catalog._signed_in(api)
+        return backup._usable(api) or catalog._signed_in(api) or source_carries_credentials(api)
 
     # 1. Explicit preference (e.g. swarm_settings.worker_models['review']) first if API + allowed.
     if pref_api and not is_harness(pref_api):
         if not catalog.allowed(pref_api, active_rules):
             note_blocked(pref_api)
         else:
-            model = pref_model or settings.get_default_model(pref_api)
-            if model and api_usable(pref_api):
-                seen.add((pref_api, model))
-                candidate = _build_background_candidate(llm, pref_api, model)
-                if candidate is not None:
-                    reason = backup.known_down(candidate)
+            same_source = llm is not None and not cli and pref_api == provider
+            raw_model = pref_model or (own_model if same_source and own_model else settings.get_default_model(pref_api))
+            model = _normalize_model(pref_api, raw_model)
+            if model:
+                if same_source and own_model and model == own_model:
+                    seen.add((pref_api, model))
+                    reason = backup.known_down(llm)
                     if reason:
                         note_down(pref_api, reason)
                     else:
-                        candidates.append(candidate)
+                        candidates.append(llm)
+                elif api_usable(pref_api):
+                    candidate = _build_background_candidate(
+                        llm, pref_api, model, preserve_source=same_source,
+                    )
+                    if candidate is not None:
+                        seen.add((pref_api, model))
+                        reason = backup.known_down(candidate)
+                        if reason:
+                            note_down(pref_api, reason)
+                        else:
+                            candidates.append(candidate)
 
     # 2. If the source llm is already an API model, include it as-is when allowed and healthy.
     if llm is not None and not cli:
-        own_model = str(getattr(llm, 'model', '') or '')
         if provider and not catalog.allowed(provider, active_rules):
             note_blocked(provider)
-        else:
+        elif (provider, own_model) not in seen:
+            seen.add((provider, own_model))
             reason = backup.known_down(llm)
             if reason:
                 note_down(provider, reason)
-                seen.add((provider, own_model))
-            elif (provider, own_model) not in seen:
-                seen.add((provider, own_model))
+            else:
                 candidates.append(llm)
 
     # 3. Remaining API candidates: CLI's API twin, configured backup model, then AUTO_ORDER.
@@ -251,7 +334,7 @@ def background_candidates(
             if api_usable(api):
                 note_blocked(api)
             continue
-        model = picked or settings.get_default_model(api)
+        model = _normalize_model(api, picked or settings.get_default_model(api))
         if not model or (api, model) in seen or not backup._usable(api):
             continue
         seen.add((api, model))

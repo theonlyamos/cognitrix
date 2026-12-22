@@ -185,6 +185,67 @@ async def test_review_honors_preferred_worker_models_review_when_allowed(db, wor
     assert seen and seen[0][0] != 'groq'
 
 
+async def test_review_preserves_reviewer_credentials_for_same_provider_preferences(db, world, monkeypatch):
+    """Same-provider worker_models['review'] reuses Reviewer's LLM on model match,
+    copies its agent-specific key/endpoint for another model, and never leaks them cross-provider."""
+    _set_keys(monkeypatch, 'openai', 'anthropic')
+    # Mark the global OpenAI key depleted while the Reviewer has its own healthy key & endpoint.
+    backup.mark_down(LLM(provider='openai', model='gpt-6.2-astra', api_key='sk-openai'), backup.CREDIT)
+
+    reviewer = _agent('a-rev', 'Reviewer')
+    reviewer.llm = LLM(
+        provider='openai',
+        model='gpt-6.2-astra',
+        api_key='sk-reviewer-private',
+        base_url='https://reviewer-gateway.example/v1',
+    )
+    monkeypatch.setitem(AGENTS, reviewer.id, reviewer)
+
+    seen_llms: list[LLM] = []
+
+    async def fake_ask(llm, system, prompt, failed=None):
+        seen_llms.append(llm)
+        return 'PASS'
+
+    monkeypatch.setattr(service, '_ask', fake_ask)
+    swarm = SwarmRun(user_id='u1', agent_id=BOSS.id, title='Cred Preservation', review=True)
+    await swarm.save()
+    worker = SwarmWorker(swarm_id=str(swarm.id), user_id='u1', name='w1', brief='verify credentials')
+
+    # 1. Same provider + same model: reuses reviewer.llm directly despite depleted global OpenAI key.
+    await service.save_settings('u1', {'worker_models': {'review': 'openai/gpt-6.2-astra'}})
+    verdict1, notes1 = await service._review(swarm, worker, 'Summary: done')
+    assert verdict1 == 'pass' and notes1 == ''
+    assert len(seen_llms) == 1
+    assert seen_llms[0] is reviewer.llm
+    assert seen_llms[0].api_key == 'sk-reviewer-private'
+    assert seen_llms[0].base_url == 'https://reviewer-gateway.example/v1'
+
+    # 2. Same provider + different model (with no global keys at all): copies key & endpoint without mutating Reviewer.
+    seen_llms.clear()
+    _set_keys(monkeypatch)
+    await service.save_settings('u1', {'worker_models': {'review': 'openai/gpt-5.4-mini'}})
+    verdict2, notes2 = await service._review(swarm, worker, 'Summary: done')
+    assert verdict2 == 'pass' and notes2 == ''
+    assert len(seen_llms) == 1
+    assert seen_llms[0] is not reviewer.llm
+    assert (seen_llms[0].provider, seen_llms[0].model) == ('openai', 'gpt-5.4-mini')
+    assert seen_llms[0].api_key == 'sk-reviewer-private'
+    assert seen_llms[0].base_url == 'https://reviewer-gateway.example/v1'
+    assert reviewer.llm.model == 'gpt-6.2-astra'
+
+    # 3. Cross-provider preference: uses global Anthropic credentials, never Reviewer's OpenAI key/endpoint.
+    seen_llms.clear()
+    _set_keys(monkeypatch, 'anthropic')
+    await service.save_settings('u1', {'worker_models': {'review': 'anthropic/claude-haiku-5-5'}})
+    verdict3, notes3 = await service._review(swarm, worker, 'Summary: done')
+    assert verdict3 == 'pass' and notes3 == ''
+    assert len(seen_llms) == 1
+    assert (seen_llms[0].provider, seen_llms[0].model) == ('anthropic', 'claude-haiku-5-5')
+    assert seen_llms[0].api_key == 'sk-anthropic'
+    assert seen_llms[0].base_url != 'https://reviewer-gateway.example/v1'
+
+
 @pytest.mark.parametrize('cli_provider', ['claude-code', 'opencode'])
 async def test_review_falls_back_to_tool_free_headless_cli_when_no_api_available(db, world, monkeypatch, cli_provider):
     _set_keys(monkeypatch)  # zero API keys

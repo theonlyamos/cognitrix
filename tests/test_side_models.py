@@ -164,3 +164,221 @@ def test_background_cli_target_allows_only_tool_free_harnesses_and_respects_rule
     for unsafe_cli in ('antigravity-cli', 'codex', 'copilot-cli'):
         target, why = side.background_cli_target(_cli(unsafe_cli, 'm'))
         assert target is None and why
+
+
+def test_background_candidates_reuses_same_provider_same_model_source_credentials(tmp_path, monkeypatch):
+    from cognitrix.config import settings
+    from cognitrix.providers import backup, saved_keys
+
+    monkeypatch.setattr(settings, 'workdir', tmp_path)
+    monkeypatch.setattr(saved_keys, '_cache', None)
+    backup.reset()
+    try:
+        global_keys = {'openai': 'sk-global-openai', 'anthropic': 'sk-global-anthropic', 'google': 'sk-global-google'}
+        monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: global_keys.get(p, ''))
+
+        source = LLM(
+            provider='openai',
+            model='gpt-6.2-astra',
+            api_key='sk-agent-openai',
+            base_url='https://agent-endpoint.example/v1',
+        )
+
+        # Global OpenAI key is depleted, while the source LLM has its own healthy key and endpoint.
+        global_openai = LLM(provider='openai', model='gpt-6.2-astra', api_key='sk-global-openai')
+        backup.mark_down(global_openai, backup.CREDIT)
+
+        cands, why = side.background_candidates(source, preferred=('openai', 'gpt-6.2-astra'))
+        assert why == ''
+        assert cands[0] is source
+        assert cands[0].api_key == 'sk-agent-openai'
+        assert cands[0].base_url == 'https://agent-endpoint.example/v1'
+        assert sum(1 for c in cands if c is source) == 1
+
+        # Even when the global key is healthy, same provider/model reuses source directly (no endpoint swap).
+        backup.reset()
+        cands_healthy, why_healthy = side.background_candidates(source, preferred=('openai', 'gpt-6.2-astra'))
+        assert why_healthy == ''
+        assert cands_healthy[0] is source
+        assert sum(1 for c in cands_healthy if (c.provider, c.model) == ('openai', 'gpt-6.2-astra')) == 1
+
+        # Bare provider preference on the source's own provider also reuses source directly.
+        cands_bare, why_bare = side.background_candidates(source, preferred=('openai', ''))
+        assert why_bare == ''
+        assert cands_bare[0] is source
+
+        # Retired Google model names normalize to match the source LLM's current model.
+        goog_source = LLM(
+            provider='google',
+            model='gemini-2.5-flash',
+            api_key='sk-agent-google',
+            base_url='https://agent-google.example/v1',
+        )
+        cands_goog, why_goog = side.background_candidates(goog_source, preferred=('google', 'gemini-2.5-flash'))
+        assert why_goog == ''
+        assert cands_goog[0] is goog_source
+
+        # Works with zero global keys configured.
+        _keys(monkeypatch)
+        cands_no_global, why_no_global = side.background_candidates(source, preferred=('openai', 'gpt-6.2-astra'))
+        assert why_no_global == ''
+        assert cands_no_global == [source]
+
+        # When the reused source itself is known_down, step 2 does not re-add it and notes the failure.
+        backup.mark_down(source, backup.CREDIT)
+        cands_down, why_down = side.background_candidates(source, preferred=('openai', 'gpt-6.2-astra'))
+        assert cands_down == []
+        assert 'OpenAI is out of credit' in why_down
+    finally:
+        backup.reset()
+
+
+def test_background_candidates_preserves_source_credentials_for_same_provider_different_model(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from cognitrix.config import settings
+    from cognitrix.providers import backup, saved_keys
+
+    monkeypatch.setattr(settings, 'workdir', tmp_path)
+    monkeypatch.setattr(saved_keys, '_cache', None)
+    backup.reset()
+    try:
+        # Zero global keys: same-provider different model still builds from source's credentials & endpoint.
+        _keys(monkeypatch)
+        source = LLM(
+            provider='openai',
+            model='gpt-6.2-astra',
+            api_key='sk-agent-openai',
+            base_url='https://agent-endpoint.example/v1',
+            temperature=0.2,
+            max_tokens=4096,
+            context_window=200_000,
+            reasoning_effort='high',
+            extra_headers={'X-Org': 'team-a'},
+            extra_body={'nested': {'k': 1}},
+        )
+
+        cands, why = side.background_candidates(source, preferred=('openai', 'gpt-5.4-mini'))
+        assert why == ''
+        assert len(cands) == 2
+        pref, orig = cands[0], cands[1]
+        assert pref is not source
+        assert orig is source
+        assert pref.id != source.id
+        assert pref.provider == 'openai'
+        assert pref.model == 'gpt-5.4-mini'
+        assert pref.api_key == 'sk-agent-openai'
+        assert pref.base_url == 'https://agent-endpoint.example/v1'
+        assert pref.temperature == 0.2
+        assert pref.max_tokens == 4096
+        assert pref.context_window == 0
+        assert pref.reasoning_effort == 'high'
+        assert pref.extra_headers == {'X-Org': 'team-a'}
+        assert pref.extra_body == {'nested': {'k': 1}}
+        # Copying must not share mutable dicts or mutate source.
+        pref.extra_headers['X-Org'] = 'mutated'
+        pref.extra_body['nested']['k'] = 99
+        assert source.extra_headers == {'X-Org': 'team-a'}
+        assert source.extra_body == {'nested': {'k': 1}}
+        assert source.model == 'gpt-6.2-astra'
+        assert source.context_window == 200_000
+
+        # When a different global OpenAI key is configured and marked down, source's healthy key is still used.
+        monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: 'sk-global-down' if p == 'openai' else '')
+        backup.mark_down(LLM(provider='openai', model='gpt-5.4-mini', api_key='sk-global-down'), backup.CREDIT)
+        cands_with_down_global, why_down_global = side.background_candidates(source, preferred=('openai', 'gpt-5.4-mini'))
+        assert why_down_global == ''
+        assert cands_with_down_global[0].model == 'gpt-5.4-mini'
+        assert cands_with_down_global[0].api_key == 'sk-agent-openai'
+        assert cands_with_down_global[0].base_url == 'https://agent-endpoint.example/v1'
+        assert cands_with_down_global[1] is source
+
+        # Duck-typed SimpleNamespace source (without model_copy) also preserves credentials and endpoint cleanly.
+        backup.reset()
+        _keys(monkeypatch)
+        duck = SimpleNamespace(
+            provider='openai',
+            model='gpt-6.2-astra',
+            api_key='sk-duck-agent',
+            base_url='https://duck-endpoint.example/v1',
+            temperature=0.3,
+            max_tokens=2048,
+            extra_headers={'X-Duck': 'yes'},
+            extra_body={'seed': 7},
+        )
+        duck_cands, duck_why = side.background_candidates(duck, preferred=('openai', 'gpt-5.4-mini'))
+        assert duck_why == ''
+        assert len(duck_cands) == 2
+        duck_pref = duck_cands[0]
+        assert duck_pref is not duck
+        assert duck_pref.provider == 'openai'
+        assert duck_pref.model == 'gpt-5.4-mini'
+        assert duck_pref.api_key == 'sk-duck-agent'
+        assert duck_pref.base_url == 'https://duck-endpoint.example/v1'
+        assert duck_pref.temperature == 0.3
+        assert duck_pref.max_tokens == 2048
+        assert duck_pref.context_window == 0
+        assert duck_pref.extra_headers == {'X-Duck': 'yes'}
+        assert duck_pref.extra_body == {'seed': 7}
+        assert duck.model == 'gpt-6.2-astra'
+        assert duck_cands[1] is duck
+    finally:
+        backup.reset()
+
+
+def test_background_candidates_cross_provider_does_not_leak_source_credentials(tmp_path, monkeypatch):
+    from cognitrix.config import settings
+    from cognitrix.providers import backup, saved_keys
+
+    monkeypatch.setattr(settings, 'workdir', tmp_path)
+    monkeypatch.setattr(saved_keys, '_cache', None)
+    backup.reset()
+    try:
+        global_keys = {
+            'openai': 'sk-global-openai',
+            'anthropic': 'sk-global-anthropic',
+            'google': 'sk-global-google',
+        }
+        monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: global_keys.get(p, ''))
+
+        source = LLM(
+            provider='openai',
+            model='gpt-6.2-astra',
+            api_key='sk-agent-secret',
+            base_url='https://agent-endpoint.example/v1',
+            extra_headers={'X-Agent-Secret': 'do-not-leak'},
+            extra_body={'agent_only': True},
+        )
+
+        cands, why = side.background_candidates(source, preferred=('anthropic', 'claude-haiku-5-5'))
+        assert why == ''
+        assert cands[0].provider == 'anthropic'
+        assert cands[0].model == 'claude-haiku-5-5'
+        assert cands[0].api_key == 'sk-global-anthropic'
+        assert cands[0].base_url != 'https://agent-endpoint.example/v1'
+        assert cands[0].extra_headers == {}
+        assert cands[0].extra_body == {}
+        assert cands[1] is source
+
+        # No fallback candidate for another provider may inherit the source LLM's credentials or endpoint.
+        for cand in cands:
+            if cand is source:
+                continue
+            assert cand.api_key != 'sk-agent-secret'
+            assert cand.base_url != 'https://agent-endpoint.example/v1'
+            assert 'X-Agent-Secret' not in getattr(cand, 'extra_headers', {})
+            assert 'agent_only' not in getattr(cand, 'extra_body', {})
+
+        # When source's agent-specific key is marked CREDIT-down, same-provider preferred uses
+        # source's depleted key (so it is skipped) and fallback still reaches other healthy keys.
+        backup.mark_down(source, backup.CREDIT)
+        fallback_cands, fallback_why = side.background_candidates(source, preferred=('openai', 'gpt-5.4-mini'))
+        assert fallback_why == ''
+        assert fallback_cands
+        assert all(c is not source for c in fallback_cands)
+        assert all((c.provider, c.model) != ('openai', 'gpt-5.4-mini') for c in fallback_cands)
+        assert all(c.api_key != 'sk-agent-secret' for c in fallback_cands)
+        assert fallback_cands[0].provider == 'anthropic'
+        assert fallback_cands[0].api_key == 'sk-global-anthropic'
+    finally:
+        backup.reset()
