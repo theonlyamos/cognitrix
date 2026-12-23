@@ -1,4 +1,4 @@
-import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
+import { Children, Component, createContext, isValidElement, lazy, memo, Suspense, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
@@ -8,6 +8,8 @@ import rehypeHighlight from 'rehype-highlight';
 import { tr } from '@/lib/i18n';
 import { localFilePath } from '@/lib/localFilePath';
 
+const MermaidBlock = lazy(() => import('./MermaidBlock'));
+
 /** A setTimeout that is cancelled on unmount and when re-armed. */
 function useResetTimer() {
   const timer = useRef<ReturnType<typeof setTimeout>>();
@@ -16,6 +18,46 @@ function useResetTimer() {
     clearTimeout(timer.current);
     timer.current = setTimeout(fn, ms);
   };
+}
+
+function extractText(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(extractText).join('');
+  if (isValidElement<{ children?: ReactNode }>(node)) return extractText(node.props.children);
+  return '';
+}
+
+function extractMermaidSource(children: ReactNode): string | null {
+  for (const child of Children.toArray(children)) {
+    if (!isValidElement<{ className?: unknown; children?: ReactNode }>(child)) continue;
+    const className = typeof child.props?.className === 'string' ? child.props.className : '';
+    if (className.split(/\s+/).some((token) => token.toLowerCase() === 'language-mermaid')) {
+      return extractText(child.props.children).replace(/\n$/, '');
+    }
+  }
+  return null;
+}
+
+class MermaidErrorBoundary extends Component<
+  { source: string; fallback: ReactNode; children: ReactNode },
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  componentDidUpdate(prevProps: { source: string }) {
+    if (this.state.hasError && prevProps.source !== this.props.source) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  render() {
+    if (this.state.hasError) return this.props.fallback;
+    return this.props.children;
+  }
 }
 
 // Fenced code block with a hover copy button. Reads the rendered text from the
@@ -36,6 +78,21 @@ function CodeBlock({ children }: { children?: ReactNode }) {
       <pre ref={ref}>{children}</pre>
     </div>
   );
+}
+
+function PreBlock({ children }: { children?: ReactNode }) {
+  const mermaidSource = extractMermaidSource(children);
+  if (mermaidSource !== null) {
+    const fallback = <CodeBlock>{children}</CodeBlock>;
+    return (
+      <MermaidErrorBoundary source={mermaidSource} fallback={fallback}>
+        <Suspense fallback={fallback}>
+          <MermaidBlock source={mermaidSource} />
+        </Suspense>
+      </MermaidErrorBoundary>
+    );
+  }
+  return <CodeBlock>{children}</CodeBlock>;
 }
 
 /** Keep a file link's URL for the link component, which shows it as a path
@@ -145,7 +202,7 @@ const mdComponents: Components = {
     return <MarkdownLink href={href}>{children}</MarkdownLink>;
   },
   pre({ children }) {
-    return <CodeBlock>{children}</CodeBlock>;
+    return <PreBlock>{children}</PreBlock>;
   },
 };
 
@@ -157,7 +214,7 @@ export interface MarkdownMessageProps {
 
 const remarkPlugins = [remarkGfm];
 const rehypePlugins: ComponentProps<typeof ReactMarkdown>['rehypePlugins'] = [
-  [rehypeHighlight, { detect: true, ignoreMissing: true }],
+  [rehypeHighlight, { detect: true, ignoreMissing: true, plainText: ['mermaid', 'Mermaid', 'MERMAID'] }],
 ];
 
 // Remembered by its text and file-link handlers: formatting is the costly part

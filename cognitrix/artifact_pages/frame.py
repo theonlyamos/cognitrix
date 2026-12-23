@@ -22,6 +22,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 from datetime import UTC, datetime, timedelta
 
 import jwt
@@ -35,6 +36,17 @@ CDN_HOSTS = (
     'https://cdn.tailwindcss.com', 'https://code.jquery.com',
 )
 MARKED_URL = 'https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js'
+MARKED_INTEGRITY = 'sha384-/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi'
+MERMAID_URL = 'https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.min.js'
+MERMAID_INTEGRITY = 'sha384-EOXBFmc3gx5mb+vn0vPvvGqACToJD24hhacX5Yx+8NUUQrHIle/Qi5Bg9o3zKwW2'
+_MERMAID_FENCE = re.compile(
+    r'(?m)^[ \t>]{0,20}(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})[ \t]*mermaid(?=$|[ \t])',
+    re.IGNORECASE,
+)
+
+
+def _has_mermaid(source: str) -> bool:
+    return bool(_MERMAID_FENCE.search(source or ''))
 
 
 def _key() -> str:
@@ -87,7 +99,7 @@ def content_security_policy() -> str:
 
 RUNTIME = r"""
 (function(){
-  var pending = {}, seq = 0, picking = false, pinLayer = null;
+  var pending = {}, seq = 0, picking = false, pinLayer = null, lastPins = [];
   function call(kind, payload){
     return new Promise(function(resolve, reject){
       var id = 'c' + (++seq);
@@ -106,14 +118,30 @@ RUNTIME = r"""
       picking = !!m.on;
       document.documentElement.style.cursor = picking ? 'crosshair' : '';
     } else if (m.type === 'pins') {
-      drawPins(m.pins || []);
+      lastPins = m.pins || [];
+      drawPins(lastPins);
     } else if (m.type === 'theme') {
-      document.documentElement.dataset.cognitrixTheme = m.theme;
+      if (m.theme === 'light' || m.theme === 'dark') {
+        document.documentElement.dataset.cognitrixTheme = m.theme;
+        window.dispatchEvent(new CustomEvent('cognitrix:theme', {detail: {theme: m.theme}}));
+      }
     }
   });
   function size(){
     var d = document.documentElement;
     return {w: Math.max(d.scrollWidth, 1), h: Math.max(d.scrollHeight, document.body ? document.body.scrollHeight : 0, 1)};
+  }
+  function visibleText(node){
+    if (!node) return '';
+    var tag = node.tagName ? node.tagName.toLowerCase() : '';
+    if (tag === 'style' || tag === 'script') return '';
+    if (node.nodeType === 3) return node.nodeValue || '';
+    var out = '';
+    for (var c = node.firstChild; c; c = c.nextSibling) {
+      var part = visibleText(c);
+      if (part) out += (out ? ' ' : '') + part;
+    }
+    return out;
   }
   document.addEventListener('click', function(e){
     if (!picking) return;
@@ -130,7 +158,10 @@ RUNTIME = r"""
       var node = r && r.startContainer;
       if (node) el = node.nodeType === 3 ? node.parentElement : node;
     } catch (_) {}
-    var text = (el && (el.innerText || el.textContent) || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+    var inMermaid = !!(el && ((typeof SVGElement !== 'undefined' && el instanceof SVGElement) || (el.closest && (el.closest('svg') || el.closest('.md-mermaid')))));
+    var rawText = inMermaid ? visibleText(el) : (el && (el.innerText || el.textContent) || '');
+    var text = rawText.replace(/\s+/g, ' ').trim().slice(0, 160);
+    if (!text && inMermaid) text = 'Mermaid diagram';
     picking = false;
     document.documentElement.style.cursor = '';
     parent.postMessage({cognitrix: 1, type: 'picked', anchor: {x: e.pageX / s.w, y: e.pageY / s.h, text: text}}, '*');
@@ -195,9 +226,14 @@ RUNTIME = r"""
   var lastH = 0;
   function report(){
     var h = size().h;
-    if (Math.abs(h - lastH) > 2) { lastH = h; parent.postMessage({cognitrix: 1, type: 'size', height: h}, '*'); }
+    if (Math.abs(h - lastH) > 2) {
+      lastH = h;
+      parent.postMessage({cognitrix: 1, type: 'size', height: h}, '*');
+      if (lastPins.length) drawPins(lastPins);
+    }
   }
   window.addEventListener('load', function(){ report(); parent.postMessage({cognitrix: 1, type: 'ready'}, '*'); });
+  window.addEventListener('cognitrix:resize', report);
   setInterval(report, 1000);
   var json = function(v){ return JSON.stringify(v === undefined ? null : v); };
   var parse = function(t){ try { return t == null ? null : JSON.parse(t); } catch (e) { return t; } };
@@ -223,9 +259,13 @@ RUNTIME = r"""
 
 BASE_STYLE = """
 :root{color-scheme:light dark}
+:root[data-cognitrix-theme="light"]{color-scheme:light}
+:root[data-cognitrix-theme="dark"]{color-scheme:dark}
 html,body{margin:0}
 body{font-family:'Space Grotesk',-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;line-height:1.6;background:#fff;color:#16181a}
 @media (prefers-color-scheme:dark){body{background:#141619;color:#f4f4f2}}
+:root[data-cognitrix-theme="light"] body{background:#fff;color:#16181a}
+:root[data-cognitrix-theme="dark"] body{background:#141619;color:#f4f4f2}
 """
 
 MARKDOWN_STYLE = """
@@ -242,7 +282,12 @@ MARKDOWN_STYLE = """
 .md blockquote{margin:14px 0;padding:2px 16px;border-left:3px solid #c6f24e;color:inherit;opacity:.85}
 .md img{max-width:100%}
 .md .raw{white-space:pre-wrap;font-family:inherit}
+.md-mermaid{margin:16px 0;overflow-x:auto}
+.md-mermaid svg{display:block;margin:0 auto;max-width:100%;height:auto}
+.md-mermaid-fallback{margin-top:6px;font-size:12px;opacity:.65}
 @media (prefers-color-scheme:dark){.md a{color:#c6f24e}}
+:root[data-cognitrix-theme="light"] .md a{color:#4e6b00}
+:root[data-cognitrix-theme="dark"] .md a{color:#c6f24e}
 """
 
 
@@ -265,15 +310,79 @@ def render(source: str, fmt: str, title: str) -> str:
         )
     if fmt == 'markdown':
         payload = json.dumps(source).replace('</', '<\\/')
+        mermaid_tag = (
+            f'<script src="{MERMAID_URL}" integrity="{MERMAID_INTEGRITY}" crossorigin="anonymous"></script>'
+            if _has_mermaid(source)
+            else ''
+        )
         return (
             '<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>{safe_title}</title><style>{BASE_STYLE}{MARKDOWN_STYLE}</style>'
-            f'{_runtime_tag()}<script src="{MARKED_URL}"></script></head>'
+            f'{_runtime_tag()}<script src="{MARKED_URL}" integrity="{MARKED_INTEGRITY}" crossorigin="anonymous"></script>{mermaid_tag}</head>'
             '<body><article class="md" id="md"></article>'
             f'<script>(function(){{var src={payload};var el=document.getElementById("md");'
             'if(window.marked){el.innerHTML=window.marked.parse(src,{mangle:false,headerIds:false});'
-            'el.querySelectorAll("script").forEach(function(s){s.remove();});}'
+            'el.querySelectorAll("script").forEach(function(s){s.remove();});'
+            'var blocks=Array.prototype.filter.call(el.querySelectorAll("pre > code"),function(code){'
+            'return Array.prototype.some.call(code.classList,function(c){return /^language-mermaid$/i.test(c);});'
+            '});'
+            'if(blocks.length){'
+            'var boxes=[];'
+            'blocks.forEach(function(code){'
+            'var pre=code.parentElement;if(!pre||!pre.parentNode)return;'
+            'var box=document.createElement("div");box.className="md-mermaid";'
+            'box.setAttribute("data-mermaid-source",code.textContent||"");'
+            'pre.parentNode.insertBefore(box,pre);box.appendChild(pre);boxes.push(box);'
+            '});'
+            'function isDark(){var t=document.documentElement.dataset.cognitrixTheme;'
+            'if(t==="dark")return true;if(t==="light")return false;'
+            'return !!(window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches);}'
+            'function showFallback(box,codeSrc,caption){'
+            'box.innerHTML="";var pre=document.createElement("pre");var code=document.createElement("code");'
+            'code.className="language-mermaid";code.textContent=codeSrc;pre.appendChild(code);box.appendChild(pre);'
+            'if(caption){var note=document.createElement("div");note.className="md-mermaid-fallback";'
+            'note.textContent=caption;box.appendChild(note);}}'
+            'function cleanupOrphans(id,box){'
+            '["d"+id,id].forEach(function(eid){var o=document.getElementById(eid);if(o&&(!box||!box.contains(o)))o.remove();});}'
+            'var renderSeq=0,diagramSeq=0,lastDark=null,renderChain=Promise.resolve(),initialized=false,fallbackTimer=null;'
+            'function renderDiagrams(force){'
+            'var dark=isDark();if(!force&&lastDark===dark)return;lastDark=dark;'
+            'var seq=++renderSeq;initialized=true;'
+            'if(fallbackTimer){clearTimeout(fallbackTimer);fallbackTimer=null;}'
+            'if(!window.mermaid){'
+            'boxes.forEach(function(box){showFallback(box,box.getAttribute("data-mermaid-source")||"","Mermaid renderer unavailable");});'
+            'window.dispatchEvent(new Event("cognitrix:resize"));return;}'
+            'renderChain=renderChain.then(function(){'
+            'if(seq!==renderSeq)return;'
+            'window.mermaid.initialize({startOnLoad:false,securityLevel:"strict",suppressErrorRendering:true,theme:dark?"dark":"default"});'
+            'return boxes.reduce(function(acc,box){'
+            'return acc.then(function(){'
+            'if(seq!==renderSeq)return;'
+            'var codeSrc=box.getAttribute("data-mermaid-source")||"";'
+            'var id="cognitrix-mmd-"+(++diagramSeq);'
+            'return Promise.resolve().then(function(){return window.mermaid.render(id,codeSrc);})'
+            '.then(function(out){'
+            'if(seq!==renderSeq){cleanupOrphans(id,box);return;}'
+            'if(!out||!out.svg){showFallback(box,codeSrc,"Diagram source (could not render syntax)");return;}'
+            'box.innerHTML=out.svg;'
+            'if(out.bindFunctions)out.bindFunctions(box);})'
+            '.catch(function(){'
+            'cleanupOrphans(id,box);'
+            'if(seq!==renderSeq)return;showFallback(box,codeSrc,"Diagram source (could not render syntax)");});'
+            '});'
+            '},Promise.resolve());'
+            '}).then(function(){if(seq===renderSeq)window.dispatchEvent(new Event("cognitrix:resize"));});'
+            '}'
+            'window.addEventListener("cognitrix:theme",function(){renderDiagrams(!initialized);});'
+            'if(window.parent===window){renderDiagrams(true);}'
+            'else{var armFallback=function(){if(initialized||fallbackTimer)return;'
+            'fallbackTimer=setTimeout(function(){fallbackTimer=null;if(!initialized)renderDiagrams(true);},150);};'
+            'if(document.readyState==="complete"){armFallback();}else{window.addEventListener("load",armFallback);}}'
+            'var mq=window.matchMedia?window.matchMedia("(prefers-color-scheme: dark)"):null;'
+            'if(mq){var onScheme=function(){if(initialized&&!document.documentElement.dataset.cognitrixTheme)renderDiagrams(false);};'
+            'if(mq.addEventListener)mq.addEventListener("change",onScheme);else if(mq.addListener)mq.addListener(onScheme);}'
+            '}}'
             'else{var p=document.createElement("pre");p.className="raw";p.textContent=src;el.appendChild(p);}'
             '})();</script></body></html>'
         )

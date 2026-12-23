@@ -1,8 +1,62 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const { mermaidState, mermaidInitializeMock, mermaidParseMock, mermaidRenderMock } = vi.hoisted(() => ({
+  mermaidState: { loaded: false },
+  mermaidInitializeMock: vi.fn(),
+  mermaidParseMock: vi.fn().mockResolvedValue({ diagramType: 'flowchart-v2' }),
+  mermaidRenderMock: vi.fn().mockImplementation(async (id: string) => ({
+    svg: `<svg data-testid="rendered-mermaid" id="${id}"><text>Flow</text></svg>`,
+  })),
+}));
+
+vi.mock('mermaid', () => {
+  mermaidState.loaded = true;
+  return {
+    default: {
+      initialize: mermaidInitializeMock,
+      parse: mermaidParseMock,
+      render: mermaidRenderMock,
+    },
+  };
+});
+
+async function withFreshMarkdownModules<T>(
+  setup: () => void,
+  run: (mods: {
+    render: typeof import('@testing-library/react').render;
+    screen: typeof import('@testing-library/react').screen;
+    act: typeof import('@testing-library/react').act;
+    MemoryRouter: typeof import('react-router-dom').MemoryRouter;
+    MarkdownMessage: typeof import('@/components/MarkdownMessage').default;
+  }) => Promise<T>,
+): Promise<T> {
+  const prevLoaded = mermaidState.loaded;
+  vi.resetModules();
+  mermaidState.loaded = false;
+  setup();
+  const rtl = await import('@testing-library/react');
+  const router = await import('react-router-dom');
+  const md = await import('@/components/MarkdownMessage');
+  try {
+    return await run({
+      render: rtl.render,
+      screen: rtl.screen,
+      act: rtl.act,
+      MemoryRouter: router.MemoryRouter,
+      MarkdownMessage: md.default,
+    });
+  } finally {
+    rtl.cleanup();
+    vi.doUnmock('@/components/MermaidBlock');
+    vi.resetModules();
+    mermaidState.loaded = prevLoaded;
+  }
+}
+
 import MarkdownMessage from '@/components/MarkdownMessage';
 import { localFilePath } from '@/lib/localFilePath';
 
@@ -54,6 +108,231 @@ describe('MarkdownMessage code copy action', () => {
     expect(pre).not.toBeNull();
     expect(getComputedStyle(pre!).paddingTop).toBe('3.25rem');
     expect(finePointerRule).toContain('.md-code pre { padding-top: .8em; }');
+  });
+});
+
+describe('MarkdownMessage mermaid diagrams', () => {
+  beforeEach(() => {
+    mermaidInitializeMock.mockClear();
+    mermaidParseMock.mockClear().mockResolvedValue({ diagramType: 'flowchart-v2' });
+    mermaidRenderMock.mockClear().mockImplementation(async (id: string) => ({
+      svg: `<svg data-testid="rendered-mermaid" id="${id}"><text>Flow</text></svg>`,
+    }));
+  });
+
+  afterEach(() => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+    document.body.innerHTML = '';
+  });
+
+  it('does not load MermaidBlock or mermaid for ordinary fenced code blocks', async () => {
+    await withFreshMarkdownModules(
+      () => {},
+      async ({ render: freshRender, screen: freshScreen, act: freshAct, MemoryRouter: FreshRouter, MarkdownMessage: FreshMd }) => {
+        freshRender(
+          <FreshRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+            <FreshMd content={'```ts\nconst answer = 42;\n```'} />
+          </FreshRouter>,
+        );
+
+        expect(freshScreen.getByRole('button', { name: 'copy' })).toHaveClass('md-copy');
+        await freshAct(async () => {
+          await Promise.resolve();
+        });
+        expect(mermaidState.loaded).toBe(false);
+        expect(mermaidInitializeMock).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it('does not treat hyphenated fences like mermaid-notes as mermaid diagrams', async () => {
+    await withFreshMarkdownModules(
+      () => {},
+      async ({ render: freshRender, screen: freshScreen, act: freshAct, MemoryRouter: FreshRouter, MarkdownMessage: FreshMd }) => {
+        const { container } = freshRender(
+          <FreshRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+            <FreshMd content={'```mermaid-notes\nflowchart TD\nA --> B\n```'} />
+          </FreshRouter>,
+        );
+
+        expect(freshScreen.getByRole('button', { name: 'copy' })).toHaveClass('md-copy');
+        expect(container.querySelector('.md-code')).not.toBeNull();
+        expect(container.querySelector('.md-mermaid')).toBeNull();
+        await freshAct(async () => {
+          await Promise.resolve();
+        });
+        expect(mermaidState.loaded).toBe(false);
+        expect(mermaidParseMock).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it('renders mermaid blocks lazily without hljs token spans, supports toggle/copy, and falls back on error', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+
+    const source = 'flowchart TD\nA --> B';
+    const { container, rerender } = render(
+      <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <MarkdownMessage content={`\`\`\`mermaid\n${source}\n\`\`\``} />
+      </MemoryRouter>,
+    );
+
+    // Wait for lazy MermaidBlock chunk + 200ms debounce + async parse/render
+    const svg = await screen.findByTestId('rendered-mermaid', {}, { timeout: 3000 });
+    expect(mermaidState.loaded).toBe(true);
+    expect(svg).toBeInTheDocument();
+    expect(container.querySelector('.md-mermaid-viewport')).not.toBeNull();
+
+    // Switch to Source view and confirm rehype-highlight left mermaid as plain text (no .hljs-* spans)
+    fireEvent.click(screen.getByRole('button', { name: 'Source' }));
+    const codeEl = container.querySelector('.md-mermaid pre code.language-mermaid');
+    expect(codeEl?.textContent).toBe(source);
+    expect(codeEl?.querySelectorAll('span')).toHaveLength(0);
+
+    // Copy raw source
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'copy' }));
+      await Promise.resolve();
+    });
+    expect(writeText).toHaveBeenCalledWith(source);
+    expect(screen.getByRole('button', { name: 'copied' })).toBeInTheDocument();
+
+    // Switch back to Diagram view
+    fireEvent.click(screen.getByRole('button', { name: 'Diagram' }));
+    expect(screen.getByTestId('rendered-mermaid')).toBeInTheDocument();
+
+    // Syntax error fallback without orphan nodes
+    mermaidParseMock.mockRejectedValueOnce(new Error('Invalid syntax'));
+    const badSource = 'flowchart TD\nBAD ???';
+    rerender(
+      <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <MarkdownMessage content={`\`\`\`mermaid\n${badSource}\n\`\`\``} />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('Diagram source (invalid syntax)', {}, { timeout: 3000 })).toBeInTheDocument();
+    expect(container.querySelector('pre code.language-mermaid')?.textContent).toBe(badSource);
+    expect(document.querySelector('[id^="dcognitrix-mermaid-"]')).toBeNull();
+  });
+
+  it('renders uppercase Mermaid fences and multiple mermaid blocks in one message', async () => {
+    const { container } = render(
+      <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <MarkdownMessage
+          content={[
+            '```Mermaid',
+            'flowchart TD',
+            'A --> B',
+            '```',
+            '',
+            '```mermaid',
+            'sequenceDiagram',
+            'Alice->>Bob: Hello',
+            '```',
+          ].join('\n')}
+        />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId('rendered-mermaid')).toHaveLength(2);
+    }, { timeout: 3000 });
+    expect(container.querySelectorAll('.md-mermaid')).toHaveLength(2);
+    expect(mermaidRenderMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('handles streaming unclosed mermaid fences gracefully and renders once complete', async () => {
+    const { container, rerender } = render(
+      <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <MarkdownMessage content={'```mermaid\nflowchart TD\nA --> '} />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector('.md-mermaid pre code.language-mermaid')).not.toBeNull();
+    }, { timeout: 3000 });
+
+    rerender(
+      <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <MarkdownMessage content={'```mermaid\nflowchart TD\nA --> B\n```'} />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId('rendered-mermaid', {}, { timeout: 3000 })).toBeInTheDocument();
+  });
+
+  it('falls back to CodeBlock when MermaidBlock chunk fails to load', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await withFreshMarkdownModules(
+        () => {
+          vi.doMock('@/components/MermaidBlock', () => Promise.reject(new Error('Chunk load failed')));
+        },
+        async ({ render: freshRender, screen: freshScreen, MemoryRouter: FreshRouter, MarkdownMessage: FreshMd }) => {
+          const { container } = freshRender(
+            <FreshRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+              <FreshMd content={'```mermaid\nflowchart TD\nA --> B\n```'} />
+            </FreshRouter>,
+          );
+
+          expect(await freshScreen.findByRole('button', { name: 'copy' }, { timeout: 3000 })).toHaveClass('md-copy');
+          expect(container.querySelector('.md-code pre code')?.textContent).toContain('A --> B');
+        },
+      );
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('resets MermaidErrorBoundary fallback when mermaid source changes', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await withFreshMarkdownModules(
+        () => {
+          vi.doMock('@/components/MermaidBlock', () => ({
+            default: ({ source }: { source: string }) => {
+              if (source.includes('BOOM')) throw new Error('Render crash');
+              return <div data-testid="recovered-mermaid">{source}</div>;
+            },
+          }));
+        },
+        async ({ render: freshRender, screen: freshScreen, MemoryRouter: FreshRouter, MarkdownMessage: FreshMd }) => {
+          const { container, rerender } = freshRender(
+            <FreshRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+              <FreshMd content={'```mermaid\nflowchart TD\nBOOM\n```'} />
+            </FreshRouter>,
+          );
+
+          expect(await freshScreen.findByRole('button', { name: 'copy' }, { timeout: 3000 })).toHaveClass('md-copy');
+          expect(container.querySelector('.md-code pre code')?.textContent).toContain('BOOM');
+
+          rerender(
+            <FreshRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+              <FreshMd content={'```mermaid\nflowchart TD\nA --> C\n```'} />
+            </FreshRouter>,
+          );
+          expect(await freshScreen.findByTestId('recovered-mermaid', {}, { timeout: 3000 })).toHaveTextContent('A --> C');
+        },
+      );
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('defines responsive touch and fine-pointer styles for .md-mermaid in app.css', () => {
+    const btnRule = /\.md-mermaid-btn\s*\{([\s\S]*?)\}/.exec(css)?.[1] ?? '';
+    const viewportRule = /\.md-mermaid-viewport\s*\{([\s\S]*?)\}/.exec(css)?.[1] ?? '';
+    const finePointerStart = css.indexOf(
+      '@media (min-width: 768px) and (hover: hover) and (pointer: fine)',
+    );
+    const finePointerSection = finePointerStart >= 0 ? css.slice(finePointerStart) : '';
+
+    expect(btnRule).toContain('min-width: 44px');
+    expect(btnRule).toContain('min-height: 44px');
+    expect(viewportRule).toContain('overflow-x: auto');
+    expect(finePointerSection).toContain('.md-mermaid-toolbar { opacity: 0; }');
+    expect(finePointerSection).toContain('.md-mermaid:hover .md-mermaid-toolbar');
   });
 });
 
