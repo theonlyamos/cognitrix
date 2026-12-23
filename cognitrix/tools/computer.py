@@ -22,7 +22,7 @@ from cognitrix.computer import (
     get_driver,
     which_computer,
 )
-from cognitrix.computer.batch import execute_action_plan
+from cognitrix.computer.batch import execute_action_plan, manage_window_navigation
 from cognitrix.computer.diff import diff_elements, format_diff
 from cognitrix.tools.misc import coords_normalized, queue_image
 from cognitrix.tools.tool import tool
@@ -560,8 +560,10 @@ def _step_element(driver: Any, window_id: int, step: Any) -> Any:
                 continue
             return el
         return None
-    if step.x is not None and step.y is not None:
-        return _snapshot_element(driver, window_id, point=(step.x, step.y))
+    pt_x = step.x if step.x is not None else getattr(step, 'from_x', None)
+    pt_y = step.y if step.y is not None else getattr(step, 'from_y', None)
+    if pt_x is not None and pt_y is not None:
+        return _snapshot_element(driver, window_id, point=(pt_x, pt_y))
     if step.action in ('set_text', 'type', 'press_key'):
         return _snapshot_element(driver, window_id)
     return None
@@ -628,14 +630,23 @@ def _safety_gate(
     from cognitrix.tools.tool import run_on_calling_loop
 
     title, url = _window_meta(driver, window_id, element=element, win=win)
-    decision = safety.evaluate_action(
-        action,
-        label=label,
-        text=text,
-        element=element,
-        window_title=title,
-        url=url,
-    )
+    held: tuple[str, ...] = ()
+    held_fn = getattr(driver, 'held_keys', None)
+    if callable(held_fn):
+        try:
+            held = tuple(held_fn() or ())
+        except Exception:
+            held = ()
+    eval_kwargs: dict[str, Any] = {
+        'label': label,
+        'text': text,
+        'element': element,
+        'window_title': title,
+        'url': url,
+    }
+    if held and _supports_kwarg(safety.evaluate_action, 'held_keys'):
+        eval_kwargs['held_keys'] = held
+    decision = safety.evaluate_action(action, **eval_kwargs)
     if decision.verdict == 'allow':
         return None
     # Saved sign-ins already cleared saved_sign_ins.prepare() (vault ownership,
@@ -656,18 +667,20 @@ def _safety_gate(
     display_label = label or str(getattr(element, 'name', '') or '') or decision.reason
     timeout = max(30.0, float(decision.countdown_s) + 15.0)
     effective_escalate = escalate_check if escalate_check is not None else (lambda _decision: bool(approved))
+    gate_kwargs: dict[str, Any] = {
+        'escalate_check': effective_escalate,
+        'takeover_check': _takeover_check(driver),
+        'label': display_label,
+        'window_id': int(window_id),
+        'x': sx,
+        'y': sy,
+        'agent': actor.agent,
+        'agent_id': actor.agent_id,
+    }
+    if held and _supports_kwarg(safety.gate_action, 'held_keys'):
+        gate_kwargs['held_keys'] = held
     result = run_on_calling_loop(
-        safety.gate_action(
-            decision,
-            escalate_check=effective_escalate,
-            takeover_check=_takeover_check(driver),
-            label=display_label,
-            window_id=int(window_id),
-            x=sx,
-            y=sy,
-            agent=actor.agent,
-            agent_id=actor.agent_id,
-        ),
+        safety.gate_action(decision, **gate_kwargs),
         timeout=timeout,
     )
     if result.allowed:
@@ -729,17 +742,19 @@ def list_windows(search: str | None = None, computer: str = AGENT):
 
 
 @tool(category='system')
-def open_app(target: str, computer: str = AGENT):
+def open_app(target: str, args: str | None = None, timeout_s: float = 15.0, computer: str = AGENT):
     """Open an app, file or folder in the background, without taking focus, and return its window id.
     Args:
         target (str): An app name ("Notepad", "Calculator"), a web address ("https://x.com", opens in the
             browser), or the full path of a file or folder.
+        args (str, optional): Extra command-line arguments passed when launching an app.
+        timeout_s (float, optional): Seconds to wait for the new window to appear (default 15.0).
         computer (str, optional): 'agent' (default) opens it on your own sandboxed computer. 'person' opens it
             on the person's own computer, only when they explicitly asked you to work on their computer.
             'browser' opens a web address in a tab of the person's own linked browser.
     """
     def go(driver):
-        win = driver.open(target)
+        win = _call_driver(driver.open, target, timeout_s=float(timeout_s), args=args)
         if win is None:
             return (f'Opened {target!r}, but no new window appeared. Call list_windows to find it '
                     '(some apps reuse an existing window).')
@@ -767,7 +782,8 @@ def _asks_for_password(elements) -> bool:
     return False
 
 @tool(category='system')
-def look_at_window(window_id: int, find: str | None = None, max_elements: int = 60, computer: str = AGENT, *, parent: Any | None = None):
+def look_at_window(window_id: int, find: str | None = None, max_elements: int = 60,
+                   crop: list[int] | None = None, computer: str = AGENT, *, parent: Any | None = None):
     """Look at one app window: you get its screenshot (attached after this result, even if other windows
     cover it) and a numbered list of its controls. Use those numbers with click_element and set_text, which
     are more reliable than clicking pixels. Look again after acting, because numbers change.
@@ -775,12 +791,21 @@ def look_at_window(window_id: int, find: str | None = None, max_elements: int = 
         window_id (int): Window id from list_windows or open_app.
         find (str, optional): Only list controls whose name or value contains this text.
         max_elements (int, optional): Most controls to list (default 60).
+        crop (list[int], optional): Optional [x, y, width, height] region in pixels to zoom into.
         computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
     """
     def go(driver):
+        crop_tuple: tuple[int, int, int, int] | None = None
+        if crop is not None:
+            if not isinstance(crop, (list, tuple)) or len(crop) != 4:
+                raise DriverError('crop must be [x, y, width, height].')
+            crop_tuple = (int(crop[0]), int(crop[1]), int(crop[2]), int(crop[3]))
         # Filtered here, not by the driver: a hidden value must not decide
         # what matches, or searching for its pieces would give it away.
-        image, snap, shown, note = driver.look(window_id, None, 1_000_000, viewer=_viewer(parent))
+        look_kwargs: dict[str, Any] = {'viewer': _viewer(parent)}
+        if crop_tuple is not None:
+            look_kwargs['crop'] = crop_tuple
+        image, snap, shown, note = _call_driver(driver.look, window_id, None, 1_000_000, **look_kwargs)
         secrets = _saved_values()
         hidden = _hidden_controls(driver, window_id, snap.elements, secrets)
         if find:
@@ -919,7 +944,9 @@ async def show_screenshot(window_id: int, caption: str = '', computer: str = AGE
 
 
 @tool(category='system')
-def click_element(window_id: int, element: int, action: str = 'click', use_screen: bool = False, computer: str = AGENT,
+def click_element(window_id: int, element: int, action: str = 'click', button: str = 'left',
+                  double: bool = False, clicks: int = 1, modifiers: list[str] | None = None,
+                  use_screen: bool = False, computer: str = AGENT,
                   observe: bool = True, *, parent: Any | None = None, approved: bool = False):
     """Act on a control from your latest look_at_window of that window, in the background.
     action "click" presses buttons and links and opens list items; use "select" to only select an item,
@@ -930,6 +957,10 @@ def click_element(window_id: int, element: int, action: str = 'click', use_scree
         window_id (int): Window id.
         element (int): Control number from look_at_window (or a previous observed action).
         action (str, optional): click, select, toggle or expand. Default click.
+        button (str, optional): Mouse button when action='click': left, right or middle. Default left.
+        double (bool, optional): Double-click when action='click'. Default false.
+        clicks (int, optional): Number of clicks (e.g. 2 for double, 3 for triple). Default 1.
+        modifiers (list[str], optional): Modifier keys held during click, e.g. ["ctrl"], ["shift"].
         use_screen (bool, optional): Only after a result said this needs the screen: bring the window to the front
             for a moment and use the real mouse and keyboard, then put things back. The person is asked first.
         computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
@@ -943,6 +974,44 @@ def click_element(window_id: int, element: int, action: str = 'click', use_scree
         if blocked is not None:
             return blocked
         before = _pre_state(driver, window_id) if observe else (None, None)
+        from cognitrix.computer.batch import _has_held_modifiers
+
+        needs_point_click = (
+            action == 'click'
+            and (
+                (button or 'left').strip().lower() != 'left'
+                or bool(double)
+                or int(clicks) != 1
+                or bool(modifiers)
+                or _has_held_modifiers(driver)
+            )
+        )
+        if needs_point_click:
+            rect = getattr(el, 'rect', None) if el is not None else None
+            snap = (getattr(driver, '_snapshots', None) or {}).get(int(window_id))
+            if snap is not None and rect and len(rect) == 4 and rect[2] > rect[0] and rect[3] > rect[1]:
+                scale = float(getattr(snap, 'scale', 1.0) or 1.0)
+                origin = getattr(snap, 'origin', (0, 0)) or (0, 0)
+                ix = ((rect[0] + rect[2]) / 2.0 - origin[0]) / scale
+                iy = ((rect[1] + rect[3]) / 2.0 - origin[1]) / scale
+                result = _call_driver(
+                    driver.click_point,
+                    window_id,
+                    ix,
+                    iy,
+                    button,
+                    double,
+                    viewer=_viewer(parent),
+                    use_screen=use_screen,
+                    observe=observe,
+                    clicks=clicks,
+                    modifiers=modifiers,
+                )
+                return _action_outcome(driver, window_id, result, observe=observe, before_state=before)
+            return ToolOutcome.failure(
+                'computer_use',
+                'Cannot perform non-default click (button/double/clicks/modifiers) without valid element bounds and snapshot; call look_at_window first.',
+            )
         result = _call_driver(
             driver.act_on_element,
             window_id,
@@ -1006,6 +1075,7 @@ def set_text(window_id: int, text: str, element: int | None = None, computer: st
 
 @tool(category='system')
 def click_in_window(window_id: int, x: int, y: int, button: str = 'left', double: bool = False,
+                    clicks: int = 1, modifiers: list[str] | None = None,
                     use_screen: bool = False, computer: str = AGENT, observe: bool = True, *,
                     parent: Any | None = None, approved: bool = False):
     """Click a point in a window's latest look_at_window screenshot, in the background. Use click_element
@@ -1014,8 +1084,10 @@ def click_in_window(window_id: int, x: int, y: int, button: str = 'left', double
         window_id (int): Window id.
         x (int): X in the window screenshot.
         y (int): Y in the window screenshot.
-        button (str, optional): left or right. Default left.
+        button (str, optional): left, right or middle. Default left.
         double (bool, optional): Double-click. Default false.
+        clicks (int, optional): Number of clicks (e.g. 2 for double, 3 for triple). Default 1.
+        modifiers (list[str], optional): Modifier keys held during click, e.g. ["ctrl"], ["shift"].
         use_screen (bool, optional): Only after a result said this needs the screen: bring the window to the front
             for a moment and use the real mouse and keyboard, then put things back. The person is asked first.
         computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
@@ -1042,6 +1114,8 @@ def click_in_window(window_id: int, x: int, y: int, button: str = 'left', double
             viewer=_viewer(parent),
             use_screen=use_screen,
             observe=observe,
+            clicks=clicks,
+            modifiers=modifiers,
         )
         return _action_outcome(driver, window_id, result, observe=observe, before_state=before)
     return _run(go, parent, computer)
@@ -1110,7 +1184,7 @@ def type_in_window(window_id: int, text: str, x: int | None = None, y: int | Non
 
 
 @tool(category='system')
-def press_key_in_window(window_id: int, keys: str, use_screen: bool = False, computer: str = AGENT,
+def press_key_in_window(window_id: int, keys: str, repeat: int = 1, use_screen: bool = False, computer: str = AGENT,
                         observe: bool = True, *, parent: Any | None = None, approved: bool = False):
     """Press a key or shortcut in a window in the background, e.g. "enter", "tab", "down", "ctrl+s", "ctrl+w".
     Prefer a shortcut over opening a menu (menus in modern apps take the screen). Browsers and Electron apps
@@ -1118,6 +1192,7 @@ def press_key_in_window(window_id: int, keys: str, use_screen: bool = False, com
     Args:
         window_id (int): Window id.
         keys (str): Key name, or keys joined with + for a shortcut.
+        repeat (int, optional): Number of times to press the key/shortcut (default 1, max 50).
         use_screen (bool, optional): Only after a result said this needs the screen: bring the window to the front
             for a moment and use the real mouse and keyboard, then put things back. The person is asked first.
         computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
@@ -1139,6 +1214,7 @@ def press_key_in_window(window_id: int, keys: str, use_screen: bool = False, com
             use_screen=use_screen,
             viewer=_viewer(parent),
             observe=observe,
+            repeat=repeat,
         )
         return _action_outcome(driver, window_id, result, observe=observe, before_state=before)
     return _run(go, parent, computer)
@@ -1146,6 +1222,7 @@ def press_key_in_window(window_id: int, keys: str, use_screen: bool = False, com
 
 @tool(category='system')
 def scroll_window(window_id: int, direction: str = 'down', amount: int = 3, element: int | None = None,
+                  x: int | None = None, y: int | None = None, use_screen: bool = False,
                   computer: str = AGENT, observe: bool = True, *, parent: Any | None = None):
     """Scroll a window, or one of its scrollable controls, in the background.
     Args:
@@ -1153,10 +1230,16 @@ def scroll_window(window_id: int, direction: str = 'down', amount: int = 3, elem
         direction (str, optional): up, down, left or right. Default down.
         amount (int, optional): Steps to scroll (default 3).
         element (int, optional): Control number of the area to scroll; default is the main scrollable area.
+        x (int, optional): Optional X in the window screenshot to scroll at.
+        y (int, optional): Optional Y in the window screenshot to scroll at.
+        use_screen (bool, optional): Use real mouse wheel on screen instead of background messages.
         computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
         observe (bool, optional): Return settled control diff, refreshed snapshot, and compact screenshot (default true).
     """
     def go(driver):
+        ix = iy = None
+        if x is not None and y is not None:
+            ix, iy = _image_point(driver, window_id, x, y)
         before = _pre_state(driver, window_id) if observe else (None, None)
         result = _call_driver(
             driver.scroll,
@@ -1164,6 +1247,9 @@ def scroll_window(window_id: int, direction: str = 'down', amount: int = 3, elem
             direction,
             amount,
             element,
+            x=ix,
+            y=iy,
+            use_screen=use_screen,
             viewer=_viewer(parent),
             observe=observe,
         )
@@ -1172,21 +1258,361 @@ def scroll_window(window_id: int, direction: str = 'down', amount: int = 3, elem
 
 
 @tool(category='system')
+def move_mouse_in_window(window_id: int, x: int, y: int, use_screen: bool = False,
+                         computer: str = AGENT, observe: bool = True, *, parent: Any | None = None):
+    """Move or hover the mouse pointer over (x, y) in a window's latest look_at_window screenshot.
+    Args:
+        window_id (int): Window id.
+        x (int): X in the window screenshot.
+        y (int): Y in the window screenshot.
+        use_screen (bool, optional): Move the real on-screen pointer (default false).
+        computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
+        observe (bool, optional): Return settled control diff, refreshed snapshot, and compact screenshot (default true).
+    """
+    def go(driver):
+        ix, iy = _image_point(driver, window_id, x, y)
+        el = _snapshot_element(driver, window_id, point=(ix, iy))
+        screen_pt = _screen_point(driver, window_id, ix, iy)
+        blocked = _safety_gate(
+            driver, window_id, 'move_mouse_in_window', element=el, point=screen_pt, parent=parent,
+        )
+        if blocked is not None:
+            return blocked
+        before = _pre_state(driver, window_id) if observe else (None, None)
+        result = _call_driver(
+            driver.move_pointer,
+            window_id,
+            ix,
+            iy,
+            use_screen=use_screen,
+            viewer=_viewer(parent),
+            observe=observe,
+        )
+        return _action_outcome(driver, window_id, result, observe=observe, before_state=before)
+    return _run(go, parent, computer)
+
+
+@tool(category='system')
+def drag_in_window(window_id: int, from_x: int, from_y: int, to_x: int, to_y: int,
+                   button: str = 'left', duration_ms: int = 300, steps: int = 12,
+                   use_screen: bool = False, computer: str = AGENT, observe: bool = True,
+                   *, parent: Any | None = None, approved: bool = False):
+    """Drag the mouse pointer from (from_x, from_y) to (to_x, to_y) in a window's latest look_at_window screenshot.
+    Args:
+        window_id (int): Window id.
+        from_x (int): Starting X in the window screenshot.
+        from_y (int): Starting Y in the window screenshot.
+        to_x (int): Ending X in the window screenshot.
+        to_y (int): Ending Y in the window screenshot.
+        button (str, optional): Mouse button: left, right or middle. Default left.
+        duration_ms (int, optional): Total drag duration in milliseconds (default 300).
+        steps (int, optional): Number of intermediate move steps (default 12).
+        use_screen (bool, optional): Use the real on-screen pointer (default false).
+        computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
+        observe (bool, optional): Return settled control diff, refreshed snapshot, and compact screenshot (default true).
+    """
+    def go(driver):
+        fx, fy = _image_point(driver, window_id, from_x, from_y)
+        tx, ty = _image_point(driver, window_id, to_x, to_y)
+        el = _snapshot_element(driver, window_id, point=(fx, fy))
+        screen_pt = _screen_point(driver, window_id, fx, fy)
+        blocked = _safety_gate(
+            driver, window_id, 'drag_in_window', element=el, point=screen_pt, parent=parent,
+            approved=approved,
+        )
+        if blocked is not None:
+            return blocked
+        before = _pre_state(driver, window_id) if observe else (None, None)
+        clamped_duration = max(0, min(10_000, int(duration_ms)))
+        clamped_steps = max(1, min(100, int(steps)))
+        result = _call_driver(
+            driver.drag,
+            window_id,
+            fx,
+            fy,
+            tx,
+            ty,
+            button=button,
+            duration_ms=clamped_duration,
+            steps=clamped_steps,
+            use_screen=use_screen,
+            viewer=_viewer(parent),
+            observe=observe,
+        )
+        return _action_outcome(driver, window_id, result, observe=observe, before_state=before)
+    return _run(go, parent, computer)
+
+
+@tool(category='system')
+def mouse_button_in_window(window_id: int, action: str, x: int, y: int, button: str = 'left',
+                           use_screen: bool = False, computer: str = AGENT, observe: bool = True,
+                           *, parent: Any | None = None, approved: bool = False):
+    """Press ('down') or release ('up') a mouse button at (x, y) in a window's latest look_at_window screenshot.
+    Args:
+        window_id (int): Window id.
+        action (str): 'down' or 'up'.
+        x (int): X in the window screenshot.
+        y (int): Y in the window screenshot.
+        button (str, optional): left, right or middle. Default left.
+        use_screen (bool, optional): Use the real on-screen pointer (default false).
+        computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
+        observe (bool, optional): Return settled control diff, refreshed snapshot, and compact screenshot (default true).
+    """
+    def go(driver):
+        ix, iy = _image_point(driver, window_id, x, y)
+        el = _snapshot_element(driver, window_id, point=(ix, iy))
+        screen_pt = _screen_point(driver, window_id, ix, iy)
+        blocked = _safety_gate(
+            driver, window_id, 'mouse_button_in_window', element=el, point=screen_pt, parent=parent,
+            approved=approved,
+        )
+        if blocked is not None:
+            return blocked
+        before = _pre_state(driver, window_id) if observe else (None, None)
+        result = _call_driver(
+            driver.mouse_button,
+            window_id,
+            action,
+            ix,
+            iy,
+            button=button,
+            use_screen=use_screen,
+            viewer=_viewer(parent),
+            observe=observe,
+        )
+        return _action_outcome(driver, window_id, result, observe=observe, before_state=before)
+    return _run(go, parent, computer)
+
+
+@tool(category='system')
+def key_hold_in_window(window_id: int, key: str, action: str, use_screen: bool = False,
+                       computer: str = AGENT, observe: bool = True,
+                       *, parent: Any | None = None, approved: bool = False):
+    """Press ('down') or release ('up') a single key in a window.
+    Args:
+        window_id (int): Window id.
+        key (str): Single key name (e.g. "shift", "ctrl", "a").
+        action (str): 'down' or 'up'.
+        use_screen (bool, optional): Use the real on-screen keyboard (default false).
+        computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
+        observe (bool, optional): Return settled control diff, refreshed snapshot, and compact screenshot (default true).
+    """
+    def go(driver):
+        el = _snapshot_element(driver, window_id)
+        blocked = _safety_gate(
+            driver, window_id, 'key_hold_in_window', text=key, element=el, parent=parent,
+            approved=approved,
+        )
+        if blocked is not None:
+            return blocked
+        before = _pre_state(driver, window_id) if observe else (None, None)
+        result = _call_driver(
+            driver.key_hold,
+            window_id,
+            key,
+            action,
+            use_screen=use_screen,
+            viewer=_viewer(parent),
+            observe=observe,
+        )
+        return _action_outcome(driver, window_id, result, observe=observe, before_state=before)
+    return _run(go, parent, computer)
+
+
+@tool(category='system')
+def manage_window(window_id: int, action: str, x: int | None = None, y: int | None = None,
+                  width: int | None = None, height: int | None = None, url: str | None = None,
+                  accept: bool | None = None, prompt_text: str | None = None,
+                  computer: str = AGENT, *, parent: Any | None = None, approved: bool = False):
+    """Manage a window or browser tab: focus, minimize, maximize, restore, close, move, resize,
+    browser navigation (navigate, back, forward, reload), or handle_dialog (linked browser).
+    Args:
+        window_id (int): Window id from list_windows or open_app.
+        action (str): One of focus, minimize, maximize, restore, close, move, resize, navigate, back, forward, reload, handle_dialog.
+        x (int, optional): Target X screen position (for move).
+        y (int, optional): Target Y screen position (for move).
+        width (int, optional): Target width in pixels (for resize).
+        height (int, optional): Target height in pixels (for resize).
+        url (str, optional): Target URL (for navigate).
+        accept (bool, optional): Accept or dismiss a browser dialog (for handle_dialog in linked browser).
+        prompt_text (str, optional): Text to enter into a browser prompt dialog (for handle_dialog in linked browser).
+        computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
+    """
+    def go(driver):
+        act = str(action or '').strip().lower()
+        blocked = _safety_gate(
+            driver, window_id, 'manage_window', label=act, text=url or prompt_text or '', parent=parent,
+            approved=approved,
+        )
+        if blocked is not None:
+            return blocked
+        if act == 'handle_dialog':
+            return ToolOutcome.failure(
+                'unsupported',
+                "manage_window with action='handle_dialog' is only supported in a linked browser (computer='browser').",
+            )
+        if act in ('navigate', 'back', 'forward', 'reload'):
+            if act == 'navigate' and not str(url or '').strip():
+                return ToolOutcome.failure('invalid_arguments', "manage_window with action='navigate' requires url.")
+            res = manage_window_navigation(driver, window_id, act, url=url, viewer=_viewer(parent))
+            return _done(res)
+        res = _call_driver(
+            driver.manage_window,
+            window_id,
+            act,
+            x=x,
+            y=y,
+            width=width,
+            height=height,
+            viewer=_viewer(parent),
+        )
+        return _done(res)
+    return _run(go, parent, computer)
+
+
+@tool(category='system')
+def clipboard_read(computer: str = AGENT, *, parent: Any | None = None, approved: bool = False):
+    """Read text from the system clipboard.
+    Args:
+        computer (str, optional): 'agent' (default) reads from your sandboxed computer, 'person' from the person's computer.
+    """
+    def go(driver):
+        blocked = _safety_gate(driver, 0, 'clipboard_read', parent=parent, approved=approved)
+        if blocked is not None:
+            return blocked
+        text = str(driver.clipboard_read() or '')
+        return _redact_text(text, _saved_values())
+    return _run(go, parent, computer)
+
+
+@tool(category='system')
+def clipboard_write(text: str, computer: str = AGENT, *, parent: Any | None = None, approved: bool = False):
+    """Write text to the system clipboard.
+    Args:
+        text (str): Text to place on the clipboard.
+        computer (str, optional): 'agent' (default) writes to your sandboxed computer, 'person' to the person's computer.
+    """
+    def go(driver):
+        blocked = _safety_gate(driver, 0, 'clipboard_write', text=text, parent=parent, approved=approved)
+        if blocked is not None:
+            return blocked
+        return _done(driver.clipboard_write(text))
+    return _run(go, parent, computer)
+
+
+@tool(category='system')
+def wait_in_window(window_id: int, ms: int = 1000, selector: str | None = None,
+                   text: str | None = None, computer: str = AGENT, *, parent: Any | None = None):
+    """Wait for a short delay or until a control/text appears in a window (clamped to 30000ms).
+    Args:
+        window_id (int): Window id.
+        ms (int, optional): Milliseconds to wait or timeout (default 1000, max 30000).
+        selector (str, optional): Optional control name substring to wait for (matched against accessibility control names, not a CSS selector).
+        text (str, optional): Optional text in window title or controls to wait for.
+        computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
+    """
+    def go(driver):
+        clamped = max(0, min(int(ms), 30_000))
+        if selector is None and text is None:
+            deadline = time.monotonic() + clamped / 1000.0
+            check_stopped = getattr(driver, '_check_stopped', None)
+            check_held = getattr(driver, '_check_held', None)
+            while True:
+                if callable(check_stopped):
+                    check_stopped()
+                if callable(check_held):
+                    check_held()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.05, remaining))
+            return f'Waited {clamped}ms in window {window_id}.'
+        secrets = _saved_values()
+
+        def mask_plan_elements(elements: list[Any]) -> list[Any]:
+            hidden = _hidden_controls(driver, window_id, elements, secrets)
+            return _mask_elements(elements, hidden, secrets)
+
+        plan = execute_action_plan(
+            driver,
+            window_id,
+            [{'action': 'wait_for', 'name': selector, 'text': text, 'timeout_ms': clamped}],
+            mask_elements=mask_plan_elements,
+            viewer=_viewer(parent),
+        )
+        if plan.ok and plan.outcomes:
+            return plan.outcomes[0].message
+        return ToolOutcome.failure('timeout', plan.stopped_reason or f'Timed out after {clamped}ms.')
+    return _run(go, parent, computer)
+
+
+@tool(name='Upload File', category='system')
+def upload_file(window_id: int, files: list[str], element: int | None = None,
+                selector: str | None = None, computer: str | None = None,
+                *, approved: bool = False) -> ToolOutcome:
+    """Attach one or more local files to a file input in a linked browser tab.
+    Always prompts the person for explicit per-call approval before running.
+    Args:
+        window_id (int): Tab/window id from list_windows or open_app.
+        files (list[str]): Non-empty list of local file paths to attach.
+        element (int, optional): File input control number from look_at_window.
+        selector (str, optional): CSS selector for the file input element.
+        computer (str, optional): Must be 'browser' (or a linked-browser turn).
+    """
+    if not isinstance(files, list) or not files or not all(isinstance(f, str) and f.strip() for f in files):
+        return ToolOutcome.failure('invalid_arguments', 'files must be a non-empty list of file path strings.')
+    if not approved:
+        return ToolOutcome.failure('approval_required', 'upload_file requires explicit user approval.')
+    return ToolOutcome.failure(
+        'unsupported',
+        'upload_file attaches local files in the linked browser (computer="browser"). '
+        'It is not supported on desktop or sandboxed windows.',
+    )
+
+
+@tool(category='system')
+def list_monitors(computer: str = AGENT, *, parent: Any | None = None):
+    """List connected monitors/displays and their geometry.
+    Args:
+        computer (str, optional): 'agent' (default) or 'person'.
+    """
+    def go(driver):
+        monitors = driver.list_monitors()
+        if not monitors:
+            return 'No monitors found.'
+        lines = []
+        for idx, m in enumerate(monitors):
+            if isinstance(m, dict):
+                name = m.get('name') or f'monitor-{idx}'
+                w = m.get('width', 0)
+                h = m.get('height', 0)
+                x = m.get('x', 0)
+                y = m.get('y', 0)
+                primary = ' primary' if m.get('primary') else ''
+                lines.append(f'{idx}: {name} {w}x{h} at ({x}, {y}){primary}')
+            else:
+                lines.append(f'{idx}: {m}')
+        return '\n'.join(lines)
+    return _run(go, parent, computer)
+
+
+@tool(category='system')
 def run_action_plan(window_id: int, steps: list[dict[str, Any]], pacing: str | None = None,
                     computer: str = AGENT, *, parent: Any | None = None, approved: bool = False):
     """Run a short multi-step UI plan in one call with per-step accessibility checks, returning only on
     completion or the first mismatch/error, along with a step trace, final control diff, and masked screenshot.
-    Supported step actions: click, set_text, type, press_key, scroll, wait_for (element/name/role/text/title).
+    Supported step actions: click, move, drag, mouse_down, mouse_up, set_text, type, press_key, key_down, key_up,
+    scroll, wait_for (element/name/role/text/title), sleep/wait (ms delay), manage_window.
     Each step may include an ``expect`` dict with assertions: exists, not_exists, value_contains, focused,
     title_contains. Saved sign-in placeholders ({{secret:...}}) are not allowed here; use set_text or
-    type_in_window one field per call for sign-ins. Not supported in a linked browser or on a paired PC.
+    type_in_window one field per call for sign-ins. Not supported in a linked browser.
     Args:
         window_id (int): Window id from list_windows or open_app.
         steps (list[dict]): Ordered list of step dicts (bounded by pacing's max_batch_steps: deliberate=4,
             balanced=8, fast=12). Example: [{"action": "set_text", "element": 1, "text": "hello",
             "expect": {"value_contains": "hello"}}, {"action": "press_key", "keys": "enter"}].
         pacing (str, optional): Optional pacing override: 'deliberate', 'balanced', or 'fast'.
-        computer (str, optional): 'agent' (default) or 'person' (not supported on 'browser' or paired PCs).
+        computer (str, optional): 'agent' (default) or 'person' (not supported on 'browser').
     """
     from cognitrix.browser.act import browser_now, names_browser
     from cognitrix.computer import saved_sign_ins
@@ -1200,11 +1626,22 @@ def run_action_plan(window_id: int, steps: list[dict[str, Any]], pacing: str | N
             '(look_at_window, click_element, set_text, type_in_window, press_key_in_window, scroll_window) instead.',
         )
     if getattr(ctx, 'device', None):
-        return ToolOutcome.failure(
-            'unsupported',
-            'run_action_plan is not supported on a paired PC. Use the individual window tools '
-            '(look_at_window, click_element, set_text, type_in_window, press_key_in_window, scroll_window) instead.',
+        from cognitrix.computer.paired.turn import run_remote
+        from cognitrix.tools.tool import run_on_calling_loop
+
+        remote_out = run_on_calling_loop(
+            run_remote(run_action_plan, {'window_id': window_id, 'steps': steps, 'pacing': pacing, 'computer': computer})
         )
+        if isinstance(remote_out, str) and "doesn't run on a paired PC" in remote_out:
+            return ToolOutcome.failure(
+                'unsupported',
+                'run_action_plan is not supported on this paired PC (it may need an update). Use the individual '
+                'window tools (look_at_window, click_element, set_text, type_in_window, press_key_in_window, '
+                'scroll_window) instead.',
+            )
+        if isinstance(remote_out, str) and remote_out.lstrip().startswith('Error:'):
+            return ToolOutcome.failure('computer_use', remote_out.removeprefix('Error:').strip())
+        return ToolOutcome.success(str(remote_out or ''))
 
     def go(driver):
         if not isinstance(steps, list) or not steps:
@@ -1214,7 +1651,7 @@ def run_action_plan(window_id: int, steps: list[dict[str, Any]], pacing: str | N
             if not isinstance(raw, dict):
                 return ToolOutcome.failure('invalid_arguments', f'Step {idx + 1} must be a dict.')
             text_val = raw.get('text') if raw.get('text') is not None else raw.get('value')
-            if saved_sign_ins.has_secrets(text_val):
+            if saved_sign_ins.has_secrets(text_val) or saved_sign_ins.has_secrets(raw.get('url')):
                 return ToolOutcome.failure(
                     'sign_in',
                     'Saved sign-in placeholders ({{secret:...}}) cannot be used in run_action_plan. '
@@ -1231,14 +1668,22 @@ def run_action_plan(window_id: int, steps: list[dict[str, Any]], pacing: str | N
             return _mask_elements(elements, hidden, secrets)
 
         def step_safety(step, _step_index, win):
-            if step.action == 'wait_for':
+            if step.action in ('wait_for', 'sleep', 'wait'):
                 return None
             el = _step_element(driver, window_id, step)
-            label = step.label or step.name or (step.element if isinstance(step.element, str) else '') or ''
-            text_arg = step.text if step.text is not None else (step.keys or '')
+            label = (
+                step.window_action
+                or step.label
+                or step.name
+                or (step.element if isinstance(step.element, str) else '')
+                or ''
+            )
+            text_arg = step.text if step.text is not None else (step.keys or step.url or '')
+            pt_x = step.x if step.x is not None else getattr(step, 'from_x', None)
+            pt_y = step.y if step.y is not None else getattr(step, 'from_y', None)
             screen_pt = (
-                _screen_point(driver, window_id, step.x, step.y)
-                if step.x is not None and step.y is not None
+                _screen_point(driver, window_id, pt_x, pt_y)
+                if pt_x is not None and pt_y is not None
                 else None
             )
             blocked = _safety_gate(

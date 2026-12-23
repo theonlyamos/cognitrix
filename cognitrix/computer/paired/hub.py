@@ -213,7 +213,7 @@ class Hub:
         images = [i for i in (reply.get('images') or [])[:4]
                   if isinstance(i, str) and i.startswith('data:image/') and len(i) < 8_000_000]
         effect = str(reply.get('effect') or '')
-        return text, images, effect if effect in ('acted', 'read', 'none') else ''
+        return text, images, effect if effect in ('acted', 'read', 'none', 'refused') else ''
 
 
 async def status(device_id: Any) -> dict[str, Any] | None:

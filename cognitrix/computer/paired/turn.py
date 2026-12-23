@@ -270,32 +270,74 @@ async def run_remote(tool: Any, params: dict[str, Any]) -> str | None:
     if getattr(ctx, 'device_read_only', False) and name not in READ_ONLY_PC_TOOLS:
         return (f"Error: {name} isn't allowed here. A helper agent can only look at files on the person's PC "
                 '(Read, Glob, Grep), not change them or run commands.')
+    from cognitrix.computer.pacing import turn_action_pacing
     from cognitrix.computer.paired.hub import DeviceUnavailable, hub
 
     label = (hub.get(device_id).name if hub.get(device_id) else None) or _names.get(str(device_id)) or 'The PC'
+    call_ctx: dict[str, Any] = {
+        'session_id': ctx.session_id,
+        'agent_id': ctx.agent_id,
+        'task_id': ctx.task_id,
+        'coords_normalized': _coords_normalized(),
+        **_project_folders(),
+    }
+    pacing = turn_action_pacing.get()
+    if pacing:
+        call_ctx['pacing'] = pacing
 
-    async def go() -> str:
-        return await hub.call(
+    async def go() -> tuple[str, list[str], str]:
+        return await hub.call_effect(
             device_id, name, _jsonable(params), power=power,
-            ctx={'session_id': ctx.session_id, 'agent_id': ctx.agent_id, 'task_id': ctx.task_id,
-                 'coords_normalized': _coords_normalized(), **_project_folders()},
+            ctx=call_ctx,
             timeout=CALL_TIMEOUT_S.get(name, DEFAULT_CALL_TIMEOUT_S),
         )
 
     try:
         try:
-            return await go()
+            text, images, effect = await go()
         except DeviceUnavailable as exc:
             if str(exc) != 'offline' or not ctx.task_id:
                 raise
             # A task waits for the PC to come back, then tells the person.
             if not await _wait_for(device_id, ctx, label, longest=MID_STEP_WAIT_S):
                 raise
-            return await go()
+            text, images, effect = await go()
     except DeviceUnavailable as exc:
         msg = str(exc)
+        if name == 'Run Action Plan' and (msg == 'not_allowed' or "doesn't run on a paired PC" in msg):
+            return ("Error: Run Action Plan doesn't run on a paired PC (it may need an update). "
+                    'Run steps one at a time with individual window tools '
+                    '(look_at_window, click_element, set_text, type_in_window, press_key_in_window, scroll_window) '
+                    'instead.')
         return _unavailable(msg, label, _is_group(device_id)) \
             if msg in ('offline', 'paused', f'no_{FILES}', f'no_{COMMANDS}', f'no_{APPS}') else f'Error: {msg}'
+
+    if images:
+        from cognitrix.tools.misc import queue_image
+        for image in images:
+            queue_image(image)
+    if effect:
+        from cognitrix.tasks import evidence
+        evidence.report(effect)
+    if name == 'Run Action Plan' and (
+        effect == 'refused'
+        or "doesn't run on a paired PC" in text
+        or 'is not available on this PC' in text
+        or 'not_allowed' in text
+    ):
+        return ("Error: Run Action Plan doesn't run on a paired PC (it may need an update). "
+                'Run steps one at a time with individual window tools '
+                '(look_at_window, click_element, set_text, type_in_window, press_key_in_window, scroll_window) '
+                'instead.')
+    if name == 'Clipboard Read' and text and ctx.user_id:
+        try:
+            from cognitrix.credentials import redact, redaction_map_for
+            secrets = await redaction_map_for(str(ctx.user_id))
+            if secrets:
+                text = redact(text, {s: 'saved sign-in' for s in secrets})
+        except Exception:
+            logger.debug('Could not redact Clipboard Read result', exc_info=True)
+    return text
 
 
 # (task id, device id) -> when a task gave up waiting for that PC, so its

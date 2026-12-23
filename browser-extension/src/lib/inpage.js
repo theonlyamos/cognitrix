@@ -12,10 +12,88 @@ export function install() {
   const clip = (text, n) => String(text || '').replace(/\s+/g, ' ').trim().slice(0, n);
 
   const shown = (el) => {
-    if (el.closest(`[${MARK}]`)) return false;
+    if (el.closest && el.closest(`[${MARK}]`)) return false;
     if (el.checkVisibility && !el.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true })) return false;
     const rect = el.getBoundingClientRect();
     return rect.width > 1 && rect.height > 1;
+  };
+
+  const queryAllDeep = (root, selector, out = [], seen = new Set()) => {
+    if (!root || !root.querySelectorAll) return out;
+    const all = root.querySelectorAll('*');
+    if (all.length) {
+      for (const el of all) {
+        if (el.hasAttribute && el.hasAttribute(MARK)) continue;
+        if (!seen.has(el) && el.matches && el.matches(selector)) {
+          seen.add(el);
+          out.push(el);
+        }
+        if (el.shadowRoot) queryAllDeep(el.shadowRoot, selector, out, seen);
+      }
+    } else {
+      for (const el of root.querySelectorAll(selector)) {
+        if (el.hasAttribute && el.hasAttribute(MARK)) continue;
+        if (!seen.has(el)) {
+          seen.add(el);
+          out.push(el);
+        }
+      }
+    }
+    return out;
+  };
+
+  const deepElementFromPoint = (doc, x, y) => {
+    let hit = doc?.elementFromPoint ? doc.elementFromPoint(x, y) : null;
+    const visited = new Set();
+    while (hit && hit.shadowRoot && !visited.has(hit)) {
+      visited.add(hit);
+      const inner = hit.shadowRoot.elementFromPoint ? hit.shadowRoot.elementFromPoint(x, y) : null;
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  };
+
+  const toViewport = (lx, ly) => {
+    const vv = window.visualViewport;
+    if (!vv) return { x: lx, y: ly };
+    const scale = vv.scale || 1;
+    return {
+      x: (lx - (vv.offsetLeft || 0)) * scale,
+      y: (ly - (vv.offsetTop || 0)) * scale,
+    };
+  };
+
+  const deepActiveElement = (doc) => {
+    let el = doc?.activeElement || null;
+    const visited = new Set();
+    while (el && el.shadowRoot && !visited.has(el)) {
+      visited.add(el);
+      const inner = el.shadowRoot.activeElement || null;
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    return el;
+  };
+
+  const viewportSize = () => {
+    const vv = window.visualViewport;
+    if (!vv) return { vw: window.innerWidth, vh: window.innerHeight };
+    const scale = vv.scale || 1;
+    return {
+      vw: Math.round(vv.width * scale) || window.innerWidth,
+      vh: Math.round(vv.height * scale) || window.innerHeight,
+    };
+  };
+
+  const toLayout = (vx, vy) => {
+    const vv = window.visualViewport;
+    if (!vv) return { x: vx, y: vy };
+    const scale = vv.scale || 1;
+    return {
+      x: vx / scale + (vv.offsetLeft || 0),
+      y: vy / scale + (vv.offsetTop || 0),
+    };
   };
 
   const roleOf = (el) => {
@@ -29,6 +107,9 @@ export function install() {
     if (tag === 'input') {
       const type = (el.type || 'text').toLowerCase();
       if (type === 'checkbox' || type === 'radio') return type;
+      if (type === 'range') return 'slider';
+      if (type === 'file') return 'file';
+      if (['color', 'date', 'time', 'datetime-local', 'month', 'week'].includes(type)) return type;
       if (['submit', 'button', 'reset', 'image'].includes(type)) return 'button';
       return 'textbox';
     }
@@ -38,7 +119,9 @@ export function install() {
   const nameOf = (el) => {
     const labelled = el.getAttribute('aria-labelledby');
     if (labelled) {
-      const text = labelled.split(/\s+/).map((id) => document.getElementById(id)?.innerText || '').join(' ');
+      const root = el.getRootNode?.() || el.ownerDocument || document;
+      const doc = el.ownerDocument || document;
+      const text = labelled.split(/\s+/).map((id) => (root.getElementById?.(id) || doc.getElementById?.(id))?.innerText || '').join(' ');
       if (text.trim()) return clip(text, 80);
     }
     const tag = el.tagName.toLowerCase();
@@ -70,11 +153,12 @@ export function install() {
     if (tag === 'input') {
       const type = (el.type || 'text').toLowerCase();
       if (type === 'checkbox' || type === 'radio') return el.checked ? 'checked' : 'not checked';
-      if (['submit', 'button', 'reset', 'image', 'file'].includes(type)) return null;
+      if (type === 'file') return el.files?.length ? clip(Array.from(el.files).map((f) => f.name).join(', '), 80) : null;
+      if (['submit', 'button', 'reset', 'image'].includes(type)) return null;
       return clip(el.value, 80);
     }
     if (tag === 'textarea') return clip(el.value, 80);
-    if (tag === 'select') return clip(el.selectedOptions[0]?.innerText || '', 80);
+    if (tag === 'select') return clip(el.selectedOptions?.[0]?.innerText || el.selectedOptions?.[0]?.text || '', 80);
     if (el.isContentEditable) return clip(el.innerText, 80);
     return null;
   };
@@ -106,16 +190,49 @@ export function install() {
     };
   };
 
-  const state = { els: [], beat: Date.now(), masked: [], maskTimer: null };
+  const state = { els: [], frames: [], offsets: [], beat: Date.now(), masked: [], maskTimer: null, pillEl: null };
+
+  const isOwnedShadowHit = (host, target) => {
+    if (!host?.shadowRoot || !target) return false;
+    let cur = target;
+    let stepped = false;
+    while (cur && cur !== host) {
+      if (cur.matches?.(SELECTOR)) return false;
+      const closestCtrl = cur.closest?.(SELECTOR);
+      if (closestCtrl && closestCtrl !== host) return false;
+      const tag = cur.tagName?.toLowerCase?.();
+      if (tag === 'label' && cur.control && cur.control !== host) return false;
+      const next = cur.parentNode || cur.host || null;
+      if (!next) break;
+      stepped = true;
+      cur = next;
+    }
+    if (cur === host) return true;
+    return !stepped && Boolean(host.shadowRoot.contains?.(target));
+  };
 
   // True when a click at the control's middle would land on it (or its label): not on something
   // over it, and not on another control inside it (a button in a focusable panel is its own control).
-  const reachable = (el, at) => {
-    const hit = document.elementFromPoint(at.x, at.y);
+  const reachable = (el, at, framesChain = null) => {
+    const doc = el.ownerDocument || document;
+    const hit = deepElementFromPoint(doc, at.x, at.y);
     if (!hit) return false;
-    if (hit === el || hit.closest(SELECTOR) === el) return true;
-    const label = hit.closest('label');
-    return Boolean(label && label.control === el);
+    const label = hit.closest?.('label');
+    const okLocal = hit === el || hit.closest?.(SELECTOR) === el || isOwnedShadowHit(el, hit) || Boolean(label && label.control === el);
+    if (!okLocal) return false;
+    if (framesChain && framesChain.length) {
+      let px = at.x;
+      let py = at.y;
+      for (let i = framesChain.length - 1; i >= 0; i -= 1) {
+        const frame = framesChain[i];
+        const fRect = frame.getBoundingClientRect();
+        px += fRect.left + (frame.clientLeft || 0);
+        py += fRect.top + (frame.clientTop || 0);
+        const parentDoc = frame.ownerDocument || document;
+        if (deepElementFromPoint(parentDoc, px, py) !== frame) return false;
+      }
+    }
+    return true;
   };
 
   const centre = (el) => {
@@ -123,63 +240,184 @@ export function install() {
     return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
   };
 
+  const frameOffset = (framesChain) => {
+    let x = 0;
+    let y = 0;
+    for (const frame of framesChain || []) {
+      const fRect = frame.getBoundingClientRect();
+      x += fRect.left + (frame.clientLeft || 0);
+      y += fRect.top + (frame.clientTop || 0);
+    }
+    return { x, y };
+  };
+
+  const collectFromDoc = (doc, framesChain, entries, crossOriginFrames, depth) => {
+    if (!doc || entries.length >= 500 || depth > 4) return;
+    const found = queryAllDeep(doc, SELECTOR).filter(shown);
+    const offset = frameOffset(framesChain);
+    for (const el of found) {
+      if (entries.length >= 500) break;
+      entries.push({ el, offset, frames: framesChain });
+    }
+    const frames = queryAllDeep(doc, 'iframe, frame').filter(shown);
+    for (const frame of frames) {
+      if (entries.length >= 500) break;
+      let childDoc = null;
+      try {
+        childDoc = frame.contentDocument || null;
+      } catch {
+        childDoc = null;
+      }
+      if (childDoc) {
+        collectFromDoc(
+          childDoc,
+          [...framesChain, frame],
+          entries,
+          crossOriginFrames,
+          depth + 1,
+        );
+      } else {
+        crossOriginFrames.push({
+          src: clip(frame.getAttribute?.('src') || '', 120),
+          title: clip(frame.getAttribute?.('title') || '', 80),
+        });
+      }
+    }
+  };
+
   globalThis.__cgx = {
     /** Number the page's controls. Returns what look_at_window lists. */
     collect() {
-      const found = Array.from(document.querySelectorAll(SELECTOR)).filter(shown).slice(0, 500);
-      state.els = found;
-      const vw = window.innerWidth;
-      const vh = window.innerHeight;
+      const entries = [];
+      const crossOriginFrames = [];
+      collectFromDoc(document, [], entries, crossOriginFrames, 0);
+      state.els = entries.map((e) => e.el);
+      state.frames = entries.map((e) => e.frames);
+      state.offsets = entries.map((e) => e.offset);
+      const { vw, vh } = viewportSize();
+      const vv = window.visualViewport;
       return {
         url: location.href, title: document.title || '', width: vw, height: vh, ratio: window.devicePixelRatio || 1,
         scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY), pageHeight: Math.round(document.documentElement.scrollHeight),
-        controls: found.map((el, index) => {
-          const at = centre(el);
-          return {
+        vvOffsetLeft: vv ? (vv.offsetLeft || 0) : 0,
+        vvOffsetTop: vv ? (vv.offsetTop || 0) : 0,
+        vvWidth: vv ? (vv.width || vw) : vw,
+        vvHeight: vv ? (vv.height || vh) : vh,
+        vvScale: vv ? (vv.scale || 1) : 1,
+        crossOriginFrames,
+        controls: entries.map(({ el, offset, frames }, index) => {
+          const localAt = centre(el);
+          const vpAt = toViewport(localAt.x + offset.x, localAt.y + offset.y);
+          const item = {
             n: index + 1, role: roleOf(el), name: nameOf(el), value: valueOf(el),
             // A place to click is only given when a click there would reach this control
             // (one cut off by a scrolling panel has its middle over something else).
-            x: Math.round(at.x), y: Math.round(at.y),
-            inView: at.x >= 0 && at.y >= 0 && at.x <= vw && at.y <= vh && reachable(el, at),
-            off: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+            x: Math.round(vpAt.x), y: Math.round(vpAt.y),
+            inView: vpAt.x >= 0 && vpAt.y >= 0 && vpAt.x <= vw && vpAt.y <= vh && reachable(el, localAt, frames),
+            off: Boolean(el.disabled || el.getAttribute?.('aria-disabled') === 'true'),
           };
+          if (el.tagName === 'SELECT') {
+            const opts = Array.from(el.options || []);
+            item.options = opts.slice(0, 20).map((o) => clip(o.text || o.innerText || o.value, 40)).filter(Boolean);
+            item.totalOptions = opts.length;
+          }
+          return item;
         }),
       };
     },
     /** A numbered control, scrolled into view: where to click it and what it is. */
     target(n) {
       const el = state.els[n - 1];
-      if (!el || !el.isConnected) return null;
-      let at = centre(el);
-      if (at.x < 0 || at.y < 0 || at.x > window.innerWidth || at.y > window.innerHeight) {
+      const framesChain = state.frames ? state.frames[n - 1] : null;
+      if (!el || !el.isConnected || framesChain?.some((f) => !f.isConnected)) return null;
+      const { vw, vh } = viewportSize();
+      const liveOffset = () => (framesChain ? frameOffset(framesChain) : (state.offsets[n - 1] || { x: 0, y: 0 }));
+      let off = liveOffset();
+      let localAt = centre(el);
+      let vpAt = toViewport(localAt.x + off.x, localAt.y + off.y);
+      if (vpAt.x < 0 || vpAt.y < 0 || vpAt.x > vw || vpAt.y > vh) {
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        at = centre(el);
+        off = liveOffset();
+        localAt = centre(el);
+        vpAt = toViewport(localAt.x + off.x, localAt.y + off.y);
       }
-      if (!reachable(el, at)) {
+      if (!reachable(el, localAt, framesChain)) {
         // Cut off by a scrolling panel, or under something: bring it into its panel's view and try once more.
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        at = centre(el);
+        off = liveOffset();
+        localAt = centre(el);
+        vpAt = toViewport(localAt.x + off.x, localAt.y + off.y);
       }
-      return { ...at, what: describe(el), isSelect: el.tagName === 'SELECT', covered: !reachable(el, at) };
+      return { ...vpAt, what: describe(el), isSelect: el.tagName === 'SELECT', covered: !reachable(el, localAt, framesChain) };
+    },
+    /** Return the DOM element for control n (used by Upload File). */
+    element(n) {
+      const el = state.els[n - 1];
+      return el && el.isConnected ? el : null;
+    },
+    /** Return true if a CSS selector matches in the document or any open Shadow DOM. */
+    hasSelector(selector) {
+      const search = (doc, depth = 0) => {
+        if (!doc || depth > 4) return false;
+        try {
+          if (queryAllDeep(doc, selector).length > 0) return true;
+        } catch {
+          // not a valid CSS selector: fall through to accessible name fallback
+        }
+        for (const frame of queryAllDeep(doc, 'iframe, frame')) {
+          try {
+            if (frame.contentDocument && search(frame.contentDocument, depth + 1)) return true;
+          } catch {
+            // cross-origin frame
+          }
+        }
+        return false;
+      };
+      if (search(document, 0)) return true;
+      const want = String(selector || '').trim().toLowerCase();
+      if (!want) return false;
+      const entries = [];
+      collectFromDoc(document, [], entries, [], 0);
+      return entries.some(({ el }) => nameOf(el).toLowerCase().includes(want));
+    },
+    /** Return true if text appears in document.title or control names/values across top + same-origin iframes. */
+    hasText(needle) {
+      const want = String(needle || '');
+      if (!want) return false;
+      if ((document.title || '').includes(want)) return true;
+      const entries = [];
+      collectFromDoc(document, [], entries, [], 0);
+      return entries.some(({ el }) => nameOf(el).includes(want) || String(valueOf(el) || '').includes(want));
+    },
+    /** Return the first element matching a CSS selector across Shadow DOM. */
+    querySelector(selector) {
+      return queryAllDeep(document, selector)[0] || null;
     },
     /** The element under a point, or the focused one when no point is given: its control when it is part of one. */
     pick(x, y) {
-      let el = x === null || x === undefined ? document.activeElement : document.elementFromPoint(x, y);
-      if (el && el !== document.body) el = el.closest(SELECTOR) || el;
+      let el;
+      if (x === null || x === undefined) {
+        el = deepActiveElement(document);
+      } else {
+        const pt = toLayout(x, y);
+        el = deepElementFromPoint(document, pt.x, pt.y);
+      }
+      if (el && el !== document.body) el = el.closest?.(SELECTOR) || el;
       return el && el !== document.body && el !== document.documentElement ? el : null;
     },
     describe,
     /** Focus a control (or keep the focused one) and select what it holds, ready to be typed over. */
     focus(n) {
-      const el = n ? state.els[n - 1] : document.activeElement;
+      const el = n ? state.els[n - 1] : deepActiveElement(document);
       if (!el || !el.isConnected || el === document.body) return null;
       if (el.tagName === 'SELECT') return { what: describe(el), isSelect: true };
       el.focus();
       if (typeof el.select === 'function') el.select();
       else if (el.isContentEditable) {
-        const range = document.createRange();
+        const doc = el.ownerDocument || document;
+        const range = doc.createRange();
         range.selectNodeContents(el);
-        const selection = window.getSelection();
+        const selection = (doc.defaultView || window).getSelection();
         selection.removeAllRanges();
         selection.addRange(range);
       }
@@ -187,11 +425,11 @@ export function install() {
     },
     /** Pick the option of a <select> whose text matches. */
     choose(n, text) {
-      const el = n ? state.els[n - 1] : document.activeElement;
+      const el = n ? state.els[n - 1] : deepActiveElement(document);
       if (!el || el.tagName !== 'SELECT') return false;
       const want = String(text).trim().toLowerCase();
-      const option = Array.from(el.options).find((o) => o.innerText.trim().toLowerCase() === want || o.value.toLowerCase() === want)
-        || Array.from(el.options).find((o) => o.innerText.trim().toLowerCase().includes(want));
+      const option = Array.from(el.options).find((o) => (o.innerText || o.text || '').trim().toLowerCase() === want || o.value.toLowerCase() === want)
+        || Array.from(el.options).find((o) => (o.innerText || o.text || '').trim().toLowerCase().includes(want));
       if (!option) return false;
       el.value = option.value;
       el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -203,7 +441,7 @@ export function install() {
     mask(ms) {
       this.unmask();
       state.maskTimer = setTimeout(() => this.unmask(), ms || 8000);
-      for (const el of document.querySelectorAll('input, textarea')) {
+      for (const el of queryAllDeep(document, 'input, textarea')) {
         if (!secret(el) || !el.value || (el.getAttribute('type') || '').toLowerCase() === 'password') continue;
         state.masked.push([el, '-webkit-text-security', el.style.getPropertyValue('-webkit-text-security'), el.style.getPropertyPriority('-webkit-text-security')]);
         el.style.setProperty('-webkit-text-security', 'disc', 'important');
@@ -227,6 +465,7 @@ export function install() {
     /** Show, or take away, the sign that an agent is working in this tab. */
     overlay(agent) {
       document.querySelectorAll(`[${MARK}]`).forEach((old) => old.remove());
+      state.pillEl = null;
       if (!agent) return;
       const host = document.createElement('div');
       host.setAttribute(MARK, '');
@@ -248,6 +487,7 @@ export function install() {
         if (event.isTrusted && typeof globalThis.cognitrixStop === 'function') globalThis.cognitrixStop('stop');
       });
       pill.append(label, stop);
+      state.pillEl = pill;
       root.append(glow, pill);
       document.documentElement.append(host);
       // If the driver goes away without saying (the debugging bar was closed), don't leave the sign up.
@@ -255,6 +495,7 @@ export function install() {
       const watch = setInterval(() => {
         if (!host.isConnected) clearInterval(watch);
         else if (Date.now() - state.beat > 6000) {
+          state.pillEl = null;
           host.remove();
           clearInterval(watch);
         }
@@ -263,8 +504,19 @@ export function install() {
     /** Where the Stop pill is, so the driver never clicks it for an agent. */
     pill() {
       const host = document.querySelector(`[${MARK}]`);
-      if (!host) return null;
-      return { left: window.innerWidth / 2 - 220, right: window.innerWidth / 2 + 220, top: window.innerHeight - 70, bottom: window.innerHeight };
+      if (!host) {
+        state.pillEl = null;
+        return null;
+      }
+      const rect = state.pillEl?.getBoundingClientRect?.();
+      if (rect && rect.width > 0 && rect.height > 0) {
+        const tl = toViewport(rect.left, rect.top);
+        const br = toViewport(rect.right, rect.bottom);
+        const margin = 6;
+        return { left: tl.x - margin, right: br.x + margin, top: tl.y - margin, bottom: br.y + margin };
+      }
+      const { vw, vh } = viewportSize();
+      return { left: vw / 2 - 220, right: vw / 2 + 220, top: vh - 70, bottom: vh };
     },
   };
   return true;

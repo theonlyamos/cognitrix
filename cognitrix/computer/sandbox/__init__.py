@@ -101,13 +101,25 @@ def element_from_dict(d: dict) -> Element:
 
 
 def snapshot_to_dict(s: Snapshot) -> dict:
-    return {'id': s.id, 'window_id': s.window_id, 'elements': [element_to_dict(e) for e in s.elements],
-            'origin': list(s.origin), 'size': list(s.size), 'scale': s.scale}
+    out: dict[str, Any] = {
+        'id': s.id, 'window_id': s.window_id, 'elements': [element_to_dict(e) for e in s.elements],
+        'origin': list(s.origin), 'size': list(s.size), 'scale': s.scale,
+    }
+    if s.window_rect is not None:
+        out['window_rect'] = [int(v) for v in s.window_rect]
+    return out
 
 
 def snapshot_from_dict(d: dict) -> Snapshot:
+    raw_wr = d.get('window_rect')
+    window_rect = (
+        (int(raw_wr[0]), int(raw_wr[1]), int(raw_wr[2]), int(raw_wr[3]))
+        if isinstance(raw_wr, (list, tuple)) and len(raw_wr) == 4
+        else None
+    )
     return Snapshot(d['id'], int(d['window_id']), [element_from_dict(e) for e in d.get('elements', [])],
-                    tuple(d['origin']), tuple(d['size']), float(d['scale']))
+                    tuple(d['origin']), tuple(d['size']), float(d['scale']),
+                    window_rect=window_rect)
 
 
 def result_to_dict(r: ActionResult) -> dict:

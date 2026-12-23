@@ -18,6 +18,8 @@ LOCAL_USER = 'local'  # the CLI, where nobody is signed in
 # Window tools that press, type or change something in an app.
 ACTION_TOOLS = frozenset({
     'click_element', 'set_text', 'click_in_window', 'type_in_window', 'press_key_in_window',
+    'move_mouse_in_window', 'drag_in_window', 'mouse_button_in_window', 'key_hold_in_window',
+    'manage_window',
     'run_action_plan', 'do_in_window',
 })
 
@@ -46,12 +48,18 @@ def _truthy_flag(value: Any) -> bool:
     return str(value).strip().lower() in ('true', '1', 'yes')
 
 
+_NAV_WINDOW_ACTIONS = frozenset({'navigate', 'back', 'forward', 'reload'})
+
+
 def uses_screen_param(params: dict | None) -> bool:
     """True when a window tool call requests real-screen input either via
-    top-level ``use_screen`` or on any step dict inside ``params.get('steps')``."""
+    top-level ``use_screen``, a ``manage_window`` navigation action, or on any
+    step dict inside ``params.get('steps')``."""
     if not isinstance(params, dict):
         return False
     if _truthy_flag(params.get('use_screen')):
+        return True
+    if str(params.get('action') or '').strip().lower() in _NAV_WINDOW_ACTIONS:
         return True
     steps = params.get('steps')
     if isinstance(steps, (list, tuple)):
@@ -59,8 +67,28 @@ def uses_screen_param(params: dict | None) -> bool:
             if isinstance(step, dict):
                 if _truthy_flag(step.get('use_screen')):
                     return True
-            elif _truthy_flag(getattr(step, 'use_screen', False)):
-                return True
+                if str(step.get('action') or '').strip().lower() == 'manage_window':
+                    sub = str(
+                        step.get('window_action')
+                        or step.get('sub_action')
+                        or step.get('name')
+                        or step.get('text')
+                        or ''
+                    ).strip().lower()
+                    if sub in _NAV_WINDOW_ACTIONS:
+                        return True
+            else:
+                if _truthy_flag(getattr(step, 'use_screen', False)):
+                    return True
+                if str(getattr(step, 'action', '') or '').strip().lower() == 'manage_window':
+                    sub = str(
+                        getattr(step, 'window_action', None)
+                        or getattr(step, 'name', None)
+                        or getattr(step, 'text', None)
+                        or ''
+                    ).strip().lower()
+                    if sub in _NAV_WINDOW_ACTIONS:
+                        return True
     return False
 
 

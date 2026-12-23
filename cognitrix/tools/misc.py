@@ -1490,8 +1490,67 @@ def take_screenshot(computer: str = 'agent'):
             'not as 0-1000 normalized values.')
 
 
+def _legacy_safety_gate(
+    action: str,
+    *,
+    text: str = '',
+    point: tuple[int, int] | None = None,
+    approved: bool = False,
+):
+    """Route legacy full-screen tools through cognitrix.computer.safety."""
+    from cognitrix.computer import safety
+    from cognitrix.computer.safety import MouseTakeoverDetector
+    from cognitrix.tools.tool import run_on_calling_loop
+    from cognitrix.tools.utils import ToolOutcome
+
+    window_title = ''
+    try:
+        from cognitrix.computer import get_driver
+
+        drv = get_driver()
+        backend = getattr(drv, 'backend', None)
+        if backend is not None and callable(getattr(backend, 'foreground', None)) and callable(getattr(backend, 'window', None)):
+            fg = backend.foreground()
+            win = backend.window(fg) if fg else None
+            if win is not None:
+                window_title = str(getattr(win, 'title', '') or '')
+    except Exception:
+        window_title = ''
+
+    decision = safety.evaluate_action(action, text=text, window_title=window_title)
+    if decision.verdict == 'allow':
+        return None
+
+    sx = int(point[0]) if point is not None else None
+    sy = int(point[1]) if point is not None else None
+    timeout = max(30.0, float(decision.countdown_s) + 15.0)
+    result = run_on_calling_loop(
+        safety.gate_action(
+            decision,
+            escalate_check=lambda _d: bool(approved),
+            takeover_check=MouseTakeoverDetector(cursor_pos=_pyautogui().position),
+            label=action,
+            x=sx,
+            y=sy,
+        ),
+        timeout=timeout,
+    )
+    if result.allowed:
+        return None
+    if result.verdict == 'block':
+        return ToolOutcome.failure('safety_blocked', result.reason or decision.reason)
+    if result.cancelled or result.taken_over or result.verdict == 'countdown':
+        return ToolOutcome.failure('safety_cancelled', result.reason or 'Action cancelled.')
+    if result.verdict == 'escalate' or result.escalated:
+        msg = result.reason or (
+            f'{decision.reason} Explicit human approval is required before performing this action.'
+        )
+        return ToolOutcome.failure('safety_escalated', msg)
+    return ToolOutcome.failure('safety_blocked', result.reason or decision.reason)
+
+
 @tool(category='system')
-def text_input(text: str, computer: str = 'agent'):
+def text_input(text: str, computer: str = 'agent', *, approved: bool = False):
     """Type text at the current keyboard focus (click the field first).
     Args:
         text (str): Text to type.
@@ -1500,12 +1559,14 @@ def text_input(text: str, computer: str = 'agent'):
     """
     if (refused := _screen_refusal(computer)) is not None:
         return refused
+    if (blocked := _legacy_safety_gate('text_input', text=text, approved=approved)) is not None:
+        return blocked
     _pyautogui().write(text, 0.02)
     return 'Text typed'
 
 
 @tool(category='system')
-def key_press(key: str, computer: str = 'agent'):
+def key_press(key: str, computer: str = 'agent', *, approved: bool = False):
     """Press one key, e.g. enter, tab, esc, backspace, up, down, pagedown, f5.
     Args:
         key (str): Name of the key.
@@ -1514,12 +1575,14 @@ def key_press(key: str, computer: str = 'agent'):
     """
     if (refused := _screen_refusal(computer)) is not None:
         return refused
+    if (blocked := _legacy_safety_gate('key_press', text=key, approved=approved)) is not None:
+        return blocked
     _pyautogui().press(key.lower())
     return f'Pressed {key}'
 
 
 @tool(category='system')
-def hot_key(hotkeys: list, computer: str = 'agent'):
+def hot_key(hotkeys: list, computer: str = 'agent', *, approved: bool = False):
     """Press keys together, e.g. ["ctrl", "l"] or ["alt", "tab"].
     Args:
         hotkeys (list): Keys to press together.
@@ -1528,12 +1591,15 @@ def hot_key(hotkeys: list, computer: str = 'agent'):
     """
     if (refused := _screen_refusal(computer)) is not None:
         return refused
+    chord = '+'.join(str(k).lower() for k in hotkeys)
+    if (blocked := _legacy_safety_gate('hot_key', text=chord, approved=approved)) is not None:
+        return blocked
     _pyautogui().hotkey(*[str(k).lower() for k in hotkeys])
-    return f"Pressed {'+'.join(hotkeys)}"
+    return f"Pressed {'+'.join(str(k) for k in hotkeys)}"
 
 
 @tool(category='system')
-def mouse_click(x: int, y: int, computer: str = 'agent'):
+def mouse_click(x: int, y: int, computer: str = 'agent', *, approved: bool = False):
     """Left-click at (x, y) in the latest screenshot's coordinates.
     Args:
         x (int): X coordinate in the screenshot.
@@ -1543,12 +1609,15 @@ def mouse_click(x: int, y: int, computer: str = 'agent'):
     """
     if (refused := _screen_refusal(computer)) is not None:
         return refused
-    _pyautogui().click(*_to_screen(x, y))
+    sx, sy = _to_screen(x, y)
+    if (blocked := _legacy_safety_gate('mouse_click', point=(sx, sy), approved=approved)) is not None:
+        return blocked
+    _pyautogui().click(sx, sy)
     return f'Clicked at ({x}, {y})'
 
 
 @tool(category='system')
-def mouse_double_click(x: int, y: int, computer: str = 'agent'):
+def mouse_double_click(x: int, y: int, computer: str = 'agent', *, approved: bool = False):
     """Double-click at (x, y) in the latest screenshot's coordinates.
     Args:
         x (int): X coordinate in the screenshot.
@@ -1558,12 +1627,15 @@ def mouse_double_click(x: int, y: int, computer: str = 'agent'):
     """
     if (refused := _screen_refusal(computer)) is not None:
         return refused
-    _pyautogui().doubleClick(*_to_screen(x, y))
+    sx, sy = _to_screen(x, y)
+    if (blocked := _legacy_safety_gate('mouse_double_click', point=(sx, sy), approved=approved)) is not None:
+        return blocked
+    _pyautogui().doubleClick(sx, sy)
     return f'Double-clicked at ({x}, {y})'
 
 
 @tool(category='system')
-def mouse_right_click(x: int, y: int, computer: str = 'agent'):
+def mouse_right_click(x: int, y: int, computer: str = 'agent', *, approved: bool = False):
     """Right-click at (x, y) in the latest screenshot's coordinates.
     Args:
         x (int): X coordinate in the screenshot.
@@ -1573,25 +1645,112 @@ def mouse_right_click(x: int, y: int, computer: str = 'agent'):
     """
     if (refused := _screen_refusal(computer)) is not None:
         return refused
-    _pyautogui().rightClick(*_to_screen(x, y))
+    sx, sy = _to_screen(x, y)
+    if (blocked := _legacy_safety_gate('mouse_right_click', point=(sx, sy), approved=approved)) is not None:
+        return blocked
+    _pyautogui().rightClick(sx, sy)
     return f'Right-clicked at ({x}, {y})'
 
 
 @tool(category='system')
-def mouse_scroll(x: int, y: int, amount: int, computer: str = 'agent'):
-    """Scroll with the mouse wheel over (x, y). Positive amount scrolls up, negative down.
+def mouse_middle_click(x: int, y: int, computer: str = 'agent', *, approved: bool = False):
+    """Middle-click at (x, y) in the latest screenshot's coordinates.
     Args:
         x (int): X coordinate in the screenshot.
         y (int): Y coordinate in the screenshot.
-        amount (int): Wheel clicks; about 3 per screenful of text.
         computer (str, optional): Must be 'person': these tools only reach the person's own screen, so use
             them only when the person explicitly asked you to work on their computer.
     """
     if (refused := _screen_refusal(computer)) is not None:
         return refused
     sx, sy = _to_screen(x, y)
-    _pyautogui().scroll(int(amount), x=sx, y=sy)
-    return f'Scrolled {amount} at ({x}, {y})'
+    if (blocked := _legacy_safety_gate('mouse_middle_click', point=(sx, sy), approved=approved)) is not None:
+        return blocked
+    _pyautogui().middleClick(sx, sy)
+    return f'Middle-clicked at ({x}, {y})'
+
+
+@tool(category='system')
+def mouse_move(x: int, y: int, computer: str = 'agent'):
+    """Move the mouse pointer to (x, y) in the latest screenshot's coordinates.
+    Args:
+        x (int): X coordinate in the screenshot.
+        y (int): Y coordinate in the screenshot.
+        computer (str, optional): Must be 'person': these tools only reach the person's own screen, so use
+            them only when the person explicitly asked you to work on their computer.
+    """
+    if (refused := _screen_refusal(computer)) is not None:
+        return refused
+    sx, sy = _to_screen(x, y)
+    if (blocked := _legacy_safety_gate('mouse_move', point=(sx, sy))) is not None:
+        return blocked
+    _pyautogui().moveTo(sx, sy)
+    return f'Moved mouse to ({x}, {y})'
+
+
+@tool(category='system')
+def mouse_drag(from_x: int, from_y: int, to_x: int, to_y: int, button: str = 'left',
+               duration_ms: int = 300, computer: str = 'agent', *, approved: bool = False):
+    """Drag the mouse pointer from (from_x, from_y) to (to_x, to_y) in the latest screenshot's coordinates.
+    Args:
+        from_x (int): Starting X coordinate in the screenshot.
+        from_y (int): Starting Y coordinate in the screenshot.
+        to_x (int): Ending X coordinate in the screenshot.
+        to_y (int): Ending Y coordinate in the screenshot.
+        button (str, optional): Mouse button: left, right or middle. Default left.
+        duration_ms (int, optional): Drag duration in milliseconds (default 300).
+        computer (str, optional): Must be 'person': these tools only reach the person's own screen, so use
+            them only when the person explicitly asked you to work on their computer.
+    """
+    if (refused := _screen_refusal(computer)) is not None:
+        return refused
+    btn = (button or 'left').strip().lower()
+    if btn not in ('left', 'right', 'middle'):
+        from cognitrix.tools.utils import ToolOutcome
+        return ToolOutcome.failure('invalid_arguments', "button must be 'left', 'right', or 'middle'.")
+    fx, fy = _to_screen(from_x, from_y)
+    tx, ty = _to_screen(to_x, to_y)
+    if (blocked := _legacy_safety_gate('mouse_drag', point=(fx, fy), approved=approved)) is not None:
+        return blocked
+    pg = _pyautogui()
+    pg.moveTo(fx, fy)
+    clamped_ms = max(0, min(10_000, int(duration_ms)))
+    pg.dragTo(tx, ty, duration=clamped_ms / 1000.0, button=btn)
+    return f'Dragged {btn} from ({from_x}, {from_y}) to ({to_x}, {to_y})'
+
+
+@tool(category='system')
+def mouse_scroll(x: int, y: int, amount: int, direction: str = 'vertical', computer: str = 'agent'):
+    """Scroll with the mouse wheel over (x, y). Positive amount scrolls up/right, negative down/left.
+    Args:
+        x (int): X coordinate in the screenshot.
+        y (int): Y coordinate in the screenshot.
+        amount (int): Wheel clicks; about 3 per screenful of text.
+        direction (str, optional): 'vertical' (default), 'horizontal', 'up', 'down', 'left', or 'right'.
+        computer (str, optional): Must be 'person': these tools only reach the person's own screen, so use
+            them only when the person explicitly asked you to work on their computer.
+    """
+    if (refused := _screen_refusal(computer)) is not None:
+        return refused
+    sx, sy = _to_screen(x, y)
+    if (blocked := _legacy_safety_gate('mouse_scroll', point=(sx, sy))) is not None:
+        return blocked
+    dir_norm = (direction or 'vertical').strip().lower()
+    amt = int(amount)
+    pg = _pyautogui()
+    if dir_norm in ('horizontal', 'left', 'right'):
+        if dir_norm == 'left':
+            amt = -abs(amt)
+        elif dir_norm == 'right':
+            amt = abs(amt)
+        pg.hscroll(amt, x=sx, y=sy)
+    else:
+        if dir_norm == 'down':
+            amt = -abs(amt)
+        elif dir_norm == 'up':
+            amt = abs(amt)
+        pg.scroll(amt, x=sx, y=sy)
+    return f'Scrolled {amount} {dir_norm} at ({x}, {y})'
 
 
 @tool(category='system')

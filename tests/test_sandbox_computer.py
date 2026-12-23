@@ -767,3 +767,91 @@ def test_an_older_read_returning_doesnt_end_a_stall(monkeypatch):
     release.set()
     first.join(5)
     assert mgr.docker_stalled()
+
+
+def test_snapshot_window_rect_round_trip():
+    from cognitrix.computer import Element, Snapshot
+    from cognitrix.computer.sandbox import snapshot_from_dict, snapshot_to_dict
+
+    el = Element(role='button', name='OK', value=None, enabled=True,
+                 actions=['click'], rect=(1, 2, 10, 20), state={}, accelerator='')
+    snap_with = Snapshot('s1', 42, [el], (10, 20), (300, 200), 1.5, window_rect=(10, 20, 310, 220))
+    d = snapshot_to_dict(snap_with)
+    assert d['window_rect'] == [10, 20, 310, 220]
+    back = snapshot_from_dict(d)
+    assert back.window_rect == (10, 20, 310, 220)
+
+    snap_without = Snapshot('s2', 42, [el], (0, 0), (100, 100), 1.0)
+    d2 = snapshot_to_dict(snap_without)
+    assert 'window_rect' not in d2
+    assert snapshot_from_dict(d2).window_rect is None
+
+
+def test_worker_and_client_run_action_plan_sync_and_eviction(monkeypatch):
+    import dataclasses
+    from types import SimpleNamespace
+    from cognitrix.computer import Element, Snapshot, Unsupported
+    from cognitrix.computer import batch as batch_mod
+    from cognitrix.computer.batch import BatchPlanResult, StepOutcome
+    from cognitrix.computer.sandbox import client as sandbox_client
+    from cognitrix.computer.sandbox.worker import Worker
+
+    el = Element(role='button', name='Go', value=None, enabled=True,
+                 actions=['click'], rect=(5, 5, 50, 25), state={}, accelerator='')
+    snap = Snapshot('snap-9', 7, [el], (100, 50), (400, 300), 1.25, window_rect=(100, 50, 500, 350))
+    fake_driver = SimpleNamespace(_snapshots={7: snap}, add_listener=lambda fn: None)
+    worker = Worker(fake_driver)
+
+    def fake_exec(driver, window_id, steps, pacing=None, viewer=None):
+        return BatchPlanResult(
+            ok=True, steps_completed=1, steps_total=1,
+            outcomes=[StepOutcome(step_index=0, action='sleep', status='confirmed', message='ok', ok=True)],
+            snapshot_id='snap-9', elements_after=[el], pacing='fast', elapsed_ms=1.0,
+        )
+
+    monkeypatch.setattr(batch_mod, 'execute_action_plan', fake_exec)
+    w_out = worker.run_action_plan(7, [{'action': 'sleep', 'ms': 1}], pacing='fast')
+    assert w_out['snapshot_origin'] == [100, 50]
+    assert w_out['snapshot_size'] == [400, 300]
+    assert w_out['snapshot_scale'] == 1.25
+    assert w_out['snapshot_window_rect'] == [100, 50, 500, 350]
+
+    # Client: forwards snapshot geometry, tolerates extra StepOutcome keys, and evicts on Window closed.
+    drv = sandbox_client.RemoteDriver.__new__(sandbox_client.RemoteDriver)
+    drv._snapshots = {}
+    drv._seen = {}
+    drv._last_actor = None
+    drv.backend = SimpleNamespace(window=lambda wid: None)
+
+    @dataclasses.dataclass
+    class FakeStep:
+        action: str
+        ms: int
+
+    w_out['outcomes'][0]['unknown_future_field'] = 'ignored'
+    drv._call = lambda method, **kw: w_out
+    plan = drv.run_action_plan(7, (s for s in [FakeStep('sleep', 1)]), pacing='fast', viewer='v1')
+    assert plan.ok is True
+    synced = drv._snapshots[7]
+    assert synced.origin == (100, 50)
+    assert synced.size == (400, 300)
+    assert synced.scale == 1.25
+    assert synced.window_rect == (100, 50, 500, 350)
+
+    # Window closed with elements_after=[] evicts cached snapshot.
+    drv._call = lambda method, **kw: {
+        'ok': True, 'steps_completed': 1, 'steps_total': 1, 'outcomes': [],
+        'diff_text': 'Window closed.', 'snapshot_id': None, 'elements_after': [],
+    }
+    drv.run_action_plan(7, [{'action': 'press_key', 'keys': 'Alt+F4'}])
+    assert 7 not in drv._snapshots
+
+    # Unsupported fallback receives materialized step_list from generator.
+    seen_fallback = {}
+    def raise_unsupported(method, **kw):
+        raise Unsupported('old worker')
+    drv._call = raise_unsupported
+    monkeypatch.setattr(batch_mod, 'execute_action_plan',
+                        lambda d, wid, steps, pacing=None, viewer=None: seen_fallback.setdefault('steps', steps))
+    drv.run_action_plan(7, (s for s in [{'action': 'sleep', 'ms': 2}]))
+    assert seen_fallback['steps'] == [{'action': 'sleep', 'ms': 2}]

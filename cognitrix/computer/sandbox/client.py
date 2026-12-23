@@ -915,6 +915,39 @@ class RemoteDriver:
         self._snapshots: dict[int, Snapshot] = {}
         # Who saw which snapshot (the worker keeps its own copy for actions).
         self._seen: dict[tuple[Any, int], str] = {}
+        self._held_keys: set[str] = set()
+
+    def _held_keys_set(self) -> set[str]:
+        held = getattr(self, '_held_keys', None)
+        if held is None:
+            held = set()
+            self._held_keys = held
+        return held
+
+    def _sync_held_keys(self, raw: Any) -> None:
+        if isinstance(raw, dict) and 'held_keys' in raw and raw['held_keys'] is not None:
+            held = self._held_keys_set()
+            held.clear()
+            for k in raw['held_keys']:
+                s = str(k).strip()
+                if s:
+                    held.add(s)
+
+    def held_keys(self) -> tuple[str, ...]:
+        """Currently held keys on the sandbox desktop."""
+        try:
+            raw = self._call('held_keys')
+            if isinstance(raw, (list, tuple, set)):
+                held = self._held_keys_set()
+                held.clear()
+                for k in raw:
+                    s = str(k).strip()
+                    if s:
+                        held.add(s)
+                return tuple(sorted(held))
+        except Exception:
+            pass
+        return tuple(sorted(self._held_keys_set()))
 
     @property
     def held_by(self) -> str | None:
@@ -1066,8 +1099,14 @@ class RemoteDriver:
     def open(self, target: str, timeout_s: float = 12.0, args: str | None = None) -> WindowInfo | None:
         return window_from_dict(self._call('open', target=target, args=args, timeout_s=timeout_s))
 
-    def look(self, window_id: int, query: str | None = None, limit: int = 60, viewer: Any = None):
-        out = self._call('look', window_id=int(window_id), query=query, limit=int(limit), viewer=_viewer(viewer))
+    def look(self, window_id: int, query: str | None = None, limit: int = 60, viewer: Any = None,
+             crop: tuple[int, int, int, int] | None = None):
+        kwargs: dict[str, Any] = {
+            'window_id': int(window_id), 'query': query, 'limit': int(limit), 'viewer': _viewer(viewer),
+        }
+        if crop is not None:
+            kwargs['crop'] = [int(v) for v in crop]
+        out = self._call('look', **kwargs)
         snap = snapshot_from_dict(out['snapshot'])
         self._snapshots[snap.window_id] = snap
         if viewer is not None:
@@ -1082,6 +1121,7 @@ class RemoteDriver:
         *,
         viewer: Any = None,
         pacing: str | None = None,
+        window_rect: tuple[int, int, int, int] | None = None,
     ) -> None:
         if result.diff_text == 'Window closed.' and result.elements_after == []:
             self._snapshots.pop(window_id, None)
@@ -1134,7 +1174,8 @@ class RemoteDriver:
                 w, h = size
                 scale = max(w / max_dim, h / max_dim, 1.0) if (w > 0 and h > 0) else 1.0
         self._snapshots[window_id] = Snapshot(
-            result.snapshot_id, window_id, list(result.elements_after), origin, size, scale
+            result.snapshot_id, window_id, list(result.elements_after), origin, size, scale,
+            window_rect=window_rect,
         )
         if viewer is not None:
             self._seen[(viewer, window_id)] = result.snapshot_id
@@ -1165,6 +1206,7 @@ class RemoteDriver:
             else:
                 raise
         result = result_from_dict(raw)
+        self._sync_held_keys(raw)
         if observe:
             self._sync_observed_snapshot(int(window_id), result, viewer=viewer, pacing=pacing_name)
         return result
@@ -1196,12 +1238,63 @@ class RemoteDriver:
 
     def click_point(self, window_id: int, x: float, y: float, button: str = 'left', double: bool = False,
                     viewer: Any = None, use_screen: bool = False, observe: bool = False,
-                    pacing: Any = None) -> ActionResult:
+                    pacing: Any = None, clicks: int = 1, modifiers: Any = None) -> ActionResult:
+        args: dict[str, Any] = {
+            'window_id': int(window_id), 'x': x, 'y': y, 'button': button, 'double': double,
+            'viewer': _viewer(viewer), 'use_screen': use_screen,
+        }
+        if int(clicks) != 1:
+            args['clicks'] = int(clicks)
+        if modifiers:
+            args['modifiers'] = list(modifiers)
         return self._call_action(
             'click_point',
             window_id,
-            {'window_id': int(window_id), 'x': x, 'y': y, 'button': button, 'double': double,
-             'viewer': _viewer(viewer), 'use_screen': use_screen},
+            args,
+            viewer=viewer,
+            observe=observe,
+            pacing=pacing,
+        )
+
+    def move_pointer(self, window_id: int, x: float, y: float, *, use_screen: bool = False,
+                     viewer: Any = None, observe: bool = False, pacing: Any = None) -> ActionResult:
+        return self._call_action(
+            'move_pointer',
+            window_id,
+            {'window_id': int(window_id), 'x': x, 'y': y, 'use_screen': use_screen, 'viewer': _viewer(viewer)},
+            viewer=viewer,
+            observe=observe,
+            pacing=pacing,
+        )
+
+    def drag(self, window_id: int, from_x: float, from_y: float, to_x: float, to_y: float, *,
+             button: str = 'left', duration_ms: int = 300, steps: int = 12,
+             use_screen: bool = False, viewer: Any = None, observe: bool = False,
+             pacing: Any = None) -> ActionResult:
+        return self._call_action(
+            'drag',
+            window_id,
+            {
+                'window_id': int(window_id),
+                'from_x': from_x, 'from_y': from_y, 'to_x': to_x, 'to_y': to_y,
+                'button': button, 'duration_ms': int(duration_ms), 'steps': int(steps),
+                'use_screen': use_screen, 'viewer': _viewer(viewer),
+            },
+            viewer=viewer,
+            observe=observe,
+            pacing=pacing,
+        )
+
+    def mouse_button(self, window_id: int, action: str, x: float, y: float, *,
+                     button: str = 'left', use_screen: bool = False, viewer: Any = None,
+                     observe: bool = False, pacing: Any = None) -> ActionResult:
+        return self._call_action(
+            'mouse_button',
+            window_id,
+            {
+                'window_id': int(window_id), 'action': action, 'x': x, 'y': y,
+                'button': button, 'use_screen': use_screen, 'viewer': _viewer(viewer),
+            },
             viewer=viewer,
             observe=observe,
             pacing=pacing,
@@ -1221,30 +1314,180 @@ class RemoteDriver:
         )
 
     def press_key(self, window_id: int, keys: str, use_screen: bool = False, viewer: Any = None,
-                  observe: bool = False, pacing: Any = None) -> ActionResult:
+                  observe: bool = False, pacing: Any = None, repeat: int = 1) -> ActionResult:
+        args: dict[str, Any] = {'window_id': int(window_id), 'keys': keys, 'use_screen': use_screen}
+        if int(repeat) != 1:
+            args['repeat'] = int(repeat)
         return self._call_action(
             'press_key',
             window_id,
-            {'window_id': int(window_id), 'keys': keys, 'use_screen': use_screen},
+            args,
             viewer=viewer,
             observe=observe,
             pacing=pacing,
         )
 
+    def key_hold(self, window_id: int, key: str, action: str, *, use_screen: bool = False,
+                 viewer: Any = None, observe: bool = False, pacing: Any = None) -> ActionResult:
+        res = self._call_action(
+            'key_hold',
+            window_id,
+            {'window_id': int(window_id), 'key': key, 'action': action,
+             'use_screen': use_screen, 'viewer': _viewer(viewer)},
+            viewer=viewer,
+            observe=observe,
+            pacing=pacing,
+        )
+        # Fallback tracking for older workers/mocks that don't include 'held_keys' in the result.
+        act_norm = str(action or '').strip().lower()
+        key_norm = str(key or '').strip().lower()
+        if key_norm and res.status in ('confirmed', 'unverified'):
+            held = self._held_keys_set()
+            if act_norm == 'down':
+                held.add(key_norm)
+            elif act_norm == 'up':
+                held.discard(key_norm)
+        return res
+
     def scroll(self, window_id: int, direction: str = 'down', amount: int = 3, index: int | None = None,
+               x: float | None = None, y: float | None = None, use_screen: bool = False,
                viewer: Any = None, observe: bool = False, pacing: Any = None) -> ActionResult:
+        args: dict[str, Any] = {
+            'window_id': int(window_id), 'direction': direction, 'amount': int(amount), 'index': index,
+            'viewer': _viewer(viewer),
+        }
+        if x is not None and y is not None:
+            args['x'] = x
+            args['y'] = y
+        if use_screen:
+            args['use_screen'] = True
         return self._call_action(
             'scroll',
             window_id,
-            {'window_id': int(window_id), 'direction': direction, 'amount': int(amount), 'index': index,
-             'viewer': _viewer(viewer)},
+            args,
             viewer=viewer,
             observe=observe,
             pacing=pacing,
         )
 
+    def manage_window(self, window_id: int, action: str, *, x: int | None = None, y: int | None = None,
+                      width: int | None = None, height: int | None = None, viewer: Any = None) -> ActionResult:
+        raw = self._call(
+            'manage_window',
+            window_id=int(window_id),
+            action=action,
+            x=x,
+            y=y,
+            width=width,
+            height=height,
+            viewer=_viewer(viewer),
+        )
+        if str(action or '').strip().lower() in ('move', 'resize', 'close', 'minimize', 'maximize', 'restore'):
+            self._snapshots.pop(int(window_id), None)
+        return result_from_dict(raw)
+
+    def clipboard_read(self) -> str:
+        return str(self._call('clipboard_read') or '')
+
+    def clipboard_write(self, text: str) -> ActionResult:
+        return result_from_dict(self._call('clipboard_write', text=str(text)))
+
+    def list_monitors(self) -> list[dict[str, Any]]:
+        return list(self._call('list_monitors') or [])
+
+    def run_action_plan(self, window_id: int, steps: Any, *, pacing: Any = None,
+                        viewer: Any = None) -> Any:
+        import dataclasses
+        from collections.abc import Mapping
+        from cognitrix.computer.batch import BatchPlanResult, StepOutcome, execute_action_plan
+
+        step_list = list(steps or [])
+        serialized_steps = [
+            dataclasses.asdict(s) if dataclasses.is_dataclass(s)
+            else (dict(s) if isinstance(s, Mapping) else s)
+            for s in step_list
+        ]
+        pacing_name = self._pacing_name(pacing)
+        try:
+            raw = self._call(
+                'run_action_plan',
+                window_id=int(window_id),
+                steps=serialized_steps,
+                pacing=pacing_name,
+                viewer=_viewer(viewer),
+            )
+        except Unsupported:
+            return execute_action_plan(self, int(window_id), step_list, pacing=pacing, viewer=viewer)
+
+        elements_after_raw = raw.get('elements_after')
+        elements_after = (
+            [element_from_dict(e) for e in elements_after_raw]
+            if elements_after_raw is not None
+            else None
+        )
+        outcome_fields = {f.name for f in dataclasses.fields(StepOutcome)}
+        outcomes = [
+            StepOutcome(**{k: v for k, v in o.items() if k in outcome_fields})
+            for o in (raw.get('outcomes') or [])
+            if isinstance(o, dict)
+        ]
+        plan = BatchPlanResult(
+            ok=bool(raw.get('ok')),
+            steps_completed=int(raw.get('steps_completed', 0)),
+            steps_total=int(raw.get('steps_total', len(step_list))),
+            outcomes=outcomes,
+            stopped_reason=raw.get('stopped_reason'),
+            diff_text=str(raw.get('diff_text') or ''),
+            image_b64=raw.get('image_b64'),
+            image_mime=str(raw.get('image_mime') or 'image/jpeg'),
+            snapshot_id=raw.get('snapshot_id'),
+            elements_after=elements_after,
+            pacing=str(raw.get('pacing') or pacing_name or 'balanced'),
+            elapsed_ms=float(raw.get('elapsed_ms') or 0.0),
+        )
+        raw_origin = raw.get('snapshot_origin')
+        snapshot_origin = (
+            (int(raw_origin[0]), int(raw_origin[1]))
+            if isinstance(raw_origin, (list, tuple)) and len(raw_origin) == 2
+            else None
+        )
+        raw_size = raw.get('snapshot_size')
+        snapshot_size = (
+            (int(raw_size[0]), int(raw_size[1]))
+            if isinstance(raw_size, (list, tuple)) and len(raw_size) == 2
+            else None
+        )
+        raw_scale = raw.get('snapshot_scale')
+        snapshot_scale = float(raw_scale) if raw_scale is not None else None
+        raw_wr = raw.get('snapshot_window_rect')
+        snapshot_window_rect = (
+            (int(raw_wr[0]), int(raw_wr[1]), int(raw_wr[2]), int(raw_wr[3]))
+            if isinstance(raw_wr, (list, tuple)) and len(raw_wr) == 4
+            else None
+        )
+        self._sync_held_keys(raw)
+        if (plan.snapshot_id and elements_after is not None) or (
+            plan.diff_text == 'Window closed.' and elements_after == []
+        ):
+            sync_dummy = ActionResult(
+                status='confirmed' if plan.ok else 'failed',
+                message='',
+                diff_text=plan.diff_text,
+                snapshot_id=plan.snapshot_id,
+                elements_after=elements_after,
+                snapshot_origin=snapshot_origin,
+                snapshot_size=snapshot_size,
+                snapshot_scale=snapshot_scale,
+            )
+            self._sync_observed_snapshot(
+                int(window_id), sync_dummy, viewer=viewer, pacing=pacing_name,
+                window_rect=snapshot_window_rect,
+            )
+        return plan
+
     def stop_agent(self, agent_id: str) -> None:
         self._call('stop_agent', agent_id=str(agent_id))
+        self._held_keys_set().clear()
 
 
 def _pacing_name(pacing: Any) -> str:

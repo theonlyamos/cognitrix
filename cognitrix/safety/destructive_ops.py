@@ -152,8 +152,11 @@ _KNOWN_LOW = frozenset({
 # alone but can still press any button in any app, so they ask the same way.
 _DESKTOP_CONTROL = frozenset({
     'text_input', 'key_press', 'hot_key', 'mouse_click',
-    'mouse_double_click', 'mouse_right_click', 'mouse_scroll',
+    'mouse_double_click', 'mouse_right_click', 'mouse_middle_click',
+    'mouse_move', 'mouse_drag', 'mouse_scroll',
     'click_element', 'set_text', 'click_in_window', 'type_in_window', 'press_key_in_window',
+    'move_mouse_in_window', 'drag_in_window', 'mouse_button_in_window', 'key_hold_in_window',
+    'manage_window', 'clipboard_read', 'clipboard_write', 'upload_file',
     'run_action_plan', 'do_in_window',
     # open_app starts any program or script, like a shell command would
     'open_app',
@@ -163,6 +166,9 @@ _DESKTOP_CONTROL = frozenset({
 # full-screen tools above always act on this machine's own screen.
 _SANDBOX_WINDOW_TOOLS = frozenset({
     'click_element', 'set_text', 'click_in_window', 'type_in_window', 'press_key_in_window', 'open_app',
+    'move_mouse_in_window', 'drag_in_window', 'mouse_button_in_window', 'key_hold_in_window',
+    'manage_window', 'clipboard_read', 'clipboard_write', 'wait_in_window', 'list_monitors',
+    'upload_file',
     'scroll_window', 'look_at_window', 'show_screenshot', 'list_windows', 'run_page_script',
     'run_action_plan', 'do_in_window',
 })
@@ -174,6 +180,8 @@ _SANDBOX_WINDOW_TOOLS = frozenset({
 _BROWSER_WINDOW_TOOLS = frozenset({
     'list_windows', 'open_app', 'look_at_window', 'click_element', 'set_text',
     'click_in_window', 'type_in_window', 'press_key_in_window', 'scroll_window',
+    'move_mouse_in_window', 'drag_in_window', 'mouse_button_in_window', 'key_hold_in_window',
+    'manage_window', 'wait_in_window', 'upload_file',
     'run_page_script',
 })
 
@@ -580,6 +588,21 @@ class DestructiveOpDetector:
                 RiskLevel.MEDIUM, ['person_takeover'],
                 f"Needs you to take over its computer: {reason}. Press Take over, do it on the screen, then "
                 'press Hand back; the agent waits until you do')
+        if name == 'upload_file':
+            # Attaching local files into a browser tab always requires explicit
+            # per-call human approval (never auto-approved or bypassed).
+            if _in_browser_turn(name, params):
+                from cognitrix.browser import act
+                act.checked_in_browser(tool_name, params)
+            raw_files = params.get('files')
+            if isinstance(raw_files, (list, tuple)):
+                file_list = ', '.join(str(f) for f in raw_files if f is not None)[:400]
+            else:
+                file_list = str(raw_files or '')[:400]
+            wid = params.get('window_id')
+            target = f'window {wid}' if wid is not None else 'browser tab'
+            details = f"Uploads local file(s) [{file_list or 'none'}] into {target}"
+            return RiskAssessment(RiskLevel.HIGH, ['browser_commit', 'file_upload'], details)
         if name in _BROWSER_WINDOW_TOOLS and _in_browser_turn(name, params):
             # The person's own browser tab, on a site they allowed. A step that
             # sends, pays, deletes or submits came back for their OK first

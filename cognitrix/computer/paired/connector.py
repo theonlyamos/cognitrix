@@ -366,6 +366,8 @@ def _screen_image(max_width: int = 1280) -> str:
 async def _run_app_call(call_id: Any, name: str, args: dict[str, Any], ctx: dict[str, Any], fail) -> dict[str, Any]:
     """The window tools, always on this PC's own screen (computer='person'),
     or the web's view of the screen. Screenshots go back with the answer."""
+    from cognitrix.computer.pacing import normalize_pacing, turn_action_pacing
+    from cognitrix.tasks import evidence
     from cognitrix.tools.base import ToolManager
     from cognitrix.tools.misc import coords_normalized, end_image_collection, start_image_collection
     from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
@@ -376,7 +378,7 @@ async def _run_app_call(call_id: Any, name: str, args: dict[str, Any], ctx: dict
             image = await asyncio.to_thread(_screen_image)
         except Exception as exc:
             return fail('failed', f"Couldn't capture the screen: {exc}")
-        return {'type': 'result', 'id': call_id, 'ok': True, 'text': '', 'images': [image]}
+        return {'type': 'result', 'id': call_id, 'ok': True, 'text': '', 'images': [image], 'effect': evidence.READ}
     tool = ToolManager.get_by_name(name)
     if tool is None:
         return fail('not_allowed', f'{name} is not available on this PC.')
@@ -384,27 +386,44 @@ async def _run_app_call(call_id: Any, name: str, args: dict[str, Any], ctx: dict
     context = ToolExecutionContext(
         user_id='paired', session_id=str(ctx.get('session_id') or '') or None,
         agent_id=str(ctx.get('agent_id') or '') or None, device_host=True)
-    token = set_execution_context(context)
-    img_token, images = start_image_collection()
-    norm_token = coords_normalized.set(bool(ctx.get('coords_normalized')))
+    token = None
+    img_token = None
+    norm_token = None
+    pacing_token = None
     try:
+        token = set_execution_context(context)
+        img_token, images = start_image_collection()
+        norm_token = coords_normalized.set(bool(ctx.get('coords_normalized')))
+        raw_pacing = ctx.get('pacing')
+        if raw_pacing is not None and str(raw_pacing).strip():
+            pacing_token = turn_action_pacing.set(normalize_pacing(raw_pacing))
         validated = tool.validate_parameters(dict(args)) if hasattr(tool, 'validate_parameters') else dict(args)
         if 'parent' in set(getattr(tool, 'internal_params', None) or []):
             # Who is acting, so one agent can't act on another agent's look at a window.
             from types import SimpleNamespace
             who = str(ctx.get('agent_id') or ctx.get('session_id') or '') or None
             validated['parent'] = SimpleNamespace(id=who, name=None) if who else None
-        text = _text(await tool.run(**validated))
+        raw = await tool.run(**validated)
+        res_text, failed = evidence.result_of(raw)
+        text = _text(raw)
+        if not text and res_text:
+            text = res_text
+        effect = evidence.effect_of(name, text or res_text, failed=failed)
     except Exception as exc:
         logger.warning('A window call from the server failed here', exc_info=True)
         return fail('failed', f'{name} failed on the PC: {exc}')
     finally:
-        coords_normalized.reset(norm_token)
-        end_image_collection(img_token)
-        reset_execution_context(token)
-    _log({'at': started, 'tool': name, 'ok': True, 'seconds': round(time.time() - started, 1),
+        if pacing_token is not None:
+            turn_action_pacing.reset(pacing_token)
+        if norm_token is not None:
+            coords_normalized.reset(norm_token)
+        if img_token is not None:
+            end_image_collection(img_token)
+        if token is not None:
+            reset_execution_context(token)
+    _log({'at': started, 'tool': name, 'ok': not failed, 'seconds': round(time.time() - started, 1),
           'target': args.get('target'), 'window': args.get('window_id')})
-    return {'type': 'result', 'id': call_id, 'ok': True, 'text': text, 'images': images[:4]}
+    return {'type': 'result', 'id': call_id, 'ok': True, 'text': text, 'images': images[:4], 'effect': effect}
 
 
 _video: Any = None  # this PC's screen video (cognitrix/computer/screen_video.py)

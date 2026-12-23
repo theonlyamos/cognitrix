@@ -20,7 +20,11 @@ from cognitrix.computer.pacing import PacingProfile, current_pacing
 
 logger = logging.getLogger('cognitrix.computer')
 
-SUPPORTED_ACTIONS = frozenset({'click', 'set_text', 'type', 'press_key', 'scroll', 'wait_for'})
+SUPPORTED_ACTIONS = frozenset({
+    'click', 'set_text', 'type', 'press_key', 'scroll', 'wait_for',
+    'move', 'drag', 'mouse_down', 'mouse_up', 'key_down', 'key_up',
+    'sleep', 'wait', 'manage_window',
+})
 SUPPORTED_EXPECTS = frozenset({'exists', 'not_exists', 'value_contains', 'focused', 'title_contains'})
 
 _MAX_WAIT_FOR_MS = 30_000
@@ -48,14 +52,28 @@ class StepSpec:
     keys: str | None = None
     x: float | None = None
     y: float | None = None
+    from_x: float | None = None
+    from_y: float | None = None
+    to_x: float | None = None
+    to_y: float | None = None
     button: str = 'left'
     double: bool = False
+    clicks: int = 1
+    modifiers: list[str] | None = None
+    repeat: int = 1
+    duration_ms: int = 300
+    steps: int = 12
     direction: str = 'down'
     amount: int = 3
     title: str | None = None
     use_screen: bool = False
     element_action: str = 'click'
     timeout_ms: int | None = None
+    ms: int | None = None
+    window_action: str | None = None
+    width: int | None = None
+    height: int | None = None
+    url: str | None = None
     expect: dict[str, Any] | list[dict[str, Any]] | None = None
     label: str = ''
 
@@ -78,9 +96,26 @@ class StepSpec:
         element_action = raw.get('element_action') or raw.get('click_action') or 'click'
         timeout_raw = raw.get('timeout_ms')
         timeout_ms = int(timeout_raw) if timeout_raw is not None else None
+        ms_raw = raw.get('ms')
+        ms = int(ms_raw) if ms_raw is not None else (timeout_ms if action in ('sleep', 'wait') else None)
         x_val = float(raw['x']) if raw.get('x') is not None else None
         y_val = float(raw['y']) if raw.get('y') is not None else None
+        from_x_val = float(raw['from_x']) if raw.get('from_x') is not None else None
+        from_y_val = float(raw['from_y']) if raw.get('from_y') is not None else None
+        to_x_val = float(raw['to_x']) if raw.get('to_x') is not None else None
+        to_y_val = float(raw['to_y']) if raw.get('to_y') is not None else None
         amount_val = int(raw['amount']) if raw.get('amount') is not None else 3
+        clicks_val = int(raw['clicks']) if raw.get('clicks') is not None else 1
+        mods_raw = raw.get('modifiers')
+        modifiers = [str(m) for m in mods_raw] if isinstance(mods_raw, (list, tuple)) else None
+        repeat_val = int(raw['repeat']) if raw.get('repeat') is not None else 1
+        duration_val = int(raw['duration_ms']) if raw.get('duration_ms') is not None else 300
+        steps_val = int(raw['steps']) if raw.get('steps') is not None else 12
+        win_act_raw = raw.get('window_action') if raw.get('window_action') is not None else raw.get('sub_action')
+        window_action = str(win_act_raw).strip().lower() if win_act_raw is not None else None
+        width_val = int(raw['width']) if raw.get('width') is not None else None
+        height_val = int(raw['height']) if raw.get('height') is not None else None
+        url_val = str(raw['url']) if raw.get('url') is not None else None
         return cls(
             action=action,
             element=element,
@@ -90,14 +125,28 @@ class StepSpec:
             keys=str(keys) if keys is not None else None,
             x=x_val,
             y=y_val,
+            from_x=from_x_val,
+            from_y=from_y_val,
+            to_x=to_x_val,
+            to_y=to_y_val,
             button=str(raw.get('button') or 'left'),
             double=_as_bool(raw.get('double', False)),
+            clicks=clicks_val,
+            modifiers=modifiers,
+            repeat=repeat_val,
+            duration_ms=duration_val,
+            steps=steps_val,
             direction=str(raw.get('direction') or 'down'),
             amount=amount_val,
             title=str(raw['title']) if raw.get('title') is not None else None,
             use_screen=_as_bool(raw.get('use_screen', False)),
             element_action=str(element_action),
             timeout_ms=timeout_ms,
+            ms=ms,
+            window_action=window_action,
+            width=width_val,
+            height=height_val,
+            url=url_val,
             expect=raw.get('expect'),
             label=str(raw.get('label') or ''),
         )
@@ -333,9 +382,39 @@ def _refresh_snapshot_elements(
                 win = None
 
     rect = getattr(win, 'rect', None) if win is not None else None
-    if isinstance(rect, (list, tuple)) and len(rect) == 4:
-        origin = (int(rect[0]), int(rect[1]))
-        size = (max(0, int(rect[2] - rect[0])), max(0, int(rect[3] - rect[1])))
+    old_wrect = getattr(old, 'window_rect', None) if old is not None else None
+    has_old_wrect = isinstance(old_wrect, (list, tuple)) and len(old_wrect) == 4
+    is_cropped = bool(
+        old is not None
+        and has_old_wrect
+        and (
+            tuple(old.origin) != (int(old_wrect[0]), int(old_wrect[1]))
+            or tuple(old.size) != (max(0, int(old_wrect[2] - old_wrect[0])), max(0, int(old_wrect[3] - old_wrect[1])))
+        )
+    )
+    window_rect: tuple[int, int, int, int] | None = (
+        (int(old_wrect[0]), int(old_wrect[1]), int(old_wrect[2]), int(old_wrect[3])) if has_old_wrect else None
+    )
+    if is_cropped and old is not None:
+        if isinstance(rect, (list, tuple)) and len(rect) == 4:
+            new_wrect = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+            old_wh = (int(old_wrect[2]) - int(old_wrect[0]), int(old_wrect[3]) - int(old_wrect[1]))
+            new_wh = (new_wrect[2] - new_wrect[0], new_wrect[3] - new_wrect[1])
+            if new_wh == old_wh:
+                dx = new_wrect[0] - int(old_wrect[0])
+                dy = new_wrect[1] - int(old_wrect[1])
+                origin = (int(old.origin[0]) + dx, int(old.origin[1]) + dy)
+                size = tuple(old.size)
+                scale = old.scale
+                window_rect = new_wrect
+            else:
+                origin, size, scale = old.origin, old.size, old.scale
+        else:
+            origin, size, scale = old.origin, old.size, old.scale
+    elif isinstance(rect, (list, tuple)) and len(rect) == 4:
+        window_rect = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+        origin = (window_rect[0], window_rect[1])
+        size = (max(0, window_rect[2] - window_rect[0]), max(0, window_rect[3] - window_rect[1]))
         if old is not None and tuple(old.size) == size:
             scale = old.scale
         elif size[0] > 0 and size[1] > 0:
@@ -347,7 +426,7 @@ def _refresh_snapshot_elements(
     else:
         return
 
-    new_snap = Snapshot(f's{next(_snapshot_ids)}', wid, list(elements), origin, size, scale)
+    new_snap = Snapshot(f's{next(_snapshot_ids)}', wid, list(elements), origin, size, scale, window_rect)
     snapshots[wid] = new_snap
     seen = getattr(driver, '_seen', None)
     if viewer is not None and isinstance(seen, dict):
@@ -588,6 +667,30 @@ def check_expect(
     return None
 
 
+def _run_sleep(
+    driver: Any,
+    delay_ms: int,
+    stop_check: Callable[[], Any] | None,
+) -> tuple[str, str, float]:
+    from cognitrix.computer import CONFIRMED
+
+    clamped = max(0, min(int(delay_ms), _MAX_WAIT_FOR_MS))
+    started = time.monotonic()
+    deadline = started + clamped / 1000.0
+    while True:
+        stopped = _check_stop(stop_check)
+        if stopped:
+            return 'stopped', stopped, (time.monotonic() - started) * 1000.0
+        if getattr(driver, 'held_by', None):
+            return 'stopped', f'{driver.held_by} has taken over this computer.', (time.monotonic() - started) * 1000.0
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.05, remaining))
+    elapsed_ms = (time.monotonic() - started) * 1000.0
+    return CONFIRMED, f'Waited {clamped}ms.', elapsed_ms
+
+
 def _run_wait_for(
     driver: Any,
     window_id: int,
@@ -600,9 +703,10 @@ def _run_wait_for(
     """Poll until the wait_for target (element/text/title/expect) appears or timeout expires."""
     from cognitrix.computer import CONFIRMED, FAILED
 
-    timeout_ms = profile.settle_timeout_ms if step.timeout_ms is None else max(0, min(step.timeout_ms, _MAX_WAIT_FOR_MS))
+    raw_timeout = step.timeout_ms if step.timeout_ms is not None else step.ms
+    timeout_ms = profile.settle_timeout_ms if raw_timeout is None else max(0, min(raw_timeout, _MAX_WAIT_FOR_MS))
     poll_s = max(0.005, profile.settle_poll_s) if timeout_ms > 0 else 0.0
-    if getattr(driver, 'settle_s', None) == 0 and step.timeout_ms is None:
+    if getattr(driver, 'settle_s', None) == 0 and raw_timeout is None:
         poll_s = 0.005
 
     started = time.monotonic()
@@ -647,6 +751,8 @@ def _run_wait_for(
         and step.role is None
         and step.expect is None
     ):
+        if step.ms is not None:
+            return _run_sleep(driver, step.ms, stop_check)
         return FAILED, 'wait_for requires element, name, role, text, title, or expect.', 0.0
 
     last_reason = 'timed out'
@@ -701,6 +807,23 @@ def _resolve_step_element_index(
     return idx, None
 
 
+def _has_held_modifiers(driver: Any) -> bool:
+    fn = getattr(driver, '_held_modifier_keys', None)
+    if callable(fn):
+        res = fn()
+        if isinstance(res, (list, tuple, set, frozenset)):
+            return bool(res)
+    hk = getattr(driver, 'held_keys', None)
+    if callable(hk):
+        res = hk()
+        if isinstance(res, (list, tuple, set, frozenset)):
+            return any(
+                str(k).strip().lower() in ('shift', 'ctrl', 'control', 'alt', 'option', 'meta', 'cmd', 'command', 'win', 'super')
+                for k in res
+            )
+    return False
+
+
 def _execute_one_step(
     driver: Any,
     window_id: int,
@@ -717,11 +840,58 @@ def _execute_one_step(
     if action == 'wait_for':
         return _run_wait_for(driver, window_id, step, profile, stop_check, viewer, mask_elements=mask_elements)
 
+    if action in ('sleep', 'wait'):
+        delay_ms = step.ms if step.ms is not None else (step.timeout_ms if step.timeout_ms is not None else 500)
+        return _run_sleep(driver, delay_ms, stop_check)
+
     if action == 'click':
         idx, err = _resolve_step_element_index(driver, window_id, step, viewer, mask_elements=mask_elements)
         if err is not None:
             return FAILED, err, None
         if idx is not None:
+            needs_point_click = (
+                step.element_action == 'click'
+                and (
+                    (step.button or 'left').strip().lower() != 'left'
+                    or bool(step.double)
+                    or int(step.clicks) != 1
+                    or bool(step.modifiers)
+                    or _has_held_modifiers(driver)
+                )
+            )
+            if needs_point_click:
+                snap = (getattr(driver, '_snapshots', None) or {}).get(int(window_id))
+                el = (
+                    snap.elements[idx]
+                    if snap is not None and 0 <= idx < len(getattr(snap, 'elements', ()))
+                    else None
+                )
+                rect = getattr(el, 'rect', None) if el is not None else None
+                if snap is not None and rect and len(rect) == 4 and rect[2] > rect[0] and rect[3] > rect[1]:
+                    scale = float(getattr(snap, 'scale', 1.0) or 1.0)
+                    origin = getattr(snap, 'origin', (0, 0)) or (0, 0)
+                    ix = ((rect[0] + rect[2]) / 2.0 - origin[0]) / scale
+                    iy = ((rect[1] + rect[3]) / 2.0 - origin[1]) / scale
+                    res = _call_with_supported(
+                        driver.click_point,
+                        window_id,
+                        ix,
+                        iy,
+                        step.button,
+                        step.double,
+                        viewer=viewer,
+                        use_screen=step.use_screen,
+                        observe=False,
+                        pacing=step_pacing,
+                        clicks=step.clicks,
+                        modifiers=step.modifiers,
+                    )
+                    return res.status, res.message, getattr(res, 'settled_ms', None)
+                return (
+                    FAILED,
+                    'Cannot perform non-default click (button/double/clicks/modifiers) without valid element bounds and snapshot.',
+                    None,
+                )
             res = _call_with_supported(
                 driver.act_on_element,
                 window_id,
@@ -745,9 +915,80 @@ def _execute_one_step(
                 use_screen=step.use_screen,
                 observe=False,
                 pacing=step_pacing,
+                clicks=step.clicks,
+                modifiers=step.modifiers,
             )
             return res.status, res.message, getattr(res, 'settled_ms', None)
         return FAILED, 'click step requires element, name/role, or x and y.', None
+
+    if action == 'move':
+        if step.x is None or step.y is None:
+            return FAILED, 'move step requires x and y.', None
+        res = _call_with_supported(
+            driver.move_pointer,
+            window_id,
+            step.x,
+            step.y,
+            use_screen=step.use_screen,
+            viewer=viewer,
+            observe=False,
+            pacing=step_pacing,
+        )
+        return res.status, res.message, getattr(res, 'settled_ms', None)
+
+    if action == 'drag':
+        if step.from_x is None or step.from_y is None or step.to_x is None or step.to_y is None:
+            return FAILED, 'drag step requires from_x, from_y, to_x, and to_y.', None
+        res = _call_with_supported(
+            driver.drag,
+            window_id,
+            step.from_x,
+            step.from_y,
+            step.to_x,
+            step.to_y,
+            button=step.button,
+            duration_ms=step.duration_ms,
+            steps=step.steps,
+            use_screen=step.use_screen,
+            viewer=viewer,
+            observe=False,
+            pacing=step_pacing,
+        )
+        return res.status, res.message, getattr(res, 'settled_ms', None)
+
+    if action in ('mouse_down', 'mouse_up'):
+        if step.x is None or step.y is None:
+            return FAILED, f'{action} step requires x and y.', None
+        btn_action = 'down' if action == 'mouse_down' else 'up'
+        res = _call_with_supported(
+            driver.mouse_button,
+            window_id,
+            btn_action,
+            step.x,
+            step.y,
+            button=step.button,
+            use_screen=step.use_screen,
+            viewer=viewer,
+            observe=False,
+            pacing=step_pacing,
+        )
+        return res.status, res.message, getattr(res, 'settled_ms', None)
+
+    if action in ('key_down', 'key_up'):
+        if not step.keys:
+            return FAILED, f'{action} step requires keys.', None
+        key_action = 'down' if action == 'key_down' else 'up'
+        res = _call_with_supported(
+            driver.key_hold,
+            window_id,
+            step.keys,
+            key_action,
+            use_screen=step.use_screen,
+            viewer=viewer,
+            observe=False,
+            pacing=step_pacing,
+        )
+        return res.status, res.message, getattr(res, 'settled_ms', None)
 
     if action == 'set_text':
         if step.text is None:
@@ -793,6 +1034,7 @@ def _execute_one_step(
             viewer=viewer,
             observe=False,
             pacing=step_pacing,
+            repeat=step.repeat,
         )
         return res.status, res.message, getattr(res, 'settled_ms', None)
 
@@ -806,13 +1048,100 @@ def _execute_one_step(
             step.direction,
             step.amount,
             idx,
+            x=step.x,
+            y=step.y,
+            use_screen=step.use_screen,
             viewer=viewer,
             observe=False,
             pacing=step_pacing,
         )
         return res.status, res.message, getattr(res, 'settled_ms', None)
 
+    if action == 'manage_window':
+        win_act = str(step.window_action or step.name or step.text or '').strip().lower()
+        if not win_act:
+            return FAILED, 'manage_window step requires window_action (or name).', None
+        if win_act in ('navigate', 'back', 'forward', 'reload'):
+            res = manage_window_navigation(
+                driver,
+                window_id,
+                win_act,
+                url=step.url or step.text,
+                viewer=viewer,
+                pacing=step_pacing,
+            )
+            return res.status, res.message, getattr(res, 'settled_ms', None)
+        res = _call_with_supported(
+            driver.manage_window,
+            window_id,
+            win_act,
+            x=None if step.x is None else int(step.x),
+            y=None if step.y is None else int(step.y),
+            width=step.width,
+            height=step.height,
+            viewer=viewer,
+        )
+        return res.status, res.message, getattr(res, 'settled_ms', None)
+
     return FAILED, f'Unsupported action {action!r}.', None
+
+
+def manage_window_navigation(
+    driver: Any,
+    window_id: int,
+    act: str,
+    url: str | None = None,
+    *,
+    viewer: Any = None,
+    pacing: Any = None,
+) -> Any:
+    """Handle browser navigation actions (navigate/back/forward/reload) via keyboard shortcuts."""
+    import sys
+    from cognitrix.computer import ActionResult, FAILED, NEEDS_SCREEN
+
+    is_macos = not getattr(driver, 'sandbox', False) and sys.platform == 'darwin'
+    if act == 'navigate':
+        clean_url = str(url or '').strip()
+        if not clean_url:
+            return ActionResult(FAILED, "manage_window with action='navigate' requires url.")
+        addr_key = 'cmd+l' if is_macos else 'ctrl+l'
+        focus_res = _call_with_supported(
+            driver.press_key,
+            window_id,
+            addr_key,
+            use_screen=True,
+            viewer=viewer,
+            observe=False,
+            pacing=pacing,
+        )
+        if getattr(focus_res, 'status', None) in (FAILED, NEEDS_SCREEN, 'stopped', 'blocked'):
+            return focus_res
+        return _call_with_supported(
+            driver.type_text,
+            window_id,
+            clean_url + '\n',
+            use_screen=True,
+            viewer=viewer,
+            observe=False,
+            pacing=pacing,
+        )
+    key_map = (
+        {'back': 'cmd+[', 'forward': 'cmd+]', 'reload': 'cmd+r'}
+        if is_macos
+        else {'back': 'alt+left', 'forward': 'alt+right', 'reload': 'f5'}
+    )
+    key = key_map.get(act)
+    if not key:
+        return ActionResult(FAILED, f'Unsupported navigation action {act!r}.')
+    return _call_with_supported(
+        driver.press_key,
+        window_id,
+        key,
+        use_screen=True,
+        viewer=viewer,
+        observe=False,
+        pacing=pacing,
+    )
 
 
 def _final_observe(
@@ -993,8 +1322,49 @@ def execute_action_plan(
     outcomes: list[StepOutcome] = []
     completed = 0
     stopped_reason: str | None = None
+    held_buttons: dict[str, tuple[float, float, bool]] = {}
+    held_keys: dict[str, bool] = {}
 
-    for idx, step in enumerate(parsed):
+    def _release_batch_holds() -> None:
+        for key, use_scr in list(reversed(list(held_keys.items()))):
+            try:
+                _call_with_supported(
+                    driver.key_hold,
+                    int(window_id),
+                    key,
+                    'up',
+                    use_screen=use_scr,
+                    viewer=viewer,
+                    observe=False,
+                )
+            except Exception:
+                logger.debug('batch cleanup key_up failed for %s', key, exc_info=True)
+        held_keys.clear()
+        for btn, (hx, hy, use_scr) in list(reversed(list(held_buttons.items()))):
+            try:
+                _call_with_supported(
+                    driver.mouse_button,
+                    int(window_id),
+                    'up',
+                    hx,
+                    hy,
+                    button=btn,
+                    use_screen=use_scr,
+                    viewer=viewer,
+                    observe=False,
+                )
+            except Exception:
+                logger.debug('batch cleanup mouse_up failed for %s', btn, exc_info=True)
+        held_buttons.clear()
+        release_fn = getattr(driver, '_release_screen_holds', None)
+        if callable(release_fn):
+            try:
+                release_fn(restore=True)
+            except Exception:
+                logger.debug('batch cleanup _release_screen_holds failed', exc_info=True)
+
+    try:
+      for idx, step in enumerate(parsed):
         stop_msg = _check_stop(stop_check)
         if stop_msg:
             outcomes.append(StepOutcome(idx, step.action, 'stopped', stop_msg, ok=False, label=step.label))
@@ -1009,15 +1379,22 @@ def execute_action_plan(
 
         # Convert normalized step coordinates lazily against the current snapshot right before each step runs.
         exec_step = step
-        if resolve_point is not None and step.x is not None and step.y is not None:
+        if resolve_point is not None and step.action != 'manage_window':
             try:
-                ix, iy = resolve_point(step.x, step.y)
+                updates: dict[str, Any] = {}
+                if step.x is not None and step.y is not None:
+                    updates['x'], updates['y'] = resolve_point(step.x, step.y)
+                if step.from_x is not None and step.from_y is not None:
+                    updates['from_x'], updates['from_y'] = resolve_point(step.from_x, step.from_y)
+                if step.to_x is not None and step.to_y is not None:
+                    updates['to_x'], updates['to_y'] = resolve_point(step.to_x, step.to_y)
+                if updates:
+                    exec_step = dataclasses.replace(step, **updates)
             except Exception as exc:
                 msg = str(exc) or type(exc).__name__
                 outcomes.append(StepOutcome(idx, step.action, FAILED, msg, ok=False, label=step.label))
                 stopped_reason = f'Step {idx + 1} ({step.action}) error: {msg}'
                 break
-            exec_step = dataclasses.replace(step, x=ix, y=iy)
 
         win_now = None
         backend = getattr(driver, 'backend', None)
@@ -1064,6 +1441,23 @@ def execute_action_plan(
             )
             stopped_reason = f'Step {idx + 1} ({step.action}) {status}: {message}'
             break
+
+        if exec_step.action == 'mouse_down' and exec_step.x is not None and exec_step.y is not None:
+            held_buttons[str(exec_step.button or 'left').strip().lower()] = (
+                exec_step.x, exec_step.y, bool(exec_step.use_screen),
+            )
+        elif exec_step.action == 'move' and exec_step.x is not None and exec_step.y is not None and held_buttons:
+            for btn, (_, _, use_scr) in list(held_buttons.items()):
+                held_buttons[btn] = (exec_step.x, exec_step.y, use_scr)
+        elif exec_step.action == 'drag' and exec_step.to_x is not None and exec_step.to_y is not None and held_buttons:
+            for btn, (_, _, use_scr) in list(held_buttons.items()):
+                held_buttons[btn] = (exec_step.to_x, exec_step.to_y, use_scr)
+        elif exec_step.action == 'mouse_up':
+            held_buttons.pop(str(exec_step.button or 'left').strip().lower(), None)
+        elif exec_step.action == 'key_down' and exec_step.keys:
+            held_keys[str(exec_step.keys)] = bool(exec_step.use_screen)
+        elif exec_step.action == 'key_up' and exec_step.keys:
+            held_keys.pop(str(exec_step.keys), None)
 
         assertion_ok: bool | None = None
         assertion_err: str | None = None
@@ -1112,6 +1506,13 @@ def execute_action_plan(
         )
         completed += 1
 
+    except Exception:
+        _release_batch_holds()
+        raise
+    else:
+        if stopped_reason is not None and (held_buttons or held_keys):
+            _release_batch_holds()
+
     diff_text, image_b64, image_mime, snapshot_id, elements_after = _final_observe(
         driver, int(window_id), before_elements, focused_before, profile, viewer
     )
@@ -1141,4 +1542,5 @@ __all__ = [
     'StepSpec',
     'check_expect',
     'execute_action_plan',
+    'manage_window_navigation',
 ]

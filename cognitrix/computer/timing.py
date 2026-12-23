@@ -27,13 +27,15 @@ logger = logging.getLogger('cognitrix.log')
 
 # Registered tool names (as ``Tool.name`` has them) of the computer-use tools.
 COMPUTER_TOOLS = frozenset({
-    'List Windows', 'Open App', 'Look At Window', 'Click Element', 'Set Text', 'Click In Window',
-    'Type In Window', 'Press Key In Window', 'Scroll Window', 'Run Page Script', 'Show Screenshot',
-    'Run Action Plan', 'Show On Screen', 'Do In Window',
+    'List Windows', 'List Monitors', 'Open App', 'Look At Window', 'Click Element', 'Set Text',
+    'Click In Window', 'Move Mouse In Window', 'Drag In Window', 'Mouse Button In Window',
+    'Type In Window', 'Press Key In Window', 'Key Hold In Window', 'Scroll Window',
+    'Manage Window', 'Clipboard Read', 'Clipboard Write', 'Wait In Window', 'Upload File',
+    'Run Page Script', 'Show Screenshot', 'Run Action Plan', 'Show On Screen', 'Do In Window',
 })
 LOOK_TOOLS = frozenset({'Look At Window'})
 # Tools that only run locally/in-sandbox (never forwarded to a paired PC or linked browser).
-_LOCAL_ONLY_TOOLS = frozenset({'Run Action Plan', 'Show On Screen', 'Do In Window'})
+_LOCAL_ONLY_TOOLS = frozenset({'Show On Screen', 'Do In Window'})
 # The ones a paired PC runs itself (cognitrix/computer/paired APP_TOOLS) and Show Screenshot, which looks there.
 _PC_TOOLS = COMPUTER_TOOLS - {'Run Page Script'} - _LOCAL_ONLY_TOOLS
 # The ones a linked browser runs itself (paired BROWSER_TOOLS + Run Page Script + Show Screenshot).

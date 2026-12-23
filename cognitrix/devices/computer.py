@@ -34,6 +34,8 @@ PREFIX = 'dev:'
 # What a group device can lend: no terminal, no tasks power (tasks have their
 # home device), no linked-browser powers.
 LENDABLE = ('files', 'commands', 'apps', 'record')
+# Powers that don't require a shared folder (screen/apps and screen recording).
+FOLDERLESS_POWERS = ('apps', 'record')
 OFFER_TIMEOUT_S = 15.0
 CALL_SLACK_S = 30.0
 # An ask that got no answer (the other device was busy sending a long sync) is
@@ -96,8 +98,9 @@ def settings(svc: Any = None) -> dict[str, Any]:
     folders = [f for f in clean_folders(raw.get('folders')) if not _protected(Path(f['path']))]
     from cognitrix.computer.paired import connector
 
+    eligible = LENDABLE if folders else FOLDERLESS_POWERS
     return {'folders': folders,
-            'powers': [p for p in LENDABLE if p in set(raw.get('powers') or [])] if folders else [],
+            'powers': [p for p in eligible if p in set(raw.get('powers') or [])],
             'paused': bool(raw.get('paused')),
             # An agent's screen video is being made here right now (shown with a Stop).
             'recording': connector.screen_recording()}
@@ -146,9 +149,9 @@ def save_settings(*, folders: Any = None, powers: Any = None, paused: Any = None
     if powers is not None:
         current['powers'] = [p for p in LENDABLE if p in {str(v) for v in powers or []}]
     if not current['folders']:
-        # Nothing is lent without a folder, and sharing one later must not
-        # switch commands or apps back on by itself.
-        current['powers'] = []
+        # Files and commands need a shared folder, and sharing one later must not
+        # switch them back on by itself; apps and record don't need a folder.
+        current['powers'] = [p for p in current['powers'] if p in FOLDERLESS_POWERS]
     if paused is not None:
         current['paused'] = bool(paused)
     data = _home(svc).settings()
@@ -161,12 +164,12 @@ def save_settings(*, folders: Any = None, powers: Any = None, paused: Any = None
 
 
 def offer(svc: Any = None) -> dict[str, Any]:
-    """What the other devices see: nothing usable without a shared folder."""
+    """What the other devices see: files/commands need a shared folder; apps/record don't."""
     import platform
 
     out = settings(svc)
     if not out['folders']:
-        out['powers'] = []
+        out['powers'] = [p for p in out['powers'] if p in FOLDERLESS_POWERS]
     return {**out, 'platform': platform.system() or ''}
 
 
@@ -259,9 +262,18 @@ async def _computer_call(peer: str, args: dict[str, Any], send) -> dict[str, Any
     svc = _serving()
     cfg = _config(svc)
     cfg['peer'] = peer
-    if not cfg['folders'] or not await may_lend(svc):
-        cfg['powers'] = []  # nothing is lent until a folder is shared, or by someone who may not lend
+    if not await may_lend(svc):
+        cfg['powers'] = []  # nothing is lent by someone who may not lend
+    elif not cfg['folders']:
+        cfg['powers'] = [p for p in cfg['powers'] if p in FOLDERLESS_POWERS]
     return await connector.run_call(cfg, message)
+
+
+@op('computer_tell')
+async def _computer_tell(peer: str, args: dict[str, Any], send) -> bool:
+    message = args.get('message') if isinstance(args.get('message'), dict) else {}
+    logger.debug('Received computer notification %r from %s', str(message.get('type') or '')[:80], peer)
+    return True
 
 
 # -- on the device that uses it ---------------------------------------------------
@@ -278,7 +290,11 @@ class _Socket:
 
     async def send_text(self, text: str) -> None:
         message = json.loads(text)
+        if not isinstance(message, dict):
+            return
         if message.get('type') != 'call':
+            logger.debug('Forwarding %r notification to %s', message.get('type'), self.peer)
+            _spawn(self._tell(message))
             return
         task = _spawn(self._call(message))
         waiting = self.conn.pending.get(str(message.get('id') or '')) if self.conn is not None else None
@@ -288,8 +304,19 @@ class _Socket:
             waiting.add_done_callback(
                 lambda fut, task=task: task.cancel() if fut.cancelled() or fut.exception() is not None else None)
 
+    async def _tell(self, message: dict[str, Any]) -> None:
+        svc = self.svc
+        if svc is None or svc.engine is None or self.peer not in svc.channels:
+            return
+        try:
+            await svc.call(self.peer, 'computer_tell', {'message': message}, timeout=OFFER_TIMEOUT_S)
+        except CallError as exc:
+            logger.debug('Notification %r to %s not delivered (%s)', message.get('type'), self.peer, exc.code)
+        except Exception:  # noqa: BLE001
+            logger.debug('Could not deliver notification %r to %s', message.get('type'), self.peer, exc_info=True)
+
     async def _call(self, message: dict[str, Any]) -> None:
-        from cognitrix.computer.paired.hub import hub
+        from cognitrix.computer.paired.hub import DeviceUnavailable, hub
 
         call_id = message.get('id')
         svc = self.svc
@@ -305,14 +332,18 @@ class _Socket:
             if not isinstance(reply, dict):
                 raise CallError('failed', 'The device sent an unexpected answer.')
         except CallError as exc:
+            if exc.code == 'offline':
+                if self.conn is not None:
+                    fut = self.conn.pending.pop(str(call_id or ''), None)
+                    if fut is not None and not fut.done():
+                        fut.set_exception(DeviceUnavailable('offline'))
+                return
             text = exc.message
             if exc.code in ('interrupted', 'timeout'):
                 # The call's own words are about a chat turn; this was one tool call.
                 text = (f'Lost contact with {svc.device_name(self.peer)} while this ran there. It may or may '
                         'not have finished: check there before running it again.')
             reply = {'type': 'result', 'ok': False, 'error': 'failed', 'message': text}
-            if exc.code == 'offline':
-                reply.update(error='offline_now')
         except Exception as exc:  # noqa: BLE001 - the chat hears now, not at the tool's deadline
             logger.warning('A call to %s failed here', self.peer, exc_info=True)
             reply = {'type': 'result', 'ok': False, 'error': 'failed', 'message': str(exc) or 'The call failed.'}
@@ -375,7 +406,9 @@ def _apply(svc: Any, peer: str, lent: dict[str, Any]) -> None:
     old = hub.get(device_id)
     folders = clean_folders(lent.get('folders'))
     powers = [p for p in LENDABLE if p in set(lent.get('powers') or [])]
-    if svc.engine is None or peer not in svc.channels or not powers or not folders:
+    if not folders:
+        powers = [p for p in powers if p in FOLDERLESS_POWERS]
+    if svc.engine is None or peer not in svc.channels or not powers:
         if old is not None:
             hub.unregister(old)
         return

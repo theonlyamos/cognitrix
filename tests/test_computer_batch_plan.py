@@ -495,17 +495,41 @@ async def test_run_action_plan_rejects_linked_browser_and_paired_pc(monkeypatch)
     assert r_browser_ctx.outcome is not None and r_browser_ctx.outcome.error.code == 'unsupported'
     assert 'linked browser' in r_browser_ctx.content.lower()
 
-    # Active paired PC context fails clearly.
+    # Active paired PC context routes to run_remote (and reports unsupported on older paired PCs).
+    from cognitrix.computer.paired import turn as paired_turn
+
+    remote_calls = []
+
+    async def fake_run_remote_ok(tool_obj, args):
+        remote_calls.append((tool_obj.name, args))
+        return 'Completed 1/1 steps.'
+
+    monkeypatch.setattr(paired_turn, 'run_remote', fake_run_remote_ok)
     set_execution_context(ToolExecutionContext(user_id='u1', device='pc-1'))
     try:
-        r_pc_ctx = await tools.run_action_plan.run(
+        r_pc_ok = await tools.run_action_plan.run(
             window_id=1,
             steps=[{'action': 'scroll', 'direction': 'down'}],
         )
     finally:
         set_execution_context(ToolExecutionContext())
-    assert r_pc_ctx.outcome is not None and r_pc_ctx.outcome.error.code == 'unsupported'
-    assert 'paired pc' in r_pc_ctx.content.lower()
+    assert r_pc_ok.outcome is not None and r_pc_ok.outcome.status == 'success'
+    assert len(remote_calls) == 1 and remote_calls[0][0] == 'Run Action Plan'
+
+    async def fake_run_remote_old(tool_obj, args):
+        return "Error: Run Action Plan doesn't run on a paired PC."
+
+    monkeypatch.setattr(paired_turn, 'run_remote', fake_run_remote_old)
+    set_execution_context(ToolExecutionContext(user_id='u1', device='pc-1'))
+    try:
+        r_pc_old = await tools.run_action_plan.run(
+            window_id=1,
+            steps=[{'action': 'scroll', 'direction': 'down'}],
+        )
+    finally:
+        set_execution_context(ToolExecutionContext())
+    assert r_pc_old.outcome is not None and r_pc_old.outcome.error.code == 'unsupported'
+    assert 'paired pc' in r_pc_old.content.lower()
     assert called == []
 
 
@@ -703,13 +727,15 @@ def test_batch_refresh_snapshot_updates_origin_size_no_double_offset_on_element_
 def test_timing_excludes_local_only_tools_from_pc_and_browser_and_evidence_tracks_them():
     from cognitrix.tasks import evidence
 
-    for name in ('Run Action Plan', 'Show On Screen', 'Do In Window'):
+    for name in ('Show On Screen', 'Do In Window'):
         assert name not in timing._PC_TOOLS
         assert name not in timing._BROWSER_TOOLS
         assert timing.which(name, {}, SimpleNamespace(browser='br-1', device=None)) == timing.SANDBOX
         assert timing.which(name, {'computer': 'person'}, SimpleNamespace(browser='br-1', device=None)) == timing.LOCAL
         assert timing.which(name, {}, SimpleNamespace(browser=None, device='pc-1')) == timing.SANDBOX
 
+    assert 'Run Action Plan' in timing._PC_TOOLS
+    assert timing.which('Run Action Plan', {}, SimpleNamespace(browser=None, device='pc-1')) == timing.PAIRED_PC
     assert timing.which('Click Element', {}, SimpleNamespace(browser='br-1', device=None)) == timing.BROWSER
     assert timing.which('Click Element', {}, SimpleNamespace(browser=None, device='pc-1')) == timing.PAIRED_PC
 
@@ -738,3 +764,53 @@ def test_focused_matches_prefers_ref_and_invalid_step_types_handled():
     # String 'false' for use_screen / double parses as False, not bool('false') == True.
     spec = StepSpec.from_dict({'action': 'click', 'element': 0, 'use_screen': 'false', 'double': 'false'})
     assert spec.use_screen is False and spec.double is False
+
+
+def test_batch_snapshot_refresh_preserves_crop_geometry():
+    driver, backend = _driver()
+    backend.windows[1] = WindowInfo(1, 'App', 'app.exe', 10, rect=(0, 0, 800, 600))
+    backend.capture = lambda wid: (Image.new('RGB', (800, 600)), (0, 0), '')
+    clicks = []
+    backend.post_click = lambda wid, x, y, btn='left', dbl=False, **kw: clicks.append((x, y))
+
+    driver.look(1, crop=(100, 50, 200, 120))
+    res = execute_action_plan(driver, 1, [
+        {'action': 'click', 'x': 40, 'y': 30},
+        {'action': 'click', 'x': 40, 'y': 30},
+    ])
+    assert res.ok is True
+    assert clicks == [(140, 80), (140, 80)]
+
+
+def test_batch_aborted_drag_releases_at_moved_position_and_honors_held_mods():
+    driver, backend = _driver()
+    events = []
+    backend.post_mouse_button = lambda wid, action, x, y, btn='left': events.append(('btn', action, x, y, btn))
+    backend.post_move = lambda wid, x, y: events.append(('move', x, y))
+    backend.post_click = lambda wid, x, y, btn='left', dbl=False, **kw: events.append(('click', x, y))
+    backend.post_key_state = lambda wid, key, action: events.append(('key_state', key, action))
+    backend.perform = lambda el, action, value=None: events.append(('perform', el.name, action))
+
+    driver.look(1)
+    # 1) mouse_down -> move -> failing step releases at moved (300, 300), not (100, 100)
+    res = execute_action_plan(driver, 1, [
+        {'action': 'mouse_down', 'x': 100, 'y': 100},
+        {'action': 'move', 'x': 300, 'y': 300},
+        {'action': 'click', 'element': 999},  # missing element -> fails and triggers cleanup
+    ])
+    assert res.ok is False
+    assert ('btn', 'down', 100, 100, 'left') in events
+    assert ('move', 300, 300) in events
+    assert ('btn', 'up', 300, 300, 'left') in events
+    assert ('btn', 'up', 100, 100, 'left') not in events
+
+    # 2) Held modifier + default numbered element click in batch routes via click_point, not perform
+    events.clear()
+    res2 = execute_action_plan(driver, 1, [
+        {'action': 'key_down', 'keys': 'ctrl'},
+        {'action': 'click', 'element': 1},  # Button 'Go' at (320, 20, 400, 50) -> center (360, 35)
+        {'action': 'key_up', 'keys': 'ctrl'},
+    ])
+    assert res2.ok is True
+    assert ('click', 360, 35) in events
+    assert not any(e[0] == 'perform' for e in events)

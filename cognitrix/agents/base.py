@@ -259,10 +259,12 @@ def _coords_normalized_for(llm: Any) -> bool:
 
 _DESKTOP_TOOL_NAMES = frozenset({
     'take_screenshot', 'text_input', 'key_press', 'hot_key', 'mouse_click',
-    'mouse_double_click', 'mouse_right_click', 'mouse_scroll',
+    'mouse_double_click', 'mouse_right_click', 'mouse_middle_click', 'mouse_move', 'mouse_drag', 'mouse_scroll',
     # background computer use (cognitrix/computer): one at a time, in order
-    'list_windows', 'open_app', 'look_at_window', 'show_screenshot', 'click_element', 'set_text',
-    'click_in_window', 'type_in_window', 'press_key_in_window', 'scroll_window', 'run_page_script',
+    'list_windows', 'list_monitors', 'open_app', 'look_at_window', 'show_screenshot', 'click_element', 'set_text',
+    'click_in_window', 'move_mouse_in_window', 'drag_in_window', 'mouse_button_in_window',
+    'type_in_window', 'press_key_in_window', 'key_hold_in_window', 'scroll_window', 'manage_window',
+    'clipboard_read', 'clipboard_write', 'wait_in_window', 'upload_file', 'run_page_script',
     'run_action_plan', 'show_on_screen', 'do_in_window',
     'ask_to_take_over',
 })
@@ -1098,7 +1100,7 @@ class AgentManager:
                             risk=risk,
                             interface=interface,
                             scope=str(self.agent.id),
-                            person_only=full_shell,
+                            person_only=full_shell or _normal_tool_key(assigned_tool.name) == 'upload_file',
                         )
                     finally:
                         action_reviewer.agent_settings.reset(reviewer_token)
@@ -1149,7 +1151,14 @@ class AgentManager:
                     if 'browser_commit' in (risk.categories or []):
                         # The yes goes with this call, for the step it was asked about.
                         from cognitrix.browser import act as _browser_act
-                        _browser_act.approve_step(tool.name, args)
+                        if not _browser_act.approve_step(tool.name, args) and _normal_tool_key(tool.name) == 'upload_file':
+                            if _browser_act.in_browser_turn(tool.name, args):
+                                from cognitrix.tools.utils import current_execution_context
+                                device_id = _browser_act.browser_now(current_execution_context()) or _browser_act.routed_browser(tool.name, args)
+                                if device_id:
+                                    sid = str(_browser_act.turn_key())
+                                    ckey = _browser_act._call_key(tool.name, args)
+                                    _browser_act._approved[(sid, ckey)] = (risk.details[:600] or 'Upload File', str(device_id))
                     if 'browser_script' in (risk.categories or []):
                         # The yes is for this page script, this once.
                         from cognitrix.browser import act as _browser_act

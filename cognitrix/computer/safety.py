@@ -20,7 +20,7 @@ import inspect
 import logging
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -36,9 +36,10 @@ DEFAULT_TAKEOVER_PX = 24.0
 DEFAULT_POLL_S = 0.05
 
 _READ_ONLY_ACTIONS = frozenset({
-    'look', 'look_at_window', 'list_windows', 'scroll', 'scroll_window',
-    'mouse_scroll', 'hover', 'move', 'show_on_screen', 'take_screenshot',
-    'show_screenshot',
+    'look', 'look_at_window', 'list_windows', 'list_monitors', 'scroll', 'scroll_window',
+    'mouse_scroll', 'hover', 'move', 'move_pointer', 'move_mouse_in_window',
+    'show_on_screen', 'take_screenshot', 'show_screenshot',
+    'wait', 'sleep', 'wait_for',
 })
 
 _PASSWORD_ROLES = frozenset({'password', 'password text', 'passwordbox', 'password_text'})
@@ -189,7 +190,7 @@ def _element_fields(element: Any) -> tuple[str, str, str]:
     return role.strip().lower(), name.strip(), input_type.strip().lower()
 
 
-_KEY_ACTIONS = frozenset({'press_key', 'press_key_in_window', 'key_press', 'hot_key'})
+_KEY_ACTIONS = frozenset({'press_key', 'press_key_in_window', 'key_press', 'hot_key', 'key_hold', 'key_hold_in_window', 'key_down'})
 _NAV_KEYS = frozenset({
     'tab', 'shift+tab', 'escape', 'esc',
     'up', 'down', 'left', 'right',
@@ -218,6 +219,7 @@ def evaluate_action(
     element: Any = None,
     window_title: str = '',
     url: str = '',
+    held_keys: Sequence[str] = (),
 ) -> SafetyDecision:
     """Evaluate a computer action locally with compiled regexes (zero I/O).
 
@@ -232,7 +234,7 @@ def evaluate_action(
     """
     action_norm = str(action or '').strip().lower()
     base_action = action_norm.split(':', 1)[-1] if ':' in action_norm else action_norm
-    if action_norm in _READ_ONLY_ACTIONS or base_action in _READ_ONLY_ACTIONS:
+    if not action_norm.startswith('window:') and (action_norm in _READ_ONLY_ACTIONS or base_action in _READ_ONLY_ACTIONS):
         return SafetyDecision('allow', 'read_only', 'Read-only action.', 0.0, 'read_only')
 
     el_role, el_name, el_type = _element_fields(element)
@@ -266,10 +268,12 @@ def evaluate_action(
         if norm_key in _NAV_KEYS:
             return SafetyDecision('allow', 'navigation', 'Navigation or dismiss key.', 0.0, 'nav_key')
 
-    # Safe dismiss/cancel controls on dialogs (not typing text, not password role).
+    # Safe dismiss/cancel controls on dialogs (not typing text, not password role, not manage_window).
     is_password_role = el_role in _PASSWORD_ROLES or el_type in _PASSWORD_ROLES
     if (
         not is_password_role
+        and base_action != 'manage_window'
+        and not action_norm.startswith('window:')
         and not clean_text
         and target_text
         and _SAFE_DISMISS_RE.match(target_text)
@@ -308,10 +312,7 @@ def evaluate_action(
         )
     if context_text and _PAYMENT_CONTEXT_RE.search(context_text):
         is_enter_key = (
-            action_norm in (
-                'key:enter', 'key:return', 'screen:key:enter', 'screen:key:return',
-                'press_key', 'press_key_in_window',
-            )
+            _is_key_action(action_norm)
             and (
                 'enter' in clean_text.lower()
                 or 'return' in clean_text.lower()
@@ -327,7 +328,9 @@ def evaluate_action(
             )
 
     # 5. Permanent delete / destructive account actions -> escalate.
-    key_combo = f'{action_norm} {clean_label} {clean_text}'
+    held = [str(k).strip() for k in (held_keys or ()) if str(k).strip()]
+    combined_text = '+'.join([*held, clean_text]) if held else clean_text
+    key_combo = f'{action_norm} {clean_label} {combined_text}'
     if _SHIFT_DELETE_RE.search(key_combo):
         return SafetyDecision(
             'escalate', 'permanent_delete',
@@ -573,6 +576,7 @@ async def gate_action(
     agent: str | None = None,
     agent_id: str | None = None,
     poll_s: float = DEFAULT_POLL_S,
+    held_keys: Sequence[str] = (),
 ) -> GateResult:
     """Enforce a ``SafetyDecision``.
 
