@@ -1341,6 +1341,9 @@ class LinuxBackend:
         total_clicks = max(2 if double else 1, int(clicks))
         xt = self._xtest()
         mod_codes: list[int] = []
+        # Modifiers the person (or an earlier key_hold) already has down: the
+        # click must not release those when it cleans up.
+        already_down: set[int] = set()
         with self._guard:
             for mod in modifiers:
                 if mod not in _MOD_KEYSYMS:
@@ -1349,6 +1352,8 @@ class LinuxBackend:
                 if not code:
                     raise ValueError(f"this keyboard layout has no key for modifier '{mod}'")
                 mod_codes.append(code)
+                if self._modifier_is_down(code):
+                    already_down.add(code)
             xt.XTestFakeMotionEvent(self.x.dpy, -1, int(x), int(y), 0)
             self.x.lib.XSync(self.x.dpy, 0)
         pressed: list[int] = []
@@ -1356,6 +1361,8 @@ class LinuxBackend:
             if mod_codes:
                 with self._guard:
                     for code in mod_codes:
+                        if code in already_down:
+                            continue
                         xt.XTestFakeKeyEvent(self.x.dpy, code, 1, 0)
                         pressed.append(code)
                     self.x.lib.XSync(self.x.dpy, 0)
@@ -1481,9 +1488,11 @@ class LinuxBackend:
     def _tap(self, keysym: int, mods: tuple[int, ...] = ()) -> None:
         xt, dpy = self._xtest(), self.x.dpy
         code, shift, remapped = self._keycode_for(keysym)
-        held = list(mods)
+        held = [m for m in mods if not self._modifier_is_down(m)]
         if shift:
-            held.append(self.x.lib.XKeysymToKeycode(dpy, self.x.lib.XStringToKeysym(b'Shift_L')))
+            shift_code = self.x.lib.XKeysymToKeycode(dpy, self.x.lib.XStringToKeysym(b'Shift_L'))
+            if not self._modifier_is_down(shift_code):
+                held.append(shift_code)
         for m in held:
             xt.XTestFakeKeyEvent(dpy, m, 1, 0)
         xt.XTestFakeKeyEvent(dpy, code, 1, 0)
@@ -1526,6 +1535,20 @@ class LinuxBackend:
             self._tap(keysym, tuple(codes))
         return True
 
+    def _modifier_is_down(self, code: int) -> bool:
+        """Whether this modifier keycode is already held by an earlier key_hold."""
+        return int(code) in getattr(self, '_screen_held_mod_codes', set())
+
+    def _track_screen_modifier(self, code: int, down: bool) -> None:
+        held = getattr(self, '_screen_held_mod_codes', None)
+        if held is None:
+            held = set()
+            self._screen_held_mod_codes = held
+        if down:
+            held.add(int(code))
+        else:
+            held.discard(int(code))
+
     def send_key_state(self, key: str, action: str, still_ok: Callable[[], bool]) -> bool:
         if action not in ('down', 'up'):
             raise ValueError(f"unknown key action '{action}'")
@@ -1538,6 +1561,8 @@ class LinuxBackend:
             code, _, _ = self._keycode_for(keysym)
             xt.XTestFakeKeyEvent(dpy, code, 1 if action == 'down' else 0, 0)
             lib.XSync(dpy, 0)
+        if str(key).strip().lower() in _MOD_KEYSYMS:
+            self._track_screen_modifier(code, action == 'down')
         return True
 
     # -- window management, clipboard & monitors --------------------------

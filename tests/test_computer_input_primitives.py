@@ -944,6 +944,39 @@ def test_linux_xclip_devnull_xrandr_prepare_focus_and_send_click_validation(monk
         lb.send_mouse_button('hold', 10, 20, 'left', lambda: True)
 
 
+def test_linux_send_click_preserves_existing_modifier_hold():
+    from cognitrix.computer.linux import LinuxBackend
+
+    x11_syms = {b'Shift_L': 0xFFE1, b'Control_L': 0xFFE3, b'Alt_L': 0xFFE9, b'Super_L': 0xFFEB}
+    fake_lib = MagicMock()
+    fake_lib.XStringToKeysym.side_effect = lambda name: x11_syms.get(name, 0)
+    fake_lib.XKeysymToKeycode.side_effect = lambda dpy, sym: (sym & 0xFF) or 1
+    fake_xt = MagicMock()
+
+    lb = LinuxBackend.__new__(LinuxBackend)
+    lb._guard = __import__('threading').RLock()
+    lb.x = SimpleNamespace(lib=fake_lib, dpy=1)
+    lb._xtest = lambda: fake_xt
+    lb._keycode_for = lambda sym: ((sym & 0xFF) or 1, 0, False)
+
+    ctrl_code = 0xFFE3 & 0xFF
+    # Ctrl is already held through key_hold(use_screen=True): the click must not release it.
+    assert lb.send_key_state('ctrl', 'down', lambda: True) is True
+    fake_xt.XTestFakeKeyEvent.reset_mock()
+    assert lb.send_click(10, 20, 'left', False, lambda: True, modifiers=['ctrl']) is True
+    ctrl_events = [c.args for c in fake_xt.XTestFakeKeyEvent.call_args_list if c.args[1] == ctrl_code]
+    assert ctrl_events == []  # no extra Ctrl down/up from the click
+    assert lb._modifier_is_down(ctrl_code) is True
+
+    # After releasing the hold, a modified click acquires and releases Ctrl itself.
+    assert lb.send_key_state('ctrl', 'up', lambda: True) is True
+    fake_xt.XTestFakeKeyEvent.reset_mock()
+    assert lb.send_click(10, 20, 'left', False, lambda: True, modifiers=['ctrl']) is True
+    ctrl_events = [c.args for c in fake_xt.XTestFakeKeyEvent.call_args_list if c.args[1] == ctrl_code]
+    assert [e[2] for e in ctrl_events] == [1, 0]  # down then up
+    assert lb._modifier_is_down(ctrl_code) is False
+
+
 def test_macos_drag_utf16_chunks_move_scroll_manage_and_monitors(monkeypatch):
     fake_q = MagicMock()
     fake_q.kCGEventLeftMouseDown = 1

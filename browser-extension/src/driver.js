@@ -167,7 +167,9 @@ function listen() {
       tab.dialogPending = true;
       const armed = tab.nextDialog;
       tab.nextDialog = null;
-      const accept = armed ? armed.accept : params.type === 'alert';
+      // An armed accept only counts when the person approved it: otherwise the
+      // dialog is dismissed (an alert has nothing to decide, so it is accepted).
+      const accept = armed ? (armed.accept && armed.approved) : params.type === 'alert';
       const payload = armed && armed.promptText !== undefined
         ? { accept, promptText: armed.promptText }
         : { accept };
@@ -1161,6 +1163,17 @@ async function handleDialog(args, ctx) {
   const tab = attached.get(tabId) || await attach(tabId, ctx);
   const accept = args.accept !== undefined ? Boolean(args.accept) : true;
   const promptText = args.prompt_text !== undefined && args.prompt_text !== null ? String(args.prompt_text) : undefined;
+  if (accept) {
+    // Accepting a confirmation can approve something the page asked about (a
+    // delete, a purchase), so it is the person's call every time, like any
+    // other commit step. Dismissing needs no OK.
+    const open = tab.dialogPending && tab.lastDialog && !tab.lastDialog.handled ? tab.lastDialog : null;
+    const where = site ? ` on ${site}` : '';
+    const why = open
+      ? `Accept the ${open.type} dialog${where}: ${JSON.stringify(String(open.message || '').slice(0, 120))}`
+      : `Accept the next JavaScript dialog${where}`;
+    needsOk(why, ctx);
+  }
   try {
     await send(tabId, 'Page.handleJavaScriptDialog', promptText !== undefined ? { accept, promptText } : { accept });
     tab.dialogPending = false;
@@ -1171,7 +1184,7 @@ async function handleDialog(args, ctx) {
     const left = await settle(tabId, 150);
     return `${accept ? 'Accepted' : 'Dismissed'} JavaScript dialog.${left}`;
   } catch {
-    tab.nextDialog = { accept, promptText };
+    tab.nextDialog = { accept, promptText, approved: Boolean(ctx.commit_ok) };
     const detail = promptText !== undefined ? `, prompt ${JSON.stringify(promptText)}` : '';
     return { text: `Armed next JavaScript dialog (${accept ? 'accept' : 'dismiss'}${detail}).`, images: [], effect: 'none' };
   }

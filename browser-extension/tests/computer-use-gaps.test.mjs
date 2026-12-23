@@ -572,6 +572,59 @@ test('driver.js: mouse primitives, key hold, repeat, scroll (x,y), upload, manag
     }
     assert.ok(cdpCalls.some((c) => c.method === 'Page.handleJavaScriptDialog' && c.params.accept === false && c.params.promptText === 'no'));
 
+    // Accepting a dialog needs the person's OK; the refusal names the step
+    cdpCalls.length = 0;
+    const acceptRefused = await handleCall({ tool: 'Manage Window', args: { window_id: 1, action: 'handle_dialog', accept: true }, ctx });
+    assert.equal(acceptRefused.ok, false);
+    assert.equal(acceptRefused.error, 'needs_ok');
+    assert.ok(!cdpCalls.some((c) => c.method === 'Page.handleJavaScriptDialog'));
+
+    // With the person's OK for that very step, the accept goes through
+    cdpCalls.length = 0;
+    const acceptOk = await handleCall({
+      tool: 'Manage Window',
+      args: { window_id: 1, action: 'handle_dialog', accept: true },
+      ctx: { ...ctx, commit_ok: true, commit_step: acceptRefused.message },
+    });
+    assert.equal(acceptOk.ok, true);
+    assert.ok(cdpCalls.some((c) => c.method === 'Page.handleJavaScriptDialog' && c.params.accept === true));
+
+    // An armed accept only fires when it was approved; otherwise the dialog is dismissed
+    chrome.debugger.sendCommand = async (target, method, params) => {
+      if (method === 'Page.handleJavaScriptDialog') throw new Error('No dialog is showing');
+      return origSend(target, method, params);
+    };
+    const armWhy = (await handleCall({ tool: 'Manage Window', args: { window_id: 1, action: 'handle_dialog', accept: true }, ctx })).message;
+    const armAccept = await handleCall({
+      tool: 'Manage Window',
+      args: { window_id: 1, action: 'handle_dialog', accept: true },
+      ctx: { ...ctx, commit_ok: true, commit_step: armWhy },
+    });
+    assert.equal(armAccept.ok, true);
+    assert.match(armAccept.text, /Armed next JavaScript dialog/);
+    chrome.debugger.sendCommand = origSend;
+    cdpCalls.length = 0;
+    for (const fn of listeners.event) {
+      fn({ tabId: 1 }, 'Page.javascriptDialogOpening', { type: 'confirm', message: 'Delete account?', defaultPrompt: '' });
+    }
+    assert.ok(cdpCalls.some((c) => c.method === 'Page.handleJavaScriptDialog' && c.params.accept === true));
+
+    // An armed accept that was never approved dismisses instead of accepting
+    chrome.debugger.sendCommand = async (target, method, params) => {
+      if (method === 'Page.handleJavaScriptDialog') throw new Error('No dialog is showing');
+      return origSend(target, method, params);
+    };
+    const armUnapproved = await handleCall({ tool: 'Manage Window', args: { window_id: 1, action: 'handle_dialog', accept: true }, ctx });
+    assert.equal(armUnapproved.ok, false);
+    assert.equal(armUnapproved.error, 'needs_ok');
+    chrome.debugger.sendCommand = origSend;
+    cdpCalls.length = 0;
+    for (const fn of listeners.event) {
+      fn({ tabId: 1 }, 'Page.javascriptDialogOpening', { type: 'confirm', message: 'Delete account?', defaultPrompt: '' });
+    }
+    assert.ok(cdpCalls.some((c) => c.method === 'Page.handleJavaScriptDialog' && c.params.accept === false));
+    chrome.debugger.sendCommand = origSend;
+
     // Wait In Window (selector)
     const waitRes = await handleCall({ tool: 'Wait In Window', args: { window_id: 1, selector: '#ready', ms: 500 }, ctx });
     assert.equal(waitRes.ok, true);
