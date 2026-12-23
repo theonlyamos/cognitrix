@@ -638,6 +638,132 @@ def test_windows_backend_primitives_mocked(monkeypatch):
     b.post_mouse_button(100, 'down', 15, 25, 'middle')
     b.post_drag(100, 0, 0, 20, 20, steps=2, duration_ms=0)
     b.post_key_state(100, 'enter', 'down')
+    b.post_key_state(100, 'shift', 'down')
+    b.post_key_state(100, 'ctrl', 'up')
+    assert b.send_key_state('shift', 'down', lambda: True) is True
+    assert b.send_key_state('meta', 'up', lambda: True) is True
     assert b.send_scroll(10, 20, 2, True, lambda: True) is True
     assert 'Minimized' in b.manage_window(100, 'minimize')
     assert 'win' in win_mod._MOD_VK
+
+
+def test_manage_window_focus_preserves_foreground_without_giving_back():
+    b = RichFakeBackend()
+    b.fg = 99
+
+    def focus_manage(wid, action, *, x=None, y=None, width=None, height=None):
+        b.calls.append(('manage_window', wid, action, x, y, width, height))
+        if action == 'focus':
+            b.fg = wid
+        return f'done {action}'
+
+    b.manage_window = focus_manage
+    give_back_calls = []
+    b.give_back_focus = lambda wid: (give_back_calls.append(wid), setattr(b, 'fg', wid))[0] or True
+
+    d = Driver(b)
+    d.settle_s = 0.0
+    res = d.manage_window(1, 'focus')
+    assert res.status == CONFIRMED
+    assert b.fg == 1
+    assert give_back_calls == []
+    assert 'handed back' not in res.message.lower()
+
+
+def test_screen_mouse_button_hold_defers_restore_until_up_and_releases_on_takeover():
+    b = RichFakeBackend()
+    b.fg = 99
+    cursor = [500, 600]
+    set_cursor_calls = []
+    give_back_calls = []
+
+    b.cursor_pos = lambda: tuple(cursor)
+    b.set_cursor_pos = lambda x, y: (set_cursor_calls.append((x, y)), cursor.__setitem__(0, x), cursor.__setitem__(1, y))
+    b.give_back_focus = lambda wid: (give_back_calls.append(wid), setattr(b, 'fg', wid))[0] or True
+    b.bring_to_front = lambda wid: (setattr(b, 'fg', wid), True)[1]
+
+    d = Driver(b)
+    d.settle_s = 0.0
+    d.look(2)
+
+    # Mouse down with use_screen=True must NOT restore cursor or focus while held.
+    res_down = d.mouse_button(2, 'down', 50, 60, button='left', use_screen=True)
+    assert res_down.status == CONFIRMED
+    assert b.fg == 2
+    assert set_cursor_calls == []
+    assert give_back_calls == []
+
+    # Intermediate move while held keeps screen ownership and updates release position.
+    res_move = d.move_pointer(2, 120, 140, use_screen=True)
+    assert res_move.status == CONFIRMED
+    assert b.fg == 2
+    assert set_cursor_calls == []
+    assert give_back_calls == []
+
+    # Mouse up releases the hold and restores original cursor + foreground window.
+    res_up = d.mouse_button(2, 'up', 120, 140, button='left', use_screen=True)
+    assert res_up.status == CONFIRMED
+    assert set_cursor_calls == [(500, 600)]
+    assert give_back_calls == [99]
+    assert b.fg == 99
+
+    # Emergency release on human takeover releases stuck buttons/keys without yanking cursor/focus.
+    set_cursor_calls.clear()
+    give_back_calls.clear()
+    b.calls.clear()
+    d.mouse_button(2, 'down', 50, 60, button='right', use_screen=True)
+    d.key_hold(2, 'shift', 'down', use_screen=True)
+    d.hold('Amos')
+    assert ('send_mouse_button', 'up', 50, 60, 'right') in b.calls
+    assert ('send_key_state', 'shift', 'up') in b.calls
+    assert set_cursor_calls == []
+    assert give_back_calls == []
+
+
+def test_linux_and_macos_key_state_resolve_standalone_modifiers():
+    # Linux: XStringToKeysym only recognizes X11 names like Shift_L / Control_L / Alt_L / Super_L
+    from cognitrix.computer.linux import LinuxBackend
+
+    x11_syms = {b'Shift_L': 0xFFE1, b'Control_L': 0xFFE3, b'Alt_L': 0xFFE9, b'Super_L': 0xFFEB}
+    fake_lib = MagicMock()
+    fake_lib.XStringToKeysym.side_effect = lambda name: x11_syms.get(name, 0)
+    fake_lib.XKeysymToKeycode.side_effect = lambda dpy, sym: (sym & 0xFF) or 1
+    fake_xt = MagicMock()
+
+    lb = LinuxBackend.__new__(LinuxBackend)
+    lb._guard = MagicMock()
+    lb._guard.__enter__ = lambda s: s
+    lb._guard.__exit__ = lambda s, *a: False
+    lb.x = SimpleNamespace(lib=fake_lib, dpy=1)
+    lb._xtest = lambda: fake_xt
+    lb._keycode_for = lambda sym: ((sym & 0xFF) or 1, 0, False)
+    lb._key_target = lambda wid: (wid, 0, 0, 0, 0)
+    lb._send = MagicMock()
+
+    for mod in ('shift', 'ctrl', 'alt', 'meta'):
+        lb.post_key_state(10, mod, 'down')
+        assert lb.send_key_state(mod, 'up', lambda: True) is True
+    assert lb._send.call_count == 4
+    assert fake_xt.XTestFakeKeyEvent.call_count == 4
+
+    # macOS: _KEYCODES resolves shift/ctrl/alt/cmd/meta for post_key_state and send_key_state
+    from cognitrix.computer.macos import MacBackend
+
+    posted_pid = []
+    posted_hid = []
+    fake_q = SimpleNamespace(
+        kCGHIDEventTap=0,
+        CGEventCreateKeyboardEvent=lambda src, code, down: ('key', code, down),
+        CGEventPostToPid=lambda pid, ev: posted_pid.append((pid, ev)),
+        CGEventPost=lambda tap, ev: posted_hid.append((tap, ev)),
+    )
+    mb = MacBackend.__new__(MacBackend)
+    mb.Q = fake_q
+    mb._guard = lb._guard
+    mb._pid = lambda wid: 4242
+
+    for mod, expected_code in (('shift', 56), ('ctrl', 59), ('alt', 58), ('cmd', 55), ('meta', 55)):
+        mb.post_key_state(1, mod, 'down')
+        assert mb.send_key_state(mod, 'up', lambda: True) is True
+        assert (4242, ('key', expected_code, True)) in posted_pid
+        assert (0, ('key', expected_code, False)) in posted_hid

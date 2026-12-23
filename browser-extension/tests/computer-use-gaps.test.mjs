@@ -438,11 +438,16 @@ test('driver.js: mouse primitives, key hold, repeat, scroll (x,y), upload, manag
     assert.equal(presses[0].params.button, 'middle');
     assert.equal(presses[0].params.modifiers, 10); // Ctrl(2) | Shift(8)
 
-    // Key Hold In Window & Press Key In Window repeat
+    // Key Hold In Window (using Python's `key` parameter AND `keys` alias) & Press Key In Window repeat
     cdpCalls.length = 0;
-    const holdRes = await handleCall({ tool: 'Key Hold In Window', args: { window_id: 1, keys: 'Shift', action: 'down' }, ctx });
-    assert.equal(holdRes.ok, true);
+    const holdKeyRes = await handleCall({ tool: 'Key Hold In Window', args: { window_id: 1, key: 'shift', action: 'down' }, ctx });
+    assert.equal(holdKeyRes.ok, true);
     assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchKeyEvent' && c.params.type === 'rawKeyDown' && c.params.key === 'Shift'));
+
+    cdpCalls.length = 0;
+    const holdAliasRes = await handleCall({ tool: 'Key Hold In Window', args: { window_id: 1, keys: 'Shift', action: 'up' }, ctx });
+    assert.equal(holdAliasRes.ok, true);
+    assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchKeyEvent' && c.params.type === 'keyUp' && c.params.key === 'Shift'));
 
     cdpCalls.length = 0;
     const repRes = await handleCall({ tool: 'Press Key In Window', args: { window_id: 1, keys: 'Tab', repeat: 3 }, ctx });

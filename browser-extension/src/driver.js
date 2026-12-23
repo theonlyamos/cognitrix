@@ -1007,8 +1007,9 @@ async function pressKey(args, ctx) {
 
 async function keyHoldInWindow(args, ctx) {
   const { tabId, tab, site } = await open(args.window_id, ctx);
-  const parsed = parseKeys(args.keys);
-  if (!parsed) throw new Refused('failed', `"${String(args.keys).slice(0, 40)}" is not a key. Use names like shift, ctrl, enter, a.`);
+  const rawKey = args.key !== undefined ? args.key : args.keys;
+  const parsed = parseKeys(rawKey);
+  if (!parsed) throw new Refused('failed', `"${String(rawKey).slice(0, 40)}" is not a key. Use names like shift, ctrl, enter, a.`);
   if (parsed.modifiers & 6 && ['w', 't', 'n', 'q'].includes(parsed.key.toLowerCase())) {
     throw new Refused('failed', "That shortcut belongs to the browser, not the page, and isn't pressed for agents.");
   }
@@ -1029,7 +1030,7 @@ async function keyHoldInWindow(args, ctx) {
     modifiers: parsed.modifiers,
   });
   const left = await settle(tabId, 150);
-  return `Key ${args.keys} ${action}.${left}`;
+  return `Key ${rawKey} ${action}.${left}`;
 }
 
 async function scrollWindow(args, ctx) {

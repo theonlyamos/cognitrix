@@ -389,6 +389,7 @@ class Driver:
             self.screen_idle_s = 0.0
         self._held_by: str | None = None  # a person took over this desktop
         self._screen_busy = threading.Lock()  # held while real input is being sent
+        self._screen_hold_state: dict[str, Any] | None = None  # active use_screen mouse/key holds
         self._snapshots: dict[int, Snapshot] = {}
         # (viewer, window) -> the snapshot id that viewer last looked at
         self._seen: dict[tuple[Any, int], str] = {}
@@ -409,6 +410,11 @@ class Driver:
         """The person pressed Stop on the agent cursor: refuse that agent's
         next actions for a while."""
         self._stopped[str(agent_id)] = time.monotonic()
+        if self._screen_busy.acquire(timeout=10):
+            try:
+                self._release_screen_holds(restore=True)
+            finally:
+                self._screen_busy.release()
 
     # -- take over ----------------------------------------------------------
     def hold(self, by: str = 'the person') -> None:
@@ -419,7 +425,46 @@ class Driver:
         gets control while the agent is still typing."""
         self._held_by = by or 'the person'
         if self._screen_busy.acquire(timeout=10):
-            self._screen_busy.release()
+            try:
+                # Release any physically held buttons/keys so nothing stays stuck,
+                # without yanking the person's cursor or foreground window away.
+                self._release_screen_holds(restore=False)
+            finally:
+                self._screen_busy.release()
+
+    def _release_screen_holds(self, *, restore: bool) -> None:
+        """Release any active use_screen mouse-button or key holds. Caller holds _screen_busy."""
+        state = self._screen_hold_state
+        if not state:
+            return
+        self._screen_hold_state = None
+        b = self.backend
+        send_btn = getattr(b, 'send_mouse_button', None)
+        for btn, (bx, by) in list(state['buttons'].items()):
+            if send_btn is not None:
+                try:
+                    send_btn('up', bx, by, btn, lambda: True)
+                except Exception:
+                    logger.debug('computer-use: failed releasing held mouse button %s', btn, exc_info=True)
+        send_key_state = getattr(b, 'send_key_state', None)
+        for k in list(state['keys']):
+            if send_key_state is not None:
+                try:
+                    send_key_state(k, 'up', lambda: True)
+                except Exception:
+                    logger.debug('computer-use: failed releasing held key %s', k, exc_info=True)
+        if restore:
+            try:
+                b.set_cursor_pos(*state['cursor'])
+            except Exception:
+                logger.debug('computer-use: failed restoring cursor after hold release', exc_info=True)
+            fg_before = state.get('fg_before')
+            win_id = state.get('window_id')
+            if fg_before and fg_before != win_id:
+                try:
+                    b.give_back_focus(fg_before)
+                except Exception:
+                    logger.debug('computer-use: failed restoring focus after hold release', exc_info=True)
 
     def release(self) -> None:
         self._held_by = None
@@ -659,7 +704,7 @@ class Driver:
 
     def _act(self, window_id: int, action: str, body: Callable[[WindowInfo], ActionResult],
              point: tuple[int, int] | None = None, *, observe: bool = False,
-             viewer: Any = None, pacing: Any = None) -> ActionResult:
+             viewer: Any = None, pacing: Any = None, restore_focus: bool = True) -> ActionResult:
         lock = self._lock(window_id)
         if not lock.acquire(timeout=self.lock_timeout_s):
             raise Busy('Another action is using this window right now. Try again in a moment.')
@@ -695,7 +740,7 @@ class Driver:
                                       'Look at the window and try another way.')
             fg_after = self.backend.foreground()
             result.focus_changed = fg_before != fg_after
-            if result.focus_changed and fg_after == win.id and fg_before:
+            if restore_focus and not self._screen_hold_state and result.focus_changed and fg_after == win.id and fg_before:
                 # The app pulled itself to the front (e.g. modern menus do);
                 # hand focus back to the window the person was using.
                 back = self.backend.give_back_focus(fg_before)
@@ -846,27 +891,41 @@ class Driver:
         after, _ = self._wait_settle(window_id, before, pacing=pacing)
         return after
 
-    def _with_screen(self, win: WindowInfo, send: Callable[[Callable[[], bool]], bool]) -> ActionResult | None:
+    def _with_screen(self, win: WindowInfo, send: Callable[[Callable[[], bool]], bool], *,
+                     hold_button: tuple[str, str, int, int] | None = None,
+                     hold_key: tuple[str, str] | None = None,
+                     move_pos: tuple[int, int] | None = None) -> ActionResult | None:
         """Bring one window to the front, run `send` with real input, then put
-        the pointer and the person's foreground window back. `send` gets a
+        the pointer and the person's foreground window back (deferred while a
+        stateful mouse-button or key hold remains active). `send` gets a
         still_ok() check and stops when another window takes the front.
         Returns a result when nothing (or not everything) could be sent."""
         with self._screen_busy:
             if self._held_by:
                 return ActionResult(FAILED, f'{self._held_by} has taken over this computer, so nothing was sent.')
-            return self._send_on_screen(win, send)
+            return self._send_on_screen(win, send, hold_button=hold_button, hold_key=hold_key, move_pos=move_pos)
 
-    def _send_on_screen(self, win: WindowInfo, send: Callable[[Callable[[], bool]], bool]) -> ActionResult | None:
+    def _send_on_screen(self, win: WindowInfo, send: Callable[[Callable[[], bool]], bool], *,
+                        hold_button: tuple[str, str, int, int] | None = None,
+                        hold_key: tuple[str, str] | None = None,
+                        move_pos: tuple[int, int] | None = None) -> ActionResult | None:
         b = self.backend
-        deadline = time.monotonic() + self.screen_wait_s
-        while b.idle_seconds() < self.screen_idle_s:
-            if time.monotonic() >= deadline:
-                return ActionResult(FAILED, 'The person is using the keyboard or mouse right now, so the screen '
-                                    'was not taken. Try again in a moment.')
-            time.sleep(0.2)
-        fg_before, cursor = b.foreground(), b.cursor_pos()
-        if not b.bring_to_front(win.id):
-            return ActionResult(FAILED, "Couldn't bring the window to the front, so nothing was sent.")
+        existing = self._screen_hold_state
+        if existing is None:
+            deadline = time.monotonic() + self.screen_wait_s
+            while b.idle_seconds() < self.screen_idle_s:
+                if time.monotonic() >= deadline:
+                    return ActionResult(FAILED, 'The person is using the keyboard or mouse right now, so the screen '
+                                        'was not taken. Try again in a moment.')
+                time.sleep(0.2)
+            fg_before, cursor = b.foreground(), b.cursor_pos()
+            if not b.bring_to_front(win.id):
+                return ActionResult(FAILED, "Couldn't bring the window to the front, so nothing was sent.")
+        else:
+            fg_before, cursor = existing['fg_before'], existing['cursor']
+            if b.foreground() != win.id and not b.bring_to_front(win.id):
+                self._release_screen_holds(restore=False)
+                return ActionResult(FAILED, "Couldn't bring the window to the front, so nothing was sent.")
 
         def still_ok() -> bool:
             if self._held_by:  # a person took over mid-action
@@ -877,12 +936,50 @@ class Driver:
             other = b.window(fg) if fg else None
             return other is not None and other.pid == win.pid  # the app's own menus and dialogs
 
+        done = False
         try:
             done = send(still_ok)
         finally:
-            b.set_cursor_pos(*cursor)
-            if fg_before and fg_before != win.id:
-                b.give_back_focus(fg_before)
+            state = self._screen_hold_state
+            if done:
+                if hold_button is not None:
+                    h_action, h_btn, hx, hy = hold_button
+                    if h_action == 'down':
+                        if state is None:
+                            state = {'window_id': win.id, 'fg_before': fg_before, 'cursor': cursor,
+                                     'buttons': {}, 'keys': set()}
+                            self._screen_hold_state = state
+                        state['buttons'][h_btn] = (hx, hy)
+                    elif state is not None:
+                        state['buttons'].pop(h_btn, None)
+                if hold_key is not None:
+                    k_action, k_name = hold_key
+                    if k_action == 'down':
+                        if state is None:
+                            state = {'window_id': win.id, 'fg_before': fg_before, 'cursor': cursor,
+                                     'buttons': {}, 'keys': set()}
+                            self._screen_hold_state = state
+                        state['keys'].add(k_name)
+                    elif state is not None:
+                        state['keys'].discard(k_name)
+                if move_pos is not None and state is not None and state['buttons']:
+                    for btn in list(state['buttons']):
+                        state['buttons'][btn] = move_pos
+                if state is not None and not state['buttons'] and not state['keys']:
+                    self._screen_hold_state = None
+                    state = None
+                if state is None:
+                    b.set_cursor_pos(*cursor)
+                    if fg_before and fg_before != win.id:
+                        b.give_back_focus(fg_before)
+            else:
+                if state is not None:
+                    # Aborted or failed while a hold was open: release any stuck inputs.
+                    self._release_screen_holds(restore=False)
+                else:
+                    b.set_cursor_pos(*cursor)
+                    if fg_before and fg_before != win.id:
+                        b.give_back_focus(fg_before)
         return None if done else ActionResult(FAILED, SCREEN_ABORTED)
 
     # -- actions ----------------------------------------------------------
@@ -1118,7 +1215,8 @@ class Driver:
             dx, dy = self._moved(win, snap)
             if use_screen:
                 fn = self._backend_method('send_move')
-                stopped = self._with_screen(win, lambda ok: fn(sx + dx, sy + dy, ok))
+                tx, ty = sx + dx, sy + dy
+                stopped = self._with_screen(win, lambda ok: fn(tx, ty, ok), move_pos=(tx, ty))
                 if stopped:
                     return stopped
                 how = f'moved pointer to ({x}, {y}) with the screen'
@@ -1192,7 +1290,12 @@ class Driver:
             dx, dy = self._moved(win, snap)
             if use_screen:
                 fn = self._backend_method('send_mouse_button')
-                stopped = self._with_screen(win, lambda ok: fn(action, sx + dx, sy + dy, button, ok))
+                tx, ty = sx + dx, sy + dy
+                stopped = self._with_screen(
+                    win,
+                    lambda ok: fn(action, tx, ty, button, ok),
+                    hold_button=(action, button, tx, ty),
+                )
                 if stopped:
                     return stopped
                 how = f'{button} mouse {action} at ({x}, {y}) with the screen'
@@ -1366,7 +1469,11 @@ class Driver:
             before_fp = self.backend.fingerprint(win.id)
             if use_screen:
                 fn = self._backend_method('send_key_state')
-                stopped = self._with_screen(win, lambda ok: fn(norm_key, action, ok))
+                stopped = self._with_screen(
+                    win,
+                    lambda ok: fn(norm_key, action, ok),
+                    hold_key=(action, norm_key),
+                )
                 if stopped:
                     return stopped
                 how = f'key {norm_key} {action} with the screen'
@@ -1501,7 +1608,7 @@ class Driver:
                 self._snapshots.pop(win.id, None)
             return ActionResult(CONFIRMED, note or f'Window {action} completed.')
 
-        return self._act(window_id, f'window:{action}', body, viewer=viewer)
+        return self._act(window_id, f'window:{action}', body, viewer=viewer, restore_focus=(action != 'focus'))
 
     def clipboard_read(self) -> str:
         """Read text from the system clipboard."""

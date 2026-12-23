@@ -765,10 +765,17 @@ class WindowsBackend:
             user32.PostMessageW(target, WM_CHAR, {0x0D: 13, 0x09: 9, 0x08: 8, 0x1B: 27}[vk], down)
         user32.PostMessageW(target, WM_KEYUP, vk, up)
 
-    def post_key_state(self, window_id: int, key: str, action: str) -> None:
-        vk = _VK.get(key)
+    def _resolve_vk(self, key: str) -> int | None:
+        norm = key.lower()
+        vk = _VK.get(norm)
+        if vk is None and norm in _MOD_VK:
+            vk = _MOD_VK[norm][0]
         if vk is None and len(key) == 1:
             vk = user32.VkKeyScanW(key) & 0xFF
+        return vk
+
+    def post_key_state(self, window_id: int, key: str, action: str) -> None:
+        vk = self._resolve_vk(key)
         if not vk:
             raise ValueError(f'Unknown key {key!r}')
         hwnd = int(window_id)
@@ -902,9 +909,7 @@ class WindowsBackend:
         return True
 
     def send_key_state(self, key: str, action: str, still_ok) -> bool:
-        vk = _VK.get(key)
-        if vk is None and len(key) == 1:
-            vk = user32.VkKeyScanW(key) & 0xFF
+        vk = self._resolve_vk(key)
         if not vk:
             raise ValueError(f'Unknown key {key!r}')
         if not still_ok():

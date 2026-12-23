@@ -90,8 +90,8 @@ _KEYSYMS = {
     'pageup': 'Prior', 'pagedown': 'Next', 'space': 'space', 'insert': 'Insert', 'menu': 'Menu',
 }
 _MOD_MASKS = {'shift': 1, 'ctrl': 4, 'alt': 8, 'win': 64, 'super': 64, 'meta': 64, 'cmd': 64}
-_MOD_KEYSYMS = {'shift': b'Shift_L', 'ctrl': b'Control_L', 'alt': b'Alt_L', 'win': b'Super_L',
-                'super': b'Super_L', 'meta': b'Super_L', 'cmd': b'Super_L'}
+_MOD_KEYSYMS = {'shift': b'Shift_L', 'ctrl': b'Control_L', 'control': b'Control_L', 'alt': b'Alt_L',
+                'option': b'Alt_L', 'win': b'Super_L', 'super': b'Super_L', 'meta': b'Super_L', 'cmd': b'Super_L'}
 
 
 # ------------------------------------------------------------------ Xlib
@@ -1149,15 +1149,24 @@ class LinuxBackend:
             self._press(self._key_target(window_id), keysym, state)
             self.x.lib.XSync(self.x.dpy, 0)
 
+    def _resolve_keysym(self, key: str) -> int:
+        norm = key.lower()
+        mod_sym = _MOD_KEYSYMS.get(norm)
+        if mod_sym is not None:
+            keysym = self.x.lib.XStringToKeysym(mod_sym)
+            if keysym:
+                return keysym
+        name = _KEYSYMS.get(norm) or (norm.upper() if re.fullmatch(r'f\d{1,2}', norm) else norm)
+        keysym = self.x.lib.XStringToKeysym(name.encode())
+        if not keysym and len(norm) == 1:
+            keysym = ord(norm)
+        if not keysym:
+            raise ValueError(f"unknown key '{norm}'")
+        return keysym
+
     def post_key_state(self, window_id: int, key: str, action: str) -> None:
-        key = key.lower()
-        name = _KEYSYMS.get(key) or (key.upper() if re.fullmatch(r'f\d{1,2}', key) else key)
         with self._guard:
-            keysym = self.x.lib.XStringToKeysym(name.encode())
-            if not keysym and len(key) == 1:
-                keysym = ord(key)
-            if not keysym:
-                raise ValueError(f"unknown key '{key}'")
+            keysym = self._resolve_keysym(key)
             code = self.x.lib.XKeysymToKeycode(self.x.dpy, keysym)
             if not code:
                 raise ValueError('this keyboard layout has no key for it')
@@ -1427,16 +1436,10 @@ class LinuxBackend:
     def send_key_state(self, key: str, action: str, still_ok: Callable[[], bool]) -> bool:
         if not still_ok():
             return False
-        key = key.lower()
-        name = _KEYSYMS.get(key) or (key.upper() if re.fullmatch(r'f\d{1,2}', key) else key)
         xt = self._xtest()
         with self._guard:
             lib, dpy = self.x.lib, self.x.dpy
-            keysym = lib.XStringToKeysym(name.encode())
-            if not keysym and len(key) == 1:
-                keysym = ord(key)
-            if not keysym:
-                raise ValueError(f"unknown key '{key}'")
+            keysym = self._resolve_keysym(key)
             code, _, _ = self._keycode_for(keysym)
             xt.XTestFakeKeyEvent(dpy, code, 1 if action == 'down' else 0, 0)
             lib.XSync(dpy, 0)

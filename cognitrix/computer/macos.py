@@ -58,6 +58,8 @@ _KEYCODES = {
     'pageup': 116, 'pagedown': 121, 'left': 123, 'right': 124, 'down': 125, 'up': 126,
     'f1': 122, 'f2': 120, 'f3': 99, 'f4': 118, 'f5': 96, 'f6': 97, 'f7': 98, 'f8': 100, 'f9': 101, 'f10': 109,
     'f11': 103, 'f12': 111,
+    'cmd': 55, 'command': 55, 'meta': 55, 'super': 55, 'win': 55,
+    'shift': 56, 'capslock': 57, 'alt': 58, 'option': 58, 'ctrl': 59, 'control': 59,
 }
 
 
