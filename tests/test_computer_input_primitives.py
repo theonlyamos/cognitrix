@@ -1096,3 +1096,42 @@ def test_linux_post_mouse_button_preserves_state_and_target_across_post_move():
     assert sent[1] == (101, 6, 0, btn1_mask, 120, 90, 100, 60, (1 << 6) | btn1_mask | (1 << 13))
     assert sent[2] == (101, 5, 1, btn1_mask, 120, 90, 100, 60, 1 << 3)
     assert sent[3] == (202, 6, 0, 0, 130, 95, 30, 65, 1 << 6)
+
+
+def test_windows_post_mouse_button_preserves_state_and_target_across_post_move(monkeypatch):
+    fake_user32 = MagicMock()
+    dlls = {'user32': fake_user32, 'kernel32': MagicMock(), 'gdi32': MagicMock(),
+            'dwmapi': MagicMock(), 'advapi32': MagicMock()}
+    import _ctypes
+    monkeypatch.setattr(_ctypes, 'COMError', Exception, raising=False)
+    monkeypatch.setattr(ctypes, 'WINFUNCTYPE', ctypes.CFUNCTYPE, raising=False)
+    monkeypatch.setattr(ctypes, 'WinDLL', lambda name, **kw: dlls[name], raising=False)
+
+    import cognitrix.computer.windows as win_mod
+    importlib.reload(win_mod)
+
+    b = win_mod.WindowsBackend.__new__(win_mod.WindowsBackend)
+
+    def fake_deepest(hwnd, sx, sy):
+        # Child 101 has origin (20, 30); Child 202 (sx >= 100) has origin (100, 30).
+        if sx < 100:
+            return (101, sx - 20, sy - 30)
+        return (202, sx - 100, sy - 30)
+
+    b._deepest_child = MagicMock(side_effect=fake_deepest)
+
+    b.post_mouse_button(10, 'down', 40, 50, 'left')
+    b.post_move(10, 120, 90)
+    b.post_mouse_button(10, 'up', 120, 90, 'left')
+    b.post_move(10, 130, 95)
+
+    assert b._deepest_child.call_count == 2  # down + post-release move
+    calls = [c.args for c in fake_user32.PostMessageW.call_args_list]
+    lp_start = (20 & 0xFFFF) << 16 | (20 & 0xFFFF)
+    lp_end = (60 & 0xFFFF) << 16 | (100 & 0xFFFF)
+    lp_after = (65 & 0xFFFF) << 16 | (30 & 0xFFFF)
+    assert calls[0] == (101, win_mod.WM_MOUSEMOVE, 0, lp_start)
+    assert calls[1] == (101, win_mod.WM_LBUTTONDOWN, win_mod.MK_LBUTTON, lp_start)
+    assert calls[2] == (101, win_mod.WM_MOUSEMOVE, win_mod.MK_LBUTTON, lp_end)
+    assert calls[3] == (101, win_mod.WM_LBUTTONUP, 0, lp_end)
+    assert calls[4] == (202, win_mod.WM_MOUSEMOVE, 0, lp_after)

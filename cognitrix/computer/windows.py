@@ -423,6 +423,7 @@ class WindowsBackend:
         self._procs = _ProcInfo()
         self._own_pid = os.getpid()
         self._self_elevated = _self_elevated()
+        self._bg_held_buttons: dict[int, tuple[int, int, int, int]] = {}
 
     # -- windows ----------------------------------------------------------
     def _info(self, hwnd: int) -> WindowInfo | None:
@@ -687,22 +688,63 @@ class WindowsBackend:
         else:
             _do_clicks()
 
+    def _bg_held_state(self) -> dict[int, tuple[int, int, int, int]]:
+        state = getattr(self, '_bg_held_buttons', None)
+        if state is None:
+            state = {}
+            self._bg_held_buttons = state
+        return state
+
     def post_move(self, window_id: int, x: int, y: int) -> None:
         _dpi_aware()
-        target, cx, cy = self._deepest_child(int(window_id), x, y)
-        lparam = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
-        user32.PostMessageW(target, WM_MOUSEMOVE, 0, lparam)
+        wid = int(window_id)
+        held = self._bg_held_state().get(wid)
+        if held and held[3]:
+            target, origin_x, origin_y, mask = held
+            cx, cy = x - origin_x, y - origin_y
+            lparam = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
+            user32.PostMessageW(target, WM_MOUSEMOVE, mask, lparam)
+        else:
+            target, cx, cy = self._deepest_child(wid, x, y)
+            lparam = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
+            user32.PostMessageW(target, WM_MOUSEMOVE, 0, lparam)
 
     def post_mouse_button(self, window_id: int, action: str, x: int, y: int, button: str = 'left') -> None:
         _dpi_aware()
-        target, cx, cy = self._deepest_child(int(window_id), x, y)
-        lparam = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
+        wid = int(window_id)
         down, up, _dblclk, flag = self._mouse_button_msgs(button)
+        held_map = self._bg_held_state()
         if action == 'down':
-            user32.PostMessageW(target, WM_MOUSEMOVE, 0, lparam)
-            user32.PostMessageW(target, down, flag, lparam)
+            held = held_map.get(wid)
+            if held and held[3]:
+                target, origin_x, origin_y, mask = held
+                cx, cy = x - origin_x, y - origin_y
+                lparam = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
+                new_mask = mask | flag
+                user32.PostMessageW(target, down, new_mask, lparam)
+                held_map[wid] = (target, origin_x, origin_y, new_mask)
+            else:
+                target, cx, cy = self._deepest_child(wid, x, y)
+                lparam = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
+                user32.PostMessageW(target, WM_MOUSEMOVE, 0, lparam)
+                user32.PostMessageW(target, down, flag, lparam)
+                held_map[wid] = (target, x - cx, y - cy, flag)
         elif action == 'up':
-            user32.PostMessageW(target, up, 0, lparam)
+            held = held_map.get(wid)
+            if held:
+                target, origin_x, origin_y, mask = held
+                cx, cy = x - origin_x, y - origin_y
+                lparam = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
+                remaining = mask & ~flag
+                user32.PostMessageW(target, up, remaining, lparam)
+                if remaining:
+                    held_map[wid] = (target, origin_x, origin_y, remaining)
+                else:
+                    held_map.pop(wid, None)
+            else:
+                target, cx, cy = self._deepest_child(wid, x, y)
+                lparam = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
+                user32.PostMessageW(target, up, 0, lparam)
         else:
             raise ValueError(f'Unknown mouse action {action!r}')
 

@@ -734,3 +734,51 @@ async def test_vision_batch_safety_propagates_held_keys_for_shift_delete():
     )
     assert kind2 == 'escalate'
     assert 'Shift+Delete' in reason2
+
+
+def test_safety_key_down_enter_escalates_on_checkout_and_remote_driver_held_keys(monkeypatch):
+    from cognitrix.computer import safety
+    from cognitrix.computer.sandbox.worker import Worker
+    from cognitrix.tools import computer as ctools
+
+    dec = safety.evaluate_action(
+        'key_down',
+        text='enter',
+        window_title='Checkout',
+        url='https://shop.example/checkout',
+    )
+    assert dec.verdict == 'escalate'
+    assert dec.matched_rule == 'payment_checkout_commit'
+
+    # RemoteDriver exposes worker held_keys() to _safety_gate
+    b = _RichStubBackend()
+    drv = Driver(b, sandbox=True)
+    worker = Worker(drv)
+
+    class _Box:
+        def request(self, method, path, body=None, timeout=None):
+            return worker.call(body['method'], body.get('args') or {}, body.get('actor'))
+
+        def desktop(self, name):
+            return {'name': name, 'held_by': None}
+
+    remote = RemoteDriver(_Box(), 'desk-1')
+    remote.key_hold(1, 'shift', 'down')
+    assert remote.held_keys() == ('shift',)
+
+    # Even if key_hold ran directly on the worker, remote.held_keys() reads authoritative worker state.
+    worker.key_hold(1, 'shift', 'up')
+    assert remote.held_keys() == ()
+    worker.key_hold(1, 'shift', 'down')
+    assert remote.held_keys() == ('shift',)
+
+    escalated = []
+
+    async def _fake_gate(d, **kw):
+        escalated.append(d)
+        return SimpleNamespace(allowed=False, verdict='escalate', cancelled=True, reason='Needs approval')
+
+    monkeypatch.setattr(safety, 'gate_action', _fake_gate)
+    outcome = ctools._safety_gate(remote, 1, 'press_key', text='delete')
+    assert outcome is not None
+    assert escalated and escalated[0].matched_rule == 'shift_delete'

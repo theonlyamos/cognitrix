@@ -975,8 +975,9 @@ async function typeText(tabId, text) {
 async function key(tabId, parsed) {
   const tab = attached.get(tabId);
   const modifiers = parsed.modifiers | (tab?.heldModifiers || 0);
+  const text = modifiers & 7 ? undefined : parsed.text;
   const base = { key: parsed.key, code: parsed.code, windowsVirtualKeyCode: parsed.keyCode, nativeVirtualKeyCode: parsed.keyCode, modifiers };
-  await send(tabId, 'Input.dispatchKeyEvent', { ...base, type: parsed.text ? 'keyDown' : 'rawKeyDown', text: parsed.text });
+  await send(tabId, 'Input.dispatchKeyEvent', { ...base, type: text ? 'keyDown' : 'rawKeyDown', text });
   await send(tabId, 'Input.dispatchKeyEvent', { ...base, type: 'keyUp' });
 }
 
@@ -1029,7 +1030,7 @@ async function typeInWindow(args, ctx) {
 
 async function pressKey(args, ctx) {
   const { tabId, tab, site } = await open(args.window_id, ctx);
-  const parsed = parseKeys(args.keys);
+  const parsed = parseKeys(args.keys, tab.heldModifiers || 0);
   if (!parsed) throw new Refused('failed', `"${String(args.keys).slice(0, 40)}" is not a key. Use names like enter, tab, down, ctrl+a.`);
   // Shortcuts that belong to the browser itself (close tab, new window) are not the page's to get.
   if (parsed.modifiers & 6 && ['w', 't', 'n', 'q'].includes(parsed.key.toLowerCase())) {
@@ -1049,7 +1050,7 @@ async function pressKey(args, ctx) {
 async function keyHoldInWindow(args, ctx) {
   const { tabId, tab, site } = await open(args.window_id, ctx);
   const rawKey = args.key !== undefined ? args.key : args.keys;
-  const parsed = parseKeys(rawKey);
+  const parsed = parseKeys(rawKey, tab.heldModifiers || 0);
   if (!parsed) throw new Refused('failed', `"${String(rawKey).slice(0, 40)}" is not a key. Use names like shift, ctrl, enter, a.`);
   if (parsed.modifiers & 6 && ['w', 't', 'n', 'q'].includes(parsed.key.toLowerCase())) {
     throw new Refused('failed', "That shortcut belongs to the browser, not the page, and isn't pressed for agents.");
@@ -1069,14 +1070,15 @@ async function keyHoldInWindow(args, ctx) {
     tab.heldModifiers &= ~selfBit;
   }
   const modifiers = parsed.modifiers | tab.heldModifiers;
+  const text = action === 'down' && !(modifiers & 7) ? parsed.text : undefined;
   await send(tabId, 'Input.dispatchKeyEvent', {
-    type: action === 'down' ? (parsed.text ? 'keyDown' : 'rawKeyDown') : 'keyUp',
+    type: action === 'down' ? (text ? 'keyDown' : 'rawKeyDown') : 'keyUp',
     key: parsed.key,
     code: parsed.code,
     windowsVirtualKeyCode: parsed.keyCode,
     nativeVirtualKeyCode: parsed.keyCode,
     modifiers,
-    ...(action === 'down' && parsed.text ? { text: parsed.text } : {}),
+    ...(text ? { text } : {}),
   });
   const left = await settle(tabId, 150);
   return `Key ${rawKey} ${action}.${left}`;

@@ -390,6 +390,7 @@ class Driver:
         self._held_by: str | None = None  # a person took over this desktop
         self._screen_busy = threading.Lock()  # held while real input is being sent
         self._screen_hold_state: dict[str, Any] | None = None  # active use_screen mouse/key holds
+        self._bg_held_keys: set[str] = set()  # active background key holds
         self._snapshots: dict[int, Snapshot] = {}
         # (viewer, window) -> the snapshot id that viewer last looked at
         self._seen: dict[tuple[Any, int], str] = {}
@@ -474,11 +475,12 @@ class Driver:
         return self._held_by
 
     def held_keys(self) -> tuple[str, ...]:
-        """Currently held keys from an active use_screen key_hold."""
+        """Currently held keys from active screen or background key_hold calls."""
+        keys: set[str] = set(getattr(self, '_bg_held_keys', ()) or ())
         state = self._screen_hold_state
-        if not state:
-            return ()
-        return tuple(sorted(state.get('keys') or ()))
+        if state:
+            keys.update(state.get('keys') or ())
+        return tuple(sorted(keys))
 
     def _check_held(self) -> None:
         # The agent pauses here while the person has control, and carries on
@@ -1503,6 +1505,14 @@ class Driver:
             else:
                 fn = self._backend_method('post_key_state')
                 fn(win.id, norm_key, action)
+                bg_keys = getattr(self, '_bg_held_keys', None)
+                if bg_keys is None:
+                    bg_keys = set()
+                    self._bg_held_keys = bg_keys
+                if action == 'down':
+                    bg_keys.add(norm_key)
+                else:
+                    bg_keys.discard(norm_key)
                 how = f'key {norm_key} {action}'
             after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
             suffix = SCREEN_USED if use_screen else ''

@@ -915,6 +915,39 @@ class RemoteDriver:
         self._snapshots: dict[int, Snapshot] = {}
         # Who saw which snapshot (the worker keeps its own copy for actions).
         self._seen: dict[tuple[Any, int], str] = {}
+        self._held_keys: set[str] = set()
+
+    def _held_keys_set(self) -> set[str]:
+        held = getattr(self, '_held_keys', None)
+        if held is None:
+            held = set()
+            self._held_keys = held
+        return held
+
+    def _sync_held_keys(self, raw: Any) -> None:
+        if isinstance(raw, dict) and 'held_keys' in raw and raw['held_keys'] is not None:
+            held = self._held_keys_set()
+            held.clear()
+            for k in raw['held_keys']:
+                s = str(k).strip()
+                if s:
+                    held.add(s)
+
+    def held_keys(self) -> tuple[str, ...]:
+        """Currently held keys on the sandbox desktop."""
+        try:
+            raw = self._call('held_keys')
+            if isinstance(raw, (list, tuple, set)):
+                held = self._held_keys_set()
+                held.clear()
+                for k in raw:
+                    s = str(k).strip()
+                    if s:
+                        held.add(s)
+                return tuple(sorted(held))
+        except Exception:
+            pass
+        return tuple(sorted(self._held_keys_set()))
 
     @property
     def held_by(self) -> str | None:
@@ -1173,6 +1206,7 @@ class RemoteDriver:
             else:
                 raise
         result = result_from_dict(raw)
+        self._sync_held_keys(raw)
         if observe:
             self._sync_observed_snapshot(int(window_id), result, viewer=viewer, pacing=pacing_name)
         return result
@@ -1295,7 +1329,7 @@ class RemoteDriver:
 
     def key_hold(self, window_id: int, key: str, action: str, *, use_screen: bool = False,
                  viewer: Any = None, observe: bool = False, pacing: Any = None) -> ActionResult:
-        return self._call_action(
+        res = self._call_action(
             'key_hold',
             window_id,
             {'window_id': int(window_id), 'key': key, 'action': action,
@@ -1304,6 +1338,16 @@ class RemoteDriver:
             observe=observe,
             pacing=pacing,
         )
+        # Fallback tracking for older workers/mocks that don't include 'held_keys' in the result.
+        act_norm = str(action or '').strip().lower()
+        key_norm = str(key or '').strip().lower()
+        if key_norm and res.status in ('confirmed', 'unverified'):
+            held = self._held_keys_set()
+            if act_norm == 'down':
+                held.add(key_norm)
+            elif act_norm == 'up':
+                held.discard(key_norm)
+        return res
 
     def scroll(self, window_id: int, direction: str = 'down', amount: int = 3, index: int | None = None,
                x: float | None = None, y: float | None = None, use_screen: bool = False,
@@ -1421,6 +1465,7 @@ class RemoteDriver:
             if isinstance(raw_wr, (list, tuple)) and len(raw_wr) == 4
             else None
         )
+        self._sync_held_keys(raw)
         if (plan.snapshot_id and elements_after is not None) or (
             plan.diff_text == 'Window closed.' and elements_after == []
         ):
@@ -1442,6 +1487,7 @@ class RemoteDriver:
 
     def stop_agent(self, agent_id: str) -> None:
         self._call('stop_agent', agent_id=str(agent_id))
+        self._held_keys_set().clear()
 
 
 def _pacing_name(pacing: Any) -> str:

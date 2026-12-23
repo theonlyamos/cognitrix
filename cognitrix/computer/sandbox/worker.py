@@ -210,13 +210,22 @@ class Worker:
             kwargs['repeat'] = int(repeat)
         return result_to_dict(self.driver.press_key(int(window_id), keys, bool(use_screen), **kwargs))
 
+    def _driver_held_keys(self) -> list[str]:
+        fn = getattr(self.driver, 'held_keys', None)
+        return list(fn()) if callable(fn) else []
+
     def key_hold(self, window_id: int, key: str, action: str, use_screen: bool = False,
                  viewer: Any = None, observe: bool = False, pacing: str | None = None) -> dict:
-        return result_to_dict(self.driver.key_hold(
+        out = result_to_dict(self.driver.key_hold(
             int(window_id), key, action,
             use_screen=bool(use_screen), viewer=viewer, observe=bool(observe),
             pacing=None if pacing is None else str(pacing),
         ))
+        out['held_keys'] = self._driver_held_keys()
+        return out
+
+    def held_keys(self) -> list[str]:
+        return self._driver_held_keys()
 
     def scroll(self, window_id: int, direction: str = 'down', amount: int = 3, index: int | None = None,
                viewer: Any = None, observe: bool = False, pacing: str | None = None,
@@ -273,6 +282,7 @@ class Worker:
             'elements_after': [element_to_dict(e) for e in plan.elements_after] if plan.elements_after is not None else None,
             'pacing': plan.pacing,
             'elapsed_ms': plan.elapsed_ms,
+            'held_keys': self._driver_held_keys(),
         }
         snap = self.driver._snapshots.get(int(window_id))
         if snap is not None and snap.id == plan.snapshot_id:
@@ -297,7 +307,8 @@ class Worker:
 
     def status(self) -> dict:
         return {'held_by': self.driver.held_by, 'windows': len(self.driver.list_windows()),
-                'recording': bool(self._recorder and self._recorder.recording)}
+                'recording': bool(self._recorder and self._recorder.recording),
+                'held_keys': self._driver_held_keys()}
 
     # Teach a task: record what the person does while they have control.
     def record_start(self) -> dict:
@@ -411,7 +422,7 @@ class Worker:
 
     METHODS = frozenset({'list_windows', 'window', 'elements', 'open', 'look', 'act_on_element', 'set_text',
                          'click_point', 'move_pointer', 'drag', 'mouse_button', 'type_text', 'press_key',
-                         'key_hold', 'scroll', 'manage_window', 'clipboard_read', 'clipboard_write',
+                         'key_hold', 'held_keys', 'scroll', 'manage_window', 'clipboard_read', 'clipboard_write',
                          'list_monitors', 'run_action_plan', 'stop_agent', 'hold', 'release',
                          'status', 'record_start', 'record_status', 'record_stop', 'page_script', 'page_seal',
                          'video_start', 'video_stop', 'video_read', 'video_discard'})

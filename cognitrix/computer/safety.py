@@ -190,7 +190,7 @@ def _element_fields(element: Any) -> tuple[str, str, str]:
     return role.strip().lower(), name.strip(), input_type.strip().lower()
 
 
-_KEY_ACTIONS = frozenset({'press_key', 'press_key_in_window', 'key_press', 'hot_key', 'key_hold', 'key_hold_in_window'})
+_KEY_ACTIONS = frozenset({'press_key', 'press_key_in_window', 'key_press', 'hot_key', 'key_hold', 'key_hold_in_window', 'key_down'})
 _NAV_KEYS = frozenset({
     'tab', 'shift+tab', 'escape', 'esc',
     'up', 'down', 'left', 'right',

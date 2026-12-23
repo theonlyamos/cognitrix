@@ -674,11 +674,24 @@ test('driver.js: heldModifiers, printable keyHold, parseClicks double, armed nex
     await handleCall({ tool: 'Scroll Window', args: { window_id: 1, direction: 'down', amount: 1 }, ctx });
     assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mouseWheel' && c.params.modifiers === 8));
 
-    // Printable key hold dispatches keyDown + text
+    // Printable key hold while Shift is held resolves uppercase key & text ('A')
     cdpCalls.length = 0;
     await handleCall({ tool: 'Key Hold In Window', args: { window_id: 1, key: 'a', action: 'down' }, ctx });
-    assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchKeyEvent' && c.params.type === 'keyDown' && c.params.text === 'a' && c.params.modifiers === 8));
+    assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchKeyEvent' && c.params.type === 'keyDown' && c.params.key === 'A' && c.params.text === 'A' && c.params.modifiers === 8));
+    await handleCall({ tool: 'Key Hold In Window', args: { window_id: 1, key: 'a', action: 'up' }, ctx });
+
+    // Press Key In Window while Shift is held resolves uppercase key & text ('A')
+    cdpCalls.length = 0;
+    await handleCall({ tool: 'Press Key In Window', args: { window_id: 1, keys: 'a' }, ctx });
+    assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchKeyEvent' && c.params.type === 'keyDown' && c.params.key === 'A' && c.params.text === 'A' && c.params.modifiers === 8));
     await handleCall({ tool: 'Key Hold In Window', args: { window_id: 1, key: 'shift', action: 'up' }, ctx });
+
+    // Holding Control suppresses printable text on Press Key In Window ('a')
+    await handleCall({ tool: 'Key Hold In Window', args: { window_id: 1, key: 'ctrl', action: 'down' }, ctx });
+    cdpCalls.length = 0;
+    await handleCall({ tool: 'Press Key In Window', args: { window_id: 1, keys: 'a' }, ctx });
+    assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchKeyEvent' && c.params.type === 'rawKeyDown' && c.params.key === 'a' && c.params.text === undefined && c.params.modifiers === 2));
+    await handleCall({ tool: 'Key Hold In Window', args: { window_id: 1, key: 'ctrl', action: 'up' }, ctx });
 
     // parseClicks: clicks: 1 + double: true -> 2 clicks
     cdpCalls.length = 0;

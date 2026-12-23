@@ -78,11 +78,13 @@ function splitChord(keys) {
   return out;
 }
 
+const SHIFT_DIGITS = { '0': ')', '1': '!', '2': '@', '3': '#', '4': '$', '5': '%', '6': '^', '7': '&', '8': '*', '9': '(' };
+
 /** { key, code, keyCode, text, modifiers } for "ctrl+shift+k", or null when it can't be read. */
-export function parseKeys(keys) {
+export function parseKeys(keys, extraModifiers = 0) {
   const parts = splitChord(keys);
   if (!parts.length) return null;
-  let modifiers = 0;
+  let modifiers = Number(extraModifiers) || 0;
   const last = parts.pop();
   for (const part of parts) {
     if (!(part in MODIFIERS)) return null;
@@ -113,10 +115,15 @@ export function parseKeys(keys) {
     const upper = last.toUpperCase();
     const letter = /[a-z]/.test(last);
     const digit = /[0-9]/.test(last);
+    const resolved = letter
+      ? (modifiers & 8 ? upper : last)
+      : digit
+        ? (modifiers & 8 ? SHIFT_DIGITS[last] : last)
+        : last;
     return {
-      key: modifiers & 8 ? upper : last, code: letter ? `Key${upper}` : digit ? `Digit${last}` : '',
+      key: resolved, code: letter ? `Key${upper}` : digit ? `Digit${last}` : '',
       keyCode: letter || digit ? upper.charCodeAt(0) : 0,
-      text: modifiers & 7 ? undefined : (modifiers & 8 ? upper : last), modifiers,
+      text: modifiers & 7 ? undefined : resolved, modifiers,
     };
   }
   return null;
