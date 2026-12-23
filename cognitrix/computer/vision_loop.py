@@ -83,7 +83,7 @@ _KNOWN_PROVIDERS = frozenset({
 })
 
 SUPPORTED_LOOP_ACTIONS = frozenset({
-    'click', 'set_text', 'type', 'press_key', 'scroll', 'batch', 'done', 'escalate',
+    'click', 'set_text', 'type', 'press_key', 'scroll', 'move', 'drag', 'wait', 'batch', 'done', 'escalate',
 })
 
 _ACTION_ALIASES: dict[str, str] = {
@@ -99,6 +99,16 @@ _ACTION_ALIASES: dict[str, str] = {
     'key': 'press_key',
     'scroll': 'scroll',
     'scroll_window': 'scroll',
+    'move': 'move',
+    'move_pointer': 'move',
+    'move_mouse': 'move',
+    'move_mouse_in_window': 'move',
+    'hover': 'move',
+    'drag': 'drag',
+    'drag_in_window': 'drag',
+    'wait': 'wait',
+    'sleep': 'wait',
+    'wait_in_window': 'wait',
     'batch': 'batch',
     'run_action_plan': 'batch',
     'plan': 'batch',
@@ -136,11 +146,14 @@ FAST_HANDS_SYSTEM_PROMPT = (
     'Return ONLY a single JSON object (no markdown fences, no commentary) representing your next action:\n'
     '- Click a control by index (preferred): {"action": "click", "element": <int>, "label": "short note"}\n'
     '- Click a control by name/role: {"action": "click", "name": "...", "role": "Button"}\n'
-    '- Click coordinates in screenshot pixels: {"action": "click", "x": <int>, "y": <int>, "button": "left", "double": false}\n'
+    '- Click coordinates in screenshot pixels: {"action": "click", "x": <int>, "y": <int>, "button": "left|right|middle", "double": false, "clicks": 1, "modifiers": ["ctrl"]}\n'
+    '- Move/hover pointer: {"action": "move", "x": <int>, "y": <int>}\n'
+    '- Drag pointer: {"action": "drag", "from_x": <int>, "from_y": <int>, "to_x": <int>, "to_y": <int>, "button": "left", "duration_ms": 300}\n'
     '- Set field text: {"action": "set_text", "element": <int>, "text": "...", "label": "..."}\n'
     '- Type text: {"action": "type", "text": "...", "x": <int|null>, "y": <int|null>}\n'
-    '- Press key/shortcut: {"action": "press_key", "keys": "enter"}\n'
-    '- Scroll: {"action": "scroll", "direction": "down|up|left|right", "amount": 3, "element": <int|null>}\n'
+    '- Press key/shortcut: {"action": "press_key", "keys": "enter", "repeat": 1}\n'
+    '- Scroll: {"action": "scroll", "direction": "down|up|left|right", "amount": 3, "element": <int|null>, "x": <int|null>, "y": <int|null>}\n'
+    '- Wait/delay: {"action": "wait", "ms": 1000}\n'
     '- Short deterministic batch: {"action": "batch", "steps": [{"action": "set_text", ...}, ...]}\n'
     '- Goal achieved: {"action": "done", "summary": "concise summary of what was done"}\n'
     '- Hand back to main model: {"action": "escalate", "reason": "why main model is needed"}\n\n'
@@ -212,8 +225,18 @@ class VisionAction:
     keys: str | None = None
     x: float | None = None
     y: float | None = None
+    from_x: float | None = None
+    from_y: float | None = None
+    to_x: float | None = None
+    to_y: float | None = None
     button: str = 'left'
     double: bool = False
+    clicks: int = 1
+    modifiers: list[str] | None = None
+    repeat: int = 1
+    duration_ms: int = 300
+    drag_steps: int = 12
+    ms: int = 1000
     direction: str = 'down'
     amount: int = 3
     use_screen: bool = False
@@ -259,7 +282,20 @@ class VisionAction:
 
         x_val = float(data['x']) if data.get('x') is not None else None
         y_val = float(data['y']) if data.get('y') is not None else None
+        from_x_val = float(data['from_x']) if data.get('from_x') is not None else None
+        from_y_val = float(data['from_y']) if data.get('from_y') is not None else None
+        to_x_val = float(data['to_x']) if data.get('to_x') is not None else None
+        to_y_val = float(data['to_y']) if data.get('to_y') is not None else None
         amount_val = int(data['amount']) if data.get('amount') is not None else 3
+        clicks_val = max(1, int(data['clicks'])) if data.get('clicks') is not None else 1
+        mods_raw = data.get('modifiers')
+        modifiers = [str(m) for m in mods_raw] if isinstance(mods_raw, (list, tuple)) else None
+        repeat_val = max(1, int(data['repeat'])) if data.get('repeat') is not None else 1
+        duration_val = max(0, int(data['duration_ms'])) if data.get('duration_ms') is not None else 300
+        drag_steps_raw = data.get('steps') if action == 'drag' else data.get('drag_steps')
+        drag_steps_val = max(1, int(drag_steps_raw)) if isinstance(drag_steps_raw, (int, float)) else 12
+        ms_raw = data.get('ms') if data.get('ms') is not None else data.get('timeout_ms')
+        ms_val = max(0, min(30_000, int(ms_raw))) if ms_raw is not None else 1000
         element_action = str(data.get('element_action') or data.get('click_action') or 'click').strip().lower()
 
         steps_raw = data.get('steps')
@@ -282,6 +318,10 @@ class VisionAction:
             raise ValueError('type action requires "text".')
         elif action == 'press_key' and not str(keys or '').strip():
             raise ValueError('press_key action requires non-empty "keys".')
+        elif action == 'move' and (x_val is None or y_val is None):
+            raise ValueError('move action requires x and y.')
+        elif action == 'drag' and (from_x_val is None or from_y_val is None or to_x_val is None or to_y_val is None):
+            raise ValueError('drag action requires from_x, from_y, to_x, and to_y.')
         elif action == 'click':
             has_target = (
                 element is not None
@@ -305,8 +345,18 @@ class VisionAction:
             keys=str(keys).strip() if keys is not None else None,
             x=x_val,
             y=y_val,
+            from_x=from_x_val,
+            from_y=from_y_val,
+            to_x=to_x_val,
+            to_y=to_y_val,
             button=str(data.get('button') or 'left').strip().lower(),
             double=bool(data.get('double', False)),
+            clicks=clicks_val,
+            modifiers=modifiers,
+            repeat=repeat_val,
+            duration_ms=duration_val,
+            drag_steps=drag_steps_val,
+            ms=ms_val,
             direction=str(data.get('direction') or 'down').strip().lower(),
             amount=amount_val,
             use_screen=bool(data.get('use_screen', False)),
@@ -1340,6 +1390,14 @@ def _default_step_label(action: VisionAction, target_el: Any) -> str:
         return f'Pressing {action.keys}'
     if action.action == 'scroll':
         return f'Scrolling {action.direction}'
+    if action.action == 'move':
+        if action.x is not None and action.y is not None:
+            return f'Moving pointer to ({round(action.x)}, {round(action.y)})'
+        return 'Moving pointer'
+    if action.action == 'drag':
+        return 'Dragging pointer'
+    if action.action == 'wait':
+        return f'Waiting {action.ms}ms'
     if action.action == 'batch':
         return f'Running {len(action.steps)}-step batch'
     return action.action
@@ -1798,9 +1856,23 @@ async def _evaluate_action_safety(
     """Run safety evaluation & gate on a single ``VisionAction`` (or every step of a batch)."""
     if action.action == 'batch':
         for sub_idx, raw_step in enumerate(action.steps):
-            step_action = VisionAction.from_dict(raw_step) if raw_step.get('action') != 'wait_for' else None
-            if step_action is None:
+            sub_act = str(raw_step.get('action') or '').strip().lower()
+            if sub_act in ('wait_for', 'sleep', 'wait'):
                 continue
+            if sub_act in _ACTION_ALIASES:
+                step_action = VisionAction.from_dict(raw_step)
+            else:
+                step_action = VisionAction(
+                    action=sub_act,
+                    element=raw_step.get('element'),
+                    name=raw_step.get('name'),
+                    role=raw_step.get('role'),
+                    text=raw_step.get('text'),
+                    keys=raw_step.get('keys') or raw_step.get('key'),
+                    x=raw_step.get('x'),
+                    y=raw_step.get('y'),
+                    label=str(raw_step.get('label') or raw_step.get('window_action') or ''),
+                )
             kind, reason = await _evaluate_action_safety(
                 action=step_action,
                 raw_elements=raw_elements,
@@ -2950,10 +3022,45 @@ class FastHandsRunner:
                                     use_screen=effective_use_screen,
                                     observe=True,
                                     pacing=profile,
+                                    clicks=decision_action.clicks,
+                                    modifiers=decision_action.modifiers,
                                 )
                             raise DriverError(
                                 f'No control matching name={decision_action.name!r}, role={decision_action.role!r}.'
                             )
+                        if act == 'move':
+                            return _call_with_supported(
+                                driver.move_pointer,
+                                wid,
+                                decision_action.x,
+                                decision_action.y,
+                                use_screen=effective_use_screen,
+                                viewer=viewer,
+                                observe=True,
+                                pacing=profile,
+                            )
+                        if act == 'drag':
+                            return _call_with_supported(
+                                driver.drag,
+                                wid,
+                                decision_action.from_x,
+                                decision_action.from_y,
+                                decision_action.to_x,
+                                decision_action.to_y,
+                                button=decision_action.button,
+                                duration_ms=decision_action.duration_ms,
+                                steps=decision_action.drag_steps,
+                                use_screen=effective_use_screen,
+                                viewer=viewer,
+                                observe=True,
+                                pacing=profile,
+                            )
+                        if act == 'wait':
+                            from cognitrix.computer import ActionResult as _ActionResult
+
+                            delay_ms = max(0, min(int(decision_action.ms), 30_000))
+                            time.sleep(delay_ms / 1000.0)
+                            return _ActionResult(CONFIRMED, f'Waited {delay_ms}ms.')
                         if act == 'set_text':
                             explicit_target = (
                                 decision_action.element is not None
@@ -2997,6 +3104,7 @@ class FastHandsRunner:
                                 viewer=viewer,
                                 observe=True,
                                 pacing=profile,
+                                repeat=decision_action.repeat,
                             )
                         if act == 'scroll':
                             idx, _ = _resolve_target_element(decision_action, raw_elements, snap)
@@ -3006,6 +3114,9 @@ class FastHandsRunner:
                                 decision_action.direction,
                                 decision_action.amount,
                                 idx,
+                                x=decision_action.x,
+                                y=decision_action.y,
+                                use_screen=effective_use_screen,
                                 viewer=viewer,
                                 observe=True,
                                 pacing=profile,
