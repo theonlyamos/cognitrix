@@ -124,8 +124,15 @@ class Worker:
     def open(self, target: str, args: str | None = None, timeout_s: float = 12.0) -> dict | None:
         return window_to_dict(self.driver.open(target, timeout_s=float(timeout_s), args=args))
 
-    def look(self, window_id: int, query: str | None = None, limit: int = 60, viewer: Any = None) -> dict:
-        image, snap, shown, note = self.driver.look(int(window_id), query, int(limit), viewer=viewer)
+    def look(self, window_id: int, query: str | None = None, limit: int = 60, viewer: Any = None,
+             crop: list[int] | tuple[int, int, int, int] | None = None) -> dict:
+        crop_tuple = tuple(int(v) for v in crop) if crop is not None else None
+        if crop_tuple is not None:
+            image, snap, shown, note = self.driver.look(
+                int(window_id), query, int(limit), viewer=viewer, crop=crop_tuple
+            )
+        else:
+            image, snap, shown, note = self.driver.look(int(window_id), query, int(limit), viewer=viewer)
         return {'image': image_to_b64(image), 'snapshot': snapshot_to_dict(snap),
                 'shown': [i for i, _ in shown], 'note': note}
 
@@ -144,10 +151,46 @@ class Worker:
 
     def click_point(self, window_id: int, x: float, y: float, button: str = 'left', double: bool = False,
                     viewer: Any = None, use_screen: bool = False, observe: bool = False,
-                    pacing: str | None = None) -> dict:
+                    pacing: str | None = None, clicks: int = 1,
+                    modifiers: list[str] | tuple[str, ...] | None = None) -> dict:
+        kwargs: dict[str, Any] = {
+            'observe': bool(observe),
+            'pacing': None if pacing is None else str(pacing),
+        }
+        if int(clicks) != 1:
+            kwargs['clicks'] = int(clicks)
+        if modifiers:
+            kwargs['modifiers'] = list(modifiers)
         return result_to_dict(self.driver.click_point(int(window_id), float(x), float(y), button, bool(double),
-                                                      viewer, bool(use_screen), observe=bool(observe),
-                                                      pacing=None if pacing is None else str(pacing)))
+                                                      viewer, bool(use_screen), **kwargs))
+
+    def move_pointer(self, window_id: int, x: float, y: float, use_screen: bool = False,
+                     viewer: Any = None, observe: bool = False, pacing: str | None = None) -> dict:
+        return result_to_dict(self.driver.move_pointer(
+            int(window_id), float(x), float(y),
+            use_screen=bool(use_screen), viewer=viewer, observe=bool(observe),
+            pacing=None if pacing is None else str(pacing),
+        ))
+
+    def drag(self, window_id: int, from_x: float, from_y: float, to_x: float, to_y: float,
+             button: str = 'left', duration_ms: int = 300, steps: int = 12,
+             use_screen: bool = False, viewer: Any = None, observe: bool = False,
+             pacing: str | None = None) -> dict:
+        return result_to_dict(self.driver.drag(
+            int(window_id), float(from_x), float(from_y), float(to_x), float(to_y),
+            button=button, duration_ms=int(duration_ms), steps=int(steps),
+            use_screen=bool(use_screen), viewer=viewer, observe=bool(observe),
+            pacing=None if pacing is None else str(pacing),
+        ))
+
+    def mouse_button(self, window_id: int, action: str, x: float, y: float,
+                     button: str = 'left', use_screen: bool = False, viewer: Any = None,
+                     observe: bool = False, pacing: str | None = None) -> dict:
+        return result_to_dict(self.driver.mouse_button(
+            int(window_id), action, float(x), float(y),
+            button=button, use_screen=bool(use_screen), viewer=viewer,
+            observe=bool(observe), pacing=None if pacing is None else str(pacing),
+        ))
 
     def type_text(self, window_id: int, text: str, x: float | None = None, y: float | None = None,
                   viewer: Any = None, use_screen: bool = False, observe: bool = False,
@@ -157,17 +200,80 @@ class Worker:
                                                     pacing=None if pacing is None else str(pacing)))
 
     def press_key(self, window_id: int, keys: str, use_screen: bool = False, viewer: Any = None,
-                  observe: bool = False, pacing: str | None = None) -> dict:
-        return result_to_dict(self.driver.press_key(int(window_id), keys, bool(use_screen), viewer=viewer,
-                                                    observe=bool(observe),
-                                                    pacing=None if pacing is None else str(pacing)))
+                  observe: bool = False, pacing: str | None = None, repeat: int = 1) -> dict:
+        kwargs: dict[str, Any] = {
+            'viewer': viewer,
+            'observe': bool(observe),
+            'pacing': None if pacing is None else str(pacing),
+        }
+        if int(repeat) != 1:
+            kwargs['repeat'] = int(repeat)
+        return result_to_dict(self.driver.press_key(int(window_id), keys, bool(use_screen), **kwargs))
+
+    def key_hold(self, window_id: int, key: str, action: str, use_screen: bool = False,
+                 viewer: Any = None, observe: bool = False, pacing: str | None = None) -> dict:
+        return result_to_dict(self.driver.key_hold(
+            int(window_id), key, action,
+            use_screen=bool(use_screen), viewer=viewer, observe=bool(observe),
+            pacing=None if pacing is None else str(pacing),
+        ))
 
     def scroll(self, window_id: int, direction: str = 'down', amount: int = 3, index: int | None = None,
-               viewer: Any = None, observe: bool = False, pacing: str | None = None) -> dict:
+               viewer: Any = None, observe: bool = False, pacing: str | None = None,
+               x: float | None = None, y: float | None = None, use_screen: bool = False) -> dict:
+        kwargs: dict[str, Any] = {
+            'viewer': viewer,
+            'observe': bool(observe),
+            'pacing': None if pacing is None else str(pacing),
+        }
+        if x is not None and y is not None:
+            kwargs['x'] = float(x)
+            kwargs['y'] = float(y)
+        if use_screen:
+            kwargs['use_screen'] = True
         return result_to_dict(self.driver.scroll(int(window_id), direction, int(amount),
-                                                 None if index is None else int(index), viewer=viewer,
-                                                 observe=bool(observe),
-                                                 pacing=None if pacing is None else str(pacing)))
+                                                 None if index is None else int(index), **kwargs))
+
+    def manage_window(self, window_id: int, action: str, x: int | None = None, y: int | None = None,
+                      width: int | None = None, height: int | None = None, viewer: Any = None) -> dict:
+        return result_to_dict(self.driver.manage_window(
+            int(window_id), action,
+            x=None if x is None else int(x),
+            y=None if y is None else int(y),
+            width=None if width is None else int(width),
+            height=None if height is None else int(height),
+            viewer=viewer,
+        ))
+
+    def clipboard_read(self) -> str:
+        return self.driver.clipboard_read()
+
+    def clipboard_write(self, text: str) -> dict:
+        return result_to_dict(self.driver.clipboard_write(text))
+
+    def list_monitors(self) -> list:
+        return self.driver.list_monitors()
+
+    def run_action_plan(self, window_id: int, steps: list[dict[str, Any]],
+                        pacing: str | None = None, viewer: Any = None) -> dict:
+        import dataclasses
+        from cognitrix.computer.batch import execute_action_plan
+
+        plan = execute_action_plan(self.driver, int(window_id), steps, pacing=pacing, viewer=viewer)
+        return {
+            'ok': plan.ok,
+            'steps_completed': plan.steps_completed,
+            'steps_total': plan.steps_total,
+            'outcomes': [dataclasses.asdict(o) for o in plan.outcomes],
+            'stopped_reason': plan.stopped_reason,
+            'diff_text': plan.diff_text,
+            'image_b64': plan.image_b64,
+            'image_mime': plan.image_mime,
+            'snapshot_id': plan.snapshot_id,
+            'elements_after': [element_to_dict(e) for e in plan.elements_after] if plan.elements_after is not None else None,
+            'pacing': plan.pacing,
+            'elapsed_ms': plan.elapsed_ms,
+        }
 
     def stop_agent(self, agent_id: str) -> None:
         self.driver.stop_agent(str(agent_id))
@@ -296,7 +402,9 @@ class Worker:
         return {'sealed': True}
 
     METHODS = frozenset({'list_windows', 'window', 'elements', 'open', 'look', 'act_on_element', 'set_text',
-                         'click_point', 'type_text', 'press_key', 'scroll', 'stop_agent', 'hold', 'release',
+                         'click_point', 'move_pointer', 'drag', 'mouse_button', 'type_text', 'press_key',
+                         'key_hold', 'scroll', 'manage_window', 'clipboard_read', 'clipboard_write',
+                         'list_monitors', 'run_action_plan', 'stop_agent', 'hold', 'release',
                          'status', 'record_start', 'record_status', 'record_stop', 'page_script', 'page_seal',
                          'video_start', 'video_stop', 'video_read', 'video_discard'})
 

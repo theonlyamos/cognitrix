@@ -1066,8 +1066,14 @@ class RemoteDriver:
     def open(self, target: str, timeout_s: float = 12.0, args: str | None = None) -> WindowInfo | None:
         return window_from_dict(self._call('open', target=target, args=args, timeout_s=timeout_s))
 
-    def look(self, window_id: int, query: str | None = None, limit: int = 60, viewer: Any = None):
-        out = self._call('look', window_id=int(window_id), query=query, limit=int(limit), viewer=_viewer(viewer))
+    def look(self, window_id: int, query: str | None = None, limit: int = 60, viewer: Any = None,
+             crop: tuple[int, int, int, int] | None = None):
+        kwargs: dict[str, Any] = {
+            'window_id': int(window_id), 'query': query, 'limit': int(limit), 'viewer': _viewer(viewer),
+        }
+        if crop is not None:
+            kwargs['crop'] = [int(v) for v in crop]
+        out = self._call('look', **kwargs)
         snap = snapshot_from_dict(out['snapshot'])
         self._snapshots[snap.window_id] = snap
         if viewer is not None:
@@ -1196,12 +1202,63 @@ class RemoteDriver:
 
     def click_point(self, window_id: int, x: float, y: float, button: str = 'left', double: bool = False,
                     viewer: Any = None, use_screen: bool = False, observe: bool = False,
-                    pacing: Any = None) -> ActionResult:
+                    pacing: Any = None, clicks: int = 1, modifiers: Any = None) -> ActionResult:
+        args: dict[str, Any] = {
+            'window_id': int(window_id), 'x': x, 'y': y, 'button': button, 'double': double,
+            'viewer': _viewer(viewer), 'use_screen': use_screen,
+        }
+        if int(clicks) != 1:
+            args['clicks'] = int(clicks)
+        if modifiers:
+            args['modifiers'] = list(modifiers)
         return self._call_action(
             'click_point',
             window_id,
-            {'window_id': int(window_id), 'x': x, 'y': y, 'button': button, 'double': double,
-             'viewer': _viewer(viewer), 'use_screen': use_screen},
+            args,
+            viewer=viewer,
+            observe=observe,
+            pacing=pacing,
+        )
+
+    def move_pointer(self, window_id: int, x: float, y: float, *, use_screen: bool = False,
+                     viewer: Any = None, observe: bool = False, pacing: Any = None) -> ActionResult:
+        return self._call_action(
+            'move_pointer',
+            window_id,
+            {'window_id': int(window_id), 'x': x, 'y': y, 'use_screen': use_screen, 'viewer': _viewer(viewer)},
+            viewer=viewer,
+            observe=observe,
+            pacing=pacing,
+        )
+
+    def drag(self, window_id: int, from_x: float, from_y: float, to_x: float, to_y: float, *,
+             button: str = 'left', duration_ms: int = 300, steps: int = 12,
+             use_screen: bool = False, viewer: Any = None, observe: bool = False,
+             pacing: Any = None) -> ActionResult:
+        return self._call_action(
+            'drag',
+            window_id,
+            {
+                'window_id': int(window_id),
+                'from_x': from_x, 'from_y': from_y, 'to_x': to_x, 'to_y': to_y,
+                'button': button, 'duration_ms': int(duration_ms), 'steps': int(steps),
+                'use_screen': use_screen, 'viewer': _viewer(viewer),
+            },
+            viewer=viewer,
+            observe=observe,
+            pacing=pacing,
+        )
+
+    def mouse_button(self, window_id: int, action: str, x: float, y: float, *,
+                     button: str = 'left', use_screen: bool = False, viewer: Any = None,
+                     observe: bool = False, pacing: Any = None) -> ActionResult:
+        return self._call_action(
+            'mouse_button',
+            window_id,
+            {
+                'window_id': int(window_id), 'action': action, 'x': x, 'y': y,
+                'button': button, 'use_screen': use_screen, 'viewer': _viewer(viewer),
+            },
             viewer=viewer,
             observe=observe,
             pacing=pacing,
@@ -1221,27 +1278,124 @@ class RemoteDriver:
         )
 
     def press_key(self, window_id: int, keys: str, use_screen: bool = False, viewer: Any = None,
-                  observe: bool = False, pacing: Any = None) -> ActionResult:
+                  observe: bool = False, pacing: Any = None, repeat: int = 1) -> ActionResult:
+        args: dict[str, Any] = {'window_id': int(window_id), 'keys': keys, 'use_screen': use_screen}
+        if int(repeat) != 1:
+            args['repeat'] = int(repeat)
         return self._call_action(
             'press_key',
             window_id,
-            {'window_id': int(window_id), 'keys': keys, 'use_screen': use_screen},
+            args,
+            viewer=viewer,
+            observe=observe,
+            pacing=pacing,
+        )
+
+    def key_hold(self, window_id: int, key: str, action: str, *, use_screen: bool = False,
+                 viewer: Any = None, observe: bool = False, pacing: Any = None) -> ActionResult:
+        return self._call_action(
+            'key_hold',
+            window_id,
+            {'window_id': int(window_id), 'key': key, 'action': action,
+             'use_screen': use_screen, 'viewer': _viewer(viewer)},
             viewer=viewer,
             observe=observe,
             pacing=pacing,
         )
 
     def scroll(self, window_id: int, direction: str = 'down', amount: int = 3, index: int | None = None,
+               x: float | None = None, y: float | None = None, use_screen: bool = False,
                viewer: Any = None, observe: bool = False, pacing: Any = None) -> ActionResult:
+        args: dict[str, Any] = {
+            'window_id': int(window_id), 'direction': direction, 'amount': int(amount), 'index': index,
+            'viewer': _viewer(viewer),
+        }
+        if x is not None and y is not None:
+            args['x'] = x
+            args['y'] = y
+        if use_screen:
+            args['use_screen'] = True
         return self._call_action(
             'scroll',
             window_id,
-            {'window_id': int(window_id), 'direction': direction, 'amount': int(amount), 'index': index,
-             'viewer': _viewer(viewer)},
+            args,
             viewer=viewer,
             observe=observe,
             pacing=pacing,
         )
+
+    def manage_window(self, window_id: int, action: str, *, x: int | None = None, y: int | None = None,
+                      width: int | None = None, height: int | None = None, viewer: Any = None) -> ActionResult:
+        raw = self._call(
+            'manage_window',
+            window_id=int(window_id),
+            action=action,
+            x=x,
+            y=y,
+            width=width,
+            height=height,
+            viewer=_viewer(viewer),
+        )
+        if str(action or '').strip().lower() in ('move', 'resize', 'close', 'minimize', 'maximize', 'restore'):
+            self._snapshots.pop(int(window_id), None)
+        return result_from_dict(raw)
+
+    def clipboard_read(self) -> str:
+        return str(self._call('clipboard_read') or '')
+
+    def clipboard_write(self, text: str) -> ActionResult:
+        return result_from_dict(self._call('clipboard_write', text=str(text)))
+
+    def list_monitors(self) -> list[dict[str, Any]]:
+        return list(self._call('list_monitors') or [])
+
+    def run_action_plan(self, window_id: int, steps: Any, *, pacing: Any = None,
+                        viewer: Any = None) -> Any:
+        from cognitrix.computer.batch import BatchPlanResult, StepOutcome, execute_action_plan
+
+        pacing_name = self._pacing_name(pacing)
+        try:
+            raw = self._call(
+                'run_action_plan',
+                window_id=int(window_id),
+                steps=[dict(s) if isinstance(s, dict) else s for s in steps],
+                pacing=pacing_name,
+                viewer=_viewer(viewer),
+            )
+        except Unsupported:
+            return execute_action_plan(self, int(window_id), steps, pacing=pacing, viewer=viewer)
+
+        elements_after_raw = raw.get('elements_after')
+        elements_after = (
+            [element_from_dict(e) for e in elements_after_raw]
+            if elements_after_raw is not None
+            else None
+        )
+        outcomes = [StepOutcome(**o) for o in (raw.get('outcomes') or [])]
+        plan = BatchPlanResult(
+            ok=bool(raw.get('ok')),
+            steps_completed=int(raw.get('steps_completed', 0)),
+            steps_total=int(raw.get('steps_total', len(steps))),
+            outcomes=outcomes,
+            stopped_reason=raw.get('stopped_reason'),
+            diff_text=str(raw.get('diff_text') or ''),
+            image_b64=raw.get('image_b64'),
+            image_mime=str(raw.get('image_mime') or 'image/jpeg'),
+            snapshot_id=raw.get('snapshot_id'),
+            elements_after=elements_after,
+            pacing=str(raw.get('pacing') or pacing_name or 'balanced'),
+            elapsed_ms=float(raw.get('elapsed_ms') or 0.0),
+        )
+        if plan.snapshot_id and elements_after is not None:
+            sync_dummy = ActionResult(
+                status='confirmed' if plan.ok else 'failed',
+                message='',
+                diff_text=plan.diff_text,
+                snapshot_id=plan.snapshot_id,
+                elements_after=elements_after,
+            )
+            self._sync_observed_snapshot(int(window_id), sync_dummy, viewer=viewer, pacing=pacing_name)
+        return plan
 
     def stop_agent(self, agent_id: str) -> None:
         self._call('stop_agent', agent_id=str(agent_id))
