@@ -153,7 +153,27 @@ function listen() {
     if (source.sessionId) return; // the rest is about the tab's own page
     if (method === 'Fetch.requestPaused') guard(source.tabId, tab, params);
     else if (method === 'Runtime.bindingCalled' && params.name === 'cognitrixStop') stopChat(tab.session, tab.turn);
-    else if (method === 'Page.frameNavigated' && !params.frame.parentId) {
+    else if (method === 'Page.javascriptDialogOpening') {
+      tab.lastDialog = {
+        type: String(params.type || 'alert'),
+        message: String(params.message || ''),
+        defaultPrompt: String(params.defaultPrompt || ''),
+        url: String(params.url || ''),
+        openedAt: Date.now(),
+        handled: false,
+        reported: false,
+      };
+      tab.dialogPending = true;
+      const accept = params.type === 'alert';
+      send(source.tabId, 'Page.handleJavaScriptDialog', { accept })
+        .then(() => {
+          if (tab.lastDialog) tab.lastDialog.handled = true;
+          tab.dialogPending = false;
+        })
+        .catch(() => {
+          tab.dialogPending = false;
+        });
+    } else if (method === 'Page.frameNavigated' && !params.frame.parentId) {
       tab.ctxId = 0; // the page changed: its controls have to be looked at again
       tab.worlds.clear();
       tab.frameId = params.frame.id;
@@ -216,6 +236,7 @@ async function attach(tabId, ctx) {
       throw new Refused('failed', `The browser would not let an agent into that tab (${String(error?.message || error).slice(0, 120)}).`);
     }
     tab = { ctxId: 0, frameId: '', session: '', turn: '', agent: '', sites: [], blocked: '', shot: null, idle: null, beat: null,
+      lastDialog: null, dialogPending: false, lastPoint: null,
       kids: new Map(), worlds: new Map(), scripts: new Map(), users: new Set() };
     // Keeps the sign in the page up; it takes itself away when these stop coming.
     tab.beat = setInterval(() => {
@@ -358,10 +379,16 @@ const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function settle(tabId, ms = 350) {
   await pause(ms);
   const tab = attached.get(tabId);
-  if (!tab?.blocked) return '';
+  if (!tab) return '';
+  let note = '';
+  if (tab.lastDialog && !tab.lastDialog.reported) {
+    tab.lastDialog.reported = true;
+    note += ` A ${tab.lastDialog.type} dialog opened (${JSON.stringify(tab.lastDialog.message.slice(0, 120))}) and was auto-dismissed.`;
+  }
+  if (!tab.blocked) return note;
   const site = tab.blocked;
   tab.blocked = '';
-  return ` That went through. The page then tried to open ${site}, which agents may not use in this browser, so `
+  return `${note} That went through. The page then tried to open ${site}, which agents may not use in this browser, so `
     + 'the tab stayed where it was. Do not do it again: look at the tab to see what it did.';
 }
 
@@ -661,6 +688,10 @@ async function screenshot(tabId, tab, view, site, ctx) {
 function describeControl(control) {
   let line = `${control.role} ${JSON.stringify(control.name || '')}`;
   if (control.value !== null && control.value !== undefined && control.value !== '') line += ` value ${JSON.stringify(control.value)}`;
+  if (Array.isArray(control.options) && control.options.length) {
+    const extra = control.totalOptions > control.options.length ? `, ... (+${control.totalOptions - control.options.length} more)` : '';
+    line += ` options [${control.options.map((o) => JSON.stringify(o)).join(', ')}${extra}]`;
+  }
   if (control.off) line += ' (disabled)';
   return line;
 }
@@ -699,6 +730,10 @@ async function lookAtWindow(args, ctx) {
   }
   if (!view.controls.length) lines.push('(no controls found; use the screenshot and click_in_window)');
   else if (!listed.length) lines.push('(none match; try without find)');
+  if (Array.isArray(view.crossOriginFrames) && view.crossOriginFrames.length) {
+    const frameList = view.crossOriginFrames.map((f) => f.title || f.src || 'embedded frame').join(', ');
+    lines.push(`Cross-origin iframes (${view.crossOriginFrames.length}, not inspectable from top DOM): ${frameList}`);
+  }
   const page = await evaluate(tabId, `(${readPage.toString()})(${LOOK_TEXT})`).catch(() => null);
   if (page?.text) {
     const text = page.text.replace(/<\/?\s*page_content/gi, (found) => `&lt;${found.slice(1)}`);
@@ -717,13 +752,63 @@ function pagePoint(tab, x, y, ctx) {
   return { x: Number(x) / factor, y: Number(y) / factor };
 }
 
-async function click(tabId, x, y, { button = 'left', count = 1 } = {}) {
-  const base = { x, y, button, clickCount: count };
-  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
+const MODIFIER_BITS = { alt: 1, option: 1, ctrl: 2, control: 2, meta: 4, cmd: 4, command: 4, win: 4, super: 4, shift: 8 };
+
+function parseModifiers(mods) {
+  if (typeof mods === 'number' && Number.isFinite(mods)) return mods & 15;
+  let mask = 0;
+  if (Array.isArray(mods)) {
+    for (const item of mods) {
+      const key = String(item || '').trim().toLowerCase();
+      if (key in MODIFIER_BITS) mask |= MODIFIER_BITS[key];
+    }
+    return mask;
+  }
+  if (typeof mods === 'string') {
+    for (const part of mods.split(/[+,\s]+/)) {
+      const key = part.trim().toLowerCase();
+      if (key in MODIFIER_BITS) mask |= MODIFIER_BITS[key];
+    }
+    return mask;
+  }
+  if (mods && typeof mods === 'object') {
+    for (const [k, v] of Object.entries(mods)) {
+      const key = k.trim().toLowerCase();
+      if (v && key in MODIFIER_BITS) mask |= MODIFIER_BITS[key];
+    }
+  }
+  return mask;
+}
+
+function parseButton(btn) {
+  const b = String(btn || 'left').trim().toLowerCase();
+  if (b === 'right' || b === 'middle') return b;
+  return 'left';
+}
+
+function parseClicks(args) {
+  if (args.clicks !== undefined && args.clicks !== null) {
+    return Math.max(1, Math.min(3, Number(args.clicks) || 1));
+  }
+  return args.double ? 2 : 1;
+}
+
+async function avoidPill(tabId, x, y) {
+  const pill = await evaluate(tabId, '__cgx.pill()').catch(() => null);
+  if (pill && x >= pill.left && x <= pill.right && y >= pill.top && y <= pill.bottom) {
+    throw new Refused('failed', 'That point is on the Cognitrix Stop pill, so it was not clicked. Scroll the page so the target is not at the bottom center.');
+  }
+}
+
+async function click(tabId, x, y, { button = 'left', count = 1, modifiers = 0 } = {}) {
+  const base = { x, y, button, clickCount: count, modifiers };
+  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, modifiers });
   for (let i = 1; i <= count; i += 1) {
     await send(tabId, 'Input.dispatchMouseEvent', { ...base, type: 'mousePressed', clickCount: i });
     await send(tabId, 'Input.dispatchMouseEvent', { ...base, type: 'mouseReleased', clickCount: i });
   }
+  const tab = attached.get(tabId);
+  if (tab) tab.lastPoint = { x, y };
 }
 
 /** Refuse, for the person's OK, unless the person said yes to this very step. */
@@ -745,7 +830,11 @@ async function clickElement(args, ctx) {
     throw new Refused('look_again', `Control ${args.element} is covered or cut off right now, so it was not clicked. Look at the tab again, scroll it into view, or use click_in_window on what you see.`);
   }
   needsOk(clickNeedsOk(target.what, site), ctx);
-  await click(tabId, target.x, target.y);
+  await avoidPill(tabId, target.x, target.y);
+  const button = parseButton(args.button);
+  const count = parseClicks(args);
+  const modifiers = parseModifiers(args.modifiers);
+  await click(tabId, target.x, target.y, { button, count, modifiers });
   const left = await settle(tabId);
   return `Clicked ${target.what.role} ${JSON.stringify(target.what.name || '')}. Look again to see what changed.${left}`;
 }
@@ -755,9 +844,88 @@ async function clickInWindow(args, ctx) {
   const point = pagePoint(tab, args.x, args.y, ctx);
   const what = await locate(tabId, tab, point, site, ctx);
   needsOk(clickNeedsOk(what, site), ctx);
-  await click(tabId, point.x, point.y, { button: args.button === 'right' ? 'right' : 'left', count: args.double ? 2 : 1 });
+  await avoidPill(tabId, point.x, point.y);
+  const button = parseButton(args.button);
+  const count = parseClicks(args);
+  const modifiers = parseModifiers(args.modifiers);
+  await click(tabId, point.x, point.y, { button, count, modifiers });
   const left = await settle(tabId);
   return `Clicked at (${args.x},${args.y})${what?.name ? ` on ${what.role} ${JSON.stringify(what.name)}` : ''}. Look again to see what changed.${left}`;
+}
+
+async function moveMouseInWindow(args, ctx) {
+  const { tabId, tab } = await open(args.window_id, ctx);
+  const point = pagePoint(tab, args.x, args.y, ctx);
+  const modifiers = parseModifiers(args.modifiers);
+  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y, modifiers });
+  tab.lastPoint = point;
+  return `Moved mouse to (${args.x},${args.y}).`;
+}
+
+async function dragInWindow(args, ctx) {
+  const { tabId, tab, site } = await open(args.window_id, ctx);
+  const sx = args.start_x ?? args.from_x ?? args.x1;
+  const sy = args.start_y ?? args.from_y ?? args.y1;
+  const ex = args.end_x ?? args.to_x ?? args.x2;
+  const ey = args.end_y ?? args.to_y ?? args.y2;
+  if (sx === undefined || sy === undefined || ex === undefined || ey === undefined) {
+    throw new Refused('failed', 'Give start_x, start_y, end_x, and end_y for drag_in_window.');
+  }
+  const start = pagePoint(tab, sx, sy, ctx);
+  const end = pagePoint(tab, ex, ey, ctx);
+  const what = await locate(tabId, tab, start, site, ctx);
+  needsOk(clickNeedsOk(what, site), ctx);
+  await avoidPill(tabId, start.x, start.y);
+  await avoidPill(tabId, end.x, end.y);
+  const button = parseButton(args.button);
+  const modifiers = parseModifiers(args.modifiers);
+  const steps = Math.max(1, Math.min(100, Number(args.steps) || 12));
+  const durationMs = Math.max(0, Math.min(5000, args.duration_ms !== undefined && args.duration_ms !== null ? Number(args.duration_ms) : 300));
+  const stepDelay = steps > 0 && durationMs > 0 ? durationMs / steps : 0;
+
+  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: start.x, y: start.y, modifiers });
+  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: start.x, y: start.y, button, clickCount: 1, modifiers });
+  for (let i = 1; i <= steps; i += 1) {
+    const t = i / steps;
+    const x = start.x + (end.x - start.x) * t;
+    const y = start.y + (end.y - start.y) * t;
+    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button, modifiers });
+    if (stepDelay > 0) await pause(stepDelay);
+  }
+  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: end.x, y: end.y, button, clickCount: 1, modifiers });
+  tab.lastPoint = end;
+  const left = await settle(tabId);
+  return `Dragged from (${sx},${sy}) to (${ex},${ey}). Look again to see what changed.${left}`;
+}
+
+async function mouseButtonInWindow(args, ctx) {
+  const { tabId, tab, site } = await open(args.window_id, ctx);
+  const action = String(args.action || 'down').trim().toLowerCase();
+  if (action !== 'down' && action !== 'up') {
+    throw new Refused('failed', `Invalid mouse_button action "${action}". Use "down" or "up".`);
+  }
+  const hasPoint = args.x !== undefined && args.x !== null && args.y !== undefined && args.y !== null;
+  const point = hasPoint
+    ? pagePoint(tab, args.x, args.y, ctx)
+    : (tab.lastPoint || { x: (tab.view?.width || 800) / 2, y: (tab.view?.height || 600) / 2 });
+  const button = parseButton(args.button);
+  const modifiers = parseModifiers(args.modifiers);
+  if (action === 'down') {
+    const what = await locate(tabId, tab, point, site, ctx);
+    needsOk(clickNeedsOk(what, site), ctx);
+    await avoidPill(tabId, point.x, point.y);
+  }
+  await send(tabId, 'Input.dispatchMouseEvent', {
+    type: action === 'down' ? 'mousePressed' : 'mouseReleased',
+    x: point.x,
+    y: point.y,
+    button,
+    clickCount: 1,
+    modifiers,
+  });
+  tab.lastPoint = point;
+  const left = await settle(tabId, 150);
+  return `Mouse ${button} ${action} at (${Math.round(point.x)},${Math.round(point.y)}).${left}`;
 }
 
 async function typeText(tabId, text) {
@@ -802,6 +970,7 @@ async function typeInWindow(args, ctx) {
       throw new Refused('look_again', `(${args.x},${args.y}) is ${spot.role} ${JSON.stringify(spot.name || '')} now, not a field, so nothing was typed. Look at the tab again.`);
     }
     needsOk(clickNeedsOk(spot, site), ctx);
+    await avoidPill(tabId, point.x, point.y);
     await click(tabId, point.x, point.y);
     await pause(120);
   }
@@ -828,15 +997,47 @@ async function pressKey(args, ctx) {
   // Enter or Space on a focused button presses it; Enter in a form field submits the form.
   const focused = await locate(tabId, tab, null, site, ctx);
   if (activates(parsed)) needsOk(keyNeedsOk(focused, site, parsed.key === 'Enter' && !(parsed.modifiers & 8)), ctx);
-  await key(tabId, parsed);
+  const repeat = Math.max(1, Math.min(100, Number(args.repeat) || 1));
+  for (let i = 0; i < repeat; i += 1) {
+    await key(tabId, parsed);
+  }
   const left = await settle(tabId);
-  return `Pressed ${args.keys}.${left}`;
+  return repeat > 1 ? `Pressed ${args.keys} (${repeat} times).${left}` : `Pressed ${args.keys}.${left}`;
+}
+
+async function keyHoldInWindow(args, ctx) {
+  const { tabId, tab, site } = await open(args.window_id, ctx);
+  const parsed = parseKeys(args.keys);
+  if (!parsed) throw new Refused('failed', `"${String(args.keys).slice(0, 40)}" is not a key. Use names like shift, ctrl, enter, a.`);
+  if (parsed.modifiers & 6 && ['w', 't', 'n', 'q'].includes(parsed.key.toLowerCase())) {
+    throw new Refused('failed', "That shortcut belongs to the browser, not the page, and isn't pressed for agents.");
+  }
+  const action = String(args.action || 'down').trim().toLowerCase();
+  if (action !== 'down' && action !== 'up') {
+    throw new Refused('failed', `Invalid key_hold action "${action}". Use "down" or "up".`);
+  }
+  if (action === 'down' && activates(parsed)) {
+    const focused = await locate(tabId, tab, null, site, ctx);
+    needsOk(keyNeedsOk(focused, site, parsed.key === 'Enter' && !(parsed.modifiers & 8)), ctx);
+  }
+  await send(tabId, 'Input.dispatchKeyEvent', {
+    type: action === 'down' ? 'rawKeyDown' : 'keyUp',
+    key: parsed.key,
+    code: parsed.code,
+    windowsVirtualKeyCode: parsed.keyCode,
+    nativeVirtualKeyCode: parsed.keyCode,
+    modifiers: parsed.modifiers,
+  });
+  const left = await settle(tabId, 150);
+  return `Key ${args.keys} ${action}.${left}`;
 }
 
 async function scrollWindow(args, ctx) {
   const { tabId, tab } = await open(args.window_id, ctx);
   let at = { x: (tab.view?.width || 800) / 2, y: (tab.view?.height || 600) / 2 };
-  if (args.element) {
+  if (args.x !== undefined && args.x !== null && args.y !== undefined && args.y !== null) {
+    at = pagePoint(tab, args.x, args.y, ctx);
+  } else if (args.element) {
     const target = await evaluate(tabId, `__cgx.target(${Number(args.element) || 0})`);
     if (!target) throw new Refused('look_again', `There is no control ${args.element} from your last look at this tab.`);
     at = { x: target.x, y: target.y };
@@ -847,6 +1048,163 @@ async function scrollWindow(args, ctx) {
   await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x: at.x, y: at.y, deltaX: delta[0], deltaY: delta[1] });
   const left = await settle(tabId, 250);
   return `Scrolled ${direction}. Look again to see the page.${left}`;
+}
+
+async function uploadFile(args, ctx) {
+  const { tabId } = await open(args.window_id, ctx);
+  const rawFiles = args.files ?? args.paths ?? (args.path ? [args.path] : []);
+  const files = (Array.isArray(rawFiles) ? rawFiles : [rawFiles]).map((f) => String(f || '').trim()).filter(Boolean);
+  if (!files.length) throw new Refused('failed', 'Give at least one file path to upload.');
+
+  const contextId = await world(tabId);
+  let evalExpr = '';
+  if (args.element) {
+    evalExpr = `__cgx.element(${Number(args.element) || 0})`;
+  } else if (args.selector) {
+    evalExpr = `__cgx.querySelector(${JSON.stringify(String(args.selector))})`;
+  } else {
+    throw new Refused('failed', 'Give element (control number) or selector for the file input.');
+  }
+
+  const found = await send(tabId, 'Runtime.evaluate', { expression: evalExpr, contextId, returnByValue: false });
+  const objectId = found.result?.objectId;
+  if (!objectId) {
+    throw new Refused('look_again', args.element
+      ? `There is no control ${args.element} from your last look at this tab.`
+      : `No element matched selector ${JSON.stringify(args.selector)}.`);
+  }
+  const told = await send(tabId, 'Runtime.callFunctionOn', {
+    objectId,
+    functionDeclaration: 'function () { return __cgx.describe(this); }',
+    returnByValue: true,
+  });
+  const what = told.result?.value;
+  if (!what || what.tag !== 'input' || what.type !== 'file') {
+    throw new Refused('failed', `That control (${what?.role || 'element'}) is not a file input (<input type="file">).`);
+  }
+  await send(tabId, 'DOM.enable').catch(() => {});
+  const desc = await send(tabId, 'DOM.describeNode', { objectId });
+  const backendNodeId = desc.node?.backendNodeId;
+  if (!backendNodeId) throw new Refused('failed', 'Could not resolve the file input node.');
+  await send(tabId, 'DOM.setFileInputFiles', { files, backendNodeId });
+  const left = await settle(tabId, 200);
+  return `Uploaded ${files.length} file${files.length === 1 ? '' : 's'} to ${what.role} ${JSON.stringify(what.name || '')}.${left}`;
+}
+
+async function handleDialog(args, ctx) {
+  const { tabId, tab } = await open(args.window_id, ctx);
+  const accept = args.accept !== undefined ? Boolean(args.accept) : true;
+  const promptText = args.prompt_text !== undefined && args.prompt_text !== null ? String(args.prompt_text) : undefined;
+  try {
+    await send(tabId, 'Page.handleJavaScriptDialog', promptText !== undefined ? { accept, promptText } : { accept });
+    tab.dialogPending = false;
+    if (tab.lastDialog) {
+      tab.lastDialog.handled = true;
+      tab.lastDialog.reported = true;
+    }
+    const left = await settle(tabId, 150);
+    return `${accept ? 'Accepted' : 'Dismissed'} JavaScript dialog.${left}`;
+  } catch {
+    if (tab.lastDialog) {
+      tab.lastDialog.reported = true;
+      return { text: `Latest ${tab.lastDialog.type} dialog (${JSON.stringify(tab.lastDialog.message)}) was already auto-dismissed.`, images: [], effect: 'none' };
+    }
+    return { text: 'No JavaScript dialog is open.', images: [], effect: 'none' };
+  }
+}
+
+async function manageWindow(args, ctx) {
+  const action = String(args.action || '').trim().toLowerCase();
+  if (!action) throw new Refused('failed', 'Give an action for manage_window: focus, close, navigate, back, forward, reload, or handle_dialog.');
+  if (action === 'handle_dialog') return handleDialog(args, ctx);
+  const { tabId, tab } = await open(args.window_id, ctx);
+  if (action === 'focus' || action === 'activate') {
+    const info = await chrome.tabs.update(tabId, { active: true });
+    if (info?.windowId !== undefined) await chrome.windows?.update?.(info.windowId, { focused: true }).catch(() => {});
+    return `Focused tab ${tabId}.`;
+  }
+  if (action === 'close') {
+    await release(tabId);
+    await forget(tabId);
+    await chrome.tabs.remove(tabId).catch(() => {});
+    return `Closed tab ${tabId}.`;
+  }
+  if (action === 'navigate' || action === 'goto') {
+    let url = String(args.url || '').trim();
+    if (!url) throw new Refused('failed', 'Give a url for manage_window navigate.');
+    if (!/^[a-z][a-z0-9+.-]*:/i.test(url) && /^[^\s/]+\.[^\s/]+/.test(url)) url = `https://${url}`;
+    const config = await load();
+    const never = neverAllowed(url, config.server);
+    if (never) throw new Refused('never_allowed', never);
+    const site = siteOf(url);
+    if (!siteOk(site, config, ctx.sites || [])) throw new Refused(`site_not_allowed:${site}`);
+    acted();
+    const went = await send(tabId, 'Page.navigate', { url });
+    await pause(300);
+    for (let i = 0; i < 40; i += 1) {
+      const now = await chrome.tabs.get(tabId).catch(() => null);
+      if (!now || now.status === 'complete') break;
+      await pause(250);
+    }
+    if (tab.blocked) throw new Refused(`site_not_allowed:${tab.blocked}`);
+    if (went?.errorText) throw new Refused('failed', `That address did not open (${String(went.errorText).replace(/^net::/, '').slice(0, 60)}).`);
+    return `Navigated tab ${tabId} to ${url}. Look at it with look_at_window.`;
+  }
+  if (action === 'back' || action === 'forward') {
+    const hist = await send(tabId, 'Page.getNavigationHistory');
+    const entries = hist?.entries || [];
+    const idx = Number(hist?.currentIndex ?? 0);
+    const nextIdx = action === 'back' ? idx - 1 : idx + 1;
+    if (nextIdx < 0 || nextIdx >= entries.length) {
+      return { text: `Already at the ${action === 'back' ? 'start' : 'end'} of this tab's history.`, images: [], effect: 'none' };
+    }
+    const entry = entries[nextIdx];
+    const config = await load();
+    const never = neverAllowed(entry.url, config.server);
+    if (never) throw new Refused('never_allowed', never);
+    const site = siteOf(entry.url);
+    if (!siteOk(site, config, ctx.sites || [])) throw new Refused(`site_not_allowed:${site}`);
+    acted();
+    await send(tabId, 'Page.navigateToHistoryEntry', { entryId: entry.id });
+    const left = await settle(tabId, 350);
+    return `Went ${action} in tab ${tabId}.${left}`;
+  }
+  if (action === 'reload' || action === 'refresh') {
+    acted();
+    await send(tabId, 'Page.reload', { ignoreCache: Boolean(args.ignore_cache) });
+    const left = await settle(tabId, 350);
+    return `Reloaded tab ${tabId}.${left}`;
+  }
+  throw new Refused('failed', `Unknown manage_window action "${action}". Use focus, close, navigate, back, forward, reload, or handle_dialog.`);
+}
+
+async function waitInWindow(args, ctx) {
+  const { tabId } = await open(args.window_id, ctx);
+  if (args.selector) {
+    const selector = String(args.selector);
+    const maxMs = Math.max(100, Math.min(30_000, Number(args.timeout_ms ?? args.ms) || 10_000));
+    const deadline = Date.now() + maxMs;
+    while (true) {
+      const found = await evaluate(tabId, `__cgx.hasSelector(${JSON.stringify(selector)})`).catch(() => false);
+      if (found) return `Selector ${JSON.stringify(selector)} appeared.`;
+      if (Date.now() >= deadline) throw new Refused('failed', `Timed out after ${maxMs}ms waiting for selector ${JSON.stringify(selector)}.`);
+      await pause(Math.min(200, Math.max(20, deadline - Date.now())));
+    }
+  }
+  if (args.text) {
+    const needle = String(args.text);
+    const maxMs = Math.max(100, Math.min(30_000, Number(args.timeout_ms ?? args.ms) || 10_000));
+    const deadline = Date.now() + maxMs;
+    while (true) {
+      const page = await evaluate(tabId, `(${readPage.toString()})(${LOOK_TEXT})`).catch(() => null);
+      if (page?.text && page.text.includes(needle)) return `Text ${JSON.stringify(needle)} appeared.`;
+      if (Date.now() >= deadline) throw new Refused('failed', `Timed out after ${maxMs}ms waiting for text ${JSON.stringify(needle)}.`);
+      await pause(Math.min(200, Math.max(20, deadline - Date.now())));
+    }
+  }
+  const ms = Math.max(0, Math.min(30_000, Number(args.ms ?? 1000) || 0));
+  await pause(ms);
+  return `Waited ${ms}ms.`;
 }
 
 const SCRIPT_CHARS = 20_000;
@@ -991,11 +1349,18 @@ async function runPageScript(args, ctx) {
 
 const TOOLS = {
   'List Windows': listWindows, 'Open App': openApp, 'Look At Window': lookAtWindow, 'Click Element': clickElement,
-  'Click In Window': clickInWindow, 'Set Text': setText, 'Type In Window': typeInWindow,
-  'Press Key In Window': pressKey, 'Scroll Window': scrollWindow, 'Run Page Script': runPageScript,
+  'Click In Window': clickInWindow, 'Move Mouse In Window': moveMouseInWindow, 'Drag In Window': dragInWindow,
+  'Mouse Button In Window': mouseButtonInWindow, 'Set Text': setText, 'Type In Window': typeInWindow,
+  'Press Key In Window': pressKey, 'Key Hold In Window': keyHoldInWindow, 'Scroll Window': scrollWindow,
+  'Upload File': uploadFile, 'Handle Dialog': handleDialog, 'Manage Window': manageWindow,
+  'Wait In Window': waitInWindow, 'Run Page Script': runPageScript,
 };
 
-const ACTING = new Set(['Open App', 'Click Element', 'Click In Window', 'Set Text', 'Type In Window', 'Press Key In Window', 'Run Page Script']);
+const ACTING = new Set([
+  'Open App', 'Click Element', 'Click In Window', 'Move Mouse In Window', 'Drag In Window', 'Mouse Button In Window',
+  'Set Text', 'Type In Window', 'Press Key In Window', 'Key Hold In Window', 'Upload File', 'Handle Dialog',
+  'Manage Window', 'Run Page Script',
+]);
 
 /** Answer one call from the server: { ok, text, images, effect } or { ok: false, error, message }. */
 export async function handleCall(message) {

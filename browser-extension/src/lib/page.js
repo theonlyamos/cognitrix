@@ -6,13 +6,15 @@ export const MAX_TEXT = 120000;
 
 export function readPage(maxText) {
   const limit = Number(maxText) || 120000;
+  const TEXT_NODE = 3;
+  const ELEMENT_NODE = 1;
   const selection = String(window.getSelection ? window.getSelection() : '').trim().slice(0, 8000);
-  const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS', 'IFRAME', 'OBJECT', 'EMBED',
+  const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS', 'OBJECT', 'EMBED',
     'NAV', 'FOOTER', 'ASIDE', 'FORM', 'BUTTON', 'SELECT', 'DIALOG']);
   const block = new Set(['P', 'DIV', 'SECTION', 'ARTICLE', 'MAIN', 'HEADER', 'LI', 'UL', 'OL', 'TR', 'TABLE', 'PRE',
     'BLOCKQUOTE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BR', 'HR', 'DT', 'DD', 'FIGCAPTION', 'DETAILS', 'SUMMARY']);
   const hidden = (el) => {
-    if (el.hidden || el.getAttribute('aria-hidden') === 'true') return true;
+    if (el.hidden || el.getAttribute?.('aria-hidden') === 'true') return true;
     const type = el.tagName === 'INPUT' ? String(el.type || '').toLowerCase() : '';
     if (type === 'password' || type === 'hidden') return true;
     const style = window.getComputedStyle(el);
@@ -21,8 +23,9 @@ export function readPage(maxText) {
   // Shown at all: neither it nor anything it sits in is hidden (a closed
   // dialog's article, the last page's <main> a single-page app left behind).
   const shown = (el) => {
-    for (let at = el; at && at !== document.documentElement; at = at.parentElement) {
-      if (hidden(at)) return false;
+    for (let at = el; at && at !== document.documentElement;) {
+      if (at.nodeType === ELEMENT_NODE && hidden(at)) return false;
+      at = at.parentElement || (at.getRootNode && at.getRootNode().host) || null;
     }
     return true;
   };
@@ -40,32 +43,55 @@ export function readPage(maxText) {
   };
   const parts = [];
   let size = 0;
-  const walk = (node, keepChrome) => {
-    if (size > limit) return;
-    if (node.nodeType === Node.TEXT_NODE) {
-      const text = node.nodeValue.replace(/\s+/g, ' ');
+  const walk = (node, keepChrome, depth = 0) => {
+    if (!node || size > limit) return;
+    if (node.nodeType === TEXT_NODE) {
+      const text = String(node.nodeValue || '').replace(/\s+/g, ' ');
       if (text.trim()) {
         parts.push(text);
         size += text.length;
       }
       return;
     }
-    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    if (node.nodeType !== ELEMENT_NODE) return;
     const tag = node.tagName.toUpperCase();
+    if (tag === 'IFRAME' || tag === 'FRAME') {
+      if (hidden(node) || depth >= 4) return;
+      let frameBody = null;
+      try {
+        frameBody = node.contentDocument?.body || null;
+      } catch {
+        frameBody = null;
+      }
+      if (frameBody) {
+        parts.push('\n');
+        walk(frameBody, keepChrome, depth + 1);
+        parts.push('\n');
+      } else {
+        const label = node.getAttribute?.('title') || node.getAttribute?.('src') || 'embedded frame';
+        const note = `\n[Cross-origin iframe: ${String(label).slice(0, 120)}]\n`;
+        parts.push(note);
+        size += note.length;
+      }
+      return;
+    }
     if (skip.has(tag) && !(keepChrome && (tag === 'FORM' || tag === 'ASIDE'))) return;
     if (hidden(node)) return;
     const isBlock = block.has(tag);
     if (isBlock) parts.push('\n');
     if (/^H[1-6]$/.test(tag)) parts.push('#'.repeat(Number(tag[1])) + ' ');
     if (tag === 'LI') parts.push('- ');
-    for (const child of node.childNodes) walk(child, keepChrome);
+    if (node.shadowRoot) {
+      for (const child of node.shadowRoot.childNodes || []) walk(child, keepChrome, depth);
+    }
+    for (const child of node.childNodes || []) walk(child, keepChrome, depth);
     if (tag === 'TD' || tag === 'TH') parts.push(' | ');
     if (isBlock) parts.push('\n');
   };
   const read = (root) => {
     parts.length = 0;
     size = 0;
-    walk(root, root !== document.body);
+    walk(root, root !== document.body, 0);
     return parts.join('').replace(/[ \t]+\n/g, '\n').replace(/\n[ \t]+/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   };
   const root = pick();
