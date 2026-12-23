@@ -541,11 +541,24 @@ class MacBackend:
                     Q.CGEventPostToPid(pid, event)
                     time.sleep(0.02)
 
+    def _bg_held_buttons_state(self) -> dict[int, str]:
+        state = getattr(self, '_bg_held_buttons', None)
+        if state is None:
+            state = {}
+            self._bg_held_buttons = state
+        return state
+
     def post_move(self, window_id: int, x: int, y: int) -> None:
         Q = self.Q  # noqa: N806
+        wid = int(window_id)
         with self._guard:
             pid = self._pid(window_id)
-            event = Q.CGEventCreateMouseEvent(None, Q.kCGEventMouseMoved, (float(x), float(y)), Q.kCGMouseButtonLeft)
+            held = self._bg_held_buttons_state().get(wid)
+            if held is not None:
+                _down, _up, kind, which = self._mouse_events(held)
+            else:
+                kind, which = Q.kCGEventMouseMoved, Q.kCGMouseButtonLeft
+            event = Q.CGEventCreateMouseEvent(None, kind, (float(x), float(y)), which)
             Q.CGEventPostToPid(pid, event)
 
     def post_mouse_button(self, window_id: int, action: str, x: int, y: int, button: str = 'left') -> None:
@@ -554,14 +567,16 @@ class MacBackend:
         if action not in ('down', 'up'):
             raise ValueError(f"unknown mouse action '{action}'")
         kind = down if action == 'down' else up
+        wid = int(window_id)
         with self._guard:
             pid = self._pid(window_id)
             event = Q.CGEventCreateMouseEvent(None, kind, (float(x), float(y)), which)
             Q.CGEventPostToPid(pid, event)
+            held_map = self._bg_held_buttons_state()
             if action == 'down':
-                self._held_button = button
-            elif getattr(self, '_held_button', None) == button:
-                self._held_button = None
+                held_map[wid] = button
+            elif held_map.get(wid) == button:
+                held_map.pop(wid, None)
 
     def post_drag(self, window_id: int, from_x: int, from_y: int, to_x: int, to_y: int,
                   button: str = 'left', duration_ms: int = 300, steps: int = 12) -> None:

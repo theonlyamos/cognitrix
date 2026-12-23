@@ -192,6 +192,25 @@ export function install() {
 
   const state = { els: [], frames: [], offsets: [], beat: Date.now(), masked: [], maskTimer: null, pillEl: null };
 
+  const isOwnedShadowHit = (host, target) => {
+    if (!host?.shadowRoot || !target) return false;
+    let cur = target;
+    let stepped = false;
+    while (cur && cur !== host) {
+      if (cur.matches?.(SELECTOR)) return false;
+      const closestCtrl = cur.closest?.(SELECTOR);
+      if (closestCtrl && closestCtrl !== host) return false;
+      const tag = cur.tagName?.toLowerCase?.();
+      if (tag === 'label' && cur.control && cur.control !== host) return false;
+      const next = cur.parentNode || cur.host || null;
+      if (!next) break;
+      stepped = true;
+      cur = next;
+    }
+    if (cur === host) return true;
+    return !stepped && Boolean(host.shadowRoot.contains?.(target));
+  };
+
   // True when a click at the control's middle would land on it (or its label): not on something
   // over it, and not on another control inside it (a button in a focusable panel is its own control).
   const reachable = (el, at, framesChain = null) => {
@@ -199,7 +218,7 @@ export function install() {
     const hit = deepElementFromPoint(doc, at.x, at.y);
     if (!hit) return false;
     const label = hit.closest?.('label');
-    const okLocal = hit === el || hit.closest?.(SELECTOR) === el || el.shadowRoot?.contains?.(hit) || Boolean(label && label.control === el);
+    const okLocal = hit === el || hit.closest?.(SELECTOR) === el || isOwnedShadowHit(el, hit) || Boolean(label && label.control === el);
     if (!okLocal) return false;
     if (framesChain && framesChain.length) {
       let px = at.x;

@@ -221,6 +221,54 @@ test('inpage.js: Shadow DOM, same-origin & cross-origin iframes, select options,
 
     // Check deep elementFromPoint in pick()
     assert.equal(globalThis.__cgx.pick(140, 112), shadowBtn);
+
+    // Shadow host ("Open menu") containing an interactive shadow button ("Delete account")
+    // at its centre must be reported covered: true so clickElement doesn't approve the wrong control.
+    const innerDeleteBtn = makeEl('button', {
+      innerText: 'Delete account',
+      rect: { left: 310, top: 310, width: 60, height: 24 },
+      matches: (s) => s.includes('button'),
+    });
+    const innerDeleteSpan = makeEl('span', {
+      innerText: 'Delete account',
+      rect: { left: 310, top: 310, width: 60, height: 24 },
+      matches: () => false,
+    });
+    innerDeleteSpan.parentNode = innerDeleteBtn;
+    const hostLabelSpan = makeEl('span', {
+      innerText: 'Open menu',
+      rect: { left: 310, top: 310, width: 60, height: 24 },
+      matches: () => false,
+    });
+    const hostSR = {
+      querySelectorAll: () => [innerDeleteBtn],
+      elementFromPoint: (x, y) => (x === 340 && y === 322 ? innerDeleteSpan : hostLabelSpan),
+      contains: () => true,
+    };
+    const menuHost = makeEl('my-menu', {
+      attrs: { role: 'button', 'aria-label': 'Open menu' },
+      rect: { left: 300, top: 300, width: 80, height: 44 },
+      shadowRoot: hostSR,
+      matches: (s) => s.includes('[role="button"]'),
+    });
+    hostSR.host = menuHost;
+    innerDeleteBtn.parentNode = hostSR;
+    hostLabelSpan.parentNode = hostSR;
+    topEls.push(menuHost);
+    const prevEfp = topDoc.elementFromPoint;
+    topDoc.elementFromPoint = (x, y) => (x === 340 && y === 322 ? menuHost : prevEfp(x, y));
+
+    const recollected = globalThis.__cgx.collect();
+    const menuCtrl = recollected.controls.find((c) => c.name === 'Open menu');
+    const delCtrl = recollected.controls.find((c) => c.name === 'Delete account');
+    assert.ok(menuCtrl && delCtrl);
+    const menuTarget = globalThis.__cgx.target(menuCtrl.n);
+    assert.equal(menuTarget.covered, true);
+
+    // When hit is non-interactive shadow content belonging to menuHost, host is reachable
+    hostSR.elementFromPoint = () => hostLabelSpan;
+    const menuOwnedTarget = globalThis.__cgx.target(menuCtrl.n);
+    assert.equal(menuOwnedTarget.covered, false);
   } finally {
     delete globalThis.__cgx;
     delete globalThis.document;

@@ -561,6 +561,7 @@ class LinuxBackend:
         self._focus: dict[int, Element] = {}  # the control we last gave focus to, per window
         self._last: dict[int, list[Element]] = {}
         self._bg_held_buttons: dict[int, tuple[int, int, int, set[int]]] = {}
+        self._bg_held_mods: dict[int, int] = {}
         self._uid = os.getuid()
 
     # -- windows --------------------------------------------------------
@@ -1049,19 +1050,27 @@ class LinuxBackend:
             a.lib.atspi_component_grab_focus(target.ref.acc.ptr, None)
         self._focus[window_id] = target
 
+    def _bg_held_mods_state(self) -> dict[int, int]:
+        state = getattr(self, '_bg_held_mods', None)
+        if state is None:
+            state = {}
+            self._bg_held_mods = state
+        return state
+
     def post_click(self, window_id: int, x: int, y: int, button: str, double: bool, *,
                    clicks: int = 1, modifiers: Sequence[str] = ()) -> None:
         number = {'left': 1, 'middle': 2, 'right': 3}.get(button, 1)
         total_clicks = max(2 if double else 1, int(clicks))
-        mod_state = 0
+        wid = int(window_id)
+        mod_state = self._bg_held_mods_state().get(wid, 0)
         for mod in modifiers:
             if mod not in _MOD_MASKS:
                 raise ValueError(f"unknown modifier '{mod}'")
             mod_state |= _MOD_MASKS[mod]
         with self._guard:
-            self._focus.pop(int(window_id), None)
-            self._focus_at(int(window_id), x, y)
-            target, wx, wy = self.x.deepest(int(window_id), x, y)
+            self._focus.pop(wid, None)
+            self._focus_at(wid, x, y)
+            target, wx, wy = self.x.deepest(wid, x, y)
             for _ in range(total_clicks):
                 self._send(target, 4, number, mod_state, x, y, wx, wy, 1 << 2)  # ButtonPress
                 self._send(target, 5, number, mod_state | (1 << (7 + number)), x, y, wx, wy, 1 << 3)  # ButtonRelease
@@ -1077,6 +1086,7 @@ class LinuxBackend:
     def post_move(self, window_id: int, x: int, y: int) -> None:
         wid = int(window_id)
         with self._guard:
+            mod_state = self._bg_held_mods_state().get(wid, 0)
             held = self._bg_held_state().get(wid)
             if held and held[3]:
                 target, origin_x, origin_y, buttons = held
@@ -1086,16 +1096,17 @@ class LinuxBackend:
                 for btn in buttons:
                     btn_mask |= 1 << (7 + btn)
                 motion_mask = (1 << 6) | btn_mask | (1 << 13)
-                self._send(target, 6, 0, btn_mask, x, y, wx, wy, motion_mask)
+                self._send(target, 6, 0, btn_mask | mod_state, x, y, wx, wy, motion_mask)
             else:
                 target, wx, wy = self.x.deepest(wid, x, y)
-                self._send(target, 6, 0, 0, x, y, wx, wy, 1 << 6)  # MotionNotify
+                self._send(target, 6, 0, mod_state, x, y, wx, wy, 1 << 6)  # MotionNotify
             self.x.lib.XSync(self.x.dpy, 0)
 
     def post_mouse_button(self, window_id: int, action: str, x: int, y: int, button: str = 'left') -> None:
         number = {'left': 1, 'middle': 2, 'right': 3}.get(button, 1)
         wid = int(window_id)
         with self._guard:
+            mod_state = self._bg_held_mods_state().get(wid, 0)
             held_map = self._bg_held_state()
             if action == 'down':
                 held = held_map.get(wid)
@@ -1106,11 +1117,11 @@ class LinuxBackend:
                     btn_mask = 0
                     for btn in buttons:
                         btn_mask |= 1 << (7 + btn)
-                    self._send(target, 4, number, btn_mask, x, y, wx, wy, 1 << 2)
+                    self._send(target, 4, number, btn_mask | mod_state, x, y, wx, wy, 1 << 2)
                     buttons.add(number)
                 else:
                     target, wx, wy = self.x.deepest(wid, x, y)
-                    self._send(target, 4, number, 0, x, y, wx, wy, 1 << 2)
+                    self._send(target, 4, number, mod_state, x, y, wx, wy, 1 << 2)
                     held_map[wid] = (target, x - wx, y - wy, {number})
             elif action == 'up':
                 held = held_map.get(wid)
@@ -1121,13 +1132,13 @@ class LinuxBackend:
                     btn_mask = 1 << (7 + number)
                     for btn in buttons:
                         btn_mask |= 1 << (7 + btn)
-                    self._send(target, 5, number, btn_mask, x, y, wx, wy, 1 << 3)
+                    self._send(target, 5, number, btn_mask | mod_state, x, y, wx, wy, 1 << 3)
                     buttons.discard(number)
                     if not buttons:
                         held_map.pop(wid, None)
                 else:
                     target, wx, wy = self.x.deepest(wid, x, y)
-                    self._send(target, 5, number, 1 << (7 + number), x, y, wx, wy, 1 << 3)
+                    self._send(target, 5, number, (1 << (7 + number)) | mod_state, x, y, wx, wy, 1 << 3)
             else:
                 raise ValueError(f"unknown mouse action '{action}'")
             self.x.lib.XSync(self.x.dpy, 0)
@@ -1137,11 +1148,13 @@ class LinuxBackend:
         number = {'left': 1, 'middle': 2, 'right': 3}.get(button, 1)
         steps = max(1, int(steps))
         delay = max(0.0, int(duration_ms) / 1000.0 / steps)
+        wid = int(window_id)
         btn_mask = 1 << (7 + number)
         motion_mask = (1 << 6) | btn_mask | (1 << 13)
         with self._guard:
-            target, fx, fy = self.x.deepest(int(window_id), from_x, from_y)
-            self._send(target, 4, number, 0, from_x, from_y, fx, fy, 1 << 2)
+            mod_state = self._bg_held_mods_state().get(wid, 0)
+            target, fx, fy = self.x.deepest(wid, from_x, from_y)
+            self._send(target, 4, number, mod_state, from_x, from_y, fx, fy, 1 << 2)
             self.x.lib.XSync(self.x.dpy, 0)
         origin_x = from_x - fx
         origin_y = from_y - fy
@@ -1153,23 +1166,27 @@ class LinuxBackend:
                 wx = last_x - origin_x
                 wy = last_y - origin_y
                 with self._guard:
-                    self._send(target, 6, 0, btn_mask, last_x, last_y, wx, wy, motion_mask)
+                    cur_mod = self._bg_held_mods_state().get(wid, 0)
+                    self._send(target, 6, 0, btn_mask | cur_mod, last_x, last_y, wx, wy, motion_mask)
                     self.x.lib.XSync(self.x.dpy, 0)
                 if delay > 0:
                     time.sleep(delay)
         finally:
             with self._guard:
-                self._send(target, 5, number, btn_mask, last_x, last_y, last_x - origin_x, last_y - origin_y, 1 << 3)
+                cur_mod = self._bg_held_mods_state().get(wid, 0)
+                self._send(target, 5, number, btn_mask | cur_mod, last_x, last_y, last_x - origin_x, last_y - origin_y, 1 << 3)
                 self.x.lib.XSync(self.x.dpy, 0)
 
     def post_scroll(self, window_id: int, x: int, y: int, amount: int, horizontal: bool = False) -> None:
         # Wheel "buttons": 4 up, 5 down, 6 left, 7 right. Positive is up or right.
         number = (7 if amount > 0 else 6) if horizontal else (4 if amount > 0 else 5)
+        wid = int(window_id)
         with self._guard:
-            target, wx, wy = self.x.deepest(int(window_id), x, y)
+            mod_state = self._bg_held_mods_state().get(wid, 0)
+            target, wx, wy = self.x.deepest(wid, x, y)
             for _ in range(max(1, abs(int(amount)))):
-                self._send(target, 4, number, 0, x, y, wx, wy, 1 << 2)
-                self._send(target, 5, number, 0, x, y, wx, wy, 1 << 3)
+                self._send(target, 4, number, mod_state, x, y, wx, wy, 1 << 2)
+                self._send(target, 5, number, mod_state, x, y, wx, wy, 1 << 3)
             self.x.lib.XSync(self.x.dpy, 0)
 
     def _key_target(self, window_id: int) -> tuple[int, int, int, int, int]:
@@ -1191,14 +1208,15 @@ class LinuxBackend:
         self._send(window, 3, code, state, rx, ry, wx, wy, 1 << 1)  # KeyRelease
 
     def post_key(self, window_id: int, key: str, mods: tuple[str, ...] = ()) -> None:
+        wid = int(window_id)
         with self._guard:
             keysym = self._resolve_keysym(key)
-            state = 0
+            state = self._bg_held_mods_state().get(wid, 0)
             for mod in mods:
                 if mod not in _MOD_MASKS:
                     raise ValueError(f"unknown modifier '{mod}'")
                 state |= _MOD_MASKS[mod]
-            self._press(self._key_target(window_id), keysym, state)
+            self._press(self._key_target(wid), keysym, state)
             self.x.lib.XSync(self.x.dpy, 0)
 
     def _resolve_keysym(self, key: str) -> int:
@@ -1217,24 +1235,38 @@ class LinuxBackend:
         return keysym
 
     def post_key_state(self, window_id: int, key: str, action: str) -> None:
+        wid = int(window_id)
         with self._guard:
             keysym = self._resolve_keysym(key)
             code = self.x.lib.XKeysymToKeycode(self.x.dpy, keysym)
             if not code:
                 raise ValueError('this keyboard layout has no key for it')
-            window, rx, ry, wx, wy = self._key_target(window_id)
+            window, rx, ry, wx, wy = self._key_target(wid)
+            mod_bit = _MOD_MASKS.get(key.lower(), 0)
+            held_mods = self._bg_held_mods_state()
+            cur_mod = held_mods.get(wid, 0)
             if action == 'down':
-                self._send(window, 2, code, 0, rx, ry, wx, wy, 1 << 0)
+                self._send(window, 2, code, cur_mod, rx, ry, wx, wy, 1 << 0)
+                if mod_bit:
+                    held_mods[wid] = cur_mod | mod_bit
             elif action == 'up':
-                self._send(window, 3, code, 0, rx, ry, wx, wy, 1 << 1)
+                remaining = cur_mod & ~mod_bit
+                self._send(window, 3, code, remaining, rx, ry, wx, wy, 1 << 1)
+                if mod_bit:
+                    if remaining:
+                        held_mods[wid] = remaining
+                    else:
+                        held_mods.pop(wid, None)
             else:
                 raise ValueError(f"unknown key action '{action}'")
             self.x.lib.XSync(self.x.dpy, 0)
 
     def post_text(self, window_id: int, text: str) -> None:
+        wid = int(window_id)
         with self._guard:
             a = self.atspi
-            field = self.focused_element(window_id)
+            field = self.focused_element(wid)
+            mod_state = self._bg_held_mods_state().get(wid, 0)
             if a is not None and field is not None and '\n' not in text.rstrip('\n'):
                 # Put the text at the caret through the accessibility bus:
                 # this works in a background window, sent keys mostly do not.
@@ -1245,10 +1277,10 @@ class LinuxBackend:
                 body = text.rstrip('\n').encode()
                 if body and a.lib.atspi_editable_text_insert_text(acc.ptr, caret, body, len(body), None):
                     if text.endswith('\n'):
-                        self._press(self._key_target(window_id), self.x.lib.XStringToKeysym(b'Return'), 0)
+                        self._press(self._key_target(wid), self.x.lib.XStringToKeysym(b'Return'), mod_state)
                         self.x.lib.XSync(self.x.dpy, 0)
                     return
-            target = self._key_target(window_id)
+            target = self._key_target(wid)
             for char in text:
                 if char == '\n':
                     keysym = self.x.lib.XStringToKeysym(b'Return')
@@ -1257,7 +1289,7 @@ class LinuxBackend:
                 else:
                     keysym = ord(char) if ord(char) < 0x100 else 0x01000000 | ord(char)
                 try:
-                    self._press(target, keysym, 0)
+                    self._press(target, keysym, mod_state)
                 except ValueError:
                     continue  # no key for this character on the layout
             self.x.lib.XSync(self.x.dpy, 0)

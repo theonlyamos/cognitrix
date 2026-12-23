@@ -1135,3 +1135,73 @@ def test_windows_post_mouse_button_preserves_state_and_target_across_post_move(m
     assert calls[2] == (101, win_mod.WM_MOUSEMOVE, win_mod.MK_LBUTTON, lp_end)
     assert calls[3] == (101, win_mod.WM_LBUTTONUP, 0, lp_end)
     assert calls[4] == (202, win_mod.WM_MOUSEMOVE, 0, lp_after)
+
+
+def test_linux_background_held_modifiers_and_macos_background_drag_motion():
+    from cognitrix.computer.linux import LinuxBackend
+    from cognitrix.computer.macos import MacBackend
+
+    fake_lib = MagicMock()
+    fake_lib.XKeysymToKeycode.side_effect = lambda dpy, sym: (sym & 0xFF) or 1
+    fake_lib.XStringToKeysym.side_effect = lambda b: 65 if b == b'a' else 0xFFE3
+    fake_lib.XkbKeycodeToKeysym.return_value = 65
+    sent = []
+
+    lb = LinuxBackend.__new__(LinuxBackend)
+    lb._guard = MagicMock()
+    lb._guard.__enter__ = lambda s: s
+    lb._guard.__exit__ = lambda s, *a: False
+    lb.x = SimpleNamespace(lib=fake_lib, dpy=1, deepest=lambda wid, x, y: (wid, x, y))
+    lb._key_target = lambda wid: (wid, 10, 10, 10, 10)
+    lb._focus = {}
+    lb._focus_at = lambda wid, x, y: None
+    lb._send = lambda target, etype, detail, state, rx, ry, wx, wy, mask: sent.append(
+        (etype, detail, state)
+    )
+
+    lb.post_key_state(10, 'ctrl', 'down')
+    lb.post_click(10, 30, 40, 'left', False)
+    lb.post_key(10, 'a')
+    lb.post_move(10, 50, 60)
+    lb.post_key_state(10, 'ctrl', 'up')
+    lb.post_click(10, 30, 40, 'left', False)
+
+    ctrl_mask = 1 << 2
+    assert sent[1] == (4, 1, ctrl_mask)              # ButtonPress carries ControlMask
+    assert sent[2] == (5, 1, ctrl_mask | (1 << 8))   # ButtonRelease carries ControlMask + Button1Mask
+    assert sent[3] == (2, 65, ctrl_mask)             # KeyPress 'a' carries ControlMask
+    assert sent[5] == (6, 0, ctrl_mask)              # MotionNotify carries ControlMask
+    assert sent[7] == (4, 1, 0)                      # After ctrl up, ButtonPress has state 0
+
+    # macOS: post_move emits drag-motion events while post_mouse_button holds a button
+    posted = []
+    fake_q = SimpleNamespace(
+        kCGEventMouseMoved=5,
+        kCGEventLeftMouseDown=1,
+        kCGEventLeftMouseUp=2,
+        kCGEventLeftMouseDragged=6,
+        kCGEventRightMouseDown=3,
+        kCGEventRightMouseUp=4,
+        kCGEventRightMouseDragged=7,
+        kCGEventOtherMouseDown=25,
+        kCGEventOtherMouseUp=26,
+        kCGEventOtherMouseDragged=27,
+        kCGMouseButtonLeft=0,
+        kCGMouseButtonRight=1,
+        kCGMouseButtonCenter=2,
+        CGEventCreateMouseEvent=lambda src, kind, pt, which: {'kind': kind, 'pt': pt, 'which': which},
+        CGEventPostToPid=lambda pid, ev: posted.append(dict(ev)),
+    )
+    mb = MacBackend.__new__(MacBackend)
+    mb.Q = fake_q
+    mb._guard = lb._guard
+    mb._pid = lambda wid: 4242
+
+    mb.post_mouse_button(1, 'down', 10, 20, 'right')
+    mb.post_move(1, 50, 60)
+    mb.post_mouse_button(1, 'up', 50, 60, 'right')
+    mb.post_move(1, 70, 80)
+
+    assert [p['kind'] for p in posted] == [3, 7, 4, 5]
+    assert posted[1]['which'] == 1  # Right mouse dragged with Right button
+    assert posted[3]['which'] == 0  # Unheld move uses kCGEventMouseMoved + Left
