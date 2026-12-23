@@ -382,9 +382,39 @@ def _refresh_snapshot_elements(
                 win = None
 
     rect = getattr(win, 'rect', None) if win is not None else None
-    if isinstance(rect, (list, tuple)) and len(rect) == 4:
-        origin = (int(rect[0]), int(rect[1]))
-        size = (max(0, int(rect[2] - rect[0])), max(0, int(rect[3] - rect[1])))
+    old_wrect = getattr(old, 'window_rect', None) if old is not None else None
+    has_old_wrect = isinstance(old_wrect, (list, tuple)) and len(old_wrect) == 4
+    is_cropped = bool(
+        old is not None
+        and has_old_wrect
+        and (
+            tuple(old.origin) != (int(old_wrect[0]), int(old_wrect[1]))
+            or tuple(old.size) != (max(0, int(old_wrect[2] - old_wrect[0])), max(0, int(old_wrect[3] - old_wrect[1])))
+        )
+    )
+    window_rect: tuple[int, int, int, int] | None = (
+        (int(old_wrect[0]), int(old_wrect[1]), int(old_wrect[2]), int(old_wrect[3])) if has_old_wrect else None
+    )
+    if is_cropped and old is not None:
+        if isinstance(rect, (list, tuple)) and len(rect) == 4:
+            new_wrect = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+            old_wh = (int(old_wrect[2]) - int(old_wrect[0]), int(old_wrect[3]) - int(old_wrect[1]))
+            new_wh = (new_wrect[2] - new_wrect[0], new_wrect[3] - new_wrect[1])
+            if new_wh == old_wh:
+                dx = new_wrect[0] - int(old_wrect[0])
+                dy = new_wrect[1] - int(old_wrect[1])
+                origin = (int(old.origin[0]) + dx, int(old.origin[1]) + dy)
+                size = tuple(old.size)
+                scale = old.scale
+                window_rect = new_wrect
+            else:
+                origin, size, scale = old.origin, old.size, old.scale
+        else:
+            origin, size, scale = old.origin, old.size, old.scale
+    elif isinstance(rect, (list, tuple)) and len(rect) == 4:
+        window_rect = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+        origin = (window_rect[0], window_rect[1])
+        size = (max(0, window_rect[2] - window_rect[0]), max(0, window_rect[3] - window_rect[1]))
         if old is not None and tuple(old.size) == size:
             scale = old.scale
         elif size[0] > 0 and size[1] > 0:
@@ -396,7 +426,7 @@ def _refresh_snapshot_elements(
     else:
         return
 
-    new_snap = Snapshot(f's{next(_snapshot_ids)}', wid, list(elements), origin, size, scale)
+    new_snap = Snapshot(f's{next(_snapshot_ids)}', wid, list(elements), origin, size, scale, window_rect)
     snapshots[wid] = new_snap
     seen = getattr(driver, '_seen', None)
     if viewer is not None and isinstance(seen, dict):

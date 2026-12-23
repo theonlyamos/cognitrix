@@ -764,3 +764,19 @@ def test_focused_matches_prefers_ref_and_invalid_step_types_handled():
     # String 'false' for use_screen / double parses as False, not bool('false') == True.
     spec = StepSpec.from_dict({'action': 'click', 'element': 0, 'use_screen': 'false', 'double': 'false'})
     assert spec.use_screen is False and spec.double is False
+
+
+def test_batch_snapshot_refresh_preserves_crop_geometry():
+    driver, backend = _driver()
+    backend.windows[1] = WindowInfo(1, 'App', 'app.exe', 10, rect=(0, 0, 800, 600))
+    backend.capture = lambda wid: (Image.new('RGB', (800, 600)), (0, 0), '')
+    clicks = []
+    backend.post_click = lambda wid, x, y, btn='left', dbl=False, **kw: clicks.append((x, y))
+
+    driver.look(1, crop=(100, 50, 200, 120))
+    res = execute_action_plan(driver, 1, [
+        {'action': 'click', 'x': 40, 'y': 30},
+        {'action': 'click', 'x': 40, 'y': 30},
+    ])
+    assert res.ok is True
+    assert clicks == [(140, 80), (140, 80)]

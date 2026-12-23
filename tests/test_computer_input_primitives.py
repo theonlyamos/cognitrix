@@ -1279,3 +1279,20 @@ def test_macos_held_modifiers_carried_to_keys_and_windows_held_modifiers(monkeyp
     assert down_calls[0][2] == (win_mod.MK_LBUTTON | win_mod.MK_CONTROL)
     assert down_calls[1][2] == win_mod.MK_LBUTTON
     assert fake_user32.SetKeyboardState.call_count >= 2
+
+
+def test_driver_held_modifier_bypasses_accessibility_perform():
+    b = RichFakeBackend()
+    b.trees[2] = [Element('Button', 'Item', actions=['invoke'], rect=(350, 280, 450, 320))]
+    d = Driver(b)
+    d.look(2)
+
+    d.key_hold(2, 'ctrl', 'down')
+    d.click_point(2, 400, 300)  # hits Item while ctrl is held -> must use post_click
+    d.key_hold(2, 'ctrl', 'up')
+    d.click_point(2, 400, 300)  # unmodified click after ctrl-up -> uses accessibility perform
+
+    perform_calls = [c for c in b.calls if c[0] == 'perform']
+    post_click_calls = [c for c in b.calls if c[0] == 'post_click']
+    assert len(post_click_calls) == 1  # held-modifier click bypassed perform and used post_click
+    assert len(perform_calls) == 1     # unmodified click after ctrl-up used accessibility perform

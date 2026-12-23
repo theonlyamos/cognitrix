@@ -482,6 +482,13 @@ class Driver:
             keys.update(state.get('keys') or ())
         return tuple(sorted(keys))
 
+    def _held_modifier_keys(self) -> tuple[str, ...]:
+        return tuple(
+            k for k in self.held_keys()
+            if _KEY_ALIASES.get(k, k) in ('shift', 'ctrl', 'alt', 'meta')
+            or k in ('shift', 'ctrl', 'control', 'alt', 'option', 'meta', 'cmd', 'command', 'win', 'super')
+        )
+
     def _check_held(self) -> None:
         # The agent pauses here while the person has control, and carries on
         # when they hand back (up to hold_wait_s; then it is told to wait).
@@ -1192,7 +1199,8 @@ class Driver:
                                         settled_ms=settled_ms)
                 return ActionResult(UNVERIFIED, f'{how}, but nothing visible changed.' + SCREEN_USED,
                                     settled_ms=settled_ms)
-            hit = None if (button != 'left' or clicks != 1 or norm_mods or win.kind == 'chromium') else _hit(snap.elements, sx, sy)
+            held_mods = self._held_modifier_keys()
+            hit = None if (button != 'left' or clicks != 1 or norm_mods or held_mods or win.kind == 'chromium') else _hit(snap.elements, sx, sy)
             if hit is not None:
                 live = self.backend.element_state(hit)
                 chosen = _pick_action(live, 'click') if live is not None else None
@@ -1209,7 +1217,7 @@ class Driver:
                 except Unsupported:
                     raise
                 except RuntimeError as exc:
-                    if norm_mods:
+                    if norm_mods or held_mods:
                         return ActionResult(
                             NEEDS_SCREEN,
                             f"{mod_prefix}{click_word}{button} click can't be sent in the background here ({exc})."
