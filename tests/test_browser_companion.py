@@ -1613,3 +1613,49 @@ async def test_a_run_works_where_it_was_let_in_whatever_the_task_is_changed_to(d
     orchestrator._work_on(moved, '')
     assert moved.computer is None
     assert await routes._stop_task_run(await store.device_of('u1', first), run.id) is False
+
+
+async def test_new_browser_tools_route_and_run_in_linked_browser(db):
+    from cognitrix.browser import act
+    from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
+
+    out = await _link(powers=['page', 'act'])
+    tab = _Tab(out['device_id'])
+    try:
+        for expected in act.EXTRA_BROWSER_TOOLS:
+            assert expected in act.ALL_BROWSER_TOOLS
+            assert expected.lower() in act._WINDOW_KEYS  # noqa: SLF001
+
+        offer = act.make_offer('chat-new', 'Ada', [], [{'id': out['device_id'], 'name': 'Chrome'}], prefer=True)
+        offer_tok = act.enter_offer(offer)
+        try:
+            assert act.routed_browser('Manage Window', {'action': 'navigate', 'url': 'https://shop.example'}) == out['device_id']
+            assert act.routed_browser('Wait In Window', {'computer': 'browser', 'ms': 100}) == out['device_id']
+        finally:
+            act.leave_offer(offer_tok)
+
+        turn = act.begin_turn('chat-new', out['device_id'], 'Ada', [])
+        ctx_tok = set_execution_context(ToolExecutionContext(user_id='u1', session_id='chat-new', agent_id='a1',
+                                                             browser=out['device_id']))
+        try:
+            for tool_name, args in (
+                ('Move Mouse In Window', {'window_id': 1, 'x': 10, 'y': 20}),
+                ('Drag In Window', {'window_id': 1, 'start_x': 10, 'start_y': 20, 'end_x': 50, 'end_y': 60}),
+                ('Mouse Button In Window', {'window_id': 1, 'action': 'down', 'button': 'middle', 'x': 10, 'y': 20}),
+                ('Key Hold In Window', {'window_id': 1, 'keys': 'Shift', 'action': 'down'}),
+                ('Upload File', {'window_id': 1, 'element': 1, 'files': ['/tmp/doc.pdf']}),
+                ('Manage Window', {'window_id': 1, 'action': 'reload'}),
+                ('Wait In Window', {'window_id': 1, 'selector': '#ready'}),
+                ('Handle Dialog', {'window_id': 1, 'accept': True}),
+            ):
+                res = await act.run_in_browser(tool_name, args)
+                assert res == 'done'
+            assert [c['tool'] for c in tab.calls] == [
+                'Move Mouse In Window', 'Drag In Window', 'Mouse Button In Window',
+                'Key Hold In Window', 'Upload File', 'Manage Window', 'Wait In Window', 'Handle Dialog',
+            ]
+        finally:
+            reset_execution_context(ctx_tok)
+            await act.end_turn(turn)
+    finally:
+        tab.close()
