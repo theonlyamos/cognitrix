@@ -36,9 +36,9 @@ DEFAULT_TAKEOVER_PX = 24.0
 DEFAULT_POLL_S = 0.05
 
 _READ_ONLY_ACTIONS = frozenset({
-    'look', 'look_at_window', 'list_windows', 'scroll', 'scroll_window',
-    'mouse_scroll', 'hover', 'move', 'show_on_screen', 'take_screenshot',
-    'show_screenshot',
+    'look', 'look_at_window', 'list_windows', 'list_monitors', 'scroll', 'scroll_window',
+    'mouse_scroll', 'hover', 'move', 'move_pointer', 'move_mouse_in_window',
+    'show_on_screen', 'take_screenshot', 'show_screenshot',
 })
 
 _PASSWORD_ROLES = frozenset({'password', 'password text', 'passwordbox', 'password_text'})
@@ -189,7 +189,7 @@ def _element_fields(element: Any) -> tuple[str, str, str]:
     return role.strip().lower(), name.strip(), input_type.strip().lower()
 
 
-_KEY_ACTIONS = frozenset({'press_key', 'press_key_in_window', 'key_press', 'hot_key'})
+_KEY_ACTIONS = frozenset({'press_key', 'press_key_in_window', 'key_press', 'hot_key', 'key_hold', 'key_hold_in_window'})
 _NAV_KEYS = frozenset({
     'tab', 'shift+tab', 'escape', 'esc',
     'up', 'down', 'left', 'right',
@@ -266,10 +266,12 @@ def evaluate_action(
         if norm_key in _NAV_KEYS:
             return SafetyDecision('allow', 'navigation', 'Navigation or dismiss key.', 0.0, 'nav_key')
 
-    # Safe dismiss/cancel controls on dialogs (not typing text, not password role).
+    # Safe dismiss/cancel controls on dialogs (not typing text, not password role, not manage_window).
     is_password_role = el_role in _PASSWORD_ROLES or el_type in _PASSWORD_ROLES
     if (
         not is_password_role
+        and base_action != 'manage_window'
+        and not action_norm.startswith('window:')
         and not clean_text
         and target_text
         and _SAFE_DISMISS_RE.match(target_text)
