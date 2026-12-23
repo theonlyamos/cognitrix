@@ -43,6 +43,7 @@ from cognitrix.tools.computer import (
     set_text,
     show_screenshot,
     type_in_window,
+    upload_file,
     wait_in_window,
 )
 from cognitrix.tools.overlay import show_on_screen
@@ -190,7 +191,7 @@ __all__ = [
     'list_windows', 'list_monitors', 'open_app', 'look_at_window', 'show_screenshot', 'click_element', 'set_text',
     'click_in_window', 'move_mouse_in_window', 'drag_in_window', 'mouse_button_in_window', 'type_in_window',
     'press_key_in_window', 'key_hold_in_window', 'scroll_window', 'manage_window', 'clipboard_read',
-    'clipboard_write', 'wait_in_window', 'run_page_script',
+    'clipboard_write', 'wait_in_window', 'upload_file', 'run_page_script',
     'run_action_plan', 'show_on_screen', 'do_in_window',
     'ask_to_take_over',
 ]

@@ -1088,6 +1088,7 @@ class RemoteDriver:
         *,
         viewer: Any = None,
         pacing: str | None = None,
+        window_rect: tuple[int, int, int, int] | None = None,
     ) -> None:
         if result.diff_text == 'Window closed.' and result.elements_after == []:
             self._snapshots.pop(window_id, None)
@@ -1140,7 +1141,8 @@ class RemoteDriver:
                 w, h = size
                 scale = max(w / max_dim, h / max_dim, 1.0) if (w > 0 and h > 0) else 1.0
         self._snapshots[window_id] = Snapshot(
-            result.snapshot_id, window_id, list(result.elements_after), origin, size, scale
+            result.snapshot_id, window_id, list(result.elements_after), origin, size, scale,
+            window_rect=window_rect,
         )
         if viewer is not None:
             self._seen[(viewer, window_id)] = result.snapshot_id
@@ -1351,19 +1353,27 @@ class RemoteDriver:
 
     def run_action_plan(self, window_id: int, steps: Any, *, pacing: Any = None,
                         viewer: Any = None) -> Any:
+        import dataclasses
+        from collections.abc import Mapping
         from cognitrix.computer.batch import BatchPlanResult, StepOutcome, execute_action_plan
 
+        step_list = list(steps or [])
+        serialized_steps = [
+            dataclasses.asdict(s) if dataclasses.is_dataclass(s)
+            else (dict(s) if isinstance(s, Mapping) else s)
+            for s in step_list
+        ]
         pacing_name = self._pacing_name(pacing)
         try:
             raw = self._call(
                 'run_action_plan',
                 window_id=int(window_id),
-                steps=[dict(s) if isinstance(s, dict) else s for s in steps],
+                steps=serialized_steps,
                 pacing=pacing_name,
                 viewer=_viewer(viewer),
             )
         except Unsupported:
-            return execute_action_plan(self, int(window_id), steps, pacing=pacing, viewer=viewer)
+            return execute_action_plan(self, int(window_id), step_list, pacing=pacing, viewer=viewer)
 
         elements_after_raw = raw.get('elements_after')
         elements_after = (
@@ -1371,11 +1381,16 @@ class RemoteDriver:
             if elements_after_raw is not None
             else None
         )
-        outcomes = [StepOutcome(**o) for o in (raw.get('outcomes') or [])]
+        outcome_fields = {f.name for f in dataclasses.fields(StepOutcome)}
+        outcomes = [
+            StepOutcome(**{k: v for k, v in o.items() if k in outcome_fields})
+            for o in (raw.get('outcomes') or [])
+            if isinstance(o, dict)
+        ]
         plan = BatchPlanResult(
             ok=bool(raw.get('ok')),
             steps_completed=int(raw.get('steps_completed', 0)),
-            steps_total=int(raw.get('steps_total', len(steps))),
+            steps_total=int(raw.get('steps_total', len(step_list))),
             outcomes=outcomes,
             stopped_reason=raw.get('stopped_reason'),
             diff_text=str(raw.get('diff_text') or ''),
@@ -1386,15 +1401,43 @@ class RemoteDriver:
             pacing=str(raw.get('pacing') or pacing_name or 'balanced'),
             elapsed_ms=float(raw.get('elapsed_ms') or 0.0),
         )
-        if plan.snapshot_id and elements_after is not None:
+        raw_origin = raw.get('snapshot_origin')
+        snapshot_origin = (
+            (int(raw_origin[0]), int(raw_origin[1]))
+            if isinstance(raw_origin, (list, tuple)) and len(raw_origin) == 2
+            else None
+        )
+        raw_size = raw.get('snapshot_size')
+        snapshot_size = (
+            (int(raw_size[0]), int(raw_size[1]))
+            if isinstance(raw_size, (list, tuple)) and len(raw_size) == 2
+            else None
+        )
+        raw_scale = raw.get('snapshot_scale')
+        snapshot_scale = float(raw_scale) if raw_scale is not None else None
+        raw_wr = raw.get('snapshot_window_rect')
+        snapshot_window_rect = (
+            (int(raw_wr[0]), int(raw_wr[1]), int(raw_wr[2]), int(raw_wr[3]))
+            if isinstance(raw_wr, (list, tuple)) and len(raw_wr) == 4
+            else None
+        )
+        if (plan.snapshot_id and elements_after is not None) or (
+            plan.diff_text == 'Window closed.' and elements_after == []
+        ):
             sync_dummy = ActionResult(
                 status='confirmed' if plan.ok else 'failed',
                 message='',
                 diff_text=plan.diff_text,
                 snapshot_id=plan.snapshot_id,
                 elements_after=elements_after,
+                snapshot_origin=snapshot_origin,
+                snapshot_size=snapshot_size,
+                snapshot_scale=snapshot_scale,
             )
-            self._sync_observed_snapshot(int(window_id), sync_dummy, viewer=viewer, pacing=pacing_name)
+            self._sync_observed_snapshot(
+                int(window_id), sync_dummy, viewer=viewer, pacing=pacing_name,
+                window_rect=snapshot_window_rect,
+            )
         return plan
 
     def stop_agent(self, agent_id: str) -> None:

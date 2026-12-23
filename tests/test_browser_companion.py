@@ -1629,7 +1629,8 @@ async def test_new_browser_tools_route_and_run_in_linked_browser(db):
         offer = act.make_offer('chat-new', 'Ada', [], [{'id': out['device_id'], 'name': 'Chrome'}], prefer=True)
         offer_tok = act.enter_offer(offer)
         try:
-            assert act.routed_browser('Manage Window', {'action': 'navigate', 'url': 'https://shop.example'}) == out['device_id']
+            assert act.routed_browser('Manage Window', {'action': 'navigate', 'url': 'https://shop.example'}) == ''
+            assert act.routed_browser('Manage Window', {'computer': 'browser', 'action': 'navigate', 'url': 'https://shop.example'}) == out['device_id']
             assert act.routed_browser('Wait In Window', {'computer': 'browser', 'ms': 100}) == out['device_id']
         finally:
             act.leave_offer(offer_tok)
@@ -1640,20 +1641,24 @@ async def test_new_browser_tools_route_and_run_in_linked_browser(db):
         try:
             for tool_name, args in (
                 ('Move Mouse In Window', {'window_id': 1, 'x': 10, 'y': 20}),
-                ('Drag In Window', {'window_id': 1, 'start_x': 10, 'start_y': 20, 'end_x': 50, 'end_y': 60}),
+                ('Drag In Window', {'window_id': 1, 'from_x': 10, 'from_y': 20, 'to_x': 50, 'to_y': 60}),
                 ('Mouse Button In Window', {'window_id': 1, 'action': 'down', 'button': 'middle', 'x': 10, 'y': 20}),
                 ('Key Hold In Window', {'window_id': 1, 'keys': 'Shift', 'action': 'down'}),
-                ('Upload File', {'window_id': 1, 'element': 1, 'files': ['/tmp/doc.pdf']}),
+                ('Upload File', {'window_id': 1, 'element': 1, 'files': ['/tmp/doc.pdf'], 'approved': True, 'access_grant': 'g1', 'approval_sid': 's1'}),
                 ('Manage Window', {'window_id': 1, 'action': 'reload'}),
-                ('Wait In Window', {'window_id': 1, 'selector': '#ready'}),
-                ('Handle Dialog', {'window_id': 1, 'accept': True}),
+                ('Wait In Window', {'window_id': 1, 'selector': '#ready', 'ms': 100}),
             ):
                 res = await act.run_in_browser(tool_name, args)
                 assert res == 'done'
+            assert 'Handle Dialog' not in act.EXTRA_BROWSER_TOOLS
             assert [c['tool'] for c in tab.calls] == [
                 'Move Mouse In Window', 'Drag In Window', 'Mouse Button In Window',
-                'Key Hold In Window', 'Upload File', 'Manage Window', 'Wait In Window', 'Handle Dialog',
+                'Key Hold In Window', 'Upload File', 'Manage Window', 'Wait In Window',
             ]
+            upload_call = next(c for c in tab.calls if c['tool'] == 'Upload File')
+            assert upload_call['ctx']['commit_ok'] is True
+            for forbidden in ('approved', 'access_grant', 'approval_sid'):
+                assert forbidden not in upload_call['args']
         finally:
             reset_execution_context(ctx_tok)
             await act.end_turn(turn)

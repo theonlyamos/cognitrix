@@ -89,7 +89,7 @@ _KEYSYMS = {
     'up': 'Up', 'down': 'Down', 'left': 'Left', 'right': 'Right', 'home': 'Home', 'end': 'End',
     'pageup': 'Prior', 'pagedown': 'Next', 'space': 'space', 'insert': 'Insert', 'menu': 'Menu',
 }
-_MOD_MASKS = {'shift': 1, 'ctrl': 4, 'alt': 8, 'win': 64, 'super': 64, 'meta': 64, 'cmd': 64}
+_MOD_MASKS = {'shift': 1, 'ctrl': 4, 'control': 4, 'alt': 8, 'option': 8, 'win': 64, 'super': 64, 'meta': 64, 'cmd': 64}
 _MOD_KEYSYMS = {'shift': b'Shift_L', 'ctrl': b'Control_L', 'control': b'Control_L', 'alt': b'Alt_L',
                 'option': b'Alt_L', 'win': b'Super_L', 'super': b'Super_L', 'meta': b'Super_L', 'cmd': b'Super_L'}
 
@@ -677,11 +677,14 @@ class LinuxBackend:
         info = self.window(window_id)
         if info is None or not info.minimized:
             return ''
+        fg_before = self.foreground()
         with self._guard:
             self._ewmh_state(int(window_id), 0, '_NET_WM_STATE_HIDDEN')
             self.x.lib.XMapWindow(self.x.dpy, int(window_id))
             self.x.lib.XSync(self.x.dpy, 0)
         time.sleep(0.2)
+        if fg_before and fg_before != int(window_id) and self.foreground() != fg_before:
+            self.give_back_focus(fg_before)
         fresh = self.window(window_id)
         if fresh is not None and fresh.minimized:
             return ('The window is minimized and could not be restored; its controls can still be read '
@@ -1087,23 +1090,29 @@ class LinuxBackend:
         steps = max(1, int(steps))
         delay = max(0.0, int(duration_ms) / 1000.0 / steps)
         btn_mask = 1 << (7 + number)
+        motion_mask = (1 << 6) | btn_mask | (1 << 13)
         with self._guard:
             target, fx, fy = self.x.deepest(int(window_id), from_x, from_y)
             self._send(target, 4, number, 0, from_x, from_y, fx, fy, 1 << 2)
             self.x.lib.XSync(self.x.dpy, 0)
-            origin_x = from_x - fx
-            origin_y = from_y - fy
+        origin_x = from_x - fx
+        origin_y = from_y - fy
+        last_x, last_y = from_x, from_y
+        try:
             for i in range(1, steps + 1):
-                ix = round(from_x + (to_x - from_x) * i / steps)
-                iy = round(from_y + (to_y - from_y) * i / steps)
-                wx = ix - origin_x
-                wy = iy - origin_y
-                self._send(target, 6, 0, btn_mask, ix, iy, wx, wy, 1 << 6)
-                self.x.lib.XSync(self.x.dpy, 0)
+                last_x = round(from_x + (to_x - from_x) * i / steps)
+                last_y = round(from_y + (to_y - from_y) * i / steps)
+                wx = last_x - origin_x
+                wy = last_y - origin_y
+                with self._guard:
+                    self._send(target, 6, 0, btn_mask, last_x, last_y, wx, wy, motion_mask)
+                    self.x.lib.XSync(self.x.dpy, 0)
                 if delay > 0:
                     time.sleep(delay)
-            self._send(target, 5, number, btn_mask, to_x, to_y, to_x - origin_x, to_y - origin_y, 1 << 3)
-            self.x.lib.XSync(self.x.dpy, 0)
+        finally:
+            with self._guard:
+                self._send(target, 5, number, btn_mask, last_x, last_y, last_x - origin_x, last_y - origin_y, 1 << 3)
+                self.x.lib.XSync(self.x.dpy, 0)
 
     def post_scroll(self, window_id: int, x: int, y: int, amount: int, horizontal: bool = False) -> None:
         # Wheel "buttons": 4 up, 5 down, 6 left, 7 right. Positive is up or right.
@@ -1134,14 +1143,8 @@ class LinuxBackend:
         self._send(window, 3, code, state, rx, ry, wx, wy, 1 << 1)  # KeyRelease
 
     def post_key(self, window_id: int, key: str, mods: tuple[str, ...] = ()) -> None:
-        key = key.lower()
-        name = _KEYSYMS.get(key) or (key.upper() if re.fullmatch(r'f\d{1,2}', key) else key)
         with self._guard:
-            keysym = self.x.lib.XStringToKeysym(name.encode())
-            if not keysym and len(key) == 1:
-                keysym = ord(key)
-            if not keysym:
-                raise ValueError(f"unknown key '{key}'")
+            keysym = self._resolve_keysym(key)
             state = 0
             for mod in mods:
                 if mod not in _MOD_MASKS:
@@ -1252,6 +1255,8 @@ class LinuxBackend:
 
     def send_click(self, x: int, y: int, button: str, double: bool, still_ok: Callable[[], bool], *,
                    clicks: int = 1, modifiers: Sequence[str] = ()) -> bool:
+        if not still_ok():
+            return False
         number = {'left': 1, 'middle': 2, 'right': 3}.get(button, 1)
         total_clicks = max(2 if double else 1, int(clicks))
         xt = self._xtest()
@@ -1260,12 +1265,20 @@ class LinuxBackend:
             for mod in modifiers:
                 if mod not in _MOD_KEYSYMS:
                     raise ValueError(f"unknown modifier '{mod}'")
-                mod_codes.append(self.x.lib.XKeysymToKeycode(self.x.dpy, self.x.lib.XStringToKeysym(_MOD_KEYSYMS[mod])))
+                code = self.x.lib.XKeysymToKeycode(self.x.dpy, self.x.lib.XStringToKeysym(_MOD_KEYSYMS[mod]))
+                if not code:
+                    raise ValueError(f"this keyboard layout has no key for modifier '{mod}'")
+                mod_codes.append(code)
             xt.XTestFakeMotionEvent(self.x.dpy, -1, int(x), int(y), 0)
-            for code in mod_codes:
-                xt.XTestFakeKeyEvent(self.x.dpy, code, 1, 0)
             self.x.lib.XSync(self.x.dpy, 0)
+        pressed: list[int] = []
         try:
+            if mod_codes:
+                with self._guard:
+                    for code in mod_codes:
+                        xt.XTestFakeKeyEvent(self.x.dpy, code, 1, 0)
+                        pressed.append(code)
+                    self.x.lib.XSync(self.x.dpy, 0)
             for _ in range(total_clicks):
                 if not still_ok():
                     return False
@@ -1275,9 +1288,9 @@ class LinuxBackend:
                     self.x.lib.XSync(self.x.dpy, 0)
                 time.sleep(0.03)
         finally:
-            if mod_codes:
+            if pressed:
                 with self._guard:
-                    for code in reversed(mod_codes):
+                    for code in reversed(pressed):
                         xt.XTestFakeKeyEvent(self.x.dpy, code, 0, 0)
                     self.x.lib.XSync(self.x.dpy, 0)
         return True
@@ -1289,6 +1302,8 @@ class LinuxBackend:
         return True
 
     def send_mouse_button(self, action: str, x: int, y: int, button: str, still_ok: Callable[[], bool]) -> bool:
+        if action not in ('down', 'up'):
+            raise ValueError(f"unknown mouse action '{action}'")
         if not still_ok():
             return False
         number = {'left': 1, 'middle': 2, 'right': 3}.get(button, 1)
@@ -1417,24 +1432,23 @@ class LinuxBackend:
     def send_key(self, key: str, mods: tuple[str, ...], still_ok: Callable[[], bool]) -> bool:
         if not still_ok():
             return False
-        key = key.lower()
-        name = _KEYSYMS.get(key) or (key.upper() if re.fullmatch(r'f\d{1,2}', key) else key)
         with self._guard:
             lib, dpy = self.x.lib, self.x.dpy
-            keysym = lib.XStringToKeysym(name.encode())
-            if not keysym and len(key) == 1:
-                keysym = ord(key)
-            if not keysym:
-                raise ValueError(f"unknown key '{key}'")
+            keysym = self._resolve_keysym(key)
             codes = []
             for mod in mods:
                 if mod not in _MOD_KEYSYMS:
                     raise ValueError(f"unknown modifier '{mod}'")
-                codes.append(lib.XKeysymToKeycode(dpy, lib.XStringToKeysym(_MOD_KEYSYMS[mod])))
+                code = lib.XKeysymToKeycode(dpy, lib.XStringToKeysym(_MOD_KEYSYMS[mod]))
+                if not code:
+                    raise ValueError(f"this keyboard layout has no key for modifier '{mod}'")
+                codes.append(code)
             self._tap(keysym, tuple(codes))
         return True
 
     def send_key_state(self, key: str, action: str, still_ok: Callable[[], bool]) -> bool:
+        if action not in ('down', 'up'):
+            raise ValueError(f"unknown key action '{action}'")
         if not still_ok():
             return False
         xt = self._xtest()
@@ -1509,10 +1523,18 @@ class LinuxBackend:
     def clipboard_write(self, text: str) -> None:
         xclip = shutil.which('xclip')
         if xclip:
-            res = subprocess.run([xclip, '-selection', 'clipboard', '-i'], input=str(text), text=True, capture_output=True, timeout=5, check=False)  # noqa: S603
+            res = subprocess.run(
+                [xclip, '-selection', 'clipboard', '-i'],
+                input=str(text),
+                text=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )  # noqa: S603
             if res.returncode == 0:
                 return
-            raise RuntimeError((res.stderr or '').strip() or 'xclip failed to write clipboard.')
+            raise RuntimeError('xclip failed to write clipboard.')
         xsel = shutil.which('xsel')
         if xsel:
             res = subprocess.run([xsel, '--clipboard', '--input'], input=str(text), text=True, capture_output=True, timeout=5, check=False)  # noqa: S603
@@ -1528,7 +1550,7 @@ class LinuxBackend:
             if res.returncode == 0:
                 monitors: list[dict[str, Any]] = []
                 for line in res.stdout.splitlines():
-                    m = re.match(r'^(\S+)\s+connected\s+(primary\s+)?(\d+)x(\d+)\+(-?\d+)\+(-?\d+)', line)
+                    m = re.match(r'^(\S+)\s+connected\s+(primary\s+)?(\d+)x(\d+)([+-]\d+)([+-]\d+)', line)
                     if m:
                         monitors.append({
                             'id': len(monitors),

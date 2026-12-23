@@ -260,7 +260,7 @@ class Worker:
         from cognitrix.computer.batch import execute_action_plan
 
         plan = execute_action_plan(self.driver, int(window_id), steps, pacing=pacing, viewer=viewer)
-        return {
+        out = {
             'ok': plan.ok,
             'steps_completed': plan.steps_completed,
             'steps_total': plan.steps_total,
@@ -274,6 +274,14 @@ class Worker:
             'pacing': plan.pacing,
             'elapsed_ms': plan.elapsed_ms,
         }
+        snap = self.driver._snapshots.get(int(window_id))
+        if snap is not None and snap.id == plan.snapshot_id:
+            out['snapshot_origin'] = list(snap.origin)
+            out['snapshot_size'] = list(snap.size)
+            out['snapshot_scale'] = snap.scale
+            if snap.window_rect is not None:
+                out['snapshot_window_rect'] = list(snap.window_rect)
+        return out
 
     def stop_agent(self, agent_id: str) -> None:
         self.driver.stop_agent(str(agent_id))

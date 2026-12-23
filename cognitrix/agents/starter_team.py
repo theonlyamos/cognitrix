@@ -308,7 +308,9 @@ OPERATOR = Specialist(
     sees=True,
     on_their_computer=True,
     tools=('List Windows', 'Open App', 'Look At Window', 'Click Element', 'Set Text', 'Click In Window',
-           'Type In Window', 'Press Key In Window', 'Scroll Window', 'Run Page Script', 'Show Screenshot',
+           'Move Mouse In Window', 'Drag In Window', 'Mouse Button In Window',
+           'Type In Window', 'Press Key In Window', 'Key Hold In Window', 'Scroll Window',
+           'Manage Window', 'Wait In Window', 'Upload File', 'Run Page Script', 'Show Screenshot',
            'List Credentials', 'Ask For Sign In', 'Ask To Take Over', 'Webfetch', 'Read', 'Glob',
            'Request Folder', 'Share File', 'Switch Model'),
     prompt="""

@@ -727,13 +727,15 @@ def test_batch_refresh_snapshot_updates_origin_size_no_double_offset_on_element_
 def test_timing_excludes_local_only_tools_from_pc_and_browser_and_evidence_tracks_them():
     from cognitrix.tasks import evidence
 
-    for name in ('Run Action Plan', 'Show On Screen', 'Do In Window'):
+    for name in ('Show On Screen', 'Do In Window'):
         assert name not in timing._PC_TOOLS
         assert name not in timing._BROWSER_TOOLS
         assert timing.which(name, {}, SimpleNamespace(browser='br-1', device=None)) == timing.SANDBOX
         assert timing.which(name, {'computer': 'person'}, SimpleNamespace(browser='br-1', device=None)) == timing.LOCAL
         assert timing.which(name, {}, SimpleNamespace(browser=None, device='pc-1')) == timing.SANDBOX
 
+    assert 'Run Action Plan' in timing._PC_TOOLS
+    assert timing.which('Run Action Plan', {}, SimpleNamespace(browser=None, device='pc-1')) == timing.PAIRED_PC
     assert timing.which('Click Element', {}, SimpleNamespace(browser='br-1', device=None)) == timing.BROWSER
     assert timing.which('Click Element', {}, SimpleNamespace(browser=None, device='pc-1')) == timing.PAIRED_PC
 

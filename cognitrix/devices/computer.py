@@ -272,7 +272,7 @@ async def _computer_call(peer: str, args: dict[str, Any], send) -> dict[str, Any
 @op('computer_tell')
 async def _computer_tell(peer: str, args: dict[str, Any], send) -> bool:
     message = args.get('message') if isinstance(args.get('message'), dict) else {}
-    logger.debug('Received computer notification %r from %s', message.get('type'), peer)
+    logger.debug('Received computer notification %r from %s', str(message.get('type') or '')[:80], peer)
     return True
 
 
@@ -290,6 +290,8 @@ class _Socket:
 
     async def send_text(self, text: str) -> None:
         message = json.loads(text)
+        if not isinstance(message, dict):
+            return
         if message.get('type') != 'call':
             logger.debug('Forwarding %r notification to %s', message.get('type'), self.peer)
             _spawn(self._tell(message))
@@ -345,12 +347,6 @@ class _Socket:
         except Exception as exc:  # noqa: BLE001 - the chat hears now, not at the tool's deadline
             logger.warning('A call to %s failed here', self.peer, exc_info=True)
             reply = {'type': 'result', 'ok': False, 'error': 'failed', 'message': str(exc) or 'The call failed.'}
-        if not reply.get('ok') and reply.get('error') == 'offline_now':
-            if self.conn is not None:
-                fut = self.conn.pending.pop(str(call_id or ''), None)
-                if fut is not None and not fut.done():
-                    fut.set_exception(DeviceUnavailable('offline'))
-            return
         reply['id'] = call_id
         if self.conn is not None:
             hub.answer(self.conn, reply)

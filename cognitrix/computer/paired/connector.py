@@ -386,16 +386,17 @@ async def _run_app_call(call_id: Any, name: str, args: dict[str, Any], ctx: dict
     context = ToolExecutionContext(
         user_id='paired', session_id=str(ctx.get('session_id') or '') or None,
         agent_id=str(ctx.get('agent_id') or '') or None, device_host=True)
-    token = set_execution_context(context)
-    img_token, images = start_image_collection()
-    norm_token = coords_normalized.set(bool(ctx.get('coords_normalized')))
-    raw_pacing = ctx.get('pacing')
-    pacing_token = (
-        turn_action_pacing.set(normalize_pacing(raw_pacing))
-        if raw_pacing is not None and str(raw_pacing).strip()
-        else None
-    )
+    token = None
+    img_token = None
+    norm_token = None
+    pacing_token = None
     try:
+        token = set_execution_context(context)
+        img_token, images = start_image_collection()
+        norm_token = coords_normalized.set(bool(ctx.get('coords_normalized')))
+        raw_pacing = ctx.get('pacing')
+        if raw_pacing is not None and str(raw_pacing).strip():
+            pacing_token = turn_action_pacing.set(normalize_pacing(raw_pacing))
         validated = tool.validate_parameters(dict(args)) if hasattr(tool, 'validate_parameters') else dict(args)
         if 'parent' in set(getattr(tool, 'internal_params', None) or []):
             # Who is acting, so one agent can't act on another agent's look at a window.
@@ -414,10 +415,13 @@ async def _run_app_call(call_id: Any, name: str, args: dict[str, Any], ctx: dict
     finally:
         if pacing_token is not None:
             turn_action_pacing.reset(pacing_token)
-        coords_normalized.reset(norm_token)
-        end_image_collection(img_token)
-        reset_execution_context(token)
-    _log({'at': started, 'tool': name, 'ok': True, 'seconds': round(time.time() - started, 1),
+        if norm_token is not None:
+            coords_normalized.reset(norm_token)
+        if img_token is not None:
+            end_image_collection(img_token)
+        if token is not None:
+            reset_execution_context(token)
+    _log({'at': started, 'tool': name, 'ok': not failed, 'seconds': round(time.time() - started, 1),
           'target': args.get('target'), 'window': args.get('window_id')})
     return {'type': 'result', 'id': call_id, 'ok': True, 'text': text, 'images': images[:4], 'effect': effect}
 

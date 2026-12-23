@@ -472,3 +472,28 @@ def test_safety_l2_gitguardian_fp_and_l6_regressions():
     # L6: key:return on payment/checkout context triggers payment_checkout_commit.
     d_ret = evaluate_action('key:return', window_title='Stripe Checkout')
     assert d_ret.verdict == 'escalate' and d_ret.matched_rule == 'payment_checkout_commit'
+
+
+def test_safety_pr369_audit_regressions():
+    # P1-3: is_enter_key covers key_hold_in_window, key_hold, key_press, hot_key via _is_key_action.
+    for act in ('key_hold_in_window', 'key_hold', 'key_press', 'hot_key'):
+        d = evaluate_action(act, text='enter', window_title='Stripe Checkout')
+        assert d.verdict == 'escalate' and d.matched_rule == 'payment_checkout_commit', act
+    d_ret = evaluate_action('key_hold', text='return', window_title='Billing')
+    assert d_ret.verdict == 'escalate' and d_ret.matched_rule == 'payment_checkout_commit'
+
+    # P1-4: window:move must not short-circuit _READ_ONLY_ACTIONS and bypass password-manager block.
+    d_wmove = evaluate_action('window:move', window_title='1Password Vault')
+    assert d_wmove.verdict == 'block' and d_wmove.matched_rule == 'password_manager_window'
+
+    # P1-10: wait, sleep, wait_for are read-only actions.
+    for ro in ('wait', 'sleep', 'wait_for'):
+        d_ro = evaluate_action(ro, window_title='1Password Vault')
+        assert d_ro.verdict == 'allow' and d_ro.matched_rule == 'read_only', ro
+
+    # P2-12: held_keys combines with text into key_combo.
+    d_held_del = evaluate_action('press_key', text='delete', held_keys=('shift',))
+    assert d_held_del.verdict == 'escalate' and d_held_del.matched_rule == 'shift_delete'
+
+    d_held_send = evaluate_action('press_key', text='enter', held_keys=('ctrl',), window_title='Compose - Gmail')
+    assert d_held_send.verdict == 'countdown' and d_held_send.matched_rule == 'send_shortcut'

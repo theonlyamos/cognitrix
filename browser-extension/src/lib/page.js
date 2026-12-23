@@ -17,7 +17,8 @@ export function readPage(maxText) {
     if (el.hidden || el.getAttribute?.('aria-hidden') === 'true') return true;
     const type = el.tagName === 'INPUT' ? String(el.type || '').toLowerCase() : '';
     if (type === 'password' || type === 'hidden') return true;
-    const style = window.getComputedStyle(el);
+    const view = el.ownerDocument?.defaultView || window;
+    const style = view.getComputedStyle(el);
     return style.display === 'none' || style.visibility === 'hidden';
   };
   // Shown at all: neither it nor anything it sits in is hidden (a closed
@@ -57,17 +58,21 @@ export function readPage(maxText) {
     const tag = node.tagName.toUpperCase();
     if (tag === 'IFRAME' || tag === 'FRAME') {
       if (hidden(node) || depth >= 4) return;
-      let frameBody = null;
+      let frameDoc = null;
+      let crossOrigin = false;
       try {
-        frameBody = node.contentDocument?.body || null;
+        frameDoc = node.contentDocument || null;
+        if (!frameDoc) crossOrigin = true;
       } catch {
-        frameBody = null;
+        crossOrigin = true;
       }
-      if (frameBody) {
-        parts.push('\n');
-        walk(frameBody, keepChrome, depth + 1);
-        parts.push('\n');
-      } else {
+      if (frameDoc) {
+        if (frameDoc.body) {
+          parts.push('\n');
+          walk(frameDoc.body, keepChrome, depth + 1);
+          parts.push('\n');
+        }
+      } else if (crossOrigin) {
         const label = node.getAttribute?.('title') || node.getAttribute?.('src') || 'embedded frame';
         const note = `\n[Cross-origin iframe: ${String(label).slice(0, 120)}]\n`;
         parts.push(note);

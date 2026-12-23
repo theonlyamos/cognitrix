@@ -22,7 +22,7 @@ from cognitrix.computer import (
     get_driver,
     which_computer,
 )
-from cognitrix.computer.batch import execute_action_plan
+from cognitrix.computer.batch import execute_action_plan, manage_window_navigation
 from cognitrix.computer.diff import diff_elements, format_diff
 from cognitrix.tools.misc import coords_normalized, queue_image
 from cognitrix.tools.tool import tool
@@ -560,8 +560,10 @@ def _step_element(driver: Any, window_id: int, step: Any) -> Any:
                 continue
             return el
         return None
-    if step.x is not None and step.y is not None:
-        return _snapshot_element(driver, window_id, point=(step.x, step.y))
+    pt_x = step.x if step.x is not None else getattr(step, 'from_x', None)
+    pt_y = step.y if step.y is not None else getattr(step, 'from_y', None)
+    if pt_x is not None and pt_y is not None:
+        return _snapshot_element(driver, window_id, point=(pt_x, pt_y))
     if step.action in ('set_text', 'type', 'press_key'):
         return _snapshot_element(driver, window_id)
     return None
@@ -628,14 +630,23 @@ def _safety_gate(
     from cognitrix.tools.tool import run_on_calling_loop
 
     title, url = _window_meta(driver, window_id, element=element, win=win)
-    decision = safety.evaluate_action(
-        action,
-        label=label,
-        text=text,
-        element=element,
-        window_title=title,
-        url=url,
-    )
+    held: tuple[str, ...] = ()
+    held_fn = getattr(driver, 'held_keys', None)
+    if callable(held_fn):
+        try:
+            held = tuple(held_fn() or ())
+        except Exception:
+            held = ()
+    eval_kwargs: dict[str, Any] = {
+        'label': label,
+        'text': text,
+        'element': element,
+        'window_title': title,
+        'url': url,
+    }
+    if held and _supports_kwarg(safety.evaluate_action, 'held_keys'):
+        eval_kwargs['held_keys'] = held
+    decision = safety.evaluate_action(action, **eval_kwargs)
     if decision.verdict == 'allow':
         return None
     # Saved sign-ins already cleared saved_sign_ins.prepare() (vault ownership,
@@ -656,18 +667,20 @@ def _safety_gate(
     display_label = label or str(getattr(element, 'name', '') or '') or decision.reason
     timeout = max(30.0, float(decision.countdown_s) + 15.0)
     effective_escalate = escalate_check if escalate_check is not None else (lambda _decision: bool(approved))
+    gate_kwargs: dict[str, Any] = {
+        'escalate_check': effective_escalate,
+        'takeover_check': _takeover_check(driver),
+        'label': display_label,
+        'window_id': int(window_id),
+        'x': sx,
+        'y': sy,
+        'agent': actor.agent,
+        'agent_id': actor.agent_id,
+    }
+    if held and _supports_kwarg(safety.gate_action, 'held_keys'):
+        gate_kwargs['held_keys'] = held
     result = run_on_calling_loop(
-        safety.gate_action(
-            decision,
-            escalate_check=effective_escalate,
-            takeover_check=_takeover_check(driver),
-            label=display_label,
-            window_id=int(window_id),
-            x=sx,
-            y=sy,
-            agent=actor.agent,
-            agent_id=actor.agent_id,
-        ),
+        safety.gate_action(decision, **gate_kwargs),
         timeout=timeout,
     )
     if result.allowed:
@@ -970,8 +983,8 @@ def click_element(window_id: int, element: int, action: str = 'click', button: s
                 or bool(modifiers)
             )
         )
-        if needs_point_click and el is not None:
-            rect = getattr(el, 'rect', None)
+        if needs_point_click:
+            rect = getattr(el, 'rect', None) if el is not None else None
             snap = (getattr(driver, '_snapshots', None) or {}).get(int(window_id))
             if snap is not None and rect and len(rect) == 4 and rect[2] > rect[0] and rect[3] > rect[1]:
                 scale = float(getattr(snap, 'scale', 1.0) or 1.0)
@@ -992,6 +1005,10 @@ def click_element(window_id: int, element: int, action: str = 'click', button: s
                     modifiers=modifiers,
                 )
                 return _action_outcome(driver, window_id, result, observe=observe, before_state=before)
+            return ToolOutcome.failure(
+                'computer_use',
+                'Cannot perform non-default click (button/double/clicks/modifiers) without valid element bounds and snapshot; call look_at_window first.',
+            )
         result = _call_driver(
             driver.act_on_element,
             window_id,
@@ -1303,6 +1320,8 @@ def drag_in_window(window_id: int, from_x: int, from_y: int, to_x: int, to_y: in
         if blocked is not None:
             return blocked
         before = _pre_state(driver, window_id) if observe else (None, None)
+        clamped_duration = max(0, min(10_000, int(duration_ms)))
+        clamped_steps = max(1, min(100, int(steps)))
         result = _call_driver(
             driver.drag,
             window_id,
@@ -1311,8 +1330,8 @@ def drag_in_window(window_id: int, from_x: int, from_y: int, to_x: int, to_y: in
             tx,
             ty,
             button=button,
-            duration_ms=duration_ms,
-            steps=steps,
+            duration_ms=clamped_duration,
+            steps=clamped_steps,
             use_screen=use_screen,
             viewer=_viewer(parent),
             observe=observe,
@@ -1400,36 +1419,39 @@ def key_hold_in_window(window_id: int, key: str, action: str, use_screen: bool =
 @tool(category='system')
 def manage_window(window_id: int, action: str, x: int | None = None, y: int | None = None,
                   width: int | None = None, height: int | None = None, url: str | None = None,
+                  accept: bool | None = None, prompt_text: str | None = None,
                   computer: str = AGENT, *, parent: Any | None = None, approved: bool = False):
     """Manage a window or browser tab: focus, minimize, maximize, restore, close, move, resize,
-    or browser navigation (navigate, back, forward, reload).
+    browser navigation (navigate, back, forward, reload), or handle_dialog (linked browser).
     Args:
         window_id (int): Window id from list_windows or open_app.
-        action (str): One of focus, minimize, maximize, restore, close, move, resize, navigate, back, forward, reload.
+        action (str): One of focus, minimize, maximize, restore, close, move, resize, navigate, back, forward, reload, handle_dialog.
         x (int, optional): Target X screen position (for move).
         y (int, optional): Target Y screen position (for move).
         width (int, optional): Target width in pixels (for resize).
         height (int, optional): Target height in pixels (for resize).
         url (str, optional): Target URL (for navigate).
+        accept (bool, optional): Accept or dismiss a browser dialog (for handle_dialog in linked browser).
+        prompt_text (str, optional): Text to enter into a browser prompt dialog (for handle_dialog in linked browser).
         computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
     """
     def go(driver):
         act = str(action or '').strip().lower()
         blocked = _safety_gate(
-            driver, window_id, 'manage_window', label=act, text=url or '', parent=parent,
+            driver, window_id, 'manage_window', label=act, text=url or prompt_text or '', parent=parent,
             approved=approved,
         )
         if blocked is not None:
             return blocked
+        if act == 'handle_dialog':
+            return ToolOutcome.failure(
+                'unsupported',
+                "manage_window with action='handle_dialog' is only supported in a linked browser (computer='browser').",
+            )
         if act in ('navigate', 'back', 'forward', 'reload'):
-            if act == 'navigate':
-                if not str(url or '').strip():
-                    return ToolOutcome.failure('invalid_arguments', "manage_window with action='navigate' requires url.")
-                _call_driver(driver.press_key, window_id, 'ctrl+l', use_screen=True, viewer=_viewer(parent))
-                res = _call_driver(driver.type_text, window_id, str(url).strip() + '\n', use_screen=True, viewer=_viewer(parent))
-                return _done(res)
-            key_map = {'back': 'alt+left', 'forward': 'alt+right', 'reload': 'f5'}
-            res = _call_driver(driver.press_key, window_id, key_map[act], use_screen=True, viewer=_viewer(parent))
+            if act == 'navigate' and not str(url or '').strip():
+                return ToolOutcome.failure('invalid_arguments', "manage_window with action='navigate' requires url.")
+            res = manage_window_navigation(driver, window_id, act, url=url, viewer=_viewer(parent))
             return _done(res)
         res = _call_driver(
             driver.manage_window,
@@ -1482,31 +1504,67 @@ def wait_in_window(window_id: int, ms: int = 1000, selector: str | None = None,
     Args:
         window_id (int): Window id.
         ms (int, optional): Milliseconds to wait or timeout (default 1000, max 30000).
-        selector (str, optional): Optional control name substring to wait for.
+        selector (str, optional): Optional control name substring to wait for (matched against accessibility control names, not a CSS selector).
         text (str, optional): Optional text in window title or controls to wait for.
         computer (str, optional): Same as for list_windows: 'agent' (default), 'person' or 'browser'.
     """
     def go(driver):
         clamped = max(0, min(int(ms), 30_000))
         if selector is None and text is None:
+            deadline = time.monotonic() + clamped / 1000.0
             check_stopped = getattr(driver, '_check_stopped', None)
-            if callable(check_stopped):
-                check_stopped()
             check_held = getattr(driver, '_check_held', None)
-            if callable(check_held):
-                check_held()
-            time.sleep(clamped / 1000.0)
+            while True:
+                if callable(check_stopped):
+                    check_stopped()
+                if callable(check_held):
+                    check_held()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.05, remaining))
             return f'Waited {clamped}ms in window {window_id}.'
+        secrets = _saved_values()
+
+        def mask_plan_elements(elements: list[Any]) -> list[Any]:
+            hidden = _hidden_controls(driver, window_id, elements, secrets)
+            return _mask_elements(elements, hidden, secrets)
+
         plan = execute_action_plan(
             driver,
             window_id,
             [{'action': 'wait_for', 'name': selector, 'text': text, 'timeout_ms': clamped}],
+            mask_elements=mask_plan_elements,
             viewer=_viewer(parent),
         )
         if plan.ok and plan.outcomes:
             return plan.outcomes[0].message
         return ToolOutcome.failure('timeout', plan.stopped_reason or f'Timed out after {clamped}ms.')
     return _run(go, parent, computer)
+
+
+@tool(name='Upload File', category='system')
+def upload_file(window_id: int, files: list[str], element: int | None = None,
+                selector: str | None = None, computer: str | None = None,
+                *, approved: bool = False) -> ToolOutcome:
+    """Attach one or more local files to a file input in a linked browser tab.
+    Always prompts the person for explicit per-call approval before running.
+    Args:
+        window_id (int): Tab/window id from list_windows or open_app.
+        files (list[str]): Non-empty list of local file paths to attach.
+        element (int, optional): File input control number from look_at_window.
+        selector (str, optional): CSS selector for the file input element.
+        computer (str, optional): Must be 'browser' (or a linked-browser turn).
+    """
+    if not isinstance(files, list) or not files or not all(isinstance(f, str) and f.strip() for f in files):
+        return ToolOutcome.failure('invalid_arguments', 'files must be a non-empty list of file path strings.')
+    if not approved:
+        return ToolOutcome.failure('approval_required', 'upload_file requires explicit user approval.')
+    return ToolOutcome.failure(
+        'unsupported',
+        'upload_file attaches local files in the linked browser (computer="browser"). '
+        'It is not supported on desktop or sandboxed windows.',
+    )
 
 
 @tool(category='system')
@@ -1590,7 +1648,7 @@ def run_action_plan(window_id: int, steps: list[dict[str, Any]], pacing: str | N
             if not isinstance(raw, dict):
                 return ToolOutcome.failure('invalid_arguments', f'Step {idx + 1} must be a dict.')
             text_val = raw.get('text') if raw.get('text') is not None else raw.get('value')
-            if saved_sign_ins.has_secrets(text_val):
+            if saved_sign_ins.has_secrets(text_val) or saved_sign_ins.has_secrets(raw.get('url')):
                 return ToolOutcome.failure(
                     'sign_in',
                     'Saved sign-in placeholders ({{secret:...}}) cannot be used in run_action_plan. '
@@ -1618,9 +1676,11 @@ def run_action_plan(window_id: int, steps: list[dict[str, Any]], pacing: str | N
                 or ''
             )
             text_arg = step.text if step.text is not None else (step.keys or step.url or '')
+            pt_x = step.x if step.x is not None else getattr(step, 'from_x', None)
+            pt_y = step.y if step.y is not None else getattr(step, 'from_y', None)
             screen_pt = (
-                _screen_point(driver, window_id, step.x, step.y)
-                if step.x is not None and step.y is not None
+                _screen_point(driver, window_id, pt_x, pt_y)
+                if pt_x is not None and pt_y is not None
                 else None
             )
             blocked = _safety_gate(

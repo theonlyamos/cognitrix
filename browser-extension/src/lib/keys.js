@@ -57,21 +57,25 @@ function splitChord(keys) {
   const raw = String(keys || '');
   if (!raw) return [];
   if (raw === ' ') return ['space'];
+  const hadTrailingSpace = /\+\s+$/.test(raw);
   const trimmed = raw.trim();
   if (!trimmed) return [];
   if (trimmed === '+') return ['+'];
+  const safe = trimmed.replace(/numpad\s*\+/gi, 'numpadadd');
   let list;
-  if (/\+\s*\+$/.test(trimmed)) {
-    const head = trimmed.replace(/\+\s*\+$/, '');
+  if (/\+\s*\+$/.test(safe)) {
+    const head = safe.replace(/\+\s*\+$/, '');
     list = [...head.split('+'), '+'];
   } else {
-    list = trimmed.split('+');
+    list = safe.split('+');
   }
-  return list.map((part) => {
+  const out = list.map((part) => {
     const t = part.trim().toLowerCase();
     if (t.length <= 1) return t;
     return t.replace(/[\s_-]+/g, '');
   }).filter(Boolean);
+  if (hadTrailingSpace) out.push('space');
+  return out;
 }
 
 /** { key, code, keyCode, text, modifiers } for "ctrl+shift+k", or null when it can't be read. */

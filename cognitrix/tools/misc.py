@@ -1499,6 +1499,7 @@ def _legacy_safety_gate(
 ):
     """Route legacy full-screen tools through cognitrix.computer.safety."""
     from cognitrix.computer import safety
+    from cognitrix.computer.safety import MouseTakeoverDetector
     from cognitrix.tools.tool import run_on_calling_loop
     from cognitrix.tools.utils import ToolOutcome
 
@@ -1527,6 +1528,7 @@ def _legacy_safety_gate(
         safety.gate_action(
             decision,
             escalate_check=lambda _d: bool(approved),
+            takeover_check=MouseTakeoverDetector(cursor_pos=_pyautogui().position),
             label=action,
             x=sx,
             y=sy,
@@ -1712,7 +1714,8 @@ def mouse_drag(from_x: int, from_y: int, to_x: int, to_y: int, button: str = 'le
         return blocked
     pg = _pyautogui()
     pg.moveTo(fx, fy)
-    pg.dragTo(tx, ty, duration=max(0.0, int(duration_ms) / 1000.0), button=btn)
+    clamped_ms = max(0, min(10_000, int(duration_ms)))
+    pg.dragTo(tx, ty, duration=clamped_ms / 1000.0, button=btn)
     return f'Dragged {btn} from ({from_x}, {from_y}) to ({to_x}, {to_y})'
 
 

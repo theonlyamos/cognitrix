@@ -804,3 +804,119 @@ async def test_run_action_plan_runs_on_paired_pc_and_falls_back_gracefully(serve
         assert 'individual window tools' in fallback.outcome.error.message
     finally:
         await lent.stop()
+
+
+def test_upload_file_is_in_browser_and_app_allowlists():
+    assert 'Upload File' in paired.BROWSER_TOOLS
+    assert 'Upload File' in paired.APP_TOOLS
+    assert paired.PC_TOOLS['Upload File'] == paired.APPS
+    assert paired.PC_TOOL_KEYS['upload_file'] == paired.APPS
+
+
+async def test_run_remote_forwards_pacing_reports_effect_queues_images_and_redacts_clipboard(monkeypatch):
+    from types import SimpleNamespace
+    from cognitrix import credentials
+    from cognitrix.computer.pacing import turn_action_pacing
+    from cognitrix.computer.paired import hub as hub_mod
+    from cognitrix.computer.paired import turn as turn_mod
+    from cognitrix.tasks import evidence
+    from cognitrix.tools.misc import end_image_collection, start_image_collection
+
+    calls = []
+    reported = []
+
+    async def fake_call_effect(device_id, tool, args, *, power, ctx=None, timeout=0):
+        calls.append((device_id, tool, args, power, ctx))
+        if tool == 'Clipboard Read':
+            return 'token is super-secret-pw', [], 'read'
+        return 'done', ['data:image/png;base64,AAAA'], 'acted'
+
+    async def fake_redaction_map_for(owner):
+        assert owner == 'u-real'
+        return {'super-secret-pw': 'secret'}
+
+    monkeypatch.setattr(hub_mod.hub, 'call_effect', fake_call_effect)
+    monkeypatch.setattr(evidence, 'report', lambda eff: reported.append(eff))
+    monkeypatch.setattr(credentials, 'redaction_map_for', fake_redaction_map_for)
+
+    ctx_tok = set_execution_context(ToolExecutionContext(user_id='u-real', device='d1', session_id='s1'))
+    pace_tok = turn_action_pacing.set('fast')
+    img_tok, imgs = start_image_collection()
+    try:
+        out = await turn_mod.run_remote(SimpleNamespace(name='Click Element'), {'window_id': 1})
+        assert out == 'done'
+        assert imgs == ['data:image/png;base64,AAAA']
+        assert reported == ['acted']
+        assert calls[0][4]['pacing'] == 'fast'
+
+        clip = await turn_mod.run_remote(SimpleNamespace(name='Clipboard Read'), {})
+        assert 'super-secret-pw' not in clip
+        assert '[saved sign-in hidden]' in clip
+        assert reported == ['acted', 'read']
+    finally:
+        end_image_collection(img_tok)
+        turn_action_pacing.reset(pace_tok)
+        reset_execution_context(ctx_tok)
+
+
+async def test_run_remote_run_action_plan_older_pc_not_allowed_fallback(monkeypatch):
+    from types import SimpleNamespace
+    from cognitrix.computer.paired import hub as hub_mod
+    from cognitrix.computer.paired import turn as turn_mod
+
+    async def fake_call_effect(device_id, tool, args, *, power, ctx=None, timeout=0):
+        return 'Error: Run Action Plan is not available on this PC.', [], 'refused'
+
+    monkeypatch.setattr(hub_mod.hub, 'call_effect', fake_call_effect)
+    ctx_tok = set_execution_context(ToolExecutionContext(user_id='u1', device='d1'))
+    try:
+        out = await turn_mod.run_remote(SimpleNamespace(name='Run Action Plan'), {'window_id': 1, 'steps': []})
+    finally:
+        reset_execution_context(ctx_tok)
+    assert out is not None
+    assert "doesn't run on a paired PC" in out
+    assert 'individual window tools' in out
+
+
+async def test_hub_preserves_refused_effect_and_connector_logs_failed_ok(monkeypatch):
+    from cognitrix.computer.paired import connector as pc
+    from cognitrix.computer.paired.hub import Connection, Hub
+    from cognitrix.tools import base as tools_base
+    from cognitrix.tools.utils import ToolCallResult, ToolOutcome
+
+    class FakeSocket:
+        def __init__(self, hub_ref, conn_ref):
+            self.hub_ref = hub_ref
+            self.conn_ref = conn_ref
+
+        async def send_text(self, text):
+            msg = json.loads(text)
+            self.hub_ref.answer(self.conn_ref, {'type': 'result', 'id': msg['id'], 'ok': True,
+                                                'text': 'nope', 'effect': 'refused'})
+
+    h = Hub()
+    conn = Connection(device_id='d1', user_id='u1', name='PC', socket=None,
+                      loop=asyncio.get_running_loop(), powers=['apps'])
+    conn.socket = FakeSocket(h, conn)
+    h.register(conn)
+    text, imgs, eff = await h.call_effect('d1', 'Click Element', {}, power='apps')
+    assert text == 'nope'
+    assert imgs == []
+    assert eff == 'refused'
+
+    logged = []
+    monkeypatch.setattr(pc, '_log', lambda entry: logged.append(entry))
+
+    class FailTool:
+        name = 'Click Element'
+        async def run(self, **kw):
+            return ToolCallResult(content='', tool_name='Click Element',
+                                  outcome=ToolOutcome.failure('unsupported', 'nope'))
+
+    real = tools_base.ToolManager.get_by_name
+    monkeypatch.setattr(tools_base.ToolManager, 'get_by_name',
+                        classmethod(lambda cls, n: FailTool() if n == 'Click Element' else real(n)))
+    reply = await pc.run_call({'folders': [], 'powers': ['apps'], 'paused': False},
+                              {'id': 'c1', 'tool': 'Click Element', 'args': {'window_id': 1}})
+    assert reply['effect'] == 'refused'
+    assert logged and logged[-1]['ok'] is False

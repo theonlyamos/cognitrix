@@ -51,7 +51,7 @@ BROWSER_TOOLS = (
     'List Windows', 'Open App', 'Look At Window', 'Click Element', 'Set Text', 'Click In Window',
     'Type In Window', 'Press Key In Window', 'Scroll Window',
     'Move Mouse In Window', 'Drag In Window', 'Mouse Button In Window', 'Key Hold In Window',
-    'Manage Window', 'Wait In Window',
+    'Manage Window', 'Wait In Window', 'Upload File',
 )
 # The window tools (cognitrix/tools/computer.py): on a PC they always act on
 # the PC's own screen. Includes desktop-only tools in addition to BROWSER_TOOLS.

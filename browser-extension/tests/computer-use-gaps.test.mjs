@@ -344,7 +344,8 @@ function makeFakeChrome({ pillRect = null, dialogOnNav = false } = {}) {
           };
         }
         if (method === 'Page.navigate' && dialogOnNav) {
-          for (const fn of listeners.event) {
+          dialogOpen = true;
+    for (const fn of listeners.event) {
             fn({ tabId: 1 }, 'Page.javascriptDialogOpening', { type: 'confirm', message: 'Leave?', defaultPrompt: '' });
           }
         }
@@ -419,22 +420,32 @@ test('driver.js: mouse primitives, key hold, repeat, scroll (x,y), upload, manag
     assert.equal(moveRes.ok, true);
     assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mouseMoved' && c.params.x === 50 && c.params.y === 60));
 
-    // Drag In Window
+    // Drag In Window (using Python's from_x/from_y/to_x/to_y)
     cdpCalls.length = 0;
     const dragRes = await handleCall({
       tool: 'Drag In Window',
-      args: { window_id: 1, start_x: 10, start_y: 20, end_x: 110, end_y: 120, steps: 4, duration_ms: 0, button: 'left' },
+      args: { window_id: 1, from_x: 10, from_y: 20, to_x: 110, to_y: 120, steps: 4, duration_ms: 0, button: 'left' },
       ctx,
     });
     assert.equal(dragRes.ok, true);
-    const dragEvents = cdpCalls.filter((c) => c.method === 'Input.dispatchMouseEvent').map((c) => c.params.type);
-    assert.deepEqual(dragEvents, ['mouseMoved', 'mousePressed', 'mouseMoved', 'mouseMoved', 'mouseMoved', 'mouseMoved', 'mouseReleased']);
+    const dragEvents = cdpCalls.filter((c) => c.method === 'Input.dispatchMouseEvent');
+    assert.deepEqual(dragEvents.map((c) => c.params.type), ['mouseMoved', 'mousePressed', 'mouseMoved', 'mouseMoved', 'mouseMoved', 'mouseMoved', 'mouseReleased']);
+    assert.equal(dragEvents[1].params.buttons, 1);
+    assert.equal(dragEvents[2].params.buttons, 1);
+    assert.equal(dragEvents[dragEvents.length - 1].params.buttons, 0);
 
-    // Mouse Button In Window
+    // Mouse Button In Window (down sets heldButtons=4, move carries buttons=4, up resets to 0)
     cdpCalls.length = 0;
     const downRes = await handleCall({ tool: 'Mouse Button In Window', args: { window_id: 1, action: 'down', button: 'middle', x: 30, y: 40 }, ctx });
     assert.equal(downRes.ok, true);
-    assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mousePressed' && c.params.button === 'middle'));
+    assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mousePressed' && c.params.button === 'middle' && c.params.buttons === 4));
+    cdpCalls.length = 0;
+    await handleCall({ tool: 'Move Mouse In Window', args: { window_id: 1, x: 35, y: 45 }, ctx });
+    assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mouseMoved' && c.params.buttons === 4));
+    cdpCalls.length = 0;
+    const upBtnRes = await handleCall({ tool: 'Mouse Button In Window', args: { window_id: 1, action: 'up', button: 'middle', x: 30, y: 40 }, ctx });
+    assert.equal(upBtnRes.ok, true);
+    assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mouseReleased' && c.params.buttons === 0));
 
     // Click In Window with middle button, clicks: 3, modifiers: ['ctrl', 'shift']
     cdpCalls.length = 0;
@@ -471,9 +482,14 @@ test('driver.js: mouse primitives, key hold, repeat, scroll (x,y), upload, manag
     assert.equal(scrRes.ok, true);
     assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mouseWheel' && c.params.x === 250 && c.params.y === 350));
 
-    // Upload File
+    // Upload File: refuses with needs_ok without commit_ok, succeeds with commit_ok
     cdpCalls.length = 0;
-    const upRes = await handleCall({ tool: 'Upload File', args: { window_id: 1, element: 1, files: ['/tmp/a.pdf'] }, ctx });
+    const upRefused = await handleCall({ tool: 'Upload File', args: { window_id: 1, element: 1, files: ['/tmp/a.pdf'] }, ctx });
+    assert.equal(upRefused.ok, false);
+    assert.equal(upRefused.error, 'needs_ok');
+    assert.match(upRefused.message, /\/tmp\/a\.pdf/);
+    assert.ok(!cdpCalls.some((c) => c.method === 'DOM.setFileInputFiles'));
+    const upRes = await handleCall({ tool: 'Upload File', args: { window_id: 1, element: 1, files: ['/tmp/a.pdf'] }, ctx: { ...ctx, commit_ok: true } });
     assert.equal(upRes.ok, true);
     assert.ok(cdpCalls.some((c) => c.method === 'DOM.setFileInputFiles' && c.params.backendNodeId === 777 && c.params.files[0] === '/tmp/a.pdf'));
 
@@ -491,8 +507,25 @@ test('driver.js: mouse primitives, key hold, repeat, scroll (x,y), upload, manag
     }
     assert.ok(cdpCalls.some((c) => c.method === 'Page.handleJavaScriptDialog' && c.params.accept === true));
 
+    // Arm nextDialog when no dialog is open, then consume in javascriptDialogOpening
+    const origSend = chrome.debugger.sendCommand;
+    let dialogOpen = false;
+    chrome.debugger.sendCommand = async (target, method, params) => {
+      if (method === 'Page.handleJavaScriptDialog' && !dialogOpen) throw new Error('No dialog is showing');
+      return origSend(target, method, params);
+    };
+    const armRes = await handleCall({ tool: 'Manage Window', args: { window_id: 1, action: 'handle_dialog', accept: false, prompt_text: 'no' }, ctx });
+    assert.equal(armRes.ok, true);
+    assert.match(armRes.text, /Armed next JavaScript dialog/);
+    cdpCalls.length = 0;
+    dialogOpen = true;
+    for (const fn of listeners.event) {
+      fn({ tabId: 1 }, 'Page.javascriptDialogOpening', { type: 'prompt', message: 'Name?', defaultPrompt: '' });
+    }
+    assert.ok(cdpCalls.some((c) => c.method === 'Page.handleJavaScriptDialog' && c.params.accept === false && c.params.promptText === 'no'));
+
     // Wait In Window (selector)
-    const waitRes = await handleCall({ tool: 'Wait In Window', args: { window_id: 1, selector: '#ready', timeout_ms: 500 }, ctx });
+    const waitRes = await handleCall({ tool: 'Wait In Window', args: { window_id: 1, selector: '#ready', ms: 500 }, ctx });
     assert.equal(waitRes.ok, true);
   } finally {
     await releaseAll();
@@ -511,6 +544,157 @@ test('driver.js: __cgx.pill() collision avoidance refuses clicks on Stop pill', 
     const res = await handleCall({ tool: 'Click In Window', args: { window_id: 1, x: 500, y: 760 }, ctx });
     assert.equal(res.ok, false);
     assert.match(res.message, /Stop pill/);
+  } finally {
+    await releaseAll();
+    await forgetTabs();
+  }
+});
+
+test('keys.js: numpad+ and trailing "+ " space chord parsing', () => {
+  assert.deepEqual(parseKeys('numpad+'), { key: '+', code: 'NumpadAdd', keyCode: 107, text: '+', modifiers: 0 });
+  assert.deepEqual(parseKeys('ctrl+numpad+'), { key: '+', code: 'NumpadAdd', keyCode: 107, text: undefined, modifiers: 2 });
+  assert.deepEqual(parseKeys('ctrl+ '), { key: ' ', code: 'Space', keyCode: 32, text: undefined, modifiers: 2 });
+});
+
+test('inpage.js: deepActiveElement (cycle-safe), ancestor iframe occlusion/detach, pinch-zoom pick & pill', () => {
+  const innerInput = {
+    nodeType: 1, tagName: 'INPUT', isConnected: true, disabled: false, value: 'hi',
+    getAttribute: () => null, matches: () => true, closest: () => innerInput,
+    focus: () => {}, select: () => {}, scrollIntoView: () => {},
+    getBoundingClientRect: () => ({ left: 10, top: 10, width: 80, height: 20 }),
+  };
+  const shadowHost = {
+    nodeType: 1, tagName: 'DIV', isConnected: true,
+    shadowRoot: { activeElement: innerInput, querySelectorAll: () => [], elementFromPoint: () => innerInput },
+    getAttribute: () => null, matches: () => false, closest: () => null,
+    getBoundingClientRect: () => ({ left: 10, top: 10, width: 100, height: 30 }),
+  };
+  // Cycle-safe check: self-referential shadowRoot.activeElement does not infinite-loop
+  const cyclicHost = { nodeType: 1, tagName: 'DIV', isConnected: true, getAttribute: () => null, matches: () => false };
+  cyclicHost.shadowRoot = { activeElement: cyclicHost };
+
+  const modal = { nodeType: 1, tagName: 'DIV', isConnected: true, getAttribute: () => null, matches: () => false, closest: () => null };
+  let occluded = false;
+  const frameBtn = {
+    nodeType: 1, tagName: 'BUTTON', isConnected: true, disabled: false, innerText: 'Frame Btn', scrollIntoView: () => {},
+    getAttribute: () => null, matches: () => true, closest: (s) => (s.includes('data-cognitrix-overlay') ? null : frameBtn),
+    getBoundingClientRect: () => ({ left: 20, top: 20, width: 40, height: 20 }),
+  };
+  const iframeDoc = {
+    querySelectorAll: (s) => (s === '*' ? [frameBtn] : []),
+    elementFromPoint: () => frameBtn,
+  };
+  const iframe = {
+    nodeType: 1, tagName: 'IFRAME', isConnected: true, clientLeft: 0, clientTop: 0,
+    contentDocument: iframeDoc,
+    getAttribute: () => null, matches: (s) => s.includes('iframe'),
+    getBoundingClientRect: () => ({ left: 100, top: 100, width: 200, height: 200 }),
+  };
+  const topDoc = {
+    activeElement: shadowHost,
+    title: 'Zoomed Page',
+    body: {},
+    documentElement: { scrollHeight: 800, append: () => {} },
+    querySelectorAll: (s) => (s === '*' ? [shadowHost, iframe] : []),
+    elementFromPoint: (x, y) => {
+      if (Math.round(x) === 140 && Math.round(y) === 130) return occluded ? modal : iframe;
+      if (Math.round(x) === 50 && Math.round(y) === 20) return shadowHost;
+      return null;
+    },
+  };
+  iframe.ownerDocument = topDoc;
+  frameBtn.ownerDocument = iframeDoc;
+  globalThis.document = topDoc;
+  globalThis.location = { href: 'https://example.com/' };
+  globalThis.window = {
+    innerWidth: 1000, innerHeight: 800, scrollX: 0, scrollY: 0, devicePixelRatio: 1,
+    visualViewport: { width: 500, height: 400, scale: 2, offsetLeft: 10, offsetTop: 20 },
+  };
+  delete globalThis.__cgx;
+  try {
+    install();
+    assert.equal(globalThis.__cgx.pick(null, null), innerInput);
+    topDoc.activeElement = cyclicHost;
+    assert.equal(globalThis.__cgx.pick(null, null), cyclicHost);
+
+    // Pinch-zoom pick: visual viewport (80, 0) -> layout (80/2 + 10 = 50, 0/2 + 20 = 20) -> innerInput
+    assert.equal(globalThis.__cgx.pick(80, 0), innerInput);
+
+    const view = globalThis.__cgx.collect();
+    assert.equal(view.vvScale, 2);
+    assert.equal(view.vvOffsetLeft, 10);
+    assert.equal(view.controls.length, 1);
+    assert.equal(globalThis.__cgx.target(1).covered, false);
+
+    occluded = true;
+    assert.equal(globalThis.__cgx.target(1).covered, true);
+
+    iframe.isConnected = false;
+    assert.equal(globalThis.__cgx.target(1), null);
+  } finally {
+    delete globalThis.__cgx;
+    delete globalThis.document;
+    delete globalThis.location;
+    delete globalThis.window;
+  }
+});
+
+test('page.js: accessible iframe with null body is not reported as cross-origin', () => {
+  const sameEmptyFrame = { nodeType: 1, tagName: 'IFRAME', contentDocument: { body: null }, childNodes: [], getAttribute: () => 'Empty' };
+  const body = { nodeType: 1, tagName: 'BODY', innerText: 'Top', childNodes: [sameEmptyFrame], getAttribute: () => null };
+  globalThis.document = { body, title: 'T', documentElement: {}, querySelectorAll: () => [] };
+  globalThis.location = { href: 'https://example.com/' };
+  globalThis.performance = { timeOrigin: 1 };
+  globalThis.window = { getSelection: () => '', getComputedStyle: () => ({ display: 'block', visibility: 'visible' }) };
+  try {
+    const out = readPage(10000);
+    assert.ok(!out.text.includes('Cross-origin iframe'));
+  } finally {
+    delete globalThis.document;
+    delete globalThis.location;
+    delete globalThis.performance;
+    delete globalThis.window;
+  }
+});
+
+test('driver.js: heldModifiers, printable keyHold, parseClicks double, armed nextDialog, wait ms=0', async () => {
+  const { chrome, cdpCalls, listeners } = makeFakeChrome();
+  globalThis.chrome = chrome;
+  const { handleCall, releaseAll, shareTab, forgetTabs } = await import('../src/driver.js');
+  const ctx = { session_id: 'chat-3', turn: 't3', agent: 'Ada', coords_normalized: false };
+  try {
+    await shareTab(1, true, 'chat-3');
+    await handleCall({ tool: 'Look At Window', args: { window_id: 1 }, ctx });
+
+    // Key hold shift down includes Shift bit (8) on its own event and on subsequent scroll/key
+    cdpCalls.length = 0;
+    await handleCall({ tool: 'Key Hold In Window', args: { window_id: 1, key: 'shift', action: 'down' }, ctx });
+    assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchKeyEvent' && c.params.key === 'Shift' && c.params.modifiers === 8));
+    cdpCalls.length = 0;
+    await handleCall({ tool: 'Scroll Window', args: { window_id: 1, direction: 'down', amount: 1 }, ctx });
+    assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mouseWheel' && c.params.modifiers === 8));
+
+    // Printable key hold dispatches keyDown + text
+    cdpCalls.length = 0;
+    await handleCall({ tool: 'Key Hold In Window', args: { window_id: 1, key: 'a', action: 'down' }, ctx });
+    assert.ok(cdpCalls.some((c) => c.method === 'Input.dispatchKeyEvent' && c.params.type === 'keyDown' && c.params.text === 'a' && c.params.modifiers === 8));
+    await handleCall({ tool: 'Key Hold In Window', args: { window_id: 1, key: 'shift', action: 'up' }, ctx });
+
+    // parseClicks: clicks: 1 + double: true -> 2 clicks
+    cdpCalls.length = 0;
+    await handleCall({ tool: 'Click In Window', args: { window_id: 1, x: 20, y: 20, clicks: 1, double: true }, ctx });
+    assert.equal(cdpCalls.filter((c) => c.method === 'Input.dispatchMouseEvent' && c.params.type === 'mousePressed').length, 2);
+
+
+    // Wait In Window ms=0
+    const waitZero = await handleCall({ tool: 'Wait In Window', args: { window_id: 1, ms: 0 }, ctx });
+    assert.equal(waitZero.ok, true);
+    assert.equal(waitZero.text, 'Waited 0ms.');
+
+    // Drag In Window missing coords error names from_x, from_y, to_x, to_y
+    const badDrag = await handleCall({ tool: 'Drag In Window', args: { window_id: 1, from_x: 1 }, ctx });
+    assert.equal(badDrag.ok, false);
+    assert.match(badDrag.message, /from_x, from_y, to_x, and to_y/);
   } finally {
     await releaseAll();
     await forgetTabs();

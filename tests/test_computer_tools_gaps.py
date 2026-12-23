@@ -444,3 +444,242 @@ async def test_legacy_misc_tools_new_primitives_and_safety(monkeypatch):
     res_esc = await mtools.hot_key.run(hotkeys=['shift', 'delete'], computer='person')
     assert res_esc.outcome is not None and res_esc.outcome.status == 'error'
     assert res_esc.outcome.error.code == 'safety_escalated'
+
+
+# ---------------------------------------------------------------------------
+# PR #369 Audit Fix Regression Tests (Slice 2)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_destructive_ops_and_apps_coverage(monkeypatch):
+    from cognitrix.computer import apps
+    from cognitrix.safety import destructive_ops as dops
+
+    for name in (
+        'mouse_middle_click', 'mouse_move', 'mouse_drag', 'move_mouse_in_window',
+        'drag_in_window', 'mouse_button_in_window', 'key_hold_in_window',
+        'manage_window', 'clipboard_read', 'clipboard_write', 'upload_file',
+    ):
+        assert name in dops._DESKTOP_CONTROL
+    for name in (
+        'move_mouse_in_window', 'drag_in_window', 'mouse_button_in_window', 'key_hold_in_window',
+        'manage_window', 'clipboard_read', 'clipboard_write', 'wait_in_window', 'list_monitors',
+        'upload_file',
+    ):
+        assert name in dops._SANDBOX_WINDOW_TOOLS
+    for name in (
+        'move_mouse_in_window', 'drag_in_window', 'mouse_button_in_window', 'key_hold_in_window',
+        'manage_window', 'wait_in_window', 'upload_file',
+    ):
+        assert name in dops._BROWSER_WINDOW_TOOLS
+    for name in (
+        'move_mouse_in_window', 'drag_in_window', 'mouse_button_in_window',
+        'key_hold_in_window', 'manage_window',
+    ):
+        assert name in apps.ACTION_TOOLS
+
+    assert apps.uses_screen_param({'window_id': 1, 'action': 'navigate', 'url': 'https://example.com'}) is True
+    assert apps.uses_screen_param({'window_id': 1, 'action': 'reload'}) is True
+    assert apps.uses_screen_param({'window_id': 1, 'action': 'focus'}) is False
+    assert apps.uses_screen_param({'steps': [{'action': 'manage_window', 'window_action': 'back'}]}) is True
+
+    monkeypatch.setattr(dops, '_sandboxed_computer', lambda: False)
+    monkeypatch.setattr(dops, '_in_browser_turn', lambda *_a, **_kw: False)
+    monkeypatch.setattr(dops, '_in_own_app', lambda *_a, **_kw: False)
+    risk = dops.DestructiveOpDetector().analyze('manage_window', {'window_id': 1, 'action': 'navigate', 'url': 'https://a.test'})
+    assert 'screen_takeover' in risk.categories
+
+
+async def test_p0_upload_file_always_asks_and_validates(monkeypatch):
+    import cognitrix.tools as tools_pkg
+    from cognitrix.agents.base import _DESKTOP_TOOL_NAMES
+    from cognitrix.safety import destructive_ops as dops
+    from cognitrix.safety.approval_gate import ALWAYS_ASK_CATEGORIES
+    from cognitrix.swarms.tool_sets import BUNDLES
+    from cognitrix.tools import computer as ctools
+
+    assert hasattr(tools_pkg, 'upload_file')
+    assert 'upload_file' in tools_pkg.__all__
+    assert 'upload_file' in _DESKTOP_TOOL_NAMES
+    assert 'upload file' in BUNDLES['computer']
+
+    bad = await ctools.upload_file.run(window_id=1, files=[], approved=True)
+    assert bad.outcome.error.code == 'invalid_arguments'
+
+    unapproved = await ctools.upload_file.run(window_id=1, files=['/tmp/a.txt'])
+    assert unapproved.outcome.error.code == 'approval_required'
+
+    desktop_fail = await ctools.upload_file.run(window_id=1, files=['/tmp/a.txt'], approved=True)
+    assert desktop_fail.outcome.error.code == 'unsupported'
+
+    # Even in sandbox or browser turn, upload_file MUST always ask with browser_commit
+    monkeypatch.setattr(dops, '_sandboxed_computer', lambda: True)
+    monkeypatch.setattr(dops, '_in_browser_turn', lambda *_a, **_kw: True)
+    monkeypatch.setattr('cognitrix.browser.act.checked_in_browser', lambda *_a, **_kw: None)
+    risk = dops.DestructiveOpDetector().analyze(
+        'upload_file', {'window_id': 7, 'files': ['/tmp/secret.pdf', '/tmp/b.png']}
+    )
+    assert risk.risk_level == dops.RiskLevel.HIGH
+    assert 'browser_commit' in risk.categories
+    assert set(risk.categories) & ALWAYS_ASK_CATEGORIES
+    assert '/tmp/secret.pdf' in risk.details
+    assert 'window 7' in risk.details
+
+
+def test_p1_legacy_safety_gate_passes_takeover_check(monkeypatch):
+    from cognitrix.computer import safety
+    from cognitrix.tools import misc as mtools
+
+    fake_pg = MagicMock()
+    fake_pg.position.return_value = (100, 200)
+    monkeypatch.setattr(mtools, '_pyautogui', lambda: fake_pg)
+    monkeypatch.setattr(
+        safety,
+        'evaluate_action',
+        lambda *a, **kw: safety.SafetyDecision(verdict='countdown', reason='send', category='send', countdown_s=1.0),
+    )
+
+    captured = {}
+
+    async def fake_gate(decision, **kwargs):
+        captured.update(kwargs)
+        return safety.GateResult(allowed=True, verdict='countdown', decision=decision, reason='ok')
+
+    monkeypatch.setattr(safety, 'gate_action', fake_gate)
+    import importlib; monkeypatch.setattr(importlib.import_module('cognitrix.tools.tool'), 'run_on_calling_loop', lambda coro, timeout=30.0: asyncio.run(coro))
+
+    res = mtools._legacy_safety_gate('mouse_click', point=(10, 20), approved=False)
+    assert res is None
+    assert isinstance(captured.get('takeover_check'), safety.MouseTakeoverDetector)
+
+
+async def test_p1_wait_in_window_masks_elements_and_interruptible_sleep(monkeypatch):
+    from cognitrix.tools import computer as ctools
+
+    d, b = _make_driver()
+    b.elements_list[0].name = 'Secret super-secret-value'
+    monkeypatch.setattr(ctools, '_driver', lambda actor, computer='agent': d)
+    monkeypatch.setattr(ctools, '_saved_values', lambda: ['super-secret-value'])
+
+    # Secret should be masked before wait_for matches, so waiting for the secret fails
+    res = await ctools.wait_in_window.run(window_id=1, ms=20, selector='super-secret-value')
+    assert res.outcome.status == 'error'
+
+    # Plain delay polls _check_stopped during chunked sleep
+    checks = {'n': 0}
+
+    def fake_stopped():
+        checks['n'] += 1
+        if checks['n'] >= 2:
+            raise RuntimeError('stopped-mid-wait')
+
+    d._check_stopped = fake_stopped
+    with pytest.raises(RuntimeError, match='stopped-mid-wait'):
+        await ctools.wait_in_window.run(window_id=1, ms=120)
+
+
+def test_p1_evidence_and_timing_coverage():
+    from cognitrix.computer import timing
+    from cognitrix.tasks import evidence
+
+    for act in ('drag in window', 'mouse button in window', 'key hold in window', 'manage window', 'clipboard write', 'upload file'):
+        assert act in evidence.SCREEN_ACTIONS
+    for rd in ('move mouse in window', 'clipboard read', 'list monitors', 'wait in window'):
+        assert rd in evidence.SCREEN_READS
+
+    for title in (
+        'Move Mouse In Window', 'Drag In Window', 'Mouse Button In Window', 'Key Hold In Window',
+        'Manage Window', 'Clipboard Read', 'Clipboard Write', 'Wait In Window', 'List Monitors', 'Upload File',
+    ):
+        assert title in timing.COMPUTER_TOOLS
+    assert 'Run Action Plan' not in timing._LOCAL_ONLY_TOOLS
+
+
+def test_p1_vision_loop_denorm_drag_and_skip_manage_window():
+    from cognitrix.computer.vision_loop import _denormalize_action_coords
+
+    snap = Snapshot(id='s1', window_id=1, elements=[], origin=(0, 0), size=(800, 600), scale=1.0)
+    drag_act = VisionAction(action='drag', from_x=500, from_y=250, to_x=750, to_y=500)
+    out_drag = _denormalize_action_coords(drag_act, snap, (800, 600), normalized=True)
+    assert (out_drag.from_x, out_drag.from_y, out_drag.to_x, out_drag.to_y) == (400.0, 150.0, 600.0, 300.0)
+
+    batch_act = VisionAction(
+        action='batch',
+        steps=[
+            {'action': 'drag', 'from_x': 500, 'from_y': 500, 'to_x': 250, 'to_y': 250},
+            {'action': 'manage_window', 'window_action': 'move', 'x': 120, 'y': 80},
+        ],
+    )
+    out_batch = _denormalize_action_coords(batch_act, snap, (800, 600), normalized=True)
+    assert out_batch.steps[0]['from_x'] == 400.0 and out_batch.steps[0]['to_y'] == 150.0
+    assert out_batch.steps[1]['x'] == 120 and out_batch.steps[1]['y'] == 80
+
+
+async def test_p1_non_default_click_on_element_and_fail_closed(monkeypatch):
+    from cognitrix.tools import computer as ctools
+
+    d, b = _make_driver()
+    monkeypatch.setattr(ctools, '_driver', lambda actor, computer='agent': d)
+
+    # Without snapshot, non-default click_element must fail explicitly (not fall back to act_on_element)
+    fail_res = await ctools.click_element.run(window_id=1, element=0, button='right')
+    assert fail_res.outcome.status == 'error'
+    assert not any(c[0] == 'perform' for c in b.calls)
+
+    # With snapshot, batch click with non-default button routes to click_point at element center
+    d.look(1)
+    plan = execute_action_plan(d, 1, [{'action': 'click', 'element': 0, 'button': 'right', 'modifiers': ['ctrl']}])
+    assert plan.ok
+    assert any(c[0] == 'post_click' and c[4] == 'right' and c[7] == ('ctrl',) for c in b.calls)
+
+
+async def test_p1_manage_window_navigation_and_handle_dialog(monkeypatch):
+    from cognitrix.computer import FAILED
+    from cognitrix.computer.batch import manage_window_navigation
+    from cognitrix.tools import computer as ctools
+
+    d, b = _make_driver()
+    monkeypatch.setattr(ctools, '_driver', lambda actor, computer='agent': d)
+
+    # handle_dialog on desktop returns unsupported
+    dlg_res = await ctools.manage_window.run(window_id=1, action='handle_dialog', accept=True, prompt_text='ok')
+    assert dlg_res.outcome.error.code == 'unsupported'
+
+    # run_action_plan rejects {{secret:...}} in step url
+    sec_res = await ctools.run_action_plan.run(
+        window_id=1,
+        steps=[{'action': 'manage_window', 'window_action': 'navigate', 'url': 'https://x.test?pw={{secret:foo}}'}],
+    )
+    assert sec_res.outcome.error.code == 'sign_in'
+
+    # manage_window_navigation checks press_key failure before calling type_text
+    calls_before = len(b.calls)
+    monkeypatch.setattr(d, 'press_key', lambda *a, **kw: ActionResult(FAILED, 'key failed'))
+    nav_res = manage_window_navigation(d, 1, 'navigate', url='https://example.com')
+    assert nav_res.status == FAILED
+    assert not any(c[0] in ('post_text', 'send_text') for c in b.calls[calls_before:])
+
+
+def test_p2_batch_release_holds_on_failure_and_wait_for_ms():
+    d, b = _make_driver()
+    d.look(1)
+    released = {'called': False}
+    d._release_screen_holds = lambda restore=True: released.__setitem__('called', restore)
+
+    plan = execute_action_plan(
+        d,
+        1,
+        [
+            {'action': 'mouse_down', 'x': 100, 'y': 100, 'button': 'left'},
+            {'action': 'key_down', 'keys': 'shift'},
+            {'action': 'click', 'name': 'NonExistentButton'},
+        ],
+    )
+    assert not plan.ok
+    assert released['called'] is True
+    assert any(c[0] == 'post_mouse_button' and c[2] == 'up' for c in b.calls)
+    assert any(c[0] == 'post_key_state' and c[3] == 'up' for c in b.calls)
+
+    # _run_wait_for uses step.ms when timeout_ms is None
+    plan2 = execute_action_plan(d, 1, [{'action': 'wait_for', 'name': 'Save', 'ms': 50}])
+    assert plan2.ok

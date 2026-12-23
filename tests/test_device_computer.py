@@ -693,3 +693,17 @@ async def test_offline_call_error_maps_to_device_unavailable_and_send_text_forwa
     assert await hub.tell(vps, {'type': 'turn_end', 'session_id': 's1'}) is True
     await _until(lambda: len(told) == 1)
     assert told[0] == (peer, {'message': {'type': 'turn_end', 'session_id': 's1'}})
+
+
+async def test_socket_send_text_ignores_non_dict_and_computer_tell_truncates_type(caplog):
+    import logging
+
+    sock = computer._Socket(svc=None, peer='p1')
+    await sock.send_text('["not", "a", "dict"]')
+    await sock.send_text('"plain-string"')
+
+    long_type = 'x' * 200
+    with caplog.at_level(logging.DEBUG, logger='cognitrix.devices'):
+        ok = await computer._computer_tell('p1', {'message': {'type': long_type}}, None)
+    assert ok is True
+    assert any(('x' * 80) in r.getMessage() and ('x' * 81) not in r.getMessage() for r in caplog.records)

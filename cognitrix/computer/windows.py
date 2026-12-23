@@ -738,9 +738,7 @@ class WindowsBackend:
             user32.PostMessageW(target, WM_CHAR, int.from_bytes(units[i:i + 2], 'little'), 1)
 
     def post_key(self, window_id: int, key: str, mods: tuple[str, ...] = ()) -> None:
-        vk = _VK.get(key)
-        if vk is None and len(key) == 1:
-            vk = user32.VkKeyScanW(key) & 0xFF
+        vk = self._resolve_vk(key)
         if not vk:
             raise ValueError(f'Unknown key {key!r}')
         hwnd = int(window_id)
@@ -761,7 +759,7 @@ class WindowsBackend:
                 time.sleep(0.1)
             return
         user32.PostMessageW(target, WM_KEYDOWN, vk, down)
-        if key in ('enter', 'return', 'tab', 'backspace', 'escape', 'esc'):
+        if key.lower() in ('enter', 'return', 'tab', 'backspace', 'escape', 'esc'):
             user32.PostMessageW(target, WM_CHAR, {0x0D: 13, 0x09: 9, 0x08: 8, 0x1B: 27}[vk], down)
         user32.PostMessageW(target, WM_KEYUP, vk, up)
 
@@ -771,7 +769,8 @@ class WindowsBackend:
         if vk is None and norm in _MOD_VK:
             vk = _MOD_VK[norm][0]
         if vk is None and len(key) == 1:
-            vk = user32.VkKeyScanW(key) & 0xFF
+            res = user32.VkKeyScanW(key)
+            vk = None if res == -1 else (res & 0xFF)
         return vk
 
     def post_key_state(self, window_id: int, key: str, action: str) -> None:
@@ -840,6 +839,8 @@ class WindowsBackend:
     def send_click(self, x: int, y: int, button: str, double: bool, still_ok, *,
                    clicks: int = 1, modifiers: Sequence[str] = ()) -> bool:
         _dpi_aware()
+        if not still_ok():
+            return False
         down, up = _MOUSE_FLAGS.get(button, _MOUSE_FLAGS['left'])
         total_clicks = max(2 if double else 1, int(clicks))
         mod_vks = [_MOD_VK[m][0] for m in modifiers]
@@ -867,6 +868,8 @@ class WindowsBackend:
         return True
 
     def send_mouse_button(self, action: str, x: int, y: int, button: str, still_ok) -> bool:
+        if action not in ('down', 'up'):
+            raise ValueError(f'Unknown mouse action {action!r}')
         _dpi_aware()
         if not still_ok():
             return False
@@ -936,9 +939,7 @@ class WindowsBackend:
         return True
 
     def send_key(self, key: str, mods: tuple[str, ...], still_ok) -> bool:
-        vk = _VK.get(key)
-        if vk is None and len(key) == 1:
-            vk = user32.VkKeyScanW(key) & 0xFF
+        vk = self._resolve_vk(key)
         if not vk:
             raise ValueError(f'Unknown key {key!r}')
         mod_vks = [_MOD_VK[m][0] for m in mods]
@@ -995,15 +996,18 @@ class WindowsBackend:
             user32.ShowWindow(hwnd, SW_RESTORE)
             return 'Restored window.'
         if action == 'close':
-            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            if not user32.PostMessageW(hwnd, WM_CLOSE, 0, 0):
+                raise RuntimeError('Could not send close message to window.')
             return 'Sent close to window.'
         if action == 'move':
-            user32.SetWindowPos(hwnd, 0, int(x or 0), int(y or 0), 0, 0,
-                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+            if not user32.SetWindowPos(hwnd, 0, int(x or 0), int(y or 0), 0, 0,
+                                       SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE):
+                raise RuntimeError(f'Could not move window to ({x}, {y}).')
             return f'Moved window to ({x}, {y}).'
         if action == 'resize':
-            user32.SetWindowPos(hwnd, 0, 0, 0, int(width or 0), int(height or 0),
-                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+            if not user32.SetWindowPos(hwnd, 0, 0, 0, int(width or 0), int(height or 0),
+                                       SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE):
+                raise RuntimeError(f'Could not resize window to {width}x{height}.')
             return f'Resized window to {width}x{height}.'
         raise ValueError(f'Unknown window action {action!r}')
 

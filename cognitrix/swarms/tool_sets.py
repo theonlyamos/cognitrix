@@ -34,7 +34,7 @@ BUNDLES: dict[str, frozenset[str]] = {
                            'click element', 'set text', 'list windows', 'list monitors', 'look at window',
                            'click in window', 'move mouse in window', 'drag in window', 'mouse button in window',
                            'type in window', 'press key in window', 'key hold in window', 'scroll window',
-                           'manage window', 'clipboard read', 'clipboard write', 'wait in window', 'open app',
+                           'manage window', 'clipboard read', 'clipboard write', 'wait in window', 'upload file', 'open app',
                            'run page script', 'run action plan', 'do in window', 'show on screen',
                            'ask for sign in', 'ask to take over'}),
     'knowledge': frozenset({'search knowledge'}),

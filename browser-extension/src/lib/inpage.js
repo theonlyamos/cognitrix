@@ -64,6 +64,18 @@ export function install() {
     };
   };
 
+  const deepActiveElement = (doc) => {
+    let el = doc?.activeElement || null;
+    const visited = new Set();
+    while (el && el.shadowRoot && !visited.has(el)) {
+      visited.add(el);
+      const inner = el.shadowRoot.activeElement || null;
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    return el;
+  };
+
   const viewportSize = () => {
     const vv = window.visualViewport;
     if (!vv) return { vw: window.innerWidth, vh: window.innerHeight };
@@ -71,6 +83,16 @@ export function install() {
     return {
       vw: Math.round(vv.width * scale) || window.innerWidth,
       vh: Math.round(vv.height * scale) || window.innerHeight,
+    };
+  };
+
+  const toLayout = (vx, vy) => {
+    const vv = window.visualViewport;
+    if (!vv) return { x: vx, y: vy };
+    const scale = vv.scale || 1;
+    return {
+      x: vx / scale + (vv.offsetLeft || 0),
+      y: vy / scale + (vv.offsetTop || 0),
     };
   };
 
@@ -97,8 +119,9 @@ export function install() {
   const nameOf = (el) => {
     const labelled = el.getAttribute('aria-labelledby');
     if (labelled) {
+      const root = el.getRootNode?.() || el.ownerDocument || document;
       const doc = el.ownerDocument || document;
-      const text = labelled.split(/\s+/).map((id) => doc.getElementById(id)?.innerText || '').join(' ');
+      const text = labelled.split(/\s+/).map((id) => (root.getElementById?.(id) || doc.getElementById?.(id))?.innerText || '').join(' ');
       if (text.trim()) return clip(text, 80);
     }
     const tag = el.tagName.toLowerCase();
@@ -167,17 +190,30 @@ export function install() {
     };
   };
 
-  const state = { els: [], offsets: [], beat: Date.now(), masked: [], maskTimer: null };
+  const state = { els: [], frames: [], offsets: [], beat: Date.now(), masked: [], maskTimer: null, pillEl: null };
 
   // True when a click at the control's middle would land on it (or its label): not on something
   // over it, and not on another control inside it (a button in a focusable panel is its own control).
-  const reachable = (el, at) => {
+  const reachable = (el, at, framesChain = null) => {
     const doc = el.ownerDocument || document;
     const hit = deepElementFromPoint(doc, at.x, at.y);
     if (!hit) return false;
-    if (hit === el || hit.closest?.(SELECTOR) === el || el.shadowRoot?.contains?.(hit)) return true;
     const label = hit.closest?.('label');
-    return Boolean(label && label.control === el);
+    const okLocal = hit === el || hit.closest?.(SELECTOR) === el || el.shadowRoot?.contains?.(hit) || Boolean(label && label.control === el);
+    if (!okLocal) return false;
+    if (framesChain && framesChain.length) {
+      let px = at.x;
+      let py = at.y;
+      for (let i = framesChain.length - 1; i >= 0; i -= 1) {
+        const frame = framesChain[i];
+        const fRect = frame.getBoundingClientRect();
+        px += fRect.left + (frame.clientLeft || 0);
+        py += fRect.top + (frame.clientTop || 0);
+        const parentDoc = frame.ownerDocument || document;
+        if (deepElementFromPoint(parentDoc, px, py) !== frame) return false;
+      }
+    }
+    return true;
   };
 
   const centre = (el) => {
@@ -240,11 +276,17 @@ export function install() {
       state.frames = entries.map((e) => e.frames);
       state.offsets = entries.map((e) => e.offset);
       const { vw, vh } = viewportSize();
+      const vv = window.visualViewport;
       return {
         url: location.href, title: document.title || '', width: vw, height: vh, ratio: window.devicePixelRatio || 1,
         scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY), pageHeight: Math.round(document.documentElement.scrollHeight),
+        vvOffsetLeft: vv ? (vv.offsetLeft || 0) : 0,
+        vvOffsetTop: vv ? (vv.offsetTop || 0) : 0,
+        vvWidth: vv ? (vv.width || vw) : vw,
+        vvHeight: vv ? (vv.height || vh) : vh,
+        vvScale: vv ? (vv.scale || 1) : 1,
         crossOriginFrames,
-        controls: entries.map(({ el, offset }, index) => {
+        controls: entries.map(({ el, offset, frames }, index) => {
           const localAt = centre(el);
           const vpAt = toViewport(localAt.x + offset.x, localAt.y + offset.y);
           const item = {
@@ -252,7 +294,7 @@ export function install() {
             // A place to click is only given when a click there would reach this control
             // (one cut off by a scrolling panel has its middle over something else).
             x: Math.round(vpAt.x), y: Math.round(vpAt.y),
-            inView: vpAt.x >= 0 && vpAt.y >= 0 && vpAt.x <= vw && vpAt.y <= vh && reachable(el, localAt),
+            inView: vpAt.x >= 0 && vpAt.y >= 0 && vpAt.x <= vw && vpAt.y <= vh && reachable(el, localAt, frames),
             off: Boolean(el.disabled || el.getAttribute?.('aria-disabled') === 'true'),
           };
           if (el.tagName === 'SELECT') {
@@ -268,7 +310,7 @@ export function install() {
     target(n) {
       const el = state.els[n - 1];
       const framesChain = state.frames ? state.frames[n - 1] : null;
-      if (!el || !el.isConnected) return null;
+      if (!el || !el.isConnected || framesChain?.some((f) => !f.isConnected)) return null;
       const { vw, vh } = viewportSize();
       const liveOffset = () => (framesChain ? frameOffset(framesChain) : (state.offsets[n - 1] || { x: 0, y: 0 }));
       let off = liveOffset();
@@ -280,14 +322,14 @@ export function install() {
         localAt = centre(el);
         vpAt = toViewport(localAt.x + off.x, localAt.y + off.y);
       }
-      if (!reachable(el, localAt)) {
+      if (!reachable(el, localAt, framesChain)) {
         // Cut off by a scrolling panel, or under something: bring it into its panel's view and try once more.
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         off = liveOffset();
         localAt = centre(el);
         vpAt = toViewport(localAt.x + off.x, localAt.y + off.y);
       }
-      return { ...vpAt, what: describe(el), isSelect: el.tagName === 'SELECT', covered: !reachable(el, localAt) };
+      return { ...vpAt, what: describe(el), isSelect: el.tagName === 'SELECT', covered: !reachable(el, localAt, framesChain) };
     },
     /** Return the DOM element for control n (used by Upload File). */
     element(n) {
@@ -296,7 +338,37 @@ export function install() {
     },
     /** Return true if a CSS selector matches in the document or any open Shadow DOM. */
     hasSelector(selector) {
-      return queryAllDeep(document, selector).length > 0;
+      const search = (doc, depth = 0) => {
+        if (!doc || depth > 4) return false;
+        try {
+          if (queryAllDeep(doc, selector).length > 0) return true;
+        } catch {
+          // not a valid CSS selector: fall through to accessible name fallback
+        }
+        for (const frame of queryAllDeep(doc, 'iframe, frame')) {
+          try {
+            if (frame.contentDocument && search(frame.contentDocument, depth + 1)) return true;
+          } catch {
+            // cross-origin frame
+          }
+        }
+        return false;
+      };
+      if (search(document, 0)) return true;
+      const want = String(selector || '').trim().toLowerCase();
+      if (!want) return false;
+      const entries = [];
+      collectFromDoc(document, [], entries, [], 0);
+      return entries.some(({ el }) => nameOf(el).toLowerCase().includes(want));
+    },
+    /** Return true if text appears in document.title or control names/values across top + same-origin iframes. */
+    hasText(needle) {
+      const want = String(needle || '');
+      if (!want) return false;
+      if ((document.title || '').includes(want)) return true;
+      const entries = [];
+      collectFromDoc(document, [], entries, [], 0);
+      return entries.some(({ el }) => nameOf(el).includes(want) || String(valueOf(el) || '').includes(want));
     },
     /** Return the first element matching a CSS selector across Shadow DOM. */
     querySelector(selector) {
@@ -304,14 +376,20 @@ export function install() {
     },
     /** The element under a point, or the focused one when no point is given: its control when it is part of one. */
     pick(x, y) {
-      let el = x === null || x === undefined ? document.activeElement : deepElementFromPoint(document, x, y);
+      let el;
+      if (x === null || x === undefined) {
+        el = deepActiveElement(document);
+      } else {
+        const pt = toLayout(x, y);
+        el = deepElementFromPoint(document, pt.x, pt.y);
+      }
       if (el && el !== document.body) el = el.closest?.(SELECTOR) || el;
       return el && el !== document.body && el !== document.documentElement ? el : null;
     },
     describe,
     /** Focus a control (or keep the focused one) and select what it holds, ready to be typed over. */
     focus(n) {
-      const el = n ? state.els[n - 1] : document.activeElement;
+      const el = n ? state.els[n - 1] : deepActiveElement(document);
       if (!el || !el.isConnected || el === document.body) return null;
       if (el.tagName === 'SELECT') return { what: describe(el), isSelect: true };
       el.focus();
@@ -328,7 +406,7 @@ export function install() {
     },
     /** Pick the option of a <select> whose text matches. */
     choose(n, text) {
-      const el = n ? state.els[n - 1] : document.activeElement;
+      const el = n ? state.els[n - 1] : deepActiveElement(document);
       if (!el || el.tagName !== 'SELECT') return false;
       const want = String(text).trim().toLowerCase();
       const option = Array.from(el.options).find((o) => (o.innerText || o.text || '').trim().toLowerCase() === want || o.value.toLowerCase() === want)
@@ -368,6 +446,7 @@ export function install() {
     /** Show, or take away, the sign that an agent is working in this tab. */
     overlay(agent) {
       document.querySelectorAll(`[${MARK}]`).forEach((old) => old.remove());
+      state.pillEl = null;
       if (!agent) return;
       const host = document.createElement('div');
       host.setAttribute(MARK, '');
@@ -389,6 +468,7 @@ export function install() {
         if (event.isTrusted && typeof globalThis.cognitrixStop === 'function') globalThis.cognitrixStop('stop');
       });
       pill.append(label, stop);
+      state.pillEl = pill;
       root.append(glow, pill);
       document.documentElement.append(host);
       // If the driver goes away without saying (the debugging bar was closed), don't leave the sign up.
@@ -396,6 +476,7 @@ export function install() {
       const watch = setInterval(() => {
         if (!host.isConnected) clearInterval(watch);
         else if (Date.now() - state.beat > 6000) {
+          state.pillEl = null;
           host.remove();
           clearInterval(watch);
         }
@@ -404,7 +485,17 @@ export function install() {
     /** Where the Stop pill is, so the driver never clicks it for an agent. */
     pill() {
       const host = document.querySelector(`[${MARK}]`);
-      if (!host) return null;
+      if (!host) {
+        state.pillEl = null;
+        return null;
+      }
+      const rect = state.pillEl?.getBoundingClientRect?.();
+      if (rect && rect.width > 0 && rect.height > 0) {
+        const tl = toViewport(rect.left, rect.top);
+        const br = toViewport(rect.right, rect.bottom);
+        const margin = 6;
+        return { left: tl.x - margin, right: br.x + margin, top: tl.y - margin, bottom: br.y + margin };
+      }
       const { vw, vh } = viewportSize();
       return { left: vw / 2 - 220, right: vw / 2 + 220, top: vh - 70, bottom: vh };
     },

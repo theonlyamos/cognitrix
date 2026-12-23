@@ -154,7 +154,7 @@ function listen() {
     if (method === 'Fetch.requestPaused') guard(source.tabId, tab, params);
     else if (method === 'Runtime.bindingCalled' && params.name === 'cognitrixStop') stopChat(tab.session, tab.turn);
     else if (method === 'Page.javascriptDialogOpening') {
-      tab.lastDialog = {
+      const dialog = {
         type: String(params.type || 'alert'),
         message: String(params.message || ''),
         defaultPrompt: String(params.defaultPrompt || ''),
@@ -163,15 +163,23 @@ function listen() {
         handled: false,
         reported: false,
       };
+      tab.lastDialog = dialog;
       tab.dialogPending = true;
-      const accept = params.type === 'alert';
-      send(source.tabId, 'Page.handleJavaScriptDialog', { accept })
+      const armed = tab.nextDialog;
+      tab.nextDialog = null;
+      const accept = armed ? armed.accept : params.type === 'alert';
+      const payload = armed && armed.promptText !== undefined
+        ? { accept, promptText: armed.promptText }
+        : { accept };
+      send(source.tabId, 'Page.handleJavaScriptDialog', payload)
         .then(() => {
-          if (tab.lastDialog) tab.lastDialog.handled = true;
-          tab.dialogPending = false;
+          if (tab.lastDialog === dialog) {
+            dialog.handled = true;
+            tab.dialogPending = false;
+          }
         })
         .catch(() => {
-          tab.dialogPending = false;
+          if (tab.lastDialog === dialog) tab.dialogPending = false;
         });
     } else if (method === 'Page.frameNavigated' && !params.frame.parentId) {
       tab.ctxId = 0; // the page changed: its controls have to be looked at again
@@ -185,6 +193,8 @@ function listen() {
     if (!tab) return;
     clearTimeout(tab.idle);
     clearInterval(tab.beat);
+    tab.heldButtons = 0;
+    tab.heldModifiers = 0;
     attached.delete(source.tabId);
     tabDropped(source.tabId);
     badge();
@@ -192,6 +202,13 @@ function listen() {
     if (reason === 'canceled_by_user') stopChat(tab.session, tab.turn);
   });
   chrome.tabs.onRemoved.addListener((tabId) => {
+    const tab = attached.get(tabId);
+    if (tab) {
+      clearTimeout(tab.idle);
+      clearInterval(tab.beat);
+      tab.heldButtons = 0;
+      tab.heldModifiers = 0;
+    }
     attached.delete(tabId);
     tabDropped(tabId);
     forget(tabId);
@@ -236,7 +253,8 @@ async function attach(tabId, ctx) {
       throw new Refused('failed', `The browser would not let an agent into that tab (${String(error?.message || error).slice(0, 120)}).`);
     }
     tab = { ctxId: 0, frameId: '', session: '', turn: '', agent: '', sites: [], blocked: '', shot: null, idle: null, beat: null,
-      lastDialog: null, dialogPending: false, lastPoint: null,
+      lastDialog: null, nextDialog: null, dialogPending: false, lastPoint: null,
+      heldButtons: 0, heldModifiers: 0,
       kids: new Map(), worlds: new Map(), scripts: new Map(), users: new Set() };
     // Keeps the sign in the page up; it takes itself away when these stop coming.
     tab.beat = setInterval(() => {
@@ -276,6 +294,8 @@ export async function release(tabId) {
   if (!tab) return;
   clearTimeout(tab.idle);
   clearInterval(tab.beat);
+  tab.heldButtons = 0;
+  tab.heldModifiers = 0;
   // A page script still at work ends here, before the debugger lets go (Stop, Pause, unlink).
   await endScripts(tabId, tab);
   try {
@@ -659,9 +679,13 @@ async function uncover(undo) {
 }
 
 async function screenshot(tabId, tab, view, site, ctx) {
-  const scale = Math.min(1, SHOT_WIDTH / view.width);
+  const clipW = view.vvWidth || view.width;
+  const clipH = view.vvHeight || view.height;
+  const clipX = (view.scrollX || 0) + (view.vvOffsetLeft || 0);
+  const clipY = (view.scrollY || 0) + (view.vvOffsetTop || 0);
+  const scale = Math.min(1, SHOT_WIDTH / view.width) * (view.vvScale || 1);
   // The part of the page on screen: clicks are given in the same terms.
-  const clip = { x: view.scrollX || 0, y: view.scrollY || 0, width: view.width, height: view.height, scale };
+  const clip = { x: clipX, y: clipY, width: clipW, height: clipH, scale };
   let out = null;
   let undo = [];
   try {
@@ -674,7 +698,7 @@ async function screenshot(tabId, tab, view, site, ctx) {
     await uncover(undo);
   }
   if (!out?.data) return null;
-  let width = Math.round(view.width * scale * view.ratio);
+  let width = Math.round(clipW * scale * view.ratio);
   try {
     const bitmap = await createImageBitmap(await (await fetch(`data:image/jpeg;base64,${out.data}`)).blob());
     width = bitmap.width;
@@ -753,6 +777,8 @@ function pagePoint(tab, x, y, ctx) {
 }
 
 const MODIFIER_BITS = { alt: 1, option: 1, ctrl: 2, control: 2, meta: 4, cmd: 4, command: 4, win: 4, super: 4, shift: 8 };
+const BUTTON_BITS = { left: 1, right: 2, middle: 4 };
+const SELF_MODIFIER_BITS = { Alt: 1, Control: 2, Meta: 4, Shift: 8 };
 
 function parseModifiers(mods) {
   if (typeof mods === 'number' && Number.isFinite(mods)) return mods & 15;
@@ -787,10 +813,11 @@ function parseButton(btn) {
 }
 
 function parseClicks(args) {
+  let n = 1;
   if (args.clicks !== undefined && args.clicks !== null) {
-    return Math.max(1, Math.min(3, Number(args.clicks) || 1));
+    n = Math.max(1, Math.min(3, Number(args.clicks) || 1));
   }
-  return args.double ? 2 : 1;
+  return args.double ? Math.max(n, 2) : n;
 }
 
 async function avoidPill(tabId, x, y) {
@@ -801,13 +828,16 @@ async function avoidPill(tabId, x, y) {
 }
 
 async function click(tabId, x, y, { button = 'left', count = 1, modifiers = 0 } = {}) {
-  const base = { x, y, button, clickCount: count, modifiers };
-  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, modifiers });
-  for (let i = 1; i <= count; i += 1) {
-    await send(tabId, 'Input.dispatchMouseEvent', { ...base, type: 'mousePressed', clickCount: i });
-    await send(tabId, 'Input.dispatchMouseEvent', { ...base, type: 'mouseReleased', clickCount: i });
-  }
   const tab = attached.get(tabId);
+  const mods = modifiers | (tab?.heldModifiers || 0);
+  const btnBit = BUTTON_BITS[button] || 1;
+  const held = tab?.heldButtons || 0;
+  const base = { x, y, button, clickCount: count, modifiers: mods };
+  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, modifiers: mods, ...(held ? { buttons: held } : {}) });
+  for (let i = 1; i <= count; i += 1) {
+    await send(tabId, 'Input.dispatchMouseEvent', { ...base, type: 'mousePressed', buttons: held | btnBit, clickCount: i });
+    await send(tabId, 'Input.dispatchMouseEvent', { ...base, type: 'mouseReleased', buttons: held & ~btnBit, clickCount: i });
+  }
   if (tab) tab.lastPoint = { x, y };
 }
 
@@ -856,8 +886,10 @@ async function clickInWindow(args, ctx) {
 async function moveMouseInWindow(args, ctx) {
   const { tabId, tab } = await open(args.window_id, ctx);
   const point = pagePoint(tab, args.x, args.y, ctx);
-  const modifiers = parseModifiers(args.modifiers);
-  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y, modifiers });
+  const modifiers = parseModifiers(args.modifiers) | tab.heldModifiers;
+  const ev = { type: 'mouseMoved', x: point.x, y: point.y, modifiers };
+  if (tab.heldButtons) ev.buttons = tab.heldButtons;
+  await send(tabId, 'Input.dispatchMouseEvent', ev);
   tab.lastPoint = point;
   return `Moved mouse to (${args.x},${args.y}).`;
 }
@@ -869,7 +901,7 @@ async function dragInWindow(args, ctx) {
   const ex = args.end_x ?? args.to_x ?? args.x2;
   const ey = args.end_y ?? args.to_y ?? args.y2;
   if (sx === undefined || sy === undefined || ex === undefined || ey === undefined) {
-    throw new Refused('failed', 'Give start_x, start_y, end_x, and end_y for drag_in_window.');
+    throw new Refused('failed', 'Give from_x, from_y, to_x, and to_y for drag_in_window.');
   }
   const start = pagePoint(tab, sx, sy, ctx);
   const end = pagePoint(tab, ex, ey, ctx);
@@ -878,21 +910,23 @@ async function dragInWindow(args, ctx) {
   await avoidPill(tabId, start.x, start.y);
   await avoidPill(tabId, end.x, end.y);
   const button = parseButton(args.button);
-  const modifiers = parseModifiers(args.modifiers);
+  const btnBit = BUTTON_BITS[button] || 1;
+  const pressedButtons = tab.heldButtons | btnBit;
+  const modifiers = parseModifiers(args.modifiers) | tab.heldModifiers;
   const steps = Math.max(1, Math.min(100, Number(args.steps) || 12));
   const durationMs = Math.max(0, Math.min(5000, args.duration_ms !== undefined && args.duration_ms !== null ? Number(args.duration_ms) : 300));
   const stepDelay = steps > 0 && durationMs > 0 ? durationMs / steps : 0;
 
-  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: start.x, y: start.y, modifiers });
-  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: start.x, y: start.y, button, clickCount: 1, modifiers });
+  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: start.x, y: start.y, modifiers, ...(tab.heldButtons ? { buttons: tab.heldButtons } : {}) });
+  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: start.x, y: start.y, button, buttons: pressedButtons, clickCount: 1, modifiers });
   for (let i = 1; i <= steps; i += 1) {
     const t = i / steps;
     const x = start.x + (end.x - start.x) * t;
     const y = start.y + (end.y - start.y) * t;
-    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button, modifiers });
+    await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button, buttons: pressedButtons, modifiers });
     if (stepDelay > 0) await pause(stepDelay);
   }
-  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: end.x, y: end.y, button, clickCount: 1, modifiers });
+  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: end.x, y: end.y, button, buttons: tab.heldButtons & ~btnBit, clickCount: 1, modifiers });
   tab.lastPoint = end;
   const left = await settle(tabId);
   return `Dragged from (${sx},${sy}) to (${ex},${ey}). Look again to see what changed.${left}`;
@@ -909,17 +943,22 @@ async function mouseButtonInWindow(args, ctx) {
     ? pagePoint(tab, args.x, args.y, ctx)
     : (tab.lastPoint || { x: (tab.view?.width || 800) / 2, y: (tab.view?.height || 600) / 2 });
   const button = parseButton(args.button);
-  const modifiers = parseModifiers(args.modifiers);
+  const btnBit = BUTTON_BITS[button] || 1;
+  const modifiers = parseModifiers(args.modifiers) | tab.heldModifiers;
   if (action === 'down') {
     const what = await locate(tabId, tab, point, site, ctx);
     needsOk(clickNeedsOk(what, site), ctx);
     await avoidPill(tabId, point.x, point.y);
+    tab.heldButtons |= btnBit;
+  } else {
+    tab.heldButtons &= ~btnBit;
   }
   await send(tabId, 'Input.dispatchMouseEvent', {
     type: action === 'down' ? 'mousePressed' : 'mouseReleased',
     x: point.x,
     y: point.y,
     button,
+    buttons: tab.heldButtons,
     clickCount: 1,
     modifiers,
   });
@@ -934,7 +973,9 @@ async function typeText(tabId, text) {
 }
 
 async function key(tabId, parsed) {
-  const base = { key: parsed.key, code: parsed.code, windowsVirtualKeyCode: parsed.keyCode, nativeVirtualKeyCode: parsed.keyCode, modifiers: parsed.modifiers };
+  const tab = attached.get(tabId);
+  const modifiers = parsed.modifiers | (tab?.heldModifiers || 0);
+  const base = { key: parsed.key, code: parsed.code, windowsVirtualKeyCode: parsed.keyCode, nativeVirtualKeyCode: parsed.keyCode, modifiers };
   await send(tabId, 'Input.dispatchKeyEvent', { ...base, type: parsed.text ? 'keyDown' : 'rawKeyDown', text: parsed.text });
   await send(tabId, 'Input.dispatchKeyEvent', { ...base, type: 'keyUp' });
 }
@@ -1021,13 +1062,21 @@ async function keyHoldInWindow(args, ctx) {
     const focused = await locate(tabId, tab, null, site, ctx);
     needsOk(keyNeedsOk(focused, site, parsed.key === 'Enter' && !(parsed.modifiers & 8)), ctx);
   }
+  const selfBit = SELF_MODIFIER_BITS[parsed.key] || 0;
+  if (action === 'down') {
+    tab.heldModifiers |= parsed.modifiers | selfBit;
+  } else {
+    tab.heldModifiers &= ~selfBit;
+  }
+  const modifiers = parsed.modifiers | tab.heldModifiers;
   await send(tabId, 'Input.dispatchKeyEvent', {
-    type: action === 'down' ? 'rawKeyDown' : 'keyUp',
+    type: action === 'down' ? (parsed.text ? 'keyDown' : 'rawKeyDown') : 'keyUp',
     key: parsed.key,
     code: parsed.code,
     windowsVirtualKeyCode: parsed.keyCode,
     nativeVirtualKeyCode: parsed.keyCode,
-    modifiers: parsed.modifiers,
+    modifiers,
+    ...(action === 'down' && parsed.text ? { text: parsed.text } : {}),
   });
   const left = await settle(tabId, 150);
   return `Key ${rawKey} ${action}.${left}`;
@@ -1046,13 +1095,13 @@ async function scrollWindow(args, ctx) {
   const amount = Math.max(1, Math.min(50, Number(args.amount) || 3)) * 150;
   const direction = String(args.direction || 'down').toLowerCase();
   const delta = { up: [0, -amount], down: [0, amount], left: [-amount, 0], right: [amount, 0] }[direction] || [0, amount];
-  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x: at.x, y: at.y, deltaX: delta[0], deltaY: delta[1] });
+  await send(tabId, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x: at.x, y: at.y, deltaX: delta[0], deltaY: delta[1], modifiers: tab.heldModifiers });
   const left = await settle(tabId, 250);
   return `Scrolled ${direction}. Look again to see the page.${left}`;
 }
 
 async function uploadFile(args, ctx) {
-  const { tabId } = await open(args.window_id, ctx);
+  const { tabId, site } = await open(args.window_id, ctx);
   const rawFiles = args.files ?? args.paths ?? (args.path ? [args.path] : []);
   const files = (Array.isArray(rawFiles) ? rawFiles : [rawFiles]).map((f) => String(f || '').trim()).filter(Boolean);
   if (!files.length) throw new Refused('failed', 'Give at least one file path to upload.');
@@ -1083,6 +1132,8 @@ async function uploadFile(args, ctx) {
   if (!what || what.tag !== 'input' || what.type !== 'file') {
     throw new Refused('failed', `That control (${what?.role || 'element'}) is not a file input (<input type="file">).`);
   }
+  const why = `upload ${files.join(', ')} to ${site || 'this page'}`;
+  if (!ctx.commit_ok) throw new Refused('needs_ok', why);
   await send(tabId, 'DOM.enable').catch(() => {});
   const desc = await send(tabId, 'DOM.describeNode', { objectId });
   const backendNodeId = desc.node?.backendNodeId;
@@ -1093,7 +1144,19 @@ async function uploadFile(args, ctx) {
 }
 
 async function handleDialog(args, ctx) {
-  const { tabId, tab } = await open(args.window_id, ctx);
+  const tabId = Number(args.window_id);
+  if (!Number.isInteger(tabId) || !(await usable(tabId, String(ctx.session_id || '')))) throw new Refused('tab_gone');
+  const info = (await targets()).get(tabId);
+  if (!info) {
+    await forget(tabId);
+    throw new Refused('tab_gone');
+  }
+  const config = await load();
+  const never = neverAllowed(info.url, config.server);
+  if (never) throw new Refused('never_allowed', never);
+  const site = siteOf(info.url);
+  if (!siteOk(site, config, ctx.sites || [])) throw new Refused(`site_not_allowed:${site}`);
+  const tab = attached.get(tabId) || await attach(tabId, ctx);
   const accept = args.accept !== undefined ? Boolean(args.accept) : true;
   const promptText = args.prompt_text !== undefined && args.prompt_text !== null ? String(args.prompt_text) : undefined;
   try {
@@ -1106,11 +1169,9 @@ async function handleDialog(args, ctx) {
     const left = await settle(tabId, 150);
     return `${accept ? 'Accepted' : 'Dismissed'} JavaScript dialog.${left}`;
   } catch {
-    if (tab.lastDialog) {
-      tab.lastDialog.reported = true;
-      return { text: `Latest ${tab.lastDialog.type} dialog (${JSON.stringify(tab.lastDialog.message)}) was already auto-dismissed.`, images: [], effect: 'none' };
-    }
-    return { text: 'No JavaScript dialog is open.', images: [], effect: 'none' };
+    tab.nextDialog = { accept, promptText };
+    const detail = promptText !== undefined ? `, prompt ${JSON.stringify(promptText)}` : '';
+    return { text: `Armed next JavaScript dialog (${accept ? 'accept' : 'dismiss'}${detail}).`, images: [], effect: 'none' };
   }
 }
 
@@ -1118,17 +1179,19 @@ async function manageWindow(args, ctx) {
   const action = String(args.action || '').trim().toLowerCase();
   if (!action) throw new Refused('failed', 'Give an action for manage_window: focus, close, navigate, back, forward, reload, or handle_dialog.');
   if (action === 'handle_dialog') return handleDialog(args, ctx);
+  if (action === 'close') {
+    const tabId = Number(args.window_id);
+    if (!Number.isInteger(tabId) || !(await usable(tabId, String(ctx.session_id || '')))) throw new Refused('tab_gone');
+    await release(tabId);
+    await forget(tabId);
+    await chrome.tabs.remove(tabId).catch(() => {});
+    return `Closed tab ${tabId}.`;
+  }
   const { tabId, tab } = await open(args.window_id, ctx);
   if (action === 'focus' || action === 'activate') {
     const info = await chrome.tabs.update(tabId, { active: true });
     if (info?.windowId !== undefined) await chrome.windows?.update?.(info.windowId, { focused: true }).catch(() => {});
     return `Focused tab ${tabId}.`;
-  }
-  if (action === 'close') {
-    await release(tabId);
-    await forget(tabId);
-    await chrome.tabs.remove(tabId).catch(() => {});
-    return `Closed tab ${tabId}.`;
   }
   if (action === 'navigate' || action === 'goto') {
     let url = String(args.url || '').trim();
@@ -1142,14 +1205,18 @@ async function manageWindow(args, ctx) {
     acted();
     const went = await send(tabId, 'Page.navigate', { url });
     await pause(300);
+    let there = true;
     for (let i = 0; i < 40; i += 1) {
       const now = await chrome.tabs.get(tabId).catch(() => null);
+      there = Boolean(now);
       if (!now || now.status === 'complete') break;
       await pause(250);
     }
+    if (!there || !attached.has(tabId)) throw new Refused('tab_gone');
     if (tab.blocked) throw new Refused(`site_not_allowed:${tab.blocked}`);
     if (went?.errorText) throw new Refused('failed', `That address did not open (${String(went.errorText).replace(/^net::/, '').slice(0, 60)}).`);
-    return `Navigated tab ${tabId} to ${url}. Look at it with look_at_window.`;
+    const left = await settle(tabId, 150);
+    return `Navigated tab ${tabId} to ${url}. Look at it with look_at_window.${left}`;
   }
   if (action === 'back' || action === 'forward') {
     const hist = await send(tabId, 'Page.getNavigationHistory');
@@ -1179,32 +1246,55 @@ async function manageWindow(args, ctx) {
   throw new Refused('failed', `Unknown manage_window action "${action}". Use focus, close, navigate, back, forward, reload, or handle_dialog.`);
 }
 
+async function checkWaitGuards(tabId, ctx) {
+  if (wasStopped(ctx)) throw new Refused('stopped');
+  if ((await load()).paused) throw new Refused('paused');
+  if (!attached.has(tabId)) throw new Refused('tab_gone');
+}
+
 async function waitInWindow(args, ctx) {
   const { tabId } = await open(args.window_id, ctx);
-  if (args.selector) {
-    const selector = String(args.selector);
-    const maxMs = Math.max(100, Math.min(30_000, Number(args.timeout_ms ?? args.ms) || 10_000));
+  const hasSelector = args.selector !== undefined && args.selector !== null && String(args.selector) !== '';
+  const hasText = args.text !== undefined && args.text !== null && String(args.text) !== '';
+  if (hasSelector || hasText) {
+    const selector = hasSelector ? String(args.selector) : '';
+    const needle = hasText ? String(args.text) : '';
+    const rawTimeout = args.timeout_ms !== undefined && args.timeout_ms !== null
+      ? Number(args.timeout_ms)
+      : (args.ms !== undefined && args.ms !== null ? Number(args.ms) : 10_000);
+    const maxMs = Math.max(0, Math.min(30_000, Number.isFinite(rawTimeout) ? rawTimeout : 10_000));
     const deadline = Date.now() + maxMs;
     while (true) {
-      const found = await evaluate(tabId, `__cgx.hasSelector(${JSON.stringify(selector)})`).catch(() => false);
-      if (found) return `Selector ${JSON.stringify(selector)} appeared.`;
-      if (Date.now() >= deadline) throw new Refused('failed', `Timed out after ${maxMs}ms waiting for selector ${JSON.stringify(selector)}.`);
-      await pause(Math.min(200, Math.max(20, deadline - Date.now())));
+      await checkWaitGuards(tabId, ctx);
+      const selectorOk = !hasSelector || await evaluate(tabId, `__cgx.hasSelector(${JSON.stringify(selector)})`);
+      let textOk = !hasText;
+      if (hasText && selectorOk) {
+        textOk = Boolean(await evaluate(tabId, `__cgx.hasText(${JSON.stringify(needle)})`));
+        if (!textOk) {
+          const page = await evaluate(tabId, `(${readPage.toString()})(${LOOK_TEXT})`);
+          textOk = Boolean((page?.title && page.title.includes(needle)) || (page?.text && page.text.includes(needle)));
+        }
+      }
+      if (selectorOk && textOk) {
+        if (hasSelector && hasText) return `Selector ${JSON.stringify(selector)} and text ${JSON.stringify(needle)} appeared.`;
+        if (hasSelector) return `Selector ${JSON.stringify(selector)} appeared.`;
+        return `Text ${JSON.stringify(needle)} appeared.`;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        const what = [hasSelector ? `selector ${JSON.stringify(selector)}` : '', hasText ? `text ${JSON.stringify(needle)}` : ''].filter(Boolean).join(' and ');
+        throw new Refused('failed', `Timed out after ${maxMs}ms waiting for ${what}.`);
+      }
+      await pause(Math.min(250, Math.max(20, remaining)));
     }
   }
-  if (args.text) {
-    const needle = String(args.text);
-    const maxMs = Math.max(100, Math.min(30_000, Number(args.timeout_ms ?? args.ms) || 10_000));
-    const deadline = Date.now() + maxMs;
-    while (true) {
-      const page = await evaluate(tabId, `(${readPage.toString()})(${LOOK_TEXT})`).catch(() => null);
-      if (page?.text && page.text.includes(needle)) return `Text ${JSON.stringify(needle)} appeared.`;
-      if (Date.now() >= deadline) throw new Refused('failed', `Timed out after ${maxMs}ms waiting for text ${JSON.stringify(needle)}.`);
-      await pause(Math.min(200, Math.max(20, deadline - Date.now())));
-    }
+  const rawMs = args.ms !== undefined && args.ms !== null ? Number(args.ms) : 1000;
+  const ms = Math.max(0, Math.min(30_000, Number.isFinite(rawMs) ? rawMs : 1000));
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    await checkWaitGuards(tabId, ctx);
+    await pause(Math.min(250, Math.max(1, deadline - Date.now())));
   }
-  const ms = Math.max(0, Math.min(30_000, Number(args.ms ?? 1000) || 0));
-  await pause(ms);
   return `Waited ${ms}ms.`;
 }
 

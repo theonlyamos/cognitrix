@@ -41,7 +41,6 @@ EXTRA_BROWSER_TOOLS = (
     'Upload File',
     'Manage Window',
     'Wait In Window',
-    'Handle Dialog',
 )
 ALL_BROWSER_TOOLS = tuple(dict.fromkeys((*BROWSER_TOOLS, *EXTRA_BROWSER_TOOLS)))
 
@@ -363,7 +362,7 @@ def turn_sites(session_id: Any) -> list[str]:
 def _call_key(tool_name: Any, params: dict[str, Any] | None) -> str:
     name = str(tool_name or '').strip().lower().replace(' ', '_')
     args = {k: v for k, v in (params or {}).items()
-            if k not in ('computer', 'use_screen', 'parent', 'interface') and v is not None}
+            if k not in ('computer', 'use_screen', 'parent', 'interface', 'approved', 'access_grant', 'approval_sid') and v is not None}
     try:
         return name + '|' + json.dumps(args, sort_keys=True, default=str)
     except (TypeError, ValueError):
@@ -514,7 +513,7 @@ async def run_in_browser(tool_name: str, params: dict[str, Any]) -> str | None:
     from cognitrix.computer.paired.turn import _coords_normalized, _jsonable
 
     args = _jsonable(params)
-    for key in ('computer', 'use_screen'):
+    for key in ('computer', 'use_screen', 'approved', 'access_grant', 'approval_sid'):
         args.pop(key, None)
     if any(isinstance(v, str) and '{{secret:' in v for v in args.values()):
         return ("Error: Saved sign-ins aren't typed into the person's own browser. They are usually signed in "
@@ -528,7 +527,9 @@ async def run_in_browser(tool_name: str, params: dict[str, Any]) -> str | None:
     # step it was asked about, in the browser it was asked for. A call that was
     # merely sent back earlier (and, say, batched twice) has no such record.
     step, where = _approved.pop(key, ('', ''))
-    approved = bool(step) and where == str(device_id)
+    approved = (bool(step) and where == str(device_id)) or (
+        tool_name == 'Upload File' and params.get('approved') is True
+    )
     # A page script runs only with the person's yes for this very call, in this browser.
     script_yes = _scripts_ok.pop(key, ('', 0.0))
     script_ok = tool_name == SCRIPT_TOOL and script_yes[0] == str(device_id) \
@@ -785,9 +786,6 @@ def _wanted(offer: dict[str, Any], tool_name: Any, params: dict[str, Any] | None
         if is_web_address(target):
             return True if offer.get('prefer') else None
         return False  # an app, file or folder: not a tab
-    if key == 'manage window' and str(params.get('action') or '').strip().lower() == 'navigate':
-        if is_web_address(params.get('url')):
-            return True if offer.get('prefer') else None
     return None
 
 

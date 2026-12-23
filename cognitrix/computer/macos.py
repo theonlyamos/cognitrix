@@ -51,16 +51,35 @@ _FILLER_ROLES = frozenset({
 
 _KEYCODES = {
     'a': 0, 's': 1, 'd': 2, 'f': 3, 'h': 4, 'g': 5, 'z': 6, 'x': 7, 'c': 8, 'v': 9, 'b': 11, 'q': 12, 'w': 13,
-    'e': 14, 'r': 15, 'y': 16, 't': 17, '1': 18, '2': 19, '3': 20, '4': 21, '6': 22, '5': 23, '=': 24, '9': 25,
+    'e': 14, 'r': 15, 'y': 16, 't': 17, '1': 18, '2': 19, '3': 20, '4': 21, '6': 22, '5': 23, '=': 24, '+': 24, '9': 25,
     '7': 26, '-': 27, '8': 28, '0': 29, ']': 30, 'o': 31, 'u': 32, '[': 33, 'i': 34, 'p': 35, 'l': 37, 'j': 38,
     "'": 39, 'k': 40, ';': 41, '\\': 42, ',': 43, '/': 44, 'n': 45, 'm': 46, '.': 47, '`': 50,
-    'enter': 36, 'tab': 48, 'space': 49, 'backspace': 51, 'escape': 53, 'delete': 117, 'home': 115, 'end': 119,
+    'enter': 36, 'tab': 48, 'space': 49, 'backspace': 51, 'escape': 53, 'delete': 117, 'insert': 114, 'home': 115, 'end': 119,
     'pageup': 116, 'pagedown': 121, 'left': 123, 'right': 124, 'down': 125, 'up': 126,
     'f1': 122, 'f2': 120, 'f3': 99, 'f4': 118, 'f5': 96, 'f6': 97, 'f7': 98, 'f8': 100, 'f9': 101, 'f10': 109,
     'f11': 103, 'f12': 111,
     'cmd': 55, 'command': 55, 'meta': 55, 'super': 55, 'win': 55,
     'shift': 56, 'capslock': 57, 'alt': 58, 'option': 58, 'ctrl': 59, 'control': 59,
 }
+_MODIFIER_KEYS = frozenset({
+    'shift', 'ctrl', 'control', 'alt', 'option', 'cmd', 'command', 'meta', 'super', 'win',
+})
+
+
+def _utf16_chunks(text: str, max_units: int = 16):
+    buf: list[str] = []
+    units = 0
+    for ch in text:
+        ch_units = 2 if ord(ch) > 0xFFFF else 1
+        if buf and units + ch_units > max_units:
+            yield ''.join(buf), units
+            buf = [ch]
+            units = ch_units
+        else:
+            buf.append(ch)
+            units += ch_units
+    if buf:
+        yield ''.join(buf), units
 
 
 def _menu_shortcut(char: Any, modifiers: Any) -> str:
@@ -106,6 +125,8 @@ class MacBackend:
                 'terminal running it) in System Settings > Privacy & Security > Accessibility, then try again.')
         self._guard = threading.RLock()
         self._windows: dict[int, tuple[Any, int]] = {}  # window id -> (AX window, pid)
+        self._held_button: str | None = None
+        self._held_mod_flags: int = 0
         self._get_window = None
         try:  # the usual way to tie an accessibility window to its window number
             lib = ctypes.cdll.LoadLibrary(
@@ -537,6 +558,10 @@ class MacBackend:
             pid = self._pid(window_id)
             event = Q.CGEventCreateMouseEvent(None, kind, (float(x), float(y)), which)
             Q.CGEventPostToPid(pid, event)
+            if action == 'down':
+                self._held_button = button
+            elif getattr(self, '_held_button', None) == button:
+                self._held_button = None
 
     def post_drag(self, window_id: int, from_x: int, from_y: int, to_x: int, to_y: int,
                   button: str = 'left', duration_ms: int = 300, steps: int = 12) -> None:
@@ -548,15 +573,20 @@ class MacBackend:
             pid = self._pid(window_id)
             ev_down = Q.CGEventCreateMouseEvent(None, down, (float(from_x), float(from_y)), which)
             Q.CGEventPostToPid(pid, ev_down)
+        last_x, last_y = float(from_x), float(from_y)
+        try:
             for i in range(1, steps + 1):
-                ix = from_x + (to_x - from_x) * i / steps
-                iy = from_y + (to_y - from_y) * i / steps
-                ev_move = Q.CGEventCreateMouseEvent(None, drag_ev, (float(ix), float(iy)), which)
-                Q.CGEventPostToPid(pid, ev_move)
+                last_x = from_x + (to_x - from_x) * i / steps
+                last_y = from_y + (to_y - from_y) * i / steps
+                with self._guard:
+                    ev_move = Q.CGEventCreateMouseEvent(None, drag_ev, (float(last_x), float(last_y)), which)
+                    Q.CGEventPostToPid(pid, ev_move)
                 if delay > 0:
                     time.sleep(delay)
-            ev_up = Q.CGEventCreateMouseEvent(None, up, (float(to_x), float(to_y)), which)
-            Q.CGEventPostToPid(pid, ev_up)
+        finally:
+            with self._guard:
+                ev_up = Q.CGEventCreateMouseEvent(None, up, (float(last_x), float(last_y)), which)
+                Q.CGEventPostToPid(pid, ev_up)
 
     def post_scroll(self, window_id: int, x: int, y: int, amount: int, horizontal: bool = False) -> None:
         Q = self.Q  # noqa: N806
@@ -569,10 +599,13 @@ class MacBackend:
 
     def post_key(self, window_id: int, key: str, mods: tuple[str, ...] = ()) -> None:
         Q = self.Q  # noqa: N806
-        code = _KEYCODES.get(key.lower())
+        norm = key.lower()
+        code = _KEYCODES.get(norm)
         if code is None:
             raise ValueError(f"unknown key '{key}'")
         flags = self._mod_flags(mods)
+        if norm == '+':
+            flags |= Q.kCGEventFlagMaskShift
         with self._guard:
             pid = self._pid(window_id)
             for pressed in (True, False):
@@ -581,25 +614,34 @@ class MacBackend:
                 Q.CGEventPostToPid(pid, event)
                 time.sleep(0.01)
 
-    def post_key_state(self, window_id: int, key: str, action: str) -> None:
+    def _key_state_event(self, norm: str, code: int, action: str) -> Any:
         Q = self.Q  # noqa: N806
-        code = _KEYCODES.get(key.lower())
+        event = Q.CGEventCreateKeyboardEvent(None, code, action == 'down')
+        if norm in _MODIFIER_KEYS:
+            bit = self._mod_flags((norm,))
+            cur = getattr(self, '_held_mod_flags', 0)
+            self._held_mod_flags = (cur | bit) if action == 'down' else (cur & ~bit)
+            Q.CGEventSetType(event, Q.kCGEventFlagsChanged)
+            Q.CGEventSetFlags(event, self._held_mod_flags)
+        return event
+
+    def post_key_state(self, window_id: int, key: str, action: str) -> None:
+        norm = key.lower()
+        code = _KEYCODES.get(norm)
         if code is None:
             raise ValueError(f"unknown key '{key}'")
         if action not in ('down', 'up'):
             raise ValueError(f"unknown key action '{action}'")
         with self._guard:
             pid = self._pid(window_id)
-            event = Q.CGEventCreateKeyboardEvent(None, code, action == 'down')
-            Q.CGEventPostToPid(pid, event)
+            event = self._key_state_event(norm, code, action)
+            self.Q.CGEventPostToPid(pid, event)
 
     def post_text(self, window_id: int, text: str) -> None:
         Q = self.Q  # noqa: N806
         with self._guard:
             pid = self._pid(window_id)
-            for start in range(0, len(text), 16):
-                chunk = text[start:start + 16]
-                utf16_len = len(chunk.encode('utf-16-le')) // 2
+            for chunk, utf16_len in _utf16_chunks(text, 16):
                 for pressed in (True, False):
                     event = Q.CGEventCreateKeyboardEvent(None, 0, pressed)
                     Q.CGEventSetFlags(event, 0)
@@ -638,6 +680,8 @@ class MacBackend:
 
     def send_click(self, x: int, y: int, button: str, double: bool, still_ok: Callable[[], bool], *,
                    clicks: int = 1, modifiers: Sequence[str] = ()) -> bool:
+        if not still_ok():
+            return False
         Q = self.Q  # noqa: N806
         down, up, _drag, which = self._mouse_events(button)
         total_clicks = max(2 if double else 1, int(clicks))
@@ -659,7 +703,12 @@ class MacBackend:
         if not still_ok():
             return False
         Q = self.Q  # noqa: N806
-        event = Q.CGEventCreateMouseEvent(None, Q.kCGEventMouseMoved, (float(x), float(y)), Q.kCGMouseButtonLeft)
+        held = getattr(self, '_held_button', None)
+        if held is not None:
+            _down, _up, kind, which = self._mouse_events(held)
+        else:
+            kind, which = Q.kCGEventMouseMoved, Q.kCGMouseButtonLeft
+        event = Q.CGEventCreateMouseEvent(None, kind, (float(x), float(y)), which)
         self._post_hid(event)
         return True
 
@@ -672,6 +721,10 @@ class MacBackend:
             raise ValueError(f"unknown mouse action '{action}'")
         event = Q.CGEventCreateMouseEvent(None, down if action == 'down' else up, (float(x), float(y)), which)
         self._post_hid(event)
+        if action == 'down':
+            self._held_button = button
+        elif getattr(self, '_held_button', None) == button:
+            self._held_button = None
         return True
 
     def send_drag(self, from_x: int, from_y: int, to_x: int, to_y: int, button: str,
@@ -682,24 +735,26 @@ class MacBackend:
         down, up, drag_ev, which = self._mouse_events(button)
         steps = max(1, int(steps))
         delay = max(0.0, int(duration_ms) / 1000.0 / steps)
-        self._post_hid(Q.CGEventCreateMouseEvent(None, down, (float(from_x), float(from_y)), which))
+        last_x, last_y = float(from_x), float(from_y)
+        self._post_hid(Q.CGEventCreateMouseEvent(None, down, (last_x, last_y), which))
         try:
             for i in range(1, steps + 1):
                 if not still_ok():
                     return False
-                ix = from_x + (to_x - from_x) * i / steps
-                iy = from_y + (to_y - from_y) * i / steps
-                self._post_hid(Q.CGEventCreateMouseEvent(None, drag_ev, (float(ix), float(iy)), which))
+                last_x = from_x + (to_x - from_x) * i / steps
+                last_y = from_y + (to_y - from_y) * i / steps
+                self._post_hid(Q.CGEventCreateMouseEvent(None, drag_ev, (float(last_x), float(last_y)), which))
                 if delay > 0:
                     time.sleep(delay)
         finally:
-            self._post_hid(Q.CGEventCreateMouseEvent(None, up, (float(to_x), float(to_y)), which))
+            self._post_hid(Q.CGEventCreateMouseEvent(None, up, (float(last_x), float(last_y)), which))
         return True
 
     def send_scroll(self, x: int, y: int, amount: int, horizontal: bool, still_ok: Callable[[], bool]) -> bool:
         if not still_ok():
             return False
         Q = self.Q  # noqa: N806
+        self.set_cursor_pos(x, y)
         lines = int(amount)
         event = Q.CGEventCreateScrollWheelEvent(None, Q.kCGScrollEventUnitLine, 2,
                                                 0 if horizontal else lines, -lines if horizontal else 0)
@@ -709,11 +764,9 @@ class MacBackend:
 
     def send_text(self, text: str, still_ok: Callable[[], bool]) -> bool:
         Q = self.Q  # noqa: N806
-        for start in range(0, len(text), 16):
+        for chunk, utf16_len in _utf16_chunks(text, 16):
             if not still_ok():
                 return False
-            chunk = text[start:start + 16]
-            utf16_len = len(chunk.encode('utf-16-le')) // 2
             for pressed in (True, False):
                 event = Q.CGEventCreateKeyboardEvent(None, 0, pressed)
                 Q.CGEventSetFlags(event, 0)
@@ -726,10 +779,13 @@ class MacBackend:
         if not still_ok():
             return False
         Q = self.Q  # noqa: N806
-        code = _KEYCODES.get(key.lower())
+        norm = key.lower()
+        code = _KEYCODES.get(norm)
         if code is None:
             raise ValueError(f"unknown key '{key}'")
         flags = self._mod_flags(mods)
+        if norm == '+':
+            flags |= Q.kCGEventFlagMaskShift
         for pressed in (True, False):
             event = Q.CGEventCreateKeyboardEvent(None, code, pressed)
             Q.CGEventSetFlags(event, flags)
@@ -740,13 +796,13 @@ class MacBackend:
     def send_key_state(self, key: str, action: str, still_ok: Callable[[], bool]) -> bool:
         if not still_ok():
             return False
-        Q = self.Q  # noqa: N806
-        code = _KEYCODES.get(key.lower())
+        norm = key.lower()
+        code = _KEYCODES.get(norm)
         if code is None:
             raise ValueError(f"unknown key '{key}'")
         if action not in ('down', 'up'):
             raise ValueError(f"unknown key action '{action}'")
-        event = Q.CGEventCreateKeyboardEvent(None, code, action == 'down')
+        event = self._key_state_event(norm, code, action)
         self._post_hid(event)
         return True
 
@@ -760,30 +816,44 @@ class MacBackend:
         with self._guard:
             ax, _pid = self._ax_window(window_id)
             if action == 'minimize':
-                AS.AXUIElementSetAttributeValue(ax, 'AXMinimized', True)
+                err = AS.AXUIElementSetAttributeValue(ax, 'AXMinimized', True)
+                if err != 0:
+                    raise RuntimeError(f'Could not minimize window (AX error {err}).')
                 return 'Minimized window.'
             if action == 'restore':
-                AS.AXUIElementSetAttributeValue(ax, 'AXMinimized', False)
+                err = AS.AXUIElementSetAttributeValue(ax, 'AXMinimized', False)
+                if err != 0:
+                    raise RuntimeError(f'Could not restore window (AX error {err}).')
                 return 'Restored window.'
             if action == 'maximize':
                 btn = self._attr(ax, 'AXZoomButton')
-                if btn is not None:
-                    AS.AXUIElementPerformAction(btn, 'AXPress')
+                if btn is None:
+                    raise RuntimeError('Window has no AXZoomButton to maximize.')
+                err = AS.AXUIElementPerformAction(btn, 'AXPress')
+                if err != 0:
+                    raise RuntimeError(f'Could not maximize window (AX error {err}).')
                 return 'Maximized window.'
             if action == 'close':
                 btn = self._attr(ax, 'AXCloseButton')
-                if btn is not None:
-                    AS.AXUIElementPerformAction(btn, 'AXPress')
+                if btn is None:
+                    raise RuntimeError('Window has no AXCloseButton to close.')
+                err = AS.AXUIElementPerformAction(btn, 'AXPress')
+                if err != 0:
+                    raise RuntimeError(f'Could not close window (AX error {err}).')
                 return 'Sent close to window.'
             if action == 'move':
                 pt = self.Q.CGPointMake(float(x or 0), float(y or 0))
                 val = AS.AXValueCreate(AS.kAXValueCGPointType, pt)
-                AS.AXUIElementSetAttributeValue(ax, 'AXPosition', val)
+                err = AS.AXUIElementSetAttributeValue(ax, 'AXPosition', val)
+                if err != 0:
+                    raise RuntimeError(f'Could not move window (AX error {err}).')
                 return f'Moved window to ({x}, {y}).'
             if action == 'resize':
                 sz = self.Q.CGSizeMake(float(max(1, int(width or 1))), float(max(1, int(height or 1))))
                 val = AS.AXValueCreate(AS.kAXValueCGSizeType, sz)
-                AS.AXUIElementSetAttributeValue(ax, 'AXSize', val)
+                err = AS.AXUIElementSetAttributeValue(ax, 'AXSize', val)
+                if err != 0:
+                    raise RuntimeError(f'Could not resize window (AX error {err}).')
                 return f'Resized window to {width}x{height}.'
         raise ValueError(f"unknown window action '{action}'")
 
@@ -820,13 +890,15 @@ class MacBackend:
                     return monitors
         except Exception:
             logger.debug('computer-use: CGGetActiveDisplayList failed', exc_info=True)
-        for idx, scr in enumerate(self.AppKit.NSScreen.screens() or []):
+        screens = list(self.AppKit.NSScreen.screens() or [])
+        primary_h = int(screens[0].frame().size.height) if screens else 0
+        for idx, scr in enumerate(screens):
             frame = scr.frame()
             monitors.append({
                 'id': idx,
                 'name': f'Display {idx + 1}',
                 'x': int(frame.origin.x),
-                'y': int(frame.origin.y),
+                'y': int(primary_h - (frame.origin.y + frame.size.height)),
                 'width': int(frame.size.width),
                 'height': int(frame.size.height),
                 'primary': idx == 0,

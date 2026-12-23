@@ -753,20 +753,34 @@ def test_linux_and_macos_key_state_resolve_standalone_modifiers():
     posted_hid = []
     fake_q = SimpleNamespace(
         kCGHIDEventTap=0,
-        CGEventCreateKeyboardEvent=lambda src, code, down: ('key', code, down),
-        CGEventPostToPid=lambda pid, ev: posted_pid.append((pid, ev)),
-        CGEventPost=lambda tap, ev: posted_hid.append((tap, ev)),
+        kCGEventFlagsChanged=12,
+        kCGEventFlagMaskShift=1 << 17,
+        kCGEventFlagMaskControl=1 << 18,
+        kCGEventFlagMaskAlternate=1 << 19,
+        kCGEventFlagMaskCommand=1 << 20,
+        CGEventCreateKeyboardEvent=lambda src, code, down: {'code': code, 'down': down, 'type': None, 'flags': 0},
+        CGEventSetType=lambda ev, etype: ev.__setitem__('type', etype),
+        CGEventSetFlags=lambda ev, flags: ev.__setitem__('flags', flags),
+        CGEventPostToPid=lambda pid, ev: posted_pid.append((pid, dict(ev))),
+        CGEventPost=lambda tap, ev: posted_hid.append((tap, dict(ev))),
     )
     mb = MacBackend.__new__(MacBackend)
     mb.Q = fake_q
     mb._guard = lb._guard
     mb._pid = lambda wid: 4242
+    mb._held_mod_flags = 0
 
-    for mod, expected_code in (('shift', 56), ('ctrl', 59), ('alt', 58), ('cmd', 55), ('meta', 55)):
+    for mod, expected_code, expected_bit in (
+        ('shift', 56, 1 << 17),
+        ('ctrl', 59, 1 << 18),
+        ('alt', 58, 1 << 19),
+        ('cmd', 55, 1 << 20),
+        ('meta', 55, 1 << 20),
+    ):
         mb.post_key_state(1, mod, 'down')
         assert mb.send_key_state(mod, 'up', lambda: True) is True
-        assert (4242, ('key', expected_code, True)) in posted_pid
-        assert (0, ('key', expected_code, False)) in posted_hid
+        assert (4242, {'code': expected_code, 'down': True, 'type': 12, 'flags': expected_bit}) in posted_pid
+        assert (0, {'code': expected_code, 'down': False, 'type': 12, 'flags': 0}) in posted_hid
 
 
 def test_linux_post_drag_keeps_coordinates_relative_to_original_target():
@@ -799,3 +813,252 @@ def test_linux_post_drag_keeps_coordinates_relative_to_original_target():
     assert sent[1] == (101, 6, 80, 70, 60, 40)    # MotionNotify midpoint
     assert sent[2] == (101, 6, 120, 90, 100, 60)  # MotionNotify endpoint (NOT 20, 60!)
     assert sent[3] == (101, 5, 120, 90, 100, 60)  # ButtonRelease (NOT 20, 60!)
+
+
+# -- PR #369 Audit Regressions (Slice 1) -------------------------------------
+
+def test_driver_drag_clamp_scroll_sandbox_held_keys_crop_and_click_runtime_error():
+    from cognitrix.computer import NEEDS_SCREEN
+
+    b = RichFakeBackend()
+    d = _driver(b)
+    d.look(2)
+
+    # P2-6: drag clamps duration_ms (0..10000) and steps (1..100)
+    d.drag(2, 10, 20, 100, 120, duration_ms=999999, steps=500)
+    assert ('post_drag', 2, 10, 20, 100, 120, 'left', 10000, 100) in b.calls
+    d.drag(2, 10, 20, 100, 120, duration_ms=-50, steps=0)
+    assert ('post_drag', 2, 10, 20, 100, 120, 'left', 0, 1) in b.calls
+
+    # P3-6: crop validation raises DriverError on bad crop
+    for bad_crop in ('1234', (1, 2, 3), (1, 2, 'x', 4), 42):
+        with pytest.raises(DriverError):
+            d.look(2, crop=bad_crop)
+
+    # P2-8: _click_point catches RuntimeError when modifiers are non-empty -> NEEDS_SCREEN
+    def fail_post_click(*a, **kw):
+        raise RuntimeError('bg mod click unsupported')
+
+    b.post_click = fail_post_click
+    r_mod = d.click_point(2, 50, 60, modifiers=['ctrl'])
+    assert r_mod.status == NEEDS_SCREEN
+
+    # P2-8: Driver.scroll promotes use_screen when sandbox=True and point is given
+    b2 = RichFakeBackend()
+    d2 = Driver(b2, sandbox=True)
+    d2.settle_s = 0
+    d2.look(2)
+    r_scroll = d2.scroll(2, 'down', 3, x=100, y=100)
+    assert r_scroll.status == CONFIRMED
+    assert any(c[0] == 'send_scroll' for c in b2.calls)
+
+    # P2-12: Driver.held_keys returns sorted held keys from _screen_hold_state
+    assert d2.held_keys() == ()
+    d2.key_hold(2, 'shift', 'down', use_screen=True)
+    assert d2.held_keys() == ('shift',)
+    d2.key_hold(2, 'shift', 'up', use_screen=True)
+    assert d2.held_keys() == ()
+
+    # P3-6: _act does not restore focus when _held_by is set mid-action
+    b3 = RichFakeBackend()
+    b3.fg = 99
+    give_back_calls = []
+    b3.give_back_focus = lambda wid: give_back_calls.append(wid) or True
+    d3 = _driver(b3)
+    d3.look(2)
+
+    def grab_and_hold(win):
+        b3.fg = win.id
+        d3._held_by = 'Amos'
+        return d3._act_on_element if False else __import__('cognitrix.computer').computer.ActionResult(CONFIRMED, 'ok')
+
+    d3._act(2, 'click', grab_and_hold)
+    assert give_back_calls == []
+
+
+def test_linux_xclip_devnull_xrandr_prepare_focus_and_send_click_validation(monkeypatch):
+    import subprocess
+    import cognitrix.computer.linux as linux_mod
+
+    lb = linux_mod.LinuxBackend.__new__(linux_mod.LinuxBackend)
+    lb._guard = __import__('threading').RLock()
+    lb._focus = {}
+    lb.atspi = None
+
+    # P0-4: clipboard_write uses DEVNULL on xclip
+    monkeypatch.setattr(linux_mod.shutil, 'which', lambda cmd: '/usr/bin/xclip' if cmd == 'xclip' else None)
+    run_calls = []
+
+    def fake_run(cmd, **kw):
+        run_calls.append((cmd, kw))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(linux_mod.subprocess, 'run', fake_run)
+    lb.clipboard_write('hello')
+    assert run_calls[0][1]['stdout'] == subprocess.DEVNULL
+    assert run_calls[0][1]['stderr'] == subprocess.DEVNULL
+    assert 'capture_output' not in run_calls[0][1]
+
+    # P2-11: list_monitors parses negative xrandr offsets
+    monkeypatch.setattr(linux_mod.shutil, 'which', lambda cmd: '/usr/bin/xrandr' if cmd == 'xrandr' else None)
+    xrandr_out = (
+        'DP-1 connected primary 1920x1080+0+0 (normal left inverted right x axis y axis)\n'
+        'HDMI-1 connected 1920x1080-1920-1080 (normal left inverted right x axis y axis)\n'
+    )
+    monkeypatch.setattr(linux_mod.subprocess, 'run', lambda *a, **kw: SimpleNamespace(returncode=0, stdout=xrandr_out))
+    mons = lb.list_monitors()
+    assert len(mons) == 2
+    assert (mons[1]['x'], mons[1]['y']) == (-1920, -1080)
+
+    # P3-4: prepare saves foreground and restores focus after XMapWindow
+    fake_lib = MagicMock()
+    fake_xt = MagicMock()
+    lb.x = SimpleNamespace(
+        lib=fake_lib, dpy=1, root=10, xtest=fake_xt,
+        atom=lambda n: 100, deepest=lambda w, x, y: (w, x, y),
+    )
+    fg_seq = [99, 5]
+    lb.foreground = lambda: fg_seq.pop(0) if fg_seq else 99
+    given_back = []
+    lb.give_back_focus = lambda wid: given_back.append(wid) or True
+    states = [
+        WindowInfo(5, 'App', 'app', 1, minimized=True, rect=(0, 0, 800, 600)),
+        WindowInfo(5, 'App', 'app', 1, minimized=False, rect=(0, 0, 800, 600)),
+    ]
+    lb.window = lambda wid: states.pop(0) if states else None
+    lb.prepare(5)
+    assert given_back == [99]
+
+    # P1-15 & P3-5: send_click checks still_ok() at entry and rejects code == 0
+    assert lb.send_click(10, 20, 'left', False, lambda: False, modifiers=['ctrl']) is False
+    fake_xt.XTestFakeMotionEvent.assert_not_called()
+    fake_lib.XKeysymToKeycode.return_value = 0
+    with pytest.raises(ValueError):
+        lb.send_click(10, 20, 'left', False, lambda: True, modifiers=['ctrl'])
+
+    # P3-5: _MOD_MASKS has control/option; send_key_state/send_mouse_button validate action
+    assert linux_mod._MOD_MASKS['control'] == 4 and linux_mod._MOD_MASKS['option'] == 8
+    with pytest.raises(ValueError):
+        lb.send_key_state('a', 'tap', lambda: True)
+    with pytest.raises(ValueError):
+        lb.send_mouse_button('hold', 10, 20, 'left', lambda: True)
+
+
+def test_macos_drag_utf16_chunks_move_scroll_manage_and_monitors(monkeypatch):
+    fake_q = MagicMock()
+    fake_q.kCGEventLeftMouseDown = 1
+    fake_q.kCGEventLeftMouseUp = 2
+    fake_q.kCGEventLeftMouseDragged = 6
+    fake_q.kCGEventMouseMoved = 5
+    fake_q.kCGMouseButtonLeft = 0
+    fake_q.kCGEventFlagMaskShift = 1 << 17
+    fake_q.kCGEventFlagMaskCommand = 1 << 20
+    fake_q.kCGScrollEventUnitLine = 0
+    fake_q.kCGHIDEventTap = 0
+    fake_q.CGGetActiveDisplayList.side_effect = RuntimeError('no cg')
+
+    created_mouse = []
+    fake_q.CGEventCreateMouseEvent.side_effect = lambda src, kind, pt, btn: (created_mouse.append((kind, pt)) or ('mouse', kind, pt))
+
+    fake_as = MagicMock()
+    fake_as.AXIsProcessTrusted.return_value = True
+    fake_as.AXUIElementSetAttributeValue.return_value = 0
+    fake_as.AXUIElementPerformAction.return_value = 0
+
+    scr0 = SimpleNamespace(frame=lambda: SimpleNamespace(origin=SimpleNamespace(x=0, y=0), size=SimpleNamespace(width=1920, height=1080)))
+    scr1 = SimpleNamespace(frame=lambda: SimpleNamespace(origin=SimpleNamespace(x=0, y=1080), size=SimpleNamespace(width=1920, height=1080)))
+    fake_appkit = MagicMock()
+    fake_appkit.NSScreen.screens.return_value = [scr0, scr1]
+
+    monkeypatch.setitem(sys.modules, 'Quartz', fake_q)
+    monkeypatch.setitem(sys.modules, 'ApplicationServices', fake_as)
+    monkeypatch.setitem(sys.modules, 'AppKit', fake_appkit)
+
+    import cognitrix.computer.macos as macos_mod
+    importlib.reload(macos_mod)
+
+    mb = macos_mod.MacBackend()
+    mb._windows[7] = (MagicMock(), 4242)
+
+    # P2-9: + and insert in _KEYCODES; + sets Shift flag
+    assert macos_mod._KEYCODES['+'] == 24 and macos_mod._KEYCODES['insert'] == 114
+    mb.post_key(7, '+')
+    assert any(c.args[1] & (1 << 17) for c in fake_q.CGEventSetFlags.call_args_list)
+
+    # P1-14: send_text chunks 10 emojis (20 UTF-16 units) into <=16 unit chunks without splitting surrogates
+    fake_q.CGEventKeyboardSetUnicodeString.reset_mock()
+    assert mb.send_text('🚀' * 10, lambda: True) is True
+    lengths = [c.args[1] for c in fake_q.CGEventKeyboardSetUnicodeString.call_args_list]
+    assert all(u <= 16 and u % 2 == 0 for u in lengths)
+
+    # P1-14: send_drag posts MouseUp at last_x, last_y when aborted mid-drag
+    created_mouse.clear()
+    checks = iter([True, True, False])  # entry ok, step 1 ok, step 2 aborts
+    assert mb.send_drag(0, 0, 100, 100, 'left', 0, 4, lambda: next(checks)) is False
+    assert created_mouse[-1] == (fake_q.kCGEventLeftMouseUp, (25.0, 25.0))
+
+    # P2-9: send_scroll calls set_cursor_pos
+    mb.send_scroll(33, 44, -2, False, lambda: True)
+    fake_q.CGWarpMouseCursorPosition.assert_called_with((33.0, 44.0))
+
+    # P2-9: send_move emits *MouseDragged while button is held
+    created_mouse.clear()
+    mb.send_mouse_button('down', 10, 10, 'left', lambda: True)
+    mb.send_move(50, 60, lambda: True)
+    assert created_mouse[-1][0] == fake_q.kCGEventLeftMouseDragged
+    mb.send_mouse_button('up', 50, 60, 'left', lambda: True)
+    mb.send_move(70, 80, lambda: True)
+    assert created_mouse[-1][0] == fake_q.kCGEventMouseMoved
+
+    # P1-15: send_click checks still_ok() at entry before moving cursor
+    fake_q.CGWarpMouseCursorPosition.reset_mock()
+    assert mb.send_click(10, 20, 'left', False, lambda: False) is False
+    fake_q.CGWarpMouseCursorPosition.assert_not_called()
+
+    # P3-3: manage_window raises RuntimeError when AX button missing or AX returns error
+    mb._attr = lambda ax, name, default=None: None
+    with pytest.raises(RuntimeError):
+        mb.manage_window(7, 'maximize')
+    fake_as.AXUIElementSetAttributeValue.return_value = -25200
+    with pytest.raises(RuntimeError):
+        mb.manage_window(7, 'minimize')
+
+    # P3-7: NSScreen fallback converts Y to top-left origin
+    mons = mb.list_monitors()
+    assert mons[0]['y'] == 0 and mons[1]['y'] == -1080
+
+
+def test_windows_vkkeyscan_minus_one_and_manage_window_errors(monkeypatch):
+    fake_user32 = MagicMock()
+    fake_user32.VkKeyScanW.return_value = -1
+    fake_user32.PostMessageW.return_value = 0
+    fake_user32.SetWindowPos.return_value = 0
+
+    dlls = {'user32': fake_user32, 'kernel32': MagicMock(), 'gdi32': MagicMock(),
+            'dwmapi': MagicMock(), 'advapi32': MagicMock()}
+    import _ctypes
+    monkeypatch.setattr(_ctypes, 'COMError', Exception, raising=False)
+    monkeypatch.setattr(ctypes, 'WINFUNCTYPE', ctypes.CFUNCTYPE, raising=False)
+    monkeypatch.setattr(ctypes, 'WinDLL', lambda name, **kw: dlls[name], raising=False)
+
+    import cognitrix.computer.windows as win_mod
+    importlib.reload(win_mod)
+
+    b = win_mod.WindowsBackend.__new__(win_mod.WindowsBackend)
+    assert b._resolve_vk('?') is None
+    with pytest.raises(ValueError):
+        b.post_key(100, '?')
+    with pytest.raises(ValueError):
+        b.send_key('?', (), lambda: True)
+
+    assert b.send_click(10, 20, 'left', False, lambda: False, modifiers=['ctrl']) is False
+    fake_user32.SetCursorPos.assert_not_called()
+
+    with pytest.raises(ValueError):
+        b.send_mouse_button('hold', 10, 20, 'left', lambda: True)
+    with pytest.raises(RuntimeError):
+        b.manage_window(100, 'close')
+    with pytest.raises(RuntimeError):
+        b.manage_window(100, 'move', x=10, y=20)
+    with pytest.raises(RuntimeError):
+        b.manage_window(100, 'resize', width=100, height=100)

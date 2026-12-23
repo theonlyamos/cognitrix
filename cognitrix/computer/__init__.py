@@ -473,6 +473,13 @@ class Driver:
     def held_by(self) -> str | None:
         return self._held_by
 
+    def held_keys(self) -> tuple[str, ...]:
+        """Currently held keys from an active use_screen key_hold."""
+        state = self._screen_hold_state
+        if not state:
+            return ()
+        return tuple(sorted(state.get('keys') or ()))
+
     def _check_held(self) -> None:
         # The agent pauses here while the person has control, and carries on
         # when they hand back (up to hold_wait_s; then it is told to wait).
@@ -618,7 +625,12 @@ class Driver:
                 if any(e.role == 'Document' for e in elements):
                     break
         if crop is not None:
-            cx, cy, cw, ch = (int(v) for v in crop)
+            if isinstance(crop, (str, bytes)) or not isinstance(crop, Sequence) or len(crop) != 4:
+                raise DriverError('crop must be a 4-item sequence (x, y, width, height).')
+            try:
+                cx, cy, cw, ch = (int(v) for v in crop)
+            except (TypeError, ValueError) as exc:
+                raise DriverError('crop values must be integers (x, y, width, height).') from exc
             if cw <= 0 or ch <= 0:
                 raise DriverError('crop width and height must be positive.')
             if image is not None:
@@ -740,7 +752,7 @@ class Driver:
                                       'Look at the window and try another way.')
             fg_after = self.backend.foreground()
             result.focus_changed = fg_before != fg_after
-            if restore_focus and not self._screen_hold_state and result.focus_changed and fg_after == win.id and fg_before:
+            if restore_focus and not self._held_by and not self._screen_hold_state and result.focus_changed and fg_after == win.id and fg_before:
                 # The app pulled itself to the front (e.g. modern menus do);
                 # hand focus back to the window the person was using.
                 back = self.backend.give_back_focus(fg_before)
@@ -1190,7 +1202,18 @@ class Driver:
             if hit is None:
                 # The window may have been moved since the look.
                 dx, dy = self._moved(win, snap)
-                _invoke_click(self.backend.post_click, win.id, sx + dx, sy + dy, button, clicks >= 2)
+                try:
+                    _invoke_click(self.backend.post_click, win.id, sx + dx, sy + dy, button, clicks >= 2)
+                except Unsupported:
+                    raise
+                except RuntimeError as exc:
+                    if norm_mods:
+                        return ActionResult(
+                            NEEDS_SCREEN,
+                            f"{mod_prefix}{click_word}{button} click can't be sent in the background here ({exc})."
+                            + SCREEN_RETRY,
+                        )
+                    raise
                 how = f'{mod_prefix}{click_word}{button} click at ({x}, {y})'
             after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
             if after_fp != before_fp:
@@ -1241,8 +1264,8 @@ class Driver:
         button = (button or 'left').strip().lower()
         if button not in ('left', 'right', 'middle'):
             raise DriverError("button must be 'left', 'right', or 'middle'.")
-        duration_ms = max(0, int(duration_ms))
-        steps = max(1, int(steps))
+        duration_ms = max(0, min(10000, int(duration_ms)))
+        steps = max(1, min(100, int(steps)))
         use_screen = use_screen or self.sandbox
         snap = self._snapshot(window_id, viewer)
         fx, fy = self._resolve_point(snap, from_x, from_y)
@@ -1503,6 +1526,7 @@ class Driver:
         if x is not None and y is not None:
             snap = self._snapshot(window_id, viewer)
             point = self._resolve_point(snap, x, y)
+        use_screen = use_screen or (self.sandbox and point is not None)
 
         def body(win: WindowInfo) -> ActionResult:
             before_fp = self.backend.fingerprint(win.id)

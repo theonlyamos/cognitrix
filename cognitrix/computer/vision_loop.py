@@ -1016,17 +1016,42 @@ def _denormalize_action_coords(
         px, py = _to_image_point(action.x, action.y, snap, image_size, normalized=True)
         updates['x'] = px
         updates['y'] = py
+    if action.from_x is not None and action.from_y is not None:
+        pfx, pfy = _to_image_point(action.from_x, action.from_y, snap, image_size, normalized=True)
+        updates['from_x'] = pfx
+        updates['from_y'] = pfy
+    if action.to_x is not None and action.to_y is not None:
+        ptx, pty = _to_image_point(action.to_x, action.to_y, snap, image_size, normalized=True)
+        updates['to_x'] = ptx
+        updates['to_y'] = pty
     if action.action == 'batch' and action.steps:
         converted_steps: list[dict[str, Any]] = []
         changed = False
         for step in action.steps:
             step_copy = dict(step)
+            if str(step_copy.get('action') or '').strip().lower() == 'manage_window':
+                converted_steps.append(step_copy)
+                continue
             if step_copy.get('x') is not None and step_copy.get('y') is not None:
                 px, py = _to_image_point(
                     float(step_copy['x']), float(step_copy['y']), snap, image_size, normalized=True
                 )
                 step_copy['x'] = px
                 step_copy['y'] = py
+                changed = True
+            if step_copy.get('from_x') is not None and step_copy.get('from_y') is not None:
+                pfx, pfy = _to_image_point(
+                    float(step_copy['from_x']), float(step_copy['from_y']), snap, image_size, normalized=True
+                )
+                step_copy['from_x'] = pfx
+                step_copy['from_y'] = pfy
+                changed = True
+            if step_copy.get('to_x') is not None and step_copy.get('to_y') is not None:
+                ptx, pty = _to_image_point(
+                    float(step_copy['to_x']), float(step_copy['to_y']), snap, image_size, normalized=True
+                )
+                step_copy['to_x'] = ptx
+                step_copy['to_y'] = pty
                 changed = True
             converted_steps.append(step_copy)
         if changed:
@@ -1301,9 +1326,11 @@ def _resolve_target_element(
                 continue
             return idx, el
 
-    if action.x is not None and action.y is not None and snap is not None:
-        sx = snap.origin[0] + action.x * (snap.scale or 1.0)
-        sy = snap.origin[1] + action.y * (snap.scale or 1.0)
+    pt_x = action.x if action.x is not None else action.from_x
+    pt_y = action.y if action.y is not None else action.from_y
+    if pt_x is not None and pt_y is not None and snap is not None:
+        sx = snap.origin[0] + pt_x * (snap.scale or 1.0)
+        sy = snap.origin[1] + pt_y * (snap.scale or 1.0)
         hits: list[tuple[int, int, Any]] = []
         for idx, el in enumerate(elements):
             r = getattr(el, 'rect', (0, 0, 0, 0)) or (0, 0, 0, 0)
@@ -1867,10 +1894,14 @@ async def _evaluate_action_safety(
                     element=raw_step.get('element'),
                     name=raw_step.get('name'),
                     role=raw_step.get('role'),
-                    text=raw_step.get('text'),
+                    text=raw_step.get('text') if raw_step.get('text') is not None else raw_step.get('url'),
                     keys=raw_step.get('keys') or raw_step.get('key'),
                     x=raw_step.get('x'),
                     y=raw_step.get('y'),
+                    from_x=raw_step.get('from_x'),
+                    from_y=raw_step.get('from_y'),
+                    to_x=raw_step.get('to_x'),
+                    to_y=raw_step.get('to_y'),
                     label=str(raw_step.get('label') or raw_step.get('window_action') or ''),
                 )
             kind, reason = await _evaluate_action_safety(
@@ -2015,14 +2046,14 @@ class FastHandsRunner:
             w, h = int(image_size[0]), int(image_size[1])
             if coords_norm:
                 user_lines.append(
-                    f'Screenshot size: {w}x{h} pixels (give x and y coordinates on a 0-1000 grid of the screenshot).'
+                    f'Screenshot size: {w}x{h} pixels (give x/y and from_x/from_y/to_x/to_y coordinates on a 0-1000 grid of the screenshot).'
                 )
             else:
                 user_lines.append(
                     f'Screenshot size: {w}x{h} pixels (give x and y coordinates in screenshot pixels).'
                 )
         elif coords_norm:
-            user_lines.append('Coordinate grid: give x and y coordinates on a 0-1000 grid of the screenshot.')
+            user_lines.append('Coordinate grid: give x/y and from_x/from_y/to_x/to_y coordinates on a 0-1000 grid of the screenshot.')
         if observation.get('stream_delta'):
             user_lines.append(f"Screen stream delta: {observation['stream_delta']}")
         if observation.get('changed_regions'):
@@ -2043,7 +2074,7 @@ class FastHandsRunner:
         system_prompt = FAST_HANDS_SYSTEM_PROMPT
         if coords_norm:
             system_prompt += (
-                '\n5. When giving raw x and y coordinates, express them on a 0-1000 normalized grid '
+                '\n5. When giving raw x/y or from_x/from_y/to_x/to_y coordinates, express them on a 0-1000 normalized grid '
                 '(0,0 top-left to 1000,1000 bottom-right of the screenshot).'
             )
 
@@ -2755,6 +2786,8 @@ class FastHandsRunner:
                         return None
 
                     def _sync_batch_safety(step_spec: StepSpec, rel_idx: int, win_now: Any) -> str | None:
+                        if step_spec.action in ('wait_for', 'sleep', 'wait'):
+                            return None
                         abs_idx = batch_offset + rel_idx
                         w_title = str(getattr(win_now, 'title', '') or window_title)
                         _, cur_els, cur_focused = _read_window_state_sync(driver, wid)
@@ -2763,11 +2796,15 @@ class FastHandsRunner:
                             element=step_spec.element,
                             name=step_spec.name,
                             role=step_spec.role,
-                            text=step_spec.text,
+                            text=step_spec.text if step_spec.text is not None else step_spec.url,
                             keys=step_spec.keys,
                             x=step_spec.x,
                             y=step_spec.y,
-                            label=step_spec.label,
+                            from_x=step_spec.from_x,
+                            from_y=step_spec.from_y,
+                            to_x=step_spec.to_x,
+                            to_y=step_spec.to_y,
+                            label=step_spec.label or step_spec.window_action or '',
                         )
                         _, el_now = _resolve_target_element(
                             sub_action,
@@ -2779,6 +2816,7 @@ class FastHandsRunner:
                         )
                         lbl_parts = [
                             p for p in (
+                                step_spec.window_action,
                                 step_spec.name,
                                 getattr(el_now, 'name', '') if el_now is not None else '',
                                 step_spec.label,
@@ -2786,7 +2824,7 @@ class FastHandsRunner:
                             if p
                         ]
                         lbl = ' '.join(dict.fromkeys(str(p).strip() for p in lbl_parts if str(p).strip()))
-                        val_text = step_spec.text if step_spec.text is not None else (step_spec.keys or '')
+                        val_text = step_spec.text if step_spec.text is not None else (step_spec.keys or step_spec.url or '')
                         page_url = _extract_page_url(el_now, cur_els)
                         dec = safety.evaluate_action(
                             step_spec.action,
@@ -3000,6 +3038,40 @@ class FastHandsRunner:
                                 or decision_action.name is not None
                                 or decision_action.role is not None
                             ):
+                                needs_point_click = (
+                                    decision_action.element_action == 'click'
+                                    and (
+                                        (decision_action.button or 'left').strip().lower() != 'left'
+                                        or bool(decision_action.double)
+                                        or int(decision_action.clicks) != 1
+                                        or bool(decision_action.modifiers)
+                                    )
+                                )
+                                if needs_point_click:
+                                    el = raw_elements[idx] if 0 <= idx < len(raw_elements) else None
+                                    rect = getattr(el, 'rect', None) if el is not None else None
+                                    if snap is not None and rect and len(rect) == 4 and rect[2] > rect[0] and rect[3] > rect[1]:
+                                        scale = float(getattr(snap, 'scale', 1.0) or 1.0)
+                                        origin = getattr(snap, 'origin', (0, 0)) or (0, 0)
+                                        ix = ((rect[0] + rect[2]) / 2.0 - origin[0]) / scale
+                                        iy = ((rect[1] + rect[3]) / 2.0 - origin[1]) / scale
+                                        return _call_with_supported(
+                                            driver.click_point,
+                                            wid,
+                                            ix,
+                                            iy,
+                                            decision_action.button,
+                                            decision_action.double,
+                                            viewer=viewer,
+                                            use_screen=effective_use_screen,
+                                            observe=True,
+                                            pacing=profile,
+                                            clicks=decision_action.clicks,
+                                            modifiers=decision_action.modifiers,
+                                        )
+                                    raise DriverError(
+                                        'Cannot perform non-default click (button/double/clicks/modifiers) without valid element bounds and snapshot.'
+                                    )
                                 return _call_with_supported(
                                     driver.act_on_element,
                                     wid,
@@ -3059,7 +3131,18 @@ class FastHandsRunner:
                             from cognitrix.computer import ActionResult as _ActionResult
 
                             delay_ms = max(0, min(int(decision_action.ms), 30_000))
-                            time.sleep(delay_ms / 1000.0)
+                            deadline = time.monotonic() + delay_ms / 1000.0
+                            while True:
+                                if stop_check is not None:
+                                    stopped_msg = stop_check()
+                                    if stopped_msg:
+                                        return _ActionResult('stopped', str(stopped_msg))
+                                if getattr(driver, 'held_by', None):
+                                    return _ActionResult('stopped', f'{driver.held_by} has taken over this computer.')
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    break
+                                time.sleep(min(0.05, remaining))
                             return _ActionResult(CONFIRMED, f'Waited {delay_ms}ms.')
                         if act == 'set_text':
                             explicit_target = (

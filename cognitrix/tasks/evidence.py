@@ -38,9 +38,14 @@ WITHHELD = '[not kept: the saved credentials could not be checked against this t
 # Tools that change what is on a screen or in a tab, and the ones that only look.
 SCREEN_ACTIONS = frozenset({
     'open app', 'click element', 'set text', 'click in window', 'type in window',
-    'press key in window', 'run page script', 'run action plan', 'do in window',
+    'press key in window', 'drag in window', 'mouse button in window', 'key hold in window',
+    'manage window', 'clipboard write', 'upload file',
+    'run page script', 'run action plan', 'do in window',
 })
-SCREEN_READS = frozenset({'list windows', 'look at window', 'scroll window'})
+SCREEN_READS = frozenset({
+    'list windows', 'look at window', 'scroll window',
+    'move mouse in window', 'clipboard read', 'list monitors', 'wait in window',
+})
 
 # One tool result is kept up to this size. The reviewer's own, smaller budget is
 # applied when its input is built (cognitrix/tasks/evaluation.py).
