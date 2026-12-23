@@ -54,8 +54,8 @@ function saveFile(filename: string, content: string, mime: string) {
 export function ArtifactFrame({ url, title, pageId, allowed = [], previewOnly = false, pins, picking = false, onPicked, onPin, className }: ArtifactFrameProps) {
   const ref = useRef<HTMLIFrameElement>(null);
   const { theme } = useTheme();
-  const live = useRef({ pageId, allowed, previewOnly, pins, picking, onPicked, onPin });
-  live.current = { pageId, allowed, previewOnly, pins, picking, onPicked, onPin };
+  const live = useRef({ pageId, allowed, previewOnly, pins, picking, onPicked, onPin, theme });
+  live.current = { pageId, allowed, previewOnly, pins, picking, onPicked, onPin, theme };
 
   const post = (message: Record<string, unknown>) => {
     // The frame's origin is opaque (sandboxed), so there is no origin to name.
@@ -71,6 +71,7 @@ export function ArtifactFrame({ url, title, pageId, allowed = [], previewOnly = 
       if (message.type === 'ready') {
         post({ type: 'pins', pins: now.pins || [] });
         post({ type: 'pick', on: now.picking });
+        post({ type: 'theme', theme: now.theme });
       } else if (message.type === 'picked' && message.anchor) {
         now.onPicked?.(message.anchor);
       } else if (message.type === 'pin' && message.id) {
@@ -98,6 +99,7 @@ export function ArtifactFrame({ url, title, pageId, allowed = [], previewOnly = 
 
   useEffect(() => { post({ type: 'pins', pins: pins || [] }); }, [pins]);
   useEffect(() => { post({ type: 'pick', on: picking }); }, [picking]);
+  useEffect(() => { post({ type: 'theme', theme }); }, [theme]);
 
   return (
     <iframe
