@@ -1062,3 +1062,37 @@ def test_windows_vkkeyscan_minus_one_and_manage_window_errors(monkeypatch):
         b.manage_window(100, 'move', x=10, y=20)
     with pytest.raises(RuntimeError):
         b.manage_window(100, 'resize', width=100, height=100)
+
+
+def test_linux_post_mouse_button_preserves_state_and_target_across_post_move():
+    from cognitrix.computer.linux import LinuxBackend
+
+    fake_lib = MagicMock()
+    sent = []
+
+    def deepest(wid, x, y):
+        if x < 100:
+            return (101, x - 20, y - 30)
+        return (202, x - 100, y - 30)
+
+    lb = LinuxBackend.__new__(LinuxBackend)
+    lb._guard = MagicMock()
+    lb._guard.__enter__ = lambda s: s
+    lb._guard.__exit__ = lambda s, *a: False
+    lb.x = SimpleNamespace(lib=fake_lib, dpy=1, deepest=MagicMock(side_effect=deepest))
+    lb._send = lambda target, etype, detail, state, rx, ry, wx, wy, mask: sent.append(
+        (target, etype, detail, state, rx, ry, wx, wy, mask)
+    )
+
+    lb.post_mouse_button(10, 'down', 40, 50, button='left')
+    lb.post_move(10, 120, 90)
+    lb.post_mouse_button(10, 'up', 120, 90, button='left')
+    # Subsequent move with no held button re-queries deepest and uses state=0
+    lb.post_move(10, 130, 95)
+
+    assert lb.x.deepest.call_count == 2  # initial down + post-release move
+    btn1_mask = 1 << 8
+    assert sent[0] == (101, 4, 1, 0, 40, 50, 20, 20, 1 << 2)
+    assert sent[1] == (101, 6, 0, btn1_mask, 120, 90, 100, 60, (1 << 6) | btn1_mask | (1 << 13))
+    assert sent[2] == (101, 5, 1, btn1_mask, 120, 90, 100, 60, 1 << 3)
+    assert sent[3] == (202, 6, 0, 0, 130, 95, 30, 65, 1 << 6)

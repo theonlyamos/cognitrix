@@ -683,3 +683,54 @@ def test_p2_batch_release_holds_on_failure_and_wait_for_ms():
     # _run_wait_for uses step.ms when timeout_ms is None
     plan2 = execute_action_plan(d, 1, [{'action': 'wait_for', 'name': 'Save', 'ms': 50}])
     assert plan2.ok
+
+
+@pytest.mark.asyncio
+async def test_vision_batch_safety_propagates_held_keys_for_shift_delete():
+    from cognitrix.computer import vision_loop as vl
+
+    class _FakeDriver:
+        def __init__(self, held=()):
+            self._held = tuple(held)
+            self._snapshots = {}
+
+        def held_keys(self):
+            return self._held
+
+    # 1. Initial batch evaluation catches Shift held in step 0 + Delete in step 1
+    batch_action = vl.VisionAction(
+        action='batch',
+        steps=[
+            {'action': 'key_down', 'key': 'shift', 'use_screen': True},
+            {'action': 'press_key', 'key': 'delete', 'use_screen': True},
+        ],
+    )
+    kind, reason = await vl._evaluate_action_safety(
+        action=batch_action,
+        raw_elements=[],
+        snap=None,
+        window_id=1,
+        window_title='Files',
+        driver=_FakeDriver(),
+        safety_check=None,
+        stop_check=None,
+        poll_s=0.05,
+    )
+    assert kind == 'escalate'
+    assert 'Shift+Delete' in reason
+
+    # 2. Single-step evaluation passes driver.held_keys() into evaluate_action
+    single_delete = vl.VisionAction(action='press_key', keys='delete', use_screen=True)
+    kind2, reason2 = await vl._evaluate_action_safety(
+        action=single_delete,
+        raw_elements=[],
+        snap=None,
+        window_id=1,
+        window_title='Files',
+        driver=_FakeDriver(held=('shift',)),
+        safety_check=None,
+        stop_check=None,
+        poll_s=0.05,
+    )
+    assert kind2 == 'escalate'
+    assert 'Shift+Delete' in reason2

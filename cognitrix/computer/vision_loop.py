@@ -1864,6 +1864,27 @@ def _callable_accepts_decision(fn: Callable[..., Any]) -> bool:
     return False
 
 
+def _update_held_keys_for_step(held: list[str], raw_step: dict[str, Any]) -> None:
+    """Update a simulated held-key list from a raw batch step."""
+    sub_act = str(raw_step.get('action') or '').strip().lower()
+    raw_key = str(raw_step.get('keys') or raw_step.get('key') or raw_step.get('text') or '').strip()
+    if not raw_key:
+        return
+    if sub_act == 'key_down':
+        mode = 'down'
+    elif sub_act == 'key_up':
+        mode = 'up'
+    elif sub_act in ('key_hold', 'key_hold_in_window'):
+        mode = str(raw_step.get('key_action') or raw_step.get('mode') or raw_step.get('state') or 'down').strip().lower()
+    else:
+        return
+    if mode in ('down', 'key_down'):
+        if raw_key.lower() not in {k.lower() for k in held}:
+            held.append(raw_key)
+    elif mode in ('up', 'key_up'):
+        held[:] = [k for k in held if k.lower() != raw_key.lower()]
+
+
 async def _evaluate_action_safety(
     *,
     action: VisionAction,
@@ -1879,9 +1900,16 @@ async def _evaluate_action_safety(
     approved_countdowns: set[tuple[int, str, str]] | None = None,
     batch_step_index: int | None = None,
     known_secrets: Iterable[str] | None = None,
+    held_keys: Iterable[str] | None = None,
 ) -> tuple[str, str]:
     """Run safety evaluation & gate on a single ``VisionAction`` (or every step of a batch)."""
+    base_held = list(
+        held_keys
+        if held_keys is not None
+        else (driver.held_keys() if callable(getattr(driver, 'held_keys', None)) else ())
+    )
     if action.action == 'batch':
+        sim_held = list(base_held)
         for sub_idx, raw_step in enumerate(action.steps):
             sub_act = str(raw_step.get('action') or '').strip().lower()
             if sub_act in ('wait_for', 'sleep', 'wait'):
@@ -1918,9 +1946,11 @@ async def _evaluate_action_safety(
                 approved_countdowns=approved_countdowns,
                 batch_step_index=sub_idx,
                 known_secrets=known_secrets,
+                held_keys=tuple(sim_held),
             )
             if kind != 'allow':
                 return kind, reason
+            _update_held_keys_for_step(sim_held, raw_step)
         return 'allow', ''
 
     _, target_el = _resolve_target_element(
@@ -1946,6 +1976,7 @@ async def _evaluate_action_safety(
         element=target_el,
         window_title=window_title,
         url=page_url,
+        held_keys=tuple(base_held),
     )
     takeover_check = _build_takeover_check(driver, stop_check)
     countdown_label = (
@@ -2826,6 +2857,11 @@ class FastHandsRunner:
                         lbl = ' '.join(dict.fromkeys(str(p).strip() for p in lbl_parts if str(p).strip()))
                         val_text = step_spec.text if step_spec.text is not None else (step_spec.keys or step_spec.url or '')
                         page_url = _extract_page_url(el_now, cur_els)
+                        held_now = list(
+                            driver.held_keys() if callable(getattr(driver, 'held_keys', None)) else ()
+                        )
+                        for prev_raw in batch_steps_all[:abs_idx]:
+                            _update_held_keys_for_step(held_now, prev_raw)
                         dec = safety.evaluate_action(
                             step_spec.action,
                             label=lbl,
@@ -2833,6 +2869,7 @@ class FastHandsRunner:
                             element=el_now,
                             window_title=w_title,
                             url=page_url,
+                            held_keys=tuple(held_now),
                         )
 
                         sub_countdown_label = (

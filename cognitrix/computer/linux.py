@@ -560,6 +560,7 @@ class LinuxBackend:
         self._redirected: set[int] = set()
         self._focus: dict[int, Element] = {}  # the control we last gave focus to, per window
         self._last: dict[int, list[Element]] = {}
+        self._bg_held_buttons: dict[int, tuple[int, int, int, set[int]]] = {}
         self._uid = os.getuid()
 
     # -- windows --------------------------------------------------------
@@ -1066,20 +1067,67 @@ class LinuxBackend:
                 self._send(target, 5, number, mod_state | (1 << (7 + number)), x, y, wx, wy, 1 << 3)  # ButtonRelease
             self.x.lib.XSync(self.x.dpy, 0)
 
+    def _bg_held_state(self) -> dict[int, tuple[int, int, int, set[int]]]:
+        state = getattr(self, '_bg_held_buttons', None)
+        if state is None:
+            state = {}
+            self._bg_held_buttons = state
+        return state
+
     def post_move(self, window_id: int, x: int, y: int) -> None:
+        wid = int(window_id)
         with self._guard:
-            target, wx, wy = self.x.deepest(int(window_id), x, y)
-            self._send(target, 6, 0, 0, x, y, wx, wy, 1 << 6)  # MotionNotify
+            held = self._bg_held_state().get(wid)
+            if held and held[3]:
+                target, origin_x, origin_y, buttons = held
+                wx = x - origin_x
+                wy = y - origin_y
+                btn_mask = 0
+                for btn in buttons:
+                    btn_mask |= 1 << (7 + btn)
+                motion_mask = (1 << 6) | btn_mask | (1 << 13)
+                self._send(target, 6, 0, btn_mask, x, y, wx, wy, motion_mask)
+            else:
+                target, wx, wy = self.x.deepest(wid, x, y)
+                self._send(target, 6, 0, 0, x, y, wx, wy, 1 << 6)  # MotionNotify
             self.x.lib.XSync(self.x.dpy, 0)
 
     def post_mouse_button(self, window_id: int, action: str, x: int, y: int, button: str = 'left') -> None:
         number = {'left': 1, 'middle': 2, 'right': 3}.get(button, 1)
+        wid = int(window_id)
         with self._guard:
-            target, wx, wy = self.x.deepest(int(window_id), x, y)
+            held_map = self._bg_held_state()
             if action == 'down':
-                self._send(target, 4, number, 0, x, y, wx, wy, 1 << 2)
+                held = held_map.get(wid)
+                if held and held[3]:
+                    target, origin_x, origin_y, buttons = held
+                    wx = x - origin_x
+                    wy = y - origin_y
+                    btn_mask = 0
+                    for btn in buttons:
+                        btn_mask |= 1 << (7 + btn)
+                    self._send(target, 4, number, btn_mask, x, y, wx, wy, 1 << 2)
+                    buttons.add(number)
+                else:
+                    target, wx, wy = self.x.deepest(wid, x, y)
+                    self._send(target, 4, number, 0, x, y, wx, wy, 1 << 2)
+                    held_map[wid] = (target, x - wx, y - wy, {number})
             elif action == 'up':
-                self._send(target, 5, number, 1 << (7 + number), x, y, wx, wy, 1 << 3)
+                held = held_map.get(wid)
+                if held:
+                    target, origin_x, origin_y, buttons = held
+                    wx = x - origin_x
+                    wy = y - origin_y
+                    btn_mask = 1 << (7 + number)
+                    for btn in buttons:
+                        btn_mask |= 1 << (7 + btn)
+                    self._send(target, 5, number, btn_mask, x, y, wx, wy, 1 << 3)
+                    buttons.discard(number)
+                    if not buttons:
+                        held_map.pop(wid, None)
+                else:
+                    target, wx, wy = self.x.deepest(wid, x, y)
+                    self._send(target, 5, number, 1 << (7 + number), x, y, wx, wy, 1 << 3)
             else:
                 raise ValueError(f"unknown mouse action '{action}'")
             self.x.lib.XSync(self.x.dpy, 0)
