@@ -1,0 +1,643 @@
+"""Unit tests for core computer-use primitives, OS backend parity, and safety rules."""
+from __future__ import annotations
+
+import ctypes
+import importlib
+import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+from PIL import Image
+
+from cognitrix.computer import (
+    CONFIRMED,
+    UNVERIFIED,
+    Blocked,
+    Driver,
+    DriverError,
+    Element,
+    HumanControl,
+    Unsupported,
+    WindowInfo,
+    _parse_key_chord,
+    fingerprint_of,
+)
+from cognitrix.computer.safety import evaluate_action
+
+
+class RichFakeBackend:
+    """Fake backend implementing all core + new optional primitives."""
+
+    def __init__(self):
+        self.windows = {
+            1: WindowInfo(1, 'Editor', 'editor.exe', 10, rect=(100, 50, 2660, 1650)),
+            2: WindowInfo(2, 'Notes', 'notepad.exe', 11, rect=(0, 0, 800, 600)),
+        }
+        self.trees = {
+            1: [Element('Button', 'Save', actions=['invoke'], rect=(120, 70, 220, 120))],
+            2: [Element('Document', 'Body', value='', actions=['set_value'], rect=(10, 10, 790, 590))],
+        }
+        self.fg = 99
+        self.calls: list[tuple] = []
+        self.clipboard = 'initial'
+        self.monitors = [
+            {'id': 0, 'name': 'DP-1', 'x': 0, 'y': 0, 'width': 1920, 'height': 1080, 'primary': True},
+        ]
+        self.mutate_on_action = True
+
+    def _bump(self, wid: int) -> None:
+        if self.mutate_on_action:
+            w = self.windows[wid]
+            w.title = w.title + '*'
+
+    def list_windows(self):
+        return list(self.windows.values())
+
+    def window(self, wid):
+        return self.windows.get(wid)
+
+    def foreground(self):
+        return self.fg
+
+    def launch(self, target, args=None):
+        pass
+
+    def prepare(self, wid):
+        return ''
+
+    def capture(self, wid):
+        w = self.windows[wid]
+        return Image.new('RGB', (w.rect[2] - w.rect[0], w.rect[3] - w.rect[1]), 'white'), w.rect[:2], ''
+
+    def elements(self, wid):
+        return list(self.trees.get(wid, []))
+
+    def element_state(self, element):
+        return element
+
+    def perform(self, element, action, value=None):
+        self.calls.append(('perform', element.name, action, value))
+
+    def focused_element(self, wid):
+        return None
+
+    def post_click(self, wid, x, y, button, double, *, clicks=1, modifiers=()):
+        self.calls.append(('post_click', wid, x, y, button, double, clicks, tuple(modifiers)))
+        self._bump(wid)
+
+    def post_move(self, wid, x, y):
+        self.calls.append(('post_move', wid, x, y))
+        self._bump(wid)
+
+    def post_drag(self, wid, fx, fy, tx, ty, button='left', duration_ms=300, steps=12):
+        self.calls.append(('post_drag', wid, fx, fy, tx, ty, button, duration_ms, steps))
+        self._bump(wid)
+
+    def post_mouse_button(self, wid, action, x, y, button='left'):
+        self.calls.append(('post_mouse_button', wid, action, x, y, button))
+        self._bump(wid)
+
+    def post_text(self, wid, text):
+        self.calls.append(('post_text', wid, text))
+
+    def post_key(self, wid, key, mods=()):
+        self.calls.append(('post_key', wid, key, tuple(mods)))
+        self._bump(wid)
+
+    def post_key_state(self, wid, key, action):
+        self.calls.append(('post_key_state', wid, key, action))
+        self._bump(wid)
+
+    def post_scroll(self, wid, x, y, amount, horizontal=False):
+        self.calls.append(('post_scroll', wid, x, y, amount, horizontal))
+        self._bump(wid)
+
+    def manage_window(self, wid, action, *, x=None, y=None, width=None, height=None):
+        self.calls.append(('manage_window', wid, action, x, y, width, height))
+        return f'done {action}'
+
+    def clipboard_read(self):
+        self.calls.append(('clipboard_read',))
+        return self.clipboard
+
+    def clipboard_write(self, text):
+        self.calls.append(('clipboard_write', text))
+        self.clipboard = text
+
+    def list_monitors(self):
+        return list(self.monitors)
+
+    def fingerprint(self, wid):
+        return fingerprint_of(self.windows[wid].title, self.trees[wid])
+
+    def give_back_focus(self, wid):
+        return True
+
+    def bring_to_front(self, wid):
+        self.fg = wid
+        return True
+
+    def idle_seconds(self):
+        return 10.0
+
+    def cursor_pos(self):
+        return (10, 10)
+
+    def set_cursor_pos(self, x, y):
+        self.calls.append(('set_cursor_pos', x, y))
+
+    def send_click(self, x, y, button, double, still_ok, *, clicks=1, modifiers=()):
+        if not still_ok():
+            return False
+        self.calls.append(('send_click', x, y, button, double, clicks, tuple(modifiers)))
+        self._bump(self.fg)
+        return True
+
+    def send_move(self, x, y, still_ok):
+        if not still_ok():
+            return False
+        self.calls.append(('send_move', x, y))
+        self._bump(self.fg)
+        return True
+
+    def send_drag(self, fx, fy, tx, ty, button, duration_ms, steps, still_ok):
+        if not still_ok():
+            return False
+        self.calls.append(('send_drag', fx, fy, tx, ty, button, duration_ms, steps))
+        self._bump(self.fg)
+        return True
+
+    def send_mouse_button(self, action, x, y, button, still_ok):
+        if not still_ok():
+            return False
+        self.calls.append(('send_mouse_button', action, x, y, button))
+        self._bump(self.fg)
+        return True
+
+    def send_scroll(self, x, y, amount, horizontal, still_ok):
+        if not still_ok():
+            return False
+        self.calls.append(('send_scroll', x, y, amount, horizontal))
+        self._bump(self.fg)
+        return True
+
+    def send_text(self, text, still_ok):
+        return True
+
+    def send_key(self, key, mods, still_ok):
+        if not still_ok():
+            return False
+        self.calls.append(('send_key', key, tuple(mods)))
+        self._bump(self.fg)
+        return True
+
+    def send_key_state(self, key, action, still_ok):
+        if not still_ok():
+            return False
+        self.calls.append(('send_key_state', key, action))
+        self._bump(self.fg)
+        return True
+
+
+class LegacyStubBackend:
+    """Minimal 5-arg stub backend without new optional methods."""
+
+    def __init__(self):
+        self.win = WindowInfo(2, 'Notes', 'notepad.exe', 11, rect=(0, 0, 800, 600))
+        self.calls = []
+
+    def list_windows(self):
+        return [self.win]
+
+    def window(self, wid):
+        return self.win if wid == 2 else None
+
+    def foreground(self):
+        return 99
+
+    def launch(self, target, args=None):
+        pass
+
+    def prepare(self, wid):
+        return ''
+
+    def capture(self, wid):
+        return Image.new('RGB', (800, 600), 'white'), (0, 0), ''
+
+    def elements(self, wid):
+        return []
+
+    def element_state(self, el):
+        return el
+
+    def perform(self, el, action, value=None):
+        pass
+
+    def focused_element(self, wid):
+        return None
+
+    def post_click(self, wid, x, y, button, double):
+        self.calls.append(('post_click', wid, x, y, button, double))
+
+    def post_text(self, wid, text):
+        pass
+
+    def post_key(self, wid, key, mods=()):
+        pass
+
+    def post_scroll(self, wid, x, y, amount, horizontal=False):
+        pass
+
+    def fingerprint(self, wid):
+        return 'fp'
+
+    def give_back_focus(self, wid):
+        return True
+
+
+def _driver(backend=None) -> Driver:
+    d = Driver(backend or RichFakeBackend())
+    d.settle_s = 0
+    d.screen_idle_s = 0
+    return d
+
+
+# -- Driver mouse primitives -------------------------------------------------
+
+def test_move_pointer_background_and_screen():
+    b = RichFakeBackend()
+    d = _driver(b)
+    d.look(2)
+
+    r1 = d.move_pointer(2, 100, 200)
+    assert r1.status == CONFIRMED
+    assert ('post_move', 2, 100, 200) in b.calls
+
+    r2 = d.move_pointer(2, 150, 250, use_screen=True)
+    assert r2.status == CONFIRMED
+    assert ('send_move', 150, 250) in b.calls
+
+    with pytest.raises(DriverError):
+        d.move_pointer(2, 900, 100)
+
+
+def test_drag_background_and_screen():
+    b = RichFakeBackend()
+    d = _driver(b)
+    d.look(2)
+
+    r1 = d.drag(2, 10, 20, 200, 300, button='right', duration_ms=150, steps=6)
+    assert r1.status == CONFIRMED
+    assert ('post_drag', 2, 10, 20, 200, 300, 'right', 150, 6) in b.calls
+
+    r2 = d.drag(2, 20, 30, 100, 120, use_screen=True)
+    assert r2.status == CONFIRMED
+    assert ('send_drag', 20, 30, 100, 120, 'left', 300, 12) in b.calls
+
+    with pytest.raises(DriverError):
+        d.drag(2, 10, 10, 999, 10)
+    with pytest.raises(DriverError):
+        d.drag(2, 10, 10, 50, 50, button='invalid')
+
+
+def test_mouse_button_down_up():
+    b = RichFakeBackend()
+    d = _driver(b)
+    d.look(2)
+
+    r1 = d.mouse_button(2, 'down', 50, 60, button='middle')
+    assert r1.status == CONFIRMED
+    assert ('post_mouse_button', 2, 'down', 50, 60, 'middle') in b.calls
+
+    r2 = d.mouse_button(2, 'up', 50, 60, button='middle', use_screen=True)
+    assert r2.status == CONFIRMED
+    assert ('send_mouse_button', 'up', 50, 60, 'middle') in b.calls
+
+    with pytest.raises(DriverError):
+        d.mouse_button(2, 'hold', 50, 60)
+
+
+def test_click_point_middle_triple_and_modifiers():
+    b = RichFakeBackend()
+    d = _driver(b)
+    d.look(2)
+
+    d.click_point(2, 40, 50, button='middle', clicks=3, modifiers=['control', 'shift'])
+    assert ('post_click', 2, 40, 50, 'middle', True, 3, ('ctrl', 'shift')) in b.calls
+
+    # Backwards compatibility: double=True sets clicks >= 2
+    d.click_point(2, 40, 50, double=True, use_screen=True)
+    assert ('send_click', 40, 50, 'left', True, 2, ()) in b.calls
+
+
+def test_legacy_stub_backend_compatibility_and_unsupported():
+    stub = LegacyStubBackend()
+    d = _driver(stub)
+    d.look(2)
+
+    res = d.click_point(2, 10, 20, double=True)
+    assert res.status == UNVERIFIED
+    assert ('post_click', 2, 10, 20, 'left', True) in stub.calls
+
+    with pytest.raises(Unsupported):
+        d.click_point(2, 10, 20, clicks=3)
+    with pytest.raises(Unsupported):
+        d.click_point(2, 10, 20, modifiers=['ctrl'])
+    with pytest.raises(Unsupported):
+        d.move_pointer(2, 10, 20)
+    with pytest.raises(Unsupported):
+        d.manage_window(2, 'minimize')
+    with pytest.raises(Unsupported):
+        d.clipboard_read()
+    with pytest.raises(Unsupported):
+        d.list_monitors()
+
+
+# -- Keyboard chord parsing & key_hold ---------------------------------------
+
+@pytest.mark.parametrize(
+    ('raw', 'expected'),
+    [
+        ('+', ([], '+')),
+        ('ctrl++', (['ctrl'], '+')),
+        ('ctrl + +', (['ctrl'], '+')),
+        ('ctrl+=', (['ctrl'], '=')),
+        (' ', ([], 'space')),
+        ('space', ([], 'space')),
+        ('ctrl+shift+pgup', (['ctrl', 'shift'], 'pageup')),
+        ('cmd+bs', (['cmd'], 'backspace')),
+        ('option+ins', (['alt'], 'insert')),
+        ('meta+pgdn', (['meta'], 'pagedown')),
+    ],
+)
+def test_parse_key_chord_edge_cases(raw, expected):
+    assert _parse_key_chord(raw) == expected
+
+
+def test_press_key_repeat_and_key_hold():
+    b = RichFakeBackend()
+    d = _driver(b)
+
+    r = d.press_key(2, 'ctrl++', repeat=3)
+    assert r.status == CONFIRMED
+    key_calls = [c for c in b.calls if c[0] == 'post_key']
+    assert key_calls == [('post_key', 2, '+', ('ctrl',))] * 3
+
+    h1 = d.key_hold(2, 'shift', 'down')
+    assert h1.status == CONFIRMED
+    assert ('post_key_state', 2, 'shift', 'down') in b.calls
+
+    h2 = d.key_hold(2, 'shift', 'up', use_screen=True)
+    assert h2.status == CONFIRMED
+    assert ('send_key_state', 'shift', 'up') in b.calls
+
+    with pytest.raises(DriverError):
+        d.key_hold(2, 'ctrl+a', 'down')
+    with pytest.raises(DriverError):
+        d.key_hold(2, 'a', 'tap')
+
+
+# -- Scroll with (x, y) & use_screen -----------------------------------------
+
+def test_scroll_with_coordinates_and_use_screen():
+    b = RichFakeBackend()
+    d = _driver(b)
+    d.look(2)
+
+    r1 = d.scroll(2, 'down', 4, x=120, y=240)
+    assert r1.status == CONFIRMED
+    assert ('post_scroll', 2, 120, 240, -4, False) in b.calls
+
+    r2 = d.scroll(2, 'right', 2, x=120, y=240, use_screen=True)
+    assert r2.status == CONFIRMED
+    assert ('send_scroll', 120, 240, 2, True) in b.calls
+
+
+# -- Window management, clipboard, monitors, crop ----------------------------
+
+def test_manage_window_and_snapshot_invalidation():
+    b = RichFakeBackend()
+    d = _driver(b)
+    d.look(2)
+
+    r = d.manage_window(2, 'move', x=50, y=60)
+    assert r.status == CONFIRMED
+    assert ('manage_window', 2, 'move', 50, 60, None, None) in b.calls
+    assert 2 not in d._snapshots
+
+    with pytest.raises(DriverError):
+        d.manage_window(2, 'move', x=50)
+    with pytest.raises(DriverError):
+        d.manage_window(2, 'resize', width=0, height=100)
+    with pytest.raises(DriverError):
+        d.manage_window(2, 'explode')
+
+
+def test_clipboard_and_monitors():
+    b = RichFakeBackend()
+    d = _driver(b)
+
+    assert d.clipboard_read() == 'initial'
+    res = d.clipboard_write('hello')
+    assert res.status == CONFIRMED
+    assert d.clipboard_read() == 'hello'
+    assert d.list_monitors()[0]['primary'] is True
+
+    d.hold('Amos')
+    with pytest.raises(HumanControl):
+        d.clipboard_read()
+    d.release()
+
+
+def test_look_crop_zooms_without_false_stale_on_click():
+    b = RichFakeBackend()
+    d = _driver(b)
+
+    # Window 1 is 2560x1600 -> normally downscaled (scale=2.0).
+    # Cropping a 400x300 region keeps scale=1.0 and shifts origin by (200, 100).
+    img, snap, _, _ = d.look(1, crop=(200, 100, 400, 300))
+    assert img.size == (400, 300)
+    assert snap.scale == 1.0
+    assert snap.origin == (300, 150)  # win.rect[:2]=(100, 50) + (200, 100)
+
+    # Clicking (50, 60) in the cropped image should hit (350, 210) in screen coords.
+    d.click_point(1, 50, 60)
+    assert ('post_click', 1, 350, 210, 'left', False, 1, ()) in b.calls
+
+
+# -- Safety gate classification ----------------------------------------------
+
+def test_safety_new_actions():
+    assert evaluate_action('move_mouse_in_window', window_title='1Password Vault').verdict == 'allow'
+    assert evaluate_action('move_pointer', window_title='Bitwarden').verdict == 'allow'
+    assert evaluate_action('list_monitors', window_title='Bitwarden').verdict == 'allow'
+
+    assert evaluate_action('clipboard_read', window_title='Bitwarden - Vault').verdict == 'block'
+    assert evaluate_action('clipboard_read', window_title='Notes').verdict == 'allow'
+
+    assert evaluate_action('clipboard_write', text='ghp_1234567890123456789012345').verdict == 'block'
+    assert evaluate_action('clipboard_write', text='hello world').verdict == 'allow'
+
+    assert evaluate_action('manage_window', label='close', window_title='Notes').verdict == 'allow'
+    assert evaluate_action('manage_window', label='close', window_title='1Password').verdict == 'block'
+    assert evaluate_action('manage_window', label='close my account').verdict == 'escalate'
+
+    assert evaluate_action('drag_in_window', window_title='KeePassXC').verdict == 'block'
+    assert evaluate_action('mouse_button_in_window', window_title='KeePassXC').verdict == 'block'
+    assert evaluate_action('key_hold_in_window', text='shift+delete').verdict == 'escalate'
+
+
+# -- macOS UTF-16 fix & backend parity (mocked Quartz/AppKit/AS) -------------
+
+def test_macos_post_text_utf16_length_and_primitives(monkeypatch):
+    fake_q = MagicMock()
+    fake_q.kCGEventLeftMouseDown = 1
+    fake_q.kCGEventLeftMouseUp = 2
+    fake_q.kCGEventLeftMouseDragged = 6
+    fake_q.kCGEventMouseMoved = 5
+    fake_q.kCGMouseButtonLeft = 0
+    fake_q.kCGEventFlagMaskCommand = 1 << 20
+    fake_q.kCGScrollEventUnitLine = 0
+    fake_q.kCGHIDEventTap = 0
+
+    fake_as = MagicMock()
+    fake_as.AXIsProcessTrusted.return_value = True
+
+    fake_appkit = MagicMock()
+
+    monkeypatch.setitem(sys.modules, 'Quartz', fake_q)
+    monkeypatch.setitem(sys.modules, 'ApplicationServices', fake_as)
+    monkeypatch.setitem(sys.modules, 'AppKit', fake_appkit)
+
+    import cognitrix.computer.macos as macos_mod
+    importlib.reload(macos_mod)
+
+    backend = macos_mod.MacBackend()
+    backend._windows[7] = (MagicMock(), 4242)
+
+    # 'Hi 🚀' has len == 4, but UTF-16 code-unit count == 5 (surrogate pair for 🚀).
+    backend.post_text(7, 'Hi 🚀')
+    unicode_calls = fake_q.CGEventKeyboardSetUnicodeString.call_args_list
+    assert len(unicode_calls) == 2  # key down + key up
+    assert unicode_calls[0].args[1] == 5
+    assert unicode_calls[0].args[2] == 'Hi 🚀'
+
+    backend.post_click(7, 10, 20, 'left', False, clicks=3, modifiers=('cmd',))
+    assert fake_q.CGEventPostToPid.call_count >= 6
+
+    backend.post_drag(7, 0, 0, 30, 30, steps=3, duration_ms=0)
+    assert backend.send_scroll(10, 20, -3, False, lambda: True) is True
+
+
+# -- Linux backend mocked X11 primitives -------------------------------------
+
+def test_linux_prepare_unminimizes_and_new_primitives(monkeypatch):
+    import cognitrix.computer.linux as linux_mod
+
+    backend = linux_mod.LinuxBackend.__new__(linux_mod.LinuxBackend)
+    backend._guard = __import__('threading').RLock()
+    backend._redirected = set()
+    backend._focus = {}
+    backend._last = {}
+    backend._uid = 1000
+    backend.atspi = None
+
+    fake_lib = MagicMock()
+    fake_lib.XStringToKeysym.return_value = 0xFFE1
+    fake_lib.XKeysymToKeycode.return_value = 50
+    fake_x = SimpleNamespace(
+        lib=fake_lib,
+        dpy=1,
+        root=10,
+        xtest=MagicMock(),
+        atom=lambda name: 100,
+        deepest=lambda wid, x, y: (wid, x, y),
+        attrs=lambda wid: SimpleNamespace(width=1920, height=1080, override_redirect=False, map_state=2),
+        prop=lambda wid, name: None,
+        text_prop=lambda wid, *names: 'App',
+        to_root=lambda wid: (0, 0),
+    )
+    backend.x = fake_x
+
+    states = [
+        WindowInfo(5, 'App', 'app', 1, minimized=True, rect=(0, 0, 800, 600)),
+        WindowInfo(5, 'App', 'app', 1, minimized=False, rect=(0, 0, 800, 600)),
+    ]
+    backend.window = lambda wid: states.pop(0) if states else None
+    note = backend.prepare(5)
+    assert 'restored' in note.lower()
+    fake_lib.XMapWindow.assert_called_once_with(1, 5)
+
+    backend.post_move(5, 10, 20)
+    backend.post_mouse_button(5, 'down', 10, 20, 'middle')
+    backend.post_drag(5, 0, 0, 20, 20, steps=2, duration_ms=0)
+    backend.post_key_state(5, 'shift', 'down')
+    assert backend.send_scroll(10, 20, 2, False, lambda: True) is True
+    assert backend.list_monitors()[0]['width'] == 1920
+
+
+# -- Windows backend mocked WinDLL check -------------------------------------
+
+def test_windows_backend_primitives_mocked(monkeypatch):
+    fake_user32 = MagicMock()
+    fake_user32.ScreenToClient.return_value = 1
+    fake_user32.ChildWindowFromPointEx.return_value = 0
+    fake_user32.PostMessageW.return_value = 1
+    fake_user32.SetWindowPos.return_value = 1
+    fake_user32.ShowWindow.return_value = 1
+    fake_user32.SendInput.return_value = 1
+    fake_user32.MapVirtualKeyW.return_value = 30
+
+    fake_kernel32 = MagicMock()
+    fake_gdi32 = MagicMock()
+    fake_dwmapi = MagicMock()
+    fake_advapi32 = MagicMock()
+
+    dlls = {
+        'user32': fake_user32,
+        'kernel32': fake_kernel32,
+        'gdi32': fake_gdi32,
+        'dwmapi': fake_dwmapi,
+        'advapi32': fake_advapi32,
+    }
+    import _ctypes
+    monkeypatch.setattr(_ctypes, 'COMError', Exception, raising=False)
+    monkeypatch.setattr(ctypes, 'WINFUNCTYPE', ctypes.CFUNCTYPE, raising=False)
+    monkeypatch.setattr(ctypes, 'WinDLL', lambda name, **kw: dlls[name], raising=False)
+    if not hasattr(ctypes, 'wintypes'):
+        class _RECT(ctypes.Structure):
+            _fields_ = [('left', ctypes.c_long), ('top', ctypes.c_long),
+                        ('right', ctypes.c_long), ('bottom', ctypes.c_long)]
+
+        class _POINT(ctypes.Structure):
+            _fields_ = [('x', ctypes.c_long), ('y', ctypes.c_long)]
+
+        fake_wt = SimpleNamespace(
+            HWND=ctypes.c_void_p, LPWSTR=ctypes.c_wchar_p, LPCWSTR=ctypes.c_wchar_p,
+            BOOL=ctypes.c_int, DWORD=ctypes.c_uint32, UINT=ctypes.c_uint, WORD=ctypes.c_uint16,
+            LONG=ctypes.c_long, WPARAM=ctypes.c_size_t, LPARAM=ctypes.c_ssize_t,
+            HDC=ctypes.c_void_p, HBITMAP=ctypes.c_void_p, HGDIOBJ=ctypes.c_void_p,
+            HANDLE=ctypes.c_void_p, HGLOBAL=ctypes.c_void_p, WCHAR=ctypes.c_wchar,
+            RECT=_RECT, POINT=_POINT,
+        )
+        monkeypatch.setitem(sys.modules, 'ctypes.wintypes', fake_wt)
+
+    import cognitrix.computer.windows as win_mod
+    importlib.reload(win_mod)
+
+    b = win_mod.WindowsBackend.__new__(win_mod.WindowsBackend)
+    b._own_pid = 1
+    b._self_elevated = False
+    b._focus_hwnd = lambda hwnd: hwnd
+
+    b.post_click(100, 10, 20, 'middle', False, clicks=3)
+    assert fake_user32.PostMessageW.call_count >= 7
+
+    b.post_move(100, 15, 25)
+    b.post_mouse_button(100, 'down', 15, 25, 'middle')
+    b.post_drag(100, 0, 0, 20, 20, steps=2, duration_ms=0)
+    b.post_key_state(100, 'enter', 'down')
+    assert b.send_scroll(10, 20, 2, True, lambda: True) is True
+    assert 'Minimized' in b.manage_window(100, 'minimize')
+    assert 'win' in win_mod._MOD_VK

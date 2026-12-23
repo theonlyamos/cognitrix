@@ -19,13 +19,14 @@ import asyncio
 import base64
 import contextvars
 import hashlib
+import inspect
 import io
 import itertools
 import logging
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -124,6 +125,7 @@ class Snapshot:
     origin: tuple[int, int]  # screen position of the image's top-left pixel
     size: tuple[int, int]  # window image size in physical pixels
     scale: float  # physical pixels per pixel of the image the model saw
+    window_rect: tuple[int, int, int, int] | None = None  # full window rect when cropped
 
 
 @dataclass
@@ -191,7 +193,9 @@ def remove_global_listener(callback: Callable[[ActionEvent], None]) -> None:
 
 
 _VERBS = {'click': 'Clicking', 'element': 'Clicking', 'screen': 'Clicking', 'set_text': 'Writing',
-          'type': 'Typing', 'key': 'Pressing', 'scroll': 'Scrolling'}
+          'type': 'Typing', 'key': 'Pressing', 'scroll': 'Scrolling', 'move': 'Moving pointer',
+          'drag': 'Dragging', 'mouse_button': 'Pressing mouse button', 'key_hold': 'Holding key',
+          'window': 'Managing window'}
 
 
 def _app_label(win: WindowInfo) -> str:
@@ -223,22 +227,40 @@ class Backend(Protocol):
     def element_state(self, element: Element) -> Element | None: ...  # fresh read; None when gone
     def perform(self, element: Element, action: str, value: str | None = None) -> None: ...
     def focused_element(self, window_id: int) -> Element | None: ...
-    def post_click(self, window_id: int, x: int, y: int, button: str, double: bool) -> None: ...
+    def post_click(self, window_id: int, x: int, y: int, button: str, double: bool, *,
+                   clicks: int = 1, modifiers: Sequence[str] = ()) -> None: ...
+    def post_move(self, window_id: int, x: int, y: int) -> None: ...
+    def post_drag(self, window_id: int, from_x: int, from_y: int, to_x: int, to_y: int,
+                  button: str = 'left', duration_ms: int = 300, steps: int = 12) -> None: ...
+    def post_mouse_button(self, window_id: int, action: str, x: int, y: int, button: str = 'left') -> None: ...
     def post_text(self, window_id: int, text: str) -> None: ...
-    def post_key(self, window_id: int, key: str) -> None: ...
+    def post_key(self, window_id: int, key: str, mods: Sequence[str] = ()) -> None: ...
+    def post_key_state(self, window_id: int, key: str, action: str) -> None: ...
     def post_scroll(self, window_id: int, x: int, y: int, amount: int, horizontal: bool = False) -> None: ...
     def fingerprint(self, window_id: int) -> str: ...
     def give_back_focus(self, window_id: int) -> bool: ...
     def wake(self, window_id: int) -> None: ...  # optional
+    def manage_window(self, window_id: int, action: str, *, x: int | None = None, y: int | None = None,
+                      width: int | None = None, height: int | None = None) -> str: ...
+    def clipboard_read(self) -> str: ...
+    def clipboard_write(self, text: str) -> None: ...
+    def list_monitors(self) -> list[dict[str, Any]]: ...
     # Real input for use_screen (takes the screen for a moment).
     def bring_to_front(self, window_id: int) -> bool: ...
     def idle_seconds(self) -> float: ...  # since the person's last keyboard/mouse input
     def cursor_pos(self) -> tuple[int, int]: ...
     def set_cursor_pos(self, x: int, y: int) -> None: ...
     # send_* stop and return False as soon as still_ok() is False.
-    def send_click(self, x: int, y: int, button: str, double: bool, still_ok: Callable[[], bool]) -> bool: ...
+    def send_click(self, x: int, y: int, button: str, double: bool, still_ok: Callable[[], bool], *,
+                   clicks: int = 1, modifiers: Sequence[str] = ()) -> bool: ...
+    def send_move(self, x: int, y: int, still_ok: Callable[[], bool]) -> bool: ...
+    def send_drag(self, from_x: int, from_y: int, to_x: int, to_y: int, button: str,
+                  duration_ms: int, steps: int, still_ok: Callable[[], bool]) -> bool: ...
+    def send_mouse_button(self, action: str, x: int, y: int, button: str, still_ok: Callable[[], bool]) -> bool: ...
     def send_text(self, text: str, still_ok: Callable[[], bool]) -> bool: ...
     def send_key(self, key: str, mods: tuple[str, ...], still_ok: Callable[[], bool]) -> bool: ...
+    def send_key_state(self, key: str, action: str, still_ok: Callable[[], bool]) -> bool: ...
+    def send_scroll(self, x: int, y: int, amount: int, horizontal: bool, still_ok: Callable[[], bool]) -> bool: ...
 
 
 # Executables the agent never drives in the background.
@@ -529,7 +551,8 @@ class Driver:
         return last
 
     # -- reading ----------------------------------------------------------
-    def look(self, window_id: int, query: str | None = None, limit: int = 60, viewer: Any = None):
+    def look(self, window_id: int, query: str | None = None, limit: int = 60, viewer: Any = None,
+             crop: tuple[int, int, int, int] | None = None):
         """Screenshot + numbered elements. Returns (image, snapshot, shown, note).
         `viewer` names the caller (an agent): its later actions are refused when
         someone else's look has replaced the snapshot it saw."""
@@ -549,9 +572,27 @@ class Driver:
                 elements = self.backend.elements(win.id)
                 if any(e.role == 'Document' for e in elements):
                     break
-        size = image.size if image is not None else (win.rect[2] - win.rect[0], win.rect[3] - win.rect[1])
+        if crop is not None:
+            cx, cy, cw, ch = (int(v) for v in crop)
+            if cw <= 0 or ch <= 0:
+                raise DriverError('crop width and height must be positive.')
+            if image is not None:
+                iw, ih = image.size
+                x0 = max(0, min(cx, iw))
+                y0 = max(0, min(cy, ih))
+                x1 = max(x0, min(cx + cw, iw))
+                y1 = max(y0, min(cy + ch, ih))
+                if x1 <= x0 or y1 <= y0:
+                    raise DriverError('crop region is outside the captured window.')
+                image = image.crop((x0, y0, x1, y1))
+                origin = (origin[0] + x0, origin[1] + y0)
+            else:
+                origin = (origin[0] + cx, origin[1] + cy)
+            size = image.size if image is not None else (cw, ch)
+        else:
+            size = image.size if image is not None else (win.rect[2] - win.rect[0], win.rect[3] - win.rect[1])
         scale = max(size[0] / _SHOT_MAX_W, size[1] / _SHOT_MAX_H, 1.0)
-        snap = Snapshot(f's{next(_snapshot_ids)}', win.id, elements, origin, size, scale)
+        snap = Snapshot(f's{next(_snapshot_ids)}', win.id, elements, origin, size, scale, tuple(win.rect))
         self._snapshots[win.id] = snap
         if viewer is not None:
             self._seen[(viewer, win.id)] = snap.id
@@ -576,9 +617,27 @@ class Driver:
     @staticmethod
     def _moved(win: WindowInfo, snap: Snapshot) -> tuple[int, int]:
         """How far the window moved since the snapshot; a resized window is stale."""
+        if snap.window_rect is not None:
+            orig_w = snap.window_rect[2] - snap.window_rect[0]
+            orig_h = snap.window_rect[3] - snap.window_rect[1]
+            if (win.rect[2] - win.rect[0], win.rect[3] - win.rect[1]) != (orig_w, orig_h):
+                raise Stale('The window was resized since your last look. Look at it again (look_at_window).')
+            return win.rect[0] - snap.window_rect[0], win.rect[1] - snap.window_rect[1]
         if (win.rect[2] - win.rect[0], win.rect[3] - win.rect[1]) != tuple(snap.size):
             raise Stale('The window was resized since your last look. Look at it again (look_at_window).')
         return win.rect[0] - snap.origin[0], win.rect[1] - snap.origin[1]
+
+    def _backend_method(self, name: str) -> Callable[..., Any]:
+        fn = getattr(self.backend, name, None)
+        if fn is None:
+            raise Unsupported(f'This backend does not support {name}.')
+        return fn
+
+    def _resolve_point(self, snap: Snapshot, x: float, y: float) -> tuple[int, int]:
+        px, py = round(x * snap.scale), round(y * snap.scale)
+        if not (0 <= px < snap.size[0] and 0 <= py < snap.size[1]):
+            raise DriverError(f'({x}, {y}) is outside the window image.')
+        return snap.origin[0] + px, snap.origin[1] + py
 
     def _element(self, window_id: int, index: int, snapshot_id: str | None,
                  viewer: Any = None) -> tuple[Snapshot, Element]:
@@ -628,7 +687,7 @@ class Driver:
             fg_before = self.backend.foreground()
             try:
                 result = body(win)
-            except DriverError:
+            except (DriverError, Unsupported):
                 raise
             except Exception as exc:  # the app or UI Automation rejected the call
                 logger.info('computer-use %s on %s raised %r', action, win.app, exc)
@@ -716,7 +775,7 @@ class Driver:
             max(0, fresh_win.rect[3] - fresh_win.rect[1]),
         )
         scale = max(size[0] / max_dim, size[1] / max_dim, 1.0) if (size[0] > 0 and size[1] > 0) else 1.0
-        snap = Snapshot(f's{next(_snapshot_ids)}', win.id, elements_after, origin, size, scale)
+        snap = Snapshot(f's{next(_snapshot_ids)}', win.id, elements_after, origin, size, scale, tuple(fresh_win.rect))
         self._snapshots[win.id] = snap
         if viewer is not None:
             self._seen[(viewer, win.id)] = snap.id
@@ -967,39 +1026,62 @@ class Driver:
 
     def click_point(self, window_id: int, x: float, y: float, button: str = 'left',
                     double: bool = False, viewer: Any = None, use_screen: bool = False,
-                    observe: bool = False, pacing: Any = None) -> ActionResult:
+                    observe: bool = False, pacing: Any = None,
+                    clicks: int = 1, modifiers: Sequence[str] | None = None) -> ActionResult:
         """Click at (x, y) in the latest look's image coordinates."""
         result = self._click_point(window_id, x, y, button, double, viewer, use_screen,
-                                   observe=observe, pacing=pacing)
+                                   observe=observe, pacing=pacing, clicks=clicks, modifiers=modifiers)
         if self.sandbox and not use_screen and result.status == NEEDS_SCREEN:
             return self._click_point(window_id, x, y, button, double, viewer, True,
-                                     observe=observe, pacing=pacing)
+                                     observe=observe, pacing=pacing, clicks=clicks, modifiers=modifiers)
         return result
 
     def _click_point(self, window_id: int, x: float, y: float, button: str, double: bool, viewer: Any,
-                     use_screen: bool, *, observe: bool = False, pacing: Any = None) -> ActionResult:
+                     use_screen: bool, *, observe: bool = False, pacing: Any = None,
+                     clicks: int = 1, modifiers: Sequence[str] | None = None) -> ActionResult:
+        button = (button or 'left').strip().lower()
+        if button not in ('left', 'right', 'middle'):
+            raise DriverError("button must be 'left', 'right', or 'middle'.")
+        clicks = max(1, int(clicks))
+        if double:
+            clicks = max(clicks, 2)
+        norm_mods = tuple(_KEY_ALIASES.get(m.strip().lower(), m.strip().lower())
+                          for m in (modifiers or ()) if m and m.strip())
         snap = self._snapshot(window_id, viewer)
-        px, py = round(x * snap.scale), round(y * snap.scale)
-        if not (0 <= px < snap.size[0] and 0 <= py < snap.size[1]):
-            raise DriverError(f'({x}, {y}) is outside the window image.')
-        sx, sy = snap.origin[0] + px, snap.origin[1] + py
+        sx, sy = self._resolve_point(snap, x, y)
+
+        click_word = {1: '', 2: 'double-', 3: 'triple-'}.get(clicks, f'{clicks}x ')
+        mod_prefix = '+'.join(norm_mods) + '+' if norm_mods else ''
+
+        def _invoke_click(fn: Callable[..., Any], *args: Any) -> Any:
+            kwargs: dict[str, Any] = {}
+            if _accepts_kwarg(fn, 'clicks'):
+                kwargs['clicks'] = clicks
+            elif clicks > 2:
+                raise Unsupported('This backend does not support multi-click beyond double-click.')
+            if _accepts_kwarg(fn, 'modifiers'):
+                kwargs['modifiers'] = norm_mods
+            elif norm_mods:
+                raise Unsupported('This backend does not support modifier clicks.')
+            return fn(*args, **kwargs)
 
         def body(win: WindowInfo) -> ActionResult:
             before_fp = self.backend.fingerprint(win.id)
             if use_screen:
                 dx, dy = self._moved(win, snap)
                 stopped = self._with_screen(
-                    win, lambda ok: self.backend.send_click(sx + dx, sy + dy, button, double, ok))
+                    win, lambda ok: bool(_invoke_click(self.backend.send_click, sx + dx, sy + dy,
+                                                       button, clicks >= 2, ok)))
                 if stopped:
                     return stopped
-                how = f'{"double-" if double else ""}{button} click at ({x}, {y}) with the screen'
+                how = f'{mod_prefix}{click_word}{button} click at ({x}, {y}) with the screen'
                 after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
                 if after_fp != before_fp:
                     return ActionResult(CONFIRMED, f'{how}; the window changed.' + SCREEN_USED,
                                         settled_ms=settled_ms)
                 return ActionResult(UNVERIFIED, f'{how}, but nothing visible changed.' + SCREEN_USED,
                                     settled_ms=settled_ms)
-            hit = None if (button != 'left' or double or win.kind == 'chromium') else _hit(snap.elements, sx, sy)
+            hit = None if (button != 'left' or clicks != 1 or norm_mods or win.kind == 'chromium') else _hit(snap.elements, sx, sy)
             if hit is not None:
                 live = self.backend.element_state(hit)
                 chosen = _pick_action(live, 'click') if live is not None else None
@@ -1011,8 +1093,8 @@ class Driver:
             if hit is None:
                 # The window may have been moved since the look.
                 dx, dy = self._moved(win, snap)
-                self.backend.post_click(win.id, sx + dx, sy + dy, button, double)
-                how = f'{"double-" if double else ""}{button} click at ({x}, {y})'
+                _invoke_click(self.backend.post_click, win.id, sx + dx, sy + dy, button, clicks >= 2)
+                how = f'{mod_prefix}{click_word}{button} click at ({x}, {y})'
             after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
             if after_fp != before_fp:
                 return ActionResult(CONFIRMED, f'{how}; the window changed. Look again to see it.',
@@ -1021,6 +1103,110 @@ class Driver:
                                 'to check; if it should have reacted, this app may need the screen.' + SCREEN_RETRY,
                                 settled_ms=settled_ms)
         return self._act(window_id, 'screen:click' if use_screen else 'click', body, (sx, sy),
+                         observe=observe, viewer=viewer, pacing=pacing)
+
+    def move_pointer(self, window_id: int, x: float, y: float, *,
+                     use_screen: bool = False, viewer: Any = None,
+                     observe: bool = False, pacing: Any = None) -> ActionResult:
+        """Move/hover the pointer to (x, y) in the latest look's image coordinates."""
+        use_screen = use_screen or self.sandbox
+        snap = self._snapshot(window_id, viewer)
+        sx, sy = self._resolve_point(snap, x, y)
+
+        def body(win: WindowInfo) -> ActionResult:
+            before_fp = self.backend.fingerprint(win.id)
+            dx, dy = self._moved(win, snap)
+            if use_screen:
+                fn = self._backend_method('send_move')
+                stopped = self._with_screen(win, lambda ok: fn(sx + dx, sy + dy, ok))
+                if stopped:
+                    return stopped
+                how = f'moved pointer to ({x}, {y}) with the screen'
+            else:
+                fn = self._backend_method('post_move')
+                fn(win.id, sx + dx, sy + dy)
+                how = f'moved pointer to ({x}, {y})'
+            after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
+            suffix = SCREEN_USED if use_screen else ''
+            if after_fp != before_fp:
+                return ActionResult(CONFIRMED, f'{how}; the window changed.' + suffix, settled_ms=settled_ms)
+            return ActionResult(UNVERIFIED, f'{how}, but nothing visible changed.' + suffix, settled_ms=settled_ms)
+
+        return self._act(window_id, 'screen:move' if use_screen else 'move', body, (sx, sy),
+                         observe=observe, viewer=viewer, pacing=pacing)
+
+    def drag(self, window_id: int, from_x: float, from_y: float, to_x: float, to_y: float, *,
+             button: str = 'left', duration_ms: int = 300, steps: int = 12,
+             use_screen: bool = False, viewer: Any = None,
+             observe: bool = False, pacing: Any = None) -> ActionResult:
+        """Drag from (from_x, from_y) to (to_x, to_y) in the latest look's image coordinates."""
+        button = (button or 'left').strip().lower()
+        if button not in ('left', 'right', 'middle'):
+            raise DriverError("button must be 'left', 'right', or 'middle'.")
+        duration_ms = max(0, int(duration_ms))
+        steps = max(1, int(steps))
+        use_screen = use_screen or self.sandbox
+        snap = self._snapshot(window_id, viewer)
+        fx, fy = self._resolve_point(snap, from_x, from_y)
+        tx, ty = self._resolve_point(snap, to_x, to_y)
+
+        def body(win: WindowInfo) -> ActionResult:
+            before_fp = self.backend.fingerprint(win.id)
+            dx, dy = self._moved(win, snap)
+            if use_screen:
+                fn = self._backend_method('send_drag')
+                stopped = self._with_screen(
+                    win, lambda ok: fn(fx + dx, fy + dy, tx + dx, ty + dy, button, duration_ms, steps, ok))
+                if stopped:
+                    return stopped
+                how = f'dragged {button} from ({from_x}, {from_y}) to ({to_x}, {to_y}) with the screen'
+            else:
+                fn = self._backend_method('post_drag')
+                fn(win.id, fx + dx, fy + dy, tx + dx, ty + dy, button, duration_ms, steps)
+                how = f'dragged {button} from ({from_x}, {from_y}) to ({to_x}, {to_y})'
+            after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
+            suffix = SCREEN_USED if use_screen else ''
+            if after_fp != before_fp:
+                return ActionResult(CONFIRMED, f'{how}; the window changed.' + suffix, settled_ms=settled_ms)
+            return ActionResult(UNVERIFIED, f'{how}, but nothing visible changed.' + suffix, settled_ms=settled_ms)
+
+        return self._act(window_id, 'screen:drag' if use_screen else 'drag', body, (fx, fy),
+                         observe=observe, viewer=viewer, pacing=pacing)
+
+    def mouse_button(self, window_id: int, action: str, x: float, y: float, *,
+                     button: str = 'left', use_screen: bool = False, viewer: Any = None,
+                     observe: bool = False, pacing: Any = None) -> ActionResult:
+        """Press ('down') or release ('up') a mouse button at (x, y)."""
+        action = (action or '').strip().lower()
+        if action not in ('down', 'up'):
+            raise DriverError("action must be 'down' or 'up'.")
+        button = (button or 'left').strip().lower()
+        if button not in ('left', 'right', 'middle'):
+            raise DriverError("button must be 'left', 'right', or 'middle'.")
+        use_screen = use_screen or self.sandbox
+        snap = self._snapshot(window_id, viewer)
+        sx, sy = self._resolve_point(snap, x, y)
+
+        def body(win: WindowInfo) -> ActionResult:
+            before_fp = self.backend.fingerprint(win.id)
+            dx, dy = self._moved(win, snap)
+            if use_screen:
+                fn = self._backend_method('send_mouse_button')
+                stopped = self._with_screen(win, lambda ok: fn(action, sx + dx, sy + dy, button, ok))
+                if stopped:
+                    return stopped
+                how = f'{button} mouse {action} at ({x}, {y}) with the screen'
+            else:
+                fn = self._backend_method('post_mouse_button')
+                fn(win.id, action, sx + dx, sy + dy, button)
+                how = f'{button} mouse {action} at ({x}, {y})'
+            after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
+            suffix = SCREEN_USED if use_screen else ''
+            if after_fp != before_fp:
+                return ActionResult(CONFIRMED, f'{how}; the window changed.' + suffix, settled_ms=settled_ms)
+            return ActionResult(UNVERIFIED, f'{how}, but nothing visible changed.' + suffix, settled_ms=settled_ms)
+
+        return self._act(window_id, 'screen:mouse_button' if use_screen else 'mouse_button', body, (sx, sy),
                          observe=observe, viewer=viewer, pacing=pacing)
 
     def type_text(self, window_id: int, text: str, x: float | None = None,
@@ -1111,25 +1297,27 @@ class Driver:
         return self._act(window_id, 'screen:type', body, point, observe=observe, viewer=viewer, pacing=pacing)
 
     def press_key(self, window_id: int, keys: str, use_screen: bool = False,
-                  viewer: Any = None, observe: bool = False, pacing: Any = None) -> ActionResult:
+                  viewer: Any = None, observe: bool = False, pacing: Any = None,
+                  repeat: int = 1) -> ActionResult:
         use_screen = use_screen or self.sandbox
-        combo = [k.strip().lower() for k in keys.replace(' ', '').split('+') if k.strip()]
-        if not combo:
-            raise DriverError('Give a key, e.g. "enter" or "ctrl+s".')
-        mods, key = combo[:-1], combo[-1]
+        mods, key = _parse_key_chord(keys)
+        repeat = max(1, min(50, int(repeat)))
 
         def body(win: WindowInfo) -> ActionResult:
             if use_screen:
                 before_fp = self.backend.fingerprint(win.id)
-                stopped = self._with_screen(win, lambda ok: self.backend.send_key(
-                    key, tuple(_KEY_ALIASES.get(m, m) for m in mods), ok))
+                stopped = self._with_screen(
+                    win,
+                    lambda ok: all(self.backend.send_key(key, tuple(mods), ok) for _ in range(repeat)),
+                )
                 if stopped:
                     return stopped
                 after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
+                rep = f' ({repeat}x)' if repeat > 1 else ''
                 if after_fp != before_fp:
-                    return ActionResult(CONFIRMED, f'Pressed {keys} with the screen; the window changed.'
+                    return ActionResult(CONFIRMED, f'Pressed {keys}{rep} with the screen; the window changed.'
                                         + SCREEN_USED, settled_ms=settled_ms)
-                return ActionResult(UNVERIFIED, f'Pressed {keys} with the screen, but nothing visible changed.'
+                return ActionResult(UNVERIFIED, f'Pressed {keys}{rep} with the screen, but nothing visible changed.'
                                     + SCREEN_USED, settled_ms=settled_ms)
             if win.kind == 'chromium':
                 return ActionResult(NEEDS_SCREEN, 'Keys can only be pressed in this app (Chromium/Electron) with '
@@ -1137,18 +1325,23 @@ class Driver:
             before_fp = self.backend.fingerprint(win.id)
             target = _accelerator(self.backend.elements(win.id), mods, key) if mods else None
             if target is not None:
-                self.backend.perform(target, _pick_action(target, 'click') or 'invoke')
+                for _ in range(repeat):
+                    self.backend.perform(target, _pick_action(target, 'click') or 'invoke')
                 how = f'{keys} ({target.role} {target.name!r})'
             elif mods:
                 try:
-                    self.backend.post_key(win.id, key, tuple(_KEY_ALIASES.get(m, m) for m in mods))
+                    for _ in range(repeat):
+                        self.backend.post_key(win.id, key, tuple(mods))
                 except (RuntimeError, ValueError) as exc:
                     return ActionResult(NEEDS_SCREEN, f"{keys} can't be sent in the background here ({exc}). "
                                         'Look for the command as an element instead.' + SCREEN_RETRY)
                 how = f'pressed {keys}'
             else:
-                self.backend.post_key(win.id, key)
+                for _ in range(repeat):
+                    self.backend.post_key(win.id, key)
                 how = f'pressed {key}'
+            if repeat > 1:
+                how += f' ({repeat}x)'
             after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
             if after_fp != before_fp:
                 return ActionResult(CONFIRMED, f'{how}; the window changed.', settled_ms=settled_ms)
@@ -1157,21 +1350,95 @@ class Driver:
         return self._act(window_id, f'{"screen:" if use_screen else ""}key:{keys}', body,
                          observe=observe, viewer=viewer, pacing=pacing)
 
+    def key_hold(self, window_id: int, key: str, action: str, *,
+                 use_screen: bool = False, viewer: Any = None,
+                 observe: bool = False, pacing: Any = None) -> ActionResult:
+        """Press ('down') or release ('up') a single key."""
+        action = (action or '').strip().lower()
+        if action not in ('down', 'up'):
+            raise DriverError("action must be 'down' or 'up'.")
+        mods, norm_key = _parse_key_chord(key)
+        if mods:
+            raise DriverError('key_hold takes a single key, not a chord.')
+        use_screen = use_screen or self.sandbox
+
+        def body(win: WindowInfo) -> ActionResult:
+            before_fp = self.backend.fingerprint(win.id)
+            if use_screen:
+                fn = self._backend_method('send_key_state')
+                stopped = self._with_screen(win, lambda ok: fn(norm_key, action, ok))
+                if stopped:
+                    return stopped
+                how = f'key {norm_key} {action} with the screen'
+            else:
+                fn = self._backend_method('post_key_state')
+                fn(win.id, norm_key, action)
+                how = f'key {norm_key} {action}'
+            after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
+            suffix = SCREEN_USED if use_screen else ''
+            if after_fp != before_fp:
+                return ActionResult(CONFIRMED, f'{how}; the window changed.' + suffix, settled_ms=settled_ms)
+            return ActionResult(UNVERIFIED, f'{how}, but nothing visible changed.' + suffix, settled_ms=settled_ms)
+
+        return self._act(window_id, 'screen:key_hold' if use_screen else 'key_hold', body,
+                         observe=observe, viewer=viewer, pacing=pacing)
+
     def scroll(self, window_id: int, direction: str = 'down', amount: int = 3,
                index: int | None = None, snapshot_id: str | None = None,
+               x: float | None = None, y: float | None = None,
+               use_screen: bool = False,
                viewer: Any = None, observe: bool = False, pacing: Any = None) -> ActionResult:
         direction = direction.lower()
         if direction not in ('up', 'down', 'left', 'right'):
             raise DriverError('direction must be up, down, left or right.')
+        snap: Snapshot | None = None
+        point: tuple[int, int] | None = None
+        if x is not None and y is not None:
+            snap = self._snapshot(window_id, viewer)
+            point = self._resolve_point(snap, x, y)
 
         def body(win: WindowInfo) -> ActionResult:
             before_fp = self.backend.fingerprint(win.id)
+            sign = 1 if direction in ('up', 'right') else -1
+            horiz = direction in ('left', 'right')
+            if use_screen:
+                if point is not None and snap is not None:
+                    dx, dy = self._moved(win, snap)
+                    cx, cy = point[0] + dx, point[1] + dy
+                else:
+                    target = None
+                    if index is not None:
+                        _, target = self._element(win.id, index, snapshot_id, viewer)
+                    rect = target.rect if target is not None else win.rect
+                    cx, cy = _center(rect)
+                fn = self._backend_method('send_scroll')
+                stopped = self._with_screen(win, lambda ok: fn(cx, cy, sign * int(amount), horiz, ok))
+                if stopped:
+                    return stopped
+                after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
+                if after_fp != before_fp:
+                    return ActionResult(CONFIRMED, f'Scrolled {direction} with the screen; the window changed.'
+                                        + SCREEN_USED, settled_ms=settled_ms)
+                return ActionResult(UNVERIFIED, f'Scrolled {direction} with the screen, but nothing visible changed.'
+                                    + SCREEN_USED, settled_ms=settled_ms)
+
+            if point is not None and snap is not None:
+                dx, dy = self._moved(win, snap)
+                cx, cy = point[0] + dx, point[1] + dy
+                self.backend.post_scroll(win.id, cx, cy, sign * int(amount), horiz)
+                after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
+                if after_fp != before_fp:
+                    return ActionResult(CONFIRMED, f'Scrolled {direction}; the window changed.',
+                                        settled_ms=settled_ms)
+                return ActionResult(UNVERIFIED, f'Scrolled {direction}, but nothing visible changed (maybe already at '
+                                    'the end). Look at the window to check.', settled_ms=settled_ms)
+
             target = None
             if index is not None:
                 _, target = self._element(win.id, index, snapshot_id, viewer)
             else:
-                snap = self._snapshots.get(win.id)
-                scrollable = [e for e in (snap.elements if snap else []) if 'scroll' in e.actions]
+                latest = self._snapshots.get(win.id)
+                scrollable = [e for e in (latest.elements if latest else []) if 'scroll' in e.actions]
                 if scrollable:
                     target = self.backend.element_state(max(scrollable, key=_area))
             # Chromium ignores posted wheel messages, so its scroll pattern is
@@ -1196,15 +1463,63 @@ class Driver:
                 dx, dy = self._moved(win, latest)
                 cx, cy = cx + dx, cy + dy
             # Wheel deltas: positive is up, or right on the horizontal wheel.
-            sign = 1 if direction in ('up', 'right') else -1
-            self.backend.post_scroll(win.id, cx, cy, sign * int(amount), direction in ('left', 'right'))
+            self.backend.post_scroll(win.id, cx, cy, sign * int(amount), horiz)
             after_fp, settled_ms = self._wait_settle(win.id, before_fp, pacing=pacing)
             if after_fp != before_fp:
                 return ActionResult(CONFIRMED, f'Scrolled {direction}; the window changed.',
                                     settled_ms=settled_ms)
             return ActionResult(UNVERIFIED, f'Scrolled {direction}, but nothing visible changed (maybe already at '
                                 'the end). Look at the window to check.', settled_ms=settled_ms)
-        return self._act(window_id, 'scroll', body, observe=observe, viewer=viewer, pacing=pacing)
+        return self._act(window_id, 'screen:scroll' if use_screen else 'scroll', body, point,
+                         observe=observe, viewer=viewer, pacing=pacing)
+
+    def manage_window(self, window_id: int, action: str, *,
+                      x: int | None = None, y: int | None = None,
+                      width: int | None = None, height: int | None = None,
+                      viewer: Any = None) -> ActionResult:
+        """Manage a window: focus, minimize, maximize, restore, close, move, or resize."""
+        action = (action or '').strip().lower()
+        if action not in ('focus', 'minimize', 'maximize', 'restore', 'close', 'move', 'resize'):
+            raise DriverError(
+                "action must be 'focus', 'minimize', 'maximize', 'restore', 'close', 'move', or 'resize'.")
+        if action == 'move' and (x is None or y is None):
+            raise DriverError('move requires both x and y.')
+        if action == 'resize' and (width is None or height is None or int(width) <= 0 or int(height) <= 0):
+            raise DriverError('resize requires positive width and height.')
+
+        def body(win: WindowInfo) -> ActionResult:
+            fn = self._backend_method('manage_window')
+            note = fn(
+                win.id,
+                action,
+                x=None if x is None else int(x),
+                y=None if y is None else int(y),
+                width=None if width is None else int(width),
+                height=None if height is None else int(height),
+            )
+            if action in ('move', 'resize', 'close', 'minimize', 'maximize', 'restore'):
+                self._snapshots.pop(win.id, None)
+            return ActionResult(CONFIRMED, note or f'Window {action} completed.')
+
+        return self._act(window_id, f'window:{action}', body, viewer=viewer)
+
+    def clipboard_read(self) -> str:
+        """Read text from the system clipboard."""
+        self._check_stopped()
+        fn = self._backend_method('clipboard_read')
+        return str(fn())
+
+    def clipboard_write(self, text: str) -> ActionResult:
+        """Write text to the system clipboard."""
+        self._check_stopped()
+        fn = self._backend_method('clipboard_write')
+        fn(str(text))
+        return ActionResult(CONFIRMED, f'Wrote {len(str(text))} characters to clipboard.')
+
+    def list_monitors(self) -> list[dict[str, Any]]:
+        """List connected monitors/displays with geometry."""
+        fn = self._backend_method('list_monitors')
+        return list(fn())
 
 
 def _area(e: Element) -> int:
@@ -1243,7 +1558,65 @@ def _state_text(state: dict[str, Any]) -> str:
     return ', '.join(f'{k}={v}' for k, v in _visible(state).items()) or 'changed'
 
 
-_KEY_ALIASES = {'control': 'ctrl', 'del': 'delete', 'esc': 'escape', 'return': 'enter'}
+_KEY_ALIASES = {
+    'control': 'ctrl',
+    'del': 'delete',
+    'esc': 'escape',
+    'return': 'enter',
+    'option': 'alt',
+    'command': 'cmd',
+    'cmd': 'cmd',
+    'meta': 'meta',
+    'super': 'super',
+    'win': 'win',
+    'pgup': 'pageup',
+    'pgdn': 'pagedown',
+    'page_up': 'pageup',
+    'page_down': 'pagedown',
+    'bs': 'backspace',
+    'ins': 'insert',
+    ' ': 'space',
+    'spacebar': 'space',
+}
+
+
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _parse_key_chord(keys: str) -> tuple[list[str], str]:
+    raw = str(keys or '')
+    if not raw:
+        raise DriverError('Give a key, e.g. "enter" or "ctrl+s".')
+    if raw == ' ':
+        return [], 'space'
+    stripped = raw.strip()
+    if not stripped:
+        return [], 'space'
+    if stripped == '+':
+        return [], '+'
+    if stripped.endswith('++'):
+        prefix = stripped[:-2].strip()
+        if prefix.endswith('+'):
+            prefix = prefix[:-1].strip()
+        mods_raw = [p.strip().lower() for p in prefix.split('+') if p.strip()]
+        return [_KEY_ALIASES.get(m, m) for m in mods_raw], '+'
+    parts = [p.strip().lower() for p in stripped.split('+')]
+    if len(parts) >= 2 and parts[-1] == '' and parts[-2] == '':
+        mods_raw = [p for p in parts[:-2] if p]
+        return [_KEY_ALIASES.get(m, m) for m in mods_raw], '+'
+    combo = [p for p in parts if p]
+    if not combo:
+        raise DriverError('Give a key, e.g. "enter" or "ctrl+s".')
+    mods = [_KEY_ALIASES.get(m, m) for m in combo[:-1]]
+    key = _KEY_ALIASES.get(combo[-1], combo[-1])
+    return mods, key
 
 
 def _accelerator(elements: list[Element], mods: list[str], key: str) -> Element | None:

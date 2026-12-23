@@ -26,7 +26,7 @@ import shutil
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from ctypes import POINTER, byref, c_char_p, c_double, c_int, c_long, c_uint, c_ulong, c_void_p
 from typing import Any
 
@@ -183,6 +183,11 @@ class _X:
         sig('XQueryPointer', c_int, c_void_p, c_ulong, POINTER(c_ulong), POINTER(c_ulong), POINTER(c_int),
             POINTER(c_int), POINTER(c_int), POINTER(c_int), POINTER(c_uint))
         sig('XRaiseWindow', c_int, c_void_p, c_ulong)
+        sig('XMapWindow', c_int, c_void_p, c_ulong)
+        sig('XIconifyWindow', c_int, c_void_p, c_ulong, c_int)
+        sig('XMoveWindow', c_int, c_void_p, c_ulong, c_int, c_int)
+        sig('XResizeWindow', c_int, c_void_p, c_ulong, c_uint, c_uint)
+        sig('XDefaultScreen', c_int, c_void_p)
         sig('XDisplayKeycodes', c_int, c_void_p, POINTER(c_int), POINTER(c_int))
         sig('XGetKeyboardMapping', POINTER(c_ulong), c_void_p, ctypes.c_ubyte, c_int, POINTER(c_int))
         sig('XChangeKeyboardMapping', c_int, c_void_p, c_int, c_int, POINTER(c_ulong), c_int)
@@ -654,13 +659,34 @@ class LinuxBackend:
         subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,  # noqa: S603
                          stderr=subprocess.DEVNULL, start_new_session=True)
 
+    def _ewmh_state(self, window_id: int, action: int, atom1: str, atom2: str = '') -> None:
+        event = _XEvent()
+        event.client.type = 33  # ClientMessage
+        event.client.send_event = 1
+        event.client.display = self.x.dpy
+        event.client.window = int(window_id)
+        event.client.message_type = self.x.atom('_NET_WM_STATE')
+        event.client.format = 32
+        event.client.data[0] = action  # 0=remove, 1=add, 2=toggle
+        event.client.data[1] = self.x.atom(atom1)
+        event.client.data[2] = self.x.atom(atom2) if atom2 else 0
+        event.client.data[3] = 2  # pager source
+        self.x.lib.XSendEvent(self.x.dpy, self.x.root, 0, (1 << 20) | (1 << 19), byref(event))
+
     def prepare(self, window_id: int) -> str:
         info = self.window(window_id)
-        if info is not None and info.minimized:
-            # Restoring a window on X11 brings it to the front, so it is left alone.
-            return ('The window is minimized, so there is no picture of it; its controls can still be read '
+        if info is None or not info.minimized:
+            return ''
+        with self._guard:
+            self._ewmh_state(int(window_id), 0, '_NET_WM_STATE_HIDDEN')
+            self.x.lib.XMapWindow(self.x.dpy, int(window_id))
+            self.x.lib.XSync(self.x.dpy, 0)
+        time.sleep(0.2)
+        fresh = self.window(window_id)
+        if fresh is not None and fresh.minimized:
+            return ('The window is minimized and could not be restored; its controls can still be read '
                     'and used.')
-        return ''
+        return 'The window was minimized; it was restored.'
 
     def give_back_focus(self, window_id: int) -> bool:
         with self._guard:
@@ -1019,15 +1045,63 @@ class LinuxBackend:
             a.lib.atspi_component_grab_focus(target.ref.acc.ptr, None)
         self._focus[window_id] = target
 
-    def post_click(self, window_id: int, x: int, y: int, button: str, double: bool) -> None:
+    def post_click(self, window_id: int, x: int, y: int, button: str, double: bool, *,
+                   clicks: int = 1, modifiers: Sequence[str] = ()) -> None:
         number = {'left': 1, 'middle': 2, 'right': 3}.get(button, 1)
+        total_clicks = max(2 if double else 1, int(clicks))
+        mod_state = 0
+        for mod in modifiers:
+            if mod not in _MOD_MASKS:
+                raise ValueError(f"unknown modifier '{mod}'")
+            mod_state |= _MOD_MASKS[mod]
         with self._guard:
             self._focus.pop(int(window_id), None)
             self._focus_at(int(window_id), x, y)
             target, wx, wy = self.x.deepest(int(window_id), x, y)
-            for _ in range(2 if double else 1):
-                self._send(target, 4, number, 0, x, y, wx, wy, 1 << 2)  # ButtonPress
-                self._send(target, 5, number, 1 << (7 + number), x, y, wx, wy, 1 << 3)  # ButtonRelease
+            for _ in range(total_clicks):
+                self._send(target, 4, number, mod_state, x, y, wx, wy, 1 << 2)  # ButtonPress
+                self._send(target, 5, number, mod_state | (1 << (7 + number)), x, y, wx, wy, 1 << 3)  # ButtonRelease
+            self.x.lib.XSync(self.x.dpy, 0)
+
+    def post_move(self, window_id: int, x: int, y: int) -> None:
+        with self._guard:
+            target, wx, wy = self.x.deepest(int(window_id), x, y)
+            self._send(target, 6, 0, 0, x, y, wx, wy, 1 << 6)  # MotionNotify
+            self.x.lib.XSync(self.x.dpy, 0)
+
+    def post_mouse_button(self, window_id: int, action: str, x: int, y: int, button: str = 'left') -> None:
+        number = {'left': 1, 'middle': 2, 'right': 3}.get(button, 1)
+        with self._guard:
+            target, wx, wy = self.x.deepest(int(window_id), x, y)
+            if action == 'down':
+                self._send(target, 4, number, 0, x, y, wx, wy, 1 << 2)
+            elif action == 'up':
+                self._send(target, 5, number, 1 << (7 + number), x, y, wx, wy, 1 << 3)
+            else:
+                raise ValueError(f"unknown mouse action '{action}'")
+            self.x.lib.XSync(self.x.dpy, 0)
+
+    def post_drag(self, window_id: int, from_x: int, from_y: int, to_x: int, to_y: int,
+                  button: str = 'left', duration_ms: int = 300, steps: int = 12) -> None:
+        number = {'left': 1, 'middle': 2, 'right': 3}.get(button, 1)
+        steps = max(1, int(steps))
+        delay = max(0.0, int(duration_ms) / 1000.0 / steps)
+        btn_mask = 1 << (7 + number)
+        with self._guard:
+            target, fx, fy = self.x.deepest(int(window_id), from_x, from_y)
+            self._send(target, 4, number, 0, from_x, from_y, fx, fy, 1 << 2)
+            self.x.lib.XSync(self.x.dpy, 0)
+            last_wx, last_wy = fx, fy
+            for i in range(1, steps + 1):
+                ix = round(from_x + (to_x - from_x) * i / steps)
+                iy = round(from_y + (to_y - from_y) * i / steps)
+                _, wx, wy = self.x.deepest(int(window_id), ix, iy)
+                last_wx, last_wy = wx, wy
+                self._send(target, 6, 0, btn_mask, ix, iy, wx, wy, 1 << 6)
+                self.x.lib.XSync(self.x.dpy, 0)
+                if delay > 0:
+                    time.sleep(delay)
+            self._send(target, 5, number, btn_mask, to_x, to_y, last_wx, last_wy, 1 << 3)
             self.x.lib.XSync(self.x.dpy, 0)
 
     def post_scroll(self, window_id: int, x: int, y: int, amount: int, horizontal: bool = False) -> None:
@@ -1073,6 +1147,27 @@ class LinuxBackend:
                     raise ValueError(f"unknown modifier '{mod}'")
                 state |= _MOD_MASKS[mod]
             self._press(self._key_target(window_id), keysym, state)
+            self.x.lib.XSync(self.x.dpy, 0)
+
+    def post_key_state(self, window_id: int, key: str, action: str) -> None:
+        key = key.lower()
+        name = _KEYSYMS.get(key) or (key.upper() if re.fullmatch(r'f\d{1,2}', key) else key)
+        with self._guard:
+            keysym = self.x.lib.XStringToKeysym(name.encode())
+            if not keysym and len(key) == 1:
+                keysym = ord(key)
+            if not keysym:
+                raise ValueError(f"unknown key '{key}'")
+            code = self.x.lib.XKeysymToKeycode(self.x.dpy, keysym)
+            if not code:
+                raise ValueError('this keyboard layout has no key for it')
+            window, rx, ry, wx, wy = self._key_target(window_id)
+            if action == 'down':
+                self._send(window, 2, code, 0, rx, ry, wx, wy, 1 << 0)
+            elif action == 'up':
+                self._send(window, 3, code, 0, rx, ry, wx, wy, 1 << 1)
+            else:
+                raise ValueError(f"unknown key action '{action}'")
             self.x.lib.XSync(self.x.dpy, 0)
 
     def post_text(self, window_id: int, text: str) -> None:
@@ -1145,20 +1240,99 @@ class LinuxBackend:
             self.x.lib.XSync(self.x.dpy, 0)
         return self.give_back_focus(int(window_id))  # _NET_ACTIVE_WINDOW as a pager
 
-    def send_click(self, x: int, y: int, button: str, double: bool, still_ok: Callable[[], bool]) -> bool:
+    def send_click(self, x: int, y: int, button: str, double: bool, still_ok: Callable[[], bool], *,
+                   clicks: int = 1, modifiers: Sequence[str] = ()) -> bool:
+        number = {'left': 1, 'middle': 2, 'right': 3}.get(button, 1)
+        total_clicks = max(2 if double else 1, int(clicks))
+        xt = self._xtest()
+        mod_codes: list[int] = []
+        with self._guard:
+            for mod in modifiers:
+                if mod not in _MOD_KEYSYMS:
+                    raise ValueError(f"unknown modifier '{mod}'")
+                mod_codes.append(self.x.lib.XKeysymToKeycode(self.x.dpy, self.x.lib.XStringToKeysym(_MOD_KEYSYMS[mod])))
+            xt.XTestFakeMotionEvent(self.x.dpy, -1, int(x), int(y), 0)
+            for code in mod_codes:
+                xt.XTestFakeKeyEvent(self.x.dpy, code, 1, 0)
+            self.x.lib.XSync(self.x.dpy, 0)
+        try:
+            for _ in range(total_clicks):
+                if not still_ok():
+                    return False
+                with self._guard:
+                    xt.XTestFakeButtonEvent(self.x.dpy, number, 1, 0)
+                    xt.XTestFakeButtonEvent(self.x.dpy, number, 0, 0)
+                    self.x.lib.XSync(self.x.dpy, 0)
+                time.sleep(0.03)
+        finally:
+            if mod_codes:
+                with self._guard:
+                    for code in reversed(mod_codes):
+                        xt.XTestFakeKeyEvent(self.x.dpy, code, 0, 0)
+                    self.x.lib.XSync(self.x.dpy, 0)
+        return True
+
+    def send_move(self, x: int, y: int, still_ok: Callable[[], bool]) -> bool:
+        if not still_ok():
+            return False
+        self.set_cursor_pos(x, y)
+        return True
+
+    def send_mouse_button(self, action: str, x: int, y: int, button: str, still_ok: Callable[[], bool]) -> bool:
+        if not still_ok():
+            return False
         number = {'left': 1, 'middle': 2, 'right': 3}.get(button, 1)
         xt = self._xtest()
         with self._guard:
             xt.XTestFakeMotionEvent(self.x.dpy, -1, int(x), int(y), 0)
+            xt.XTestFakeButtonEvent(self.x.dpy, number, 1 if action == 'down' else 0, 0)
             self.x.lib.XSync(self.x.dpy, 0)
-        for _ in range(2 if double else 1):
+        return True
+
+    def send_drag(self, from_x: int, from_y: int, to_x: int, to_y: int, button: str,
+                  duration_ms: int, steps: int, still_ok: Callable[[], bool]) -> bool:
+        if not still_ok():
+            return False
+        number = {'left': 1, 'middle': 2, 'right': 3}.get(button, 1)
+        steps = max(1, int(steps))
+        delay = max(0.0, int(duration_ms) / 1000.0 / steps)
+        xt = self._xtest()
+        with self._guard:
+            xt.XTestFakeMotionEvent(self.x.dpy, -1, int(from_x), int(from_y), 0)
+            xt.XTestFakeButtonEvent(self.x.dpy, number, 1, 0)
+            self.x.lib.XSync(self.x.dpy, 0)
+        try:
+            for i in range(1, steps + 1):
+                if not still_ok():
+                    return False
+                ix = round(from_x + (to_x - from_x) * i / steps)
+                iy = round(from_y + (to_y - from_y) * i / steps)
+                with self._guard:
+                    xt.XTestFakeMotionEvent(self.x.dpy, -1, ix, iy, 0)
+                    self.x.lib.XSync(self.x.dpy, 0)
+                if delay > 0:
+                    time.sleep(delay)
+        finally:
+            with self._guard:
+                xt.XTestFakeButtonEvent(self.x.dpy, number, 0, 0)
+                self.x.lib.XSync(self.x.dpy, 0)
+        return True
+
+    def send_scroll(self, x: int, y: int, amount: int, horizontal: bool, still_ok: Callable[[], bool]) -> bool:
+        if not still_ok():
+            return False
+        number = (7 if amount > 0 else 6) if horizontal else (4 if amount > 0 else 5)
+        xt = self._xtest()
+        with self._guard:
+            xt.XTestFakeMotionEvent(self.x.dpy, -1, int(x), int(y), 0)
+            self.x.lib.XSync(self.x.dpy, 0)
+        for _ in range(max(1, abs(int(amount)))):
             if not still_ok():
                 return False
             with self._guard:
                 xt.XTestFakeButtonEvent(self.x.dpy, number, 1, 0)
                 xt.XTestFakeButtonEvent(self.x.dpy, number, 0, 0)
                 self.x.lib.XSync(self.x.dpy, 0)
-            time.sleep(0.03)
         return True
 
     def _keycode_for(self, keysym: int) -> tuple[int, bool, bool]:
@@ -1249,4 +1423,131 @@ class LinuxBackend:
                 codes.append(lib.XKeysymToKeycode(dpy, lib.XStringToKeysym(_MOD_KEYSYMS[mod])))
             self._tap(keysym, tuple(codes))
         return True
+
+    def send_key_state(self, key: str, action: str, still_ok: Callable[[], bool]) -> bool:
+        if not still_ok():
+            return False
+        key = key.lower()
+        name = _KEYSYMS.get(key) or (key.upper() if re.fullmatch(r'f\d{1,2}', key) else key)
+        xt = self._xtest()
+        with self._guard:
+            lib, dpy = self.x.lib, self.x.dpy
+            keysym = lib.XStringToKeysym(name.encode())
+            if not keysym and len(key) == 1:
+                keysym = ord(key)
+            if not keysym:
+                raise ValueError(f"unknown key '{key}'")
+            code, _, _ = self._keycode_for(keysym)
+            xt.XTestFakeKeyEvent(dpy, code, 1 if action == 'down' else 0, 0)
+            lib.XSync(dpy, 0)
+        return True
+
+    # -- window management, clipboard & monitors --------------------------
+    def manage_window(self, window_id: int, action: str, *, x: int | None = None, y: int | None = None,
+                      width: int | None = None, height: int | None = None) -> str:
+        wid = int(window_id)
+        if action == 'focus':
+            ok = self.bring_to_front(wid)
+            return 'Focused window.' if ok else 'Requested window focus.'
+        with self._guard:
+            if action == 'minimize':
+                screen = self.x.lib.XDefaultScreen(self.x.dpy)
+                self.x.lib.XIconifyWindow(self.x.dpy, wid, screen)
+                self.x.lib.XSync(self.x.dpy, 0)
+                return 'Minimized window.'
+            if action == 'maximize':
+                self._ewmh_state(wid, 1, '_NET_WM_STATE_MAXIMIZED_HORZ', '_NET_WM_STATE_MAXIMIZED_VERT')
+                self.x.lib.XSync(self.x.dpy, 0)
+                return 'Maximized window.'
+            if action == 'restore':
+                self._ewmh_state(wid, 0, '_NET_WM_STATE_HIDDEN')
+                self._ewmh_state(wid, 0, '_NET_WM_STATE_MAXIMIZED_HORZ', '_NET_WM_STATE_MAXIMIZED_VERT')
+                self.x.lib.XMapWindow(self.x.dpy, wid)
+                self.x.lib.XSync(self.x.dpy, 0)
+                return 'Restored window.'
+            if action == 'close':
+                event = _XEvent()
+                event.client.type = 33
+                event.client.send_event = 1
+                event.client.display = self.x.dpy
+                event.client.window = wid
+                event.client.message_type = self.x.atom('_NET_CLOSE_WINDOW')
+                event.client.format = 32
+                event.client.data[1] = 2
+                self.x.lib.XSendEvent(self.x.dpy, self.x.root, 0, (1 << 20) | (1 << 19), byref(event))
+                self.x.lib.XSync(self.x.dpy, 0)
+                return 'Sent close to window.'
+            if action == 'move':
+                self.x.lib.XMoveWindow(self.x.dpy, wid, int(x or 0), int(y or 0))
+                self.x.lib.XSync(self.x.dpy, 0)
+                return f'Moved window to ({x}, {y}).'
+            if action == 'resize':
+                self.x.lib.XResizeWindow(self.x.dpy, wid, max(1, int(width or 1)), max(1, int(height or 1)))
+                self.x.lib.XSync(self.x.dpy, 0)
+                return f'Resized window to {width}x{height}.'
+        raise ValueError(f"unknown window action '{action}'")
+
+    def clipboard_read(self) -> str:
+        xclip = shutil.which('xclip')
+        if xclip:
+            res = subprocess.run([xclip, '-selection', 'clipboard', '-o'], capture_output=True, text=True, timeout=5, check=False)  # noqa: S603
+            if res.returncode == 0:
+                return res.stdout
+        xsel = shutil.which('xsel')
+        if xsel:
+            res = subprocess.run([xsel, '--clipboard', '--output'], capture_output=True, text=True, timeout=5, check=False)  # noqa: S603
+            if res.returncode == 0:
+                return res.stdout
+        if not xclip and not xsel:
+            raise RuntimeError('Clipboard access on X11 requires xclip or xsel.')
+        return ''
+
+    def clipboard_write(self, text: str) -> None:
+        xclip = shutil.which('xclip')
+        if xclip:
+            res = subprocess.run([xclip, '-selection', 'clipboard', '-i'], input=str(text), text=True, capture_output=True, timeout=5, check=False)  # noqa: S603
+            if res.returncode == 0:
+                return
+            raise RuntimeError((res.stderr or '').strip() or 'xclip failed to write clipboard.')
+        xsel = shutil.which('xsel')
+        if xsel:
+            res = subprocess.run([xsel, '--clipboard', '--input'], input=str(text), text=True, capture_output=True, timeout=5, check=False)  # noqa: S603
+            if res.returncode == 0:
+                return
+            raise RuntimeError((res.stderr or '').strip() or 'xsel failed to write clipboard.')
+        raise RuntimeError('Clipboard access on X11 requires xclip or xsel.')
+
+    def list_monitors(self) -> list[dict[str, Any]]:
+        xrandr = shutil.which('xrandr')
+        if xrandr:
+            res = subprocess.run([xrandr, '--query'], capture_output=True, text=True, timeout=5, check=False)  # noqa: S603
+            if res.returncode == 0:
+                monitors: list[dict[str, Any]] = []
+                for line in res.stdout.splitlines():
+                    m = re.match(r'^(\S+)\s+connected\s+(primary\s+)?(\d+)x(\d+)\+(-?\d+)\+(-?\d+)', line)
+                    if m:
+                        monitors.append({
+                            'id': len(monitors),
+                            'name': m.group(1),
+                            'x': int(m.group(5)),
+                            'y': int(m.group(6)),
+                            'width': int(m.group(3)),
+                            'height': int(m.group(4)),
+                            'primary': bool(m.group(2)),
+                        })
+                if monitors:
+                    return monitors
+        with self._guard:
+            attrs = self.x.attrs(self.x.root)
+            if attrs is not None:
+                return [{
+                    'id': 0,
+                    'name': 'default',
+                    'x': 0,
+                    'y': 0,
+                    'width': int(attrs.width),
+                    'height': int(attrs.height),
+                    'primary': True,
+                }]
+        return []
 
