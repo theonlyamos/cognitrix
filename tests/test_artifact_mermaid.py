@@ -35,13 +35,37 @@ def test_markdown_render_conditionally_loads_mermaid():
     assert frame._has_mermaid('- ```mermaid\n  graph LR\n  A-->B\n  ```')
     assert frame._has_mermaid('1. ```mermaid\n   graph LR\n   A-->B\n   ```')
     assert frame._has_mermaid('> - ```mermaid\n>   graph LR\n>   A-->B\n>   ```')
+    assert frame._has_mermaid('- - ```mermaid\n    graph LR\n    A-->B\n    ```')
+    assert frame._has_mermaid('- > ```mermaid\n  > graph LR\n  > A-->B\n  > ```')
+    assert frame._has_mermaid('1. > - ```mermaid\n   >   graph LR\n   >   A-->B\n   >   ```')
+    assert frame._has_mermaid('> - > ~~~Mermaid\n>   > graph LR\n>   > A-->B\n>   > ~~~')
+
+    for nested in (
+        '- - ```mermaid\n    graph LR\n    A-->B\n    ```',
+        '- > ```mermaid\n  > graph LR\n  > A-->B\n  > ```',
+        '1. > - ```mermaid\n   >   graph LR\n   >   A-->B\n   >   ```',
+        '> - > ~~~Mermaid\n>   > graph LR\n>   > A-->B\n>   > ~~~',
+    ):
+        rendered = frame.render(nested, 'markdown', 'Nested')
+        assert (
+            f'<script src="{frame.MERMAID_URL}" integrity="{frame.MERMAID_INTEGRITY}" crossorigin="anonymous"></script>'
+            in rendered
+        )
 
     # False positive / negative edge cases
     assert not frame._has_mermaid('```\nmermaid\n```')
     assert not frame._has_mermaid('```\r\nmermaid is great')
     assert not frame._has_mermaid('```mermaidx\ngraph LR\n```')
     assert not frame._has_mermaid('```mermaid-notes\ngraph LR\n```')
+    assert not frame._has_mermaid('- - ```mermaid-notes\n    graph LR\n    ```')
+    assert not frame._has_mermaid('> ```mermaidx\n> graph LR\n> ```')
     assert not frame._has_mermaid('Use `mermaid` syntax here.')
+
+    for rejected in (
+        '- - ```mermaid-notes\n    graph LR\n    ```',
+        '> ```mermaidx\n> graph LR\n> ```',
+    ):
+        assert frame.MERMAID_URL not in frame.render(rejected, 'markdown', 'Rejected')
 
 
 def test_markdown_escapes_script_close_inside_mermaid():

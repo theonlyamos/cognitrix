@@ -40,7 +40,7 @@ MARKED_INTEGRITY = 'sha384-/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7
 MERMAID_URL = 'https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.min.js'
 MERMAID_INTEGRITY = 'sha384-EOXBFmc3gx5mb+vn0vPvvGqACToJD24hhacX5Yx+8NUUQrHIle/Qi5Bg9o3zKwW2'
 _MERMAID_FENCE = re.compile(
-    r'(?m)^[ \t>]{0,20}(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})[ \t]*mermaid(?=$|[ \t])',
+    r'(?m)^(?:[ \t]*(?:>|(?:[-*+]|\d{1,9}[.)])[ \t]))*[ \t]*(`{3,}|~{3,})[ \t]*mermaid(?=$|[ \t])',
     re.IGNORECASE,
 )
 
