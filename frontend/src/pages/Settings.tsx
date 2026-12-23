@@ -538,7 +538,22 @@ function DesktopSection() {
             </p>
           )}
           <SettingRow label={tr('ui.settings.quickAskHotkey')} detail={tr('ui.settings.opensASmallAskBox')}>
-            <kbd className="rounded border border-line px-2 py-0.5 font-mono text-[11.5px]">{prefs.quick_ask_shortcut.replace('+', ' ')}</kbd>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <kbd className="rounded border border-line px-2 py-0.5 font-mono text-[11.5px]">
+                {prefs.quick_ask_shortcut.replace(/\+/g, ' ')}
+              </kbd>
+              {prefs.quick_ask_computer_shortcut && (
+                <>
+                  <span className="text-[11.5px] text-fg-dim">{tr('ui.settings.quickAskComputerLabel')}</span>
+                  <kbd
+                    className="rounded border border-line px-2 py-0.5 font-mono text-[11.5px]"
+                    title={tr('ui.settings.quickAskComputerHotkey')}
+                  >
+                    {prefs.quick_ask_computer_shortcut.replace(/\+/g, ' ')}
+                  </kbd>
+                </>
+              )}
+            </div>
           </SettingRow>
           <UpdateRow />
         </Group>

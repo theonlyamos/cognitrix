@@ -12,11 +12,14 @@ coding-agent CLI outer turns (``cli: true``) include the CLI's own tool
 execution wall time inside ``stream_ms`` and ``ttft_ms``.
 Computer use: actions per turn, looks per action, p50/p90/p95 of action_ms and
 gap_ms (the model's thinking time between actions).
+Quick Ask: request count, escalation rate, and p50/p90/p95 of ttft_ms,
+elapsed_ms and launch_ms overall and per path (when quick_ask records exist).
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from datetime import datetime, timedelta, timezone
@@ -54,27 +57,45 @@ def log_files(path: Path) -> list[Path]:
     return files
 
 
+def _parse_ts(raw: Any) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        when = datetime.fromisoformat(text.replace('Z', '+00:00'))
+    except (ValueError, TypeError):
+        return None
+    return when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
+
+
 def load(paths: Iterable[Path], since: datetime | None = None) -> list[dict[str, Any]]:
+    if since is not None and since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
     records = []
     for path in paths:
         try:
-            lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
+            with path.open('r', encoding='utf-8', errors='replace') as fh:
+                for line in fh:
+                    try:
+                        record = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(record, dict) or not record.get('kind'):
+                        continue
+                    if since is not None:
+                        ts = _parse_ts(record.get('ts'))
+                        if ts is None:
+                            continue
+                        try:
+                            if ts < since:
+                                continue
+                        except TypeError:
+                            continue
+                    records.append(record)
         except OSError:
             continue
-        for line in lines:
-            try:
-                record = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(record, dict) or not record.get('kind'):
-                continue
-            if since is not None:
-                try:
-                    if datetime.fromisoformat(str(record.get('ts'))) < since:
-                        continue
-                except ValueError:
-                    continue
-            records.append(record)
     return records
 
 
@@ -89,8 +110,15 @@ def percentile(values: list[float], q: float) -> float | None:
     return ordered[low] + (ordered[high] - ordered[low]) * (pos - low)
 
 
-def _nums(records: Iterable[dict[str, Any]], key: str) -> list[float]:
-    return [float(r[key]) for r in records if isinstance(r.get(key), (int, float)) and not isinstance(r.get(key), bool)]
+def _nums(records: Iterable[dict[str, Any]], key: str, *, non_negative: bool = True) -> list[float]:
+    values: list[float] = []
+    for r in records:
+        raw = r.get(key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = float(raw)
+            if math.isfinite(val) and (not non_negative or val >= 0.0):
+                values.append(val)
+    return values
 
 
 def _stats(values: list[float]) -> dict[str, Any]:
@@ -107,8 +135,10 @@ def _output_tokens(record: dict[str, Any]) -> float | None:
     val = record.get('completion_tokens')
     if val is None:
         val = record.get('output_tokens')
-    if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
-        return float(val)
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        fval = float(val)
+        if math.isfinite(fval) and fval > 0:
+            return fval
     return None
 
 
@@ -132,16 +162,21 @@ def _gen_duration_s(record: dict[str, Any]) -> float | None:
     ``stream_ms``.
     """
     stream = record.get('stream_ms')
-    if not isinstance(stream, (int, float)) or isinstance(stream, bool) or stream <= 0:
+    if not isinstance(stream, (int, float)) or isinstance(stream, bool):
+        return None
+    stream_f = float(stream)
+    if not math.isfinite(stream_f) or stream_f <= 0:
         return None
     if _is_whole_message(record):
-        return float(stream) / 1000.0
+        return stream_f / 1000.0
     ttft = record.get('ttft_ms')
-    if isinstance(ttft, (int, float)) and not isinstance(ttft, bool) and 0 <= ttft < stream:
-        span = float(stream) - float(ttft)
-        if span >= MIN_DECODE_SPAN_MS:
-            return span / 1000.0
-    return float(stream) / 1000.0
+    if isinstance(ttft, (int, float)) and not isinstance(ttft, bool):
+        ttft_f = float(ttft)
+        if math.isfinite(ttft_f) and 0 <= ttft_f < stream_f:
+            span = stream_f - ttft_f
+            if span >= MIN_DECODE_SPAN_MS:
+                return span / 1000.0
+    return stream_f / 1000.0
 
 
 def _output_tok_s(calls: Iterable[dict[str, Any]]) -> list[float]:
@@ -154,6 +189,31 @@ def _output_tok_s(calls: Iterable[dict[str, Any]]) -> list[float]:
         if duration_s is not None and duration_s > 0:
             rates.append(tokens / duration_s)
     return rates
+
+
+def _qa_path(record: dict[str, Any]) -> str:
+    raw = record.get('path')
+    if raw is None or str(raw).strip() == '':
+        raw = record.get('mode')
+    text = str(raw or '').strip()
+    return text or '-'
+
+
+_FALSY_STRINGS = frozenset({'', 'false', '0', 'no', 'off', 'none', 'null'})
+
+
+def _qa_escalated(record: dict[str, Any]) -> bool:
+    escalated = record.get('escalated')
+    if escalated is not None:
+        if isinstance(escalated, bool):
+            return escalated
+        if isinstance(escalated, str):
+            return escalated.strip().lower() not in _FALSY_STRINGS
+        return bool(escalated)
+    mode = str(record.get('escalation_mode') or '').strip()
+    if mode and mode.lower() not in _FALSY_STRINGS:
+        return True
+    return bool(str(record.get('escalation_reason') or '').strip())
 
 
 def summarise(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -201,13 +261,39 @@ def summarise(records: list[dict[str, Any]]) -> dict[str, Any]:
         'routes': routes,
     }
 
-    return {
+    summary: dict[str, Any] = {
         'records': len(records),
         'models': models,
         'computer': computer,
         'prompt_lookups_ms': _stats(_nums(by_kind.get('prompt_lookups', []), 'lookups_ms')),
         'turn_s': _stats(_nums(by_kind.get('turn', []), 'turn_s')),
     }
+
+    quick_ask_records = by_kind.get('quick_ask', [])
+    if quick_ask_records:
+        escalated_count = sum(1 for r in quick_ask_records if _qa_escalated(r))
+        by_path_groups: dict[str, list[dict[str, Any]]] = {}
+        for r in quick_ask_records:
+            by_path_groups.setdefault(_qa_path(r), []).append(r)
+        by_path: dict[str, dict[str, Any]] = {}
+        for path_name, group in sorted(by_path_groups.items()):
+            by_path[path_name] = {
+                'count': len(group),
+                'ttft_ms': _stats(_nums(group, 'ttft_ms')),
+                'elapsed_ms': _stats(_nums(group, 'elapsed_ms')),
+                'launch_ms': _stats(_nums(group, 'launch_ms')),
+            }
+        summary['quick_ask'] = {
+            'count': len(quick_ask_records),
+            'ttft_ms': _stats(_nums(quick_ask_records, 'ttft_ms')),
+            'elapsed_ms': _stats(_nums(quick_ask_records, 'elapsed_ms')),
+            'launch_ms': _stats(_nums(quick_ask_records, 'launch_ms')),
+            'escalated_count': escalated_count,
+            'escalation_rate': escalated_count / len(quick_ask_records),
+            'by_path': by_path,
+        }
+
+    return summary
 
 
 def _fmt(value: Any, digits: int = 0) -> str:
@@ -279,6 +365,31 @@ def render(summary: dict[str, Any]) -> str:
         f"Turns: p50 {_fmt(turns['p50'], 1)} s  p90 {_fmt(turns['p90'], 1)} s"
         f"  p95 {_fmt(turns['p95'], 1)} s  n {turns['count']}",
     ]
+    quick_ask = summary.get('quick_ask')
+    if quick_ask and quick_ask.get('count'):
+        qa_ttft = quick_ask['ttft_ms']
+        qa_elapsed = quick_ask['elapsed_ms']
+        qa_launch = quick_ask['launch_ms']
+        out += [
+            '', 'Quick Ask',
+            f"  requests: {quick_ask['count']}  escalated: {quick_ask['escalated_count']} ({_pct(quick_ask['escalation_rate'])})",
+            f"  ttft_ms: p50 {_fmt(qa_ttft['p50'])}  p90 {_fmt(qa_ttft['p90'])}  p95 {_fmt(qa_ttft['p95'])}  n {qa_ttft['count']}",
+            f"  elapsed_ms: p50 {_fmt(qa_elapsed['p50'])}  p90 {_fmt(qa_elapsed['p90'])}  p95 {_fmt(qa_elapsed['p95'])}  n {qa_elapsed['count']}",
+            f"  launch_ms: p50 {_fmt(qa_launch['p50'])}  p90 {_fmt(qa_launch['p90'])}  p95 {_fmt(qa_launch['p95'])}  n {qa_launch['count']}",
+        ]
+        for path_name, row in (quick_ask.get('by_path') or {}).items():
+            line = (
+                f"    {path_name:<22}"
+                f" n {row['count']:<4}"
+                f" ttft_ms p50 {_fmt(row['ttft_ms']['p50'])} p90 {_fmt(row['ttft_ms']['p90'])} p95 {_fmt(row['ttft_ms']['p95'])}"
+                f"  elapsed_ms p50 {_fmt(row['elapsed_ms']['p50'])} p90 {_fmt(row['elapsed_ms']['p90'])} p95 {_fmt(row['elapsed_ms']['p95'])}"
+            )
+            if row['launch_ms']['count']:
+                line += (
+                    f"  launch_ms p50 {_fmt(row['launch_ms']['p50'])}"
+                    f" p90 {_fmt(row['launch_ms']['p90'])} p95 {_fmt(row['launch_ms']['p95'])}"
+                )
+            out.append(line)
     return '\n'.join(out)
 
 

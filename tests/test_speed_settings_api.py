@@ -90,6 +90,10 @@ EXPECTED_SETTINGS = {
     'COGNITRIX_SPECULATIVE_LOOKUPS': ('toggle', 'true', ()),
     'COGNITRIX_SAFETY_COUNTDOWN_S': ('number', '3', ()),
     'COGNITRIX_SCREEN_STREAM_FPS': ('number', '5', ()),
+    'COGNITRIX_QUICK_ASK_FAST_MODEL': ('toggle', 'true', ()),
+    'COGNITRIX_QUICK_ASK_MODEL': ('text', '', ()),
+    'COGNITRIX_QUICK_ASK_DIRECT_COMPUTER': ('toggle', 'true', ()),
+    'COGNITRIX_QUICK_ASK_AUTO_ESCALATE_VISION': ('toggle', 'true', ()),
 }
 
 
@@ -125,6 +129,10 @@ def test_speed_settings_validation_and_persistence(settings_store):
         'COGNITRIX_SPECULATIVE_LOOKUPS': True,
         'COGNITRIX_SAFETY_COUNTDOWN_S': '2.5',
         'COGNITRIX_SCREEN_STREAM_FPS': '10',
+        'COGNITRIX_QUICK_ASK_FAST_MODEL': False,
+        'COGNITRIX_QUICK_ASK_MODEL': 'anthropic:claude-haiku-5-5',
+        'COGNITRIX_QUICK_ASK_DIRECT_COMPUTER': False,
+        'COGNITRIX_QUICK_ASK_AUTO_ESCALATE_VISION': False,
     })
     assert app_settings.get('COGNITRIX_MODEL_SPEED') == 'fast'
     assert app_settings.get('COGNITRIX_ACTION_PACING') == 'deliberate'
@@ -136,6 +144,10 @@ def test_speed_settings_validation_and_persistence(settings_store):
     assert app_settings.get_bool('COGNITRIX_SPECULATIVE_LOOKUPS', False) is True
     assert app_settings.get('COGNITRIX_SAFETY_COUNTDOWN_S') == '2.5'
     assert app_settings.get('COGNITRIX_SCREEN_STREAM_FPS') == '10'
+    assert app_settings.get_bool('COGNITRIX_QUICK_ASK_FAST_MODEL', True) is False
+    assert app_settings.get('COGNITRIX_QUICK_ASK_MODEL') == 'anthropic:claude-haiku-5-5'
+    assert app_settings.get_bool('COGNITRIX_QUICK_ASK_DIRECT_COMPUTER', True) is False
+    assert app_settings.get_bool('COGNITRIX_QUICK_ASK_AUTO_ESCALATE_VISION', True) is False
 
     with pytest.raises(ValueError, match='choices'):
         app_settings.set_many({'COGNITRIX_MODEL_SPEED': 'ludicrous'})

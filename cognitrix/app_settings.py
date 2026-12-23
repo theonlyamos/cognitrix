@@ -413,6 +413,23 @@ def _registry() -> list[Setting]:
     add(Setting('COGNITRIX_SCREEN_STREAM_FPS', 'advanced', g, 'Local screen stream rate (FPS)',
                 'Target frames per second for local change detection and screen streaming during computer use.',
                 kind='number', default='5', placeholder='5'))
+    add(Setting('COGNITRIX_QUICK_ASK_FAST_MODEL', 'advanced', g, 'Use a fast small model in Quick Ask',
+                'Answer Quick Ask turns with a fast direct-API small model and lean tool belt, '
+                'escalating complex questions or heavy work to the full agent.',
+                kind=ON_OFF, default='true'))
+    add(Setting('COGNITRIX_QUICK_ASK_MODEL', 'advanced', g, 'Quick Ask model override',
+                'Written as provider:model. Leave empty to pick a fast small model from your configured providers.',
+                default='', placeholder='anthropic:claude-haiku-5-5'))
+    add(Setting('COGNITRIX_QUICK_ASK_DIRECT_COMPUTER', 'advanced', g,
+                'Allow direct Skydive computer actions from Quick Ask',
+                'Allow direct computer actions (/do, /show, or Computer Mode) from Quick Ask targeting the '
+                'active user window.',
+                kind=ON_OFF, default='true'))
+    add(Setting('COGNITRIX_QUICK_ASK_AUTO_ESCALATE_VISION', 'advanced', g,
+                'Hand stuck Quick Ask computer actions to the full agent',
+                'When a Quick Ask Fast Hands loop gets stuck or escalates, automatically hand the trace '
+                'to the full agent in the background.',
+                kind=ON_OFF, default='true'))
 
     g = 'Main assistant'
     add(Setting('COGNITRIX_COORDINATOR_STYLE', 'advanced', g, 'How the main assistant hands work over',

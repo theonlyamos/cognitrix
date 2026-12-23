@@ -15,6 +15,7 @@ import asyncio
 import hmac
 import inspect
 import os
+import re
 import threading
 import time
 import uuid
@@ -28,6 +29,24 @@ TOKEN_ENV = 'COGNITRIX_DESKTOP_TOKEN'
 DEFAULT_DURATION_MS = 5000
 MIN_DURATION_MS = 250
 MAX_DURATION_MS = 60_000
+
+_SECRET_PLACEHOLDER_RE = re.compile(r'\{\{[ \t]{0,16}secret:[^}{]{0,256}\}\}', re.IGNORECASE)
+_RAW_SECRET_VALUE_RE = re.compile(
+    r'(-----BEGIN[ \t]{1,4}(?:[A-Z0-9]{1,32}[ \t]{1,4}){0,4}PRIVATE[ \t]{1,4}KEY-----|'
+    r'\b(?:sk-(?:live|proj|ant)-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9]{20,}|'
+    r'gh[po]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|'
+    r'glpat-[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{16}|'
+    r'xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35})\b)'
+)
+
+
+def _scrub_label(label: Any) -> str:
+    """Defensive scrubbing of secret placeholders and raw secret tokens in overlay labels."""
+    text = str(label or '')
+    if not text:
+        return ''
+    text = _SECRET_PLACEHOLDER_RE.sub('[hidden]', text)
+    return _RAW_SECRET_VALUE_RE.sub('[hidden]', text)
 
 
 def token_ok(given: str | None) -> bool:
@@ -299,6 +318,51 @@ def clear_annotations(agent_id: str | None = None) -> dict[str, Any]:
     })
 
 
+# -- live status badge ------------------------------------------------------
+
+def emit_status(
+    label: str,
+    *,
+    step: int | None = None,
+    max_steps: int | None = None,
+    window_id: int | None = None,
+    agent: str | None = None,
+    agent_id: str | None = None,
+) -> dict[str, Any]:
+    """Show or update a live status badge on the desktop overlay."""
+    actor_name, actor_id = _resolve_actor(agent, agent_id)
+    actor = current_actor.get()
+    if actor_id and actor is not None and actor.agent_id and actor.session_id:
+        if str(actor.agent_id) == actor_id:
+            hub.last_seen[actor_id] = (actor.user_id, actor.session_id)
+    return hub.emit_overlay({
+        'kind': 'status',
+        'action': 'overlay:status',
+        'window_id': int(window_id or 0),
+        'x': None,
+        'y': None,
+        'step': max(0, int(step)) if step is not None else None,
+        'max_steps': max(0, int(max_steps)) if max_steps is not None else None,
+        'label': _scrub_label(label),
+        'agent': actor_name,
+        'agent_id': actor_id,
+    })
+
+
+def clear_status(agent_id: str | None = None) -> dict[str, Any]:
+    """Clear the live status badge on the desktop overlay."""
+    return hub.emit_overlay({
+        'kind': 'status_clear',
+        'action': 'overlay:status_clear',
+        'window_id': 0,
+        'x': None,
+        'y': None,
+        'label': '',
+        'agent': '',
+        'agent_id': str(agent_id or ''),
+    })
+
+
 # -- cancelable safety countdown ---------------------------------------------
 
 def cancel_countdown(countdown_id: str | None = None, *, reason: str = 'cancelled') -> list[str]:
@@ -345,7 +409,7 @@ async def wait_countdown(
         'countdown_id': cid,
         'seconds': round(duration, 3),
         'duration_ms': max(1, int(round(duration * 1000))),
-        'label': str(label or ''),
+        'label': _scrub_label(label),
         'agent': actor_name,
         'agent_id': actor_id,
     })
@@ -415,11 +479,12 @@ async def wait_countdown(
 
 def stop(agent_id: str | None = None) -> list[str]:
     """Keep the agent (or every agent seen acting) off the computer and stop
-    its chat turn when it has one. Also cancels any active countdowns for the
-    stopped agent(s). Returns the agents stopped."""
+    its chat turn when it has one. Also cancels any active countdowns and
+    clears live status for the stopped agent(s). Returns the agents stopped."""
     from cognitrix.computer import get_driver
 
     hub.cancel_countdown(reason='agent_stopped', agent_id=agent_id)
+    clear_status(agent_id)
     targets = [agent_id] if agent_id else list(hub.last_seen)
     try:
         driver = get_driver()
