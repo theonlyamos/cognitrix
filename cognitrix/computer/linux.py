@@ -1091,17 +1091,18 @@ class LinuxBackend:
             target, fx, fy = self.x.deepest(int(window_id), from_x, from_y)
             self._send(target, 4, number, 0, from_x, from_y, fx, fy, 1 << 2)
             self.x.lib.XSync(self.x.dpy, 0)
-            last_wx, last_wy = fx, fy
+            origin_x = from_x - fx
+            origin_y = from_y - fy
             for i in range(1, steps + 1):
                 ix = round(from_x + (to_x - from_x) * i / steps)
                 iy = round(from_y + (to_y - from_y) * i / steps)
-                _, wx, wy = self.x.deepest(int(window_id), ix, iy)
-                last_wx, last_wy = wx, wy
+                wx = ix - origin_x
+                wy = iy - origin_y
                 self._send(target, 6, 0, btn_mask, ix, iy, wx, wy, 1 << 6)
                 self.x.lib.XSync(self.x.dpy, 0)
                 if delay > 0:
                     time.sleep(delay)
-            self._send(target, 5, number, btn_mask, to_x, to_y, last_wx, last_wy, 1 << 3)
+            self._send(target, 5, number, btn_mask, to_x, to_y, to_x - origin_x, to_y - origin_y, 1 << 3)
             self.x.lib.XSync(self.x.dpy, 0)
 
     def post_scroll(self, window_id: int, x: int, y: int, amount: int, horizontal: bool = False) -> None:

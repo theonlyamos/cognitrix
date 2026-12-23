@@ -185,12 +185,24 @@ export function install() {
     return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
   };
 
-  const collectFromDoc = (doc, offset, entries, crossOriginFrames, depth) => {
+  const frameOffset = (framesChain) => {
+    let x = 0;
+    let y = 0;
+    for (const frame of framesChain || []) {
+      const fRect = frame.getBoundingClientRect();
+      x += fRect.left + (frame.clientLeft || 0);
+      y += fRect.top + (frame.clientTop || 0);
+    }
+    return { x, y };
+  };
+
+  const collectFromDoc = (doc, framesChain, entries, crossOriginFrames, depth) => {
     if (!doc || entries.length >= 500 || depth > 4) return;
     const found = queryAllDeep(doc, SELECTOR).filter(shown);
+    const offset = frameOffset(framesChain);
     for (const el of found) {
       if (entries.length >= 500) break;
-      entries.push({ el, offset });
+      entries.push({ el, offset, frames: framesChain });
     }
     const frames = queryAllDeep(doc, 'iframe, frame').filter(shown);
     for (const frame of frames) {
@@ -202,10 +214,9 @@ export function install() {
         childDoc = null;
       }
       if (childDoc) {
-        const fRect = frame.getBoundingClientRect();
         collectFromDoc(
           childDoc,
-          { x: offset.x + fRect.left + (frame.clientLeft || 0), y: offset.y + fRect.top + (frame.clientTop || 0) },
+          [...framesChain, frame],
           entries,
           crossOriginFrames,
           depth + 1,
@@ -224,8 +235,9 @@ export function install() {
     collect() {
       const entries = [];
       const crossOriginFrames = [];
-      collectFromDoc(document, { x: 0, y: 0 }, entries, crossOriginFrames, 0);
+      collectFromDoc(document, [], entries, crossOriginFrames, 0);
       state.els = entries.map((e) => e.el);
+      state.frames = entries.map((e) => e.frames);
       state.offsets = entries.map((e) => e.offset);
       const { vw, vh } = viewportSize();
       return {
@@ -255,19 +267,23 @@ export function install() {
     /** A numbered control, scrolled into view: where to click it and what it is. */
     target(n) {
       const el = state.els[n - 1];
-      const off = state.offsets[n - 1] || { x: 0, y: 0 };
+      const framesChain = state.frames ? state.frames[n - 1] : null;
       if (!el || !el.isConnected) return null;
       const { vw, vh } = viewportSize();
+      const liveOffset = () => (framesChain ? frameOffset(framesChain) : (state.offsets[n - 1] || { x: 0, y: 0 }));
+      let off = liveOffset();
       let localAt = centre(el);
       let vpAt = toViewport(localAt.x + off.x, localAt.y + off.y);
       if (vpAt.x < 0 || vpAt.y < 0 || vpAt.x > vw || vpAt.y > vh) {
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        off = liveOffset();
         localAt = centre(el);
         vpAt = toViewport(localAt.x + off.x, localAt.y + off.y);
       }
       if (!reachable(el, localAt)) {
         // Cut off by a scrolling panel, or under something: bring it into its panel's view and try once more.
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        off = liveOffset();
         localAt = centre(el);
         vpAt = toViewport(localAt.x + off.x, localAt.y + off.y);
       }

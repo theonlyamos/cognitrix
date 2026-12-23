@@ -208,6 +208,17 @@ test('inpage.js: Shadow DOM, same-origin & cross-origin iframes, select options,
     assert.equal(frCtrl.x, 464);
     assert.equal(frCtrl.y, 604);
 
+    // Check target() recomputes live iframe offset after scrollIntoView() moves the iframe
+    // Start iframe off-screen at top=900; scrollIntoView moves it to top=100.
+    globalThis.window.visualViewport = { width: 1000, height: 800, scale: 1, offsetLeft: 0, offsetTop: 0 };
+    let iframeTop = 900;
+    sameFrame.getBoundingClientRect = () => ({ left: 200, top: iframeTop, width: 300, height: 200 });
+    frameBtn.scrollIntoView = () => { iframeTop = 100; };
+    const scrolledTarget = globalThis.__cgx.target(frCtrl.n);
+    // Live frame (200+2, 100+2) + btn centre (40, 20) = (242, 122), NOT stale (242, 922)
+    assert.equal(scrolledTarget.x, 242);
+    assert.equal(scrolledTarget.y, 122);
+
     // Check deep elementFromPoint in pick()
     assert.equal(globalThis.__cgx.pick(140, 112), shadowBtn);
   } finally {

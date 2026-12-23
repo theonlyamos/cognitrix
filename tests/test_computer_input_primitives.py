@@ -767,3 +767,35 @@ def test_linux_and_macos_key_state_resolve_standalone_modifiers():
         assert mb.send_key_state(mod, 'up', lambda: True) is True
         assert (4242, ('key', expected_code, True)) in posted_pid
         assert (0, ('key', expected_code, False)) in posted_hid
+
+
+def test_linux_post_drag_keeps_coordinates_relative_to_original_target():
+    from cognitrix.computer.linux import LinuxBackend
+
+    fake_lib = MagicMock()
+    sent = []
+
+    def deepest(wid, x, y):
+        # Child A has origin (20, 30); Child B (x >= 100) has origin (100, 30).
+        if x < 100:
+            return (101, x - 20, y - 30)
+        return (202, x - 100, y - 30)
+
+    lb = LinuxBackend.__new__(LinuxBackend)
+    lb._guard = MagicMock()
+    lb._guard.__enter__ = lambda s: s
+    lb._guard.__exit__ = lambda s, *a: False
+    lb.x = SimpleNamespace(lib=fake_lib, dpy=1, deepest=MagicMock(side_effect=deepest))
+    lb._send = lambda target, etype, detail, state, rx, ry, wx, wy, mask: sent.append(
+        (target, etype, rx, ry, wx, wy)
+    )
+
+    # Drag from root (40, 50) in Child A (local 20, 20) to root (120, 90) inside Child B.
+    lb.post_drag(10, 40, 50, 120, 90, button='left', duration_ms=0, steps=2)
+
+    # deepest() is only consulted once for the initial target, and all events stay relative to Child A's origin (20, 30).
+    assert lb.x.deepest.call_count == 1
+    assert sent[0] == (101, 4, 40, 50, 20, 20)    # ButtonPress
+    assert sent[1] == (101, 6, 80, 70, 60, 40)    # MotionNotify midpoint
+    assert sent[2] == (101, 6, 120, 90, 100, 60)  # MotionNotify endpoint (NOT 20, 60!)
+    assert sent[3] == (101, 5, 120, 90, 100, 60)  # ButtonRelease (NOT 20, 60!)
