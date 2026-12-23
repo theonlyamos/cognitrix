@@ -631,3 +631,65 @@ async def test_cognitrix_pair_asks_the_running_app_to_pair(pair_command, capsys,
     finally:
         await app.stop()
     assert not (app.home.folder() / 'control.json').exists()
+
+
+async def test_apps_and_record_can_be_lent_without_a_shared_folder(lent, monkeypatch):
+    from cognitrix.tools import base as tools_base
+
+    a, b, sa, sb, _shared = lent
+    vps = computer.PREFIX + sb.home.identity().id
+
+    saved = computer.save_settings(folders=[], powers=['files', 'apps', 'record'], svc=sb)
+    assert saved['folders'] == []
+    assert saved['powers'] == ['apps', 'record']
+    assert computer.offer(sb)['powers'] == ['apps', 'record']
+
+    conn = await _until(lambda: hub.get(vps))
+    assert conn is not None
+    assert conn.folders == []
+    assert conn.powers == ['apps', 'record']
+
+    class FakeListWindows:
+        name = 'List Windows'
+
+        async def run(self, **kw):
+            return f"windows on {kw.get('computer')}"
+
+    real = tools_base.ToolManager.get_by_name
+    monkeypatch.setattr(
+        tools_base.ToolManager, 'get_by_name',
+        classmethod(lambda cls, n: FakeListWindows() if n == 'List Windows' else real(n)),
+    )
+    out = await hub.call(vps, 'List Windows', {}, power='apps')
+    assert out == 'windows on person'
+
+    with pytest.raises(DeviceUnavailable, match='no_files'):
+        await hub.call(vps, 'Read', {'file_path': 'x.txt'}, power='files')
+
+
+async def test_offline_call_error_maps_to_device_unavailable_and_send_text_forwards_tell(lent, monkeypatch):
+    a, b, sa, sb, _shared = lent
+    peer = sb.home.identity().id
+    vps = computer.PREFIX + peer
+    computer.save_settings(folders=[], powers=['apps'], svc=sb)
+    await _until(lambda: hub.get(vps))
+
+    real_call = sa.call
+    told = []
+
+    async def fake_call(device_id, op, args=None, **kw):
+        if op == 'computer_tell':
+            told.append((device_id, args))
+            return True
+        if op == 'computer_call':
+            raise computer.CallError('offline', f'{sa.device_name(peer)} is offline')
+        return await real_call(device_id, op, args, **kw)
+
+    monkeypatch.setattr(sa, 'call', fake_call)
+
+    with pytest.raises(DeviceUnavailable, match='offline'):
+        await hub.call(vps, 'List Windows', {}, power='apps')
+
+    assert await hub.tell(vps, {'type': 'turn_end', 'session_id': 's1'}) is True
+    await _until(lambda: len(told) == 1)
+    assert told[0] == (peer, {'message': {'type': 'turn_end', 'session_id': 's1'}})

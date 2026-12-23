@@ -46,12 +46,19 @@ BROWSER_POWERS = (PAGE, ACT)
 # PairedDevice.client: what kind of device it is.
 BROWSER = 'browser'
 
+# In a linked browser the browser-capable window tools work on tabs (cognitrix/browser/act.py).
+BROWSER_TOOLS = (
+    'List Windows', 'Open App', 'Look At Window', 'Click Element', 'Set Text', 'Click In Window',
+    'Type In Window', 'Press Key In Window', 'Scroll Window',
+    'Move Mouse In Window', 'Drag In Window', 'Mouse Button In Window', 'Key Hold In Window',
+    'Manage Window', 'Wait In Window',
+)
 # The window tools (cognitrix/tools/computer.py): on a PC they always act on
-# the PC's own screen.
-APP_TOOLS = ('List Windows', 'Open App', 'Look At Window', 'Click Element', 'Set Text', 'Click In Window',
-             'Type In Window', 'Press Key In Window', 'Scroll Window')
-# In a linked browser the same tools work on tabs (cognitrix/browser/act.py).
-BROWSER_TOOLS = APP_TOOLS
+# the PC's own screen. Includes desktop-only tools in addition to BROWSER_TOOLS.
+APP_TOOLS = (
+    *BROWSER_TOOLS,
+    'Run Action Plan', 'Clipboard Read', 'Clipboard Write', 'List Monitors',
+)
 # Not a tool: the web's view of the PC's screen.
 SCREEN = '__screen__'
 # Not a tool: a video of the PC's screen while an agent works there
@@ -83,6 +90,7 @@ PC_TOOL_KEYS: dict[str, str] = {
     'bash': COMMANDS, 'bash_output': COMMANDS, 'kill_shell': COMMANDS,
     'read': FILES, 'write': FILES, 'edit': FILES, 'glob': FILES, 'grep': FILES,
     **{name.lower().replace(' ', '_'): APPS for name in APP_TOOLS},
+    'show_screenshot': APPS,
 }
 # Seconds the server waits for a call's answer (Bash may run for 10 minutes).
 CALL_TIMEOUT_S = {'Bash': 660.0}

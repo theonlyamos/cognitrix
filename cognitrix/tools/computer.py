@@ -1543,14 +1543,14 @@ def run_action_plan(window_id: int, steps: list[dict[str, Any]], pacing: str | N
     Supported step actions: click, set_text, type, press_key, scroll, wait_for (element/name/role/text/title).
     Each step may include an ``expect`` dict with assertions: exists, not_exists, value_contains, focused,
     title_contains. Saved sign-in placeholders ({{secret:...}}) are not allowed here; use set_text or
-    type_in_window one field per call for sign-ins. Not supported in a linked browser or on a paired PC.
+    type_in_window one field per call for sign-ins. Not supported in a linked browser.
     Args:
         window_id (int): Window id from list_windows or open_app.
         steps (list[dict]): Ordered list of step dicts (bounded by pacing's max_batch_steps: deliberate=4,
             balanced=8, fast=12). Example: [{"action": "set_text", "element": 1, "text": "hello",
             "expect": {"value_contains": "hello"}}, {"action": "press_key", "keys": "enter"}].
         pacing (str, optional): Optional pacing override: 'deliberate', 'balanced', or 'fast'.
-        computer (str, optional): 'agent' (default) or 'person' (not supported on 'browser' or paired PCs).
+        computer (str, optional): 'agent' (default) or 'person' (not supported on 'browser').
     """
     from cognitrix.browser.act import browser_now, names_browser
     from cognitrix.computer import saved_sign_ins
@@ -1564,11 +1564,22 @@ def run_action_plan(window_id: int, steps: list[dict[str, Any]], pacing: str | N
             '(look_at_window, click_element, set_text, type_in_window, press_key_in_window, scroll_window) instead.',
         )
     if getattr(ctx, 'device', None):
-        return ToolOutcome.failure(
-            'unsupported',
-            'run_action_plan is not supported on a paired PC. Use the individual window tools '
-            '(look_at_window, click_element, set_text, type_in_window, press_key_in_window, scroll_window) instead.',
+        from cognitrix.computer.paired.turn import run_remote
+        from cognitrix.tools.tool import run_on_calling_loop
+
+        remote_out = run_on_calling_loop(
+            run_remote(run_action_plan, {'window_id': window_id, 'steps': steps, 'pacing': pacing, 'computer': computer})
         )
+        if isinstance(remote_out, str) and "doesn't run on a paired PC" in remote_out:
+            return ToolOutcome.failure(
+                'unsupported',
+                'run_action_plan is not supported on this paired PC (it may need an update). Use the individual '
+                'window tools (look_at_window, click_element, set_text, type_in_window, press_key_in_window, '
+                'scroll_window) instead.',
+            )
+        if isinstance(remote_out, str) and remote_out.lstrip().startswith('Error:'):
+            return ToolOutcome.failure('computer_use', remote_out.removeprefix('Error:').strip())
+        return ToolOutcome.success(str(remote_out or ''))
 
     def go(driver):
         if not isinstance(steps, list) or not steps:

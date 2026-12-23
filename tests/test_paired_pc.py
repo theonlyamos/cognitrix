@@ -666,3 +666,141 @@ async def test_the_pc_folder_s_agents_md_is_read_on_the_pc(server, tmp_path):
         assert await agents_md.pc_instructions({**device, 'powers': ['commands']}) == ('', '')
     finally:
         await connector.stop()
+
+
+def test_app_and_browser_tool_allowlists_match_registered_tools():
+    from cognitrix.tools.base import ToolManager
+
+    browser_new = {
+        'Move Mouse In Window', 'Drag In Window', 'Mouse Button In Window',
+        'Key Hold In Window', 'Manage Window', 'Wait In Window',
+    }
+    desktop_only = {'Run Action Plan', 'Clipboard Read', 'Clipboard Write', 'List Monitors'}
+
+    assert browser_new <= set(paired.BROWSER_TOOLS)
+    assert browser_new <= set(paired.APP_TOOLS)
+    assert desktop_only <= set(paired.APP_TOOLS)
+    assert not (desktop_only & set(paired.BROWSER_TOOLS))
+    assert 'Show Screenshot' not in paired.BROWSER_TOOLS
+    assert paired.PC_TOOL_KEYS['show_screenshot'] == paired.APPS
+
+    for name in paired.APP_TOOLS:
+        assert paired.PC_TOOLS[name] == paired.APPS
+        key = name.lower().replace(' ', '_')
+        assert paired.PC_TOOL_KEYS[key] == paired.APPS
+        assert ToolManager.get_by_name(key) is not None, f'{key} not registered in ToolManager'
+
+    for key in paired.PC_TOOL_KEYS:
+        assert ToolManager.get_by_name(key) is not None, f'{key} not registered in ToolManager'
+
+
+async def test_app_call_forwards_pacing_and_returns_effect(monkeypatch):
+    from cognitrix.computer.pacing import turn_action_pacing
+    from cognitrix.computer.paired import connector as pc
+    from cognitrix.tools import base as tools_base
+    from cognitrix.tools.utils import ToolCallResult, ToolOutcome
+
+    observed = {}
+
+    class FakeTool:
+        def __init__(self, name, result):
+            self.name = name
+            self._result = result
+
+        async def run(self, **kw):
+            observed['pacing'] = turn_action_pacing.get()
+            observed['computer'] = kw.get('computer')
+            return self._result
+
+    real = tools_base.ToolManager.get_by_name
+    cfg = {'folders': [], 'powers': ['apps'], 'paused': False}
+
+    monkeypatch.setattr(
+        tools_base.ToolManager, 'get_by_name',
+        classmethod(lambda cls, n: FakeTool(n, 'clicked') if n == 'Click Element' else real(n)),
+    )
+    assert turn_action_pacing.get() is None
+    reply = await pc.run_call(cfg, {
+        'id': 'c1', 'tool': 'Click Element', 'args': {'window_id': 1, 'element': 2},
+        'ctx': {'pacing': 'fast'},
+    })
+    assert reply['ok'] is True
+    assert reply['effect'] == 'acted'
+    assert observed == {'pacing': 'fast', 'computer': 'person'}
+    assert turn_action_pacing.get() is None
+
+    monkeypatch.setattr(
+        tools_base.ToolManager, 'get_by_name',
+        classmethod(lambda cls, n: FakeTool(n, 'window 1') if n == 'Look At Window' else real(n)),
+    )
+    reply_read = await pc.run_call(cfg, {
+        'id': 'c2', 'tool': 'Look At Window', 'args': {'window_id': 1},
+        'ctx': {'pacing': 'deliberate'},
+    })
+    assert reply_read['ok'] is True
+    assert reply_read['effect'] == 'read'
+    assert observed['pacing'] == 'deliberate'
+
+    failing = ToolCallResult(content='', tool_name='Click Element',
+                             outcome=ToolOutcome.failure('unsupported', 'nope'))
+    monkeypatch.setattr(
+        tools_base.ToolManager, 'get_by_name',
+        classmethod(lambda cls, n: FakeTool(n, failing) if n == 'Click Element' else real(n)),
+    )
+    reply_fail = await pc.run_call(cfg, {
+        'id': 'c3', 'tool': 'Click Element', 'args': {'window_id': 1, 'element': 2},
+    })
+    assert reply_fail['ok'] is True
+    assert reply_fail['effect'] == 'refused'
+    assert reply_fail['text'] == 'nope'
+
+
+async def test_run_action_plan_runs_on_paired_pc_and_falls_back_gracefully(server, tmp_path, monkeypatch):
+    from cognitrix.computer.paired import connector as pc
+    from cognitrix.tools import base as tools_base
+    from cognitrix.tools import computer as ctools
+
+    seen = {}
+
+    class FakePlanTool:
+        name = 'Run Action Plan'
+
+        async def run(self, **kw):
+            seen.update(kw)
+            return 'Plan completed (1/1 steps)'
+
+    real = tools_base.ToolManager.get_by_name
+    monkeypatch.setattr(
+        tools_base.ToolManager, 'get_by_name',
+        classmethod(lambda cls, n: FakePlanTool() if n == 'Run Action Plan' else real(n)),
+    )
+
+    view, lent, _shared = await _paired_pc(server, tmp_path, powers=('apps',))
+    try:
+        token = set_execution_context(ToolExecutionContext(user_id='u1', device=view['device_id']))
+        try:
+            res = await ctools.run_action_plan.run(window_id=7, steps=[{'action': 'sleep', 'ms': 5}], pacing='fast')
+        finally:
+            reset_execution_context(token)
+        assert res.outcome.status == 'success'
+        assert 'Plan completed' in res.content
+        assert seen['computer'] == 'person'
+        assert seen['window_id'] == 7
+        assert seen['pacing'] == 'fast'
+
+        # Older paired PC rejecting Run Action Plan returns a graceful unsupported outcome.
+        async def old_pc_run_call(cfg, message):
+            return {'type': 'result', 'id': message.get('id'), 'ok': False,
+                    'error': 'not_allowed', 'message': "Run Action Plan doesn't run on a paired PC."}
+
+        monkeypatch.setattr(pc, 'run_call', old_pc_run_call)
+        token = set_execution_context(ToolExecutionContext(user_id='u1', device=view['device_id']))
+        try:
+            fallback = await ctools.run_action_plan.run(window_id=7, steps=[{'action': 'sleep', 'ms': 5}])
+        finally:
+            reset_execution_context(token)
+        assert fallback.outcome.status != 'success'
+        assert fallback.outcome.error.code == 'unsupported'
+        assert 'individual window tools' in fallback.outcome.error.message
+    finally:
+        await lent.stop()
