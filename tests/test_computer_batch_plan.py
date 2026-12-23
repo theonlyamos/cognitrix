@@ -495,17 +495,41 @@ async def test_run_action_plan_rejects_linked_browser_and_paired_pc(monkeypatch)
     assert r_browser_ctx.outcome is not None and r_browser_ctx.outcome.error.code == 'unsupported'
     assert 'linked browser' in r_browser_ctx.content.lower()
 
-    # Active paired PC context fails clearly.
+    # Active paired PC context routes to run_remote (and reports unsupported on older paired PCs).
+    from cognitrix.computer.paired import turn as paired_turn
+
+    remote_calls = []
+
+    async def fake_run_remote_ok(tool_obj, args):
+        remote_calls.append((tool_obj.name, args))
+        return 'Completed 1/1 steps.'
+
+    monkeypatch.setattr(paired_turn, 'run_remote', fake_run_remote_ok)
     set_execution_context(ToolExecutionContext(user_id='u1', device='pc-1'))
     try:
-        r_pc_ctx = await tools.run_action_plan.run(
+        r_pc_ok = await tools.run_action_plan.run(
             window_id=1,
             steps=[{'action': 'scroll', 'direction': 'down'}],
         )
     finally:
         set_execution_context(ToolExecutionContext())
-    assert r_pc_ctx.outcome is not None and r_pc_ctx.outcome.error.code == 'unsupported'
-    assert 'paired pc' in r_pc_ctx.content.lower()
+    assert r_pc_ok.outcome is not None and r_pc_ok.outcome.status == 'success'
+    assert len(remote_calls) == 1 and remote_calls[0][0] == 'Run Action Plan'
+
+    async def fake_run_remote_old(tool_obj, args):
+        return "Error: Run Action Plan doesn't run on a paired PC."
+
+    monkeypatch.setattr(paired_turn, 'run_remote', fake_run_remote_old)
+    set_execution_context(ToolExecutionContext(user_id='u1', device='pc-1'))
+    try:
+        r_pc_old = await tools.run_action_plan.run(
+            window_id=1,
+            steps=[{'action': 'scroll', 'direction': 'down'}],
+        )
+    finally:
+        set_execution_context(ToolExecutionContext())
+    assert r_pc_old.outcome is not None and r_pc_old.outcome.error.code == 'unsupported'
+    assert 'paired pc' in r_pc_old.content.lower()
     assert called == []
 
 

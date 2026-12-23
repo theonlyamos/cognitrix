@@ -1540,7 +1540,8 @@ def run_action_plan(window_id: int, steps: list[dict[str, Any]], pacing: str | N
                     computer: str = AGENT, *, parent: Any | None = None, approved: bool = False):
     """Run a short multi-step UI plan in one call with per-step accessibility checks, returning only on
     completion or the first mismatch/error, along with a step trace, final control diff, and masked screenshot.
-    Supported step actions: click, set_text, type, press_key, scroll, wait_for (element/name/role/text/title).
+    Supported step actions: click, move, drag, mouse_down, mouse_up, set_text, type, press_key, key_down, key_up,
+    scroll, wait_for (element/name/role/text/title), sleep/wait (ms delay), manage_window.
     Each step may include an ``expect`` dict with assertions: exists, not_exists, value_contains, focused,
     title_contains. Saved sign-in placeholders ({{secret:...}}) are not allowed here; use set_text or
     type_in_window one field per call for sign-ins. Not supported in a linked browser.
