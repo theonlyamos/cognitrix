@@ -424,6 +424,7 @@ class WindowsBackend:
         self._own_pid = os.getpid()
         self._self_elevated = _self_elevated()
         self._bg_held_buttons: dict[int, tuple[int, int, int, int]] = {}
+        self._bg_held_mods: dict[int, set[str]] = {}
 
     # -- windows ----------------------------------------------------------
     def _info(self, hwnd: int) -> WindowInfo | None:
@@ -659,6 +660,27 @@ class WindowsBackend:
             return WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MBUTTONDBLCLK, MK_MBUTTON
         return WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, MK_LBUTTON
 
+    def _bg_held_mods_state(self) -> dict[int, set[str]]:
+        state = getattr(self, '_bg_held_mods', None)
+        if state is None:
+            state = {}
+            self._bg_held_mods = state
+        return state
+
+    def _held_mod_names(self, hwnd: int) -> tuple[str, ...]:
+        return tuple(sorted(self._bg_held_mods_state().get(int(hwnd), ())))
+
+    @staticmethod
+    def _mod_wparam(mods: Sequence[str]) -> int:
+        wparam = 0
+        for mod in mods:
+            m = str(mod or '').strip().lower()
+            if m in ('ctrl', 'control'):
+                wparam |= MK_CONTROL
+            elif m == 'shift':
+                wparam |= MK_SHIFT
+        return wparam
+
     def post_click(self, window_id: int, x: int, y: int, button: str, double: bool, *,
                    clicks: int = 1, modifiers: Sequence[str] = ()) -> None:
         _dpi_aware()
@@ -667,12 +689,8 @@ class WindowsBackend:
         lparam = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
         down, up, dblclk, flag = self._mouse_button_msgs(button)
         total_clicks = max(2 if double else 1, int(clicks))
-        mod_wparam = 0
-        for mod in modifiers:
-            if mod in ('ctrl', 'control'):
-                mod_wparam |= MK_CONTROL
-            elif mod == 'shift':
-                mod_wparam |= MK_SHIFT
+        all_mods = tuple(dict.fromkeys([*self._held_mod_names(hwnd), *modifiers]))
+        mod_wparam = self._mod_wparam(all_mods)
 
         def _do_clicks() -> None:
             user32.PostMessageW(target, WM_MOUSEMOVE, mod_wparam, lparam)
@@ -681,8 +699,8 @@ class WindowsBackend:
                 user32.PostMessageW(target, msg, flag | mod_wparam, lparam)
                 user32.PostMessageW(target, up, mod_wparam, lparam)
 
-        if modifiers:
-            with _modifiers(hwnd, modifiers):
+        if all_mods:
+            with _modifiers(hwnd, all_mods):
                 _do_clicks()
                 time.sleep(0.05)
         else:
@@ -698,65 +716,78 @@ class WindowsBackend:
     def post_move(self, window_id: int, x: int, y: int) -> None:
         _dpi_aware()
         wid = int(window_id)
+        mod_wparam = self._mod_wparam(self._held_mod_names(wid))
         held = self._bg_held_state().get(wid)
         if held and held[3]:
             target, origin_x, origin_y, mask = held
             cx, cy = x - origin_x, y - origin_y
             lparam = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
-            user32.PostMessageW(target, WM_MOUSEMOVE, mask, lparam)
+            user32.PostMessageW(target, WM_MOUSEMOVE, mask | mod_wparam, lparam)
         else:
             target, cx, cy = self._deepest_child(wid, x, y)
             lparam = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
-            user32.PostMessageW(target, WM_MOUSEMOVE, 0, lparam)
+            user32.PostMessageW(target, WM_MOUSEMOVE, mod_wparam, lparam)
 
     def post_mouse_button(self, window_id: int, action: str, x: int, y: int, button: str = 'left') -> None:
         _dpi_aware()
         wid = int(window_id)
         down, up, _dblclk, flag = self._mouse_button_msgs(button)
+        held_mods = self._held_mod_names(wid)
+        mod_wparam = self._mod_wparam(held_mods)
         held_map = self._bg_held_state()
-        if action == 'down':
-            held = held_map.get(wid)
-            if held and held[3]:
-                target, origin_x, origin_y, mask = held
-                cx, cy = x - origin_x, y - origin_y
-                lparam = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
-                new_mask = mask | flag
-                user32.PostMessageW(target, down, new_mask, lparam)
-                held_map[wid] = (target, origin_x, origin_y, new_mask)
-            else:
-                target, cx, cy = self._deepest_child(wid, x, y)
-                lparam = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
-                user32.PostMessageW(target, WM_MOUSEMOVE, 0, lparam)
-                user32.PostMessageW(target, down, flag, lparam)
-                held_map[wid] = (target, x - cx, y - cy, flag)
-        elif action == 'up':
-            held = held_map.get(wid)
-            if held:
-                target, origin_x, origin_y, mask = held
-                cx, cy = x - origin_x, y - origin_y
-                lparam = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
-                remaining = mask & ~flag
-                user32.PostMessageW(target, up, remaining, lparam)
-                if remaining:
-                    held_map[wid] = (target, origin_x, origin_y, remaining)
+
+        def _send_button() -> None:
+            if action == 'down':
+                held = held_map.get(wid)
+                if held and held[3]:
+                    target, origin_x, origin_y, mask = held
+                    cx, cy = x - origin_x, y - origin_y
+                    lparam = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
+                    new_mask = mask | flag
+                    user32.PostMessageW(target, down, new_mask | mod_wparam, lparam)
+                    held_map[wid] = (target, origin_x, origin_y, new_mask)
                 else:
-                    held_map.pop(wid, None)
+                    target, cx, cy = self._deepest_child(wid, x, y)
+                    lparam = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
+                    user32.PostMessageW(target, WM_MOUSEMOVE, mod_wparam, lparam)
+                    user32.PostMessageW(target, down, flag | mod_wparam, lparam)
+                    held_map[wid] = (target, x - cx, y - cy, flag)
+            elif action == 'up':
+                held = held_map.get(wid)
+                if held:
+                    target, origin_x, origin_y, mask = held
+                    cx, cy = x - origin_x, y - origin_y
+                    lparam = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
+                    remaining = mask & ~flag
+                    user32.PostMessageW(target, up, remaining | mod_wparam, lparam)
+                    if remaining:
+                        held_map[wid] = (target, origin_x, origin_y, remaining)
+                    else:
+                        held_map.pop(wid, None)
+                else:
+                    target, cx, cy = self._deepest_child(wid, x, y)
+                    lparam = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
+                    user32.PostMessageW(target, up, mod_wparam, lparam)
             else:
-                target, cx, cy = self._deepest_child(wid, x, y)
-                lparam = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
-                user32.PostMessageW(target, up, 0, lparam)
+                raise ValueError(f'Unknown mouse action {action!r}')
+
+        if held_mods:
+            with _modifiers(wid, held_mods):
+                _send_button()
         else:
-            raise ValueError(f'Unknown mouse action {action!r}')
+            _send_button()
 
     def post_drag(self, window_id: int, from_x: int, from_y: int, to_x: int, to_y: int,
                   button: str = 'left', duration_ms: int = 300, steps: int = 12) -> None:
         _dpi_aware()
         steps = max(1, int(steps))
-        target, fx, fy = self._deepest_child(int(window_id), from_x, from_y)
+        wid = int(window_id)
+        mod_wparam = self._mod_wparam(self._held_mod_names(wid))
+        target, fx, fy = self._deepest_child(wid, from_x, from_y)
         down, up, _dblclk, flag = self._mouse_button_msgs(button)
         start_lp = (fy & 0xFFFF) << 16 | (fx & 0xFFFF)
-        user32.PostMessageW(target, WM_MOUSEMOVE, 0, start_lp)
-        user32.PostMessageW(target, down, flag, start_lp)
+        user32.PostMessageW(target, WM_MOUSEMOVE, mod_wparam, start_lp)
+        user32.PostMessageW(target, down, flag | mod_wparam, start_lp)
         delay = max(0.0, int(duration_ms) / 1000.0 / steps)
         last_lp = start_lp
         for i in range(1, steps + 1):
@@ -765,10 +796,10 @@ class WindowsBackend:
             pt = wt.POINT(ix, iy)
             user32.ScreenToClient(target, ctypes.byref(pt))
             last_lp = (pt.y & 0xFFFF) << 16 | (pt.x & 0xFFFF)
-            user32.PostMessageW(target, WM_MOUSEMOVE, flag, last_lp)
+            user32.PostMessageW(target, WM_MOUSEMOVE, flag | mod_wparam, last_lp)
             if delay > 0:
                 time.sleep(delay)
-        user32.PostMessageW(target, up, 0, last_lp)
+        user32.PostMessageW(target, up, mod_wparam, last_lp)
 
     def _key_target(self, hwnd: int) -> int:
         return self._focus_hwnd(hwnd) or hwnd
@@ -790,11 +821,12 @@ class WindowsBackend:
             target = self._deepest_child(hwnd, (frame[0] + frame[2]) // 2, (frame[1] + frame[3]) // 2)[0]
         scan = user32.MapVirtualKeyW(vk, 0)
         down, up = 1 | (scan << 16), 1 | (scan << 16) | (0xC0 << 24)
-        if mods:
+        all_mods = tuple(dict.fromkeys([*self._held_mod_names(hwnd), *mods]))
+        if all_mods:
             # Posted messages don't carry modifier state, so share the app
             # thread's input state and mark the modifiers down there only.
             # The person's keyboard and foreground window are not involved.
-            with _modifiers(hwnd, mods):
+            with _modifiers(hwnd, all_mods):
                 user32.PostMessageW(target, WM_KEYDOWN, vk, down)
                 time.sleep(0.3)  # the app reads key state while handling the message
                 user32.PostMessageW(target, WM_KEYUP, vk, up)
@@ -825,17 +857,45 @@ class WindowsBackend:
             frame = _frame(hwnd)
             target = self._deepest_child(hwnd, (frame[0] + frame[2]) // 2, (frame[1] + frame[3]) // 2)[0]
         scan = user32.MapVirtualKeyW(vk, 0)
+        norm = key.lower()
+        held_map = self._bg_held_mods_state()
         if action == 'down':
-            user32.PostMessageW(target, WM_KEYDOWN, vk, 1 | (scan << 16))
+            if norm in _MOD_VK:
+                canon = 'ctrl' if norm in ('ctrl', 'control') else norm
+                held_map.setdefault(hwnd, set()).add(canon)
+                user32.PostMessageW(target, WM_KEYDOWN, vk, 1 | (scan << 16))
+            else:
+                held = self._held_mod_names(hwnd)
+                if held:
+                    with _modifiers(hwnd, held):
+                        user32.PostMessageW(target, WM_KEYDOWN, vk, 1 | (scan << 16))
+                else:
+                    user32.PostMessageW(target, WM_KEYDOWN, vk, 1 | (scan << 16))
         elif action == 'up':
-            user32.PostMessageW(target, WM_KEYUP, vk, 1 | (scan << 16) | (0xC0 << 24))
+            if norm in _MOD_VK:
+                canon = 'ctrl' if norm in ('ctrl', 'control') else norm
+                mods_set = held_map.get(hwnd)
+                if mods_set is not None:
+                    mods_set.discard(canon)
+                    if not mods_set:
+                        held_map.pop(hwnd, None)
+                user32.PostMessageW(target, WM_KEYUP, vk, 1 | (scan << 16) | (0xC0 << 24))
+            else:
+                held = self._held_mod_names(hwnd)
+                if held:
+                    with _modifiers(hwnd, held):
+                        user32.PostMessageW(target, WM_KEYUP, vk, 1 | (scan << 16) | (0xC0 << 24))
+                else:
+                    user32.PostMessageW(target, WM_KEYUP, vk, 1 | (scan << 16) | (0xC0 << 24))
         else:
             raise ValueError(f'Unknown key action {action!r}')
 
     def post_scroll(self, window_id: int, x: int, y: int, amount: int, horizontal: bool = False) -> None:
         # Positive amount scrolls up, or right when horizontal.
-        target, _, _ = self._deepest_child(int(window_id), x, y)
-        wparam = ((amount * 120) & 0xFFFF) << 16
+        wid = int(window_id)
+        target, _, _ = self._deepest_child(wid, x, y)
+        mod_wparam = self._mod_wparam(self._held_mod_names(wid))
+        wparam = (((amount * 120) & 0xFFFF) << 16) | mod_wparam
         message = WM_MOUSEHWHEEL if horizontal else WM_MOUSEWHEEL
         user32.PostMessageW(target, message, wparam, (y & 0xFFFF) << 16 | (x & 0xFFFF))
 

@@ -523,7 +523,7 @@ class MacBackend:
         Q = self.Q  # noqa: N806
         down, up, _drag, which = self._mouse_events(button)
         total_clicks = max(2 if double else 1, int(clicks))
-        flags = self._mod_flags(modifiers)
+        flags = self._mod_flags(modifiers) | getattr(self, '_held_mod_flags', 0)
         with self._guard:
             pid = self._pid(window_id)
             for click in range(1, total_clicks + 1):
@@ -559,6 +559,9 @@ class MacBackend:
             else:
                 kind, which = Q.kCGEventMouseMoved, Q.kCGMouseButtonLeft
             event = Q.CGEventCreateMouseEvent(None, kind, (float(x), float(y)), which)
+            held_mod = getattr(self, '_held_mod_flags', 0)
+            if held_mod:
+                Q.CGEventSetFlags(event, held_mod)
             Q.CGEventPostToPid(pid, event)
 
     def post_mouse_button(self, window_id: int, action: str, x: int, y: int, button: str = 'left') -> None:
@@ -571,6 +574,9 @@ class MacBackend:
         with self._guard:
             pid = self._pid(window_id)
             event = Q.CGEventCreateMouseEvent(None, kind, (float(x), float(y)), which)
+            held_mod = getattr(self, '_held_mod_flags', 0)
+            if held_mod:
+                Q.CGEventSetFlags(event, held_mod)
             Q.CGEventPostToPid(pid, event)
             held_map = self._bg_held_buttons_state()
             if action == 'down':
@@ -618,7 +624,7 @@ class MacBackend:
         code = _KEYCODES.get(norm)
         if code is None:
             raise ValueError(f"unknown key '{key}'")
-        flags = self._mod_flags(mods)
+        flags = self._mod_flags(mods) | getattr(self, '_held_mod_flags', 0)
         if norm == '+':
             flags |= Q.kCGEventFlagMaskShift
         with self._guard:
@@ -700,7 +706,7 @@ class MacBackend:
         Q = self.Q  # noqa: N806
         down, up, _drag, which = self._mouse_events(button)
         total_clicks = max(2 if double else 1, int(clicks))
-        flags = self._mod_flags(modifiers)
+        flags = self._mod_flags(modifiers) | getattr(self, '_held_mod_flags', 0)
         self.set_cursor_pos(x, y)
         for click in range(1, total_clicks + 1):
             if not still_ok():
@@ -724,6 +730,9 @@ class MacBackend:
         else:
             kind, which = Q.kCGEventMouseMoved, Q.kCGMouseButtonLeft
         event = Q.CGEventCreateMouseEvent(None, kind, (float(x), float(y)), which)
+        held_mod = getattr(self, '_held_mod_flags', 0)
+        if held_mod:
+            Q.CGEventSetFlags(event, held_mod)
         self._post_hid(event)
         return True
 
@@ -735,6 +744,9 @@ class MacBackend:
         if action not in ('down', 'up'):
             raise ValueError(f"unknown mouse action '{action}'")
         event = Q.CGEventCreateMouseEvent(None, down if action == 'down' else up, (float(x), float(y)), which)
+        held_mod = getattr(self, '_held_mod_flags', 0)
+        if held_mod:
+            Q.CGEventSetFlags(event, held_mod)
         self._post_hid(event)
         if action == 'down':
             self._held_button = button
@@ -798,7 +810,7 @@ class MacBackend:
         code = _KEYCODES.get(norm)
         if code is None:
             raise ValueError(f"unknown key '{key}'")
-        flags = self._mod_flags(mods)
+        flags = self._mod_flags(mods) | getattr(self, '_held_mod_flags', 0)
         if norm == '+':
             flags |= Q.kCGEventFlagMaskShift
         for pressed in (True, False):

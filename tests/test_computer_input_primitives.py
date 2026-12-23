@@ -1205,3 +1205,77 @@ def test_linux_background_held_modifiers_and_macos_background_drag_motion():
     assert [p['kind'] for p in posted] == [3, 7, 4, 5]
     assert posted[1]['which'] == 1  # Right mouse dragged with Right button
     assert posted[3]['which'] == 0  # Unheld move uses kCGEventMouseMoved + Left
+
+
+def test_macos_held_modifiers_carried_to_keys_and_windows_held_modifiers(monkeypatch):
+    from cognitrix.computer.macos import MacBackend
+
+    posted_pid = []
+    posted_hid = []
+    shift_flag = 1 << 17
+    fake_q = SimpleNamespace(
+        kCGEventFlagsChanged=12,
+        kCGEventFlagMaskShift=shift_flag,
+        kCGEventFlagMaskControl=1 << 18,
+        kCGEventFlagMaskAlternate=1 << 19,
+        kCGEventFlagMaskCommand=1 << 20,
+        CGEventCreateKeyboardEvent=lambda src, code, down: {'code': code, 'down': down, 'type': None, 'flags': 0},
+        CGEventSetType=lambda ev, etype: ev.__setitem__('type', etype),
+        CGEventSetFlags=lambda ev, flags: ev.__setitem__('flags', flags),
+        CGEventPostToPid=lambda pid, ev: posted_pid.append(dict(ev)),
+        CGEventPost=lambda tap, ev: posted_hid.append(dict(ev)),
+        kCGHIDEventTap=0,
+    )
+    mb = MacBackend.__new__(MacBackend)
+    mb.Q = fake_q
+    mb._guard = MagicMock()
+    mb._guard.__enter__ = lambda s: s
+    mb._guard.__exit__ = lambda s, *a: False
+    mb._pid = lambda wid: 4242
+
+    mb.post_key_state(1, 'shift', 'down')
+    mb.post_key(1, 'a')
+    mb.send_key('a', (), lambda: True)
+    mb.post_key_state(1, 'shift', 'up')
+    mb.post_key(1, 'a')
+
+    assert posted_pid[0]['flags'] == shift_flag   # shift down
+    assert posted_pid[1]['flags'] == shift_flag   # post_key 'a' down
+    assert posted_pid[2]['flags'] == shift_flag   # post_key 'a' up
+    assert posted_hid[0]['flags'] == shift_flag   # send_key 'a' down
+    assert posted_hid[1]['flags'] == shift_flag   # send_key 'a' up
+    assert posted_pid[3]['flags'] == 0            # shift up
+    assert posted_pid[4]['flags'] == 0            # post_key 'a' after release
+
+    # Windows: post_key_state('ctrl', 'down') merges MK_CONTROL and attaches thread keyboard state
+    fake_user32 = MagicMock()
+    fake_user32.GetForegroundWindow.return_value = 999
+    fake_user32.GetWindowThreadProcessId.side_effect = lambda h, p=None: 111 if h == 10 else 222
+    fake_user32.MapVirtualKeyW.return_value = 30
+    fake_kernel32 = MagicMock()
+    fake_kernel32.GetCurrentThreadId.return_value = 333
+    dlls = {'user32': fake_user32, 'kernel32': fake_kernel32, 'gdi32': MagicMock(),
+            'dwmapi': MagicMock(), 'advapi32': MagicMock()}
+    import _ctypes
+    monkeypatch.setattr(_ctypes, 'COMError', Exception, raising=False)
+    monkeypatch.setattr(ctypes, 'WINFUNCTYPE', ctypes.CFUNCTYPE, raising=False)
+    monkeypatch.setattr(ctypes, 'WinDLL', lambda name, **kw: dlls[name], raising=False)
+
+    import cognitrix.computer.windows as win_mod
+    importlib.reload(win_mod)
+
+    wb = win_mod.WindowsBackend.__new__(win_mod.WindowsBackend)
+    wb._focus_hwnd = lambda hwnd: hwnd
+    wb._deepest_child = lambda hwnd, sx, sy: (hwnd, sx, sy)
+
+    wb.post_key_state(10, 'ctrl', 'down')
+    wb.post_click(10, 20, 30, 'left', False)
+    wb.post_key_state(10, 'ctrl', 'up')
+    wb.post_click(10, 20, 30, 'left', False)
+
+    calls = [c.args for c in fake_user32.PostMessageW.call_args_list]
+    down_calls = [c for c in calls if c[1] == win_mod.WM_LBUTTONDOWN]
+    assert len(down_calls) == 2
+    assert down_calls[0][2] == (win_mod.MK_LBUTTON | win_mod.MK_CONTROL)
+    assert down_calls[1][2] == win_mod.MK_LBUTTON
+    assert fake_user32.SetKeyboardState.call_count >= 2
