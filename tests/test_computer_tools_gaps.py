@@ -208,7 +208,14 @@ async def test_window_tools_new_and_upgraded(monkeypatch):
     await ctools.click_element.run(window_id=1, element=0, button='right', modifiers=['shift'])
     assert ('post_click', 1, 200, 120, 'right', False, 1, ('shift',)) in b.calls
 
-    # click_element backwards-compatible default uses act_on_element -> perform
+    # click_element while modifier is held routes default click through click_point instead of perform
+    before_perform = len([c for c in b.calls if c[0] == 'perform'])
+    await ctools.click_element.run(window_id=1, element=0)
+    assert ('post_click', 1, 200, 120, 'left', False, 1, ()) in b.calls
+    assert len([c for c in b.calls if c[0] == 'perform']) == before_perform
+
+    # Release held shift -> click_element default uses act_on_element -> perform
+    await ctools.key_hold_in_window.run(window_id=1, key='shift', action='up')
     await ctools.click_element.run(window_id=1, element=0)
     assert ('perform', 'Save', 'invoke', None) in b.calls
 

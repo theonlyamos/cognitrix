@@ -974,6 +974,8 @@ def click_element(window_id: int, element: int, action: str = 'click', button: s
         if blocked is not None:
             return blocked
         before = _pre_state(driver, window_id) if observe else (None, None)
+        from cognitrix.computer.batch import _has_held_modifiers
+
         needs_point_click = (
             action == 'click'
             and (
@@ -981,6 +983,7 @@ def click_element(window_id: int, element: int, action: str = 'click', button: s
                 or bool(double)
                 or int(clicks) != 1
                 or bool(modifiers)
+                or _has_held_modifiers(driver)
             )
         )
         if needs_point_click:

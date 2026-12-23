@@ -807,6 +807,23 @@ def _resolve_step_element_index(
     return idx, None
 
 
+def _has_held_modifiers(driver: Any) -> bool:
+    fn = getattr(driver, '_held_modifier_keys', None)
+    if callable(fn):
+        res = fn()
+        if isinstance(res, (list, tuple, set, frozenset)):
+            return bool(res)
+    hk = getattr(driver, 'held_keys', None)
+    if callable(hk):
+        res = hk()
+        if isinstance(res, (list, tuple, set, frozenset)):
+            return any(
+                str(k).strip().lower() in ('shift', 'ctrl', 'control', 'alt', 'option', 'meta', 'cmd', 'command', 'win', 'super')
+                for k in res
+            )
+    return False
+
+
 def _execute_one_step(
     driver: Any,
     window_id: int,
@@ -839,6 +856,7 @@ def _execute_one_step(
                     or bool(step.double)
                     or int(step.clicks) != 1
                     or bool(step.modifiers)
+                    or _has_held_modifiers(driver)
                 )
             )
             if needs_point_click:
@@ -1428,6 +1446,12 @@ def execute_action_plan(
             held_buttons[str(exec_step.button or 'left').strip().lower()] = (
                 exec_step.x, exec_step.y, bool(exec_step.use_screen),
             )
+        elif exec_step.action == 'move' and exec_step.x is not None and exec_step.y is not None and held_buttons:
+            for btn, (_, _, use_scr) in list(held_buttons.items()):
+                held_buttons[btn] = (exec_step.x, exec_step.y, use_scr)
+        elif exec_step.action == 'drag' and exec_step.to_x is not None and exec_step.to_y is not None and held_buttons:
+            for btn, (_, _, use_scr) in list(held_buttons.items()):
+                held_buttons[btn] = (exec_step.to_x, exec_step.to_y, use_scr)
         elif exec_step.action == 'mouse_up':
             held_buttons.pop(str(exec_step.button or 'left').strip().lower(), None)
         elif exec_step.action == 'key_down' and exec_step.keys:

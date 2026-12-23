@@ -780,3 +780,37 @@ def test_batch_snapshot_refresh_preserves_crop_geometry():
     ])
     assert res.ok is True
     assert clicks == [(140, 80), (140, 80)]
+
+
+def test_batch_aborted_drag_releases_at_moved_position_and_honors_held_mods():
+    driver, backend = _driver()
+    events = []
+    backend.post_mouse_button = lambda wid, action, x, y, btn='left': events.append(('btn', action, x, y, btn))
+    backend.post_move = lambda wid, x, y: events.append(('move', x, y))
+    backend.post_click = lambda wid, x, y, btn='left', dbl=False, **kw: events.append(('click', x, y))
+    backend.post_key_state = lambda wid, key, action: events.append(('key_state', key, action))
+    backend.perform = lambda el, action, value=None: events.append(('perform', el.name, action))
+
+    driver.look(1)
+    # 1) mouse_down -> move -> failing step releases at moved (300, 300), not (100, 100)
+    res = execute_action_plan(driver, 1, [
+        {'action': 'mouse_down', 'x': 100, 'y': 100},
+        {'action': 'move', 'x': 300, 'y': 300},
+        {'action': 'click', 'element': 999},  # missing element -> fails and triggers cleanup
+    ])
+    assert res.ok is False
+    assert ('btn', 'down', 100, 100, 'left') in events
+    assert ('move', 300, 300) in events
+    assert ('btn', 'up', 300, 300, 'left') in events
+    assert ('btn', 'up', 100, 100, 'left') not in events
+
+    # 2) Held modifier + default numbered element click in batch routes via click_point, not perform
+    events.clear()
+    res2 = execute_action_plan(driver, 1, [
+        {'action': 'key_down', 'keys': 'ctrl'},
+        {'action': 'click', 'element': 1},  # Button 'Go' at (320, 20, 400, 50) -> center (360, 35)
+        {'action': 'key_up', 'keys': 'ctrl'},
+    ])
+    assert res2.ok is True
+    assert ('click', 360, 35) in events
+    assert not any(e[0] == 'perform' for e in events)
