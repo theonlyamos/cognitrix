@@ -88,7 +88,7 @@ export type StageTarget =
   | { kind: 'usage'; focus?: UsageStageFocus; label?: string }
   | { kind: 'connections'; subtab?: ConnectionsStageSubtab; connectorId?: string; label?: string }
   | { kind: 'agent'; id?: string; tab?: string; label?: string }
-  | { kind: 'meeting'; id?: string; label?: string }
+  | { kind: 'meeting'; id?: string; callId?: string; label?: string }
   | { kind: 'board'; boardKey?: string; postId?: string; label?: string }
   | { kind: 'arena'; id?: string; label?: string }
   | {
@@ -508,9 +508,11 @@ export function normalizeStageTarget(raw: unknown): StageTarget | null {
 
     case 'meeting': {
       const id = sanitizeId(raw.id);
+      const callId = id ? undefined : sanitizeId(raw.callId ?? raw.call_id ?? raw.call);
       return withLabel({
         kind: 'meeting',
         ...(id ? { id } : {}),
+        ...(callId ? { callId } : {}),
       });
     }
 
@@ -563,7 +565,9 @@ export function stageTargetKey(target: StageTarget): string {
     case 'hosted_app':
       return target.id ? `hosted_app:${target.id}` : 'hosted_app:list';
     case 'computer':
-      return `computer:${target.deviceId ?? target.desktop ?? 'default'}`;
+      if (target.deviceId) return `computer:device:${target.deviceId}`;
+      if (target.desktop) return `computer:desktop:${target.desktop}`;
+      return 'computer:default';
     case 'settings':
       return `settings:${target.section}`;
     case 'task':
@@ -755,7 +759,11 @@ export function stageTargetToCanonicalRoute(target: StageTarget): string | null 
       break;
 
     case 'meeting':
-      route = target.id ? `/meetings?open=${encodeURIComponent(target.id)}` : '/meetings';
+      route = target.id
+        ? `/meetings?open=${encodeURIComponent(target.id)}`
+        : target.callId
+          ? `/meetings?call=${encodeURIComponent(target.callId)}`
+          : '/meetings';
       break;
 
     case 'board': {
@@ -940,11 +948,16 @@ export function routeToStageTarget(
       });
     }
 
-    case 'meetings':
+    case 'meetings': {
+      const id = segments[1] ?? params.get('open') ?? undefined;
+      const callId = params.get('call') ?? undefined;
+      if (!id && callId && !sanitizeId(callId)) return null;
       return normalizeStageTarget({
         kind: 'meeting',
-        id: segments[1] ?? params.get('open') ?? undefined,
+        ...(id ? { id } : {}),
+        ...(!id && callId ? { callId } : {}),
       });
+    }
 
     case 'board':
       return normalizeStageTarget({
@@ -988,10 +1001,14 @@ export function serializeStageToQuery(target: StageTarget): SerializedStageQuery
         ...(target.tab && target.tab !== 'all' ? { stage_sub: target.tab } : {}),
       };
 
-    case 'computer': {
-      const ref = target.deviceId ?? target.desktop;
-      return { stage: ref ? `computer:${ref}` : 'computer' };
-    }
+    case 'computer':
+      if (target.deviceId) {
+        return { stage: `computer:${target.deviceId}`, stage_sub: 'device' };
+      }
+      if (target.desktop) {
+        return { stage: `computer:${target.desktop}`, stage_sub: 'desktop' };
+      }
+      return { stage: 'computer' };
 
     case 'settings':
       return {
@@ -1048,7 +1065,9 @@ export function serializeStageToQuery(target: StageTarget): SerializedStageQuery
       };
 
     case 'meeting':
-      return { stage: target.id ? `meeting:${target.id}` : 'meeting' };
+      if (target.id) return { stage: `meeting:${target.id}` };
+      if (target.callId) return { stage: 'meeting', stage_sub: target.callId };
+      return { stage: 'meeting' };
 
     case 'board':
       return {
@@ -1121,9 +1140,24 @@ export function parseStageFromSearch(search: string): ParsedStageSearch {
         candidate = { kind, ...(rawSub ? { tab: rawSub.toLowerCase() } : {}) };
       }
       break;
-    case 'computer':
-      candidate = { kind, ...(rawId ? { deviceId: rawId } : {}) };
+    case 'computer': {
+      if (!rawId) {
+        if (rawSub) {
+          return { target: null, hasParam: true, malformed: true };
+        }
+        candidate = { kind };
+      } else {
+        const sub = rawSub?.toLowerCase();
+        if (!sub || sub === 'device') {
+          candidate = { kind, deviceId: rawId };
+        } else if (sub === 'desktop') {
+          candidate = { kind, desktop: rawId };
+        } else {
+          return { target: null, hasParam: true, malformed: true };
+        }
+      }
       break;
+    }
     case 'settings':
       candidate = { kind, section: rawSub ?? rawId ?? 'account' };
       break;
@@ -1183,7 +1217,16 @@ export function parseStageFromSearch(search: string): ParsedStageSearch {
       candidate = { kind, ...(rawId ? { id: rawId } : {}), ...(rawSub ? { tab: rawSub } : {}) };
       break;
     case 'meeting':
-      candidate = { kind, ...(rawId ? { id: rawId } : {}) };
+      if (rawId) {
+        candidate = { kind, id: rawId };
+      } else if (rawSub) {
+        if (!sanitizeId(rawSub)) {
+          return { target: null, hasParam: true, malformed: true };
+        }
+        candidate = { kind, callId: rawSub };
+      } else {
+        candidate = { kind };
+      }
       break;
     case 'board':
       candidate = {

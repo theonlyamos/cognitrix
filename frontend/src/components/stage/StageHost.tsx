@@ -275,7 +275,7 @@ export function StageHost({ target: targetOverride }: StageHostProps = {}) {
         );
 
       case 'meeting':
-        return <Meetings embedded meetingId={target.id} />;
+        return <Meetings embedded meetingId={target.id} callId={target.callId} />;
 
       case 'board':
         return <Board embedded boardKey={target.boardKey} postId={target.postId} />;

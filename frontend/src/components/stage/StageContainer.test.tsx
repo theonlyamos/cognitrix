@@ -315,6 +315,11 @@ describe('StageHost', () => {
         expected: { embedded: true, meetingId: 'm-1' },
       },
       {
+        target: { kind: 'meeting', callId: 'call-9' },
+        testId: 'mock-meetings',
+        expected: { embedded: true, callId: 'call-9' },
+      },
+      {
         target: { kind: 'board', boardKey: 'agents', postId: 'post-2' },
         testId: 'mock-board',
         expected: { embedded: true, boardKey: 'agents', postId: 'post-2' },

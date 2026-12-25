@@ -64,14 +64,19 @@ function RowEnd({ m, group }: { m: MeetingSummary; group: Group }) {
 export interface MeetingsProps {
   embedded?: boolean;
   meetingId?: string;
+  callId?: string;
 }
 
-export default function Meetings({ embedded = false, meetingId: meetingIdProp }: MeetingsProps = {}) {
+export default function Meetings({
+  embedded = false,
+  meetingId: meetingIdProp,
+  callId: callIdProp,
+}: MeetingsProps = {}) {
   const { data, loading, error, refetch } = useResource<MeetingList>('/meetings');
   const [agents, setAgents] = useState<AgentLite[]>([]);
   const [params, setParams] = useSearchParams();
   const [open, setOpen] = useState<string | null>(() => meetingIdProp ?? (embedded ? null : params.get('open')));
-  const [callId, setCallId] = useState<string | null>(() => (embedded ? null : params.get('call')));
+  const [callId, setCallId] = useState<string | null>(() => callIdProp ?? (embedded ? null : params.get('call')));
   const [filter, setFilter] = useState<Filter>('all');
   const [joining, setJoining] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -84,8 +89,12 @@ export default function Meetings({ embedded = false, meetingId: meetingIdProp }:
   const meetings = data?.meetings ?? [];
 
   useEffect(() => {
-    if (meetingIdProp !== undefined) setOpen(meetingIdProp || null);
-  }, [meetingIdProp]);
+    if (embedded || meetingIdProp !== undefined) setOpen(meetingIdProp || null);
+  }, [embedded, meetingIdProp]);
+
+  useEffect(() => {
+    if (embedded || callIdProp !== undefined) setCallId(callIdProp || null);
+  }, [embedded, callIdProp]);
 
   // An Inbox alert links here with ?open=<id> (a meeting) or ?call=<id> (a
   // calendar call), also while this page is already open (a notification
@@ -216,7 +225,7 @@ export default function Meetings({ embedded = false, meetingId: meetingIdProp }:
             className="flex h-10 w-10 items-center justify-center rounded-lg text-fg-dim hover:bg-panel-2 hover:text-fg md:h-8 md:w-8">
             <Settings2 size={17} aria-hidden />
           </button>
-          <DockToStageButton kind="meeting" id={open ?? undefined} />
+          <DockToStageButton kind="meeting" id={open ?? undefined} sub={!open && callId ? callId : undefined} />
           {newMenu}
           <input ref={fileInput} type="file" accept={ACCEPT} className="hidden" aria-label={tr('ui.meetings.meetingRecording')} onChange={(e) => void upload(e)} />
         </PageHeader>

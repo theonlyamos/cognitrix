@@ -121,6 +121,9 @@ describe('stageTargetKey and stageTargetLabel', () => {
     expect(stageTargetKey({ kind: 'project', id: 'p1', tab: 'overview' })).toBe('project:p1');
     expect(stageTargetKey({ kind: 'files', mode: 'inspector' })).toBe('files:inspector');
     expect(stageTargetKey({ kind: 'files', mode: 'file', fileId: 'f1' })).toBe('files:file:f1');
+    expect(stageTargetKey({ kind: 'computer', desktop: 'desk-1' })).toBe('computer:desktop:desk-1');
+    expect(stageTargetKey({ kind: 'computer', deviceId: 'dev-1' })).toBe('computer:device:dev-1');
+    expect(stageTargetKey({ kind: 'computer' })).toBe('computer:default');
 
     expect(stageTargetLabel({ kind: 'settings', section: 'models' })).toBe('Settings · Models & Keys');
     expect(stageTargetLabel({ kind: 'settings', section: 'models', label: 'Custom' })).toBe('Custom');
@@ -155,6 +158,7 @@ describe('stageTargetToCanonicalRoute and routeToStageTarget', () => {
     );
     expect(stageTargetToCanonicalRoute({ kind: 'agent', id: 'ag1', tab: 'tools' })).toBe('/agents/ag1/tools');
     expect(stageTargetToCanonicalRoute({ kind: 'meeting', id: 'm1' })).toBe('/meetings?open=m1');
+    expect(stageTargetToCanonicalRoute({ kind: 'meeting', callId: 'call-9' })).toBe('/meetings?call=call-9');
     expect(stageTargetToCanonicalRoute({ kind: 'board', boardKey: 'project', postId: 'p9' })).toBe(
       '/board?board=project&post=p9',
     );
@@ -201,6 +205,8 @@ describe('stageTargetToCanonicalRoute and routeToStageTarget', () => {
     expect(routeToStageTarget('/swarms', '?open=sw1')).toEqual({ kind: 'swarm', id: 'sw1' });
     expect(routeToStageTarget('/agents/ag1/tools')).toEqual({ kind: 'agent', id: 'ag1', tab: 'tools' });
     expect(routeToStageTarget('/meetings', '?open=m1')).toEqual({ kind: 'meeting', id: 'm1' });
+    expect(routeToStageTarget('/meetings', '?call=call-9')).toEqual({ kind: 'meeting', callId: 'call-9' });
+    expect(routeToStageTarget('/meetings', '?call=../bad')).toBeNull();
     expect(routeToStageTarget('/board', '?board=project&post=p9')).toEqual({
       kind: 'board',
       boardKey: 'project',
@@ -220,6 +226,8 @@ describe('serializeStageToQuery and parseStageFromSearch', () => {
       { kind: 'hosted_app' },
       { kind: 'hosted_app', tab: 'pages' },
       { kind: 'computer', deviceId: 'dev-1' },
+      { kind: 'computer', desktop: 'desk-1' },
+      { kind: 'computer' },
       { kind: 'settings', section: 'memory', anchor: 'skills' },
       { kind: 'task', id: 't-1', runId: 'r-1' },
       { kind: 'task', filter: 'scheduled' },
@@ -230,6 +238,7 @@ describe('serializeStageToQuery and parseStageFromSearch', () => {
       { kind: 'connections', subtab: 'channels', connectorId: 'c-1' },
       { kind: 'agent', id: 'ag-1', tab: 'tools' },
       { kind: 'meeting', id: 'm-1' },
+      { kind: 'meeting', callId: 'call-9' },
       { kind: 'board', boardKey: 'project', postId: 'bp-1' },
       { kind: 'arena', id: 'ar-1' },
       { kind: 'files', mode: 'file', fileId: 'f-1' },
@@ -272,6 +281,31 @@ describe('serializeStageToQuery and parseStageFromSearch', () => {
       malformed: true,
     });
     expect(parseStageFromSearch('?stage=hosted_app&stage_sub=bogus')).toEqual({
+      target: null,
+      hasParam: true,
+      malformed: true,
+    });
+    expect(parseStageFromSearch('?stage=computer:dev-1')).toEqual({
+      target: { kind: 'computer', deviceId: 'dev-1' },
+      hasParam: true,
+      malformed: false,
+    });
+    expect(parseStageFromSearch('?stage=computer:desk-1&stage_sub=desktop')).toEqual({
+      target: { kind: 'computer', desktop: 'desk-1' },
+      hasParam: true,
+      malformed: false,
+    });
+    expect(parseStageFromSearch('?stage=computer:desk-1&stage_sub=bogus')).toEqual({
+      target: null,
+      hasParam: true,
+      malformed: true,
+    });
+    expect(parseStageFromSearch('?stage=computer&stage_sub=desktop')).toEqual({
+      target: null,
+      hasParam: true,
+      malformed: true,
+    });
+    expect(parseStageFromSearch('?stage=meeting&stage_sub=../bad')).toEqual({
       target: null,
       hasParam: true,
       malformed: true,
