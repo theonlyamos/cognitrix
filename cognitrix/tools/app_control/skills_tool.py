@@ -21,7 +21,7 @@ from cognitrix.app_control.guard import (
 )
 from cognitrix.app_control.models import StageLink
 from cognitrix.app_control.risk import is_tier0_read
-from cognitrix.app_control.undo import AppControlUndo, record_undo, register_restorer
+from cognitrix.app_control.undo import AppControlUndo, UndoConflict, record_undo, register_restorer
 from cognitrix.tools.tool import tool
 from cognitrix.tools.utils import ToolOutcome, current_execution_context
 
@@ -64,7 +64,12 @@ async def _read_personal_skill(record: AppControlUndo) -> dict[str, Any]:
 async def _restore_personal_skill(record: AppControlUndo) -> dict[str, Any]:
     before = record.before_data()
     if isinstance(before, dict):
-        await services.restore_personal_skill(record.user_id, before, record.target_ref)
+        try:
+            await services.restore_personal_skill(record.user_id, before, record.target_ref)
+        except services.ServiceError as exc:
+            if exc.status == 409 or exc.code == 'conflict':
+                raise UndoConflict(exc.message) from None
+            raise
     return {'refresh_stores': ['skills'], 'ui_actions': []}
 
 

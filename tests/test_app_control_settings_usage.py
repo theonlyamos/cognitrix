@@ -674,6 +674,33 @@ class TestManageUsage:
         assert app_settings.get('COGNITRIX_MAX_HELPERS', '') == ''
 
     @pytest.mark.asyncio
+    async def test_set_helper_caps_token_budget_undo_survives_secret_redaction(self, env):
+        from cognitrix.swarms import service as swarm_service
+
+        member = await _user('BudgetMember', 'budget-member@example.com', role='member')
+        uid = str(member.id)
+        original_budget = (await swarm_service.get_settings(uid)).token_budget
+        new_budget = 250_000 if original_budget != 250_000 else 300_000
+
+        with _as(member):
+            res = await manage_usage.run(action='set_helper_caps', token_budget=new_budget)
+        assert res.outcome.status == 'success', res.outcome.text
+        assert (await swarm_service.get_settings(uid)).token_budget == new_budget
+
+        # Undo restores the exact original token_budget (never redacted to '***').
+        undo_res = await execute_undo(res.outcome.undo['undo_id'], user_id=uid, is_admin=False)
+        assert undo_res['status'] == 'undone'
+        assert (await swarm_service.get_settings(uid)).token_budget == original_budget
+
+        # Subsequent edit to token_budget triggers drift detection (UndoStale).
+        with _as(member):
+            res2 = await manage_usage.run(action='set_helper_caps', token_budget=new_budget)
+        assert res2.outcome.status == 'success'
+        await swarm_service.save_settings(uid, {'token_budget': new_budget + 50_000})
+        with pytest.raises(UndoStale):
+            await execute_undo(res2.outcome.undo['undo_id'], user_id=uid, is_admin=False)
+
+    @pytest.mark.asyncio
     async def test_set_helper_caps_atomicity_and_multi_notice_lifo_undo(self, env, monkeypatch):
         from cognitrix.swarms import service as swarm_service
         from cognitrix.tools.app_control import usage_tool

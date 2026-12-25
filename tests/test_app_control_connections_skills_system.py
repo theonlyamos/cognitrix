@@ -828,6 +828,46 @@ async def test_skills_crud_undo_and_delete_restore_and_secret_rejection(db, monk
     assert recreated.body == body_v1
     assert recreated.description == 'Build a weekly digest'
 
+    # Rename undo must report UndoConflict (not duplicate names) if the original name was reused.
+    from cognitrix.app_control.undo import UndoConflict
+
+    alpha = await personal.create(uid, 'alpha-skill', 'Alpha desc', body_v1)
+    with _as(member):
+        renamed = (await manage_skills.run(
+            action='edit_skill',
+            skill_id=str(alpha.id),
+            name='beta-skill',
+        )).outcome
+    assert renamed.status == 'success'
+    assert renamed.undo is not None
+    replacement_alpha = await personal.create(uid, 'alpha-skill', 'Replacement alpha', body_v2)
+
+    with pytest.raises(UndoConflict):
+        await execute_undo(renamed.undo['undo_id'], user_id=uid)
+    with pytest.raises(UndoConflict):
+        await execute_undo(renamed.undo['undo_id'], user_id=uid, force=True)
+
+    own_skills = await personal.skills_of(uid)
+    assert [s.id for s in own_skills if s.name == 'alpha-skill'] == [replacement_alpha.id]
+    assert [s.id for s in own_skills if s.name == 'beta-skill'] == [alpha.id]
+
+    # Delete undo detects drift (UndoStale) and still rejects force-restore with UndoConflict
+    # when a new skill took the deleted name.
+    gamma = await personal.create(uid, 'gamma-skill', 'Gamma desc', body_v1)
+    with _as(member):
+        del_gamma = (await manage_skills.run(action='delete_skill', name='gamma-skill')).outcome
+    assert del_gamma.status == 'success'
+    assert del_gamma.undo is not None
+    replacement_gamma = await personal.create(uid, 'gamma-skill', 'New gamma', body_v2)
+
+    from cognitrix.app_control.undo import UndoStale
+
+    with pytest.raises(UndoStale):
+        await execute_undo(del_gamma.undo['undo_id'], user_id=uid)
+    with pytest.raises(UndoConflict):
+        await execute_undo(del_gamma.undo['undo_id'], user_id=uid, force=True)
+    assert [s.id for s in await personal.skills_of(uid) if s.name == 'gamma-skill'] == [replacement_gamma.id]
+
     # Tier 2 share_skill: denied for member, allowed for admin
     with _as(member):
         share_denied = (await manage_skills.run(action='share_skill', name='weekly-digest')).outcome

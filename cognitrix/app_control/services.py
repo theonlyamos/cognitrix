@@ -1268,6 +1268,12 @@ async def restore_personal_skill(user_id: str, before: dict[str, Any], target_re
 
     existing = await personal.PersonalSkill.get(skill_id) if skill_id else None
     if existing is not None and str(existing.user_id) == str(user_id):
+        if name and name != existing.name and await personal.name_taken(user_id, name):
+            raise ServiceError(
+                'conflict',
+                f"Cannot restore skill '{name}': another skill with that name already exists.",
+                409,
+            )
         await personal.PersonalSkill.update_one(
             {'id': existing.id},
             {
@@ -1278,6 +1284,13 @@ async def restore_personal_skill(user_id: str, before: dict[str, Any], target_re
             },
         )
         return
+
+    if name and await personal.name_taken(user_id, name):
+        raise ServiceError(
+            'conflict',
+            f"Cannot restore skill '{name}': another skill with that name already exists.",
+            409,
+        )
 
     # Recreate a deleted skill with its original id/content.
     kwargs: dict[str, Any] = {

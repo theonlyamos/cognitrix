@@ -160,21 +160,47 @@ _WIDGET_HANDOFFS: dict[str, dict[str, Any]] = {
 # ------------------------------------------------ domain undo restorers & readers
 
 
+# `token_budget` starts with `token_`, which undo's secret scrubber redacts as
+# a credential key. Store it under a non-secret snapshot key so undo and drift
+# checks preserve the exact integer budget.
+_SWARM_SNAPSHOT_ENCODE: dict[str, str] = {'token_budget': 'swarm_budget'}
+_SWARM_SNAPSHOT_DECODE: dict[str, str] = {'swarm_budget': 'token_budget'}
+
+
+def _encode_swarm_snapshot(data: dict[str, Any]) -> dict[str, Any]:
+    return {_SWARM_SNAPSHOT_ENCODE.get(k, k): v for k, v in data.items()}
+
+
+def _decode_swarm_snapshot(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in data.items():
+        real_key = _SWARM_SNAPSHOT_DECODE.get(k, k)
+        if real_key in _SWARM_PERSONAL_KEYS:
+            out[real_key] = v
+    return out
+
+
 async def _read_swarm_settings_state(record: AppControlUndo) -> dict[str, Any]:
     from cognitrix.swarms import service as swarm_service
 
-    after = record.after_data()
-    keys = list(after.keys()) if isinstance(after, dict) and after else list(_SWARM_PERSONAL_KEYS)
+    after = _decode_swarm_snapshot(record.after_data())
+    keys = list(after.keys()) if after else list(_SWARM_PERSONAL_KEYS)
     pub = swarm_service.public_settings(await swarm_service.get_settings(record.user_id))
-    return {k: pub.get(k) for k in sorted(set(keys)) if k in _SWARM_PERSONAL_KEYS}
+    return _encode_swarm_snapshot({k: pub.get(k) for k in sorted(set(keys)) if k in _SWARM_PERSONAL_KEYS})
 
 
 async def _restore_swarm_settings(record: AppControlUndo) -> dict[str, Any]:
     from cognitrix.swarms import service as swarm_service
 
-    before = record.before_data()
-    if isinstance(before, dict) and before:
-        changes = {k: v for k, v in before.items() if k in _SWARM_PERSONAL_KEYS}
+    before = _decode_swarm_snapshot(record.before_data())
+    if before:
+        changes = {
+            k: v
+            for k, v in before.items()
+            if k in _SWARM_PERSONAL_KEYS and not (k == 'token_budget' and v == '***')
+        }
         if changes:
             await swarm_service.save_settings(record.user_id, changes)
     return {'refresh_stores': ['swarms', 'app_settings'], 'ui_actions': []}
@@ -521,8 +547,8 @@ async def _set_helper_caps(
             target_kind='swarm_settings',
             target_ref=user_id,
             label=f'Helper caps: {detail}'[:200],
-            before=before_snap,
-            after=after_snap,
+            before=_encode_swarm_snapshot(before_snap),
+            after=_encode_swarm_snapshot(after_snap),
             stage_link=_HELPERS_STAGE_LINK,
             requires_admin=False,
         )

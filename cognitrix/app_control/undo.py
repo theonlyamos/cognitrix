@@ -89,6 +89,10 @@ class UndoInProgress(UndoError):
     """Another undo execution for this record is currently in flight (HTTP 409)."""
 
 
+class UndoConflict(UndoError):
+    """Restoring the prior state conflicts with another existing resource (HTTP 409)."""
+
+
 class UndoStale(UndoError):
     """Live state changed after the mutation was recorded (HTTP 409)."""
 
