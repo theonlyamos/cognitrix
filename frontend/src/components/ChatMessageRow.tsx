@@ -69,9 +69,10 @@ interface ChatMessageRowProps {
   canOpenFile?: (path: string) => boolean;
   /** Opens a changed file's diff in the Changes panel. */
   onOpenFile?: (path: string) => void;
-  /** A tool row in a finished turn whose run header is folded: the tool
-   *  chips go, but anything the person sees or acts on (cards, answered
-   *  questions, notices, previews) stays. */
+  /** A step row (tool or assistant) in a finished turn whose run header is
+   *  folded: tool chips and thinking blocks go, while anything the person
+   *  sees or acts on (reply words, cards, answered questions, notices,
+   *  previews, files) stays. */
   foldSteps?: boolean;
 }
 
@@ -267,8 +268,12 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   // Saved apart from the words (API replies), or inline in <think> tags
   // (streaming now, coding agent CLIs, older chats).
   const reasoning = isUser ? '' : message.thinking?.trim() || (message.plain ? '' : thinkingText(message.content));
-  // A step that only thought before its tool calls still shows its thinking.
-  if (message.role === 'assistant' && !reply && !reasoning.trim() && !(isLast && streaming) && !filesMade.length) return null;
+  // Folded under the turn's "Worked for …" header: hide reasoning until the
+  // person opens the run (live turns are never folded).
+  const showReasoning = !foldSteps && !!reasoning;
+  // A step that only thought before its tool calls still shows its thinking,
+  // unless folded under its turn's run header.
+  if (message.role === 'assistant' && !reply.trim() && !showReasoning && !(isLast && streaming) && !filesMade.length) return null;
   // Still inside a <think> block: the reasoning is what's streaming now.
   const thinkingNow = isLast && streaming && /<think>(?![\s\S]*<\/think>)/.test(message.content);
 
@@ -338,7 +343,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
           </>
         ) : (
           <>
-            {reasoning && (
+            {showReasoning && (
               <ThinkingBlock
                 text={reasoning}
                 live={false}

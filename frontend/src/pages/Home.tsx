@@ -2,7 +2,7 @@ import { Fragment, Suspense, lazy, useCallback, useEffect, useId, useLayoutEffec
 import { ChatHorizon } from '@/components/ThemeArtwork';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
 import { RunHeader, useRunFolds } from '@/components/RunHeader';
-import { headerRows, runOfToolRow, turnRuns } from '@/lib/turnRuns';
+import { headerRows, runOfStepRow, turnRuns } from '@/lib/turnRuns';
 import { answerWords } from '@/components/ThinkingBlock';
 import { chillStatus, turnThought } from '@/lib/turnThought';
 import { QuoteChips, SelectionReply } from '@/components/SelectionReply';
@@ -3354,10 +3354,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     return hidden;
   }, [messages]);
   // Turns the agent worked through with tools: a run header above each,
-  // folding its tool steps once it is done.
+  // folding its tool steps and thinking once it is done.
   const runs = useMemo(() => turnRuns(messages, isUserTurn, busy), [messages, busy]);
   const runHeaders = useMemo(() => headerRows(runs, shownFrom), [runs, shownFrom]);
-  const runOfTool = useMemo(() => runOfToolRow(runs), [runs]);
+  const runOfStep = useMemo(() => runOfStepRow(runs), [runs]);
   const runFolds = useRunFolds();
   let lastReplyIndex = -1;
   for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -4889,7 +4889,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   supersededCards={supersededCards.get(message.id)}
                   canOpenFile={canOpenChangedFile}
                   onOpenFile={openChangedFile}
-                  foldSteps={message.role === 'tool' && runFolds.folded(runOfTool.get(message.id))}
+                  foldSteps={runFolds.folded(runOfStep.get(message.id))}
                 />
                 {message.role === 'assistant'
                   && !(streaming && index === messages.length - 1)
