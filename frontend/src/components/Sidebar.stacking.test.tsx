@@ -15,30 +15,40 @@ vi.mock('@/context/AppContext', () => ({
   useUser: () => ({ user: { id: 'u1', name: 'Test User', email: 'test@example.com' }, logout: vi.fn() }),
 }));
 
-describe('Sidebar stacking', () => {
+describe('Sidebar stacking and Option A v3 dual-rail layout', () => {
   beforeEach(() => {
     localStorage.clear();
   });
 
   // A transform on the wide-screen sidebar makes it a stacking context, and
-  // page content (the chat transcript) then covers the collapsed rail's chat
-  // flyout and takes its clicks. The drawer transform is for phones only.
-  it('has no transform on wide screens', () => {
-    localStorage.setItem('sidebar.collapsed', '1');
-    const { container } = render(
+  // page content (the chat transcript) then covers popovers & focus flyouts.
+  // The drawer transform is for phones only.
+  it('has no transform on wide screens and uses 308px expanded / 52px focus rail widths', () => {
+    const { container, unmount } = render(
       <MemoryRouter initialEntries={['/home']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
         <ThemeProvider><Sidebar /></ThemeProvider>
       </MemoryRouter>,
     );
-    const classes = container.querySelector('#primary-navigation')!.className.split(/\s+/);
+    const expandedAside = container.querySelector('#primary-navigation')!;
+    expect(expandedAside).toHaveClass('md:transform-none', 'md:w-[308px]');
+    expect(screen.getByTestId('app-rail')).toHaveClass('md:w-[52px]');
+    expect(screen.getByTestId('sidebar-column')).toHaveClass('md:w-[256px]');
+    unmount();
+
+    localStorage.setItem('sidebar.collapsed', '1');
+    const { container: collapsedContainer } = render(
+      <MemoryRouter initialEntries={['/home']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <ThemeProvider><Sidebar /></ThemeProvider>
+      </MemoryRouter>,
+    );
+    const collapsedAside = collapsedContainer.querySelector('#primary-navigation')!;
+    const classes = collapsedAside.className.split(/\s+/);
     expect(classes).toContain('md:transform-none');
+    expect(classes).toContain('md:w-[52px]');
     expect(classes.filter((c) => c.startsWith('md:') && /translate|rotate|scale|skew/.test(c))).toEqual([]);
   });
 
-  // On a short screen (small phone, phone sideways, More open) the menu items
-  // were cut off with no way to scroll to them. Everything between the brand
-  // and the account row now scrolls as one, with the account row kept outside.
-  it('scrolls the menu items and chats together, with the account row outside', async () => {
+  it('keeps the chat column scrollable while the account button lives in the rail outside it', async () => {
     localStorage.removeItem('sidebar.collapsed');
     render(
       <MemoryRouter initialEntries={['/home']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
@@ -46,14 +56,13 @@ describe('Sidebar stacking', () => {
       </MemoryRouter>,
     );
     const scroller = screen.getByTestId('sidebar-scroll');
-    expect(scroller).toHaveClass('min-h-0', 'flex-1', 'overflow-y-auto');
-    const nav = within(scroller).getByRole('navigation', { name: 'Main' });
-    await userEvent.click(within(nav).getByRole('button', { name: 'More' }));
-    expect(within(scroller).getByRole('link', { name: /Payments/ })).toBeInTheDocument();
-    expect(scroller).not.toContainElement(screen.getByText('Test User'));
+    expect(scroller).toHaveClass('min-h-0', 'flex-1');
+    const rail = screen.getByTestId('app-rail');
+    expect(within(rail).getByRole('button', { name: 'Account menu' })).toBeInTheDocument();
+    expect(scroller).not.toContainElement(within(rail).getByRole('button', { name: 'Account menu' }));
   });
 
-  it('shows Home, Agents, and Projects directly and tucks Library, Tasks, and Arena behind More', async () => {
+  it('shows Home, Agents, and Projects on the rail and opens an anchored More popover for secondary destinations', async () => {
     render(
       <MemoryRouter initialEntries={['/home']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
         <ThemeProvider><Sidebar /></ThemeProvider>
@@ -74,14 +83,20 @@ describe('Sidebar stacking', () => {
     await userEvent.click(moreToggle);
 
     expect(moreToggle).toHaveAttribute('aria-expanded', 'true');
-    expect(within(nav).getByRole('link', { name: 'Library' })).toBeInTheDocument();
-    expect(within(nav).getByRole('link', { name: 'Tasks' })).toBeInTheDocument();
-    expect(within(nav).getByRole('link', { name: /^Arena/ })).toBeInTheDocument();
+    const popover = within(nav).getByRole('dialog', { name: 'More tools' });
+    expect(within(popover).getByRole('link', { name: 'Library' })).toBeInTheDocument();
+    expect(within(popover).getByRole('link', { name: 'Tasks' })).toBeInTheDocument();
+    expect(within(popover).getByRole('link', { name: /^Arena/ })).toBeInTheDocument();
     const hrefs = within(nav).getAllByRole('link').map((el) => el.getAttribute('href'));
     expect(hrefs).toEqual([
       '/dashboard', '/agents', '/projects',
       '/apps', '/tasks', '/arena', '/board', '/swarms', '/meetings', '/payments',
     ]);
+
+    // Escape closes the popover and returns focus to More.
+    await userEvent.keyboard('{Escape}');
+    expect(moreToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(moreToggle).toHaveFocus();
   });
 
   it.each([
@@ -89,18 +104,18 @@ describe('Sidebar stacking', () => {
     ['/apps', 'Library'],
     ['/artifacts', 'Library'],
     ['/knowledge', 'Library'],
-  ])('auto-opens More and marks the active link when navigating directly to %s', (route, expectedLabel) => {
+  ])('highlights the active secondary route on the rail without covering the page with an auto-opened popover (%s)', (route, expectedLabel) => {
     render(
       <MemoryRouter initialEntries={[route]} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
         <ThemeProvider><Sidebar /></ThemeProvider>
       </MemoryRouter>,
     );
     const nav = screen.getByRole('navigation', { name: 'Main' });
-    expect(within(nav).getByRole('button', { name: 'More' })).toHaveAttribute('aria-expanded', 'true');
+    expect(within(nav).getByRole('button', { name: 'More' })).toHaveAttribute('aria-expanded', 'false');
     expect(within(nav).getByRole('link', { name: expectedLabel })).toHaveAttribute('aria-current', 'page');
   });
 
-  it('keeps New chat and Search accessible on one expanded row and stacked when collapsed', async () => {
+  it('places New chat, Search ⌘K, and Collapse on the compact top bar when expanded and stacks them on the 52px focus rail when collapsed', async () => {
     const onOpenSearch = vi.fn();
     const { unmount } = render(
       <MemoryRouter initialEntries={['/home']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
@@ -110,11 +125,12 @@ describe('Sidebar stacking', () => {
 
     const newChat = screen.getByRole('button', { name: 'New chat' });
     const search = screen.getByRole('button', { name: 'Search' });
+    const collapse = screen.getByRole('button', { name: 'Collapse sidebar' });
     expect(newChat).toHaveClass('flex-1', 'min-h-11');
-    expect(search).toHaveClass('min-h-11', 'w-11', 'md:h-10', 'md:w-10');
     expect(search).toHaveAttribute('title', 'Search (Ctrl K)');
+    expect(search).toHaveTextContent('⌘K');
     expect(newChat.parentElement).toBe(search.parentElement);
-    expect(newChat.parentElement).toHaveClass('flex-row', 'gap-1.5');
+    expect(collapse.parentElement).toBe(newChat.parentElement);
 
     await userEvent.click(search);
     expect(onOpenSearch).toHaveBeenCalledOnce();
@@ -127,9 +143,10 @@ describe('Sidebar stacking', () => {
       </MemoryRouter>,
     );
 
-    const collapsedNewChat = screen.getByRole('button', { name: 'New chat' });
-    const collapsedSearch = screen.getByRole('button', { name: 'Search' });
-    expect(collapsedNewChat.parentElement).toHaveClass('md:flex-col', 'md:items-center', 'md:px-0');
-    expect(collapsedSearch).toHaveAttribute('title', 'Search (Ctrl K)');
+    const focusActions = screen.getByTestId('focus-rail-actions');
+    expect(focusActions).toHaveClass('flex-col', 'items-center');
+    expect(within(focusActions).getByRole('button', { name: 'Expand sidebar' })).toBeInTheDocument();
+    expect(within(focusActions).getByRole('button', { name: 'New chat' })).toBeInTheDocument();
+    expect(within(focusActions).getByRole('button', { name: 'Search' })).toHaveAttribute('title', 'Search (Ctrl K)');
   });
 });

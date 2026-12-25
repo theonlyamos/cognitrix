@@ -127,4 +127,44 @@ describe('useResource', () => {
     expect(errors).not.toHaveBeenCalled();
     errors.mockRestore();
   });
+
+  it('drops an older in-flight refetch when a newer refetch resolves first, and rethrows when throwOnError is set', async () => {
+    apiGet.mockImplementationOnce(async () => ({ data: ['v0'] }));
+    const { result } = renderHook(() => useResource<string[]>('/sessions/chats'));
+    await waitFor(() => expect(result.current.data).toEqual(['v0']));
+
+    let resolveOlder: (value: unknown) => void = () => {};
+    let resolveNewer: (value: unknown) => void = () => {};
+    apiGet
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveOlder = resolve; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveNewer = resolve; }));
+
+    let olderPromise: Promise<void> = Promise.resolve();
+    let newerPromise: Promise<void> = Promise.resolve();
+    act(() => {
+      olderPromise = result.current.refetch({ silent: true, throwOnError: true });
+      newerPromise = result.current.refetch({ silent: true });
+    });
+
+    await act(async () => {
+      resolveNewer({ data: ['v2-newer'] });
+      await newerPromise;
+    });
+    expect(result.current.data).toEqual(['v2-newer']);
+
+    // Older in-flight response resolves later: must NOT overwrite newer data.
+    await act(async () => {
+      resolveOlder({ data: ['v1-older'] });
+      await olderPromise;
+    });
+    expect(result.current.data).toEqual(['v2-newer']);
+
+    // throwOnError rethrows so callers (like version polling) can retry on failure.
+    apiGet.mockRejectedValueOnce(new Error('offline'));
+    await expect(
+      act(async () => {
+        await result.current.refetch({ silent: true, throwOnError: true });
+      }),
+    ).rejects.toThrow('offline');
+  });
 });

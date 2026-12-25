@@ -19,7 +19,7 @@ const THEMES: { mode: ThemeMode; label: 'appearance.theme.light' | 'appearance.t
  * The sidebar's account button: your name and email, opening a menu with
  * Settings, API Keys, What's new, the theme and Sign out (same look as the composer's + menu).
  */
-export default function AccountMenu({ collapsed, onNavigate }: { collapsed: boolean; onNavigate?: () => void }) {
+export default function AccountMenu({ collapsed, rail = false, onNavigate }: { collapsed: boolean; rail?: boolean; onNavigate?: () => void }) {
   const t = useT();
   const { user, logout } = useUser();
   const { mode, setMode } = useTheme();
@@ -37,6 +37,16 @@ export default function AccountMenu({ collapsed, onNavigate }: { collapsed: bool
     const at = () => {
       const r = buttonRef.current?.getBoundingClientRect();
       if (!r) return;
+      // On the desktop left icon rail, pop open cleanly to the right of the rail.
+      if (rail && window.innerWidth >= 768) {
+        setPlace({
+          left: r.right + 8,
+          bottom: Math.max(8, window.innerHeight - r.bottom),
+          width: 248,
+          maxHeight: Math.max(window.innerHeight - 24, 160),
+        });
+        return;
+      }
       // Never taller than the room above the button: a short screen
       // (a phone on its side) scrolls the menu instead of losing its top.
       setPlace({ left: r.left, bottom: window.innerHeight - r.top + 8, width: Math.max(r.width, 240), maxHeight: Math.max(r.top - 16, 120) });
@@ -44,7 +54,7 @@ export default function AccountMenu({ collapsed, onNavigate }: { collapsed: bool
     at();
     window.addEventListener('resize', at);
     return () => window.removeEventListener('resize', at);
-  }, [open]);
+  }, [open, rail]);
 
   useEffect(() => {
     if (!open) return;
@@ -100,22 +110,31 @@ export default function AccountMenu({ collapsed, onNavigate }: { collapsed: bool
         aria-expanded={open}
         title={collapsed ? `${user?.name || 'User'} · ${t('nav.account')}` : undefined}
         className={cn(
-          'flex min-h-11 w-full items-center gap-2.5 rounded px-2 py-1.5 text-left transition-colors hover:bg-panel-2 md:min-h-0',
+          'cx-rail-trigger relative flex min-h-11 w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-panel-2 md:min-h-0',
           (open || here) && 'bg-panel-2',
-          collapsed && 'md:justify-center md:px-0',
+          (collapsed || rail) && 'md:h-[38px] md:w-[38px] md:justify-center md:px-0 md:py-0',
         )}
       >
-        <span className="grid h-7 w-7 flex-none place-items-center rounded-sm border border-line bg-panel-2 text-[12px] font-bold text-accent-ink">
+        <span className={cn(
+          'relative grid flex-none place-items-center border border-line bg-panel font-bold text-accent-ink',
+          rail ? 'h-8 w-8 rounded-[9px] text-[12.5px]' : 'h-7 w-7 rounded-sm bg-panel-2 text-[12px]',
+        )}>
           {initial}
+          {rail && <span aria-hidden="true" className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full border border-panel bg-ok" />}
         </span>
-        <span className={cn('min-w-0 flex-1 leading-tight', collapsed && 'md:hidden')}>
+        <span className={cn('min-w-0 flex-1 leading-tight', (collapsed || rail) && 'md:hidden', rail && 'hidden')}>
           <span className="block truncate text-[13px] font-semibold">{user?.name || tr('ui.accountMenu.user')}</span>
           <span className="block truncate font-mono text-[10.5px] text-fg-dim">{user?.email}</span>
         </span>
         <svg aria-hidden width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"
-          className={cn('flex-none text-fg-dim transition-transform', open && 'rotate-180', collapsed && 'md:hidden')}>
+          className={cn('flex-none text-fg-dim transition-transform', open && 'rotate-180', (collapsed || rail) && 'md:hidden', rail && 'hidden')}>
           <path d="M18 15l-6-6-6 6" />
         </svg>
+        {rail && (
+          <span aria-hidden="true" className="cx-rail-tip">
+            <span>{tr('ui.sidebar.userSettings', { name: user?.name || tr('ui.accountMenu.user') })}</span>
+          </span>
+        )}
       </button>
       {open && createPortal(
         <div
