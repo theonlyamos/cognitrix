@@ -469,7 +469,12 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
       .filter((p) => filter === 'projects' || (chatsByProject.get(p.id)?.length ?? 0) > 0)
       .map((p) => {
         const pChats = chatsByProject.get(p.id) ?? [];
-        const latest = pChats[0]?.updated_at || '';
+        let latest = '';
+        for (const c of pChats) {
+          if (c.updated_at && (!latest || compareChatTimeDesc(c.updated_at, latest) < 0)) {
+            latest = c.updated_at;
+          }
+        }
         return { project: p, chats: pChats, latest };
       });
     list.sort((a, b) =>

@@ -976,5 +976,40 @@ describe('SidebarChats', () => {
       expect(screen.getByTestId('waiting-wait-chat')).toHaveTextContent('Wait');
       expect(unreadTab).toHaveTextContent('2');
     });
+
+    it('sorts projects in the Projects filter by latest activity across all project chats while keeping pinned chats first', async () => {
+      const origProjects = lists.projects;
+      lists.projects = [
+        { id: 'p-alpha', name: 'Alpha', color: 'green', agents: ['agent-1'] },
+        { id: 'p-beta', name: 'Beta', color: 'blue', agents: ['agent-1'] },
+      ];
+      lists.extraChats = [
+        { id: 'alpha-pinned-old', title: 'Old pinned spec', kind: 'agent', agent_id: 'agent-1', team_id: null, project_id: 'p-alpha', pinned: true, updated_at: '2026-10-15T10:00:00Z' },
+        { id: 'alpha-active-new', title: 'Fresh active chat', kind: 'agent', agent_id: 'agent-1', team_id: null, project_id: 'p-alpha', updated_at: '2026-11-04T12:00:00Z' },
+        { id: 'beta-yesterday', title: 'Yesterday work', kind: 'agent', agent_id: 'agent-1', team_id: null, project_id: 'p-beta', updated_at: '2026-11-03T12:00:00Z' },
+      ];
+      try {
+        renderList();
+        await userEvent.click(screen.getByRole('tab', { name: 'Projects' }));
+
+        const accordions = screen.getByTestId('project-accordions');
+        const alphaAccordion = accordions.querySelector('[data-project-accordion="p-alpha"]') as HTMLElement;
+        const betaAccordion = accordions.querySelector('[data-project-accordion="p-beta"]') as HTMLElement;
+        expect(alphaAccordion).toBeTruthy();
+        expect(betaAccordion).toBeTruthy();
+        // Alpha has the newest activity (Nov 4) so it must sort before Beta (Nov 3),
+        // even though Alpha's first (pinned) chat is older (Oct 15).
+        expect(alphaAccordion.compareDocumentPosition(betaAccordion) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+        // Pinned-first ordering inside Alpha's accordion is preserved.
+        const alphaRows = within(alphaAccordion).getAllByRole('button', { name: /^Agent One:/ });
+        expect(alphaRows.map((b) => b.textContent)).toEqual([
+          expect.stringContaining('Old pinned spec'),
+          expect.stringContaining('Fresh active chat'),
+        ]);
+      } finally {
+        lists.projects = origProjects;
+      }
+    });
   });
 });
