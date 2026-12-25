@@ -404,18 +404,21 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
     [notices],
   );
 
-  // Hydrate server undo states once on mount (best-effort; ignores network/API errors).
+  // Hydrate server undo states once per undoIdsKey (best-effort; ignores network/API errors).
+  // Mark hydrated only when an active effect accepts the response so React StrictMode's
+  // mount -> cleanup -> remount cycle still completes hydration.
   const hydratedRef = useRef<string | null>(null);
   useEffect(() => {
     if (!undoIdsKey || hydratedRef.current === undoIdsKey) return;
-    hydratedRef.current = undoIdsKey;
     const ids = undoIdsKey.split(',').filter(Boolean);
     if (!ids.length) return;
 
     let alive = true;
     void fetchUndoStatuses(ids)
       .then((states) => {
-        if (!alive || !Object.keys(states).length) return;
+        if (!alive) return;
+        hydratedRef.current = undoIdsKey;
+        if (!Object.keys(states).length) return;
         setStatesById((prev) => {
           const next = { ...prev };
           let changed = false;

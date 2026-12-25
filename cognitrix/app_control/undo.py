@@ -9,6 +9,7 @@ SQL before dispatching to the registered domain restorer.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
 import json
@@ -30,6 +31,7 @@ from cognitrix.db import Model, sql
 logger = logging.getLogger('cognitrix.log')
 
 UNDO_TTL_SECONDS = 1800
+UNDO_CLAIM_LEASE_SECONDS = 30
 MAX_PENDING_PER_USER = 50
 MAX_LIST_PENDING = 20
 MAX_BATCH_STATUS = 100
@@ -163,13 +165,27 @@ def _parse_json(raw: str | None, default: Any) -> Any:
         return default
 
 
-def _wire_state_from_fields(status: Any, expires_at_ts: Any, *, now: float) -> str:
+def _claim_is_active(claimed_at_ts: Any, *, now: float) -> bool:
+    try:
+        claimed = float(claimed_at_ts or 0.0)
+    except (TypeError, ValueError):
+        return False
+    return claimed > 0.0 and (now - claimed) < UNDO_CLAIM_LEASE_SECONDS
+
+
+def _wire_state_from_fields(
+    status: Any,
+    expires_at_ts: Any,
+    *,
+    now: float,
+    claimed_at_ts: Any = None,
+) -> str:
     st = str(status or '')
     if st == 'undone':
         return 'undone'
     if st == 'expired':
         return 'expired'
-    if st == 'undoing':
+    if st == 'undoing' and _claim_is_active(claimed_at_ts, now=now):
         return 'applied'
     try:
         exp = float(expires_at_ts or 0.0)
@@ -200,6 +216,7 @@ class AppControlUndo(Model):
     status: str = 'pending'
     created_at_ts: float = 0.0
     expires_at_ts: float = 0.0
+    claimed_at_ts: float = 0.0
     undone_at: str | None = None
     result_json: str = ''
 
@@ -207,6 +224,11 @@ class AppControlUndo(Model):
     @classmethod
     def _coerce_result_json(cls, value: Any) -> str:
         return '' if value is None else str(value)
+
+    @field_validator('claimed_at_ts', mode='before')
+    @classmethod
+    def _coerce_claimed_at_ts(cls, value: Any) -> float:
+        return 0.0 if value is None else float(value)
 
     def before_data(self) -> Any:
         return _parse_json(self.before_json, {})
@@ -224,17 +246,30 @@ class AppControlUndo(Model):
             return None
         return _normalize_restorer_result(parsed)
 
+    def is_claim_active(self, *, now: float | None = None) -> bool:
+        if self.status != 'undoing':
+            return False
+        current = time.time() if now is None else float(now)
+        return _claim_is_active(self.claimed_at_ts, now=current)
+
     def is_expired(self, *, now: float | None = None) -> bool:
         if self.status == 'expired':
             return True
-        if self.status in ('undone', 'undoing'):
+        if self.status == 'undone':
             return False
         current = time.time() if now is None else float(now)
+        if self.status == 'undoing' and _claim_is_active(self.claimed_at_ts, now=current):
+            return False
         return bool(self.expires_at_ts) and current > float(self.expires_at_ts)
 
     def wire_state(self, *, now: float | None = None) -> str:
         current = time.time() if now is None else float(now)
-        return _wire_state_from_fields(self.status, self.expires_at_ts, now=current)
+        return _wire_state_from_fields(
+            self.status,
+            self.expires_at_ts,
+            now=current,
+            claimed_at_ts=self.claimed_at_ts,
+        )
 
     def expires_at_iso(self) -> str:
         ts = float(self.expires_at_ts or self.created_at_ts or time.time())
@@ -356,6 +391,7 @@ async def record_undo(
         status='pending',
         created_at_ts=created_ts,
         expires_at_ts=expires_ts,
+        claimed_at_ts=0.0,
         undone_at=None,
         result_json='',
     )
@@ -364,29 +400,66 @@ async def record_undo(
     return row
 
 
-async def _atomic_claim(undo_id: str, user_id: str) -> int:
-    """Atomically transition ``pending -> undoing`` before executing the restorer."""
+async def _atomic_claim(
+    undo_id: str,
+    user_id: str,
+    *,
+    claimed_at_ts: float,
+    stale_before_ts: float | None = None,
+) -> int:
+    """Atomically transition ``pending`` (or stale ``undoing``) -> ``undoing``."""
     dbms = sql.backend()
     if dbms in sql.SQL_BACKENDS:
         m = sql.marker(dbms)
         table = AppControlUndo.table_name()
+        if stale_before_ts is not None:
+            return await sql.run(
+                f"UPDATE {table} SET status = {m('undoing')}, claimed_at_ts = {m('claimed_at_ts')} "
+                f"WHERE id = {m('id')} AND user_id = {m('user_id')} "
+                f"AND (status = {m('pending')} OR (status = {m('undoing_match')} "
+                f"AND (claimed_at_ts IS NULL OR claimed_at_ts <= {m('stale_before')})))",
+                {
+                    'undoing': 'undoing',
+                    'claimed_at_ts': float(claimed_at_ts),
+                    'id': str(undo_id),
+                    'user_id': str(user_id),
+                    'pending': 'pending',
+                    'undoing_match': 'undoing',
+                    'stale_before': float(stale_before_ts),
+                },
+            )
         return await sql.run(
-            f"UPDATE {table} SET status = {m('undoing')} "
+            f"UPDATE {table} SET status = {m('undoing')}, claimed_at_ts = {m('claimed_at_ts')} "
             f"WHERE id = {m('id')} AND user_id = {m('user_id')} AND status = {m('pending')}",
             {
                 'undoing': 'undoing',
+                'claimed_at_ts': float(claimed_at_ts),
                 'id': str(undo_id),
                 'user_id': str(user_id),
                 'pending': 'pending',
             },
         )
-    return int(
+    claimed = int(
         await AppControlUndo.update_one(
             {'id': str(undo_id), 'user_id': str(user_id), 'status': 'pending'},
-            {'status': 'undoing'},
+            {'status': 'undoing', 'claimed_at_ts': float(claimed_at_ts)},
         )
         or 0
     )
+    if claimed == 0 and stale_before_ts is not None:
+        claimed = int(
+            await AppControlUndo.update_one(
+                {
+                    'id': str(undo_id),
+                    'user_id': str(user_id),
+                    'status': 'undoing',
+                    'claimed_at_ts': {'$lte': float(stale_before_ts)},
+                },
+                {'status': 'undoing', 'claimed_at_ts': float(claimed_at_ts)},
+            )
+            or 0
+        )
+    return claimed
 
 
 async def _finalize_claim(
@@ -402,7 +475,7 @@ async def _finalize_claim(
         table = AppControlUndo.table_name()
         return await sql.run(
             f"UPDATE {table} SET status = {m('done')}, undone_at = {m('undone_at')}, "
-            f"result_json = {m('result_json')} "
+            f"result_json = {m('result_json')}, claimed_at_ts = 0 "
             f"WHERE id = {m('id')} AND user_id = {m('user_id')} AND status = {m('undoing')}",
             {
                 'done': 'undone',
@@ -416,7 +489,7 @@ async def _finalize_claim(
     return int(
         await AppControlUndo.update_one(
             {'id': str(undo_id), 'user_id': str(user_id), 'status': 'undoing'},
-            {'status': 'undone', 'undone_at': undone_at, 'result_json': result_json},
+            {'status': 'undone', 'undone_at': undone_at, 'result_json': result_json, 'claimed_at_ts': 0.0},
         )
         or 0
     )
@@ -430,7 +503,7 @@ async def _rollback_claim(undo_id: str, user_id: str) -> None:
             m = sql.marker(dbms)
             table = AppControlUndo.table_name()
             await sql.run(
-                f"UPDATE {table} SET status = {m('pending')}, undone_at = NULL "
+                f"UPDATE {table} SET status = {m('pending')}, undone_at = NULL, claimed_at_ts = 0 "
                 f"WHERE id = {m('id')} AND user_id = {m('user_id')} AND status = {m('undoing')}",
                 {
                     'pending': 'pending',
@@ -442,10 +515,48 @@ async def _rollback_claim(undo_id: str, user_id: str) -> None:
         else:
             await AppControlUndo.update_one(
                 {'id': str(undo_id), 'user_id': str(user_id), 'status': 'undoing'},
-                {'status': 'pending', 'undone_at': None},
+                {'status': 'pending', 'undone_at': None, 'claimed_at_ts': 0.0},
             )
     except Exception:
         logger.exception('Could not roll back failed undo claim %s', undo_id)
+
+
+async def _live_matches_before(record: AppControlUndo, reader: ReaderFn | None) -> bool:
+    """True when a live read confirms the restorer already committed ``before_data``."""
+    if reader is None or not record.after_hash:
+        return False
+    before = record.before_data()
+    before_hash = state_hash(before)
+    if before_hash == record.after_hash:
+        return False
+    try:
+        raw_current = await _maybe_await(reader(record))
+        current_state = _redact_secrets(
+            raw_current.state if isinstance(raw_current, VersionedState) else raw_current
+        )
+        return state_hash(current_state) == before_hash
+    except Exception:
+        logger.debug('Could not check live state during claim recovery for %s', record.id, exc_info=True)
+        return False
+
+
+async def _recover_interrupted_claim(
+    record: AppControlUndo,
+    owner: str,
+    reader: ReaderFn | None,
+    current_ts: float,
+) -> None:
+    """Clean up an ``undoing`` claim interrupted by cancellation or non-Exception BaseException."""
+    if await _live_matches_before(record, reader):
+        fallback_stores = list(_REFRESH_STORES.get(record.target_kind, ()))
+        await _finalize_claim(
+            str(record.id),
+            owner,
+            _iso_utc(current_ts),
+            result_json=_serialize_undo_result(fallback_stores, []),
+        )
+        return
+    await _rollback_claim(str(record.id), owner)
 
 
 def _accepts_expected_version(fn: Callable[..., Any]) -> bool:
@@ -514,18 +625,34 @@ async def execute_undo(
     if record is None or str(record.user_id) != owner:
         raise UndoNotFound('Undo record not found.')
 
+    current_ts = time.time() if now is None else float(now)
+    stale_before_ts = current_ts - UNDO_CLAIM_LEASE_SECONDS
+
     if record.status == 'undone':
         return _already_undone_response(record)
-    if record.status == 'undoing':
+    if record.status == 'undoing' and record.is_claim_active(now=current_ts):
         raise UndoInProgress('This undo is already in progress.')
 
-    current_ts = time.time() if now is None else float(now)
+    # A stale ``undoing`` row (e.g. process crash mid-restorer) may already have committed.
+    if record.status == 'undoing':
+        reader = _READERS.get(record.target_kind)
+        if await _live_matches_before(record, reader):
+            fallback_stores = list(_REFRESH_STORES.get(record.target_kind, ()))
+            await _finalize_claim(
+                str(record.id),
+                owner,
+                _iso_utc(current_ts),
+                result_json=_serialize_undo_result(fallback_stores, []),
+            )
+            refreshed = await AppControlUndo.get(str(record.id))
+            return _already_undone_response(refreshed or record)
+
     if record.is_expired(now=current_ts):
-        if record.status == 'pending':
+        if record.status in ('pending', 'undoing'):
             try:
                 await AppControlUndo.update_one(
-                    {'id': str(record.id), 'user_id': owner, 'status': 'pending'},
-                    {'status': 'expired'},
+                    {'id': str(record.id), 'user_id': owner, 'status': record.status},
+                    {'status': 'expired', 'claimed_at_ts': 0.0},
                 )
             except Exception:
                 logger.debug('Could not mark undo record %s expired', record.id, exc_info=True)
@@ -554,7 +681,12 @@ async def execute_undo(
                 stage_link=record.stage_link(),
             )
 
-    claimed = await _atomic_claim(str(record.id), owner)
+    claimed = await _atomic_claim(
+        str(record.id),
+        owner,
+        claimed_at_ts=current_ts,
+        stale_before_ts=stale_before_ts,
+    )
     if claimed != 1:
         refreshed = await AppControlUndo.get(str(record.id))
         if refreshed is not None and str(refreshed.user_id) == owner:
@@ -592,14 +724,22 @@ async def execute_undo(
     except Exception:
         await _rollback_claim(str(record.id), owner)
         raise
+    except BaseException:
+        try:
+            await asyncio.shield(_recover_interrupted_claim(record, owner, reader, current_ts))
+        except BaseException:
+            logger.debug('Interrupted undo claim recovery did not finish for %s', record.id, exc_info=True)
+        raise
 
     refresh_stores, ui_actions = _normalize_restorer_result(raw_result)
     undone_at = _iso_utc(current_ts)
-    await _finalize_claim(
-        str(record.id),
-        owner,
-        undone_at,
-        result_json=_serialize_undo_result(refresh_stores, ui_actions),
+    await asyncio.shield(
+        _finalize_claim(
+            str(record.id),
+            owner,
+            undone_at,
+            result_json=_serialize_undo_result(refresh_stores, ui_actions),
+        )
     )
     try:
         audit.record(
@@ -651,7 +791,8 @@ async def batch_status(
             placeholders.append(m(key))
             params[key] = uid
         rows = await sql.fetch(
-            f"SELECT {sql.column(dbms, 'id')}, {sql.column(dbms, 'status')}, {sql.column(dbms, 'expires_at_ts')} "
+            f"SELECT {sql.column(dbms, 'id')}, {sql.column(dbms, 'status')}, "
+            f"{sql.column(dbms, 'expires_at_ts')}, {sql.column(dbms, 'claimed_at_ts')} "
             f"FROM {table} "
             f"WHERE {sql.column(dbms, 'user_id')} = {m('user_id')} "
             f"AND {sql.column(dbms, 'id')} IN ({', '.join(placeholders)})",
@@ -664,6 +805,7 @@ async def batch_status(
                     row.get('status'),
                     row.get('expires_at_ts'),
                     now=current_ts,
+                    claimed_at_ts=row.get('claimed_at_ts'),
                 )
         return states
 

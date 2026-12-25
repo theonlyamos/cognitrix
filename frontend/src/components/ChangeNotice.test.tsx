@@ -1,3 +1,4 @@
+import { StrictMode } from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
@@ -889,6 +890,36 @@ describe('ChatMessageRow ChangeNoticeGroup vs ThemeNotice fallback', () => {
 
     expect(screen.getByRole('note')).toHaveTextContent('Tokyo Night');
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
+
+  it('hydrates server undo statuses reliably under React StrictMode double-effect mounts', async () => {
+    apiPost.mockResolvedValueOnce({ data: { states: { 'u-strict': 'undone' } } });
+    apiPost.mockResolvedValueOnce({ data: { states: { 'u-strict': 'undone' } } });
+
+    render(
+      <StrictMode>
+        <MemoryRouter>
+          <ChangeNoticeGroup
+            notices={[
+              {
+                undo_id: 'u-strict',
+                category: 'setting',
+                label: 'Proactivity updated',
+                state: 'applied',
+              },
+            ]}
+          />
+        </MemoryRouter>
+      </StrictMode>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveTextContent('Undone');
+    });
+    expect(screen.queryByRole('button', { name: /undo/i })).not.toBeInTheDocument();
+    expect(apiPost).toHaveBeenCalledWith('/app-control/undo/status', {
+      undo_ids: ['u-strict'],
+    });
   });
 });
 

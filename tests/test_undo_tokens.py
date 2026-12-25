@@ -649,6 +649,180 @@ async def test_failed_restorer_rolls_back_claim_for_retry(db):
         undo_store.unregister_restorer('test_flaky')
 
 
+async def test_cancelled_restorer_rolls_back_uncommitted_claim_for_retry(db):
+    from cognitrix.app_control import undo as undo_store
+
+    amy = await _user('Amy', 'amy@example.com')
+    state = {'val': 'after'}
+    started = asyncio.Event()
+    gate = asyncio.Event()
+    attempts = 0
+
+    async def reader(rec):
+        return dict(state)
+
+    async def slow_restore(rec):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            started.set()
+            await gate.wait()
+        state['val'] = rec.before_data()['val']
+        return {'refresh_stores': ['app_settings']}
+
+    undo_store.register_restorer(
+        'test_cancel_uncommitted',
+        slow_restore,
+        reader,
+        refresh_stores=('app_settings',),
+    )
+    try:
+        row = await undo_store.record_undo(
+            user_id=str(amy.id),
+            target_kind='test_cancel_uncommitted',
+            label='Cancel before commit',
+            before={'val': 'before'},
+            after={'val': 'after'},
+        )
+        task = asyncio.create_task(undo_store.execute_undo(row.id, user_id=str(amy.id)))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        reloaded = await undo_store.AppControlUndo.get(row.id)
+        assert reloaded is not None and reloaded.status == 'pending' and reloaded.claimed_at_ts == 0.0
+
+        retry = await undo_store.execute_undo(row.id, user_id=str(amy.id))
+        assert retry['status'] == 'undone'
+        assert retry['refresh_stores'] == ['app_settings']
+        assert state == {'val': 'before'}
+        assert attempts == 2
+    finally:
+        undo_store.unregister_restorer('test_cancel_uncommitted')
+
+
+async def test_cancelled_restorer_after_commit_finalizes_claim(db):
+    from cognitrix.app_control import undo as undo_store
+
+    amy = await _user('Amy', 'amy@example.com')
+    state = {'val': 'after'}
+    committed = asyncio.Event()
+    gate = asyncio.Event()
+    attempts = 0
+
+    async def reader(rec):
+        return dict(state)
+
+    async def commit_then_hang(rec):
+        nonlocal attempts
+        attempts += 1
+        state['val'] = rec.before_data()['val']
+        committed.set()
+        await gate.wait()
+        return {'refresh_stores': ['app_settings']}
+
+    undo_store.register_restorer(
+        'test_cancel_committed',
+        commit_then_hang,
+        reader,
+        refresh_stores=('app_settings',),
+    )
+    try:
+        row = await undo_store.record_undo(
+            user_id=str(amy.id),
+            target_kind='test_cancel_committed',
+            label='Cancel after commit',
+            before={'val': 'before'},
+            after={'val': 'after'},
+        )
+        task = asyncio.create_task(undo_store.execute_undo(row.id, user_id=str(amy.id)))
+        await committed.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        reloaded = await undo_store.AppControlUndo.get(row.id)
+        assert reloaded is not None and reloaded.status == 'undone'
+
+        retry = await undo_store.execute_undo(row.id, user_id=str(amy.id))
+        assert retry['status'] == 'already_undone'
+        assert retry['refresh_stores'] == ['app_settings']
+        assert attempts == 1
+    finally:
+        undo_store.unregister_restorer('test_cancel_committed')
+
+
+async def test_stale_undoing_claim_recovers_and_expires_after_crash(db):
+    from cognitrix.app_control import undo as undo_store
+
+    amy = await _user('Amy', 'amy@example.com')
+    state = {'val': 'after'}
+    attempts = 0
+
+    async def reader(rec):
+        return dict(state)
+
+    async def restore(rec):
+        nonlocal attempts
+        attempts += 1
+        state['val'] = rec.before_data()['val']
+        return {'refresh_stores': ['app_settings']}
+
+    undo_store.register_restorer('test_stale_claim', restore, reader, refresh_stores=('app_settings',))
+    try:
+        base_ts = 1_700_000_000.0
+        row = await undo_store.record_undo(
+            user_id=str(amy.id),
+            target_kind='test_stale_claim',
+            label='Crash recovery',
+            before={'val': 'before'},
+            after={'val': 'after'},
+            now=base_ts,
+        )
+        # Simulate a process hard-crash leaving the row in 'undoing'.
+        await undo_store.AppControlUndo.update_one(
+            {'id': row.id, 'user_id': str(amy.id)},
+            {'status': 'undoing', 'claimed_at_ts': base_ts + 5.0},
+        )
+        # Within lease window -> still reported as in-progress.
+        with pytest.raises(undo_store.UndoInProgress):
+            await undo_store.execute_undo(row.id, user_id=str(amy.id), now=base_ts + 10.0)
+
+        # Past lease window -> re-claims and succeeds.
+        res = await undo_store.execute_undo(
+            row.id,
+            user_id=str(amy.id),
+            now=base_ts + 5.0 + undo_store.UNDO_CLAIM_LEASE_SECONDS + 1.0,
+        )
+        assert res['status'] == 'undone'
+        assert state == {'val': 'before'}
+        assert attempts == 1
+
+        # Abandoned 'undoing' row also expires once both lease and TTL pass (when uncommitted).
+        state['val'] = 'after'
+        row2 = await undo_store.record_undo(
+            user_id=str(amy.id),
+            target_kind='test_stale_claim',
+            label='Crash then expire',
+            before={'val': 'before'},
+            after={'val': 'after'},
+            ttl_seconds=60,
+            now=base_ts,
+        )
+        await undo_store.AppControlUndo.update_one(
+            {'id': row2.id, 'user_id': str(amy.id)},
+            {'status': 'undoing', 'claimed_at_ts': base_ts + 5.0},
+        )
+        after_ttl = base_ts + 120.0
+        statuses = await undo_store.batch_status(str(amy.id), [row2.id], now=after_ttl)
+        assert statuses == {row2.id: 'expired'}
+        with pytest.raises(undo_store.UndoExpired):
+            await undo_store.execute_undo(row2.id, user_id=str(amy.id), now=after_ttl)
+    finally:
+        undo_store.unregister_restorer('test_stale_claim')
+
+
 async def test_undo_writes_audit_event(db):
     from cognitrix import audit
 
