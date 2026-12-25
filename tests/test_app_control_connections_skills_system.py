@@ -288,6 +288,82 @@ async def test_connections_tier1_undo_round_trips(db):
     assert ch_after.send_approvals is True
 
 
+async def test_channel_agent_change_undo_restores_session_and_detects_session_drift(db):
+    from cognitrix.agents.base import Agent
+    from cognitrix.app_control.undo import UndoStale, execute_undo
+    from cognitrix.models.chat_channel import ChatChannel
+    from cognitrix.providers.base import LLM
+
+    alice = await _user('AliceChannel', 'alice-chan@example.com')
+    uid = str(alice.id)
+    ag1 = Agent(name='Agent One', owner_id=uid, llm=LLM(provider='ollama', model='llama3'), system_prompt='Test agent 1')
+    await ag1.save()
+    ag2 = Agent(name='Agent Two', owner_id=uid, llm=LLM(provider='ollama', model='llama3'), system_prompt='Test agent 2')
+    await ag2.save()
+
+    ch = ChatChannel(
+        user_id=uid,
+        kind='telegram',
+        bot_token='123456:tok',
+        enabled=True,
+        agent_id=str(ag1.id),
+        session_id='sess-original',
+    )
+    await ch.save()
+    web_ctx = {'session_id': 'sess-ch-undo', 'origin': 'web'}
+
+    # Non-agent update must not capture or clobber session_id even if session changes before undo.
+    with _as(alice, web_ctx=web_ctx):
+        alerts_upd = (await manage_connections.run(
+            action='update_channel_config',
+            channel='telegram',
+            send_alerts=False,
+        )).outcome
+    assert alerts_upd.status == 'success'
+    assert alerts_upd.undo is not None
+    await ChatChannel.update_one({'id': ch.id}, {'session_id': 'sess-still-active'})
+    alerts_undo = await execute_undo(alerts_upd.undo['undo_id'], user_id=uid)
+    assert alerts_undo['status'] == 'undone'
+    ch_mid = await ChatChannel.find_one({'user_id': uid, 'kind': 'telegram'})
+    assert ch_mid.send_alerts is True
+    assert ch_mid.session_id == 'sess-still-active'
+
+    # Changing agent_id clears session_id; Undo before any new conversation restores both.
+    with _as(alice, web_ctx=web_ctx):
+        agent_upd = (await manage_connections.run(
+            action='update_channel_config',
+            channel='telegram',
+            agent_id=str(ag2.id),
+        )).outcome
+    assert agent_upd.status == 'success'
+    assert agent_upd.undo is not None
+    ch_switched = await ChatChannel.find_one({'user_id': uid, 'kind': 'telegram'})
+    assert ch_switched.agent_id == str(ag2.id)
+    assert ch_switched.session_id == ''
+
+    agent_undo = await execute_undo(agent_upd.undo['undo_id'], user_id=uid)
+    assert agent_undo['status'] == 'undone'
+    ch_restored = await ChatChannel.find_one({'user_id': uid, 'kind': 'telegram'})
+    assert ch_restored.agent_id == str(ag1.id)
+    assert ch_restored.session_id == 'sess-still-active'
+
+    # If a new conversation starts after changing agent_id, Undo raises UndoStale instead of clobbering it.
+    with _as(alice, web_ctx=web_ctx):
+        agent_upd_2 = (await manage_connections.run(
+            action='update_channel_config',
+            channel='telegram',
+            agent_id=str(ag2.id),
+        )).outcome
+    assert agent_upd_2.status == 'success'
+    assert agent_upd_2.undo is not None
+    await ChatChannel.update_one({'id': ch.id}, {'session_id': 'sess-new-conversation'})
+    with pytest.raises(UndoStale):
+        await execute_undo(agent_upd_2.undo['undo_id'], user_id=uid)
+    ch_protected = await ChatChannel.find_one({'user_id': uid, 'kind': 'telegram'})
+    assert ch_protected.agent_id == str(ag2.id)
+    assert ch_protected.session_id == 'sess-new-conversation'
+
+
 async def test_connections_tier2_admin_secret_guards_and_mutations(db, monkeypatch):
     from cognitrix.api.routes import mcp as mcp_routes
     from cognitrix.credentials import hint_for, seal_secret

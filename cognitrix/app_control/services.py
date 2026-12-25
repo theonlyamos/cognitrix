@@ -822,7 +822,12 @@ def _check_channel_kind(kind: str) -> str:
     return k
 
 
-async def read_channel_config_state(user_id: str, kind: str) -> dict[str, Any]:
+async def read_channel_config_state(
+    user_id: str,
+    kind: str,
+    *,
+    include_session: bool = False,
+) -> dict[str, Any]:
     """Read non-secret channel config fields for undo drift detection."""
     from cognitrix.models.chat_channel import ChatChannel
 
@@ -830,7 +835,7 @@ async def read_channel_config_state(user_id: str, kind: str) -> dict[str, Any]:
     row = await ChatChannel.find_one({'user_id': user_id, 'kind': k})
     if row is None:
         return {'kind': k, 'configured': False}
-    return {
+    state: dict[str, Any] = {
         'kind': k,
         'configured': True,
         'enabled': bool(row.enabled),
@@ -839,6 +844,9 @@ async def read_channel_config_state(user_id: str, kind: str) -> dict[str, Any]:
         'send_approvals': bool(row.send_approvals),
         'answer_others': bool(row.answer_others),
     }
+    if include_session:
+        state['session_id'] = str(row.session_id or '')
+    return state
 
 
 async def update_channel_config(
@@ -865,13 +873,14 @@ async def update_channel_config(
             404,
         )
 
-    before = await read_channel_config_state(user_id, k)
     data: dict[str, Any] = {}
+    agent_changed = False
     if agent_id is not None:
         aid = str(agent_id).strip()
         if aid and await agent_access.find_visible_agent(user_id, agent_id=aid) is None:
             raise ServiceError('not_found', 'Agent not found.', 404)
         if aid != (row.agent_id or ''):
+            agent_changed = True
             data.update({'agent_id': aid, 'session_id': ''})
     if answer_others and k not in channel_service.MENTION_KINDS:
         raise ServiceError('invalid_option', 'Only Slack and Teams bots can answer in shared channels.', 400)
@@ -884,6 +893,7 @@ async def update_channel_config(
         if val is not None:
             data[field_name] = bool(val)
 
+    before = await read_channel_config_state(user_id, k, include_session=agent_changed)
     if data:
         await ChatChannel.update_one({'id': row.id}, data)
     updated = await ChatChannel.find_one({'user_id': user_id, 'kind': k})
@@ -891,7 +901,7 @@ async def update_channel_config(
         svc = channel_service.get_service()
         if svc is not None:
             await svc.reload(updated.id)
-    after = await read_channel_config_state(user_id, k)
+    after = await read_channel_config_state(user_id, k, include_session=agent_changed)
     return _channel_view(k, updated), before, after
 
 
@@ -910,6 +920,8 @@ async def restore_channel_config(user_id: str, kind: str, before: dict[str, Any]
             data[field_name] = bool(before[field_name])
     if 'agent_id' in before:
         data['agent_id'] = str(before['agent_id'] or '')
+    if 'session_id' in before:
+        data['session_id'] = str(before['session_id'] or '')
     if data:
         await ChatChannel.update_one({'id': row.id}, data)
         svc = channel_service.get_service()

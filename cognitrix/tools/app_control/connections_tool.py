@@ -166,9 +166,18 @@ async def _restore_mcp_server(record: AppControlUndo) -> dict[str, Any]:
 
 
 async def _read_channel_config(record: AppControlUndo) -> dict[str, Any]:
+    before = record.before_data()
     after = record.after_data()
     kind = str((after if isinstance(after, dict) else {}).get('kind') or record.target_ref or '')
-    return await services.read_channel_config_state(record.user_id, kind)
+    include_session = (
+        (isinstance(before, dict) and 'session_id' in before)
+        or (isinstance(after, dict) and 'session_id' in after)
+    )
+    return await services.read_channel_config_state(
+        record.user_id,
+        kind,
+        include_session=include_session,
+    )
 
 
 async def _restore_channel_config(record: AppControlUndo) -> dict[str, Any]:
