@@ -5,7 +5,7 @@ import { useEventStream } from '@/hooks/useEventStream';
 import { useGroupedText } from '@/hooks/useGroupedText';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
 import { RunHeader, useRunFolds } from '@/components/RunHeader';
-import { headerRows, runOfToolRow, turnRuns } from '@/lib/turnRuns';
+import { headerRows, runOfStepRow, turnRuns } from '@/lib/turnRuns';
 import { QuestionCard, type QuestionAnswer, type QuestionRequest } from '@/components/QuestionCard';
 import { LoadingState, ErrorState } from '@/components/list-ui';
 import { ChatHorizon } from '@/components/ThemeArtwork';
@@ -522,10 +522,10 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
 
   const members = useMemo(() => info?.members ?? [], [info]);
   // Turns the agents worked through with tools: a run header above each,
-  // folding its tool steps once it is done (as in Home).
+  // folding its tool steps and thinking once it is done (as in Home).
   const runs = useMemo(() => turnRuns(messages, isUserTurn, running), [messages, running]);
   const runHeaders = useMemo(() => headerRows(runs), [runs]);
-  const runOfTool = useMemo(() => runOfToolRow(runs), [runs]);
+  const runOfStep = useMemo(() => runOfStepRow(runs), [runs]);
   const runFolds = useRunFolds();
   const options = useMemo(() => {
     if (!mention) return [];
@@ -822,7 +822,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
                       message={message}
                       isLast={index === messages.length - 1}
                       streaming={running && index === messages.length - 1 && message.role === 'assistant'}
-                      foldSteps={message.role === 'tool' && runFolds.folded(runOfTool.get(message.id))}
+                      foldSteps={runFolds.folded(runOfStep.get(message.id))}
                     />
                   </Fragment>
                 );

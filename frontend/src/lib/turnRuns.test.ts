@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatMessage } from '@/context/SessionContext';
-import { hasRunHeader, headerRows, runOfToolRow, turnRuns } from './turnRuns';
+import { hasRunHeader, headerRows, runOfStepRow, runOfToolRow, turnRuns } from './turnRuns';
 
 const isUserTurn = (m: ChatMessage) => m.role === 'user' && !m.steered;
 const tool = (id: string, name: string, status: 'running' | 'done' | 'error' | 'stopped' = 'done', result = 'ok'): ChatMessage =>
@@ -22,7 +22,7 @@ describe('turnRuns', () => {
     const runs = turnRuns(chat, isUserTurn, false);
     expect(runs).toHaveLength(1);
     expect(runs[0]).toMatchObject({
-      key: 'u2', start: 3, end: 8, userIndex: 2, toolRowIds: ['t1', 't2'], finalReplyIndex: 7,
+      key: 'u2', start: 3, end: 8, userIndex: 2, toolRowIds: ['t1', 't2'], assistantRowIds: ['a2', 'a3'], finalReplyIndex: 7,
       live: false, durationMs: 125_000, failed: false, stopped: false, startedAt: '2026-12-18T10:01:00Z',
     });
     expect(hasRunHeader(runs[0])).toBe(true);
@@ -83,5 +83,6 @@ describe('turnRuns', () => {
     expect([...headerRows(runs, 5).keys()]).toEqual([5]);
     expect([...headerRows(runs, 8).keys()]).toEqual([]);
     expect([...runOfToolRow(runs).keys()]).toEqual(['t1', 't2']);
+    expect([...runOfStepRow(runs).keys()]).toEqual(['t1', 't2', 'a2', 'a3']);
   });
 });

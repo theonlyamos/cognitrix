@@ -17,6 +17,8 @@ export interface TurnRun {
   userIndex: number;
   /** Ids of the turn's `role: 'tool'` rows: what the fold hides. */
   toolRowIds: string[];
+  /** Ids of the turn's `role: 'assistant'` rows: their thinking folds under the run header too. */
+  assistantRowIds: string[];
   /** The turn's final reply (its last assistant row with words), or -1. */
   finalReplyIndex: number;
   /** Still running: the newest turn while the agent is busy. */
@@ -55,6 +57,7 @@ export function turnRuns(messages: ChatMessage[], isUserTurn: (m: ChatMessage) =
     const userIndex = range.user ?? -1;
     const start = range.user === null ? range.start : range.user + 1;
     const toolRowIds: string[] = [];
+    const assistantRowIds: string[] = [];
     let finalReplyIndex = -1;
     let lastAssistant = -1;
     let stopped = false;
@@ -73,6 +76,7 @@ export function turnRuns(messages: ChatMessage[], isUserTurn: (m: ChatMessage) =
         }
       }
       if (m.role === 'assistant') {
+        assistantRowIds.push(m.id);
         lastAssistant = i;
         if (m.content.trim()) finalReplyIndex = i;
       }
@@ -99,6 +103,7 @@ export function turnRuns(messages: ChatMessage[], isUserTurn: (m: ChatMessage) =
       end: range.end,
       userIndex,
       toolRowIds,
+      assistantRowIds,
       finalReplyIndex,
       live,
       startedAt,
@@ -129,6 +134,16 @@ export function headerRows(runs: TurnRun[], shownFrom = 0): Map<number, TurnRun>
 export function runOfToolRow(runs: TurnRun[]): Map<string, TurnRun> {
   const of = new Map<string, TurnRun>();
   for (const run of runs) for (const id of run.toolRowIds) of.set(id, run);
+  return of;
+}
+
+/** Each run's tool and assistant rows, by row id: the run they belong to. */
+export function runOfStepRow(runs: TurnRun[]): Map<string, TurnRun> {
+  const of = new Map<string, TurnRun>();
+  for (const run of runs) {
+    for (const id of run.toolRowIds) of.set(id, run);
+    for (const id of run.assistantRowIds) of.set(id, run);
+  }
   return of;
 }
 

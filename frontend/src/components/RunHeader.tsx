@@ -63,7 +63,7 @@ export function useRunFolds() {
       return next;
     });
   }, []);
-  /** Whether a run's tool steps are folded away. */
+  /** Whether a run's tool steps and thinking blocks are folded away. */
   const folded = useCallback((run: TurnRun | undefined) => !!run && !run.live && hasRunHeader(run) && !opened.has(run.key), [opened]);
   return { folded, toggle };
 }
@@ -71,7 +71,7 @@ export function useRunFolds() {
 /**
  * One quiet line above a turn the agent worked through with tools: a live
  * clock while it runs, then how long it worked. Once finished a press folds
- * the turn's tool steps away or brings them back.
+ * the turn's tool steps and thinking away or brings them back.
  */
 export function RunHeader({ run, folded, onToggle, className }: { run: TurnRun; folded: boolean; onToggle: (key: string) => void; className?: string }) {
   const counted = useRunClock(run.live, run.key, run.startedAt);

@@ -5,12 +5,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
 import { RunHeader, useRunFolds, workedLabel, workingLabel } from '@/components/RunHeader';
 import type { ChatMessage } from '@/context/SessionContext';
-import { headerRows, runOfToolRow, turnRuns, type TurnRun } from '@/lib/turnRuns';
+import { headerRows, runOfStepRow, turnRuns, type TurnRun } from '@/lib/turnRuns';
 
 afterEach(() => vi.useRealTimers());
 
 const run = (over: Partial<TurnRun> = {}): TurnRun => ({
-  key: 'u1', start: 1, end: 4, userIndex: 0, toolRowIds: ['t1'], finalReplyIndex: 3,
+  key: 'u1', start: 1, end: 4, userIndex: 0, toolRowIds: ['t1'], assistantRowIds: ['a1', 'a2'], finalReplyIndex: 3,
   live: false, durationMs: 185_000, failed: false, stopped: false, ...over,
 });
 
@@ -48,7 +48,8 @@ describe('run header labels', () => {
 
 const chat: ChatMessage[] = [
   { id: 'u1', role: 'user', content: 'check it', timestamp: '2026-12-18T10:00:00Z' },
-  { id: 'a1', role: 'assistant', content: "I'll search the FreeCAD files next." },
+  { id: 'a0', role: 'assistant', content: '', thinking: 'Plan the search first', thinkingMs: 5_000 },
+  { id: 'a1', role: 'assistant', content: "I'll search the FreeCAD files next.", thinking: 'Check folder layout', thinkingMs: 3_000 },
   { id: 't1', role: 'tool', content: '', tools: [{ id: 'x1', name: 'list_files', status: 'done', result: 'a.FCStd' }] },
   {
     id: 't2', role: 'tool', content: '', tools: [{
@@ -56,23 +57,23 @@ const chat: ChatMessage[] = [
       card: { id: 'c1', title: 'Pick a plan', blocks: [{ type: 'text', text: 'Plan details' }] },
     }],
   },
-  { id: 'a2', role: 'assistant', content: 'All done.', durationMs: 65_000 },
+  { id: 'a2', role: 'assistant', content: 'All done.', thinking: 'Summarize the findings', thinkingMs: 14_000, durationMs: 65_000 },
 ];
 
-function Chat({ busy = false }: { busy?: boolean }) {
+function Chat({ messages = chat, busy = false }: { messages?: ChatMessage[]; busy?: boolean }) {
   const isUserTurn = (m: ChatMessage) => m.role === 'user' && !m.steered;
-  const runs = turnRuns(chat, isUserTurn, busy);
+  const runs = turnRuns(messages, isUserTurn, busy);
   const headers = headerRows(runs);
-  const ofTool = runOfToolRow(runs);
+  const ofStep = runOfStepRow(runs);
   const folds = useRunFolds();
   return (
     <>
-      {chat.map((m, i) => {
+      {messages.map((m, i) => {
         const r = headers.get(i);
         return (
           <Fragment key={m.id}>
             {r && <RunHeader run={r} folded={folds.folded(r)} onToggle={folds.toggle} />}
-            <ChatMessageRow message={m} isLast={i === chat.length - 1} streaming={false} foldSteps={m.role === 'tool' && folds.folded(ofTool.get(m.id))} />
+            <ChatMessageRow message={m} isLast={i === messages.length - 1} streaming={false} foldSteps={folds.folded(ofStep.get(m.id))} />
           </Fragment>
         );
       })}
@@ -81,12 +82,15 @@ function Chat({ busy = false }: { busy?: boolean }) {
 }
 
 describe('folding a finished run', () => {
-  it('hides tool chips but keeps narration, cards and the reply; the header opens them', async () => {
+  it('hides tool chips and thinking blocks but keeps narration, cards and the reply; the header opens them', async () => {
     render(<Chat />);
     const header = screen.getByRole('button', { name: /Worked for 1m 05s/ });
     expect(header.getAttribute('aria-expanded')).toBe('false');
     expect(screen.queryByText('list files')).toBeNull();
     expect(screen.queryByText('show card')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Thought for 5s/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Thought for 3s/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Thought for 14s/ })).toBeNull();
     expect(screen.getByText("I'll search the FreeCAD files next.")).toBeTruthy();
     expect(screen.getByText('Pick a plan')).toBeTruthy();
     expect(screen.getByText('All done.')).toBeTruthy();
@@ -94,13 +98,48 @@ describe('folding a finished run', () => {
     expect(header.getAttribute('aria-expanded')).toBe('true');
     expect(screen.getByText('list files')).toBeTruthy();
     expect(screen.getByText('show card')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Thought for 5s/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Thought for 3s/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Thought for 14s/ })).toBeTruthy();
     await userEvent.click(header);
     expect(screen.queryByText('list files')).toBeNull();
+    expect(screen.queryByRole('button', { name: /Thought for 5s/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Thought for 14s/ })).toBeNull();
   });
 
-  it('keeps every step in view while the turn is live', () => {
+  it('folds inline <think> tags under the run header too', async () => {
+    const inlineChat: ChatMessage[] = [
+      { id: 'u1', role: 'user', content: 'check it', timestamp: '2026-12-18T10:00:00Z' },
+      { id: 'a0', role: 'assistant', content: '<think>Check logs first</think>', thinkingMs: 4_000 },
+      { id: 't1', role: 'tool', content: '', tools: [{ id: 'x1', name: 'list_files', status: 'done', result: 'ok' }] },
+      { id: 'a1', role: 'assistant', content: '<think>Wrap up</think>\nFinished.', thinkingMs: 2_000, durationMs: 20_000 },
+    ];
+    render(<Chat messages={inlineChat} />);
+    const header = screen.getByRole('button', { name: /Worked for 20s/ });
+    expect(screen.queryByRole('button', { name: /Thought for 4s/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Thought for 2s/ })).toBeNull();
+    expect(screen.getByText('Finished.')).toBeTruthy();
+    await userEvent.click(header);
+    expect(screen.getByRole('button', { name: /Thought for 4s/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Thought for 2s/ })).toBeTruthy();
+  });
+
+  it('keeps thinking visible on turns without tools', () => {
+    const plainChat: ChatMessage[] = [
+      { id: 'u1', role: 'user', content: 'hi', timestamp: '2026-12-18T10:00:00Z' },
+      { id: 'a1', role: 'assistant', content: 'Hello!', thinking: 'Greet warmly', thinkingMs: 4_000, durationMs: 6_000 },
+    ];
+    render(<Chat messages={plainChat} />);
+    expect(screen.queryByRole('button', { name: /Worked for/ })).toBeNull();
+    expect(screen.getByRole('button', { name: /Thought for 4s/ })).toBeTruthy();
+    expect(screen.getByText('Hello!')).toBeTruthy();
+  });
+
+  it('keeps every step and thought in view while the turn is live', () => {
     render(<Chat busy />);
     expect(screen.getByText(/^Working/)).toBeTruthy();
     expect(screen.getByText('list files')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Thought for 5s/ })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Thought for 14s/ })).toBeTruthy();
   });
 });
