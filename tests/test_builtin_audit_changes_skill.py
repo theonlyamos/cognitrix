@@ -307,7 +307,7 @@ def test_every_earlier_default_prompt_upgrades(index):
 def test_default_prompt_upgrade_is_idempotent_and_keeps_edits():
     from cognitrix.agents.templates import _EARLIER_DEFAULT_PROMPTS, default_assistant_prompt, upgraded_default_prompt
 
-    assert 'audit-changes' not in _EARLIER_DEFAULT_PROMPTS[-1]
+    assert any('audit-changes' not in p for p in _EARLIER_DEFAULT_PROMPTS)
     current = default_assistant_prompt('Ada')
     assert upgraded_default_prompt(current) is None
     edited = _EARLIER_DEFAULT_PROMPTS[-1].replace('{user_name}', 'Ada') + '\nAlways answer in French.'

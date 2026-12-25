@@ -125,13 +125,43 @@ export const UI_SYNC_CHANNEL = 'cognitrix:ui-sync';
 
 const VALID_CATEGORIES = new Set<ChangeNoticeCategory>(['theme', 'setting', 'memory', 'thread', 'ui']);
 const VALID_STATES = new Set<ChangeNoticeState>(['applied', 'undone', 'expired']);
-const SAFE_INTERNAL_ROUTE = /^\/(?!\/)[A-Za-z0-9/_?=&.%+-]{0,512}$/;
+const SAFE_INTERNAL_ROUTE = /^\/(?!\/)[A-Za-z0-9/_?=&.%+-]{0,512}(?:#[A-Za-z0-9_-]{1,64})?$/;
 
-/** Return true only for safe app-internal routes without `..` path traversal segments. */
-export function isSafeInternalRoute(route: string): boolean {
-  if (typeof route !== 'string' || !SAFE_INTERNAL_ROUTE.test(route)) return false;
-  const pathOnly = route.split('?', 1)[0].split('#', 1)[0];
-  for (const segment of pathOnly.split('/')) {
+const ALLOWED_INTERNAL_ROUTE_ROOTS = new Set([
+  'home',
+  'dashboard',
+  'chill',
+  'chat',
+  'agents',
+  'tasks',
+  'teams',
+  'api-keys',
+  'inbox',
+  'automations',
+  'apps',
+  'artifacts',
+  'knowledge',
+  'projects',
+  'meetings',
+  'swarms',
+  'board',
+  'payments',
+  'arena',
+  'notifications',
+  'settings',
+]);
+
+/** Return true only for safe, allowlisted app-internal routes without traversal segments. */
+export function isSafeInternalRoute(route: unknown): route is string {
+  if (typeof route !== 'string') return false;
+  const raw = route.trim();
+  if (!raw || !raw.startsWith('/') || raw.startsWith('//') || raw.includes('\\')) return false;
+  if (!SAFE_INTERNAL_ROUTE.test(raw)) return false;
+  const pathOnly = raw.split('?', 1)[0].split('#', 1)[0];
+  if (pathOnly.includes('//')) return false;
+  const segments = pathOnly.split('/').filter(Boolean);
+  if (segments.length === 0) return false;
+  for (const segment of segments) {
     if (segment === '..') return false;
     try {
       if (decodeURIComponent(segment) === '..') return false;
@@ -139,7 +169,7 @@ export function isSafeInternalRoute(route: string): boolean {
       return false;
     }
   }
-  return true;
+  return ALLOWED_INTERNAL_ROUTE_ROOTS.has(segments[0].toLowerCase());
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>

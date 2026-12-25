@@ -12,7 +12,7 @@ from urllib.parse import unquote
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-_SAFE_STAGE_ROUTE = re.compile(r'^/(?!/)[A-Za-z0-9/_?=&.%+-]{0,512}$')
+_SAFE_STAGE_ROUTE = re.compile(r'^/(?!/)[A-Za-z0-9/_?=&.%+-]{0,512}(?:#[A-Za-z0-9_-]{1,64})?$')
 
 StageKind = Literal[
     'artifact',
@@ -90,7 +90,7 @@ class StageLink(BaseModel):
             raise ValueError('StageLink.route must not contain control characters.')
         if not _SAFE_STAGE_ROUTE.match(value):
             raise ValueError('StageLink.route must be a safe internal path starting with "/".')
-        path_only = value.split('?', 1)[0]
+        path_only = value.split('?', 1)[0].split('#', 1)[0]
         decoded_path = unquote(path_only)
         if '\\' in decoded_path or '..' in path_only.split('/') or '..' in decoded_path.split('/'):
             raise ValueError('StageLink.route must not contain path traversal segments.')

@@ -672,6 +672,14 @@ async def execute_undo(
 
     restorer = _RESTORERS.get(record.target_kind)
     if restorer is None:
+        try:
+            from cognitrix.tools.app_control import register_restorers as _register_app_control_restorers
+
+            _register_app_control_restorers()
+        except Exception:
+            logger.debug('Could not lazily load app-control restorers', exc_info=True)
+        restorer = _RESTORERS.get(record.target_kind)
+    if restorer is None:
         raise UndoError(f'No undo restorer registered for target kind "{record.target_kind}".')
 
     expected_version: Any = None

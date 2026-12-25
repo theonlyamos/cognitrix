@@ -1389,6 +1389,7 @@ async def _direct_skydive_worker(
     from cognitrix import audit, usage
     from cognitrix.computer import Actor, current_actor, overlay, saved_sign_ins
     from cognitrix.questions.broker import QuestionTurnContext, question_turn_ctx
+    from cognitrix.safety import permissions
     from cognitrix.safety.approval_gate import web_turn_ctx
     from cognitrix.sessions.resume import ContinueTurn
     from cognitrix.tools import misc as misc_tools
@@ -1423,6 +1424,7 @@ async def _direct_skydive_worker(
     exec_token = set_execution_context(bound_ctx)
     actor_token = current_actor.set(Actor(agent_id=agent_id, agent=agent_name, session_id=sid, user_id=user_key))
     usage_token = usage.set_owner(user_key, agent_id)
+    unattended_token = permissions.unattended_turn.set(True)
     approval_token = web_turn_ctx.set({
         'emit': emit,
         'session_id': sid,
@@ -1430,6 +1432,9 @@ async def _direct_skydive_worker(
         'user_key': user_key,
         'agent_name': agent_name,
         'caller_limit': run.caller_limit,
+        'origin': 'quick_ask',
+        '_ui_seq': 0,
+        'unattended_turn': True,
     })
     question_token = question_turn_ctx.set(QuestionTurnContext(
         emit=emit,
@@ -1674,6 +1679,7 @@ async def _direct_skydive_worker(
     finally:
         _overlay_clear_status(agent_id=agent_id)
         web_turn_ctx.reset(approval_token)
+        permissions.unattended_turn.reset(unattended_token)
         question_turn_ctx.reset(question_token)
         usage.reset_owner(usage_token)
         current_actor.reset(actor_token)
@@ -1714,7 +1720,7 @@ def start_background_handoff(
             message,
             tool_context=tool_context,
             caller_limit=effective_limit or None,
-            attended=True,
+            attended=False,
             recovery_kind='web',
         )
         if not run.prompt and steer_text:
@@ -1922,6 +1928,9 @@ async def _run_full_session_turn(
 
     async def output(payload: Any = None, *args: Any, **kwargs: Any) -> None:
         nonlocal served_tier, error_detail
+        if isinstance(payload, dict) and payload.get('type') == 'ui_action':
+            await emit('ui_action', {**payload, 'session_id': sid})
+            return
         tier = _extract_service_tier(payload)
         if tier:
             served_tier = tier
@@ -1949,6 +1958,8 @@ async def _run_full_session_turn(
         'agent_name': resolved_agent_name,
         'caller_limit': caller_limit,
         'bypass': False,
+        'origin': 'quick_ask',
+        '_ui_seq': 0,
         'emit': None if is_api_key else approval_emit,
     })
     clear_token = turn_llm_override.set(None)
@@ -2001,15 +2012,17 @@ async def run_quick_ask_turn(
     retry_full: bool = False,
     timeout: float = 300.0,
     is_api_key: bool = False,
+    active_view: dict[str, Any] | None = None,
 ) -> QuickAskOutcome:
     """Execute one Quick Ask request across 0-hop, fast triage, upgrade, or handoff."""
     from cognitrix import usage
     from cognitrix.agents.base import _coords_normalized_for
     from cognitrix.api.routes.agents import _extract_service_tier, _turn_speed_context
+    from cognitrix.app_control.active_view import sanitize_active_view, turn_active_view
     from cognitrix.artifacts import reset_session, set_session
     from cognitrix.memory import guard as memory_guard
     from cognitrix.providers.base import effective_turn_llm, turn_llm_override
-    from cognitrix.safety import caller_limits
+    from cognitrix.safety import caller_limits, permissions
     from cognitrix.safety.approval_gate import web_turn_ctx
     from cognitrix.sessions.base import live_session
     from cognitrix.sessions.blobs import externalize_data_uri
@@ -2048,6 +2061,18 @@ async def run_quick_ask_turn(
 
     active_key = (str(user_key), sid)
     acquired_active = False
+    clean_active_view = sanitize_active_view(active_view)
+    active_view_token = turn_active_view.set(clean_active_view)
+    detach_unattended_token: contextvars.Token[bool] | None = None
+
+    def _detach() -> None:
+        nonlocal detach_unattended_token
+        mark_detached()
+        if detach_unattended_token is None:
+            detach_unattended_token = permissions.unattended_turn.set(True)
+        cur_ctx = web_turn_ctx.get(None)
+        if isinstance(cur_ctx, dict):
+            cur_ctx['unattended_turn'] = True
 
     try:
         # ── 0. Mutual exclusion across ALL Quick Ask & chat_runs paths ───────
@@ -2067,7 +2092,7 @@ async def run_quick_ask_turn(
             ):
                 try:
                     if existing.steer(raw_message, source='web') is not None:
-                        mark_detached()
+                        _detach()
                         path = 'escalated_background'
                         escalated = True
                         escalation_mode = 'background'
@@ -2162,7 +2187,7 @@ async def run_quick_ask_turn(
                     })
                     return QuickAskOutcome(path=path)
 
-                mark_detached()
+                _detach()
                 launch_ms = (time.monotonic() - start_mono) * 1000.0
                 # Leave ttft_ms=None on 0-hop direct paths (record launch_ms only).
 
@@ -2497,7 +2522,7 @@ async def run_quick_ask_turn(
                             escalation_reason=escalation_reason,
                         )
 
-                    mark_detached()
+                    _detach()
                     launch_ms = (time.monotonic() - start_mono) * 1000.0
                     note_first_token()
 
@@ -2586,7 +2611,7 @@ async def run_quick_ask_turn(
                         })
                         return QuickAskOutcome(path=path)
 
-                    mark_detached()
+                    _detach()
                     launch_ms = (time.monotonic() - start_mono) * 1000.0
                     note_first_token()
 
@@ -2625,6 +2650,8 @@ async def run_quick_ask_turn(
                         'agent_name': agent_name,
                         'caller_limit': caller_limit,
                         'bypass': False,
+                        'origin': 'quick_ask',
+                        '_ui_seq': 0,
                         'emit': None if is_api_key else _approval_emit,
                     })
                     images_token, round_images = misc_tools.start_image_collection()
@@ -2771,6 +2798,9 @@ async def run_quick_ask_turn(
             memory_guard.end_turn(guard_token)
 
     finally:
+        if detach_unattended_token is not None:
+            permissions.unattended_turn.reset(detach_unattended_token)
+        turn_active_view.reset(active_view_token)
         if acquired_active:
             _ACTIVE_QUICK_ASK_TURNS.discard(active_key)
         elapsed_ms = (time.monotonic() - start_mono) * 1000.0

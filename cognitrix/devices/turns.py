@@ -759,6 +759,10 @@ async def _chat_turn(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
             from cognitrix.tools.swarm import swarm_requested
 
             swarm_requested.set(args['swarm'])
+        if attended and args.get('active_view'):
+            from cognitrix.app_control.active_view import sanitize_active_view, turn_active_view
+
+            turn_active_view.set(sanitize_active_view(args.get('active_view')))
         if model and agent.llm is not None:
             # A model picked in the chat box for this message.
             from cognitrix.providers.base import build_turn_llm, turn_llm_override

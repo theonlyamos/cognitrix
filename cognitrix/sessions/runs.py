@@ -24,6 +24,9 @@ from typing import Any
 # A finished run stays readable briefly so a client that reattaches right as
 # the turn ends still gets the terminal event, then the saved history takes over.
 FINISHED_RETENTION_SECONDS = 120.0
+# Ephemeral ui_action events (open_stage, close_stage, navigate, highlight_widget)
+# are suppressed on replay once a run finishes or after this many seconds.
+_EPHEMERAL_REPLAY_WINDOW_S = 10.0
 # Safety valve for pathological turns: past this many entries, further
 # non-terminal events are not recorded (the turn itself is unaffected).
 MAX_EVENTS_PER_RUN = 200_000
@@ -127,6 +130,7 @@ class ChatRun:
     failed: bool = False
     unsent: list[dict[str, Any]] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
+    _event_recorded_at: list[float] = field(default_factory=list, repr=False)
     finished_at: float | None = None
     # Messages waiting to be read by the running turn (see steer()).
     inbox: list[InboxMessage] = field(default_factory=list)
@@ -168,6 +172,7 @@ class ChatRun:
             last['content'] += event['content']
         elif len(self.events) < MAX_EVENTS_PER_RUN:
             self.events.append(dict(event))
+            self._event_recorded_at.append(time.monotonic())
         else:
             return
         self._notify()
@@ -286,6 +291,7 @@ class ChatRun:
             if shown:
                 terminal['unsent'] = shown
         self.events.append(terminal)
+        self._event_recorded_at.append(time.monotonic())
         self.status = _status_for(terminal)
         self.finished_at = time.monotonic()
         self.stop = None
@@ -340,10 +346,12 @@ class ChatRun:
                     index += 1
                     sent = 0
                     continue
+                ev_idx = index
                 index += 1
                 sent = 0
                 progressed = True
-                if not _still_relevant(event, self.user_key):
+                rec_at = self._event_recorded_at[ev_idx] if ev_idx < len(self._event_recorded_at) else None
+                if not _still_relevant(event, self.user_key, running=self.running, recorded_at=rec_at):
                     continue
                 yield event
             if not self.running and index >= len(self.events):
@@ -357,8 +365,48 @@ class ChatRun:
                 yield IDLE
 
 
-def _still_relevant(event: dict[str, Any], user_key: str) -> bool:
-    """Skip prompts that were already answered when replaying history."""
+def _parse_emitted_epoch(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        try:
+            normalized = f'{raw[:-1]}+00:00' if raw.endswith(('Z', 'z')) else raw
+            parsed = datetime.fromisoformat(normalized)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            return parsed.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _still_relevant(
+    event: dict[str, Any],
+    user_key: str,
+    *,
+    running: bool = True,
+    recorded_at: float | None = None,
+    now: float | None = None,
+) -> bool:
+    """Skip answered prompts and stale ephemeral UI actions when replaying history."""
+    if event.get('type') == 'ui_action':
+        if not event.get('ephemeral'):
+            return True
+        if not running:
+            return False
+        emitted_ts = _parse_emitted_epoch(event.get('emitted_at'))
+        if emitted_ts is not None:
+            current_wall = time.time() if now is None else float(now)
+            if current_wall - emitted_ts > _EPHEMERAL_REPLAY_WINDOW_S:
+                return False
+        elif recorded_at is not None:
+            if time.monotonic() - recorded_at > _EPHEMERAL_REPLAY_WINDOW_S:
+                return False
+        return True
+
     request_id = event.get('request_id')
     if not request_id:
         return True
