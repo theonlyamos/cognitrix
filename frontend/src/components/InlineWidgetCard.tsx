@@ -8,6 +8,7 @@ import {
   type InlineWidgetPayload,
   type StageLink,
 } from '@/lib/uiActions';
+import { SignInWaiting, useChatGPTSignIn } from '@/components/settings/ChatGPTPlan';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 
@@ -243,6 +244,7 @@ export function InlineWidgetCard({ widget, onOpenStage }: InlineWidgetCardProps)
   const apiPath = useMemo(() => resolveSafeApiEndpoint(data.endpoint), [data.endpoint]);
   const method = useMemo(() => resolveMethod(data.method), [data.method]);
   const fields = useMemo(() => parseWidgetFields(data.fields), [data.fields]);
+  const isChatGPTSignIn = isAuthCard && apiPath === '/providers/chatgpt/plan/sign-in' && method === 'POST';
 
   const [values, setValues] = useState<Record<string, string | boolean>>({});
   const [touched, setTouched] = useState<Set<string>>(() => new Set());
@@ -251,6 +253,19 @@ export function InlineWidgetCard({ widget, onOpenStage }: InlineWidgetCardProps)
   const [authUrl, setAuthUrl] = useState<string | null>(null);
   const [pairCode, setPairCode] = useState<{ code: string; expiresAt?: string } | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
+
+  const chatGPTSignIn = useChatGPTSignIn(() => {
+    setValues({});
+    setTouched(new Set());
+    setErrorText(null);
+    setAuthUrl(null);
+    setPhase('saved');
+  });
+
+  const chatGPTAuthUrl = useMemo(
+    () => (chatGPTSignIn.authorizeUrl ? extractSafeExternalUrl({ authorize_url: chatGPTSignIn.authorizeUrl }) : null),
+    [chatGPTSignIn.authorizeUrl],
+  );
 
   const handleFieldChange = useCallback((name: string, nextValue: string | boolean) => {
     setValues((prev) => ({ ...prev, [name]: nextValue }));
@@ -283,6 +298,14 @@ export function InlineWidgetCard({ widget, onOpenStage }: InlineWidgetCardProps)
     async (e: FormEvent) => {
       e.preventDefault();
       if (!canEdit || !apiPath || phase === 'busy') return;
+
+      if (isChatGPTSignIn) {
+        if (chatGPTSignIn.starting || chatGPTSignIn.flowId) return;
+        setPhase('idle');
+        setErrorText(null);
+        void chatGPTSignIn.start(values.new_account === true);
+        return;
+      }
 
       const payload: Record<string, unknown> = {};
       const allToggles = fields.length > 0 && fields.every((f) => f.type === 'toggle');
@@ -372,11 +395,18 @@ export function InlineWidgetCard({ widget, onOpenStage }: InlineWidgetCardProps)
         setErrorText(errorMessage(err, tr('ui.inlineWidgetCard.couldNotSaveRightNow')));
       }
     },
-    [canEdit, apiPath, phase, fields, values, touched, method, applySuccessResponse],
+    [canEdit, apiPath, phase, isChatGPTSignIn, chatGPTSignIn, fields, values, touched, method, applySuccessResponse],
   );
 
   const handleDirectAction = useCallback(async () => {
     if (!canEdit || !apiPath || method !== 'POST' || phase === 'busy') return;
+    if (isChatGPTSignIn) {
+      if (chatGPTSignIn.starting || chatGPTSignIn.flowId) return;
+      setPhase('idle');
+      setErrorText(null);
+      void chatGPTSignIn.start(false);
+      return;
+    }
     setPhase('busy');
     setErrorText(null);
     try {
@@ -390,7 +420,7 @@ export function InlineWidgetCard({ widget, onOpenStage }: InlineWidgetCardProps)
       setPhase('error');
       setErrorText(errorMessage(err, tr('ui.inlineWidgetCard.actionCouldNotBeCompleted')));
     }
-  }, [canEdit, apiPath, method, phase, applySuccessResponse]);
+  }, [canEdit, apiPath, method, phase, isChatGPTSignIn, chatGPTSignIn, applySuccessResponse]);
 
   const handleCopyCode = useCallback(() => {
     if (!pairCode?.code) return;
@@ -428,6 +458,9 @@ export function InlineWidgetCard({ widget, onOpenStage }: InlineWidgetCardProps)
 
   const showDirectForm = canEdit && Boolean(apiPath) && fields.length > 0;
   const showDirectPostAction = canEdit && Boolean(apiPath) && fields.length === 0 && method === 'POST';
+  const isBusy = phase === 'busy' || (isChatGPTSignIn && (chatGPTSignIn.starting || Boolean(chatGPTSignIn.flowId)));
+  const displayedAuthUrl = authUrl ?? (isChatGPTSignIn ? chatGPTAuthUrl : null);
+  const displayedError = errorText || (isChatGPTSignIn ? chatGPTSignIn.error : null);
 
   const directActionLabel =
     cardKind.includes('pair')
@@ -483,7 +516,7 @@ export function InlineWidgetCard({ widget, onOpenStage }: InlineWidgetCardProps)
                     name={field.name}
                     type="checkbox"
                     checked={rawVal === true}
-                    disabled={phase === 'busy'}
+                    disabled={isBusy}
                     onChange={(e) => handleFieldChange(field.name, e.target.checked)}
                     className="h-4 w-4 rounded border-line accent-accent"
                   />
@@ -548,10 +581,12 @@ export function InlineWidgetCard({ widget, onOpenStage }: InlineWidgetCardProps)
           <div className="flex flex-wrap items-center gap-3 pt-0.5">
             <button
               type="submit"
-              disabled={phase === 'busy'}
+              disabled={isBusy}
               className="inline-flex min-h-[36px] items-center rounded-lg bg-accent px-3 py-1.5 text-[12.5px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-60"
             >
-              {phase === 'busy' ? tr('ui.inlineWidgetCard.saving') : tr('ui.inlineWidgetCard.saveDirectly')}
+              {isChatGPTSignIn
+                ? (chatGPTSignIn.starting ? tr('ui.inlineWidgetCard.working') : tr('ui.inlineWidgetCard.startSignIn'))
+                : (phase === 'busy' ? tr('ui.inlineWidgetCard.saving') : tr('ui.inlineWidgetCard.saveDirectly'))}
             </button>
           </div>
         </form>
@@ -561,13 +596,20 @@ export function InlineWidgetCard({ widget, onOpenStage }: InlineWidgetCardProps)
         <div className="mt-3">
           <button
             type="button"
-            disabled={phase === 'busy'}
+            disabled={isBusy}
             onClick={() => void handleDirectAction()}
             className="inline-flex min-h-[36px] items-center rounded-lg bg-accent px-3 py-1.5 text-[12.5px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-60"
           >
-            {phase === 'busy' ? tr('ui.inlineWidgetCard.working') : directActionLabel}
+            {isBusy ? tr('ui.inlineWidgetCard.working') : directActionLabel}
           </button>
         </div>
+      )}
+
+      {isChatGPTSignIn && (
+        <SignInWaiting
+          signIn={chatGPTSignIn}
+          className="mt-2.5 space-y-2 rounded-lg border border-line bg-panel-2 p-2.5 text-[12px] leading-relaxed text-fg-dim"
+        />
       )}
 
       {pairCode && (
@@ -587,10 +629,10 @@ export function InlineWidgetCard({ widget, onOpenStage }: InlineWidgetCardProps)
         </div>
       )}
 
-      {authUrl && (
+      {displayedAuthUrl && (
         <div className="mt-2.5 flex items-center gap-1.5 text-[12.5px]">
           <a
-            href={authUrl}
+            href={displayedAuthUrl}
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex items-center gap-1 font-medium text-accent-ink underline-offset-2 hover:underline"
@@ -601,16 +643,16 @@ export function InlineWidgetCard({ widget, onOpenStage }: InlineWidgetCardProps)
         </div>
       )}
 
-      {phase === 'saved' && !pairCode && !authUrl && (
+      {phase === 'saved' && !pairCode && !displayedAuthUrl && (
         <div role="status" className="mt-2.5 flex items-center gap-1.5 text-[12.5px] text-accent-ink">
           <Check size={14} aria-hidden="true" />
           <span>{tr('ui.inlineWidgetCard.savedDirectlyToCognitrix')}</span>
         </div>
       )}
 
-      {phase === 'error' && errorText && (
+      {displayedError && (phase === 'error' || Boolean(isChatGPTSignIn && chatGPTSignIn.error)) && (
         <div role="alert" className="mt-2.5 text-[12.5px] text-danger-ink">
-          {errorText}
+          {displayedError}
         </div>
       )}
 

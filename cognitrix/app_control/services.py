@@ -765,22 +765,39 @@ async def update_mcp_server(
 
 async def restore_mcp_server(server_id: str, before: dict[str, Any]) -> None:
     """Restore previously snapshotted non-secret fields on an MCP server."""
+    from cognitrix.api.routes import mcp as mcp_routes
+    from cognitrix.app_control.undo import UndoConflict
     from cognitrix.mcp import registry
     from cognitrix.models.mcp_server import MCPServer
 
     row = await MCPServer.get(str(server_id))
     if row is None:
         return
-    changes: dict[str, Any] = {}
-    for k in ('enabled', 'description', 'timeout', 'tool_timeout', 'restart', 'name'):
-        if k in before:
-            changes[k] = before[k]
-    if 'access' in before:
-        acc = str(before['access'] or 'auto').strip().lower()
-        changes['access'] = '' if acc == 'auto' else acc
-    if changes:
-        await MCPServer.update_one({'id': row.id}, changes)
-    cfg = registry.config_from_row(await MCPServer.get(row.id) or row)
+    cfg_before = registry.config_from_row(row)
+    async with mcp_routes._edit_lock(cfg_before.key):
+        fresh_row = await MCPServer.get(row.id)
+        if fresh_row is None:
+            return
+        fresh_cfg = registry.config_from_row(fresh_row)
+        changes: dict[str, Any] = {}
+        for k in ('enabled', 'description', 'timeout', 'tool_timeout', 'restart'):
+            if k in before:
+                changes[k] = before[k]
+        if 'name' in before:
+            restored_name = str(before['name'] or '').strip()
+            if restored_name and restored_name != fresh_cfg.name:
+                for other in await registry.visible_servers(fresh_cfg.owner_id):
+                    if other.name == restored_name and other.key != fresh_cfg.key:
+                        raise UndoConflict(
+                            f"Cannot restore MCP server name '{restored_name}': another visible server already uses that name."
+                        )
+                changes['name'] = restored_name
+        if 'access' in before:
+            acc = str(before['access'] or 'auto').strip().lower()
+            changes['access'] = '' if acc == 'auto' else acc
+        if changes:
+            await MCPServer.update_one({'id': fresh_row.id}, changes)
+        cfg = registry.config_from_row(await MCPServer.get(fresh_row.id) or fresh_row)
     await _disconnect_mcp_client(cfg.key)
 
 

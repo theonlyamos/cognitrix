@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from cognitrix.app_control.undo import AppControlUndo, UndoStale, execute_undo
+from cognitrix.app_control.undo import AppControlUndo, UndoConflict, UndoStale, execute_undo
 from cognitrix.tools.app_control import connections_tool, skills_tool, system_tool
 from cognitrix.tools.app_control.connections_tool import manage_connections
 from cognitrix.tools.app_control.skills_tool import manage_skills
@@ -255,6 +255,33 @@ async def test_connections_tier1_undo_round_trips(db):
     assert restored.timeout == 30
     assert restored.restart is True
     assert (restored.access or '') == ''
+
+    # Rename undo must refuse with UndoConflict if another visible server took the old name.
+    with _as(alice, web_ctx=web_ctx):
+        renamed_srv = (await manage_connections.run(
+            action='update_mcp_server',
+            server_id=str(saved_srv.id),
+            name='notes_mcp_v2',
+        )).outcome
+    assert renamed_srv.status == 'success'
+    assert renamed_srv.undo is not None
+
+    collider = MCPServer(
+        name='notes_mcp',
+        owner_id=uid,
+        transport='http',
+        url='https://other.example.com',
+        enabled=True,
+    )
+    await collider.save()
+
+    with pytest.raises(UndoConflict):
+        await execute_undo(renamed_srv.undo['undo_id'], user_id=uid)
+    with pytest.raises(UndoConflict):
+        await execute_undo(renamed_srv.undo['undo_id'], user_id=uid, force=True)
+
+    still_renamed = await MCPServer.get(saved_srv.id)
+    assert still_renamed is not None and still_renamed.name == 'notes_mcp_v2'
 
     # 3. update_channel_config + execute_undo
     ch = ChatChannel(

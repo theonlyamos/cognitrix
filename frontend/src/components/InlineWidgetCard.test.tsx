@@ -334,6 +334,75 @@ describe('InlineWidgetCard', () => {
     );
   });
 
+  it('preserves the ChatGPT sign-in flow_id and pasted-callback fallback for remote browsers', async () => {
+    const user = userEvent.setup();
+    const fakeTab = { location: { href: '' }, close: vi.fn() };
+    vi.spyOn(window, 'open').mockReturnValue(fakeTab as unknown as Window);
+    const postSpy = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+      if (url === '/providers/chatgpt/plan/sign-in') {
+        return {
+          data: {
+            flow_id: 'flow-remote-42',
+            authorize_url: 'https://auth.openai.com/authorize?state=xyz',
+            redirect_uri: 'http://127.0.0.1:1455/auth/callback',
+          },
+        } as never;
+      }
+      if (url === '/providers/chatgpt/plan/flows/flow-remote-42/address') {
+        return { data: { status: 'done', error: null } } as never;
+      }
+      throw new Error(`Unexpected POST ${url}`);
+    });
+    vi.spyOn(api, 'get').mockResolvedValue({ data: { status: 'pending', error: null } } as never);
+
+    const chatGPTWidget: InlineWidgetPayload = {
+      widget_id: 'wgt_chatgpt',
+      kind: 'auth_secret_card',
+      title: 'Sign in with ChatGPT plan',
+      tier: 3,
+      can_edit: true,
+      stage_link: { label: 'Models & Keys', route: '/settings/models' },
+      data: {
+        card_kind: 'chatgpt_plan_signin',
+        endpoint: '/api/v1/providers/chatgpt/plan/sign-in',
+        method: 'POST',
+        direct_to_server: true,
+        fields: [
+          {
+            name: 'new_account',
+            label: 'Sign in with a different ChatGPT account',
+            type: 'toggle',
+            required: false,
+          },
+        ],
+      },
+    };
+
+    render(wrap(<InlineWidgetCard widget={chatGPTWidget} />));
+    await user.click(screen.getByLabelText('Sign in with a different ChatGPT account'));
+    await user.click(screen.getByRole('button', { name: 'Start sign-in' }));
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('/providers/chatgpt/plan/sign-in', { new_account: true });
+    });
+    expect(fakeTab.location.href).toBe('https://auth.openai.com/authorize?state=xyz');
+    expect(screen.getByRole('link', { name: 'Open sign-in page' })).toHaveAttribute(
+      'href',
+      'https://auth.openai.com/authorize?state=xyz',
+    );
+
+    const addressInput = await screen.findByPlaceholderText('http://127.0.0.1:1455/auth/callback?code=…');
+    await user.type(addressInput, 'http://127.0.0.1:1455/auth/callback?code=abc123&state=xyz');
+    await user.click(screen.getByRole('button', { name: 'Use address' }));
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('/providers/chatgpt/plan/flows/flow-remote-42/address', {
+        url: 'http://127.0.0.1:1455/auth/callback?code=abc123&state=xyz',
+      });
+    });
+    expect(await screen.findByText('Saved directly to Cognitrix.')).toBeInTheDocument();
+  });
+
   it('refuses direct action for placeholder or traversal endpoints and keeps stage_link fallback', () => {
     const widget: InlineWidgetPayload = {
       widget_id: 'wgt_placeholder',

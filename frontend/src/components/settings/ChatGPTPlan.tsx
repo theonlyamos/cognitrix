@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { errorMessage } from '@/lib/api';
 import { Input } from '@/lib/components/ui/input';
 import {
@@ -16,6 +16,8 @@ const continueClass =
 /** "Continue with ChatGPT", the wait for the browser, and the paste fallback. */
 export function useChatGPTSignIn(onDone: () => void) {
   const [flowId, setFlowId] = useState<string | null>(null);
+  const [authorizeUrl, setAuthorizeUrl] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [address, setAddress] = useState('');
   const [pasting, setPasting] = useState(false);
@@ -24,7 +26,9 @@ export function useChatGPTSignIn(onDone: () => void) {
   useEffect(() => () => abort.current?.abort(), []);
 
   const finish = (status: { status: string; error: string | null }) => {
+    setStarting(false);
     setFlowId(null);
+    setAuthorizeUrl(null);
     setAddress('');
     abort.current?.abort();
     if (status.status === 'done') {
@@ -37,17 +41,23 @@ export function useChatGPTSignIn(onDone: () => void) {
 
   const start = async (newAccount = false) => {
     setError(null);
+    setStarting(true);
     abort.current?.abort();
     const controller = new AbortController();
     abort.current = controller;
     try {
       const flow = await startChatGPTSignIn(newAccount);
+      if (controller.signal.aborted) return;
+      setStarting(false);
       setFlowId(flow.flow_id);
+      setAuthorizeUrl(flow.authorize_url || null);
       const result = await waitForChatGPTSignIn(flow.flow_id, { signal: controller.signal });
       if (!controller.signal.aborted) finish(result);
     } catch (e) {
       if (!controller.signal.aborted) {
+        setStarting(false);
         setFlowId(null);
+        setAuthorizeUrl(null);
         setError(errorMessage(e, tr('ui.settings.chatGPTPlan.couldNotStartTheChatgpt')));
       }
     }
@@ -68,26 +78,35 @@ export function useChatGPTSignIn(onDone: () => void) {
 
   const cancel = () => {
     abort.current?.abort();
+    setStarting(false);
     setFlowId(null);
+    setAuthorizeUrl(null);
     setAddress('');
   };
 
-  return { flowId, error, address, setAddress, pasting, start, paste, cancel };
+  return { flowId, authorizeUrl, starting, error, address, setAddress, pasting, start, paste, cancel };
 }
 
 /** Shown while the browser sign-in is open. */
-export function SignInWaiting({ signIn }: { signIn: ReturnType<typeof useChatGPTSignIn> }) {
+export function SignInWaiting({
+  signIn,
+  className = 'space-y-2 px-3.5 pb-3 text-[12px] leading-relaxed text-fg-dim',
+}: {
+  signIn: ReturnType<typeof useChatGPTSignIn>;
+  className?: string;
+}) {
+  const inputId = useId();
   if (!signIn.flowId) return null;
   return (
-    <div className="space-y-2 px-3.5 pb-3 text-[12px] leading-relaxed text-fg-dim">
+    <div className={className}>
       <p role="status">{tr('ui.settings.chatGPTPlan.finishSigningInInThe')}</p>
       {/* A div, not a form: this also sits inside the first-run setup form. */}
       <div className="flex flex-wrap items-center gap-2">
-        <label className="w-full" htmlFor="chatgpt-address">
+        <label className="w-full" htmlFor={inputId}>
           {tr('ui.settings.chatGPTPlan.ifThePageAfterSign')}
         </label>
         <Input
-          id="chatgpt-address"
+          id={inputId}
           autoComplete="off"
           placeholder="http://127.0.0.1:1455/auth/callback?code=…"
           value={signIn.address}
