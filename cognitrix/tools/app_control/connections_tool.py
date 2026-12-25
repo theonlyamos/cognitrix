@@ -285,9 +285,9 @@ def _build_connect_widget(widget_kind: str, *, target: str = '', note: str = '')
         safe_target = ch_kind
         fields = _CHANNEL_SETUP_FIELDS[ch_kind]
         title = f'Connect {ch_kind} channel'
-    endpoint = spec['endpoint'].format(target=safe_target or '{id}')
     if widget_kind == 'mcp_secret_headers' and not safe_target:
-        endpoint = '/api/v1/mcp/servers'
+        raise ValueError('mcp_secret_headers requires an existing server_id target.')
+    endpoint = spec['endpoint'].format(target=safe_target or '{id}')
     if not endpoint.startswith('/api/v1/') or '..' in endpoint or '//' in endpoint:
         raise ValueError('Widget endpoint failed safety validation.')
     wid = f'wgt_{uuid.uuid4().hex[:12]}'
@@ -702,8 +702,32 @@ async def manage_connections(
             target = (
                 (channel or name or app_id or server_id or credential)
                 if widget_kind == 'channel_setup'
+                else (server_id or app_id or name or channel or credential)
+                if widget_kind == 'mcp_secret_headers'
                 else (app_id or server_id or channel or credential or name)
             )
+            if widget_kind == 'mcp_secret_headers':
+                if not str(target or '').strip():
+                    return ToolOutcome.failure(
+                        'invalid_target',
+                        'mcp_secret_headers requires an existing server_id target.',
+                    )
+                from cognitrix.mcp import registry
+
+                config = await registry.resolve(str(target).strip(), user_id)
+                if config is None or not getattr(config, 'id', None):
+                    return ToolOutcome.failure(
+                        'not_found',
+                        f"MCP server '{str(target).strip()}' was not found. Add the server first before setting secret headers.",
+                    )
+                is_admin, _ = await require_admin(user_id)
+                if not services._can_edit_mcp(config, user_id, is_admin):
+                    return ToolOutcome.failure(
+                        'forbidden',
+                        'You do not have permission to edit secret headers for this MCP server.',
+                        denied=True,
+                    )
+                target = str(config.id)
             try:
                 widget = _build_connect_widget(widget_kind, target=target, note=description or '')
             except ValueError as exc:

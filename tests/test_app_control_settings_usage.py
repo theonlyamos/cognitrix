@@ -381,22 +381,54 @@ class TestManageSettings:
 
     @pytest.mark.asyncio
     async def test_set_language_emits_set_ui_and_undo(self, env):
+        from cognitrix.app_control.active_view import turn_active_view
+
         member = await _user('Member', 'lang@example.com', role='member')
         emitted: list[dict] = []
 
-        with _as(member, emitted=emitted):
-            bad = await manage_settings.run(action='set_language', language='de')
-            assert bad.outcome.status == 'error'
+        tok = turn_active_view.set({'route': '/home', 'language': 'fr'})
+        try:
+            with _as(member, emitted=emitted):
+                bad = await manage_settings.run(action='set_language', language='de')
+                assert bad.outcome.status == 'error'
 
-            res = await manage_settings.run(action='set_language', language='fr')
+                # Already French -> no-op, no set_ui, no undo
+                same = await manage_settings.run(action='set_language', language='fr')
+                assert same.outcome.status == 'success'
+                assert same.outcome.undo is None
+                assert emitted == []
+
+                # French -> Spanish snapshots actual active_view language ('fr'), not 'en'
+                res = await manage_settings.run(action='set_language', language='es')
+        finally:
+            turn_active_view.reset(tok)
+
         assert res.outcome.status == 'success'
-        assert any(e['action'] == 'set_ui' and e['payload']['key'] == 'language' and e['payload']['value'] == 'fr' for e in emitted)
+        assert any(
+            e['action'] == 'set_ui'
+            and e['payload']['key'] == 'language'
+            and e['payload']['value'] == 'es'
+            and e['payload']['previous'] == 'fr'
+            for e in emitted
+        )
 
         undo_res = await execute_undo(res.outcome.undo['undo_id'], user_id=str(member.id), is_admin=False)
         assert undo_res['status'] == 'undone'
         assert undo_res['ui_actions'] == [
-            {'action': 'set_ui', 'payload': {'key': 'language', 'value': 'en', 'previous': 'fr'}}
+            {'action': 'set_ui', 'payload': {'key': 'language', 'value': 'fr', 'previous': 'es'}}
         ]
+
+        # When prior language is unavailable (no active_view.language and no values.previous),
+        # apply set_ui without recording an undo entry or fabricating previous='en'.
+        emitted_no_view: list[dict] = []
+        with _as(member, emitted=emitted_no_view):
+            res_no_prev = await manage_settings.run(action='set_language', language='fr')
+        assert res_no_prev.outcome.status == 'success'
+        assert res_no_prev.outcome.undo is None
+        assert res_no_prev.outcome.notices == []
+        set_ui_events = [e for e in emitted_no_view if e['action'] == 'set_ui']
+        assert len(set_ui_events) == 1
+        assert set_ui_events[0]['payload'] == {'key': 'language', 'value': 'fr'}
 
     @pytest.mark.asyncio
     async def test_set_speed_admin_only_and_undo_and_drift(self, env):

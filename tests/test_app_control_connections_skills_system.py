@@ -440,15 +440,29 @@ async def test_connections_tier2_admin_secret_guards_and_mutations(db, monkeypat
     'paired_device_qr',
 ])
 async def test_connections_tier3_summon_connect_widget(db, widget_kind):
+    from cognitrix.models.mcp_server import MCPServer
+
     alice = await _user('Alice', 'alice@example.com', role='member')
-    kwargs = {'channel': 'telegram'} if widget_kind == 'channel_setup' else {'app_id': 'github'}
+    if widget_kind == 'channel_setup':
+        kwargs = {'channel': 'telegram'}
+    elif widget_kind == 'mcp_secret_headers':
+        srv = MCPServer(
+            owner_id=str(alice.id),
+            name='demo-mcp',
+            transport='http',
+            url='https://example.com/mcp',
+        )
+        await srv.save()
+        kwargs = {'server_id': str(srv.id)}
+    else:
+        kwargs = {'app_id': 'github'}
     with _as(alice):
         res = (await manage_connections.run(
             action='summon_connect_widget',
             kind=widget_kind,
             **kwargs,
         )).outcome
-    assert res.status == 'success'
+    assert res.status == 'success', res.text
     assert res.undo is None
     assert res.widget is not None
     assert res.widgets == [res.widget]
@@ -462,11 +476,61 @@ async def test_connections_tier3_summon_connect_widget(db, widget_kind):
     assert str(res.widget['data']['endpoint']).startswith('/api/v1/')
     assert '..' not in res.widget['data']['endpoint']
     assert '//' not in res.widget['data']['endpoint']
+    if widget_kind == 'mcp_secret_headers':
+        assert res.widget['data']['endpoint'] == f"/api/v1/mcp/servers/{kwargs['server_id']}"
+        assert res.widget['data']['method'] == 'PATCH'
     assert isinstance(res.widget['data']['fields'], list)
     for field in res.widget['data']['fields']:
         assert {'name', 'label', 'type', 'required'} <= set(field)
     # Tier 3 never creates undo records
     assert await AppControlUndo.find({'user_id': str(alice.id)}) == []
+
+
+async def test_connections_mcp_secret_headers_requires_existing_editable_server(db):
+    from cognitrix.models.mcp_server import MCPServer
+
+    alice = await _user('Alice', 'alice-mcp-h@example.com', role='member')
+    bob = await _user('Bob', 'bob-mcp-h@example.com', role='member')
+    shared_srv = MCPServer(
+        owner_id=None,
+        name='shared-mcp',
+        transport='http',
+        url='https://shared.example.com/mcp',
+    )
+    await shared_srv.save()
+
+    with _as(alice):
+        missing = (await manage_connections.run(
+            action='summon_connect_widget',
+            kind='mcp_secret_headers',
+        )).outcome
+        assert missing.status == 'error'
+        assert missing.error.code == 'invalid_target'
+        assert missing.widget is None
+
+        unknown = (await manage_connections.run(
+            action='summon_connect_widget',
+            kind='mcp_secret_headers',
+            server_id='nonexistent-srv',
+        )).outcome
+        assert unknown.status == 'error'
+        assert unknown.error.code == 'not_found'
+        assert unknown.widget is None
+
+        # Non-admin cannot edit shared (owner_id=None) MCP server secret headers
+        forbidden = (await manage_connections.run(
+            action='summon_connect_widget',
+            kind='mcp_secret_headers',
+            server_id=str(shared_srv.id),
+        )).outcome
+        assert forbidden.status == 'denied'
+        assert forbidden.error.code == 'forbidden'
+        assert forbidden.widget is None
+
+    with _as(bob):
+        # Direct builder also refuses empty target instead of emitting PATCH /api/v1/mcp/servers
+        with pytest.raises(ValueError, match='server_id'):
+            connections_tool._build_connect_widget('mcp_secret_headers', target='')
 
 
 @pytest.mark.parametrize(('channel_kind', 'expected_fields'), [

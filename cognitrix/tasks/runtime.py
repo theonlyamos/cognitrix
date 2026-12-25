@@ -243,13 +243,17 @@ def _validate_secret_free_tool_schema(value: Any) -> None:
 # ``credentials``; the values are added to the sandbox command's environment
 # when it runs. Publish App takes the *names* of saved sign-ins and of secrets
 # the app would like in ``credentials`` and ``secrets``; they only ask, and the
-# owner allows them and types any value on the app's Access tab. Each
-# parameter's own schema is still checked.
+# owner allows them and types any value on the app's Access tab. Manage
+# Connections takes a saved sign-in *name* in ``credential`` (only changing
+# allowed hosts or summoning a direct-to-server card) and rejects secret values
+# in ``headers`` via ``check_no_secrets``, routing secrets through
+# ``summon_connect_widget``. Each parameter's own schema is still checked.
 _VETTED_SECRET_LIKE_PARAMETERS: dict[str, frozenset[str]] = {
     "Http Request": frozenset({"headers", "credential"}),
     "Bash": frozenset({"credentials"}),
     "Run Tests": frozenset({"credentials"}),
     "Publish App": frozenset({"credentials", "secrets"}),
+    "Manage Connections": frozenset({"headers", "credential"}),
 }
 
 

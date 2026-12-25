@@ -870,40 +870,53 @@ async def _set_language(user_id: str, session_id: str, language: str, values: di
             'invalid_language',
             f"Unsupported language '{language}'. Choose one of: {', '.join(sorted(SUPPORTED_LANGUAGES))}.",
         )
-    prev = str((values or {}).get('previous') or 'en').strip().lower()
-    if prev not in SUPPORTED_LANGUAGES:
-        prev = 'en'
-    rec = await record_undo(
-        user_id=user_id,
-        session_id=session_id,
-        tool_name='manage_settings',
-        action='set_language',
-        target_kind='ui_pref',
-        target_ref='language',
-        label=f'Language: {lang}',
-        before={'key': 'language', 'value': prev},
-        after={'key': 'language', 'value': lang},
-        stage_link=_STAGE_LINKS['appearance'],
-        requires_admin=False,
-    )
-    notice = rec.to_notice(category='ui', detail=lang)
-    await emit_ui_action(
-        'set_ui',
-        {'key': 'language', 'value': lang, 'previous': prev},
-        undo_id=notice['undo_id'],
-        ephemeral=False,
-    )
-    await emit_ui_action(
-        'refresh_store',
-        {'stores': ['app_settings']},
-        undo_id=notice['undo_id'],
-        ephemeral=False,
-    )
+    explicit_prev = str((values or {}).get('previous') or '').strip().lower()
+    if explicit_prev in SUPPORTED_LANGUAGES:
+        prev: str | None = explicit_prev
+    else:
+        cur_view = sanitize_active_view(turn_active_view.get()) or {}
+        view_lang = str(cur_view.get('language') or '').strip().lower()
+        prev = view_lang if view_lang in SUPPORTED_LANGUAGES else None
+
+    if prev == lang:
+        return ToolOutcome.success(f'Interface language is already {lang}.')
+
+    if prev is not None:
+        rec = await record_undo(
+            user_id=user_id,
+            session_id=session_id,
+            tool_name='manage_settings',
+            action='set_language',
+            target_kind='ui_pref',
+            target_ref='language',
+            label=f'Language: {lang}',
+            before={'key': 'language', 'value': prev},
+            after={'key': 'language', 'value': lang},
+            stage_link=_STAGE_LINKS['appearance'],
+            requires_admin=False,
+        )
+        notice = rec.to_notice(category='ui', detail=lang)
+        payload: dict[str, Any] = {'key': 'language', 'value': lang, 'previous': prev}
+        await emit_ui_action('set_ui', payload, undo_id=notice['undo_id'], ephemeral=False)
+        await emit_ui_action(
+            'refresh_store',
+            {'stores': ['app_settings']},
+            undo_id=notice['undo_id'],
+            ephemeral=False,
+        )
+        return ToolOutcome.success(
+            f'Changed interface language to {lang}.',
+            undo=notice,
+            notices=[notice],
+            ui_action={'action': 'set_ui', **payload},
+        )
+
+    payload = {'key': 'language', 'value': lang}
+    await emit_ui_action('set_ui', payload, ephemeral=False)
+    await emit_ui_action('refresh_store', {'stores': ['app_settings']}, ephemeral=False)
     return ToolOutcome.success(
         f'Changed interface language to {lang}.',
-        undo=notice,
-        notices=[notice],
-        ui_action={'action': 'set_ui', 'key': 'language', 'value': lang, 'previous': prev},
+        ui_action={'action': 'set_ui', **payload},
     )
 
 

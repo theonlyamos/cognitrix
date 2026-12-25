@@ -174,6 +174,7 @@ describe('Home image editing transport', () => {
       stream_id: 'stream-1',
       edit_source_artifact_id: 'artifact-source',
       execution_mode: 'chat',
+      active_view: expect.objectContaining({ route: '/' }),
     }));
     const body = apiPost.mock.calls[0][1];
     expect(body).not.toBeInstanceOf(FormData);
@@ -202,6 +203,7 @@ describe('Home image editing transport', () => {
       stream_id: 'stream-1',
       session_id: 'conversation-1',
       execution_mode: 'chat',
+      active_view: expect.objectContaining({ route: '/' }),
     });
   });
 
