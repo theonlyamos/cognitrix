@@ -229,7 +229,7 @@ async def test_helpers_team_projects_and_shared_sort_by_parsed_utc_instant(tmp_p
     )
     sh_new = await _owned_session(
         'user-2', 'agent-1', chat=_chat(('Shared new', 'ok')),
-        updated_at=datetime(2026, 12, 25, 10, 0, 0, 123456),
+        updated_at=datetime(2026, 12, 25, 10, 0, 0, 123000),
     )
     await sharing.ChatShare(session_id=str(sh_old.id), owner_id='user-2', user_id='user-1', role='viewer').save()
     await sharing.ChatShare(session_id=str(sh_new.id), owner_id='user-2', user_id='user-1', role='viewer').save()
@@ -237,7 +237,7 @@ async def test_helpers_team_projects_and_shared_sort_by_parsed_utc_instant(tmp_p
     monkeypatch.setattr(sharing_routes, '_agent_view', lambda aid: _async_val({'id': aid, 'name': 'Helper'}))
     shared = await sharing_routes.shared_with_me(_ctx('user-1'))
     assert [c['id'] for c in shared] == [str(sh_new.id), str(sh_old.id)]
-    assert shared[0]['updated_at'] == '2026-12-25T10:00:00.123456Z'
+    assert shared[0]['updated_at'] == '2026-12-25T10:00:00.123000Z'
     assert shared[1]['updated_at'] == '2026-12-25T09:00:00.000000Z'
 
 
@@ -510,6 +510,17 @@ async def test_imported_chat_preserves_historical_updated_at(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+async def _set_raw_session_updated_at(session_id: str, value: datetime | None) -> None:
+    """Update ``sessions.updated_at`` directly across SQLite, PostgreSQL, MySQL, and MongoDB."""
+    from cognitrix.sessions.base import Session
+
+    db = Session._db()
+    where = Session.normalise({'id': session_id}, 'params')
+    data = {'updated_at': None} if value is None else Session._prepare_data({'updated_at': value})
+    matched = await db.update_one(Session.table_name(), where, data)
+    assert matched == 1
+
+
 async def test_metadata_only_save_with_null_updated_at_preserves_chat_index_and_reconcile_advances(tmp_path):
     from odbms import DBMS
 
@@ -530,7 +541,7 @@ async def test_metadata_only_save_with_null_updated_at_preserves_chat_index_and_
     )
     sid = str(session.id)
     db = DBMS.Database
-    await db.update_one('sessions', {'id': sid}, {'updated_at': None})
+    await _set_raw_session_updated_at(sid, None)
     await db.update_one('chat_indexes', {'session_id': sid}, {'changed': '2026-12-21T08:00:00.000000Z'})
 
     # Metadata-only save (bump_updated_at=False) on a NULL updated_at row must
@@ -556,21 +567,19 @@ async def test_metadata_only_save_with_null_updated_at_preserves_chat_index_and_
     # Strict vs monotonic preservation:
     # - Metadata-only update_one keeps existing ChatIndex.changed even if DB updated_at is newer.
     # - reconcile_chats advances monotonically when incoming > row.changed, and never regresses.
-    await db.update_one('sessions', {'id': sid}, {'updated_at': '2026-12-24T12:00:00'})
+    await _set_raw_session_updated_at(sid, datetime(2026, 12, 24, 12, 0, 0))
     await Session.update_one({'id': sid}, {'title': 'Still Metadata'})
     assert (await ChatIndex.find_one({'session_id': sid})).changed == '2026-12-21T08:30:00.000000Z'
 
     await reconcile_chats('user-1', [sid])
     assert (await ChatIndex.find_one({'session_id': sid})).changed == '2026-12-24T12:00:00.000000Z'
 
-    await db.update_one('sessions', {'id': sid}, {'updated_at': '2026-12-20T00:00:00'})
+    await _set_raw_session_updated_at(sid, datetime(2026, 12, 20, 0, 0, 0))
     await reconcile_chats('user-1', [sid])
     assert (await ChatIndex.find_one({'session_id': sid})).changed == '2026-12-24T12:00:00.000000Z'
 
 
 async def test_team_chats_and_shared_with_me_fallback_when_updated_at_is_null(tmp_path, monkeypatch):
-    from odbms import DBMS
-
     from cognitrix.api.routes import chat_sharing as sharing_routes
     from cognitrix.api.routes import team_chat as team_routes
     from cognitrix.sessions import sharing
@@ -579,7 +588,6 @@ async def test_team_chats_and_shared_with_me_fallback_when_updated_at_is_null(tm
 
     await _initialize_routes_db(tmp_path)
     await sharing.ChatShare.create_table_async()
-    db = DBMS.Database
 
     # Team chats: NULL updated_at falls back to last message timestamp -> created_at -> datetime.
     t_msg = Session(
@@ -600,8 +608,8 @@ async def test_team_chats_and_shared_with_me_fallback_when_updated_at_is_null(tm
         updated_at=datetime(2026, 12, 24, 15, 0, 0),
     )
     await t_explicit.save()
-    await db.update_one('sessions', {'id': str(t_msg.id)}, {'updated_at': None})
-    await db.update_one('sessions', {'id': str(t_created.id)}, {'updated_at': None})
+    await _set_raw_session_updated_at(str(t_msg.id), None)
+    await _set_raw_session_updated_at(str(t_created.id), None)
 
     monkeypatch.setattr(
         Team, 'get',
@@ -634,8 +642,8 @@ async def test_team_chats_and_shared_with_me_fallback_when_updated_at_is_null(tm
         chat=_chat(('Shared newest', 'ok')),
         updated_at=datetime(2026, 12, 24, 10, 0, 0),
     )
-    await db.update_one('sessions', {'id': str(sh_msg.id)}, {'updated_at': None})
-    await db.update_one('sessions', {'id': str(sh_created.id)}, {'updated_at': None})
+    await _set_raw_session_updated_at(str(sh_msg.id), None)
+    await _set_raw_session_updated_at(str(sh_created.id), None)
     for s in (sh_msg, sh_created, sh_explicit):
         await sharing.ChatShare(session_id=str(s.id), owner_id='user-2', user_id='user-1', role='viewer').save()
 
@@ -685,8 +693,6 @@ async def test_sessions_by_agent_team_and_all_sessions_sort_newest_first(tmp_pat
 
 
 async def test_rows_for_backfills_unhydrated_null_updated_at_from_session_messages(tmp_path):
-    from odbms import DBMS
-
     from cognitrix.sessions import index as chat_index
     from cognitrix.sessions.index import ChatIndex
 
@@ -703,8 +709,7 @@ async def test_rows_for_backfills_unhydrated_null_updated_at_from_session_messag
         datetime='Sun Dec 20 2026 08:00:00',
     )
     sid = str(s.id)
-    db = DBMS.Database
-    await db.update_one('sessions', {'id': sid}, {'updated_at': None})
+    await _set_raw_session_updated_at(sid, None)
     await ChatIndex.delete_many({'session_id': sid})
 
     rows = await chat_index.rows_for('user-1', [sid])

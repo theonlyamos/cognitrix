@@ -321,7 +321,7 @@ export function ProjectBreadcrumb({
           siblingChats.map((c) => {
             const selected = c.id === activeChatId;
             const busy = !!c.running || !!runningIds?.has(c.id);
-            const waiting = !busy && (!!c.waiting || !!waitingIds?.has(c.id));
+            const waiting = !!c.waiting || !!waitingIds?.has(c.id);
             const who = agentName(c);
             const device = chatDevice(c);
             const offServer = device && device.kind !== 'server';
@@ -366,15 +366,15 @@ export function ProjectBreadcrumb({
                     <span aria-hidden="true">{deviceCode || deviceName}</span>
                   </span>
                 )}
-                {busy ? (
-                  <span className="inline-flex h-[18px] flex-none items-center gap-0.5 rounded-full border border-accent-ink/35 bg-accent/20 px-1.5 font-mono text-[9.5px] font-bold text-accent-ink">
-                    <span aria-hidden="true">●</span>
-                    <span>{tr('ui.sidebarChats.runBadge')}</span>
-                  </span>
-                ) : waiting ? (
+                {waiting ? (
                   <span className="inline-flex h-[18px] flex-none items-center gap-0.5 rounded-full border border-warn-ink/35 bg-warn/20 px-1.5 font-mono text-[9.5px] font-bold text-warn-ink">
                     <span aria-hidden="true">▲</span>
                     <span>{tr('ui.sidebarChats.waitBadge')}</span>
+                  </span>
+                ) : busy ? (
+                  <span className="inline-flex h-[18px] flex-none items-center gap-0.5 rounded-full border border-accent-ink/35 bg-accent/20 px-1.5 font-mono text-[9.5px] font-bold text-accent-ink">
+                    <span aria-hidden="true">●</span>
+                    <span>{tr('ui.sidebarChats.runBadge')}</span>
                   </span>
                 ) : shortTime ? (
                   <span className="flex-none font-mono text-[10px] text-fg-dim">{shortTime}</span>

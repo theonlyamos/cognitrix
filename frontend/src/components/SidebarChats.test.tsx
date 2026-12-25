@@ -786,5 +786,64 @@ describe('SidebarChats', () => {
       );
       expect(screen.getByText('Dual-rail build')).toBeInTheDocument();
     });
+
+    it('prioritizes the Wait badge over Run when a running chat awaits approval/input, while keeping mutations disabled', async () => {
+      const user = userEvent.setup();
+      setChatNav({ activeChatId: null, runningIds: ['c-wait-run'] });
+      lists.extraChats = [
+        {
+          id: 'c-wait-run',
+          title: 'Awaiting approval thread',
+          kind: 'agent',
+          agent_id: 'agent-1',
+          team_id: null,
+          running: true,
+          waiting: true,
+          updated_at: '2026-11-04T11:30:00Z',
+        },
+      ];
+      renderList();
+
+      expect(screen.getByTestId('waiting-c-wait-run')).toHaveTextContent('Wait');
+      expect(screen.queryByTestId('running-c-wait-run')).not.toBeInTheDocument();
+
+      // Mutations remain disabled while the run is still active.
+      await user.click(screen.getByRole('button', { name: 'More actions for Awaiting approval thread' }));
+      const menu = screen.getByRole('menu', { name: 'More actions for Awaiting approval thread' });
+      expect(within(menu).getByRole('menuitem', { name: 'Rename' })).toBeDisabled();
+      expect(within(menu).getByRole('menuitem', { name: 'Delete' })).toBeDisabled();
+    });
+
+    it('refreshes chronological Today/Yesterday sections across midnight even with no snoozed threads', () => {
+      vi.useFakeTimers();
+      try {
+        const beforeMidnight = new Date(2026, 10, 4, 23, 59, 0);
+        vi.setSystemTime(beforeMidnight);
+        lists.extraChats = [
+          {
+            id: 'c-midnight',
+            title: 'Late evening thread',
+            kind: 'agent',
+            agent_id: 'agent-1',
+            team_id: null,
+            updated_at: new Date(2026, 10, 4, 20, 0, 0).toISOString(),
+          },
+        ];
+
+        renderList();
+        const todayHeader = screen.getByText('Today').closest('div') as HTMLElement;
+        expect(todayHeader.nextElementSibling).toHaveTextContent('Late evening thread');
+
+        act(() => {
+          vi.advanceTimersByTime(65_000);
+        });
+
+        const yesterdayHeader = screen.getByText('Yesterday').closest('div') as HTMLElement;
+        expect(yesterdayHeader.nextElementSibling).toHaveTextContent('Late evening thread');
+        expect(screen.queryByText('Today')).not.toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });

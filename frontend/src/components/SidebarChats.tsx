@@ -391,11 +391,13 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
   useEffect(() => { void checkVersion(); }, [checkVersion]);
   usePolling(checkVersion, VERSION_POLL_MS, true);
 
-  // Automatically resurface snoozed threads when their wake-up time passes.
-  const nextWakeMs = useMemo(() => nextSnoozeWakeMs(chats, nowMs), [chats, nowMs]);
+  // Refresh the clock across calendar-day boundaries (and when returning to a
+  // backgrounded tab) so Today / Yesterday / Earlier sections stay accurate
+  // even when no threads are snoozed.
   useEffect(() => {
-    if (nextWakeMs === null) return;
-    const delay = Math.min(Math.max(100, nextWakeMs - Date.now() + 50), 2_147_483_647);
+    const now = new Date(nowMs);
+    const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
+    const delay = Math.min(Math.max(100, nextMidnight - Date.now() + 50), 2_147_483_647);
     const timer = window.setTimeout(() => setNowMs(Date.now()), delay);
     const onVisible = () => { if (!document.hidden) setNowMs(Date.now()); };
     document.addEventListener('visibilitychange', onVisible);
@@ -403,6 +405,15 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
       window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVisible);
     };
+  }, [nowMs]);
+
+  // Automatically resurface snoozed threads when their wake-up time passes.
+  const nextWakeMs = useMemo(() => nextSnoozeWakeMs(chats, nowMs), [chats, nowMs]);
+  useEffect(() => {
+    if (nextWakeMs === null) return;
+    const delay = Math.min(Math.max(100, nextWakeMs - Date.now() + 50), 2_147_483_647);
+    const timer = window.setTimeout(() => setNowMs(Date.now()), delay);
+    return () => window.clearTimeout(timer);
   }, [nextWakeMs]);
 
   const grouped = useMemo(() => groupChats(chats, { nowMs }), [chats, nowMs]);
@@ -682,7 +693,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
     const who = nameOf(c);
     const selected = c.id === activeChatId;
     const busy = isRunning(c);
-    const waitingChat = !busy && isWaiting(c);
+    const waitingChat = isWaiting(c);
     const unread = !busy && !waitingChat && isUnread(c);
     const snoozed = !c.archived && !c.settled && isSnoozedChat(c, nowMs);
     if (renaming?.id === c.id) {
@@ -804,7 +815,15 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
               {!compactDevice && <span aria-hidden="true">{deviceCode || deviceName}</span>}
             </span>
           )}
-          {busy ? (
+          {waitingChat ? (
+            <span
+              data-testid={`waiting-${c.id}`}
+              className="inline-flex h-[18px] flex-none items-center gap-0.5 rounded-full border border-warn-ink/35 bg-warn/20 px-1.5 font-mono text-[9.5px] font-bold text-warn-ink"
+            >
+              <span aria-hidden="true">▲</span>
+              <span>{tr('ui.sidebarChats.waitBadge')}</span>
+            </span>
+          ) : busy ? (
             <span
               aria-label={tr('ui.sidebarChats.working')}
               title={tr('ui.sidebarChats.working_3b4d')}
@@ -813,14 +832,6 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
             >
               <span aria-hidden="true">●</span>
               <span>{tr('ui.sidebarChats.runBadge')}</span>
-            </span>
-          ) : waitingChat ? (
-            <span
-              data-testid={`waiting-${c.id}`}
-              className="inline-flex h-[18px] flex-none items-center gap-0.5 rounded-full border border-warn-ink/35 bg-warn/20 px-1.5 font-mono text-[9.5px] font-bold text-warn-ink"
-            >
-              <span aria-hidden="true">▲</span>
-              <span>{tr('ui.sidebarChats.waitBadge')}</span>
             </span>
           ) : shortTime ? (
             <span className="flex-none font-mono text-[10px] text-fg-dim">{shortTime}</span>

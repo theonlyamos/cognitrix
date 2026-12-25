@@ -339,4 +339,29 @@ describe('ProjectBreadcrumb', () => {
     expect(tabs[0]).toHaveAttribute('aria-selected', 'true');
     expect(tabs[0]).toHaveFocus();
   });
+
+  it('prioritizes the Wait badge over Run when a sibling chat is both running and awaiting input', async () => {
+    const user = userEvent.setup();
+    render(
+      <ProjectBreadcrumb
+        project={PROJECTS[0]}
+        projects={PROJECTS}
+        chats={CHATS}
+        activeChatId="c-active"
+        chatTitle="Mermaid diagram rendering"
+        runningIds={new Set(['c-newer', 'c-wait'])}
+        waitingIds={new Set(['c-newer', 'c-wait'])}
+        agentName={() => 'Engineer'}
+        onSelectChat={vi.fn()}
+        onNewInProject={vi.fn()}
+        onOpenOverview={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByTestId('project-breadcrumb-trigger'));
+    const panel = within(screen.getByTestId('project-breadcrumb-popover')).getByRole('tabpanel', { name: 'Cognitrix' });
+    const row = within(panel).getByRole('button', { name: /Sidebar & project chat layout/ });
+    expect(row).toHaveTextContent('Wait');
+    expect(row).not.toHaveTextContent('Run');
+  });
 });

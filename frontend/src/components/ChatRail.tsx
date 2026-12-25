@@ -339,10 +339,10 @@ export function ChatRail({
                   onClick={() => { close(); onOpenChat(chat.id); }}
                   className={cn('flex min-h-10 w-full items-center gap-2 border-b border-line px-3 py-2 text-left text-[12.5px] hover:bg-panel-2', chat.selected && 'bg-panel-2')}
                 >
-                  <span aria-hidden className={cn('h-1.5 w-1.5 flex-none rounded-full', chat.running ? 'animate-pulse bg-accent' : chat.waiting ? 'bg-warn' : 'bg-transparent')} />
+                  <span aria-hidden className={cn('h-1.5 w-1.5 flex-none rounded-full', chat.waiting ? 'bg-warn' : chat.running ? 'animate-pulse bg-accent' : 'bg-transparent')} />
                   <span className={cn('min-w-0 flex-1 truncate', chat.selected && 'font-medium')}>{chat.title}</span>
-                  <span className={cn('flex-none font-mono text-[10px]', chat.running ? 'text-accent-ink' : chat.waiting ? 'text-warn-ink' : 'text-fg-dim')}>
-                    {chat.running ? tr('ui.chatRail.working') : chat.when}
+                  <span className={cn('flex-none font-mono text-[10px]', chat.waiting ? 'text-warn-ink' : chat.running ? 'text-accent-ink' : 'text-fg-dim')}>
+                    {chat.waiting ? tr('ui.sidebarChats.waitBadge') : chat.running ? tr('ui.chatRail.working') : chat.when}
                   </span>
                 </button>
               </li>

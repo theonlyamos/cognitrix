@@ -151,4 +151,28 @@ describe('ChatRail', () => {
     fireEvent.blur(projectBtn);
     expect(screen.queryByTestId('rail-floating-tip')).not.toBeInTheDocument();
   });
+
+  it('prioritizes waiting status over running status in the flyout when a run is awaiting user input', async () => {
+    const user = userEvent.setup();
+    setup({
+      groups: [
+        {
+          key: 'agent:a1',
+          kind: 'agent',
+          id: 'a1',
+          name: 'Assistant',
+          chats: [
+            { id: 'c-both', title: 'Approval while running', when: '1m', running: true, waiting: true },
+            { id: 'c-run', title: 'Regular running', when: '1m', running: true },
+          ],
+        },
+      ],
+      pinned: [],
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Assistant, 2 chats' }));
+    const flyout = screen.getByRole('dialog', { name: 'Assistant chats' });
+    expect(within(flyout).getByRole('button', { name: /Approval while running/ })).toHaveTextContent('Wait');
+    expect(within(flyout).getByRole('button', { name: /Regular running/ })).toHaveTextContent('working');
+  });
 });
