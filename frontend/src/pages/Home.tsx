@@ -135,7 +135,7 @@ import { ThreadDoneBanner, ThreadDoneButton, ThreadDoneHint } from '@/components
 import { canMarkDone } from '@/lib/threadDone';
 import { CHILL_PATH, isModeSwitchKey, setShellMode, setUiMode, useShellMode } from '@/lib/uiMode';
 import { useOptionalStage } from '@/context/StageContext';
-import { normalizeStageTarget, type StageKind, type StageTarget } from '@/lib/stage';
+import { normalizeStageTarget, stageTargetKey, type StageKind, type StageTarget } from '@/lib/stage';
 import { TOGGLE_LIVE_VOICE_EVENT } from '@/components/AmbientRail';
 import { indexChangedFiles, matchChangedFile } from '@/lib/changedFileMatch';
 
@@ -490,6 +490,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const stageActive = shellMode === 'stage' && !popout && !chill && stage !== null;
   const stageOpenStage = stage?.openStage ?? null;
   const stageCloseStage = stage?.closeStage ?? null;
+  const stageCloseTab = stage?.closeTab ?? null;
   const stageToggleStage = stage?.toggleStage ?? null;
   const stageRegisterChatSlots = stage?.registerChatSlots ?? null;
   const hasStageContext = stage !== null;
@@ -2357,11 +2358,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       }
       if (payload.key === 'sidebarOpen') {
         const nextOpen = Boolean(payload.value);
-        if (stageActive && stageOpenStage && stageCloseStage) {
+        if (stageActive && stageOpenStage && stageCloseTab) {
           if (nextOpen) {
             stageOpenStage({ kind: 'files', mode: 'inspector' }, { source: 'assistant' });
           } else {
-            stageCloseStage({ kind: 'files' });
+            stageCloseTab(stageTargetKey({ kind: 'files', mode: 'inspector' }));
           }
           return;
         }
@@ -3950,14 +3951,14 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           variant="panel"
           initialThread={target.threadId ?? null}
           onClose={() => stageCloseStage?.()}
-          onGone={() => stageCloseStage?.()}
+          onGone={() => stageCloseTab?.(stageTargetKey(target))}
         />
       ),
       renderAppView: (target) => (
         <AppViewPanel
           viewId={target.id}
           onClose={() => stageCloseStage?.()}
-          onGone={() => stageCloseStage?.()}
+          onGone={() => stageCloseTab?.(stageTargetKey(target))}
           onSendMessage={(text) => { void stageSlotsRef.current.send(text); }}
         />
       ),
@@ -4070,6 +4071,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     stageRegisterChatSlots,
     stageOpenStage,
     stageCloseStage,
+    stageCloseTab,
     activeSessionId,
     agentId,
     agentsSlotKey,
@@ -5408,7 +5410,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                 type="button"
                 onClick={() => {
                   if (stageActive) {
-                    if (inspectorOpen) stage.closeStage({ kind: 'files' });
+                    if (inspectorOpen) stage.closeTab(stageTargetKey({ kind: 'files', mode: 'inspector' }));
                     else stage.openStage({ kind: 'files', mode: 'inspector' }, { source: 'user' });
                     return;
                   }
