@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import unicodedata
 from contextvars import ContextVar
 from typing import Any
 
@@ -34,7 +35,6 @@ MAX_TITLE_CHARS = 80
 _ROUTE_RE = re.compile(r'^/[A-Za-z0-9/_-]{0,159}$')
 _ID_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,64}$')
 _CONTROL_CHARS_RE = re.compile(r'[\x00-\x1f\x7f]+')
-_BODY_CONTROL_RE = re.compile(r'[\x00-\x09\x0b-\x1f\x7f]+')
 
 STAGE_KINDS: frozenset[str] = frozenset({
     'artifact',
@@ -293,14 +293,14 @@ def sanitize_active_view(raw: Any) -> dict[str, Any] | None:
             return None
         try:
             raw = json.loads(raw)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             return None
     if not isinstance(raw, dict):
         return None
 
     try:
         serialized = json.dumps(raw, ensure_ascii=False, separators=(',', ':'))
-    except (TypeError, ValueError, OverflowError):
+    except (TypeError, ValueError, OverflowError, RecursionError):
         return None
     if len(serialized.encode('utf-8')) > MAX_ACTIVE_VIEW_BYTES:
         return None
@@ -371,15 +371,51 @@ def sanitize_active_view(raw: Any) -> dict[str, Any] | None:
 
 
 def sanitize_inline_text(text: Any, *, max_len: int = MAX_TITLE_CHARS) -> str:
-    """Strip control characters and angle brackets from a DB-resolved display title."""
+    """Strip Unicode Cc/Cf controls, U+2028/U+2029, and angle brackets from inline text."""
     if not isinstance(text, str):
         return ''
-    cleaned = _CONTROL_CHARS_RE.sub(' ', text)
-    cleaned = cleaned.replace('<', '').replace('>', '')
-    cleaned = ' '.join(cleaned.split()).strip()
+    out: list[str] = []
+    for ch in text:
+        if ch in ('<', '>'):
+            continue
+        if ch in ('\u2028', '\u2029'):
+            out.append(' ')
+            continue
+        cat = unicodedata.category(ch)
+        if cat == 'Cc':
+            out.append(' ')
+        elif cat == 'Cf':
+            continue
+        else:
+            out.append(ch)
+    cleaned = ' '.join(''.join(out).split()).strip()
     if len(cleaned) > max_len:
         cleaned = cleaned[:max_len].rstrip()
     return cleaned
+
+
+def sanitize_block_body(text: Any) -> str:
+    """Strip angle brackets, Unicode Cc/Cf controls (preserving '\\n'), and U+2028/U+2029."""
+    if not isinstance(text, str):
+        return ''
+    out: list[str] = []
+    for ch in text:
+        if ch == '\n':
+            out.append('\n')
+            continue
+        if ch in ('<', '>'):
+            continue
+        if ch in ('\u2028', '\u2029'):
+            out.append(' ')
+            continue
+        cat = unicodedata.category(ch)
+        if cat == 'Cc':
+            out.append(' ')
+        elif cat == 'Cf':
+            continue
+        else:
+            out.append(ch)
+    return ''.join(out).strip()
 
 
 async def resolve_owned_title(
@@ -534,7 +570,7 @@ def format_active_view_block(
     max_body = MAX_ACTIVE_VIEW_BLOCK_CHARS - len(prefix) - len(suffix)
 
     raw_body = '\n'.join(lines)
-    safe_body = _BODY_CONTROL_RE.sub(' ', raw_body).replace('<', '').replace('>', '').strip()
+    safe_body = sanitize_block_body(raw_body)
     if len(safe_body) > max_body:
         safe_body = safe_body[:max_body].rstrip()
 

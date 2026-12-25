@@ -330,6 +330,7 @@ class ChatRun:
         """
         index = 0
         sent = 0  # characters of events[index] already yielded (text events)
+        replay_cutoff = len(self.events)
         while True:
             progressed = False
             while index < len(self.events):
@@ -351,7 +352,13 @@ class ChatRun:
                 sent = 0
                 progressed = True
                 rec_at = self._event_recorded_at[ev_idx] if ev_idx < len(self._event_recorded_at) else None
-                if not _still_relevant(event, self.user_key, running=self.running, recorded_at=rec_at):
+                if not _still_relevant(
+                    event,
+                    self.user_key,
+                    running=self.running,
+                    recorded_at=rec_at,
+                    is_replay=(ev_idx < replay_cutoff),
+                ):
                     continue
                 yield event
             if not self.running and index >= len(self.events):
@@ -390,20 +397,25 @@ def _still_relevant(
     running: bool = True,
     recorded_at: float | None = None,
     now: float | None = None,
+    is_replay: bool = True,
 ) -> bool:
     """Skip answered prompts and stale ephemeral UI actions when replaying history."""
     if event.get('type') == 'ui_action':
         if not event.get('ephemeral'):
             return True
+        if not is_replay:
+            return True
         if not running:
             return False
+        if recorded_at is not None:
+            current_mono = time.monotonic() if now is None else float(now)
+            if current_mono - recorded_at > _EPHEMERAL_REPLAY_WINDOW_S:
+                return False
+            return True
         emitted_ts = _parse_emitted_epoch(event.get('emitted_at'))
         if emitted_ts is not None:
             current_wall = time.time() if now is None else float(now)
             if current_wall - emitted_ts > _EPHEMERAL_REPLAY_WINDOW_S:
-                return False
-        elif recorded_at is not None:
-            if time.monotonic() - recorded_at > _EPHEMERAL_REPLAY_WINDOW_S:
                 return False
         return True
 

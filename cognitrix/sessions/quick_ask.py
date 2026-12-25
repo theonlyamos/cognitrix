@@ -2016,6 +2016,7 @@ async def run_quick_ask_turn(
 ) -> QuickAskOutcome:
     """Execute one Quick Ask request across 0-hop, fast triage, upgrade, or handoff."""
     from cognitrix import usage
+    from cognitrix.agents import right_now
     from cognitrix.agents.base import _coords_normalized_for
     from cognitrix.api.routes.agents import _extract_service_tier, _turn_speed_context
     from cognitrix.app_control.active_view import sanitize_active_view, turn_active_view
@@ -2324,6 +2325,14 @@ async def run_quick_ask_turn(
             *past_messages,
             {'role': 'User', 'type': 'text', 'content': clean_message},
         ]
+        if not is_api_key:
+            view_note = await right_now.active_view_note(
+                user_key,
+                tool_context=tool_context,
+                session=session,
+            )
+            if view_note:
+                prompt_messages = right_now.with_user_note(prompt_messages, view_note)
 
         await emit('meta', {
             'session_id': sid,

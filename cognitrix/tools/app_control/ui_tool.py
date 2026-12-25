@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from typing import Any
 
 from cognitrix import themes
@@ -30,7 +29,11 @@ from cognitrix.app_control.active_view import (
     sanitize_inline_text,
     turn_active_view,
 )
-from cognitrix.app_control.bus import emit_ui_action
+from cognitrix.app_control.bus import (
+    ALLOWED_INTERNAL_ROUTE_ROOTS,
+    emit_ui_action,
+    is_allowed_internal_route,
+)
 from cognitrix.app_control.guard import (
     APP_CONTROL_RISK_CATEGORY,
     check_no_secrets,
@@ -44,32 +47,6 @@ from cognitrix.tools.tool import tool
 from cognitrix.tools.utils import ToolOutcome, current_execution_context
 
 logger = logging.getLogger('cognitrix.log')
-
-_SAFE_NAVIGATE_RE = re.compile(r'^/(?!/)[A-Za-z0-9/_?=&.%+-]{0,512}$')
-
-ALLOWED_INTERNAL_ROUTE_ROOTS: frozenset[str] = frozenset({
-    'home',
-    'dashboard',
-    'chill',
-    'chat',
-    'agents',
-    'tasks',
-    'teams',
-    'api-keys',
-    'inbox',
-    'automations',
-    'apps',
-    'artifacts',
-    'knowledge',
-    'projects',
-    'meetings',
-    'swarms',
-    'board',
-    'payments',
-    'arena',
-    'notifications',
-    'settings',
-})
 
 _STAGE_ID_OWNED_KINDS: frozenset[str] = frozenset({
     'artifact',
@@ -115,28 +92,6 @@ _STAGE_SUBTABS: frozenset[str] = frozenset({'apps', 'mcp', 'channels', 'signins'
 _STAGE_MODES: frozenset[str] = frozenset({'file', 'changes', 'inspector'})
 _STAGE_FOCUSES: frozenset[str] = frozenset({'spend', 'limits', 'helpers'})
 _STAGE_FILTERS: frozenset[str] = frozenset({'all', 'scheduled', 'running'})
-
-
-def is_allowed_internal_route(path: Any) -> bool:
-    """True only for safe, allowlisted internal Cognitrix app routes."""
-    if not isinstance(path, str):
-        return False
-    raw = path.strip()
-    if not raw or not raw.startswith('/') or raw.startswith('//'):
-        return False
-    if '\\' in raw or any(ord(c) < 32 or ord(c) == 127 for c in raw):
-        return False
-    if not _SAFE_NAVIGATE_RE.match(raw):
-        return False
-    path_only = raw.split('?', 1)[0]
-    if '//' in path_only:
-        return False
-    segments = [seg for seg in path_only.split('/') if seg]
-    if any(seg == '..' for seg in segments):
-        return False
-    if not segments:
-        return False
-    return segments[0].lower() in ALLOWED_INTERNAL_ROUTE_ROOTS
 
 
 def _parse_bool(value: Any) -> bool | None:
@@ -316,6 +271,13 @@ async def _restore_ui_navigate(record: AppControlUndo) -> dict[str, Any]:
     return {'refresh_stores': [], 'ui_actions': []}
 
 
+def _active_theme_value(theme_state: dict[str, Any]) -> str | None:
+    """Derive the active theme id consistently for light-only, dark-only, and dual themes."""
+    if theme_state.get('mode') == 'light':
+        return theme_state.get('light') or theme_state.get('dark')
+    return theme_state.get('dark') or theme_state.get('light')
+
+
 async def _read_ui_pref(record: AppControlUndo) -> Any:
     after = record.after_data() if isinstance(record.after_data(), dict) else {}
     if isinstance(after.get('theme_state'), dict):
@@ -327,7 +289,7 @@ async def _read_ui_pref(record: AppControlUndo) -> Any:
         if key == 'themeMode':
             live_val: Any = live.get('mode') or 'system'
         elif key == 'theme':
-            live_val = live.get('dark') or live.get('light')
+            live_val = _active_theme_value(live)
         else:
             live_val = after.get('value')
         return VersionedState(
@@ -917,7 +879,7 @@ async def _handle_set_ui(
             label=f'Theme: {theme_label}',
             before={
                 'key': 'theme',
-                'value': before_theme.get('dark') or before_theme.get('light'),
+                'value': _active_theme_value(before_theme),
                 'theme_state': {
                     'mode': before_theme['mode'],
                     'light': before_theme['light'],
@@ -926,7 +888,7 @@ async def _handle_set_ui(
             },
             after={
                 'key': 'theme',
-                'value': theme_id,
+                'value': _active_theme_value(after_theme) or theme_id,
                 'theme_state': {
                     'mode': after_theme['mode'],
                     'light': after_theme['light'],

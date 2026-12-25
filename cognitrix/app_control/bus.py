@@ -14,6 +14,7 @@ import re
 import uuid
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import unquote
 
 logger = logging.getLogger('cognitrix.log')
 
@@ -35,6 +36,69 @@ HIJACK_SENSITIVE_ACTIONS = frozenset({
 
 _ALLOWED_ORIGINS = frozenset({'web', 'desktop', 'quick_ask'})
 _SAFE_NAVIGATE_PATH = re.compile(r'^/(?!/)[A-Za-z0-9/_?=&.%+-]{0,512}$')
+
+ALLOWED_INTERNAL_ROUTE_ROOTS: frozenset[str] = frozenset({
+    'home',
+    'dashboard',
+    'chill',
+    'chat',
+    'agents',
+    'tasks',
+    'teams',
+    'api-keys',
+    'inbox',
+    'automations',
+    'apps',
+    'artifacts',
+    'knowledge',
+    'projects',
+    'meetings',
+    'swarms',
+    'board',
+    'payments',
+    'arena',
+    'notifications',
+    'settings',
+})
+
+
+def _fully_unquote(segment: str, *, max_rounds: int = 5) -> str | None:
+    """Percent-decode a route segment until stable; returns None if still changing after max_rounds."""
+    cur = segment
+    for _ in range(max_rounds):
+        nxt = unquote(cur)
+        if nxt == cur:
+            return cur
+        cur = nxt
+    return None if unquote(cur) != cur else cur
+
+
+def is_allowed_internal_route(path: Any) -> bool:
+    """True only for safe, allowlisted internal Cognitrix app routes."""
+    if not isinstance(path, str):
+        return False
+    raw = path.strip()
+    if not raw or not raw.startswith('/') or raw.startswith('//'):
+        return False
+    if '\\' in raw or any(ord(c) < 32 or ord(c) == 127 for c in raw):
+        return False
+    if not _SAFE_NAVIGATE_PATH.match(raw):
+        return False
+    path_only = raw.split('?', 1)[0]
+    if '//' in path_only:
+        return False
+    segments = [seg for seg in path_only.split('/') if seg]
+    if not segments:
+        return False
+    for seg in segments:
+        decoded = _fully_unquote(seg)
+        if decoded is None:
+            return False
+        if decoded in ('.', '..') or '/' in decoded or '\\' in decoded:
+            return False
+        if any(ord(c) < 32 or ord(c) == 127 for c in decoded):
+            return False
+    return segments[0].lower() in ALLOWED_INTERNAL_ROUTE_ROOTS
 
 
 def _active_session_id(explicit: str | None) -> str:
@@ -130,9 +194,10 @@ async def emit_ui_action(
 
         clean_payload = dict(payload) if isinstance(payload, dict) else {}
         if action_name == 'navigate':
-            path = str(clean_payload.get('path') or '')
-            if not _SAFE_NAVIGATE_PATH.match(path) or '..' in path.split('?', 1)[0].split('/'):
+            raw_path = clean_payload.get('path')
+            if not is_allowed_internal_route(raw_path):
                 return None
+            clean_payload['path'] = raw_path.strip()
 
         is_ephemeral = (action_name in EPHEMERAL_ACTIONS) if ephemeral is None else bool(ephemeral)
         event: dict[str, Any] = {

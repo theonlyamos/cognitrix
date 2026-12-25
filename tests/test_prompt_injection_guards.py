@@ -319,6 +319,7 @@ async def test_runs_suppresses_ephemeral_ui_action_after_finish_and_after_window
             'ephemeral': True,
             'emitted_at': old_iso,
         })
+        run._event_recorded_at[0] -= 25.0
         run.record({
             'type': 'ui_action',
             'action_id': 'uia_fresh_eph',
@@ -427,6 +428,7 @@ async def test_quick_ask_forwards_ui_action_while_attached_and_sets_unattended_o
 
     ui_events = [p for name, p in emitted if name == 'ui_action']
     assert len(ui_events) == 1
+    assert ui_events[0]['type'] == 'ui_action'
     assert ui_events[0]['action'] == 'open_stage'
     assert ui_events[0]['session_id'] == 'qa-sess-1'
 
