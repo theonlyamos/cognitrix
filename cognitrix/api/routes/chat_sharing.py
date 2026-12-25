@@ -198,6 +198,8 @@ async def set_people(session_id: str, body: SharingUpdate, ctx: AuthContext = De
 @chat_sharing_api.get('')
 async def shared_with_me(ctx: AuthContext = Depends(get_auth_context)):
     """Chats other people shared with me, newest first."""
+    from cognitrix.sessions.groups import format_utc_iso, timestamp_sort_key
+
     me = principal_key(ctx.user)
     people = await _people()
     out = []
@@ -213,10 +215,10 @@ async def shared_with_me(ctx: AuthContext = Depends(get_auth_context)):
             'owner': people.get(str(binding.user_id), {}).get('name') or 'Someone',
             'agent': await _agent_view(binding.agent_id),
             'role': role,
-            'updated_at': updated.isoformat() if hasattr(updated, 'isoformat') else str(updated or ''),
+            'updated_at': format_utc_iso(updated),
             'running': _running(str(binding.user_id), str(session.id)) is not None,
         })
-    out.sort(key=lambda c: c['updated_at'], reverse=True)
+    out.sort(key=lambda c: timestamp_sort_key(c.get('updated_at')), reverse=True)
     return out
 
 

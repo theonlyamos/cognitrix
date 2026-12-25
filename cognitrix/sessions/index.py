@@ -16,6 +16,7 @@ from typing import Any
 from pydantic import field_validator
 
 from cognitrix.db import Model
+from cognitrix.sessions.groups import format_utc_iso, timestamp_sort_key
 
 logger = logging.getLogger('cognitrix.log')
 
@@ -55,11 +56,21 @@ class ChatIndex(Model):
 
     @field_validator(
         'user_id', 'agent_id', 'team_id', 'project_id', 'title', 'custom_title',
-        'snoozed_until', 'settled_at', 'started', 'changed', mode='before',
+        'snoozed_until', 'settled_at', 'started', mode='before',
     )
     @classmethod
     def _text(cls, value):
         return '' if value is None else str(value)
+
+    @field_validator('changed', mode='before')
+    @classmethod
+    def _changed_utc(cls, value):
+        if value is None:
+            return ''
+        formatted = format_utc_iso(value)
+        if formatted:
+            return formatted
+        return str(value).strip()
 
     @field_validator('pinned', 'archived', 'settled', 'incognito', 'record', mode='before')
     @classmethod
@@ -118,19 +129,52 @@ async def _owner_of(session) -> str:
     return str(getattr(binding, 'user_id', '') or '') if binding is not None else ''
 
 
+def _session_changed(
+    session,
+    *,
+    raw_updated_at: Any = None,
+    raw_created_at: Any = None,
+    has_raw: bool = False,
+) -> str:
+    """Resolve a session's canonical UTC ISO-8601 activity timestamp.
+
+    When ``has_raw`` is True, ``raw_updated_at`` and ``raw_created_at`` are the
+    stored DB column values before Pydantic's ``default_factory`` runs, so a
+    row with ``sessions.updated_at = NULL`` (e.g. synced from an older peer)
+    never gets stamped with sync-arrival ``now()``.
+    """
+    if has_raw:
+        if raw_updated_at is not None and str(raw_updated_at).strip():
+            formatted = format_utc_iso(raw_updated_at)
+            if formatted:
+                return formatted
+        for entry in reversed(getattr(session, 'chat', None) or []):
+            if isinstance(entry, dict) and entry.get('timestamp'):
+                formatted = format_utc_iso(entry.get('timestamp'))
+                if formatted:
+                    return formatted
+        if raw_created_at is not None and str(raw_created_at).strip():
+            formatted = format_utc_iso(raw_created_at)
+            if formatted:
+                return formatted
+        return format_utc_iso(getattr(session, 'datetime', None))
+    changed = getattr(session, 'updated_at', None)
+    return format_utc_iso(changed) or format_utc_iso(getattr(session, 'datetime', None))
+
+
 def _fields(
     session,
     owner: str,
     *,
     message_count: int | None = None,
     first_user_message: dict[str, Any] | None = None,
+    changed_override: str | None = None,
 ) -> dict[str, Any]:
     from cognitrix.api.routes.sessions import _session_title, _started_by
     from cognitrix.teams import group_chat
 
     chat = session.chat or []
     team = bool(getattr(session, 'group_chat', None)) and bool(session.team_id)
-    changed = getattr(session, 'updated_at', None)
     if team:
         title = group_chat.chat_title(chat)
     else:
@@ -144,6 +188,7 @@ def _fields(
         else:
             title = 'New conversation'
     count = len(chat) if chat else (message_count if message_count is not None else 0)
+    changed = changed_override if changed_override is not None else _session_changed(session)
     return {
         'session_id': str(session.id),
         'user_id': owner,
@@ -162,7 +207,7 @@ def _fields(
         'record': bool(getattr(session, 'record', False)),
         'message_count': count,
         'started': str(session.datetime or ''),
-        'changed': changed.isoformat() if hasattr(changed, 'isoformat') else str(changed or ''),
+        'changed': changed,
         'started_by': _started_by(session),
         'ran_on': ran_on(session),
     }
@@ -238,18 +283,65 @@ async def set_ran_on(session_id: str, place: dict[str, Any] | None) -> None:
         logger.debug('Could not index where chat %s ran', session_id, exc_info=True)
 
 
-async def _upsert(fields: dict[str, Any]) -> None:
+async def _raw_timestamps(session_id: str) -> tuple[Any, Any, bool]:
+    """Read stored (updated_at, created_at, found) directly from ``sessions``."""
+    from cognitrix.sessions.base import Session
+
+    try:
+        rows = await Session.find_columns(
+            {'id': str(session_id)},
+            columns=('updated_at', 'created_at'),
+            limit=1,
+            sort=(),
+        )
+    except Exception:
+        return None, None, False
+    if not rows:
+        return None, None, False
+    return rows[0].get('updated_at'), rows[0].get('created_at'), True
+
+
+async def _raw_timestamps_many(session_ids: list[str]) -> dict[str, tuple[Any, Any]]:
+    """Batch-read stored (updated_at, created_at) for unindexed sessions."""
+    from cognitrix.sessions.base import Session
+
+    if not session_ids:
+        return {}
+    try:
+        rows = await Session.find_columns(
+            {'id': {'$in': list(dict.fromkeys(session_ids))}},
+            columns=('updated_at', 'created_at'),
+            sort=(),
+        )
+    except Exception:
+        return {}
+    return {str(r['id']): (r.get('updated_at'), r.get('created_at')) for r in rows if r.get('id')}
+
+
+async def _upsert(fields: dict[str, Any], *, preserve_changed: bool = False) -> None:
     row = await ChatIndex.find_one({'session_id': fields['session_id']})
     if row is None:
         await ChatIndex(**fields).save()
-    else:
-        await ChatIndex.update_one({'id': row.id}, fields)
-        if row.user_id and row.user_id != fields.get('user_id'):
-            _bump(row.user_id)
+        _bump(str(fields.get('user_id') or ''))
+        return
+    if preserve_changed and row.changed:
+        incoming = fields.get('changed') or ''
+        if not incoming or timestamp_sort_key(row.changed) >= timestamp_sort_key(incoming):
+            fields = {**fields, 'changed': row.changed}
+    if all(getattr(row, key, None) == value for key, value in fields.items()):
+        return
+    await ChatIndex.update_one({'id': row.id}, fields)
+    if row.user_id and row.user_id != fields.get('user_id'):
+        _bump(row.user_id)
     _bump(str(fields.get('user_id') or ''))
 
 
-async def record(session) -> None:
+async def record(
+    session,
+    *,
+    preserve_changed: bool = False,
+    changed_override: str | None = None,
+) -> None:
     """Write or refresh the row for a saved session. Never raises."""
     if getattr(session, 'id', None):
         try:
@@ -271,18 +363,28 @@ async def record(session) -> None:
         owner = await _owner_of(session)
         if not owner:
             return
-        await _upsert(_fields(session, owner))
+        await _upsert(
+            _fields(session, owner, changed_override=changed_override),
+            preserve_changed=preserve_changed,
+        )
     except Exception:
         logger.debug('Could not index chat %s', getattr(session, 'id', None), exc_info=True)
 
 
-async def refresh(session_id: str) -> None:
+async def refresh(session_id: str, *, preserve_changed: bool = False) -> None:
     try:
         from cognitrix.sessions.base import Session
 
+        raw_updated, raw_created, has_raw = await _raw_timestamps(str(session_id))
         session = await Session.get(str(session_id))
         if session is not None:
-            await record(session)
+            changed = _session_changed(
+                session,
+                raw_updated_at=raw_updated,
+                raw_created_at=raw_created,
+                has_raw=has_raw,
+            )
+            await record(session, preserve_changed=preserve_changed, changed_override=changed)
     except Exception:
         logger.debug('Could not refresh chat index for %s', session_id, exc_info=True)
 
@@ -316,9 +418,9 @@ async def rows_for(user_id: str, owned_ids: list[str]) -> list[ChatIndex]:
     from cognitrix.sessions import messages as session_messages
 
     missing_ordinary: list[Any] = []
-    for session_id in owned_ids:
-        if session_id in known:
-            continue
+    missing_ids = [sid for sid in owned_ids if sid not in known]
+    raw_stamps = await _raw_timestamps_many(missing_ids) if missing_ids else {}
+    for session_id in missing_ids:
         session = await Session.get_metadata(session_id)
         if session is None:
             continue
@@ -327,7 +429,14 @@ async def rows_for(user_id: str, owned_ids: list[str]) -> list[ChatIndex]:
             added = True
         elif bool(getattr(session, 'group_chat', None)) and bool(session.team_id):
             await Session._hydrate(session)
-            await _upsert(_fields(session, str(user_id)))
+            raw_updated, raw_created = raw_stamps.get(session_id, (None, None))
+            changed = _session_changed(
+                session,
+                raw_updated_at=raw_updated,
+                raw_created_at=raw_created,
+                has_raw=session_id in raw_stamps,
+            )
+            await _upsert(_fields(session, str(user_id), changed_override=changed))
             added = True
         else:
             missing_ordinary.append(session)
@@ -347,12 +456,20 @@ async def rows_for(user_id: str, owned_ids: list[str]) -> list[ChatIndex]:
         )
         for session in missing_ordinary:
             sid = str(session.id)
+            raw_updated, raw_created = raw_stamps.get(sid, (None, None))
+            changed = _session_changed(
+                session,
+                raw_updated_at=raw_updated,
+                raw_created_at=raw_created,
+                has_raw=sid in raw_stamps,
+            )
             await _upsert(
                 _fields(
                     session,
                     str(user_id),
                     message_count=counts.get(sid),
                     first_user_message=first_msgs.get(sid),
+                    changed_override=changed,
                 ),
             )
         added = True
@@ -360,10 +477,23 @@ async def rows_for(user_id: str, owned_ids: list[str]) -> list[ChatIndex]:
     # Group chats have no binding; look through this person's sessions once
     # without N+1 message hydration, hydrating only unindexed group chats.
     if _marker_id(str(user_id)) not in known:
-        for session in await Session.find({'user_id': str(user_id)}, hydrate_messages=False):
-            if session.group_chat and session.team_id and str(session.id) not in known:
-                await Session._hydrate(session)
-                await _upsert(_fields(session, str(user_id)))
+        unindexed_groups = [
+            session
+            for session in await Session.find({'user_id': str(user_id)}, hydrate_messages=False)
+            if session.group_chat and session.team_id and str(session.id) not in known
+        ]
+        group_stamps = await _raw_timestamps_many([str(s.id) for s in unindexed_groups]) if unindexed_groups else {}
+        for session in unindexed_groups:
+            sid = str(session.id)
+            await Session._hydrate(session)
+            raw_updated, raw_created = group_stamps.get(sid, (None, None))
+            changed = _session_changed(
+                session,
+                raw_updated_at=raw_updated,
+                raw_created_at=raw_created,
+                has_raw=sid in group_stamps,
+            )
+            await _upsert(_fields(session, str(user_id), changed_override=changed))
         await _upsert({'session_id': _marker_id(str(user_id)), 'user_id': str(user_id), 'kind': KIND_MARKER})
         added = True
 

@@ -25,11 +25,13 @@ from cognitrix.sessions.groups import (
     MAX_SNOOZE_MINUTES,
     SnoozePreset,
     apply_thread_group_changes,
+    format_utc_iso,
     group_summary_fields,
     reopen_session,
     set_pinned,
     settle_session,
     snooze_session,
+    timestamp_sort_key,
     unsnooze_session,
 )
 from cognitrix.teams import group_chat
@@ -113,11 +115,12 @@ def _chat_summary(session: Session, run_key: str) -> dict[str, Any]:
         (e.get('timestamp') for e in reversed(session.chat or []) if e.get('timestamp')),
         None,
     )
+    updated = format_utc_iso(getattr(session, 'updated_at', None)) or format_utc_iso(last)
     return {
         'id': session.id,
         'title': (getattr(session, 'title', None) or '').strip() or group_chat.chat_title(session.chat or []),
         **group_summary_fields(session),
-        'updated_at': last,
+        'updated_at': updated or None,
         'running': bool(run and run.running),
     }
 
@@ -127,7 +130,7 @@ async def list_team_chats(team_id: str, user=Depends(get_current_user)):
     team, members = await _team_and_members(team_id, user)
     rows = await Session.find({'team_id': str(team.id), 'user_id': _owner(user)})
     chats = [_chat_summary(s, _run_key(user)) for s in rows if s.group_chat]
-    chats.sort(key=lambda c: c['updated_at'] or '', reverse=True)
+    chats.sort(key=lambda c: timestamp_sort_key(c.get('updated_at')), reverse=True)
     return {
         'team': {'id': team.id, 'name': team.name, 'leader_id': team.leader_id},
         'members': [_member_json(m, team) for m in members],
@@ -239,7 +242,7 @@ async def update_team_chat(
         apply_thread_group_changes(session, changes)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
-    await session.save()
+    await session.save(bump_updated_at=False)
     return _chat_summary(session, _run_key(user))
 
 
@@ -250,7 +253,7 @@ async def pin_team_chat(
     """Pin or unpin one of the caller's group chats."""
     session = await _load_mutable_team_chat(team_id, session_id, user)
     set_pinned(session, body.pinned)
-    await session.save()
+    await session.save(bump_updated_at=False)
     return _chat_summary(session, _run_key(user))
 
 
@@ -269,7 +272,7 @@ async def snooze_team_chat(
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
-    await session.save()
+    await session.save(bump_updated_at=False)
     return _chat_summary(session, _run_key(user))
 
 
@@ -280,7 +283,7 @@ async def unsnooze_team_chat(
     """Clear an active snooze on one of the caller's group chats."""
     session = await _load_mutable_team_chat(team_id, session_id, user)
     unsnooze_session(session)
-    await session.save()
+    await session.save(bump_updated_at=False)
     return _chat_summary(session, _run_key(user))
 
 
@@ -291,7 +294,7 @@ async def settle_team_chat(
     """Mark one of the caller's group chats settled."""
     session = await _load_mutable_team_chat(team_id, session_id, user)
     settle_session(session)
-    await session.save()
+    await session.save(bump_updated_at=False)
     return _chat_summary(session, _run_key(user))
 
 
@@ -302,7 +305,7 @@ async def reopen_team_chat(
     """Reopen a settled group chat."""
     session = await _load_mutable_team_chat(team_id, session_id, user)
     reopen_session(session)
-    await session.save()
+    await session.save(bump_updated_at=False)
     return _chat_summary(session, _run_key(user))
 
 

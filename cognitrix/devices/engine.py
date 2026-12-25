@@ -1564,8 +1564,8 @@ class Engine:
             sets = ', '.join(f'{_q(c)} = ?' for c in missing)
             conn.execute(f'UPDATE {_q(table)} SET {sets} WHERE id=?', [self.me] * len(missing) + [row_id])
             row = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (row_id,)).fetchone()
-        local = rule.local_columns(row['kind'] if 'kind' in row.keys() else None)
-        skip = SKIP_ALWAYS | local
+        kind = row['kind'] if 'kind' in row.keys() else None
+        skip = rule.skipped_columns(kind)
         values: dict[str, Any] = {}
         digests: dict[str, str] = {}
         for col in row.keys():
@@ -1678,8 +1678,9 @@ class Engine:
         try:
             conn.execute('BEGIN IMMEDIATE')
             row = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (row_id,)).fetchone()
-            local = rule.local_columns(row['kind'] if row is not None and 'kind' in row.keys() else None)
-            if row is None or column not in row.keys() or column in local or column in SKIP_ALWAYS \
+            kind = row['kind'] if row is not None and 'kind' in row.keys() else None
+            skip = rule.skipped_columns(kind)
+            if row is None or column not in row.keys() or column in skip \
                     or not self._syncs(rule, row, self._single_person(conn), conn):
                 conn.execute('COMMIT')
                 return None
@@ -1833,7 +1834,7 @@ class Engine:
         incoming_kind = body.get('kind')
         if isinstance(incoming_kind, dict):
             kind = incoming_kind.get('v', kind)
-        local = rule.local_columns(kind)
+        skip = rule.skipped_columns(kind)
         # Deleted here, but another device changed it later: the change wins
         # and the row comes back. The entry holds only what changed, so every
         # other column is asked for whole (each keeps its own older stamp).
@@ -1842,7 +1843,7 @@ class Engine:
             fields.clear()
             state['deleted'] = ''
             for column in columns:
-                if column in SKIP_ALWAYS or column in local or column in body:
+                if column in skip or column in body:
                     continue
                 needs.append((table, row_id, column))
                 conn.execute('INSERT OR IGNORE INTO syncneeds (tbl, row_id, col) VALUES (?, ?, ?)',
@@ -1866,7 +1867,7 @@ class Engine:
                 row = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (row_id,)).fetchone()
         changes: dict[str, Any] = {}
         for column, change in body.items():
-            if column not in columns or column in SKIP_ALWAYS or column in local or not isinstance(change, dict):
+            if column not in columns or column in skip or not isinstance(change, dict):
                 continue
             prev = fields.get(column) or []
             prev_stamp = prev[1] if len(prev) > 1 else ''
@@ -1933,6 +1934,8 @@ class Engine:
             value = self._incoming(rule, column, change['v'], single, entry['o'])
             if value is SKIP:
                 continue
+            if table == 'sessions' and column == 'updated_at' and value is None and row is not None and row['updated_at']:
+                continue
             value = self._agent_ref(conn, column, value)
             fields[column] = [vhash(change['v']), stamp, entry['o'], None, '']
             if table == 'tasks' and column == 'deleted_at':
@@ -1954,7 +1957,7 @@ class Engine:
                     # changed (older entries were replaced by a delete that
                     # lost): ask for the rest whole.
                     for column in columns:
-                        if column in SKIP_ALWAYS or column in local or column in body or column == rule.owner:
+                        if column in skip or column in body or column == rule.owner:
                             continue
                         needs.append((table, row_id, column))
                         conn.execute('INSERT OR IGNORE INTO syncneeds (tbl, row_id, col) VALUES (?, ?, ?)',
@@ -1989,7 +1992,7 @@ class Engine:
         current = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (row_id,)).fetchone()
         if current is not None:
             for column in current.keys():
-                if column in SKIP_ALWAYS or column in local or column in fields:
+                if column in skip or column in fields:
                     continue
                 if column in rule.sealed:
                     try:

@@ -291,6 +291,7 @@ async def counts(user_id: str) -> dict[str, dict[str, Any]]:
     """Chats per project and when one last changed, for the cards."""
     from cognitrix.db.model import stored_true
     from cognitrix.sessions.base import Session
+    from cognitrix.sessions.groups import timestamp_sort_key
 
     out: dict[str, dict[str, Any]] = {}
     try:
@@ -307,7 +308,8 @@ async def counts(user_id: str) -> dict[str, dict[str, Any]]:
         entry = out.setdefault(pid, {'chats': 0, 'last': ''})
         entry['chats'] += 1
         when = str(session.get('datetime') or '')
-        entry['last'] = max(entry['last'], when)
+        if when and (not entry['last'] or timestamp_sort_key(when) > timestamp_sort_key(entry['last'])):
+            entry['last'] = when
     return out
 
 

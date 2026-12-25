@@ -43,11 +43,14 @@ from cognitrix.sessions.groups import (
     SnoozePreset,
     apply_thread_group_changes,
     group_summary_fields,
+    parse_utc,
     reopen_session,
     set_pinned,
     settle_session,
     snooze_session,
+    timestamp_sort_key,
     unsnooze_session,
+    utc_now,
 )
 from cognitrix.sessions.index import session_json
 from cognitrix.tasks.run import TaskRun, run_acl_allowed
@@ -613,7 +616,7 @@ async def all_chats(ctx: AuthContext):
             'running': running(row.session_id),
         })
 
-    chats.sort(key=lambda c: str(c.get('updated_at') or ''), reverse=True)
+    chats.sort(key=lambda c: timestamp_sort_key(c.get('updated_at')), reverse=True)
     return chats
 
 
@@ -644,7 +647,7 @@ async def search_chats(q: str = '', ctx: AuthContext = Depends(get_auth_context)
     words = _words(q)
     if not words:
         return []
-    hits: list[tuple[int, str, dict[str, Any]]] = []
+    hits: list[tuple[int, datetime, dict[str, Any]]] = []
     for session in await _owned_sessions(ctx):
         if session.task_id or session.run_id or session.group_chat or getattr(session, 'incognito', False):
             continue
@@ -659,7 +662,7 @@ async def search_chats(q: str = '', ctx: AuthContext = Depends(get_auth_context)
                 best = (found, _snippet(message['content'], words))
         if not title_hits and not best[0]:
             continue
-        hits.append((title_hits * 2 + best[0], str(summary.get('updated_at') or ''), {
+        hits.append((title_hits * 2 + best[0], timestamp_sort_key(summary.get('updated_at')), {
             'id': summary['id'],
             'title': summary['title'],
             'agent_id': str(session.agent_id or ''),
@@ -728,7 +731,7 @@ async def update_session(
         session.record = bool(changes['record'])
         if not session.record:
             session.record_whole_screen = False
-    await session.save()
+    await session.save(bump_updated_at=False)
     if stop_recording:
         from cognitrix import recordings
         await recordings.turned_off(str(session.id))
@@ -744,7 +747,7 @@ async def pin_session(
     """Pin or unpin one of the caller's chats."""
     session = await _load_mutable_chat(session_id, ctx)
     set_pinned(session, body.pinned)
-    await session.save()
+    await session.save(bump_updated_at=False)
     return _session_summary(session)
 
 
@@ -765,7 +768,7 @@ async def snooze_session_route(
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
-    await session.save()
+    await session.save(bump_updated_at=False)
     return _session_summary(session)
 
 
@@ -777,7 +780,7 @@ async def unsnooze_session_route(
     """Clear an active snooze so the chat immediately returns to active threads."""
     session = await _load_mutable_chat(session_id, ctx)
     unsnooze_session(session)
-    await session.save()
+    await session.save(bump_updated_at=False)
     return _session_summary(session)
 
 
@@ -789,7 +792,7 @@ async def settle_session_route(
     """Mark one of the caller's chats settled (reversible via /reopen)."""
     session = await _load_mutable_chat(session_id, ctx)
     settle_session(session)
-    await session.save()
+    await session.save(bump_updated_at=False)
     return _session_summary(session)
 
 
@@ -801,7 +804,7 @@ async def reopen_session_route(
     """Reopen a settled chat so it moves back to active (or pinned) threads."""
     session = await _load_mutable_chat(session_id, ctx)
     reopen_session(session)
-    await session.save()
+    await session.save(bump_updated_at=False)
     return _session_summary(session)
 
 
@@ -1123,15 +1126,12 @@ async def _sweep_incognito(ctx: AuthContext, rows) -> None:
     """Delete this person's incognito chats left for more than a day (the
     browser normally deletes one as soon as the person leaves it). ``rows``
     are their chat-index rows."""
-    cutoff = datetime.now() - INCOGNITO_MAX_AGE
+    cutoff = utc_now() - INCOGNITO_MAX_AGE
     for row in rows:
         if not row.incognito:
             continue
-        try:
-            updated = datetime.fromisoformat(row.changed) if row.changed else None
-        except ValueError:
-            updated = None
-        if updated is not None and updated.replace(tzinfo=None) > cutoff:
+        updated = parse_utc(row.changed) if row.changed else None
+        if updated is not None and updated > cutoff:
             continue
         try:
             await _delete_owned(row.session_id, ctx)
@@ -1384,7 +1384,10 @@ async def get_chat_helpers(
             'updated_at': row.changed,
             'running': bool(run is not None and run.running),
         })
-    helpers.sort(key=lambda h: str(h.get('started_at') or ''), reverse=True)
+    helpers.sort(
+        key=lambda h: timestamp_sort_key(h.get('started_at') or h.get('updated_at')),
+        reverse=True,
+    )
     helpers = helpers[:50]
     from cognitrix.agents import Agent
 
@@ -1595,6 +1598,7 @@ async def _agent_chat_rows(agent_id: str, ctx: AuthContext) -> list[dict[str, An
             'started_by': row.started_by,
             'ran_on': chat_index.shown_ran_on(row.ran_on),
         })
+    chats.sort(key=lambda c: timestamp_sort_key(c.get('updated_at')), reverse=True)
     return chats
 
 
