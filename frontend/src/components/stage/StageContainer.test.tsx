@@ -492,6 +492,19 @@ describe('StagePane', () => {
     fireEvent.keyDown(resizer, { key: 'ArrowRight' });
     expect(h.stage.stageWidth).toBe(680);
 
+    // Shrinking desktop viewport re-clamps rendered Stage width to available space.
+    act(() => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1050 });
+      window.dispatchEvent(new Event('resize'));
+    });
+    expect(h.stage.stageWidth).toBe(618);
+    expect(aside?.style.width).toBe('618px');
+    act(() => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1280 });
+      window.dispatchEvent(new Event('resize'));
+    });
+    expect(h.stage.stageWidth).toBe(680);
+
     // Pin tab + open second tab + test Back / Forward + non-canonical Pop out disable.
     const pinBtn = screen.getByRole('button', { name: 'Pin' });
     fireEvent.click(pinBtn);

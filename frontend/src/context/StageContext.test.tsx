@@ -273,6 +273,26 @@ describe('StageContext', () => {
     });
     expect(h.stage.stageWidth).toBe(600);
 
+    // Re-clamps width when the desktop viewport shrinks while staying above the desktop breakpoint.
+    act(() => {
+      setInnerWidth(1600);
+      window.dispatchEvent(new Event('resize'));
+    });
+    act(() => {
+      h.stage.setStageWidth(1000);
+    });
+    expect(h.stage.stageWidth).toBe(1000);
+    act(() => {
+      setInnerWidth(1100);
+      window.dispatchEvent(new Event('resize'));
+    });
+    expect(h.stage.stageWidth).toBe(1100 - 52 - MIN_STAGE_WIDTH);
+    act(() => {
+      setInnerWidth(1600);
+      window.dispatchEvent(new Event('resize'));
+    });
+    expect(h.stage.stageWidth).toBe(1000);
+
     // registerChatSlots registers and cleans up via returned unregister function.
     let unregister: (() => void) | undefined;
     act(() => {

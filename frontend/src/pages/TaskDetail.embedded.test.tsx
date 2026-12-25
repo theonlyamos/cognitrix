@@ -1,0 +1,134 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import TaskDetail from './TaskDetail';
+
+const api = vi.hoisted(() => ({
+  get: vi.fn(),
+  post: vi.fn(),
+  put: vi.fn(),
+  patch: vi.fn(),
+  delete: vi.fn(),
+}));
+
+vi.mock('@/lib/api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/api')>()),
+  api,
+}));
+
+vi.mock('@/hooks/useTaskRunEvents', () => ({
+  useTaskRunEvents: () => ({
+    isConnected: false,
+    error: '',
+    reconnect: vi.fn(),
+  }),
+}));
+
+vi.mock('@/hooks/useRecordings', () => ({
+  useRecordings: () => ({
+    recordings: [],
+  }),
+}));
+
+describe('TaskDetail embedded runId default transcript selection', () => {
+  beforeEach(() => {
+    Object.values(api).forEach((fn) => fn.mockReset());
+    api.get.mockImplementation(async (path: string) => {
+      if (path === '/tasks/task-1') {
+        return {
+          data: {
+            id: 'task-1',
+            title: 'Weekly digest',
+            description: 'Compile updates',
+            status: 'completed',
+            agent_id: 'agent-1',
+          },
+        };
+      }
+      if (path === '/tasks/task-1/runs') {
+        return {
+          data: [
+            {
+              id: 'run-latest',
+              task_id: 'task-1',
+              status: 'completed',
+              started_at: '2026-12-25T10:00:00Z',
+              finished_at: '2026-12-25T10:01:00Z',
+              plan: [{ index: 0, title: 'Step 1', status: 'completed', agent_id: 'agent-1' }],
+            },
+            {
+              id: 'run-explicit',
+              task_id: 'task-1',
+              status: 'completed',
+              started_at: '2026-12-24T10:00:00Z',
+              finished_at: '2026-12-24T10:01:00Z',
+              plan: [{ index: 0, title: 'Step 1', status: 'completed', agent_id: 'agent-1' }],
+            },
+          ],
+        };
+      }
+      if (path === '/sessions/tasks/task-1') return { data: [] };
+      if (path === '/sessions/runs/run-explicit') {
+        return { data: [{ id: 'sess-synth-explicit', step_index: null }] };
+      }
+      if (path === '/sessions/runs/run-latest') {
+        return { data: [{ id: 'sess-synth-latest', step_index: null }] };
+      }
+      if (path === '/sessions/sess-synth-explicit/chat') {
+        return {
+          data: [{ role: 'assistant', content: 'Explicit run synthesis transcript' }],
+        };
+      }
+      if (path === '/sessions/sess-synth-latest/chat') {
+        return {
+          data: [{ role: 'assistant', content: 'Latest run synthesis transcript' }],
+        };
+      }
+      if (path === '/tasks/task-1/runs/run-explicit/result') {
+        return {
+          data: {
+            kind: 'text',
+            summary: 'Explicit run final summary',
+            body: 'Explicit run final summary',
+          },
+        };
+      }
+      if (path === '/tasks/task-1/runs/run-latest/result') {
+        return {
+          data: {
+            kind: 'text',
+            summary: 'Latest run final summary',
+            body: 'Latest run final summary',
+          },
+        };
+      }
+      return { data: [] };
+    });
+  });
+
+  it('selects and loads the default synthesis transcript when opened with an explicit runId', async () => {
+    const { rerender } = render(
+      <MemoryRouter>
+        <TaskDetail embedded taskId="task-1" runId="run-explicit" />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(api.get).toHaveBeenCalledWith('/sessions/runs/run-explicit');
+      expect(api.get).toHaveBeenCalledWith('/sessions/sess-synth-explicit/chat');
+    });
+
+    // Switching explicit runId prop also selects the new run's default transcript.
+    rerender(
+      <MemoryRouter>
+        <TaskDetail embedded taskId="task-1" runId="run-latest" />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(api.get).toHaveBeenCalledWith('/sessions/runs/run-latest');
+      expect(api.get).toHaveBeenCalledWith('/sessions/sess-synth-latest/chat');
+    });
+    expect(await screen.findByText('Weekly digest')).toBeInTheDocument();
+  });
+});

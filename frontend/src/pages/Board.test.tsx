@@ -181,4 +181,43 @@ describe('Board', () => {
     await waitFor(() => expect(api.put).toHaveBeenCalledWith('/board/commands/review',
       { agent_id: 'a1', prompt: 'Review it.', description: 'Review a change' }));
   });
+
+  it('resets embedded board back to agents when boardKey prop becomes undefined', async () => {
+    const projectPosts = [
+      post({ id: 'pr-post-1', board: 'project:pr1', kind: 'request', text: 'Project-only board item.' }),
+    ];
+    api.get.mockImplementation((path: string) => Promise.resolve({
+      data: path.startsWith('/board/posts?board=project%3Apr1') ? projectPosts
+        : path.startsWith('/board/posts?board=agents') ? posts
+        : path === '/board/boards' ? [
+          { key: 'agents', kind: 'agents', title: 'All agents', status: '', open: 1, total: 3, latest: '' },
+          { key: 'project:pr1', kind: 'project', title: 'Launch', status: '', open: 1, total: 1, latest: '', project_id: 'pr1' },
+        ]
+        : path.startsWith('/board/channels') ? {
+          board: 'project:pr1', project_id: 'pr1', title: 'Launch', owner: true,
+          members: [], project_agents: [], agents: [], externals: [], known_externals: [],
+        }
+        : path.startsWith('/board/schedules') ? []
+        : path === '/board/commands' ? { commands: [], suggested: [] }
+        : path.startsWith('/board/mirrors') ? { slack_connected: false, mirrors: [] }
+        : path === '/board/follows' ? []
+        : path.startsWith('/board/mentions') ? []
+        : {},
+    }));
+
+    const { rerender } = render(
+      <MemoryRouter>
+        <Board embedded boardKey="project:pr1" />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText('Project-only board item.')).toBeInTheDocument();
+
+    rerender(
+      <MemoryRouter>
+        <Board embedded boardKey={undefined} />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByText('Prices are ex-VAT.')).toBeInTheDocument();
+    expect(screen.queryByText('Project-only board item.')).not.toBeInTheDocument();
+  });
 });

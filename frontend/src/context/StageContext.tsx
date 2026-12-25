@@ -152,22 +152,29 @@ type StageAction =
 
 const StageContext = createContext<StageContextValue | null>(null);
 
-function getViewportFlags(): { isMobile: boolean; isTablet: boolean } {
+function getViewportFlags(): { isMobile: boolean; isTablet: boolean; width: number } {
   if (typeof window === 'undefined' || typeof window.innerWidth !== 'number') {
-    return { isMobile: false, isTablet: false };
+    return { isMobile: false, isTablet: false, width: DESKTOP_BREAKPOINT };
   }
   const w = window.innerWidth;
   return {
     isMobile: w < MOBILE_BREAKPOINT,
     isTablet: w >= MOBILE_BREAKPOINT && w < DESKTOP_BREAKPOINT,
+    width: w,
   };
 }
 
-function clampStageWidth(px: number): number {
+function clampStageWidth(px: number, viewportWidth?: number): number {
   if (!Number.isFinite(px)) return MIN_STAGE_WIDTH;
   const rounded = Math.round(px);
-  if (typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth >= DESKTOP_BREAKPOINT) {
-    const max = Math.max(MIN_STAGE_WIDTH, window.innerWidth - RAIL_WIDTH - MIN_STAGE_WIDTH);
+  const w =
+    typeof viewportWidth === 'number' && Number.isFinite(viewportWidth)
+      ? viewportWidth
+      : typeof window !== 'undefined' && typeof window.innerWidth === 'number'
+        ? window.innerWidth
+        : undefined;
+  if (typeof w === 'number' && w >= DESKTOP_BREAKPOINT) {
+    const max = Math.max(MIN_STAGE_WIDTH, w - RAIL_WIDTH - MIN_STAGE_WIDTH);
     return Math.max(MIN_STAGE_WIDTH, Math.min(max, rounded));
   }
   return Math.max(MIN_STAGE_WIDTH, rounded);
@@ -179,7 +186,7 @@ function readStoredStageWidth(): number | null {
     if (!raw) return null;
     const parsed = Number(raw);
     if (!Number.isFinite(parsed) || parsed <= 0) return null;
-    return clampStageWidth(parsed);
+    return Math.max(MIN_STAGE_WIDTH, Math.round(parsed));
   } catch {
     return null;
   }
@@ -796,7 +803,11 @@ export function StageProvider({ children, disabled = false }: StageProviderProps
     () => createInitialState(location.pathname, location.search, disabled),
   );
   const [viewport, setViewport] = useState(getViewportFlags);
-  const [stageWidth, setStageWidthState] = useState<number | null>(readStoredStageWidth);
+  const [rawStageWidth, setStageWidthState] = useState<number | null>(readStoredStageWidth);
+  const stageWidth = useMemo(
+    () => (rawStageWidth === null ? null : clampStageWidth(rawStageWidth, viewport.width)),
+    [rawStageWidth, viewport.width],
+  );
   const [chatSlots, setChatSlots] = useState<StageChatSlots | null>(null);
 
   const stateRef = useRef(state);
@@ -815,13 +826,17 @@ export function StageProvider({ children, disabled = false }: StageProviderProps
   // (critical under React Router `v7_startTransition: true`).
   const pendingPopOutRef = useRef<string | null>(null);
 
-  // Responsive viewport listener.
+  // Responsive viewport listener (also re-clamps Stage width when desktop viewport shrinks).
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const onResize = () => {
       const next = getViewportFlags();
       setViewport((prev) =>
-        prev.isMobile === next.isMobile && prev.isTablet === next.isTablet ? prev : next,
+        prev.isMobile === next.isMobile &&
+        prev.isTablet === next.isTablet &&
+        prev.width === next.width
+          ? prev
+          : next,
       );
     };
     window.addEventListener('resize', onResize);

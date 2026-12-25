@@ -153,7 +153,14 @@ export function StagePane({ popout = false }: StagePaneProps) {
         );
 
   const asideStyle =
-    isDesktopOpen && stageWidth !== null ? { width: `${stageWidth}px` } : undefined;
+    isDesktopOpen && stageWidth !== null
+      ? {
+          width: `${stageWidth}px`,
+          maxWidth: popout
+            ? 'max(380px, calc(100vw - 380px))'
+            : 'max(380px, calc(100vw - 52px - 380px))',
+        }
+      : undefined;
 
   return (
     <>

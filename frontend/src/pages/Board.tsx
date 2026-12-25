@@ -455,10 +455,9 @@ export default function Board({
   const [localThread, setLocalThread] = useState<string>('');
 
   useEffect(() => {
-    if (embedded && boardKeyProp) {
-      setLocalBoard(boardKeyProp);
-      setLocalThread('');
-    }
+    if (!embedded) return;
+    setLocalBoard(boardKeyProp || 'agents');
+    setLocalThread('');
   }, [embedded, boardKeyProp]);
 
   const board = embedded ? localBoard : (params.get('board') || boardKeyProp || 'agents');

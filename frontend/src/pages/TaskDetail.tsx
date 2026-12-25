@@ -452,7 +452,8 @@ export default function TaskDetail({
   const firstRunPageSignatureRef = useRef<string | null>(null);
   // Selected transcript: a plan step index, the synthesis session, or a legacy session id.
   const [selected, setSelected] = useState<number | 'synthesis' | { legacy: string } | null>(null);
-  const manualPickRef = useRef(Boolean(runIdProp));
+  const manualPickRef = useRef(false);
+  const prevRunIdPropRef = useRef<string | undefined>(runIdProp);
   const [stepSessions, setStepSessions] = useState<Record<string, Record<string, string>>>({});
   const [liveStepSessions, setLiveStepSessions] = useState<Record<string, Record<string, string>>>({});
   const [chats, setChats] = useState<Record<string, BackendChatEntry[]>>({});
@@ -684,11 +685,14 @@ export default function TaskDetail({
     dispatchLive({ type: 'reset' });
   }, [selectedRunId]);
 
-  // Sync explicit runId prop override when updated.
+  // Sync explicit runId prop override when updated without suppressing default transcript selection.
   useEffect(() => {
+    if (prevRunIdPropRef.current === runIdProp) return;
+    prevRunIdPropRef.current = runIdProp;
     if (!runIdProp) return;
+    manualPickRef.current = false;
     setSelectedRunId(runIdProp);
-    manualPickRef.current = true;
+    setSelected(null);
   }, [runIdProp]);
 
   // Default run selection: honor explicit runIdProp when present, else active run while live, else newest.
