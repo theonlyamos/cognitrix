@@ -56,15 +56,21 @@ describe('normalizeSettingsSection', () => {
 });
 
 describe('normalizeStageTarget', () => {
-  it('rejects non-objects, unknown kinds, and missing required IDs for artifact/hosted_app', () => {
+  it('rejects non-objects, unknown kinds, missing required IDs, and bad IDs', () => {
     expect(normalizeStageTarget(null)).toBeNull();
     expect(normalizeStageTarget('settings')).toBeNull();
     expect(normalizeStageTarget({ kind: 'unknown' })).toBeNull();
     expect(normalizeStageTarget({ kind: 'artifact' })).toBeNull();
     expect(normalizeStageTarget({ kind: 'artifact', id: '   ' })).toBeNull();
     expect(normalizeStageTarget({ kind: 'artifact', id: '../escape' })).toBeNull();
-    expect(normalizeStageTarget({ kind: 'hosted_app' })).toBeNull();
+    expect(normalizeStageTarget({ kind: 'hosted_app', source: 'mcp_view' })).toBeNull();
     expect(normalizeStageTarget({ kind: 'hosted_app', id: 'bad/id' })).toBeNull();
+    expect(normalizeStageTarget({ kind: 'hosted_app' })).toEqual({ kind: 'hosted_app' });
+    expect(normalizeStageTarget({ kind: 'hosted_app', tab: 'pages' })).toEqual({
+      kind: 'hosted_app',
+      tab: 'pages',
+    });
+    expect(normalizeStageTarget({ kind: 'hosted_app', tab: 'all' })).toEqual({ kind: 'hosted_app' });
   });
 
   it('normalizes valid targets across kinds, settings aliases, and files default mode', () => {
@@ -161,6 +167,8 @@ describe('stageTargetToCanonicalRoute and routeToStageTarget', () => {
       id: 'a1',
       threadId: 't1',
     });
+    expect(routeToStageTarget('/apps')).toEqual({ kind: 'hosted_app' });
+    expect(routeToStageTarget('/apps', '?tab=pages')).toEqual({ kind: 'hosted_app', tab: 'pages' });
     expect(routeToStageTarget('/apps/app1')).toEqual({ kind: 'hosted_app', id: 'app1' });
     expect(routeToStageTarget('/apps/new')).toBeNull();
     expect(routeToStageTarget('/settings/skills')).toEqual({
@@ -209,6 +217,8 @@ describe('serializeStageToQuery and parseStageFromSearch', () => {
     const samples: StageTarget[] = [
       { kind: 'artifact', id: 'art-1', threadId: 'th-2' },
       { kind: 'hosted_app', id: 'app-1', source: 'hosted' },
+      { kind: 'hosted_app' },
+      { kind: 'hosted_app', tab: 'pages' },
       { kind: 'computer', deviceId: 'dev-1' },
       { kind: 'settings', section: 'memory', anchor: 'skills' },
       { kind: 'task', id: 't-1', runId: 'r-1' },
@@ -261,5 +271,12 @@ describe('serializeStageToQuery and parseStageFromSearch', () => {
       hasParam: true,
       malformed: true,
     });
+    expect(parseStageFromSearch('?stage=hosted_app&stage_sub=bogus')).toEqual({
+      target: null,
+      hasParam: true,
+      malformed: true,
+    });
+    expect(stageTargetToCanonicalRoute({ kind: 'hosted_app' })).toBe('/apps');
+    expect(stageTargetToCanonicalRoute({ kind: 'hosted_app', tab: 'pages' })).toBe('/apps?tab=pages');
   });
 });

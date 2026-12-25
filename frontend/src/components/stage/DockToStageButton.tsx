@@ -1,5 +1,6 @@
 import { useNavigate } from 'react-router-dom';
 import { PanelRight } from 'lucide-react';
+import { setShellMode } from '@/lib/uiMode';
 import { cn } from '@/lib/utils';
 
 export interface DockToStageButtonProps {
@@ -38,7 +39,10 @@ export function DockToStageButton({
   return (
     <button
       type="button"
-      onClick={() => navigate(buildDockToStagePath(kind, id, sub))}
+      onClick={() => {
+        setShellMode('stage');
+        navigate(buildDockToStagePath(kind, id, sub));
+      }}
       aria-label={buttonLabel}
       title={buttonLabel}
       className={cn(

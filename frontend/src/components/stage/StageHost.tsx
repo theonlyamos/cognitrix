@@ -183,7 +183,7 @@ export function StageHost({ target: targetOverride }: StageHostProps = {}) {
       }
 
       case 'hosted_app': {
-        if (target.source === 'mcp_view') {
+        if (target.source === 'mcp_view' && target.id) {
           const custom = chatSlots?.renderAppView?.(target);
           if (custom != null) return custom;
           return (
@@ -195,7 +195,7 @@ export function StageHost({ target: targetOverride }: StageHostProps = {}) {
             />
           );
         }
-        return target.id ? <AppDetail embedded appId={target.id} /> : <Apps embedded />;
+        return target.id ? <AppDetail embedded appId={target.id} /> : <Apps embedded initialTab={target.tab} />;
       }
 
       case 'computer': {
@@ -254,16 +254,17 @@ export function StageHost({ target: targetOverride }: StageHostProps = {}) {
         return <Settings embedded initialSection="usage" anchor={target.focus} />;
 
       case 'connections': {
-        const initialSection = target.subtab === 'signins' ? 'account' : 'apps';
         const anchor =
           target.subtab === 'channels'
             ? 'chat-apps'
             : target.subtab === 'email'
               ? 'agent-email'
               : target.subtab === 'signins'
-                ? 'devices'
-                : target.subtab;
-        return <Settings embedded initialSection={initialSection} anchor={anchor} />;
+                ? 'saved-sign-ins'
+                : target.subtab === 'mcp'
+                  ? 'mcp-servers'
+                  : undefined;
+        return <Settings embedded initialSection="apps" anchor={anchor} />;
       }
 
       case 'agent':

@@ -620,7 +620,19 @@ function AppearanceSection() {
   );
 }
 
-function SectionBody({ id, desktopApp, admin }: { id: SectionId; desktopApp: boolean; admin: boolean }) {
+function SectionBody({
+  id,
+  desktopApp,
+  admin,
+  embedded = false,
+  anchor,
+}: {
+  id: SectionId;
+  desktopApp: boolean;
+  admin: boolean;
+  embedded?: boolean;
+  anchor?: string;
+}) {
   switch (id) {
     case 'account':
       return (
@@ -676,7 +688,7 @@ function SectionBody({ id, desktopApp, admin }: { id: SectionId; desktopApp: boo
         </>
       );
     case 'apps':
-      return <ConnectionsSettings />;
+      return <ConnectionsSettings embedded={embedded} initialAnchor={anchor} />;
     case 'devices':
       return (
         <>
@@ -912,7 +924,7 @@ export default function Settings({
         </div>
         <main className="min-h-0 min-w-0 flex-1 overflow-y-auto" aria-label={labelFor(current)}>
           <div className="w-full px-4 py-4">
-            <SectionBody key={current.id} id={current.id} desktopApp={desktopApp} admin={admin} />
+            <SectionBody key={current.id} id={current.id} desktopApp={desktopApp} admin={admin} embedded anchor={effectiveAnchor} />
           </div>
         </main>
       </div>

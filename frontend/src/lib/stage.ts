@@ -59,10 +59,26 @@ export type InboxStageTab = 'waiting' | 'recent';
 export type UsageStageFocus = 'spend' | 'limits' | 'helpers';
 export type ConnectionsStageSubtab = 'apps' | 'mcp' | 'channels' | 'signins' | 'email';
 export type FilesStageMode = 'file' | 'changes' | 'inspector';
+export type LibraryStageTab =
+  | 'all'
+  | 'apps'
+  | 'pages'
+  | 'boards'
+  | 'images'
+  | 'documents'
+  | 'knowledge'
+  | 'shared';
 
 export type StageTarget =
   | { kind: 'artifact'; id: string; threadId?: string; version?: number; label?: string }
-  | { kind: 'hosted_app'; id: string; source?: 'hosted' | 'mcp_view'; at?: string; label?: string }
+  | {
+      kind: 'hosted_app';
+      id?: string;
+      source?: 'hosted' | 'mcp_view';
+      at?: string;
+      tab?: LibraryStageTab;
+      label?: string;
+    }
   | { kind: 'computer'; desktop?: string; deviceId?: string; takeOverAt?: number; label?: string }
   | { kind: 'settings'; section: SettingsSectionId; anchor?: string; highlightKeys?: string[]; label?: string }
   | { kind: 'task'; id?: string; runId?: string; filter?: TaskStageFilter; label?: string }
@@ -119,6 +135,16 @@ const USAGE_FOCUSES = new Set<UsageStageFocus>(['spend', 'limits', 'helpers']);
 const CONNECTIONS_SUBTABS = new Set<ConnectionsStageSubtab>(['apps', 'mcp', 'channels', 'signins', 'email']);
 const FILES_MODES = new Set<FilesStageMode>(['file', 'changes', 'inspector']);
 const HOSTED_APP_SOURCES = new Set<'hosted' | 'mcp_view'>(['hosted', 'mcp_view']);
+const LIBRARY_STAGE_TABS = new Set<LibraryStageTab>([
+  'all',
+  'apps',
+  'pages',
+  'boards',
+  'images',
+  'documents',
+  'knowledge',
+  'shared',
+]);
 
 const SAFE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const SAFE_ANCHOR_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -358,18 +384,25 @@ export function normalizeStageTarget(raw: unknown): StageTarget | null {
     }
 
     case 'hosted_app': {
+      const hasRawId = raw.id !== undefined && raw.id !== null && String(raw.id).trim() !== '';
       const id = sanitizeId(raw.id);
-      if (!id) return null;
+      if (hasRawId && !id) return null;
       const rawSource = typeof raw.source === 'string' ? raw.source.trim().toLowerCase() : '';
       const source = HOSTED_APP_SOURCES.has(rawSource as 'hosted' | 'mcp_view')
         ? (rawSource as 'hosted' | 'mcp_view')
         : undefined;
-      const at = sanitizeAppPath(raw.at);
+      if (source === 'mcp_view' && !id) return null;
+      const at = id ? sanitizeAppPath(raw.at) : undefined;
+      const rawTab = typeof raw.tab === 'string' ? raw.tab.trim().toLowerCase() : '';
+      const tab = !id && LIBRARY_STAGE_TABS.has(rawTab as LibraryStageTab)
+        ? (rawTab as LibraryStageTab)
+        : undefined;
       return withLabel({
         kind: 'hosted_app',
-        id,
+        ...(id ? { id } : {}),
         ...(source ? { source } : {}),
         ...(at ? { at } : {}),
+        ...(tab && tab !== 'all' ? { tab } : {}),
       });
     }
 
@@ -528,7 +561,7 @@ export function stageTargetKey(target: StageTarget): string {
     case 'artifact':
       return `artifact:${target.id}`;
     case 'hosted_app':
-      return `hosted_app:${target.id}`;
+      return target.id ? `hosted_app:${target.id}` : 'hosted_app:list';
     case 'computer':
       return `computer:${target.deviceId ?? target.desktop ?? 'default'}`;
     case 'settings':
@@ -572,7 +605,7 @@ export function stageTargetLabel(target: StageTarget): string {
     case 'artifact':
       return 'Artifact';
     case 'hosted_app':
-      return 'App';
+      return target.id ? 'App' : 'Library';
     case 'computer':
       return 'Computer';
     case 'settings':
@@ -635,7 +668,11 @@ export function stageTargetToCanonicalRoute(target: StageTarget): string | null 
     }
 
     case 'hosted_app':
-      route = `/apps/${encodeURIComponent(target.id)}`;
+      route = target.id
+        ? `/apps/${encodeURIComponent(target.id)}`
+        : target.tab && target.tab !== 'all'
+          ? `/apps?tab=${encodeURIComponent(target.tab)}`
+          : '/apps';
       break;
 
     case 'settings':
@@ -796,10 +833,17 @@ export function routeToStageTarget(
 
     case 'apps': {
       const id = segments[1];
-      if (!id || id === 'new' || id === 'open') return null;
+      if (id === 'new' || id === 'open') return null;
+      if (id) {
+        return normalizeStageTarget({
+          kind: 'hosted_app',
+          id,
+        });
+      }
+      const tab = params.get('tab') ?? undefined;
       return normalizeStageTarget({
         kind: 'hosted_app',
-        id,
+        ...(tab ? { tab } : {}),
       });
     }
 
@@ -933,9 +977,15 @@ export function serializeStageToQuery(target: StageTarget): SerializedStageQuery
       };
 
     case 'hosted_app':
+      if (target.id) {
+        return {
+          stage: `hosted_app:${target.id}`,
+          ...(target.source ? { stage_sub: target.source } : {}),
+        };
+      }
       return {
-        stage: `hosted_app:${target.id}`,
-        ...(target.source ? { stage_sub: target.source } : {}),
+        stage: 'hosted_app',
+        ...(target.tab && target.tab !== 'all' ? { stage_sub: target.tab } : {}),
       };
 
     case 'computer': {
@@ -1062,7 +1112,14 @@ export function parseStageFromSearch(search: string): ParsedStageSearch {
       candidate = { kind, id: rawId, ...(rawSub ? { threadId: rawSub } : {}) };
       break;
     case 'hosted_app':
-      candidate = { kind, id: rawId, ...(rawSub ? { source: rawSub } : {}) };
+      if (rawId) {
+        candidate = { kind, id: rawId, ...(rawSub ? { source: rawSub } : {}) };
+      } else {
+        if (rawSub && !LIBRARY_STAGE_TABS.has(rawSub.toLowerCase() as LibraryStageTab)) {
+          return { target: null, hasParam: true, malformed: true };
+        }
+        candidate = { kind, ...(rawSub ? { tab: rawSub.toLowerCase() } : {}) };
+      }
       break;
     case 'computer':
       candidate = { kind, ...(rawId ? { deviceId: rawId } : {}) };

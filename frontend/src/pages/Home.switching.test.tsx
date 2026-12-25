@@ -463,6 +463,20 @@ describe('Home Dynamic Stage integration', () => {
     expect(screen.queryByRole('region', { name: /live voice mode/i })).not.toBeInTheDocument();
   });
 
+  it('consumes /home?voice=1 to start Live Voice and strips the query param (ignored in popout)', async () => {
+    const view = renderHomeInStage('/home?chat=c1&voice=1');
+    await screen.findByRole('combobox');
+
+    await waitFor(() => expect(screen.getByRole('region', { name: /live voice mode/i })).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByTestId('where').textContent).not.toContain('voice=1'));
+    view.unmount();
+
+    renderHomeInStage('/home?chat=c1&popout=1&voice=1');
+    await screen.findByRole('combobox');
+    await waitFor(() => expect(screen.getByTestId('where').textContent).not.toContain('voice=1'));
+    expect(screen.queryByRole('region', { name: /live voice mode/i })).not.toBeInTheDocument();
+  });
+
   it('reports Stage activeView snapshot (shell_mode, activeTarget, sidebar_open) on chat send', async () => {
     harness.messages = [{ id: 'm1', role: 'user', content: 'Hi' }];
     renderHomeInStage('/home?chat=c1');

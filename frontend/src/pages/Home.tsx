@@ -3826,7 +3826,28 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     [messages],
   );
 
-  // AmbientRail's Live Voice orb (and Alt+V) dispatches a window event on /home.
+  // AmbientRail's Live Voice orb (and Alt+V) dispatches a window event on /home,
+  // or navigates to /home?voice=1 from other routes.
+  const linkedVoice = searchParams.get('voice');
+  useEffect(() => {
+    if (linkedVoice !== '1') return;
+    if (popout) {
+      setSearchParams((prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete('voice');
+        return next;
+      }, { replace: true });
+      return;
+    }
+    if (!isConnected) return;
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      next.delete('voice');
+      return next;
+    }, { replace: true });
+    setLiveVoice(true);
+  }, [linkedVoice, popout, isConnected, setSearchParams]);
+
   useEffect(() => {
     const onToggleLiveVoice = () => {
       if (popout || !isConnected) return;
@@ -3955,12 +3976,14 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         />
       ),
       renderAppView: (target) => (
-        <AppViewPanel
-          viewId={target.id}
-          onClose={() => stageCloseStage?.()}
-          onGone={() => stageCloseTab?.(stageTargetKey(target))}
-          onSendMessage={(text) => { void stageSlotsRef.current.send(text); }}
-        />
+        target.id ? (
+          <AppViewPanel
+            viewId={target.id}
+            onClose={() => stageCloseStage?.()}
+            onGone={() => stageCloseTab?.(stageTargetKey(target))}
+            onSendMessage={(text) => { void stageSlotsRef.current.send(text); }}
+          />
+        ) : null
       ),
       renderFile: (target) => (
         target.fileId ? (

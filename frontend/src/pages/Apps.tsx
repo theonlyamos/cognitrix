@@ -199,13 +199,19 @@ function AppsTab({ embedded = false }: { embedded?: boolean }) {
 
 export interface AppsProps {
   embedded?: boolean;
+  initialTab?: Tab;
 }
 
 /** The Library: live apps agents built, the pages, images and documents they made, and the knowledge they read.
  *  The first tab, All, lists all of it together; the others show one kind. */
-export default function Apps({ embedded = false }: AppsProps = {}) {
+export default function Apps({ embedded = false, initialTab }: AppsProps = {}) {
   const [params, setParams] = useSearchParams();
-  const [localTab, setLocalTab] = useState<Tab>('all');
+  const resolvedInitialTab = (TABS.find((t) => t.id === initialTab)?.id ?? 'all') as Tab;
+  const [localTab, setLocalTab] = useState<Tab>(resolvedInitialTab);
+  useEffect(() => {
+    if (!embedded) return;
+    setLocalTab(resolvedInitialTab);
+  }, [embedded, resolvedInitialTab]);
   const tab = embedded ? localTab : ((TABS.find((t) => t.id === params.get('tab'))?.id ?? 'all') as Tab);
   const selectTab = (next: Tab) => {
     if (embedded) {

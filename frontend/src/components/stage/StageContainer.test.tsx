@@ -225,6 +225,11 @@ describe('StageHost', () => {
         expected: { embedded: true, appId: 'app-7' },
       },
       {
+        target: { kind: 'hosted_app', tab: 'pages' },
+        testId: 'mock-apps',
+        expected: { embedded: true, initialTab: 'pages' },
+      },
+      {
         target: { kind: 'hosted_app', id: 'view-3', source: 'mcp_view' },
         testId: 'mock-app-view-panel',
         expected: { viewId: 'view-3', hasSend: false },
@@ -287,7 +292,12 @@ describe('StageHost', () => {
       {
         target: { kind: 'connections', subtab: 'signins' },
         testId: 'mock-settings',
-        expected: { embedded: true, initialSection: 'account', anchor: 'devices' },
+        expected: { embedded: true, initialSection: 'apps', anchor: 'saved-sign-ins' },
+      },
+      {
+        target: { kind: 'connections', subtab: 'mcp' },
+        testId: 'mock-settings',
+        expected: { embedded: true, initialSection: 'apps', anchor: 'mcp-servers' },
       },
       {
         target: { kind: 'agent', id: 'ag-1', tab: 'tools' },
