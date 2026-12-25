@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
-  OLDER_DEVICE_KEY, deviceIconName, deviceKey, deviceLabel, deviceNameWithOs, groupChatsByDevice, isSectionOpen,
-  platformName,
+  OLDER_DEVICE_KEY, chatTimeBucket, chatTimestampMs, compareChatTimeDesc, deviceChipCode, deviceIconName,
+  deviceKey, deviceLabel, deviceNameWithOs, groupChatsByDevice, isSectionOpen, platformName,
   ARCHIVED_KEY, PANEL_DEFAULT, PANEL_MAX, PANEL_MIN, clampPanelWidth, formatSnoozeUntil, groupChats,
   isSnoozedChat, loadClosedSections, loadPanelWidth, nextSnoozeWakeMs, saveClosedSections, savePanelWidth,
 } from './chatGroups';
@@ -190,5 +190,73 @@ describe('groupChatsByDevice', () => {
     expect(isSectionOpen(new Set([OLDER_DEVICE_KEY]), OLDER_DEVICE_KEY)).toBe(true);
     expect(isSectionOpen(new Set(), 'device:server')).toBe(true);
     expect(isSectionOpen(new Set(['device:server']), 'device:server')).toBe(false);
+  });
+});
+
+describe('instant timestamp sorting and chronological buckets', () => {
+  it('parses naive, Z, offset, microsecond, and space-separated ISO strings safely', () => {
+    expect(chatTimestampMs(null)).toBe(0);
+    expect(chatTimestampMs('')).toBe(0);
+    expect(chatTimestampMs('not-a-timestamp')).toBe(0);
+    expect(chatTimestampMs('2026-12-25T10:00:00Z')).toBe(Date.parse('2026-12-25T10:00:00Z'));
+    expect(chatTimestampMs('2026-12-25 10:00:05Z')).toBe(Date.parse('2026-12-25T10:00:05Z'));
+    expect(chatTimestampMs('2026-12-25T12:00:00+02:00')).toBe(Date.parse('2026-12-25T10:00:00Z'));
+    expect(chatTimestampMs('2026-12-25T05:00:00-0500')).toBe(Date.parse('2026-12-25T10:00:00Z'));
+    // Naive ISO & space-separated SQLite timestamps are treated as UTC (not local time).
+    expect(chatTimestampMs('2026-12-25T10:00:00')).toBe(Date.parse('2026-12-25T10:00:00Z'));
+    expect(chatTimestampMs('2026-12-25 10:00:00')).toBe(Date.parse('2026-12-25T10:00:00Z'));
+    expect(chatTimestampMs('2026-12-25T10:00:00.123456')).toBe(Date.parse('2026-12-25T10:00:00.123Z'));
+    expect(compareChatTimeDesc('2026-12-25T10:00:00', '2026-12-25T10:00:00Z')).toBe(0);
+    expect(compareChatTimeDesc('2026-12-25 10:00:01', '2026-12-25T10:00:00Z')).toBeLessThan(0);
+  });
+
+  it('sorts instants newest-first across mixed offsets, fractional seconds, and space separators', () => {
+    const timestamps = [
+      '2026-12-25T10:00:00Z',              // whole second
+      '2026-12-25T10:00:00.123456+00:00',  // newer by 123.456ms (localeCompare got this wrong!)
+      '2026-12-25 10:00:05Z',              // space separator, newest by 5s
+      '2026-12-25T11:30:00+02:00',         // 09:30:00Z (older despite higher wall clock!)
+      '2026-12-25T10:00:00.123789Z',       // sub-millisecond tie-break: newer than .123456
+    ];
+    const sorted = [...timestamps].sort(compareChatTimeDesc);
+    expect(sorted).toEqual([
+      '2026-12-25 10:00:05Z',
+      '2026-12-25T10:00:00.123789Z',
+      '2026-12-25T10:00:00.123456+00:00',
+      '2026-12-25T10:00:00Z',
+      '2026-12-25T11:30:00+02:00',
+    ]);
+  });
+
+  it('does not let archived or settled chats jump an agent or device section to the top', () => {
+    const mixed = [
+      { id: 'a1', kind: 'agent' as const, agent_id: 'a', updated_at: '2026-11-13T10:00:00Z', ran_on: { kind: 'paired' as const, id: 'pc-a', name: 'PC A' } },
+      { id: 'b1', kind: 'agent' as const, agent_id: 'b', updated_at: '2026-11-13T09:00:00Z', ran_on: { kind: 'paired' as const, id: 'pc-b', name: 'PC B' } },
+      { id: 'b-arc', kind: 'agent' as const, agent_id: 'b', updated_at: '2026-11-13T11:30:00Z', archived: true, ran_on: { kind: 'paired' as const, id: 'pc-b', name: 'PC B' } },
+      { id: 'b-done', kind: 'agent' as const, agent_id: 'b', updated_at: '2026-11-13T11:45:00Z', settled: true, settled_at: '2026-11-13T11:45:00.500Z', ran_on: { kind: 'paired' as const, id: 'pc-b', name: 'PC B' } },
+    ];
+    const byAgent = groupChats(mixed, { nowMs: NOW });
+    expect(byAgent.groups.map((g) => g.key)).toEqual(['agent:a', 'agent:b']);
+    const byDev = groupChatsByDevice(mixed, { nowMs: NOW });
+    expect(byDev.groups.map((g) => g.key)).toEqual(['device:paired:pc-a', 'device:paired:pc-b']);
+  });
+
+  it('buckets timestamps into today, yesterday, and earlier in local calendar days', () => {
+    const refNow = new Date(2026, 11, 25, 14, 30, 0).getTime();
+    const todayIso = new Date(2026, 11, 25, 8, 0, 0).toISOString();
+    const yesterdayIso = new Date(2026, 11, 24, 22, 0, 0).toISOString();
+    const earlierIso = new Date(2026, 11, 23, 12, 0, 0).toISOString();
+    expect(chatTimeBucket(todayIso, refNow)).toBe('today');
+    expect(chatTimeBucket(yesterdayIso, refNow)).toBe('yesterday');
+    expect(chatTimeBucket(earlierIso, refNow)).toBe('earlier');
+    expect(chatTimeBucket(null, refNow)).toBe('earlier');
+  });
+
+  it('returns concise off-server device chip codes only for non-server devices', () => {
+    expect(deviceChipCode('sandbox')).toBe('SBX');
+    expect(deviceChipCode('paired')).toBe('PC');
+    expect(deviceChipCode('device')).toBe('PC');
+    expect(deviceChipCode('server')).toBe('');
+    expect(deviceChipCode('older')).toBe('');
   });
 });

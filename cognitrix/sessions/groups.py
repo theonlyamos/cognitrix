@@ -24,9 +24,17 @@ MAX_SNOOZE_DAYS = 365 * 5
 MAX_SNOOZE_MINUTES = MAX_SNOOZE_DAYS * 24 * 60
 
 
+_MIN_UTC = datetime.min.replace(tzinfo=UTC)
+
+
 def utc_now() -> datetime:
     """Current UTC timestamp."""
     return datetime.now(UTC)
+
+
+def utc_now_naive() -> datetime:
+    """Current UTC timestamp without tzinfo, safe for SQL TIMESTAMP / DATETIME columns."""
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 def format_utc(dt: datetime) -> str:
@@ -57,6 +65,37 @@ def parse_utc(raw: Any, *, require_tz: bool = False) -> datetime | None:
     if parsed.tzinfo is None:
         return None if require_tz else parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)
+
+
+def parse_chat_timestamp(raw: Any) -> datetime | None:
+    """Parse ISO-8601 or legacy ``Session.datetime`` timestamps into aware UTC."""
+    parsed = parse_utc(raw)
+    if parsed is not None:
+        return parsed
+    if raw is None or isinstance(raw, datetime):
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    for fmt in ('%a %b %d %Y %H:%M:%S', '%Y-%m-%d %H:%M:%S'):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=UTC)
+        except ValueError:
+            continue
+    return None
+
+
+def format_utc_iso(raw: Any) -> str:
+    """Format any supported timestamp as canonical microsecond UTC ISO-8601 (``...ffffffZ``)."""
+    parsed = parse_chat_timestamp(raw)
+    if parsed is None:
+        return ''
+    return parsed.isoformat(timespec='microseconds').replace('+00:00', 'Z')
+
+
+def timestamp_sort_key(raw: Any) -> datetime:
+    """Comparable UTC instant for sorting chat lists (missing/invalid sorts oldest)."""
+    return parse_chat_timestamp(raw) or _MIN_UTC
 
 
 def active_snoozed_until(raw: Any, *, now: datetime | None = None) -> str | None:

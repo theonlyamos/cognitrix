@@ -253,7 +253,7 @@ async def test_compaction_folds_old_turns(monkeypatch):
         "cognitrix.providers.base.LLMManager.generate_response", staticmethod(fake_generate)
     )
 
-    async def fake_save(self):
+    async def fake_save(self, **kwargs):
         return None
 
     monkeypatch.setattr(Session, "save", fake_save)
@@ -284,7 +284,7 @@ async def test_compaction_failure_keeps_history(monkeypatch):
         "cognitrix.providers.base.LLMManager.generate_response", staticmethod(err_generate)
     )
 
-    async def fake_save(self):
+    async def fake_save(self, **kwargs):
         raise AssertionError("must not save on failed compaction")
 
     monkeypatch.setattr(Session, "save", fake_save)
@@ -515,7 +515,7 @@ async def test_1m_claude_history_compacts_past_400k(monkeypatch):
 
     _patch_llm(monkeypatch)
 
-    async def fake_save(self):
+    async def fake_save(self, **kwargs):
         return None
 
     monkeypatch.setattr(Session, "save", fake_save)
@@ -559,7 +559,7 @@ def _big_chat(turns=10, chars=90_000):
     return chat
 
 
-async def _fake_save(self):
+async def _fake_save(self, **kwargs):
     return None
 
 

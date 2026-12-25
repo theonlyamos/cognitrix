@@ -6,10 +6,10 @@ import re
 import time
 from collections.abc import Callable
 from contextvars import ContextVar
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from typing import TYPE_CHECKING, Any, Literal, Optional, Self
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from cognitrix.app_settings import get as app_setting
 from cognitrix.common.encoding import status_print
@@ -618,9 +618,15 @@ class Session(Model):
     chat: list[dict[str, Any]] = []
     """The chat history of the session"""
 
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC).replace(tzinfo=None))
+    """When the session was created (naive UTC in SQL)."""
+
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC).replace(tzinfo=None))
+    """Last real conversation activity (naive UTC in SQL, canonical ``...Z`` in JSON)."""
+
     # default_factory, not a plain default: a plain default is evaluated once at
     # import, giving every session created in a process the same timestamp.
-    datetime: str = Field(default_factory=lambda: datetime.now().strftime("%a %b %d %Y %H:%M:%S"))
+    datetime: str = Field(default_factory=lambda: datetime.now(UTC).strftime("%a %b %d %Y %H:%M:%S"))
     """When the session was started"""
 
     agent_id: str | None = None
@@ -778,6 +784,38 @@ class Session(Model):
     """Tokens this chat's turns used, by model, for the chat's side panel:
     {models, last_turn, context}. See cognitrix/usage/chat.py."""
 
+    @field_validator('created_at', 'updated_at', mode='after')
+    @classmethod
+    def _normalize_updated_at(cls, value: datetime) -> datetime:
+        if value.tzinfo is not None:
+            return value.astimezone(UTC).replace(tzinfo=None)
+        return value
+
+    @classmethod
+    def _prepare_data(cls, data: dict[str, Any]) -> dict[str, Any]:
+        if 'updated_at' in data and data['updated_at'] is not None:
+            from cognitrix.sessions.groups import parse_chat_timestamp
+
+            raw = data['updated_at']
+            if isinstance(raw, datetime):
+                if raw.tzinfo is not None:
+                    data = {**data, 'updated_at': raw.astimezone(UTC).replace(tzinfo=None)}
+            else:
+                parsed = parse_chat_timestamp(raw)
+                if parsed is not None:
+                    data = {**data, 'updated_at': parsed.replace(tzinfo=None)}
+        return super()._prepare_data(data)
+
+    def json(self, exclude=None) -> dict[str, Any]:
+        from cognitrix.sessions.groups import format_utc_iso
+
+        data = super().json(exclude=exclude)
+        if 'updated_at' in data and data['updated_at']:
+            formatted = format_utc_iso(self.updated_at)
+            if formatted:
+                data['updated_at'] = formatted
+        return data
+
     def model_post_init(self, context: Any, /) -> None:
         super().model_post_init(context)
         from cognitrix.devices import chat_merge
@@ -874,8 +912,13 @@ class Session(Model):
         """List Session rows without N+1 ``SessionMessage`` hydration by default."""
         return await cls.find_many(None, hydrate_messages=hydrate_messages, **kwargs)
 
-    async def save(self) -> Self:
-        """Save, then refresh this chat's row in the chat-list index."""
+    async def save(self, *, bump_updated_at: bool = True) -> Self:
+        """Save, then refresh this chat's row in the chat-list index.
+
+        Pass ``bump_updated_at=False`` for metadata-only edits (rename, pin,
+        archive, snooze, settle, reopen, compaction) so non-message mutations
+        do not jump the chat to the top of the list.
+        """
         from cognitrix.devices import chat_merge
         from cognitrix.sessions import messages as session_messages
 
@@ -914,10 +957,14 @@ class Session(Model):
                             # transaction so concurrent readers and engine.py never see a
                             # half-cleared state.
                             await session_messages.sync_messages(sid, [])
-                            await self._save_synced_checkpoint(keep, granted_override=granted)
+                            await self._save_synced_checkpoint(
+                                keep,
+                                granted_override=granted,
+                                bump_updated_at=bump_updated_at,
+                            )
                 else:
                     await session_messages.sync_messages(str(self.id), chat_snapshot)
-                    await self._save_synced_checkpoint(keep)
+                    await self._save_synced_checkpoint(keep, bump_updated_at=bump_updated_at)
             else:
                 from cognitrix.sessions import blobs as session_blobs
 
@@ -942,10 +989,16 @@ class Session(Model):
                             include_chat=False,
                             clear_inline_chat=True,
                             granted_override=granted,
+                            bump_updated_at=bump_updated_at,
                         )
             else:
                 await session_messages.sync_messages(str(self.id), chat_snapshot)
-                await self._save_keeping(keep, include_chat=False, clear_inline_chat=clear_inline)
+                await self._save_keeping(
+                    keep,
+                    include_chat=False,
+                    clear_inline_chat=clear_inline,
+                    bump_updated_at=bump_updated_at,
+                )
             object.__setattr__(self, '_row_has_inline_chat', False)
             if 'ran_on' in keep:
                 await self._read_back_ran_on()
@@ -955,7 +1008,21 @@ class Session(Model):
             object.__setattr__(self, '_chat_seen', chat_merge.seen_hashes(self.chat))
         from cognitrix.sessions import index as chat_index
 
-        await chat_index.record(self)
+        changed_override: str | None = None
+        if not bump_updated_at and getattr(self, 'id', None):
+            raw_updated, raw_created, has_raw = await chat_index._raw_timestamps(str(self.id))
+            if has_raw:
+                changed_override = chat_index._session_changed(
+                    self,
+                    raw_updated_at=raw_updated,
+                    raw_created_at=raw_created,
+                    has_raw=True,
+                )
+        await chat_index.record(
+            self,
+            preserve_changed=not bump_updated_at,
+            changed_override=changed_override,
+        )
         return self
 
     async def _save_new_session(
@@ -1072,6 +1139,7 @@ class Session(Model):
         include_chat: bool = True,
         clear_inline_chat: bool = False,
         granted_override: tuple[bool, Any] | None = None,
+        bump_updated_at: bool = True,
     ) -> None:
         """Save every field but ``keep``, which stay as stored (the chat box or
         an agent may have changed them since this copy loaded). This turn goes
@@ -1082,6 +1150,8 @@ class Session(Model):
         ``clear_inline_chat`` is True, in which case the legacy inline column
         is cleared to ``[]``.
         """
+        from cognitrix.sessions.groups import utc_now_naive
+
         replace, granted = (
             granted_override
             if granted_override is not None
@@ -1090,8 +1160,11 @@ class Session(Model):
         await self._run_hooks('before_save')
         self.compute_fields()
         self.validate_fields()
-        self.updated_at = datetime.now()
         exclude = set(keep)
+        if bump_updated_at:
+            self.updated_at = utc_now_naive()
+        else:
+            exclude.add('updated_at')
         if not include_chat and not clear_inline_chat:
             exclude.add('chat')
         dump = self.model_dump(exclude=exclude)
@@ -1128,12 +1201,15 @@ class Session(Model):
         keep: set[str] | frozenset[str] = frozenset(),
         *,
         granted_override: tuple[bool, Any] | None = None,
+        bump_updated_at: bool = True,
     ) -> None:
         """Save this turn without replacing a newer device choice or heartbeat."""
         # odbms Model.save writes every field. Keep its hooks and validation
         # for a checkpoint whose UPDATE must exclude independently written fields.
         # Read before the transaction: on SQLite one that reads before it writes
         # fails at once if device sync wrote in between.
+        from cognitrix.sessions.groups import utc_now_naive
+
         replace, granted = (
             granted_override
             if granted_override is not None
@@ -1142,7 +1218,8 @@ class Session(Model):
         await self._run_hooks('before_save')
         self.compute_fields()
         self.validate_fields()
-        self.updated_at = datetime.now()
+        if bump_updated_at:
+            self.updated_at = utc_now_naive()
         # ran_on too: another device may have run a newer turn (synced in).
         preserve = {'turn_on', 'turn_at', 'ran_on'}
         if self.runs_on == self.__dict__.get('_saved_runs_on'):
@@ -1151,7 +1228,10 @@ class Session(Model):
         # not read back: this turn goes on with what it had.
         from cognitrix.sessions import blobs as session_blobs
 
-        dump = self.model_dump(exclude=preserve | set(keep))
+        omit_on_update = set(keep)
+        if not bump_updated_at:
+            omit_on_update.add('updated_at')
+        dump = self.model_dump(exclude=preserve | omit_on_update)
         if 'chat' in dump and isinstance(dump['chat'], list):
             dump['chat'] = session_blobs.compact_chat_for_storage(dump['chat'])
         if replace:
@@ -1167,7 +1247,7 @@ class Session(Model):
             # matches one row, so the UPDATE is the same.
             await db.update_many(self.table_name(), where, data, upsert=True,
                                  on_insert={**{field: getattr(self, field) for field in preserve},
-                                            **self._prepare_data({field: getattr(self, field) for field in keep})})
+                                            **self._prepare_data({field: getattr(self, field) for field in omit_on_update})})
             stored = await db.find_one(self.table_name(), where, projection=sorted(preserve))
             for field in preserve:
                 setattr(self, field, stored[field])
@@ -1190,7 +1270,12 @@ class Session(Model):
         Only ran_on changes, so the chat list row is updated on its own too,
         without reloading the whole chat (Session.update_one would)."""
         if getattr(self, 'id', None):
-            await super(Session, type(self)).update_one({'id': str(self.id)}, {'ran_on': place})
+            db = self._db()
+            await db.update_one(
+                self.table_name(),
+                self.normalise({'id': str(self.id)}, 'params'),
+                self._prepare_data({'ran_on': place}),
+            )
             from cognitrix.sessions import index as chat_index
 
             await chat_index.set_ran_on(str(self.id), place)
@@ -1237,12 +1322,33 @@ class Session(Model):
         object.__setattr__(self, '_saved_runs_on', device)
 
     @classmethod
-    async def update_one(cls, conditions: dict[str, Any], data: dict[str, Any]) -> int:
+    async def update_one(
+        cls,
+        conditions: dict[str, Any],
+        data: dict[str, Any],
+        *,
+        bump_updated_at: bool | None = None,
+    ) -> int:
+        """Update one session row.
+
+        Metadata/choice/background writes do not bump ``updated_at`` by default;
+        only updates that mutate ``chat`` (or explicitly set ``bump_updated_at=True``)
+        advance ``updated_at`` to canonical UTC.
+        """
         from cognitrix.devices import chat_merge
         from cognitrix.sessions import blobs as session_blobs
         from cognitrix.sessions import messages as session_messages
+        from cognitrix.sessions.groups import utc_now_naive
 
         write_data = dict(data)
+        should_bump = bump_updated_at if bump_updated_at is not None else ('chat' in write_data)
+        if should_bump and 'updated_at' not in write_data:
+            write_data['updated_at'] = utc_now_naive()
+        if not write_data:
+            return 0
+        db = cls._db()
+        table = cls.table_name()
+        where = cls.normalise(conditions, 'params')
         if 'chat' in write_data and conditions.get('id'):
             sid = str(conditions['id'])
             chat_val = list(write_data['chat'] or [])
@@ -1250,22 +1356,22 @@ class Session(Model):
                 write_data['chat'] = []
             else:
                 write_data['chat'] = session_blobs.compact_chat_for_storage(chat_val)
+            prepared = cls._prepare_data(write_data)
             if not chat_val:
                 await session_messages.ensure_table()
-                db = cls._db()
                 async with session_messages._session_lock(sid):
                     async with db.transaction():
                         await session_messages.sync_messages(sid, [])
-                        result = await super().update_one(conditions, write_data)
+                        result = await db.update_one(table, where, prepared)
             else:
                 await session_messages.sync_messages(sid, chat_val)
-                result = await super().update_one(conditions, write_data)
+                result = await db.update_one(table, where, prepared)
         else:
-            result = await super().update_one(conditions, write_data)
+            result = await db.update_one(table, where, cls._prepare_data(write_data))
         if conditions.get('id'):
             from cognitrix.sessions import index as chat_index
 
-            await chat_index.refresh(str(conditions['id']))
+            await chat_index.refresh(str(conditions['id']), preserve_changed=not should_bump)
         return result
 
     @classmethod

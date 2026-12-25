@@ -80,7 +80,7 @@ def _strip_code(text: str) -> str:
 
 
 def now_iso() -> str:
-    return datetime.now(UTC).isoformat().replace('+00:00', 'Z')
+    return datetime.now(UTC).isoformat(timespec='microseconds').replace('+00:00', 'Z')
 
 
 def handle(name: str) -> str:

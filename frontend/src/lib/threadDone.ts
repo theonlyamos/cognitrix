@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { api, errorMessage } from '@/lib/api';
-import { chatsEdited } from '@/lib/chatNav';
+import { chatsEdited, chatsStale } from '@/lib/chatNav';
 import { tr } from '@/lib/i18n';
 
 /**
@@ -89,6 +89,7 @@ export async function markThreadDone(chat: DoneTarget): Promise<boolean> {
     return false;
   } finally {
     chatsEdited();
+    chatsStale();
   }
 }
 
@@ -104,5 +105,6 @@ export async function reopenThread(chat: DoneTarget, opts: { repin?: boolean } =
     return false;
   } finally {
     chatsEdited();
+    chatsStale();
   }
 }

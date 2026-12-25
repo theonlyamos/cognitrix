@@ -113,8 +113,8 @@ html.dark {
   --syn-alt:#6fb3d2;
 }
 
-/* Chart series colours (usage charts). Made from the theme's own colours, so
-   a custom theme recolours them too; not part of the theme contract. */
+/* Chart series colours and dual-rail derived surfaces. Made from the theme's
+   own colours, so a custom theme recolours them too; not part of the theme contract. */
 :root {
   --chart-1: color-mix(in oklab, var(--accent) 62%, var(--fg));
   --chart-1-soft: color-mix(in oklab, var(--chart-1) 36%, transparent);
@@ -122,12 +122,22 @@ html.dark {
   --chart-3: var(--violet-ink);
   --chart-4: var(--warn-ink);
   --chart-5: color-mix(in oklab, var(--fg-dim) 60%, transparent);
+  --rail-bg: color-mix(in oklab, var(--panel-2) 55%, var(--bg));
+  --row-selected: color-mix(in oklab, var(--accent) 14%, var(--panel-2));
+  --tip-bg: var(--fg);
+  --tip-fg: var(--bg);
+  --tip-kbd-bg: color-mix(in oklab, var(--bg) 16%, transparent);
 }
 html.dark {
   --chart-1: var(--accent);
   --chart-2: var(--info);
   --chart-3: var(--violet);
   --chart-4: var(--warn);
+  --rail-bg: color-mix(in oklab, var(--bg) 45%, var(--panel));
+  --row-selected: color-mix(in oklab, var(--accent) 11%, var(--panel-2));
+  --tip-bg: var(--panel-2);
+  --tip-fg: var(--fg);
+  --tip-kbd-bg: color-mix(in oklab, var(--fg) 14%, transparent);
 }
 
 @layer base {
@@ -471,4 +481,104 @@ html.quick-ask-window #root { background: transparent !important; }
   /* A bottom sheet's own bottom padding plus the home indicator. */
   .sheet-safe { padding-bottom: env(safe-area-inset-bottom, 0px); }
   @media (min-width: 768px) { .sheet-safe { padding-bottom: 0; } }
+}
+
+/* ---------- Option A v3 Dual-Rail Sidebar & Zero-Shift Chat Rows ---------- */
+.cx-rail-surface { background: var(--rail-bg); }
+
+@media (min-width: 768px) {
+  .cx-rail-active::before {
+    content: "";
+    position: absolute;
+    left: -7px;
+    top: 8px;
+    bottom: 8px;
+    width: 3px;
+    border-radius: 0 3px 3px 0;
+    background: var(--accent-ink);
+  }
+  html.dark .cx-rail-active::before { background: var(--accent); }
+}
+
+.cx-rail-tip {
+  position: absolute;
+  left: calc(100% + 10px);
+  top: 50%;
+  transform: translateY(-50%);
+  white-space: nowrap;
+  background: var(--tip-bg);
+  color: var(--tip-fg);
+  padding: 5px 8px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  display: none;
+  align-items: center;
+  gap: 7px;
+  box-shadow: 0 12px 30px rgba(0, 0, 0, .24), 0 2px 6px rgba(0, 0, 0, .12);
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity .1s;
+  z-index: 65;
+}
+@media (min-width: 768px) {
+  .cx-rail-tip { display: inline-flex; }
+  .cx-rail-trigger:hover > .cx-rail-tip,
+  .cx-rail-trigger:focus-visible > .cx-rail-tip,
+  .cx-rail-tip.cx-rail-tip-fixed {
+    opacity: 1;
+    visibility: visible;
+  }
+}
+.cx-rail-tip.cx-rail-tip-fixed {
+  position: fixed;
+}
+.cx-rail-tip::before {
+  content: "";
+  position: absolute;
+  left: -4px;
+  top: 50%;
+  transform: translateY(-50%) rotate(45deg);
+  width: 8px;
+  height: 8px;
+  background: var(--tip-bg);
+}
+.cx-rail-tip-kbd {
+  font-family: var(--font-code);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--tip-kbd-bg);
+  color: var(--tip-fg);
+}
+
+.cx-chat-row {
+  --row-bg: var(--panel);
+}
+.cx-chat-row:hover {
+  --row-bg: var(--panel-2);
+}
+.cx-chat-row[data-selected="true"] {
+  --row-bg: var(--row-selected);
+}
+.cx-chat-row-btn[aria-current="page"] {
+  background: var(--row-selected);
+}
+.cx-chat-row-btn[aria-current="page"]::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 2.5px;
+  border-radius: 0 2px 2px 0;
+  background: var(--accent-ink);
+}
+html.dark .cx-chat-row-btn[aria-current="page"]::before {
+  background: var(--accent);
+}
+.cx-row-actions {
+  background: linear-gradient(90deg, transparent 0%, var(--row-bg) 22%, var(--row-bg) 100%);
 }

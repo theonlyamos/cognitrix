@@ -433,4 +433,47 @@ describe('what a notification opens', () => {
     await act(async () => { await polls[10000](); });
     expect(systemNotify).toHaveBeenCalledWith(expect.objectContaining({ tag: 'task-t1-failed', renotify: true, href: '/tasks/t1' }));
   });
+
+  it('persists chat notifications as read when viewing a chat and on window focus', async () => {
+    setViewingChat(null);
+    const focusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    try {
+      render(<NotificationsProvider suppressBackground><Probe /></NotificationsProvider>);
+      act(() => {
+        ctx.push({ event: 'agent_alert', title: 'Chat 1', body: 'Ping', href: '/home?chat=s1' });
+        ctx.push({ event: 'agent_alert', title: 'Team chat 2', body: 'Ping', href: '/home?team=t1&chat=s2#m1' });
+        ctx.push({ event: 'task_failed', title: 'Task 1', body: 'Failed', href: '/tasks/t1' });
+      });
+      expect(ctx.unread).toBe(3);
+
+      // Opening chat s1 marks only s1 read and persists it after leaving s1.
+      act(() => { setViewingChat('s1'); });
+      await waitFor(() => expect(ctx.unread).toBe(2));
+      expect(ctx.notifications.find((n) => n.href === '/home?chat=s1')?.read).toBe(true);
+      expect(ctx.notifications.find((n) => n.href === '/home?team=t1&chat=s2#m1')?.read).toBe(false);
+      expect(ctx.notifications.find((n) => n.href === '/tasks/t1')?.read).toBe(false);
+
+      act(() => { setViewingChat('s3'); });
+      expect(ctx.notifications.find((n) => n.href === '/home?chat=s1')?.read).toBe(true);
+
+      // A notification arriving for the active chat while unfocused stays unread until focus returns.
+      focusSpy.mockReturnValue(false);
+      act(() => {
+        ctx.push({ event: 'agent_alert', title: 'Chat 3 away', body: 'Done', href: '/home?chat=s3' });
+      });
+      expect(ctx.notifications.find((n) => n.href === '/home?chat=s3')?.read).toBe(false);
+
+      focusSpy.mockReturnValue(true);
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      await waitFor(() => expect(ctx.notifications.find((n) => n.href === '/home?chat=s3')?.read).toBe(true));
+
+      // markChatRead also handles team chat hrefs with hash fragments without touching non-chat alerts.
+      act(() => { ctx.markChatRead('s2'); });
+      expect(ctx.notifications.find((n) => n.href === '/home?team=t1&chat=s2#m1')?.read).toBe(true);
+      expect(ctx.notifications.find((n) => n.href === '/tasks/t1')?.read).toBe(false);
+    } finally {
+      setViewingChat(null);
+      focusSpy.mockRestore();
+    }
+  });
 });

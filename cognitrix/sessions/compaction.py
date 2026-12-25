@@ -761,7 +761,7 @@ async def maybe_compact(session: Any, agent: Any) -> None:
         logger.warning("Compaction skipped: summarizer returned no summary")
         return
     if fold_history(session, fold_count, fingerprint, summary):
-        await session.save()
+        await session.save(bump_updated_at=False)
         logger.info("Compacted session history: folded %s entries into a summary", fold_count)
 
 

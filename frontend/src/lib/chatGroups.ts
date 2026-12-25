@@ -62,11 +62,62 @@ export function groupKey(chat: GroupableChat): string {
   return chat.kind === 'team' ? `team:${chat.team_id || ''}` : `agent:${chat.agent_id || ''}`;
 }
 
+const SUB_MS_RE = /\.(\d+)/;
+
+/** Sub-millisecond digits (4..9 after '.') normalized to 6 digits for tie-breaking. */
+function subMsFraction(value?: string | null): number {
+  if (!value) return 0;
+  const match = SUB_MS_RE.exec(value);
+  if (!match || match[1].length <= 3) return 0;
+  return Number(match[1].slice(3, 9).padEnd(6, '0')) || 0;
+}
+
+/**
+ * Parse a chat timestamp string into epoch milliseconds.
+ * Safely handles naive ISO (`YYYY-MM-DDTHH:MM:SS`, treated as UTC), space-separated
+ * SQLite strings (`YYYY-MM-DD HH:MM:SS`, treated as UTC), UTC `Z`, and explicit
+ * numeric offsets (`+02:00` or `+0200`).
+ * Returns 0 for missing or unparseable values.
+ */
+export function chatTimestampMs(value?: string | null): number {
+  if (!value) return 0;
+  const trimmed = value.trim();
+  if (!trimmed) return 0;
+  let normalized = trimmed.replace(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})/, '$1T$2');
+  normalized = normalized.replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
+  if (/^\d{4}-\d{2}-\d{2}T/.test(normalized) && !/([Zz]|[+-]\d{2}:\d{2})$/.test(normalized)) {
+    normalized += 'Z';
+  }
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+/** Descending instant comparator (newest first), with sub-millisecond tie-breaking. */
+export function compareChatTimeDesc(a?: string | null, b?: string | null): number {
+  const diff = chatTimestampMs(b) - chatTimestampMs(a);
+  if (diff !== 0) return diff;
+  return subMsFraction(b) - subMsFraction(a);
+}
+
+export type TimeBucket = 'today' | 'yesterday' | 'earlier';
+
+/** Group a chat timestamp into local calendar day buckets: Today, Yesterday, Earlier. */
+export function chatTimeBucket(value?: string | null, nowMs = Date.now()): TimeBucket {
+  const ms = chatTimestampMs(value);
+  if (ms <= 0) return 'earlier';
+  const now = new Date(nowMs);
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  if (ms >= startOfToday) return 'today';
+  const startOfYesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime();
+  if (ms >= startOfYesterday) return 'yesterday';
+  return 'earlier';
+}
+
 /** True when a thread has a snooze timestamp still in the future. */
 export function isSnoozedChat(chat: Pick<GroupableChat, 'snoozed_until'>, nowMs = Date.now()): boolean {
   if (!chat.snoozed_until) return false;
-  const wakeMs = Date.parse(chat.snoozed_until);
-  return Number.isFinite(wakeMs) && wakeMs > nowMs;
+  const wakeMs = chatTimestampMs(chat.snoozed_until);
+  return wakeMs > nowMs;
 }
 
 /** Soonest future snooze wake-up timestamp (epoch ms) among active snoozed chats, or null. */
@@ -77,8 +128,8 @@ export function nextSnoozeWakeMs(
   let soonest: number | null = null;
   for (const chat of chats) {
     if (chat.archived || chat.settled || !chat.snoozed_until) continue;
-    const wakeMs = Date.parse(chat.snoozed_until);
-    if (!Number.isFinite(wakeMs) || wakeMs <= nowMs) continue;
+    const wakeMs = chatTimestampMs(chat.snoozed_until);
+    if (wakeMs <= nowMs) continue;
     if (soonest === null || wakeMs < soonest) soonest = wakeMs;
   }
   return soonest;
@@ -86,8 +137,8 @@ export function nextSnoozeWakeMs(
 
 /** Compact local label for a snooze wake-up time (e.g. "3:30 PM", "Thu 9:00 AM", "Dec 24"). */
 export function formatSnoozeUntil(iso: string, nowMs = Date.now(), locale?: string): string {
-  const wakeMs = Date.parse(iso);
-  if (!Number.isFinite(wakeMs)) return '';
+  const wakeMs = chatTimestampMs(iso);
+  if (wakeMs <= 0) return '';
   const wake = new Date(wakeMs);
   const now = new Date(nowMs);
   const sameDay =
@@ -105,7 +156,12 @@ export function formatSnoozeUntil(iso: string, nowMs = Date.now(), locale?: stri
 }
 
 const newest = (chats: GroupableChat[]) =>
-  chats.reduce((best, c) => (String(c.updated_at || '') > best ? String(c.updated_at || '') : best), '');
+  chats.reduce((best, c) => {
+    const ts = c.updated_at || '';
+    if (!ts) return best;
+    if (!best) return ts;
+    return compareChatTimeDesc(best, ts) > 0 ? ts : best;
+  }, '');
 
 /**
  * Split chats (already sorted newest first) into thread groups.
@@ -149,16 +205,19 @@ export function groupChats<T extends GroupableChat>(
     else byKey.set(key, [chat]);
   }
   // Snoozed threads read soonest-to-wake first.
-  snoozed.sort((a, b) => Date.parse(a.snoozed_until || '') - Date.parse(b.snoozed_until || ''));
+  snoozed.sort((a, b) => chatTimestampMs(a.snoozed_until) - chatTimestampMs(b.snoozed_until));
   // Settled threads read most-recently-settled first.
   settled.sort((a, b) =>
-    String(b.settled_at || b.updated_at || '').localeCompare(String(a.settled_at || a.updated_at || '')));
-  // A section is ordered by its newest chat, counting pinned ones too, so an
-  // agent you just used stays near the top even if its latest chat is pinned.
-  const all = new Map<string, T[]>();
-  for (const chat of chats) {
+    compareChatTimeDesc(a.settled_at || a.updated_at, b.settled_at || b.updated_at));
+  // A section is ordered by its newest active or pinned chat, so archiving,
+  // settling or snoozing an old chat never jumps an agent section to the top,
+  // while an agent you just used stays near the top even if its latest chat is pinned.
+  const visible = new Map<string, T[]>();
+  for (const chat of [...pinned, ...active]) {
     const key = groupKey(chat);
-    all.set(key, [...(all.get(key) || []), chat]);
+    const list = visible.get(key);
+    if (list) list.push(chat);
+    else visible.set(key, [chat]);
   }
   const groups = [...byKey.entries()].map(([key, list]) => {
     const first = list[0];
@@ -167,10 +226,10 @@ export function groupChats<T extends GroupableChat>(
       kind: first.kind === 'team' ? 'team' as const : 'agent' as const,
       id: String((first.kind === 'team' ? first.team_id : first.agent_id) || ''),
       chats: list,
-      latest: newest(all.get(key) || list),
+      latest: newest(visible.get(key) || list),
     };
   });
-  groups.sort((a, b) => b.latest.localeCompare(a.latest));
+  groups.sort((a, b) => compareChatTimeDesc(a.latest, b.latest));
   return { pinned, active, groups, snoozed, settled, archived };
 }
 
@@ -249,6 +308,13 @@ export function deviceNameWithOs(name: string, platform?: string | null): string
   return os ? tr('ui.chatDevices.nameOs', { name, os }) : name;
 }
 
+/** Short chip code for off-server runs (`SBX` / `PC`); empty for server or older. */
+export function deviceChipCode(kind: DeviceKind): string {
+  if (kind === 'sandbox') return 'SBX';
+  if (kind === 'paired' || kind === 'device') return 'PC';
+  return '';
+}
+
 /**
  * Like groupChats, but the sections are the devices chats last ran on.
  * Pinned, snoozed, settled and archived chats are split off exactly as there.
@@ -261,12 +327,16 @@ export function groupChatsByDevice<T extends GroupableChat>(
   const byKey = new Map<string, T[]>();
   for (const chat of active) {
     const key = deviceKey(chat);
-    byKey.set(key, [...(byKey.get(key) || []), chat]);
+    const list = byKey.get(key);
+    if (list) list.push(chat);
+    else byKey.set(key, [chat]);
   }
-  const all = new Map<string, T[]>();
-  for (const chat of chats) {
+  const visible = new Map<string, T[]>();
+  for (const chat of [...pinned, ...active]) {
     const key = deviceKey(chat);
-    all.set(key, [...(all.get(key) || []), chat]);
+    const list = visible.get(key);
+    if (list) list.push(chat);
+    else visible.set(key, [chat]);
   }
   const groups = [...byKey.entries()].map(([key, list]) => {
     // The newest chat names the device: a PC renamed since keeps one section.
@@ -280,10 +350,10 @@ export function groupChatsByDevice<T extends GroupableChat>(
       form: ran?.form ?? null,
       platform: ran?.platform ?? null,
       chats: list,
-      latest: newest(all.get(key) || list),
+      latest: newest(visible.get(key) || list),
     };
   });
-  groups.sort((a, b) => DEVICE_ORDER[a.kind] - DEVICE_ORDER[b.kind] || b.latest.localeCompare(a.latest));
+  groups.sort((a, b) => DEVICE_ORDER[a.kind] - DEVICE_ORDER[b.kind] || compareChatTimeDesc(a.latest, b.latest));
   return { pinned, active, groups, snoozed, settled, archived };
 }
 

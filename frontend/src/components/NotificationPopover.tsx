@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useNotifications, type AppNotification } from '@/context/NotificationsContext';
 import { cn } from '@/lib/utils';
@@ -41,19 +41,28 @@ export function NotificationRow({ n, onOpen }: { n: AppNotification; onOpen: (n:
 }
 
 /** The bell's dropdown: newest notifications, split into "needs you" and the rest. */
-export default function NotificationPopover({ onClose, placement = 'below' }: {
+export default function NotificationPopover({ onClose, placement = 'below', triggerRef }: {
   onClose: () => void;
   /** below: under a top bar button. sidebar: up from the sidebar's footer. */
   placement?: 'below' | 'sidebar';
+  /** Trigger button whose clicks toggle the popover rather than triggering outside-dismiss. */
+  triggerRef?: RefObject<HTMLElement | null>;
 }) {
   const { notifications, markAllRead, markRead, inbox } = useNotifications();
   const navigate = useNavigate();
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+        triggerRef?.current?.focus();
+      }
+    };
     const onClick = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
+      const target = e.target as Node;
+      if (ref.current?.contains(target) || triggerRef?.current?.contains(target)) return;
+      onClose();
     };
     document.addEventListener('keydown', onKey);
     document.addEventListener('mousedown', onClick);
@@ -61,7 +70,7 @@ export default function NotificationPopover({ onClose, placement = 'below' }: {
       document.removeEventListener('keydown', onKey);
       document.removeEventListener('mousedown', onClick);
     };
-  }, [onClose]);
+  }, [onClose, triggerRef]);
 
   const open = (n: AppNotification) => {
     markRead(n.id);
@@ -78,12 +87,14 @@ export default function NotificationPopover({ onClose, placement = 'below' }: {
       aria-label={tr('ui.notificationPopover.notifications')}
       className={cn(
         'w-[380px] max-w-[calc(100vw-24px)] overflow-hidden rounded-xl border border-line bg-panel shadow-panel',
-        placement === 'below' ? 'absolute right-0 top-[46px]' : 'fixed bottom-[calc(3.5rem+env(safe-area-inset-bottom,0px))] left-[calc(0.75rem+env(safe-area-inset-left,0px))] z-[60]',
+        placement === 'below'
+          ? 'absolute right-0 top-[46px]'
+          : 'fixed bottom-[calc(4.25rem+env(safe-area-inset-bottom,0px))] left-[calc(0.75rem+env(safe-area-inset-left,0px))] z-[60] md:bottom-3 md:left-[60px]',
       )}
     >
       <div className="flex items-center justify-between border-b border-line px-3.5 py-3">
         <span className="text-[14px] font-semibold">{tr('ui.notificationPopover.notifications')}</span>
-        <button type="button" onClick={markAllRead} className="text-[12.5px] text-fg-dim hover:text-fg">
+        <button type="button" onClick={markAllRead} className="inline-flex min-h-11 items-center text-[12.5px] text-fg-dim hover:text-fg md:min-h-0">
           {tr('ui.notificationPopover.markAllRead')}
         </button>
       </div>
@@ -91,7 +102,7 @@ export default function NotificationPopover({ onClose, placement = 'below' }: {
         <Link
           to="/inbox"
           onClick={onClose}
-          className="mx-2 mt-2 flex items-center gap-2 rounded-lg border border-warn/40 bg-warn/10 px-3 py-2.5 text-[13px]"
+          className="mx-2 mt-2 flex min-h-11 items-center gap-2 rounded-lg border border-warn/40 bg-warn/10 px-3 py-2.5 text-[13px] md:min-h-0"
         >
           <span className="font-mono text-[10px] tracking-[0.1em] text-warn-ink">{tr('ui.notificationPopover.needsYouLength', { length: inbox.length })}</span>
           <span className="flex-1 truncate text-fg">{tr('ui.notificationPopover.openYourInboxToAnswer')}</span>
@@ -108,9 +119,9 @@ export default function NotificationPopover({ onClose, placement = 'below' }: {
           ))}
         </ul>
       )}
-      <div className="flex justify-between border-t border-line px-3.5 py-2.5 text-[12.5px]">
-        <Link to="/inbox" onClick={onClose} className="text-accent-ink hover:underline">{tr('ui.notificationPopover.openInbox')}</Link>
-        <Link to="/inbox?tab=recent" onClick={onClose} className="text-fg-dim hover:text-fg">{tr('ui.notificationPopover.allNotificationsAndSettings')}</Link>
+      <div className="flex justify-between border-t border-line px-3.5 py-1.5 text-[12.5px] md:py-2.5">
+        <Link to="/inbox" onClick={onClose} className="inline-flex min-h-11 items-center text-accent-ink hover:underline md:min-h-0">{tr('ui.notificationPopover.openInbox')}</Link>
+        <Link to="/inbox?tab=recent" onClick={onClose} className="inline-flex min-h-11 items-center text-fg-dim hover:text-fg md:min-h-0">{tr('ui.notificationPopover.allNotificationsAndSettings')}</Link>
       </div>
     </div>
   );

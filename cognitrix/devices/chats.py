@@ -50,7 +50,7 @@ async def reconcile_chats(owner: str, session_ids: Iterable[str] | None = None, 
             changed += await _reconcile_one(owner, session_id, engine)
         except Exception:  # noqa: BLE001 - one chat never blocks the rest
             logger.exception('Could not settle the synced chat %s here', session_id)
-        await index.refresh(session_id)
+        await index.refresh(session_id, monotonic_changed=True)
     index._bump(str(owner))  # noqa: SLF001 - the chat list re-reads
     return changed
 
@@ -127,6 +127,12 @@ async def _clean_up_deleted(binding) -> None:
     except Exception:  # noqa: BLE001
         logger.debug('Could not delete side questions for %s', binding.session_id, exc_info=True)
     await finish_delete(token)
+    try:
+        from cognitrix.sessions import index as chat_index
+
+        await chat_index.forget(binding.session_id)
+    except Exception:  # noqa: BLE001
+        logger.debug('Could not drop chat index for %s', binding.session_id, exc_info=True)
     try:
         from cognitrix.sessions.sharing import drop_shares
 

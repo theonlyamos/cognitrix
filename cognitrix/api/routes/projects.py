@@ -199,7 +199,7 @@ def _fold_workers(waiting: dict[str, list[dict[str, Any]]], lead: dict[str, str]
 
 
 async def _chats_of(user_id: str, project_id: str, leads: dict[str, str] | None = None) -> list[dict[str, Any]]:
-    from cognitrix.sessions.groups import group_summary_fields
+    from cognitrix.sessions.groups import group_summary_fields, timestamp_sort_key
     from cognitrix.sessions.index import KIND_AGENT, KIND_TEAM, ChatIndex
 
     rows = await ChatIndex.find({'user_id': str(user_id), 'project_id': str(project_id)}) or []
@@ -216,7 +216,7 @@ async def _chats_of(user_id: str, project_id: str, leads: dict[str, str] | None 
         'message_count': row.message_count,
         'updated_at': row.changed,
     } for row in rows if row.kind in (KIND_AGENT, KIND_TEAM) and not row.incognito]
-    chats.sort(key=lambda c: str(c['updated_at'] or ''), reverse=True)
+    chats.sort(key=lambda c: timestamp_sort_key(c.get('updated_at')), reverse=True)
     return chats
 
 
@@ -237,6 +237,7 @@ async def _tasks_of(user_id: str, project_id: str) -> list[dict[str, Any]]:
 async def list_projects(archived: bool = False, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
     owner = _owner(ctx)
     rows = await store.projects_of(owner, archived=archived)
+    from cognitrix.sessions.groups import timestamp_sort_key
     from cognitrix.sessions.index import ChatIndex
 
     run_key = _run_key(ctx)
@@ -255,7 +256,11 @@ async def list_projects(archived: bool = False, ctx: AuthContext = Depends(jwt_o
             continue
         entry = counts.setdefault(row.project_id, dict(empty))
         entry['chats'] += 1
-        entry['last_active'] = max(entry['last_active'], row.changed or '')
+        if row.changed and (
+            not entry['last_active']
+            or timestamp_sort_key(row.changed) > timestamp_sort_key(entry['last_active'])
+        ):
+            entry['last_active'] = row.changed
         project_of[row.session_id] = row.project_id
         titles[row.session_id] = row.custom_title or row.title
     leads = {worker: lead for worker, lead in leads.items() if lead in project_of}
@@ -271,7 +276,7 @@ async def list_projects(archived: bool = False, ctx: AuthContext = Depends(jwt_o
         if session_id in project_of and project_of[session_id] in shown:
             items += [{**item, 'project_id': project_of[session_id], 'chat_title': titles.get(session_id, '')}
                       for item in found]
-    items.sort(key=lambda i: str(i.get('created_at') or ''), reverse=True)
+    items.sort(key=lambda i: timestamp_sort_key(i.get('created_at')), reverse=True)
     return {'projects': [store.view(p, counts.get(str(p.id), dict(empty))) for p in rows], 'waiting': items}
 
 
@@ -333,7 +338,7 @@ async def delete_project(project_id: str, delete_chats: bool = False,
         from cognitrix.sessions.index import ChatIndex, refresh
 
         for entry in await ChatIndex.find({'project_id': str(row.id)}) or []:
-            await refresh(entry.session_id)
+            await refresh(entry.session_id, preserve_changed=True)
     return {'deleted': True, 'chats': touched, 'kept_repos': report.get('kept_repos', '')}
 
 
@@ -345,7 +350,7 @@ async def move_chat(session_id: str, body: MoveBody, ctx: AuthContext = Depends(
         session = await store.move_chat(_owner(ctx), session_id, body.project_id)
     except ProjectError as exc:
         raise _error(exc) from None
-    await refresh(session_id)
+    await refresh(session_id, preserve_changed=True)
     return {'id': session_id, 'project_id': getattr(session, 'project_id', None)}
 
 

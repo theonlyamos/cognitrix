@@ -96,6 +96,7 @@ import { useTailWindow } from '@/hooks/useTailWindow';
 import { usePaginatedChat } from '@/hooks/usePaginatedChat';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { CHATS_EDITED, chatHref, chatsStale, isPopoutSearch, newChatHref, setChatNav, withPopout, type ChatsEditedDetail } from '@/lib/chatNav';
+import { compareChatTimeDesc, type ChatRanOn } from '@/lib/chatGroups';
 import { getSpeechPrefs, speakText, stopSpeaking } from '@/lib/speech';
 import { setViewingChat } from '@/lib/chatPresence';
 import { scriptCode, useApprovalResponse, type ApprovalRequest } from '@/hooks/useApprovalResponse';
@@ -108,7 +109,7 @@ import ComputerChip from '@/components/ComputerChip';
 import { devicesApi, pendingRunsOnSave, type RunsOn, type SyncDevice } from '@/lib/syncDevices';
 import { PcScreenPanel } from '@/components/PcScreen';
 import { getChatComputer, listBrowsers, listDevices, pendingChatComputerSave, setChatComputer, type PairedDevice } from '@/lib/devices';
-import { getChatTeam, getProject, listProjects, projectSwatch, setChatTeam, type Project } from '@/lib/projects';
+import { getChatTeam, getProject, listProjects, newProjectChatHref, projectSwatch, setChatTeam, type Project } from '@/lib/projects';
 import { ChillScreen, ModeSwitch, type ChillRailItem } from '@/components/chill/ChillScreen';
 import { repliesOf, splitTurns, type ChillTurn } from '@/lib/chillTurns';
 import { FileCards } from '@/components/files/FileCards';
@@ -117,7 +118,8 @@ import { madeInTurn, usedComputer } from '@/lib/chillMade';
 import { ComputerPreview } from '@/components/ComputerPreview';
 import { InfoCard } from '@/components/cards/InfoCard';
 import { FilesShelf } from '@/components/files/FilesShelf';
-import { ThreadDoneButton, ThreadDoneHint } from '@/components/ThreadDone';
+import { ProjectBreadcrumb } from '@/components/ProjectBreadcrumb';
+import { ThreadDoneBanner, ThreadDoneButton, ThreadDoneHint } from '@/components/ThreadDone';
 import { canMarkDone } from '@/lib/threadDone';
 import { CHILL_PATH, isModeSwitchKey, setUiMode } from '@/lib/uiMode';
 import { indexChangedFiles, matchChangedFile } from '@/lib/changedFileMatch';
@@ -170,7 +172,9 @@ interface ChatSummary extends ConvoSummary {
   agent_id: string | null;
   team_id: string | null;
   running?: boolean;
+  waiting?: boolean;
   project_id?: string | null;
+  ran_on?: ChatRanOn | null;
 }
 
 const sessionKey = (agentId: string) => `chatSession:${agentId}`;
@@ -784,6 +788,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   // Conversations — server-side sessions per agent (task runs excluded).
   const convosPath = agentId ? `/sessions/agents/${agentId}?exclude_tasks=true` : null;
+  const convosPathRef = useRef<string | null>(convosPath);
+  convosPathRef.current = convosPath;
   const { data: convos, refetch: refetchConvos, loadedPath: convosLoadedPath } = useResource<ConvoSummary[]>(convosPath);
   // True once `convos` is this agent's list (not the previous agent's).
   const convosReady = convos !== null && convosLoadedPath === convosPath;
@@ -796,14 +802,22 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const { data: allChatsData, refetch: refetchAllChats, setData: setAllChatsData } = useResource<ChatSummary[]>('/sessions/chats');
   // This agent's list moved on (a turn ended, a chat was made): re-read the
   // combined list here and in the app sidebar.
-  // Not when the list first arrives (opening the page, switching agents):
-  // nothing moved on then, and the combined list was read a moment ago.
+  // Not when the list first arrives (opening the page, switching agents) or
+  // right after CHATS_EDITED already refetched allChats.
   const convosSeenRef = useRef<string | null>(null);
+  const skipNextConvosSyncRef = useRef(false);
   useEffect(() => {
     if (!convos) return;
     const first = convosSeenRef.current !== convosLoadedPath;
     convosSeenRef.current = convosLoadedPath;
-    if (first) return;
+    if (first) {
+      skipNextConvosSyncRef.current = false;
+      return;
+    }
+    if (skipNextConvosSyncRef.current) {
+      skipNextConvosSyncRef.current = false;
+      return;
+    }
     void refetchAllChats({ silent: true });
     chatsStale();
   }, [convos, convosLoadedPath, refetchAllChats]);
@@ -821,7 +835,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     }
     return merged.sort((a, b) =>
       Number(!!b.pinned) - Number(!!a.pinned)
-      || String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+      || compareChatTimeDesc(a.updated_at, b.updated_at));
   }, [allChatsData, convos, agentById, teamById, agentId]);
 
   // Who the user chatted with last (agent or team), newest first.
@@ -842,7 +856,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // composer rather than a separate who-to-talk-to screen.
   const [picking, setPicking] = useState(false);
   const convosSorted = useMemo(
-    () => [...(convos || [])].sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || '')),
+    () => [...(convos || [])].sort((a, b) => compareChatTimeDesc(a.updated_at, b.updated_at)),
     [convos],
   );
   const convosRef = useRef(convosSorted);
@@ -1483,7 +1497,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // /home?project=<id> starts a new chat in that project: it takes the
   // project's folders and computer, and the chat box shows the project.
   const [projectsList, setProjectsList] = useState<Project[]>([]);
-  useEffect(() => { listProjects().then(setProjectsList).catch(() => {}); }, []);
+  const refreshProjects = useCallback(() => {
+    listProjects().then(setProjectsList).catch(() => {});
+  }, []);
+  useEffect(() => { refreshProjects(); }, [refreshProjects]);
   const [draftProject, setDraftProject] = useState<string | null>(null);
   const draftProjectRef = useRef<string | null>(null);
   draftProjectRef.current = draftProject;
@@ -1533,6 +1550,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       ?? (sessionProject?.sid === activeSessionId ? sessionProject.pid : null))
     : draftProject;
   const chatProject = chatProjectId ? projectsList.find((p) => p.id === chatProjectId) ?? null : null;
+  const fetchedMissingProjectRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!chatProjectId) return;
+    if (projectsList.some((p) => p.id === chatProjectId)) {
+      fetchedMissingProjectRef.current = null;
+      return;
+    }
+    if (fetchedMissingProjectRef.current === chatProjectId) return;
+    fetchedMissingProjectRef.current = chatProjectId;
+    refreshProjects();
+  }, [chatProjectId, projectsList, refreshProjects]);
   // The chat's computer: in a project set to one shared sandbox every agent
   // works on the project's desktop (see projects/context.py sandbox_identity),
   // otherwise on its own.
@@ -3277,14 +3305,22 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   };
   useEffect(() => {
     const onEdited = (event: Event) => {
-      void refetchConvos({ silent: true });
+      if (convosPathRef.current) {
+        skipNextConvosSyncRef.current = true;
+        void Promise.resolve(refetchConvos({ silent: true, throwOnError: true })).catch(() => {
+          skipNextConvosSyncRef.current = false;
+        });
+      } else {
+        void refetchConvos({ silent: true });
+      }
       void refetchAllChats({ silent: true });
+      refreshProjects();
       const deleted = (event as CustomEvent<ChatsEditedDetail>).detail?.deletedId;
       if (deleted) leaveDeletedRef.current(deleted);
     };
     window.addEventListener(CHATS_EDITED, onEdited);
     return () => window.removeEventListener(CHATS_EDITED, onEdited);
-  }, [refetchConvos, refetchAllChats]);
+  }, [refetchConvos, refetchAllChats, refreshProjects]);
 
   const empty = messages.length === 0 && !openingChat;
   // Saved one-to-one chats only, and never while a reply is on its way.
@@ -3397,6 +3433,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // Fast mode is offered when this chat runs on a CLI that has one.
   const fastProvider = hasFastMode(chatModel?.provider || currentAgent?.llm?.provider);
   const fastOn = fastProvider && (fastChoice ?? currentAgent?.llm?.fast_mode === true);
+  const waitingChatIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const item of notifications?.inbox ?? []) {
+      if ((item.kind === 'approval' || item.kind === 'question') && item.session_id) {
+        ids.add(item.session_id);
+      }
+    }
+    return ids;
+  }, [notifications?.inbox]);
+  const chatHeaderTitle = activeSessionId ? (activeChat?.title || tr('ui.home.chat')) : tr('ui.home.newChat');
+
   // Mark as done (draft A): saved one-to-one chats only (lib/threadDone.ts).
   const doneRunning = busy || (!!activeSessionId && runningIds.has(activeSessionId));
   const doneChat = activeSessionId && activeChat && !picking && canMarkDone(activeChat, { incognito })
@@ -4602,27 +4649,39 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         <ChatHorizon className={cn((empty || picking) && 'hidden')} />
         {/* Slim header: who the chat is with and its name, the model, reconnect
             while the stream is down, and the chat's side panel. */}
-        <header className="app-page-header flex min-h-14 flex-none flex-row flex-nowrap items-center gap-2 border-b border-line py-2 pl-16 pr-3 md:pl-5">
-          <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-2.5 overflow-hidden">
-            {/* A project chat is named by its project (its agents are in the message box). */}
-            {chatProject ? (
-              <button type="button" onClick={() => navigate(`/projects/${chatProject.id}`)}
-                className="flex min-w-0 flex-none items-center gap-2 hover:text-fg"
-                aria-label={tr('ui.projects.inProject', { name: chatProject.name })}>
-                <span aria-hidden className="h-2.5 w-2.5 flex-none rounded-full" style={{ background: projectSwatch(chatProject) }} />
-                <span className="hidden max-w-[16rem] truncate text-[14px] font-semibold sm:inline">{chatProject.name}</span>
-              </button>
-            ) : currentAgent && (
-              <span className="flex flex-none items-center gap-2" aria-label={tr('ui.home.chattingWithName', { name: currentAgent.name })}>
-                <AgentBadge name={currentAgent.name} avatar={currentAgent.avatar} />
-                <span className="hidden text-[14px] font-semibold sm:inline">{currentAgent.name}</span>
-              </span>
-            )}
-            {(chatProject || currentAgent) && <span aria-hidden className="hidden flex-none text-fg-dim sm:inline">/</span>}
-            <h1 className={cn('min-w-0 truncate text-[14px]', activeSessionId ? 'text-fg-dim max-sm:font-semibold max-sm:text-fg' : 'text-fg-dim')}>
-              {activeSessionId ? (activeChat?.title || tr('ui.home.chat')) : tr('ui.home.newChat')}
-            </h1>
-          </div>
+        <header className="app-page-header flex min-h-14 flex-none flex-row flex-nowrap items-center gap-1.5 border-b border-line py-1.5 pl-14 pr-2 sm:gap-2 sm:py-2 sm:pl-16 sm:pr-3 md:pl-5">
+          {chatProject ? (
+            <ProjectBreadcrumb
+              project={chatProject}
+              projects={projectsList}
+              chats={allChats}
+              activeChatId={activeSessionId}
+              chatTitle={chatHeaderTitle}
+              runningIds={runningIds}
+              waitingIds={waitingChatIds}
+              agentName={(c) => (c.kind === 'team' ? teamById.get(c.team_id || '')?.name : agentById.get(c.agent_id || '')?.name) || '?'}
+              agentAvatar={(c) => (c.kind === 'team' ? undefined : agentById.get(c.agent_id || '')?.avatar)}
+              onSelectChat={(c) => {
+                const full = allChats.find((x) => x.id === c.id) ?? (c as ChatSummary);
+                openChat(full);
+              }}
+              onNewInProject={(p) => navigate(withPopout(newProjectChatHref(p), popout))}
+              onOpenOverview={(p) => navigate(`/projects/${p.id}`)}
+            />
+          ) : (
+            <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-2.5 overflow-hidden">
+              {currentAgent && (
+                <span className="flex flex-none items-center gap-2" aria-label={tr('ui.home.chattingWithName', { name: currentAgent.name })}>
+                  <AgentBadge name={currentAgent.name} avatar={currentAgent.avatar} />
+                  <span className="hidden text-[14px] font-semibold sm:inline">{currentAgent.name}</span>
+                </span>
+              )}
+              {currentAgent && <span aria-hidden className="hidden flex-none text-fg-dim sm:inline">/</span>}
+              <h1 className={cn('min-w-0 truncate text-[14px]', activeSessionId ? 'text-fg-dim max-sm:font-semibold max-sm:text-fg' : 'text-fg-dim')}>
+                {chatHeaderTitle}
+              </h1>
+            </div>
+          )}
           <div className="flex flex-none items-center gap-1">
             {recordingNow && (
               <span role="status" title={tr('ui.recordings.thisChatIsBeingRecorded')}
@@ -4724,6 +4783,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             )}
           </div>
         </header>
+
+        {doneChat?.settled && !picking && <ThreadDoneBanner chat={doneChat} running={doneRunning} />}
 
         {activeSessionId && activeStartedBy?.session_id && !picking && (
           <div

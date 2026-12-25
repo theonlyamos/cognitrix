@@ -4,6 +4,7 @@ import { desktop, isDesktop, onDesktopEvent, systemNotify, type EngineStatus } f
 import { usePolling } from '@/hooks/usePolling';
 import { useUser } from '@/context/AppContext';
 import { getViewingChat, isLookingAtChat, subscribeViewingChat } from '@/lib/chatPresence';
+import { chatIdFromHref } from '@/lib/chatNav';
 import { answerApproval, approvalPreview, approvalTitle } from '@/lib/approvals';
 import { tr } from '@/lib/i18n';
 import {
@@ -202,6 +203,7 @@ interface NotificationsContextValue {
   openInboxItem: (item: InboxItem) => void;
   markAllRead: () => void;
   markRead: (id: string) => void;
+  markChatRead: (chatId: string) => void;
   dismiss: (id: string) => void;
   prefs: NotificationPrefs;
   setPref: (event: NotificationEvent, channel: keyof ChannelPrefs, value: boolean) => void;
@@ -559,6 +561,18 @@ export function NotificationsProvider({
 
   const markAllRead = useCallback(() => setNotifications((list) => list.map((n) => ({ ...n, read: true }))), []);
   const markRead = useCallback((id: string) => setNotifications((list) => list.map((n) => (n.id === id ? { ...n, read: true } : n))), []);
+  const markChatRead = useCallback((chatId: string) => {
+    if (!chatId) return;
+    setNotifications((list) => {
+      let changed = false;
+      const next = list.map((n) => {
+        if (n.read || chatIdFromHref(n.href) !== chatId) return n;
+        changed = true;
+        return { ...n, read: true };
+      });
+      return changed ? next : list;
+    });
+  }, []);
   const dismiss = useCallback((id: string) => setNotifications((list) => list.filter((n) => n.id !== id)), []);
   const dismissToast = useCallback((id: string) => setToasts((list) => list.filter((n) => n.id !== id)), []);
   const setPref = useCallback((event: NotificationEvent, channel: keyof ChannelPrefs, value: boolean) => {
@@ -654,6 +668,25 @@ export function NotificationsProvider({
     return () => window.removeEventListener('storage', onStorage);
   }, [prefsKey]);
 
+  // Viewing a chat marks its notifications read so switching away later
+  // doesn't return it to the sidebar's Unread filter. Pending inbox items
+  // (approvals, questions) remain tracked separately in `inbox`.
+  useEffect(() => {
+    if (!activeChat) return;
+    const markIfViewing = () => {
+      if (typeof document === 'undefined' || (!document.hidden && document.hasFocus())) {
+        markChatRead(activeChat);
+      }
+    };
+    markIfViewing();
+    window.addEventListener('focus', markIfViewing);
+    document.addEventListener('visibilitychange', markIfViewing);
+    return () => {
+      window.removeEventListener('focus', markIfViewing);
+      document.removeEventListener('visibilitychange', markIfViewing);
+    };
+  }, [activeChat, markChatRead, storeKey]);
+
   // Presence: tell the server when this browser is in front of the person
   // and which chat is open, so it doesn't push what is already on screen.
   useEffect(() => {
@@ -714,6 +747,7 @@ export function NotificationsProvider({
       openInboxItem,
       markAllRead,
       markRead,
+      markChatRead,
       dismiss,
       prefs,
       setPref,
@@ -729,7 +763,7 @@ export function NotificationsProvider({
       dismissToast,
       engine,
     }),
-    [notifications, inbox, inboxLoaded, refreshInbox, openInboxItem, markAllRead, markRead, dismiss, prefs, setPref, push, toasts, offerShown, acceptPushOffer, declinePushOffer, browserPermission, pushAvailable, pushVersion, notifyPushChanged, dismissToast, engine],
+    [notifications, inbox, inboxLoaded, refreshInbox, openInboxItem, markAllRead, markRead, markChatRead, dismiss, prefs, setPref, push, toasts, offerShown, acceptPushOffer, declinePushOffer, browserPermission, pushAvailable, pushVersion, notifyPushChanged, dismissToast, engine],
   );
 
   return (

@@ -34,7 +34,7 @@ export function useResource<T = unknown>(path: string | null, params?: GetParams
   // first: the read made when this part appears (or its path changes). It
   // may share an answer another part is reading or read a moment ago; a
   // refetch someone asks for always goes to the server.
-  const load = useCallback(async (first: boolean, opts?: { silent?: boolean }) => {
+  const load = useCallback(async (first: boolean, opts?: { silent?: boolean; throwOnError?: boolean }) => {
     if (path === null) {
       // Nothing to fetch any more: drop whatever is still out, and stop
       // showing it as loading (its own answer no longer will).
@@ -59,15 +59,17 @@ export function useResource<T = unknown>(path: string | null, params?: GetParams
       setData(answer);
       setLoadedPath(path);
     } catch (e) {
-      if (request !== latestRef.current) return;
-      showsKeptRef.current = null;
-      setError(errorMessage(e));
+      if (request === latestRef.current) {
+        showsKeptRef.current = null;
+        setError(errorMessage(e));
+      }
+      if (opts?.throwOnError) throw e;
     } finally {
       if (request === latestRef.current) setLoading(false);
     }
   }, [path, params]);
 
-  const refetch = useCallback((opts?: { silent?: boolean }) => load(false, opts), [load]);
+  const refetch = useCallback((opts?: { silent?: boolean; throwOnError?: boolean }) => load(false, opts), [load]);
 
   useEffect(() => {
     void load(true);

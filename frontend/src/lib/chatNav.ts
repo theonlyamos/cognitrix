@@ -92,6 +92,18 @@ export function chatHref(
   return withPopout(base, !!opts?.popout);
 }
 
+/** Extract `?chat=<id>` from a chat route href (e.g. `/home?chat=…` or `/home?team=…&chat=…`). */
+export function chatIdFromHref(href?: string | null): string | null {
+  if (!href) return null;
+  const hashIdx = href.indexOf('#');
+  const clean = hashIdx >= 0 ? href.slice(0, hashIdx) : href;
+  const qIdx = clean.indexOf('?');
+  if (qIdx < 0) return null;
+  const pathname = clean.slice(0, qIdx);
+  if (pathname && pathname !== '/home') return null;
+  return new URLSearchParams(clean.slice(qIdx + 1)).get('chat') || null;
+}
+
 /** A new chat: with no target, with the last agent; else with that agent or team. */
 export function newChatHref(target?: { kind: 'agent' | 'team'; id: string }, opts?: { popout?: boolean }) {
   const base = !target

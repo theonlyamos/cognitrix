@@ -80,11 +80,18 @@ class Rule:
     device_defaults: tuple[str, ...] = ()
     # A change to any member publishes the entire tuple with the same clock.
     atomic: tuple[frozenset[str], ...] = ()
+    # Opt in to syncing ``updated_at`` (sessions track real conversation activity
+    # there, so peers preserve chat ordering across device sync).
+    sync_updated_at: bool = False
 
     def local_columns(self, kind: str | None = None) -> frozenset[str]:
         if self.table == 'task_triggers' and kind in ('gmail', 'folder', 'calendar', 'github'):
             return self.local | {'source_id', 'cursor'}
         return self.local
+
+    def skipped_columns(self, kind: str | None = None) -> frozenset[str]:
+        skip = (SKIP_ALWAYS - {'updated_at'}) if self.sync_updated_at else SKIP_ALWAYS
+        return skip | self.local_columns(kind)
 
 
 @cache
@@ -313,7 +320,7 @@ RULES: dict[str, Rule] = {r.table: r for r in (
     # reading from/mirroring to ``session_messages`` transparently).
     Rule('sessions', owner='user_id', local=frozenset({'folders', 'pid', 'computer', 'granted_access'}),
          lists=frozenset({'chat'}), skip_if=('incognito', 'public_link_id', 'visitor_key'),
-         atomic=(THREAD_STATE,)),
+         atomic=(THREAD_STATE,), sync_updated_at=True),
     Rule('chat_indexes', owner='user_id', match=('session_id',), skip_if=('incognito',),
          atomic=(THREAD_STATE,)),
     Rule('memories', owner='user_id', local=frozenset({'shared'})),
