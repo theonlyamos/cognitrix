@@ -1001,4 +1001,28 @@ describe('transcript.ts notice and widget hydration', () => {
       { kind: 'inbox_stack' },
     ]);
   });
+
+  it('preserves stale state from notice payload and renders stale review banner with Revert anyway', async () => {
+    const parsed = parseNoticesFromOutcome({
+      notices: [
+        {
+          undo_id: 'u-stale-1',
+          category: 'setting',
+          label: 'Notifications updated',
+          state: 'stale',
+          stage_link: { label: 'Notifications', route: '/settings/notifications' },
+        },
+      ],
+    });
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].state).toBe('stale');
+
+    render(
+      <MemoryRouter>
+        <ChangeNotice notice={parsed[0]} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Revert anyway' })).toBeInTheDocument();
+  });
 });

@@ -358,4 +358,103 @@ describe('useUiActionBus', () => {
     });
     peerTab.close();
   });
+
+  it('supports manage_thread done op, theme/colorMode set_ui keys, and resetSequence across action types', () => {
+    const onManageThread = vi.fn();
+    const onSetUi = vi.fn();
+    const onOpenStage = vi.fn();
+
+    const { result } = renderHook(() =>
+      useUiActionBus({
+        sessionId: 'sess-1',
+        onManageThread,
+        onSetUi,
+        onOpenStage,
+      }),
+    );
+
+    expect(
+      result.current.handleEvent(
+        makeEvent({
+          action_id: 'uia_done_1',
+          seq: 2,
+          action: 'manage_thread',
+          payload: { op: 'done', target_session_id: 'sess-1' },
+        }),
+      ),
+    ).toBe(true);
+    expect(onManageThread).toHaveBeenCalledWith(
+      { op: 'done', target_session_id: 'sess-1' },
+      expect.objectContaining({ action_id: 'uia_done_1' }),
+    );
+
+    expect(
+      result.current.handleEvent(
+        makeEvent({
+          action_id: 'uia_theme_1',
+          seq: 2,
+          action: 'set_ui',
+          payload: { key: 'theme', value: 'nord' },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      result.current.handleEvent(
+        makeEvent({
+          action_id: 'uia_cm_1',
+          seq: 2,
+          action: 'set_ui',
+          payload: { key: 'colorMode', value: 'dark' },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      result.current.handleEvent(
+        makeEvent({
+          action_id: 'uia_stage_1',
+          seq: 3,
+          action: 'open_stage',
+          payload: { target: { kind: 'computer' } },
+        }),
+      ),
+    ).toBe(true);
+
+    // Lower seq rejected before resetSequence.
+    expect(
+      result.current.handleEvent(
+        makeEvent({
+          action_id: 'uia_stage_old',
+          seq: 1,
+          action: 'open_stage',
+          payload: { target: { kind: 'inbox' } },
+        }),
+      ),
+    ).toBe(false);
+
+    // After resetSequence, seq=1 works across all action types.
+    act(() => result.current.resetSequence());
+    expect(
+      result.current.handleEvent(
+        makeEvent({
+          action_id: 'uia_stage_new',
+          seq: 1,
+          action: 'open_stage',
+          payload: { target: { kind: 'inbox' } },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      result.current.handleEvent(
+        makeEvent({
+          action_id: 'uia_done_new',
+          seq: 1,
+          action: 'manage_thread',
+          payload: { op: 'reopen', target_session_id: 'sess-1' },
+        }),
+      ),
+    ).toBe(true);
+    expect(onOpenStage).toHaveBeenCalledTimes(2);
+    expect(onManageThread).toHaveBeenCalledTimes(2);
+    expect(onSetUi).toHaveBeenCalledTimes(2);
+  });
 });

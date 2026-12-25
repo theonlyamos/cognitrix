@@ -43,6 +43,7 @@ function resolveInitialState(
   const effective = externalState ?? notice.state;
   if (effective === 'undone') return 'undone';
   if (effective === 'expired') return 'expired';
+  if (effective === 'stale') return 'stale';
   if (notice.undo_id && isTimestampExpired(notice.expires_at)) return 'expired';
   return 'applied';
 }
@@ -144,6 +145,8 @@ export function ChangeNotice({
     } else if (externalState === 'expired') {
       setViewState('expired');
       setStaleDetail(null);
+    } else if (externalState === 'stale') {
+      setViewState('stale');
     }
   }, [externalState]);
 
@@ -484,6 +487,7 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
     if (notice.undo_id && statesById[notice.undo_id]) return statesById[notice.undo_id];
     if (notice.state === 'undone') return 'undone';
     if (notice.state === 'expired') return 'expired';
+    if (notice.state === 'stale') return 'stale';
     if (notice.undo_id && isTimestampExpired(notice.expires_at)) return 'expired';
     return 'applied';
   };

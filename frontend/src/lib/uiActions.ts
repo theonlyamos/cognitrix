@@ -21,7 +21,43 @@ export type StoreKey =
   | 'sandbox';
 
 export type ChangeNoticeCategory = 'theme' | 'setting' | 'memory' | 'thread' | 'ui';
-export type ChangeNoticeState = 'applied' | 'undone' | 'expired';
+export type ChangeNoticeState = 'applied' | 'undone' | 'expired' | 'stale';
+
+export type InlineWidgetTier = 0 | 1 | 2 | 3;
+
+export interface InlineWidgetField {
+  name: string;
+  label: string;
+  type: 'password' | 'text' | 'textarea' | 'number' | 'toggle' | 'secret_map' | 'hosts' | string;
+  required?: boolean;
+  placeholder?: string;
+}
+
+export type ActiveViewShellMode = 'stage' | 'classic';
+export type ActiveViewColorMode = 'light' | 'dark' | 'system';
+export type ActiveViewViewport = 'desktop' | 'tablet' | 'mobile';
+
+export interface ActiveViewStageSnapshot {
+  kind: string;
+  id?: string;
+  section?: string;
+  tab?: string;
+  subtab?: string;
+  mode?: string;
+  focus?: string;
+  filter?: string;
+}
+
+export interface ActiveViewSnapshot {
+  route?: string;
+  shell_mode?: ActiveViewShellMode;
+  stage?: ActiveViewStageSnapshot;
+  color_mode?: ActiveViewColorMode;
+  language?: string;
+  viewport?: ActiveViewViewport;
+  project_id?: string;
+  session_id?: string;
+}
 
 export interface StageLink {
   label: string;
@@ -43,6 +79,12 @@ export interface InlineWidgetPayload {
   widget_id?: string;
   kind: string;
   title?: string;
+  subtitle?: string;
+  tier?: InlineWidgetTier;
+  can_edit?: boolean;
+  undo_id?: string | null;
+  stage_link?: StageLink | null;
+  data?: Record<string, unknown>;
   target?: string;
   props?: Record<string, unknown>;
 }
@@ -52,7 +94,7 @@ export interface UiActionPayloadMap {
   close_stage: { kind?: string | null; id?: string | null };
   navigate: { path: string; replace?: boolean };
   set_ui: {
-    key: 'language' | 'shellMode' | 'sidebarOpen' | 'themeMode' | 'voiceReadAloud';
+    key: 'language' | 'shellMode' | 'sidebarOpen' | 'themeMode' | 'colorMode' | 'theme' | 'voiceReadAloud';
     value: string | boolean;
     previous?: string | boolean | null;
   };
@@ -65,13 +107,12 @@ export interface UiActionPayloadMap {
       | 'unpin'
       | 'snooze'
       | 'unsnooze'
+      | 'done'
       | 'settle'
       | 'reopen'
       | 'archive'
       | 'unarchive'
-      | 'move_project'
-      | 'open'
-      | 'new';
+      | 'move_project';
     target_session_id?: string | null;
     title?: string | null;
     project_id?: string | null;
@@ -124,7 +165,7 @@ export type UiSyncMessage =
 export const UI_SYNC_CHANNEL = 'cognitrix:ui-sync';
 
 const VALID_CATEGORIES = new Set<ChangeNoticeCategory>(['theme', 'setting', 'memory', 'thread', 'ui']);
-const VALID_STATES = new Set<ChangeNoticeState>(['applied', 'undone', 'expired']);
+const VALID_STATES = new Set<ChangeNoticeState>(['applied', 'undone', 'expired', 'stale']);
 const SAFE_INTERNAL_ROUTE = /^\/(?!\/)[A-Za-z0-9/_?=&.%+-]{0,512}(?:#[A-Za-z0-9_-]{1,64})?$/;
 
 const ALLOWED_INTERNAL_ROUTE_ROOTS = new Set([
@@ -170,6 +211,71 @@ export function isSafeInternalRoute(route: unknown): route is string {
     }
   }
   return ALLOWED_INTERNAL_ROUTE_ROOTS.has(segments[0].toLowerCase());
+}
+
+/** Map a Dynamic Stage target object to a safe allowlisted internal route, or null. */
+export function stageTargetToRoute(target: Record<string, unknown>): string | null {
+  const kind = typeof target.kind === 'string' ? target.kind.trim().toLowerCase() : '';
+  const id = typeof target.id === 'string' ? target.id.trim() : '';
+  const section = typeof target.section === 'string' ? target.section.trim().toLowerCase() : '';
+  const anchor = typeof target.anchor === 'string' ? target.anchor.trim() : '';
+  let route: string | null = null;
+  switch (kind) {
+    case 'settings':
+      route = section ? `/settings/${section}${anchor ? `#${anchor}` : ''}` : '/settings';
+      break;
+    case 'artifact':
+      route = id ? `/artifacts/${id}` : '/apps?tab=pages';
+      break;
+    case 'hosted_app':
+      route = id ? `/apps/${id}` : '/apps';
+      break;
+    case 'task':
+      route = id ? `/tasks/${id}` : '/tasks';
+      break;
+    case 'swarm':
+      route = '/swarms';
+      break;
+    case 'project':
+      route = id ? `/projects/${id}` : '/projects';
+      break;
+    case 'inbox':
+      route = '/inbox';
+      break;
+    case 'usage':
+      route = '/settings/usage';
+      break;
+    case 'connections': {
+      const subtab = typeof target.subtab === 'string' ? target.subtab.trim().toLowerCase() : '';
+      route = subtab === 'channels' ? '/settings/apps#chat-apps' : '/settings/apps';
+      break;
+    }
+    case 'agent':
+      route = id ? `/agents/${id}` : '/agents';
+      break;
+    case 'meeting':
+      route = '/meetings';
+      break;
+    case 'board':
+      route = '/board';
+      break;
+    case 'arena':
+      route = id ? `/arena/${id}` : '/arena';
+      break;
+    default:
+      route = null;
+  }
+  return route && isSafeInternalRoute(route) ? route : null;
+}
+
+/** Return the current viewport bucket for active_view snapshots. */
+export function currentViewport(): ActiveViewViewport {
+  if (typeof window === 'undefined' || typeof window.innerWidth !== 'number') {
+    return 'desktop';
+  }
+  if (window.innerWidth < 768) return 'mobile';
+  if (window.innerWidth < 1024) return 'tablet';
+  return 'desktop';
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -258,14 +364,29 @@ export function parseInlineWidget(raw: unknown): InlineWidgetPayload | null {
   if (!isRecord(raw)) return null;
   const kind = nonEmptyString(raw.kind);
   if (!kind) return null;
-  const widgetId = nonEmptyString(raw.widget_id);
+  const widgetId = nonEmptyString(raw.widget_id) ?? nonEmptyString(raw.id);
   const title = nonEmptyString(raw.title);
+  const subtitle = nonEmptyString(raw.subtitle);
+  const tier: InlineWidgetTier | undefined =
+    raw.tier === 0 || raw.tier === 1 || raw.tier === 2 || raw.tier === 3
+      ? raw.tier
+      : undefined;
+  const canEdit = typeof raw.can_edit === 'boolean' ? raw.can_edit : undefined;
+  const undoId = raw.undo_id === null ? null : nonEmptyString(raw.undo_id);
+  const stageLink = raw.stage_link === null ? null : parseStageLink(raw.stage_link) ?? undefined;
+  const data = isRecord(raw.data) ? raw.data : undefined;
   const target = nonEmptyString(raw.target);
   const props = isRecord(raw.props) ? raw.props : undefined;
   return {
     kind,
     ...(widgetId ? { widget_id: widgetId } : {}),
     ...(title ? { title } : {}),
+    ...(subtitle ? { subtitle } : {}),
+    ...(tier !== undefined ? { tier } : {}),
+    ...(canEdit !== undefined ? { can_edit: canEdit } : {}),
+    ...(undoId !== undefined ? { undo_id: undoId } : {}),
+    ...(stageLink !== undefined ? { stage_link: stageLink } : {}),
+    ...(data ? { data } : {}),
     ...(target ? { target } : {}),
     ...(props ? { props } : {}),
   };

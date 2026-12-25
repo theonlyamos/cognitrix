@@ -14,8 +14,10 @@ import { splitQuotes } from '@/lib/quoteReply';
 import { splitPage } from '@/lib/pageContent';
 import { SentPageCard } from '@/components/SentPageCard';
 import { ChangeNoticeGroup } from '@/components/ChangeNotice';
+import { WidgetGroup } from '@/components/InlineWidgetCard';
 import { ThemeNotice } from '@/components/ThemeNotice';
 import type { ChatMessage, ToolArtifact } from '@/context/SessionContext';
+import type { StageLink } from '@/lib/uiActions';
 import {
   BlockedEndpointNotice, RefusedNotice, SignInNeededNotice, blockedEndpoint, isRefusal, signInNeeded,
 } from '@/components/SafetyNotices';
@@ -70,6 +72,8 @@ interface ChatMessageRowProps {
   canOpenFile?: (path: string) => boolean;
   /** Opens a changed file's diff in the Changes panel. */
   onOpenFile?: (path: string) => void;
+  /** Opens a Dynamic Stage target from an inline ChangeNotice or widget. */
+  onOpenStage?: (stage: Record<string, unknown>, link: StageLink) => void;
   /** A step row (tool or assistant) in a finished turn whose run header is
    *  folded: tool chips and thinking blocks go, while anything the person
    *  sees or acts on (reply words, cards, answered questions, notices,
@@ -159,6 +163,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   supersededCards,
   canOpenFile,
   onOpenFile,
+  onOpenStage,
   foldSteps = false,
 }: ChatMessageRowProps) {
   if (message.role === 'tool') {
@@ -222,7 +227,8 @@ export const ChatMessageRow = memo(function ChatMessageRow({
               {tool.status !== 'running' && isRefusal(tool.result) && <RefusedNotice result={tool.result} />}
               {tool.status !== 'running' && signInNeeded(tool.result) && <SignInNeededNotice app={signInNeeded(tool.result)!} />}
               {tool.status === 'done' && <MemoryNotice toolName={tool.name} result={tool.result} />}
-              {tool.status !== 'running' && !!tool.notices?.length && <ChangeNoticeGroup notices={tool.notices} />}
+              {tool.status !== 'running' && !!tool.notices?.length && <ChangeNoticeGroup notices={tool.notices} onOpenStage={onOpenStage} />}
+              {tool.status !== 'running' && !!tool.widgets?.length && <WidgetGroup widgets={tool.widgets} onOpenStage={onOpenStage} />}
               {tool.status !== 'running' && !tool.notices?.length && <ThemeNotice toolName={tool.name} result={tool.result} />}
               {tool.status === 'done' && !supersededCards?.split(',').includes(tool.id || String(index)) && <ArtifactCard toolName={tool.name} result={tool.result} />}
               {tool.status === 'done' && <AppViewCard result={tool.result} />}

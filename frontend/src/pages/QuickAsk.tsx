@@ -1,6 +1,9 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { UNSAFE_NavigationContext } from 'react-router-dom';
 import { API_BASE, browserTimezone, detailText } from '@/lib/api';
+import { useOptionalTheme } from '@/context/ThemeContext';
 import { useResource } from '@/hooks/useResource';
+import { useUiActionBus } from '@/hooks/useUiActionBus';
 import { LIGHT } from '@/lib/sharedGet';
 import { noteServerChange } from '@/lib/serverChanges';
 import MarkdownMessage from '@/components/MarkdownMessage';
@@ -8,7 +11,15 @@ import { desktop, isDesktop, onDesktopEvent, type ForegroundWindow, type QuickAs
 import { Waveform, useVoiceInput } from '@/components/VoiceInput';
 import { VoiceActivityDetector } from '@/lib/vad';
 import { cn } from '@/lib/utils';
-import { tr } from '@/lib/i18n';
+import { getLanguage, LANGUAGES, setLanguage, tr, type LanguageCode } from '@/lib/i18n';
+import { setSpeechPrefs } from '@/lib/speech';
+import { getUiMode, setUiMode } from '@/lib/uiMode';
+import {
+  currentViewport,
+  isSafeInternalRoute,
+  stageTargetToRoute,
+  type ActiveViewSnapshot,
+} from '@/lib/uiActions';
 
 interface AgentLite {
   id: string;
@@ -212,6 +223,8 @@ function ThinkingDots() {
  * box, and the last mode is remembered. Ctrl Enter continues in the main window.
  */
 export default function QuickAsk() {
+  const themeCtx = useOptionalTheme();
+  const navCtx = useContext(UNSAFE_NavigationContext);
   const { data: agents } = useResource<AgentLite[]>('/agents', LIGHT);
   const [agentId, setAgentId] = useState(() => localStorage.getItem('selectedAgentId') || '');
   const resolvedAgentId = agentId || agents?.[0]?.id || '';
@@ -396,6 +409,77 @@ export default function QuickAsk() {
     void desktop.showMain('/settings/voice');
   };
 
+  const navigateFromQuickAsk = useCallback(
+    (path: string, replace = false) => {
+      if (!isSafeInternalRoute(path)) return;
+      if (isDesktop()) {
+        hide();
+        void desktop.showMain(path);
+        return;
+      }
+      if (navCtx?.navigator) {
+        if (replace) navCtx.navigator.replace(path);
+        else navCtx.navigator.push(path);
+      } else {
+        void desktop.showMain(path);
+      }
+    },
+    [hide, navCtx],
+  );
+
+  const { handleEvent: handleUiAction, resetSequence: resetUiActionSeq } = useUiActionBus({
+    sessionId,
+    onRefreshStore: (payload) => {
+      if (payload.stores.includes('theme')) {
+        void themeCtx?.refresh();
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('cognitrix:refresh-store', { detail: payload }));
+      }
+    },
+    onNavigate: (payload) => {
+      navigateFromQuickAsk(payload.path, Boolean(payload.replace));
+    },
+    onOpenStage: (payload) => {
+      const route = stageTargetToRoute(payload.target);
+      if (route) navigateFromQuickAsk(route, false);
+    },
+    onSetUi: (payload) => {
+      if (payload.key === 'shellMode') {
+        const val = String(payload.value || '').toLowerCase();
+        setUiMode(val === 'stage' || val === 'chill' ? 'chill' : 'full');
+        return;
+      }
+      if (payload.key === 'themeMode' || payload.key === 'colorMode') {
+        const modeVal = String(payload.value || '').toLowerCase();
+        if (modeVal === 'light' || modeVal === 'dark' || modeVal === 'system') {
+          themeCtx?.setMode(modeVal);
+        }
+        void themeCtx?.refresh();
+        return;
+      }
+      if (payload.key === 'theme') {
+        void themeCtx?.refresh();
+        return;
+      }
+      if (payload.key === 'language') {
+        const raw = String(payload.value || '').trim().toLowerCase();
+        if (!raw) {
+          setLanguage('');
+        } else {
+          const match = LANGUAGES.find((l) => l.code === raw)?.code as LanguageCode | undefined;
+          if (match) setLanguage(match);
+        }
+        return;
+      }
+      if (payload.key === 'voiceReadAloud') {
+        setSpeechPrefs({ autoRead: Boolean(payload.value) });
+      }
+    },
+  });
+  const resetUiActionSeqRef = useRef(resetUiActionSeq);
+  resetUiActionSeqRef.current = resetUiActionSeq;
+
   const toggleWindowPicker = async () => {
     if (windowPickerOpen) {
       setWindowPickerOpen(false);
@@ -491,6 +575,7 @@ export default function QuickAsk() {
       // A fresh Alt+Space (or Alt+Shift+Space while hidden) starts a new chat. A reply still
       // streaming keeps going into its own chat, it just no longer shows here.
       conversation.current += 1;
+      resetUiActionSeqRef.current();
       abortRef.current = null;
       const list = agentsRef.current;
       const activeId = agentIdRef.current || list?.[0]?.id || '';
@@ -700,6 +785,7 @@ export default function QuickAsk() {
 
     const thisConversation = conversation.current;
     const current = () => conversation.current === thisConversation;
+    resetUiActionSeq();
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -744,6 +830,14 @@ export default function QuickAsk() {
       // list read before it is not handed out again (lib/sharedGet.ts).
       const send = (session: string | null) => {
         noteServerChange();
+        const activeView: ActiveViewSnapshot = {
+          route: '/quick',
+          shell_mode: getUiMode() === 'chill' ? 'stage' : 'classic',
+          ...(themeCtx?.mode ? { color_mode: themeCtx.mode } : {}),
+          language: getLanguage(),
+          viewport: currentViewport(),
+          ...(session ? { session_id: session } : {}),
+        };
         return fetch(`${API_BASE}/agents/${activeAgentId}/quick-ask`, {
           method: 'POST',
           headers: {
@@ -759,6 +853,7 @@ export default function QuickAsk() {
             input_source: effectiveMode,
             target_window: targetWindow,
             retry_full: retryFull,
+            active_view: activeView,
           }),
           signal: controller.signal,
         });
@@ -841,6 +936,8 @@ export default function QuickAsk() {
             setShownSync(false);
             void desktop.hideQuickAskAndFocus(focusWindowId).catch(() => desktop.hideQuickAsk()).catch(() => {});
           }
+        } else if (event === 'ui_action') {
+          handleUiAction({ ...payload, type: 'ui_action' });
         } else if (event === 'done') {
           const escalated = typeof payload.escalated === 'boolean' ? payload.escalated : undefined;
           updateTurn(id, () => ({
