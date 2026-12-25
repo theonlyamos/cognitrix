@@ -2253,6 +2253,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       }
       if (payload.stores.includes('sessions')) {
         void refetchConvos({ silent: true });
+        void refetchAllChats({ silent: true });
       }
       if (payload.stores.includes('agents')) {
         void refetchAgents({ silent: true });
@@ -2263,6 +2264,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     },
     onManageThread: () => {
       void refetchConvos({ silent: true });
+      void refetchAllChats({ silent: true });
     },
     onHighlightWidget: (payload) => {
       if (typeof document === 'undefined') return;

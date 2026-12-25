@@ -387,6 +387,18 @@ async def _restore_agent_permissions(record: AppControlUndo) -> dict[str, Any]:
     return {'refresh_stores': ['agents'], 'ui_actions': []}
 
 
+def _project_command_rule_before(record: AppControlUndo) -> Any:
+    before = record.before_data()
+    if not isinstance(before, dict):
+        return before
+    return {
+        'exists': bool(before.get('exists')),
+        'id': str(before.get('id') or record.target_ref or ''),
+        'computer': str(before.get('computer') or ''),
+        'prefix': str(before.get('prefix') or ''),
+    }
+
+
 def register_restorers() -> None:
     """Register all ``manage_settings`` domain undo restorers and live readers."""
     from cognitrix.tools.app_control.ui_tool import _read_ui_pref, _restore_ui_pref as _unified_restore_ui_pref
@@ -395,7 +407,12 @@ def register_restorers() -> None:
     register_restorer('app_settings', _restore_app_settings, reader=_read_app_settings_state)
     register_restorer('audio_settings', _restore_audio_settings, reader=_read_audio_settings_state)
     register_restorer('push_muted', _restore_push_muted, reader=_read_push_muted_state)
-    register_restorer('command_rule', _restore_command_rule, reader=_read_command_rule_state)
+    register_restorer(
+        'command_rule',
+        _restore_command_rule,
+        reader=_read_command_rule_state,
+        before_projector=_project_command_rule_before,
+    )
     register_restorer('ui_pref', _unified_restore_ui_pref, reader=_read_ui_pref)
     register_restorer('agent_permissions', _restore_agent_permissions, reader=_read_agent_permissions_state)
 

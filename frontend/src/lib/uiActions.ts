@@ -192,6 +192,25 @@ const ALLOWED_INTERNAL_ROUTE_ROOTS = new Set([
   'settings',
 ]);
 
+function fullyDecodeSegment(segment: string): string | null {
+  let cur = segment;
+  for (let i = 0; i < 5; i += 1) {
+    let next: string;
+    try {
+      next = decodeURIComponent(cur);
+    } catch {
+      return null;
+    }
+    if (next === cur) return cur;
+    cur = next;
+  }
+  try {
+    return decodeURIComponent(cur) === cur ? cur : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Return true only for safe, allowlisted app-internal routes without traversal segments. */
 export function isSafeInternalRoute(route: unknown): route is string {
   if (typeof route !== 'string') return false;
@@ -203,10 +222,15 @@ export function isSafeInternalRoute(route: unknown): route is string {
   const segments = pathOnly.split('/').filter(Boolean);
   if (segments.length === 0) return false;
   for (const segment of segments) {
-    if (segment === '..') return false;
-    try {
-      if (decodeURIComponent(segment) === '..') return false;
-    } catch {
+    const decoded = fullyDecodeSegment(segment);
+    if (
+      decoded === null
+      || decoded === '.'
+      || decoded === '..'
+      || decoded.includes('/')
+      || decoded.includes('\\')
+      || /[\x00-\x1f\x7f]/.test(decoded)
+    ) {
       return false;
     }
   }

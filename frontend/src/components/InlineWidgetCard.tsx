@@ -39,18 +39,34 @@ export function resolveSafeApiEndpoint(raw: unknown): string | null {
   if (segments.length < 3) return null;
   for (const seg of segments) {
     if (seg === '.' || seg === '..') return null;
-    try {
-      const decoded = decodeURIComponent(seg);
-      if (
-        decoded === '.'
-        || decoded === '..'
-        || decoded.includes('/')
-        || decoded.includes('\\')
-        || /[\x00-\x1f\x7f]/.test(decoded)
-      ) {
+    let decoded = seg;
+    let stable = false;
+    for (let round = 0; round < 5; round += 1) {
+      try {
+        const next = decodeURIComponent(decoded);
+        if (next === decoded) {
+          stable = true;
+          break;
+        }
+        decoded = next;
+      } catch {
         return null;
       }
-    } catch {
+    }
+    if (!stable) {
+      try {
+        if (decodeURIComponent(decoded) !== decoded) return null;
+      } catch {
+        return null;
+      }
+    }
+    if (
+      decoded === '.'
+      || decoded === '..'
+      || decoded.includes('/')
+      || decoded.includes('\\')
+      || /[\x00-\x1f\x7f]/.test(decoded)
+    ) {
       return null;
     }
   }
