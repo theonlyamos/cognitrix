@@ -76,6 +76,8 @@ const MODE_KEY = 'chatList.mode';
 const RECENT_PREVIEW = 25;
 /** How often the list asks whether any chat was added or changed elsewhere. */
 const VERSION_POLL_MS = 4_000;
+/** How often the sidebar clock ticks to keep relative timestamps ("Now", "18m", "2h") fresh. */
+const CLOCK_TICK_MS = 60_000;
 
 export function loadChatListMode(): ChatListMode {
   try {
@@ -391,21 +393,48 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
   useEffect(() => { void checkVersion(); }, [checkVersion]);
   usePolling(checkVersion, VERSION_POLL_MS, true);
 
-  // Refresh the clock across calendar-day boundaries (and when returning to a
-  // backgrounded tab) so Today / Yesterday / Earlier sections stay accurate
-  // even when no threads are snoozed.
+  // Advance the clock every minute (and at local midnight if sooner, plus when
+  // returning to a backgrounded tab) so relative timestamps ("Now", "18m",
+  // "2h") and chronological day buckets (Today / Yesterday / Earlier) stay
+  // fresh without remounting or depending on snoozed threads.
   useEffect(() => {
-    const now = new Date(nowMs);
-    const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
-    const delay = Math.min(Math.max(100, nextMidnight - Date.now() + 50), 2_147_483_647);
-    const timer = window.setTimeout(() => setNowMs(Date.now()), delay);
-    const onVisible = () => { if (!document.hidden) setNowMs(Date.now()); };
+    let timer: number | undefined;
+    const clear = () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    const schedule = () => {
+      clear();
+      if (document.hidden) return;
+      const now = Date.now();
+      const d = new Date(now);
+      const nextMidnight = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
+      const untilMidnight = Math.max(100, nextMidnight - now + 50);
+      const delay = Math.min(CLOCK_TICK_MS, untilMidnight);
+      timer = window.setTimeout(() => {
+        if (!document.hidden) {
+          setNowMs(Date.now());
+          schedule();
+        }
+      }, delay);
+    };
+    schedule();
+    const onVisible = () => {
+      if (document.hidden) {
+        clear();
+      } else {
+        setNowMs(Date.now());
+        schedule();
+      }
+    };
     document.addEventListener('visibilitychange', onVisible);
     return () => {
-      window.clearTimeout(timer);
+      clear();
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [nowMs]);
+  }, []);
 
   // Automatically resurface snoozed threads when their wake-up time passes.
   const nextWakeMs = useMemo(() => nextSnoozeWakeMs(chats, nowMs), [chats, nowMs]);

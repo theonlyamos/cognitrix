@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -841,6 +841,66 @@ describe('SidebarChats', () => {
         const yesterdayHeader = screen.getByText('Yesterday').closest('div') as HTMLElement;
         expect(yesterdayHeader.nextElementSibling).toHaveTextContent('Late evening thread');
         expect(screen.queryByText('Today')).not.toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('advances relative timestamps during the day for expanded rows and collapsed rail flyouts without snoozes', () => {
+      vi.useFakeTimers();
+      try {
+        const morning = new Date(2026, 10, 4, 10, 0, 0);
+        vi.setSystemTime(morning);
+        lists.extraChats = [
+          {
+            id: 'c-fresh',
+            title: 'Fresh daytime thread',
+            kind: 'agent',
+            agent_id: 'agent-1',
+            team_id: null,
+            updated_at: morning.toISOString(),
+          },
+        ];
+
+        const { unmount } = renderList();
+        const row = screen.getByText('Fresh daytime thread').closest('[data-chat-row]') as HTMLElement;
+        expect(row).toHaveTextContent('Now');
+
+        act(() => {
+          vi.advanceTimersByTime(2 * 60_000);
+        });
+        expect(row).toHaveTextContent('2m');
+        expect(row).not.toHaveTextContent('Now');
+
+        act(() => {
+          vi.advanceTimersByTime(2 * 60 * 60_000);
+        });
+        expect(row).toHaveTextContent('2h');
+
+        unmount();
+
+        // Collapsed rail flyout also advances relative timestamps during the day.
+        const afternoon = new Date(2026, 10, 4, 14, 0, 0);
+        vi.setSystemTime(afternoon);
+        lists.extraChats = [
+          {
+            id: 'c-fresh-rail',
+            title: 'Fresh rail thread',
+            kind: 'agent',
+            agent_id: 'agent-1',
+            team_id: null,
+            updated_at: afternoon.toISOString(),
+          },
+        ];
+        renderList(true);
+        fireEvent.click(screen.getByRole('button', { name: /Agent One, / }));
+        const flyout = screen.getByRole('dialog', { name: 'Agent One chats' });
+        expect(within(flyout).getByRole('button', { name: /Fresh rail thread/ })).toHaveTextContent('Now');
+
+        act(() => {
+          vi.advanceTimersByTime(2 * 60_000);
+        });
+        expect(within(flyout).getByRole('button', { name: /Fresh rail thread/ })).toHaveTextContent('2m');
       } finally {
         vi.useRealTimers();
       }
