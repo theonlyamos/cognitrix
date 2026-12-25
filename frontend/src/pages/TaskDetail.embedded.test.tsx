@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import TaskDetail from './TaskDetail';
 
 const api = vi.hoisted(() => ({
@@ -130,5 +130,21 @@ describe('TaskDetail embedded runId default transcript selection', () => {
       expect(api.get).toHaveBeenCalledWith('/sessions/sess-synth-latest/chat');
     });
     expect(await screen.findByText('Weekly digest')).toBeInTheDocument();
+  });
+
+  it('consumes ?run= query parameter in full-page mode when popped out of Stage', async () => {
+    render(
+      <MemoryRouter initialEntries={['/tasks/task-1?run=run-explicit']}>
+        <Routes>
+          <Route path="/tasks/:taskId" element={<TaskDetail />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(api.get).toHaveBeenCalledWith('/sessions/runs/run-explicit');
+      expect(api.get).toHaveBeenCalledWith('/sessions/sess-synth-explicit/chat');
+    });
+    expect(api.get).not.toHaveBeenCalledWith('/sessions/runs/run-latest');
   });
 });

@@ -211,9 +211,13 @@ export default function Swarms({
   const { data, loading, error, refetch } = useResource<SwarmOverview>('/swarms/overview');
   const [params, setParams] = useSearchParams();
   const [localOpen, setLocalOpen] = useState<string | null>(() => swarmIdProp ?? null);
+  const prevSwarmIdPropRef = useRef<string | undefined>(swarmIdProp);
 
   useEffect(() => {
-    if (embedded && swarmIdProp !== undefined) setLocalOpen(swarmIdProp || null);
+    if (!embedded) return;
+    if (prevSwarmIdPropRef.current === swarmIdProp) return;
+    prevSwarmIdPropRef.current = swarmIdProp;
+    setLocalOpen(swarmIdProp || null);
   }, [embedded, swarmIdProp]);
 
   const open = embedded ? localOpen : (params.get('open') ?? swarmIdProp ?? null);

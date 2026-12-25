@@ -105,8 +105,20 @@ describe('normalizeStageTarget', () => {
       kind: 'files',
       mode: 'file',
     });
-    // Reject javascript: in hosted_app.at.
+    // Reject URL schemes (javascript:, vbscript:, data:, https:) and protocol-relative paths in hosted_app.at.
     expect(normalizeStageTarget({ kind: 'hosted_app', id: 'app-1', at: 'javascript:alert(1)' })).toEqual({
+      kind: 'hosted_app',
+      id: 'app-1',
+    });
+    expect(normalizeStageTarget({ kind: 'hosted_app', id: 'app-1', at: 'vbscript:msgbox(1)' })).toEqual({
+      kind: 'hosted_app',
+      id: 'app-1',
+    });
+    expect(normalizeStageTarget({ kind: 'hosted_app', id: 'app-1', at: 'data:text/html,<script>' })).toEqual({
+      kind: 'hosted_app',
+      id: 'app-1',
+    });
+    expect(normalizeStageTarget({ kind: 'hosted_app', id: 'app-1', at: 'https://evil.example/x' })).toEqual({
       kind: 'hosted_app',
       id: 'app-1',
     });
@@ -142,6 +154,7 @@ describe('stageTargetToCanonicalRoute and routeToStageTarget', () => {
       '/artifacts/a1?thread=t1',
     );
     expect(stageTargetToCanonicalRoute({ kind: 'hosted_app', id: 'app1' })).toBe('/apps/app1');
+    expect(stageTargetToCanonicalRoute({ kind: 'hosted_app', id: 'view1', source: 'mcp_view' })).toBeNull();
     expect(stageTargetToCanonicalRoute({ kind: 'settings', section: 'memory', anchor: 'skills' })).toBe(
       '/settings/memory#skills',
     );

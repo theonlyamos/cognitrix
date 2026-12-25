@@ -248,12 +248,13 @@ function sanitizeFilePath(raw: unknown): string | undefined {
   return cleaned;
 }
 
+const URI_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
+
 function sanitizeAppPath(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const cleaned = stripControlChars(raw, '').trim();
   if (!cleaned || cleaned.length > 512) return undefined;
-  const lower = cleaned.toLowerCase();
-  if (lower.startsWith('javascript:') || lower.startsWith('data:') || cleaned.startsWith('//')) {
+  if (cleaned.startsWith('//') || cleaned.startsWith('\\') || URI_SCHEME_RE.test(cleaned)) {
     return undefined;
   }
   return cleaned;
@@ -672,6 +673,7 @@ export function stageTargetToCanonicalRoute(target: StageTarget): string | null 
     }
 
     case 'hosted_app':
+      if (target.source === 'mcp_view') return null;
       route = target.id
         ? `/apps/${encodeURIComponent(target.id)}`
         : target.tab && target.tab !== 'all'

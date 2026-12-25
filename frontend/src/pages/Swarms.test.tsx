@@ -327,3 +327,26 @@ it('notes a model fallback and lets a stopped helper’s last words be read in f
   fireEvent.click(more);
   expect(within(lancedb).getByRole('button', { name: 'Show less' })).toHaveAttribute('aria-expanded', 'true');
 });
+
+it('clears embedded swarm selection when switching from a specific swarm to the list target', async () => {
+  mockGets();
+  const { rerender } = render(
+    <MemoryRouter initialEntries={['/home']} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+      <Swarms embedded swarmId="s1" />
+    </MemoryRouter>,
+  );
+
+  const main = await screen.findByRole('region', { name: 'Helper job' });
+  expect(await within(main).findByText('weaviate')).toBeInTheDocument();
+
+  rerender(
+    <MemoryRouter initialEntries={['/home']} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+      <Swarms embedded swarmId={undefined} />
+    </MemoryRouter>,
+  );
+
+  await waitFor(() => {
+    expect(screen.queryByText('weaviate')).not.toBeInTheDocument();
+  });
+  expect(await screen.findByRole('navigation', { name: 'Helper jobs' })).toBeInTheDocument();
+});

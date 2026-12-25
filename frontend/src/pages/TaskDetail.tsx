@@ -432,6 +432,7 @@ export default function TaskDetail({
   const { taskId: routeTaskId } = useParams();
   const taskId = taskIdProp ?? routeTaskId;
   const [searchParams] = useSearchParams();
+  const explicitRunId = runIdProp ?? (!embedded ? searchParams.get('run') || undefined : undefined);
   const [showAutomation, setShowAutomation] = useState(() => !embedded && searchParams.get('automation') === '1');
   // Steps and the token counts are how the answer was reached: folded until asked for.
   const [stepsOpen, setStepsOpen] = useState<boolean | null>(null);
@@ -444,7 +445,7 @@ export default function TaskDetail({
   const { data: taskSessions } = useResource<LegacySession[]>(taskId ? `/sessions/tasks/${taskId}` : null);
   const legacy = useMemo(() => (taskSessions || []).filter((s) => !s.run_id), [taskSessions]);
 
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(() => runIdProp ?? null);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(() => explicitRunId ?? null);
   const [olderRuns, setOlderRuns] = useState<TaskRunRecord[]>([]);
   const [olderRunsLoading, setOlderRunsLoading] = useState(false);
   const [olderRunsExhausted, setOlderRunsExhausted] = useState(false);
@@ -453,7 +454,7 @@ export default function TaskDetail({
   // Selected transcript: a plan step index, the synthesis session, or a legacy session id.
   const [selected, setSelected] = useState<number | 'synthesis' | { legacy: string } | null>(null);
   const manualPickRef = useRef(false);
-  const prevRunIdPropRef = useRef<string | undefined>(runIdProp);
+  const prevRunIdRef = useRef<string | undefined>(explicitRunId);
   const [stepSessions, setStepSessions] = useState<Record<string, Record<string, string>>>({});
   const [liveStepSessions, setLiveStepSessions] = useState<Record<string, Record<string, string>>>({});
   const [chats, setChats] = useState<Record<string, BackendChatEntry[]>>({});
@@ -685,20 +686,20 @@ export default function TaskDetail({
     dispatchLive({ type: 'reset' });
   }, [selectedRunId]);
 
-  // Sync explicit runId prop override when updated without suppressing default transcript selection.
+  // Sync explicit runId (prop or ?run= query) when updated without suppressing default transcript selection.
   useEffect(() => {
-    if (prevRunIdPropRef.current === runIdProp) return;
-    prevRunIdPropRef.current = runIdProp;
-    if (!runIdProp) return;
+    if (prevRunIdRef.current === explicitRunId) return;
+    prevRunIdRef.current = explicitRunId;
+    if (!explicitRunId) return;
     manualPickRef.current = false;
-    setSelectedRunId(runIdProp);
+    setSelectedRunId(explicitRunId);
     setSelected(null);
-  }, [runIdProp]);
+  }, [explicitRunId]);
 
-  // Default run selection: honor explicit runIdProp when present, else active run while live, else newest.
+  // Default run selection: honor explicit runId when present, else active run while live, else newest.
   useEffect(() => {
-    if (runIdProp && selectedRunId === runIdProp) {
-      if (runs === null || visibleRuns.some((r) => r.id === runIdProp)) return;
+    if (explicitRunId && selectedRunId === explicitRunId) {
+      if (runs === null || visibleRuns.some((r) => r.id === explicitRunId)) return;
     }
     if (activeRun && selectedRunId !== activeRun.id) {
       setSelectedRunId(activeRun.id);
@@ -709,7 +710,7 @@ export default function TaskDetail({
       setSelectedRunId(newestRun.id);
       manualPickRef.current = false;
     }
-  }, [activeRun, newestRun, runIdProp, runs, selectedRun, selectedRunId, visibleRuns]);
+  }, [activeRun, explicitRunId, newestRun, runs, selectedRun, selectedRunId, visibleRuns]);
 
   // Load the step→session map when the selected run changes; pick a default step.
   useEffect(() => {
