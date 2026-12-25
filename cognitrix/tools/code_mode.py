@@ -73,6 +73,8 @@ CODE_MEMORY_BYTES = 256 * 1024 * 1024
 # 0 (the default) means no limit.
 MAX_CALLS_PER_SCRIPT = int(app_setting('COGNITRIX_CODE_MODE_MAX_CALLS', '0') or 0)
 MAX_OUTPUT_CHARS = 20_000
+MAX_SCRIPT_NOTICES = 20
+MAX_SCRIPT_WIDGETS = 8
 
 # Tools a script can't call: no scripts inside scripts, no loading tools
 # (the script can already call any assigned tool), and nothing that waits on
@@ -421,6 +423,10 @@ async def run_code(code: str, *, parent=None, interface=None) -> ToolOutcome:
     calls: list[dict[str, Any]] = []
     artifacts: list[ArtifactRef] = []
     seen_artifacts: set[str] = set()
+    notices: list[dict[str, Any]] = []
+    seen_notice_ids: set[str] = set()
+    widgets: list[dict[str, Any]] = []
+    seen_widget_ids: set[str] = set()
     turn_interface = interface or 'cli'
 
     # Script names are snake_case aliases (js_name); MCP tool names can keep
@@ -475,6 +481,38 @@ async def run_code(code: str, *, parent=None, interface=None) -> ToolOutcome:
             if art.id not in seen_artifacts:
                 seen_artifacts.add(art.id)
                 artifacts.append(art)
+        raw_notices: list[Any] = []
+        if isinstance(outcome.get('notices'), list):
+            raw_notices.extend(outcome['notices'])
+        if isinstance(outcome.get('undo'), dict):
+            raw_notices.append(outcome['undo'])
+        for notice in raw_notices:
+            if len(notices) >= MAX_SCRIPT_NOTICES:
+                break
+            if not isinstance(notice, dict):
+                continue
+            uid = str(notice.get('undo_id') or '').strip()
+            if uid:
+                if uid in seen_notice_ids:
+                    continue
+                seen_notice_ids.add(uid)
+            notices.append(dict(notice))
+        raw_widgets: list[Any] = []
+        if isinstance(outcome.get('widgets'), list):
+            raw_widgets.extend(outcome['widgets'])
+        if isinstance(outcome.get('widget'), dict):
+            raw_widgets.append(outcome['widget'])
+        for widget in raw_widgets:
+            if len(widgets) >= MAX_SCRIPT_WIDGETS:
+                break
+            if not isinstance(widget, dict):
+                continue
+            wid = str(widget.get('widget_id') or '').strip()
+            if wid:
+                if wid in seen_widget_ids:
+                    continue
+                seen_widget_ids.add(wid)
+            widgets.append(dict(widget))
         if item.get('success'):
             entry['ok'] = True
             text = str(outcome.get('text', data))
@@ -496,14 +534,26 @@ async def run_code(code: str, *, parent=None, interface=None) -> ToolOutcome:
                 promise = await asyncio.wait_for(ctx.eval_cancelable(_wrap(code)), CODE_TIMEOUT_SECONDS)
                 raw = await asyncio.wait_for(promise, CODE_TIMEOUT_SECONDS) if hasattr(promise, '__await__') else promise
             except TimeoutError:
-                return _finish(calls, artifacts, None, [], error=f'The script ran longer than {int(CODE_TIMEOUT_SECONDS)} seconds and was stopped.')
+                return _finish(
+                    calls, artifacts, None, [],
+                    error=f'The script ran longer than {int(CODE_TIMEOUT_SECONDS)} seconds and was stopped.',
+                    notices=notices, widgets=widgets,
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logs = _logs(ctx)
                 if ctx.was_hard_memory_limit_reached():
-                    return _finish(calls, artifacts, None, logs, error='The script used too much memory and was stopped.')
-                return _finish(calls, artifacts, None, logs, error=_js_error(exc))
+                    return _finish(
+                        calls, artifacts, None, logs,
+                        error='The script used too much memory and was stopped.',
+                        notices=notices, widgets=widgets,
+                    )
+                return _finish(
+                    calls, artifacts, None, logs,
+                    error=_js_error(exc),
+                    notices=notices, widgets=widgets,
+                )
     finally:
         try:
             ctx.close()
@@ -513,7 +563,10 @@ async def run_code(code: str, *, parent=None, interface=None) -> ToolOutcome:
         payload = json.loads(str(raw))
     except ValueError:
         payload = {'result': str(raw), 'logs': []}
-    return _finish(calls, artifacts, payload.get('result'), list(payload.get('logs') or []))
+    return _finish(
+        calls, artifacts, payload.get('result'), list(payload.get('logs') or []),
+        notices=notices, widgets=widgets,
+    )
 
 
 def _logs(ctx: Any) -> list[str]:
@@ -525,7 +578,9 @@ def _logs(ctx: Any) -> list[str]:
 
 
 def _finish(calls: list[dict[str, Any]], artifacts: list[ArtifactRef], result: Any,
-            logs: list[str], *, error: str | None = None) -> ToolOutcome:
+            logs: list[str], *, error: str | None = None,
+            notices: list[dict[str, Any]] | None = None,
+            widgets: list[dict[str, Any]] | None = None) -> ToolOutcome:
     parts = []
     if calls:
         ok = sum(1 for c in calls if c.get('ok'))
@@ -548,7 +603,16 @@ def _finish(calls: list[dict[str, Any]], artifacts: list[ArtifactRef], result: A
         text = _clip('\n\n'.join(parts)) + shown
         outcome = ToolOutcome.failure('script_error', text)
         outcome.artifacts = artifacts
+        if notices:
+            outcome.notices = list(notices)
+        if widgets:
+            outcome.widgets = list(widgets)
         return outcome
     if not parts or (len(parts) == 1 and calls):
         parts.append('The script returned nothing. Return or console.log what you need.')
-    return ToolOutcome.success(_clip('\n\n'.join(parts)) + shown, artifacts=artifacts)
+    return ToolOutcome.success(
+        _clip('\n\n'.join(parts)) + shown,
+        artifacts=artifacts,
+        notices=list(notices or []),
+        widgets=list(widgets or []),
+    )

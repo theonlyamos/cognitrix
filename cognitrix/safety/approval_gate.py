@@ -12,6 +12,12 @@ from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 
+from cognitrix.app_control.risk import (
+    RISK_CATEGORY as APP_CONTROL_RISK_CATEGORY,
+)
+from cognitrix.app_control.risk import (
+    TIER2_CAPABLE_TOOLS as APP_CONTROL_TIER2_TOOLS,
+)
 from cognitrix.app_settings import get as app_setting
 from cognitrix.common.encoding import status_print
 from cognitrix.safety.destructive_ops import RiskAssessment, RiskLevel
@@ -25,17 +31,18 @@ logger = logging.getLogger('cognitrix.log')
 _NEVER_AUTO_APPROVED = frozenset({'request_folder', 'copy_back_from_sandbox', 'request_access',
                                   'run_on_tailnet_device',
                                   # only their calls that ask: adding folders or a paired computer to a project
-                                  'create_project', 'update_project'})
+                                  'create_project', 'update_project'}) | APP_CONTROL_TIER2_TOOLS
 
 # Risk categories only a person answers, every time: no remembered answer,
 # bypass or reviewer stands in. Only the person's own "Auto-approve
-# everything" setting answers them for the person (never person_takeover). Taking over the person's
+# everything" setting answers them for the person (never person_takeover or app_control). Taking over the person's
 # screen, the person taking over the agent's computer, and an agent asking
 # for a tool or connected app it doesn't have (Request Access). And a step in
 # the person's own browser that sends, pays, deletes or submits
 # (cognitrix/browser/act.py): "approve for session" would stop it asking.
 ALWAYS_ASK_CATEGORIES = frozenset({'screen_takeover', 'person_takeover', 'access_request', 'browser_commit',
-                                   'browser_script', 'paired_approve', 'screen_record'})
+                                   'browser_script', 'paired_approve', 'screen_record',
+                                   APP_CONTROL_RISK_CATEGORY})
 
 # How long a request to take over the agent's computer waits for Take over or
 # Skip (other approvals wait the gate's usual timeout).
@@ -67,8 +74,10 @@ def _auto_approve_enabled() -> bool:
 # Per-turn web context: lets check_approval reach the SSE emit callback and the
 # turn's owner without threading them through every call layer. Set by the SSE
 # runner for a web chat turn; None for CLI/task/programmatic paths.
-# Approvals only a signed-in device's own card can say yes to (a computer asking to pair).
+# Approvals only a signed-in device's own card can say yes to (a computer asking to pair,
+# or Tier 2 app self-control changes).
 DEVICE_BOUND_CATEGORY = 'paired_approve'
+DEVICE_BOUND_CATEGORIES = frozenset({'paired_approve', APP_CONTROL_RISK_CATEGORY})
 
 web_turn_ctx: ContextVar[dict | None] = ContextVar('web_turn_ctx', default=None)
 
@@ -333,6 +342,14 @@ class ApprovalGate:
         # Interactive caches are intentionally ignored; a future durable
         # approval design must carry an explicit run-scoped authorization.
         if interface == 'task':
+            if categories & DEVICE_BOUND_CATEGORIES:
+                return ApprovalResult(
+                    approved=False,
+                    error=(
+                        f"'{tool_call.tool_name}' requires interactive device-bound approval "
+                        "and cannot be approved during a background task run."
+                    ),
+                )
             from cognitrix.tasks.approvals import prior_decision, request_task_approval, task_turn_ctx
 
             ctx = task_turn_ctx.get(None)
@@ -487,7 +504,7 @@ class ApprovalGate:
 
         # Cache if approved (scoped). The full shell is only ever remembered
         # for the session, never permanently.
-        if result.approved and person_only and (result.permanent or result.remember):
+        if result.approved and person_only and not always_ask and (result.permanent or result.remember):
             self.session_denied.discard(scoped)
             self.session_cache.add(scoped)
             if getattr(result, 'remember_shell', False) and shell_key:
@@ -820,7 +837,7 @@ class ApprovalGate:
             # A chat app that started the turn already shows the buttons.
             'origin': str(ctx.get('origin') or ''),
             # Only a yes from a signed-in device's card counts (resolve_web_approval).
-            'needs_device': DEVICE_BOUND_CATEGORY in (risk.categories or []),
+            'needs_device': bool(DEVICE_BOUND_CATEGORIES & set(risk.categories or [])),
             'created': time.monotonic(),
             'created_at': datetime.now(UTC).isoformat().replace('+00:00', 'Z'),
             'seen_at': None,  # last time an open chat page showed the card

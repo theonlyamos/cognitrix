@@ -199,6 +199,9 @@ def _needs_person(risk: RiskAssessment) -> bool:
     # A message from a check-in to someone the person never wrote to.
     if 'new_recipient' in categories:
         return True
+    # App-control Tier 2 changes are always answered by the person on a signed-in device.
+    if 'app_control' in categories:
+        return True
     # The full shell only runs after a person approved that exact call, so
     # a reviewer "allow" could never let it run.
     if 'shell' in categories and str(risk.details or '').startswith('Runs in the full shell'):

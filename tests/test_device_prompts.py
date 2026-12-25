@@ -88,6 +88,7 @@ async def test_stopping_question_timer_keeps_the_route_until_answered(forward):
 
 @pytest.mark.parametrize('kind,metadata', [
     ('approval', {'categories': [DEVICE_BOUND_CATEGORY]}),
+    ('approval', {'categories': ['app_control']}),
     ('question', {'secret': {'name': 'account', 'kind': 'token'}}),
 ])
 async def test_runner_only_cards_direct_the_owner_to_the_runner(forward, kind, metadata):

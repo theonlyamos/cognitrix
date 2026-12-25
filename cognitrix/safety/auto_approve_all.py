@@ -43,7 +43,7 @@ FRESH_FOR = 5.0
 
 # What the setting never answers (see module docstring).
 # A computer asking to pair needs the person's own card, answered on a signed-in device.
-NEVER_CATEGORIES = frozenset({'person_takeover', 'tailnet_device', 'paired_approve', 'new_recipient'})
+NEVER_CATEGORIES = frozenset({'person_takeover', 'tailnet_device', 'paired_approve', 'new_recipient', 'app_control'})
 
 
 # Set by the CLI's --dangerously-skip-permissions for this process only.

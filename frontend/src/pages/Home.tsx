@@ -52,6 +52,8 @@ import { ChangesPanel } from '@/components/changes/ChangesPanel';
 import { FileViewer } from '@/components/files/FileViewer';
 import { listFiles, onOpenFile, parseFileRefs, type ProducedFileDetails } from '@/lib/producedFiles';
 import { parseLookedPage } from '@/lib/pageContent';
+import { parseNoticesFromOutcome, parseWidgetsFromOutcome, subscribeUiSync } from '@/lib/uiActions';
+import { useOptionalTheme } from '@/context/ThemeContext';
 import { PanelButton, PanelCard } from '@/components/cards/PanelCard';
 import { ChatApprovalCard } from '@/components/ChatApprovalCard';
 import { AccessRequestCard } from '@/components/AccessRequestCard';
@@ -411,6 +413,15 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
    *  turn ends, before a re-render brings `messages` up to date. */
   const replyTextRef = useRef('');
   const user = useOptionalUser();
+  const refreshTheme = useOptionalTheme()?.refresh;
+  useEffect(() => {
+    if (!refreshTheme) return;
+    return subscribeUiSync((msg) => {
+      if (msg.type === 'refresh_store' && msg.stores.includes('theme')) {
+        void refreshTheme();
+      }
+    });
+  }, [refreshTheme]);
   // The message box's text lives in a small store, not in this page's state,
   // so typing re-draws the box only (see lib/composerDraft.ts).
   const [draft] = useState(() => createDraftStore(takeChatDraft()));
@@ -2250,11 +2261,16 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             if (event.status === 'started')
               addToolCall(event.tool_name, { id: event.tool_call_id, params: event.params });
             else {
+              const outcome = (event as { outcome?: Record<string, unknown> }).outcome;
+              const notices = parseNoticesFromOutcome(outcome);
+              const widgets = parseWidgetsFromOutcome(outcome);
               resolveToolCall(event.tool_name, event.status === 'error' ? 'error' : 'done', {
                 id: event.tool_call_id, result: event.result, artifacts: event.artifacts,
-                card: parseCard((event as { outcome?: { card?: unknown } }).outcome?.card) ?? undefined,
-                files: parseFileRefs((event as { outcome?: { files?: unknown } }).outcome?.files),
-                page: parseLookedPage((event as { outcome?: { page?: unknown } }).outcome?.page),
+                card: parseCard(outcome?.card) ?? undefined,
+                files: parseFileRefs(outcome?.files),
+                page: parseLookedPage(outcome?.page),
+                ...(notices.length ? { notices } : {}),
+                ...(widgets.length ? { widgets } : {}),
               });
               // A page was published: show it beside the chat (wide screens),
               // and tell an open viewer there is a new version.
@@ -2329,11 +2345,22 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           });
           break;
         }
+        case 'ui_action': {
+          const action = (event as { action?: unknown }).action;
+          const payload = (event as { payload?: unknown }).payload;
+          if (action === 'refresh_store' && payload && typeof payload === 'object') {
+            const stores = (payload as { stores?: unknown }).stores;
+            if (Array.isArray(stores) && stores.includes('theme')) {
+              void refreshTheme?.();
+            }
+          }
+          break;
+        }
         default:
           break;
       }
     },
-    [appendToLastMessage, attachArtifactsToLatestUser, addMessage, addToolCall, resolveToolCall, attachFilesMade, markThinkingTime, markReplySaved, agentId, finishTurn, refetchConvos, showArtifact, showAppView, takeUnsent, followChatModel, markTurnAck],
+    [appendToLastMessage, attachArtifactsToLatestUser, addMessage, addToolCall, resolveToolCall, attachFilesMade, markThinkingTime, markReplySaved, agentId, finishTurn, refetchConvos, showArtifact, showAppView, takeUnsent, followChatModel, markTurnAck, refreshTheme],
   );
 
   // Open the stream once we know which agent to use (or that there are none),

@@ -14,7 +14,10 @@ the lead names one.
 from __future__ import annotations
 
 import contextvars
+import re
 from typing import Any
+
+from cognitrix.app_control.guard import APP_CONTROL_DISPLAY_NAMES
 
 worker_scope: contextvars.ContextVar[Scope | None] = contextvars.ContextVar('cognitrix_swarm_worker_scope',
                                                                              default=None)
@@ -56,7 +59,8 @@ PERSONAL = frozenset({'memory', 'follow up later', 'search chats', 'read chat', 
 # The lead's own swarm tools; a worker gets Swarm Team instead.
 # Delegate too: helpers do their job themselves, so work never fans out
 # more than one level from the person's assistant (tools/delegate.py).
-LEAD_ONLY = frozenset({'spawn workers', 'swarm', 'delegate'})
+# App self-control tools stay exclusively with the lead assistant.
+LEAD_ONLY = frozenset({'spawn workers', 'swarm', 'delegate'}) | APP_CONTROL_DISPLAY_NAMES
 
 # What each kind of job gets when the lead names no tools.
 KIND_TOOLS: dict[str, tuple[str, ...]] = {
@@ -70,8 +74,12 @@ KIND_TOOLS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _normalize_name(value: Any) -> str:
+    return re.sub(r'[\s\-_]+', ' ', str(value or '').strip()).lower()
+
+
 def _name(tool: Any) -> str:
-    return str(getattr(tool, 'name', '') or '').strip().lower()
+    return _normalize_name(getattr(tool, 'name', ''))
 
 
 def _app_of(tool: Any) -> str:
@@ -120,7 +128,7 @@ class Scope:
         self.apps = apps
 
     def allows(self, name: str) -> bool:
-        return self.names is None or str(name or '').strip().lower() in self.names
+        return self.names is None or _normalize_name(name) in self.names
 
 
 def _wanted(wanted: list[str] | None, kind: str, may_edit: bool, temporary: bool) -> list[str]:
@@ -146,10 +154,11 @@ def scope(wanted: list[str] | None, *, kind: str = '', may_edit: bool = False, t
         elif word.startswith('app:'):
             apps.append(word[4:].strip())
         else:
-            names.add(word)
+            names.add(_normalize_name(word))
     if not apps:
         names -= GENERIC_MCP
     names |= {_name(t) for t in held or []}
+    names -= LEAD_ONLY
     return Scope(frozenset(names), tuple(apps))
 
 

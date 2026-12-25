@@ -4,6 +4,7 @@ from ...api.routes.agent_bench import agent_bench_api
 from ...api.routes.agent_email import email_api
 from ...api.routes.agents import agents_api, agents_invoke_api
 from ...api.routes.api_keys import api_keys_api
+from ...api.routes.app_control import app_control_api
 from ...api.routes.app_settings import app_settings_api
 from ...api.routes.app_views import app_view_frame_api, app_views_api
 from ...api.routes.arena import arena_api
@@ -90,6 +91,7 @@ api_router.include_router(hosted_apps_api)
 api_router.include_router(app_access_api)
 api_router.include_router(skills_api)
 api_router.include_router(providers_api)
+api_router.include_router(app_control_api)
 api_router.include_router(app_settings_api)
 api_router.include_router(server_setup_api)
 api_router.include_router(automations_api)

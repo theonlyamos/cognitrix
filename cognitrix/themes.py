@@ -14,12 +14,15 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import pyexpat
+import re
 import xml.etree.ElementTree as ET
+from datetime import datetime
 from typing import Any
 
-from cognitrix.db import Model
+from pydantic import field_validator
+
+from cognitrix.db import Model, sql
 
 THEME_FORMAT = 'cognitrix-theme'
 DEFAULT_THEME_ID = 'signal'
@@ -65,6 +68,10 @@ class ThemeError(ValueError):
     pass
 
 
+class ThemeVersionConflict(ThemeError):
+    """Raised when an optimistic-concurrency theme write detects a version mismatch."""
+
+
 class ThemeSettings(Model):
     """One row per person. Missing row = Signal for both, mode left to each device."""
     __table_name__ = 'theme_settings'
@@ -81,6 +88,13 @@ class ThemeSettings(Model):
     drawings: str = '[]'
     """JSON list of every drawing the person or an agent made ({key, name, svg}), newest first.
     Choosing other artwork only changes ``artwork``; the drawing stays here to pick again."""
+    version: int = 0
+    """Optimistic-concurrency revision incremented atomically on every mutation."""
+
+    @field_validator('version', mode='before')
+    @classmethod
+    def _coerce_version(cls, value: Any) -> int:
+        return 0 if value is None else int(value)
 
 
 # ---------------------------------------------------------------- validation
@@ -571,20 +585,42 @@ def all_drawings(row: ThemeSettings) -> list[dict]:
     return drawings
 
 
+_WRITABLE_COLUMNS = frozenset({'mode', 'light_theme', 'dark_theme', 'themes', 'artwork', 'drawings'})
+
+
+def row_version(row: ThemeSettings | None) -> int:
+    """Optimistic-concurrency version of a ``ThemeSettings`` row (treats missing/None as 0)."""
+    if row is None:
+        return 0
+    raw = getattr(row, 'version', 0)
+    return 0 if raw is None else int(raw)
+
+
+def _trim_drawings(
+    drawings: list[dict],
+    custom: list[dict],
+    chosen: dict[str, dict],
+    extra_art: dict | None = None,
+) -> str:
+    """Serialize ``drawings``, dropping the oldest unused entries when over ``MAX_DRAWINGS``."""
+    trimmed = list(drawings)
+    if len(trimmed) > MAX_DRAWINGS:
+        used = {drawing_key(a['svg']) for a in chosen.values() if a.get('svg')}
+        used |= {drawing_key(t['artwork']['svg']) for t in custom if (t.get('artwork') or {}).get('svg')}
+        if extra_art and extra_art.get('svg'):
+            used.add(drawing_key(extra_art['svg']))
+        while len(trimmed) > MAX_DRAWINGS:
+            drop = next((i for i in range(len(trimmed) - 1, -1, -1) if trimmed[i]['key'] not in used), None)
+            if drop is None:
+                break
+            trimmed.pop(drop)
+    return json.dumps(trimmed)
+
+
 def _drawings_with(row: ThemeSettings, art: dict | None) -> str:
     """The library JSON after adding ``art``. Drops the oldest drawings not in use when full."""
     drawings = _add_drawing(all_drawings(row), art)
-    if len(drawings) > MAX_DRAWINGS:
-        used = {drawing_key(a['svg']) for a in _artwork_of(row).values() if a.get('svg')}
-        used |= {drawing_key(t['artwork']['svg']) for t in _themes_of(row) if (t.get('artwork') or {}).get('svg')}
-        if art and art.get('svg'):
-            used.add(drawing_key(art['svg']))
-        while len(drawings) > MAX_DRAWINGS:
-            drop = next((i for i in range(len(drawings) - 1, -1, -1) if drawings[i]['key'] not in used), None)
-            if drop is None:
-                break
-            drawings.pop(drop)
-    return json.dumps(drawings)
+    return _trim_drawings(drawings, _themes_of(row), _artwork_of(row), art)
 
 
 async def get_settings(user_id: str) -> ThemeSettings:
@@ -592,14 +628,180 @@ async def get_settings(user_id: str) -> ThemeSettings:
     return row or ThemeSettings(user_id=str(user_id))
 
 
-async def _save(user_id: str, changes: dict[str, Any]) -> ThemeSettings:
-    row = await ThemeSettings.find_one({'user_id': str(user_id)})
+async def _save(
+    user_id: str,
+    changes: dict[str, Any],
+    *,
+    expected_version: int | None = None,
+) -> ThemeSettings:
+    uid = str(user_id)
+    update_cols = [k for k in changes if k in _WRITABLE_COLUMNS]
+    row = await ThemeSettings.find_one({'user_id': uid})
     if row is None:
-        row = ThemeSettings(user_id=str(user_id), **changes)
+        if expected_version is not None and int(expected_version) != 0:
+            raise ThemeVersionConflict(f'Theme settings version mismatch (expected {expected_version}).')
+        row = ThemeSettings(
+            user_id=uid,
+            version=1 if update_cols else 0,
+            **{k: changes[k] for k in update_cols},
+        )
         await row.save()
-    elif changes:
-        await ThemeSettings.update_one({'id': row.id}, changes)
-    return await get_settings(user_id)
+        return await get_settings(uid)
+
+    if not update_cols:
+        if expected_version is not None and row_version(row) != int(expected_version):
+            raise ThemeVersionConflict(f'Theme settings version mismatch (expected {expected_version}).')
+        return row
+
+    dbms = sql.backend()
+    if dbms in sql.SQL_BACKENDS:
+        m = sql.marker(dbms)
+        table = ThemeSettings.table_name()
+        col_v = sql.column(dbms, 'version')
+        col_id = sql.column(dbms, 'id')
+        set_clauses = [f"{sql.column(dbms, col)} = {m(f'v_{col}')}" for col in update_cols]
+        params: dict[str, Any] = {f'v_{col}': changes[col] for col in update_cols}
+        params['updated_at'] = datetime.now()
+        params['id'] = str(row.id)
+        set_clauses.append(f"{sql.column(dbms, 'updated_at')} = {m('updated_at')}")
+        if expected_version is not None:
+            expected_v = int(expected_version)
+            params['new_v'] = expected_v + 1
+            params['expected_v'] = expected_v
+            set_clauses.append(f"{col_v} = {m('new_v')}")
+            updated = await sql.run(
+                f"UPDATE {table} SET {', '.join(set_clauses)} "
+                f"WHERE {col_id} = {m('id')} AND COALESCE({col_v}, 0) = {m('expected_v')}",
+                params,
+            )
+            if updated != 1:
+                raise ThemeVersionConflict(f'Theme settings version mismatch (expected {expected_v}).')
+        else:
+            set_clauses.append(f"{col_v} = COALESCE({col_v}, 0) + 1")
+            await sql.run(
+                f"UPDATE {table} SET {', '.join(set_clauses)} WHERE {col_id} = {m('id')}",
+                params,
+            )
+    else:
+        payload = {k: changes[k] for k in update_cols}
+        if expected_version is not None:
+            expected_v = int(expected_version)
+            cond: dict[str, Any] = {'id': row.id}
+            if expected_v == 0:
+                cond['$or'] = [{'version': 0}, {'version': None}, {'version': {'$exists': False}}]
+            else:
+                cond['version'] = expected_v
+            updated = int(await ThemeSettings.update_one(cond, {**payload, 'version': expected_v + 1}) or 0)
+            if updated != 1:
+                raise ThemeVersionConflict(f'Theme settings version mismatch (expected {expected_v}).')
+        else:
+            await ThemeSettings.update_one({'id': row.id}, {**payload, 'version': row_version(row) + 1})
+    return await get_settings(uid)
+
+
+async def restore_snapshot(
+    user_id: str,
+    before: dict[str, Any],
+    *,
+    expected_version: int | None = None,
+) -> dict:
+    """Restore a recorded theme undo snapshot in one atomic conditional write.
+
+    Computes the full resulting ``ThemeSettings`` row in memory (custom themes,
+    artwork overrides, drawing library, mode, light/dark selection) and commits
+    it via a single ``_save(..., expected_version=expected_version)`` call.
+    Raises ``ThemeVersionConflict`` if ``expected_version`` no longer matches.
+    """
+    row = await get_settings(user_id)
+    if expected_version is not None and row_version(row) != int(expected_version):
+        raise ThemeVersionConflict(f'Theme settings version mismatch (expected {expected_version}).')
+    if not isinstance(before, dict):
+        return project(row)
+
+    custom = list(_themes_of(row))
+    chosen = dict(_artwork_of(row))
+    drawings = all_drawings(row)
+    mode = row.mode
+    light_theme = row.light_theme
+    dark_theme = row.dark_theme
+
+    created_id = before.get('created')
+    if isinstance(created_id, str) and created_id:
+        custom = [t for t in custom if t['id'] != created_id]
+        chosen.pop(created_id, None)
+        if light_theme == created_id:
+            light_theme = DEFAULT_THEME_ID
+        if dark_theme == created_id:
+            dark_theme = DEFAULT_THEME_ID
+
+    replaced_theme = before.get('theme')
+    if isinstance(replaced_theme, dict) and replaced_theme.get('id'):
+        theme = clean_theme(replaced_theme)
+        tid = str(replaced_theme['id'])
+        if not _ID.match(tid):
+            raise ThemeError('Theme ids are lower-case letters, numbers and dashes.')
+        if tid in BUILT_IN_THEMES:
+            raise ThemeError(f'"{tid}" is a built-in theme; save yours under another name.')
+        theme['id'] = tid
+        replaced = False
+        for i, existing in enumerate(custom):
+            if existing['id'] == tid:
+                custom[i] = theme
+                replaced = True
+                break
+        if not replaced:
+            if len(custom) >= MAX_CUSTOM_THEMES:
+                raise ThemeError(f'You can keep up to {MAX_CUSTOM_THEMES} themes. Delete one first.')
+            custom.append(theme)
+        drawings = _add_drawing(drawings, theme.get('artwork'))
+        if light_theme == tid and 'light' not in theme:
+            light_theme = DEFAULT_THEME_ID
+        if dark_theme == tid and 'dark' not in theme:
+            dark_theme = DEFAULT_THEME_ID
+
+    artwork_map = before.get('artwork')
+    if isinstance(artwork_map, dict):
+        for tid_raw, art in artwork_map.items():
+            tid_str = str(tid_raw)
+            if tid_str == created_id:
+                continue
+            if not theme_modes(tid_str, custom):
+                continue
+            if art is None:
+                chosen.pop(tid_str, None)
+            else:
+                cleaned_art = clean_artwork(art)
+                chosen[tid_str] = cleaned_art
+                drawings = _add_drawing(drawings, cleaned_art)
+        if len(json.dumps(chosen)) > MAX_CUSTOM_THEMES * MAX_ARTWORK_BYTES:
+            raise ThemeError('Too much artwork saved. Remove some first.')
+
+    before_mode = before.get('mode')
+    if before_mode is not None:
+        mode_str = str(before_mode)
+        if mode_str not in ('', *MODES):
+            raise ThemeError('mode must be "system", "light" or "dark".')
+        mode = mode_str
+
+    before_light = before.get('light')
+    if before_light is not None:
+        light_str = str(before_light)
+        light_theme = light_str if 'light' in theme_modes(light_str, custom) else DEFAULT_THEME_ID
+
+    before_dark = before.get('dark')
+    if before_dark is not None:
+        dark_str = str(before_dark)
+        dark_theme = dark_str if 'dark' in theme_modes(dark_str, custom) else DEFAULT_THEME_ID
+
+    changes: dict[str, Any] = {
+        'mode': mode,
+        'light_theme': light_theme,
+        'dark_theme': dark_theme,
+        'themes': json.dumps(custom),
+        'artwork': json.dumps(chosen),
+        'drawings': _trim_drawings(drawings, custom, chosen),
+    }
+    return project(await _save(user_id, changes, expected_version=expected_version))
 
 
 def theme_modes(theme_id: str, custom: list[dict]) -> tuple[str, ...]:

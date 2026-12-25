@@ -516,3 +516,124 @@ def test_artwork_keeps_safe_animation():
     # Nothing that points outside, runs code, or animates an attribute a drawing can't set survives.
     for bad in ('href', 'javascript', 'evil', 'script', 'onbegin', 'click', 'matrix'):
         assert bad not in clean
+
+
+async def test_restore_snapshot_is_single_write_and_checks_version(db, monkeypatch):
+    from cognitrix import themes
+
+    amy = await _user('Amy', 'amy@example.com')
+    uid = str(amy.id)
+    star = '<svg viewBox="0 0 400 160"><circle cx="200" cy="80" r="12" fill="accent"/></svg>'
+    moon = '<svg viewBox="0 0 400 160"><circle cx="100" cy="60" r="18" fill="warn"/></svg>'
+
+    # Establish initial custom theme, drawing, artwork override, and selection.
+    orig_theme, _ = await themes.save_theme(uid, {
+        'name': 'Forest',
+        'dark': {'background': '#0f1a14', 'text': '#e0f0e6', 'accent': '#5ad17a'},
+        'artwork': {'svg': star, 'name': 'Star'},
+    })
+    await themes.set_artwork(uid, 'forest', {'svg': moon, 'name': 'Moon'})
+    await themes.set_selection(uid, dark='forest', mode='dark')
+
+    # Simulate an overwrite + new theme + selection change.
+    await themes.save_theme(uid, {
+        'name': 'Forest',
+        'dark': {'background': '#0f1a14', 'text': '#e0f0e6', 'accent': '#ff0000'},
+        'artwork': {'id': 'none'},
+    }, theme_id='forest')
+    await themes.save_theme(uid, {
+        'name': 'Extra',
+        'light': {'background': '#ffffff', 'text': '#111111', 'accent': '#0066ff'},
+    })
+    await themes.set_artwork(uid, 'forest', None)
+    await themes.set_selection(uid, light='extra', dark='nord', mode='light')
+
+    row_before_restore = await themes.get_settings(uid)
+    v_before = themes.row_version(row_before_restore)
+    assert v_before >= 1
+
+    # Stale expected_version fails without modifying the database.
+    with pytest.raises(themes.ThemeVersionConflict):
+        await themes.restore_snapshot(
+            uid,
+            {'mode': 'dark', 'light': 'signal', 'dark': 'forest', 'theme': orig_theme},
+            expected_version=v_before - 1,
+        )
+    assert themes.row_version(await themes.get_settings(uid)) == v_before
+    assert themes.project(await themes.get_settings(uid))['mode'] == 'light'
+
+    # Single-write restore_snapshot restores theme, artwork override, selection, and removes created theme in ONE _save.
+    save_calls = 0
+    real_save = themes._save
+
+    async def spy_save(*args, **kwargs):
+        nonlocal save_calls
+        save_calls += 1
+        return await real_save(*args, **kwargs)
+
+    monkeypatch.setattr(themes, '_save', spy_save)
+    restored = await themes.restore_snapshot(
+        uid,
+        {
+            'mode': 'dark',
+            'light': 'signal',
+            'dark': 'forest',
+            'created': 'extra',
+            'theme': orig_theme,
+            'artwork': {'forest': {'svg': moon, 'name': 'Moon'}},
+        },
+        expected_version=v_before,
+    )
+    assert save_calls == 1
+    assert themes.row_version(await themes.get_settings(uid)) == v_before + 1
+    assert (restored['mode'], restored['light'], restored['dark']) == ('dark', 'signal', 'forest')
+    assert [t['id'] for t in restored['themes']] == ['forest']
+    assert restored['themes'][0]['dark']['accent'] == '#5ad17a'
+    assert restored['artwork']['forest']['name'] == 'Moon'
+    assert {'Star', 'Moon'} <= {d['name'] for d in restored['drawings']}
+
+
+@pytest.mark.sqlite_only
+async def test_theme_settings_legacy_table_migration_adds_version_column(tmp_path):
+    from odbms import DBMS
+
+    from cognitrix import themes
+    from cognitrix.config import _ensure_schema
+    from cognitrix.db import sql
+
+    db_file = str(tmp_path / 'legacy_themes.db')
+    await DBMS.initialize_async('sqlite', database=db_file)
+    # Create an older theme_settings table without the `version` column and seed one row.
+    await sql.run(
+        "CREATE TABLE theme_settings ("
+        "id TEXT PRIMARY KEY, user_id TEXT, mode TEXT, light_theme TEXT, dark_theme TEXT, "
+        "themes TEXT, artwork TEXT, drawings TEXT, created_at TEXT, updated_at TEXT)"
+    )
+    await sql.run(
+        "INSERT INTO theme_settings (id, user_id, mode, light_theme, dark_theme, themes, artwork, drawings) "
+        "VALUES (:id, :user_id, :mode, :light, :dark, :themes, :artwork, :drawings)",
+        {
+            'id': 'ts-legacy-1',
+            'user_id': 'u-legacy',
+            'mode': 'dark',
+            'light': 'signal',
+            'dark': 'nord',
+            'themes': '[]',
+            'artwork': '{}',
+            'drawings': '[]',
+        },
+    )
+
+    await _ensure_schema()
+
+    row = await themes.get_settings('u-legacy')
+    assert themes.row_version(row) == 0
+    # CAS write expecting version 0 succeeds and bumps to 1.
+    updated = await themes._save('u-legacy', {'mode': 'light'}, expected_version=0)
+    assert themes.row_version(updated) == 1
+    assert updated.mode == 'light'
+
+    # Coerces explicit None version to 0 defensively.
+    none_row = themes.ThemeSettings(user_id='u-none', version=None)
+    assert none_row.version == 0
+    assert themes.row_version(none_row) == 0
