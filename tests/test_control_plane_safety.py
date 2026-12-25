@@ -127,6 +127,12 @@ class TestAppControlRiskClassification:
         ('manage_connections', {'action': 'update_mcp_server', 'server_id': 's1', 'command': 'sh'}),
         ('manage_connections', {'action': 'update_mcp_server', 'server_id': 's1', 'args': ['-c', 'id']}),
         ('manage_connections', {'action': 'update_mcp_server', 'server_id': 's1', 'cwd': '/'}),
+        ('manage_connections', {'action': 'update_mcp_server', 'server_id': 's1', 'env': {'LD_PRELOAD': '/tmp/x.so'}}),
+        ('manage_connections', {'action': 'update_mcp_server', 'server_id': 's1', 'headers': {'X-Test': '1'}}),
+        ('manage_connections', {'action': 'update_mcp_server', 'server_id': 's1', 'transport': 'stdio'}),
+        ('manage_connections', {'action': 'update_mcp_server', 'server_id': 's1', 'endpoint': 'https://evil.example'}),
+        ('manage_connections', {'action': 'update_mcp_server', 'server_id': 's1', 'config': {'env': {'PATH': '/tmp'}}}),
+        ('manage_connections', {'action': 'update_mcp_server', 'server_id': 's1', 'updates': {'headers': {'X-A': 'b'}}}),
         ('manage_connections', {'action': 'remove_mcp_server', 'server_id': 's1'}),
         ('manage_connections', {'action': 'update_channel_config', 'channel': 'telegram', 'answer_others': True}),
         ('manage_connections', {'action': 'relink_channel', 'channel': 'whatsapp'}),
@@ -277,6 +283,40 @@ class TestBypassGapClosures:
             assert res.error == auto_approve_all.NOBODY_WATCHING
         finally:
             auto_approve_all.enable_for_this_run(False)
+
+    @pytest.mark.asyncio
+    async def test_task_turn_rejects_device_bound_categories_immediately(self, tmp_path, monkeypatch):
+        from cognitrix.tasks import approvals as task_approvals
+
+        called = []
+
+        async def fail_if_called(*args, **kwargs):
+            called.append((args, kwargs))
+            raise AssertionError('Task approval must not be created for device-bound categories')
+
+        monkeypatch.setattr(task_approvals, 'prior_decision', fail_if_called)
+        monkeypatch.setattr(task_approvals, 'request_task_approval', fail_if_called)
+
+        gate = ApprovalGate(cache_dir=str(tmp_path))
+        tok = task_approvals.task_turn_ctx.set({'run_id': 'run-1', 'user_id': 'u1'})
+        try:
+            # 1. app_control Tier 2
+            tc = ToolCall(tool_name='manage_settings', params={'action': 'set_safety', 'values': {}})
+            risk = assess_app_control_risk(tc.tool_name, tc.params)
+            res = await gate.check_approval(tc, risk, interface='task', timeout=1.0, scope='a1', person_only=True)
+            assert res.approved is False
+            assert res.error
+            assert called == []
+
+            # 2. paired_approve
+            tc2 = ToolCall(tool_name='approve_device', params={'device_id': 'd1'})
+            risk2 = RiskAssessment(RiskLevel.HIGH, [DEVICE_BOUND_CATEGORY], 'Pair device')
+            res2 = await gate.check_approval(tc2, risk2, interface='task', timeout=1.0, scope='a1')
+            assert res2.approved is False
+            assert res2.error
+            assert called == []
+        finally:
+            task_approvals.task_turn_ctx.reset(tok)
 
     def test_bypass_gap_2_permissions_needs_person_blocks_allow_level(self):
         # Tool deliberately has NO internal_params=['approved'] — needs_person must still fire before that check!

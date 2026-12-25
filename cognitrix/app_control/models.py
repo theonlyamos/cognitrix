@@ -6,9 +6,13 @@ inline native widget envelopes, live ``ui_action`` SSE events, and the
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
+from urllib.parse import unquote
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+_SAFE_STAGE_ROUTE = re.compile(r'^/(?!/)[A-Za-z0-9/_?=&.%+-]{0,512}$')
 
 StageKind = Literal[
     'artifact',
@@ -76,6 +80,21 @@ class StageLink(BaseModel):
     label: str
     route: str
     stage: dict[str, Any] | None = None
+
+    @field_validator('route')
+    @classmethod
+    def _validate_route(cls, value: str) -> str:
+        if not isinstance(value, str) or not value:
+            raise ValueError('StageLink.route must be a non-empty internal path starting with "/".')
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+            raise ValueError('StageLink.route must not contain control characters.')
+        if not _SAFE_STAGE_ROUTE.match(value):
+            raise ValueError('StageLink.route must be a safe internal path starting with "/".')
+        path_only = value.split('?', 1)[0]
+        decoded_path = unquote(path_only)
+        if '\\' in decoded_path or '..' in path_only.split('/') or '..' in decoded_path.split('/'):
+            raise ValueError('StageLink.route must not contain path traversal segments.')
+        return value
 
 
 class ChangeNoticePayload(BaseModel):

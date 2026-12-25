@@ -125,7 +125,7 @@ _TIER2_UNCONDITIONAL: dict[str, frozenset[str]] = {
 
 _SAFE_NON_WIDENING_AGENT_LEVELS = frozenset({'auto', 'ask'})
 _SAFE_NON_WIDENING_TOOL_LEVELS = frozenset({'auto', 'ask', 'told', 'handoff', 'deny'})
-_MCP_ENDPOINT_FIELDS = ('url', 'command', 'args', 'cwd')
+_MCP_ENDPOINT_FIELDS = ('url', 'command', 'args', 'cwd', 'env', 'headers', 'transport', 'endpoint')
 
 
 def _truthy(value: Any) -> bool:
@@ -313,8 +313,8 @@ def _format_tier2_details(tool: str, action: str, safe_params: dict[str, Any]) -
             'permission_level', 'level', 'agent_level', 'tool_permissions',
             'command', 'prefix', 'rule', 'folders', 'allowed_folders',
             'values', 'settings', 'changes', 'monthly_cost', 'monthly_tokens',
-            'mode', 'access', 'url', 'args', 'cwd', 'answer_others',
-            'acts', 'full', 'hosts', 'everyone', 'shared',
+            'mode', 'access', 'url', 'args', 'cwd', 'transport', 'endpoint',
+            'answer_others', 'acts', 'full', 'hosts', 'everyone', 'shared',
         ):
             if key in safe_params and safe_params.get(key) is not None:
                 change_parts.append(f'{key}={_short(safe_params[key], 100)}')

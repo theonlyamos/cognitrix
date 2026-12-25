@@ -342,6 +342,14 @@ class ApprovalGate:
         # Interactive caches are intentionally ignored; a future durable
         # approval design must carry an explicit run-scoped authorization.
         if interface == 'task':
+            if categories & DEVICE_BOUND_CATEGORIES:
+                return ApprovalResult(
+                    approved=False,
+                    error=(
+                        f"'{tool_call.tool_name}' requires interactive device-bound approval "
+                        "and cannot be approved during a background task run."
+                    ),
+                )
             from cognitrix.tasks.approvals import prior_decision, request_task_approval, task_turn_ctx
 
             ctx = task_turn_ctx.get(None)

@@ -366,17 +366,172 @@ async def test_concurrent_double_click_runs_restorer_exactly_once(db):
             before={'v': 1},
             after={'v': 2},
         )
-        results = await asyncio.gather(*(
-            undo_store.execute_undo(row.id, user_id=str(amy.id))
-            for _ in range(5)
-        ))
-        fresh = [r for r in results if r['status'] == 'undone']
-        dups = [r for r in results if r['status'] == 'already_undone']
+        results = await asyncio.gather(
+            *(undo_store.execute_undo(row.id, user_id=str(amy.id)) for _ in range(5)),
+            return_exceptions=True,
+        )
+        fresh = [r for r in results if isinstance(r, dict) and r.get('status') == 'undone']
+        in_prog = [r for r in results if isinstance(r, undo_store.UndoInProgress)]
         assert calls == 1
         assert len(fresh) == 1 and fresh[0]['already_undone'] is False
-        assert len(dups) == 4 and all(d['already_undone'] is True for d in dups)
+        assert len(in_prog) == 4
+
+        # Once finalized to 'undone', subsequent repeat returns idempotent already_undone.
+        after = await undo_store.execute_undo(row.id, user_id=str(amy.id))
+        assert after['status'] == 'already_undone'
+        assert after['already_undone'] is True
     finally:
         undo_store.unregister_restorer('test_race')
+
+
+async def test_concurrent_in_flight_undo_returns_409_undo_in_progress(db):
+    from cognitrix.app_control import undo as undo_store
+
+    amy = await _user('Amy', 'amy@example.com')
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_restore(_rec):
+        started.set()
+        await release.wait()
+        return {'refresh_stores': ['app_settings']}
+
+    undo_store.register_restorer('test_in_flight', gated_restore)
+    try:
+        row = await undo_store.record_undo(
+            user_id=str(amy.id),
+            target_kind='test_in_flight',
+            label='In-flight test',
+            before={'v': 1},
+            after={'v': 2},
+        )
+        with _auth_override(amy) as app:
+            async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+                first_task = asyncio.create_task(client.post(f'/api/v1/app-control/undo/{row.id}'))
+                await asyncio.wait_for(started.wait(), timeout=2.0)
+
+                mid_row = await undo_store.AppControlUndo.get(row.id)
+                assert mid_row is not None and mid_row.status == 'undoing' and mid_row.undone_at is None
+                # batch_status treats in-flight 'undoing' as 'applied' until finalized.
+                assert await undo_store.batch_status(str(amy.id), [row.id]) == {row.id: 'applied'}
+
+                second = await client.post(f'/api/v1/app-control/undo/{row.id}')
+                assert second.status_code == 409, second.text
+                assert second.json()['detail']['code'] == 'undo_in_progress'
+
+                release.set()
+                first = await first_task
+                assert first.status_code == 200, first.text
+                assert first.json()['status'] == 'undone'
+
+                third = await client.post(f'/api/v1/app-control/undo/{row.id}')
+                assert third.status_code == 200, third.text
+                assert third.json()['status'] == 'already_undone'
+    finally:
+        release.set()
+        undo_store.unregister_restorer('test_in_flight')
+
+
+async def test_concurrent_theme_mutation_between_read_and_restore_triggers_cas_conflict(db, monkeypatch):
+    from cognitrix import themes
+    from cognitrix.app_control import undo as undo_store
+
+    amy = await _user('Amy', 'amy@example.com')
+    uid = str(amy.id)
+
+    with _as(amy):
+        res = (await _set_theme(action='apply', theme='nord', mode='dark')).outcome
+    undo_id = res.undo['undo_id']
+
+    real_restore_snapshot = themes.restore_snapshot
+    interleaved = False
+
+    async def racing_restore_snapshot(user_id, before, *, expected_version=None):
+        nonlocal interleaved
+        if not interleaved and expected_version is not None:
+            interleaved = True
+            # Another tab mutates theme_settings AFTER drift read & claim, BEFORE write!
+            await themes.set_selection(user_id, mode='light')
+        return await real_restore_snapshot(user_id, before, expected_version=expected_version)
+
+    monkeypatch.setattr(themes, 'restore_snapshot', racing_restore_snapshot)
+
+    with _auth_override(amy) as app:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+            conflict = await client.post(f'/api/v1/app-control/undo/{undo_id}')
+            assert conflict.status_code == 409, conflict.text
+            detail = conflict.json()['detail']
+            assert detail['code'] == 'stale_undo'
+            assert detail['current']['mode'] == 'light'
+            assert detail['saved_before'] == {'mode': '', 'light': 'signal', 'dark': 'signal'}
+
+            # Claim must have rolled back to 'pending' so the user can still retry with force=True.
+            rolled_back = await undo_store.AppControlUndo.get(undo_id)
+            assert rolled_back is not None
+            assert rolled_back.status == 'pending'
+            assert rolled_back.undone_at is None
+            # Concurrent edit was preserved untouched.
+            assert themes.project(await themes.get_settings(uid))['mode'] == 'light'
+
+            # force=True passes expected_version=None and succeeds unconditionally.
+            forced = await client.post(f'/api/v1/app-control/undo/{undo_id}', json={'force': True})
+            assert forced.status_code == 200, forced.text
+            assert forced.json()['status'] == 'undone'
+
+    state = themes.project(await themes.get_settings(uid))
+    assert (state['mode'], state['light'], state['dark']) == ('', 'signal', 'signal')
+
+
+async def test_batch_status_uses_single_query_not_n_plus_one(db, monkeypatch):
+    from cognitrix.app_control import undo as undo_store
+    from cognitrix.db import sql
+
+    amy = await _user('Amy', 'amy@example.com')
+    bob = await _user('Bob', 'bob@example.com')
+
+    ids: list[str] = []
+    expected: dict[str, str] = {}
+    for i in range(6):
+        r = await undo_store.record_undo(
+            user_id=str(amy.id), target_kind='theme', label=f'A{i}',
+            before={'i': i}, after={'i': i + 1},
+        )
+        ids.append(r.id)
+        expected[r.id] = 'applied'
+    expired = await undo_store.record_undo(
+        user_id=str(amy.id), target_kind='theme', label='Expired',
+        before={'i': 9}, after={'i': 10}, now=time.time() - 5000, ttl_seconds=60,
+    )
+    ids.append(expired.id)
+    expected[expired.id] = 'expired'
+    foreign = await undo_store.record_undo(
+        user_id=str(bob.id), target_kind='theme', label='Bob',
+        before={'i': 1}, after={'i': 2},
+    )
+    ids.extend([foreign.id, 'und_nonexistent00'])
+
+    get_calls = 0
+    fetch_calls = 0
+    orig_get = undo_store.AppControlUndo.get
+    orig_fetch = sql.fetch
+
+    async def spy_get(*args, **kwargs):
+        nonlocal get_calls
+        get_calls += 1
+        return await orig_get(*args, **kwargs)
+
+    async def spy_fetch(*args, **kwargs):
+        nonlocal fetch_calls
+        fetch_calls += 1
+        return await orig_fetch(*args, **kwargs)
+
+    monkeypatch.setattr(undo_store.AppControlUndo, 'get', classmethod(lambda cls, *a, **kw: spy_get(*a, **kw)))
+    monkeypatch.setattr(sql, 'fetch', spy_fetch)
+
+    result = await undo_store.batch_status(str(amy.id), ids)
+    assert result == expected
+    assert get_calls == 0
+    assert fetch_calls == 1
 
 
 async def test_failed_restorer_rolls_back_claim_for_retry(db):
@@ -544,20 +699,27 @@ async def test_secret_redaction_before_persistence(db):
             'api_key': 'super-secret-value',
             'nested': {'Authorization': 'Bearer topsecret', 'note': f'key={raw_openai}'},
             'client_secret': 'shhh',
+            'service_account': {'client_email': 'bot@example.iam'},
+            'credential': 'cred-value',
         },
         after={
             'password': 'my-password',
-            'items': [f'token {raw_gh}', raw_pem],
+            'items': [f'token {raw_gh}', raw_pem, 'short sk-test123'],
             'safe': 'Nord',
         },
     )
     stored = await undo_store.AppControlUndo.get(row.id)
     assert stored is not None
     blob = stored.before_json + stored.after_json
-    for leak in ('super-secret-value', 'Bearer topsecret', raw_openai, 'shhh', 'my-password', raw_gh, 'MIIEpAIBAAKCAQEA'):
+    for leak in (
+        'super-secret-value', 'Bearer topsecret', raw_openai, 'shhh',
+        'bot@example.iam', 'cred-value', 'my-password', raw_gh, 'MIIEpAIBAAKCAQEA', 'sk-test123',
+    ):
         assert leak not in blob
     assert stored.before_data()['api_key'] == '***'
     assert stored.before_data()['nested']['Authorization'] == '***'
+    assert stored.before_data()['service_account'] == '***'
+    assert stored.before_data()['credential'] == '***'
     assert '[REDACTED]' in stored.before_data()['nested']['note']
     assert stored.after_data()['safe'] == 'Nord'
 
@@ -658,6 +820,31 @@ async def test_emit_ui_action_scoping_monotonic_seq_and_suppression():
     finally:
         web_turn_ctx.reset(wt_chan)
 
+    # Parity with guard.require_own_turn: worker_scope and web_turn_ctx flags suppress hijack-sensitive actions
+    from cognitrix.swarms.tool_sets import Scope, worker_scope
+
+    wt_norm = web_turn_ctx.set({'emit': capture, 'session_id': 'sess-a', 'origin': 'web'})
+    try:
+        w_tok = worker_scope.set(Scope(frozenset({'read'}), ()))
+        try:
+            assert await emit_ui_action('open_stage', {'target': {'kind': 'inbox'}}, session_id='sess-a') is None
+        finally:
+            worker_scope.reset(w_tok)
+    finally:
+        web_turn_ctx.reset(wt_norm)
+
+    for ctx_flag in (
+        {'unattended_turn': True},
+        {'parent_session_id': 'parent-sess-1'},
+        {'guest': True},
+        {'public': True},
+    ):
+        wt_flag = web_turn_ctx.set({'emit': capture, 'session_id': 'sess-a', 'origin': 'web', **ctx_flag})
+        try:
+            assert await emit_ui_action('open_stage', {'target': {'kind': 'inbox'}}, session_id='sess-a') is None
+        finally:
+            web_turn_ctx.reset(wt_flag)
+
     # Failing emit callback never raises
     async def broken_emit(_ev):
         raise RuntimeError('socket closed')
@@ -669,6 +856,41 @@ async def test_emit_ui_action_scoping_monotonic_seq_and_suppression():
         web_turn_ctx.reset(wt_bad)
 
     assert [e['seq'] for e in emitted] == [1, 2, 3]
+
+
+@pytest.mark.parametrize('bad_route', [
+    'https://evil.com',
+    'http://evil.com/settings',
+    'javascript:alert(1)',
+    '//evil.com',
+    '//evil.com/path',
+    '/a/../b',
+    '/a/%2e%2e/b',
+    '/settings\r\nX-Injected: 1',
+    '/settings\x00',
+    'settings/appearance',
+    '',
+])
+def test_stage_link_rejects_unsafe_routes(bad_route):
+    from pydantic import ValidationError
+
+    from cognitrix.app_control.models import StageLink
+
+    with pytest.raises(ValidationError):
+        StageLink(label='Bad', route=bad_route)
+
+
+@pytest.mark.parametrize('good_route', [
+    '/',
+    '/settings/appearance',
+    '/home?chat=sess_123&tab=1',
+    '/inbox',
+])
+def test_stage_link_accepts_safe_internal_routes(good_route):
+    from cognitrix.app_control.models import StageLink
+
+    link = StageLink(label='Ok', route=good_route)
+    assert link.route == good_route
 
 
 # --- ToolOutcome serialization & code_mode aggregation -----------------------

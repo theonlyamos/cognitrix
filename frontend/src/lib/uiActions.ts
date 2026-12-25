@@ -127,6 +127,21 @@ const VALID_CATEGORIES = new Set<ChangeNoticeCategory>(['theme', 'setting', 'mem
 const VALID_STATES = new Set<ChangeNoticeState>(['applied', 'undone', 'expired']);
 const SAFE_INTERNAL_ROUTE = /^\/(?!\/)[A-Za-z0-9/_?=&.%+-]{0,512}$/;
 
+/** Return true only for safe app-internal routes without `..` path traversal segments. */
+export function isSafeInternalRoute(route: string): boolean {
+  if (typeof route !== 'string' || !SAFE_INTERNAL_ROUTE.test(route)) return false;
+  const pathOnly = route.split('?', 1)[0].split('#', 1)[0];
+  for (const segment of pathOnly.split('/')) {
+    if (segment === '..') return false;
+    try {
+      if (decodeURIComponent(segment) === '..') return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 
@@ -137,7 +152,7 @@ export function parseStageLink(raw: unknown): StageLink | null {
   if (!isRecord(raw)) return null;
   const label = nonEmptyString(raw.label);
   if (!label) return null;
-  const route = typeof raw.route === 'string' && SAFE_INTERNAL_ROUTE.test(raw.route) ? raw.route : undefined;
+  const route = typeof raw.route === 'string' && isSafeInternalRoute(raw.route) ? raw.route : undefined;
   const stage = isRecord(raw.stage) ? raw.stage : undefined;
   if (!route && !stage) return null;
   return {
@@ -330,10 +345,78 @@ export function parseUndoError(err: unknown): UndoErrorResult {
   return { kind: 'error' };
 }
 
+type UiSyncListener = (message: UiSyncMessage) => void;
+
+const uiSyncListeners = new Set<UiSyncListener>();
+let sharedUiSyncChannel: BroadcastChannel | null = null;
+let sharedUiSyncCtor: typeof BroadcastChannel | null = null;
+
+function parseUiSyncMessage(msg: unknown): UiSyncMessage | null {
+  if (!isRecord(msg) || typeof msg.type !== 'string') return null;
+  if (msg.type === 'undo_settled' && typeof msg.undo_id === 'string') {
+    const state = msg.state === 'expired' ? 'expired' : 'undone';
+    return { type: 'undo_settled', undo_id: msg.undo_id, state };
+  }
+  if (msg.type === 'refresh_store' && Array.isArray(msg.stores)) {
+    const stores = msg.stores.filter((s): s is string => typeof s === 'string');
+    return {
+      type: 'refresh_store',
+      stores,
+      entity_id: typeof msg.entity_id === 'string' ? msg.entity_id : null,
+    };
+  }
+  return null;
+}
+
+function handleSharedUiSyncMessage(event: MessageEvent<unknown>): void {
+  const parsed = parseUiSyncMessage(event.data);
+  if (!parsed) return;
+  for (const listener of Array.from(uiSyncListeners)) {
+    try {
+      listener(parsed);
+    } catch {
+      // Isolate individual listener errors so other subscribers stay synchronized.
+    }
+  }
+}
+
+function closeSharedUiSyncChannel(): void {
+  if (!sharedUiSyncChannel) return;
+  try {
+    sharedUiSyncChannel.removeEventListener('message', handleSharedUiSyncMessage);
+    sharedUiSyncChannel.close();
+  } catch {
+    // Ignore close errors in restricted environments or mocks.
+  }
+  sharedUiSyncChannel = null;
+  sharedUiSyncCtor = null;
+}
+
+function ensureSharedUiSyncChannel(): BroadcastChannel | null {
+  if (typeof BroadcastChannel === 'undefined') return null;
+  if (sharedUiSyncChannel && sharedUiSyncCtor === BroadcastChannel) {
+    return sharedUiSyncChannel;
+  }
+  closeSharedUiSyncChannel();
+  try {
+    const channel = new BroadcastChannel(UI_SYNC_CHANNEL);
+    channel.addEventListener('message', handleSharedUiSyncMessage);
+    sharedUiSyncChannel = channel;
+    sharedUiSyncCtor = BroadcastChannel;
+    return channel;
+  } catch {
+    return null;
+  }
+}
+
 /** Broadcast a cross-tab UI sync message on `BroadcastChannel('cognitrix:ui-sync')`. */
 export function broadcastUiSync(message: UiSyncMessage): void {
   if (typeof BroadcastChannel === 'undefined') return;
   try {
+    if (sharedUiSyncChannel && sharedUiSyncCtor === BroadcastChannel) {
+      sharedUiSyncChannel.postMessage(message);
+      return;
+    }
     const channel = new BroadcastChannel(UI_SYNC_CHANNEL);
     channel.postMessage(message);
     channel.close();
@@ -342,32 +425,19 @@ export function broadcastUiSync(message: UiSyncMessage): void {
   }
 }
 
-/** Subscribe to cross-tab UI sync messages; returns an unsubscribe cleanup. */
-export function subscribeUiSync(handler: (message: UiSyncMessage) => void): () => void {
+/** Subscribe to cross-tab UI sync messages over a shared lazy BroadcastChannel. */
+export function subscribeUiSync(handler: UiSyncListener): () => void {
   if (typeof BroadcastChannel === 'undefined') return () => {};
-  try {
-    const channel = new BroadcastChannel(UI_SYNC_CHANNEL);
-    const onMessage = (event: MessageEvent<unknown>) => {
-      const msg = event.data;
-      if (!isRecord(msg) || typeof msg.type !== 'string') return;
-      if (msg.type === 'undo_settled' && typeof msg.undo_id === 'string') {
-        const state = msg.state === 'expired' ? 'expired' : 'undone';
-        handler({ type: 'undo_settled', undo_id: msg.undo_id, state });
-      } else if (msg.type === 'refresh_store' && Array.isArray(msg.stores)) {
-        const stores = msg.stores.filter((s): s is string => typeof s === 'string');
-        handler({
-          type: 'refresh_store',
-          stores,
-          entity_id: typeof msg.entity_id === 'string' ? msg.entity_id : null,
-        });
-      }
-    };
-    channel.addEventListener('message', onMessage);
-    return () => {
-      channel.removeEventListener('message', onMessage);
-      channel.close();
-    };
-  } catch {
-    return () => {};
-  }
+  const channel = ensureSharedUiSyncChannel();
+  if (!channel) return () => {};
+  uiSyncListeners.add(handler);
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    uiSyncListeners.delete(handler);
+    if (uiSyncListeners.size === 0) {
+      closeSharedUiSyncChannel();
+    }
+  };
 }

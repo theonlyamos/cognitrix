@@ -69,6 +69,14 @@ async def execute_undo_route(
                 'code': 'expired',
             },
         ) from None
+    except undo_store.UndoInProgress:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                'message': 'This undo is already in progress.',
+                'code': 'undo_in_progress',
+            },
+        ) from None
     except undo_store.UndoStale as exc:
         raise HTTPException(
             status_code=409,

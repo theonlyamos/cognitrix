@@ -5,6 +5,7 @@ import {
   broadcastUiSync,
   executeAppControlUndo,
   fetchUndoStatuses,
+  isSafeInternalRoute,
   parseUndoError,
   subscribeUiSync,
   type ChangeNoticeCategory,
@@ -15,6 +16,7 @@ import {
   type UndoErrorResult,
 } from '@/lib/uiActions';
 import { cn } from '@/lib/utils';
+import { tr } from '@/lib/i18n';
 
 const CATEGORY_GLYPH: Record<ChangeNoticeCategory, string> = {
   theme: '◐',
@@ -45,6 +47,15 @@ function resolveInitialState(
   return 'applied';
 }
 
+function hasRenderableStageLink(
+  link: StageLink | null | undefined,
+  onOpenStage?: (stage: Record<string, unknown>, link: StageLink) => void,
+): boolean {
+  return Boolean(
+    link && ((link.stage && onOpenStage) || (link.route && isSafeInternalRoute(link.route))),
+  );
+}
+
 function StageLinkControl({
   link,
   onOpenStage,
@@ -65,7 +76,7 @@ function StageLinkControl({
       </button>
     );
   }
-  if (link.route) {
+  if (link.route && isSafeInternalRoute(link.route)) {
     return (
       <Link to={link.route} className={baseClass}>
         {link.label}
@@ -87,6 +98,8 @@ export interface ChangeNoticeProps {
   onOpenStage?: (stage: Record<string, unknown>, link: StageLink) => void;
   /** Compact styling when displayed inside an expanded ChangeNoticeGroup. */
   nested?: boolean;
+  /** Disable individual undo actions while a parent bulk Undo all is running. */
+  disabled?: boolean;
 }
 
 export function ChangeNotice({
@@ -96,15 +109,17 @@ export function ChangeNotice({
   onStateChange,
   onOpenStage,
   nested = false,
+  disabled = false,
 }: ChangeNoticeProps) {
   const theme = useOptionalTheme();
   const refreshTheme = theme?.refresh;
 
-  const [status, setStatus] = useState<NoticeViewState>(() =>
+  const [viewState, setViewState] = useState<NoticeViewState>(() =>
     resolveInitialState(notice, externalState),
   );
   const [staleDetail, setStaleDetail] = useState<StaleUndoDetail | null>(null);
   const mountedRef = useRef(true);
+  const prevUndoIdRef = useRef(notice.undo_id);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -113,13 +128,21 @@ export function ChangeNotice({
     };
   }, []);
 
+  // Reset local view state if the rendered notice switches to a different undo_id.
+  useEffect(() => {
+    if (prevUndoIdRef.current === notice.undo_id) return;
+    prevUndoIdRef.current = notice.undo_id;
+    setViewState(resolveInitialState(notice, externalState));
+    setStaleDetail(null);
+  }, [notice, externalState]);
+
   // Reconcile state when parent hydrates server status or completes bulk Undo all.
   useEffect(() => {
     if (externalState === 'undone') {
-      setStatus('undone');
+      setViewState('undone');
       setStaleDetail(null);
     } else if (externalState === 'expired') {
-      setStatus('expired');
+      setViewState('expired');
       setStaleDetail(null);
     }
   }, [externalState]);
@@ -128,16 +151,16 @@ export function ChangeNotice({
   useEffect(() => {
     if (!externalError) return;
     if (externalError.kind === 'stale') {
-      setStatus('stale');
+      setViewState('stale');
       setStaleDetail(externalError.detail);
     } else if (externalError.kind === 'expired') {
-      setStatus('expired');
+      setViewState('expired');
       setStaleDetail(null);
     } else if (externalError.kind === 'forbidden') {
-      setStatus('forbidden');
+      setViewState('forbidden');
       setStaleDetail(null);
     } else {
-      setStatus('error');
+      setViewState('error');
       setStaleDetail(null);
     }
   }, [externalError]);
@@ -145,13 +168,13 @@ export function ChangeNotice({
   // Client-side expiry countdown from `expires_at`.
   useEffect(() => {
     if (!notice.undo_id || !notice.expires_at) return;
-    if (status === 'undone' || status === 'expired' || status === 'busy') return;
+    if (viewState === 'undone' || viewState === 'expired' || viewState === 'busy') return;
     const expiryMs = Date.parse(notice.expires_at);
     if (!Number.isFinite(expiryMs)) return;
 
     const remaining = expiryMs - Date.now();
     if (remaining <= 0) {
-      setStatus('expired');
+      setViewState('expired');
       setStaleDetail(null);
       onStateChange?.(notice.undo_id, 'expired');
       return;
@@ -159,13 +182,13 @@ export function ChangeNotice({
 
     const timer = window.setTimeout(() => {
       if (!mountedRef.current) return;
-      setStatus((prev) => (prev === 'undone' ? prev : 'expired'));
+      setViewState((prev) => (prev === 'undone' ? prev : 'expired'));
       setStaleDetail(null);
       if (notice.undo_id) onStateChange?.(notice.undo_id, 'expired');
     }, Math.min(remaining, MAX_TIMEOUT_MS));
 
     return () => window.clearTimeout(timer);
-  }, [notice.undo_id, notice.expires_at, status, onStateChange]);
+  }, [notice.undo_id, notice.expires_at, viewState, onStateChange]);
 
   // Cross-tab undo convergence via BroadcastChannel.
   useEffect(() => {
@@ -174,7 +197,7 @@ export function ChangeNotice({
     return subscribeUiSync((msg) => {
       if (msg.type !== 'undo_settled' || msg.undo_id !== undoId) return;
       const next: ChangeNoticeState = msg.state === 'expired' ? 'expired' : 'undone';
-      setStatus(next);
+      setViewState(next);
       setStaleDetail(null);
       onStateChange?.(undoId, next);
     });
@@ -183,13 +206,13 @@ export function ChangeNotice({
   const handleUndo = useCallback(
     async (force = false) => {
       const undoId = notice.undo_id;
-      if (!undoId) return;
-      setStatus('busy');
+      if (!undoId || disabled) return;
+      setViewState('busy');
       setStaleDetail(null);
       try {
         const res = await executeAppControlUndo(undoId, force ? { force: true } : undefined);
         if (!mountedRef.current) return;
-        setStatus('undone');
+        setViewState('undone');
         onStateChange?.(undoId, 'undone');
         broadcastUiSync({ type: 'undo_settled', undo_id: undoId, state: 'undone' });
         if (res.refresh_stores?.length) {
@@ -202,30 +225,30 @@ export function ChangeNotice({
         if (!mountedRef.current) return;
         const parsed = parseUndoError(err);
         if (parsed.kind === 'stale') {
-          setStatus('stale');
+          setViewState('stale');
           setStaleDetail(parsed.detail);
         } else if (parsed.kind === 'expired') {
-          setStatus('expired');
+          setViewState('expired');
           onStateChange?.(undoId, 'expired');
+          broadcastUiSync({ type: 'undo_settled', undo_id: undoId, state: 'expired' });
         } else if (parsed.kind === 'forbidden') {
-          setStatus('forbidden');
+          setViewState('forbidden');
         } else {
-          setStatus('error');
+          setViewState('error');
         }
       }
     },
-    [notice.undo_id, onStateChange, refreshTheme],
+    [notice.undo_id, disabled, onStateChange, refreshTheme],
   );
 
   const glyph = CATEGORY_GLYPH[notice.category] ?? CATEGORY_GLYPH.setting;
   const stageLink = notice.stage_link ?? null;
   const reviewLink = staleDetail?.stage_link ?? stageLink;
-  const showTopStageLink = Boolean(stageLink && (stageLink.route || (stageLink.stage && onOpenStage)));
+  const showTopStageLink = hasRenderableStageLink(stageLink, onOpenStage);
 
   return (
     <div
-      role="status"
-      aria-live="polite"
+      {...(!nested ? { role: 'status', 'aria-live': 'polite' as const } : {})}
       className={cn(
         'max-w-2xl text-[13px] text-fg',
         nested
@@ -238,14 +261,13 @@ export function ChangeNotice({
           {glyph}
         </span>
 
-        {status === 'undone' ? (
+        {viewState === 'undone' ? (
           <>
-            <span className="text-fg-dim">Undid:</span>
             <span className="text-fg-dim line-through">{notice.label}</span>
             {notice.detail && (
               <span className="font-mono text-[12px] text-fg-dim line-through">{notice.detail}</span>
             )}
-            <span className="text-fg-dim">Undone</span>
+            <span className="text-fg-dim">{tr('ui.changeNotice.undone')}</span>
           </>
         ) : (
           <>
@@ -256,28 +278,29 @@ export function ChangeNotice({
           </>
         )}
 
-        {status === 'applied' && notice.undo_id && (
+        {viewState === 'applied' && notice.undo_id && (
           <button
             type="button"
+            disabled={disabled}
             onClick={() => void handleUndo(false)}
-            className="inline-flex min-h-[44px] items-center text-accent-ink underline-offset-2 hover:underline sm:min-h-0"
+            className="inline-flex min-h-[44px] items-center text-accent-ink underline-offset-2 hover:underline disabled:opacity-60 sm:min-h-0"
           >
-            Undo
+            {tr('ui.changeNotice.undo')}
           </button>
         )}
 
-        {status === 'busy' && (
+        {viewState === 'busy' && (
           <button
             type="button"
             disabled
             aria-busy="true"
             className="inline-flex min-h-[44px] items-center text-fg-dim opacity-60 sm:min-h-0"
           >
-            Undoing…
+            {tr('ui.changeNotice.undoing')}
           </button>
         )}
 
-        {status === 'expired' && <span className="text-fg-dim">Undo expired</span>}
+        {viewState === 'expired' && <span className="text-fg-dim">{tr('ui.changeNotice.undoExpired')}</span>}
 
         {showTopStageLink && stageLink && (
           <>
@@ -289,14 +312,14 @@ export function ChangeNotice({
         )}
       </div>
 
-      {status === 'stale' && (
+      {viewState === 'stale' && (
         <div
           role="alert"
           className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-lg border border-warn-ink/35 bg-warn/15 px-2.5 py-1.5 text-[12.5px] text-warn-ink"
         >
           <span aria-hidden="true">▲</span>
-          <span>{staleDetail?.message || 'Changed since then — review before reverting.'}</span>
-          {reviewLink && (reviewLink.route || (reviewLink.stage && onOpenStage)) && (
+          <span>{staleDetail?.message || tr('ui.changeNotice.changedSinceThenReviewBefore')}</span>
+          {hasRenderableStageLink(reviewLink, onOpenStage) && reviewLink && (
             <StageLinkControl
               link={reviewLink}
               onOpenStage={onOpenStage}
@@ -305,37 +328,39 @@ export function ChangeNotice({
           )}
           <button
             type="button"
+            disabled={disabled}
             onClick={() => void handleUndo(true)}
-            className="inline-flex min-h-[44px] items-center font-medium text-warn-ink underline underline-offset-2 hover:opacity-85 sm:min-h-0"
+            className="inline-flex min-h-[44px] items-center font-medium text-warn-ink underline underline-offset-2 hover:opacity-85 disabled:opacity-60 sm:min-h-0"
           >
-            Revert anyway
+            {tr('ui.changeNotice.revertAnyway')}
           </button>
         </div>
       )}
 
-      {status === 'forbidden' && (
+      {viewState === 'forbidden' && (
         <div
           role="alert"
           className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px] text-danger-ink"
         >
           <span aria-hidden="true">▲</span>
-          <span>Admin access is required to undo this change.</span>
+          <span>{tr('ui.changeNotice.adminAccessIsRequiredTo')}</span>
         </div>
       )}
 
-      {status === 'error' && (
+      {viewState === 'error' && (
         <div
           role="alert"
           className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12.5px] text-danger-ink"
         >
           <span aria-hidden="true">▲</span>
-          <span>Could not undo right now. Your setting was not changed.</span>
+          <span>{tr('ui.changeNotice.couldNotUndoRightNow')}</span>
           <button
             type="button"
+            disabled={disabled}
             onClick={() => void handleUndo(false)}
-            className="inline-flex min-h-[44px] items-center font-medium text-accent-ink underline-offset-2 hover:underline sm:min-h-0"
+            className="inline-flex min-h-[44px] items-center font-medium text-accent-ink underline-offset-2 hover:underline disabled:opacity-60 sm:min-h-0"
           >
-            Retry
+            {tr('ui.changeNotice.retry')}
           </button>
         </div>
       )}
@@ -356,6 +381,14 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
   const [errorsById, setErrorsById] = useState<Record<string, UndoErrorResult>>({});
   const [expanded, setExpanded] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const undoIdsKey = useMemo(
     () =>
@@ -378,7 +411,19 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
     void fetchUndoStatuses(ids)
       .then((states) => {
         if (!alive || !Object.keys(states).length) return;
-        setStatesById((prev) => ({ ...prev, ...states }));
+        setStatesById((prev) => {
+          const next = { ...prev };
+          let changed = false;
+          for (const [id, serverState] of Object.entries(states)) {
+            const current = prev[id];
+            if (current === 'undone' || current === 'expired') continue;
+            if (current !== serverState) {
+              next[id] = serverState;
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
       })
       .catch(() => {
         // Best-effort hydration; leave initial client state intact.
@@ -416,6 +461,7 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
     const undoId = only.undo_id ?? undefined;
     return (
       <ChangeNotice
+        key={undoId}
         notice={only}
         externalState={undoId ? statesById[undoId] : undefined}
         externalError={undoId ? errorsById[undoId] ?? null : null}
@@ -439,6 +485,7 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
   );
   const allUndone = notices.every((n) => effectiveStateOf(n) === 'undone');
   const leadGlyph = CATEGORY_GLYPH[notices[0].category] ?? CATEGORY_GLYPH.setting;
+  const n = notices.length;
 
   const handleUndoAll = async () => {
     if (bulkBusy || !remainingApplied.length) return;
@@ -449,8 +496,14 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
 
     try {
       for (const item of lifoQueue) {
+        if (!mountedRef.current) break;
         try {
           const res = await executeAppControlUndo(item.undo_id);
+          broadcastUiSync({ type: 'undo_settled', undo_id: item.undo_id, state: 'undone' });
+          for (const store of res.refresh_stores ?? []) {
+            refreshStores.add(store);
+          }
+          if (!mountedRef.current) break;
           setStatesById((prev) => ({ ...prev, [item.undo_id]: 'undone' }));
           setErrorsById((prev) => {
             if (!(item.undo_id in prev)) return prev;
@@ -458,12 +511,12 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
             delete copy[item.undo_id];
             return copy;
           });
-          broadcastUiSync({ type: 'undo_settled', undo_id: item.undo_id, state: 'undone' });
-          for (const store of res.refresh_stores ?? []) {
-            refreshStores.add(store);
-          }
         } catch (err) {
           const parsed = parseUndoError(err);
+          if (parsed.kind === 'expired') {
+            broadcastUiSync({ type: 'undo_settled', undo_id: item.undo_id, state: 'expired' });
+          }
+          if (!mountedRef.current) break;
           if (parsed.kind === 'expired') {
             setStatesById((prev) => ({ ...prev, [item.undo_id]: 'expired' }));
           } else {
@@ -474,7 +527,9 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
         }
       }
     } finally {
-      setBulkBusy(false);
+      if (mountedRef.current) {
+        setBulkBusy(false);
+      }
       if (refreshStores.size > 0) {
         const stores = Array.from(refreshStores);
         if (refreshStores.has('theme')) {
@@ -503,8 +558,8 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
           </span>
           <span className={cn(allUndone ? 'text-fg-dim line-through' : 'font-medium')}>
             {allUndone
-              ? `${notices.length} changes undone`
-              : `${notices.length} changes applied`}
+              ? tr('ui.changeNotice.nChangesUndone', { n })
+              : tr('ui.changeNotice.nChangesApplied', { n })}
           </span>
           <span className="text-[11px] text-fg-dim" aria-hidden="true">
             {expanded ? '▾' : '▸'}
@@ -518,7 +573,7 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
             aria-busy="true"
             className="inline-flex min-h-[44px] items-center text-fg-dim opacity-60 sm:min-h-0"
           >
-            Undoing…
+            {tr('ui.changeNotice.undoing')}
           </button>
         ) : remainingApplied.length > 0 ? (
           <button
@@ -526,10 +581,8 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
             onClick={() => void handleUndoAll()}
             className="inline-flex min-h-[44px] items-center text-accent-ink underline-offset-2 hover:underline sm:min-h-0"
           >
-            Undo all
+            {tr('ui.changeNotice.undoAll')}
           </button>
-        ) : allUndone ? (
-          <span className="text-fg-dim">Undone</span>
         ) : null}
       </div>
 
@@ -545,6 +598,7 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
                 externalError={undoId ? errorsById[undoId] ?? null : null}
                 onStateChange={handleStateChange}
                 onOpenStage={onOpenStage}
+                disabled={bulkBusy}
                 nested
               />
             );

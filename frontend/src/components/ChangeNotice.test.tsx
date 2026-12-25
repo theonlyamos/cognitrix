@@ -7,8 +7,10 @@ import { ChatMessageRow } from '@/components/ChatMessageRow';
 import type { ChatMessage } from '@/context/SessionContext';
 import { parseChatEntries, toChatMessages } from '@/lib/transcript';
 import {
+  isSafeInternalRoute,
   parseNoticesFromOutcome,
   parseWidgetsFromOutcome,
+  subscribeUiSync,
   UI_SYNC_CHANNEL,
   type ChangeNoticePayload,
 } from '@/lib/uiActions';
@@ -156,9 +158,9 @@ describe('ChangeNotice', () => {
       },
     });
 
-    await waitFor(() => expect(screen.getByText('Undid:')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('Undone')).toBeInTheDocument());
+    expect(screen.queryByText('Undid:')).not.toBeInTheDocument();
     expect(screen.getByText('Theme changed to Nord')).toHaveClass('line-through', 'text-fg-dim');
-    expect(screen.getByText('Undone')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Appearance' })).toBeInTheDocument();
 
     expect(apiPost).toHaveBeenCalledWith('/app-control/undo/undo-theme-1', {});
@@ -239,8 +241,12 @@ describe('ChangeNotice', () => {
     expect(apiPost).toHaveBeenNthCalledWith(2, '/app-control/undo/undo-stale-1', { force: true });
   });
 
-  it('marks expired on 410 response', async () => {
+  it('marks expired on 410 response and broadcasts undo_settled expired', async () => {
     const user = userEvent.setup();
+    const received: unknown[] = [];
+    const peer = new FakeBroadcastChannel(UI_SYNC_CHANNEL);
+    peer.addEventListener('message', (e) => received.push(e.data));
+
     apiPost.mockRejectedValueOnce(makeHttpError(410, { detail: { code: 'expired' } }));
 
     renderWithRouter(
@@ -258,6 +264,65 @@ describe('ChangeNotice', () => {
 
     expect(await screen.findByText('Undo expired')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument();
+    expect(received).toEqual([{ type: 'undo_settled', undo_id: 'undo-410', state: 'expired' }]);
+    peer.close();
+  });
+
+  it('ignores unsafe stage_link routes directly in StageLinkControl and isSafeInternalRoute', () => {
+    expect(isSafeInternalRoute('/settings/appearance')).toBe(true);
+    expect(isSafeInternalRoute('/settings/assistant?tab=1')).toBe(true);
+    expect(isSafeInternalRoute('https://evil.com')).toBe(false);
+    expect(isSafeInternalRoute('//evil.com')).toBe(false);
+    expect(isSafeInternalRoute('/a/../b')).toBe(false);
+    expect(isSafeInternalRoute('/a/%2e%2e/b')).toBe(false);
+
+    for (const unsafeRoute of ['https://evil.com', '//evil.com', '/a/../b']) {
+      const { unmount } = renderWithRouter(
+        <ChangeNotice
+          notice={{
+            undo_id: `undo-unsafe-${unsafeRoute}`,
+            category: 'setting',
+            label: 'Unsafe link check',
+            stage_link: { label: 'Bad Link', route: unsafeRoute },
+          }}
+        />,
+      );
+      expect(screen.queryByRole('link', { name: 'Bad Link' })).not.toBeInTheDocument();
+      unmount();
+    }
+  });
+
+  it('resets local view state when notice.undo_id changes', async () => {
+    const user = userEvent.setup();
+    apiPost.mockRejectedValueOnce(makeHttpError(500, { detail: 'Boom' }));
+
+    const { rerender } = renderWithRouter(
+      <ChangeNotice
+        notice={{
+          undo_id: 'undo-a',
+          category: 'setting',
+          label: 'First setting',
+        }}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Undo' }));
+    expect(await screen.findByRole('alert')).toBeInTheDocument();
+
+    rerender(
+      <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <ChangeNotice
+          notice={{
+            undo_id: 'undo-b',
+            category: 'setting',
+            label: 'Second setting',
+          }}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Undo' })).toBeInTheDocument();
   });
 
   it('expires client-side when expires_at is already past or elapses on timer', () => {
@@ -488,6 +553,178 @@ describe('ChangeNoticeGroup', () => {
     expect(screen.getByRole('button', { name: 'Revert anyway' })).toBeInTheDocument();
     // u-3 succeeded, u-2 failed with 409, u-1 was NOT called.
     expect(callOrder).toEqual(['/app-control/undo/u-3', '/app-control/undo/u-2']);
+  });
+
+  it('does not nest ARIA live regions inside expanded ChangeNoticeGroup', async () => {
+    const user = userEvent.setup();
+    apiPost.mockResolvedValue({ data: { states: {} } });
+
+    renderWithRouter(
+      <ChangeNoticeGroup
+        notices={[
+          { undo_id: 'u-live-1', category: 'setting', label: 'First' },
+          { undo_id: 'u-live-2', category: 'setting', label: 'Second' },
+        ]}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /2 changes applied/i }));
+    expect(screen.getAllByRole('status')).toHaveLength(1);
+  });
+
+  it('does not let delayed fetchUndoStatuses hydration downgrade a locally undone item back to applied', async () => {
+    const user = userEvent.setup();
+    let resolveStatus!: (val: unknown) => void;
+
+    apiPost.mockImplementation((url: string) => {
+      if (url === '/app-control/undo/status') {
+        return new Promise((resolve) => {
+          resolveStatus = resolve;
+        });
+      }
+      return Promise.resolve({
+        data: { status: 'undone', undone: true, undo_id: url.split('/').pop() },
+      });
+    });
+
+    renderWithRouter(
+      <ChangeNoticeGroup
+        notices={[
+          { undo_id: 'u-race-1', category: 'setting', label: 'First' },
+          { undo_id: 'u-race-2', category: 'setting', label: 'Second' },
+        ]}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /2 changes applied/i }));
+    const undoButtons = screen.getAllByRole('button', { name: 'Undo' });
+    await user.click(undoButtons[0]);
+
+    await waitFor(() => expect(screen.getByText('Undone')).toBeInTheDocument());
+
+    await act(async () => {
+      resolveStatus({
+        data: { states: { 'u-race-1': 'applied', 'u-race-2': 'applied' } },
+      });
+    });
+
+    expect(screen.getByText('Undone')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'Undo' })).toHaveLength(1);
+  });
+
+  it('disables child Undo buttons while Undo all is in flight', async () => {
+    const user = userEvent.setup();
+    let resolveFirstUndo!: (val: unknown) => void;
+
+    apiPost.mockImplementation((url: string) => {
+      if (url === '/app-control/undo/status') {
+        return Promise.resolve({
+          data: { states: { 'u-busy-1': 'applied', 'u-busy-2': 'applied' } },
+        });
+      }
+      if (url.endsWith('u-busy-2')) {
+        return new Promise((resolve) => {
+          resolveFirstUndo = resolve;
+        });
+      }
+      return Promise.resolve({
+        data: { status: 'undone', undone: true, undo_id: url.split('/').pop() },
+      });
+    });
+
+    renderWithRouter(
+      <ChangeNoticeGroup
+        notices={[
+          { undo_id: 'u-busy-1', category: 'setting', label: 'First' },
+          { undo_id: 'u-busy-2', category: 'setting', label: 'Second' },
+        ]}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /2 changes applied/i }));
+    await user.click(screen.getByRole('button', { name: 'Undo all' }));
+
+    const childUndoButtons = screen.getAllByRole('button', { name: 'Undo' });
+    expect(childUndoButtons).toHaveLength(2);
+    for (const btn of childUndoButtons) {
+      expect(btn).toBeDisabled();
+    }
+
+    await act(async () => {
+      resolveFirstUndo({
+        data: { status: 'undone', undone: true, undo_id: 'u-busy-2' },
+      });
+    });
+
+    await waitFor(() => expect(screen.getByText('2 changes undone')).toBeInTheDocument());
+  });
+
+  it('broadcasts undo_settled expired when Undo all hits a 410 expired item', async () => {
+    const user = userEvent.setup();
+    const received: unknown[] = [];
+    const peer = new FakeBroadcastChannel(UI_SYNC_CHANNEL);
+    peer.addEventListener('message', (e) => received.push(e.data));
+
+    apiPost.mockImplementation(async (url: string) => {
+      if (url === '/app-control/undo/status') {
+        return { data: { states: { 'u-exp-1': 'applied', 'u-exp-2': 'applied' } } };
+      }
+      if (url.endsWith('u-exp-2')) {
+        throw makeHttpError(410, { detail: { code: 'expired' } });
+      }
+      return { data: { status: 'undone', undone: true, undo_id: url.split('/').pop() } };
+    });
+
+    renderWithRouter(
+      <ChangeNoticeGroup
+        notices={[
+          { undo_id: 'u-exp-1', category: 'setting', label: 'First' },
+          { undo_id: 'u-exp-2', category: 'setting', label: 'Second' },
+        ]}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Undo all' }));
+
+    expect(await screen.findByText('Undo expired')).toBeInTheDocument();
+    expect(received).toEqual([{ type: 'undo_settled', undo_id: 'u-exp-2', state: 'expired' }]);
+    peer.close();
+  });
+});
+
+describe('subscribeUiSync BroadcastChannel multiplexing', () => {
+  beforeEach(() => {
+    FakeBroadcastChannel.instances = [];
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('multiplexes multiple subscribers onto a single BroadcastChannel and closes it when all unsubscribe', () => {
+    const received1: unknown[] = [];
+    const received2: unknown[] = [];
+
+    const unsub1 = subscribeUiSync((msg) => received1.push(msg));
+    const unsub2 = subscribeUiSync((msg) => received2.push(msg));
+
+    expect(FakeBroadcastChannel.instances).toHaveLength(1);
+    const sharedChannel = FakeBroadcastChannel.instances[0];
+    expect(sharedChannel.closed).toBe(false);
+
+    const peer = new FakeBroadcastChannel(UI_SYNC_CHANNEL);
+    peer.postMessage({ type: 'refresh_store', stores: ['theme'] });
+
+    expect(received1).toEqual([{ type: 'refresh_store', stores: ['theme'], entity_id: null }]);
+    expect(received2).toEqual([{ type: 'refresh_store', stores: ['theme'], entity_id: null }]);
+
+    unsub1();
+    expect(sharedChannel.closed).toBe(false);
+
+    unsub2();
+    expect(sharedChannel.closed).toBe(true);
+    peer.close();
   });
 });
 

@@ -58,6 +58,30 @@ describe('ThemeProvider', () => {
     expect(ctx.current!.selection.dark).toBe('signal');
   });
 
+  it('restores device mode when refresh() observes account.mode cleared back to empty string via server Undo', async () => {
+    localStorage.setItem('darkMode', 'false'); // device mode: light
+    const account = { mode: '', light: 'signal', dark: 'signal', themes: [] as unknown[] };
+    vi.spyOn(api, 'get').mockImplementation(async () => ({ data: { ...account } }));
+    const ctx = mount();
+
+    await act(async () => { await ctx.current!.refresh(); });
+    expect(ctx.current!.mode).toBe('light');
+    expect(localStorage.getItem('darkMode')).toBe('false');
+
+    // Agent overrides account mode to dark.
+    Object.assign(account, { mode: 'dark', light: 'nord', dark: 'nord' });
+    await act(async () => { await ctx.current!.refresh(); });
+    expect(ctx.current!.mode).toBe('dark');
+    expect(localStorage.getItem('darkMode')).toBe('true');
+
+    // Server-side Undo clears account.mode back to '' and frontend refreshes.
+    Object.assign(account, { mode: '', light: 'signal', dark: 'signal' });
+    await act(async () => { await ctx.current!.refresh(); });
+    expect(ctx.current!.mode).toBe('light');
+    expect(localStorage.getItem('darkMode')).toBe('false');
+    expect(ctx.current!.selection.dark).toBe('signal');
+  });
+
   it('undo puts back a theme the agent overwrote and removes one it added', async () => {
     const account = { mode: 'dark', light: 'signal', dark: 'forest', themes: [] as unknown[] };
     vi.spyOn(api, 'get').mockImplementation(async () => ({ data: { ...account } }));

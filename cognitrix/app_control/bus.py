@@ -62,6 +62,7 @@ def _active_session_id(explicit: str | None) -> str:
 def _suppress_hijack_sensitive(ctx: dict[str, Any]) -> bool:
     """True when the current turn must not drive stage, navigation, or UI prefs."""
     from cognitrix.safety import caller_limits, permissions
+    from cognitrix.swarms.tool_sets import worker_scope
     from cognitrix.tools.utils import current_execution_context
 
     if permissions.unattended_turn.get():
@@ -69,6 +70,15 @@ def _suppress_hijack_sensitive(ctx: dict[str, Any]) -> bool:
     if permissions.guest_run.get():
         return True
     if permissions.public_tools.get() is not None:
+        return True
+    if worker_scope.get() is not None:
+        return True
+    if (
+        ctx.get('unattended_turn')
+        or ctx.get('parent_session_id')
+        or ctx.get('guest')
+        or ctx.get('public')
+    ):
         return True
     exec_ctx = current_execution_context()
     if exec_ctx.restricted:

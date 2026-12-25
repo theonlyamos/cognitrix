@@ -119,14 +119,16 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     setThemeState(resolve(m));
   }, []);
 
-  /** Take the account's state. Its mode wins only when it has one. */
+  /** Take the account's state. Its mode wins only when it has one; clearing it restores the device's mode. */
   const take = useCallback((account: AccountTheme) => {
     syncedRef.current = true;
     setSynced(true);
     adopt({ light: account.light, dark: account.dark, themes: account.themes, artwork: account.artwork, drawings: account.drawings });
+    const hadAccountMode = Boolean(accountModeRef.current);
     if (!accountModeRef.current && account.mode) deviceModeRef.current = modeRef.current;
     accountModeRef.current = account.mode;
     if (account.mode) applyMode(account.mode);
+    else if (hadAccountMode) applyMode(deviceModeRef.current);
   }, [adopt, applyMode]);
 
   const refresh = useCallback(async () => {

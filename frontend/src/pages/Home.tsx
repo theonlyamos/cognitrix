@@ -52,7 +52,7 @@ import { ChangesPanel } from '@/components/changes/ChangesPanel';
 import { FileViewer } from '@/components/files/FileViewer';
 import { listFiles, onOpenFile, parseFileRefs, type ProducedFileDetails } from '@/lib/producedFiles';
 import { parseLookedPage } from '@/lib/pageContent';
-import { parseNoticesFromOutcome, parseWidgetsFromOutcome } from '@/lib/uiActions';
+import { parseNoticesFromOutcome, parseWidgetsFromOutcome, subscribeUiSync } from '@/lib/uiActions';
 import { useOptionalTheme } from '@/context/ThemeContext';
 import { PanelButton, PanelCard } from '@/components/cards/PanelCard';
 import { ChatApprovalCard } from '@/components/ChatApprovalCard';
@@ -414,6 +414,14 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const replyTextRef = useRef('');
   const user = useOptionalUser();
   const refreshTheme = useOptionalTheme()?.refresh;
+  useEffect(() => {
+    if (!refreshTheme) return;
+    return subscribeUiSync((msg) => {
+      if (msg.type === 'refresh_store' && msg.stores.includes('theme')) {
+        void refreshTheme();
+      }
+    });
+  }, [refreshTheme]);
   // The message box's text lives in a small store, not in this page's state,
   // so typing re-draws the box only (see lib/composerDraft.ts).
   const [draft] = useState(() => createDraftStore(takeChatDraft()));
