@@ -512,8 +512,10 @@ async def test_batch_status_uses_single_query_not_n_plus_one(db, monkeypatch):
 
     get_calls = 0
     fetch_calls = 0
+    find_calls = 0
     orig_get = undo_store.AppControlUndo.get
     orig_fetch = sql.fetch
+    orig_find = undo_store.AppControlUndo.find
 
     async def spy_get(*args, **kwargs):
         nonlocal get_calls
@@ -525,13 +527,24 @@ async def test_batch_status_uses_single_query_not_n_plus_one(db, monkeypatch):
         fetch_calls += 1
         return await orig_fetch(*args, **kwargs)
 
+    async def spy_find(*args, **kwargs):
+        nonlocal find_calls
+        find_calls += 1
+        return await orig_find(*args, **kwargs)
+
     monkeypatch.setattr(undo_store.AppControlUndo, 'get', classmethod(lambda cls, *a, **kw: spy_get(*a, **kw)))
+    monkeypatch.setattr(undo_store.AppControlUndo, 'find', classmethod(lambda cls, *a, **kw: spy_find(*a, **kw)))
     monkeypatch.setattr(sql, 'fetch', spy_fetch)
 
     result = await undo_store.batch_status(str(amy.id), ids)
     assert result == expected
     assert get_calls == 0
-    assert fetch_calls == 1
+    if sql.backend() in sql.SQL_BACKENDS:
+        assert fetch_calls == 1
+        assert find_calls == 0
+    else:
+        assert find_calls == 1
+        assert fetch_calls == 0
 
 
 async def test_failed_restorer_rolls_back_claim_for_retry(db):

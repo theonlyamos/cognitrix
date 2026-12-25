@@ -593,6 +593,7 @@ async def test_restore_snapshot_is_single_write_and_checks_version(db, monkeypat
     assert {'Star', 'Moon'} <= {d['name'] for d in restored['drawings']}
 
 
+@pytest.mark.sqlite_only
 async def test_theme_settings_legacy_table_migration_adds_version_column(tmp_path):
     from odbms import DBMS
 
