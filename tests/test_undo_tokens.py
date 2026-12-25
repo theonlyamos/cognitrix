@@ -129,7 +129,7 @@ async def test_set_theme_records_undo_emits_ui_action_and_keeps_legacy_line(db):
                 'ui_actions': [],
             }
 
-            # Repeat undo by same owner returns idempotent 200 already_undone
+            # Repeat undo by same owner returns idempotent 200 already_undone with refresh metadata
             again = await client.post(f'/api/v1/app-control/undo/{parsed.undo_id}')
             assert again.status_code == 200, again.text
             assert again.json() == {
@@ -138,7 +138,7 @@ async def test_set_theme_records_undo_emits_ui_action_and_keeps_legacy_line(db):
                 'already_undone': True,
                 'undo_id': parsed.undo_id,
                 'label': parsed.label,
-                'refresh_stores': [],
+                'refresh_stores': ['theme'],
                 'ui_actions': [],
             }
 
@@ -376,12 +376,79 @@ async def test_concurrent_double_click_runs_restorer_exactly_once(db):
         assert len(fresh) == 1 and fresh[0]['already_undone'] is False
         assert len(in_prog) == 4
 
-        # Once finalized to 'undone', subsequent repeat returns idempotent already_undone.
+        # Once finalized to 'undone', subsequent repeat returns idempotent already_undone
+        # with the completed restorer's refresh_stores, without running slow_restore again.
         after = await undo_store.execute_undo(row.id, user_id=str(amy.id))
         assert after['status'] == 'already_undone'
         assert after['already_undone'] is True
+        assert after['refresh_stores'] == ['app_settings']
+        assert calls == 1
     finally:
         undo_store.unregister_restorer('test_race')
+
+
+async def test_already_undone_returns_refresh_metadata_without_rerunning_restorer(db):
+    from cognitrix.app_control import undo as undo_store
+
+    amy = await _user('Amy', 'amy@example.com')
+    calls = 0
+
+    async def custom_restore(_rec):
+        nonlocal calls
+        calls += 1
+        return {
+            'refresh_stores': ['theme', 'app_settings'],
+            'ui_actions': [{'action': 'set_ui', 'payload': {'key': 'density', 'value': 'cozy'}}],
+        }
+
+    undo_store.register_restorer('test_idempotent_meta', custom_restore)
+    try:
+        row = await undo_store.record_undo(
+            user_id=str(amy.id),
+            target_kind='test_idempotent_meta',
+            label='Changed density',
+            before={'density': 'cozy'},
+            after={'density': 'compact'},
+        )
+        first = await undo_store.execute_undo(row.id, user_id=str(amy.id))
+        assert first['status'] == 'undone'
+        assert first['refresh_stores'] == ['theme', 'app_settings']
+        assert first['ui_actions'] == [{'action': 'set_ui', 'payload': {'key': 'density', 'value': 'cozy'}}]
+        assert calls == 1
+
+        # Simulate retry after dropped response: must return the same refresh metadata
+        # without re-running the restorer.
+        retry = await undo_store.execute_undo(row.id, user_id=str(amy.id))
+        assert retry == {
+            'status': 'already_undone',
+            'undone': True,
+            'already_undone': True,
+            'undo_id': row.id,
+            'label': 'Changed density',
+            'refresh_stores': ['theme', 'app_settings'],
+            'ui_actions': [{'action': 'set_ui', 'payload': {'key': 'density', 'value': 'cozy'}}],
+        }
+        assert calls == 1
+
+        # Legacy/pre-existing undone theme row with empty result_json falls back to
+        # the target_kind's registered refresh_stores.
+        legacy = await undo_store.record_undo(
+            user_id=str(amy.id),
+            target_kind='theme',
+            label='Legacy undone theme',
+            before={'mode': ''},
+            after={'mode': 'dark'},
+        )
+        await undo_store.AppControlUndo.update_one(
+            {'id': str(legacy.id), 'user_id': str(amy.id)},
+            {'status': 'undone', 'undone_at': '2026-12-25T17:00:00Z'},
+        )
+        legacy_retry = await undo_store.execute_undo(legacy.id, user_id=str(amy.id))
+        assert legacy_retry['status'] == 'already_undone'
+        assert legacy_retry['refresh_stores'] == ['theme']
+        assert legacy_retry['ui_actions'] == []
+    finally:
+        undo_store.unregister_restorer('test_idempotent_meta')
 
 
 async def test_concurrent_in_flight_undo_returns_409_undo_in_progress(db):

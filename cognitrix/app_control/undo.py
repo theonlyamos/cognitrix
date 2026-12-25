@@ -16,9 +16,11 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any
+
+from pydantic import field_validator
 
 from cognitrix import audit, themes
 from cognitrix.app_control import guard
@@ -37,6 +39,7 @@ ReaderFn = Callable[['AppControlUndo'], Awaitable[Any] | Any]
 
 _RESTORERS: dict[str, RestorerFn] = {}
 _READERS: dict[str, ReaderFn] = {}
+_REFRESH_STORES: dict[str, tuple[str, ...]] = {}
 
 # Extra undo-specific secret keys beyond guard._is_secret_key (e.g. HTTP auth headers).
 _EXTRA_SECRET_KEYS = frozenset({
@@ -198,6 +201,12 @@ class AppControlUndo(Model):
     created_at_ts: float = 0.0
     expires_at_ts: float = 0.0
     undone_at: str | None = None
+    result_json: str = ''
+
+    @field_validator('result_json', mode='before')
+    @classmethod
+    def _coerce_result_json(cls, value: Any) -> str:
+        return '' if value is None else str(value)
 
     def before_data(self) -> Any:
         return _parse_json(self.before_json, {})
@@ -208,6 +217,12 @@ class AppControlUndo(Model):
     def stage_link(self) -> dict[str, Any] | None:
         parsed = _parse_json(self.stage_link_json, None)
         return parsed if isinstance(parsed, dict) else None
+
+    def result_data(self) -> tuple[list[str], list[dict[str, Any]]] | None:
+        parsed = _parse_json(self.result_json, None)
+        if not isinstance(parsed, dict):
+            return None
+        return _normalize_restorer_result(parsed)
 
     def is_expired(self, *, now: float | None = None) -> bool:
         if self.status == 'expired':
@@ -243,8 +258,14 @@ class AppControlUndo(Model):
         }
 
 
-def register_restorer(target_kind: str, restorer: RestorerFn, reader: ReaderFn | None = None) -> None:
-    """Register a domain restorer (and optional live-state reader for drift checks)."""
+def register_restorer(
+    target_kind: str,
+    restorer: RestorerFn,
+    reader: ReaderFn | None = None,
+    *,
+    refresh_stores: Sequence[str] | None = None,
+) -> None:
+    """Register a domain restorer (and optional live-state reader / fallback refresh stores)."""
     kind = str(target_kind or '').strip()
     if not kind:
         raise ValueError('target_kind must be non-empty')
@@ -253,12 +274,17 @@ def register_restorer(target_kind: str, restorer: RestorerFn, reader: ReaderFn |
         _READERS[kind] = reader
     else:
         _READERS.pop(kind, None)
+    if refresh_stores is not None:
+        _REFRESH_STORES[kind] = tuple(str(s) for s in refresh_stores if s)
+    else:
+        _REFRESH_STORES.pop(kind, None)
 
 
 def unregister_restorer(target_kind: str) -> None:
     kind = str(target_kind or '').strip()
     _RESTORERS.pop(kind, None)
     _READERS.pop(kind, None)
+    _REFRESH_STORES.pop(kind, None)
 
 
 def _normalize_stage_link(stage_link: StageLink | dict[str, Any] | None) -> str:
@@ -331,6 +357,7 @@ async def record_undo(
         created_at_ts=created_ts,
         expires_at_ts=expires_ts,
         undone_at=None,
+        result_json='',
     )
     await row.save()
     await _prune_pending(owner)
@@ -362,18 +389,25 @@ async def _atomic_claim(undo_id: str, user_id: str) -> int:
     )
 
 
-async def _finalize_claim(undo_id: str, user_id: str, undone_at: str) -> int:
-    """Transition ``undoing -> undone`` and record ``undone_at`` after restorer succeeds."""
+async def _finalize_claim(
+    undo_id: str,
+    user_id: str,
+    undone_at: str,
+    result_json: str = '',
+) -> int:
+    """Transition ``undoing -> undone`` and record ``undone_at``/``result_json`` after restorer succeeds."""
     dbms = sql.backend()
     if dbms in sql.SQL_BACKENDS:
         m = sql.marker(dbms)
         table = AppControlUndo.table_name()
         return await sql.run(
-            f"UPDATE {table} SET status = {m('done')}, undone_at = {m('undone_at')} "
+            f"UPDATE {table} SET status = {m('done')}, undone_at = {m('undone_at')}, "
+            f"result_json = {m('result_json')} "
             f"WHERE id = {m('id')} AND user_id = {m('user_id')} AND status = {m('undoing')}",
             {
                 'done': 'undone',
                 'undone_at': undone_at,
+                'result_json': result_json,
                 'id': str(undo_id),
                 'user_id': str(user_id),
                 'undoing': 'undoing',
@@ -382,7 +416,7 @@ async def _finalize_claim(undo_id: str, user_id: str, undone_at: str) -> int:
     return int(
         await AppControlUndo.update_one(
             {'id': str(undo_id), 'user_id': str(user_id), 'status': 'undoing'},
-            {'status': 'undone', 'undone_at': undone_at},
+            {'status': 'undone', 'undone_at': undone_at, 'result_json': result_json},
         )
         or 0
     )
@@ -439,15 +473,29 @@ def _normalize_restorer_result(result: Any) -> tuple[list[str], list[dict[str, A
     return [], []
 
 
+def _serialize_undo_result(refresh_stores: list[str], ui_actions: list[dict[str, Any]]) -> str:
+    payload = _redact_secrets({
+        'refresh_stores': list(refresh_stores),
+        'ui_actions': list(ui_actions),
+    })
+    return json.dumps(payload, default=str, ensure_ascii=False)
+
+
 def _already_undone_response(record: AppControlUndo) -> dict[str, Any]:
+    stored = record.result_data()
+    if stored is not None:
+        refresh_stores, ui_actions = stored
+    else:
+        refresh_stores = list(_REFRESH_STORES.get(record.target_kind, ()))
+        ui_actions = []
     return {
         'status': 'already_undone',
         'undone': True,
         'already_undone': True,
         'undo_id': str(record.id),
         'label': record.label,
-        'refresh_stores': [],
-        'ui_actions': [],
+        'refresh_stores': refresh_stores,
+        'ui_actions': ui_actions,
     }
 
 
@@ -545,10 +593,14 @@ async def execute_undo(
         await _rollback_claim(str(record.id), owner)
         raise
 
-    undone_at = _iso_utc(current_ts)
-    await _finalize_claim(str(record.id), owner, undone_at)
-
     refresh_stores, ui_actions = _normalize_restorer_result(raw_result)
+    undone_at = _iso_utc(current_ts)
+    await _finalize_claim(
+        str(record.id),
+        owner,
+        undone_at,
+        result_json=_serialize_undo_result(refresh_stores, ui_actions),
+    )
     try:
         audit.record(
             'settings',
@@ -711,4 +763,4 @@ async def _restore_theme(
     return {'refresh_stores': ['theme'], 'ui_actions': []}
 
 
-register_restorer('theme', _restore_theme, reader=_read_theme_state)
+register_restorer('theme', _restore_theme, reader=_read_theme_state, refresh_stores=('theme',))
