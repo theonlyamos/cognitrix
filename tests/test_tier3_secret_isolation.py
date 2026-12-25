@@ -196,20 +196,51 @@ class TestInvariants2Through7HandoffsOutputsSSEUndoAndLogs:
             assert parsed.kind == expected_widget_kind
             if expected_widget_kind == 'auth_secret_card':
                 assert parsed.tier == 3
+                assert parsed.data.get('card_kind') == kind
+                assert parsed.data.get('handoff_kind') == kind
+                assert parsed.data.get('direct_to_server') is True
                 assert parsed.data.get('direct_only') is True
                 assert str(parsed.data.get('endpoint', '')).startswith('/api/v1/')
+                assert parsed.data.get('method') in ('PUT', 'POST', 'PATCH')
+                fields = parsed.data.get('fields')
+                assert isinstance(fields, list) and len(fields) >= 1
+                for field in fields:
+                    assert {'name', 'label', 'type', 'required'} <= set(field)
+
+        # Verify voice_api_key matches PUT /api/v1/audio/settings and dynamic app_settings key lookup works
+        with _as_owner(admin, emitted=emitted):
+            voice_wgt = (await manage_settings.run(action='summon_settings_widget', kind='voice_api_key')).outcome.widget
+            vapid_wgt = (
+                await manage_settings.run(
+                    action='summon_settings_widget',
+                    kind='secret_setting',
+                    key='COGNITRIX_VAPID_PRIVATE_KEY',
+                )
+            ).outcome.widget
+        assert voice_wgt['data']['endpoint'] == '/api/v1/audio/settings'
+        assert voice_wgt['data']['method'] == 'PUT'
+        assert {f['name'] for f in voice_wgt['data']['fields']} == {'provider', 'api_key'}
+        assert vapid_wgt['data']['endpoint'] == '/api/v1/settings/app'
+        assert vapid_wgt['data']['fields'][0]['name'] == 'COGNITRIX_VAPID_PRIVATE_KEY'
+        assert vapid_wgt['data']['fields'][0]['type'] == 'password'
 
         assert (await AppControlUndo.all() or []) == []
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('kind,provider,expected_endpoint_prefix', [
-        ('provider_key_entry', 'openai', '/api/v1/providers/keys/openai'),
-        ('chatgpt_plan_signin', 'chatgpt', '/api/v1/providers/chatgpt/plan/sign-in'),
-        ('vertex_json', 'vertex', '/api/v1/providers/keys/vertex'),
-        ('composio_key', 'composio', '/api/v1/settings/app'),
+    @pytest.mark.parametrize('kind,provider,expected_endpoint_prefix,expected_method,expected_field_names', [
+        ('provider_key_entry', 'openai', '/api/v1/providers/keys/openai', 'PUT', {'api_key', 'device_only'}),
+        ('chatgpt_plan_signin', 'chatgpt', '/api/v1/providers/chatgpt/plan/sign-in', 'POST', {'new_account'}),
+        ('vertex_json', 'vertex', '/api/v1/providers/keys/vertex', 'PUT', {'api_key', 'device_only'}),
+        ('composio_key', 'composio', '/api/v1/mcp/composio/key', 'PUT', {'api_key'}),
     ])
     async def test_summon_provider_key_widget_zero_secrets_zero_undo(
-        self, isolated_env, kind, provider, expected_endpoint_prefix
+        self,
+        isolated_env,
+        kind,
+        provider,
+        expected_endpoint_prefix,
+        expected_method,
+        expected_field_names,
     ):
         admin = await _make_user('Admin', f'pkw-{kind}@example.com', role='admin')
         emitted: list[dict] = []
@@ -224,9 +255,17 @@ class TestInvariants2Through7HandoffsOutputsSSEUndoAndLogs:
         assert out.widget['id'] == out.widget['widget_id']
         assert out.widget['kind'] == 'auth_secret_card'
         assert out.widget['tier'] == 3
+        assert out.widget['data']['card_kind'] == kind
         assert out.widget['data']['handoff_kind'] == kind
         assert out.widget['data']['endpoint'] == expected_endpoint_prefix
+        assert out.widget['data']['method'] == expected_method
+        assert out.widget['data']['direct_to_server'] is True
         assert out.widget['data']['direct_only'] is True
+        fields = out.widget['data']['fields']
+        assert isinstance(fields, list) and len(fields) >= 1
+        assert {f['name'] for f in fields} == expected_field_names
+        for field in fields:
+            assert {'name', 'label', 'type', 'required'} <= set(field)
         InlineWidgetPayload.model_validate(out.widget)
         assert (await AppControlUndo.all() or []) == []
 

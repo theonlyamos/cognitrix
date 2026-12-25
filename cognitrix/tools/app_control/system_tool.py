@@ -149,8 +149,13 @@ def _check_no_tailscale_secrets(cfg: dict[str, Any] | None) -> str | None:
 
 def _build_system_widget(widget_kind: str, *, can_edit: bool = True, note: str = '') -> dict[str, Any]:
     spec = _SYSTEM_WIDGET_SPECS[widget_kind]
+    endpoint = spec['endpoint']
+    if not endpoint.startswith('/api/v1/') or '..' in endpoint or '//' in endpoint:
+        raise ValueError('Widget endpoint failed safety validation.')
+    wid = f'wgt_{uuid.uuid4().hex[:12]}'
     payload = InlineWidgetPayload(
-        widget_id=f'wgt_{uuid.uuid4().hex[:12]}',
+        id=wid,
+        widget_id=wid,
         kind='auth_secret_card',
         title=spec['title'],
         subtitle=spec['subtitle'],
@@ -159,9 +164,11 @@ def _build_system_widget(widget_kind: str, *, can_edit: bool = True, note: str =
         stage_link=spec['stage_link'],
         data={
             'card_kind': widget_kind,
-            'endpoint': spec['endpoint'],
+            'handoff_kind': widget_kind,
+            'endpoint': endpoint,
             'method': spec['method'],
             'direct_to_server': True,
+            'direct_only': True,
             'fields': spec['fields'],
             'note': str(note or '').strip()[:300],
         },

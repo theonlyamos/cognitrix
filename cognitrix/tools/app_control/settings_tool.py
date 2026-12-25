@@ -597,6 +597,11 @@ async def _set_notifications(
     notices: list[dict[str, Any]] = []
     parts: list[str] = []
 
+    # Validate push subscription changes BEFORE mutating anything.
+    rows: list[Any] = []
+    cleaned: list[str] = []
+    before_map: dict[str, list[str]] = {}
+    after_map: dict[str, list[str]] = {}
     if muted is not None:
         invalid = [str(v) for v in muted if str(v) not in webpush.EVENTS]
         if invalid:
@@ -615,8 +620,27 @@ async def _set_notifications(
         cleaned = sorted({str(v) for v in muted})
         before_map = {str(r.id): sorted(list(getattr(r, 'muted', None) or [])) for r in rows}
         after_map = {str(r.id): list(cleaned) for r in rows}
-        for row in rows:
-            await PushSubscription.update_one({'id': row.id}, {'muted': cleaned})
+
+    # Validate and apply server_changes BEFORE mutating PushSubscription.muted so
+    # an invalid server setting never leaves push subscriptions partially mutated.
+    before_srv: dict[str, str] = {}
+    after_srv: dict[str, str] = {}
+    if server_changes:
+        before_srv = _snapshot_app_settings(server_changes.keys())
+        try:
+            await _apply_app_settings_changes(server_changes)
+        except ValueError as exc:
+            return ToolOutcome.failure('invalid_value', str(exc))
+        after_srv = _snapshot_app_settings(server_changes.keys())
+
+    if muted is not None:
+        try:
+            for row in rows:
+                await PushSubscription.update_one({'id': row.id}, {'muted': cleaned})
+        except Exception:
+            if server_changes:
+                await asyncio.to_thread(_restore_app_settings_sync, before_srv)
+            raise
         detail = f"muted={', '.join(cleaned) if cleaned else 'none'}"
         rec = await record_undo(
             user_id=user_id,
@@ -636,12 +660,6 @@ async def _set_notifications(
         parts.append(f'Updated browser push mute ({detail})')
 
     if server_changes:
-        before_srv = _snapshot_app_settings(server_changes.keys())
-        try:
-            await _apply_app_settings_changes(server_changes)
-        except ValueError as exc:
-            return ToolOutcome.failure('invalid_value', str(exc))
-        after_srv = _snapshot_app_settings(server_changes.keys())
         detail = ', '.join(f'{k}={after_srv[k]}' for k in sorted(after_srv))
         rec = await record_undo(
             user_id=user_id,
@@ -698,21 +716,33 @@ async def _set_voice(
     if isinstance(values, dict) and values:
         if banned := _check_hard_banned(values.keys()):
             return ToolOutcome.failure('tier3_hard_banned', banned, denied=True)
+        allowed_voice_keys = {'provider', 'model', 'read_aloud'}
+        unknown = [str(k) for k in values if str(k) not in allowed_voice_keys]
+        if unknown:
+            return ToolOutcome.failure(
+                'unknown_setting',
+                f"Unsupported voice setting(s): {', '.join(unknown)}. Allowed keys: model, provider, read_aloud.",
+            )
         if not provider and 'provider' in values and values['provider'] is not None:
             provider = str(values['provider'])
         if not model and 'model' in values and values['model'] is not None:
             model = str(values['model'])
         if read_aloud is None and 'read_aloud' in values and values['read_aloud'] is not None:
-            read_aloud = bool(values['read_aloud'])
+            if not isinstance(values['read_aloud'], bool):
+                return ToolOutcome.failure('invalid_value', 'read_aloud must be a boolean (true or false).')
+            read_aloud = values['read_aloud']
 
     provider_set = provider != '' or (isinstance(values, dict) and 'provider' in values)
     model_set = model != '' or (isinstance(values, dict) and 'model' in values)
     if not provider_set and not model_set and read_aloud is None:
         return ToolOutcome.failure('no_changes', 'Specify provider, model, or read_aloud.')
 
-    notices: list[dict[str, Any]] = []
-    parts: list[str] = []
-
+    # Validate ALL voice inputs before mutating VoiceSettings or emitting UI actions.
+    row = None
+    old_provider = ''
+    old_model = ''
+    new_provider = ''
+    new_model = ''
     if provider_set or model_set:
         row = await VoiceSettings.find_one({'user_id': user_id})
         old_provider = (row.provider if row else '') or ''
@@ -740,6 +770,10 @@ async def _set_voice(
                 )
             new_model = cand_m.lower() if new_provider == 'local' and cand_m else cand_m
 
+    notices: list[dict[str, Any]] = []
+    parts: list[str] = []
+
+    if provider_set or model_set:
         before_snap = {'provider': old_provider, 'model': old_model}
         after_snap = {'provider': new_provider, 'model': new_model}
         if row is None:
@@ -1158,6 +1192,79 @@ async def _set_agent_permissions(
     )
 
 
+_SETTINGS_SECRET_FIELDS: dict[str, list[dict[str, Any]]] = {
+    'voice_api_key': [
+        {
+            'name': 'provider',
+            'label': 'Voice provider',
+            'type': 'text',
+            'required': True,
+            'placeholder': 'openai, groq, or deepgram',
+        },
+        {
+            'name': 'api_key',
+            'label': 'Voice API key',
+            'type': 'password',
+            'required': True,
+            'placeholder': 'sk-...',
+        },
+    ],
+    'smtp_credentials': [
+        {'name': 'COGNITRIX_SMTP_HOST', 'label': 'SMTP server', 'type': 'text', 'required': False, 'placeholder': 'smtp.gmail.com'},
+        {'name': 'COGNITRIX_SMTP_PORT', 'label': 'SMTP port', 'type': 'number', 'required': False, 'placeholder': '587'},
+        {'name': 'COGNITRIX_SMTP_USER', 'label': 'SMTP username', 'type': 'text', 'required': False, 'placeholder': 'you@example.com'},
+        {'name': 'COGNITRIX_SMTP_PASSWORD', 'label': 'SMTP password', 'type': 'password', 'required': True, 'placeholder': 'App password'},
+        {'name': 'COGNITRIX_SMTP_FROM', 'label': 'Send as', 'type': 'text', 'required': False, 'placeholder': 'Cognitrix <you@example.com>'},
+    ],
+    'search_api_keys': [
+        {'name': 'TAVILY_API_KEY', 'label': 'Tavily API key', 'type': 'password', 'required': False, 'placeholder': 'tvly-...'},
+        {'name': 'BRAVE_SEARCH_API_KEY', 'label': 'Brave Search API key', 'type': 'password', 'required': False, 'placeholder': 'BSA...'},
+    ],
+    'auto_approve': [
+        {'name': 'COGNITRIX_AUTO_APPROVE', 'label': 'Approve every tool call', 'type': 'toggle', 'required': True},
+    ],
+    'sandbox_shell': [
+        {'name': 'COGNITRIX_SANDBOX_SHELL', 'label': 'Full shell without asking', 'type': 'toggle', 'required': True},
+    ],
+    'database': [
+        {'name': 'DB_TYPE', 'label': 'Database', 'type': 'text', 'required': False, 'placeholder': 'sqlite, postgresql, mysql, or mongodb'},
+        {'name': 'DB_HOST', 'label': 'Database server', 'type': 'text', 'required': False, 'placeholder': 'localhost'},
+        {'name': 'DB_PORT', 'label': 'Database port', 'type': 'number', 'required': False, 'placeholder': '5432'},
+        {'name': 'DB_NAME', 'label': 'Database name', 'type': 'text', 'required': False, 'placeholder': 'cognitrix'},
+        {'name': 'DB_USER', 'label': 'Database user', 'type': 'text', 'required': False},
+        {'name': 'DB_PASSWORD', 'label': 'Database password', 'type': 'password', 'required': False},
+    ],
+    'admin_emails': [
+        {'name': 'COGNITRIX_ADMIN_EMAILS', 'label': 'Admin email addresses', 'type': 'textarea', 'required': True, 'placeholder': 'admin@example.com'},
+    ],
+}
+
+
+def _settings_widget_fields(card_kind: str, target_key: str, title: str) -> list[dict[str, Any]]:
+    if card_kind in _SETTINGS_SECRET_FIELDS:
+        return [dict(f) for f in _SETTINGS_SECRET_FIELDS[card_kind]]
+    key_upper = target_key.upper() if target_key else ''
+    spec = app_settings.registry().get(key_upper) if key_upper else None
+    if spec is not None:
+        field_type = {
+            'secret': 'password',
+            'toggle': 'toggle',
+            'number': 'number',
+            'textarea': 'textarea',
+            'list': 'textarea',
+        }.get(spec.kind, 'text')
+        field: dict[str, Any] = {
+            'name': spec.name,
+            'label': spec.label,
+            'type': field_type,
+            'required': True,
+        }
+        if spec.placeholder:
+            field['placeholder'] = spec.placeholder
+        return [field]
+    return [{'name': key_upper or 'value', 'label': title, 'type': 'password', 'required': True}]
+
+
 async def _summon_settings_widget(user_id: str, kind: str, section: str, key: str) -> ToolOutcome:
     """Return a direct-to-server inline widget with zero secrets and zero undo records."""
     can_edit, _ = await require_admin(user_id)
@@ -1184,6 +1291,7 @@ async def _summon_settings_widget(user_id: str, kind: str, section: str, key: st
 
     wid = f'w_settings_{uuid.uuid4().hex[:12]}'
     if is_secret_handoff:
+        card_kind = target_kind or 'secret_setting'
         title, endpoint, method, sec, admin_only = secret_targets.get(
             target_kind,
             (
@@ -1194,6 +1302,7 @@ async def _summon_settings_widget(user_id: str, kind: str, section: str, key: st
                 True,
             ),
         )
+        fields = _settings_widget_fields(card_kind, target_key, title)
         widget = {
             'id': wid,
             'widget_id': wid,
@@ -1203,12 +1312,15 @@ async def _summon_settings_widget(user_id: str, kind: str, section: str, key: st
             'tier': 3,
             'can_edit': can_edit if admin_only else True,
             'data': {
-                'handoff_kind': target_kind or 'secret_setting',
+                'card_kind': card_kind,
+                'handoff_kind': card_kind,
                 'setting_key': target_key.upper() if target_key else '',
                 'section': sec,
                 'endpoint': endpoint,
                 'method': method,
+                'direct_to_server': True,
                 'direct_only': True,
+                'fields': fields,
             },
             'stage_link': _STAGE_LINKS.get(sec, _STAGE_LINKS['advanced']),
         }

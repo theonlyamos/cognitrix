@@ -210,6 +210,64 @@ class TestManageSettings:
             assert '2 browser' in tp.outcome.text
 
     @pytest.mark.asyncio
+    async def test_set_notifications_atomicity_and_multi_notice_undo(self, env):
+        from cognitrix.models.push_subscription import PushSubscription
+
+        admin = await _user('Admin', 'notif-atomic@example.com', role='admin')
+        sub = PushSubscription(
+            user_id=str(admin.id),
+            endpoint='https://fcm.googleapis.com/fcm/send/a1',
+            p256dh='A' * 65,
+            auth='B' * 20,
+            label='Chrome',
+            muted=[],
+        )
+        await sub.save()
+
+        # Invalid server_changes must NOT mutate PushSubscription.muted or create undo rows
+        with _as(admin):
+            bad_srv = await manage_settings.run(
+                action='set_notifications',
+                muted=['chat_reply'],
+                values={'COGNITRIX_APPROVAL_ALERT_DELAY': 'not-a-number'},
+            )
+        assert bad_srv.outcome.status == 'error'
+        assert bad_srv.outcome.error.code == 'invalid_value'
+        assert (await PushSubscription.get(sub.id)).muted == []
+        assert (await AppControlUndo.all() or []) == []
+
+        # Invalid muted event must NOT mutate server_changes or create undo rows
+        with _as(admin):
+            bad_muted = await manage_settings.run(
+                action='set_notifications',
+                muted=['totally_unknown_event'],
+                values={'COGNITRIX_APPROVAL_ALERT_DELAY': 25},
+            )
+        assert bad_muted.outcome.status == 'error'
+        assert bad_muted.outcome.error.code == 'invalid_event'
+        assert app_settings.get('COGNITRIX_APPROVAL_ALERT_DELAY', '') == ''
+        assert (await AppControlUndo.all() or []) == []
+
+        # Both valid: returns 2 notices with undo == notices[0], and LIFO undo reverts both
+        with _as(admin):
+            both = await manage_settings.run(
+                action='set_notifications',
+                muted=['chat_reply'],
+                values={'COGNITRIX_APPROVAL_ALERT_DELAY': 25},
+            )
+        assert both.outcome.status == 'success', both.outcome.text
+        assert len(both.outcome.notices) == 2
+        assert both.outcome.undo == both.outcome.notices[0]
+        assert (await PushSubscription.get(sub.id)).muted == ['chat_reply']
+        assert app_settings.get('COGNITRIX_APPROVAL_ALERT_DELAY') == '25'
+
+        for notice in reversed(both.outcome.notices):
+            res_u = await execute_undo(notice['undo_id'], user_id=str(admin.id), is_admin=True)
+            assert res_u['status'] == 'undone'
+        assert (await PushSubscription.get(sub.id)).muted == []
+        assert app_settings.get('COGNITRIX_APPROVAL_ALERT_DELAY', '') == ''
+
+    @pytest.mark.asyncio
     async def test_set_voice_and_undo_preserves_api_keys(self, env):
         from cognitrix.common.secret_box import seal
         from cognitrix.models.voice_settings import VoiceSettings
@@ -230,12 +288,47 @@ class TestManageSettings:
         assert row.model == 'small'
         assert row.api_keys == sealed_keys
 
-        # Undo restores provider/model while keeping sealed api_keys untouched
+        # Undo restores provider/model while keeping sealed api_keys untouched (LIFO across both notices)
+        assert res.outcome.undo == res.outcome.notices[0]
+        ui_undo = await execute_undo(res.outcome.notices[1]['undo_id'], user_id=str(member.id), is_admin=False)
+        assert ui_undo['status'] == 'undone'
+        assert ui_undo['ui_actions'] == [
+            {'action': 'set_ui', 'payload': {'key': 'voiceReadAloud', 'value': False, 'previous': True}}
+        ]
         await execute_undo(res.outcome.notices[0]['undo_id'], user_id=str(member.id), is_admin=False)
         reverted = await VoiceSettings.find_one({'user_id': str(member.id)})
         assert reverted.provider == 'openai'
         assert reverted.model == 'whisper-1'
         assert reverted.api_keys == sealed_keys
+
+    @pytest.mark.asyncio
+    async def test_set_voice_atomicity_no_partial_mutation_on_error(self, env):
+        from cognitrix.models.voice_settings import VoiceSettings
+
+        member = await _user('Member', 'voice-atomic@example.com', role='member')
+        await VoiceSettings(user_id=str(member.id), provider='openai', model='whisper-1', api_keys='').save()
+
+        emitted: list[dict] = []
+        with _as(member, emitted=emitted):
+            bad_model = await manage_settings.run(
+                action='set_voice',
+                provider='local',
+                model='not-a-whisper-size',
+                read_aloud=True,
+            )
+            bad_read_aloud = await manage_settings.run(
+                action='set_voice',
+                values={'provider': 'local', 'model': 'small', 'read_aloud': 'not-a-bool'},
+            )
+        assert bad_model.outcome.status == 'error'
+        assert bad_model.outcome.error.code == 'invalid_model'
+        assert bad_read_aloud.outcome.status == 'error'
+        assert bad_read_aloud.outcome.error.code == 'invalid_value'
+        assert emitted == []
+        row = await VoiceSettings.find_one({'user_id': str(member.id)})
+        assert row.provider == 'openai'
+        assert row.model == 'whisper-1'
+        assert (await AppControlUndo.all() or []) == []
 
     @pytest.mark.asyncio
     async def test_set_language_emits_set_ui_and_undo(self, env):
@@ -498,6 +591,59 @@ class TestManageUsage:
 
         await execute_undo(adm_res.outcome.undo['undo_id'], user_id=str(admin.id), is_admin=True)
         assert app_settings.get('COGNITRIX_MAX_HELPERS', '') == ''
+
+    @pytest.mark.asyncio
+    async def test_set_helper_caps_atomicity_and_multi_notice_lifo_undo(self, env, monkeypatch):
+        from cognitrix.swarms import service as swarm_service
+        from cognitrix.tools.app_control import usage_tool
+
+        admin = await _user('Admin', 'caps-atomic@example.com', role='admin')
+        uid = str(admin.id)
+        initial = swarm_service.public_settings(await swarm_service.get_settings(uid))
+
+        # 1. Invalid max_helpers must NOT mutate personal swarm caps or write undo rows
+        with _as(admin):
+            bad_max = await manage_usage.run(action='set_helper_caps', concurrency=3, max_helpers=99)
+        assert bad_max.outcome.status == 'error'
+        assert bad_max.outcome.error.code == 'invalid_value'
+        assert swarm_service.public_settings(await swarm_service.get_settings(uid))['concurrency'] == initial['concurrency']
+        assert app_settings.get('COGNITRIX_MAX_HELPERS', '') == ''
+        assert (await AppControlUndo.all() or []) == []
+
+        # 2. Invalid personal setting must NOT mutate COGNITRIX_MAX_HELPERS or write undo rows
+        with _as(admin):
+            bad_personal = await manage_usage.run(action='set_helper_caps', worker_effort='bogus', max_helpers=6)
+        assert bad_personal.outcome.status == 'error'
+        assert app_settings.get('COGNITRIX_MAX_HELPERS', '') == ''
+        assert (await AppControlUndo.all() or []) == []
+
+        # 3. Failure while applying COGNITRIX_MAX_HELPERS rolls back personal caps cleanly
+        async def fail_apply(_changes):
+            raise ValueError('simulated write validation failure')
+
+        monkeypatch.setattr(usage_tool, '_apply_app_settings_changes', fail_apply)
+        with _as(admin):
+            rolled_back = await manage_usage.run(action='set_helper_caps', concurrency=3, max_helpers=6)
+        assert rolled_back.outcome.status == 'error'
+        assert rolled_back.outcome.error.code == 'invalid_value'
+        assert swarm_service.public_settings(await swarm_service.get_settings(uid))['concurrency'] == initial['concurrency']
+        assert (await AppControlUndo.all() or []) == []
+        monkeypatch.undo()
+
+        # 4. Both valid: returns 2 notices with undo == notices[0], and LIFO undo reverts both
+        with _as(admin):
+            both = await manage_usage.run(action='set_helper_caps', concurrency=3, max_helpers=6)
+        assert both.outcome.status == 'success', both.outcome.text
+        assert len(both.outcome.notices) == 2
+        assert both.outcome.undo == both.outcome.notices[0]
+        assert (await swarm_service.get_settings(uid)).concurrency == 3
+        assert app_settings.get('COGNITRIX_MAX_HELPERS') == '6'
+
+        for notice in reversed(both.outcome.notices):
+            res_u = await execute_undo(notice['undo_id'], user_id=uid, is_admin=True)
+            assert res_u['status'] == 'undone'
+        assert app_settings.get('COGNITRIX_MAX_HELPERS', '') == ''
+        assert swarm_service.public_settings(await swarm_service.get_settings(uid))['concurrency'] == initial['concurrency']
 
     @pytest.mark.asyncio
     async def test_set_backup_model_admin_only_and_undo(self, env):

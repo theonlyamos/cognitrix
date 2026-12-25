@@ -71,26 +71,87 @@ _MODELS_STAGE_LINK = {
     'stage': {'kind': 'settings', 'section': 'models'},
 }
 
-_WIDGET_HANDOFFS: dict[str, dict[str, str]] = {
+_CONNECTED_APPS_STAGE_LINK = {
+    'label': 'Connected apps',
+    'route': '/settings/apps',
+    'stage': {'kind': 'connections', 'subtab': 'apps'},
+}
+
+_WIDGET_HANDOFFS: dict[str, dict[str, Any]] = {
     'provider_key_entry': {
         'title': 'Add model provider API key',
         'endpoint': '/api/v1/providers/keys/{provider}',
         'method': 'PUT',
+        'admin_only': True,
+        'stage_link': _MODELS_STAGE_LINK,
+        'fields': [
+            {
+                'name': 'api_key',
+                'label': 'API key',
+                'type': 'password',
+                'required': True,
+                'placeholder': 'Paste provider API key',
+            },
+            {
+                'name': 'device_only',
+                'label': 'Keep on this device only',
+                'type': 'toggle',
+                'required': False,
+            },
+        ],
     },
     'chatgpt_plan_signin': {
         'title': 'Sign in with ChatGPT plan',
         'endpoint': '/api/v1/providers/chatgpt/plan/sign-in',
         'method': 'POST',
+        'admin_only': True,
+        'stage_link': _MODELS_STAGE_LINK,
+        'fields': [
+            {
+                'name': 'new_account',
+                'label': 'Sign in with a different ChatGPT account',
+                'type': 'toggle',
+                'required': False,
+            },
+        ],
     },
     'vertex_json': {
         'title': 'Upload Google Vertex AI service-account JSON',
         'endpoint': '/api/v1/providers/keys/vertex',
         'method': 'PUT',
+        'admin_only': True,
+        'stage_link': _MODELS_STAGE_LINK,
+        'fields': [
+            {
+                'name': 'api_key',
+                'label': 'Service-account JSON',
+                'type': 'textarea',
+                'required': True,
+                'placeholder': '{"type": "service_account", ...}',
+            },
+            {
+                'name': 'device_only',
+                'label': 'Keep on this device only',
+                'type': 'toggle',
+                'required': False,
+            },
+        ],
     },
     'composio_key': {
         'title': 'Add Composio API key',
-        'endpoint': '/api/v1/settings/app',
+        'endpoint': '/api/v1/mcp/composio/key',
         'method': 'PUT',
+        'admin_only': False,
+        'stage_link': _CONNECTED_APPS_STAGE_LINK,
+        'fields': [
+            {
+                'name': 'api_key',
+                'label': 'Composio API key',
+                'type': 'password',
+                'required': True,
+                'placeholder': 'Paste your Composio API key',
+            },
+        ],
     },
 }
 
@@ -396,6 +457,7 @@ async def _set_helper_caps(
             'Specify at least one helper cap (enabled, concurrency, max_workers, token_budget, auto_start, reader_cap, editor_cap, worker_effort, worker_models, blocked_providers, or max_helpers).',
         )
 
+    max_helpers_str: str | None = None
     if max_helpers is not None:
         is_adm, err = await require_admin(user_id)
         if not is_adm:
@@ -404,12 +466,25 @@ async def _set_helper_caps(
                 err or 'Only an admin can change COGNITRIX_MAX_HELPERS.',
                 denied=True,
             )
-        if isinstance(max_helpers, bool) or not 1 <= int(max_helpers) <= 50:
+        if isinstance(max_helpers, bool) or (isinstance(max_helpers, float) and not max_helpers.is_integer()):
             return ToolOutcome.failure('invalid_value', 'max_helpers must be an integer between 1 and 50.')
+        try:
+            max_helpers_int = int(max_helpers)
+        except (TypeError, ValueError):
+            return ToolOutcome.failure('invalid_value', 'max_helpers must be an integer between 1 and 50.')
+        if not 1 <= max_helpers_int <= 50:
+            return ToolOutcome.failure('invalid_value', 'max_helpers must be an integer between 1 and 50.')
+        max_helpers_str = str(max_helpers_int)
+        spec = app_settings.registry().get('COGNITRIX_MAX_HELPERS')
+        try:
+            app_settings._clean(spec, 'COGNITRIX_MAX_HELPERS', max_helpers_str)
+        except ValueError as exc:
+            return ToolOutcome.failure('invalid_value', str(exc))
 
-    notices: list[dict[str, Any]] = []
-    parts: list[str] = []
-
+    # Mutate all targets before recording undo rows, rolling back personal caps
+    # if applying the server setting fails.
+    before_snap: dict[str, Any] = {}
+    after_snap: dict[str, Any] = {}
     if personal:
         before_pub = swarm_service.public_settings(await swarm_service.get_settings(user_id))
         before_snap = {k: before_pub.get(k) for k in sorted(personal)}
@@ -419,6 +494,23 @@ async def _set_helper_caps(
             return ToolOutcome.failure(exc.code, exc.message)
         after_pub = swarm_service.public_settings(saved)
         after_snap = {k: after_pub.get(k) for k in sorted(personal)}
+
+    before_srv: dict[str, str] = {}
+    after_srv: dict[str, str] = {}
+    if max_helpers_str is not None:
+        before_srv = _snapshot_app_settings(['COGNITRIX_MAX_HELPERS'])
+        try:
+            await _apply_app_settings_changes({'COGNITRIX_MAX_HELPERS': max_helpers_str})
+        except ValueError as exc:
+            if personal:
+                await swarm_service.save_settings(user_id, before_snap)
+            return ToolOutcome.failure('invalid_value', str(exc))
+        after_srv = _snapshot_app_settings(['COGNITRIX_MAX_HELPERS'])
+
+    notices: list[dict[str, Any]] = []
+    parts: list[str] = []
+
+    if personal:
         detail = ', '.join(f'{k}={after_snap[k]}' for k in sorted(after_snap))
         rec = await record_undo(
             user_id=user_id,
@@ -437,11 +529,7 @@ async def _set_helper_caps(
         notices.append(notice)
         parts.append(f'Updated swarm helper caps ({detail})')
 
-    if max_helpers is not None:
-        val_str = str(int(max_helpers))
-        before_srv = _snapshot_app_settings(['COGNITRIX_MAX_HELPERS'])
-        await _apply_app_settings_changes({'COGNITRIX_MAX_HELPERS': val_str})
-        after_srv = _snapshot_app_settings(['COGNITRIX_MAX_HELPERS'])
+    if max_helpers_str is not None:
         detail = f'COGNITRIX_MAX_HELPERS={after_srv["COGNITRIX_MAX_HELPERS"]}'
         rec = await record_undo(
             user_id=user_id,
@@ -450,7 +538,7 @@ async def _set_helper_caps(
             action='set_helper_caps',
             target_kind='app_settings',
             target_ref='COGNITRIX_MAX_HELPERS',
-            label=f'Max helpers: {val_str}',
+            label=f'Max helpers: {max_helpers_str}',
             before=before_srv,
             after=after_srv,
             stage_link=_HELPERS_STAGE_LINK,
@@ -838,15 +926,18 @@ async def _summon_provider_key_widget(user_id: str, kind: str, provider: str) ->
         'title': meta['title'] + (f' ({prov})' if prov and handoff == 'provider_key_entry' else ''),
         'subtitle': 'Submitted directly from your browser to Cognitrix (never shared with agents).',
         'tier': 3,
-        'can_edit': can_edit,
+        'can_edit': can_edit if meta.get('admin_only', True) else True,
         'data': {
+            'card_kind': handoff,
             'handoff_kind': handoff,
             'provider': prov,
             'endpoint': endpoint,
             'method': meta['method'],
+            'direct_to_server': True,
             'direct_only': True,
+            'fields': [dict(f) for f in meta['fields']],
         },
-        'stage_link': _MODELS_STAGE_LINK,
+        'stage_link': meta['stage_link'],
     }
     return ToolOutcome.success(
         f"Opened direct secure card ({handoff}) for {prov or 'provider'}. Ask the person to complete it directly there.",

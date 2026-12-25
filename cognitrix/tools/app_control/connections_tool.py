@@ -7,6 +7,7 @@ cards without ever accepting or returning raw secrets.
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from typing import Any
 
@@ -20,7 +21,7 @@ from cognitrix.app_control.guard import (
     require_own_turn,
 )
 from cognitrix.app_control.models import InlineWidgetPayload, StageLink
-from cognitrix.app_control.risk import is_tier0_read
+from cognitrix.app_control.risk import is_tier0_read, is_tier2_action
 from cognitrix.app_control.undo import AppControlUndo, record_undo, register_restorer
 from cognitrix.tools.tool import tool
 from cognitrix.tools.utils import ToolOutcome, current_execution_context
@@ -85,7 +86,9 @@ _WIDGET_SPECS: dict[str, dict[str, Any]] = {
         'endpoint': '/api/v1/mcp/apps/{target}/token',
         'method': 'POST',
         'stage_link': _STAGE_APPS,
-        'fields': [{'name': 'token', 'label': 'Access token', 'type': 'password', 'required': True}],
+        'fields': [
+            {'name': 'token', 'label': 'Access token', 'type': 'password', 'required': True, 'placeholder': 'ghp_...'},
+        ],
     },
     'mcp_secret_headers': {
         'title': 'Save MCP server secret headers or environment',
@@ -219,14 +222,42 @@ def _merge_field(explicit: Any, cfg: dict[str, Any] | None, key: str) -> Any:
     return None
 
 
+_SAFE_WIDGET_TARGET_RE = re.compile(r'^[A-Za-z0-9_.-]{1,80}\Z')
+
+
+def _validate_widget_target(target: str) -> str:
+    raw = '' if target is None else str(target)
+    if raw == '':
+        return ''
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError('Widget target must not contain control characters.')
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or cleaned in ('.', '..')
+        or '..' in cleaned
+        or '/' in cleaned
+        or '\\' in cleaned
+        or not _SAFE_WIDGET_TARGET_RE.match(cleaned)
+    ):
+        raise ValueError(
+            'Widget target must be 1-80 characters of letters, digits, ".", "_", or "-" without path traversal.'
+        )
+    return cleaned
+
+
 def _build_connect_widget(widget_kind: str, *, target: str = '', note: str = '') -> dict[str, Any]:
     spec = _WIDGET_SPECS[widget_kind]
-    safe_target = str(target or '').strip()[:80]
+    safe_target = _validate_widget_target(target)
     endpoint = spec['endpoint'].format(target=safe_target or '{id}')
     if widget_kind == 'mcp_secret_headers' and not safe_target:
         endpoint = '/api/v1/mcp/servers'
+    if not endpoint.startswith('/api/v1/') or '..' in endpoint or '//' in endpoint:
+        raise ValueError('Widget endpoint failed safety validation.')
+    wid = f'wgt_{uuid.uuid4().hex[:12]}'
     payload = InlineWidgetPayload(
-        widget_id=f'wgt_{uuid.uuid4().hex[:12]}',
+        id=wid,
+        widget_id=wid,
         kind='auth_secret_card',
         title=spec['title'],
         subtitle=spec['subtitle'],
@@ -235,10 +266,12 @@ def _build_connect_widget(widget_kind: str, *, target: str = '', note: str = '')
         stage_link=spec['stage_link'],
         data={
             'card_kind': widget_kind,
+            'handoff_kind': widget_kind,
             'target': safe_target,
             'endpoint': endpoint,
             'method': spec['method'],
             'direct_to_server': True,
+            'direct_only': True,
             'fields': spec['fields'],
             'note': str(note or '').strip()[:300],
         },
@@ -566,6 +599,10 @@ async def manage_connections(
                 send_approvals=eff_approvals,
                 answer_others=eff_answer_others,
             )
+            if is_tier2_action(TOOL_NAME, raw_params):
+                await emit_ui_action('refresh_store', {'stores': ['channels']}, ephemeral=False)
+                return ToolOutcome.success(_json_summary(updated))
+
             record = await record_undo(
                 user_id=user_id,
                 session_id=session_id,
@@ -627,7 +664,10 @@ async def manage_connections(
                     f'kind must be one of: {allowed}.',
                 )
             target = app_id or server_id or channel or credential or name
-            widget = _build_connect_widget(widget_kind, target=target, note=description or '')
+            try:
+                widget = _build_connect_widget(widget_kind, target=target, note=description or '')
+            except ValueError as exc:
+                return ToolOutcome.failure('invalid_target', str(exc))
             return ToolOutcome.success(
                 f'Opened direct-to-server card ({widget_kind}) for the user to complete securely.',
                 widget=widget,

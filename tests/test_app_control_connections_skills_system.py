@@ -451,12 +451,110 @@ async def test_connections_tier3_summon_connect_widget(db, widget_kind):
     assert res.undo is None
     assert res.widget is not None
     assert res.widgets == [res.widget]
+    assert res.widget['id'] == res.widget['widget_id']
     assert res.widget['kind'] == 'auth_secret_card'
     assert res.widget['tier'] == 3
     assert res.widget['data']['card_kind'] == widget_kind
+    assert res.widget['data']['handoff_kind'] == widget_kind
     assert res.widget['data']['direct_to_server'] is True
+    assert res.widget['data']['direct_only'] is True
+    assert str(res.widget['data']['endpoint']).startswith('/api/v1/')
+    assert '..' not in res.widget['data']['endpoint']
+    assert '//' not in res.widget['data']['endpoint']
+    assert isinstance(res.widget['data']['fields'], list)
+    for field in res.widget['data']['fields']:
+        assert {'name', 'label', 'type', 'required'} <= set(field)
     # Tier 3 never creates undo records
     assert await AppControlUndo.find({'user_id': str(alice.id)}) == []
+
+
+@pytest.mark.parametrize('bad_target', [
+    '../../admin/users',
+    'foo/bar',
+    'foo\\bar',
+    'github\x00evil',
+    'github\nadmin',
+    '.',
+    '..',
+    'a' * 81,
+    'has space',
+])
+async def test_connections_summon_connect_widget_rejects_target_traversal(db, bad_target):
+    alice = await _user('Alice', 'alice-trav@example.com', role='member')
+    with _as(alice):
+        res = (await manage_connections.run(
+            action='summon_connect_widget',
+            kind='oauth_connect',
+            app_id=bad_target,
+        )).outcome
+    assert res.status == 'error'
+    assert res.error.code == 'invalid_target'
+    assert res.widget is None
+    assert res.widgets == []
+    with pytest.raises(ValueError):
+        connections_tool._build_connect_widget('oauth_connect', target=bad_target)
+
+
+async def test_connections_update_channel_config_answer_others_tier2_no_undo(db):
+    from cognitrix.models.chat_channel import ChatChannel
+
+    alice = await _user('Alice', 'alice-ch-t2@example.com', role='member')
+    uid = str(alice.id)
+    ch = ChatChannel(
+        user_id=uid,
+        kind='slack',
+        bot_token='xoxb-placeholder',
+        app_token='xapp-placeholder',
+        enabled=True,
+        answer_others=False,
+    )
+    await ch.save()
+
+    emitted: list[dict] = []
+
+    async def capture(ev: dict):
+        emitted.append(ev)
+
+    web_ctx = {'emit': capture, 'session_id': 'sess-pr14', 'origin': 'web'}
+
+    # Tier 2 escalation (answer_others=True) skips record_undo but still emits refresh_store
+    with _as(alice, web_ctx=web_ctx):
+        t2_res = (await manage_connections.run(
+            action='update_channel_config',
+            channel='slack',
+            answer_others=True,
+        )).outcome
+    assert t2_res.status == 'success', t2_res.text
+    assert t2_res.undo is None
+    assert t2_res.notices == []
+    assert json.loads(t2_res.text)['answer_others'] is True
+    assert any(e['action'] == 'refresh_store' and e['payload'] == {'stores': ['channels']} for e in emitted)
+    assert await AppControlUndo.find({'user_id': uid}) == []
+
+    # Same via config dict
+    emitted.clear()
+    with _as(alice, web_ctx=web_ctx):
+        t2_cfg_res = (await manage_connections.run(
+            action='update_channel_config',
+            channel='slack',
+            config={'answer_others': True, 'send_alerts': False},
+        )).outcome
+    assert t2_cfg_res.status == 'success', t2_cfg_res.text
+    assert t2_cfg_res.undo is None
+    assert t2_cfg_res.notices == []
+    assert any(e['action'] == 'refresh_store' and e['payload'] == {'stores': ['channels']} for e in emitted)
+    assert await AppControlUndo.find({'user_id': uid}) == []
+
+    # Tightening (answer_others=False) remains Tier 1 with undo
+    with _as(alice, web_ctx=web_ctx):
+        t1_res = (await manage_connections.run(
+            action='update_channel_config',
+            channel='slack',
+            answer_others=False,
+        )).outcome
+    assert t1_res.status == 'success', t1_res.text
+    assert t1_res.undo is not None
+    assert len(t1_res.notices) == 1
 
 
 # ============================================================================
@@ -880,10 +978,14 @@ async def test_system_tailscale_admin_secret_guards_devices_and_tier3_widgets(db
     ):
         assert w_res.status == 'success'
         assert w_res.undo is None
+        assert w_res.widget['id'] == w_res.widget['widget_id']
         assert w_res.widget['kind'] == 'auth_secret_card'
         assert w_res.widget['tier'] == 3
         assert w_res.widget['data']['card_kind'] == expected_kind
+        assert w_res.widget['data']['handoff_kind'] == expected_kind
         assert w_res.widget['data']['direct_to_server'] is True
+        assert w_res.widget['data']['direct_only'] is True
+        assert isinstance(w_res.widget['data']['fields'], list)
 
 
 # ============================================================================
