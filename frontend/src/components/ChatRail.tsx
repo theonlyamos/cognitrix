@@ -9,25 +9,28 @@ import { tr } from '@/lib/i18n';
 export interface RailChat {
   id: string;
   title: string;
-  /** "2h ago", or what the row shows instead of a time. */
+  /** "2h", or what the row shows instead of a time. */
   when: string;
   running?: boolean;
+  waiting?: boolean;
   selected?: boolean;
 }
 
 export interface RailGroup {
   key: string;
-  /** 'device' in the By device view: a device's chats, with no new-chat button. */
-  kind: 'agent' | 'team' | 'device';
+  /** 'device' in By device view; 'project' in Rail-Only Focus Mode quick project-dot flyouts. */
+  kind: 'agent' | 'team' | 'device' | 'project';
   id: string;
   name: string;
   avatar?: AgentAvatar | null;
+  /** Project swatch colour (kind 'project'). */
+  color?: string;
   /** The device's icon (kind 'device'). */
   icon?: ReactNode;
   /** The device's name with its OS (kind 'device'), for the tooltip and screen readers. */
   label?: string;
   chats: RailChat[];
-  /** The chat on screen is with this agent. */
+  /** The chat on screen belongs to this group. */
   current?: boolean;
 }
 
@@ -46,11 +49,11 @@ interface ChatRailProps {
   bare?: boolean;
 }
 
-const FLYOUT_WIDTH = 300;
+const FLYOUT_WIDTH = 276;
 const PINNED = '__pinned';
 
-/** The chat list, minimized: one thumbnail per agent and team. A thumbnail
- *  opens a flyout with that agent's chats, so the list never has to widen. */
+/** The chat list, minimized: project-dot flyouts and agent/team/device tiles.
+ *  A thumbnail opens a flyout with that group's chats, so the list never has to widen. */
 export function ChatRail({
   groups,
   pinned,
@@ -129,7 +132,12 @@ export function ChatRail({
     setShift(overflow > 0 ? Math.min(overflow, open.top - 8) : 0);
   }, [open]);
 
-  const tile = (key: string, label: string, content: ReactNode, opts: { current?: boolean; running?: boolean } = {}) => (
+  const tile = (
+    key: string,
+    label: string,
+    content: ReactNode,
+    opts: { current?: boolean; running?: boolean; tip?: string } = {},
+  ) => (
     <button
       key={key}
       type="button"
@@ -141,37 +149,57 @@ export function ChatRail({
       onMouseEnter={(e) => hoverIn(key, e.currentTarget)}
       onMouseLeave={hoverOut}
       className={cn(
-        'relative grid h-11 w-11 flex-none place-items-center rounded-[10px] transition-colors hover:bg-panel-2',
+        'cx-rail-trigger relative grid h-11 w-11 flex-none place-items-center rounded-[10px] transition-colors hover:bg-panel-2 md:h-[38px] md:w-[38px]',
         (opts.current || open?.key === key) && 'bg-panel-2',
       )}
     >
-      {opts.current && <span aria-hidden className="absolute -left-[10px] bottom-2.5 top-2.5 w-[3px] rounded-r bg-accent" />}
+      {opts.current && <span aria-hidden className="absolute -left-[7px] bottom-2 top-2 w-[3px] rounded-r bg-accent-ink dark:bg-accent" />}
       {content}
       {opts.running && (
         <span aria-label={tr('ui.chatRail.working')} title={tr('ui.chatRail.working_3b4d')} className="absolute right-0.5 top-0.5 h-2.5 w-2.5 animate-pulse rounded-full border-2 border-panel bg-accent" />
       )}
+      {opts.tip && open?.key !== key && (
+        <span aria-hidden="true" className="cx-rail-tip">
+          <span>{opts.tip}</span>
+        </span>
+      )}
     </button>
   );
 
+  const projects = groups.filter((g) => g.kind === 'project');
   const agents = groups.filter((g) => g.kind === 'agent');
   const teams = groups.filter((g) => g.kind === 'team');
   const devices = groups.filter((g) => g.kind === 'device');
-  const groupTile = (g: RailGroup) => tile(
-    g.key,
-    g.kind === 'device'
-      ? tr('ui.chatRail.deviceChats', { name: g.label || g.name, count: g.chats.length, value: g.chats.length === 1 ? tr('ui.chatRail.chat') : tr('ui.chatRail.chats') })
-      : `${g.name}${g.kind === 'team' ? ' team' : ''}, ${g.chats.length} ${g.chats.length === 1 ? 'chat' : 'chats'}`,
-    g.kind === 'device'
-      ? <span aria-hidden title={g.label || g.name} className="grid h-7 w-7 place-items-center rounded-[7px] border border-line bg-panel-2 text-fg">{g.icon}</span>
-      : <AgentBadge name={g.name} team={g.kind === 'team'} avatar={g.avatar} size="lg" />,
-    { current: g.current, running: g.chats.some((c) => c.running) },
-  );
+
+  const groupTile = (g: RailGroup) => {
+    const unit = g.chats.length === 1 ? tr('ui.chatRail.chat') : tr('ui.chatRail.chats');
+    if (g.kind === 'project') {
+      return tile(
+        g.key,
+        tr('ui.chatRail.projectChats', { name: g.name, count: g.chats.length, value: unit }),
+        <span aria-hidden="true" className="grid h-[26px] w-[26px] place-items-center rounded-[8px] border border-line bg-panel">
+          <span className="h-2 w-2 rounded-full" style={{ backgroundColor: g.color || 'var(--accent)' }} />
+        </span>,
+        { current: g.current, running: g.chats.some((c) => c.running), tip: `${g.name} (${g.chats.length})` },
+      );
+    }
+    return tile(
+      g.key,
+      g.kind === 'device'
+        ? tr('ui.chatRail.deviceChats', { name: g.label || g.name, count: g.chats.length, value: unit })
+        : `${g.name}${g.kind === 'team' ? ' team' : ''}, ${g.chats.length} ${unit}`,
+      g.kind === 'device'
+        ? <span aria-hidden title={g.label || g.name} className="grid h-7 w-7 place-items-center rounded-[7px] border border-line bg-panel-2 text-fg">{g.icon}</span>
+        : <AgentBadge name={g.name} team={g.kind === 'team'} avatar={g.avatar} size="lg" />,
+      { current: g.current, running: g.chats.some((c) => c.running) },
+    );
+  };
 
   const shownGroup = open && open.key !== PINNED ? groups.find((g) => g.key === open.key) : undefined;
   const shownChats = open?.key === PINNED ? pinned : shownGroup?.chats;
 
   return (
-    <nav ref={railRef} aria-label={tr('ui.chatRail.conversationsMinimized')} className={cn('flex h-full min-h-0 w-full flex-col items-center gap-1.5', bare ? 'py-1' : 'py-2.5')}>
+    <nav ref={railRef} aria-label={tr('ui.chatRail.conversationsMinimized')} className={cn('flex h-full min-h-0 w-full flex-col items-center gap-1', bare ? 'py-0.5' : 'py-2.5')}>
       {!bare && (<>
       <button
         type="button"
@@ -193,7 +221,11 @@ export function ChatRail({
       </button>
       <span aria-hidden className="my-0.5 h-px w-6 flex-none bg-line" />
       </>)}
-      <div className="flex min-h-0 w-full flex-1 flex-col items-center gap-1.5 overflow-y-auto overscroll-contain [scrollbar-width:none]" onScroll={close}>
+      <div className="flex min-h-0 w-full flex-1 flex-col items-center gap-1 overflow-y-auto overscroll-contain [scrollbar-width:none]" onScroll={close}>
+        {projects.map(groupTile)}
+        {projects.length > 0 && (pinned.length > 0 || agents.length > 0 || teams.length > 0) && (
+          <span aria-hidden className="my-0.5 h-px w-6 flex-none bg-line" />
+        )}
         {pinned.length > 0 && tile(PINNED, `Pinned, ${pinned.length} ${pinned.length === 1 ? 'chat' : 'chats'}`,
           <span aria-hidden className="font-mono text-[13px] text-fg-dim">▲</span>)}
         {agents.map(groupTile)}
@@ -207,9 +239,9 @@ export function ChatRail({
           onClick={() => onExpand(SNOOZED_KEY)}
           aria-label={tr('ui.chatRail.snoozedSnoozedcountValue', { snoozedCount, value: snoozedCount === 1 ? tr('ui.chatRail.chat') : tr('ui.chatRail.chats') })}
           title={tr('ui.chatRail.snoozedSnoozedcount', { snoozedCount })}
-          className="grid h-9 w-9 flex-none place-items-center rounded-lg text-fg-dim hover:bg-panel-2 hover:text-fg"
+          className="grid h-8 w-8 flex-none place-items-center rounded-lg text-fg-dim hover:bg-panel-2 hover:text-fg"
         >
-          <Clock aria-hidden size={15} />
+          <Clock aria-hidden size={14} />
         </button>
       )}
       {settledCount > 0 && (
@@ -218,9 +250,9 @@ export function ChatRail({
           onClick={() => onExpand(SETTLED_KEY)}
           aria-label={tr('ui.chatRail.settledSettledcountValue', { settledCount, value: settledCount === 1 ? tr('ui.chatRail.chat') : tr('ui.chatRail.chats') })}
           title={tr('ui.chatRail.settledSettledcount', { settledCount })}
-          className="grid h-9 w-9 flex-none place-items-center rounded-lg text-fg-dim hover:bg-panel-2 hover:text-fg"
+          className="grid h-8 w-8 flex-none place-items-center rounded-lg text-fg-dim hover:bg-panel-2 hover:text-fg"
         >
-          <Check aria-hidden size={15} />
+          <Check aria-hidden size={14} />
         </button>
       )}
       {archivedCount > 0 && (
@@ -229,9 +261,9 @@ export function ChatRail({
           onClick={() => onExpand(ARCHIVED_KEY)}
           aria-label={tr('ui.chatRail.archivedArchivedcountValue', { archivedCount, value: archivedCount === 1 ? tr('ui.chatRail.chat') : tr('ui.chatRail.chats') })}
           title={tr('ui.chatRail.archivedArchivedcount', { archivedCount })}
-          className="grid h-9 w-9 flex-none place-items-center rounded-lg text-fg-dim hover:bg-panel-2 hover:text-fg"
+          className="grid h-8 w-8 flex-none place-items-center rounded-lg text-fg-dim hover:bg-panel-2 hover:text-fg"
         >
-          <svg aria-hidden width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="5" rx="1" /><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4" /></svg>
+          <svg aria-hidden width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="5" rx="1" /><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4" /></svg>
         </button>
       )}
 
@@ -244,15 +276,17 @@ export function ChatRail({
           onMouseEnter={clearTimers}
           onMouseLeave={hoverOut}
           style={{ top: open.top - 4 - shift, left: open.left, width: FLYOUT_WIDTH }}
-          className="animate-rise fixed z-50 flex max-h-[min(70vh,480px)] flex-col overflow-hidden rounded-[10px] border border-line bg-panel shadow-[0_12px_32px_rgba(0,0,0,0.18)]"
+          className="animate-rise fixed z-50 flex max-h-[min(70vh,480px)] flex-col overflow-hidden rounded-xl border border-line bg-panel shadow-panel"
         >
-          <div className="flex flex-none items-center gap-2.5 border-b border-line px-3 py-2.5">
-            {shownGroup?.kind === 'device'
-              ? <span aria-hidden className="grid h-[22px] w-[22px] flex-none place-items-center rounded-[5px] border border-line bg-panel-2">{shownGroup.icon}</span>
-              : shownGroup
-              ? <AgentBadge name={shownGroup.name} team={shownGroup.kind === 'team'} avatar={shownGroup.avatar} />
-              : <span aria-hidden className="w-[22px] text-center font-mono text-[12px] text-fg-dim">▲</span>}
-            <span className="min-w-0 flex-1 truncate text-[13px] font-medium">
+          <div className="flex flex-none items-center gap-2 border-b border-line px-3 py-2">
+            {shownGroup?.kind === 'project'
+              ? <span aria-hidden="true" className="h-2.5 w-2.5 flex-none rounded-full" style={{ backgroundColor: shownGroup.color || 'var(--accent)' }} />
+              : shownGroup?.kind === 'device'
+                ? <span aria-hidden className="grid h-[22px] w-[22px] flex-none place-items-center rounded-[5px] border border-line bg-panel-2">{shownGroup.icon}</span>
+                : shownGroup
+                  ? <AgentBadge name={shownGroup.name} team={shownGroup.kind === 'team'} avatar={shownGroup.avatar} />
+                  : <span aria-hidden className="w-[22px] text-center font-mono text-[12px] text-fg-dim">▲</span>}
+            <span className="min-w-0 flex-1 truncate text-[12.5px] font-semibold">
               {shownGroup ? shownGroup.name : tr('ui.chatRail.pinned')}
               {shownGroup?.kind === 'team' && <span className="ml-1.5 rounded-[3px] border border-line px-1 align-[1px] font-mono text-[9.5px] font-normal text-fg-dim">{tr('ui.chatRail.team')}</span>}
             </span>
@@ -260,8 +294,12 @@ export function ChatRail({
               <button
                 type="button"
                 onClick={() => { close(); onNewWith(shownGroup); }}
-                aria-label={tr('ui.chatRail.newChatWithName', { name: shownGroup.name })}
-                title={tr('ui.chatRail.newChatWithName', { name: shownGroup.name })}
+                aria-label={shownGroup.kind === 'project'
+                  ? tr('ui.chatRail.newChatInProject', { name: shownGroup.name })
+                  : tr('ui.chatRail.newChatWithName', { name: shownGroup.name })}
+                title={shownGroup.kind === 'project'
+                  ? tr('ui.chatRail.newChatInProject', { name: shownGroup.name })
+                  : tr('ui.chatRail.newChatWithName', { name: shownGroup.name })}
                 className="grid h-6 w-6 flex-none place-items-center rounded border border-line text-[13px] text-fg-dim hover:border-fg-dim hover:text-fg"
               >
                 <span aria-hidden>+</span>
@@ -275,19 +313,21 @@ export function ChatRail({
                   type="button"
                   aria-current={chat.selected ? 'true' : undefined}
                   onClick={() => { close(); onOpenChat(chat.id); }}
-                  className={cn('flex min-h-10 w-full items-center gap-2 border-b border-line px-3 py-2 text-left text-[13px] hover:bg-panel-2', chat.selected && 'bg-panel-2')}
+                  className={cn('flex min-h-10 w-full items-center gap-2 border-b border-line px-3 py-2 text-left text-[12.5px] hover:bg-panel-2', chat.selected && 'bg-panel-2')}
                 >
-                  <span aria-hidden className={cn('h-1.5 w-1.5 flex-none rounded-full', chat.running ? 'animate-pulse bg-accent' : 'bg-transparent')} />
+                  <span aria-hidden className={cn('h-1.5 w-1.5 flex-none rounded-full', chat.running ? 'animate-pulse bg-accent' : chat.waiting ? 'bg-warn' : 'bg-transparent')} />
                   <span className={cn('min-w-0 flex-1 truncate', chat.selected && 'font-medium')}>{chat.title}</span>
-                  <span className={cn('flex-none font-mono text-[10.5px]', chat.running ? 'text-accent-ink' : 'text-fg-dim')}>{chat.running ? tr('ui.chatRail.working') : chat.when}</span>
+                  <span className={cn('flex-none font-mono text-[10px]', chat.running ? 'text-accent-ink' : chat.waiting ? 'text-warn-ink' : 'text-fg-dim')}>
+                    {chat.running ? tr('ui.chatRail.working') : chat.when}
+                  </span>
                 </button>
               </li>
             ))}
           </ul>
-          <div className="flex flex-none items-center justify-between px-3 py-2 font-mono text-[10.5px] text-fg-dim">
+          <div className="flex flex-none items-center justify-between border-t border-line px-3 py-2 font-mono text-[10.5px] text-fg-dim">
             <span>{shownChats.length} {shownChats.length === 1 ? tr('ui.chatRail.chat') : tr('ui.chatRail.chats')}</span>
-            <button type="button" onClick={() => { const key = open.key; close(); onExpand(key === PINNED ? 'pinned' : key); }} className="hover:text-fg">
-              {tr('ui.chatRail.openInFullList')}
+            <button type="button" onClick={() => { const key = open.key; close(); onExpand(key === PINNED ? 'pinned' : key); }} className="font-sans text-[11px] font-semibold text-accent-ink hover:underline">
+              {shownGroup?.kind === 'project' ? `${tr('ui.chatRail.expandPanel')} ⌘[` : tr('ui.chatRail.openInFullList')}
             </button>
           </div>
         </div>
