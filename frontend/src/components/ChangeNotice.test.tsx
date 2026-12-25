@@ -1025,4 +1025,72 @@ describe('transcript.ts notice and widget hydration', () => {
     expect(screen.getByRole('alert')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Revert anyway' })).toBeInTheDocument();
   });
+
+  it('dispatches ui_actions returned by single Undo and bulk Undo all', async () => {
+    const user = userEvent.setup();
+    const onUiActions = vi.fn();
+
+    // 1. Single Undo dispatches returned ui_actions
+    apiPost.mockResolvedValueOnce({
+      data: {
+        status: 'undone',
+        undone: true,
+        undo_id: 'undo-ui-single',
+        ui_actions: [{ action: 'close_stage', payload: { kind: 'settings', id: null } }],
+      },
+    });
+    const { unmount } = renderWithRouter(
+      <ChangeNotice
+        notice={{
+          undo_id: 'undo-ui-single',
+          category: 'ui',
+          label: 'Opened Settings on Stage',
+        }}
+        onUiActions={onUiActions}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: 'Undo' }));
+    await waitFor(() => expect(onUiActions).toHaveBeenCalledTimes(1));
+    expect(onUiActions).toHaveBeenCalledWith([
+      { action: 'close_stage', payload: { kind: 'settings', id: null } },
+    ]);
+    unmount();
+
+    // 2. Bulk Undo all collects and dispatches ui_actions in LIFO order
+    onUiActions.mockClear();
+    apiPost
+      .mockResolvedValueOnce({ data: { states: { 'u-nav': 'applied', 'u-pref': 'applied' } } })
+      .mockResolvedValueOnce({
+        data: {
+          status: 'undone',
+          undone: true,
+          undo_id: 'u-pref',
+          ui_actions: [{ action: 'set_ui', payload: { key: 'language', value: 'en' } }],
+        },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          status: 'undone',
+          undone: true,
+          undo_id: 'u-nav',
+          ui_actions: [{ action: 'navigate', payload: { path: '/home', replace: true } }],
+        },
+      });
+
+    renderWithRouter(
+      <ChangeNoticeGroup
+        notices={[
+          { undo_id: 'u-nav', category: 'ui', label: 'Navigated to Settings' },
+          { undo_id: 'u-pref', category: 'ui', label: 'Changed language' },
+        ]}
+        onUiActions={onUiActions}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: 'Undo all' }));
+    await waitFor(() => expect(onUiActions).toHaveBeenCalledTimes(1));
+    expect(onUiActions).toHaveBeenCalledWith([
+      { action: 'set_ui', payload: { key: 'language', value: 'en' } },
+      { action: 'navigate', payload: { path: '/home', replace: true } },
+    ]);
+  });
 });

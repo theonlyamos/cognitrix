@@ -616,3 +616,31 @@ export function subscribeUiSync(handler: UiSyncListener): () => void {
     }
   };
 }
+
+type LocalUiActionListener = (actions: unknown[]) => void;
+
+const localUiActionListeners = new Set<LocalUiActionListener>();
+
+/**
+ * Dispatch tab-local UI actions (such as those returned by an Undo HTTP response)
+ * to active `useUiActionBus` subscribers in the current tab only — never over
+ * BroadcastChannel so other browser tabs are never hijacked.
+ */
+export function dispatchLocalUiActions(actions: unknown[]): void {
+  if (!Array.isArray(actions) || actions.length === 0) return;
+  for (const listener of Array.from(localUiActionListeners)) {
+    try {
+      listener(actions);
+    } catch {
+      // Isolate individual listener errors.
+    }
+  }
+}
+
+/** Subscribe to tab-local UI actions (Undo responses, etc.). */
+export function subscribeLocalUiActions(handler: LocalUiActionListener): () => void {
+  localUiActionListeners.add(handler);
+  return () => {
+    localUiActionListeners.delete(handler);
+  };
+}

@@ -61,14 +61,25 @@ _TAILSCALE_SECRET_KEYS = frozenset({
 _SYSTEM_WIDGET_SPECS: dict[str, dict[str, Any]] = {
     'tailscale_auth': {
         'title': 'Authenticate Tailscale',
-        'subtitle': 'Enter a Tailscale auth key or OAuth client secret directly. Secrets never pass through the assistant.',
+        'subtitle': 'Enter a one-time Tailscale auth key directly to connect this server. Secrets never pass through the assistant.',
         'endpoint': '/api/v1/tailscale/connect',
         'method': 'POST',
         'admin_only': True,
         'stage_link': _STAGE_NETWORK,
         'fields': [
-            {'name': 'auth_key', 'label': 'Tailscale auth key', 'type': 'password', 'required': False},
-            {'name': 'oauth_secret', 'label': 'Tailscale OAuth client secret', 'type': 'password', 'required': False},
+            {'name': 'auth_key', 'label': 'Tailscale auth key', 'type': 'password', 'required': True},
+        ],
+    },
+    'tailscale_oauth': {
+        'title': 'Configure Tailscale OAuth client',
+        'subtitle': 'Save a Tailscale OAuth client ID and client secret directly for tailnet computers. Secrets never pass through the assistant.',
+        'endpoint': '/api/v1/tailscale',
+        'method': 'PUT',
+        'admin_only': True,
+        'stage_link': _STAGE_NETWORK,
+        'fields': [
+            {'name': 'oauth_id', 'label': 'Tailscale OAuth client ID', 'type': 'text', 'required': False},
+            {'name': 'oauth_secret', 'label': 'Tailscale OAuth client secret', 'type': 'password', 'required': True},
         ],
     },
     'pair_new_device': {
@@ -244,8 +255,8 @@ async def manage_system(
       "arena_vote", "arena_judge", "arena_stop".
     - Tier 2 (device-bound approval): "health_run" (full=True), "arena_start" (kind='code'),
       "tailscale_configure" (Admin, non-secret fields only), "revoke_device_session", "unpair_device".
-    - Tier 3 (direct-to-server card, zero secrets): "summon_system_widget" (kind: tailscale_auth|pair_new_device),
-      "summon_tailscale_auth_widget", "summon_pair_device_widget".
+    - Tier 3 (direct-to-server card, zero secrets): "summon_system_widget" (kind: tailscale_auth|tailscale_oauth|pair_new_device),
+      "summon_tailscale_auth_widget" (optional kind: tailscale_auth|tailscale_oauth), "summon_pair_device_widget".
     """
     raw_params: dict[str, Any] = {
         'action': action,
@@ -525,7 +536,8 @@ async def manage_system(
         # ---- Tier 3 Direct-to-Server Widget Handoffs ----
         if act in ('summon_system_widget', 'summon_tailscale_auth_widget', 'summon_pair_device_widget'):
             if act == 'summon_tailscale_auth_widget':
-                widget_kind = 'tailscale_auth'
+                requested = str(kind or '').strip().lower()
+                widget_kind = 'tailscale_oauth' if requested in ('tailscale_oauth', 'oauth') else 'tailscale_auth'
             elif act == 'summon_pair_device_widget':
                 widget_kind = 'pair_new_device'
             else:

@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { useOptionalTheme } from '@/context/ThemeContext';
 import {
   broadcastUiSync,
+  dispatchLocalUiActions,
   executeAppControlUndo,
   fetchUndoStatuses,
   isSafeInternalRoute,
@@ -97,6 +98,8 @@ export interface ChangeNoticeProps {
   onStateChange?: (undoId: string, next: ChangeNoticeState) => void;
   /** Optional handler to open a Stage target instead of navigating. */
   onOpenStage?: (stage: Record<string, unknown>, link: StageLink) => void;
+  /** Optional handler to apply UI actions returned by the Undo endpoint. */
+  onUiActions?: (actions: unknown[]) => void;
   /** Compact styling when displayed inside an expanded ChangeNoticeGroup. */
   nested?: boolean;
   /** Disable individual undo actions while a parent bulk Undo all is running. */
@@ -109,6 +112,7 @@ export function ChangeNotice({
   externalError,
   onStateChange,
   onOpenStage,
+  onUiActions,
   nested = false,
   disabled = false,
 }: ChangeNoticeProps) {
@@ -224,6 +228,10 @@ export function ChangeNotice({
           }
           broadcastUiSync({ type: 'refresh_store', stores: res.refresh_stores });
         }
+        if (res.ui_actions?.length) {
+          if (onUiActions) onUiActions(res.ui_actions);
+          else dispatchLocalUiActions(res.ui_actions);
+        }
         if (mountedRef.current) {
           setViewState('undone');
         }
@@ -246,7 +254,7 @@ export function ChangeNotice({
         }
       }
     },
-    [notice.undo_id, disabled, onStateChange, refreshTheme],
+    [notice.undo_id, disabled, onStateChange, onUiActions, refreshTheme],
   );
 
   const glyph = CATEGORY_GLYPH[notice.category] ?? CATEGORY_GLYPH.setting;
@@ -379,9 +387,10 @@ export function ChangeNotice({
 export interface ChangeNoticeGroupProps {
   notices: ChangeNoticePayload[];
   onOpenStage?: (stage: Record<string, unknown>, link: StageLink) => void;
+  onUiActions?: (actions: unknown[]) => void;
 }
 
-export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupProps) {
+export function ChangeNoticeGroup({ notices, onOpenStage, onUiActions }: ChangeNoticeGroupProps) {
   const theme = useOptionalTheme();
   const refreshTheme = theme?.refresh;
 
@@ -479,6 +488,7 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
         externalError={undoId ? errorsById[undoId] ?? null : null}
         onStateChange={handleStateChange}
         onOpenStage={onOpenStage}
+        onUiActions={onUiActions}
       />
     );
   }
@@ -504,6 +514,7 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
     if (bulkBusy || !remainingApplied.length) return;
     setBulkBusy(true);
     const refreshStores = new Set<string>();
+    const pendingUiActions: unknown[] = [];
     // Strictly LIFO: undo from the last applied change back to the first.
     const lifoQueue = [...remainingApplied].reverse();
 
@@ -515,6 +526,9 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
           broadcastUiSync({ type: 'undo_settled', undo_id: item.undo_id, state: 'undone' });
           for (const store of res.refresh_stores ?? []) {
             refreshStores.add(store);
+          }
+          if (res.ui_actions?.length) {
+            pendingUiActions.push(...res.ui_actions);
           }
           if (!mountedRef.current) break;
           setStatesById((prev) => ({ ...prev, [item.undo_id]: 'undone' }));
@@ -549,6 +563,10 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
           void refreshTheme?.();
         }
         broadcastUiSync({ type: 'refresh_store', stores });
+      }
+      if (pendingUiActions.length > 0) {
+        if (onUiActions) onUiActions(pendingUiActions);
+        else dispatchLocalUiActions(pendingUiActions);
       }
     }
   };
@@ -611,6 +629,7 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
                 externalError={undoId ? errorsById[undoId] ?? null : null}
                 onStateChange={handleStateChange}
                 onOpenStage={onOpenStage}
+                onUiActions={onUiActions}
                 disabled={bulkBusy}
                 nested
               />

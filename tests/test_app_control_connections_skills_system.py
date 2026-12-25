@@ -962,10 +962,12 @@ async def test_system_tailscale_admin_secret_guards_devices_and_tier3_widgets(db
     assert unpaired.status == 'success' and json.loads(unpaired.text)['unpaired'] is True
     assert await PairedDevice.get('dev-browser-1') is None
 
-    # Tier 3: summon_tailscale_auth_widget (admin), summon_pair_device_widget, summon_system_widget
+    # Tier 3: summon_tailscale_auth_widget (admin), tailscale_oauth (admin), summon_pair_device_widget, summon_system_widget
     with _as(admin):
         ts_wgt = (await manage_system.run(action='summon_tailscale_auth_widget')).outcome
         ts_wgt2 = (await manage_system.run(action='summon_system_widget', kind='tailscale_auth')).outcome
+        ts_oauth = (await manage_system.run(action='summon_system_widget', kind='tailscale_oauth')).outcome
+        ts_oauth2 = (await manage_system.run(action='summon_tailscale_auth_widget', kind='tailscale_oauth')).outcome
     with _as(member):
         pair_wgt = (await manage_system.run(action='summon_pair_device_widget')).outcome
         pair_wgt2 = (await manage_system.run(action='summon_system_widget', kind='pair_new_device')).outcome
@@ -973,6 +975,8 @@ async def test_system_tailscale_admin_secret_guards_devices_and_tier3_widgets(db
     for w_res, expected_kind in (
         (ts_wgt, 'tailscale_auth'),
         (ts_wgt2, 'tailscale_auth'),
+        (ts_oauth, 'tailscale_oauth'),
+        (ts_oauth2, 'tailscale_oauth'),
         (pair_wgt, 'pair_new_device'),
         (pair_wgt2, 'pair_new_device'),
     ):
@@ -986,6 +990,15 @@ async def test_system_tailscale_admin_secret_guards_devices_and_tier3_widgets(db
         assert w_res.widget['data']['direct_to_server'] is True
         assert w_res.widget['data']['direct_only'] is True
         assert isinstance(w_res.widget['data']['fields'], list)
+
+    # Verify Tailscale auth_key and OAuth client secrets map to their real backend endpoints
+    assert ts_wgt.widget['data']['endpoint'] == '/api/v1/tailscale/connect'
+    assert ts_wgt.widget['data']['method'] == 'POST'
+    assert [f['name'] for f in ts_wgt.widget['data']['fields']] == ['auth_key']
+
+    assert ts_oauth.widget['data']['endpoint'] == '/api/v1/tailscale'
+    assert ts_oauth.widget['data']['method'] == 'PUT'
+    assert [f['name'] for f in ts_oauth.widget['data']['fields']] == ['oauth_id', 'oauth_secret']
 
 
 # ============================================================================

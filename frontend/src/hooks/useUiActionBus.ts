@@ -3,6 +3,7 @@ import {
   broadcastUiSync,
   isSafeInternalRoute,
   parseChangeNotice,
+  subscribeLocalUiActions,
   subscribeUiSync,
   type ChangeNoticePayload,
   type StoreKey,
@@ -102,6 +103,8 @@ export interface UseUiActionBusOptions {
 export interface UseUiActionBusResult {
   /** Process a raw SSE event; returns true if a valid `ui_action` was dispatched. */
   handleEvent: (raw: unknown) => boolean;
+  /** Dispatch UI actions returned directly from an HTTP response (e.g. Undo). */
+  dispatchActions: (actions: unknown[]) => number;
   /** Reset monotonic per-key sequence watermarks (e.g. when starting a new turn). */
   resetSequence: () => void;
 }
@@ -164,6 +167,209 @@ export function useUiActionBus(options: UseUiActionBusOptions = {}): UseUiAction
     });
   }, [syncAcrossTabs]);
 
+  const dispatchValidatedAction = useCallback(
+    (
+      typedAction: keyof UiActionPayloadMap,
+      payload: Record<string, unknown>,
+      eventBase: {
+        type: 'ui_action';
+        action_id: string;
+        seq: number;
+        undo_id?: string | null;
+        session_id: string;
+        ephemeral: boolean;
+        emitted_at: string;
+      },
+      onAccepted?: () => void,
+    ): boolean => {
+      const handlers = handlersRef.current;
+
+      switch (typedAction) {
+        case 'open_stage': {
+          if (!isRecord(payload.target) || typeof payload.target.kind !== 'string') return false;
+          onAccepted?.();
+          const typedPayload: UiActionPayloadMap['open_stage'] = {
+            target: payload.target,
+            ...(typeof payload.expanded === 'boolean' ? { expanded: payload.expanded } : {}),
+            ...(typeof payload.focus === 'boolean' ? { focus: payload.focus } : {}),
+          };
+          const typedEvent: UiActionEvent<'open_stage'> = {
+            ...eventBase,
+            action: 'open_stage',
+            payload: typedPayload,
+          };
+          handlers.onOpenStage?.(typedPayload, typedEvent);
+          return true;
+        }
+
+        case 'close_stage': {
+          onAccepted?.();
+          const typedPayload: UiActionPayloadMap['close_stage'] = {
+            kind: typeof payload.kind === 'string' ? payload.kind : payload.kind === null ? null : undefined,
+            id: typeof payload.id === 'string' ? payload.id : payload.id === null ? null : undefined,
+          };
+          const typedEvent: UiActionEvent<'close_stage'> = {
+            ...eventBase,
+            action: 'close_stage',
+            payload: typedPayload,
+          };
+          handlers.onCloseStage?.(typedPayload, typedEvent);
+          return true;
+        }
+
+        case 'navigate': {
+          if (!isSafeInternalRoute(payload.path)) return false;
+          onAccepted?.();
+          const typedPayload: UiActionPayloadMap['navigate'] = {
+            path: payload.path.trim(),
+            ...(typeof payload.replace === 'boolean' ? { replace: payload.replace } : {}),
+          };
+          const typedEvent: UiActionEvent<'navigate'> = {
+            ...eventBase,
+            action: 'navigate',
+            payload: typedPayload,
+          };
+          handlers.onNavigate?.(typedPayload, typedEvent);
+          return true;
+        }
+
+        case 'set_ui': {
+          if (typeof payload.key !== 'string') return false;
+          if (typeof payload.value !== 'string' && typeof payload.value !== 'boolean') return false;
+          onAccepted?.();
+          const typedPayload: UiActionPayloadMap['set_ui'] = {
+            key: payload.key as UiActionPayloadMap['set_ui']['key'],
+            value: payload.value,
+            ...(typeof payload.previous === 'string' || typeof payload.previous === 'boolean' || payload.previous === null
+              ? { previous: payload.previous }
+              : {}),
+          };
+          const typedEvent: UiActionEvent<'set_ui'> = {
+            ...eventBase,
+            action: 'set_ui',
+            payload: typedPayload,
+          };
+          handlers.onSetUi?.(typedPayload, typedEvent);
+          return true;
+        }
+
+        case 'refresh_store': {
+          if (!Array.isArray(payload.stores)) return false;
+          const stores = payload.stores.filter((s): s is StoreKey => typeof s === 'string' && s.trim().length > 0);
+          if (stores.length === 0) return false;
+          onAccepted?.();
+          const entityId = typeof payload.entity_id === 'string' ? payload.entity_id : null;
+          const typedPayload: UiActionPayloadMap['refresh_store'] = {
+            stores,
+            entity_id: entityId,
+          };
+          const typedEvent: UiActionEvent<'refresh_store'> = {
+            ...eventBase,
+            action: 'refresh_store',
+            payload: typedPayload,
+          };
+          handlers.onRefreshStore?.(typedPayload, typedEvent);
+          broadcastUiSync({
+            type: 'refresh_store',
+            stores,
+            entity_id: entityId,
+          });
+          return true;
+        }
+
+        case 'highlight_widget': {
+          const widgetId = typeof payload.widget_id === 'string' ? payload.widget_id.trim() : '';
+          if (!widgetId) return false;
+          onAccepted?.();
+          const typedPayload: UiActionPayloadMap['highlight_widget'] = {
+            widget_id: widgetId,
+            ...(typeof payload.duration_ms === 'number' ? { duration_ms: payload.duration_ms } : {}),
+            ...(typeof payload.scroll_into_view === 'boolean'
+              ? { scroll_into_view: payload.scroll_into_view }
+              : {}),
+          };
+          const typedEvent: UiActionEvent<'highlight_widget'> = {
+            ...eventBase,
+            action: 'highlight_widget',
+            payload: typedPayload,
+          };
+          handlers.onHighlightWidget?.(typedPayload, typedEvent);
+          return true;
+        }
+
+        case 'change_notice': {
+          const notice = parseChangeNotice(payload);
+          if (!notice) return false;
+          onAccepted?.();
+          const typedEvent: UiActionEvent<'change_notice'> = {
+            ...eventBase,
+            action: 'change_notice',
+            payload: notice,
+          };
+          handlers.onChangeNotice?.(notice, typedEvent);
+          return true;
+        }
+
+        case 'manage_thread': {
+          if (typeof payload.op !== 'string' || !payload.op.trim()) return false;
+          onAccepted?.();
+          const typedPayload = payload as UiActionPayloadMap['manage_thread'];
+          const typedEvent: UiActionEvent<'manage_thread'> = {
+            ...eventBase,
+            action: 'manage_thread',
+            payload: typedPayload,
+          };
+          handlers.onManageThread?.(typedPayload, typedEvent);
+          return true;
+        }
+
+        default:
+          return false;
+      }
+    },
+    [],
+  );
+
+  const dispatchActions = useCallback(
+    (actions: unknown[]): number => {
+      if (!Array.isArray(actions) || actions.length === 0) return 0;
+      let dispatched = 0;
+      const activeSid = typeof sessionIdRef.current === 'string' ? sessionIdRef.current.trim() : '';
+      const nowIso = new Date().toISOString();
+      for (let i = 0; i < actions.length; i += 1) {
+        const raw = actions[i];
+        if (!isRecord(raw)) continue;
+        const action = typeof raw.action === 'string' ? raw.action.trim() : '';
+        if (!VALID_UI_ACTIONS.has(action as keyof UiActionPayloadMap)) continue;
+        const payload = isRecord(raw.payload) ? raw.payload : {};
+        const ok = dispatchValidatedAction(
+          action as keyof UiActionPayloadMap,
+          payload,
+          {
+            type: 'ui_action',
+            action_id: typeof raw.action_id === 'string' && raw.action_id.trim()
+              ? raw.action_id.trim()
+              : `undo_local_${i}`,
+            seq: typeof raw.seq === 'number' && Number.isFinite(raw.seq) ? raw.seq : i + 1,
+            undo_id: typeof raw.undo_id === 'string' ? raw.undo_id : raw.undo_id === null ? null : undefined,
+            session_id: typeof raw.session_id === 'string' ? raw.session_id : activeSid,
+            ephemeral: Boolean(raw.ephemeral ?? true),
+            emitted_at: typeof raw.emitted_at === 'string' ? raw.emitted_at : nowIso,
+          },
+        );
+        if (ok) dispatched += 1;
+      }
+      return dispatched;
+    },
+    [dispatchValidatedAction],
+  );
+
+  useEffect(() => {
+    return subscribeLocalUiActions((actions) => {
+      dispatchActions(actions);
+    });
+  }, [dispatchActions]);
+
   const handleEvent = useCallback(
     (raw: unknown): boolean => {
       if (!isRecord(raw) || raw.type !== 'ui_action') return false;
@@ -205,161 +411,13 @@ export function useUiActionBus(options: UseUiActionBusOptions = {}): UseUiAction
         emitted_at: typeof raw.emitted_at === 'string' ? raw.emitted_at : '',
       };
 
-      const handlers = handlersRef.current;
-
-      switch (typedAction) {
-        case 'open_stage': {
-          if (!isRecord(payload.target) || typeof payload.target.kind !== 'string') return false;
-          seqWatermarkRef.current.set(seqKey, seq);
-          recordAppliedId(actionId);
-          const typedPayload: UiActionPayloadMap['open_stage'] = {
-            target: payload.target,
-            ...(typeof payload.expanded === 'boolean' ? { expanded: payload.expanded } : {}),
-            ...(typeof payload.focus === 'boolean' ? { focus: payload.focus } : {}),
-          };
-          const typedEvent: UiActionEvent<'open_stage'> = {
-            ...eventBase,
-            action: 'open_stage',
-            payload: typedPayload,
-          };
-          handlers.onOpenStage?.(typedPayload, typedEvent);
-          return true;
-        }
-
-        case 'close_stage': {
-          seqWatermarkRef.current.set(seqKey, seq);
-          recordAppliedId(actionId);
-          const typedPayload: UiActionPayloadMap['close_stage'] = {
-            kind: typeof payload.kind === 'string' ? payload.kind : payload.kind === null ? null : undefined,
-            id: typeof payload.id === 'string' ? payload.id : payload.id === null ? null : undefined,
-          };
-          const typedEvent: UiActionEvent<'close_stage'> = {
-            ...eventBase,
-            action: 'close_stage',
-            payload: typedPayload,
-          };
-          handlers.onCloseStage?.(typedPayload, typedEvent);
-          return true;
-        }
-
-        case 'navigate': {
-          if (!isSafeInternalRoute(payload.path)) return false;
-          seqWatermarkRef.current.set(seqKey, seq);
-          recordAppliedId(actionId);
-          const typedPayload: UiActionPayloadMap['navigate'] = {
-            path: payload.path.trim(),
-            ...(typeof payload.replace === 'boolean' ? { replace: payload.replace } : {}),
-          };
-          const typedEvent: UiActionEvent<'navigate'> = {
-            ...eventBase,
-            action: 'navigate',
-            payload: typedPayload,
-          };
-          handlers.onNavigate?.(typedPayload, typedEvent);
-          return true;
-        }
-
-        case 'set_ui': {
-          if (typeof payload.key !== 'string') return false;
-          if (typeof payload.value !== 'string' && typeof payload.value !== 'boolean') return false;
-          seqWatermarkRef.current.set(seqKey, seq);
-          recordAppliedId(actionId);
-          const typedPayload: UiActionPayloadMap['set_ui'] = {
-            key: payload.key as UiActionPayloadMap['set_ui']['key'],
-            value: payload.value,
-            ...(typeof payload.previous === 'string' || typeof payload.previous === 'boolean' || payload.previous === null
-              ? { previous: payload.previous }
-              : {}),
-          };
-          const typedEvent: UiActionEvent<'set_ui'> = {
-            ...eventBase,
-            action: 'set_ui',
-            payload: typedPayload,
-          };
-          handlers.onSetUi?.(typedPayload, typedEvent);
-          return true;
-        }
-
-        case 'refresh_store': {
-          if (!Array.isArray(payload.stores)) return false;
-          const stores = payload.stores.filter((s): s is StoreKey => typeof s === 'string' && s.trim().length > 0);
-          if (stores.length === 0) return false;
-          seqWatermarkRef.current.set(seqKey, seq);
-          recordAppliedId(actionId);
-          const entityId = typeof payload.entity_id === 'string' ? payload.entity_id : null;
-          const typedPayload: UiActionPayloadMap['refresh_store'] = {
-            stores,
-            entity_id: entityId,
-          };
-          const typedEvent: UiActionEvent<'refresh_store'> = {
-            ...eventBase,
-            action: 'refresh_store',
-            payload: typedPayload,
-          };
-          handlers.onRefreshStore?.(typedPayload, typedEvent);
-          broadcastUiSync({
-            type: 'refresh_store',
-            stores,
-            entity_id: entityId,
-          });
-          return true;
-        }
-
-        case 'highlight_widget': {
-          const widgetId = typeof payload.widget_id === 'string' ? payload.widget_id.trim() : '';
-          if (!widgetId) return false;
-          seqWatermarkRef.current.set(seqKey, seq);
-          recordAppliedId(actionId);
-          const typedPayload: UiActionPayloadMap['highlight_widget'] = {
-            widget_id: widgetId,
-            ...(typeof payload.duration_ms === 'number' ? { duration_ms: payload.duration_ms } : {}),
-            ...(typeof payload.scroll_into_view === 'boolean'
-              ? { scroll_into_view: payload.scroll_into_view }
-              : {}),
-          };
-          const typedEvent: UiActionEvent<'highlight_widget'> = {
-            ...eventBase,
-            action: 'highlight_widget',
-            payload: typedPayload,
-          };
-          handlers.onHighlightWidget?.(typedPayload, typedEvent);
-          return true;
-        }
-
-        case 'change_notice': {
-          const notice = parseChangeNotice(payload);
-          if (!notice) return false;
-          seqWatermarkRef.current.set(seqKey, seq);
-          recordAppliedId(actionId);
-          const typedEvent: UiActionEvent<'change_notice'> = {
-            ...eventBase,
-            action: 'change_notice',
-            payload: notice,
-          };
-          handlers.onChangeNotice?.(notice, typedEvent);
-          return true;
-        }
-
-        case 'manage_thread': {
-          if (typeof payload.op !== 'string' || !payload.op.trim()) return false;
-          seqWatermarkRef.current.set(seqKey, seq);
-          recordAppliedId(actionId);
-          const typedPayload = payload as UiActionPayloadMap['manage_thread'];
-          const typedEvent: UiActionEvent<'manage_thread'> = {
-            ...eventBase,
-            action: 'manage_thread',
-            payload: typedPayload,
-          };
-          handlers.onManageThread?.(typedPayload, typedEvent);
-          return true;
-        }
-
-        default:
-          return false;
-      }
+      return dispatchValidatedAction(typedAction, payload, eventBase, () => {
+        seqWatermarkRef.current.set(seqKey, seq);
+        recordAppliedId(actionId);
+      });
     },
-    [ensureAppliedStore, recordAppliedId],
+    [dispatchValidatedAction, ensureAppliedStore, recordAppliedId],
   );
 
-  return { handleEvent, resetSequence };
+  return { handleEvent, dispatchActions, resetSequence };
 }

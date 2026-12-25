@@ -5,7 +5,7 @@ import {
   isSafeInternalRoute,
   useUiActionBus,
 } from '@/hooks/useUiActionBus';
-import { UI_SYNC_CHANNEL } from '@/lib/uiActions';
+import { UI_SYNC_CHANNEL, dispatchLocalUiActions } from '@/lib/uiActions';
 
 class FakeBroadcastChannel {
   static instances: FakeBroadcastChannel[] = [];
@@ -456,5 +456,45 @@ describe('useUiActionBus', () => {
     expect(onOpenStage).toHaveBeenCalledTimes(2);
     expect(onManageThread).toHaveBeenCalledTimes(2);
     expect(onSetUi).toHaveBeenCalledTimes(2);
+  });
+
+  it('dispatches HTTP undo ui_actions directly and via tab-local dispatchLocalUiActions while rejecting unsafe routes', () => {
+    const onOpenStage = vi.fn();
+    const onCloseStage = vi.fn();
+    const onNavigate = vi.fn();
+    const onSetUi = vi.fn();
+
+    const { result } = renderHook(() =>
+      useUiActionBus({
+        sessionId: 'sess-undo',
+        onOpenStage,
+        onCloseStage,
+        onNavigate,
+        onSetUi,
+      }),
+    );
+
+    const applied = result.current.dispatchActions([
+      { action: 'close_stage', payload: { kind: 'settings', id: null } },
+      { action: 'navigate', payload: { path: 'https://evil.example', replace: true } },
+      { action: 'navigate', payload: { path: '/home', replace: true } },
+      { action: 'set_ui', payload: { key: 'language', value: 'en' } },
+    ]);
+
+    expect(applied).toBe(3);
+    expect(onCloseStage).toHaveBeenCalledWith({ kind: 'settings', id: null }, expect.objectContaining({ action: 'close_stage' }));
+    expect(onNavigate).toHaveBeenCalledTimes(1);
+    expect(onNavigate).toHaveBeenCalledWith({ path: '/home', replace: true }, expect.objectContaining({ action: 'navigate' }));
+    expect(onSetUi).toHaveBeenCalledWith({ key: 'language', value: 'en' }, expect.objectContaining({ action: 'set_ui' }));
+
+    act(() => {
+      dispatchLocalUiActions([
+        { action: 'open_stage', payload: { target: { kind: 'task', id: 't-1' } } },
+      ]);
+    });
+    expect(onOpenStage).toHaveBeenCalledWith(
+      { target: { kind: 'task', id: 't-1' } },
+      expect.objectContaining({ action: 'open_stage' }),
+    );
   });
 });

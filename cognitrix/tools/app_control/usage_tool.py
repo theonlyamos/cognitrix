@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -654,13 +655,19 @@ async def _lower_spending_cap(
     final_tokens = cur_tokens
 
     if monthly_cost is not None:
-        if isinstance(monthly_cost, bool) or monthly_cost <= 0:
+        if isinstance(monthly_cost, bool) or not math.isfinite(float(monthly_cost)) or monthly_cost <= 0:
             return ToolOutcome.failure(
                 'cannot_remove_cap',
                 'lower_spending_cap requires a positive monthly_cost; removing a cap requires set_spending_cap.',
                 denied=True,
             )
         new_cost = round(float(monthly_cost), 2)
+        if new_cost <= 0:
+            return ToolOutcome.failure(
+                'cannot_remove_cap',
+                'lower_spending_cap requires a monthly_cost of at least $0.01; removing a cap requires set_spending_cap.',
+                denied=True,
+            )
         if cur_cost > 0 and new_cost >= cur_cost:
             return ToolOutcome.failure(
                 'cannot_raise_cap',
@@ -670,13 +677,19 @@ async def _lower_spending_cap(
         final_cost = new_cost
 
     if monthly_tokens is not None:
-        if isinstance(monthly_tokens, bool) or monthly_tokens <= 0:
+        if isinstance(monthly_tokens, bool) or not math.isfinite(float(monthly_tokens)) or monthly_tokens <= 0:
             return ToolOutcome.failure(
                 'cannot_remove_cap',
                 'lower_spending_cap requires a positive monthly_tokens; removing a cap requires set_spending_cap.',
                 denied=True,
             )
         new_tokens = int(monthly_tokens)
+        if new_tokens <= 0:
+            return ToolOutcome.failure(
+                'cannot_remove_cap',
+                'lower_spending_cap requires a monthly_tokens of at least 1; removing a cap requires set_spending_cap.',
+                denied=True,
+            )
         if cur_tokens > 0 and new_tokens >= cur_tokens:
             return ToolOutcome.failure(
                 'cannot_raise_cap',

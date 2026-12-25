@@ -680,10 +680,15 @@ class TestManageUsage:
         await caps.save(target, mode='custom', monthly_cost=100.0, monthly_tokens=1_000_000, by=str(admin.id))
 
         with _as(admin):
-            # Strictly rejects raising, equal, removing (0), or switching mode
+            # Strictly rejects raising, equal, removing (0), sub-cent rounding to 0, or switching mode
             assert (await manage_usage.run(action='lower_spending_cap', target_user_id=target, monthly_cost=150)).outcome.status == 'denied'
             assert (await manage_usage.run(action='lower_spending_cap', target_user_id=target, monthly_cost=100)).outcome.status == 'denied'
             assert (await manage_usage.run(action='lower_spending_cap', target_user_id=target, monthly_cost=0)).outcome.status == 'denied'
+            sub_cent = (await manage_usage.run(action='lower_spending_cap', target_user_id=target, monthly_cost=0.001)).outcome
+            assert sub_cent.status == 'denied' and sub_cent.error.code == 'cannot_remove_cap'
+            sub_cent2 = (await manage_usage.run(action='lower_spending_cap', target_user_id=target, monthly_cost=0.004)).outcome
+            assert sub_cent2.status == 'denied' and sub_cent2.error.code == 'cannot_remove_cap'
+            assert (await caps.get_row(target)).monthly_cost == 100.0
             assert (await manage_usage.run(action='lower_spending_cap', target_user_id=target, monthly_tokens=2_000_000)).outcome.status == 'denied'
             assert (await manage_usage.run(action='lower_spending_cap', target_user_id=target, monthly_tokens=0)).outcome.status == 'denied'
             assert (await manage_usage.run(action='lower_spending_cap', target_user_id=target, mode='none', monthly_cost=50)).outcome.status == 'denied'

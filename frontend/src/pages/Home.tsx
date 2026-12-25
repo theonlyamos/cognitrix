@@ -2163,7 +2163,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     [openStageTarget],
   );
 
-  const { handleEvent: handleUiAction, resetSequence: resetUiActionSeq } = useUiActionBus({
+  const { handleEvent: handleUiAction, dispatchActions: dispatchUiActions, resetSequence: resetUiActionSeq } = useUiActionBus({
     sessionId: activeSessionId,
     onOpenStage: (payload) => {
       openStageTarget(payload.target, { expanded: payload.expanded });
@@ -5115,6 +5115,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   canOpenFile={canOpenChangedFile}
                   onOpenFile={openChangedFile}
                   onOpenStage={handleOpenStageLink}
+                  onUiActions={dispatchUiActions}
                   foldSteps={runFolds.folded(runOfStep.get(message.id))}
                 />
                 {message.role === 'assistant'
