@@ -231,7 +231,13 @@ def needs_person(tools: tuple, args: dict) -> bool:
     assigned tool and the registered one that actually runs: an agent saved
     before Bash had ``internal_params`` only shows it on the registered one.
     """
-    names = {re.sub(r'[\s\-]+', '_', str(getattr(t, 'name', '') or '')).lower() for t in tools if t is not None}
+    names = {re.sub(r'[\s\-_]+', '_', str(getattr(t, 'name', '') or '').strip()).lower()
+             for t in tools if t is not None}
+    from cognitrix.app_control.guard import APP_CONTROL_TOOL_NAMES
+    from cognitrix.app_control.risk import is_tier2_action
+    for name in names:
+        if name in APP_CONTROL_TOOL_NAMES and is_tier2_action(name, args):
+            return True
     if 'open_app' in names:
         try:
             from cognitrix.computer.paired.turn import device_turn
@@ -354,6 +360,11 @@ def _only_looks(tool: Any, args: dict, mcp_reads: bool | None) -> bool:
         return name in GUEST_TOOLS
     if name in READ_ONLY_TOOLS:
         return True
+    from cognitrix.app_control.guard import is_app_control_tool
+    from cognitrix.app_control.risk import is_tier0_read
+    raw_name = str(getattr(tool, 'name', '') or '')
+    if is_app_control_tool(raw_name):
+        return is_tier0_read(raw_name, args)
     if str(getattr(tool, 'category', '') or '') in ('mcp', 'mcp_dynamic') and name != 'list_mcp_tools':
         return bool(mcp_reads)
     if name == 'http_request':

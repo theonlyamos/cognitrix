@@ -486,6 +486,18 @@ class DestructiveOpDetector:
         params = params if isinstance(params, dict) else {}
         name = _normalise(tool_name)
 
+        from cognitrix.app_control.guard import APP_CONTROL_RISK_CATEGORY, APP_CONTROL_TOOL_NAMES
+        if name in APP_CONTROL_TOOL_NAMES:
+            try:
+                from cognitrix.app_control.risk import assess_app_control_risk
+                return assess_app_control_risk(name, params)
+            except Exception:  # noqa: BLE001 - fail closed for app-control actions
+                return RiskAssessment(
+                    RiskLevel.HIGH,
+                    [APP_CONTROL_RISK_CATEGORY],
+                    f"App control action on '{tool_name}' requires your approval (risk check failed closed)",
+                )
+
         if name == 'start_chat' and str(params.get('computer') or '').strip():
             # A chat on one of the person's own computers reads and changes files there: theirs to OK.
             from cognitrix.tools.paired import RISK_CATEGORY as PAIRED_RISK

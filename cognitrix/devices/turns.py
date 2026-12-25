@@ -327,10 +327,13 @@ async def forward(device: str, session: Any, text: str, emit: Callable[[dict[str
         request_id = str(event.get('request_id') or '')
         event_type = event.get('type')
         if request_id and event_type in ('approval_request', 'question_request'):
-            from cognitrix.safety.approval_gate import DEVICE_BOUND_CATEGORY
+            from cognitrix.safety.approval_gate import DEVICE_BOUND_CATEGORIES
 
-            # Sign-ins and signed-device approvals belong to the runner's installation.
-            runner_only = bool(event.get('secret') or DEVICE_BOUND_CATEGORY in (event.get('categories') or ()))
+            # Sign-ins, signed-device, and app-control approvals belong to the runner's installation.
+            runner_only = bool(
+                event.get('secret')
+                or (DEVICE_BOUND_CATEGORIES & set(event.get('categories') or ()))
+            )
             prompt = RemotePrompt(device, name if runner_only else None)
             key = (owner, event_type.removesuffix('_request'), request_id)
             REMOTE_REQUESTS[key] = asked[key] = prompt

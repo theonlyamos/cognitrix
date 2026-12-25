@@ -2800,9 +2800,13 @@ class Session(Model):
 
         # Tools set to "never" for this agent aren't offered to the model
         # (the agent loop refuses them too, see safety/permissions.py).
+        from cognitrix.app_control.guard import strip_disallowed_app_control_tools
         from cognitrix.safety.permissions import visible_tools
+        offered_tools = strip_disallowed_app_control_tools(
+            visible_tools(agent, agent.tools), interface=interface, session=self,
+        )
         formatted_tools = [
-            tool.to_dict_format() for tool in visible_tools(agent, agent.tools)
+            tool.to_dict_format() for tool in offered_tools
             if not tool.supported_interfaces or interface in tool.supported_interfaces
         ]
         # Only advertise tools to models with native tool-use; otherwise the tool
@@ -2846,8 +2850,11 @@ class Session(Model):
             if len(agent.tools) != tools_seen:
                 # Request Access gave the agent a tool mid-turn: offer it now.
                 tools_seen = len(agent.tools)
+                offered_tools = strip_disallowed_app_control_tools(
+                    visible_tools(agent, agent.tools), interface=interface, session=self,
+                )
                 formatted_tools = [
-                    tool.to_dict_format() for tool in visible_tools(agent, agent.tools)
+                    tool.to_dict_format() for tool in offered_tools
                     if not tool.supported_interfaces or interface in tool.supported_interfaces
                 ]
                 active_tools = formatted_tools if agent.llm.supports_tool_use else None
