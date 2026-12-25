@@ -26,7 +26,7 @@ import {
   loadClosedSections, nextSnoozeWakeMs, saveClosedSections, type ChatRanOn, type DeviceIconName, type DeviceKind,
 } from '@/lib/chatGroups';
 import {
-  CHATS_STALE, chatHref, chatsEdited, isPopoutSearch, newChatHref, useChatNav, withPopout,
+  CHATS_STALE, chatHref, chatIdFromHref, chatsEdited, isPopoutSearch, newChatHref, useChatNav, withPopout,
 } from '@/lib/chatNav';
 import type { AgentAvatar } from '@/lib/agentAvatar';
 import { markThreadDone, reopenThread } from '@/lib/threadDone';
@@ -113,14 +113,6 @@ function fmtShortTime(iso: string | null | undefined, nowMs: number): string {
   if (secs < 86_400) return `${Math.floor(secs / 3600)}h`;
   if (secs < 7 * 86_400) return `${Math.floor(secs / 86_400)}d`;
   return new Intl.DateTimeFormat(dateLocale(), { month: 'short', day: 'numeric' }).format(new Date(ms));
-}
-
-/** Extract `?chat=<id>` from a notification href when present. */
-function chatIdFromHref(href?: string): string | null {
-  if (!href) return null;
-  const qIdx = href.indexOf('?');
-  if (qIdx < 0) return null;
-  return new URLSearchParams(href.slice(qIdx + 1)).get('chat') || null;
 }
 
 /** A device's icon: server, laptop, monitor (desktop, paired PC or shape unknown), sandbox (cloud), or not recorded. */
@@ -516,6 +508,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
 
   const popout = isPopoutSearch(location.search);
   const open = (c: SidebarChat) => {
+    notifications?.markChatRead?.(c.id);
     onNavigate?.();
     navigate(chatHref(c, { popout }));
   };

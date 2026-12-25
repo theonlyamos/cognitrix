@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import SidebarChats, { loadChatListMode } from './SidebarChats';
+import { NotificationsProvider } from '@/context/NotificationsContext';
 import { api } from '@/lib/api';
 import { CHATS_EDITED, setChatNav } from '@/lib/chatNav';
 
@@ -29,6 +30,9 @@ const apiDelete = vi.hoisted(() => vi.fn());
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: tauriInvoke,
+}));
+vi.mock('@/context/AppContext', () => ({
+  useUser: () => ({ user: { id: 'u1', email: 'a@example.com' } }),
 }));
 vi.mock('@/lib/api', () => ({
   api: { get: vi.fn().mockResolvedValue({ data: [] }), post: apiPost, patch: apiPatch, delete: apiDelete },
@@ -904,6 +908,73 @@ describe('SidebarChats', () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    it('persists read state when opening an unread chat while retaining pending-input Wait state', async () => {
+      localStorage.setItem('cognitrix.notifications:u1', JSON.stringify([
+        {
+          id: 'n-c1',
+          event: 'agent_alert',
+          title: 'Reply in Trip to Accra',
+          body: 'Done',
+          href: '/home?chat=c1',
+          createdAt: Date.now() - 60_000,
+          read: false,
+        },
+        {
+          id: 'n-c4',
+          event: 'agent_alert',
+          title: 'Reply in Launch kickoff',
+          body: 'Done',
+          href: '/home?team=team-1&chat=c4',
+          createdAt: Date.now() - 30_000,
+          read: false,
+        },
+      ]));
+      lists.extraChats = [
+        { id: 'wait-chat', title: 'Approval needed thread', kind: 'agent', agent_id: 'agent-1', team_id: null, waiting: true, updated_at: '2026-11-04T11:00:00Z' },
+      ];
+
+      render(
+        <MemoryRouter initialEntries={['/dashboard']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+          <NotificationsProvider suppressBackground>
+            <SidebarChats collapsed={false} onExpand={vi.fn()} />
+            <Routes><Route path="*" element={<Where />} /></Routes>
+          </NotificationsProvider>
+        </MemoryRouter>,
+      );
+
+      const unreadTab = screen.getByRole('tab', { name: /Unread/ });
+      expect(unreadTab).toHaveTextContent('3');
+
+      // Open Trip to Accra (unread notification) and activate it.
+      await userEvent.click(screen.getByRole('button', { name: /^Agent One: Trip to Accra/ }));
+      act(() => { setChatNav({ activeChatId: 'c1', runningIds: [] }); });
+      expect(screen.getByTestId('where')).toHaveTextContent('/home?chat=c1');
+
+      // Switch away to Budget review (c2): Trip to Accra must NOT return to Unread.
+      await userEvent.click(screen.getByRole('button', { name: /^Agent One: Budget review/ }));
+      act(() => { setChatNav({ activeChatId: 'c2', runningIds: [] }); });
+      expect(unreadTab).toHaveTextContent('2');
+
+      await userEvent.click(unreadTab);
+      expect(screen.queryByText('Trip to Accra')).not.toBeInTheDocument();
+      expect(screen.getByText('Launch kickoff')).toBeInTheDocument();
+      expect(screen.getByText('Approval needed thread')).toBeInTheDocument();
+
+      // Persisted read state in localStorage.
+      const saved = JSON.parse(localStorage.getItem('cognitrix.notifications:u1') || '[]') as { id: string; read: boolean }[];
+      expect(saved.find((n) => n.id === 'n-c1')?.read).toBe(true);
+      expect(saved.find((n) => n.id === 'n-c4')?.read).toBe(false);
+
+      // Opening and leaving the waiting thread retains its pending-input Wait state.
+      await userEvent.click(screen.getByRole('button', { name: /^Agent One: Approval needed thread/ }));
+      act(() => { setChatNav({ activeChatId: 'wait-chat', runningIds: [] }); });
+      await userEvent.click(screen.getByRole('tab', { name: 'All' }));
+      await userEvent.click(screen.getByRole('button', { name: /^Agent One: Budget review/ }));
+      act(() => { setChatNav({ activeChatId: 'c2', runningIds: [] }); });
+      expect(screen.getByTestId('waiting-wait-chat')).toHaveTextContent('Wait');
+      expect(unreadTab).toHaveTextContent('2');
     });
   });
 });
