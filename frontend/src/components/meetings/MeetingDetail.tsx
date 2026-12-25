@@ -9,6 +9,7 @@ import { LiveCall } from '@/components/meetings/LiveCall';
 import { Menu, MenuItem } from '@/components/meetings/Overlay';
 import { Badge, PaneHeader } from '@/components/meetings/PaneHeader';
 import { IN_CALL, PLATFORM, clock, day, dayGroup, length, working, type AgentLite, type Meeting } from '@/components/meetings/types';
+import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 
 type Tab = 'notes' | 'transcript' | 'speakers' | 'background';
@@ -31,8 +32,8 @@ function metaLine(meeting: Meeting): string {
 }
 
 /** The right side of the page: one meeting, live or finished. */
-export function MeetingDetail({ id, agents, onBack, onChanged, onOpen }: {
-  id: string; agents: AgentLite[]; onBack: () => void; onChanged: () => void; onOpen: (id: string) => void;
+export function MeetingDetail({ id, agents, onBack, onChanged, onOpen, embedded = false }: {
+  id: string; agents: AgentLite[]; onBack: () => void; onChanged: () => void; onOpen: (id: string) => void; embedded?: boolean;
 }) {
   const [meeting, setMeeting] = useState<Meeting | null>(null);
   const [tab, setTab] = useState<Tab>('notes');
@@ -62,7 +63,10 @@ export function MeetingDetail({ id, agents, onBack, onChanged, onOpen }: {
     return (
       <div className="flex min-h-0 flex-1 flex-col">
         <button type="button" onClick={onBack}
-          className="mx-2 mt-2 inline-flex h-10 items-center gap-1 self-start rounded-lg px-2 text-[13px] text-fg-dim hover:bg-panel-2 hover:text-fg md:hidden">
+          className={cn(
+            'mx-2 mt-2 inline-flex h-10 items-center gap-1 self-start rounded-lg px-2 text-[13px] text-fg-dim hover:bg-panel-2 hover:text-fg',
+            !embedded && 'md:hidden',
+          )}>
           <ChevronLeft size={18} aria-hidden />{tr('ui.meetings.paneHeader.backToMeetings')}
         </button>
         <p className="px-6 py-5 text-[13px] text-fg-dim">{error || tr('ui.meetings.loading')}</p>
@@ -71,7 +75,7 @@ export function MeetingDetail({ id, agents, onBack, onChanged, onOpen }: {
   }
 
   if (IN_CALL.includes(meeting.status)) {
-    return <LiveCall meeting={meeting} agents={agents} onBack={onBack} onChanged={onChanged} onReload={load} />;
+    return <LiveCall meeting={meeting} agents={agents} onBack={onBack} onChanged={onChanged} onReload={load} embedded={embedded} />;
   }
 
   const tabs: Tab[] = ['notes', 'transcript'];
@@ -160,7 +164,7 @@ export function MeetingDetail({ id, agents, onBack, onChanged, onOpen }: {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <PaneHeader title={meeting.title} badge={badge} meta={metaLine(meeting)} onBack={onBack} actions={(
+      <PaneHeader title={meeting.title} badge={badge} meta={metaLine(meeting)} onBack={onBack} showBackOnDesktop={embedded} actions={(
         <>
           {meeting.has_transcript && !busyOnServer && (
             <>

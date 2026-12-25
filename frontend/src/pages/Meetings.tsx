@@ -312,7 +312,7 @@ export default function Meetings({
           </div>
           <main className={cn('min-h-0 min-w-0 flex-1 flex-col', open ? 'flex' : embedded ? 'hidden' : 'hidden md:flex')} aria-label={tr('ui.meetings.meeting')}>
             {open ? (
-              <MeetingDetail key={open} id={open} agents={agents} onBack={() => setOpen(null)} onOpen={show}
+              <MeetingDetail key={open} id={open} agents={agents} embedded={embedded} onBack={() => setOpen(null)} onOpen={show}
                 onChanged={() => refetch({ silent: true })} />
             ) : (
               <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">

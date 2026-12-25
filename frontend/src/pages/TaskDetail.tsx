@@ -447,6 +447,8 @@ export default function TaskDetail({
 
   const [selectedRunId, setSelectedRunId] = useState<string | null>(() => explicitRunId ?? null);
   const [olderRuns, setOlderRuns] = useState<TaskRunRecord[]>([]);
+  const [resolvedExplicitRun, setResolvedExplicitRun] = useState<{ key: string; run: TaskRunRecord } | null>(null);
+  const [explicitRunMissingKey, setExplicitRunMissingKey] = useState<string | null>(null);
   const [olderRunsLoading, setOlderRunsLoading] = useState(false);
   const [olderRunsExhausted, setOlderRunsExhausted] = useState(false);
   const [olderRunsError, setOlderRunsError] = useState('');
@@ -476,14 +478,23 @@ export default function TaskDetail({
     initialTaskRunLiveState,
   );
 
+  const explicitRunKey = taskId && explicitRunId ? `${taskId}:${explicitRunId}` : null;
+  const pagedRuns = useMemo(() => [...(runs || []), ...olderRuns], [olderRuns, runs]);
+  const explicitRunInPages = useMemo(
+    () => Boolean(explicitRunId && pagedRuns.some((r) => r.id === explicitRunId)),
+    [explicitRunId, pagedRuns],
+  );
   const visibleRuns = useMemo(() => {
     const seen = new Set<string>();
-    return [...(runs || []), ...olderRuns].filter((run) => {
+    const pinned = resolvedExplicitRun && resolvedExplicitRun.key === explicitRunKey
+      ? [resolvedExplicitRun.run]
+      : [];
+    return [...pagedRuns, ...pinned].filter((run) => {
       if (seen.has(run.id)) return false;
       seen.add(run.id);
       return true;
     });
-  }, [olderRuns, runs]);
+  }, [explicitRunKey, pagedRuns, resolvedExplicitRun]);
   const selectedRun = useMemo(
     () => visibleRuns.find((r) => r.id === selectedRunId) || null,
     [selectedRunId, visibleRuns],
@@ -696,10 +707,47 @@ export default function TaskDetail({
     setSelected(null);
   }, [explicitRunId]);
 
+  // Fetch an explicitly requested historical run when it is outside the first history page.
+  useEffect(() => {
+    if (!explicitRunKey || !taskId || !explicitRunId) {
+      setResolvedExplicitRun(null);
+      setExplicitRunMissingKey(null);
+      return;
+    }
+    if (runs === null) return;
+    if (explicitRunInPages) {
+      setExplicitRunMissingKey(null);
+      return;
+    }
+    if (resolvedExplicitRun?.key === explicitRunKey) return;
+
+    let cancelled = false;
+    setExplicitRunMissingKey(null);
+    api.get<TaskRunRecord>(`/tasks/${taskId}/runs/${encodeURIComponent(explicitRunId)}`)
+      .then((res) => {
+        if (cancelled) return;
+        setResolvedExplicitRun({ key: explicitRunKey, run: res.data });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setResolvedExplicitRun(null);
+        setExplicitRunMissingKey(explicitRunKey);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [explicitRunInPages, explicitRunId, explicitRunKey, resolvedExplicitRun?.key, runs, taskId]);
+
   // Default run selection: honor explicit runId when present, else active run while live, else newest.
   useEffect(() => {
     if (explicitRunId && selectedRunId === explicitRunId) {
-      if (runs === null || visibleRuns.some((r) => r.id === explicitRunId)) return;
+      if (
+        runs === null
+        || visibleRuns.some((r) => r.id === explicitRunId)
+        || explicitRunMissingKey !== explicitRunKey
+      ) {
+        return;
+      }
     }
     if (activeRun && selectedRunId !== activeRun.id) {
       setSelectedRunId(activeRun.id);
@@ -710,7 +758,7 @@ export default function TaskDetail({
       setSelectedRunId(newestRun.id);
       manualPickRef.current = false;
     }
-  }, [activeRun, explicitRunId, newestRun, runs, selectedRun, selectedRunId, visibleRuns]);
+  }, [activeRun, explicitRunId, explicitRunKey, explicitRunMissingKey, newestRun, runs, selectedRun, selectedRunId, visibleRuns]);
 
   // Load the step→session map when the selected run changes; pick a default step.
   useEffect(() => {
