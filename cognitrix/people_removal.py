@@ -68,6 +68,7 @@ PRIVATE = (
     ('cognitrix.models.voice_settings', 'VoiceSettings', 'user_id'),
     ('cognitrix.models.voice_settings', 'FishVoice', 'user_id'),
     ('cognitrix.themes', 'ThemeSettings', 'user_id'),
+    ('cognitrix.app_control.undo', 'AppControlUndo', 'user_id'),
     ('cognitrix.skills.personal', 'PersonalSkill', 'user_id'),
     ('cognitrix.skills.drafts', 'SkillDraft', 'user_id'),
     ('cognitrix.tasks.automation', 'AgentNotification', 'user_id'),

@@ -2,6 +2,12 @@ import type { ChatMessage, ToolArtifact } from '@/context/SessionContext';
 import { parseCard, type Card } from '@/lib/cards';
 import { parseLookedPage, type SentPage } from '@/lib/pageContent';
 import { parseFileRefs, type ProducedFileRef } from '@/lib/producedFiles';
+import {
+  parseNoticesFromOutcome,
+  parseWidgetsFromOutcome,
+  type ChangeNoticePayload,
+  type InlineWidgetPayload,
+} from '@/lib/uiActions';
 
 import { dateLocale, tr } from '@/lib/i18n';
 /** Raw session.chat entry as the backend persists it. Roles are inconsistent
@@ -16,7 +22,7 @@ export interface BackendChatEntry {
   content?: unknown;
   tool_calls?: { name?: string; arguments?: unknown; tool_call_id?: string | null }[];
   tool_call_id?: string | null;
-  outcome?: { status?: unknown; artifacts?: unknown; card?: unknown; files?: unknown; page?: unknown };
+  outcome?: { status?: unknown; artifacts?: unknown; card?: unknown; files?: unknown; page?: unknown; undo?: unknown; notices?: unknown; widget?: unknown; widgets?: unknown };
   artifact?: unknown;
   duration?: number;
   /** turn_timing: when the reply finished (ISO, UTC). Older rows lack it. */
@@ -45,6 +51,8 @@ export type TranscriptTool = {
   card?: Card;
   files?: ProducedFileRef[];
   page?: SentPage;
+  notices?: ChangeNoticePayload[];
+  widgets?: InlineWidgetPayload[];
 };
 
 export type TranscriptEntry =
@@ -152,10 +160,12 @@ export function parseChatEntries(
   const baseSeq = typeof options?.startIndex === 'number' ? options.startIndex : undefined;
   // Tool results are separate `role: 'tool'` messages; index them by
   // tool_call_id so each tool call can carry its own result for display.
-  const resultsById: Record<string, { content: string; status: 'done' | 'error' | 'stopped'; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[]; page?: SentPage }> = {};
+  const resultsById: Record<string, { content: string; status: 'done' | 'error' | 'stopped'; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[]; page?: SentPage; notices?: ChangeNoticePayload[]; widgets?: InlineWidgetPayload[] }> = {};
   for (const m of chat || []) {
     if (String(m.role || '').toLowerCase() === 'tool' && m.tool_call_id) {
       const outcomeStatus = m.outcome?.status;
+      const notices = parseNoticesFromOutcome(m.outcome);
+      const widgets = parseWidgetsFromOutcome(m.outcome);
       resultsById[m.tool_call_id] = {
         content: asText(m.content),
         status: outcomeStatus === 'stopped'
@@ -167,6 +177,8 @@ export function parseChatEntries(
         card: parseCard(m.outcome?.card) ?? undefined,
         files: parseFileRefs(m.outcome?.files),
         page: parseLookedPage(m.outcome?.page),
+        ...(notices.length ? { notices } : {}),
+        ...(widgets.length ? { widgets } : {}),
       };
     }
   }
@@ -239,6 +251,8 @@ export function parseChatEntries(
             ...(result?.card ? { card: result.card } : {}),
             ...(result?.files ? { files: result.files } : {}),
             ...(result?.page ? { page: result.page } : {}),
+            ...(result?.notices?.length ? { notices: result.notices } : {}),
+            ...(result?.widgets?.length ? { widgets: result.widgets } : {}),
           };
         }),
       });
@@ -335,6 +349,8 @@ export function toChatMessages(
             ...(t.card ? { card: t.card } : {}),
             ...(t.files ? { files: t.files } : {}),
             ...(t.page ? { page: t.page } : {}),
+            ...(t.notices?.length ? { notices: t.notices } : {}),
+            ...(t.widgets?.length ? { widgets: t.widgets } : {}),
           })),
         });
     }

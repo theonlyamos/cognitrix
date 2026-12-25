@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 
 from cognitrix import themes
+from cognitrix.app_control.bus import emit_ui_action
+from cognitrix.app_control.undo import record_undo
 from cognitrix.tools.tool import tool
 from cognitrix.tools.utils import ToolOutcome, current_execution_context
 
@@ -110,11 +112,30 @@ def _describe(state: dict) -> str:
             f'mode: {mode}')
 
 
-def _changed(name: str, before: dict, after: dict, *, replaced: dict | None = None,
-             created: str | None = None, artwork: dict | None = None, note: str = '') -> ToolOutcome:
-    """The result line the chat reads (ThemeNotice): what Undo needs is after "Previous:".
-    ``theme`` is a definition this call overwrote; ``created`` a theme it added. ``note``
-    (for the agent, on the lines after) is ignored by the chat."""
+_APPEARANCE_STAGE_LINK = {
+    'label': 'Appearance',
+    'route': '/settings/appearance',
+    'stage': {'kind': 'settings', 'section': 'appearance'},
+}
+
+
+async def _changed(
+    user_id: str,
+    action: str,
+    name: str,
+    before: dict,
+    after: dict,
+    *,
+    replaced: dict | None = None,
+    created: str | None = None,
+    saved_theme: dict | None = None,
+    artwork: dict | None = None,
+    note: str = '',
+) -> ToolOutcome:
+    """The result line the chat reads (ThemeNotice) plus a durable Undo record
+    and live ``refresh_store`` UI action. What legacy Undo needs stays after
+    "Previous:"; ``note`` (for the agent, on the lines after) is ignored by the
+    chat."""
     previous: dict = {'mode': before['mode'], 'light': before['light'], 'dark': before['dark']}
     if replaced:
         previous['theme'] = replaced
@@ -122,8 +143,40 @@ def _changed(name: str, before: dict, after: dict, *, replaced: dict | None = No
         previous['created'] = created
     if artwork is not None:
         previous['artwork'] = artwork
+
+    after_snapshot: dict = {'mode': after['mode'], 'light': after['light'], 'dark': after['dark']}
+    if saved_theme is not None:
+        after_snapshot['theme'] = saved_theme
+    if artwork is not None:
+        after_snapshot['artwork'] = {tid: after['artwork'].get(tid) for tid in sorted(artwork)}
+
+    detail = _describe(after)
+    ctx = current_execution_context()
+    record = await record_undo(
+        user_id=user_id,
+        session_id=str(ctx.session_id or ''),
+        tool_name='set_theme',
+        action=action,
+        target_kind='theme',
+        target_ref=str((saved_theme or {}).get('id') or after.get('dark') or after.get('light') or 'theme'),
+        label=f'Theme: {name}',
+        before=previous,
+        after=after_snapshot,
+        stage_link=_APPEARANCE_STAGE_LINK,
+        requires_admin=False,
+    )
+    notice = record.to_notice(category='theme', detail=detail)
+    await emit_ui_action(
+        'refresh_store',
+        {'stores': ['theme']},
+        undo_id=notice['undo_id'],
+        ephemeral=False,
+    )
     return ToolOutcome.success(
-        f'Theme changed: {name} ({_describe(after)}). Previous: {json.dumps(previous)}{note}')
+        f'Theme changed: {name} ({detail}). Previous: {json.dumps(previous)}{note}',
+        undo=notice,
+        notices=[notice],
+    )
 
 
 @tool(category=THEME_TOOL_CATEGORY, retryable=False, max_attempts=1, supported_interfaces=['web', 'ws'])
@@ -244,13 +297,13 @@ async def set_theme(action: str, theme: str = '', mode: str = '', name: str = ''
             on = ' and '.join(themes.theme_name(tid, custom) for tid in targets)
             label = 'theme artwork' if art_raw is None else ('no artwork' if art_raw.get('id') == 'none'
                                                         else f'{themes.artwork_label(art_raw)} artwork')
-            return _changed(f'{label} on {on}', before, after, artwork=previous_art)
+            return await _changed(user_id, action, f'{label} on {on}', before, after, artwork=previous_art)
 
         if action == 'mode':
             if mode not in themes.MODES:
                 return ToolOutcome.failure('bad_mode', 'mode must be "light", "dark" or "system".')
             after = await themes.set_selection(user_id, mode=mode)
-            return _changed(f'{mode} mode', before, after)
+            return await _changed(user_id, action, f'{mode} mode', before, after)
 
         if action == 'apply':
             theme_id = themes.find_theme(theme, custom)
@@ -271,7 +324,7 @@ async def set_theme(action: str, theme: str = '', mode: str = '', name: str = ''
             note = ''
             if themes.theme_artwork(theme_id, await themes.get_settings(user_id)) is None:
                 note = _draw_note(themes.theme_name(theme_id, custom), 'This theme has no artwork yet.')
-            return _changed(themes.theme_name(theme_id, custom), before, after, note=note)
+            return await _changed(user_id, action, themes.theme_name(theme_id, custom), before, after, note=note)
 
         if action == 'create':
             label = str(name or theme or '').strip()
@@ -338,8 +391,14 @@ async def set_theme(action: str, theme: str = '', mode: str = '', name: str = ''
                 light=saved['id'] if 'light' in modes else None,
                 dark=saved['id'] if 'dark' in modes else None,
             )
-            return _changed(saved['name'], before, after, replaced=replaced,
-                            created=None if replaced else saved['id'], artwork=previous_art, note=note)
+            return await _changed(
+                user_id, action, saved['name'], before, after,
+                replaced=replaced,
+                created=None if replaced else saved['id'],
+                saved_theme=saved,
+                artwork=previous_art,
+                note=note,
+            )
     except themes.ThemeError as exc:
         return ToolOutcome.failure('bad_theme', str(exc))
     return ToolOutcome.failure('bad_action', 'action must be "list", "apply", "mode", "create" or "artwork".')

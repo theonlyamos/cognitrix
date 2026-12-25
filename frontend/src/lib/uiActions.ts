@@ -1,0 +1,373 @@
+import axios from 'axios';
+import { api } from '@/lib/api';
+
+export type StoreKey =
+  | 'theme'
+  | 'inbox'
+  | 'sessions'
+  | 'agents'
+  | 'tasks'
+  | 'swarms'
+  | 'meetings'
+  | 'hosted_apps'
+  | 'app_settings'
+  | 'connected_apps'
+  | 'channels'
+  | 'credentials'
+  | 'memories'
+  | 'skills'
+  | 'projects'
+  | 'chat_model'
+  | 'sandbox';
+
+export type ChangeNoticeCategory = 'theme' | 'setting' | 'memory' | 'thread' | 'ui';
+export type ChangeNoticeState = 'applied' | 'undone' | 'expired';
+
+export interface StageLink {
+  label: string;
+  route?: string;
+  stage?: Record<string, unknown>;
+}
+
+export interface ChangeNoticePayload {
+  undo_id?: string | null;
+  category: ChangeNoticeCategory;
+  label: string;
+  detail?: string | null;
+  expires_at?: string | null;
+  state?: ChangeNoticeState;
+  stage_link?: StageLink | null;
+}
+
+export interface InlineWidgetPayload {
+  widget_id?: string;
+  kind: string;
+  title?: string;
+  target?: string;
+  props?: Record<string, unknown>;
+}
+
+export interface UiActionPayloadMap {
+  open_stage: { target: Record<string, unknown>; expanded?: boolean; focus?: boolean };
+  close_stage: { kind?: string | null; id?: string | null };
+  navigate: { path: string; replace?: boolean };
+  set_ui: {
+    key: 'language' | 'shellMode' | 'sidebarOpen' | 'themeMode' | 'voiceReadAloud';
+    value: string | boolean;
+    previous?: string | boolean | null;
+  };
+  refresh_store: { stores: StoreKey[]; entity_id?: string | null };
+  change_notice: ChangeNoticePayload;
+  manage_thread: {
+    op:
+      | 'rename'
+      | 'pin'
+      | 'unpin'
+      | 'snooze'
+      | 'unsnooze'
+      | 'settle'
+      | 'reopen'
+      | 'archive'
+      | 'unarchive'
+      | 'move_project'
+      | 'open'
+      | 'new';
+    target_session_id?: string | null;
+    title?: string | null;
+    project_id?: string | null;
+    snoozed_until?: string | null;
+  };
+  highlight_widget: { widget_id: string; duration_ms?: number; scroll_into_view?: boolean };
+}
+
+export interface UiActionEvent<K extends keyof UiActionPayloadMap = keyof UiActionPayloadMap> {
+  type: 'ui_action';
+  action_id: string;
+  seq: number;
+  action: K;
+  payload: UiActionPayloadMap[K];
+  undo_id?: string | null;
+  session_id: string;
+  ephemeral: boolean;
+  emitted_at: string;
+}
+
+export interface UndoExecuteResponse {
+  status: 'undone' | 'already_undone';
+  undone: boolean;
+  already_undone?: boolean;
+  undo_id: string;
+  label?: string;
+  refresh_stores?: string[];
+  ui_actions?: unknown[];
+}
+
+export interface StaleUndoDetail {
+  message?: string;
+  code?: 'stale_undo' | string;
+  detail?: string;
+  current?: unknown;
+  saved_before?: unknown;
+  stage_link?: StageLink | null;
+}
+
+export type UndoErrorResult =
+  | { kind: 'stale'; detail: StaleUndoDetail }
+  | { kind: 'expired' }
+  | { kind: 'forbidden' }
+  | { kind: 'error' };
+
+export type UiSyncMessage =
+  | { type: 'refresh_store'; stores: string[]; entity_id?: string | null }
+  | { type: 'undo_settled'; undo_id: string; state: 'undone' | 'expired' };
+
+export const UI_SYNC_CHANNEL = 'cognitrix:ui-sync';
+
+const VALID_CATEGORIES = new Set<ChangeNoticeCategory>(['theme', 'setting', 'memory', 'thread', 'ui']);
+const VALID_STATES = new Set<ChangeNoticeState>(['applied', 'undone', 'expired']);
+const SAFE_INTERNAL_ROUTE = /^\/(?!\/)[A-Za-z0-9/_?=&.%+-]{0,512}$/;
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+
+const nonEmptyString = (v: unknown): string | undefined =>
+  typeof v === 'string' && v.trim().length > 0 ? v.trim() : undefined;
+
+export function parseStageLink(raw: unknown): StageLink | null {
+  if (!isRecord(raw)) return null;
+  const label = nonEmptyString(raw.label);
+  if (!label) return null;
+  const route = typeof raw.route === 'string' && SAFE_INTERNAL_ROUTE.test(raw.route) ? raw.route : undefined;
+  const stage = isRecord(raw.stage) ? raw.stage : undefined;
+  if (!route && !stage) return null;
+  return {
+    label,
+    ...(route ? { route } : {}),
+    ...(stage ? { stage } : {}),
+  };
+}
+
+export function parseChangeNotice(raw: unknown): ChangeNoticePayload | null {
+  if (!isRecord(raw)) return null;
+  const label = nonEmptyString(raw.label);
+  if (!label) return null;
+
+  const rawCategory = typeof raw.category === 'string' ? raw.category : '';
+  const category: ChangeNoticeCategory = VALID_CATEGORIES.has(rawCategory as ChangeNoticeCategory)
+    ? (rawCategory as ChangeNoticeCategory)
+    : 'setting';
+
+  const undoId = raw.undo_id === null ? null : nonEmptyString(raw.undo_id);
+  const detail = raw.detail === null ? null : nonEmptyString(raw.detail);
+  const expiresAt =
+    raw.expires_at === null
+      ? null
+      : typeof raw.expires_at === 'string' && !Number.isNaN(Date.parse(raw.expires_at))
+        ? raw.expires_at
+        : undefined;
+  const state =
+    typeof raw.state === 'string' && VALID_STATES.has(raw.state as ChangeNoticeState)
+      ? (raw.state as ChangeNoticeState)
+      : undefined;
+  const stageLink = raw.stage_link === null ? null : parseStageLink(raw.stage_link) ?? undefined;
+
+  return {
+    category,
+    label,
+    ...(undoId !== undefined ? { undo_id: undoId } : {}),
+    ...(detail !== undefined ? { detail } : {}),
+    ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
+    ...(state !== undefined ? { state } : {}),
+    ...(stageLink !== undefined ? { stage_link: stageLink } : {}),
+  };
+}
+
+/** Merge `outcome.notices` and `outcome.undo`, deduplicating by `undo_id`. */
+export function parseNoticesFromOutcome(outcome: unknown): ChangeNoticePayload[] {
+  if (!isRecord(outcome)) return [];
+  const rawItems: unknown[] = [];
+  if (Array.isArray(outcome.notices)) {
+    rawItems.push(...outcome.notices);
+  }
+  if (Array.isArray(outcome.undo)) {
+    rawItems.push(...outcome.undo);
+  } else if (outcome.undo !== undefined && outcome.undo !== null) {
+    rawItems.push(outcome.undo);
+  }
+
+  const out: ChangeNoticePayload[] = [];
+  const seenUndoIds = new Set<string>();
+  for (const item of rawItems) {
+    const parsed = parseChangeNotice(item);
+    if (!parsed) continue;
+    if (parsed.undo_id) {
+      if (seenUndoIds.has(parsed.undo_id)) continue;
+      seenUndoIds.add(parsed.undo_id);
+    }
+    out.push(parsed);
+  }
+  return out;
+}
+
+export function parseInlineWidget(raw: unknown): InlineWidgetPayload | null {
+  if (!isRecord(raw)) return null;
+  const kind = nonEmptyString(raw.kind);
+  if (!kind) return null;
+  const widgetId = nonEmptyString(raw.widget_id);
+  const title = nonEmptyString(raw.title);
+  const target = nonEmptyString(raw.target);
+  const props = isRecord(raw.props) ? raw.props : undefined;
+  return {
+    kind,
+    ...(widgetId ? { widget_id: widgetId } : {}),
+    ...(title ? { title } : {}),
+    ...(target ? { target } : {}),
+    ...(props ? { props } : {}),
+  };
+}
+
+/** Merge `outcome.widgets` and `outcome.widget`, deduplicating by `widget_id`. */
+export function parseWidgetsFromOutcome(outcome: unknown): InlineWidgetPayload[] {
+  if (!isRecord(outcome)) return [];
+  const rawItems: unknown[] = [];
+  if (Array.isArray(outcome.widgets)) {
+    rawItems.push(...outcome.widgets);
+  }
+  if (Array.isArray(outcome.widget)) {
+    rawItems.push(...outcome.widget);
+  } else if (outcome.widget !== undefined && outcome.widget !== null) {
+    rawItems.push(outcome.widget);
+  }
+
+  const out: InlineWidgetPayload[] = [];
+  const seenIds = new Set<string>();
+  for (const item of rawItems) {
+    const parsed = parseInlineWidget(item);
+    if (!parsed) continue;
+    if (parsed.widget_id) {
+      if (seenIds.has(parsed.widget_id)) continue;
+      seenIds.add(parsed.widget_id);
+    }
+    out.push(parsed);
+  }
+  return out;
+}
+
+/** Execute a server-side Tier 1 undo by id. */
+export async function executeAppControlUndo(
+  undoId: string,
+  opts?: { force?: boolean },
+): Promise<UndoExecuteResponse> {
+  const body = opts?.force !== undefined ? { force: opts.force } : {};
+  const { data } = await api.post<UndoExecuteResponse>(
+    `/app-control/undo/${encodeURIComponent(undoId)}`,
+    body,
+  );
+  const alreadyUndone = data.already_undone === true || data.status === 'already_undone';
+  return {
+    ...data,
+    status: alreadyUndone ? 'already_undone' : 'undone',
+    undone: Boolean(data.undone ?? true),
+    already_undone: alreadyUndone,
+    undo_id: data.undo_id || undoId,
+    refresh_stores: Array.isArray(data.refresh_stores) ? data.refresh_stores : undefined,
+    ui_actions: Array.isArray(data.ui_actions) ? data.ui_actions : undefined,
+  };
+}
+
+/** Batch-hydrate undo record states (`applied` | `undone` | `expired`) for reloaded threads. */
+export async function fetchUndoStatuses(
+  undoIds: string[],
+): Promise<Record<string, ChangeNoticeState>> {
+  const unique = Array.from(new Set(undoIds.map((id) => id.trim()).filter(Boolean))).slice(0, 100);
+  if (!unique.length) return {};
+  const { data } = await api.post<{ states?: Record<string, string> }>('/app-control/undo/status', {
+    undo_ids: unique,
+  });
+  const states: Record<string, ChangeNoticeState> = {};
+  if (isRecord(data?.states)) {
+    for (const [id, rawState] of Object.entries(data.states)) {
+      if (typeof rawState === 'string' && VALID_STATES.has(rawState as ChangeNoticeState)) {
+        states[id] = rawState as ChangeNoticeState;
+      }
+    }
+  }
+  return states;
+}
+
+/** Classify an undo endpoint failure into its UI state. */
+export function parseUndoError(err: unknown): UndoErrorResult {
+  const response = axios.isAxiosError(err)
+    ? err.response
+    : isRecord(err) && isRecord(err.response)
+      ? (err.response as { status?: number; data?: unknown })
+      : undefined;
+
+  const status = response?.status;
+  const data = isRecord(response?.data) ? response.data : undefined;
+
+  if (status === 410) return { kind: 'expired' };
+  if (status === 403) return { kind: 'forbidden' };
+  if (status === 409) {
+    const rawDetail = isRecord(data?.detail) ? data.detail : data;
+    const message =
+      nonEmptyString(rawDetail?.message)
+      || (typeof data?.detail === 'string' ? nonEmptyString(data.detail) : undefined)
+      || nonEmptyString(rawDetail?.detail);
+    const code = nonEmptyString(rawDetail?.code) || nonEmptyString(data?.code);
+    const stageLink = parseStageLink(rawDetail?.stage_link ?? data?.stage_link);
+    return {
+      kind: 'stale',
+      detail: {
+        ...(code ? { code } : {}),
+        ...(message ? { message } : {}),
+        ...(rawDetail && 'current' in rawDetail ? { current: rawDetail.current } : {}),
+        ...(rawDetail && 'saved_before' in rawDetail ? { saved_before: rawDetail.saved_before } : {}),
+        ...(stageLink ? { stage_link: stageLink } : {}),
+      },
+    };
+  }
+  return { kind: 'error' };
+}
+
+/** Broadcast a cross-tab UI sync message on `BroadcastChannel('cognitrix:ui-sync')`. */
+export function broadcastUiSync(message: UiSyncMessage): void {
+  if (typeof BroadcastChannel === 'undefined') return;
+  try {
+    const channel = new BroadcastChannel(UI_SYNC_CHANNEL);
+    channel.postMessage(message);
+    channel.close();
+  } catch {
+    // Best-effort: restricted webviews or closed environments may reject BroadcastChannel.
+  }
+}
+
+/** Subscribe to cross-tab UI sync messages; returns an unsubscribe cleanup. */
+export function subscribeUiSync(handler: (message: UiSyncMessage) => void): () => void {
+  if (typeof BroadcastChannel === 'undefined') return () => {};
+  try {
+    const channel = new BroadcastChannel(UI_SYNC_CHANNEL);
+    const onMessage = (event: MessageEvent<unknown>) => {
+      const msg = event.data;
+      if (!isRecord(msg) || typeof msg.type !== 'string') return;
+      if (msg.type === 'undo_settled' && typeof msg.undo_id === 'string') {
+        const state = msg.state === 'expired' ? 'expired' : 'undone';
+        handler({ type: 'undo_settled', undo_id: msg.undo_id, state });
+      } else if (msg.type === 'refresh_store' && Array.isArray(msg.stores)) {
+        const stores = msg.stores.filter((s): s is string => typeof s === 'string');
+        handler({
+          type: 'refresh_store',
+          stores,
+          entity_id: typeof msg.entity_id === 'string' ? msg.entity_id : null,
+        });
+      }
+    };
+    channel.addEventListener('message', onMessage);
+    return () => {
+      channel.removeEventListener('message', onMessage);
+      channel.close();
+    };
+  } catch {
+    return () => {};
+  }
+}

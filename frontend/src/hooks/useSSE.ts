@@ -24,6 +24,8 @@ const CHAT_EVENT_TYPES = new Set([
   'reply_saved',
   // A screen recording of this chat started or stopped (cognitrix/recordings).
   'recording',
+  // Live app-control UI sync events (cognitrix/app_control/bus.py).
+  'ui_action',
 ]);
 
 export interface SSEEvent {

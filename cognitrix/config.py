@@ -598,6 +598,8 @@ _INDEXES = (
     ('ix_chat_indexes_session', 'cognitrix.sessions.index:ChatIndex', ('session_id',), False),
     ('ix_ready_compactions_session', 'cognitrix.sessions.compaction:ReadyCompaction', ('session_id',), False),
     ('ix_usage_days_user_day', 'cognitrix.models.usage:UsageDay', ('user_id', 'day'), False),
+    ('ix_app_control_undos_user_status', 'cognitrix.app_control.undo:AppControlUndo', ('user_id', 'status'), False),
+    ('ix_app_control_undos_user_session', 'cognitrix.app_control.undo:AppControlUndo', ('user_id', 'session_id'), False),
 )
 
 
@@ -633,6 +635,7 @@ async def _ensure_schema():
     from cognitrix.agent_email.models import MODELS as EMAIL_MODELS
     from cognitrix.agents import Agent
     from cognitrix.agents.bench import MODELS as BENCH_MODELS
+    from cognitrix.app_control.undo import AppControlUndo
     from cognitrix.arena.models import MODELS as ARENA_MODELS
     from cognitrix.artifact_pages.models import MODELS as ARTIFACT_PAGE_MODELS
     from cognitrix.artifacts import Artifact, DocumentArtifact
@@ -756,6 +759,7 @@ async def _ensure_schema():
         Memory,
         MemorySettings,
         ThemeSettings,
+        AppControlUndo,
         UsageDay,
         SpendingCap,
         AuditEvent,

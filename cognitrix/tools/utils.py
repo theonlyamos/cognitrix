@@ -8,7 +8,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_serializer
+from pydantic import BaseModel, Field, field_validator, model_serializer
 
 from cognitrix.common.process_security import HostProcessMode
 from cognitrix.db import Model
@@ -232,17 +232,44 @@ class ToolOutcome(BaseModel):
     """Files the agent shared (cognitrix/produced_files), drawn as preview cards."""
     page: dict[str, str] | None = None
     """A tab the agent looked at in the person's browser (url, title, shot), drawn as a page card."""
+    undo: dict[str, Any] | None = None
+    """Structured undo notice for a single Tier 1 change (ChangeNoticePayload)."""
+    notices: list[dict[str, Any]] = Field(default_factory=list)
+    """Structured change notices rendered under the tool call (ChangeNoticePayload[])."""
+    widget: dict[str, Any] | None = None
+    """A single inline native widget payload (InlineWidgetPayload)."""
+    widgets: list[dict[str, Any]] = Field(default_factory=list)
+    """Inline native widgets rendered under the tool call (InlineWidgetPayload[])."""
+    ui_action: dict[str, Any] | None = None
+    """Optional structured UI action metadata returned by an app-control tool."""
+
+    @field_validator('undo', 'widget', 'ui_action', mode='before')
+    @classmethod
+    def _coerce_optional_dict(cls, value: Any) -> dict[str, Any] | None:
+        if isinstance(value, BaseModel):
+            return value.model_dump()
+        return value
+
+    @field_validator('notices', 'widgets', mode='before')
+    @classmethod
+    def _coerce_dict_list(cls, value: Any) -> list[dict[str, Any]]:
+        if not value:
+            return []
+        if isinstance(value, list):
+            return [item.model_dump() if isinstance(item, BaseModel) else item for item in value]
+        return value
 
     @model_serializer(mode='wrap')
     def _skip_missing_card(self, handler):
-        # Most tools have no card or files; keep their stored outcome as it was.
+        # Most tools have no card, files, or app-control payloads; keep their stored outcome as it was.
         data = handler(self)
-        if isinstance(data, dict) and data.get('card') is None:
-            data.pop('card', None)
-        if isinstance(data, dict) and not data.get('files'):
-            data.pop('files', None)
-        if isinstance(data, dict) and data.get('page') is None:
-            data.pop('page', None)
+        if isinstance(data, dict):
+            for key in ('card', 'page', 'undo', 'widget', 'ui_action'):
+                if data.get(key) is None:
+                    data.pop(key, None)
+            for key in ('files', 'notices', 'widgets'):
+                if not data.get(key):
+                    data.pop(key, None)
         return data
 
     @classmethod

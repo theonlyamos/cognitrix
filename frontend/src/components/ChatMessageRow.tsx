@@ -13,6 +13,7 @@ import { SentQuotes } from '@/components/SelectionReply';
 import { splitQuotes } from '@/lib/quoteReply';
 import { splitPage } from '@/lib/pageContent';
 import { SentPageCard } from '@/components/SentPageCard';
+import { ChangeNoticeGroup } from '@/components/ChangeNotice';
 import { ThemeNotice } from '@/components/ThemeNotice';
 import type { ChatMessage, ToolArtifact } from '@/context/SessionContext';
 import {
@@ -221,7 +222,8 @@ export const ChatMessageRow = memo(function ChatMessageRow({
               {tool.status !== 'running' && isRefusal(tool.result) && <RefusedNotice result={tool.result} />}
               {tool.status !== 'running' && signInNeeded(tool.result) && <SignInNeededNotice app={signInNeeded(tool.result)!} />}
               {tool.status === 'done' && <MemoryNotice toolName={tool.name} result={tool.result} />}
-              {tool.status !== 'running' && <ThemeNotice toolName={tool.name} result={tool.result} />}
+              {tool.status !== 'running' && !!tool.notices?.length && <ChangeNoticeGroup notices={tool.notices} />}
+              {tool.status !== 'running' && !tool.notices?.length && <ThemeNotice toolName={tool.name} result={tool.result} />}
               {tool.status === 'done' && !supersededCards?.split(',').includes(tool.id || String(index)) && <ArtifactCard toolName={tool.name} result={tool.result} />}
               {tool.status === 'done' && <AppViewCard result={tool.result} />}
               {tool.status === 'done' && tool.card && <InfoCard card={tool.card} />}
