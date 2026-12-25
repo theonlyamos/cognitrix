@@ -709,30 +709,44 @@ async def _handle_set_ui(
         bval = _parse_bool(value)
         if bval is None:
             return ToolOutcome.failure('invalid_value', 'voice_read_aloud must be true or false.')
-        prev = not bval
-        record = await record_undo(
-            user_id=user_id,
-            session_id=session_id,
-            tool_name='manage_app_ui',
-            action='set_ui',
-            target_kind='ui_pref',
-            target_ref='voiceReadAloud',
-            label=f"Voice read aloud: {'on' if bval else 'off'}",
-            before={'key': 'voiceReadAloud', 'value': prev},
-            after={'key': 'voiceReadAloud', 'value': bval},
-            requires_admin=False,
-        )
-        notice = record.to_notice(category='ui')
+        prev_raw = cur_view.get('voice_read_aloud')
+        if isinstance(prev_raw, bool):
+            if prev_raw == bval:
+                return ToolOutcome.success(
+                    f"Voice read aloud is already {'enabled' if bval else 'disabled'}.",
+                )
+            record = await record_undo(
+                user_id=user_id,
+                session_id=session_id,
+                tool_name='manage_app_ui',
+                action='set_ui',
+                target_kind='ui_pref',
+                target_ref='voiceReadAloud',
+                label=f"Voice read aloud: {'on' if bval else 'off'}",
+                before={'key': 'voiceReadAloud', 'value': prev_raw},
+                after={'key': 'voiceReadAloud', 'value': bval},
+                requires_admin=False,
+            )
+            notice = record.to_notice(category='ui')
+            event = await emit_ui_action(
+                'set_ui',
+                {'key': 'voiceReadAloud', 'value': bval, 'previous': prev_raw},
+                undo_id=notice['undo_id'],
+                ephemeral=False,
+            )
+            return ToolOutcome.success(
+                f"Voice read aloud {'enabled' if bval else 'disabled'}.",
+                undo=notice,
+                notices=[notice],
+                ui_action=event,
+            )
         event = await emit_ui_action(
             'set_ui',
-            {'key': 'voiceReadAloud', 'value': bval, 'previous': prev},
-            undo_id=notice['undo_id'],
+            {'key': 'voiceReadAloud', 'value': bval},
             ephemeral=False,
         )
         return ToolOutcome.success(
             f"Voice read aloud {'enabled' if bval else 'disabled'}.",
-            undo=notice,
-            notices=[notice],
             ui_action=event,
         )
 
@@ -740,30 +754,44 @@ async def _handle_set_ui(
         bval = _parse_bool(value)
         if bval is None:
             return ToolOutcome.failure('invalid_value', 'sidebarOpen must be true or false.')
-        prev = not bval
-        record = await record_undo(
-            user_id=user_id,
-            session_id=session_id,
-            tool_name='manage_app_ui',
-            action='set_ui',
-            target_kind='ui_pref',
-            target_ref='sidebarOpen',
-            label=f"Sidebar: {'open' if bval else 'collapsed'}",
-            before={'key': 'sidebarOpen', 'value': prev},
-            after={'key': 'sidebarOpen', 'value': bval},
-            requires_admin=False,
-        )
-        notice = record.to_notice(category='ui')
+        prev_raw = cur_view.get('sidebar_open')
+        if isinstance(prev_raw, bool):
+            if prev_raw == bval:
+                return ToolOutcome.success(
+                    f"Sidebar is already {'open' if bval else 'collapsed'}.",
+                )
+            record = await record_undo(
+                user_id=user_id,
+                session_id=session_id,
+                tool_name='manage_app_ui',
+                action='set_ui',
+                target_kind='ui_pref',
+                target_ref='sidebarOpen',
+                label=f"Sidebar: {'open' if bval else 'collapsed'}",
+                before={'key': 'sidebarOpen', 'value': prev_raw},
+                after={'key': 'sidebarOpen', 'value': bval},
+                requires_admin=False,
+            )
+            notice = record.to_notice(category='ui')
+            event = await emit_ui_action(
+                'set_ui',
+                {'key': 'sidebarOpen', 'value': bval, 'previous': prev_raw},
+                undo_id=notice['undo_id'],
+                ephemeral=False,
+            )
+            return ToolOutcome.success(
+                f"Sidebar {'opened' if bval else 'collapsed'}.",
+                undo=notice,
+                notices=[notice],
+                ui_action=event,
+            )
         event = await emit_ui_action(
             'set_ui',
-            {'key': 'sidebarOpen', 'value': bval, 'previous': prev},
-            undo_id=notice['undo_id'],
+            {'key': 'sidebarOpen', 'value': bval},
             ephemeral=False,
         )
         return ToolOutcome.success(
             f"Sidebar {'opened' if bval else 'collapsed'}.",
-            undo=notice,
-            notices=[notice],
             ui_action=event,
         )
 

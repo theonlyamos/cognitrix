@@ -269,6 +269,7 @@ class TestManageSettings:
 
     @pytest.mark.asyncio
     async def test_set_voice_and_undo_preserves_api_keys(self, env):
+        from cognitrix.app_control.active_view import turn_active_view
         from cognitrix.common.secret_box import seal
         from cognitrix.models.voice_settings import VoiceSettings
 
@@ -277,8 +278,12 @@ class TestManageSettings:
         await VoiceSettings(user_id=str(member.id), provider='openai', model='whisper-1', api_keys=sealed_keys).save()
 
         emitted: list[dict] = []
-        with _as(member, emitted=emitted):
-            res = await manage_settings.run(action='set_voice', provider='local', model='small', read_aloud=True)
+        av_token = turn_active_view.set({'voice_read_aloud': False})
+        try:
+            with _as(member, emitted=emitted):
+                res = await manage_settings.run(action='set_voice', provider='local', model='small', read_aloud=True)
+        finally:
+            turn_active_view.reset(av_token)
         assert res.outcome.status == 'success', res.outcome.text
         assert len(res.outcome.notices) == 2
         assert any(e['action'] == 'set_ui' and e['payload']['key'] == 'voiceReadAloud' and e['payload']['value'] is True for e in emitted)
@@ -300,6 +305,50 @@ class TestManageSettings:
         assert reverted.provider == 'openai'
         assert reverted.model == 'whisper-1'
         assert reverted.api_keys == sealed_keys
+
+    @pytest.mark.asyncio
+    async def test_read_aloud_and_sidebar_snapshot_actual_client_state(self, env):
+        from cognitrix.app_control.active_view import turn_active_view
+        from cognitrix.tools.app_control.ui_tool import manage_app_ui
+
+        member = await _user('Member', 'ui-pref-snap@example.com', role='member')
+
+        # Already enabled in active_view -> no-op, no bogus Undo record
+        emitted: list[dict] = []
+        tok = turn_active_view.set({'voice_read_aloud': True, 'sidebar_open': False})
+        try:
+            with _as(member, emitted=emitted):
+                noop_voice = await manage_settings.run(action='set_voice', read_aloud=True)
+                noop_ui_voice = await manage_app_ui.run(action='set_ui', key='voice_read_aloud', value=True)
+                noop_sidebar = await manage_app_ui.run(action='set_ui', key='sidebarOpen', value=False)
+        finally:
+            turn_active_view.reset(tok)
+        assert noop_voice.outcome.status == 'success' and noop_voice.outcome.undo is None
+        assert noop_ui_voice.outcome.status == 'success' and noop_ui_voice.outcome.undo is None
+        assert noop_sidebar.outcome.status == 'success' and noop_sidebar.outcome.undo is None
+        assert not any(e['action'] == 'set_ui' for e in emitted)
+        assert (await AppControlUndo.find({'user_id': str(member.id)}) or []) == []
+
+        # Changing sidebarOpen from False -> True records actual previous=False and undoes back to False
+        emitted2: list[dict] = []
+        tok2 = turn_active_view.set({'sidebar_open': False})
+        try:
+            with _as(member, emitted=emitted2):
+                changed = await manage_app_ui.run(action='set_ui', key='sidebarOpen', value=True)
+        finally:
+            turn_active_view.reset(tok2)
+        assert changed.outcome.status == 'success' and changed.outcome.undo is not None
+        undone = await execute_undo(changed.outcome.undo['undo_id'], user_id=str(member.id), is_admin=False)
+        assert undone['ui_actions'] == [
+            {'action': 'set_ui', 'payload': {'key': 'sidebarOpen', 'value': False, 'previous': True}}
+        ]
+
+        # When client omits active_view state, emit set_ui without fabricating a bogus Undo record
+        emitted3: list[dict] = []
+        with _as(member, emitted=emitted3):
+            unknown = await manage_app_ui.run(action='set_ui', key='voice_read_aloud', value=True)
+        assert unknown.outcome.status == 'success' and unknown.outcome.undo is None
+        assert any(e['action'] == 'set_ui' and e['payload'] == {'key': 'voiceReadAloud', 'value': True} for e in emitted3)
 
     @pytest.mark.asyncio
     async def test_set_voice_atomicity_no_partial_mutation_on_error(self, env):

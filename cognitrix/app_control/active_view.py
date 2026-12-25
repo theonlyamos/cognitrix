@@ -181,6 +181,8 @@ class ActiveViewPayload(BaseModel):
     color_mode: str | None = None
     language: str | None = None
     viewport: str | None = None
+    voice_read_aloud: bool | None = None
+    sidebar_open: bool | None = None
 
 
 def normalize_settings_section(raw: Any) -> str | None:
@@ -366,6 +368,14 @@ def sanitize_active_view(raw: Any) -> dict[str, Any] | None:
     viewport = _sanitize_enum(raw.get('viewport'), VIEWPORTS)
     if viewport:
         clean['viewport'] = viewport
+
+    raw_read_aloud = raw.get('voice_read_aloud') if 'voice_read_aloud' in raw else raw.get('voiceReadAloud')
+    if isinstance(raw_read_aloud, bool):
+        clean['voice_read_aloud'] = raw_read_aloud
+
+    raw_sidebar = raw.get('sidebar_open') if 'sidebar_open' in raw else raw.get('sidebarOpen')
+    if isinstance(raw_sidebar, bool):
+        clean['sidebar_open'] = raw_sidebar
 
     return clean or None
 

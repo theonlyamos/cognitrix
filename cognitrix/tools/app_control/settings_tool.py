@@ -25,6 +25,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from cognitrix import app_settings, audit
+from cognitrix.app_control.active_view import sanitize_active_view, turn_active_view
 from cognitrix.app_control.bus import emit_ui_action
 from cognitrix.app_control.guard import (
     APP_CONTROL_RISK_CATEGORY,
@@ -817,29 +818,41 @@ async def _set_voice(
 
     if read_aloud is not None:
         val = bool(read_aloud)
-        prev = not val
-        rec = await record_undo(
-            user_id=user_id,
-            session_id=session_id,
-            tool_name='manage_settings',
-            action='set_voice',
-            target_kind='ui_pref',
-            target_ref='voiceReadAloud',
-            label=f"Read aloud: {'on' if val else 'off'}",
-            before={'key': 'voiceReadAloud', 'value': prev},
-            after={'key': 'voiceReadAloud', 'value': val},
-            stage_link=_STAGE_LINKS['voice'],
-            requires_admin=False,
-        )
-        notice = rec.to_notice(category='ui', detail='on' if val else 'off')
-        notices.append(notice)
-        await emit_ui_action(
-            'set_ui',
-            {'key': 'voiceReadAloud', 'value': val, 'previous': prev},
-            undo_id=notice['undo_id'],
-            ephemeral=False,
-        )
-        parts.append(f"Set read-aloud to {'on' if val else 'off'}")
+        cur_view = sanitize_active_view(turn_active_view.get()) or {}
+        prev_raw = cur_view.get('voice_read_aloud')
+        if isinstance(prev_raw, bool):
+            if prev_raw == val:
+                parts.append(f"Read-aloud is already {'on' if val else 'off'}")
+            else:
+                rec = await record_undo(
+                    user_id=user_id,
+                    session_id=session_id,
+                    tool_name='manage_settings',
+                    action='set_voice',
+                    target_kind='ui_pref',
+                    target_ref='voiceReadAloud',
+                    label=f"Read aloud: {'on' if val else 'off'}",
+                    before={'key': 'voiceReadAloud', 'value': prev_raw},
+                    after={'key': 'voiceReadAloud', 'value': val},
+                    stage_link=_STAGE_LINKS['voice'],
+                    requires_admin=False,
+                )
+                notice = rec.to_notice(category='ui', detail='on' if val else 'off')
+                notices.append(notice)
+                await emit_ui_action(
+                    'set_ui',
+                    {'key': 'voiceReadAloud', 'value': val, 'previous': prev_raw},
+                    undo_id=notice['undo_id'],
+                    ephemeral=False,
+                )
+                parts.append(f"Set read-aloud to {'on' if val else 'off'}")
+        else:
+            await emit_ui_action(
+                'set_ui',
+                {'key': 'voiceReadAloud', 'value': val},
+                ephemeral=False,
+            )
+            parts.append(f"Set read-aloud to {'on' if val else 'off'}")
 
     await emit_ui_action(
         'refresh_store',

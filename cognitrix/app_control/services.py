@@ -1416,7 +1416,28 @@ async def get_standing(user_id: str, *, agent_id: str | None = None) -> dict[str
     return await _standing_view_for(user_id, agent)
 
 
-async def read_standing_state(user_id: str, agent_id: str) -> dict[str, Any]:
+async def _owned_primary_ids(user_id: str, *, exclude_agent_id: str | None = None) -> list[str]:
+    """Return sorted IDs of other user-owned agents currently marked primary."""
+    from cognitrix.models.agent import Agent
+    from cognitrix.tasks import standing
+
+    ids: list[str] = []
+    for other in await Agent.all() or []:
+        if exclude_agent_id and str(other.id) == str(exclude_agent_id):
+            continue
+        if str(getattr(other, 'owner_id', '') or '') != str(user_id):
+            continue
+        if standing.settings_of(other)['primary']:
+            ids.append(str(other.id))
+    return sorted(ids)
+
+
+async def read_standing_state(
+    user_id: str,
+    agent_id: str,
+    *,
+    displaced_ids: list[str] | None = None,
+) -> dict[str, Any]:
     """Read live standing settings snapshot for undo drift checking."""
     from cognitrix.agents import access as agent_access
     from cognitrix.tasks import standing
@@ -1428,7 +1449,7 @@ async def read_standing_state(user_id: str, agent_id: str) -> dict[str, Any]:
     task = await standing.home_task(agent)
     if task is not None and str(task.owner_id or '') != str(user_id):
         task = None
-    return {
+    state: dict[str, Any] = {
         'agent_id': str(agent.id),
         'enabled': bool(settings['enabled']),
         'brief': dict(settings['brief']),
@@ -1438,6 +1459,16 @@ async def read_standing_state(user_id: str, agent_id: str) -> dict[str, Any]:
         'primary': bool(settings['primary']),
         'notes': (task.notes or '') if task is not None else '',
     }
+    if displaced_ids:
+        displaced_map: dict[str, bool | None] = {}
+        for other_id in sorted({str(oid) for oid in displaced_ids if oid}):
+            other = await agent_access.find_visible_agent(user_id, agent_id=other_id)
+            if other is None:
+                displaced_map[other_id] = None
+            else:
+                displaced_map[other_id] = bool(standing.settings_of(other)['primary'])
+        state['displaced_primaries'] = displaced_map
+    return state
 
 
 async def configure_standing(
@@ -1466,8 +1497,6 @@ async def configure_standing(
     if notes is not None and len(notes) > NOTES_MAX_CHARS:
         raise ServiceError('invalid_notes', f'Notes hold at most {NOTES_MAX_CHARS} characters.', 400)
 
-    before = await read_standing_state(user_id, str(agent.id))
-
     body: dict[str, Any] = {}
     if enabled is not None:
         body['enabled'] = enabled
@@ -1487,6 +1516,13 @@ async def configure_standing(
     except ValueError as exc:
         raise ServiceError('invalid_standing', str(exc), 400) from None
 
+    displaced_ids = (
+        await _owned_primary_ids(user_id, exclude_agent_id=str(agent.id))
+        if cleaned['primary']
+        else []
+    )
+    before = await read_standing_state(user_id, str(agent.id), displaced_ids=displaced_ids)
+
     task = await standing.sync_home_task(
         agent,
         cleaned,
@@ -1501,7 +1537,7 @@ async def configure_standing(
         await standing.clear_other_primaries(agent, user_id)
     await standing.save_settings(agent, cleaned)
 
-    after = await read_standing_state(user_id, str(agent.id))
+    after = await read_standing_state(user_id, str(agent.id), displaced_ids=displaced_ids)
     view = await _standing_view_for(user_id, agent)
     requires_admin = not bool(getattr(agent, 'owner_id', None))
     return view, before, after, str(agent.id), requires_admin
@@ -1531,7 +1567,24 @@ async def restore_standing(user_id: str, agent_id: str, before: dict[str, Any]) 
     )
     if task is not None and 'notes' in before:
         await Task.update_one({'id': task.id}, {'notes': str(before['notes'] or '').strip() or None})
+    if restored['primary']:
+        await standing.clear_other_primaries(agent, user_id)
     await standing.save_settings(agent, restored)
+
+    displaced = before.get('displaced_primaries')
+    if isinstance(displaced, dict):
+        for other_id, was_primary in displaced.items():
+            if was_primary is not True:
+                continue
+            other = await agent_access.find_visible_agent(user_id, agent_id=str(other_id))
+            if other is None:
+                continue
+            if str(getattr(other, 'owner_id', '') or '') != str(user_id):
+                continue
+            other_settings = standing.settings_of(other)
+            other_settings['primary'] = True
+            await standing.clear_other_primaries(other, user_id)
+            await standing.save_settings(other, other_settings)
 
 
 async def trigger_checkin(user_id: str, *, agent_id: str | None = None) -> dict[str, Any]:

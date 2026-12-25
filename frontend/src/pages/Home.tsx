@@ -2903,6 +2903,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           ...(themeCtx?.mode ? { color_mode: themeCtx.mode } : {}),
           language: getLanguage(),
           viewport: currentViewport(),
+          voice_read_aloud: getSpeechPrefs().autoRead,
+          sidebar_open: sidebarOpen,
           ...(activeSessionId ? { session_id: activeSessionId } : {}),
           ...(activeChat?.project_id || draftProjectRef.current
             ? { project_id: activeChat?.project_id || draftProjectRef.current || undefined }

@@ -71,7 +71,9 @@ async def _restore_personal_skill(record: AppControlUndo) -> dict[str, Any]:
 async def _read_standing(record: AppControlUndo) -> dict[str, Any]:
     after = record.after_data()
     agent_id = str((after if isinstance(after, dict) else {}).get('agent_id') or record.target_ref or '')
-    return await services.read_standing_state(record.user_id, agent_id)
+    displaced = after.get('displaced_primaries') if isinstance(after, dict) else None
+    displaced_ids = list(displaced.keys()) if isinstance(displaced, dict) else None
+    return await services.read_standing_state(record.user_id, agent_id, displaced_ids=displaced_ids)
 
 
 async def _restore_standing(record: AppControlUndo) -> dict[str, Any]:

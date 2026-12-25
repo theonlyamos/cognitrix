@@ -55,6 +55,8 @@ export interface ActiveViewSnapshot {
   color_mode?: ActiveViewColorMode;
   language?: string;
   viewport?: ActiveViewViewport;
+  voice_read_aloud?: boolean;
+  sidebar_open?: boolean;
   project_id?: string;
   session_id?: string;
 }

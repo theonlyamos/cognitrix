@@ -441,11 +441,12 @@ async def test_connections_tier2_admin_secret_guards_and_mutations(db, monkeypat
 ])
 async def test_connections_tier3_summon_connect_widget(db, widget_kind):
     alice = await _user('Alice', 'alice@example.com', role='member')
+    kwargs = {'channel': 'telegram'} if widget_kind == 'channel_setup' else {'app_id': 'github'}
     with _as(alice):
         res = (await manage_connections.run(
             action='summon_connect_widget',
             kind=widget_kind,
-            app_id='github',
+            **kwargs,
         )).outcome
     assert res.status == 'success'
     assert res.undo is None
@@ -466,6 +467,41 @@ async def test_connections_tier3_summon_connect_widget(db, widget_kind):
         assert {'name', 'label', 'type', 'required'} <= set(field)
     # Tier 3 never creates undo records
     assert await AppControlUndo.find({'user_id': str(alice.id)}) == []
+
+
+@pytest.mark.parametrize(('channel_kind', 'expected_fields'), [
+    ('telegram', ['bot_token']),
+    ('discord', ['bot_token']),
+    ('slack', ['bot_token', 'app_token']),
+    ('teams', ['app_id', 'bot_token', 'tenant_id']),
+    ('whatsapp', ['app_id', 'bot_token', 'app_secret']),
+    ('sms', ['app_id', 'bot_token', 'phone_number']),
+])
+async def test_connections_channel_setup_widget_matches_channel_fields(db, channel_kind, expected_fields):
+    alice = await _user('Alice', 'alice-ch@example.com', role='member')
+    with _as(alice):
+        res = (await manage_connections.run(
+            action='summon_connect_widget',
+            kind='channel_setup',
+            channel=channel_kind,
+        )).outcome
+    assert res.status == 'success', res.text
+    assert res.widget['data']['endpoint'] == f'/api/v1/channels/{channel_kind}'
+    assert res.widget['data']['method'] == 'PUT'
+    assert [f['name'] for f in res.widget['data']['fields']] == expected_fields
+    assert all(f['required'] is True for f in res.widget['data']['fields'])
+
+
+async def test_connections_channel_setup_rejects_unknown_channel(db):
+    alice = await _user('Alice', 'alice-bad-ch@example.com', role='member')
+    with _as(alice):
+        res = (await manage_connections.run(
+            action='summon_connect_widget',
+            kind='channel_setup',
+            channel='unknown_chat',
+        )).outcome
+    assert res.status == 'error'
+    assert res.error.code == 'invalid_target'
 
 
 @pytest.mark.parametrize('bad_target', [
@@ -744,6 +780,61 @@ async def test_skills_standing_configure_undo_and_triggers(db, monkeypatch):
     assert st_undo['refresh_stores'] == ['agents', 'tasks']
     reloaded = await Agent.get(saved_agent.id)
     assert standing.settings_of(reloaded)['enabled'] is False
+
+
+async def test_configure_standing_undo_restores_displaced_primary_and_detects_drift(db):
+    from cognitrix.app_control.undo import UndoStale
+    from cognitrix.models.agent import Agent
+    from cognitrix.providers.base import LLM
+    from cognitrix.tasks import standing
+
+    alice = await _user('Alice', 'alice-primary@example.com', role='member')
+    uid = str(alice.id)
+    agent_a = Agent(
+        name='Assistant A',
+        system_prompt='Help A',
+        llm=LLM(provider='ollama', model='llama3'),
+        owner_id=uid,
+        automation={'standing': {'enabled': False, 'primary': True, 'brief': {}, 'every_minutes': 60, 'offers': False, 'acts': False}},
+    )
+    agent_b = Agent(
+        name='Assistant B',
+        system_prompt='Help B',
+        llm=LLM(provider='ollama', model='llama3'),
+        owner_id=uid,
+        automation={'standing': {'enabled': False, 'primary': False, 'brief': {}, 'every_minutes': 60, 'offers': False, 'acts': False}},
+    )
+    await agent_a.save()
+    await agent_b.save()
+
+    with _as(alice):
+        cfg = (await manage_skills.run(
+            action='configure_standing',
+            agent_id=str(agent_b.id),
+            primary=True,
+        )).outcome
+    assert cfg.status == 'success', cfg.text
+    assert cfg.undo is not None
+
+    a_after = await Agent.get(agent_a.id)
+    b_after = await Agent.get(agent_b.id)
+    assert standing.settings_of(a_after)['primary'] is False
+    assert standing.settings_of(b_after)['primary'] is True
+
+    # Manually flipping A's primary flag triggers stale-undo drift detection
+    a_drift = standing.settings_of(a_after)
+    a_drift['primary'] = True
+    await standing.save_settings(a_after, a_drift)
+    with pytest.raises(UndoStale):
+        await execute_undo(cfg.undo['undo_id'], user_id=uid)
+
+    # Restore A back to False so non-force undo succeeds and restores A as primary, B as non-primary
+    a_drift['primary'] = False
+    await standing.save_settings(a_after, a_drift)
+    undone = await execute_undo(cfg.undo['undo_id'], user_id=uid)
+    assert undone['status'] == 'undone'
+    assert standing.settings_of(await Agent.get(agent_a.id))['primary'] is True
+    assert standing.settings_of(await Agent.get(agent_b.id))['primary'] is False
 
 
 # ============================================================================

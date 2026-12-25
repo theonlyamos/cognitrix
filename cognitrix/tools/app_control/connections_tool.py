@@ -107,10 +107,7 @@ _WIDGET_SPECS: dict[str, dict[str, Any]] = {
         'endpoint': '/api/v1/channels/{target}',
         'method': 'PUT',
         'stage_link': _STAGE_CHANNELS,
-        'fields': [
-            {'name': 'bot_token', 'label': 'Bot token', 'type': 'password', 'required': True},
-            {'name': 'app_token', 'label': 'App-level token / secret (optional)', 'type': 'password', 'required': False},
-        ],
+        'fields': [],
     },
     'credential_vault': {
         'title': 'Save sign-in to credential vault',
@@ -246,9 +243,48 @@ def _validate_widget_target(target: str) -> str:
     return cleaned
 
 
+_CHANNEL_SETUP_FIELDS: dict[str, list[dict[str, Any]]] = {
+    'telegram': [
+        {'name': 'bot_token', 'label': 'Bot token', 'type': 'password', 'required': True, 'placeholder': '123456:ABC-...'},
+    ],
+    'discord': [
+        {'name': 'bot_token', 'label': 'Bot token', 'type': 'password', 'required': True},
+    ],
+    'slack': [
+        {'name': 'bot_token', 'label': 'Bot token (xoxb-...)', 'type': 'password', 'required': True, 'placeholder': 'xoxb-...'},
+        {'name': 'app_token', 'label': 'App-level token (xapp-...)', 'type': 'password', 'required': True, 'placeholder': 'xapp-...'},
+    ],
+    'teams': [
+        {'name': 'app_id', 'label': 'Microsoft App ID', 'type': 'text', 'required': True},
+        {'name': 'bot_token', 'label': 'Client secret', 'type': 'password', 'required': True},
+        {'name': 'tenant_id', 'label': 'Tenant ID', 'type': 'text', 'required': True},
+    ],
+    'whatsapp': [
+        {'name': 'app_id', 'label': 'Phone number ID', 'type': 'text', 'required': True},
+        {'name': 'bot_token', 'label': 'Access token', 'type': 'password', 'required': True},
+        {'name': 'app_secret', 'label': 'Meta App secret', 'type': 'password', 'required': True},
+    ],
+    'sms': [
+        {'name': 'app_id', 'label': 'Twilio Account SID', 'type': 'text', 'required': True, 'placeholder': 'AC...'},
+        {'name': 'bot_token', 'label': 'Twilio Auth Token', 'type': 'password', 'required': True},
+        {'name': 'phone_number', 'label': 'Twilio phone number', 'type': 'text', 'required': True, 'placeholder': '+15550102000'},
+    ],
+}
+
+
 def _build_connect_widget(widget_kind: str, *, target: str = '', note: str = '') -> dict[str, Any]:
     spec = _WIDGET_SPECS[widget_kind]
     safe_target = _validate_widget_target(target)
+    fields: list[dict[str, Any]] = spec['fields']
+    title = spec['title']
+    if widget_kind == 'channel_setup':
+        ch_kind = safe_target.lower()
+        if ch_kind not in _CHANNEL_SETUP_FIELDS:
+            allowed = ', '.join(sorted(_CHANNEL_SETUP_FIELDS))
+            raise ValueError(f'channel_setup requires channel to be one of: {allowed}.')
+        safe_target = ch_kind
+        fields = _CHANNEL_SETUP_FIELDS[ch_kind]
+        title = f'Connect {ch_kind} channel'
     endpoint = spec['endpoint'].format(target=safe_target or '{id}')
     if widget_kind == 'mcp_secret_headers' and not safe_target:
         endpoint = '/api/v1/mcp/servers'
@@ -259,7 +295,7 @@ def _build_connect_widget(widget_kind: str, *, target: str = '', note: str = '')
         id=wid,
         widget_id=wid,
         kind='auth_secret_card',
-        title=spec['title'],
+        title=title,
         subtitle=spec['subtitle'],
         tier=3,
         can_edit=True,
@@ -272,7 +308,7 @@ def _build_connect_widget(widget_kind: str, *, target: str = '', note: str = '')
             'method': spec['method'],
             'direct_to_server': True,
             'direct_only': True,
-            'fields': spec['fields'],
+            'fields': fields,
             'note': str(note or '').strip()[:300],
         },
     )
@@ -663,7 +699,11 @@ async def manage_connections(
                     'invalid_widget_kind',
                     f'kind must be one of: {allowed}.',
                 )
-            target = app_id or server_id or channel or credential or name
+            target = (
+                (channel or name or app_id or server_id or credential)
+                if widget_kind == 'channel_setup'
+                else (app_id or server_id or channel or credential or name)
+            )
             try:
                 widget = _build_connect_widget(widget_kind, target=target, note=description or '')
             except ValueError as exc:
