@@ -9,6 +9,7 @@ import { cn } from '@/lib/utils';
 import { answerApproval } from '@/lib/approvals';
 import { updateMcpServer } from '@/lib/mcp';
 import { tr, trn } from '@/lib/i18n';
+import { DockToStageButton } from '@/components/stage/DockToStageButton';
 
 function itemTitle(item: InboxItem): string {
   if (item.kind === 'approval') return tr('ui.inbox.runToolName', { tool_name: item.tool_name });
@@ -470,16 +471,44 @@ function SkillDraftDetail({ item, onDone }: { item: InboxSkillDraft; onDone: () 
 
 type InboxTab = 'needs' | 'recent';
 
+export interface InboxProps {
+  embedded?: boolean;
+  initialTab?: 'waiting' | 'recent';
+  itemId?: string;
+}
+
+const toInboxTab = (value?: 'waiting' | 'recent'): InboxTab => (value === 'recent' ? 'recent' : 'needs');
+
 /** One place for what agents send you: what is waiting on an answer, and what happened lately. */
-export default function Inbox() {
+export default function Inbox({
+  embedded = false,
+  initialTab,
+  itemId: itemIdProp,
+}: InboxProps = {}) {
   const { inbox, inboxLoaded, refreshInbox, openInboxItem, unread } = useNotifications();
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(() => itemIdProp ?? null);
   // An alert you opened is marked read right away, so it leaves "Needs you".
   // It stays on screen (and in its place in the list) until you move on.
   const [opened, setOpened] = useState<{ item: InboxItem; index: number } | null>(null);
   const [params, setParams] = useSearchParams();
-  const tab: InboxTab = params.get('tab') === 'recent' ? 'recent' : 'needs';
-  const setTab = (next: InboxTab) => setParams(next === 'recent' ? { tab: 'recent' } : {}, { replace: true });
+  const [localTab, setLocalTab] = useState<InboxTab>(() => toInboxTab(initialTab));
+
+  useEffect(() => {
+    if (embedded && initialTab) setLocalTab(toInboxTab(initialTab));
+  }, [embedded, initialTab]);
+
+  const tab: InboxTab = embedded
+    ? localTab
+    : params.has('tab')
+      ? (params.get('tab') === 'recent' ? 'recent' : 'needs')
+      : toInboxTab(initialTab);
+  const setTab = (next: InboxTab) => {
+    if (embedded) {
+      setLocalTab(next);
+      return;
+    }
+    setParams(next === 'recent' ? { tab: 'recent' } : {}, { replace: true });
+  };
 
   const items = useMemo(() => {
     if (!opened || inbox.some((i) => i.id === opened.item.id)) return inbox;
@@ -487,8 +516,8 @@ export default function Inbox() {
     list.splice(Math.min(opened.index, list.length), 0, opened.item);
     return list;
   }, [inbox, opened]);
-  const wanted = params.get('item');
-  const activeId = wanted || selectedId;
+  const urlWanted = embedded ? null : params.get('item');
+  const activeId = urlWanted || selectedId;
   const selected = activeId ? items.find((i) => i.id === activeId) : inbox[0];
 
   const open = (item: InboxItem) => {
@@ -501,22 +530,38 @@ export default function Inbox() {
     }
   };
 
+  // Sync explicit itemId prop override when provided or updated (without blocking later user picks).
+  const handledPropItemRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!itemIdProp || !inboxLoaded) return;
+    if (handledPropItemRef.current === itemIdProp) return;
+    handledPropItemRef.current = itemIdProp;
+    const item = inbox.find((i) => i.id === itemIdProp);
+    if (item) {
+      open(item);
+    } else {
+      setSelectedId(itemIdProp);
+      setOpened(null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [itemIdProp, inboxLoaded]);
+
   // /inbox?item=<id> opens that item (the Dashboard links alerts here).
   useEffect(() => {
-    if (!wanted || !inboxLoaded) return;
-    const item = inbox.find((i) => i.id === wanted);
+    if (!urlWanted || !inboxLoaded) return;
+    const item = inbox.find((i) => i.id === urlWanted);
     if (item) {
       open(item);
     } else {
       // Keep this ID selected if the notification arrived after its request ended.
-      setSelectedId(wanted);
+      setSelectedId(urlWanted);
       setOpened(null);
     }
     const next = new URLSearchParams(params);
     next.delete('item');
     setParams(next, { replace: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [wanted, inboxLoaded]);
+  }, [urlWanted, inboxLoaded]);
 
   const dismissable = inbox.filter((i): i is InboxNotification | InboxOffer => i.kind === 'notification' || i.kind === 'offer');
   const [dismissingAll, setDismissingAll] = useState(false);
@@ -584,7 +629,15 @@ export default function Inbox() {
 
   return (
     <div ref={pageRef} tabIndex={-1} className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-bg text-fg outline-none">
-      <PageHeader title={tr('ui.inbox.inbox')} subtitle={tr('ui.inbox.questionsAndApprovalsWaitingOn')} />
+      {embedded ? (
+        <header className="flex min-h-12 flex-none items-center justify-between gap-2 border-b border-line px-4 py-2">
+          <h1 className="truncate text-[15px] font-semibold tracking-tight">{tr('ui.inbox.inbox')}</h1>
+        </header>
+      ) : (
+        <PageHeader title={tr('ui.inbox.inbox')} subtitle={tr('ui.inbox.questionsAndApprovalsWaitingOn')}>
+          <DockToStageButton kind="inbox" id={selected?.id} sub={tab === 'recent' ? 'recent' : 'waiting'} />
+        </PageHeader>
+      )}
       <ListToolbar>
         <FilterChips<InboxTab>
           label={tr('ui.inbox.show')}
@@ -620,7 +673,12 @@ export default function Inbox() {
         <div className="flex min-h-0 flex-1 overflow-hidden">
           <aside
             aria-label={tr('ui.inbox.waitingOnYou')}
-            className={cn('flex w-[320px] flex-none flex-col border-r border-line bg-panel max-md:w-full max-md:border-r-0', selectedId && 'max-md:hidden')}
+            className={cn(
+              'flex flex-none flex-col border-line bg-panel',
+              embedded
+                ? (selectedId ? 'hidden' : 'w-full border-r-0')
+                : cn('w-[320px] border-r max-md:w-full max-md:border-r-0', selectedId && 'max-md:hidden'),
+            )}
           >
             <ul className="flex-1 overflow-y-auto p-2">
               {!inboxLoaded && <LoadingState label={tr('ui.inbox.loadingInbox')} />}
@@ -645,9 +703,14 @@ export default function Inbox() {
               ))}
             </ul>
           </aside>
-          <section className={cn('min-w-0 flex-1 overflow-y-auto px-7 py-6 max-md:px-4', selectedId ? 'block' : 'hidden md:block')}>
+          <section className={cn(
+            'min-w-0 flex-1 overflow-y-auto',
+            embedded
+              ? (selectedId ? 'block px-4 py-4' : 'hidden')
+              : cn('px-7 py-6 max-md:px-4', selectedId ? 'block' : 'hidden md:block'),
+          )}>
             <div className="mx-auto max-w-[760px]">
-              <button type="button" onClick={() => setSelectedId(null)} className="mb-4 text-[13px] text-fg-dim hover:text-fg md:hidden">
+              <button type="button" onClick={() => setSelectedId(null)} className={cn('mb-4 text-[13px] text-fg-dim hover:text-fg', !embedded && 'md:hidden')}>
                 {tr('ui.inbox.allItems')}
               </button>
               {selected ? (

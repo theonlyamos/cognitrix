@@ -18,6 +18,7 @@ import { PageHeader, LoadingState, ErrorState } from '@/components/list-ui';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 import { LIGHT } from '@/lib/sharedGet';
+import { DockToStageButton } from '@/components/stage/DockToStageButton';
 
 export type { MeetingSummary } from '@/components/meetings/types';
 
@@ -60,12 +61,17 @@ function RowEnd({ m, group }: { m: MeetingSummary; group: Group }) {
   return <span className="flex-none font-mono text-[11px] text-fg-dim">{group === 'earlier' ? day(m.created_at).replace(/,? \d{4}$/, '') : clock(m.created_at)}</span>;
 }
 
-export default function Meetings() {
+export interface MeetingsProps {
+  embedded?: boolean;
+  meetingId?: string;
+}
+
+export default function Meetings({ embedded = false, meetingId: meetingIdProp }: MeetingsProps = {}) {
   const { data, loading, error, refetch } = useResource<MeetingList>('/meetings');
   const [agents, setAgents] = useState<AgentLite[]>([]);
   const [params, setParams] = useSearchParams();
-  const [open, setOpen] = useState<string | null>(params.get('open'));
-  const [callId, setCallId] = useState<string | null>(params.get('call'));
+  const [open, setOpen] = useState<string | null>(() => meetingIdProp ?? (embedded ? null : params.get('open')));
+  const [callId, setCallId] = useState<string | null>(() => (embedded ? null : params.get('call')));
   const [filter, setFilter] = useState<Filter>('all');
   const [joining, setJoining] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -77,10 +83,15 @@ export default function Meetings() {
   const calendar = useCalendar();
   const meetings = data?.meetings ?? [];
 
+  useEffect(() => {
+    if (meetingIdProp !== undefined) setOpen(meetingIdProp || null);
+  }, [meetingIdProp]);
+
   // An Inbox alert links here with ?open=<id> (a meeting) or ?call=<id> (a
   // calendar call), also while this page is already open (a notification
   // pressed); keep the address clean after.
   useEffect(() => {
+    if (embedded) return;
     const openParam = params.get('open');
     const callParam = params.get('call');
     if (!openParam && !callParam) return;
@@ -90,7 +101,7 @@ export default function Meetings() {
     next.delete('open');
     next.delete('call');
     setParams(next, { replace: true });
-  }, [params, setParams]);
+  }, [embedded, params, setParams]);
 
   useEffect(() => {
     api.get<AgentLite[]>('/agents', { params: LIGHT }).then((r) => setAgents((r.data ?? []).filter((a) => a.id))).catch(() => {});
@@ -186,24 +197,43 @@ export default function Meetings() {
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-bg text-fg">
-      <PageHeader title={tr('ui.meetings.meetings')}>
-        <MeetingSearch className="hidden w-[300px] md:block lg:w-[340px]" onOpen={show} />
-        <button type="button" onClick={() => setSettingsOpen(true)} aria-label={tr('ui.meetingExtras.meetingSettings')} title={tr('ui.meetingExtras.meetingSettings')}
-          className="flex h-10 w-10 items-center justify-center rounded-lg text-fg-dim hover:bg-panel-2 hover:text-fg md:h-8 md:w-8">
-          <Settings2 size={17} aria-hidden />
-        </button>
-        {newMenu}
-        <input ref={fileInput} type="file" accept={ACCEPT} className="hidden" aria-label={tr('ui.meetings.meetingRecording')} onChange={(e) => void upload(e)} />
-      </PageHeader>
+      {embedded ? (
+        <header className="flex min-h-12 flex-none items-center justify-between gap-2 border-b border-line px-4 py-2">
+          <h1 className="truncate text-[15px] font-semibold tracking-tight">{tr('ui.meetings.meetings')}</h1>
+          <div className="flex flex-none items-center gap-1.5">
+            <button type="button" onClick={() => setSettingsOpen(true)} aria-label={tr('ui.meetingExtras.meetingSettings')} title={tr('ui.meetingExtras.meetingSettings')}
+              className="flex h-9 w-9 items-center justify-center rounded-lg text-fg-dim hover:bg-panel-2 hover:text-fg md:h-8 md:w-8">
+              <Settings2 size={17} aria-hidden />
+            </button>
+            {newMenu}
+          </div>
+          <input ref={fileInput} type="file" accept={ACCEPT} className="hidden" aria-label={tr('ui.meetings.meetingRecording')} onChange={(e) => void upload(e)} />
+        </header>
+      ) : (
+        <PageHeader title={tr('ui.meetings.meetings')}>
+          <MeetingSearch className="hidden w-[300px] md:block lg:w-[340px]" onOpen={show} />
+          <button type="button" onClick={() => setSettingsOpen(true)} aria-label={tr('ui.meetingExtras.meetingSettings')} title={tr('ui.meetingExtras.meetingSettings')}
+            className="flex h-10 w-10 items-center justify-center rounded-lg text-fg-dim hover:bg-panel-2 hover:text-fg md:h-8 md:w-8">
+            <Settings2 size={17} aria-hidden />
+          </button>
+          <DockToStageButton kind="meeting" id={open ?? undefined} />
+          {newMenu}
+          <input ref={fileInput} type="file" accept={ACCEPT} className="hidden" aria-label={tr('ui.meetings.meetingRecording')} onChange={(e) => void upload(e)} />
+        </PageHeader>
+      )}
       {loading && !data ? (
         <LoadingState label={tr('ui.meetings.loadingMeetings')} />
       ) : error ? (
         <ErrorState message={error} onRetry={refetch} />
       ) : (
         <div className="flex min-h-0 flex-1">
-          <div className={cn('min-h-0 w-full flex-col overflow-y-auto md:flex md:w-[340px] md:flex-none md:border-r md:border-line lg:w-[360px]', open ? 'hidden' : 'flex')}>
+          <div className={cn(
+            'min-h-0 w-full flex-col overflow-y-auto',
+            !embedded && 'md:flex md:w-[340px] md:flex-none md:border-r md:border-line lg:w-[360px]',
+            open ? 'hidden' : 'flex',
+          )}>
             <div className="flex flex-col gap-3 px-3 pb-2 pt-3">
-              <MeetingSearch className="md:hidden" onOpen={show} />
+              <MeetingSearch className={cn(!embedded && 'md:hidden')} onOpen={show} />
               {data && !data.voice_ready && (
                 <p className="rounded-[10px] border border-line bg-panel px-3 py-2 text-[12.5px] leading-relaxed">
                   {tr('ui.meetings.meetingNotesUseYourSpeech')}{' '}
@@ -271,7 +301,7 @@ export default function Meetings() {
               </nav>
             )}
           </div>
-          <main className={cn('min-h-0 min-w-0 flex-1 flex-col', open ? 'flex' : 'hidden md:flex')} aria-label={tr('ui.meetings.meeting')}>
+          <main className={cn('min-h-0 min-w-0 flex-1 flex-col', open ? 'flex' : embedded ? 'hidden' : 'hidden md:flex')} aria-label={tr('ui.meetings.meeting')}>
             {open ? (
               <MeetingDetail key={open} id={open} agents={agents} onBack={() => setOpen(null)} onOpen={show}
                 onChanged={() => refetch({ silent: true })} />

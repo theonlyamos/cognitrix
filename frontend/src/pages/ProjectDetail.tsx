@@ -25,6 +25,7 @@ import {
   updateProject, waitingText, type Project, type ProjectChanges, type ProjectChat, type ProjectInput, type ProjectWaiting,
 } from '@/lib/projects';
 import { cn } from '@/lib/utils';
+import { DockToStageButton } from '@/components/stage/DockToStageButton';
 
 const TABS = ['overview', 'chats', 'library', 'changes', 'pulls', 'tasks', 'memory', 'settings'] as const;
 type Tab = typeof TABS[number];
@@ -62,18 +63,46 @@ interface ProjectPulls { pull_requests: PullRequestWatch[]; watch_prs: boolean; 
 type Options = ReturnType<typeof useProjectOptions>;
 
 
-/** One project: its own menu on the left (or pills on a phone), an Overview of what needs you,
- *  and its chats, file changes, pull requests, tasks, memories and settings. */
-export default function ProjectDetail() {
-  const { projectId = '' } = useParams();
-  // A fresh page per project: nothing loaded for, picked in or saved from one project
-  // (memories, pull requests, the agent for new chats, a save still in flight) reaches another.
-  return <ProjectPage key={projectId} projectId={projectId} />;
+export interface ProjectDetailProps {
+  embedded?: boolean;
+  projectId?: string;
+  initialTab?: string;
 }
 
-function ProjectPage({ projectId }: { projectId: string }) {
+/** One project: its own menu on the left (or pills on a phone), an Overview of what needs you,
+ *  and its chats, file changes, pull requests, tasks, memories and settings. */
+export default function ProjectDetail({
+  embedded = false,
+  projectId: projectIdProp,
+  initialTab,
+}: ProjectDetailProps = {}) {
+  const { projectId: routeProjectId = '' } = useParams();
+  const projectId = projectIdProp ?? routeProjectId;
+  // A fresh page per project: nothing loaded for, picked in or saved from one project
+  // (memories, pull requests, the agent for new chats, a save still in flight) reaches another.
+  return <ProjectPage key={projectId} projectId={projectId} embedded={embedded} initialTab={initialTab} />;
+}
+
+function ProjectPage({
+  projectId,
+  embedded = false,
+  initialTab,
+}: {
+  projectId: string;
+  embedded?: boolean;
+  initialTab?: string;
+}) {
   const { tab: rawTab } = useParams();
-  const tab: Tab = TABS.find((t) => t === rawTab) ?? 'overview';
+  const [localTab, setLocalTab] = useState<Tab>(() => TABS.find((t) => t === initialTab) ?? 'overview');
+  const [localChangesChatId, setLocalChangesChatId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!embedded || !initialTab) return;
+    const found = TABS.find((t) => t === initialTab);
+    if (found) setLocalTab(found);
+  }, [embedded, initialTab]);
+
+  const tab: Tab = embedded ? localTab : (TABS.find((t) => t === (initialTab ?? rawTab)) ?? 'overview');
   const navigate = useNavigate();
   const options = useProjectOptions();
   const [project, setProject] = useState<Project | null>(null);
@@ -133,8 +162,21 @@ function ProjectPage({ projectId }: { projectId: string }) {
 
   const chats = Array.isArray(project.chats) ? project.chats : [];
   const waiting = Array.isArray(project.waiting) ? project.waiting : [];
-  const go = (t: Tab) => navigate(t === 'overview' ? `/projects/${project.id}` : `/projects/${project.id}/${t}`);
-  const goChanges = (sessionId: string) => navigate(`/projects/${project.id}/changes?chat=${encodeURIComponent(sessionId)}`);
+  const go = (t: Tab) => {
+    if (embedded) {
+      setLocalTab(t);
+      return;
+    }
+    navigate(t === 'overview' ? `/projects/${project.id}` : `/projects/${project.id}/${t}`);
+  };
+  const goChanges = (sessionId: string) => {
+    if (embedded) {
+      setLocalChangesChatId(sessionId);
+      setLocalTab('changes');
+      return;
+    }
+    navigate(`/projects/${project.id}/changes?chat=${encodeURIComponent(sessionId)}`);
+  };
   // Only an agent of this project starts its chats.
   const chatAgent = project.agents.includes(newAgent) ? newAgent : project.agents[0] ?? '';
   const startChat = () => navigate(newProjectChatHref(project, chatAgent || undefined));
@@ -149,24 +191,35 @@ function ProjectPage({ projectId }: { projectId: string }) {
 
   return (
     <div className="flex h-full min-w-0 flex-1 overflow-hidden bg-bg text-fg">
-      <ProjectRail project={project} tab={tab} counts={counts} pendingChanges={changes?.pending ?? 0} chats={chats}
-        agentOf={agentOf} options={options} onTab={go} />
+      {!embedded && (
+        <ProjectRail project={project} tab={tab} counts={counts} pendingChanges={changes?.pending ?? 0} chats={chats}
+          agentOf={agentOf} options={options} onTab={go} />
+      )}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Phone: project name and the sections as pills. */}
-        <header className="app-page-header flex min-h-14 flex-none items-center gap-2 border-b border-line py-2 pl-16 pr-4 md:hidden">
-          <Link to="/projects" aria-label={tr('ui.projects.projects')} className="grid h-9 w-9 flex-none place-items-center rounded-md text-fg-dim hover:bg-panel-2">
-            <ChevronLeft className="h-4 w-4" />
-          </Link>
+        {/* Phone (and embedded stage pane): project name and the sections as pills. */}
+        <header className={cn(
+          'app-page-header flex min-h-12 flex-none items-center gap-2 border-b border-line py-2',
+          embedded ? 'px-4' : 'min-h-14 pl-16 pr-4 md:hidden',
+        )}>
+          {!embedded && (
+            <Link to="/projects" aria-label={tr('ui.projects.projects')} className="grid h-9 w-9 flex-none place-items-center rounded-md text-fg-dim hover:bg-panel-2">
+              <ChevronLeft className="h-4 w-4" />
+            </Link>
+          )}
           <h1 className="flex min-w-0 flex-1 items-center gap-2 text-[16px] font-semibold">
             <span className="h-2.5 w-2.5 flex-none rounded-full" style={{ background: projectSwatch(project) }} />
             <span className="truncate">{project.name}</span>
           </h1>
           {!project.archived && <Button size="sm" onClick={startChat}><Plus size={14} aria-hidden className="mr-1" />{tr('ui.projects.chat')}</Button>}
         </header>
-        <nav role="tablist" aria-label={tr('ui.projects.sections')} className="flex flex-none gap-1.5 overflow-x-auto border-b border-line px-4 py-2.5 md:hidden">
+        <nav role="tablist" aria-label={tr('ui.projects.sections')} className={cn(
+          'flex flex-none gap-1.5 overflow-x-auto border-b border-line px-4 py-2',
+          !embedded && 'py-2.5 md:hidden',
+        )}>
           {TABS.map((t) => (
             <button key={t} role="tab" type="button" aria-selected={tab === t} onClick={() => go(t)}
               className={cn('min-h-9 flex-none whitespace-nowrap rounded-full border px-3 text-[12.5px]',
+                embedded && 'md:min-h-7',
                 tab === t ? 'border-fg bg-fg text-bg' : 'border-line bg-panel text-fg-dim')}>
               {tabLabel(t)}
               {(counts[t] ?? 0) > 0 && <span className="ml-1.5 font-mono text-[11px] opacity-70">{counts[t]}</span>}
@@ -174,6 +227,7 @@ function ProjectPage({ projectId }: { projectId: string }) {
           ))}
         </nav>
         {/* Desktop: the section's title. */}
+        {!embedded && (
         <header className="app-page-header hidden min-h-[62px] flex-none items-center gap-3 border-b border-line px-6 py-2.5 md:flex">
           <div className="min-w-0 flex-1">
             <h1 className="truncate text-[19px] font-semibold tracking-tight">
@@ -208,7 +262,9 @@ function ProjectPage({ projectId }: { projectId: string }) {
             </label>
           )}
           {chatActions && <Button size="sm" onClick={startChat}><Plus size={14} aria-hidden className="mr-1" />{tr('ui.projects.newChat')}</Button>}
+          <DockToStageButton kind="project" id={project.id} sub={tab} />
         </header>
+        )}
         <div className="min-h-0 flex-1 overflow-y-auto">
           {tab === 'overview' && (
             <OverviewTab project={project} chats={chats} waiting={waiting} changes={changes} memories={memories}
@@ -220,7 +276,16 @@ function ProjectPage({ projectId }: { projectId: string }) {
             <Artifacts projectId={project.id} projectEmptyAction={project.archived ? undefined
               : <Button size="sm" onClick={startChat}><Plus size={14} aria-hidden className="mr-1" />{tr('ui.projects.newChat')}</Button>} />
           )}
-          {tab === 'changes' && <ChangesTab changes={changes} error={changesError} agentOf={agentOf} onRefresh={loadChanges} />}
+          {tab === 'changes' && (
+            <ChangesTab
+              changes={changes}
+              error={changesError}
+              agentOf={agentOf}
+              onRefresh={loadChanges}
+              embedded={embedded}
+              initialChatId={localChangesChatId}
+            />
+          )}
           {tab === 'pulls' && <PullRequestsTab data={pulls} error={pullsError} onReload={loadPulls} />}
           {tab === 'tasks' && <TasksTab project={project} />}
           {tab === 'memory' && <MemoryTab projectId={project.id} rows={memories} loadError={memoriesError} onChanged={loadMemories} />}
@@ -569,16 +634,27 @@ function ChatsTab({ project, chats, agentOf, onChanged, onNew }: {
 /* --------------------------------------------------------------- changes */
 
 /** Every chat's file changes: chats on the left as cards, the picked chat's files and diffs beside them. */
-function ChangesTab({ changes, error, agentOf, onRefresh }: {
+function ChangesTab({ changes, error, agentOf, onRefresh, embedded = false, initialChatId }: {
   changes: ProjectChanges | null; error: string; agentOf: Map<string, Options['agents'][number]>; onRefresh: () => void;
+  embedded?: boolean; initialChatId?: string | null;
 }) {
   const [params, setParams] = useSearchParams();
+  const [localChat, setLocalChat] = useState<string | null>(() => initialChatId ?? null);
+  useEffect(() => {
+    if (embedded && initialChatId) setLocalChat(initialChatId);
+  }, [embedded, initialChatId]);
   const chats = changes?.chats ?? [];
   // A Review card names its chat (?chat=); otherwise the first chat with changes to review.
-  const asked = params.get('chat');
+  const asked = embedded ? localChat : params.get('chat');
   const current = (asked && chats.some((c) => c.session_id === asked) ? asked : null)
     ?? chats.find((c) => c.pending > 0)?.session_id ?? chats[0]?.session_id ?? null;
-  const pick = (sessionId: string) => setParams((p) => { const next = new URLSearchParams(p); next.set('chat', sessionId); return next; }, { replace: true });
+  const pick = (sessionId: string) => {
+    if (embedded) {
+      setLocalChat(sessionId);
+      return;
+    }
+    setParams((p) => { const next = new URLSearchParams(p); next.set('chat', sessionId); return next; }, { replace: true });
+  };
 
   if (changes === null && error) return <ErrorState message={error} onRetry={onRefresh} />;
   if (changes === null) return <LoadingState label={tr('ui.projects.loading')} />;

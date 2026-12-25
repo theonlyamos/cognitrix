@@ -21,13 +21,18 @@ import {
 } from '@/lib/projects';
 import { cn } from '@/lib/utils';
 import { LIGHT } from '@/lib/sharedGet';
+import { DockToStageButton } from '@/components/stage/DockToStageButton';
 
 interface Named { id: string; name: string; avatar?: AgentAvatar | null }
 type Filter = 'active' | 'pinned' | 'archived';
 const STRIP = 3;
 
+export interface ProjectsProps {
+  embedded?: boolean;
+}
+
 /** Projects: what's waiting on you across every project first, then one wide row per project. */
-export default function Projects() {
+export default function Projects({ embedded = false }: ProjectsProps = {}) {
   const navigate = useNavigate();
   const [filter, setFilter] = useState<Filter>('active');
   const archived = filter === 'archived';
@@ -96,13 +101,24 @@ export default function Projects() {
   const strip = archived ? [] : waiting.filter((w) => byId.has(w.project_id || ''));
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-bg text-fg">
-      <PageHeader title={tr('ui.projects.projects')} subtitle={trn(count, 'ui.projects.count_one', 'ui.projects.count_other')}>
-        <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={tr('ui.projects.search')}
-          aria-label={tr('ui.projects.search')} className="hidden h-8 w-[220px] md:block" />
-        <Button size="sm" onClick={() => setCreating(true)}><Plus size={15} strokeWidth={2.2} aria-hidden className="mr-1.5 flex-none" />{tr('ui.projects.newProject')}</Button>
-      </PageHeader>
+      {embedded ? (
+        <header className="flex min-h-12 flex-none items-center justify-between gap-2 border-b border-line px-4 py-2">
+          <h1 className="truncate text-[15px] font-semibold tracking-tight">{tr('ui.projects.projects')}</h1>
+          <Button size="sm" onClick={() => setCreating(true)}><Plus size={15} strokeWidth={2.2} aria-hidden className="mr-1.5 flex-none" />{tr('ui.projects.newProject')}</Button>
+        </header>
+      ) : (
+        <PageHeader title={tr('ui.projects.projects')} subtitle={trn(count, 'ui.projects.count_one', 'ui.projects.count_other')}>
+          <Input value={query} onChange={(e) => setQuery(e.target.value)} placeholder={tr('ui.projects.search')}
+            aria-label={tr('ui.projects.search')} className="hidden h-8 w-[220px] md:block" />
+          <DockToStageButton kind="project" />
+          <Button size="sm" onClick={() => setCreating(true)}><Plus size={15} strokeWidth={2.2} aria-hidden className="mr-1.5 flex-none" />{tr('ui.projects.newProject')}</Button>
+        </PageHeader>
+      )}
       <div className="flex-1 overflow-y-auto">
-        <div className="mx-auto flex w-full max-w-[1200px] flex-col gap-5 px-4 py-4 md:px-6 md:py-5">
+        <div className={cn(
+          'mx-auto flex w-full max-w-[1200px] flex-col gap-5',
+          embedded ? 'px-4 py-3' : 'px-4 py-4 md:px-6 md:py-5',
+        )}>
           {error && <p role="alert" className="text-[12.5px] text-danger-ink">{error}</p>}
 
           {strip.length > 0 && (

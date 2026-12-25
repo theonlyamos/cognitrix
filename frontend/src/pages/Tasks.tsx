@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useResource } from '@/hooks/useResource';
 import { usePolling } from '@/hooks/usePolling';
@@ -13,6 +13,8 @@ import { friendlyTime, relativeTime, scheduleInWords } from '@/lib/plain';
 import type { AgentAvatar } from '@/lib/agentAvatar';
 import { tr } from '@/lib/i18n';
 import { LIGHT } from '@/lib/sharedGet';
+import { DockToStageButton } from '@/components/stage/DockToStageButton';
+import { cn } from '@/lib/utils';
 
 interface Task {
   id: string;
@@ -58,15 +60,30 @@ function taskStatus(t: Task, needsYou: boolean): string {
   return t.status || 'pending';
 }
 
+export interface TasksProps {
+  embedded?: boolean;
+  initialFilter?: 'all' | 'scheduled' | 'running';
+}
+
 /** Every piece of work agents do on their own: one-off, scheduled, or woken by an event. */
-export default function Tasks() {
+export default function Tasks({ embedded = false, initialFilter }: TasksProps = {}) {
   const { data, loading, error, refetch } = useResource<Task[]>('/tasks');
   const agents = useResource<AgentRow[]>('/agents', LIGHT);
   const watched = useResource<PullRequestWatch[]>('/github/watches');
   const notifications = useOptionalNotifications();
   const [params, setParams] = useSearchParams();
   const [query, setQuery] = useState('');
-  const show: Show = SHOWS.includes(params.get('show') as Show) ? (params.get('show') as Show) : 'all';
+  const [localShow, setLocalShow] = useState<Show>(() => initialFilter ?? 'all');
+
+  useEffect(() => {
+    if (embedded && initialFilter) setLocalShow(initialFilter);
+  }, [embedded, initialFilter]);
+
+  const show: Show = embedded
+    ? localShow
+    : SHOWS.includes(params.get('show') as Show)
+      ? (params.get('show') as Show)
+      : (initialFilter ?? 'all');
 
   usePolling(() => {
     refetch({ silent: true });
@@ -102,6 +119,10 @@ export default function Tasks() {
   });
 
   const setShow = (next: Show) => {
+    if (embedded) {
+      setLocalShow(next);
+      return;
+    }
     const copy = new URLSearchParams(params);
     if (next === 'all') copy.delete('show');
     else copy.set('show', next);
@@ -118,9 +139,17 @@ export default function Tasks() {
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-bg text-fg">
-      <PageHeader title={tr('ui.tasks.tasks')} subtitle={tr('ui.tasks.workYourAgentsDoOn')}>
-        <NewButton to="/tasks/new" label={tr('ui.tasks.newTask_17b2')} />
-      </PageHeader>
+      {embedded ? (
+        <header className="flex min-h-12 flex-none items-center justify-between gap-2 border-b border-line px-4 py-2">
+          <h1 className="truncate text-[15px] font-semibold tracking-tight">{tr('ui.tasks.tasks')}</h1>
+          <NewButton to="/tasks/new" label={tr('ui.tasks.newTask_17b2')} />
+        </header>
+      ) : (
+        <PageHeader title={tr('ui.tasks.tasks')} subtitle={tr('ui.tasks.workYourAgentsDoOn')}>
+          <DockToStageButton kind="task" sub={show === 'scheduled' || show === 'running' ? show : undefined} />
+          <NewButton to="/tasks/new" label={tr('ui.tasks.newTask_17b2')} />
+        </PageHeader>
+      )}
 
       {tasks.length > 0 && (
         <ListToolbar>
@@ -175,7 +204,10 @@ export default function Tasks() {
                 <li key={t.id}>
                   <Link
                     to={`/tasks/${t.id}`}
-                    className="group flex items-center gap-3 border-b border-line px-4 py-3 transition-colors hover:bg-panel-2 md:px-6"
+                    className={cn(
+                      'group flex items-center gap-3 border-b border-line transition-colors hover:bg-panel-2',
+                      embedded ? 'px-4 py-2.5' : 'px-4 py-3 md:px-6',
+                    )}
                   >
                     <AgentBadge name={agent?.name ?? t.title} avatar={agent?.avatar} size="lg" />
                     <div className="min-w-0 flex-1">

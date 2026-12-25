@@ -41,6 +41,7 @@ import { installedChanged, useInstalledApps } from '@/lib/installedApps';
 import {
   Group, SectionHeader, SettingRow, SubHeading, buttonClass, quietButtonClass,
 } from '@/components/settings/ui';
+import { DockToStageButton } from '@/components/stage/DockToStageButton';
 
 const onWindows = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent);
 
@@ -106,6 +107,9 @@ const MOVED: Record<string, string> = {
   'chat-apps': 'apps#chat-apps',
   email: 'apps#agent-email',
   audit: 'people#activity',
+  proactivity: 'assistant',
+  'quiet-hours': 'assistant',
+  brief: 'assistant',
 };
 /** Where an anchor of the old Agent access page lives now. */
 const MOVED_ANCHOR: Record<string, string> = {
@@ -738,7 +742,40 @@ function matches(section: SectionMeta, query: string) {
   return q.split(/\s+/).every((word) => hay.includes(word));
 }
 
-export default function Settings() {
+export interface SettingsProps {
+  embedded?: boolean;
+  initialSection?: string;
+  anchor?: string;
+  highlightKeys?: string[];
+}
+
+function resolveSectionTarget(
+  raw: string | undefined,
+  visible: SectionMeta[],
+): { section: SectionId; anchor: string } {
+  const fallback = visible[0]?.id ?? 'account';
+  if (!raw) return { section: fallback, anchor: '' };
+  const [rawName, rawHash = ''] = raw.trim().split('#');
+  const name = rawName.trim().toLowerCase();
+  const mapped = MOVED[name];
+  if (mapped) {
+    const [mappedSection, mappedAnchor = ''] = mapped.split('#');
+    const found = visible.find((s) => s.id === mappedSection);
+    return {
+      section: found?.id ?? fallback,
+      anchor: rawHash || mappedAnchor,
+    };
+  }
+  const found = visible.find((s) => s.id === name);
+  return { section: found?.id ?? fallback, anchor: rawHash };
+}
+
+export default function Settings({
+  embedded = false,
+  initialSection,
+  anchor,
+  highlightKeys,
+}: SettingsProps = {}) {
   const desktopApp = isDesktop();
   const { section } = useParams<{ section?: string }>();
   const location = useLocation();
@@ -746,34 +783,102 @@ export default function Settings() {
   const t = useT();
   const { user } = useUser();
   const admin = Boolean(user?.is_admin) && !desktopApp;
+  const contentRef = useRef<HTMLDivElement>(null);
 
   const visible = useMemo(
     () => SECTIONS.filter((s) => desktopApp || !s.desktopOnly),
     [desktopApp],
   );
+  const [localSection, setLocalSection] = useState<SectionId>(
+    () => resolveSectionTarget(initialSection, visible).section,
+  );
+  const [localAnchor, setLocalAnchor] = useState<string>(
+    () => (anchor ?? resolveSectionTarget(initialSection, visible).anchor).replace(/^#/, ''),
+  );
+
+  // Sync section and derived anchor when embedded props update.
+  useEffect(() => {
+    if (!embedded) return;
+    if (initialSection !== undefined) {
+      const resolved = resolveSectionTarget(initialSection, visible);
+      setLocalSection(resolved.section);
+      setLocalAnchor((anchor ?? resolved.anchor).replace(/^#/, ''));
+    } else if (anchor !== undefined) {
+      setLocalAnchor(anchor.replace(/^#/, ''));
+    }
+  }, [embedded, initialSection, anchor, visible]);
+
   const shown = visible.filter(
     (s) => matches(s, query) || t(SECTION_KEY[s.id]).toLowerCase().includes(query.trim().toLowerCase()),
   );
-  const active = visible.find((s) => s.id === section);
-
-  // Scroll a #anchor inside the section into view once it renders.
-  useEffect(() => {
-    const id = location.hash.slice(1);
-    if (!id) return;
-    const t = setTimeout(() => document.getElementById(id)?.scrollIntoView({ block: 'start' }), 150);
-    return () => clearTimeout(t);
-  }, [location.hash, section]);
-
-  if (!section) {
-    const legacy = LEGACY_HASH[location.hash.slice(1)];
-    if (legacy) return <Navigate to={`/settings/${legacy}`} replace />;
-  } else if (!active) {
-    const moved = (section === 'access' && MOVED_ANCHOR[location.hash]) || MOVED[section];
-    return <Navigate to={moved ? `/settings/${moved}` : '/settings'} replace />;
-  }
+  const routeSection = section ?? (initialSection ? resolveSectionTarget(initialSection, visible).section : undefined);
+  const active = embedded
+    ? (visible.find((s) => s.id === localSection) ?? visible[0])
+    : visible.find((s) => s.id === routeSection);
 
   // Wide screens with no section picked show the first one.
   const current = active ?? visible[0];
+  const effectiveAnchor = (
+    anchor ? anchor.replace(/^#/, '') : embedded ? localAnchor : location.hash.slice(1)
+  ).trim();
+
+  // Scroll an anchor (route #hash or anchor prop) inside the section into view once it renders.
+  useEffect(() => {
+    if (!effectiveAnchor) return;
+    const timer = window.setTimeout(() => {
+      const root = contentRef.current;
+      const byId = document.getElementById(effectiveAnchor);
+      const byAttr = root
+        ? Array.from(root.querySelectorAll<HTMLElement>('[data-anchor]'))
+            .find((el) => el.getAttribute('data-anchor') === effectiveAnchor)
+        : null;
+      (byId ?? byAttr)?.scrollIntoView?.({ block: 'start' });
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [effectiveAnchor, current.id]);
+
+  // Temporarily highlight settings updated by the assistant.
+  const highlightSig = highlightKeys?.join('\0') ?? '';
+  useEffect(() => {
+    if (!highlightKeys?.length) return;
+    const keys = new Set(highlightKeys.map((k) => k.trim()).filter(Boolean));
+    if (keys.size === 0) return;
+    const touched = new Set<HTMLElement>();
+    const apply = () => {
+      const root: ParentNode = contentRef.current ?? document;
+      root.querySelectorAll<HTMLElement>('[data-setting-key], [id]').forEach((el) => {
+        const key = el.getAttribute('data-setting-key');
+        if ((key && keys.has(key)) || (el.id && keys.has(el.id))) {
+          el.classList.add('cx-stage-just-updated');
+          touched.add(el);
+        }
+      });
+    };
+    apply();
+    const retryTimer = window.setTimeout(apply, 150);
+    const clearTimer = window.setTimeout(() => {
+      touched.forEach((el) => el.classList.remove('cx-stage-just-updated'));
+      touched.clear();
+    }, 2500);
+    return () => {
+      window.clearTimeout(retryTimer);
+      window.clearTimeout(clearTimer);
+      touched.forEach((el) => el.classList.remove('cx-stage-just-updated'));
+      touched.clear();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [highlightSig, current.id]);
+
+  if (!embedded) {
+    if (!routeSection) {
+      const legacy = LEGACY_HASH[location.hash.slice(1)];
+      if (legacy) return <Navigate to={`/settings/${legacy}`} replace />;
+    } else if (!active) {
+      const moved = (routeSection === 'access' && MOVED_ANCHOR[location.hash]) || MOVED[routeSection];
+      return <Navigate to={moved ? `/settings/${moved}` : '/settings'} replace />;
+    }
+  }
+
   const groups = Array.from(new Set(shown.map((s) => s.group)));
   const GROUP_KEY: Record<string, MessageKey> = {
     GENERAL: 'settings.group.general', AI: 'settings.group.ai', AGENTS: 'settings.group.agents',
@@ -783,8 +888,39 @@ export default function Settings() {
   const labelFor = (s: SectionMeta) =>
     t(s.id === 'engine' && !desktopApp ? 'settings.section.server' : s.id === 'people' && !admin ? 'settings.section.audit' : SECTION_KEY[s.id]);
 
+  if (embedded) {
+    return (
+      <div ref={contentRef} className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-bg text-fg">
+        <div className="flex flex-none items-center gap-2 border-b border-line bg-panel px-3 py-2">
+          <select
+            aria-label={tr('ui.settings.settingsSections')}
+            value={current.id}
+            onChange={(e) => {
+              setLocalSection(e.target.value as SectionId);
+              setLocalAnchor('');
+            }}
+            className="h-9 min-w-0 flex-1 rounded-lg border border-line bg-bg px-2.5 text-[13px] font-medium text-fg outline-none focus:border-accent md:h-8"
+          >
+            {Array.from(new Set(visible.map((s) => s.group))).map((g) => (
+              <optgroup key={g} label={groupLabel(g)}>
+                {visible.filter((s) => s.group === g).map((s) => (
+                  <option key={s.id} value={s.id}>{labelFor(s)}</option>
+                ))}
+              </optgroup>
+            ))}
+          </select>
+        </div>
+        <main className="min-h-0 min-w-0 flex-1 overflow-y-auto" aria-label={labelFor(current)}>
+          <div className="w-full px-4 py-4">
+            <SectionBody key={current.id} id={current.id} desktopApp={desktopApp} admin={admin} />
+          </div>
+        </main>
+      </div>
+    );
+  }
+
   return (
-    <div className="flex h-full min-h-0 min-w-0 flex-1 bg-bg text-fg">
+    <div ref={contentRef} className="flex h-full min-h-0 min-w-0 flex-1 bg-bg text-fg">
       {/* Section menu: a column on wide screens, the whole page on phones until a section is picked. */}
       <nav
         aria-label={tr('ui.settings.settingsSections')}
@@ -828,11 +964,14 @@ export default function Settings() {
         aria-label={labelFor(current)}
       >
         <div className="w-full max-w-[780px] px-9 py-6 max-md:px-4 max-md:py-4">
-          {active && (
-            <Link to="/settings" className="mb-3 ml-11 inline-flex h-9 items-center gap-1.5 text-[13px] text-fg-dim hover:text-fg md:hidden">
-              <span aria-hidden="true">←</span> {t('settings.title')}
-            </Link>
-          )}
+          <div className="mb-3 flex items-center justify-between gap-2">
+            {active ? (
+              <Link to="/settings" className="ml-11 inline-flex h-9 items-center gap-1.5 text-[13px] text-fg-dim hover:text-fg md:hidden">
+                <span aria-hidden="true">←</span> {t('settings.title')}
+              </Link>
+            ) : <span className="md:hidden" />}
+            <DockToStageButton kind="settings" sub={current.id} className="ml-auto" />
+          </div>
           <SectionBody key={current.id} id={current.id} desktopApp={desktopApp} admin={admin} />
         </div>
       </main>
