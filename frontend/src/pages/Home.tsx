@@ -96,6 +96,7 @@ import { useTailWindow } from '@/hooks/useTailWindow';
 import { usePaginatedChat } from '@/hooks/usePaginatedChat';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { CHATS_EDITED, chatHref, chatsStale, isPopoutSearch, newChatHref, setChatNav, withPopout, type ChatsEditedDetail } from '@/lib/chatNav';
+import { compareChatTimeDesc } from '@/lib/chatGroups';
 import { getSpeechPrefs, speakText, stopSpeaking } from '@/lib/speech';
 import { setViewingChat } from '@/lib/chatPresence';
 import { scriptCode, useApprovalResponse, type ApprovalRequest } from '@/hooks/useApprovalResponse';
@@ -821,7 +822,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     }
     return merged.sort((a, b) =>
       Number(!!b.pinned) - Number(!!a.pinned)
-      || String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+      || compareChatTimeDesc(a.updated_at, b.updated_at));
   }, [allChatsData, convos, agentById, teamById, agentId]);
 
   // Who the user chatted with last (agent or team), newest first.
@@ -842,7 +843,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // composer rather than a separate who-to-talk-to screen.
   const [picking, setPicking] = useState(false);
   const convosSorted = useMemo(
-    () => [...(convos || [])].sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || '')),
+    () => [...(convos || [])].sort((a, b) => compareChatTimeDesc(a.updated_at, b.updated_at)),
     [convos],
   );
   const convosRef = useRef(convosSorted);

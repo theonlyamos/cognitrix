@@ -48,7 +48,9 @@ function renderShell() {
         <Routes>
           <Route element={<AppLayout />}>
             <Route path="/home" element={<div>Authenticated home</div>} />
+            <Route path="/dashboard" element={<div>Authenticated dashboard</div>} />
             <Route path="/agents" element={<div>Authenticated agents</div>} />
+            <Route path="/projects" element={<div>Authenticated projects</div>} />
           </Route>
         </Routes>
       </ThemeProvider>
@@ -277,5 +279,48 @@ describe('AppLayout', () => {
       delete win.__TAURI_INTERNALS__;
       delete win.__TAURI_EVENT_PLUGIN_INTERNALS__;
     }
+  });
+
+  it('toggles Rail-Only Focus Mode with Ctrl/Cmd+[ and navigates with G D / G A / G P chords', async () => {
+    localStorage.removeItem('sidebar.collapsed');
+    renderShell();
+    const navigation = screen.getByRole('complementary', { name: 'Primary navigation' });
+    expect(navigation).toHaveAttribute('data-collapsed', 'false');
+
+    await userEvent.keyboard('{Control>}[[{/Control}');
+    expect(navigation).toHaveAttribute('data-collapsed', 'true');
+
+    await userEvent.keyboard('{Meta>}[[{/Meta}');
+    expect(navigation).toHaveAttribute('data-collapsed', 'false');
+
+    // G D -> /dashboard, G A -> /agents, G P -> /projects
+    await userEvent.keyboard('gd');
+    expect(await screen.findByText('Authenticated dashboard')).toBeInTheDocument();
+
+    await userEvent.keyboard('ga');
+    expect(await screen.findByText('Authenticated agents')).toBeInTheDocument();
+
+    await userEvent.keyboard('gp');
+    expect(await screen.findByText('Authenticated projects')).toBeInTheDocument();
+  });
+
+  it('ignores G-chord shortcuts while typing inside an input field', async () => {
+    render(
+      <MemoryRouter initialEntries={['/home']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <ThemeProvider>
+          <Routes>
+            <Route element={<AppLayout />}>
+              <Route path="/home" element={<input aria-label="Draft box" />} />
+              <Route path="/agents" element={<div>Authenticated agents</div>} />
+            </Route>
+          </Routes>
+        </ThemeProvider>
+      </MemoryRouter>,
+    );
+    const input = screen.getByRole('textbox', { name: 'Draft box' });
+    await userEvent.click(input);
+    await userEvent.type(input, 'ga');
+    expect(input).toHaveValue('ga');
+    expect(screen.queryByText('Authenticated agents')).not.toBeInTheDocument();
   });
 });

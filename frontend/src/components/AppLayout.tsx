@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
-import Sidebar from '@/components/Sidebar';
+import Sidebar, { TOGGLE_SIDEBAR_EVENT } from '@/components/Sidebar';
 import TitleBar from '@/components/TitleBar';
 import CommandPalette from '@/components/CommandPalette';
 import AppAlerts from '@/components/AppAlerts';
@@ -62,22 +62,74 @@ function AppShell() {
     return () => document.removeEventListener('keydown', onKey);
   }, [navigate, pathname]);
 
-  // Ctrl K opens the command palette everywhere; Ctrl N starts a new chat.
+  // Ctrl/Cmd+K opens the command palette everywhere; Ctrl/Cmd+[ toggles the
+  // chat & project column (Rail-Only Focus Mode); Ctrl/Cmd+N starts a new chat
+  // in the desktop app; G D / G A / G P jump to Dashboard, Agents, Projects.
   useEffect(() => {
+    let chordTimer: number | null = null;
+    let gPending = false;
+    const clearChord = () => {
+      gPending = false;
+      if (chordTimer !== null) {
+        window.clearTimeout(chordTimer);
+        chordTimer = null;
+      }
+    };
+    const isEditable = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      if (target.isContentEditable) return true;
+      const tag = target.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    };
     const onKey = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
+        const key = event.key.toLowerCase();
+        if (key === 'k') {
+          clearChord();
+          event.preventDefault();
+          setPaletteOpen((open) => !open);
+        } else if (key === '[' && !chill && !popout) {
+          clearChord();
+          event.preventDefault();
+          window.dispatchEvent(new Event(TOGGLE_SIDEBAR_EVENT));
+        } else if (key === 'n' && isDesktop()) {
+          clearChord();
+          event.preventDefault();
+          navigate(withPopout('/home', popout));
+        }
+        return;
+      }
+
+      if (chill || popout || paletteOpen || event.ctrlKey || event.metaKey || event.altKey || isEditable(event.target)) {
+        if (gPending) clearChord();
+        return;
+      }
       const key = event.key.toLowerCase();
-      if (key === 'k') {
-        event.preventDefault();
-        setPaletteOpen((open) => !open);
-      } else if (key === 'n' && isDesktop()) {
-        event.preventDefault();
-        navigate(withPopout('/home', popout));
+      if (gPending) {
+        clearChord();
+        if (key === 'd') {
+          event.preventDefault();
+          navigate('/dashboard');
+        } else if (key === 'a') {
+          event.preventDefault();
+          navigate('/agents');
+        } else if (key === 'p') {
+          event.preventDefault();
+          navigate('/projects');
+        }
+        return;
+      }
+      if (key === 'g' && !event.shiftKey && !event.repeat) {
+        gPending = true;
+        chordTimer = window.setTimeout(clearChord, 800);
       }
     };
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [navigate, popout]);
+    return () => {
+      clearChord();
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [chill, navigate, paletteOpen, popout]);
 
   // The tray menu and quick ask ask the main window to open a page.
   useEffect(() => {

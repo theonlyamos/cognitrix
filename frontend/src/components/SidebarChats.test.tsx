@@ -19,7 +19,12 @@ const apiPatch = vi.hoisted(() => vi.fn());
 const refetch = vi.hoisted(() => vi.fn());
 // Which list each re-read was for, and what a test wants the lists to say.
 const refetchOf = vi.hoisted(() => vi.fn());
-const lists = vi.hoisted(() => ({ extraChats: [] as Record<string, unknown>[], errors: {} as Record<string, string | null> }));
+const lists = vi.hoisted(() => ({
+  extraChats: [] as Record<string, unknown>[],
+  projects: [{ id: 'p1', name: 'Cognitrix', color: 'green', agents: ['agent-1'] }] as Record<string, unknown>[],
+  errors: {} as Record<string, string | null>,
+  failRefetch: false,
+}));
 const apiDelete = vi.hoisted(() => vi.fn());
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -34,11 +39,17 @@ vi.mock('@/hooks/useResource', () => ({
     data: path === '/agents' ? [{ id: 'agent-1', name: 'Agent One' }, { id: 'agent-2', name: 'Writer' }]
       : path === '/teams' ? [{ id: 'team-1', name: 'Launch crew' }]
         : path === '/sessions/chats' ? (lists.extraChats.length ? [...CHATS, ...lists.extraChats] : CHATS)
-          : path === '/projects' ? { projects: [{ id: 'p1', name: 'Cognitrix' }] } : [],
+          : path === '/projects' ? { projects: lists.projects } : [],
     loading: false,
     error: (path && lists.errors[path]) || null,
     loadedPath: path,
-    refetch: (opts?: unknown) => { refetchOf(path, opts); return refetch(opts); },
+    refetch: (opts?: { silent?: boolean; throwOnError?: boolean }) => {
+      refetchOf(path, opts);
+      if (path === '/sessions/chats' && lists.failRefetch) {
+        return opts?.throwOnError ? Promise.reject(new Error('offline')) : Promise.resolve();
+      }
+      return refetch(opts);
+    },
     setData: vi.fn(),
   }),
 }));
@@ -62,17 +73,25 @@ function renderList(collapsed = false, initialEntry = '/dashboard', onExpand = v
 
 const pinnedTitles = () =>
   within(screen.getByRole('list', { name: 'Pinned chats' })).getAllByRole('listitem').map((li) => li.textContent || '');
-const activeTitles = () =>
-  within(screen.getByRole('list', { name: 'Active chats' })).getAllByRole('listitem').map((li) => li.textContent || '');
+const listTitles = (name: string) =>
+  within(screen.getByRole('list', { name })).getAllByRole('listitem').map((li) => li.textContent || '');
+const visibleNonPinnedTitles = () =>
+  ['Running / Waiting', 'Today', 'Yesterday', 'Earlier'].flatMap((name) => {
+    const list = screen.queryByRole('list', { name });
+    return list ? within(list).getAllByRole('listitem').map((li) => li.textContent || '') : [];
+  });
 
 describe('SidebarChats', () => {
   beforeEach(() => {
     tauriInvoke.mockReset().mockResolvedValue(undefined);
     apiPost.mockReset().mockResolvedValue({ data: {} });
     apiPatch.mockReset().mockResolvedValue({ data: {} });
+    refetch.mockReset().mockResolvedValue(undefined);
     refetchOf.mockReset();
     lists.extraChats = [];
+    lists.projects = [{ id: 'p1', name: 'Cognitrix', color: 'green', agents: ['agent-1'] }];
     lists.errors = {};
+    lists.failRefetch = false;
     apiDelete.mockReset().mockResolvedValue({ data: {} });
     localStorage.clear();
     setChatNav({ activeChatId: null, runningIds: [] });
@@ -84,12 +103,13 @@ describe('SidebarChats', () => {
     delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
   });
 
-  it('lists pinned and active groups separately with archived tucked away', async () => {
+  it('lists pinned, running/waiting, and chronological groups separately with archived tucked away', async () => {
     renderList();
     expect(pinnedTitles()[0]).toContain('Budget review');
-    const active = activeTitles();
-    expect(active[0]).toContain('Trip to Accra');
-    expect(active.some((t) => t.includes('Launch kickoff'))).toBe(true);
+    expect(listTitles('Running / Waiting')[0]).toContain('Blog titles');
+    const earlier = listTitles('Earlier');
+    expect(earlier[0]).toContain('Trip to Accra');
+    expect(earlier.some((t) => t.includes('Launch kickoff'))).toBe(true);
     expect(screen.queryByText('Old notes')).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Archived (1)' }));
     expect(screen.getByText('Old notes')).toBeInTheDocument();
@@ -148,11 +168,11 @@ describe('SidebarChats', () => {
       ];
       renderList();
       expect(screen.getByRole('button', { name: 'Snoozed (1)' })).toBeInTheDocument();
-      expect(activeTitles().some((t) => t.includes('Check build'))).toBe(false);
+      expect(visibleNonPinnedTitles().some((t) => t.includes('Check build'))).toBe(false);
 
       await act(async () => { vi.advanceTimersByTime(2_200); });
       expect(screen.queryByRole('button', { name: 'Snoozed (1)' })).not.toBeInTheDocument();
-      expect(activeTitles().some((t) => t.includes('Check build'))).toBe(true);
+      expect(visibleNonPinnedTitles().some((t) => t.includes('Check build'))).toBe(true);
     } finally {
       vi.useRealTimers();
     }
@@ -211,16 +231,14 @@ describe('SidebarChats', () => {
     }
   });
 
-  it('re-reads the list when a chat is made elsewhere, e.g. by another agent', async () => {
+  it('re-reads the list through useResource refetch when version changes, and retries after a failed refetch', async () => {
     const get = vi.mocked(api.get);
     let version = 'v1';
-    let listFails = false;
     get.mockImplementation(async (path: string) => {
       if (path === '/sessions/chats/version') return { data: { version } } as never;
-      if (path === '/sessions/chats' && listFails) throw new Error('offline');
       return { data: [] } as never;
     });
-    const listReads = () => get.mock.calls.filter(([path]) => path === '/sessions/chats').length;
+    const chatRefetches = () => refetchOf.mock.calls.filter(([path]) => path === '/sessions/chats').length;
     CHATS[4].running = false;
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
@@ -229,22 +247,25 @@ describe('SidebarChats', () => {
       // Nothing changed: no re-read.
       await act(async () => { vi.advanceTimersByTime(4_100); });
       expect(get).toHaveBeenCalledWith('/sessions/chats/version');
-      expect(listReads()).toBe(0);
-      // An agent started a chat with another agent, but the re-read fails.
+      expect(chatRefetches()).toBe(0);
+      // Never bypasses useResource with a raw /sessions/chats call.
+      expect(get.mock.calls.filter(([path]) => path === '/sessions/chats')).toHaveLength(0);
+      // An agent started a chat elsewhere, but the re-read fails.
       version = 'v2';
-      listFails = true;
+      lists.failRefetch = true;
       await act(async () => { vi.advanceTimersByTime(4_100); });
-      expect(listReads()).toBe(1);
+      expect(chatRefetches()).toBe(1);
       // The failed re-read is tried again on the next tick.
-      listFails = false;
+      lists.failRefetch = false;
       await act(async () => { vi.advanceTimersByTime(4_100); });
-      expect(listReads()).toBe(2);
+      expect(chatRefetches()).toBe(2);
       // Once it succeeded, a stable token means no more re-reads.
       await act(async () => { vi.advanceTimersByTime(4_100); });
-      expect(listReads()).toBe(2);
+      expect(chatRefetches()).toBe(2);
     } finally {
       vi.useRealTimers();
       CHATS[4].running = true;
+      lists.failRefetch = false;
       get.mockReset().mockResolvedValue({ data: [] });
     }
   });
@@ -437,17 +458,20 @@ describe('SidebarChats', () => {
       expect(loadChatListMode()).toBe('recent');
     });
 
-    it('shows a device chip only for chats that ran somewhere other than the server', () => {
+    it('shows a concise PC / SBX device chip only for chats that ran somewhere other than the server', () => {
       lists.extraChats = [
         chat('d-pc', 'On my PC', '2026-11-04T10:00:00Z', { ran_on: PC }),
         chat('d-server', 'On the server', '2026-11-04T09:00:00Z', { ran_on: SERVER }),
         chat('d-mac', 'On the Mac', '2026-11-04T08:00:00Z', { ran_on: MAC }),
+        chat('d-sbx', 'In sandbox', '2026-11-04T07:00:00Z', { ran_on: SANDBOX }),
       ];
       renderList();
       const pc = within(rowOf('On my PC')).getByRole('img', { name: 'Ran on DESKTOP-97FVSRU' });
       expect(pc).toHaveAttribute('title', 'Ran on DESKTOP-97FVSRU');
       expect(pc).toHaveAttribute('data-device-chip', 'full');
-      expect(pc).toHaveTextContent('DESKTOP-97FVSRU');
+      expect(pc).toHaveTextContent('PC');
+      const sbx = within(rowOf('In sandbox')).getByRole('img', { name: 'Ran on Sandbox' });
+      expect(sbx).toHaveTextContent('SBX');
       expect(within(rowOf('On the Mac')).getByRole('img', { name: 'Ran on Mac mini' })).toBeInTheDocument();
       expect(rowOf('On the server').querySelector('[data-device-chip]')).toBeNull();
       // Chats from before devices were recorded get no chip either.
@@ -456,14 +480,14 @@ describe('SidebarChats', () => {
 
     it('shrinks the chip to its icon next to a project or snooze chip, keeping the name for screen readers', async () => {
       lists.extraChats = [
-        chat('d-proj', 'Project work', '2026-11-04T10:00:00Z', { ran_on: SANDBOX, project_id: 'p1' }),
+        chat('d-proj', 'Project work', '2026-11-04T10:00:00Z', { ran_on: SANDBOX, project_id: 'p1', pinned: true }),
         chat('d-snz', 'Later on the PC', '2026-11-04T09:00:00Z', { ran_on: PC, snoozed_until: new Date(Date.now() + 3_600_000).toISOString() }),
       ];
       renderList();
       const proj = within(rowOf('Project work')).getByRole('img', { name: 'Ran on Sandbox' });
       expect(proj).toHaveAttribute('data-device-chip', 'icon');
       expect(proj).toHaveAttribute('title', 'Ran on Sandbox');
-      expect(proj).not.toHaveTextContent('Sandbox');
+      expect(proj).not.toHaveTextContent('SBX');
       expect(rowOf('Project work')).toHaveTextContent('Cognitrix');
       await userEvent.click(screen.getByRole('button', { name: 'Snoozed (1)' }));
       const snoozed = within(rowOf('Later on the PC')).getByRole('img', { name: 'Ran on DESKTOP-97FVSRU' });
@@ -527,7 +551,7 @@ describe('SidebarChats', () => {
       expect(icon('In the sandbox')).toBe('cloud');
       const lap = within(rowOf('On the laptop')).getByRole('img', { name: 'Ran on MacBook (macOS)' });
       expect(lap).toHaveAttribute('title', 'Ran on MacBook (macOS)');
-      expect(lap).toHaveTextContent(/^MacBook$/);
+      expect(lap).toHaveTextContent(/^PC$/);
       expect(within(rowOf('On the tower')).getByRole('img', { name: 'Ran on Tower (Windows)' })).toBeInTheDocument();
       unmount();
 
@@ -566,6 +590,113 @@ describe('SidebarChats', () => {
       expect(within(flyout).queryByRole('button', { name: /^New chat with/ })).not.toBeInTheDocument();
       await userEvent.click(within(flyout).getByRole('button', { name: /PC job/ }));
       expect(screen.getByTestId('where')).toHaveTextContent('/home?chat=d-pc');
+    });
+  });
+
+  describe('Option A v3 workspace features & ordering', () => {
+    it('sorts chats by parsed epoch-ms instant rather than raw string comparison', () => {
+      const todayBase = new Date();
+      const iso = (offsetSec: number) => new Date(todayBase.getTime() - offsetSec * 1000).toISOString();
+      const wholeSec = iso(120).replace(/\.\d+Z$/, 'Z');
+      const newerFrac = wholeSec.replace('Z', '.500000+00:00');
+      const newestSpace = iso(30).replace('T', ' ');
+      lists.extraChats = [
+        { id: 'ord-whole', title: 'Whole second chat', kind: 'agent', agent_id: 'agent-1', team_id: null, updated_at: wholeSec },
+        { id: 'ord-frac', title: 'Fractional newer chat', kind: 'agent', agent_id: 'agent-1', team_id: null, updated_at: newerFrac },
+        { id: 'ord-space', title: 'Space newest chat', kind: 'agent', agent_id: 'agent-1', team_id: null, updated_at: newestSpace },
+      ];
+      renderList();
+      const today = listTitles('Today');
+      expect(today.map((t) => t.replace(/^Agent One: /, ''))).toEqual([
+        expect.stringContaining('Space newest chat'),
+        expect.stringContaining('Fractional newer chat'),
+        expect.stringContaining('Whole second chat'),
+      ]);
+    });
+
+    it('renders expandable project accordions with 1-click chat switching and inline + new project chat', async () => {
+      lists.extraChats = [
+        { id: 'p-chat-1', title: 'Dual-rail build', kind: 'agent', agent_id: 'agent-1', team_id: null, project_id: 'p1', updated_at: '2026-11-04T10:00:00Z' },
+      ];
+      renderList();
+      const accordion = screen.getByRole('region', { name: 'Projects' });
+      expect(within(accordion).getByText('Cognitrix')).toBeInTheDocument();
+      expect(within(accordion).getByText('Dual-rail build')).toBeInTheDocument();
+
+      // 1-click chat switching inside project accordion.
+      await userEvent.click(within(accordion).getByRole('button', { name: /^Agent One: Dual-rail build/ }));
+      expect(screen.getByTestId('where')).toHaveTextContent('/home?chat=p-chat-1');
+
+      // Inline + starts a new chat directly in that project.
+      await userEvent.click(within(accordion).getByRole('button', { name: 'New chat in Cognitrix' }));
+      expect(screen.getByTestId('where')).toHaveTextContent('/home?new=agent%3Aagent-1&project=p1');
+
+      // Collapse project accordion hides its children.
+      await userEvent.click(within(accordion).getByRole('button', { name: /Cognitrix/, expanded: true }));
+      expect(screen.queryByText('Dual-rail build')).not.toBeInTheDocument();
+    });
+
+    it('filters by All / Projects / Unread with unread count and Wait badge', async () => {
+      lists.extraChats = [
+        { id: 'p-chat-1', title: 'Project thread', kind: 'agent', agent_id: 'agent-1', team_id: null, project_id: 'p1', updated_at: '2026-11-04T10:00:00Z' },
+        { id: 'wait-chat', title: 'Approval needed thread', kind: 'agent', agent_id: 'agent-1', team_id: null, waiting: true, updated_at: '2026-11-04T11:00:00Z' },
+      ];
+      renderList();
+
+      // Running / Waiting shows both Run and Wait pills.
+      expect(screen.getByTestId('running-c5')).toHaveTextContent('Run');
+      expect(screen.getByTestId('waiting-wait-chat')).toHaveTextContent('Wait');
+
+      // Unread tab shows count 1 and filters down to unread/waiting threads.
+      const unreadTab = screen.getByRole('tab', { name: /Unread/ });
+      expect(unreadTab).toHaveTextContent('1');
+      await userEvent.click(unreadTab);
+      expect(screen.getByText('Approval needed thread')).toBeInTheDocument();
+      expect(screen.queryByText('Trip to Accra')).not.toBeInTheDocument();
+
+      // Projects tab shows project accordions only.
+      await userEvent.click(screen.getByRole('tab', { name: 'Projects' }));
+      expect(screen.getByText('Project thread')).toBeInTheDocument();
+      expect(screen.queryByText('Trip to Accra')).not.toBeInTheDocument();
+    });
+
+    it('supports quick Pin action on hover overlay without shifting row button padding or cluttering selected rows at rest', async () => {
+      setChatNav({ activeChatId: 'c1', runningIds: [] });
+      renderList();
+      const row = screen.getByText('Trip to Accra').closest('[data-chat-row]') as HTMLElement;
+      const mainBtn = within(row).getByRole('button', { name: /^Agent One: Trip to Accra/ });
+      // Zero text-shift: no hover padding-right jump class on the row button.
+      expect(mainBtn.className).not.toContain('group-hover:pr-');
+      // Even selected rows stay uncluttered at rest until hovered/focused on desktop.
+      expect(screen.getByTestId('row-actions-c1')).toHaveClass('md:opacity-0', 'md:group-hover:opacity-100');
+      await userEvent.click(screen.getByTestId('row-pin-c1'));
+      await waitFor(() => expect(apiPatch).toHaveBeenCalledWith('/sessions/c1', { pinned: true }));
+    });
+
+    it('resets filter back to All when picking a list mode from the Recent menu', async () => {
+      lists.extraChats = [
+        { id: 'p-chat-1', title: 'Project thread', kind: 'agent', agent_id: 'agent-1', team_id: null, project_id: 'p1', updated_at: '2026-11-04T10:00:00Z' },
+      ];
+      renderList();
+      await userEvent.click(screen.getByRole('tab', { name: 'Projects' }));
+      expect(screen.queryByText('Trip to Accra')).not.toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole('button', { name: 'List chats by: Recent' }));
+      await userEvent.click(screen.getByRole('menuitemradio', { name: 'By agent' }));
+      expect(screen.getByRole('tab', { name: 'All' })).toHaveAttribute('aria-selected', 'true');
+      expect(screen.getByRole('region', { name: 'Agent One chats' })).toHaveTextContent('Trip to Accra');
+    });
+
+    it('shows quick project-dot flyouts in collapsed Rail-Only Focus Mode', async () => {
+      lists.extraChats = [
+        { id: 'p-chat-1', title: 'Dual-rail build', kind: 'agent', agent_id: 'agent-1', team_id: null, project_id: 'p1', updated_at: '2026-11-04T10:00:00Z' },
+      ];
+      renderList(true);
+      await userEvent.click(screen.getByRole('button', { name: 'Cognitrix, 1 chat' }));
+      const flyout = screen.getByRole('dialog', { name: 'Cognitrix chats' });
+      expect(within(flyout).getByText('Dual-rail build')).toBeInTheDocument();
+      await userEvent.click(within(flyout).getByRole('button', { name: 'New chat in Cognitrix' }));
+      expect(screen.getByTestId('where')).toHaveTextContent('/home?new=agent%3Aagent-1&project=p1');
     });
   });
 });
