@@ -38,10 +38,12 @@ MAX_BATCH_STATUS = 100
 
 RestorerFn = Callable[..., Awaitable[dict[str, Any] | list[str] | None] | dict[str, Any] | list[str] | None]
 ReaderFn = Callable[['AppControlUndo'], Awaitable[Any] | Any]
+BeforeProjectorFn = Callable[['AppControlUndo'], Any]
 
 _RESTORERS: dict[str, RestorerFn] = {}
 _READERS: dict[str, ReaderFn] = {}
 _REFRESH_STORES: dict[str, tuple[str, ...]] = {}
+_BEFORE_PROJECTORS: dict[str, BeforeProjectorFn] = {}
 
 # Extra undo-specific secret keys beyond guard._is_secret_key (e.g. HTTP auth headers).
 _EXTRA_SECRET_KEYS = frozenset({
@@ -299,6 +301,7 @@ def register_restorer(
     reader: ReaderFn | None = None,
     *,
     refresh_stores: Sequence[str] | None = None,
+    before_projector: BeforeProjectorFn | None = None,
 ) -> None:
     """Register a domain restorer (and optional live-state reader / fallback refresh stores)."""
     kind = str(target_kind or '').strip()
@@ -313,6 +316,10 @@ def register_restorer(
         _REFRESH_STORES[kind] = tuple(str(s) for s in refresh_stores if s)
     else:
         _REFRESH_STORES.pop(kind, None)
+    if before_projector is not None:
+        _BEFORE_PROJECTORS[kind] = before_projector
+    else:
+        _BEFORE_PROJECTORS.pop(kind, None)
 
 
 def unregister_restorer(target_kind: str) -> None:
@@ -320,6 +327,7 @@ def unregister_restorer(target_kind: str) -> None:
     _RESTORERS.pop(kind, None)
     _READERS.pop(kind, None)
     _REFRESH_STORES.pop(kind, None)
+    _BEFORE_PROJECTORS.pop(kind, None)
 
 
 def _normalize_stage_link(stage_link: StageLink | dict[str, Any] | None) -> str:
@@ -522,11 +530,12 @@ async def _rollback_claim(undo_id: str, user_id: str) -> None:
 
 
 async def _live_matches_before(record: AppControlUndo, reader: ReaderFn | None) -> bool:
-    """True when a live read confirms the restorer already committed ``before_data``."""
+    """True when a live read confirms the restorer already committed the restored state."""
     if reader is None or not record.after_hash:
         return False
-    before = record.before_data()
-    before_hash = state_hash(before)
+    projector = _BEFORE_PROJECTORS.get(record.target_kind)
+    expected_before = projector(record) if projector is not None else record.before_data()
+    before_hash = state_hash(_redact_secrets(expected_before))
     if before_hash == record.after_hash:
         return False
     try:
@@ -905,4 +914,36 @@ async def _restore_theme(
     return {'refresh_stores': ['theme'], 'ui_actions': []}
 
 
-register_restorer('theme', _restore_theme, reader=_read_theme_state, refresh_stores=('theme',))
+def _project_theme_before(record: AppControlUndo) -> Any:
+    """Project stored theme ``before_data`` into the same shape returned by ``_read_theme_state``."""
+    before = record.before_data()
+    if not isinstance(before, dict):
+        return before
+    projected: dict[str, Any] = {
+        'mode': before.get('mode'),
+        'light': before.get('light'),
+        'dark': before.get('dark'),
+    }
+    after = record.after_data()
+    after_theme = after.get('theme') if isinstance(after, dict) else None
+    before_theme = before.get('theme') if isinstance(before, dict) else None
+    created_id = before.get('created') if isinstance(before, dict) else None
+    if isinstance(before_theme, dict):
+        projected['theme'] = before_theme
+    elif (isinstance(created_id, str) and created_id) or (
+        isinstance(after_theme, dict) and after_theme.get('id')
+    ):
+        # Creation undo deletes the created theme, so _read_theme_state yields theme=None.
+        projected['theme'] = None
+    if isinstance(before.get('artwork'), dict):
+        projected['artwork'] = dict(before['artwork'])
+    return projected
+
+
+register_restorer(
+    'theme',
+    _restore_theme,
+    reader=_read_theme_state,
+    refresh_stores=('theme',),
+    before_projector=_project_theme_before,
+)

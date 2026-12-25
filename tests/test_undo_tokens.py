@@ -1263,3 +1263,92 @@ async def test_code_mode_aggregates_notices_and_widgets_on_success_and_error():
     assert res_err.outcome.status == 'error'
     assert [n['undo_id'] for n in res_err.outcome.notices] == [f'und_{1:016x}', f'und_{2:016x}']
     assert [w['widget_id'] for w in res_err.outcome.widgets] == ['w_1', 'w_2']
+
+
+async def test_theme_create_undo_cancelled_after_commit_finalizes_claim(db, monkeypatch):
+    from cognitrix import themes
+    from cognitrix.app_control import undo as undo_store
+
+    amy = await _user('Amy', 'amy@example.com')
+    with _as(amy, session_id='sess-theme-cancel'):
+        outcome = (await _set_theme(
+            action='create',
+            name='Solstice',
+            light_background='#ffffff',
+            light_text='#111111',
+            light_accent='#0f766e',
+            dark_background='#0b1020',
+            dark_text='#f8fafc',
+            dark_accent='#2dd4bf',
+        )).outcome
+    assert outcome is not None and outcome.status == 'success', outcome.text if outcome else ''
+    undo_id = outcome.undo['undo_id']
+    rec = await undo_store.AppControlUndo.get(undo_id)
+    assert rec is not None and 'created' in rec.before_data()
+
+    committed = asyncio.Event()
+    gate = asyncio.Event()
+    orig_restore = themes.restore_snapshot
+
+    async def restore_then_hang(*args, **kwargs):
+        res = await orig_restore(*args, **kwargs)
+        committed.set()
+        await gate.wait()
+        return res
+
+    monkeypatch.setattr(themes, 'restore_snapshot', restore_then_hang)
+
+    task = asyncio.create_task(undo_store.execute_undo(undo_id, user_id=str(amy.id)))
+    await committed.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Live state now has theme=None while before_data held created=<id>; recovery must finalize.
+    reloaded = await undo_store.AppControlUndo.get(undo_id)
+    assert reloaded is not None and reloaded.status == 'undone'
+
+    retry = await undo_store.execute_undo(undo_id, user_id=str(amy.id))
+    assert retry['status'] == 'already_undone'
+    assert retry['refresh_stores'] == ['theme']
+
+
+async def test_theme_create_stale_undoing_lease_recovers_committed_restore(db):
+    from cognitrix import themes
+    from cognitrix.app_control import undo as undo_store
+
+    amy = await _user('Amy', 'amy@example.com')
+    with _as(amy, session_id='sess-theme-lease'):
+        outcome = (await _set_theme(
+            action='create',
+            name='Equinox',
+            light_background='#fafafa',
+            light_text='#18181b',
+            light_accent='#2563eb',
+            dark_background='#09090b',
+            dark_text='#fafafa',
+            dark_accent='#60a5fa',
+        )).outcome
+    assert outcome is not None and outcome.status == 'success', outcome.text if outcome else ''
+    undo_id = outcome.undo['undo_id']
+    rec = await undo_store.AppControlUndo.get(undo_id)
+    assert rec is not None
+
+    # Simulate commit succeeding, then hard process crash leaving row in 'undoing'.
+    await themes.restore_snapshot(str(amy.id), rec.before_data())
+    base_ts = float(rec.created_at_ts)
+    await undo_store.AppControlUndo.update_one(
+        {'id': rec.id, 'user_id': str(amy.id)},
+        {'status': 'undoing', 'claimed_at_ts': base_ts + 5.0},
+    )
+
+    # Past the 30s claim lease -> recovers committed theme creation deletion cleanly.
+    res = await undo_store.execute_undo(
+        undo_id,
+        user_id=str(amy.id),
+        now=base_ts + 5.0 + undo_store.UNDO_CLAIM_LEASE_SECONDS + 1.0,
+    )
+    assert res['status'] == 'already_undone'
+    assert res['refresh_stores'] == ['theme']
+    reloaded = await undo_store.AppControlUndo.get(undo_id)
+    assert reloaded is not None and reloaded.status == 'undone'
