@@ -503,3 +503,326 @@ async def test_imported_chat_preserves_historical_updated_at(tmp_path):
     idx = await ChatIndex.find_one({'session_id': str(sessions[0].id)})
     assert idx is not None
     assert idx.changed == '2025-06-15T14:30:00.000000Z'
+
+
+# ---------------------------------------------------------------------------
+# 5. Audit regression tests (P1/P2/P3 fixes)
+# ---------------------------------------------------------------------------
+
+
+async def test_metadata_only_save_with_null_updated_at_preserves_chat_index_and_reconcile_advances(tmp_path):
+    from odbms import DBMS
+
+    from cognitrix.api.routes import sessions as session_routes
+    from cognitrix.devices.chats import reconcile_chats
+    from cognitrix.sessions import index as chat_index
+    from cognitrix.sessions.base import Session
+    from cognitrix.sessions.index import ChatIndex
+
+    await _initialize_routes_db(tmp_path)
+    ctx = _ctx('user-1')
+    session = await _make_session(
+        'user-1',
+        'agent-1',
+        chat=[{'role': 'user', 'type': 'text', 'content': 'Legacy msg', 'timestamp': '2026-12-21T08:30:00Z'}],
+        created_at=datetime(2026, 12, 21, 8, 0, 0),
+        datetime='Mon Dec 21 2026 08:00:00',
+    )
+    sid = str(session.id)
+    db = DBMS.Database
+    await db.update_one('sessions', {'id': sid}, {'updated_at': None})
+    await db.update_one('chat_indexes', {'session_id': sid}, {'changed': '2026-12-21T08:00:00.000000Z'})
+
+    # Metadata-only save (bump_updated_at=False) on a NULL updated_at row must
+    # strictly preserve ChatIndex.changed and leave DB updated_at NULL.
+    await session_routes.update_session(sid, session_routes.SessionUpdate(title='Renamed Legacy'), ctx)
+    idx = await ChatIndex.find_one({'session_id': sid})
+    assert idx is not None
+    assert idx.changed == '2026-12-21T08:00:00.000000Z'
+    raw_updated, _, has_raw = await chat_index._raw_timestamps(sid)
+    assert has_raw is True
+    assert raw_updated is None
+
+    # Even when ChatIndex row is missing, bump_updated_at=False must resolve via
+    # _raw_timestamps (message timestamp fallback), never stamping now().
+    await ChatIndex.delete_many({'session_id': sid})
+    loaded = await Session.get(sid)
+    loaded.pinned = True
+    await loaded.save(bump_updated_at=False)
+    idx_recreated = await ChatIndex.find_one({'session_id': sid})
+    assert idx_recreated is not None
+    assert idx_recreated.changed == '2026-12-21T08:30:00.000000Z'
+
+    # Strict vs monotonic preservation:
+    # - Metadata-only update_one keeps existing ChatIndex.changed even if DB updated_at is newer.
+    # - reconcile_chats advances monotonically when incoming > row.changed, and never regresses.
+    await db.update_one('sessions', {'id': sid}, {'updated_at': '2026-12-24T12:00:00'})
+    await Session.update_one({'id': sid}, {'title': 'Still Metadata'})
+    assert (await ChatIndex.find_one({'session_id': sid})).changed == '2026-12-21T08:30:00.000000Z'
+
+    await reconcile_chats('user-1', [sid])
+    assert (await ChatIndex.find_one({'session_id': sid})).changed == '2026-12-24T12:00:00.000000Z'
+
+    await db.update_one('sessions', {'id': sid}, {'updated_at': '2026-12-20T00:00:00'})
+    await reconcile_chats('user-1', [sid])
+    assert (await ChatIndex.find_one({'session_id': sid})).changed == '2026-12-24T12:00:00.000000Z'
+
+
+async def test_team_chats_and_shared_with_me_fallback_when_updated_at_is_null(tmp_path, monkeypatch):
+    from odbms import DBMS
+
+    from cognitrix.api.routes import chat_sharing as sharing_routes
+    from cognitrix.api.routes import team_chat as team_routes
+    from cognitrix.sessions import sharing
+    from cognitrix.sessions.base import Session
+    from cognitrix.teams.base import Team
+
+    await _initialize_routes_db(tmp_path)
+    await sharing.ChatShare.create_table_async()
+    db = DBMS.Database
+
+    # Team chats: NULL updated_at falls back to last message timestamp -> created_at -> datetime.
+    t_msg = Session(
+        team_id='team-1', user_id='user-1', group_chat=True,
+        chat=[{'speaker_id': 'user', 'content': 'from msg', 'timestamp': '2026-12-23T12:00:00Z'}],
+        created_at=datetime(2026, 12, 20, 8, 0, 0),
+    )
+    await t_msg.save()
+    t_created = Session(
+        team_id='team-1', user_id='user-1', group_chat=True,
+        chat=[{'speaker_id': 'user', 'content': 'no msg timestamp'}],
+        created_at=datetime(2026, 12, 22, 8, 0, 0),
+    )
+    await t_created.save()
+    t_explicit = Session(
+        team_id='team-1', user_id='user-1', group_chat=True,
+        chat=[{'speaker_id': 'user', 'content': 'newest'}],
+        updated_at=datetime(2026, 12, 24, 15, 0, 0),
+    )
+    await t_explicit.save()
+    await db.update_one('sessions', {'id': str(t_msg.id)}, {'updated_at': None})
+    await db.update_one('sessions', {'id': str(t_created.id)}, {'updated_at': None})
+
+    monkeypatch.setattr(
+        Team, 'get',
+        staticmethod(lambda tid: _async_val(SimpleNamespace(id='team-1', name='Team', owner_id='user-1', leader_id=None, assigned_agents=[]))),
+    )
+    user = SimpleNamespace(id='user-1', email='u@example.com')
+    team_listing = await team_routes.list_team_chats('team-1', user)
+    assert [c['id'] for c in team_listing['chats']] == [str(t_explicit.id), str(t_msg.id), str(t_created.id)]
+    assert [c['updated_at'] for c in team_listing['chats']] == [
+        '2026-12-24T15:00:00.000000Z',
+        '2026-12-23T12:00:00.000000Z',
+        '2026-12-22T08:00:00.000000Z',
+    ]
+    detail = await team_routes.get_team_chat('team-1', str(t_msg.id), user)
+    assert detail['updated_at'] == '2026-12-23T12:00:00.000000Z'
+
+    # Shared-with-me: NULL updated_at falls back to last message timestamp -> created_at -> datetime.
+    sh_msg = await _owned_session(
+        'user-2', 'agent-1',
+        chat=[{'role': 'user', 'type': 'text', 'content': 'shared msg', 'timestamp': '2026-12-23T11:00:00Z'}],
+        created_at=datetime(2026, 12, 20, 9, 0, 0),
+    )
+    sh_created = await _owned_session(
+        'user-2', 'agent-1',
+        chat=_chat(('Shared no ts', 'ok')),
+        created_at=datetime(2026, 12, 21, 9, 0, 0),
+    )
+    sh_explicit = await _owned_session(
+        'user-2', 'agent-1',
+        chat=_chat(('Shared newest', 'ok')),
+        updated_at=datetime(2026, 12, 24, 10, 0, 0),
+    )
+    await db.update_one('sessions', {'id': str(sh_msg.id)}, {'updated_at': None})
+    await db.update_one('sessions', {'id': str(sh_created.id)}, {'updated_at': None})
+    for s in (sh_msg, sh_created, sh_explicit):
+        await sharing.ChatShare(session_id=str(s.id), owner_id='user-2', user_id='user-1', role='viewer').save()
+
+    monkeypatch.setattr(sharing_routes, '_people', lambda: _async_val({'user-2': {'name': 'Ama'}}))
+    monkeypatch.setattr(sharing_routes, '_agent_view', lambda aid: _async_val({'id': aid, 'name': 'Helper'}))
+    shared = await sharing_routes.shared_with_me(_ctx('user-1'))
+    assert [c['id'] for c in shared] == [str(sh_explicit.id), str(sh_msg.id), str(sh_created.id)]
+    assert [c['updated_at'] for c in shared] == [
+        '2026-12-24T10:00:00.000000Z',
+        '2026-12-23T11:00:00.000000Z',
+        '2026-12-21T09:00:00.000000Z',
+    ]
+
+
+async def test_sessions_by_agent_team_and_all_sessions_sort_newest_first(tmp_path):
+    from cognitrix.api.routes import sessions as routes
+    from tests.test_session_ownership_routes import _json_body
+
+    await _initialize_routes_db(tmp_path)
+    ctx = _ctx('user-1')
+
+    s_old = await _owned_session(
+        'user-1', 'agent-1', team_id='team-1',
+        chat=_chat(('oldest', 'ok')),
+        updated_at=datetime(2026, 12, 21, 10, 0, 0),
+    )
+    s_new = await _owned_session(
+        'user-1', 'agent-1', team_id='team-1',
+        chat=_chat(('newest', 'ok')),
+        updated_at=datetime(2026, 12, 25, 10, 0, 5),
+    )
+    s_mid = await _owned_session(
+        'user-1', 'agent-1', team_id='team-1',
+        chat=_chat(('middle', 'ok')),
+        updated_at=datetime(2026, 12, 23, 12, 0, 0),
+    )
+    expected = [str(s_new.id), str(s_mid.id), str(s_old.id)]
+
+    by_agent = await routes.sessions_by_agent('agent-1', exclude_tasks=False, ctx=ctx)
+    assert [c['id'] for c in by_agent] == expected
+
+    by_team = await routes.sessions_by_team('team-1', ctx=ctx)
+    assert [c['id'] for c in by_team] == expected
+
+    all_rows = _json_body(await routes.get_all_sessions(ctx))
+    assert [c['id'] for c in all_rows] == expected
+
+
+async def test_rows_for_backfills_unhydrated_null_updated_at_from_session_messages(tmp_path):
+    from odbms import DBMS
+
+    from cognitrix.sessions import index as chat_index
+    from cognitrix.sessions.index import ChatIndex
+
+    await _initialize_routes_db(tmp_path)
+    s = await _make_session(
+        'user-1',
+        'agent-1',
+        chat=[
+            {'role': 'user', 'type': 'text', 'content': 'First', 'timestamp': '2026-12-22T09:00:00Z'},
+            {'role': 'assistant', 'type': 'text', 'content': 'Second', 'timestamp': '2026-12-23T16:45:00Z'},
+            {'role': 'assistant', 'type': 'text', 'content': 'Untimestamped trailing entry'},
+        ],
+        created_at=datetime(2026, 12, 20, 8, 0, 0),
+        datetime='Sun Dec 20 2026 08:00:00',
+    )
+    sid = str(s.id)
+    db = DBMS.Database
+    await db.update_one('sessions', {'id': sid}, {'updated_at': None})
+    await ChatIndex.delete_many({'session_id': sid})
+
+    rows = await chat_index.rows_for('user-1', [sid])
+    matching = [r for r in rows if r.session_id == sid]
+    assert len(matching) == 1
+    assert matching[0].changed == '2026-12-23T16:45:00.000000Z'
+
+
+async def test_session_created_at_utc_chat_import_utc_and_helpers_unparseable_started_at(tmp_path):
+    from cognitrix.api.routes import sessions as session_routes
+    from cognitrix.sessions import chat_import
+    from cognitrix.sessions.base import Session
+
+    await _initialize_routes_db(tmp_path)
+
+    # Session.created_at defaults to naive UTC and normalizes aware datetimes to naive UTC.
+    before = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=2)
+    fresh = Session(agent_id='agent-1', user_id='user-1')
+    after = datetime.now(UTC).replace(tzinfo=None) + timedelta(seconds=2)
+    assert fresh.created_at.tzinfo is None
+    assert before <= fresh.created_at <= after
+    aware_created = Session(
+        agent_id='agent-1',
+        user_id='user-1',
+        created_at=datetime(2026, 12, 25, 12, 0, 0, tzinfo=timezone(timedelta(hours=2))),
+    )
+    assert aware_created.created_at == datetime(2026, 12, 25, 10, 0, 0)
+
+    # chat_import normalizes non-UTC started timestamp once for both datetime and updated_at.
+    started_plus_two = datetime(2025, 6, 15, 16, 30, 0, tzinfo=timezone(timedelta(hours=2)))
+    parsed = chat_import.Parsed(
+        source='chatgpt',
+        chats=[
+            chat_import.ImportedChat(
+                key='conv-tz',
+                title='TZ chat',
+                messages=_chat(('Q', 'A')),
+                started=started_plus_two,
+            ),
+        ],
+    )
+    await chat_import.save_chats('user-1', 'agent-1', parsed, show=True)
+    imported = [s for s in await Session.find({'user_id': 'user-1'}) if s.imported_key == 'chatgpt:conv-tz']
+    assert len(imported) == 1
+    assert imported[0].datetime == 'Sun Jun 15 2025 14:30:00'
+    assert imported[0].updated_at == datetime(2025, 6, 15, 14, 30, 0)
+
+    # get_chat_helpers falls back to updated_at when started_at is non-empty but unparseable.
+    parent = await _owned_session('user-1', 'agent-1', chat=_chat(('Parent', 'ok')))
+    h_old = await _owned_session(
+        'user-1', 'agent-2',
+        chat=_chat(('Old helper', 'ok')),
+        datetime='Wed Dec 23 2026 23:00:00',
+        updated_at=datetime(2026, 12, 23, 23, 0, 0),
+        started_by={'session_id': str(parent.id), 'agent_id': 'agent-1'},
+    )
+    h_unparseable = await _owned_session(
+        'user-1', 'agent-2',
+        chat=_chat(('Newer helper with bad started_at', 'ok')),
+        datetime='not-a-timestamp',
+        updated_at=datetime(2026, 12, 25, 12, 0, 0),
+        started_by={'session_id': str(parent.id), 'agent_id': 'agent-1'},
+    )
+    helpers = (await session_routes.get_chat_helpers(str(parent.id), _ctx('user-1')))['helpers']
+    assert [h['id'] for h in helpers] == [str(h_unparseable.id), str(h_old.id)]
+
+
+@pytest.mark.sqlite_only
+async def test_engine_apply_ignores_empty_string_session_updated_at(tmp_path):
+    from odbms import DBMS
+
+    from cognitrix.config import _ensure_schema
+    from cognitrix.devices.engine import Engine
+    from cognitrix.models.user import User
+    from cognitrix.sessions.base import Session
+
+    db_path = tmp_path / 'sync-empty-ts.db'
+    await DBMS.initialize_async('sqlite', database=str(db_path))
+    await _ensure_schema()
+    for model in (User, Session):
+        await model.create_table_async()
+
+    con = sqlite3.connect(db_path)
+    con.execute('INSERT INTO users (id, name, email) VALUES (?, ?, ?)', ('user-a', 'Ama', 'a@example.com'))
+    sid = str(uuid.uuid4())
+    con.execute(
+        'INSERT INTO sessions (id, user_id, agent_id, chat, datetime, created_at, updated_at) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?)',
+        (sid, 'user-a', 'agent-1', '[]', 'Thu Dec 24 2026 14:00:00',
+         '2026-12-24T14:00:00', '2026-12-24T14:30:00.000000'),
+    )
+    con.commit()
+    con.close()
+
+    eng = Engine(str(db_path), 'bbbb', 'user-a')
+    eng.setup()
+    eng.capture()
+    eng.apply([
+        {
+            'o': 'aaaa',
+            's': 1,
+            'h': '999999999999900001aaaa',
+            't': 'sessions',
+            'r': sid,
+            'b': {'updated_at': {'v': ''}},
+        },
+        {
+            'o': 'aaaa',
+            's': 2,
+            'h': '999999999999900002aaaa',
+            't': 'sessions',
+            'r': sid,
+            'b': {'updated_at': {'v': '   '}},
+        },
+    ])
+
+    con = sqlite3.connect(db_path)
+    row = con.execute('SELECT updated_at FROM sessions WHERE id=?', (sid,)).fetchone()
+    con.close()
+    assert row is not None
+    assert row[0] == '2026-12-24T14:30:00.000000'

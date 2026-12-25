@@ -323,4 +323,91 @@ describe('AppLayout', () => {
     expect(input).toHaveValue('ga');
     expect(screen.queryByText('Authenticated agents')).not.toBeInTheDocument();
   });
+
+  it('navigates desktop Ctrl/Cmd+N to /home?new=1 and preserves popout=1', async () => {
+    const win = window as unknown as {
+      __TAURI_INTERNALS__?: Record<string, unknown>;
+      __TAURI_EVENT_PLUGIN_INTERNALS__?: Record<string, unknown>;
+    };
+    win.__TAURI_INTERNALS__ = { invoke: vi.fn().mockResolvedValue(null), transformCallback: vi.fn().mockReturnValue(1) };
+    win.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: vi.fn() };
+    function Where() {
+      const { pathname, search } = useLocation();
+      return <div data-testid="where">{pathname}{search}</div>;
+    }
+    let second: ReturnType<typeof render> | null = null;
+    try {
+      const first = render(
+        <MemoryRouter initialEntries={['/agents']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+          <ThemeProvider>
+            <Routes>
+              <Route element={<AppLayout />}>
+                <Route path="/home" element={<Where />} />
+                <Route path="/agents" element={<Where />} />
+              </Route>
+            </Routes>
+          </ThemeProvider>
+        </MemoryRouter>,
+      );
+      await userEvent.keyboard('{Control>}n{/Control}');
+      expect(screen.getByTestId('where')).toHaveTextContent('/home?new=1');
+      first.unmount();
+
+      second = render(
+        <MemoryRouter initialEntries={['/home?chat=c1&popout=1']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+          <ThemeProvider>
+            <Routes>
+              <Route element={<AppLayout />}>
+                <Route path="/home" element={<Where />} />
+              </Route>
+            </Routes>
+          </ThemeProvider>
+        </MemoryRouter>,
+      );
+      await userEvent.keyboard('{Meta>}n{/Meta}');
+      expect(screen.getByTestId('where')).toHaveTextContent('/home?new=1&popout=1');
+    } finally {
+      second?.unmount();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      delete win.__TAURI_INTERNALS__;
+      delete win.__TAURI_EVENT_PLUGIN_INTERNALS__;
+    }
+  });
+
+  it('ignores Ctrl/Cmd+[ inside editable fields and respects defaultPrevented on Ctrl/Cmd+[ and G chords', async () => {
+    localStorage.removeItem('sidebar.collapsed');
+    render(
+      <MemoryRouter initialEntries={['/home']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <ThemeProvider>
+          <Routes>
+            <Route element={<AppLayout />}>
+              <Route path="/home" element={<textarea aria-label="Editor" />} />
+              <Route path="/dashboard" element={<div>Authenticated dashboard</div>} />
+            </Route>
+          </Routes>
+        </ThemeProvider>
+      </MemoryRouter>,
+    );
+    const navigation = screen.getByRole('complementary', { name: 'Primary navigation' });
+    const editor = screen.getByRole('textbox', { name: 'Editor' });
+    await userEvent.click(editor);
+    expect(navigation).toHaveAttribute('data-collapsed', 'false');
+
+    await userEvent.keyboard('{Control>}[[{/Control}');
+    expect(navigation).toHaveAttribute('data-collapsed', 'false');
+
+    // Outside an editor, defaultPrevented events are also ignored.
+    editor.blur();
+    const stopAll = (e: KeyboardEvent) => e.preventDefault();
+    document.addEventListener('keydown', stopAll, { capture: true });
+    try {
+      await userEvent.keyboard('{Control>}[[{/Control}');
+      expect(navigation).toHaveAttribute('data-collapsed', 'false');
+
+      await userEvent.keyboard('gd');
+      expect(screen.queryByText('Authenticated dashboard')).not.toBeInTheDocument();
+    } finally {
+      document.removeEventListener('keydown', stopAll, { capture: true });
+    }
+  });
 });

@@ -788,6 +788,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   // Conversations — server-side sessions per agent (task runs excluded).
   const convosPath = agentId ? `/sessions/agents/${agentId}?exclude_tasks=true` : null;
+  const convosPathRef = useRef<string | null>(convosPath);
+  convosPathRef.current = convosPath;
   const { data: convos, refetch: refetchConvos, loadedPath: convosLoadedPath } = useResource<ConvoSummary[]>(convosPath);
   // True once `convos` is this agent's list (not the previous agent's).
   const convosReady = convos !== null && convosLoadedPath === convosPath;
@@ -800,14 +802,22 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const { data: allChatsData, refetch: refetchAllChats, setData: setAllChatsData } = useResource<ChatSummary[]>('/sessions/chats');
   // This agent's list moved on (a turn ended, a chat was made): re-read the
   // combined list here and in the app sidebar.
-  // Not when the list first arrives (opening the page, switching agents):
-  // nothing moved on then, and the combined list was read a moment ago.
+  // Not when the list first arrives (opening the page, switching agents) or
+  // right after CHATS_EDITED already refetched allChats.
   const convosSeenRef = useRef<string | null>(null);
+  const skipNextConvosSyncRef = useRef(false);
   useEffect(() => {
     if (!convos) return;
     const first = convosSeenRef.current !== convosLoadedPath;
     convosSeenRef.current = convosLoadedPath;
-    if (first) return;
+    if (first) {
+      skipNextConvosSyncRef.current = false;
+      return;
+    }
+    if (skipNextConvosSyncRef.current) {
+      skipNextConvosSyncRef.current = false;
+      return;
+    }
     void refetchAllChats({ silent: true });
     chatsStale();
   }, [convos, convosLoadedPath, refetchAllChats]);
@@ -1487,7 +1497,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // /home?project=<id> starts a new chat in that project: it takes the
   // project's folders and computer, and the chat box shows the project.
   const [projectsList, setProjectsList] = useState<Project[]>([]);
-  useEffect(() => { listProjects().then(setProjectsList).catch(() => {}); }, []);
+  const refreshProjects = useCallback(() => {
+    listProjects().then(setProjectsList).catch(() => {});
+  }, []);
+  useEffect(() => { refreshProjects(); }, [refreshProjects]);
   const [draftProject, setDraftProject] = useState<string | null>(null);
   const draftProjectRef = useRef<string | null>(null);
   draftProjectRef.current = draftProject;
@@ -1537,6 +1550,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       ?? (sessionProject?.sid === activeSessionId ? sessionProject.pid : null))
     : draftProject;
   const chatProject = chatProjectId ? projectsList.find((p) => p.id === chatProjectId) ?? null : null;
+  const fetchedMissingProjectRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!chatProjectId) return;
+    if (projectsList.some((p) => p.id === chatProjectId)) {
+      fetchedMissingProjectRef.current = null;
+      return;
+    }
+    if (fetchedMissingProjectRef.current === chatProjectId) return;
+    fetchedMissingProjectRef.current = chatProjectId;
+    refreshProjects();
+  }, [chatProjectId, projectsList, refreshProjects]);
   // The chat's computer: in a project set to one shared sandbox every agent
   // works on the project's desktop (see projects/context.py sandbox_identity),
   // otherwise on its own.
@@ -3281,14 +3305,22 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   };
   useEffect(() => {
     const onEdited = (event: Event) => {
-      void refetchConvos({ silent: true });
+      if (convosPathRef.current) {
+        skipNextConvosSyncRef.current = true;
+        void Promise.resolve(refetchConvos({ silent: true, throwOnError: true })).catch(() => {
+          skipNextConvosSyncRef.current = false;
+        });
+      } else {
+        void refetchConvos({ silent: true });
+      }
       void refetchAllChats({ silent: true });
+      refreshProjects();
       const deleted = (event as CustomEvent<ChatsEditedDetail>).detail?.deletedId;
       if (deleted) leaveDeletedRef.current(deleted);
     };
     window.addEventListener(CHATS_EDITED, onEdited);
     return () => window.removeEventListener(CHATS_EDITED, onEdited);
-  }, [refetchConvos, refetchAllChats]);
+  }, [refetchConvos, refetchAllChats, refreshProjects]);
 
   const empty = messages.length === 0 && !openingChat;
   // Saved one-to-one chats only, and never while a reply is on its way.

@@ -9,7 +9,7 @@ import AssistantSetup from '@/components/AssistantSetup';
 import WhatsNew from '@/components/WhatsNew';
 import { ThreadDoneToast } from '@/components/ThreadDone';
 import { NotificationsProvider } from '@/context/NotificationsContext';
-import { isPopoutSearch, withPopout } from '@/lib/chatNav';
+import { isPopoutSearch, newChatHref } from '@/lib/chatNav';
 import { isDesktop, onDesktopEvent, invokeDesktop } from '@/lib/desktop';
 import { tr } from '@/lib/i18n';
 import { CHILL_NEW_PATH, CHILL_PATH, getUiMode, isLandingPath, isModeSwitchKey } from '@/lib/uiMode';
@@ -88,19 +88,19 @@ function AppShell() {
           clearChord();
           event.preventDefault();
           setPaletteOpen((open) => !open);
-        } else if (key === '[' && !chill && !popout) {
+        } else if (key === '[' && !chill && !popout && !isEditable(event.target) && !event.defaultPrevented) {
           clearChord();
           event.preventDefault();
           window.dispatchEvent(new Event(TOGGLE_SIDEBAR_EVENT));
         } else if (key === 'n' && isDesktop()) {
           clearChord();
           event.preventDefault();
-          navigate(withPopout('/home', popout));
+          navigate(newChatHref(undefined, { popout }));
         }
         return;
       }
 
-      if (chill || popout || paletteOpen || event.ctrlKey || event.metaKey || event.altKey || isEditable(event.target)) {
+      if (event.defaultPrevented || chill || popout || paletteOpen || event.ctrlKey || event.metaKey || event.altKey || isEditable(event.target)) {
         if (gPending) clearChord();
         return;
       }

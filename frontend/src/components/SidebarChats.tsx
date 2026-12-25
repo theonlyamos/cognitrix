@@ -321,7 +321,9 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
   const anyRunning = chats.some(isRunning);
   useEffect(() => {
     if (!anyRunning) return;
-    const timer = window.setInterval(() => { void refetch({ silent: true }); }, 4_000);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void refetch({ silent: true });
+    }, 4_000);
     return () => window.clearInterval(timer);
   }, [anyRunning, refetch]);
 
@@ -537,11 +539,9 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
   };
   const settleChat = async (c: SidebarChat) => {
     await markThreadDone(c);
-    reread();
   };
   const reopenChat = async (c: SidebarChat) => {
     await reopenThread(c);
-    reread();
   };
   const popOutChat = (c: SidebarChat) => {
     void desktop.openThreadWindow(c.id, {
@@ -642,6 +642,13 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
             else if (key === SNOOZED_KEY) setOpenBucket('snoozed');
             else if (key === SETTLED_KEY) setOpenBucket('settled');
             else if (key?.startsWith('project:')) {
+              setClosed((prev) => {
+                if (!prev.has(key)) return prev;
+                const next = new Set(prev);
+                next.delete(key);
+                saveClosedSections(next);
+                return next;
+              });
               setFilter('all');
               pickMode('recent');
             } else if (key?.startsWith('device:') || (key && mode === 'device')) pickMode('device');
@@ -959,11 +966,11 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
     {rail}
     <div className={cn('flex min-h-0 flex-1 flex-col', collapsed && 'md:hidden')}>
       {/* Quick Filter Strip (All / Projects / Unread) + Recent ▾ Mode Menu */}
-      <div className="flex flex-none items-center justify-between gap-1.5 border-b border-line px-2 py-1.5">
+      <div className="flex min-w-0 flex-none items-center justify-between gap-1.5 border-b border-line px-2 py-1.5">
         <div
           role="tablist"
           aria-label={tr('ui.sidebarChats.filterThreads')}
-          className="inline-flex items-center gap-0.5 rounded-[7px] bg-panel-2 p-0.5"
+          className="inline-flex min-w-0 max-w-full items-center gap-0.5 overflow-x-auto rounded-[7px] bg-panel-2 p-0.5 [scrollbar-width:none]"
         >
           {(['all', 'projects', 'unread'] as const).map((val) => {
             const active = filter === val;
@@ -980,7 +987,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
                 aria-selected={active}
                 onClick={() => setFilter(val)}
                 className={cn(
-                  'inline-flex min-h-11 items-center gap-1 rounded-[5px] px-2.5 text-[12px] font-semibold transition-colors md:min-h-[22px] md:px-1.5 md:text-[11px]',
+                  'inline-flex min-h-11 flex-none items-center gap-1 whitespace-nowrap rounded-[5px] px-2 text-[12px] font-semibold transition-colors md:min-h-[22px] md:px-1.5 md:text-[11px]',
                   active ? 'bg-panel text-fg shadow-[0_1px_2px_rgba(0,0,0,0.08)]' : 'text-fg-dim hover:text-fg',
                 )}
               >

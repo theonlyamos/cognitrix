@@ -124,9 +124,9 @@ html.dark {
   --chart-5: color-mix(in oklab, var(--fg-dim) 60%, transparent);
   --rail-bg: color-mix(in oklab, var(--panel-2) 55%, var(--bg));
   --row-selected: color-mix(in oklab, var(--accent) 14%, var(--panel-2));
-  --tip-bg: #16181a;
-  --tip-fg: #f4f4f2;
-  --tip-kbd-bg: rgba(255, 255, 255, .14);
+  --tip-bg: var(--fg);
+  --tip-fg: var(--bg);
+  --tip-kbd-bg: color-mix(in oklab, var(--bg) 16%, transparent);
 }
 html.dark {
   --chart-1: var(--accent);
@@ -135,9 +135,9 @@ html.dark {
   --chart-4: var(--warn);
   --rail-bg: color-mix(in oklab, var(--bg) 45%, var(--panel));
   --row-selected: color-mix(in oklab, var(--accent) 11%, var(--panel-2));
-  --tip-bg: #23272c;
-  --tip-fg: #f4f4f2;
-  --tip-kbd-bg: rgba(255, 255, 255, .12);
+  --tip-bg: var(--panel-2);
+  --tip-fg: var(--fg);
+  --tip-kbd-bg: color-mix(in oklab, var(--fg) 14%, transparent);
 }
 
 @layer base {
@@ -525,10 +525,14 @@ html.quick-ask-window #root { background: transparent !important; }
 @media (min-width: 768px) {
   .cx-rail-tip { display: inline-flex; }
   .cx-rail-trigger:hover > .cx-rail-tip,
-  .cx-rail-trigger:focus-visible > .cx-rail-tip {
+  .cx-rail-trigger:focus-visible > .cx-rail-tip,
+  .cx-rail-tip.cx-rail-tip-fixed {
     opacity: 1;
     visibility: visible;
   }
+}
+.cx-rail-tip.cx-rail-tip-fixed {
+  position: fixed;
 }
 .cx-rail-tip::before {
   content: "";

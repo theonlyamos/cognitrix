@@ -373,12 +373,13 @@ async def save_chats(user_id: str, agent_id: str, parsed: Parsed, *, show: bool 
             except Exception:
                 pass
         stamp = chat.started or datetime.now(UTC)
+        stamp_utc = stamp.astimezone(UTC).replace(tzinfo=None) if stamp.tzinfo else stamp
         owner_agent = (agents or {}).get(chat.agent_id) or agent_id
         session = Session(
             agent_id=owner_agent, user_id=user_id, chat=chat.messages,
             title=(chat.title or '')[:200] or None,
-            datetime=stamp.strftime('%a %b %d %Y %H:%M:%S'),
-            updated_at=stamp.astimezone(UTC).replace(tzinfo=None) if stamp.tzinfo else stamp,
+            datetime=stamp_utc.strftime('%a %b %d %Y %H:%M:%S'),
+            updated_at=stamp_utc,
             imported_from=parsed.source, imported_key=key or None,
             archived=None if show else True,
         )

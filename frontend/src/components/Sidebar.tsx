@@ -95,6 +95,7 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
   const [moreStyle, setMoreStyle] = useState<CSSProperties>({});
 
   const [bellOpen, setBellOpen] = useState(false);
+  const bellBtnRef = useRef<HTMLButtonElement>(null);
   const [swarmsOpen, setSwarmsOpen] = useState(false);
   const swarmsBtnRef = useRef<HTMLButtonElement>(null);
   const swarmsPopRef = useRef<HTMLDivElement>(null);
@@ -405,6 +406,7 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
           {/* 5th dock item on mobile / Inbox bell on desktop bottom cluster */}
           <div className={cn('relative col-span-1 flex md:order-6 md:flex-none', !notifications && 'md:hidden')}>
             <button
+              ref={bellBtnRef}
               type="button"
               aria-label={notifications
                 ? (waiting ? `${t('nav.inbox')}: ${waiting} ${t('nav.waiting')}` : notifications.unread ? tr('ui.sidebar.tUnreadNew', { t: t('nav.inbox'), unread: notifications.unread }) : t('nav.inbox'))
@@ -444,7 +446,7 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
                 )}
               </span>
             </button>
-            {notifications && bellOpen && <NotificationPopover placement="sidebar" onClose={() => setBellOpen(false)} />}
+            {notifications && bellOpen && <NotificationPopover placement="sidebar" triggerRef={bellBtnRef} onClose={() => setBellOpen(false)} />}
           </div>
         </div>
 

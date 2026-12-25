@@ -219,14 +219,24 @@ describe('SidebarChats', () => {
     expect(screen.getByTestId('running-c5')).toBeInTheDocument();
   });
 
-  it('keeps re-reading the list while a chat is running somewhere', async () => {
+  it('keeps re-reading the list while a chat is running somewhere, but pauses when document.hidden is true', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
+    const hiddenDesc = Object.getOwnPropertyDescriptor(document, 'hidden');
+    let isHidden = false;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => isHidden });
     try {
       renderList();
       refetch.mockClear();
       await act(async () => { vi.advanceTimersByTime(4_100); });
       expect(refetch).toHaveBeenCalledWith({ silent: true });
+
+      refetch.mockClear();
+      isHidden = true;
+      await act(async () => { vi.advanceTimersByTime(4_100); });
+      expect(refetch).not.toHaveBeenCalled();
     } finally {
+      if (hiddenDesc) Object.defineProperty(document, 'hidden', hiddenDesc);
+      else delete (document as unknown as { hidden?: boolean }).hidden;
       vi.useRealTimers();
     }
   });
@@ -725,6 +735,56 @@ describe('SidebarChats', () => {
 
       // Bottom bucket strip trigger is >= 44px on mobile.
       expect(screen.getByRole('button', { name: 'Done (1)' })).toHaveClass('min-h-11');
+
+      // Filter tablist can scroll horizontally within narrow/localized drawers so mode menu stays inside.
+      const tablist = screen.getByRole('tablist', { name: 'Filter threads' });
+      expect(tablist).toHaveClass('min-w-0', 'overflow-x-auto');
+    });
+
+    it('portals ChatRowMenu into document.body with fixed clamping and flips upward near the bottom edge', async () => {
+      const user = userEvent.setup();
+      const origHeight = window.innerHeight;
+      Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 600 });
+      try {
+        renderList();
+        const trigger = screen.getByRole('button', { name: 'More actions for Trip to Accra' });
+        vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue({
+          top: 540, bottom: 564, left: 200, right: 224, width: 24, height: 24, x: 200, y: 540, toJSON: () => ({}),
+        });
+        await user.click(trigger);
+
+        const menu = screen.getByRole('menu', { name: 'More actions for Trip to Accra' });
+        expect(menu.parentElement).toBe(document.body);
+        expect(menu).toHaveClass('fixed', 'z-[60]', 'overflow-y-auto');
+        expect(menu.style.bottom).not.toBe('');
+        expect(menu.style.top).toBe('');
+      } finally {
+        Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: origHeight });
+      }
+    });
+
+    it('reopens a previously collapsed project accordion when expanded from ChatRail', async () => {
+      localStorage.setItem('chatList.closedSections', JSON.stringify(['project:p1']));
+      lists.extraChats = [
+        { id: 'p-chat-1', title: 'Dual-rail build', kind: 'agent', agent_id: 'agent-1', team_id: null, project_id: 'p1', updated_at: '2026-11-04T10:00:00Z' },
+      ];
+      const onExpand = vi.fn();
+      const { rerender } = renderList(true, '/dashboard', onExpand);
+
+      await userEvent.click(screen.getByRole('button', { name: 'Cognitrix, 1 chat' }));
+      const flyout = screen.getByRole('dialog', { name: 'Cognitrix chats' });
+      await userEvent.click(within(flyout).getByRole('button', { name: /Expand panel/ }));
+      expect(onExpand).toHaveBeenCalledOnce();
+      expect(JSON.parse(localStorage.getItem('chatList.closedSections') || '[]')).not.toContain('project:p1');
+
+      // Re-rendering expanded shows the reopened project's chat rows.
+      rerender(
+        <MemoryRouter initialEntries={['/dashboard']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+          <SidebarChats collapsed={false} onExpand={onExpand} />
+          <Routes><Route path="*" element={<Where />} /></Routes>
+        </MemoryRouter>,
+      );
+      expect(screen.getByText('Dual-rail build')).toBeInTheDocument();
     });
   });
 });

@@ -65,7 +65,6 @@ from cognitrix.devices.tables import (
     GROUP_ONLY_TABLES,
     ME,
     RULES,
-    SKIP_ALWAYS,
     UNKNOWN_DEVICE,
     Rule,
     rewrite_ref_list,
@@ -1934,7 +1933,13 @@ class Engine:
             value = self._incoming(rule, column, change['v'], single, entry['o'])
             if value is SKIP:
                 continue
-            if table == 'sessions' and column == 'updated_at' and value is None and row is not None and row['updated_at']:
+            if (
+                table == 'sessions'
+                and column == 'updated_at'
+                and (value is None or (isinstance(value, str) and not value.strip()))
+                and row is not None
+                and row['updated_at']
+            ):
                 continue
             value = self._agent_ref(conn, column, value)
             fields[column] = [vhash(change['v']), stamp, entry['o'], None, '']

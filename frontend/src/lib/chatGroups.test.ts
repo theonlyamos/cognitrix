@@ -202,8 +202,12 @@ describe('instant timestamp sorting and chronological buckets', () => {
     expect(chatTimestampMs('2026-12-25 10:00:05Z')).toBe(Date.parse('2026-12-25T10:00:05Z'));
     expect(chatTimestampMs('2026-12-25T12:00:00+02:00')).toBe(Date.parse('2026-12-25T10:00:00Z'));
     expect(chatTimestampMs('2026-12-25T05:00:00-0500')).toBe(Date.parse('2026-12-25T10:00:00Z'));
-    // Naive ISO parses in local time (finite epoch ms > 0).
-    expect(chatTimestampMs('2026-12-25T10:00:00')).toBe(Date.parse('2026-12-25T10:00:00'));
+    // Naive ISO & space-separated SQLite timestamps are treated as UTC (not local time).
+    expect(chatTimestampMs('2026-12-25T10:00:00')).toBe(Date.parse('2026-12-25T10:00:00Z'));
+    expect(chatTimestampMs('2026-12-25 10:00:00')).toBe(Date.parse('2026-12-25T10:00:00Z'));
+    expect(chatTimestampMs('2026-12-25T10:00:00.123456')).toBe(Date.parse('2026-12-25T10:00:00.123Z'));
+    expect(compareChatTimeDesc('2026-12-25T10:00:00', '2026-12-25T10:00:00Z')).toBe(0);
+    expect(compareChatTimeDesc('2026-12-25 10:00:01', '2026-12-25T10:00:00Z')).toBeLessThan(0);
   });
 
   it('sorts instants newest-first across mixed offsets, fractional seconds, and space separators', () => {

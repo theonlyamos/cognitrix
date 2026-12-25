@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, Clock } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { AgentAvatar } from '@/lib/agentAvatar';
@@ -67,6 +68,7 @@ export function ChatRail({
   bare = false,
 }: ChatRailProps) {
   const [open, setOpen] = useState<{ key: string; top: number; left: number } | null>(null);
+  const [tip, setTip] = useState<{ key: string; text: string; top: number; left: number } | null>(null);
   const railRef = useRef<HTMLElement>(null);
   const flyoutRef = useRef<HTMLDivElement>(null);
   const closeTimer = useRef(0);
@@ -78,14 +80,28 @@ export function ChatRail({
   };
   useEffect(() => clearTimers, []);
 
+  const clearTip = useCallback(() => setTip(null), []);
+  const showTip = useCallback((key: string, text: string, anchor: HTMLElement) => {
+    const rect = anchor.getBoundingClientRect();
+    setTip({ key, text, top: rect.top + rect.height / 2, left: rect.right + 10 });
+  }, []);
+
   const show = useCallback((key: string, anchor: HTMLElement) => {
     const rect = anchor.getBoundingClientRect();
+    setTip(null);
     setOpen({ key, top: rect.top, left: rect.right + 8 });
   }, []);
   const close = useCallback(() => {
     clearTimers();
+    setTip(null);
     setOpen(null);
   }, []);
+
+  useEffect(() => {
+    if (!tip) return;
+    window.addEventListener('resize', clearTip);
+    return () => window.removeEventListener('resize', clearTip);
+  }, [tip, clearTip]);
 
   // Hover opens after a beat and closes a beat after the pointer leaves both
   // the thumbnail and the flyout; a click or the keyboard opens it at once.
@@ -146,8 +162,18 @@ export function ChatRail({
       aria-haspopup="dialog"
       aria-expanded={open?.key === key}
       onClick={(e) => (open?.key === key ? close() : (clearTimers(), show(key, e.currentTarget)))}
-      onMouseEnter={(e) => hoverIn(key, e.currentTarget)}
-      onMouseLeave={hoverOut}
+      onMouseEnter={(e) => {
+        if (opts.tip) showTip(key, opts.tip, e.currentTarget);
+        hoverIn(key, e.currentTarget);
+      }}
+      onMouseLeave={() => {
+        clearTip();
+        hoverOut();
+      }}
+      onFocus={(e) => {
+        if (opts.tip) showTip(key, opts.tip, e.currentTarget);
+      }}
+      onBlur={clearTip}
       className={cn(
         'cx-rail-trigger relative grid h-11 w-11 flex-none place-items-center rounded-[10px] transition-colors hover:bg-panel-2 md:h-[38px] md:w-[38px]',
         (opts.current || open?.key === key) && 'bg-panel-2',
@@ -157,11 +183,6 @@ export function ChatRail({
       {content}
       {opts.running && (
         <span aria-label={tr('ui.chatRail.working')} title={tr('ui.chatRail.working_3b4d')} className="absolute right-0.5 top-0.5 h-2.5 w-2.5 animate-pulse rounded-full border-2 border-panel bg-accent" />
-      )}
-      {opts.tip && open?.key !== key && (
-        <span aria-hidden="true" className="cx-rail-tip">
-          <span>{opts.tip}</span>
-        </span>
       )}
     </button>
   );
@@ -221,7 +242,10 @@ export function ChatRail({
       </button>
       <span aria-hidden className="my-0.5 h-px w-6 flex-none bg-line" />
       </>)}
-      <div className="flex min-h-0 w-full flex-1 flex-col items-center gap-1 overflow-y-auto overscroll-contain [scrollbar-width:none]" onScroll={close}>
+      <div
+        className="flex min-h-0 w-full flex-1 flex-col items-center gap-1 overflow-y-auto overscroll-contain [scrollbar-width:none]"
+        onScroll={() => { clearTip(); close(); }}
+      >
         {projects.map(groupTile)}
         {projects.length > 0 && (pinned.length > 0 || agents.length > 0 || teams.length > 0) && (
           <span aria-hidden className="my-0.5 h-px w-6 flex-none bg-line" />
@@ -331,6 +355,17 @@ export function ChatRail({
             </button>
           </div>
         </div>
+      )}
+      {tip && open?.key !== tip.key && createPortal(
+        <span
+          aria-hidden="true"
+          data-testid="rail-floating-tip"
+          style={{ top: tip.top, left: tip.left }}
+          className="cx-rail-tip cx-rail-tip-fixed"
+        >
+          <span>{tip.text}</span>
+        </span>,
+        document.body,
       )}
     </nav>
   );

@@ -198,25 +198,37 @@ async def set_people(session_id: str, body: SharingUpdate, ctx: AuthContext = De
 @chat_sharing_api.get('')
 async def shared_with_me(ctx: AuthContext = Depends(get_auth_context)):
     """Chats other people shared with me, newest first."""
-    from cognitrix.sessions.groups import format_utc_iso, timestamp_sort_key
+    from cognitrix.sessions import index as chat_index
+    from cognitrix.sessions.groups import timestamp_sort_key
 
     me = principal_key(ctx.user)
     people = await _people()
-    out = []
+    accessible: list[tuple[Any, Any, str]] = []
     for share in await sharing.ChatShare.find({'user_id': me}) or []:
         try:
             binding, session, role = await _access(share.session_id, me)
         except HTTPException:
             continue
-        updated = getattr(session, 'updated_at', None)
+        accessible.append((binding, session, role))
+    raw_stamps = await chat_index._raw_timestamps_many([str(s.id) for _, s, _ in accessible])
+    out = []
+    for binding, session, role in accessible:
+        sid = str(session.id)
+        raw_updated, raw_created = raw_stamps.get(sid, (None, None))
+        updated_at = chat_index._session_changed(
+            session,
+            raw_updated_at=raw_updated,
+            raw_created_at=raw_created,
+            has_raw=sid in raw_stamps,
+        )
         out.append({
-            'id': str(session.id),
+            'id': sid,
             'title': _title(session),
             'owner': people.get(str(binding.user_id), {}).get('name') or 'Someone',
             'agent': await _agent_view(binding.agent_id),
             'role': role,
-            'updated_at': format_utc_iso(updated),
-            'running': _running(str(binding.user_id), str(session.id)) is not None,
+            'updated_at': updated_at,
+            'running': _running(str(binding.user_id), sid) is not None,
         })
     out.sort(key=lambda c: timestamp_sort_key(c.get('updated_at')), reverse=True)
     return out

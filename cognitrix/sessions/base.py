@@ -618,6 +618,9 @@ class Session(Model):
     chat: list[dict[str, Any]] = []
     """The chat history of the session"""
 
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC).replace(tzinfo=None))
+    """When the session was created (naive UTC in SQL)."""
+
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC).replace(tzinfo=None))
     """Last real conversation activity (naive UTC in SQL, canonical ``...Z`` in JSON)."""
 
@@ -781,7 +784,7 @@ class Session(Model):
     """Tokens this chat's turns used, by model, for the chat's side panel:
     {models, last_turn, context}. See cognitrix/usage/chat.py."""
 
-    @field_validator('updated_at', mode='after')
+    @field_validator('created_at', 'updated_at', mode='after')
     @classmethod
     def _normalize_updated_at(cls, value: datetime) -> datetime:
         if value.tzinfo is not None:
@@ -1005,7 +1008,21 @@ class Session(Model):
             object.__setattr__(self, '_chat_seen', chat_merge.seen_hashes(self.chat))
         from cognitrix.sessions import index as chat_index
 
-        await chat_index.record(self, preserve_changed=not bump_updated_at)
+        changed_override: str | None = None
+        if not bump_updated_at and getattr(self, 'id', None):
+            raw_updated, raw_created, has_raw = await chat_index._raw_timestamps(str(self.id))
+            if has_raw:
+                changed_override = chat_index._session_changed(
+                    self,
+                    raw_updated_at=raw_updated,
+                    raw_created_at=raw_created,
+                    has_raw=True,
+                )
+        await chat_index.record(
+            self,
+            preserve_changed=not bump_updated_at,
+            changed_override=changed_override,
+        )
         return self
 
     async def _save_new_session(

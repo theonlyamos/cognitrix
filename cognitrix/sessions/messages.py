@@ -801,6 +801,83 @@ async def first_user_messages_for_sessions(
     return out
 
 
+async def last_message_timestamps_for_sessions(
+    session_ids: Iterable[str],
+) -> dict[str, str]:
+    """Return ``{session_id: canonical_utc_iso}`` for the latest message with a
+    parseable ``timestamp`` in each session, without hydrating full transcripts."""
+    from cognitrix.sessions.groups import format_utc_iso
+
+    ids = list(dict.fromkeys(str(sid) for sid in session_ids if sid))
+    if not ids or not await ensure_table():
+        return {}
+    db = SessionMessage._db()
+    dbms = getattr(db, 'dbms', '')
+    table = SessionMessage.table_name()
+    out: dict[str, str] = {}
+
+    def _extract_ts(raw: Any) -> str:
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except ValueError:
+                return ''
+        if isinstance(raw, dict) and raw.get('timestamp'):
+            return format_utc_iso(raw.get('timestamp'))
+        return ''
+
+    if dbms in ('sqlite', 'postgresql', 'mysql'):
+        q_table = db.q(table)
+        q_sid = db.q('session_id')
+        q_seq = db.q('seq')
+        q_payload = db.q('payload')
+        need_scan: list[str] = []
+        for offset in range(0, len(ids), 400):
+            chunk = ids[offset:offset + 400]
+            marks = _sql_placeholders(dbms, len(chunk))
+            rows = await db.query(
+                f'SELECT m.{q_sid} AS session_id, m.{q_seq} AS seq, m.{q_payload} AS payload '
+                f'FROM {q_table} m '
+                f'JOIN (SELECT {q_sid} AS sid, MAX({q_seq}) AS max_seq '
+                f'FROM {q_table} WHERE {q_sid} IN ({marks}) GROUP BY {q_sid}) f '
+                f'ON m.{q_sid} = f.sid AND m.{q_seq} = f.max_seq',
+                tuple(chunk),
+            )
+            for row in rows or []:
+                sid = str(row['session_id'])
+                ts = _extract_ts(row.get('payload'))
+                if ts:
+                    out[sid] = ts
+                elif int(row.get('seq') or 0) > 0:
+                    need_scan.append(sid)
+        for offset in range(0, len(need_scan), 400):
+            chunk = need_scan[offset:offset + 400]
+            marks = _sql_placeholders(dbms, len(chunk))
+            rows = await db.query(
+                f'SELECT {q_sid} AS session_id, {q_payload} AS payload '
+                f'FROM {q_table} WHERE {q_sid} IN ({marks}) '
+                f'ORDER BY {q_sid} ASC, {q_seq} DESC',
+                tuple(chunk),
+            )
+            for row in rows or []:
+                sid = str(row['session_id'])
+                if sid in out:
+                    continue
+                ts = _extract_ts(row.get('payload'))
+                if ts:
+                    out[sid] = ts
+        return out
+
+    for sid in ids:
+        rows = await SessionMessage.find_many({'session_id': sid}, sort='-seq')
+        for row in rows:
+            ts = _extract_ts(row.payload)
+            if ts:
+                out[sid] = ts
+                break
+    return out
+
+
 async def count_for_session(session_id: str) -> int:
     """Count stored rows for ``session_id`` in ``session_messages``."""
     if not await ensure_table():

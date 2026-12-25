@@ -139,13 +139,18 @@ describe('ProjectBreadcrumb', () => {
     expect(trigger).toHaveAttribute('aria-expanded', 'true');
 
     const popover = screen.getByTestId('project-breadcrumb-popover');
-    // Archived project is excluded from tabs.
+    // Archived project is excluded from tabs; active tab takes initial focus and wires ARIA relationships.
     const tabs = within(popover).getAllByRole('tab');
     expect(tabs.map((t) => t.textContent)).toEqual(['Cognitrix', 'CareOnBoard']);
     expect(tabs[0]).toHaveAttribute('aria-selected', 'true');
+    expect(tabs[0]).toHaveAttribute('tabindex', '0');
+    expect(tabs[1]).toHaveAttribute('tabindex', '-1');
+    expect(tabs[0]).toHaveFocus();
 
     // Sibling chats exclude archived and non-active settled threads, ordered newest first.
-    const panel = within(popover).getByRole('tabpanel', { name: 'Cognitrix chats' });
+    const panel = within(popover).getByRole('tabpanel', { name: 'Cognitrix' });
+    expect(tabs[0]).toHaveAttribute('aria-controls', panel.id);
+    expect(panel).toHaveAttribute('aria-labelledby', tabs[0].id);
     const rows = within(panel).getAllByRole('button');
     expect(rows.map((r) => r.textContent)).toEqual([
       expect.stringContaining('Sidebar & project chat layout'),
@@ -163,7 +168,8 @@ describe('ProjectBreadcrumb', () => {
     // Switching to another project tab updates sibling chats and footer buttons.
     await user.click(tabs[1]);
     expect(tabs[1]).toHaveAttribute('aria-selected', 'true');
-    const cobPanel = within(popover).getByRole('tabpanel', { name: 'CareOnBoard chats' });
+    const cobPanel = within(popover).getByRole('tabpanel', { name: 'CareOnBoard' });
+    expect(cobPanel).toHaveAttribute('aria-labelledby', tabs[1].id);
     expect(within(cobPanel).getByRole('button', { name: /Group outing roster expansion/ })).toBeInTheDocument();
     expect(within(cobPanel).getByRole('img', { name: /DESKTOP-97FVSRU/i })).toBeInTheDocument();
 
@@ -247,16 +253,90 @@ describe('ProjectBreadcrumb', () => {
     for (const tab of within(sheet).getAllByRole('tab')) {
       expect(tab).toHaveClass('min-h-11');
     }
-    const panel = within(sheet).getByRole('tabpanel', { name: 'Cognitrix chats' });
+    const panel = within(sheet).getByRole('tabpanel', { name: 'Cognitrix' });
     for (const row of within(panel).getAllByRole('button')) {
       expect(row).toHaveClass('min-h-11');
     }
     expect(within(sheet).getByRole('button', { name: 'New in Cognitrix' })).toHaveClass('min-h-11');
     expect(within(sheet).getByRole('button', { name: 'Project Overview' })).toHaveClass('min-h-11');
 
+    // Focus trap wraps Tab from last focusable back to first (close button) and Shift+Tab back to last.
+    const overviewBtn = within(sheet).getByRole('button', { name: 'Project Overview' });
+    overviewBtn.focus();
+    expect(overviewBtn).toHaveFocus();
+    await user.tab();
+    expect(closeBtn).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(overviewBtn).toHaveFocus();
+
     // Tapping the backdrop closes the bottom sheet and restores focus.
     await user.click(screen.getByTestId('project-breadcrumb-backdrop'));
     expect(screen.queryByTestId('project-breadcrumb-sheet')).not.toBeInTheDocument();
     expect(trigger).toHaveFocus();
+  });
+
+  it('supports ArrowLeft/ArrowRight roving-tabindex navigation and excludes future-snoozed sibling chats', async () => {
+    const user = userEvent.setup();
+    const futureSnooze = new Date(Date.now() + 3_600_000).toISOString();
+    const pastSnooze = new Date(Date.now() - 3_600_000).toISOString();
+    const chatsWithSnooze: BreadcrumbChat[] = [
+      ...CHATS,
+      {
+        id: 'c-snoozed-future',
+        title: 'Hidden snoozed thread',
+        kind: 'agent',
+        agent_id: 'a-eng',
+        team_id: null,
+        project_id: 'p-cx',
+        updated_at: '2026-12-25T08:30:00Z',
+        snoozed_until: futureSnooze,
+      },
+      {
+        id: 'c-snoozed-past',
+        title: 'Resurfaced snoozed thread',
+        kind: 'agent',
+        agent_id: 'a-eng',
+        team_id: null,
+        project_id: 'p-cx',
+        updated_at: '2026-12-25T08:15:00Z',
+        snoozed_until: pastSnooze,
+      },
+    ];
+
+    render(
+      <ProjectBreadcrumb
+        project={PROJECTS[0]}
+        projects={PROJECTS}
+        chats={chatsWithSnooze}
+        activeChatId="c-active"
+        chatTitle="Mermaid diagram rendering"
+        agentName={() => 'Engineer'}
+        onSelectChat={vi.fn()}
+        onNewInProject={vi.fn()}
+        onOpenOverview={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByTestId('project-breadcrumb-trigger'));
+    const popover = screen.getByTestId('project-breadcrumb-popover');
+    const tabs = within(popover).getAllByRole('tab');
+    expect(tabs[0]).toHaveFocus();
+
+    // Future-snoozed sibling is excluded; expired-snooze sibling is included.
+    const panel = within(popover).getByRole('tabpanel', { name: 'Cognitrix' });
+    expect(within(panel).queryByText('Hidden snoozed thread')).not.toBeInTheDocument();
+    expect(within(panel).getByText('Resurfaced snoozed thread')).toBeInTheDocument();
+
+    // ArrowRight moves selection and focus to CareOnBoard; ArrowLeft moves back to Cognitrix.
+    await user.keyboard('{ArrowRight}');
+    expect(tabs[1]).toHaveAttribute('aria-selected', 'true');
+    expect(tabs[1]).toHaveAttribute('tabindex', '0');
+    expect(tabs[0]).toHaveAttribute('tabindex', '-1');
+    expect(tabs[1]).toHaveFocus();
+    expect(within(popover).getByRole('tabpanel', { name: 'CareOnBoard' })).toBeInTheDocument();
+
+    await user.keyboard('{ArrowLeft}');
+    expect(tabs[0]).toHaveAttribute('aria-selected', 'true');
+    expect(tabs[0]).toHaveFocus();
   });
 });

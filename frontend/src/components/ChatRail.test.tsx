@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ChatRail, type RailGroup } from './ChatRail';
 import { ARCHIVED_KEY, SETTLED_KEY, SNOOZED_KEY } from '@/lib/chatGroups';
@@ -108,5 +108,47 @@ describe('ChatRail', () => {
     await user.click(within(flyout).getByRole('button', { name: /Fix the build/ }));
     expect(props.onOpenChat).toHaveBeenCalledWith('c9');
     expect(props.onNewWith).not.toHaveBeenCalled();
+  });
+
+  it('portals Focus Mode project tooltips to document.body with fixed positioning so overflow-y-auto never clips them', async () => {
+    const user = userEvent.setup();
+    setup({
+      groups: [
+        {
+          key: 'project:p1',
+          kind: 'project',
+          id: 'p1',
+          name: 'Cognitrix',
+          color: '#22c55e',
+          chats: [{ id: 'c1', title: 'Dual-rail build', when: '2m' }],
+        },
+      ],
+      pinned: [],
+    });
+
+    const projectBtn = screen.getByRole('button', { name: 'Cognitrix, 1 chat' });
+    await user.hover(projectBtn);
+
+    const tip = screen.getByTestId('rail-floating-tip');
+    expect(tip).toHaveTextContent('Cognitrix (1)');
+    expect(tip).toHaveClass('cx-rail-tip', 'cx-rail-tip-fixed');
+    expect(tip.parentElement).toBe(document.body);
+    expect(projectBtn).not.toContainElement(tip);
+
+    // Opening the flyout hides the floating tooltip.
+    await user.click(projectBtn);
+    expect(screen.queryByTestId('rail-floating-tip')).not.toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: 'Cognitrix chats' })).toBeInTheDocument();
+
+    // Closing, blurring, and focusing again shows the tooltip; blur clears it.
+    await user.keyboard('{Escape}');
+    await user.unhover(projectBtn);
+    fireEvent.blur(projectBtn);
+    expect(screen.queryByTestId('rail-floating-tip')).not.toBeInTheDocument();
+
+    fireEvent.focus(projectBtn);
+    expect(screen.getByTestId('rail-floating-tip')).toHaveTextContent('Cognitrix (1)');
+    fireEvent.blur(projectBtn);
+    expect(screen.queryByTestId('rail-floating-tip')).not.toBeInTheDocument();
   });
 });

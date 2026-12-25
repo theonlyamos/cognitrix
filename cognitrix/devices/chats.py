@@ -50,7 +50,7 @@ async def reconcile_chats(owner: str, session_ids: Iterable[str] | None = None, 
             changed += await _reconcile_one(owner, session_id, engine)
         except Exception:  # noqa: BLE001 - one chat never blocks the rest
             logger.exception('Could not settle the synced chat %s here', session_id)
-        await index.refresh(session_id, preserve_changed=True)
+        await index.refresh(session_id, monotonic_changed=True)
     index._bump(str(owner))  # noqa: SLF001 - the chat list re-reads
     return changed
 

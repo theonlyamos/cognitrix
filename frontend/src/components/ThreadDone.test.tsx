@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ThreadDoneBanner, ThreadDoneButton, ThreadDoneHint, ThreadDoneToast } from './ThreadDone';
 import { TOAST_MS, canMarkDone, dismissDoneToast } from '@/lib/threadDone';
+import { CHATS_EDITED, CHATS_STALE } from '@/lib/chatNav';
 
 const apiPost = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/api', () => ({
@@ -31,24 +32,37 @@ describe('Mark as done in the chat header', () => {
   });
 
   it('shows ✓ Done with an accessible name and marks the thread done with an Undo toast', async () => {
-    renderHeader(CHAT);
-    const button = screen.getByRole('button', { name: 'Mark as done' });
-    expect(button).toHaveTextContent('Done');
-    // 44 px target on phones; the label only shows from md up.
-    expect(button.className).toContain('h-11');
-    expect(button.className).toContain('min-w-11');
-    expect(screen.getByText('Done').className).toContain('hidden md:inline');
+    const onEdited = vi.fn();
+    const onStale = vi.fn();
+    window.addEventListener(CHATS_EDITED, onEdited);
+    window.addEventListener(CHATS_STALE, onStale);
+    try {
+      renderHeader(CHAT);
+      const button = screen.getByRole('button', { name: 'Mark as done' });
+      expect(button).toHaveTextContent('Done');
+      // 44 px target on phones; the label only shows from md up.
+      expect(button.className).toContain('h-11');
+      expect(button.className).toContain('min-w-11');
+      expect(screen.getByText('Done').className).toContain('hidden md:inline');
 
-    await userEvent.click(button);
-    expect(apiPost).toHaveBeenCalledWith('/sessions/c1/settle');
-    const toast = await screen.findByTestId('thread-done-toast');
-    expect(toast).toHaveTextContent('Marked as done');
-    expect(toast).not.toHaveTextContent('Its pin was removed.');
+      await userEvent.click(button);
+      expect(apiPost).toHaveBeenCalledWith('/sessions/c1/settle');
+      expect(onEdited).toHaveBeenCalledTimes(1);
+      expect(onStale).toHaveBeenCalledTimes(1);
+      const toast = await screen.findByTestId('thread-done-toast');
+      expect(toast).toHaveTextContent('Marked as done');
+      expect(toast).not.toHaveTextContent('Its pin was removed.');
 
-    await userEvent.click(screen.getByRole('button', { name: 'Undo' }));
-    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sessions/c1/reopen'));
-    expect(apiPost).not.toHaveBeenCalledWith('/sessions/c1/pin', expect.anything());
-    await waitFor(() => expect(screen.queryByTestId('thread-done-toast')).not.toBeInTheDocument());
+      await userEvent.click(screen.getByRole('button', { name: 'Undo' }));
+      await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sessions/c1/reopen'));
+      expect(onEdited).toHaveBeenCalledTimes(2);
+      expect(onStale).toHaveBeenCalledTimes(2);
+      expect(apiPost).not.toHaveBeenCalledWith('/sessions/c1/pin', expect.anything());
+      await waitFor(() => expect(screen.queryByTestId('thread-done-toast')).not.toBeInTheDocument());
+    } finally {
+      window.removeEventListener(CHATS_EDITED, onEdited);
+      window.removeEventListener(CHATS_STALE, onStale);
+    }
   });
 
   it('says a pinned chat lost its pin, and Undo pins it again', async () => {

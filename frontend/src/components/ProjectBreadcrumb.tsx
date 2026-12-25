@@ -1,4 +1,7 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import {
+  useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState,
+  type CSSProperties, type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowUpRight, ChevronDown, Plus, X } from 'lucide-react';
 import { AgentBadge } from '@/components/StartChat';
@@ -6,7 +9,7 @@ import { DeviceIcon } from '@/components/SidebarChats';
 import type { AgentAvatar } from '@/lib/agentAvatar';
 import {
   chatDevice, chatTimestampMs, compareChatTimeDesc, deviceChipCode, deviceLabel, deviceNameWithOs,
-  type ChatRanOn,
+  isSnoozedChat, type ChatRanOn,
 } from '@/lib/chatGroups';
 import { dateLocale, tr } from '@/lib/i18n';
 import { projectSwatch, type Project } from '@/lib/projects';
@@ -22,6 +25,7 @@ export interface BreadcrumbChat {
   updated_at?: string;
   pinned?: boolean;
   archived?: boolean;
+  snoozed_until?: string | null;
   settled?: boolean;
   running?: boolean;
   waiting?: boolean;
@@ -85,8 +89,12 @@ export function ProjectBreadcrumb({
   const [selectedProjectId, setSelectedProjectId] = useState(project.id);
   const [mobile, setMobile] = useState(isMobileViewport);
   const [popoverStyle, setPopoverStyle] = useState<CSSProperties>({});
+  const idBase = useId();
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const tabRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const tabId = (pid: string) => `${idBase}-tab-${pid}`;
+  const panelId = `${idBase}-panel`;
 
   const close = useCallback((returnFocus = false) => {
     setOpen(false);
@@ -99,12 +107,15 @@ export function ProjectBreadcrumb({
     setSelectedProjectId(project.id);
   }, [activeChatId, project.id]);
 
-  // Reset tab selection to the current chat's project each time the switcher opens.
+  // Reset tab selection to the current chat's project each time the switcher opens,
+  // and move focus into the dialog (onto the active project tab).
   useEffect(() => {
-    if (open) {
-      setSelectedProjectId(project.id);
-      setMobile(isMobileViewport());
-    }
+    if (!open) return;
+    setSelectedProjectId(project.id);
+    setMobile(isMobileViewport());
+    const activeTab = tabRefs.current.get(project.id);
+    if (activeTab) activeTab.focus();
+    else panelRef.current?.focus();
   }, [open, project.id]);
 
   // Keep desktop popover anchored cleanly under the trigger and track viewport breakpoint.
@@ -127,7 +138,8 @@ export function ProjectBreadcrumb({
     return () => window.removeEventListener('resize', place);
   }, [open]);
 
-  // Dismiss on outside click (desktop) and Escape (both desktop and phone).
+  // Dismiss on outside click (desktop) and Escape (both desktop and phone),
+  // and trap Tab focus inside the modal bottom sheet on phone.
   useEffect(() => {
     if (!open) return;
     const onDown = (event: MouseEvent) => {
@@ -137,9 +149,34 @@ export function ProjectBreadcrumb({
       setOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
-      close(true);
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        close(true);
+        return;
+      }
+      if (event.key === 'Tab' && mobile && panelRef.current) {
+        const focusables = Array.from(
+          panelRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => el.tabIndex >= 0);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          return;
+        }
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (event.shiftKey) {
+          if (!active || active === first || !panelRef.current.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (!active || active === last || !panelRef.current.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
     };
     document.addEventListener('mousedown', onDown);
     document.addEventListener('keydown', onKey);
@@ -147,7 +184,9 @@ export function ProjectBreadcrumb({
       document.removeEventListener('mousedown', onDown);
       document.removeEventListener('keydown', onKey);
     };
-  }, [open, close]);
+  }, [open, mobile, close]);
+
+  const nowMs = Date.now();
 
   const orderedProjects = useMemo(() => {
     const byId = new Map<string, Project>();
@@ -158,7 +197,7 @@ export function ProjectBreadcrumb({
 
     const latestByProject = new Map<string, string>();
     for (const c of chats) {
-      if (!c.project_id || c.archived || c.settled) continue;
+      if (!c.project_id || c.archived || c.settled || isSnoozedChat(c, nowMs)) continue;
       const prev = latestByProject.get(c.project_id);
       if (!prev || compareChatTimeDesc(c.updated_at, prev) < 0) {
         if (c.updated_at) latestByProject.set(c.project_id, c.updated_at);
@@ -169,7 +208,7 @@ export function ProjectBreadcrumb({
       Number(!!b.pinned) - Number(!!a.pinned)
       || compareChatTimeDesc(latestByProject.get(a.id), latestByProject.get(b.id))
       || a.name.localeCompare(b.name));
-  }, [projects, project, chats]);
+  }, [projects, project, chats, nowMs]);
 
   const selectedProject = useMemo(
     () => orderedProjects.find((p) => p.id === selectedProjectId) ?? project,
@@ -178,13 +217,30 @@ export function ProjectBreadcrumb({
 
   const siblingChats = useMemo(() => {
     return chats
-      .filter((c) => c.project_id === selectedProject.id && !c.archived && (!c.settled || c.id === activeChatId))
+      .filter((c) => (
+        c.project_id === selectedProject.id
+        && !c.archived
+        && (!c.settled || c.id === activeChatId)
+        && (!isSnoozedChat(c, nowMs) || c.id === activeChatId)
+      ))
       .sort((a, b) =>
         Number(!!b.pinned) - Number(!!a.pinned)
         || compareChatTimeDesc(a.updated_at, b.updated_at));
-  }, [chats, selectedProject.id, activeChatId]);
+  }, [chats, selectedProject.id, activeChatId, nowMs]);
 
-  const nowMs = Date.now();
+  const onTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (orderedProjects.length === 0) return;
+    let nextIdx: number | null = null;
+    if (event.key === 'ArrowRight') nextIdx = (index + 1) % orderedProjects.length;
+    else if (event.key === 'ArrowLeft') nextIdx = (index - 1 + orderedProjects.length) % orderedProjects.length;
+    else if (event.key === 'Home') nextIdx = 0;
+    else if (event.key === 'End') nextIdx = orderedProjects.length - 1;
+    if (nextIdx === null) return;
+    event.preventDefault();
+    const targetProject = orderedProjects[nextIdx];
+    setSelectedProjectId(targetProject.id);
+    tabRefs.current.get(targetProject.id)?.focus();
+  };
 
   const switcherBody = (
     <>
@@ -211,15 +267,23 @@ export function ProjectBreadcrumb({
         aria-label={tr('ui.projectBreadcrumb.projects')}
         className="mb-1.5 flex gap-1 overflow-x-auto border-b border-line pb-2 [scrollbar-width:none]"
       >
-        {orderedProjects.map((p) => {
+        {orderedProjects.map((p, index) => {
           const active = p.id === selectedProject.id;
           return (
             <button
               key={p.id}
+              id={tabId(p.id)}
+              ref={(el) => {
+                if (el) tabRefs.current.set(p.id, el);
+                else tabRefs.current.delete(p.id);
+              }}
               type="button"
               role="tab"
               aria-selected={active}
+              aria-controls={panelId}
+              tabIndex={active ? 0 : -1}
               onClick={() => setSelectedProjectId(p.id)}
+              onKeyDown={(e) => onTabKeyDown(e, index)}
               className={cn(
                 'inline-flex flex-none items-center gap-1.5 rounded-full border text-[12px] font-semibold transition-colors',
                 mobile ? 'min-h-11 px-3' : 'h-[26px] px-2.5 text-[11px]',
@@ -241,8 +305,9 @@ export function ProjectBreadcrumb({
 
       {/* Sibling chats in selected project */}
       <div
+        id={panelId}
         role="tabpanel"
-        aria-label={tr('ui.projectBreadcrumb.siblingChats', { name: selectedProject.name })}
+        aria-labelledby={tabId(selectedProject.id)}
         className={cn(
           'flex flex-col gap-0.5 overflow-y-auto overscroll-contain [scrollbar-width:thin]',
           mobile ? 'max-h-[42dvh]' : 'max-h-[210px]',
@@ -406,6 +471,7 @@ export function ProjectBreadcrumb({
             />
             <div
               ref={panelRef}
+              tabIndex={-1}
               role="dialog"
               aria-modal="true"
               aria-label={tr('ui.projectBreadcrumb.switchProjectChat')}
@@ -418,6 +484,7 @@ export function ProjectBreadcrumb({
         ) : (
           <div
             ref={panelRef}
+            tabIndex={-1}
             role="dialog"
             aria-label={tr('ui.projectBreadcrumb.switchProjectChat')}
             data-testid="project-breadcrumb-popover"

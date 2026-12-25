@@ -109,13 +109,26 @@ def _member_json(agent: Agent, team: Team) -> dict[str, Any]:
     }
 
 
-def _chat_summary(session: Session, run_key: str) -> dict[str, Any]:
+def _chat_summary(
+    session: Session,
+    run_key: str,
+    *,
+    updated_override: str | None = None,
+) -> dict[str, Any]:
     run = chat_runs.get_run(run_key, str(session.id))
-    last = next(
-        (e.get('timestamp') for e in reversed(session.chat or []) if e.get('timestamp')),
-        None,
-    )
-    updated = format_utc_iso(getattr(session, 'updated_at', None)) or format_utc_iso(last)
+    if updated_override is not None:
+        updated = updated_override
+    else:
+        last = next(
+            (e.get('timestamp') for e in reversed(session.chat or []) if isinstance(e, dict) and e.get('timestamp')),
+            None,
+        )
+        updated = (
+            format_utc_iso(getattr(session, 'updated_at', None))
+            or format_utc_iso(last)
+            or format_utc_iso(getattr(session, 'created_at', None))
+            or format_utc_iso(getattr(session, 'datetime', None))
+        )
     return {
         'id': session.id,
         'title': (getattr(session, 'title', None) or '').strip() or group_chat.chat_title(session.chat or []),
@@ -125,11 +138,39 @@ def _chat_summary(session: Session, run_key: str) -> dict[str, Any]:
     }
 
 
+async def _chat_summary_resolved(session: Session, run_key: str) -> dict[str, Any]:
+    from cognitrix.sessions import index as chat_index
+
+    raw_updated, raw_created, has_raw = await chat_index._raw_timestamps(str(session.id))
+    updated = chat_index._session_changed(
+        session,
+        raw_updated_at=raw_updated,
+        raw_created_at=raw_created,
+        has_raw=has_raw,
+    )
+    return _chat_summary(session, run_key, updated_override=updated)
+
+
 @team_chat_api.get('/{team_id}/chats')
 async def list_team_chats(team_id: str, user=Depends(get_current_user)):
+    from cognitrix.sessions import index as chat_index
+
     team, members = await _team_and_members(team_id, user)
     rows = await Session.find({'team_id': str(team.id), 'user_id': _owner(user)})
-    chats = [_chat_summary(s, _run_key(user)) for s in rows if s.group_chat]
+    group_rows = [s for s in rows if s.group_chat]
+    raw_stamps = await chat_index._raw_timestamps_many([str(s.id) for s in group_rows])
+    run_key = _run_key(user)
+    chats = []
+    for s in group_rows:
+        sid = str(s.id)
+        raw_updated, raw_created = raw_stamps.get(sid, (None, None))
+        updated = chat_index._session_changed(
+            s,
+            raw_updated_at=raw_updated,
+            raw_created_at=raw_created,
+            has_raw=sid in raw_stamps,
+        )
+        chats.append(_chat_summary(s, run_key, updated_override=updated))
     chats.sort(key=lambda c: timestamp_sort_key(c.get('updated_at')), reverse=True)
     return {
         'team': {'id': team.id, 'name': team.name, 'leader_id': team.leader_id},
@@ -144,7 +185,7 @@ async def get_team_chat(team_id: str, session_id: str, user=Depends(get_current_
     session = await _owned_chat(team_id, session_id, user)
     run = chat_runs.get_run(_run_key(user), str(session.id))
     return {
-        **_chat_summary(session, _run_key(user)),
+        **(await _chat_summary_resolved(session, _run_key(user))),
         'messages': session.chat or [],
         # While the team is still answering, the page shows the saved history
         # up to this run and replays the run on top of it.
@@ -243,7 +284,7 @@ async def update_team_chat(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
     await session.save(bump_updated_at=False)
-    return _chat_summary(session, _run_key(user))
+    return await _chat_summary_resolved(session, _run_key(user))
 
 
 @team_chat_api.post('/{team_id}/chats/{session_id}/pin')
@@ -254,7 +295,7 @@ async def pin_team_chat(
     session = await _load_mutable_team_chat(team_id, session_id, user)
     set_pinned(session, body.pinned)
     await session.save(bump_updated_at=False)
-    return _chat_summary(session, _run_key(user))
+    return await _chat_summary_resolved(session, _run_key(user))
 
 
 @team_chat_api.post('/{team_id}/chats/{session_id}/snooze')
@@ -273,7 +314,7 @@ async def snooze_team_chat(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
     await session.save(bump_updated_at=False)
-    return _chat_summary(session, _run_key(user))
+    return await _chat_summary_resolved(session, _run_key(user))
 
 
 @team_chat_api.delete('/{team_id}/chats/{session_id}/snooze')
@@ -284,7 +325,7 @@ async def unsnooze_team_chat(
     session = await _load_mutable_team_chat(team_id, session_id, user)
     unsnooze_session(session)
     await session.save(bump_updated_at=False)
-    return _chat_summary(session, _run_key(user))
+    return await _chat_summary_resolved(session, _run_key(user))
 
 
 @team_chat_api.post('/{team_id}/chats/{session_id}/settle')
@@ -295,7 +336,7 @@ async def settle_team_chat(
     session = await _load_mutable_team_chat(team_id, session_id, user)
     settle_session(session)
     await session.save(bump_updated_at=False)
-    return _chat_summary(session, _run_key(user))
+    return await _chat_summary_resolved(session, _run_key(user))
 
 
 @team_chat_api.post('/{team_id}/chats/{session_id}/reopen')
@@ -306,7 +347,7 @@ async def reopen_team_chat(
     session = await _load_mutable_team_chat(team_id, session_id, user)
     reopen_session(session)
     await session.save(bump_updated_at=False)
-    return _chat_summary(session, _run_key(user))
+    return await _chat_summary_resolved(session, _run_key(user))
 
 
 @team_chat_api.post('/{team_id}/chats/{session_id}/stop')

@@ -43,6 +43,7 @@ from cognitrix.sessions.groups import (
     SnoozePreset,
     apply_thread_group_changes,
     group_summary_fields,
+    parse_chat_timestamp,
     parse_utc,
     reopen_session,
     set_pinned,
@@ -467,8 +468,13 @@ async def get_all_sessions(ctx: AuthContext = Depends(get_auth_context)):
         ctx,
         hydrate_chat=False,
     )
-    return JSONResponse([session_json(session) for session in sessions
-                         if not getattr(session, 'incognito', False) and not is_arena_chat(session)])
+    items = [
+        session_json(session)
+        for session in sessions
+        if not getattr(session, 'incognito', False) and not is_arena_chat(session)
+    ]
+    items.sort(key=lambda c: timestamp_sort_key(c.get('updated_at')), reverse=True)
+    return JSONResponse(items)
 
 
 @sessions_api.post('')
@@ -1385,7 +1391,7 @@ async def get_chat_helpers(
             'running': bool(run is not None and run.running),
         })
     helpers.sort(
-        key=lambda h: timestamp_sort_key(h.get('started_at') or h.get('updated_at')),
+        key=lambda h: parse_chat_timestamp(h.get('started_at')) or timestamp_sort_key(h.get('updated_at')),
         reverse=True,
     )
     helpers = helpers[:50]
@@ -1632,7 +1638,9 @@ async def sessions_by_agent(agent_id: str, exclude_tasks: bool = False, ctx: Aut
     if exclude_tasks:
         sessions = [session for session in sessions if not session.task_id]
     visible = [session for session in sessions if not getattr(session, 'incognito', False)]
-    return await _session_summaries(visible)
+    summaries = await _session_summaries(visible)
+    summaries.sort(key=lambda c: timestamp_sort_key(c.get('updated_at')), reverse=True)
+    return summaries
 
 
 @sessions_api.get('/teams/{team_id}')
@@ -1650,7 +1658,9 @@ async def sessions_by_team(
         ctx,
         hydrate_chat=False,
     )
-    return await _session_summaries(sessions)
+    summaries = await _session_summaries(sessions)
+    summaries.sort(key=lambda c: timestamp_sort_key(c.get('updated_at')), reverse=True)
+    return summaries
 
 
 @sessions_api.get('/tasks/{task_id}')

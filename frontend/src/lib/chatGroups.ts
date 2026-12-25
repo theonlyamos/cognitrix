@@ -74,8 +74,9 @@ function subMsFraction(value?: string | null): number {
 
 /**
  * Parse a chat timestamp string into epoch milliseconds.
- * Safely handles naive ISO (`YYYY-MM-DDTHH:MM:SS`), space-separated SQLite strings
- * (`YYYY-MM-DD HH:MM:SS`), UTC `Z`, and explicit numeric offsets (`+02:00` or `+0200`).
+ * Safely handles naive ISO (`YYYY-MM-DDTHH:MM:SS`, treated as UTC), space-separated
+ * SQLite strings (`YYYY-MM-DD HH:MM:SS`, treated as UTC), UTC `Z`, and explicit
+ * numeric offsets (`+02:00` or `+0200`).
  * Returns 0 for missing or unparseable values.
  */
 export function chatTimestampMs(value?: string | null): number {
@@ -84,6 +85,9 @@ export function chatTimestampMs(value?: string | null): number {
   if (!trimmed) return 0;
   let normalized = trimmed.replace(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})/, '$1T$2');
   normalized = normalized.replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
+  if (/^\d{4}-\d{2}-\d{2}T/.test(normalized) && !/([Zz]|[+-]\d{2}:\d{2})$/.test(normalized)) {
+    normalized += 'Z';
+  }
   const ms = Date.parse(normalized);
   return Number.isFinite(ms) ? ms : 0;
 }

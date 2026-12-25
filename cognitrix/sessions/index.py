@@ -135,6 +135,7 @@ def _session_changed(
     raw_updated_at: Any = None,
     raw_created_at: Any = None,
     has_raw: bool = False,
+    last_message_timestamp: Any = None,
 ) -> str:
     """Resolve a session's canonical UTC ISO-8601 activity timestamp.
 
@@ -153,6 +154,10 @@ def _session_changed(
                 formatted = format_utc_iso(entry.get('timestamp'))
                 if formatted:
                     return formatted
+        if last_message_timestamp is not None and str(last_message_timestamp).strip():
+            formatted = format_utc_iso(last_message_timestamp)
+            if formatted:
+                return formatted
         if raw_created_at is not None and str(raw_created_at).strip():
             formatted = format_utc_iso(raw_created_at)
             if formatted:
@@ -318,16 +323,24 @@ async def _raw_timestamps_many(session_ids: list[str]) -> dict[str, tuple[Any, A
     return {str(r['id']): (r.get('updated_at'), r.get('created_at')) for r in rows if r.get('id')}
 
 
-async def _upsert(fields: dict[str, Any], *, preserve_changed: bool = False) -> None:
+async def _upsert(
+    fields: dict[str, Any],
+    *,
+    preserve_changed: bool = False,
+    monotonic_changed: bool = False,
+) -> None:
     row = await ChatIndex.find_one({'session_id': fields['session_id']})
     if row is None:
         await ChatIndex(**fields).save()
         _bump(str(fields.get('user_id') or ''))
         return
-    if preserve_changed and row.changed:
-        incoming = fields.get('changed') or ''
-        if not incoming or timestamp_sort_key(row.changed) >= timestamp_sort_key(incoming):
+    if row.changed:
+        if preserve_changed:
             fields = {**fields, 'changed': row.changed}
+        elif monotonic_changed:
+            incoming = fields.get('changed') or ''
+            if not incoming or timestamp_sort_key(row.changed) >= timestamp_sort_key(incoming):
+                fields = {**fields, 'changed': row.changed}
     if all(getattr(row, key, None) == value for key, value in fields.items()):
         return
     await ChatIndex.update_one({'id': row.id}, fields)
@@ -340,6 +353,7 @@ async def record(
     session,
     *,
     preserve_changed: bool = False,
+    monotonic_changed: bool = False,
     changed_override: str | None = None,
 ) -> None:
     """Write or refresh the row for a saved session. Never raises."""
@@ -366,12 +380,18 @@ async def record(
         await _upsert(
             _fields(session, owner, changed_override=changed_override),
             preserve_changed=preserve_changed,
+            monotonic_changed=monotonic_changed,
         )
     except Exception:
         logger.debug('Could not index chat %s', getattr(session, 'id', None), exc_info=True)
 
 
-async def refresh(session_id: str, *, preserve_changed: bool = False) -> None:
+async def refresh(
+    session_id: str,
+    *,
+    preserve_changed: bool = False,
+    monotonic_changed: bool = False,
+) -> None:
     try:
         from cognitrix.sessions.base import Session
 
@@ -384,7 +404,12 @@ async def refresh(session_id: str, *, preserve_changed: bool = False) -> None:
                 raw_created_at=raw_created,
                 has_raw=has_raw,
             )
-            await record(session, preserve_changed=preserve_changed, changed_override=changed)
+            await record(
+                session,
+                preserve_changed=preserve_changed,
+                monotonic_changed=monotonic_changed,
+                changed_override=changed,
+            )
     except Exception:
         logger.debug('Could not refresh chat index for %s', session_id, exc_info=True)
 
@@ -454,6 +479,18 @@ async def rows_for(user_id: str, owned_ids: list[str]) -> list[ChatIndex]:
             if need_titles
             else {}
         )
+        need_last_ts = [
+            str(s.id)
+            for s in missing_ordinary
+            if not (s.chat or [])
+            and str(s.id) in raw_stamps
+            and not format_utc_iso(raw_stamps[str(s.id)][0])
+        ]
+        last_msg_ts = (
+            await session_messages.last_message_timestamps_for_sessions(need_last_ts)
+            if need_last_ts
+            else {}
+        )
         for session in missing_ordinary:
             sid = str(session.id)
             raw_updated, raw_created = raw_stamps.get(sid, (None, None))
@@ -462,6 +499,7 @@ async def rows_for(user_id: str, owned_ids: list[str]) -> list[ChatIndex]:
                 raw_updated_at=raw_updated,
                 raw_created_at=raw_created,
                 has_raw=sid in raw_stamps,
+                last_message_timestamp=last_msg_ts.get(sid),
             )
             await _upsert(
                 _fields(
