@@ -29,6 +29,63 @@ const CATEGORY_GLYPH: Record<ChangeNoticeCategory, string> = {
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
+function extractCoveredRefreshStores(uiActions: unknown[]): Set<string> {
+  const covered = new Set<string>();
+  for (const raw of uiActions) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const rec = raw as Record<string, unknown>;
+    if (rec.action !== 'refresh_store') continue;
+    const payload = rec.payload;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) continue;
+    const stores = (payload as Record<string, unknown>).stores;
+    if (!Array.isArray(stores)) continue;
+    for (const store of stores) {
+      if (typeof store === 'string' && store.trim()) covered.add(store.trim());
+    }
+  }
+  return covered;
+}
+
+function applyUndoSideEffects(
+  refreshStores: string[],
+  uiActions: unknown[],
+  opts: {
+    onUiActions?: (actions: unknown[]) => void;
+    refreshTheme?: () => void | Promise<unknown>;
+  },
+): void {
+  const uniqueStores = Array.from(
+    new Set(refreshStores.map((s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean)),
+  );
+  const covered = extractCoveredRefreshStores(uiActions);
+  const missingStores = uniqueStores.filter((s) => !covered.has(s));
+  const actions: unknown[] = [...uiActions];
+  if (missingStores.length > 0) {
+    actions.push({ action: 'refresh_store', payload: { stores: missingStores } });
+  }
+  if (actions.length === 0) return;
+
+  if (opts.onUiActions) {
+    opts.onUiActions(actions);
+    return;
+  }
+
+  const notified = dispatchLocalUiActions(actions);
+  if (notified === 0 && uniqueStores.length > 0) {
+    if (uniqueStores.includes('theme')) {
+      void opts.refreshTheme?.();
+    }
+    broadcastUiSync({ type: 'refresh_store', stores: uniqueStores });
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('cognitrix:refresh-store', {
+          detail: { stores: uniqueStores, entity_id: null },
+        }),
+      );
+    }
+  }
+}
+
 type NoticeViewState = 'applied' | 'busy' | 'undone' | 'stale' | 'expired' | 'forbidden' | 'error';
 
 function isTimestampExpired(iso?: string | null): boolean {
@@ -222,16 +279,10 @@ export function ChangeNotice({
         // request is in flight (e.g. a parent ChangeNoticeGroup collapses).
         onStateChange?.(undoId, 'undone');
         broadcastUiSync({ type: 'undo_settled', undo_id: undoId, state: 'undone' });
-        if (res.refresh_stores?.length) {
-          if (res.refresh_stores.includes('theme')) {
-            void refreshTheme?.();
-          }
-          broadcastUiSync({ type: 'refresh_store', stores: res.refresh_stores });
-        }
-        if (res.ui_actions?.length) {
-          if (onUiActions) onUiActions(res.ui_actions);
-          else dispatchLocalUiActions(res.ui_actions);
-        }
+        applyUndoSideEffects(res.refresh_stores ?? [], res.ui_actions ?? [], {
+          onUiActions,
+          refreshTheme,
+        });
         if (mountedRef.current) {
           setViewState('undone');
         }
@@ -557,17 +608,10 @@ export function ChangeNoticeGroup({ notices, onOpenStage, onUiActions }: ChangeN
       if (mountedRef.current) {
         setBulkBusy(false);
       }
-      if (refreshStores.size > 0) {
-        const stores = Array.from(refreshStores);
-        if (refreshStores.has('theme')) {
-          void refreshTheme?.();
-        }
-        broadcastUiSync({ type: 'refresh_store', stores });
-      }
-      if (pendingUiActions.length > 0) {
-        if (onUiActions) onUiActions(pendingUiActions);
-        else dispatchLocalUiActions(pendingUiActions);
-      }
+      applyUndoSideEffects(Array.from(refreshStores), pendingUiActions, {
+        onUiActions,
+        refreshTheme,
+      });
     }
   };
 

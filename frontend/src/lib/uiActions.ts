@@ -628,15 +628,18 @@ const localUiActionListeners = new Set<LocalUiActionListener>();
  * to active `useUiActionBus` subscribers in the current tab only — never over
  * BroadcastChannel so other browser tabs are never hijacked.
  */
-export function dispatchLocalUiActions(actions: unknown[]): void {
-  if (!Array.isArray(actions) || actions.length === 0) return;
+export function dispatchLocalUiActions(actions: unknown[]): number {
+  if (!Array.isArray(actions) || actions.length === 0) return 0;
+  let notified = 0;
   for (const listener of Array.from(localUiActionListeners)) {
     try {
       listener(actions);
+      notified += 1;
     } catch {
       // Isolate individual listener errors.
     }
   }
+  return notified;
 }
 
 /** Subscribe to tab-local UI actions (Undo responses, etc.). */

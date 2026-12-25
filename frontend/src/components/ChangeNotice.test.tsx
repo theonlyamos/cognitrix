@@ -11,6 +11,7 @@ import {
   isSafeInternalRoute,
   parseNoticesFromOutcome,
   parseWidgetsFromOutcome,
+  subscribeLocalUiActions,
   subscribeUiSync,
   UI_SYNC_CHANNEL,
   type ChangeNoticePayload,
@@ -1092,5 +1093,80 @@ describe('transcript.ts notice and widget hydration', () => {
       { action: 'set_ui', payload: { key: 'language', value: 'en' } },
       { action: 'navigate', payload: { path: '/home', replace: true } },
     ]);
+  });
+
+  it('dispatches refresh_store locally for single and bulk Undo responses returning refresh_stores', async () => {
+    const user = userEvent.setup();
+    const onUiActions = vi.fn();
+
+    // 1. Single Undo with refresh_stores dispatches refresh_store via onUiActions
+    apiPost.mockResolvedValueOnce({
+      data: {
+        status: 'undone',
+        undone: true,
+        undo_id: 'undo-thread-1',
+        refresh_stores: ['sessions'],
+      },
+    });
+    const first = renderWithRouter(
+      <ChangeNotice
+        notice={{
+          undo_id: 'undo-thread-1',
+          category: 'thread',
+          label: 'Renamed thread',
+        }}
+        onUiActions={onUiActions}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: 'Undo' }));
+    await waitFor(() => expect(onUiActions).toHaveBeenCalledTimes(1));
+    expect(onUiActions).toHaveBeenCalledWith([
+      { action: 'refresh_store', payload: { stores: ['sessions'] } },
+    ]);
+    first.unmount();
+
+    // 2. Bulk Undo all deduplicates refresh_stores and dispatches locally via subscribeLocalUiActions
+    const localDispatched: unknown[][] = [];
+    const unsubscribe = subscribeLocalUiActions((actions) => {
+      localDispatched.push(actions);
+    });
+    try {
+      apiPost
+        .mockResolvedValueOnce({
+          data: { states: { 'u-rename': 'applied', 'u-move': 'applied' } },
+        })
+        .mockResolvedValueOnce({
+          data: {
+            status: 'undone',
+            undone: true,
+            undo_id: 'u-move',
+            refresh_stores: ['sessions', 'projects'],
+          },
+        })
+        .mockResolvedValueOnce({
+          data: {
+            status: 'undone',
+            undone: true,
+            undo_id: 'u-rename',
+            refresh_stores: ['sessions'],
+          },
+        });
+
+      renderWithRouter(
+        <ChangeNoticeGroup
+          notices={[
+            { undo_id: 'u-rename', category: 'thread', label: 'Renamed thread' },
+            { undo_id: 'u-move', category: 'thread', label: 'Moved thread' },
+          ]}
+        />,
+      );
+      await user.click(screen.getByRole('button', { name: 'Undo all' }));
+      await waitFor(() => expect(localDispatched).toHaveLength(1));
+      expect(localDispatched[0]).toEqual([
+        { action: 'refresh_store', payload: { stores: ['sessions', 'projects'] } },
+      ]);
+    } finally {
+      unsubscribe();
+    }
   });
 });
