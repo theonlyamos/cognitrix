@@ -8,6 +8,7 @@ import AppLayout from '@/components/AppLayout';
 import DesktopFrame from '@/components/DesktopFrame';
 import { isDesktop } from '@/lib/desktop';
 import { rememberAfterSignIn } from '@/lib/afterSignIn';
+import { getShellMode } from '@/lib/uiMode';
 import { TailnetGuest } from '@/components/hosted-apps/TailnetGuest';
 import Login from '@/pages/Login';
 import Signup from '@/pages/Signup';
@@ -92,7 +93,7 @@ function AppLinkRoute({ children }: { children: React.ReactNode }) {
 function PublicRoute({ children }: { children: React.ReactNode }) {
   const { user, isLoading, waitingForServer } = useUser();
   if (isLoading) return <DesktopFrame><LoadingScreen waitingForServer={waitingForServer} /></DesktopFrame>;
-  if (user) return <Navigate to="/dashboard" replace />;
+  if (user) return <Navigate to={getShellMode() === 'stage' ? '/home' : '/dashboard'} replace />;
   return <DesktopFrame>{children}</DesktopFrame>;
 }
 

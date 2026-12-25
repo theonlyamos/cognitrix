@@ -582,3 +582,67 @@ html.dark .cx-chat-row-btn[aria-current="page"]::before {
 .cx-row-actions {
   background: linear-gradient(90deg, transparent 0%, var(--row-bg) 22%, var(--row-bg) 100%);
 }
+
+/* ---------- Option A Dynamic Stage ---------- */
+.cx-stage-pane {
+  background: var(--panel);
+  border-left: 1px solid var(--line);
+  color: var(--fg);
+  transition: width .18s cubic-bezier(.16, .84, .3, 1);
+}
+
+.cx-stage-resizer {
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  background: transparent;
+  transition: background-color .15s ease;
+}
+.cx-stage-resizer:hover {
+  background: color-mix(in oklab, var(--accent) 40%, transparent);
+}
+.cx-stage-resizer:focus-visible {
+  background: color-mix(in oklab, var(--focus) 50%, transparent);
+  box-shadow: var(--ring);
+}
+
+.cx-stage-sheet {
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+  color: var(--fg);
+  box-shadow: 0 -12px 32px rgb(var(--fg-rgb) / .14);
+  transition: height .2s cubic-bezier(.16, .84, .3, 1), transform .2s cubic-bezier(.16, .84, .3, 1);
+}
+html.dark .cx-stage-sheet {
+  box-shadow: 0 -16px 40px rgb(var(--bg-rgb) / .65);
+}
+
+.cx-stage-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  border-radius: 9999px;
+  border: 1px solid color-mix(in oklab, var(--accent-ink) 28%, transparent);
+  background: color-mix(in oklab, var(--accent) 16%, var(--panel));
+  color: var(--accent-ink);
+  font-family: var(--font-code);
+  font-size: 11px;
+  font-weight: 500;
+  padding: .15rem .55rem;
+  animation: cx-stage-sync-in .22s ease-out both;
+}
+@keyframes cx-stage-sync-in {
+  from { opacity: 0; transform: translateY(-2px); }
+  to { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cx-stage-pane,
+  .cx-stage-resizer,
+  .cx-stage-sheet {
+    transition: none;
+  }
+  .cx-stage-sync-pill {
+    animation: none;
+  }
+}
