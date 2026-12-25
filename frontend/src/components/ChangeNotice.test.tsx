@@ -690,6 +690,109 @@ describe('ChangeNoticeGroup', () => {
     expect(received).toEqual([{ type: 'undo_settled', undo_id: 'u-exp-2', state: 'expired' }]);
     peer.close();
   });
+
+  it('preserves parent state, theme refresh, and broadcasts when an expanded child unmounts mid-undo', async () => {
+    const user = userEvent.setup();
+    const received: unknown[] = [];
+    const peer = new FakeBroadcastChannel(UI_SYNC_CHANNEL);
+    peer.addEventListener('message', (e) => received.push(e.data));
+
+    let resolveUndo!: (v: unknown) => void;
+    apiPost.mockImplementation((url: string) => {
+      if (url === '/app-control/undo/status') {
+        return Promise.resolve({ data: { states: { 'u-col-1': 'applied', 'u-col-2': 'applied' } } });
+      }
+      if (url.endsWith('u-col-1')) {
+        return new Promise((resolve) => {
+          resolveUndo = resolve;
+        });
+      }
+      return Promise.resolve({ data: { status: 'undone', undone: true } });
+    });
+
+    renderWithRouter(
+      <ChangeNoticeGroup
+        notices={[
+          { undo_id: 'u-col-1', category: 'theme', label: 'Theme changed to Nord' },
+          { undo_id: 'u-col-2', category: 'setting', label: 'Quiet hours updated' },
+        ]}
+      />,
+    );
+
+    const toggle = screen.getByRole('button', { name: /2 changes applied/i });
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+
+    // Start individual Undo on the first notice, then collapse the group so the child unmounts.
+    const undoButtons = screen.getAllByRole('button', { name: 'Undo' });
+    await user.click(undoButtons[0]);
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+
+    // Resolve the in-flight undo after the child notice has unmounted.
+    await act(async () => {
+      resolveUndo({
+        data: { status: 'undone', undone: true, undo_id: 'u-col-1', refresh_stores: ['theme'] },
+      });
+    });
+
+    expect(themeRefresh).toHaveBeenCalledTimes(1);
+    expect(received).toEqual([
+      { type: 'undo_settled', undo_id: 'u-col-1', state: 'undone' },
+      { type: 'refresh_store', stores: ['theme'] },
+    ]);
+
+    // Reopening the group shows the first change as undone and leaves only the second undoable.
+    await user.click(toggle);
+    expect(screen.getByText('Undone')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'Undo' })).toHaveLength(1);
+    peer.close();
+  });
+
+  it('propagates 410 expired state and broadcast when an expanded child unmounts mid-undo', async () => {
+    const user = userEvent.setup();
+    const received: unknown[] = [];
+    const peer = new FakeBroadcastChannel(UI_SYNC_CHANNEL);
+    peer.addEventListener('message', (e) => received.push(e.data));
+
+    let rejectUndo!: (err: unknown) => void;
+    apiPost.mockImplementation((url: string) => {
+      if (url === '/app-control/undo/status') {
+        return Promise.resolve({ data: { states: { 'u-cexp-1': 'applied', 'u-cexp-2': 'applied' } } });
+      }
+      if (url.endsWith('u-cexp-1')) {
+        return new Promise((_resolve, reject) => {
+          rejectUndo = reject;
+        });
+      }
+      return Promise.resolve({ data: { status: 'undone', undone: true } });
+    });
+
+    renderWithRouter(
+      <ChangeNoticeGroup
+        notices={[
+          { undo_id: 'u-cexp-1', category: 'setting', label: 'First setting' },
+          { undo_id: 'u-cexp-2', category: 'setting', label: 'Second setting' },
+        ]}
+      />,
+    );
+
+    const toggle = screen.getByRole('button', { name: /2 changes applied/i });
+    await user.click(toggle);
+    await user.click(screen.getAllByRole('button', { name: 'Undo' })[0]);
+    await user.click(toggle);
+
+    await act(async () => {
+      rejectUndo(makeHttpError(410, { detail: { code: 'expired' } }));
+    });
+
+    expect(received).toEqual([{ type: 'undo_settled', undo_id: 'u-cexp-1', state: 'expired' }]);
+
+    await user.click(toggle);
+    expect(screen.getByText('Undo expired')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'Undo' })).toHaveLength(1);
+    peer.close();
+  });
 });
 
 describe('subscribeUiSync BroadcastChannel multiplexing', () => {

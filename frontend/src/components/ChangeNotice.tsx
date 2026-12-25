@@ -211,8 +211,8 @@ export function ChangeNotice({
       setStaleDetail(null);
       try {
         const res = await executeAppControlUndo(undoId, force ? { force: true } : undefined);
-        if (!mountedRef.current) return;
-        setViewState('undone');
+        // Completion effects must still run if this notice unmounts while the
+        // request is in flight (e.g. a parent ChangeNoticeGroup collapses).
         onStateChange?.(undoId, 'undone');
         broadcastUiSync({ type: 'undo_settled', undo_id: undoId, state: 'undone' });
         if (res.refresh_stores?.length) {
@@ -221,16 +221,21 @@ export function ChangeNotice({
           }
           broadcastUiSync({ type: 'refresh_store', stores: res.refresh_stores });
         }
+        if (mountedRef.current) {
+          setViewState('undone');
+        }
       } catch (err) {
-        if (!mountedRef.current) return;
         const parsed = parseUndoError(err);
+        if (parsed.kind === 'expired') {
+          onStateChange?.(undoId, 'expired');
+          broadcastUiSync({ type: 'undo_settled', undo_id: undoId, state: 'expired' });
+        }
+        if (!mountedRef.current) return;
         if (parsed.kind === 'stale') {
           setViewState('stale');
           setStaleDetail(parsed.detail);
         } else if (parsed.kind === 'expired') {
           setViewState('expired');
-          onStateChange?.(undoId, 'expired');
-          broadcastUiSync({ type: 'undo_settled', undo_id: undoId, state: 'expired' });
         } else if (parsed.kind === 'forbidden') {
           setViewState('forbidden');
         } else {
@@ -445,6 +450,7 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
   }, [undoIdsKey]);
 
   const handleStateChange = useCallback((undoId: string, next: ChangeNoticeState) => {
+    if (!mountedRef.current) return;
     setStatesById((prev) => (prev[undoId] === next ? prev : { ...prev, [undoId]: next }));
     setErrorsById((prev) => {
       if (!(undoId in prev)) return prev;
