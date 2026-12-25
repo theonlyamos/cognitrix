@@ -85,7 +85,7 @@ export default function NotificationPopover({ onClose, placement = 'below' }: {
     >
       <div className="flex items-center justify-between border-b border-line px-3.5 py-3">
         <span className="text-[14px] font-semibold">{tr('ui.notificationPopover.notifications')}</span>
-        <button type="button" onClick={markAllRead} className="text-[12.5px] text-fg-dim hover:text-fg">
+        <button type="button" onClick={markAllRead} className="inline-flex min-h-11 items-center text-[12.5px] text-fg-dim hover:text-fg md:min-h-0">
           {tr('ui.notificationPopover.markAllRead')}
         </button>
       </div>
@@ -110,9 +110,9 @@ export default function NotificationPopover({ onClose, placement = 'below' }: {
           ))}
         </ul>
       )}
-      <div className="flex justify-between border-t border-line px-3.5 py-2.5 text-[12.5px]">
-        <Link to="/inbox" onClick={onClose} className="text-accent-ink hover:underline">{tr('ui.notificationPopover.openInbox')}</Link>
-        <Link to="/inbox?tab=recent" onClick={onClose} className="text-fg-dim hover:text-fg">{tr('ui.notificationPopover.allNotificationsAndSettings')}</Link>
+      <div className="flex justify-between border-t border-line px-3.5 py-1.5 text-[12.5px] md:py-2.5">
+        <Link to="/inbox" onClick={onClose} className="inline-flex min-h-11 items-center text-accent-ink hover:underline md:min-h-0">{tr('ui.notificationPopover.openInbox')}</Link>
+        <Link to="/inbox?tab=recent" onClick={onClose} className="inline-flex min-h-11 items-center text-fg-dim hover:text-fg md:min-h-0">{tr('ui.notificationPopover.allNotificationsAndSettings')}</Link>
       </div>
     </div>
   );

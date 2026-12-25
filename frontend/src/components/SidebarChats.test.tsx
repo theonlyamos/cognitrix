@@ -698,5 +698,33 @@ describe('SidebarChats', () => {
       await userEvent.click(within(flyout).getByRole('button', { name: 'New chat in Cognitrix' }));
       expect(screen.getByTestId('where')).toHaveTextContent('/home?new=agent%3Aagent-1&project=p1');
     });
+
+    it('keeps mobile touch targets >= 44px and shows explicit + buttons on project rows without hover dependency', () => {
+      lists.extraChats = [
+        { id: 'p-chat-1', title: 'Mobile touch thread', kind: 'agent', agent_id: 'agent-1', team_id: null, project_id: 'p1', updated_at: '2026-11-04T10:00:00Z' },
+        { id: 'c-done-1', title: 'Finished thread', kind: 'agent', agent_id: 'agent-1', team_id: null, updated_at: '2026-11-02T10:00:00Z', settled: true },
+      ];
+      renderList();
+
+      // Filter pills and Recent mode trigger are >= 44px on mobile.
+      for (const tab of screen.getAllByRole('tab')) {
+        expect(tab).toHaveClass('min-h-11');
+      }
+      expect(screen.getByRole('button', { name: 'List chats by: Recent' })).toHaveClass('min-h-11');
+
+      // Explicit + button on project row is 44×44 on mobile and never hidden without md: breakpoint.
+      const addInProject = screen.getByRole('button', { name: 'New chat in Cognitrix' });
+      expect(addInProject).toHaveClass('h-11', 'w-11');
+      expect(addInProject.className.split(/\s+/)).not.toContain('opacity-0');
+
+      // Chat rows and their ⋯ menu triggers are >= 44px on mobile.
+      const rowBtn = screen.getByRole('button', { name: /^Agent One: Mobile touch thread/ });
+      expect(rowBtn).toHaveClass('min-h-11', 'pr-12');
+      const moreMenuBtn = screen.getByRole('button', { name: 'More actions for Mobile touch thread' });
+      expect(moreMenuBtn).toHaveClass('h-11', 'w-11');
+
+      // Bottom bucket strip trigger is >= 44px on mobile.
+      expect(screen.getByRole('button', { name: 'Done (1)' })).toHaveClass('min-h-11');
+    });
   });
 });

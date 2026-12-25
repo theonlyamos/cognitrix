@@ -37,7 +37,7 @@ export function ChatRowMenu({ label, actions, compact = false }: { label: string
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
         className={compact
-          ? 'grid h-11 w-9 place-items-center rounded-md text-fg-dim hover:bg-panel hover:text-fg md:h-7 md:w-7'
+          ? 'grid h-11 w-11 place-items-center rounded-md text-fg-dim hover:bg-panel hover:text-fg md:h-[23px] md:w-[23px]'
           : 'grid h-11 w-11 place-items-center rounded border border-line text-fg-dim hover:border-fg-dim hover:text-fg md:h-8 md:w-8'}
       >
         <span aria-hidden>⋯</span>

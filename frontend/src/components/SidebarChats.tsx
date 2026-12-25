@@ -173,7 +173,7 @@ function ChatListModeMenu({ mode, onPick }: { mode: ChatListMode; onPick: (mode:
         onClick={() => setOpen((v) => !v)}
         onKeyDown={(e) => { if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setOpen(true); } }}
         className={cn(
-          'flex min-h-8 items-center gap-1 rounded-[6px] border border-line bg-bg pl-2 pr-1.5 text-[11px] font-semibold text-fg transition-colors hover:border-fg-dim md:min-h-[24px]',
+          'flex min-h-11 items-center gap-1 rounded-[6px] border border-line bg-bg pl-2.5 pr-2 text-[12px] font-semibold text-fg transition-colors hover:border-fg-dim md:min-h-[24px] md:pl-2 md:pr-1.5 md:text-[11px]',
           open && 'ring-2 ring-accent',
         )}
       >
@@ -751,7 +751,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
           aria-current={selected ? 'page' : undefined}
           title={c.started_by ? tr('ui.sidebarChats.titleStartedByAgentName', { title: c.title, agent_name: c.started_by.agent_name || 'an agent' }) : c.title}
           className={cn(
-            'cx-chat-row-btn relative flex min-h-11 w-full items-center gap-1.5 rounded-[7px] pr-1.5 text-left text-[13px] transition-colors md:min-h-[31px] md:text-[12.5px]',
+            'cx-chat-row-btn relative flex min-h-11 w-full items-center gap-1.5 rounded-[7px] pr-12 text-left text-[13.5px] transition-colors md:min-h-[31px] md:pr-1.5 md:text-[12.5px]',
             opts.indent ? 'pl-7' : 'pl-2',
             selected ? 'font-semibold text-fg' : 'text-fg/90 hover:bg-panel-2',
           )}
@@ -823,7 +823,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
         {/* Gradient-backed absolute hover quick-actions (zero text shift) */}
         <div
           data-testid={`row-actions-${c.id}`}
-          className="cx-row-actions absolute right-0.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-r-[7px] pl-4 pr-0.5 transition-opacity md:pointer-events-none md:opacity-0 md:group-focus-within:pointer-events-auto md:group-focus-within:opacity-100 md:group-hover:pointer-events-auto md:group-hover:opacity-100"
+          className="cx-row-actions absolute right-0.5 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-r-[7px] pl-0 pr-0.5 transition-opacity md:pointer-events-none md:pl-4 md:opacity-0 md:group-focus-within:pointer-events-auto md:group-focus-within:opacity-100 md:group-hover:pointer-events-auto md:group-hover:opacity-100"
         >
           {quick && (
             <button
@@ -929,9 +929,9 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
                   onClick={() => startInProject(p)}
                   aria-label={tr('ui.sidebarChats.newChatInProject', { name: p.name })}
                   title={tr('ui.sidebarChats.newChatInProject', { name: p.name })}
-                  className="grid h-10 w-10 flex-none place-items-center rounded-[6px] border border-line bg-panel text-fg-dim transition-opacity hover:border-fg-dim hover:text-fg md:h-[22px] md:w-[22px] md:opacity-0 md:focus:opacity-100 md:group-focus-within/proj:opacity-100 md:group-hover/proj:opacity-100"
+                  className="grid h-11 w-11 flex-none place-items-center rounded-[8px] border border-line bg-panel text-fg-dim transition-opacity hover:border-fg-dim hover:text-fg md:h-[22px] md:w-[22px] md:rounded-[6px] md:opacity-0 md:focus:opacity-100 md:group-focus-within/proj:opacity-100 md:group-hover/proj:opacity-100"
                 >
-                  <Plus aria-hidden="true" className="h-3 w-3" strokeWidth={2.4} />
+                  <Plus aria-hidden="true" className="h-3.5 w-3.5 md:h-3 md:w-3" strokeWidth={2.4} />
                 </button>
               </div>
               {isOpen && (
@@ -980,7 +980,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
                 aria-selected={active}
                 onClick={() => setFilter(val)}
                 className={cn(
-                  'inline-flex min-h-8 items-center gap-1 rounded-[5px] px-2 text-[11px] font-semibold transition-colors md:min-h-[22px] md:px-1.5',
+                  'inline-flex min-h-11 items-center gap-1 rounded-[5px] px-2.5 text-[12px] font-semibold transition-colors md:min-h-[22px] md:px-1.5 md:text-[11px]',
                   active ? 'bg-panel text-fg shadow-[0_1px_2px_rgba(0,0,0,0.08)]' : 'text-fg-dim hover:text-fg',
                 )}
               >
@@ -1082,7 +1082,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
                   {shownEarlier.map((c) => row(c, { badge: true }))}
                   {chronological.earlier.length > shownEarlier.length && (
                     <li>
-                      <button type="button" onClick={() => setShowAll(true)} className="min-h-9 w-full rounded-lg px-2 text-left text-[12px] text-fg-dim hover:bg-panel-2 hover:text-fg">
+                      <button type="button" onClick={() => setShowAll(true)} className="min-h-11 w-full rounded-lg px-2 text-left text-[12px] text-fg-dim hover:bg-panel-2 hover:text-fg md:min-h-8">
                         {tr('ui.sidebarChats.showValueMore', { value: chronological.earlier.length - shownEarlier.length })}
                       </button>
                     </li>
@@ -1134,7 +1134,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
                           <button
                             type="button"
                             onClick={() => setExpanded((prev) => new Set(prev).add(g.key))}
-                            className="min-h-9 w-full rounded-lg pl-7 text-left text-[12px] text-fg-dim hover:bg-panel-2 hover:text-fg"
+                            className="min-h-11 w-full rounded-lg pl-7 text-left text-[12px] text-fg-dim hover:bg-panel-2 hover:text-fg md:min-h-8"
                           >
                             {tr('ui.sidebarChats.showValueMore', { value: g.chats.length - shown.length })}
                           </button>
@@ -1187,9 +1187,9 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
                       onClick={() => startWith({ kind: g.kind, id: g.id })}
                       aria-label={tr('ui.sidebarChats.newChatWithName', { name })}
                       title={tr('ui.sidebarChats.newChatWithName', { name })}
-                      className="mx-1 grid h-10 w-10 flex-none place-items-center rounded-[6px] text-fg-dim hover:text-fg md:h-[22px] md:w-[22px] md:opacity-0 md:focus:opacity-100 md:group-hover/sec:opacity-100"
+                      className="mx-1 grid h-11 w-11 flex-none place-items-center rounded-[8px] text-fg-dim hover:text-fg md:h-[22px] md:w-[22px] md:rounded-[6px] md:opacity-0 md:focus:opacity-100 md:group-hover/sec:opacity-100"
                     >
-                      <Plus aria-hidden="true" className="h-3 w-3" strokeWidth={2.4} />
+                      <Plus aria-hidden="true" className="h-3.5 w-3.5 md:h-3 md:w-3" strokeWidth={2.4} />
                     </button>
                   </div>
                   {isOpen && (
@@ -1200,7 +1200,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
                           <button
                             type="button"
                             onClick={() => setExpanded((prev) => new Set(prev).add(g.key))}
-                            className="min-h-9 w-full rounded-lg pl-7 text-left text-[12px] text-fg-dim hover:bg-panel-2 hover:text-fg"
+                            className="min-h-11 w-full rounded-lg pl-7 text-left text-[12px] text-fg-dim hover:bg-panel-2 hover:text-fg md:min-h-8"
                           >
                             {tr('ui.sidebarChats.showValueMore', { value: g.chats.length - shown.length })}
                           </button>
@@ -1271,7 +1271,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
               aria-expanded={openBucket === 'snoozed'}
               onClick={() => toggleBucket('snoozed')}
               className={cn(
-                'inline-flex min-h-9 items-center gap-1 rounded-[6px] px-1.5 text-[11px] font-medium text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:min-h-[24px]',
+                'inline-flex min-h-11 items-center gap-1 rounded-[6px] px-2 text-[11.5px] font-medium text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:min-h-[24px] md:px-1.5 md:text-[11px]',
                 openBucket === 'snoozed' && 'bg-panel-2 text-fg',
               )}
             >
@@ -1284,7 +1284,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
               aria-expanded={openBucket === 'settled'}
               onClick={() => toggleBucket('settled')}
               className={cn(
-                'inline-flex min-h-9 items-center gap-1 rounded-[6px] px-1.5 text-[11px] font-medium text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:min-h-[24px]',
+                'inline-flex min-h-11 items-center gap-1 rounded-[6px] px-2 text-[11.5px] font-medium text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:min-h-[24px] md:px-1.5 md:text-[11px]',
                 openBucket === 'settled' && 'bg-panel-2 text-fg',
               )}
             >
@@ -1297,7 +1297,7 @@ export default function SidebarChats({ collapsed, onExpand, onNavigate, railSlot
               aria-expanded={openBucket === 'archived'}
               onClick={() => toggleBucket('archived')}
               className={cn(
-                'inline-flex min-h-9 items-center gap-1 rounded-[6px] px-1.5 text-[11px] font-medium text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:min-h-[24px]',
+                'inline-flex min-h-11 items-center gap-1 rounded-[6px] px-2 text-[11.5px] font-medium text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:min-h-[24px] md:px-1.5 md:text-[11px]',
                 openBucket === 'archived' && 'bg-panel-2 text-fg',
               )}
             >

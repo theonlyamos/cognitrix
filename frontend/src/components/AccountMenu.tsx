@@ -122,12 +122,12 @@ export default function AccountMenu({ collapsed, rail = false, onNavigate }: { c
           {initial}
           {rail && <span aria-hidden="true" className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full border border-panel bg-ok" />}
         </span>
-        <span className={cn('min-w-0 flex-1 leading-tight', (collapsed || rail) && 'md:hidden', rail && 'hidden')}>
+        <span className={cn('min-w-0 flex-1 leading-tight', (collapsed || rail) && 'md:hidden')}>
           <span className="block truncate text-[13px] font-semibold">{user?.name || tr('ui.accountMenu.user')}</span>
           <span className="block truncate font-mono text-[10.5px] text-fg-dim">{user?.email}</span>
         </span>
         <svg aria-hidden width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"
-          className={cn('flex-none text-fg-dim transition-transform', open && 'rotate-180', (collapsed || rail) && 'md:hidden', rail && 'hidden')}>
+          className={cn('flex-none text-fg-dim transition-transform', open && 'rotate-180', (collapsed || rail) && 'md:hidden')}>
           <path d="M18 15l-6-6-6 6" />
         </svg>
         {rail && (
@@ -184,7 +184,7 @@ export default function AccountMenu({ collapsed, rail = false, onNavigate }: { c
                   aria-checked={on}
                   onClick={() => setMode(m)}
                   className={cn(
-                    'flex min-h-10 flex-col items-center justify-center gap-1 rounded border text-[11.5px] transition-colors md:min-h-0 md:py-1.5',
+                    'flex min-h-11 flex-col items-center justify-center gap-1 rounded border text-[11.5px] transition-colors md:min-h-0 md:py-1.5',
                     on ? 'border-accent bg-accent text-accent-foreground' : 'border-line text-fg-dim hover:border-fg-dim hover:text-fg',
                   )}
                 >

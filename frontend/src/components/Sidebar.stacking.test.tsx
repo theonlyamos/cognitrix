@@ -111,7 +111,9 @@ describe('Sidebar stacking and Option A v3 dual-rail layout', () => {
       </MemoryRouter>,
     );
     const nav = screen.getByRole('navigation', { name: 'Main' });
-    expect(within(nav).getByRole('button', { name: 'More' })).toHaveAttribute('aria-expanded', 'false');
+    const more = within(nav).getByRole('button', { name: 'More' });
+    expect(more).toHaveAttribute('aria-expanded', 'false');
+    expect(more).not.toHaveClass('cx-rail-active');
     expect(within(nav).getByRole('link', { name: expectedLabel })).toHaveAttribute('aria-current', 'page');
   });
 
@@ -148,5 +150,32 @@ describe('Sidebar stacking and Option A v3 dual-rail layout', () => {
     expect(within(focusActions).getByRole('button', { name: 'Expand sidebar' })).toBeInTheDocument();
     expect(within(focusActions).getByRole('button', { name: 'New chat' })).toBeInTheDocument();
     expect(within(focusActions).getByRole('button', { name: 'Search' })).toHaveAttribute('title', 'Search (Ctrl K)');
+  });
+
+  it('renders a 5-item touch bottom nav rail dock (Home, Agents, Projects, More, Inbox) with 44px+ targets and explicit drawer close button on mobile', async () => {
+    const onNavigate = vi.fn();
+    render(
+      <MemoryRouter initialEntries={['/home']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <ThemeProvider><Sidebar mobileOpen onNavigate={onNavigate} /></ThemeProvider>
+      </MemoryRouter>,
+    );
+
+    const dock = screen.getByTestId('mobile-nav-dock');
+    expect(dock).toHaveClass('grid', 'grid-cols-5');
+
+    const home = within(dock).getByRole('link', { name: 'Home' });
+    const agents = within(dock).getByRole('link', { name: 'Agents' });
+    const projects = within(dock).getByRole('link', { name: 'Projects' });
+    const more = within(dock).getByRole('button', { name: 'More' });
+    const inbox = within(dock).getByRole('button', { name: 'Inbox' });
+
+    for (const item of [home, agents, projects, more, inbox]) {
+      expect(item).toHaveClass('min-h-11');
+    }
+
+    const closeBtn = screen.getByRole('button', { name: 'Close drawer' });
+    expect(closeBtn).toHaveClass('h-11', 'w-11', 'md:hidden');
+    await userEvent.click(closeBtn);
+    expect(onNavigate).toHaveBeenCalledOnce();
   });
 });

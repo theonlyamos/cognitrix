@@ -40,8 +40,8 @@ export function ThreadDoneButton({ chat, running }: { chat: DoneChat; running: b
       title={running ? tr('ui.threadDone.waitForTheChatToFinish') : name}
       data-testid="thread-done-button"
       className={cn(
-        'inline-flex h-11 min-w-11 flex-none items-center justify-center gap-1.5 rounded-lg text-[13px] font-medium transition-colors',
-        'disabled:cursor-not-allowed disabled:opacity-45 md:h-9 md:min-w-0 md:border md:border-line md:bg-panel md:px-[11px]',
+        'inline-flex h-11 min-w-11 flex-none items-center justify-center gap-1.5 rounded-lg border border-line bg-bg text-[13px] font-medium transition-colors',
+        'disabled:cursor-not-allowed disabled:opacity-45 md:h-9 md:min-w-0 md:bg-panel md:px-[11px]',
         done ? 'text-fg-dim hover:bg-panel-2 hover:text-fg' : 'text-fg hover:bg-panel-2',
       )}
     >
@@ -50,6 +50,39 @@ export function ThreadDoneButton({ chat, running }: { chat: DoneChat; running: b
         : <Check aria-hidden className="h-3.5 w-3.5 flex-none" strokeWidth={2.4} />}
       <span className="hidden md:inline">{label}</span>
     </button>
+  );
+}
+
+/** Slim banner below the chat header once a thread is marked as done, with a quick Reopen action. */
+export function ThreadDoneBanner({ chat, running }: { chat: DoneChat; running: boolean }) {
+  const [saving, setSaving] = useState(false);
+  const reopen = async () => {
+    setSaving(true);
+    try {
+      await reopenThread(chat);
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <div
+      role="status"
+      data-testid="thread-done-banner"
+      className="flex flex-none items-center justify-between gap-2.5 border-b border-line bg-panel-2 px-4 py-1.5 text-[12px] text-fg-dim md:px-5"
+    >
+      <span className="min-w-0">
+        <strong className="font-semibold text-fg">{tr('ui.threadDone.threadMarkedAsDone')}</strong>{' '}
+        {tr('ui.threadDone.sendingAMessageReopensThisThread')}
+      </span>
+      <button
+        type="button"
+        disabled={running || saving}
+        onClick={() => void reopen()}
+        className="inline-flex min-h-11 flex-none items-center justify-center rounded-md border border-line bg-panel px-3 text-[12px] font-semibold text-fg transition-colors hover:border-fg-dim hover:bg-bg disabled:cursor-not-allowed disabled:opacity-45 md:min-h-[28px] md:px-2.5"
+      >
+        {tr('ui.threadDone.reopen')}
+      </button>
+    </div>
   );
 }
 
