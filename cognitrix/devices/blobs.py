@@ -1117,33 +1117,46 @@ async def peers_having(svc: Any, sha: str, *, preferred: str = '') -> list[str]:
     return [p for p in results if p is not None]
 
 
-async def shas_confirmed_on_peers(svc: Any, shas: Iterable[str]) -> set[str]:
-    """Return the subset of ``shas`` confirmed on disk by at least one online
-    ``blobs-v1`` peer via batched ``blob_have`` calls."""
+async def peer_holders_for_shas(
+    svc: Any,
+    shas: Iterable[str],
+    *,
+    timeout: float = HAVE_TIMEOUT_S,
+) -> dict[str, str]:
+    """Return ``{sha: peer_id}`` for each sha confirmed on disk by at least one
+    online ``blobs-v1`` peer (in ranked peer order)."""
     valid = list(dict.fromkeys(s for s in shas if is_valid_sha(s)))
     if not valid or svc is None or getattr(svc, 'engine', None) is None:
-        return set()
+        return {}
     ranked = await rank_peers_async(svc, require_blobs=True)
     if not ranked:
-        return set()
-    confirmed: set[str] = set()
+        return {}
+    holders: dict[str, str] = {}
     for i in range(0, len(valid), MAX_HAVE_SHAS):
-        batch = [s for s in valid[i:i + MAX_HAVE_SHAS] if s not in confirmed]
+        batch = [s for s in valid[i:i + MAX_HAVE_SHAS] if s not in holders]
         if not batch:
             continue
 
-        async def _probe(peer: str, chunk: list[str]) -> list[str]:
+        async def _probe(peer: str, chunk: list[str]) -> tuple[str, list[str]]:
             try:
-                res = await svc.call(peer, 'blob_have', {'shas': chunk}, timeout=HAVE_TIMEOUT_S)
+                res = await svc.call(peer, 'blob_have', {'shas': chunk}, timeout=timeout)
             except Exception:  # noqa: BLE001
-                return []
+                return peer, []
             have = res.get('have') if isinstance(res, dict) else None
-            return [s for s in have if isinstance(s, str)] if isinstance(have, list) else []
+            return peer, ([s for s in have if isinstance(s, str)] if isinstance(have, list) else [])
 
         results = await asyncio.gather(*(_probe(p, batch) for p in ranked))
-        for have in results:
-            confirmed.update(have)
-    return confirmed
+        for peer, have in results:
+            for s in have:
+                if s not in holders:
+                    holders[s] = peer
+    return holders
+
+
+async def shas_confirmed_on_peers(svc: Any, shas: Iterable[str]) -> set[str]:
+    """Return the subset of ``shas`` confirmed on disk by at least one online
+    ``blobs-v1`` peer via batched ``blob_have`` calls."""
+    return set((await peer_holders_for_shas(svc, shas)).keys())
 
 
 def part_path_for(dest: Path, sha: str) -> Path:
@@ -2025,6 +2038,147 @@ def produced_files_availability_batch(rows: list[Any], *, svc: Any = None) -> di
                 conn, row, svc, prod_root, online_mirrors, cache=cache,
             )
     return out
+
+
+def _device_names_for_svc(svc: Any) -> dict[str, str]:
+    with _open_db(svc) as conn:
+        return _device_names_conn(conn, svc) if conn is not None else {}
+
+
+def _lookup_page_shas(page_ids: list[str], svc: Any) -> dict[str, str]:
+    if not page_ids:
+        return {}
+    with _open_db(svc) as conn:
+        if conn is None:
+            return {}
+        meta = _lookup_pages_head_meta_batch(conn, page_ids)
+        return {pid: str(info.get('sha256') or '') for pid, info in meta.items()}
+
+
+async def _upgrade_remote_offline_from_peers(
+    svc: Any,
+    items: list[tuple[dict[str, Any] | None, str]],
+) -> None:
+    """When the originating device is offline and no mirror is online, check
+    whether any connected ordinary ``blobs-v1`` peer already caches the blob."""
+    if not _is_paired(svc) or not items:
+        return
+    offline = [
+        (avail, sha)
+        for avail, sha in items
+        if isinstance(avail, dict) and avail.get('state') == 'remote_offline' and is_valid_sha(sha)
+    ]
+    if not offline:
+        return
+    holders = await peer_holders_for_shas(svc, [sha for _, sha in offline], timeout=min(HAVE_TIMEOUT_S, 2.0))
+    if not holders:
+        return
+    device_names = await asyncio.to_thread(_device_names_for_svc, svc)
+    for avail, sha in offline:
+        peer = holders.get(sha)
+        if peer:
+            avail['state'] = 'remote_online'
+            avail['device_id'] = peer
+            avail['device_name'] = _resolve_device_name(svc, peer, device_names)
+
+
+async def availability_for_async(
+    ref_table: str,
+    ref_id: str,
+    *,
+    sha256: str = '',
+    made_on: str = '',
+    local_exists: bool = False,
+    size: int = 0,
+    owner_id: str = '',
+    svc: Any = None,
+) -> dict[str, Any]:
+    avail = await asyncio.to_thread(
+        availability_for,
+        ref_table,
+        ref_id,
+        sha256=sha256,
+        made_on=made_on,
+        local_exists=local_exists,
+        size=size,
+        owner_id=owner_id,
+        svc=svc,
+    )
+    if avail.get('state') == 'remote_offline':
+        await _upgrade_remote_offline_from_peers(_sync(svc), [(avail, str(sha256 or ''))])
+    return avail
+
+
+async def page_availability_async(page: Any, *, svc: Any = None) -> dict[str, Any] | None:
+    avail = (
+        await asyncio.to_thread(page_availability, page)
+        if svc is None
+        else await asyncio.to_thread(page_availability, page, svc=svc)
+    )
+    if isinstance(avail, dict) and avail.get('state') == 'remote_offline':
+        active = _sync(svc)
+        pid = str(getattr(page, 'id', '') or '')
+        shas = await asyncio.to_thread(_lookup_page_shas, [pid], active) if pid else {}
+        await _upgrade_remote_offline_from_peers(active, [(avail, shas.get(pid, ''))])
+    return avail
+
+
+async def pages_availability_batch_async(
+    pages: list[Any], *, svc: Any = None,
+) -> dict[str, dict[str, Any] | None]:
+    if not pages:
+        return {}
+    avails = (
+        await asyncio.to_thread(pages_availability_batch, pages)
+        if svc is None
+        else await asyncio.to_thread(pages_availability_batch, pages, svc=svc)
+    )
+    offline_pids = [
+        pid for pid, a in avails.items()
+        if isinstance(a, dict) and a.get('state') == 'remote_offline'
+    ]
+    if offline_pids:
+        active = _sync(svc)
+        if _is_paired(active):
+            shas = await asyncio.to_thread(_lookup_page_shas, offline_pids, active)
+            await _upgrade_remote_offline_from_peers(
+                active,
+                [(avails[pid], shas.get(pid, '')) for pid in offline_pids],
+            )
+    return avails
+
+
+async def produced_file_availability_async(row: Any, *, svc: Any = None) -> dict[str, Any] | None:
+    avail = (
+        await asyncio.to_thread(produced_file_availability, row)
+        if svc is None
+        else await asyncio.to_thread(produced_file_availability, row, svc=svc)
+    )
+    if isinstance(avail, dict) and avail.get('state') == 'remote_offline':
+        sha = str(getattr(row, 'sha256', '') or '')
+        await _upgrade_remote_offline_from_peers(_sync(svc), [(avail, sha)])
+    return avail
+
+
+async def produced_files_availability_batch_async(
+    rows: list[Any], *, svc: Any = None,
+) -> dict[str, dict[str, Any] | None]:
+    if not rows:
+        return {}
+    avails = (
+        await asyncio.to_thread(produced_files_availability_batch, rows)
+        if svc is None
+        else await asyncio.to_thread(produced_files_availability_batch, rows, svc=svc)
+    )
+    offline_items = [
+        (avails.get(str(getattr(r, 'id', '') or '')), str(getattr(r, 'sha256', '') or ''))
+        for r in rows
+        if isinstance(avails.get(str(getattr(r, 'id', '') or '')), dict)
+        and avails[str(getattr(r, 'id', '') or '')].get('state') == 'remote_offline'
+    ]
+    if offline_items:
+        await _upgrade_remote_offline_from_peers(_sync(svc), offline_items)
+    return avails
 
 
 # ---------------------------------------------------------------------------

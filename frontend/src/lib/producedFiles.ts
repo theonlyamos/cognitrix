@@ -135,17 +135,37 @@ export async function getFile(id: string, fetch = false): Promise<ProducedFileDe
 }
 
 // Links in a file's details are signed for a few hours; refetch well before.
+// Transient or unavailable states (e.g. remote_offline, fetching, interrupted)
+// expire immediately after resolution so re-mounting or rechecking never serves
+// stale offline availability for hours after a peer reconnects.
 const FRESH_MS = 4 * 60 * 60 * 1000;
-const details = new Map<string, { at: number; value: Promise<ProducedFileDetails> }>();
+const details = new Map<string, { at: number; ttl: number; value: Promise<ProducedFileDetails> }>();
+
+function detailsTtl(d: ProducedFileDetails): number {
+  const state = d.availability?.state;
+  if (!d.available || (state && state !== 'available_offline')) return 0;
+  return FRESH_MS;
+}
 
 /** A file's details (with its signed links), shared by every card that shows it. */
 export function loadDetails(id: string, force = false): Promise<ProducedFileDetails> {
   const hit = details.get(id);
-  if (hit && !force && Date.now() - hit.at < FRESH_MS) return hit.value;
-  const value = getFile(id);
-  details.set(id, { at: Date.now(), value });
-  value.catch(() => details.delete(id));
-  return value;
+  if (hit && !force && Date.now() - hit.at < hit.ttl) return hit.value;
+  const entry: { at: number; ttl: number; value: Promise<ProducedFileDetails> } = {
+    at: Date.now(),
+    ttl: FRESH_MS,
+    value: getFile(id),
+  };
+  details.set(id, entry);
+  entry.value.then(
+    (d) => {
+      if (details.get(id) === entry) entry.ttl = detailsTtl(d);
+    },
+    () => {
+      if (details.get(id) === entry) details.delete(id);
+    },
+  );
+  return entry.value;
 }
 
 export function forgetDetails(id: string) {

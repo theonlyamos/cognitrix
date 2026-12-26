@@ -1246,3 +1246,103 @@ def test_s3_flush_enospc_still_closes_handle():
     h = FakeHandle()
     blobs._flush_and_close_quietly(h)  # noqa: SLF001
     assert h.closed is True and h.close_calls == 1
+
+
+async def test_availability_async_discovers_blob_cached_on_ordinary_non_mirror_peer(tmp_path, template):  # noqa: F811
+    # 3 real non-mirror devices: OriginA, CacheC (ordinary peer), LaptopB
+    da, sa = _make_service(tmp_path, template, 'OriginA', 'user-a', mirror=False)
+    dc, sc = _make_service(tmp_path, template, 'CacheC', 'user-c', mirror=False)
+    db, sb = _make_service(tmp_path, template, 'LaptopB', 'user-b', mirror=False)
+    try:
+        await _pair_any(sa, da.owner, sc, dc.owner)
+        await _until(lambda: len(sa.channels) == 1 and len(sc.channels) == 1)
+        await _pair_any(sc, dc.owner, sb, db.owner)
+        await _until(lambda: len(sc.channels) == 2 and len(sb.channels) >= 1)
+        a_id = sa.home.identity().id
+        c_id = sc.home.identity().id
+
+        # Origin A creates two synced produced files and one synced artifact page.
+        cached_bytes = b'cached-on-ordinary-peer-' * 128
+        cached_sha = _sha(cached_bytes)
+        uncached_bytes = b'only-on-origin-a-' * 128
+        uncached_sha = _sha(uncached_bytes)
+        sid = _session(da)
+        fid_cached = _produced(
+            da, session_id=sid, name='cached.bin', sha256=cached_sha,
+            size_bytes=len(cached_bytes), made_on=a_id,
+        )
+        key_a, _ = _write_produced_copy(sa, da.owner, fid_cached, 'cached.bin', cached_bytes)
+        da.run('UPDATE produced_files SET stored=1, storage_key=? WHERE id=?', key_a, fid_cached)
+
+        fid_missing = _produced(
+            da, session_id=sid, name='missing.bin', sha256=uncached_sha,
+            size_bytes=len(uncached_bytes), made_on=a_id,
+        )
+        key_m, _ = _write_produced_copy(sa, da.owner, fid_missing, 'missing.bin', uncached_bytes)
+        da.run('UPDATE produced_files SET stored=1, storage_key=? WHERE id=?', key_m, fid_missing)
+
+        page_bytes = b'# Cached page\n' + (b'x' * (3 * 1024 * 1024))
+        page_sha = _sha(page_bytes)
+        pid = _page(da, title='Big Report', size_bytes=len(page_bytes))
+        vid = _version(da, pid, 1, sha256=page_sha, size_bytes=len(page_bytes), made_on=a_id)
+        da.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid, pid)
+        _write_page_src(sa, pid, vid, page_bytes)
+
+        await _until(lambda: dc.one('SELECT id FROM produced_files WHERE id=?', fid_cached) is not None)
+        await _until(lambda: db.one('SELECT id FROM produced_files WHERE id=?', fid_cached) is not None)
+        await _until(lambda: db.one('SELECT id FROM produced_files WHERE id=?', fid_missing) is not None)
+        await _until(lambda: dc.one('SELECT id FROM artifact_versions WHERE id=?', vid) is not None)
+        await _until(lambda: db.one('SELECT id FROM artifact_versions WHERE id=?', vid) is not None)
+
+        # Ordinary peer CacheC caches fid_cached and the page version on disk (NOT fid_missing).
+        key_c, _ = _write_produced_copy(sc, dc.owner, fid_cached, 'cached.bin', cached_bytes)
+        dc.run('UPDATE produced_files SET stored=1, storage_key=? WHERE id=?', key_c, fid_cached)
+        _write_page_src(sc, pid, vid, page_bytes)
+        assert blobs.resolve_authorized_sha(sc, cached_sha) is not None
+        assert blobs.resolve_authorized_sha(sc, page_sha) is not None
+        assert blobs.resolve_authorized_sha(sc, uncached_sha) is None
+
+        # Take OriginA OFFLINE so only non-mirror peer CacheC remains connected to LaptopB.
+        if a_id in sb.channels:
+            await sb._close_channel(a_id, sb.channels[a_id])  # noqa: SLF001
+        if a_id in sc.channels:
+            await sc._close_channel(a_id, sc.channels[a_id])  # noqa: SLF001
+        await sa.stop()
+
+        row_cached = SimpleNamespace(
+            id=fid_cached, owner_id=db.owner, name='cached.bin', sha256=cached_sha,
+            size_bytes=len(cached_bytes), made_on=a_id, stored=False, storage_key='',
+            source='sandbox', path='', kind='other',
+        )
+        row_missing = SimpleNamespace(
+            id=fid_missing, owner_id=db.owner, name='missing.bin', sha256=uncached_sha,
+            size_bytes=len(uncached_bytes), made_on=a_id, stored=False, storage_key='',
+            source='sandbox', path='', kind='other',
+        )
+        page_b = SimpleNamespace(
+            id=pid, owner_id=db.owner, head_version_id=vid, version=1, size_bytes=len(page_bytes),
+        )
+
+        # Async availability discovers ordinary peer CacheC for cached blobs,
+        # while keeping uncached blobs remote_offline attributed to OriginA.
+        avail_pf = await blobs.produced_file_availability_async(row_cached, svc=sb)
+        assert avail_pf['state'] == 'remote_online'
+        assert avail_pf['device_id'] == c_id
+        assert avail_pf['device_name'] == 'CacheC'
+
+        batch_pf = await blobs.produced_files_availability_batch_async([row_cached, row_missing], svc=sb)
+        assert batch_pf[fid_cached]['state'] == 'remote_online'
+        assert batch_pf[fid_cached]['device_id'] == c_id
+        assert batch_pf[fid_missing]['state'] == 'remote_offline'
+        assert batch_pf[fid_missing]['device_id'] == a_id
+
+        avail_page = await blobs.page_availability_async(page_b, svc=sb)
+        assert avail_page['state'] == 'remote_online'
+        assert avail_page['device_id'] == c_id
+        assert avail_page['device_name'] == 'CacheC'
+
+        batch_page = await blobs.pages_availability_batch_async([page_b], svc=sb)
+        assert batch_page[pid]['state'] == 'remote_online'
+        assert batch_page[pid]['device_id'] == c_id
+    finally:
+        await asyncio.gather(sa.stop(), sc.stop(), sb.stop(), return_exceptions=True)

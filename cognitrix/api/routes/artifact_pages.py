@@ -93,7 +93,7 @@ async def list_artifacts(ctx: AuthContext = Depends(jwt_only), session_id: str =
     from cognitrix.devices import blobs
 
     owner_pages = [p for p, role in visible if role == store.ROLE_OWNER]
-    page_avails = await asyncio.to_thread(blobs.pages_availability_batch, owner_pages) if owner_pages else {}
+    page_avails = await blobs.pages_availability_batch_async(owner_pages) if owner_pages else {}
     pages = [
         store.project(
             page, role, people=people, agents=agents, comments=counts.get(str(page.id), 0),
@@ -130,7 +130,7 @@ async def list_artifacts(ctx: AuthContext = Depends(jwt_only), session_id: str =
     files.sort(key=lambda r: r['updated'] or '', reverse=True)
     from cognitrix.devices import blobs
 
-    pf_avails = await asyncio.to_thread(blobs.produced_files_availability_batch, delivered_rows)
+    pf_avails = await blobs.produced_files_availability_batch_async(delivered_rows)
     delivered = [delivered_row(r, agents, availability=pf_avails.get(str(r.id))) for r in delivered_rows]
     return {'pages': pages, 'images': images, 'files': files, 'delivered': delivered,
             'public_links': store.public_links_allowed()}
@@ -156,12 +156,8 @@ async def _project_library(me: str, project_id: str) -> dict[str, Any]:
     from cognitrix.devices import blobs
 
     owner_proj_pages = [p for p, role in proj_pages if role == store.ROLE_OWNER]
-    page_avails, pf_avails = await asyncio.to_thread(
-        lambda: (
-            blobs.pages_availability_batch(owner_proj_pages) if owner_proj_pages else {},
-            blobs.produced_files_availability_batch(delivered),
-        ),
-    )
+    page_avails = await blobs.pages_availability_batch_async(owner_proj_pages) if owner_proj_pages else {}
+    pf_avails = await blobs.produced_files_availability_batch_async(delivered)
     pages = [
         store.project(
             page, role, people=people, agents=agents, comments=counts.get(str(page.id), 0),
@@ -190,7 +186,7 @@ async def pinned(ctx: AuthContext = Depends(jwt_only)):
     me = _me(ctx)
     people, agents = await store.names()
     visible = [(page, role) for page, role in await store.visible_pages(me) if role == store.ROLE_OWNER and page.pinned]
-    page_avails = await asyncio.to_thread(blobs.pages_availability_batch, [p for p, _ in visible])
+    page_avails = await blobs.pages_availability_batch_async([p for p, _ in visible])
     out = []
     for page, role in visible:
         out.append({**store.project(page, role, people=people, agents=agents, availability=page_avails.get(str(page.id))),
@@ -287,7 +283,8 @@ async def get_page(page_id: str, ctx: AuthContext = Depends(jwt_only)):
     shown = store.viewer_version(page, role)
     rows = await store.versions(page)
     if role == store.ROLE_OWNER:
-        members, avail = await asyncio.to_thread(lambda: (turns.members(), blobs.page_availability(page)))
+        members = await asyncio.to_thread(turns.members)
+        avail = await blobs.page_availability_async(page)
     elif store.can_edit(role):
         members, avail = await asyncio.to_thread(turns.members), None
     else:
@@ -428,7 +425,7 @@ async def pin_offline(page_id: str, body: PinOfflineBody, ctx: AuthContext = Dep
     )
     if body.pinned:
         blobs.schedule_mirror_if_running()
-    avail = await asyncio.to_thread(blobs.page_availability, page)
+    avail = await blobs.page_availability_async(page)
     return {'ok': True, 'pinned_offline': bool(res['pinned_offline']), 'availability': avail}
 
 

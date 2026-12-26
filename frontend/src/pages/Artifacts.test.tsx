@@ -285,6 +285,24 @@ describe('Artifacts page', () => {
     expect(screen.queryByRole('link', { name: /Sleeping desktop doc/ })).not.toBeInTheDocument();
     expect(screen.getByRole('link', { name: /Remote live doc/ })).toBeInTheDocument();
 
+    // Retrying a remote_offline page refreshes its availability and turns it back into a link
+    apiGet.mockImplementationOnce((url: string) => {
+      if (url === '/artifact-pages/p-offline') {
+        return Promise.resolve({
+          data: page({
+            id: 'p-offline',
+            title: 'Sleeping desktop doc',
+            pinned_offline: false,
+            availability: { state: 'remote_online', device_id: 'd2', device_name: 'Studio PC', pinned_offline: false, progress: 0, total: 500 },
+          }),
+        });
+      }
+      return Promise.resolve({ data: 'file text' });
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByRole('link', { name: /Sleeping desktop doc/ })).toBeInTheDocument();
+    expect(screen.getByText('On Studio PC')).toBeInTheDocument();
+
     // Toggle Pin offline on the first card
     const pinButtons = screen.getAllByRole('button', { name: 'Pin offline' });
     fireEvent.click(pinButtons[0]);

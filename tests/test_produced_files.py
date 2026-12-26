@@ -779,3 +779,65 @@ async def test_forget_and_unpaired_prune_clean_syncpins_syncblobs_and_transfers(
     assert ('produced_files', str(r2.id)) not in blobs._REF_TRANSFERS  # noqa: SLF001
     with blobs._open_db(None) as conn:  # noqa: SLF001
         assert conn.execute('SELECT 1 FROM syncblobs WHERE sha256 = ?', (sha2,)).fetchone() is None
+
+
+async def test_files_made_invalidates_sha256_and_info_when_server_file_changes(db):
+    import hashlib
+    import os
+
+    from cognitrix.common import folders as F
+    from cognitrix.produced_files import service
+    from cognitrix.produced_files.models import ProducedFile
+
+    folder = F.Folder(str(db), F.WRITE, 'work', True)
+    target = db / 'payload.json'
+    v1_bytes = b'{"version": 1}'
+    v1_sha = hashlib.sha256(v1_bytes).hexdigest()
+    target.write_bytes(v1_bytes)
+    t1 = time.time()
+    os.utime(target, (t1, t1))
+
+    refs = await service.files_made(
+        owner_id='u1', agent_id='a1', session_id='s-refresh', task_id='', run_id='r1',
+        since=t1 - 5, folders=[folder],
+    )
+    assert [r['name'] for r in refs] == ['payload.json']
+    row = await ProducedFile.get(refs[0]['id'])
+    assert row is not None and not row.stored
+
+    # First local read describes the shelved server file in place and computes v1 sha256.
+    await service.local_path(row)
+    row = await ProducedFile.get(str(row.id))
+    assert row.sha256 == v1_sha and row.info_json
+
+    # Later turn modifies the same server file on disk.
+    v2_bytes = b'{"version": 2, "updated": true}'
+    v2_sha = hashlib.sha256(v2_bytes).hexdigest()
+    target.write_bytes(v2_bytes)
+    t2 = t1 + 10
+    os.utime(target, (t2, t2))
+
+    await service.files_made(
+        owner_id='u1', agent_id='a1', session_id='s-refresh', task_id='', run_id='r2',
+        since=t2 - 5, folders=[folder],
+    )
+    refreshed = await ProducedFile.get(str(row.id))
+    # Stale digest and preview metadata are cleared immediately, even when unstored.
+    assert refreshed.sha256 == ''
+    assert refreshed.info_json == ''
+
+    # Next local read recomputes the fresh v2 digest.
+    await service.local_path(refreshed)
+    recomputed = await ProducedFile.get(str(row.id))
+    assert recomputed.sha256 == v2_sha
+
+    # Even a direct disk edit outside files_made() invalidates and recomputes on local_path().
+    v3_bytes = b'{"version": 3, "direct": true}'
+    v3_sha = hashlib.sha256(v3_bytes).hexdigest()
+    target.write_bytes(v3_bytes)
+    t3 = t2 + 10
+    os.utime(target, (t3, t3))
+
+    await service.local_path(recomputed)
+    direct = await ProducedFile.get(str(row.id))
+    assert direct.sha256 == v3_sha

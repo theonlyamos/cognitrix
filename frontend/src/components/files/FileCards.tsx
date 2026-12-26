@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Box, CheckCircle2, Cloud, CloudOff, Download, File, FileArchive, FileAudio, FileCode, FileImage, FileSpreadsheet,
   FileText, FileVideo, Loader2, Maximize2, Pause, Pin, Play, Presentation, RotateCcw, Type,
@@ -269,16 +269,20 @@ export function SyncAvailabilityBar({
   pinnedOffline = false,
   pinning = false,
   resuming,
+  refreshing,
   onTogglePin,
   onResume,
+  onRefresh,
   className,
 }: {
   availability: SyncAvailability;
   pinnedOffline?: boolean;
   pinning?: boolean;
   resuming?: boolean;
+  refreshing?: boolean;
   onTogglePin?: () => void;
   onResume?: () => void;
+  onRefresh?: () => void;
   className?: string;
 }) {
   const { state, device_name: deviceName, progress = 0, total = 0 } = availability;
@@ -306,6 +310,23 @@ export function SyncAvailabilityBar({
       <span data-sync-state="remote_offline" className="inline-flex min-w-0 items-center gap-1 text-[11px] text-fg-dim">
         <CloudOff size={11} aria-hidden className="flex-none" />
         <span className="truncate" title={offlineHintText(availability)}>{offlineHintText(availability)}</span>
+        {onRefresh && (
+          <button
+            type="button"
+            disabled={refreshing}
+            onClick={(e) => {
+              e.stopPropagation();
+              e.preventDefault();
+              onRefresh();
+            }}
+            aria-label={tr('ui.artifacts.retry')}
+            title={tr('ui.artifacts.retry')}
+            className="ml-1 inline-flex h-5 flex-none items-center gap-1 rounded border border-line bg-panel-2/60 px-1.5 font-mono text-[10px] text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg disabled:opacity-60"
+          >
+            {refreshing ? <Loader2 size={10} aria-hidden className="animate-spin" /> : <RotateCcw size={10} aria-hidden />}
+            <span>{tr('ui.artifacts.retry')}</span>
+          </button>
+        )}
       </span>
     );
   } else if (state === 'fetching') {
@@ -385,7 +406,17 @@ export function FileCard({ file }: { file: ProducedFileRef | ProducedFileDetails
   const [downloading, setDownloading] = useState(false);
   const [pinning, setPinning] = useState(false);
   const [resuming, setResuming] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
+  const aliveRef = useRef(true);
+  const refreshingRef = useRef(false);
+  const fileIdRef = useRef(file.id);
+  fileIdRef.current = file.id;
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => { aliveRef.current = false; };
+  }, []);
 
   const initialAvail = 'availability' in file ? file.availability : undefined;
   const initialPinned = 'pinned_offline' in file ? file.pinned_offline : undefined;
@@ -398,6 +429,42 @@ export function FileCard({ file }: { file: ProducedFileRef | ProducedFileDetails
   const availability = details?.availability ?? initialAvail;
   const pinnedOffline = Boolean(details?.pinned_offline ?? availability?.pinned_offline ?? initialPinned ?? false);
   const isRemoteOffline = availability?.state === 'remote_offline';
+
+  const refreshAvailability = useCallback(async (silent = false) => {
+    if (refreshingRef.current) return;
+    const targetId = file.id;
+    refreshingRef.current = true;
+    if (!silent) {
+      setRefreshing(true);
+      setError('');
+    }
+    try {
+      forgetDetails(targetId);
+      const next = await loadDetails(targetId, true);
+      if (aliveRef.current && fileIdRef.current === targetId) setOverride(next);
+    } catch (err) {
+      if (aliveRef.current && fileIdRef.current === targetId && !silent) setError(errorMessage(err, tr('ui.sync.resumeFailed')));
+    } finally {
+      refreshingRef.current = false;
+      if (aliveRef.current && !silent) setRefreshing(false);
+    }
+  }, [file.id]);
+
+  useEffect(() => {
+    if (!visible || (availability?.state !== 'remote_offline' && availability?.state !== 'fetching')) return;
+    const onReconnect = () => {
+      if (document.hidden) return;
+      void refreshAvailability(true);
+    };
+    window.addEventListener('online', onReconnect);
+    window.addEventListener('focus', onReconnect);
+    document.addEventListener('visibilitychange', onReconnect);
+    return () => {
+      window.removeEventListener('online', onReconnect);
+      window.removeEventListener('focus', onReconnect);
+      document.removeEventListener('visibilitychange', onReconnect);
+    };
+  }, [visible, availability?.state, refreshAvailability]);
 
   const openIfAllowed = () => {
     if (isRemoteOffline) return;
@@ -503,8 +570,10 @@ export function FileCard({ file }: { file: ProducedFileRef | ProducedFileDetails
           pinnedOffline={pinnedOffline}
           pinning={pinning}
           resuming={resuming}
+          refreshing={refreshing}
           onTogglePin={() => { void togglePin(); }}
           onResume={() => { void resume(); }}
+          onRefresh={() => { void refreshAvailability(false); }}
         />
       )}
       {error && <p role="alert" title={error} className="border-t border-line px-2.5 py-1 text-[11px] text-danger-ink">{error}</p>}

@@ -420,7 +420,12 @@ async def _copy_in(row: ProducedFile) -> Path:
     if row.source == SERVER:
         path = Path(row.path)
         if await asyncio.to_thread(_is_regular_file, path):
-            if not row.info_json or not row.sha256:
+            st = await asyncio.to_thread(path.stat)
+            changed = (
+                (bool(row.mtime) and abs(float(row.mtime) - float(st.st_mtime)) > 1e-6)
+                or int(row.size_bytes or 0) != int(st.st_size)
+            )
+            if changed or not row.info_json or not row.sha256:
                 await _describe_in_place(row, path)
             return path
         raise SourceError(f'{row.name} was moved or deleted.')
@@ -437,9 +442,16 @@ def made_elsewhere(row: ProducedFile) -> bool:
 
 async def _describe_in_place(row: ProducedFile, path: Path) -> None:
     """Preview details and SHA-256 for a file on this machine that isn't copied in."""
+    old_sha = str(getattr(row, 'sha256', '') or '')
     info, thumb = await asyncio.to_thread(previews.make, path, row.kind)
     digest = await asyncio.to_thread(_file_sha256, path)
-    fields: dict[str, Any] = {'info_json': json.dumps(info), 'sha256': digest}
+    st = await asyncio.to_thread(path.stat)
+    fields: dict[str, Any] = {
+        'info_json': json.dumps(info),
+        'sha256': digest,
+        'size_bytes': int(st.st_size),
+        'mtime': float(st.st_mtime),
+    }
     if thumb:
         folder = storage.folder_key(row.owner_id, str(row.id))
         thumb_key = f'{folder}/thumb.jpg'
@@ -453,9 +465,16 @@ async def _describe_in_place(row: ProducedFile, path: Path) -> None:
     with contextlib.suppress(Exception):
         from cognitrix.devices import blobs
 
-        sz = int(row.size_bytes or (await asyncio.to_thread(path.stat)).st_size)
+        if old_sha and old_sha != digest:
+            await asyncio.to_thread(
+                blobs.forget_blob,
+                sha256=old_sha,
+                ref_table='produced_files',
+                ref_id=str(row.id),
+                force_unpin=False,
+            )
         await asyncio.to_thread(
-            blobs.record_local_blob, digest, sz, state='ready', kind=str(row.kind or ''),
+            blobs.record_local_blob, digest, int(st.st_size), state='ready', kind=str(row.kind or ''),
             ref_table='produced_files', ref_id=str(row.id),
         )
 
@@ -645,13 +664,30 @@ async def files_made(*, owner_id: str, agent_id: str, session_id: str, task_id: 
         mime, kind = kinds.kind_of(f.path)
         row = existing.get(f.path)
         if row is not None:
-            fields = {'size_bytes': f.size, 'mtime': f.mtime, 'turn_at': since, 'run_id': run_id}
-            if float(row.mtime or 0) != f.mtime and row.stored:
-                await asyncio.to_thread(storage.remove_folder, owner_id, str(row.id))
-                fields.update(stored=False, storage_key='', thumb_key='', info_json='')
+            changed = (
+                abs(float(row.mtime or 0) - float(f.mtime or 0)) > 1e-6
+                or int(row.size_bytes or 0) != int(f.size or 0)
+            )
+            old_sha = str(getattr(row, 'sha256', '') or '')
+            fields: dict[str, Any] = {'size_bytes': f.size, 'mtime': f.mtime, 'turn_at': since, 'run_id': run_id}
+            if changed:
+                if row.stored or row.thumb_key:
+                    await asyncio.to_thread(storage.remove_folder, owner_id, str(row.id))
+                fields.update(stored=False, storage_key='', thumb_key='', info_json='', sha256='')
             await ProducedFile.update_one({'id': str(row.id)}, fields)
             for name, value in fields.items():
                 setattr(row, name, value)
+            if changed and old_sha:
+                with contextlib.suppress(Exception):
+                    from cognitrix.devices import blobs
+
+                    await asyncio.to_thread(
+                        blobs.forget_blob,
+                        sha256=old_sha,
+                        ref_table='produced_files',
+                        ref_id=str(row.id),
+                        force_unpin=False,
+                    )
         else:
             row = ProducedFile(
                 owner_id=owner_id, agent_id=agent_id, session_id='' if task_id else session_id, task_id=task_id,

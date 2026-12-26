@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { AppWindow, AudioLines, BookOpen, Download, FileText, Image as ImageIcon, LayoutPanelTop, MessageCircle, Pin, Plus, Search, Shapes, Table2, Video, X, type LucideIcon } from 'lucide-react';
 import { ArtifactPreview } from '@/components/ArtifactPreview';
@@ -161,7 +161,17 @@ function PageCard({ page, tagged }: { page: PageSummary; tagged?: boolean }) {
   const [pinnedOffline, setPinnedOffline] = useState<boolean>(Boolean(page.pinned_offline ?? page.availability?.pinned_offline));
   const [pinning, setPinning] = useState(false);
   const [resuming, setResuming] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [syncError, setSyncError] = useState('');
+  const aliveRef = useRef(true);
+  const refreshingRef = useRef(false);
+  const pageIdRef = useRef(page.id);
+  pageIdRef.current = page.id;
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => { aliveRef.current = false; };
+  }, []);
 
   useEffect(() => {
     setAvailability(page.availability);
@@ -169,6 +179,43 @@ function PageCard({ page, tagged }: { page: PageSummary; tagged?: boolean }) {
   }, [page.id, page.availability, page.pinned_offline]);
 
   const isRemoteOffline = availability?.state === 'remote_offline';
+
+  const refreshAvailability = useCallback(async (silent = false) => {
+    if (refreshingRef.current) return;
+    const targetId = page.id;
+    refreshingRef.current = true;
+    if (!silent) {
+      setRefreshing(true);
+      setSyncError('');
+    }
+    try {
+      const { data } = await api.get<PageDetail>(`/artifact-pages/${targetId}`);
+      if (!aliveRef.current || pageIdRef.current !== targetId) return;
+      if (data.availability) setAvailability(data.availability);
+      if (data.pinned_offline !== undefined) setPinnedOffline(Boolean(data.pinned_offline));
+    } catch (e) {
+      if (aliveRef.current && pageIdRef.current === targetId && !silent) setSyncError(errorMessage(e, tr('ui.sync.resumeFailed')));
+    } finally {
+      refreshingRef.current = false;
+      if (aliveRef.current && !silent) setRefreshing(false);
+    }
+  }, [page.id]);
+
+  useEffect(() => {
+    if (availability?.state !== 'remote_offline' && availability?.state !== 'fetching') return;
+    const onReconnect = () => {
+      if (document.hidden) return;
+      void refreshAvailability(true);
+    };
+    window.addEventListener('online', onReconnect);
+    window.addEventListener('focus', onReconnect);
+    document.addEventListener('visibilitychange', onReconnect);
+    return () => {
+      window.removeEventListener('online', onReconnect);
+      window.removeEventListener('focus', onReconnect);
+      document.removeEventListener('visibilitychange', onReconnect);
+    };
+  }, [availability?.state, refreshAvailability]);
 
   const togglePinOffline = async () => {
     setPinning(true);
@@ -240,8 +287,10 @@ function PageCard({ page, tagged }: { page: PageSummary; tagged?: boolean }) {
           pinnedOffline={pinnedOffline}
           pinning={pinning}
           resuming={resuming}
+          refreshing={refreshing}
           onTogglePin={page.role === 'owner' ? () => { void togglePinOffline(); } : undefined}
           onResume={() => { void resume(); }}
+          onRefresh={() => { void refreshAvailability(false); }}
           className="px-3 py-2"
         />
       )}

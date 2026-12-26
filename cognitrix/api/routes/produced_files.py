@@ -123,7 +123,7 @@ async def list_files(session_id: str = '', task_id: str = '', ctx: AuthContext =
     rows = await service.for_chat(_me(ctx), session_id=session_id, task_id=task_id)
     rows = rows[:500]
     agents = await _agent_names(rows)
-    avails = await asyncio.to_thread(blobs.produced_files_availability_batch, rows)
+    avails = await blobs.produced_files_availability_batch_async(rows)
     return {'files': [_details(r, agents, availability=avails.get(str(r.id))) for r in rows]}
 
 
@@ -136,7 +136,7 @@ async def get_file(file_id: str, fetch: bool = False, ctx: AuthContext = Depends
     row = await _mine(file_id, ctx)
     # Details alone never copy a file over from another device: only a
     # viewer, preview or download (fetch) does.
-    if fetch or (row.source == SERVER and not row.info_json and not service.made_elsewhere(row)):
+    if fetch or (row.source == SERVER and (not row.info_json or not row.sha256) and not service.made_elsewhere(row)):
         try:
             await service.local_path(row)
         except SourceError as exc:
@@ -145,7 +145,7 @@ async def get_file(file_id: str, fetch: bool = False, ctx: AuthContext = Depends
             logger.info('Could not copy in a produced file', exc_info=True)
             raise HTTPException(status_code=409, detail=f"Couldn't get {row.name}: {exc}")
         row = await ProducedFile.get(file_id) or row
-    avail = await asyncio.to_thread(blobs.produced_file_availability, row)
+    avail = await blobs.produced_file_availability_async(row)
     return _details(row, await _agent_names([row]), availability=avail)
 
 
@@ -196,7 +196,7 @@ async def pin_offline(file_id: str, body: PinOfflineBody, ctx: AuthContext = Dep
     )
     if body.pinned:
         blobs.schedule_mirror_if_running()
-    avail = await asyncio.to_thread(blobs.produced_file_availability, row)
+    avail = await blobs.produced_file_availability_async(row)
     return {'ok': True, 'pinned_offline': bool(res['pinned_offline']), 'availability': avail}
 
 

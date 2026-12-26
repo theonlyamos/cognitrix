@@ -5,6 +5,7 @@ import type { ProducedFileDetails, ProducedFileRef } from '@/lib/producedFiles';
 
 const mocks = vi.hoisted(() => ({
   loadDetails: vi.fn(),
+  forgetDetails: vi.fn(),
   getFile: vi.fn(),
   downloadFile: vi.fn(),
   requestOpenFile: vi.fn(),
@@ -14,6 +15,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/lib/producedFiles', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/producedFiles')>()),
   loadDetails: mocks.loadDetails,
+  forgetDetails: mocks.forgetDetails,
   getFile: mocks.getFile,
   downloadFile: mocks.downloadFile,
   requestOpenFile: mocks.requestOpenFile,
@@ -43,6 +45,7 @@ describe('FileCard download error normalization', () => {
       available: true,
     });
     mocks.downloadFile.mockReset();
+    mocks.forgetDetails.mockReset();
     mocks.getFile.mockReset();
     mocks.requestOpenFile.mockReset();
     mocks.pinProducedFileOffline.mockReset();
@@ -245,5 +248,52 @@ describe('FileCard offline availability & Pin offline', () => {
     );
     expect(screen.getByText('Available offline')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Pin offline|Pinned offline/ })).toBeNull();
+  });
+
+  it('refreshes remote_offline chat cards on retry and connectivity reconnect', async () => {
+    const ref = {
+      id: 'vid-reconn',
+      name: 'demo.mp4',
+      kind: 'video' as const,
+      mime_type: 'video/mp4',
+      size: 10_485_760,
+      source: 'pc' as const,
+      shared: true,
+      shown: true,
+    };
+    const offline = makeVideo({
+      id: 'vid-reconn',
+      available: false,
+      availability: { state: 'remote_offline', device_id: 'd2', device_name: 'Studio PC', pinned_offline: false, progress: 0, total: 10_485_760 },
+    });
+    const online = makeVideo({
+      id: 'vid-reconn',
+      available: false,
+      availability: { state: 'remote_online', device_id: 'd2', device_name: 'Studio PC', pinned_offline: false, progress: 0, total: 10_485_760 },
+    });
+
+    // 1. Explicit Retry button clears stale cache and unlocks controls once peer is online.
+    mocks.loadDetails.mockResolvedValueOnce(offline).mockResolvedValueOnce(online);
+    const { unmount } = render(<FileCard file={ref} />);
+    expect(await screen.findByText('Available when Studio PC is back online')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Play demo.mp4' })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(mocks.forgetDetails).toHaveBeenCalledWith('vid-reconn'));
+    await waitFor(() => expect(mocks.loadDetails).toHaveBeenCalledWith('vid-reconn', true));
+    expect(await screen.findByText('On Studio PC')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Play demo.mp4' })).not.toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Play demo.mp4' }));
+    expect(mocks.requestOpenFile).toHaveBeenCalledWith('vid-reconn');
+    unmount();
+
+    // 2. Connectivity reconnect (online event) refreshes a mounted remote_offline card automatically.
+    mocks.requestOpenFile.mockReset();
+    mocks.loadDetails.mockResolvedValueOnce(offline).mockResolvedValueOnce(online);
+    render(<FileCard file={ref} />);
+    expect(await screen.findByText('Available when Studio PC is back online')).toBeInTheDocument();
+    window.dispatchEvent(new Event('online'));
+    expect(await screen.findByText('On Studio PC')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Download demo.mp4' })).not.toBeDisabled();
   });
 });
