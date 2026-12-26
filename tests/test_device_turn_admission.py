@@ -311,3 +311,157 @@ async def test_two_calls_to_one_destination_cannot_replace_a_running_task(receiv
         replies = await asyncio.gather(*tasks, return_exceptions=True)
     assert [r['type'] for r in replies if isinstance(r, dict)] == ['turn_complete']
     assert len(started) == 1
+
+
+async def test_swarm_worker_session_skips_remote_turn_claim_and_cannot_pin(devices, monkeypatch):
+    runner, peer = devices
+    worker_session = chat(
+        runner,
+        id='swarm-worker-session',
+        started_by={'via': 'swarm', 'swarm_id': 'swarm-1', 'worker': 'coder'},
+    )
+    call_mock = AsyncMock(side_effect=calls.CallError('timeout', 'peer timed out'))
+    update_mock = AsyncMock()
+    monkeypatch.setattr(runner, 'call', call_mock)
+    monkeypatch.setattr(Session, 'get', AsyncMock(return_value=worker_session))
+    monkeypatch.setattr(Session, 'update_one', update_mock)
+
+    token = calls.serving_device.set(runner)
+    try:
+        assert not turns.can_run_on_device(worker_session)
+        with pytest.raises(ValueError, match='personal, synced chat'):
+            turns.validate_pick(worker_session, peer.home.identity().id)
+        async with turns.hold(worker_session):
+            assert worker_session.id not in runner.local_turns
+    finally:
+        calls.serving_device.reset(token)
+
+    call_mock.assert_not_awaited()
+    update_mock.assert_not_awaited()
+    assert not runner.turn_claims and not peer.turn_claims
+
+
+@pytest.mark.parametrize('code', ['timeout', 'interrupted', 'offline', 'unknown'])
+async def test_hold_continues_locally_when_peer_turn_claim_is_unreachable(code, devices, monkeypatch):
+    runner, _peer = devices
+    session = chat(runner, id=f'unreachable-{code}')
+    recorded: list[tuple[str, dict, float | None]] = []
+
+    async def failing_call(target, op, args, _on_event=None, timeout=None):
+        recorded.append((op, dict(args), timeout))
+        if not args.get('release'):
+            raise calls.CallError(code, f'peer {code}')
+        return None
+
+    monkeypatch.setattr(runner, 'call', failing_call)
+    monkeypatch.setattr(Session, 'get', AsyncMock(return_value=None))
+    monkeypatch.setattr(Session, 'update_one', AsyncMock())
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    task = asyncio.create_task(enter(runner, session, entered, release))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        assert session.id in runner.local_turns
+        assert session.id in runner.turn_claims
+    finally:
+        release.set()
+        await task
+
+    assert not runner.local_turns and not runner.turn_claims
+    releases = [item for item in recorded if item[1].get('release')]
+    if code in ('offline', 'unknown'):
+        assert not releases
+    else:
+        assert len(releases) == 1 and releases[0][2] == 2
+
+
+@pytest.mark.parametrize('code', ['timeout', 'interrupted', 'unknown'])
+async def test_heartbeat_error_updates_release_bookkeeping(code, devices, monkeypatch):
+    runner, _peer = devices
+    session = chat(runner, id=f'heartbeat-{code}')
+    monkeypatch.setattr(Session, 'get', AsyncMock(return_value=None))
+    monkeypatch.setattr(Session, 'update_one', AsyncMock())
+    monkeypatch.setattr(turns, 'BEAT_S', 0.02)
+
+    recorded: list[tuple[str, dict, float | None]] = []
+    beat_failed = asyncio.Event()
+    acquires = 0
+
+    async def flaky_call(target, op, args, _on_event=None, timeout=None):
+        nonlocal acquires
+        recorded.append((op, dict(args), timeout))
+        if args.get('release'):
+            return None
+        acquires += 1
+        if code == 'unknown':
+            if acquires >= 2:
+                beat_failed.set()
+            raise calls.CallError('unknown', 'peer lacks turn_claim')
+        if acquires >= 2:
+            beat_failed.set()
+            raise calls.CallError(code, f'peer {code} on beat')
+        return None
+
+    monkeypatch.setattr(runner, 'call', flaky_call)
+    entered, release = asyncio.Event(), asyncio.Event()
+    task = asyncio.create_task(enter(runner, session, entered, release))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        await asyncio.wait_for(beat_failed.wait(), 5)
+    finally:
+        release.set()
+        await task
+
+    releases = [item for item in recorded if item[1].get('release')]
+    if code == 'unknown':
+        assert not releases
+    else:
+        assert len(releases) == 1 and releases[0][2] == 2
+
+
+async def test_hold_still_raises_on_non_transient_claim_refusal(devices, monkeypatch):
+    runner, _peer = devices
+    session = chat(runner, id='refused-claim')
+    monkeypatch.setattr(runner, 'call', AsyncMock(side_effect=calls.CallError('refused', 'Invalid turn reservation.')))
+    monkeypatch.setattr(Session, 'get', AsyncMock(return_value=None))
+    monkeypatch.setattr(Session, 'update_one', AsyncMock())
+
+    with pytest.raises(calls.CallError) as refused:
+        await enter(runner, session, asyncio.Event(), asyncio.Event())
+    assert refused.value.code == 'refused'
+    assert not runner.local_turns and not runner.turn_claims
+
+
+async def test_hold_timeout_reconciles_with_conflicting_peer_on_heartbeat(devices, monkeypatch):
+    low, high = sorted(devices, key=lambda svc: svc.home.identity().id)
+    monkeypatch.setattr(Session, 'get', AsyncMock(return_value=None))
+    monkeypatch.setattr(Session, 'update_one', AsyncMock())
+    monkeypatch.setattr(turns, 'BEAT_S', 0.05)
+
+    drop_claims = True
+    for svc in (low, high):
+        real_call = svc.call
+
+        async def flaky_call(peer, op, args=None, *, _real=real_call, **kwargs):
+            if op == 'turn_claim' and not (args or {}).get('release') and drop_claims:
+                raise calls.CallError('timeout', 'peer timed out')
+            return await _real(peer, op, args, **kwargs)
+
+        monkeypatch.setattr(svc, 'call', flaky_call)
+
+    low_entered, high_entered, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    low_task = asyncio.create_task(enter(low, chat(low), low_entered, release))
+    high_task = None
+    try:
+        await asyncio.wait_for(low_entered.wait(), 5)
+        high_task = asyncio.create_task(enter(high, chat(high), high_entered, release))
+        await asyncio.wait_for(high_entered.wait(), 5)
+        drop_claims = False
+        await _until(high_task.done)
+        assert high_task.cancelled()
+        assert not low_task.done()
+    finally:
+        release.set()
+        await asyncio.gather(low_task, *(t for t in (high_task,) if t is not None),
+                             return_exceptions=True)
+    assert all(not svc.turn_claims and not svc.local_turns for svc in (low, high))

@@ -73,11 +73,19 @@ def members() -> dict[str, dict[str, Any]]:
     return {d['id']: d for d in svc.engine.devices() if not d.get('removed_at')}
 
 
+_UNREACHABLE_CLAIM_CODES = frozenset({'offline', 'timeout', 'interrupted', 'unknown'})
+
+
+def _is_swarm_worker(session: Any) -> bool:
+    started = getattr(session, 'started_by', None)
+    return isinstance(started, dict) and bool(started.get('swarm_id') or started.get('via') == 'swarm')
+
+
 def can_run_on_device(session: Any) -> bool:
     from cognitrix.devices.chats import _personal
 
     svc = sync()
-    return svc is not None and _personal(session, svc.engine.owner)
+    return svc is not None and _personal(session, svc.engine.owner) and not _is_swarm_worker(session)
 
 
 def runs_elsewhere(session: Any) -> str | None:
@@ -222,6 +230,7 @@ async def hold(session: Any):
     token = uuid.uuid4().hex
     args = {'session_id': sid, 'token': token}
     contacted: set[str] = set()
+    timed_out: set[str] = set()
     marked = False
     heartbeat = None
     owner_task = asyncio.current_task()
@@ -232,8 +241,18 @@ async def hold(session: Any):
     async def claim(peer: str) -> str | None:
         if peer == me:
             return _reserve(svc, sid, me, token, local=True)
+        was_contacted = peer in contacted
         contacted.add(peer)
-        return await svc.call(peer, 'turn_claim', args, timeout=5)
+        try:
+            conflict = await svc.call(peer, 'turn_claim', args, timeout=5)
+        except CallError as exc:
+            if exc.code == 'unknown' or (exc.code == 'offline' and not was_contacted):
+                contacted.discard(peer)
+            elif exc.code in ('timeout', 'interrupted'):
+                timed_out.add(peer)
+            raise
+        timed_out.discard(peer)
+        return conflict
 
     async def beat() -> None:
         while True:
@@ -259,7 +278,13 @@ async def hold(session: Any):
     svc.local_turns.add(sid)
     try:
         for peer in sorted({me, *online_peers()}):
-            conflict = await claim(peer)
+            try:
+                conflict = await claim(peer)
+            except CallError as exc:
+                if peer == me or exc.code not in _UNREACHABLE_CLAIM_CODES:
+                    raise
+                logger.warning('Could not confirm turn reservation on %s (%s); continuing locally', peer, exc.code)
+                continue
             if conflict:
                 raise CallError('busy', busy_text(conflict))
         marked = True
@@ -284,7 +309,8 @@ async def hold(session: Any):
             _release(svc, sid, me, token)
             # A timed-out acquire may still have reached the other device.
             # Release this token only; a lost release expires on that peer.
-            await asyncio.gather(*(svc.call(peer, 'turn_claim', {**args, 'release': True}, timeout=5)
+            await asyncio.gather(*(svc.call(peer, 'turn_claim', {**args, 'release': True},
+                                            timeout=2 if peer in timed_out else 5)
                                    for peer in contacted if peer in svc.channels), return_exceptions=True)
 
 

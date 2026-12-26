@@ -399,6 +399,74 @@ async def test_a_picked_model_that_fails_at_once_falls_back_to_the_agents_own(db
     assert service.public_worker(worker)['fallback']
 
 
+@pytest.mark.parametrize('exc_kind', ['device_call', 'agent_chat', 'timeout'])
+async def test_non_model_errors_do_not_trigger_model_fallback(exc_kind, db, world, keys, picked, monkeypatch):
+    from cognitrix.devices.calls import CallError
+    from cognitrix.providers import base as providers
+    from cognitrix.sessions.agent_chats import AgentChatError
+    from cognitrix.sessions.base import Session
+    from cognitrix.swarms import service
+    from cognitrix.tools.swarm import spawn_workers
+
+    errors = {
+        'device_call': (CallError('timeout', 'DESKTOP-97FVSRU did not answer in time.'), 'DESKTOP-97FVSRU did not answer in time.'),
+        'agent_chat': (AgentChatError('busy', 'Chat session could not be started.'), 'Chat session could not be started.'),
+        'timeout': (TimeoutError(), 'Cut off at its time limit'),
+    }
+    exc, expected_msg = errors[exc_kind]
+    fake = Session.__call__
+    models = []
+
+    async def non_model_failure(self, text, agent, *args, **kwargs):
+        override = providers.turn_llm_override.get()
+        if 'report:' not in text:
+            models.append(getattr(override[1], 'model', '') if override else 'own')
+            raise exc
+        return await fake(self, text, agent, *args, **kwargs)
+
+    monkeypatch.setattr(Session, '__call__', non_model_failure)
+    await _lead()
+    sid = _swarm_id(await _call(spawn_workers, workers=[{'brief': 'look', 'model': 'google/gemini-4-carbon'}]))
+    await _settle()
+    worker = (await service.workers_of(sid))[0]
+    assert models == ['gemini-4-carbon']
+    assert worker.status == 'failed'
+    assert expected_msg in worker.error
+    assert not (worker.model or {}).get('fallback')
+
+
+@pytest.mark.parametrize('exc_kind', ['device_call', 'timeout'])
+async def test_inline_non_model_errors_do_not_trigger_model_fallback(exc_kind, db, world, keys, picked, monkeypatch):
+    from cognitrix.devices.calls import CallError
+    from cognitrix.providers import base as providers
+    from cognitrix.sessions.base import Session
+    from cognitrix.swarms import service
+    from cognitrix.tools.utils import ToolExecutionContext, set_execution_context
+    from cognitrix.tools.swarm import spawn_workers
+
+    errors = {
+        'device_call': (CallError('timeout', 'DESKTOP-97FVSRU did not answer in time.'), 'DESKTOP-97FVSRU did not answer in time.'),
+        'timeout': (TimeoutError(), 'Cut off at its time limit'),
+    }
+    exc, expected_msg = errors[exc_kind]
+    models = []
+
+    async def non_model_failure(self, text, agent, *args, **kwargs):
+        override = providers.turn_llm_override.get()
+        models.append(getattr(override[1], 'model', '') if override else 'own')
+        raise exc
+
+    monkeypatch.setattr(Session, '__call__', non_model_failure)
+    set_execution_context(ToolExecutionContext(user_id='u1', agent_id=BOSS.id, task_id='t1', run_id='r1', sandbox=True))
+    out = await _call(spawn_workers, workers=[{'brief': 'look', 'model': 'google/gemini-4-carbon'}])
+    sid = _swarm_id(out)
+    worker = (await service.workers_of(sid))[0]
+    assert models == ['gemini-4-carbon']
+    assert worker.status == 'failed'
+    assert expected_msg in worker.error
+    assert not (worker.model or {}).get('fallback')
+
+
 # --- reading less ---------------------------------------------------------------
 
 def test_summaries_shrink_as_swarms_grow_and_results_can_be_searched():
