@@ -92,6 +92,43 @@ describe('Artifacts page', () => {
       expect(apiGet).toHaveBeenCalledWith('/artifact-pages/p1/frame');
       expect(await screen.findByTestId('file-thumbnail', undefined, { timeout: 5000 })).toHaveTextContent('# Notes first line');
     });
+
+    it('skips iframe thumbnail fetch when a page is remote or unavailable offline', async () => {
+      const remoteList = {
+        ...LIST,
+        images: [],
+        files: [],
+        pages: [
+          page({
+            id: 'p-local',
+            title: 'Local page',
+            availability: { state: 'available_offline', device_id: 'd0', device_name: 'This PC', pinned_offline: false, progress: 100, total: 100 },
+          }),
+          page({
+            id: 'p-online',
+            title: 'Remote online page',
+            availability: { state: 'remote_online', device_id: 'd1', device_name: 'Laptop', pinned_offline: false, progress: 0, total: 500 },
+          }),
+          page({
+            id: 'p-offline',
+            title: 'Remote offline page',
+            availability: { state: 'remote_offline', device_id: 'd2', device_name: 'Studio PC', pinned_offline: false, progress: 0, total: 500 },
+          }),
+        ],
+      };
+      apiGet.mockImplementation((url: string) => Promise.resolve({
+        data: url === '/artifact-pages' ? remoteList : { url: '/api/v1/artifact-frame/tok-local' },
+      }));
+      show();
+      expect(await screen.findByText('Local page')).toBeInTheDocument();
+      await waitFor(() => {
+        act(() => intersect());
+        expect(apiGet).toHaveBeenCalledWith('/artifact-pages/p-local/frame');
+      }, { timeout: 5000 });
+      expect(apiGet).not.toHaveBeenCalledWith('/artifact-pages/p-online/frame');
+      expect(apiGet).not.toHaveBeenCalledWith('/artifact-pages/p-offline/frame');
+      expect(await screen.findAllByTestId('page-thumbnail')).toHaveLength(1);
+    });
   });
 
   it('filters by kind, sharing and search', async () => {
@@ -258,6 +295,43 @@ describe('Artifacts page', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Interrupted · Resume' }));
     await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/artifact-pages/p-interrupted/source'));
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Interrupted · Resume' })).not.toBeInTheDocument());
+  });
+
+  it('hides Pin offline on PageCard for non-owner pages while keeping availability status', async () => {
+    const mixedRoleList = {
+      ...LIST,
+      images: [],
+      files: [],
+      pages: [
+        page({
+          id: 'p-owner',
+          title: 'Owned page',
+          role: 'owner',
+          availability: { state: 'available_offline', device_id: 'd0', device_name: 'This PC', pinned_offline: false, progress: 100, total: 100 },
+        }),
+        page({
+          id: 'p-shared',
+          title: 'Shared page',
+          role: 'view',
+          owner: { id: 'u2', name: 'Grace' },
+          availability: { state: 'remote_online', device_id: 'd1', device_name: 'Laptop', pinned_offline: false, progress: 0, total: 200 },
+        }),
+      ],
+    };
+    apiGet.mockImplementation((url: string) => Promise.resolve({ data: url === '/artifact-pages' ? mixedRoleList : 'file text' }));
+
+    show();
+    expect(await screen.findByText('Owned page')).toBeInTheDocument();
+    expect(screen.getByText('Shared page')).toBeInTheDocument();
+    expect(screen.getByText('Available offline')).toBeInTheDocument();
+    expect(screen.getByText('On Laptop')).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'Pin offline' })).toHaveLength(1);
+  });
+
+  it('shows localized empty-state copy on the Media tab when no media exists', async () => {
+    apiGet.mockResolvedValue({ data: { ...LIST, pages: [], images: [], files: [], delivered: [] } });
+    render(<MemoryRouter><Artifacts kind="media" /></MemoryRouter>);
+    expect(await screen.findByText('Images, videos and audio your agents make show up here.')).toBeInTheDocument();
   });
 });
 

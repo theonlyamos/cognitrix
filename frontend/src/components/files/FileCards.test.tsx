@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { FileCard } from '@/components/files/FileCards';
+import { FileCard, SyncAvailabilityBar } from '@/components/files/FileCards';
 import type { ProducedFileDetails, ProducedFileRef } from '@/lib/producedFiles';
 
 const mocks = vi.hoisted(() => ({
@@ -228,5 +228,22 @@ describe('FileCard offline availability & Pin offline', () => {
     await waitFor(() => expect(mocks.getFile).toHaveBeenCalledWith('vid-int', true));
     expect(await screen.findByText('Available offline')).toBeInTheDocument();
     expect(mocks.requestOpenFile).not.toHaveBeenCalled();
+  });
+
+  it('omits Pin offline button in SyncAvailabilityBar when onTogglePin is not provided', () => {
+    render(
+      <SyncAvailabilityBar
+        availability={{
+          state: 'available_offline',
+          device_id: 'd0',
+          device_name: 'This PC',
+          pinned_offline: false,
+          progress: 100,
+          total: 100,
+        }}
+      />,
+    );
+    expect(screen.getByText('Available offline')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Pin offline|Pinned offline/ })).toBeNull();
   });
 });

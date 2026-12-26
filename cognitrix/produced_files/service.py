@@ -83,24 +83,63 @@ async def _notify_web_sync(row: ProducedFile) -> None:
 
 # ---------------------------------------------------------------- storing a copy
 
+def _is_regular_file(path: str | Path) -> bool:
+    p = Path(path)
+    try:
+        return p.is_file() and not p.is_symlink()
+    except OSError:
+        return False
+
+
+def _cleanup_failed_store(owner_id: str, file_id: str, dest: Path) -> None:
+    """Remove only ``dest`` after a failed/interrupted fetch, preserving any
+    ``.part`` files (for range-resume) and ``thumb.jpg``. Remove empty folders
+    only when nothing remains inside them."""
+    with contextlib.suppress(OSError):
+        dest.unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        if dest.parent.is_dir() and not any(dest.parent.iterdir()):
+            dest.parent.rmdir()
+    try:
+        folder_path = storage.resolve(storage.folder_key(owner_id, file_id))
+    except ValueError:
+        return
+    with contextlib.suppress(OSError):
+        if folder_path.is_dir() and not any(folder_path.iterdir()):
+            folder_path.rmdir()
+
+
+def _existing_thumb_key(thumb_key: str) -> str:
+    if not thumb_key:
+        return ''
+    try:
+        p = storage.resolve(thumb_key)
+        return thumb_key if p.is_file() else ''
+    except ValueError:
+        return ''
+
+
 async def _store_from(row: ProducedFile, fetch) -> None:
     """Copy the file in with ``fetch(dest_path)``, then make its preview."""
     folder = storage.folder_key(row.owner_id, str(row.id))
     # The copy sits in its own folder so no file name can collide with the thumbnail.
     key = f'{folder}/file/{storage.safe_name(row.name)}'
-    dest = storage.resolve(key)
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest = await asyncio.to_thread(storage.resolve, key)
+    await asyncio.to_thread(dest.parent.mkdir, parents=True, exist_ok=True)
     try:
         size = await fetch(dest)
     except BaseException:
-        storage.remove_folder(row.owner_id, str(row.id))
+        await asyncio.to_thread(_cleanup_failed_store, row.owner_id, str(row.id), dest)
         raise
     digest = await asyncio.to_thread(_file_sha256, dest)
     info, thumb = await asyncio.to_thread(previews.make, dest, row.kind)
     thumb_key = ''
     if thumb:
         thumb_key = f'{folder}/thumb.jpg'
-        await asyncio.to_thread(storage.resolve(thumb_key).write_bytes, thumb)
+        thumb_dest = await asyncio.to_thread(storage.resolve, thumb_key)
+        await asyncio.to_thread(thumb_dest.write_bytes, thumb)
+    elif row.thumb_key:
+        thumb_key = await asyncio.to_thread(_existing_thumb_key, str(row.thumb_key))
     fields = {'stored': True, 'storage_key': key, 'thumb_key': thumb_key, 'size_bytes': int(size),
               'sha256': digest, 'info_json': json.dumps(info)}
     await ProducedFile.update_one({'id': str(row.id)}, fields)
@@ -155,7 +194,7 @@ async def _keep_within_quota(owner_id: str, keep: str = '') -> None:
         sha = str(getattr(r, 'sha256', '') or '')
         if rid == keep or rid in pinned_ids or (sha and sha in pinned_shas):
             continue
-        storage.remove_folder(owner_id, rid)
+        await asyncio.to_thread(storage.remove_folder, owner_id, rid)
         await ProducedFile.update_one({'id': rid}, {'stored': False, 'storage_key': '', 'thumb_key': ''})
         if sha:
             with contextlib.suppress(Exception):
@@ -164,7 +203,7 @@ async def _keep_within_quota(owner_id: str, keep: str = '') -> None:
 
 
 async def _prune_rows(owner_id: str, keep: set[str] | None = None) -> None:
-    from cognitrix.devices import blobs, files as group_files
+    from cognitrix.devices import blobs, files as group_files, turns
 
     rows = await ProducedFile.find({'owner_id': owner_id}) or []
     extra = len(rows) - MAX_ROWS_PER_OWNER
@@ -172,7 +211,8 @@ async def _prune_rows(owner_id: str, keep: set[str] | None = None) -> None:
         return
     keep_ids = set(keep or ())
     pinned_ids, pinned_shas = await asyncio.to_thread(blobs.pinned_ref_ids, 'produced_files', owner_id=owner_id)
-    grouped = bool(group_files.this_device()) or await asyncio.to_thread(_db_has_sync_triggers)
+    me = group_files.this_device()
+    grouped = bool(me) or await asyncio.to_thread(_db_has_sync_triggers)
     if grouped:
         unsynced = [r for r in rows if not (r.session_id or r.shared or r.shown)]
         unsynced.sort(key=lambda r: (r.created or '', str(r.id)))
@@ -184,31 +224,62 @@ async def _prune_rows(owner_id: str, keep: set[str] | None = None) -> None:
             sha = str(getattr(r, 'sha256', '') or '')
             if rid in keep_ids or rid in pinned_ids or (sha and sha in pinned_shas):
                 continue
-            storage.remove_folder(owner_id, rid)
+            await asyncio.to_thread(storage.remove_folder, owner_id, rid)
             await ProducedFile.delete_many({'id': rid})
-            if sha:
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(blobs.forget_blob, sha256=sha, ref_table='produced_files', ref_id=rid)
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(
+                    blobs.forget_blob, sha256=sha, ref_table='produced_files', ref_id=rid, force_unpin=True,
+                )
             pruned += 1
-        if pruned < extra:
-            stored_synced = [
-                r for r in rows
-                if (r.session_id or r.shared or r.shown) and r.stored
-            ]
+        stored_synced = [
+            r for r in rows
+            if (r.session_id or r.shared or r.shown) and r.stored
+        ]
+        # Cap stored-copy eviction by the count of STORED rows (never total row
+        # count), so repeated calls cannot cause runaway eviction.
+        stored_extra = len(stored_synced) - MAX_ROWS_PER_OWNER
+        if stored_extra > 0:
             stored_synced.sort(key=lambda r: (bool(r.shared or r.shown), r.created or '', str(r.id)))
+            local_origin_ids: set[str] = set()
+            backed_local_ids: set[str] = set()
+            shas_to_confirm: list[str] = []
             for r in stored_synced:
-                if pruned >= extra:
+                rid = str(r.id)
+                sha = str(getattr(r, 'sha256', '') or '')
+                if rid in keep_ids or rid in pinned_ids or (sha and sha in pinned_shas):
+                    continue
+                made_on = str(getattr(r, 'made_on', '') or '')
+                is_local = (not made_on) or (bool(me) and made_on == me) or (not me and bool(getattr(r, 'path', '')))
+                if not is_local:
+                    continue
+                local_origin_ids.add(rid)
+                if r.source in (SERVER, PC) and r.path and await asyncio.to_thread(_is_regular_file, str(r.path)):
+                    backed_local_ids.add(rid)
+                elif blobs.is_valid_sha(sha):
+                    shas_to_confirm.append(sha)
+            svc = turns.sync()
+            peer_confirmed = (
+                await blobs.shas_confirmed_on_peers(svc, shas_to_confirm)
+                if (svc is not None and shas_to_confirm)
+                else set()
+            )
+            evicted = 0
+            for r in stored_synced:
+                if evicted >= stored_extra:
                     break
                 rid = str(r.id)
                 sha = str(getattr(r, 'sha256', '') or '')
                 if rid in keep_ids or rid in pinned_ids or (sha and sha in pinned_shas):
                     continue
-                storage.remove_folder(owner_id, rid)
+                # Exclude sole-holder local copies not confirmed on a peer or
+                # backed by a still-present local path (protects ephemeral sandbox files).
+                if rid in local_origin_ids and rid not in backed_local_ids and sha not in peer_confirmed:
+                    continue
+                await asyncio.to_thread(storage.remove_folder, owner_id, rid)
                 await ProducedFile.update_one({'id': rid}, {'stored': False, 'storage_key': '', 'thumb_key': ''})
-                if sha:
-                    with contextlib.suppress(Exception):
-                        await asyncio.to_thread(blobs.forget_blob, sha256=sha, ref_table='produced_files', ref_id=rid)
-                pruned += 1
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(blobs.forget_blob, sha256=sha, ref_table='produced_files', ref_id=rid)
+                evicted += 1
         return
 
     rows.sort(key=lambda r: (bool(r.shared or r.shown), r.created or '', str(r.id)))
@@ -220,8 +291,12 @@ async def _prune_rows(owner_id: str, keep: set[str] | None = None) -> None:
         sha = str(getattr(r, 'sha256', '') or '')
         if rid in keep_ids or rid in pinned_ids or (sha and sha in pinned_shas):
             continue
-        storage.remove_folder(owner_id, rid)
+        await asyncio.to_thread(storage.remove_folder, owner_id, rid)
         await ProducedFile.delete_many({'id': rid})
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(
+                blobs.forget_blob, sha256=sha, ref_table='produced_files', ref_id=rid, force_unpin=True,
+            )
         pruned += 1
 
 
@@ -278,7 +353,7 @@ async def local_path(row: ProducedFile) -> Path:
     machine, or a copy fetched now from the sandbox, the PC or the device of
     the person's group it was made on. One copy is made at a time per file,
     so a failed one never removes another's."""
-    stored = _stored_path(row)
+    stored = await asyncio.to_thread(_stored_path, row)
     if stored is not None:
         return stored
     file_id = str(row.id)
@@ -291,7 +366,7 @@ async def local_path(row: ProducedFile) -> Path:
             for name in ('stored', 'storage_key', 'thumb_key', 'info_json', 'made_on', 'path', 'sha256'):
                 if hasattr(fresh, name):
                     setattr(row, name, getattr(fresh, name))
-        stored = _stored_path(row)
+        stored = await asyncio.to_thread(_stored_path, row)
         if stored is not None:
             return stored
         return await _copy_in(row)
@@ -316,20 +391,20 @@ async def _copy_in(row: ProducedFile) -> Path:
     made_on = group_files.made_elsewhere(row)
     if made_on:
         await _store_from(row, group_files.produced_fetcher(row, made_on))
-        return storage.resolve(row.storage_key)
+        return await asyncio.to_thread(storage.resolve, row.storage_key)
     if group_files.is_elsewhere(row):
         raise SourceError(f'{row.name} was made on another device, and this one can\'t reach it.')
     if row.source == SERVER and not row.path:
         raise SourceError(f'{row.name} is no longer kept (older files are removed to save space).')
     if row.source == SERVER:
         path = Path(row.path)
-        if path.is_file() and not path.is_symlink():
+        if await asyncio.to_thread(_is_regular_file, path):
             if not row.info_json or not row.sha256:
                 await _describe_in_place(row, path)
             return path
         raise SourceError(f'{row.name} was moved or deleted.')
     await _store_from(row, _fetcher(row, row.path))
-    return storage.resolve(row.storage_key)
+    return await asyncio.to_thread(storage.resolve, row.storage_key)
 
 
 def made_elsewhere(row: ProducedFile) -> bool:
@@ -347,8 +422,8 @@ async def _describe_in_place(row: ProducedFile, path: Path) -> None:
     if thumb:
         folder = storage.folder_key(row.owner_id, str(row.id))
         thumb_key = f'{folder}/thumb.jpg'
-        target = storage.resolve(thumb_key)
-        target.parent.mkdir(parents=True, exist_ok=True)
+        target = await asyncio.to_thread(storage.resolve, thumb_key)
+        await asyncio.to_thread(target.parent.mkdir, parents=True, exist_ok=True)
         await asyncio.to_thread(target.write_bytes, thumb)
         fields['thumb_key'] = thumb_key
     await ProducedFile.update_one({'id': str(row.id)}, fields)
@@ -357,7 +432,7 @@ async def _describe_in_place(row: ProducedFile, path: Path) -> None:
     with contextlib.suppress(Exception):
         from cognitrix.devices import blobs
 
-        sz = int(row.size_bytes or path.stat().st_size)
+        sz = int(row.size_bytes or (await asyncio.to_thread(path.stat)).st_size)
         await asyncio.to_thread(
             blobs.record_local_blob, digest, sz, state='ready', kind=str(row.kind or ''),
             ref_table='produced_files', ref_id=str(row.id),
@@ -480,14 +555,18 @@ async def _locate(source: str, where: Any, raw: str, ctx: Any) -> tuple[str, int
         # file; its size comes with the first piece.
         return raw, 0, time.time()
     from cognitrix.common.folders import resolve_path
-    try:
-        real = resolve_path(raw)
-    except Exception as exc:
-        raise SourceError(str(exc)) from None
-    if not real.is_file():
-        raise SourceError('there is no file there.')
-    st = real.stat()
-    return str(real), st.st_size, st.st_mtime
+
+    def _locate_server() -> tuple[str, int, float]:
+        try:
+            real = resolve_path(raw)
+        except Exception as exc:
+            raise SourceError(str(exc)) from None
+        if not real.is_file():
+            raise SourceError('there is no file there.')
+        st = real.stat()
+        return str(real), st.st_size, st.st_mtime
+
+    return await asyncio.to_thread(_locate_server)
 
 
 # ---------------------------------------------------------------- end of a turn
@@ -533,8 +612,11 @@ async def files_made(*, owner_id: str, agent_id: str, session_id: str, task_id: 
         logger.debug('Could not look for the files a turn made', exc_info=True)
         found = []
     source = SANDBOX if sandbox_ws is not None else PC if device_id else SERVER
-    found = [f for f in found if f.path not in shared_paths and not kinds.noise(f.path, f.size)
-             and not _inside_store(f.path)][:MAX_SHELF]
+    if found:
+        found = await asyncio.to_thread(
+            lambda: [f for f in found if f.path not in shared_paths and not kinds.noise(f.path, f.size)
+                     and not _inside_store(f.path)][:MAX_SHELF],
+        )
     rows: list[ProducedFile] = []
     existing = {r.path: r for r in await ProducedFile.find({'owner_id': owner_id, **scope}) or []
                 if not r.shared and r.source == source}
@@ -544,7 +626,7 @@ async def files_made(*, owner_id: str, agent_id: str, session_id: str, task_id: 
         if row is not None:
             fields = {'size_bytes': f.size, 'mtime': f.mtime, 'turn_at': since, 'run_id': run_id}
             if float(row.mtime or 0) != f.mtime and row.stored:
-                storage.remove_folder(owner_id, str(row.id))
+                await asyncio.to_thread(storage.remove_folder, owner_id, str(row.id))
                 fields.update(stored=False, storage_key='', thumb_key='', info_json='')
             await ProducedFile.update_one({'id': str(row.id)}, fields)
             for name, value in fields.items():
@@ -611,5 +693,17 @@ async def for_chat(owner_id: str, *, session_id: str = '', task_id: str = '') ->
 
 
 async def forget(row: ProducedFile) -> None:
-    storage.remove_folder(row.owner_id, str(row.id))
-    await ProducedFile.delete_many({'id': str(row.id)})
+    from cognitrix.devices import blobs
+
+    rid = str(row.id)
+    sha = str(getattr(row, 'sha256', '') or '')
+    await asyncio.to_thread(storage.remove_folder, row.owner_id, rid)
+    await ProducedFile.delete_many({'id': rid})
+    with contextlib.suppress(Exception):
+        await asyncio.to_thread(
+            blobs.forget_blob,
+            sha256=sha,
+            ref_table='produced_files',
+            ref_id=rid,
+            force_unpin=True,
+        )

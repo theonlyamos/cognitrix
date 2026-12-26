@@ -12,6 +12,8 @@ Sources are files under ``<workdir>/artifacts/<page id>/<version>.src``.
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hashlib
 import json
 import secrets
@@ -332,6 +334,37 @@ def viewer_version(page: ArtifactPage, role: str | None) -> int:
     return min(page.share_version, page.version)
 
 
+async def viewer_version_row(
+    page: ArtifactPage,
+    role: str | None,
+    *,
+    rows: list[ArtifactVersion] | None = None,
+) -> ArtifactVersion | None:
+    """The canonical ArtifactVersion row for ``viewer_version(page, role)``:
+    ``page.head_version_id`` when ``shown == page.version``, else the canonical
+    (newest ``(created, id)``) row for ``shown``."""
+    shown = int(viewer_version(page, role))
+    pid = str(page.id)
+    head_id = str(page.head_version_id or '')
+    if rows is not None:
+        if shown == int(page.version or 0) and head_id:
+            found = next((v for v in rows if str(v.id) == head_id), None)
+            if found is not None:
+                return found
+        matching = [v for v in rows if int(v.number) == shown]
+        if not matching:
+            return None
+        return sorted(matching, key=lambda r: (str(r.created or ''), str(r.id)), reverse=True)[0]
+    if shown == int(page.version or 0) and head_id:
+        cand = await ArtifactVersion.get(head_id)
+        if cand is not None and str(cand.page_id) == pid:
+            return cand
+    matching = await ArtifactVersion.find({'page_id': pid, 'number': shown}) or []
+    if not matching:
+        return None
+    return sorted(matching, key=lambda r: (str(r.created or ''), str(r.id)), reverse=True)[0]
+
+
 # ------------------------------------------------------------------ publish
 
 def _clean_title(title: str) -> str:
@@ -579,18 +612,29 @@ async def publish(
 EDIT_MERGE_SECONDS = 120
 
 
-async def save_edit(page: ArtifactPage, *, user_key: str, name: str, content: str, base_version: int) -> ArtifactPage:
+async def save_edit(
+    page: ArtifactPage,
+    *,
+    user_key: str,
+    name: str,
+    content: str,
+    base_version: int,
+    base_version_id: str = '',
+) -> ArtifactPage:
     """A person's edit to a sheet or whiteboard.
 
-    ``base_version`` is the version their editor started from: if an agent
-    (or someone else) saved since, the edit is refused (409) so it can't
-    silently wipe that change. Saves by the same person within a couple of
-    minutes go into the same version, so typing doesn't make hundreds."""
+    ``base_version`` (and optional ``base_version_id``) is the version their
+    editor started from: if an agent, someone else, or a synced peer saved
+    since (even at the same version number), the edit is refused (409) so it
+    can't silently wipe that change. Saves by the same person within a couple
+    of minutes go into the same version, so typing doesn't make hundreds."""
     if page.format not in documents.DATA_FORMATS:
         raise PageError('not_editable', 'Only sheets and whiteboards are edited here', 400)
     if not can_edit(role_of(page, user_key)):
         raise PageError('read_only', 'You can look at this but not change it', 403)
-    if int(base_version) != int(page.version):
+    base_vid = str(base_version_id or '').strip()
+    head_vid = str(page.head_version_id or '').strip()
+    if int(base_version) != int(page.version) or (base_vid and head_vid and base_vid != head_vid):
         raise PageError('stale', f'This changed since you opened it (now version {page.version}). '
                         'Reload to see the change, then edit again.', 409)
     try:
@@ -669,16 +713,16 @@ def read_source(page: ArtifactPage, number: int | None = None, *, version_id: st
     if resolved < 1 or resolved > int(page.version):
         raise PageError('no_version', f'Version {resolved} does not exist', 404)
     if resolved == int(page.version) and page.head_version_id:
-        head_path = _version_id_file(pid, page.head_version_id)
-        if head_path.is_file():
-            return head_path.read_text(encoding='utf-8', errors='replace')
-    for candidate_id in _lookup_version_ids_sync(pid, resolved):
-        candidate_path = _version_id_file(pid, candidate_id)
+        return read_source(page, version_id=page.head_version_id)
+    candidates = _lookup_version_ids_sync(pid, resolved)
+    if candidates:
+        candidate_path = _version_id_file(pid, candidates[0])
         if candidate_path.is_file():
             return candidate_path.read_text(encoding='utf-8', errors='replace')
-    legacy = _version_file(pid, resolved)
-    if legacy.is_file():
-        return legacy.read_text(encoding='utf-8', errors='replace')
+    if len(candidates) <= 1:
+        legacy = _version_file(pid, resolved)
+        if legacy.is_file():
+            return legacy.read_text(encoding='utf-8', errors='replace')
     raise PageError('version_gone', f'Version {resolved} is too old and was removed', 404)
 
 
@@ -688,25 +732,32 @@ async def read_source_async(page: ArtifactPage, number: int | None = None, *, ve
     try:
         return read_source(page, number, version_id=version_id)
     except PageError as exc:
-        if exc.code not in ('version_gone', 'no_version'):
+        vid = str(version_id or '').strip()
+        resolved = int(number or page.version)
+        head_delegated = not vid and resolved == int(page.version) and bool(page.head_version_id)
+        if exc.code != 'version_gone' and not ((vid or head_delegated) and exc.code == 'no_version'):
             raise
         pid = str(page.id)
-        vid = str(version_id or '').strip()
-        ver: ArtifactVersion | None = None
-        if vid:
-            cand = await ArtifactVersion.get(vid)
-            if cand is not None and str(cand.page_id) == pid:
-                ver = cand
-        else:
+        target_vid = vid
+        if not target_vid:
             resolved = int(number or page.version)
             if resolved == int(page.version) and page.head_version_id:
-                cand = await ArtifactVersion.get(page.head_version_id)
-                if cand is not None and str(cand.page_id) == pid:
-                    ver = cand
-            if ver is None:
-                rows = await ArtifactVersion.find({'page_id': pid, 'number': resolved}) or []
-                if rows:
-                    ver = sorted(rows, key=lambda r: (str(r.created or ''), str(r.id)), reverse=True)[0]
+                target_vid = str(page.head_version_id)
+            else:
+                candidates = _lookup_version_ids_sync(pid, resolved)
+                if candidates:
+                    target_vid = candidates[0]
+                else:
+                    rows = await ArtifactVersion.find({'page_id': pid, 'number': resolved}) or []
+                    if rows:
+                        target_vid = str(
+                            sorted(rows, key=lambda r: (str(r.created or ''), str(r.id)), reverse=True)[0].id
+                        )
+        ver: ArtifactVersion | None = None
+        if target_vid:
+            cand = await ArtifactVersion.get(target_vid)
+            if cand is not None and str(cand.page_id) == pid:
+                ver = cand
         if ver is None:
             raise
         from cognitrix.devices import files as group_files
@@ -735,6 +786,9 @@ async def restore(page: ArtifactPage, number: int, user_key: str, *, version_id:
 
 async def delete_page(page: ArtifactPage) -> None:
     pid = str(page.id)
+    ver_rows: list[ArtifactVersion] = []
+    with contextlib.suppress(Exception):
+        ver_rows = list(await ArtifactVersion.find({'page_id': pid}) or [])
     for model in (ArtifactVersion, ArtifactComment, ArtifactConsent, ArtifactData):
         try:
             await model.delete_many({'page_id': pid})
@@ -742,6 +796,23 @@ async def delete_page(page: ArtifactPage) -> None:
             pass
     await ArtifactPage.delete_many({'id': pid})
     shutil.rmtree(page_dir(pid), ignore_errors=True)
+
+    def _cleanup_blobs() -> None:
+        from cognitrix.devices import blobs
+
+        with contextlib.suppress(Exception):
+            blobs.forget_blob(ref_table='artifact_pages', ref_id=pid, force_unpin=True)
+        for ver in ver_rows:
+            with contextlib.suppress(Exception):
+                blobs.forget_blob(
+                    sha256=str(ver.sha256 or ''),
+                    ref_table='artifact_versions',
+                    ref_id=str(ver.id),
+                    force_unpin=True,
+                )
+
+    with contextlib.suppress(Exception):
+        await asyncio.to_thread(_cleanup_blobs)
 
 
 async def versions(page: ArtifactPage) -> list[ArtifactVersion]:
@@ -890,12 +961,15 @@ async def origin_info(page: ArtifactPage) -> dict[str, Any] | None:
 
 def project(page: ArtifactPage, role: str | None, *, people: dict[str, str], agents: dict[str, str],
             comments: int = 0, availability: Any = _UNSET) -> dict[str, Any]:
-    if availability is _UNSET:
-        from cognitrix.devices import blobs
+    if role == ROLE_OWNER:
+        if availability is _UNSET:
+            from cognitrix.devices import blobs
 
-        avail = blobs.page_availability(page)
+            avail = blobs.page_availability(page)
+        else:
+            avail = availability
     else:
-        avail = availability
+        avail = None
     shown = viewer_version(page, role)
     visible_head = page.head_version_id if (can_edit(role) or int(shown) == int(page.version or 0)) else ''
     out: dict[str, Any] = {
@@ -914,13 +988,13 @@ def project(page: ArtifactPage, role: str | None, *, people: dict[str, str], age
         'live': bool(page.task_id),
         'access': access_label(page),
         'pinned': bool(page.pinned) if role == ROLE_OWNER else False,
-        'pinned_offline': bool(avail['pinned_offline']) if isinstance(avail, dict) else False,
+        'pinned_offline': bool(avail['pinned_offline']) if role == ROLE_OWNER and isinstance(avail, dict) else False,
         'powers': list(page.powers or []),
         'open_comments': comments,
         'created': page.created,
         'updated': page.updated,
     }
-    if avail is not None:
+    if role == ROLE_OWNER and avail is not None:
         out['availability'] = avail
     return out
 

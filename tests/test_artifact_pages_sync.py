@@ -810,3 +810,166 @@ def test_peer_cannot_reparent_existing_synced_comment_onto_other_users_page(pair
     row = a.one('SELECT page_id, body FROM artifact_comments WHERE id=?', cid)
     assert row['page_id'] == page_a
     assert row['body'] == 'Original comment'
+
+
+def test_c3_offline_standalone_rename_does_not_revert_newer_page_head(pair):
+    from cognitrix.devices.tables import PAGE_HEAD
+
+    assert 'title' not in PAGE_HEAD
+    a, b = pair
+    pid = _page(
+        a, title='Original Title', format='markdown', version=1,
+        size_bytes=10, updated='2026-12-26 10:00:00',
+    )
+    v1 = _version(a, pid, 1, created='2026-12-26 10:00:00')
+    a.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', v1, pid)
+    sync(a, b)
+
+    # Device A publishes v2 offline (earlier HLC).
+    v2 = _version(a, pid, 2, parent_version_id=v1, size_bytes=350, created='2026-12-26 10:05:00')
+    a.run(
+        'UPDATE artifact_pages SET head_version_id=?, version=2, format=?, size_bytes=350, '
+        'updated=? WHERE id=?',
+        v2, 'html', '2026-12-26 10:05:00', pid,
+    )
+    a.engine.capture()
+    time.sleep(0.02)
+
+    # Device B only renames the page offline (later HLC), mirroring PATCH /artifact-pages/{page_id}.
+    b.run('UPDATE artifact_pages SET title=? WHERE id=?', 'Renamed Offline', pid)
+    b.engine.capture()
+
+    sync(a, b)
+
+    # Both devices keep B's newer title AND A's newer head_version_id/version/format/size_bytes.
+    for d in (a, b):
+        row = d.one(
+            'SELECT title, head_version_id, version, format, size_bytes, updated '
+            'FROM artifact_pages WHERE id=?',
+            pid,
+        )
+        assert row['title'] == 'Renamed Offline'
+        assert (
+            row['head_version_id'],
+            row['version'],
+            row['format'],
+            row['size_bytes'],
+            row['updated'],
+        ) == (v2, 2, 'html', 350, '2026-12-26 10:05:00')
+
+
+async def test_c2_read_source_never_falls_back_to_sibling_and_async_fetches_exact_target(tmp_path, monkeypatch):
+    from odbms import DBMS
+
+    from cognitrix.artifact_pages import store
+    from cognitrix.artifact_pages.models import ArtifactPage, ArtifactVersion
+    from cognitrix.config import _ensure_schema, settings
+    from cognitrix.devices import files as group_files
+
+    db_file = str(tmp_path / 'c2.db')
+    await DBMS.initialize_async('sqlite', database=db_file)
+    await _ensure_schema()
+    monkeypatch.setattr(settings, 'workdir', tmp_path)
+
+    # Create a page with v1 + v2, plus siblings at BOTH v1 and v2.
+    page, _ = await store.publish(user_key='u1', title='SyncDoc', content='v1-older', fmt='markdown')
+    pid = str(page.id)
+    v1_older_id = page.head_version_id
+
+    v1_canon = ArtifactVersion(
+        page_id=pid, number=1, size_bytes=8, sha256='a' * 64,
+        note='v1 canon', made_on='dev-peer', created='2099-01-01 00:00:00',
+    )
+    await v1_canon.save()
+    # Keep v1_older.src and legacy 1.src on disk, while v1_canon.src is MISSING locally.
+    store._version_file(pid, 1).write_text('v1-legacy', encoding='utf-8')
+
+    page, _ = await store.publish(user_key='u1', title='SyncDoc', content='v2-local-sibling', fmt='markdown', page_id=pid)
+    v2_head = ArtifactVersion(
+        page_id=pid, number=2, size_bytes=12, sha256='b' * 64,
+        note='v2 winning head', made_on='dev-peer', created='2026-12-26 09:00:00',
+    )
+    await v2_head.save()
+    # Point page.head_version_id to v2_head whose .src is missing locally, while sibling v2 .src and 2.src exist!
+    await ArtifactPage.update_one({'id': pid}, {'head_version_id': str(v2_head.id)})
+    page.head_version_id = str(v2_head.id)
+    store._version_file(pid, 2).write_text('v2-legacy', encoding='utf-8')
+
+    # Synchronous read_source MUST raise version_gone for both missing head and missing non-head canonical row.
+    with pytest.raises(store.PageError) as exc_head:
+        store.read_source(page)
+    assert exc_head.value.code == 'version_gone'
+
+    with pytest.raises(store.PageError) as exc_v1:
+        store.read_source(page, 1)
+    assert exc_v1.value.code == 'version_gone'
+
+    # read_source_async resolves exact target version_id (head_version_id for head, candidates[0] for non-head).
+    fetched_ids: list[str] = []
+
+    async def fake_fetch(p, ver):
+        fetched_ids.append(str(ver.id))
+        body = 'v2-fetched-head' if str(ver.id) == str(v2_head.id) else 'v1-fetched-canon'
+        store.version_source_path(str(p.id), str(ver.id)).write_text(body, encoding='utf-8')
+        return True
+
+    monkeypatch.setattr(group_files, 'fetch_page_version', fake_fetch)
+
+    assert await store.read_source_async(page) == 'v2-fetched-head'
+    assert fetched_ids == [str(v2_head.id)]
+
+    assert await store.read_source_async(page, 1) == 'v1-fetched-canon'
+    assert fetched_ids == [str(v2_head.id), str(v1_canon.id)]
+
+
+async def test_s1_delete_page_cleans_up_syncpins_and_unreferenced_syncblobs(tmp_path, monkeypatch):
+    import sqlite3
+
+    from odbms import DBMS
+
+    from cognitrix.artifact_pages import store
+    from cognitrix.config import _ensure_schema, settings
+    from cognitrix.devices import blobs
+
+    db_file = str(tmp_path / 's1.db')
+    await DBMS.initialize_async('sqlite', database=db_file)
+    await _ensure_schema()
+    monkeypatch.setattr(settings, 'workdir', tmp_path)
+
+    # Page 1 has v1 (shared content with Page 2) + v2 (unique) + restored v3 (same unique sha as v2).
+    shared_text = '<h1>Shared content</h1>'
+    unique_text = '<h1>Unique to deleted page</h1>'
+    p1, _ = await store.publish(user_key='u1', title='To Delete', content=shared_text, fmt='html')
+    p1, _ = await store.publish(user_key='u1', title='To Delete', content=unique_text, fmt='html', page_id=str(p1.id))
+    p1 = await store.restore(p1, 2, 'u1')
+    p1_vers = await store.versions(p1)
+    unique_sha = next(v.sha256 for v in p1_vers if v.number == 2)
+    shared_sha = next(v.sha256 for v in p1_vers if v.number == 1)
+
+    # Page 2 still references shared_text.
+    p2, _ = await store.publish(user_key='u1', title='Surviving', content=shared_text, fmt='html')
+
+    # Pin p1 offline so syncpins and syncblobs both hold entries for p1.
+    blobs.set_pinned('artifact_pages', str(p1.id), True, owner_id='u1')
+    assert blobs.is_pinned(ref_table='artifact_pages', ref_id=str(p1.id), owner_id='u1') is True
+
+    await store.delete_page(p1)
+
+    conn = sqlite3.connect(db_file)
+    try:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM syncpins WHERE ref_table='artifact_pages' AND ref_id=?", (str(p1.id),),
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            'SELECT COUNT(*) FROM syncblobs WHERE sha256=?', (unique_sha,),
+        ).fetchone()[0] == 0
+        assert conn.execute(
+            "SELECT COUNT(*) FROM syncblobs WHERE ref_table='artifact_pages' AND ref_id=?", (str(p1.id),),
+        ).fetchone()[0] == 0
+        # Blob still referenced by surviving page p2 is preserved.
+        assert conn.execute(
+            'SELECT COUNT(*) FROM syncblobs WHERE sha256=?', (shared_sha,),
+        ).fetchone()[0] == 1
+    finally:
+        conn.close()
+    assert await store.get_page(str(p2.id)) is not None

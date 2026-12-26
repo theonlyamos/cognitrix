@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ArtifactViewer } from './ArtifactViewer';
@@ -215,5 +215,194 @@ describe('ArtifactViewer concurrent version history & Pin offline', () => {
     fireEvent.click(unpinBtn);
     await waitFor(() => expect(put).toHaveBeenLastCalledWith('/artifact-pages/p1/pin-offline', { pinned: false }));
     expect(await screen.findByRole('button', { name: 'Pin offline' })).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  it('hides Pin offline toolbar button for non-owners even when availability is present', async () => {
+    const detail = makePage({
+      role: 'view',
+      pinned_offline: false,
+      availability: {
+        state: 'available_offline',
+        device_id: 'dev-laptop',
+        device_name: 'Laptop',
+        pinned_offline: false,
+        progress: 2048,
+        total: 2048,
+      },
+    });
+    get.mockImplementation(async (url: string) => {
+      if (url === '/artifact-pages/p1') return { data: detail };
+      if (url === '/artifact-pages/p1/comments') return { data: { threads: [], can_send: false } };
+      return { data: {} };
+    });
+
+    render(
+      <MemoryRouter>
+        <ArtifactViewer pageId="p1" variant="page" />
+      </MemoryRouter>,
+    );
+
+    await screen.findByRole('button', { name: 'Version' });
+    expect(screen.queryByRole('button', { name: 'Pin offline' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Unpin offline' })).toBeNull();
+  });
+
+  it('sends active version_id when submitting a comment on a concurrent version', async () => {
+    const detail = makePage();
+    get.mockImplementation(async (url: string, config?: { params?: Record<string, unknown> }) => {
+      if (url === '/artifact-pages/p1') return { data: detail };
+      if (url === '/artifact-pages/p1/comments') return { data: { threads: [], can_send: true } };
+      if (url === '/artifact-pages/p1/frame') {
+        return { data: { url: '/api/v1/artifact-frame/tok-desktop', version: 4, version_id: config?.params?.version_id ?? '' } };
+      }
+      return { data: {} };
+    });
+    post.mockResolvedValueOnce({ data: { threads: [], agent: '', id: 't1' } });
+
+    render(
+      <MemoryRouter>
+        <ArtifactViewer pageId="p1" variant="page" />
+      </MemoryRouter>,
+    );
+
+    const versionButton = await screen.findByRole('button', { name: 'Version' });
+    fireEvent.click(versionButton);
+    fireEvent.click(screen.getAllByRole('menuitemradio')[1]);
+    await waitFor(() => expect(versionButton).toHaveTextContent('v4 · Studio PC'));
+
+    fireEvent.click(screen.getByTitle('Comments'));
+    const commentsRegion = screen.getByRole('region', { name: 'Comments' });
+    fireEvent.change(within(commentsRegion).getByRole('textbox', { name: 'Comment' }), {
+      target: { value: 'Check Studio PC numbers' },
+    });
+    fireEvent.click(within(commentsRegion).getByRole('button', { name: 'Comment' }));
+
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/artifact-pages/p1/comments', {
+      body: 'Check Studio PC numbers',
+      thread_id: '',
+      anchor: null,
+      version: 4,
+      version_id: 'v4-desktop',
+      send_to_agent: false,
+    }));
+  });
+
+  it('shows concurrent-edit banner without made_on_name and restores concurrent version by version_id', async () => {
+    const detail = makePage({
+      versions: [
+        {
+          id: 'v4-laptop',
+          number: 4,
+          note: 'Head edit',
+          created: '2026-12-26 12:00:00',
+          size_bytes: 2048,
+          by_task: false,
+          parent_version_id: 'v3-laptop',
+          made_on: 'dev-laptop',
+          made_on_name: 'Laptop',
+        },
+        {
+          id: 'v4-anon',
+          number: 4,
+          note: 'Anonymous peer edit',
+          created: '2026-12-26 11:58:00',
+          size_bytes: 1980,
+          by_task: false,
+          parent_version_id: 'v3-laptop',
+          made_on: '',
+          made_on_name: '',
+        },
+      ],
+    });
+    get.mockImplementation(async (url: string) => {
+      if (url === '/artifact-pages/p1') return { data: detail };
+      if (url === '/artifact-pages/p1/comments') return { data: { threads: [], can_send: true } };
+      if (url === '/artifact-pages/p1/frame') return { data: { url: '/api/v1/artifact-frame/tok-anon', version: 4, version_id: 'v4-anon' } };
+      return { data: {} };
+    });
+    post.mockResolvedValueOnce({ data: { ok: true } });
+
+    render(
+      <MemoryRouter>
+        <ArtifactViewer pageId="p1" variant="page" />
+      </MemoryRouter>,
+    );
+
+    const versionButton = await screen.findByRole('button', { name: 'Version' });
+    fireEvent.click(versionButton);
+    fireEvent.click(screen.getAllByRole('menuitemradio')[1]);
+
+    expect(await screen.findByText('Concurrent edit · v4.')).toBeInTheDocument();
+    expect(screen.queryByText("You're looking at version 4. The latest is 4.")).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'More' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Restore version 4' }));
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/artifact-pages/p1/restore', {
+      version: 4,
+      version_id: 'v4-anon',
+    }));
+    await waitFor(() => expect(screen.queryByText('Concurrent edit · v4.')).toBeNull());
+  });
+
+  it('does not refetch /frame in a loop when /frame responds with an empty version_id', async () => {
+    const detail = makePage();
+    let frameCalls = 0;
+    get.mockImplementation(async (url: string) => {
+      if (url === '/artifact-pages/p1') return { data: detail };
+      if (url === '/artifact-pages/p1/comments') return { data: { threads: [], can_send: true } };
+      if (url === '/artifact-pages/p1/frame') {
+        frameCalls += 1;
+        return { data: { url: '/api/v1/artifact-frame/tok-desktop', version: 4, version_id: '' } };
+      }
+      return { data: {} };
+    });
+
+    render(
+      <MemoryRouter>
+        <ArtifactViewer pageId="p1" variant="page" />
+      </MemoryRouter>,
+    );
+
+    const versionButton = await screen.findByRole('button', { name: 'Version' });
+    fireEvent.click(versionButton);
+    fireEvent.click(screen.getAllByRole('menuitemradio')[1]);
+
+    await waitFor(() => expect(frameCalls).toBe(1));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(frameCalls).toBe(1);
+  });
+
+  it('moves keyboard focus to the checked menuitemradio when opening the versions menu', async () => {
+    const detail = makePage();
+    get.mockImplementation(async (url: string, config?: { params?: Record<string, unknown> }) => {
+      if (url === '/artifact-pages/p1') return { data: detail };
+      if (url === '/artifact-pages/p1/comments') return { data: { threads: [], can_send: true } };
+      if (url === '/artifact-pages/p1/frame') {
+        return { data: { url: '/api/v1/artifact-frame/tok-v', version: 4, version_id: config?.params?.version_id ?? '' } };
+      }
+      return { data: {} };
+    });
+
+    render(
+      <MemoryRouter>
+        <ArtifactViewer pageId="p1" variant="page" />
+      </MemoryRouter>,
+    );
+
+    const versionButton = await screen.findByRole('button', { name: 'Version' });
+    fireEvent.click(versionButton);
+    const firstOpenItems = screen.getAllByRole('menuitemradio');
+    expect(firstOpenItems[0]).toHaveAttribute('aria-checked', 'true');
+    expect(firstOpenItems[0]).toHaveFocus();
+
+    // Select the second item, wait for its frame fetch, then reopen: focus should land on the newly checked item
+    fireEvent.click(firstOpenItems[1]);
+    await waitFor(() => expect(get).toHaveBeenCalledWith('/artifact-pages/p1/frame', {
+      params: { v: 4, version_id: 'v4-desktop' },
+    }));
+    fireEvent.click(versionButton);
+    const secondOpenItems = screen.getAllByRole('menuitemradio');
+    expect(secondOpenItems[1]).toHaveAttribute('aria-checked', 'true');
+    expect(secondOpenItems[1]).toHaveFocus();
   });
 });

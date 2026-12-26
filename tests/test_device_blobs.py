@@ -804,3 +804,445 @@ async def test_produced_file_sha256_quota_pin_protection_and_task_sync_notify(tm
     blobs.set_pinned('produced_files', 'other-file', True, sha256=r1.sha256, owner_id='u2')
     blobs.set_pinned('produced_files', 'other-file', False, sha256=r1.sha256, owner_id='u2')
     assert blobs.is_pinned(sha256=r1.sha256, ref_table='produced_files', ref_id=str(r1.id), owner_id='u1') is True
+
+
+# ---------------------------------------------------------------------------
+# 10. PR #380 audit regression tests (C4 e2e, C6, W4, W5, W6, W8, W9, W10, S3)
+
+
+async def test_c4_produced_file_local_path_resumes_part_and_keeps_thumb(two, monkeypatch, tmp_path):  # noqa: F811
+    from odbms import DBMS
+
+    from cognitrix.config import settings
+    from cognitrix.produced_files import service as pf_service
+    from cognitrix.produced_files import storage
+    from cognitrix.produced_files.models import ProducedFile
+    from cognitrix.produced_files.sources import SourceError
+
+    a, b, sa, sb = two
+    sa.workdir = tmp_path / 'a-work'
+    sb.workdir = tmp_path / 'b-work'
+    monkeypatch.setattr(blobs, 'schedule_mirror', lambda _svc: None)
+    await _pair(sa, sb)
+    await _until(lambda: len(sa.channels) == 1 and len(sb.channels) == 1)
+
+    monkeypatch.setattr(blobs, 'BLOB_CHUNK', 512)
+    payload = os.urandom(2048)
+    sha = _sha(payload)
+    a_id = sa.home.identity().id
+    sid = _session(a)
+    fid = _produced(a, session_id=sid, name='movie.bin', sha256=sha, size_bytes=len(payload), made_on=a_id)
+    fk, _ = _write_produced_copy(sa, a.owner, fid, 'movie.bin', payload)
+    a.run('UPDATE produced_files SET stored=1, storage_key=? WHERE id=?', fk, fid)
+
+    await _until(lambda: b.one('SELECT id FROM produced_files WHERE id=?', fid) is not None)
+
+    await DBMS.initialize_async('sqlite', database=str(b.path))
+    monkeypatch.setattr(settings, 'workdir', sb.workdir)
+    monkeypatch.setattr(service_module, '_service', sb)
+
+    # Plant an eager thumbnail on B before attempting download
+    tk, thumb_path = _write_produced_thumb(sb, b.owner, fid, b'\xff\xd8eager-thumb')
+    b.run('UPDATE produced_files SET thumb_key=? WHERE id=?', tk, fid)
+
+    orig_call = sb.call
+    seen_offsets: list[int] = []
+    drop_once = True
+
+    async def flaky_call(device_id, op_name, args=None, *, on_event=None, timeout=30.0, sync_first=False):
+        nonlocal drop_once
+        if op_name == 'blob_get':
+            seen_offsets.append(int((args or {}).get('offset', 0)))
+            if drop_once:
+                drop_once = False
+                chunks = 0
+
+                async def cut(ev):
+                    nonlocal chunks
+                    await on_event(ev)
+                    chunks += 1
+                    if chunks >= 2:
+                        raise calls.CallError('interrupted', 'Drop mid-transfer')
+
+                return await orig_call(device_id, op_name, args, on_event=cut, timeout=timeout)
+        return await orig_call(device_id, op_name, args, on_event=on_event, timeout=timeout, sync_first=sync_first)
+
+    monkeypatch.setattr(sb, 'call', flaky_call)
+
+    row_b = await ProducedFile.get(fid)
+    dest = storage.resolve(f'{storage.folder_key(row_b.owner_id, fid)}/file/movie.bin')
+    part = blobs.part_path_for(dest, sha)
+
+    # First local_path interrupts at 1024 bytes: .part and thumb.jpg MUST be preserved!
+    with pytest.raises(SourceError):
+        await pf_service.local_path(row_b)
+    assert part.is_file() and part.stat().st_size == 1024
+    assert thumb_path.is_file()
+
+    # Second local_path resumes from offset=1024 and finishes cleanly!
+    got_path = await pf_service.local_path(row_b)
+    assert got_path.is_file() and got_path.read_bytes() == payload
+    assert seen_offsets == [0, 1024]
+    assert not part.exists()
+    assert thumb_path.is_file()
+
+
+async def test_c6_evict_to_budget_excludes_sole_holders_including_empty_made_on_and_chat_images(tmp_path, template):  # noqa: F811
+    dm, sm = _make_service(tmp_path, template, 'Mirror', 'user-m', mirror=True)
+    try:
+        sm.home.save_group({'id': 'grp-1', 'owner': 'user-m', 'joined_at': int(time.time())})
+        sm.engine = dm.engine
+        me = sm.home.identity().id
+        other = 'peer-laptop'
+        sid = _session(dm)
+
+        # 1. ProducedFile with made_on == me (sole holder)
+        d_me = b'A' * 1000
+        sha_me = _sha(d_me)
+        f_me = _produced(dm, session_id=sid, name='mine.bin', sha256=sha_me, size_bytes=1000, made_on=me)
+        k_me, p_me = _write_produced_copy(sm, dm.owner, f_me, 'mine.bin', d_me)
+        dm.run('UPDATE produced_files SET stored=1, storage_key=? WHERE id=?', k_me, f_me)
+        blobs.record_local_blob(sha_me, 1000, state='ready', ref_table='produced_files', ref_id=f_me, svc=sm)
+
+        # 2. ProducedFile with empty made_on (sole holder)
+        d_empty = b'B' * 1000
+        sha_empty = _sha(d_empty)
+        f_empty = _produced(dm, session_id=sid, name='untagged.bin', sha256=sha_empty, size_bytes=1000, made_on='')
+        k_empty, p_empty = _write_produced_copy(sm, dm.owner, f_empty, 'untagged.bin', d_empty)
+        dm.run('UPDATE produced_files SET stored=1, storage_key=? WHERE id=?', k_empty, f_empty)
+        blobs.record_local_blob(sha_empty, 1000, state='ready', ref_table='produced_files', ref_id=f_empty, svc=sm)
+
+        # 3. ArtifactVersion with made_on == me (sole holder)
+        d_ver = b'C' * 1000
+        sha_ver = _sha(d_ver)
+        pid = _page(dm, title='Mine')
+        vid = _version(dm, pid, 1, sha256=sha_ver, size_bytes=1000, made_on=me)
+        p_ver = _write_page_src(sm, pid, vid, d_ver)
+        blobs.record_local_blob(sha_ver, 1000, state='ready', ref_table='artifact_versions', ref_id=vid, svc=sm)
+
+        # 4. Local chat image artifact (no made_on -> treated as sole holder unless peer confirmed)
+        d_img = b'D' * 1000
+        sha_img = _sha(d_img)
+        aid = str(uuid.uuid4())
+        img_key = f'{sid}/{aid}.png'
+        dm.run(
+            'INSERT INTO artifacts (id, session_id, user_id, storage_key, mime_type, size_bytes) VALUES (?, ?, ?, ?, ?, ?)',
+            aid, sid, dm.owner, img_key, 'image/png', 1000,
+        )
+        p_img = blobs._resolve_under(blobs._images_root(sm), img_key)  # noqa: SLF001
+        p_img.parent.mkdir(parents=True, exist_ok=True)
+        p_img.write_bytes(d_img)
+        blobs.record_local_blob(sha_img, 1000, state='ready', ref_table='artifacts', ref_id=aid, svc=sm)
+
+        # 5. Remote ProducedFile copy (made_on == other -> ONLY eligible candidate without peer confirmation)
+        d_rem = b'E' * 1000
+        sha_rem = _sha(d_rem)
+        f_rem = _produced(dm, session_id=sid, name='remote.bin', sha256=sha_rem, size_bytes=1000, made_on=other)
+        k_rem, p_rem = _write_produced_copy(sm, dm.owner, f_rem, 'remote.bin', d_rem)
+        dm.run('UPDATE produced_files SET stored=1, storage_key=? WHERE id=?', k_rem, f_rem)
+        blobs.record_local_blob(sha_rem, 1000, state='ready', ref_table='produced_files', ref_id=f_rem, svc=sm)
+
+        # Budget is 100 bytes (way smaller than 5000 bytes), yet ONLY remote copy is evicted!
+        evicted = blobs.evict_to_budget(sm, budget_bytes=100)
+        assert evicted == 1
+        assert not p_rem.exists()
+        assert p_me.is_file() and p_empty.is_file() and p_ver.is_file() and p_img.is_file()
+
+        # Once a peer is confirmed to hold sha_img and sha_me, those two CAN be evicted to meet budget.
+        evicted2 = blobs.evict_to_budget(sm, budget_bytes=100, peer_confirmed_shas={sha_img, sha_me})
+        assert evicted2 == 2
+        assert not p_img.exists() and not p_me.exists()
+        assert p_empty.is_file() and p_ver.is_file()
+    finally:
+        await sm.stop()
+
+
+async def test_w4_legacy_fallback_only_on_missing_and_cleans_orphaned_part(two, monkeypatch, tmp_path):  # noqa: F811
+    a, b, sa, sb = two
+    sa.workdir = tmp_path / 'a-work'
+    sb.workdir = tmp_path / 'b-work'
+    monkeypatch.setattr(blobs, 'schedule_mirror', lambda _svc: None)
+    await _pair(sa, sb)
+    await _until(lambda: len(sa.channels) == 1 and len(sb.channels) == 1)
+    monkeypatch.setattr(service_module, '_service', sb)
+
+    a_id = sa.home.identity().id
+    data = b'page-version-bytes-w4'
+    sha = _sha(data)
+    pid = _page(a, title='Fallback Test')
+    vid = _version(a, pid, 1, sha256=sha, size_bytes=len(data), made_on=a_id)
+    _write_page_src(sa, pid, vid, data)
+    await _until(lambda: b.one('SELECT id FROM artifact_versions WHERE id=?', vid) is not None)
+
+    legacy_calls = []
+    orig_legacy = files.fetch_page_version_legacy
+
+    async def spy_legacy(*args, **kwargs):
+        legacy_calls.append((args, kwargs))
+        return await orig_legacy(*args, **kwargs)
+
+    monkeypatch.setattr(files, 'fetch_page_version_legacy', spy_legacy)
+
+    page_obj = SimpleNamespace(id=pid)
+    ver_obj = SimpleNamespace(id=vid, page_id=pid, number=1, sha256=sha, size_bytes=len(data), made_on=a_id)
+    dest = sb.workdir / 'w4-page.src'
+
+    # 1. interrupted, timeout, refused MUST NOT fall back to legacy RPC
+    for code in ('interrupted', 'timeout', 'refused'):
+        async def fail_fetch(*_args, _code=code, **_kwargs):
+            raise calls.CallError(_code, f'simulated {_code}')
+
+        monkeypatch.setattr(blobs, 'fetch_blob', fail_fetch)
+        ok = await files.fetch_page_version(page_obj, ver_obj, dest=dest, svc=sb)
+        assert ok is False
+        assert legacy_calls == []
+
+    # 2. missing DOES fall back to legacy RPC and cleans up orphaned .part + _TRANSFERS
+    part = blobs.part_path_for(dest, sha)
+    part.parent.mkdir(parents=True, exist_ok=True)
+    part.write_bytes(b'stale-part')
+    blobs._set_transfer(sha, state='interrupted', progress=10, total=len(data), device_id=a_id, device_name='A',
+                        ref_table='artifact_versions', ref_id=vid, svc_id=id(sb))  # noqa: SLF001
+
+    async def missing_fetch(*_args, **_kwargs):
+        raise calls.CallError('missing', 'No blobs-v1 peer has it')
+
+    monkeypatch.setattr(blobs, 'fetch_blob', missing_fetch)
+    ok = await files.fetch_page_version(page_obj, ver_obj, dest=dest, svc=sb)
+    assert ok is True
+    assert len(legacy_calls) == 1
+    assert dest.read_bytes() == data
+    assert not part.exists()
+    assert sha not in blobs._TRANSFERS  # noqa: SLF001
+    assert ('artifact_versions', vid) not in blobs._REF_TRANSFERS  # noqa: SLF001
+
+    # 3. produced_fetcher does NOT fall back to legacy RPC on interrupted/timeout/refused
+    from cognitrix.produced_files.sources import SourceError
+
+    rec_calls = []
+
+    async def spy_receive(*args, **kwargs):
+        rec_calls.append(args)
+        return 0
+
+    monkeypatch.setattr(files, '_receive', spy_receive)
+    row = SimpleNamespace(id='pf-w4', name='clip.mp4', sha256=sha, size_bytes=len(data), kind='video')
+    for code in ('interrupted', 'timeout', 'refused'):
+        async def fail_pf(*_args, _code=code, **_kwargs):
+            raise calls.CallError(_code, f'simulated {_code}')
+
+        monkeypatch.setattr(blobs, 'fetch_blob', fail_pf)
+        with pytest.raises(SourceError):
+            await files.produced_fetcher(row, a_id)(sb.workdir / 'pf-w4.bin')
+        assert rec_calls == []
+
+
+async def test_w5_evict_to_budget_rechecks_pin_in_immediate_tx_preventing_toctou(tmp_path, template, monkeypatch):  # noqa: F811
+    dm, sm = _make_service(tmp_path, template, 'Mirror', 'user-m', mirror=True)
+    try:
+        sm.home.save_group({'id': 'grp-1', 'owner': 'user-m', 'joined_at': int(time.time())})
+        sm.engine = dm.engine
+        other = 'peer-laptop'
+        sid = _session(dm)
+
+        data = b'R' * 1000
+        sha = _sha(data)
+        fid = _produced(dm, session_id=sid, name='raced.bin', sha256=sha, size_bytes=1000, made_on=other)
+        key, path = _write_produced_copy(sm, dm.owner, fid, 'raced.bin', data)
+        dm.run('UPDATE produced_files SET stored=1, storage_key=? WHERE id=?', key, fid)
+        blobs.record_local_blob(sha, 1000, state='ready', ref_table='produced_files', ref_id=fid, svc=sm)
+
+        # Simulate concurrent set_pinned arriving AFTER initial scan, right before candidate eviction.
+        pinned_mid_flight = False
+        orig_resolve = blobs._resolve_under  # noqa: SLF001
+
+        def race_during_scan(base, k):
+            nonlocal pinned_mid_flight
+            res = orig_resolve(base, k)
+            if not pinned_mid_flight and k == key:
+                pinned_mid_flight = True
+                # Real concurrent set_pinned call during evict_to_budget's scan phase!
+                blobs.set_pinned('produced_files', fid, True, sha256=sha, size=1000, owner_id=dm.owner, svc=sm)
+            return res
+
+        monkeypatch.setattr(blobs, '_resolve_under', race_during_scan)
+        evicted = blobs.evict_to_budget(sm, budget_bytes=100)
+        assert pinned_mid_flight is True
+        assert evicted == 0
+        assert path.is_file()
+        assert dm.one('SELECT stored FROM produced_files WHERE id=?', fid)['stored'] == 1
+        sb_row = dm.one('SELECT state, pinned_offline FROM syncblobs WHERE sha256=?', sha)
+        assert sb_row['pinned_offline'] == 1 and sb_row['state'] == 'ready'
+    finally:
+        await sm.stop()
+
+
+async def test_w6_row_syncs_on_and_availability_batches_reuse_connection(tmp_path, template, monkeypatch):  # noqa: F811
+    dm, sm = _make_service(tmp_path, template, 'Server', 'user-m', mirror=False)
+    try:
+        sm.home.save_group({'id': 'grp-1', 'owner': 'user-m', 'joined_at': int(time.time())})
+        sm.engine = dm.engine
+        sid = _session(dm)
+        incog_sid = _session(dm, incognito=1)
+
+        pfs = []
+        pages = []
+        for i in range(10):
+            fid = _produced(dm, session_id=sid, name=f'f{i}.bin', made_on='peer-1', stored=0)
+            pfs.append(SimpleNamespace(
+                id=fid, owner_id=dm.owner, name=f'f{i}.bin', sha256='', size_bytes=10,
+                made_on='peer-1', stored=False, storage_key='', source='sandbox', path='',
+            ))
+            pid = _page(dm, session_id=sid, title=f'Page {i}')
+            vid = _version(dm, pid, 1, sha256='', size_bytes=10, made_on='peer-1')
+            dm.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid, pid)
+            pages.append(SimpleNamespace(id=pid, owner_id=dm.owner, head_version_id=vid, version=1, size_bytes=10))
+        incog_fid = _produced(dm, session_id=incog_sid, name='secret.bin')
+
+        # 1. row_syncs_on matches row_syncs and opens ZERO new connections on Engine._conn
+        conn_opens = 0
+        orig_conn = dm.engine._conn  # noqa: SLF001
+
+        def count_conn():
+            nonlocal conn_opens
+            conn_opens += 1
+            return orig_conn()
+
+        monkeypatch.setattr(dm.engine, '_conn', count_conn)
+        with blobs._open_db(sm) as conn:  # noqa: SLF001
+            tables = blobs._tables(conn)  # noqa: SLF001
+            for pf in pfs:
+                assert dm.engine.row_syncs_on(conn, 'produced_files', pf.id, tables=tables, single=True) is True
+            assert dm.engine.row_syncs_on(conn, 'produced_files', incog_fid, tables=tables, single=True) is False
+        assert conn_opens == 0
+
+        # 2. Availability batches and mirror collectors open ZERO extra Engine._conn connections
+        pf_avails = blobs.produced_files_availability_batch(pfs, svc=sm)
+        page_avails = blobs.pages_availability_batch(pages, svc=sm)
+        assert len(pf_avails) == 10 and all(v['state'] == 'remote_offline' for v in pf_avails.values())
+        assert len(page_avails) == 10 and all(v['state'] == 'remote_offline' for v in page_avails.values())
+        assert conn_opens == 0
+
+        # 3. row_syncs still delegates to row_syncs_on and works standalone
+        assert dm.engine.row_syncs('produced_files', pfs[0].id) is True
+        assert dm.engine.row_syncs('produced_files', incog_fid) is False
+        assert conn_opens == 2
+    finally:
+        await sm.stop()
+
+
+async def test_w8_bad_range_retries_from_zero_with_oversized_stale_part(two, monkeypatch, tmp_path):  # noqa: F811
+    a, b, sa, sb = two
+    sa.workdir = tmp_path / 'a-work'
+    sb.workdir = tmp_path / 'b-work'
+    monkeypatch.setattr(blobs, 'schedule_mirror', lambda _svc: None)
+    await _pair(sa, sb)
+    await _until(lambda: len(sa.channels) == 1 and len(sb.channels) == 1)
+
+    payload = b'exact-blob-content-100' * 10
+    sha = _sha(payload)
+    pid = _page(a, title='BadRange')
+    vid = _version(a, pid, 1, sha256=sha, size_bytes=len(payload))
+    _write_page_src(sa, pid, vid, payload)
+
+    dest = sb.workdir / 'recovered.bin'
+    part = blobs.part_path_for(dest, sha)
+    part.parent.mkdir(parents=True, exist_ok=True)
+    # Plant a stale .part LARGER than the actual blob, and pass expected_size=0 so peer returns bad_range!
+    part.write_bytes(b'X' * (len(payload) + 500))
+
+    seen_offsets: list[int] = []
+    orig_call = sb.call
+
+    async def spy_call(device_id, op_name, args=None, **kwargs):
+        if op_name == 'blob_get':
+            seen_offsets.append(int((args or {}).get('offset', 0)))
+        return await orig_call(device_id, op_name, args, **kwargs)
+
+    monkeypatch.setattr(sb, 'call', spy_call)
+
+    got = await blobs.fetch_blob(sha, dest, expected_size=0, svc=sb)
+    assert got == len(payload)
+    assert seen_offsets == [len(payload) + 500, 0]
+    assert dest.read_bytes() == payload
+    assert not part.exists()
+
+
+async def test_w9_unstored_local_sandbox_and_pc_files_not_reported_available_offline(tmp_path, template):  # noqa: F811
+    dm, sm = _make_service(tmp_path, template, 'Desktop', 'user-m', mirror=False)
+    try:
+        sm.home.save_group({'id': 'grp-1', 'owner': 'user-m', 'joined_at': int(time.time())})
+        sm.engine = dm.engine
+        me = sm.home.identity().id
+
+        sandbox_evicted = SimpleNamespace(
+            id='pf-sb', owner_id=dm.owner, sha256='', size_bytes=50, made_on=me,
+            stored=False, storage_key='', source='sandbox', path='/home/agent/out.csv',
+        )
+        pc_evicted = SimpleNamespace(
+            id='pf-pc', owner_id=dm.owner, sha256='', size_bytes=50, made_on=me,
+            stored=False, storage_key='', source='pc', path='C:/Users/me/out.csv',
+        )
+        host_file = tmp_path / 'real-server-file.txt'
+        host_file.write_text('hello')
+        server_present = SimpleNamespace(
+            id='pf-srv', owner_id=dm.owner, sha256='', size_bytes=5, made_on=me,
+            stored=False, storage_key='', source='server', path=str(host_file),
+        )
+
+        assert blobs.produced_file_availability(sandbox_evicted, svc=sm)['state'] == 'remote_offline'
+        assert blobs.produced_file_availability(pc_evicted, svc=sm)['state'] == 'remote_offline'
+        assert blobs.produced_file_availability(server_present, svc=sm)['state'] == 'available_offline'
+    finally:
+        await sm.stop()
+
+
+async def test_w10_transfers_ttl_cap_and_cancel_mirror_cleanup(tmp_path, template, monkeypatch):  # noqa: F811
+    dm, sm = _make_service(tmp_path, template, 'Desktop', 'user-m', mirror=False)
+    try:
+        sm.home.save_group({'id': 'grp-1', 'owner': 'user-m', 'joined_at': int(time.time())})
+        sm.engine = dm.engine
+
+        # 1. TTL expiry hides and prunes stale transfer entries
+        stale_sha = '1' * 64
+        blobs._set_transfer(stale_sha, state='interrupted', progress=50, total=100, device_id='p1', device_name='P',
+                            ref_table='produced_files', ref_id='f-stale', svc_id=id(sm))  # noqa: SLF001
+        blobs._TRANSFERS[stale_sha]['updated_at'] = time.monotonic() - (blobs.TRANSFER_TTL_S + 10)  # noqa: SLF001
+        assert blobs._get_transfer(stale_sha, 'produced_files', 'f-stale') is None  # noqa: SLF001
+        assert stale_sha not in blobs._TRANSFERS  # noqa: SLF001
+        assert ('produced_files', 'f-stale') not in blobs._REF_TRANSFERS  # noqa: SLF001
+
+        # 2. Max-size cap bounds _TRANSFERS and _REF_TRANSFERS
+        monkeypatch.setattr(blobs, 'MAX_TRANSFERS', 5)
+        for i in range(10):
+            s = f'{i:064x}'
+            blobs._set_transfer(s, state='interrupted', progress=1, total=10, device_id='p1', device_name='P',
+                                ref_table='produced_files', ref_id=f'f-{i}', svc_id=id(sm))  # noqa: SLF001
+        assert len(blobs._TRANSFERS) <= 5  # noqa: SLF001
+        assert len(blobs._REF_TRANSFERS) <= 5  # noqa: SLF001
+
+        # 3. cancel_mirror clears transfer entries owned by svc
+        await blobs.cancel_mirror(sm)
+        assert not [s for s, info in blobs._TRANSFERS.items() if info.get('svc_id') == id(sm)]  # noqa: SLF001
+    finally:
+        await sm.stop()
+
+
+def test_s3_flush_enospc_still_closes_handle():
+    import errno
+
+    class FakeHandle:
+        def __init__(self):
+            self.closed = False
+            self.close_calls = 0
+
+        def flush(self):
+            raise OSError(errno.ENOSPC, 'No space left on device')
+
+        def close(self):
+            self.close_calls += 1
+            self.closed = True
+
+    h = FakeHandle()
+    blobs._flush_and_close_quietly(h)  # noqa: SLF001
+    assert h.closed is True and h.close_calls == 1

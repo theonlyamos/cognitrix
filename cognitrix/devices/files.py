@@ -105,7 +105,7 @@ async def _send_pieces(pieces: Iterator[bytes], send) -> dict[str, Any]:
     finally:
         close = getattr(pieces, 'close', None)
         if close is not None:
-            close()  # the file, when the receiver stopped the call
+            await asyncio.to_thread(close)  # the file, when the receiver stopped the call
     return {'size': sent}
 
 
@@ -260,7 +260,7 @@ async def fetch_artifact(artifact: Any, variant: str, dest: Path) -> bool:
             _MISSES.pop(key, None)
             return True
         except CallError as exc:
-            if exc.code == 'corrupt':
+            if exc.code != 'missing':
                 return False
             logger.debug('Blob fetch for picture %s fell back to legacy RPC: %s', artifact.id, exc.message)
 
@@ -268,6 +268,8 @@ async def fetch_artifact(artifact: Any, variant: str, dest: Path) -> bool:
         try:
             got = await _receive(device, 'artifact_file', {'id': str(artifact.id), 'variant': variant}, dest, limit)
             _MISSES.pop(key, None)
+            if variant == 'original' and dest is not None:
+                await blobs.cleanup_after_legacy_fetch(dest, sha, ref_table='artifacts', ref_id=str(artifact.id))
             if variant == 'original' and dest is not None and await asyncio.to_thread(dest.is_file):
                 with contextlib.suppress(Exception):
                     digest = await asyncio.to_thread(blobs.file_sha256, dest)
@@ -322,7 +324,7 @@ async def _artifact_file(peer: str, args: dict[str, Any], send) -> dict[str, Any
 
 
 async def fetch_page_version_legacy(page_id: str, version_id: str, number: int, made_on: str, dest: Path,
-                                    *, svc: Any = None) -> bool:
+                                    *, sha: str = '', svc: Any = None) -> bool:
     """Legacy fallback RPC for fetching an ``ArtifactVersion`` source."""
     from cognitrix.artifact_pages import store
     from cognitrix.devices import blobs
@@ -330,7 +332,7 @@ async def fetch_page_version_legacy(page_id: str, version_id: str, number: int, 
     svc = svc or _sync()
     if svc is None or _serving.get():
         return False
-    for peer in blobs.rank_peers(svc, preferred=made_on, require_blobs=False):
+    for peer in await blobs.rank_peers_async(svc, preferred=made_on, require_blobs=False):
         try:
             got = await _receive(
                 peer,
@@ -340,6 +342,7 @@ async def fetch_page_version_legacy(page_id: str, version_id: str, number: int, 
                 store.MAX_BYTES,
                 svc=svc,
             )
+            await blobs.cleanup_after_legacy_fetch(dest, sha, ref_table='artifact_versions', ref_id=str(version_id))
             with contextlib.suppress(Exception):
                 digest = await asyncio.to_thread(blobs.file_sha256, dest)
                 await asyncio.to_thread(
@@ -368,7 +371,12 @@ async def fetch_page_version(page: Any, version: Any, *, dest: Path | None = Non
     vid = str(getattr(version, 'id', '') or '')
     if not pid or not vid:
         return False
-    target = dest or blobs._version_path(pid, vid, svc) or store.version_source_path(pid, vid)  # noqa: SLF001
+    if dest is not None:
+        target = dest
+    else:
+        target = await asyncio.to_thread(
+            lambda: blobs._version_path(pid, vid, svc) or store.version_source_path(pid, vid),  # noqa: SLF001
+        )
     if await asyncio.to_thread(target.is_file):
         return True
     sha = str(getattr(version, 'sha256', '') or '')
@@ -389,10 +397,12 @@ async def fetch_page_version(page: Any, version: Any, *, dest: Path | None = Non
             )
             return True
         except CallError as exc:
-            if exc.code == 'corrupt':
+            if exc.code != 'missing':
                 return False
             logger.debug('CAS fetch for page version %s fell back to legacy RPC: %s', vid, exc.message)
-    return await fetch_page_version_legacy(pid, vid, int(getattr(version, 'number', 1) or 1), made_on, target, svc=svc)
+    return await fetch_page_version_legacy(
+        pid, vid, int(getattr(version, 'number', 1) or 1), made_on, target, sha=sha, svc=svc,
+    )
 
 
 @op('artifact_page_source')
@@ -430,7 +440,7 @@ async def _artifact_page_source(peer: str, args: dict[str, Any], send) -> dict[s
                 return None
             rvid, rpid, rnum = str(row['id']), str(row['page_id']), int(row['number'] or 1)
             rsha = str(row['sha256'] or '')
-            if not svc.engine.row_syncs('artifact_versions', rvid):
+            if not blobs._row_syncs(svc.engine, conn, 'artifact_versions', rvid):  # noqa: SLF001
                 return None
             p = blobs._version_path(rpid, rvid, svc)  # noqa: SLF001
             if p is not None and p.is_file():
@@ -481,11 +491,15 @@ async def fetch_produced_thumb(row: Any, *, svc: Any = None) -> bool:
     if svc is None or _serving.get():
         return False
     if row.thumb_key:
-        existing = blobs._resolve_under(blobs._produced_root(svc), str(row.thumb_key))  # noqa: SLF001
+        existing = await asyncio.to_thread(
+            lambda: blobs._resolve_under(blobs._produced_root(svc), str(row.thumb_key)),  # noqa: SLF001
+        )
         if existing is not None and await asyncio.to_thread(existing.is_file):
             return True
     thumb_key = f'{storage.folder_key(row.owner_id, str(row.id))}/thumb.jpg'
-    dest = blobs._resolve_under(blobs._produced_root(svc), thumb_key)  # noqa: SLF001
+    dest = await asyncio.to_thread(
+        lambda: blobs._resolve_under(blobs._produced_root(svc), thumb_key),  # noqa: SLF001
+    )
     if dest is None:
         return False
     ok = await fetch_produced_thumb_into(str(row.id), str(getattr(row, 'made_on', '') or ''), dest, svc=svc)
@@ -514,7 +528,7 @@ async def _produced_thumb(peer: str, args: dict[str, Any], send) -> dict[str, An
             ).fetchone()
             if row is None or str(row['owner_id'] or '') != str(svc.engine.owner):
                 return None
-            if not svc.engine.row_syncs('produced_files', file_id):
+            if not blobs._row_syncs(svc.engine, conn, 'produced_files', file_id):  # noqa: SLF001
                 return None
             if not row['thumb_key']:
                 return None
@@ -559,6 +573,14 @@ def produced_fetcher(row: Any, device: str):
             except CallError as exc:
                 if exc.code == 'corrupt':
                     raise SourceError(f'{row.name} failed its integrity check.') from exc
+                if exc.code != 'missing':
+                    dev_name = await asyncio.to_thread(turns.name_of, device)
+                    if exc.code in ('offline', 'interrupted'):
+                        raise SourceError(
+                            f'{row.name} is on {dev_name}, which is offline. '
+                            'Open it again once that device is back.'
+                        ) from exc
+                    raise SourceError(f'{row.name} couldn\'t be fetched from {dev_name}: {exc.message}') from exc
                 logger.debug('CAS fetch for produced file %s fell back to legacy RPC: %s', row.id, exc.message)
 
         # Legacy RPC fallback across online mirrors, preferred device, then any online peer
@@ -569,18 +591,21 @@ def produced_fetcher(row: Any, device: str):
         last_exc: CallError | None = None
         for peer in candidates:
             try:
-                return await _receive(peer, 'produced_file', {'id': str(row.id)}, dest, limit, svc=svc)
+                got = await _receive(peer, 'produced_file', {'id': str(row.id)}, dest, limit, svc=svc)
+                await blobs.cleanup_after_legacy_fetch(dest, sha, ref_table='produced_files', ref_id=str(row.id))
+                return got
             except CallError as exc:
                 last_exc = exc
                 continue
+        dev_name = await asyncio.to_thread(turns.name_of, device)
         if last_exc is not None and last_exc.code in ('offline', 'interrupted'):
-            raise SourceError(f'{row.name} is on {turns.name_of(device)}, which is offline. '
+            raise SourceError(f'{row.name} is on {dev_name}, which is offline. '
                               'Open it again once that device is back.') from last_exc
         if svc is not None and device not in svc.channels:
-            raise SourceError(f'{row.name} is on {turns.name_of(device)}, which is offline. '
+            raise SourceError(f'{row.name} is on {dev_name}, which is offline. '
                               'Open it again once that device is back.') from last_exc
         msg = last_exc.message if last_exc is not None else 'unreachable'
-        raise SourceError(f'{row.name} couldn\'t be fetched from {turns.name_of(device)}: {msg}') from last_exc
+        raise SourceError(f'{row.name} couldn\'t be fetched from {dev_name}: {msg}') from last_exc
     return fetch
 
 

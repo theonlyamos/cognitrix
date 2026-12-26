@@ -266,18 +266,18 @@ export function offlineHintText(availability: SyncAvailability): string {
  *  Rendered only when ``availability`` is present (omitted for single-device / older responses). */
 export function SyncAvailabilityBar({
   availability,
-  pinnedOffline,
-  pinning,
+  pinnedOffline = false,
+  pinning = false,
   resuming,
   onTogglePin,
   onResume,
   className,
 }: {
   availability: SyncAvailability;
-  pinnedOffline: boolean;
-  pinning: boolean;
+  pinnedOffline?: boolean;
+  pinning?: boolean;
   resuming?: boolean;
-  onTogglePin: () => void;
+  onTogglePin?: () => void;
   onResume?: () => void;
   className?: string;
 }) {
@@ -349,28 +349,30 @@ export function SyncAvailabilityBar({
   return (
     <div className={cn('flex min-w-0 items-center justify-between gap-2 border-t border-line px-2.5 py-1.5', className)}>
       <div className="flex min-w-0 flex-1 items-center gap-1.5">{statusNode}</div>
-      <button
-        type="button"
-        disabled={pinning}
-        aria-pressed={pinnedOffline}
-        title={pinnedOffline ? tr('ui.sync.unpinOfflineTitle') : tr('ui.sync.pinOfflineTitle')}
-        onClick={(e) => {
-          e.stopPropagation();
-          e.preventDefault();
-          onTogglePin();
-        }}
-        className={cn(
-          'inline-flex h-6 flex-none items-center gap-1 rounded border px-1.5 font-mono text-[10.5px] transition-colors disabled:opacity-60',
-          pinnedOffline
-            ? 'border-accent/50 bg-accent/15 text-accent-ink hover:bg-accent/20'
-            : 'border-line bg-panel-2/60 text-fg-dim hover:bg-panel-2 hover:text-fg',
-        )}
-      >
-        {pinning
-          ? <Loader2 size={10} aria-hidden className="animate-spin" />
-          : <Pin size={10} aria-hidden fill={pinnedOffline ? 'currentColor' : 'none'} />}
-        <span>{pinnedOffline ? tr('ui.sync.pinnedOffline') : tr('ui.sync.pinOffline')}</span>
-      </button>
+      {onTogglePin && (
+        <button
+          type="button"
+          disabled={pinning}
+          aria-pressed={pinnedOffline}
+          title={pinnedOffline ? tr('ui.sync.unpinOfflineTitle') : tr('ui.sync.pinOfflineTitle')}
+          onClick={(e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            onTogglePin();
+          }}
+          className={cn(
+            'inline-flex h-6 flex-none items-center gap-1 rounded border px-1.5 font-mono text-[10.5px] transition-colors disabled:opacity-60',
+            pinnedOffline
+              ? 'border-accent/50 bg-accent/15 text-accent-ink hover:bg-accent/20'
+              : 'border-line bg-panel-2/60 text-fg-dim hover:bg-panel-2 hover:text-fg',
+          )}
+        >
+          {pinning
+            ? <Loader2 size={10} aria-hidden className="animate-spin" />
+            : <Pin size={10} aria-hidden fill={pinnedOffline ? 'currentColor' : 'none'} />}
+          <span>{pinnedOffline ? tr('ui.sync.pinnedOffline') : tr('ui.sync.pinOffline')}</span>
+        </button>
+      )}
     </div>
   );
 }

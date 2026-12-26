@@ -467,3 +467,198 @@ async def test_show_screenshot_on_a_paired_pc_uses_the_pc(db, monkeypatch):
     assert asked == [5]
     assert outcome.status == 'success' and outcome.files[0]['info']['width'] == 100
     assert '[0] button "Save"' in outcome.text
+
+
+# ------------------------------------------------------------------ PR #380 regression tests (C4, C5, W10, S4)
+
+async def test_store_from_preserves_part_and_thumb_on_error_and_removes_empty_folder(db):
+    from cognitrix.produced_files import service, storage
+    from cognitrix.produced_files.models import ProducedFile
+
+    # Case 1: Interrupted fetch leaves a .part file and an eager thumb.jpg -> both MUST survive!
+    r1 = ProducedFile(owner_id='u1', session_id='s1', name='clip.mp4', source='sandbox',
+                      mime_type='video/mp4', kind='video', shared=True, shown=True, created=service.now())
+    await r1.save()
+    folder1 = storage.resolve(storage.folder_key('u1', str(r1.id)))
+    folder1.mkdir(parents=True, exist_ok=True)
+    thumb_path = folder1 / 'thumb.jpg'
+    thumb_path.write_bytes(b'\xff\xd8thumb')
+    part_path = None
+
+    async def fail_leaving_part(dest: Path) -> int:
+        nonlocal part_path
+        part_path = dest.with_name(f'.{dest.name}.abcdef123456.part')
+        part_path.write_bytes(b'partial-bytes')
+        dest.write_bytes(b'half-dest')
+        raise RuntimeError('connection dropped')
+
+    with pytest.raises(RuntimeError, match='connection dropped'):
+        await service._store_from(r1, fail_leaving_part)  # noqa: SLF001
+
+    assert part_path is not None and part_path.is_file() and part_path.read_bytes() == b'partial-bytes'
+    assert thumb_path.is_file() and thumb_path.read_bytes() == b'\xff\xd8thumb'
+    assert not (folder1 / 'file' / 'clip.mp4').exists()
+
+    # Case 2: Clean failure with neither .part nor thumb.jpg -> empty folder IS removed.
+    r2 = ProducedFile(owner_id='u1', session_id='s1', name='empty.bin', source='sandbox',
+                      mime_type='application/octet-stream', kind='other', shared=True, shown=True,
+                      created=service.now())
+    await r2.save()
+    folder2 = storage.resolve(storage.folder_key('u1', str(r2.id)))
+
+    async def fail_clean(dest: Path) -> int:
+        dest.write_bytes(b'temp')
+        raise RuntimeError('fetch failed')
+
+    with pytest.raises(RuntimeError, match='fetch failed'):
+        await service._store_from(r2, fail_clean)  # noqa: SLF001
+
+    assert not folder2.exists()
+
+
+async def test_store_from_preserves_existing_eager_thumb_when_preview_returns_none(db, monkeypatch):
+    from cognitrix.produced_files import previews, service, storage
+    from cognitrix.produced_files.models import ProducedFile
+
+    row = ProducedFile(owner_id='u1', session_id='s1', name='movie.mp4', source='sandbox',
+                       mime_type='video/mp4', kind='video', shared=True, shown=True, created=service.now())
+    await row.save()
+    thumb_key = f'{storage.folder_key("u1", str(row.id))}/thumb.jpg'
+    thumb_path = storage.resolve(thumb_key)
+    thumb_path.parent.mkdir(parents=True, exist_ok=True)
+    thumb_path.write_bytes(b'\xff\xd8eager-thumb')
+    await ProducedFile.update_one({'id': str(row.id)}, {'thumb_key': thumb_key})
+    row.thumb_key = thumb_key
+
+    # Simulate ffmpeg unavailable: previews.make returns thumb=None.
+    monkeypatch.setattr(previews, 'make', lambda path, kind: ({'duration': 5}, None))
+
+    async def write_video(dest: Path) -> int:
+        dest.write_bytes(b'fake-mp4-data')
+        return 13
+
+    await service._store_from(row, write_video)  # noqa: SLF001
+    refreshed = await ProducedFile.get(str(row.id))
+    assert refreshed.thumb_key == thumb_key
+    assert row.thumb_key == thumb_key
+    assert thumb_path.is_file()
+
+
+async def test_grouped_prune_rows_caps_by_stored_count_and_protects_sole_holders(db, monkeypatch):
+    from cognitrix.devices import blobs, files as group_files
+    from cognitrix.produced_files import service, storage
+    from cognitrix.produced_files.models import PC, SANDBOX, ProducedFile
+
+    monkeypatch.setattr(service, 'MAX_ROWS_PER_OWNER', 2)
+    monkeypatch.setattr(group_files, 'this_device', lambda: 'dev-local')
+    monkeypatch.setattr(service, '_db_has_sync_triggers', lambda: True)
+
+    def _make_stored(row_id: str, name: str, data: bytes) -> tuple[str, Path]:
+        key = f'{storage.folder_key("u1", row_id)}/file/{storage.safe_name(name)}'
+        p = storage.resolve(key)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        return key, p
+
+    # 3 unstored synced rows (push total rows well above MAX_ROWS_PER_OWNER=2)
+    for i in range(3):
+        r = ProducedFile(owner_id='u1', session_id='s1', name=f'remote-unstored-{i}.bin',
+                         source=SANDBOX, made_on='dev-peer', stored=False,
+                         created=f'2026-12-26 10:00:0{i}')
+        await r.save()
+
+    # 1 sole-holder local sandbox file (made_on == me, ephemeral -> MUST NOT be evicted)
+    sole_sandbox = ProducedFile(owner_id='u1', session_id='s1', name='sole-sandbox.bin',
+                                source=SANDBOX, path='/sandbox/sole.bin', made_on='dev-local',
+                                stored=True, created='2026-12-26 10:01:00')
+    await sole_sandbox.save()
+    sk, sp = _make_stored(str(sole_sandbox.id), 'sole-sandbox.bin', b'sole-sandbox')
+    await ProducedFile.update_one({'id': str(sole_sandbox.id)}, {'storage_key': sk})
+
+    # 1 local PC file backed by a still-present file on disk (eligible for eviction)
+    backed_file = db / 'backed.bin'
+    backed_file.write_bytes(b'backed-pc')
+    pc_backed = ProducedFile(owner_id='u1', session_id='s1', name='backed.bin',
+                             source=PC, path=str(backed_file), made_on='dev-local',
+                             stored=True, created='2026-12-26 10:01:01')
+    await pc_backed.save()
+    pk, pp = _make_stored(str(pc_backed.id), 'backed.bin', b'backed-pc')
+    await ProducedFile.update_one({'id': str(pc_backed.id)}, {'storage_key': pk})
+
+    # 2 remote stored copies (made_on == dev-peer -> eligible for eviction)
+    rem_rows = []
+    for i in range(2):
+        r = ProducedFile(owner_id='u1', session_id='s1', name=f'rem-{i}.bin',
+                         source=SANDBOX, made_on='dev-peer', stored=True,
+                         created=f'2026-12-26 10:01:0{2 + i}')
+        await r.save()
+        rk, rp = _make_stored(str(r.id), f'rem-{i}.bin', f'rem-{i}'.encode())
+        await ProducedFile.update_one({'id': str(r.id)}, {'storage_key': rk})
+        rem_rows.append((r, rp))
+
+    # Total rows = 7 (extra = 5), stored_synced = 4 (stored_extra = 4 - 2 = 2).
+    # First prune must evict at most 2 stored copies (NOT 5!) and never evict sole_sandbox.
+    await service._prune_rows('u1')  # noqa: SLF001
+
+    assert (await ProducedFile.get(str(sole_sandbox.id))).stored is True and sp.is_file()
+    # pc_backed (oldest eligible) and rem-0 (second oldest eligible) evicted; rem-1 stays!
+    assert (await ProducedFile.get(str(pc_backed.id))).stored is False and not pp.exists()
+    assert (await ProducedFile.get(str(rem_rows[0][0].id))).stored is False and not rem_rows[0][1].exists()
+    assert (await ProducedFile.get(str(rem_rows[1][0].id))).stored is True and rem_rows[1][1].is_file()
+
+    # Repeated calls when stored_synced == 2 <= MAX_ROWS_PER_OWNER must evict ZERO (no runaway eviction)!
+    await service._prune_rows('u1')  # noqa: SLF001
+    await service._prune_rows('u1')  # noqa: SLF001
+    assert (await ProducedFile.get(str(sole_sandbox.id))).stored is True and sp.is_file()
+    assert (await ProducedFile.get(str(rem_rows[1][0].id))).stored is True and rem_rows[1][1].is_file()
+    assert blobs.is_pinned(ref_table='produced_files', ref_id=str(sole_sandbox.id)) is False
+
+
+async def test_forget_and_unpaired_prune_clean_syncpins_syncblobs_and_transfers(db, monkeypatch):
+    from cognitrix.devices import blobs
+    from cognitrix.produced_files import service, storage
+    from cognitrix.produced_files.models import ProducedFile
+
+    # 1. service.forget(row) clears syncpins, syncblobs, and _TRANSFERS/_REF_TRANSFERS
+    sha1 = 'a' * 64
+    r1 = ProducedFile(owner_id='u1', session_id='s1', name='a.bin', source='server',
+                      sha256=sha1, size_bytes=5, stored=True, created=service.now())
+    await r1.save()
+    blobs.set_pinned('produced_files', str(r1.id), True, sha256=sha1, size=5, owner_id='u1')
+    blobs._set_transfer(sha1, state='interrupted', progress=2, total=5, device_id='p1', device_name='Peer',
+                        ref_table='produced_files', ref_id=str(r1.id))  # noqa: SLF001
+    assert blobs.is_pinned(sha256=sha1, ref_table='produced_files', ref_id=str(r1.id), owner_id='u1') is True
+
+    await service.forget(r1)
+    assert await ProducedFile.get(str(r1.id)) is None
+    assert blobs.is_pinned(sha256=sha1, ref_table='produced_files', ref_id=str(r1.id), owner_id='u1') is False
+    assert sha1 not in blobs._TRANSFERS  # noqa: SLF001
+    assert ('produced_files', str(r1.id)) not in blobs._REF_TRANSFERS  # noqa: SLF001
+
+    # 2. Unpaired _prune_rows calls forget_blob(force_unpin=True) on deleted rows
+    monkeypatch.setattr(service, 'MAX_ROWS_PER_OWNER', 1)
+    monkeypatch.setattr(service, '_db_has_sync_triggers', lambda: False)
+    sha2 = 'b' * 64
+    sha3 = 'c' * 64
+    r2 = ProducedFile(owner_id='u1', session_id='s1', name='old.bin', source='server',
+                      sha256=sha2, size_bytes=5, stored=True, created='2026-12-26 09:00:00')
+    await r2.save()
+    k2 = f'{storage.folder_key("u1", str(r2.id))}/file/old.bin'
+    p2 = storage.resolve(k2)
+    p2.parent.mkdir(parents=True, exist_ok=True)
+    p2.write_bytes(b'12345')
+    await ProducedFile.update_one({'id': str(r2.id)}, {'storage_key': k2})
+    blobs.record_local_blob(sha2, 5, state='ready', ref_table='produced_files', ref_id=str(r2.id))
+    blobs._set_transfer(sha2, state='interrupted', progress=2, total=5, device_id='p1', device_name='Peer',
+                        ref_table='produced_files', ref_id=str(r2.id))  # noqa: SLF001
+
+    r3 = ProducedFile(owner_id='u1', session_id='s1', name='new.bin', source='server',
+                      sha256=sha3, size_bytes=5, stored=True, created='2026-12-26 10:00:00')
+    await r3.save()
+
+    await service._prune_rows('u1', keep={str(r3.id)})  # noqa: SLF001
+    assert await ProducedFile.get(str(r2.id)) is None
+    assert sha2 not in blobs._TRANSFERS  # noqa: SLF001
+    assert ('produced_files', str(r2.id)) not in blobs._REF_TRANSFERS  # noqa: SLF001
+    with blobs._open_db(None) as conn:  # noqa: SLF001
+        assert conn.execute('SELECT 1 FROM syncblobs WHERE sha256 = ?', (sha2,)).fetchone() is None

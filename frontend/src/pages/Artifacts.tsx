@@ -240,7 +240,7 @@ function PageCard({ page, tagged }: { page: PageSummary; tagged?: boolean }) {
           pinnedOffline={pinnedOffline}
           pinning={pinning}
           resuming={resuming}
-          onTogglePin={() => { void togglePinOffline(); }}
+          onTogglePin={page.role === 'owner' ? () => { void togglePinOffline(); } : undefined}
           onResume={() => { void resume(); }}
           className="px-3 py-2"
         />
@@ -433,7 +433,7 @@ const KIND_EMPTY: Record<ArtifactKind, string> = {
   get all() { return tr('ui.artifacts.everythingYourAgentsMake'); },
   pages: 'Pages agents publish beside a chat (reports, dashboards, checklists) show up here.',
   boards: 'Spreadsheets and whiteboards you and your agents both edit. Start one here, or ask an agent for a budget, tracker or diagram.',
-  media: 'Images, videos and audio your agents make show up here.',
+  get media() { return tr('ui.artifacts.mediaEmpty'); },
   documents: 'Documents agents write in your chats show up here.',
   shared: 'Pages other people share with you show up here.',
 };

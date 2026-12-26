@@ -92,11 +92,12 @@ async def list_artifacts(ctx: AuthContext = Depends(jwt_only), session_id: str =
     visible = await store.visible_pages(me)
     from cognitrix.devices import blobs
 
-    page_avails = await asyncio.to_thread(blobs.pages_availability_batch, [p for p, _ in visible])
+    owner_pages = [p for p, role in visible if role == store.ROLE_OWNER]
+    page_avails = await asyncio.to_thread(blobs.pages_availability_batch, owner_pages) if owner_pages else {}
     pages = [
         store.project(
             page, role, people=people, agents=agents, comments=counts.get(str(page.id), 0),
-            availability=page_avails.get(str(page.id)),
+            availability=page_avails.get(str(page.id)) if role == store.ROLE_OWNER else None,
         )
         for page, role in visible
     ]
@@ -154,16 +155,17 @@ async def _project_library(me: str, project_id: str) -> dict[str, Any]:
     delivered = await library.delivered_files(me, where)
     from cognitrix.devices import blobs
 
+    owner_proj_pages = [p for p, role in proj_pages if role == store.ROLE_OWNER]
     page_avails, pf_avails = await asyncio.to_thread(
         lambda: (
-            blobs.pages_availability_batch([p for p, _ in proj_pages]),
+            blobs.pages_availability_batch(owner_proj_pages) if owner_proj_pages else {},
             blobs.produced_files_availability_batch(delivered),
         ),
     )
     pages = [
         store.project(
             page, role, people=people, agents=agents, comments=counts.get(str(page.id), 0),
-            availability=page_avails.get(str(page.id)),
+            availability=page_avails.get(str(page.id)) if role == store.ROLE_OWNER else None,
         )
         for page, role in proj_pages
     ]
@@ -284,7 +286,13 @@ async def get_page(page_id: str, ctx: AuthContext = Depends(jwt_only)):
     counts = await store.open_comment_counts()
     shown = store.viewer_version(page, role)
     rows = await store.versions(page)
-    members, avail = await asyncio.to_thread(lambda: (turns.members(), blobs.page_availability(page)))
+    if role == store.ROLE_OWNER:
+        members, avail = await asyncio.to_thread(lambda: (turns.members(), blobs.page_availability(page)))
+    elif store.can_edit(role):
+        members, avail = await asyncio.to_thread(turns.members), None
+    else:
+        members, avail = {}, None
+    shown_row = await store.viewer_version_row(page, role, rows=rows)
     if store.can_edit(role):
         version_items = [{
             'id': str(v.id),
@@ -297,13 +305,10 @@ async def get_page(page_id: str, ctx: AuthContext = Depends(jwt_only)):
             'made_on': v.made_on,
             'made_on_name': _made_on_name(v.made_on, members),
         } for v in rows]
-        shown_vid = str(page.head_version_id or '') if int(shown) == int(page.version or 0) else ''
+        shown_vid = str(shown_row.id) if shown_row is not None else (
+            str(page.head_version_id or '') if int(shown) == int(page.version or 0) else ''
+        )
     else:
-        shown_row = None
-        if int(shown) == int(page.version or 0) and page.head_version_id:
-            shown_row = next((v for v in rows if str(v.id) == str(page.head_version_id)), None)
-        if shown_row is None:
-            shown_row = next((v for v in rows if int(v.number) == int(shown)), None)
         shown_vid = str(shown_row.id) if shown_row is not None else ''
         version_items = [{
             'id': shown_vid,
@@ -312,9 +317,9 @@ async def get_page(page_id: str, ctx: AuthContext = Depends(jwt_only)):
             'created': shown_row.created if shown_row is not None else page.updated,
             'size_bytes': shown_row.size_bytes if shown_row is not None else page.size_bytes,
             'by_task': False,
-            'parent_version_id': shown_row.parent_version_id if shown_row is not None else '',
-            'made_on': shown_row.made_on if shown_row is not None else '',
-            'made_on_name': _made_on_name(shown_row.made_on, members) if shown_row is not None else '',
+            'parent_version_id': '',
+            'made_on': '',
+            'made_on_name': '',
         }]
     return {
         **store.project(page, role, people=people, agents=agents, comments=counts.get(str(page.id), 0), availability=avail),
@@ -342,22 +347,35 @@ def _version_for(page: ArtifactPage, role: str, v: int | None) -> int:
 async def _resolve_version(page: ArtifactPage, role: str, v: int | None, version_id: str = '') -> tuple[int, str]:
     """Validate requested ``(v, version_id)`` against ``page`` and ``role``.
 
-    View-only recipients can only access ``viewer_version(page, role)`` and can
-    never pivot to unshared versions via an arbitrary ``version_id``.
+    View-only recipients can only access the canonical ``viewer_version_row``
+    and can never pivot to unshared or non-canonical sibling versions via
+    ``version_id``. Editors and owners addressing a specific ``version_id``
+    may access any retained version row on this page (including concurrent
+    versions whose ``number > page.version``).
     """
     vid = str(version_id or '').strip()
+    if not store.can_edit(role):
+        shown = int(store.viewer_version(page, role))
+        if v is not None and v != 0 and int(v) != shown:
+            raise HTTPException(status_code=404, detail='Version not found')
+        canonical = await store.viewer_version_row(page, role)
+        canonical_vid = str(canonical.id) if canonical is not None else ''
+        if vid:
+            if not canonical_vid or vid != canonical_vid:
+                raise HTTPException(status_code=404, detail='Version not found')
+            return shown, canonical_vid
+        return shown, canonical_vid
     if not vid:
         return _version_for(page, role, v), ''
     from cognitrix.artifact_pages.models import ArtifactVersion
 
     ver = await ArtifactVersion.get(vid)
-    if ver is None or str(ver.page_id) != str(page.id):
+    if ver is None or str(ver.page_id) != str(page.id) or int(ver.number) < 1:
         raise HTTPException(status_code=404, detail='Version not found')
     ver_num = int(ver.number)
     if v is not None and v != 0 and int(v) != ver_num:
         raise HTTPException(status_code=404, detail='Version not found')
-    number = _version_for(page, role, ver_num)
-    return number, str(ver.id)
+    return ver_num, str(ver.id)
 
 
 @artifact_pages_api.get('/{page_id}/frame')
@@ -424,6 +442,7 @@ async def new_document(body: NewDocument, ctx: AuthContext = Depends(jwt_only)):
 class ContentBody(BaseModel):
     content: str
     base_version: int
+    base_version_id: str = ''
 
 
 @artifact_pages_api.put('/{page_id}/content')
@@ -432,10 +451,10 @@ async def save_content(page_id: str, body: ContentBody, ctx: AuthContext = Depen
     page, _role = await _page(page_id, ctx)
     try:
         page = await store.save_edit(page, user_key=_me(ctx), name=_my_name(ctx), content=body.content,
-                                     base_version=body.base_version)
+                                     base_version=body.base_version, base_version_id=body.base_version_id)
     except store.PageError as exc:
         raise _bad(exc)
-    return {'version': page.version, 'updated': page.updated}
+    return {'version': page.version, 'head_version_id': page.head_version_id, 'updated': page.updated}
 
 
 class PageUpdate(BaseModel):
@@ -624,7 +643,7 @@ async def add_comment(page_id: str, body: CommentBody, ctx: AuthContext = Depend
     if body.version_id:
         comment_version, comment_vid = await _resolve_version(page, role, body.version or None, body.version_id)
     elif not store.can_edit(role):
-        comment_version = store.viewer_version(page, role)
+        comment_version, comment_vid = await _resolve_version(page, role, None, '')
     try:
         row = await page_comments.add(page, author_id=me, author_name=_my_name(ctx), body=body.body,
                                       thread_id=body.thread_id, anchor=body.anchor,
@@ -858,6 +877,7 @@ async def page_frame(token: str):
         raise HTTPException(status_code=404, detail='Artifact not found')
     number = int(claims.get('v') or page.version)
     vid = str(claims.get('vid') or '')
+    number, vid = await _resolve_version(page, role, number, vid)
     return await _frame_response(page, number, version_id=vid)
 
 

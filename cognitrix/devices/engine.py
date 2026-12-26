@@ -308,19 +308,39 @@ class Engine:
         finally:
             conn.close()
 
+    def row_syncs_on(
+        self,
+        conn: sqlite3.Connection,
+        table: str,
+        row_id: str,
+        *,
+        tables: set[str] | None = None,
+        single: bool | None = None,
+        row: sqlite3.Row | None = None,
+    ) -> bool:
+        """Connection-reusing variant of ``row_syncs`` for batch callers."""
+        rule = RULES.get(table)
+        if rule is None:
+            return False
+        tbls = tables if tables is not None else self._tables(conn)
+        if table not in tbls:
+            return False
+        if row is None:
+            row = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (str(row_id),)).fetchone()
+        if row is None:
+            return False
+        is_single = single if single is not None else self._single_person(conn)
+        return self._syncs(rule, row, is_single, conn)
+
     def row_syncs(self, table: str, row_id: str) -> bool:
         """This row goes to the other devices of the group (and so may be
         served to them): the owner's, not kept here (an incognito chat's, a
         task run's), and the row it belongs to goes too."""
-        rule = RULES.get(table)
-        if rule is None:
+        if table not in RULES:
             return False
         conn = self._conn()
         try:
-            if table not in self._tables(conn):
-                return False
-            row = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (str(row_id),)).fetchone()
-            return row is not None and self._syncs(rule, row, self._single_person(conn), conn)
+            return self.row_syncs_on(conn, table, row_id)
         finally:
             conn.close()
 

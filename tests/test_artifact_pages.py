@@ -721,3 +721,274 @@ async def test_viewer_cannot_bypass_share_version_or_pin_offline_and_concurrent_
     assert restored['version'] == 3
     latest_src = await routes.page_source(pid, ctx=_ctx(amos))
     assert latest_src['source'] == sibling_html
+
+
+async def test_c1_viewer_cannot_pivot_to_concurrent_sibling_at_shared_version(db):
+    from cognitrix.api.routes import artifact_pages as routes
+    from cognitrix.artifact_pages import store
+    from cognitrix.artifact_pages.models import ArtifactVersion
+
+    amos = await _user('Amos', 'amos_c1@example.com')
+    kofi = await _user('Kofi', 'kofi_c1@example.com')
+    _as(amos)
+    pid = _page_id(await _tool('publish_artifact', title='Doc', content='<h1>v1-canon</h1>'))
+    page = await store.get_page(pid)
+    v1_canon_id = page.head_version_id
+
+    # Create an older concurrent sibling at number=1 alongside v1_canon.
+    v1_sib_html = '<h1>v1-older-sibling</h1>'
+    v1_sib = ArtifactVersion(
+        page_id=pid, number=1, size_bytes=len(v1_sib_html), sha256='1' * 64,
+        note='Older sibling', created='2020-01-01 00:00:00',
+    )
+    await v1_sib.save()
+    store.version_source_path(pid, str(v1_sib.id)).write_text(v1_sib_html, encoding='utf-8')
+
+    # Publish v2 (head) + add a concurrent sibling at number=2.
+    await _tool('publish_artifact', title='Doc', content='<h1>v2-head</h1>', artifact_id=pid)
+    page = await store.get_page(pid)
+    v2_head_id = page.head_version_id
+    v2_sib_html = '<h1>v2-sibling</h1>'
+    v2_sib = ArtifactVersion(
+        page_id=pid, number=2, size_bytes=len(v2_sib_html), sha256='2' * 64,
+        note='Concurrent v2', created='2099-01-01 00:00:00',
+    )
+    await v2_sib.save()
+    store.version_source_path(pid, str(v2_sib.id)).write_text(v2_sib_html, encoding='utf-8')
+
+    # Case A: share_version=0 -> shown == page.version == 2 -> canonical is head_version_id (v2_head_id),
+    # even though v2_sib has a newer created timestamp.
+    await routes.set_sharing(pid, routes.SharingUpdate(everyone='view', share_version=0), _ctx(amos))
+    page = await store.get_page(pid)
+    assert str((await store.viewer_version_row(page, 'view')).id) == v2_head_id
+    seen = await routes.get_page(pid, _ctx(kofi))
+    assert [v['id'] for v in seen['versions']] == [v2_head_id]
+    src_default = await routes.page_source(pid, None, _ctx(kofi))
+    assert src_default['version_id'] == v2_head_id and src_default['source'] == '<h1>v2-head</h1>'
+    src_explicit = await routes.page_source(pid, v=2, version_id=v2_head_id, ctx=_ctx(kofi))
+    assert src_explicit['source'] == '<h1>v2-head</h1>'
+
+    for call in (
+        lambda: routes.page_source(pid, v=2, version_id=str(v2_sib.id), ctx=_ctx(kofi)),
+        lambda: routes.page_source(pid, v=None, version_id=str(v2_sib.id), ctx=_ctx(kofi)),
+        lambda: routes.frame_url(pid, v=2, version_id=str(v2_sib.id), ctx=_ctx(kofi)),
+        lambda: routes.add_comment(pid, routes.CommentBody(body='hi', version=2, version_id=str(v2_sib.id)), _ctx(kofi)),
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await call()
+        assert exc.value.status_code == 404
+
+    # Case B: share_version=1 -> shown == 1 < page.version -> canonical is newest (created, id) row at 1 (v1_canon_id).
+    await routes.set_sharing(pid, routes.SharingUpdate(share_version=1), _ctx(amos))
+    page = await store.get_page(pid)
+    assert str((await store.viewer_version_row(page, 'view')).id) == v1_canon_id
+    seen_v1 = await routes.get_page(pid, _ctx(kofi))
+    assert [v['id'] for v in seen_v1['versions']] == [v1_canon_id]
+    src_v1 = await routes.page_source(pid, None, _ctx(kofi))
+    assert src_v1['version_id'] == v1_canon_id and src_v1['source'] == '<h1>v1-canon</h1>'
+
+    for call in (
+        lambda: routes.page_source(pid, v=1, version_id=str(v1_sib.id), ctx=_ctx(kofi)),
+        lambda: routes.frame_url(pid, v=1, version_id=str(v1_sib.id), ctx=_ctx(kofi)),
+        lambda: routes.add_comment(pid, routes.CommentBody(body='hi', version=1, version_id=str(v1_sib.id)), _ctx(kofi)),
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await call()
+        assert exc.value.status_code == 404
+
+
+async def test_w1_retained_concurrent_version_above_page_version_works_for_editors(db):
+    from cognitrix.api.routes import artifact_pages as routes
+    from cognitrix.artifact_pages import store
+    from cognitrix.artifact_pages.models import ArtifactVersion
+
+    amos = await _user('Amos', 'amos_w1@example.com')
+    esi = await _user('Esi', 'esi_w1@example.com')
+    kofi = await _user('Kofi', 'kofi_w1@example.com')
+    _as(amos)
+    pid = _page_id(await _tool('publish_artifact', title='Plan', content='<h1>v1</h1>'))
+    await _tool('publish_artifact', title='Plan', content='<h1>v2-head</h1>', artifact_id=pid)
+    await routes.set_sharing(pid, routes.SharingUpdate(people=[
+        routes.ShareEntry(user_id=str(esi.id), role='edit'),
+        routes.ShareEntry(user_id=str(kofi.id), role='view'),
+    ]), _ctx(amos))
+
+    # Simulate a retained concurrent version from another device whose number (3) > page.version (2).
+    retained_html = '<h1>Retained concurrent v3</h1>'
+    retained = ArtifactVersion(
+        page_id=pid, number=3, size_bytes=len(retained_html), sha256='3' * 64,
+        note='Offline branch v3', made_on='dev-other', created='2026-12-26 10:00:00',
+    )
+    await retained.save()
+    store.version_source_path(pid, str(retained.id)).write_text(retained_html, encoding='utf-8')
+
+    # Preview (/frame + page_frame), /source, POST /comments, and restore_version all work for editor & owner.
+    for actor in (amos, esi):
+        framed = await routes.frame_url(pid, v=3, version_id=str(retained.id), ctx=_ctx(actor))
+        assert framed['version'] == 3 and framed['version_id'] == str(retained.id)
+        rendered = await routes.page_frame(framed['url'].rsplit('/', 1)[-1])
+        assert 'Retained concurrent v3' in rendered.body.decode('utf-8')
+
+        src = await routes.page_source(pid, v=None, version_id=str(retained.id), ctx=_ctx(actor))
+        assert src['version'] == 3 and src['version_id'] == str(retained.id) and src['source'] == retained_html
+
+    commented = await routes.add_comment(
+        pid, routes.CommentBody(body='Reviewing retained v3', version=3, version_id=str(retained.id)), _ctx(esi),
+    )
+    assert commented['threads'][0]['version'] == 3
+    assert commented['threads'][0]['version_id'] == str(retained.id)
+
+    # Mismatched v and version_id still rejected with 404, and viewer cannot access retained v3.
+    with pytest.raises(HTTPException) as exc_mismatch:
+        await routes.page_source(pid, v=2, version_id=str(retained.id), ctx=_ctx(amos))
+    assert exc_mismatch.value.status_code == 404
+    with pytest.raises(HTTPException) as exc_viewer:
+        await routes.page_source(pid, v=3, version_id=str(retained.id), ctx=_ctx(kofi))
+    assert exc_viewer.value.status_code == 404
+
+    restored = await routes.restore_version(
+        pid, routes.RestoreBody(version=3, version_id=str(retained.id)), ctx=_ctx(esi),
+    )
+    assert restored['version'] == 3
+    assert (await routes.page_source(pid, ctx=_ctx(amos)))['source'] == retained_html
+
+
+async def test_w2_page_frame_revalidates_version_after_downgrade_or_share_version_change(db):
+    from cognitrix.api.routes import artifact_pages as routes
+    from cognitrix.artifact_pages import frame, store
+    from cognitrix.artifact_pages.models import ArtifactVersion
+
+    amos = await _user('Amos', 'amos_w2@example.com')
+    kofi = await _user('Kofi', 'kofi_w2@example.com')
+    _as(amos)
+    pid = _page_id(await _tool('publish_artifact', title='Draft', content='<h1>Shared v1</h1>'))
+    await _tool('publish_artifact', title='Draft', content='<h1>Secret v2</h1>', artifact_id=pid)
+    await routes.set_sharing(pid, routes.SharingUpdate(people=[
+        routes.ShareEntry(user_id=str(kofi.id), role='edit'),
+    ]), _ctx(amos))
+
+    # Kofi mints a valid frame token for v2 while having edit access.
+    v2_url = (await routes.frame_url(pid, None, _ctx(kofi)))['url']
+    v2_token = v2_url.rsplit('/', 1)[-1]
+    assert 'Secret v2' in (await routes.page_frame(v2_token)).body.decode('utf-8')
+
+    # Owner downgrades Kofi to view and locks share_version=1: old v2 token must now 404.
+    await routes.set_sharing(pid, routes.SharingUpdate(
+        people=[routes.ShareEntry(user_id=str(kofi.id), role='view')], share_version=1,
+    ), _ctx(amos))
+    with pytest.raises(HTTPException) as exc_downgraded:
+        await routes.page_frame(v2_token)
+    assert exc_downgraded.value.status_code == 404
+
+    # A forged/stale token pointing to a non-canonical sibling at v1 also fails with 404.
+    sib = ArtifactVersion(
+        page_id=pid, number=1, size_bytes=12, sha256='4' * 64, created='2020-01-01 00:00:00',
+    )
+    await sib.save()
+    store.version_source_path(pid, str(sib.id)).write_text('<h1>v1-sib</h1>', encoding='utf-8')
+    sib_token = frame.frame_token(pid, 1, str(kofi.id), version_id=str(sib.id))
+    with pytest.raises(HTTPException) as exc_sib:
+        await routes.page_frame(sib_token)
+    assert exc_sib.value.status_code == 404
+
+    # Valid v1 token for Kofi still renders Shared v1.
+    v1_url = (await routes.frame_url(pid, None, _ctx(kofi)))['url']
+    assert 'Shared v1' in (await routes.page_frame(v1_url.rsplit('/', 1)[-1])).body.decode('utf-8')
+
+
+async def test_w3_viewer_and_editor_do_not_see_owner_device_topology_or_availability(db, monkeypatch):
+    from cognitrix.api.routes import artifact_pages as routes
+    from cognitrix.artifact_pages import store
+    from cognitrix.artifact_pages.models import ArtifactVersion
+    from cognitrix.devices import blobs, turns
+
+    amos = await _user('Amos', 'amos_w3@example.com')
+    esi = await _user('Esi', 'esi_w3@example.com')
+    kofi = await _user('Kofi', 'kofi_w3@example.com')
+    _as(amos)
+    pid = _page_id(await _tool('publish_artifact', title='Topology', content='<h1>v1</h1>'))
+    await _tool('publish_artifact', title='Topology', content='<h1>v2</h1>', artifact_id=pid)
+    page = await store.get_page(pid)
+    await ArtifactVersion.update_one({'id': page.head_version_id}, {'made_on': 'dev-secret-mac'})
+    await routes.set_sharing(pid, routes.SharingUpdate(people=[
+        routes.ShareEntry(user_id=str(esi.id), role='edit'),
+        routes.ShareEntry(user_id=str(kofi.id), role='view'),
+    ]), _ctx(amos))
+    await routes.pin_offline(pid, routes.PinOfflineBody(pinned=True), ctx=_ctx(amos))
+
+    fake_avail = {
+        'state': 'local', 'device_id': 'dev-secret-mac', 'device_name': 'Amos MacBook',
+        'pinned_offline': True, 'progress': 0, 'total': 0,
+    }
+    monkeypatch.setattr(turns, 'members', lambda: {'dev-secret-mac': {'name': 'Amos MacBook'}})
+    monkeypatch.setattr(blobs, 'page_availability', lambda _p: dict(fake_avail))
+    monkeypatch.setattr(blobs, 'pages_availability_batch', lambda ps: {str(p.id): dict(fake_avail) for p in ps})
+
+    # Owner gets availability, pinned_offline=True, and device/parent version metadata.
+    owner_view = await routes.get_page(pid, _ctx(amos))
+    assert owner_view['availability'] == fake_avail
+    assert owner_view['pinned_offline'] is True
+    assert owner_view['versions'][0]['made_on'] == 'dev-secret-mac'
+    assert owner_view['versions'][0]['made_on_name'] == 'Amos MacBook'
+    assert owner_view['versions'][0]['parent_version_id'] != ''
+
+    # Editor does NOT receive owner availability or pinned_offline.
+    editor_view = await routes.get_page(pid, _ctx(esi))
+    assert 'availability' not in editor_view
+    assert editor_view['pinned_offline'] is False
+    editor_list = (await routes.list_artifacts(_ctx(esi)))['pages']
+    assert len(editor_list) == 1 and 'availability' not in editor_list[0] and editor_list[0]['pinned_offline'] is False
+
+    # View-only user does NOT receive availability, pinned_offline, parent_version_id, made_on, or made_on_name.
+    viewer_view = await routes.get_page(pid, _ctx(kofi))
+    assert 'availability' not in viewer_view
+    assert viewer_view['pinned_offline'] is False
+    assert viewer_view['versions'][0]['parent_version_id'] == ''
+    assert viewer_view['versions'][0]['made_on'] == ''
+    assert viewer_view['versions'][0]['made_on_name'] == ''
+    viewer_list = (await routes.list_artifacts(_ctx(kofi)))['pages']
+    assert len(viewer_list) == 1 and 'availability' not in viewer_list[0] and viewer_list[0]['pinned_offline'] is False
+
+
+async def test_s2_save_edit_and_route_reject_stale_base_version_id_at_same_version_number(db):
+    import json
+
+    from cognitrix.api.routes import artifact_pages as routes
+    from cognitrix.artifact_pages import store
+    from cognitrix.artifact_pages.models import ArtifactPage, ArtifactVersion
+
+    amos = await _user('Amos', 'amos_s2@example.com')
+    _as(amos)
+    made = await routes.new_document(routes.NewDocument(title='Budget', format='sheet'), _ctx(amos))
+    pid = made['id']
+    page = await store.get_page(pid)
+    v1_id = page.head_version_id
+    assert page.version == 1 and v1_id
+
+    # Simulate a synced peer replacing head_version_id with a different sibling at the SAME version number (1).
+    other_body = json.dumps({'tabs': [{'name': 'Sheet1', 'cells': {'A1': 'Peer edit'}}]})
+    peer_ver = ArtifactVersion(
+        page_id=pid, number=1, size_bytes=len(other_body), sha256='5' * 64,
+        note='Peer v1', made_on='dev-peer', created='2026-12-26 10:05:00',
+    )
+    await peer_ver.save()
+    store.version_source_path(pid, str(peer_ver.id)).write_text(other_body, encoding='utf-8')
+    await ArtifactPage.update_one({'id': pid}, {'head_version_id': str(peer_ver.id)})
+
+    new_body = json.dumps({'tabs': [{'name': 'Sheet1', 'cells': {'A1': 'My stale edit'}}]})
+    # Even though base_version == page.version == 1, mismatched base_version_id must raise 409 stale.
+    with pytest.raises(HTTPException) as exc:
+        await routes.save_content(
+            pid,
+            routes.ContentBody(content=new_body, base_version=1, base_version_id=v1_id),
+            _ctx(amos),
+        )
+    assert exc.value.status_code == 409
+
+    # Matching base_version_id succeeds and advances version + head_version_id.
+    saved = await routes.save_content(
+        pid,
+        routes.ContentBody(content=new_body, base_version=1, base_version_id=str(peer_ver.id)),
+        _ctx(amos),
+    )
+    assert saved['version'] == 2 and saved['head_version_id'] and saved['head_version_id'] != str(peer_ver.id)

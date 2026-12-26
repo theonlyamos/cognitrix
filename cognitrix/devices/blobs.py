@@ -17,8 +17,9 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -40,8 +41,12 @@ DEFAULT_MIRROR_BUDGET_MB = 10240
 MIN_MIRROR_BUDGET_MB = 256
 MAX_MIRROR_BUDGET_MB = 1048576
 THUMB_MISS_S = 60.0
+TRANSFER_TTL_S = 3600.0
+MAX_TRANSFERS = 2048
 
 _SHA_RE = re.compile(r'^[0-9a-f]{64}$')
+# Serializes set_pinned and evict_to_budget so a concurrent pin can never race an unlink.
+_PIN_EVICT_LOCK = threading.Lock()
 
 SYNCBLOBS_SCHEMA = (
     'CREATE TABLE IF NOT EXISTS syncblobs ('
@@ -223,6 +228,68 @@ def _tables(conn: sqlite3.Connection) -> set[str]:
     return {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
 
 
+@contextlib.contextmanager
+def _immediate_tx(conn: sqlite3.Connection) -> Iterator[None]:
+    """Run a short ``BEGIN IMMEDIATE`` transaction unless ``conn`` is already in one."""
+    started = False
+    if not conn.in_transaction:
+        conn.execute('BEGIN IMMEDIATE')
+        started = True
+    try:
+        yield
+    except BaseException:
+        if started and conn.in_transaction:
+            conn.execute('ROLLBACK')
+        raise
+    else:
+        if started and conn.in_transaction:
+            conn.execute('COMMIT')
+
+
+def _row_syncs(
+    engine: Any,
+    conn: sqlite3.Connection,
+    table: str,
+    row_id: str,
+    *,
+    tables: set[str] | None = None,
+    single: bool | None = None,
+) -> bool:
+    """Reuse ``conn`` via ``Engine.row_syncs_on`` when available."""
+    fn = getattr(engine, 'row_syncs_on', None)
+    if callable(fn):
+        return bool(fn(conn, table, row_id, tables=tables, single=single))
+    return bool(engine.row_syncs(table, row_id))
+
+
+def _single_person_for(engine: Any, conn: sqlite3.Connection) -> bool | None:
+    fn = getattr(engine, '_single_person', None)
+    return bool(fn(conn)) if callable(fn) else None
+
+
+def _device_names_conn(conn: sqlite3.Connection | None, svc: Any) -> dict[str, str]:
+    if conn is None or svc is None or getattr(svc, 'engine', None) is None:
+        return {}
+    from cognitrix.devices.tables import DEVICES_TABLE
+
+    if DEVICES_TABLE not in _tables(conn):
+        return {}
+    out: dict[str, str] = {}
+    for row in conn.execute(f'SELECT id, name FROM "{DEVICES_TABLE}"').fetchall():
+        did = str(row['id'] or '')
+        if did:
+            out[did] = str(row['name'] or did)
+    return out
+
+
+def _resolve_device_name(svc: Any, device_id: str, device_names: dict[str, str] | None = None) -> str:
+    if not device_id:
+        return ''
+    if device_names is not None:
+        return device_names.get(device_id, device_id)
+    return svc.device_name(device_id) if svc is not None else device_id
+
+
 # ---------------------------------------------------------------------------
 # Strict anti-probing authorization guard
 
@@ -233,6 +300,7 @@ def _resolve_authorized_sha_conn(
     *,
     tables: set[str] | None = None,
     col_cache: dict[str, set[str]] | None = None,
+    single: bool | None = None,
     verify_host_hash: bool = False,
 ) -> Path | None:
     if not is_valid_sha(sha):
@@ -245,6 +313,8 @@ def _resolve_authorized_sha_conn(
         return None
     tables = tables if tables is not None else _tables(conn)
     col_cache = col_cache if col_cache is not None else {}
+    if single is None:
+        single = _single_person_for(engine, conn)
 
     def _cols(tbl: str) -> set[str]:
         if tbl not in col_cache:
@@ -265,7 +335,7 @@ def _resolve_authorized_sha_conn(
                 continue
             vid = str(row['id'])
             pid = str(row['page_id'])
-            if not engine.row_syncs('artifact_versions', vid):
+            if not _row_syncs(engine, conn, 'artifact_versions', vid, tables=tables, single=single):
                 continue
             path = _version_path(pid, vid, svc)
             if path is not None and path.is_file():
@@ -288,7 +358,7 @@ def _resolve_authorized_sha_conn(
             if str(row['owner_id'] or '') != owner:
                 continue
             fid = str(row['id'])
-            if not engine.row_syncs('produced_files', fid):
+            if not _row_syncs(engine, conn, 'produced_files', fid, tables=tables, single=single):
                 continue
             if row['stored'] and row['storage_key']:
                 stored = _resolve_under(prod_root, str(row['storage_key']))
@@ -330,7 +400,7 @@ def _resolve_authorized_sha_conn(
                 continue
             if row['run_id'] is not None or str(row['user_id'] or '') != owner:
                 continue
-            if not engine.row_syncs('artifacts', aid):
+            if not _row_syncs(engine, conn, 'artifacts', aid, tables=tables, single=single):
                 continue
             img_path = _resolve_under(img_root, row['storage_key'])
             if img_path is not None and img_path.is_file():
@@ -485,46 +555,62 @@ def forget_blob(
     force_unpin: bool = False,
     svc: Any = None,
 ) -> None:
+    ref_id_str = str(ref_id or '')
+    shas_to_clear: set[str] = set()
+    if sha256:
+        shas_to_clear.add(sha256)
+    if ref_table and ref_id_str:
+        prior = _REF_TRANSFERS.pop((ref_table, ref_id_str), '')
+        if prior:
+            shas_to_clear.add(prior)
+
     with _open_db(svc) as conn:
-        if conn is None:
-            return
-        if force_unpin and ref_table and ref_id:
-            conn.execute(
-                'DELETE FROM syncpins WHERE ref_table = ? AND ref_id = ?',
-                (ref_table, str(ref_id)),
-            )
-            conn.execute('DELETE FROM syncblobs WHERE sha256 = ?', (f'ref:{ref_table}:{ref_id}',))
-        if sha256:
-            still_pinned = _sha_is_protected_by_syncpins(conn, sha256)
-            still_held = _sha_has_other_local_ref(
-                conn, sha256, exclude_table=ref_table, exclude_id=str(ref_id), svc=svc,
-            )
-            if not still_pinned and not still_held:
-                if force_unpin:
-                    conn.execute('DELETE FROM syncblobs WHERE sha256 = ?', (sha256,))
-                else:
-                    conn.execute('DELETE FROM syncblobs WHERE sha256 = ? AND pinned_offline = 0', (sha256,))
-        if ref_table and ref_id:
-            rows = conn.execute(
-                'SELECT sha256 FROM syncblobs WHERE ref_table = ? AND ref_id = ?',
-                (ref_table, str(ref_id)),
-            ).fetchall()
-            for r in rows:
-                s = str(r['sha256'] or '')
-                if not s:
-                    continue
-                if s.startswith('ref:'):
+        if conn is not None:
+            if force_unpin and ref_table and ref_id_str:
+                conn.execute(
+                    'DELETE FROM syncpins WHERE ref_table = ? AND ref_id = ?',
+                    (ref_table, ref_id_str),
+                )
+                conn.execute('DELETE FROM syncblobs WHERE sha256 = ?', (f'ref:{ref_table}:{ref_id_str}',))
+            if sha256:
+                still_pinned = _sha_is_protected_by_syncpins(conn, sha256)
+                still_held = _sha_has_other_local_ref(
+                    conn, sha256, exclude_table=ref_table, exclude_id=ref_id_str, svc=svc,
+                )
+                if not still_pinned and not still_held:
                     if force_unpin:
-                        conn.execute('DELETE FROM syncblobs WHERE sha256 = ?', (s,))
+                        conn.execute('DELETE FROM syncblobs WHERE sha256 = ?', (sha256,))
                     else:
-                        conn.execute('DELETE FROM syncblobs WHERE sha256 = ? AND pinned_offline = 0', (s,))
-                elif not _sha_is_protected_by_syncpins(conn, s) and not _sha_has_other_local_ref(
-                    conn, s, exclude_table=ref_table, exclude_id=str(ref_id), svc=svc,
-                ):
-                    if force_unpin:
-                        conn.execute('DELETE FROM syncblobs WHERE sha256 = ?', (s,))
-                    else:
-                        conn.execute('DELETE FROM syncblobs WHERE sha256 = ? AND pinned_offline = 0', (s,))
+                        conn.execute('DELETE FROM syncblobs WHERE sha256 = ? AND pinned_offline = 0', (sha256,))
+            if ref_table and ref_id_str:
+                rows = conn.execute(
+                    'SELECT sha256 FROM syncblobs WHERE ref_table = ? AND ref_id = ?',
+                    (ref_table, ref_id_str),
+                ).fetchall()
+                for r in rows:
+                    s = str(r['sha256'] or '')
+                    if not s:
+                        continue
+                    shas_to_clear.add(s)
+                    if s.startswith('ref:'):
+                        if force_unpin:
+                            conn.execute('DELETE FROM syncblobs WHERE sha256 = ?', (s,))
+                        else:
+                            conn.execute('DELETE FROM syncblobs WHERE sha256 = ? AND pinned_offline = 0', (s,))
+                    elif not _sha_is_protected_by_syncpins(conn, s) and not _sha_has_other_local_ref(
+                        conn, s, exclude_table=ref_table, exclude_id=ref_id_str, svc=svc,
+                    ):
+                        if force_unpin:
+                            conn.execute('DELETE FROM syncblobs WHERE sha256 = ?', (s,))
+                        else:
+                            conn.execute('DELETE FROM syncblobs WHERE sha256 = ? AND pinned_offline = 0', (s,))
+
+    for s in shas_to_clear:
+        if not ref_table or not ref_id_str:
+            for k in [k for k, v in _REF_TRANSFERS.items() if v == s]:
+                _REF_TRANSFERS.pop(k, None)
+        if not any(v == s for v in _REF_TRANSFERS.values()):
+            _TRANSFERS.pop(s, None)
 
 
 def _lookup_page_head_meta(conn: sqlite3.Connection, page_id: str) -> dict[str, Any]:
@@ -589,109 +675,125 @@ def set_pinned(
     resolved_kind = str(kind or '')
     local_ready = False
 
-    with _open_db(svc) as conn:
-        if conn is None:
-            return {'pinned_offline': bool(pinned), 'ref_table': ref_table, 'ref_id': ref_id, 'sha256': resolved_sha}
-        tables = _tables(conn)
-        if ref_table == 'artifact_pages':
-            meta = _lookup_page_head_meta(conn, ref_id)
-            resolved_sha = resolved_sha or meta.get('sha256', '')
-            resolved_size = resolved_size or int(meta.get('size_bytes', 0) or 0)
-            resolved_kind = resolved_kind or 'artifact_page'
-            vid = meta.get('version_id', '')
-            num = int(meta.get('number', 1) or 1)
-            p = _version_path(ref_id, vid, svc) if vid else None
-            leg = _legacy_version_path(ref_id, num, svc)
-            local_ready = bool((p and p.is_file()) or (leg and leg.is_file()))
-        elif ref_table == 'artifact_versions' and 'artifact_versions' in tables:
-            row = conn.execute(
-                'SELECT page_id, number, sha256, size_bytes FROM artifact_versions WHERE id = ?',
-                (ref_id,),
-            ).fetchone()
-            if row is not None:
-                resolved_sha = resolved_sha or str(row['sha256'] or '')
-                resolved_size = resolved_size or int(row['size_bytes'] or 0)
-                resolved_kind = resolved_kind or 'artifact_page'
-                p = _version_path(str(row['page_id']), ref_id, svc)
-                leg = _legacy_version_path(str(row['page_id']), int(row['number'] or 1), svc)
-                local_ready = bool((p and p.is_file()) or (leg and leg.is_file()))
-        elif ref_table == 'produced_files' and 'produced_files' in tables:
-            pf_cols = _table_columns(conn, 'produced_files')
-            sha_sel = 'sha256' if 'sha256' in pf_cols else "'' AS sha256"
-            row = conn.execute(
-                f'SELECT {sha_sel}, size_bytes, kind, stored, storage_key, source, path '
-                'FROM produced_files WHERE id = ?',
-                (ref_id,),
-            ).fetchone()
-            if row is not None:
-                resolved_sha = resolved_sha or str(row['sha256'] or '')
-                resolved_size = resolved_size or int(row['size_bytes'] or 0)
-                resolved_kind = resolved_kind or str(row['kind'] or '')
-                stored = _resolve_under(_produced_root(svc), row['storage_key']) if row['stored'] else None
-                if stored is not None and stored.is_file():
-                    local_ready = True
-                    if not resolved_sha:
-                        with contextlib.suppress(OSError):
-                            resolved_sha = file_sha256(stored)
-                elif str(row['source'] or '') == 'server' and row['path']:
-                    hp = Path(str(row['path']))
-                    if hp.is_file() and not hp.is_symlink():
-                        local_ready = True
-                        if not resolved_sha:
-                            with contextlib.suppress(OSError):
-                                resolved_sha = file_sha256(hp)
+    with _PIN_EVICT_LOCK:
+        with _open_db(svc) as conn:
+            if conn is None:
+                return {'pinned_offline': bool(pinned), 'ref_table': ref_table, 'ref_id': ref_id, 'sha256': resolved_sha}
+            tables = _tables(conn)
+            hash_candidate: Path | None = None
+            if ref_table == 'produced_files' and 'produced_files' in tables and not resolved_sha:
+                pf_cols = _table_columns(conn, 'produced_files')
+                sha_sel = 'sha256' if 'sha256' in pf_cols else "'' AS sha256"
+                row = conn.execute(
+                    f'SELECT {sha_sel}, stored, storage_key, source, path FROM produced_files WHERE id = ?',
+                    (ref_id,),
+                ).fetchone()
+                if row is not None and not str(row['sha256'] or ''):
+                    stored = _resolve_under(_produced_root(svc), row['storage_key']) if row['stored'] else None
+                    if stored is not None and stored.is_file():
+                        hash_candidate = stored
+                    elif str(row['source'] or '') == 'server' and row['path']:
+                        hp = Path(str(row['path']))
+                        if hp.is_file() and not hp.is_symlink():
+                            hash_candidate = hp
+            if hash_candidate is not None:
+                with contextlib.suppress(OSError):
+                    resolved_sha = file_sha256(hash_candidate)
 
-        key = resolved_sha or f'ref:{ref_table}:{ref_id}'
-        if pinned:
-            if ref_table and ref_id:
-                conn.execute(
-                    'INSERT OR REPLACE INTO syncpins (owner_id, ref_table, ref_id, created) VALUES (?, ?, ?, ?)',
-                    (pin_owner, ref_table, ref_id, time.time()),
-                )
-            existing = conn.execute('SELECT state, size FROM syncblobs WHERE sha256 = ?', (key,)).fetchone()
-            state = 'ready' if local_ready else (str(existing['state']) if existing else 'missing')
-            sz = resolved_size or (int(existing['size']) if existing else 0)
-            conn.execute(
-                'INSERT OR REPLACE INTO syncblobs '
-                '(sha256, size, state, pinned_offline, last_used, kind, ref_table, ref_id) '
-                'VALUES (?, ?, ?, 1, ?, ?, ?, ?)',
-                (key, sz, state, time.time(), resolved_kind, ref_table, ref_id),
-            )
-            if ref_table and ref_id:
-                conn.execute(
-                    'UPDATE syncblobs SET pinned_offline = 1 WHERE ref_table = ? AND ref_id = ?',
-                    (ref_table, ref_id),
-                )
-        else:
-            if ref_table and ref_id:
-                if pin_owner:
+            with _immediate_tx(conn):
+                if ref_table == 'artifact_pages':
+                    meta = _lookup_page_head_meta(conn, ref_id)
+                    resolved_sha = resolved_sha or meta.get('sha256', '')
+                    resolved_size = resolved_size or int(meta.get('size_bytes', 0) or 0)
+                    resolved_kind = resolved_kind or 'artifact_page'
+                    vid = meta.get('version_id', '')
+                    num = int(meta.get('number', 1) or 1)
+                    p = _version_path(ref_id, vid, svc) if vid else None
+                    leg = _legacy_version_path(ref_id, num, svc)
+                    local_ready = bool((p and p.is_file()) or (leg and leg.is_file()))
+                elif ref_table == 'artifact_versions' and 'artifact_versions' in tables:
+                    row = conn.execute(
+                        'SELECT page_id, number, sha256, size_bytes FROM artifact_versions WHERE id = ?',
+                        (ref_id,),
+                    ).fetchone()
+                    if row is not None:
+                        resolved_sha = resolved_sha or str(row['sha256'] or '')
+                        resolved_size = resolved_size or int(row['size_bytes'] or 0)
+                        resolved_kind = resolved_kind or 'artifact_page'
+                        p = _version_path(str(row['page_id']), ref_id, svc)
+                        leg = _legacy_version_path(str(row['page_id']), int(row['number'] or 1), svc)
+                        local_ready = bool((p and p.is_file()) or (leg and leg.is_file()))
+                elif ref_table == 'produced_files' and 'produced_files' in tables:
+                    pf_cols = _table_columns(conn, 'produced_files')
+                    sha_sel = 'sha256' if 'sha256' in pf_cols else "'' AS sha256"
+                    row = conn.execute(
+                        f'SELECT {sha_sel}, size_bytes, kind, stored, storage_key, source, path '
+                        'FROM produced_files WHERE id = ?',
+                        (ref_id,),
+                    ).fetchone()
+                    if row is not None:
+                        resolved_sha = resolved_sha or str(row['sha256'] or '')
+                        resolved_size = resolved_size or int(row['size_bytes'] or 0)
+                        resolved_kind = resolved_kind or str(row['kind'] or '')
+                        stored = _resolve_under(_produced_root(svc), row['storage_key']) if row['stored'] else None
+                        if stored is not None and stored.is_file():
+                            local_ready = True
+                        elif str(row['source'] or '') == 'server' and row['path']:
+                            hp = Path(str(row['path']))
+                            if hp.is_file() and not hp.is_symlink():
+                                local_ready = True
+
+                key = resolved_sha or f'ref:{ref_table}:{ref_id}'
+                if pinned:
+                    if ref_table and ref_id:
+                        conn.execute(
+                            'INSERT OR REPLACE INTO syncpins (owner_id, ref_table, ref_id, created) VALUES (?, ?, ?, ?)',
+                            (pin_owner, ref_table, ref_id, time.time()),
+                        )
+                    existing = conn.execute('SELECT state, size FROM syncblobs WHERE sha256 = ?', (key,)).fetchone()
+                    state = 'ready' if local_ready else (str(existing['state']) if existing else 'missing')
+                    sz = resolved_size or (int(existing['size']) if existing else 0)
                     conn.execute(
-                        "DELETE FROM syncpins WHERE (owner_id = ? OR owner_id = '') AND ref_table = ? AND ref_id = ?",
-                        (pin_owner, ref_table, ref_id),
+                        'INSERT OR REPLACE INTO syncblobs '
+                        '(sha256, size, state, pinned_offline, last_used, kind, ref_table, ref_id) '
+                        'VALUES (?, ?, ?, 1, ?, ?, ?, ?)',
+                        (key, sz, state, time.time(), resolved_kind, ref_table, ref_id),
                     )
+                    if ref_table and ref_id:
+                        conn.execute(
+                            'UPDATE syncblobs SET pinned_offline = 1 WHERE ref_table = ? AND ref_id = ?',
+                            (ref_table, ref_id),
+                        )
                 else:
-                    conn.execute(
-                        'DELETE FROM syncpins WHERE ref_table = ? AND ref_id = ?',
-                        (ref_table, ref_id),
-                    )
-            conn.execute('UPDATE syncblobs SET pinned_offline = 0 WHERE sha256 = ?', (f'ref:{ref_table}:{ref_id}',))
-            if ref_table and ref_id:
-                for row in conn.execute(
-                    'SELECT sha256 FROM syncblobs WHERE ref_table = ? AND ref_id = ? AND pinned_offline = 1',
-                    (ref_table, ref_id),
-                ).fetchall():
-                    s = str(row['sha256'] or '')
-                    if s and not _sha_is_protected_by_syncpins(conn, s):
-                        conn.execute('UPDATE syncblobs SET pinned_offline = 0 WHERE sha256 = ?', (s,))
-            if ref_table == 'artifact_pages' and 'artifact_versions' in tables:
-                for vr in conn.execute(
-                    'SELECT id, sha256 FROM artifact_versions WHERE page_id = ?', (ref_id,),
-                ).fetchall():
-                    s = str(vr['sha256'] or '')
-                    if s and not _sha_is_protected_by_syncpins(conn, s):
-                        conn.execute('UPDATE syncblobs SET pinned_offline = 0 WHERE sha256 = ?', (s,))
-            if resolved_sha and not _sha_is_protected_by_syncpins(conn, resolved_sha):
-                conn.execute('UPDATE syncblobs SET pinned_offline = 0 WHERE sha256 = ?', (resolved_sha,))
+                    if ref_table and ref_id:
+                        if pin_owner:
+                            conn.execute(
+                                "DELETE FROM syncpins WHERE (owner_id = ? OR owner_id = '') AND ref_table = ? AND ref_id = ?",
+                                (pin_owner, ref_table, ref_id),
+                            )
+                        else:
+                            conn.execute(
+                                'DELETE FROM syncpins WHERE ref_table = ? AND ref_id = ?',
+                                (ref_table, ref_id),
+                            )
+                    conn.execute('UPDATE syncblobs SET pinned_offline = 0 WHERE sha256 = ?', (f'ref:{ref_table}:{ref_id}',))
+                    if ref_table and ref_id:
+                        for row in conn.execute(
+                            'SELECT sha256 FROM syncblobs WHERE ref_table = ? AND ref_id = ? AND pinned_offline = 1',
+                            (ref_table, ref_id),
+                        ).fetchall():
+                            s = str(row['sha256'] or '')
+                            if s and not _sha_is_protected_by_syncpins(conn, s):
+                                conn.execute('UPDATE syncblobs SET pinned_offline = 0 WHERE sha256 = ?', (s,))
+                    if ref_table == 'artifact_pages' and 'artifact_versions' in tables:
+                        for vr in conn.execute(
+                            'SELECT id, sha256 FROM artifact_versions WHERE page_id = ?', (ref_id,),
+                        ).fetchall():
+                            s = str(vr['sha256'] or '')
+                            if s and not _sha_is_protected_by_syncpins(conn, s):
+                                conn.execute('UPDATE syncblobs SET pinned_offline = 0 WHERE sha256 = ?', (s,))
+                    if resolved_sha and not _sha_is_protected_by_syncpins(conn, resolved_sha):
+                        conn.execute('UPDATE syncblobs SET pinned_offline = 0 WHERE sha256 = ?', (resolved_sha,))
     return {'pinned_offline': bool(pin_int), 'ref_table': ref_table, 'ref_id': ref_id, 'sha256': resolved_sha}
 
 
@@ -852,9 +954,12 @@ async def _blob_have(peer: str, args: dict[str, Any], send) -> dict[str, Any]:
                 return []
             tables = _tables(conn)
             col_cache: dict[str, set[str]] = {}
+            single = _single_person_for(svc.engine, conn)
             return [
                 sha for sha in unique
-                if _resolve_authorized_sha_conn(conn, svc, sha, tables=tables, col_cache=col_cache) is not None
+                if _resolve_authorized_sha_conn(
+                    conn, svc, sha, tables=tables, col_cache=col_cache, single=single,
+                ) is not None
             ]
 
     return {'have': await asyncio.to_thread(check)}
@@ -874,6 +979,17 @@ def _open_blob_at(path: Path, offset: int):
 def _write_and_flush(handle, piece: bytes) -> None:
     handle.write(piece)
     handle.flush()
+
+
+def _flush_and_close_quietly(handle) -> None:
+    if handle.closed:
+        return
+    try:
+        with contextlib.suppress(OSError):
+            handle.flush()
+    finally:
+        with contextlib.suppress(OSError):
+            handle.close()
 
 
 @op('blob_get')
@@ -993,8 +1109,77 @@ async def peers_having(svc: Any, sha: str, *, preferred: str = '') -> list[str]:
     return [p for p in results if p is not None]
 
 
+async def shas_confirmed_on_peers(svc: Any, shas: Iterable[str]) -> set[str]:
+    """Return the subset of ``shas`` confirmed on disk by at least one online
+    ``blobs-v1`` peer via batched ``blob_have`` calls."""
+    valid = list(dict.fromkeys(s for s in shas if is_valid_sha(s)))
+    if not valid or svc is None or getattr(svc, 'engine', None) is None:
+        return set()
+    ranked = await rank_peers_async(svc, require_blobs=True)
+    if not ranked:
+        return set()
+    confirmed: set[str] = set()
+    for i in range(0, len(valid), MAX_HAVE_SHAS):
+        batch = [s for s in valid[i:i + MAX_HAVE_SHAS] if s not in confirmed]
+        if not batch:
+            continue
+
+        async def _probe(peer: str, chunk: list[str]) -> list[str]:
+            try:
+                res = await svc.call(peer, 'blob_have', {'shas': chunk}, timeout=HAVE_TIMEOUT_S)
+            except Exception:  # noqa: BLE001
+                return []
+            have = res.get('have') if isinstance(res, dict) else None
+            return [s for s in have if isinstance(s, str)] if isinstance(have, list) else []
+
+        results = await asyncio.gather(*(_probe(p, batch) for p in ranked))
+        for have in results:
+            confirmed.update(have)
+    return confirmed
+
+
 def part_path_for(dest: Path, sha: str) -> Path:
     return dest.with_name(f'.{dest.name}.{sha[:12]}.part')
+
+
+def _prune_transfers(now: float | None = None) -> None:
+    ts = time.monotonic() if now is None else now
+    expired = [
+        sha for sha, info in _TRANSFERS.items()
+        if ts - float(info.get('updated_at') or 0.0) > TRANSFER_TTL_S
+    ]
+    for sha in expired:
+        _TRANSFERS.pop(sha, None)
+    if len(_TRANSFERS) > MAX_TRANSFERS:
+        overflow = len(_TRANSFERS) - MAX_TRANSFERS
+        oldest = sorted(_TRANSFERS.items(), key=lambda kv: float(kv[1].get('updated_at') or 0.0))[:overflow]
+        for sha, _ in oldest:
+            _TRANSFERS.pop(sha, None)
+    stale_refs = [k for k, sha in _REF_TRANSFERS.items() if sha not in _TRANSFERS]
+    for k in stale_refs:
+        _REF_TRANSFERS.pop(k, None)
+    if len(_REF_TRANSFERS) > MAX_TRANSFERS:
+        overflow = len(_REF_TRANSFERS) - MAX_TRANSFERS
+        for k in list(_REF_TRANSFERS)[:overflow]:
+            _REF_TRANSFERS.pop(k, None)
+
+
+def _get_transfer(sha: str, ref_table: str = '', ref_id: str = '') -> dict[str, Any] | None:
+    transfer_sha = sha or (_REF_TRANSFERS.get((ref_table, ref_id), '') if ref_table and ref_id else '')
+    if not transfer_sha:
+        return None
+    transfer = _TRANSFERS.get(transfer_sha)
+    if transfer is None:
+        if ref_table and ref_id:
+            _REF_TRANSFERS.pop((ref_table, ref_id), None)
+        return None
+    updated = transfer.get('updated_at')
+    if updated is not None and time.monotonic() - float(updated) > TRANSFER_TTL_S:
+        _TRANSFERS.pop(transfer_sha, None)
+        if ref_table and ref_id and _REF_TRANSFERS.get((ref_table, ref_id)) == transfer_sha:
+            _REF_TRANSFERS.pop((ref_table, ref_id), None)
+        return None
+    return transfer
 
 
 def _set_transfer(
@@ -1007,23 +1192,68 @@ def _set_transfer(
     device_name: str,
     ref_table: str = '',
     ref_id: str = '',
+    svc_id: int | None = None,
 ) -> None:
+    now = time.monotonic()
     _TRANSFERS[sha] = {
         'state': state,
         'progress': int(progress),
         'total': int(total),
         'device_id': str(device_id or ''),
         'device_name': str(device_name or ''),
-        'updated_at': time.monotonic(),
+        'updated_at': now,
+        'svc_id': svc_id,
     }
     if ref_table and ref_id:
         _REF_TRANSFERS[(ref_table, str(ref_id))] = sha
+    _prune_transfers(now)
 
 
 def _clear_transfer(sha: str, *, ref_table: str = '', ref_id: str = '') -> None:
-    _TRANSFERS.pop(sha, None)
-    if ref_table and ref_id and _REF_TRANSFERS.get((ref_table, str(ref_id))) == sha:
-        _REF_TRANSFERS.pop((ref_table, str(ref_id)), None)
+    if sha:
+        _TRANSFERS.pop(sha, None)
+    if ref_table and ref_id:
+        key = (ref_table, str(ref_id))
+        if not sha or _REF_TRANSFERS.get(key) == sha:
+            _REF_TRANSFERS.pop(key, None)
+
+
+def _clear_transfers_for_service(svc: Any) -> None:
+    key = id(svc)
+    removed: set[str] = set()
+    for sha, info in list(_TRANSFERS.items()):
+        if info.get('svc_id') in (None, key):
+            _TRANSFERS.pop(sha, None)
+            removed.add(sha)
+    for ref_key, sha in list(_REF_TRANSFERS.items()):
+        if sha in removed or sha not in _TRANSFERS:
+            _REF_TRANSFERS.pop(ref_key, None)
+
+
+async def cleanup_after_legacy_fetch(
+    dest: Path,
+    sha: str = '',
+    *,
+    ref_table: str = '',
+    ref_id: str = '',
+) -> None:
+    """Remove any orphaned ``.part`` file for ``dest`` and clear transfer state
+    after a legacy RPC fallback succeeds."""
+    shas: set[str] = set()
+    if is_valid_sha(sha):
+        shas.add(sha)
+    if ref_table and ref_id:
+        prior = _REF_TRANSFERS.get((ref_table, str(ref_id)), '')
+        if prior:
+            shas.add(prior)
+    for candidate in shas:
+        if is_valid_sha(candidate):
+            part = part_path_for(dest, candidate)
+            with contextlib.suppress(OSError):
+                await asyncio.to_thread(part.unlink, missing_ok=True)
+        _clear_transfer(candidate, ref_table=ref_table, ref_id=ref_id)
+    if not shas and ref_table and ref_id:
+        _clear_transfer('', ref_table=ref_table, ref_id=ref_id)
 
 
 async def fetch_blob(
@@ -1123,6 +1353,7 @@ async def _finalize_aborted_transfer(
             device_name=peer_name,
             ref_table=ref_table,
             ref_id=ref_id,
+            svc_id=id(svc) if svc is not None else None,
         )
         with contextlib.suppress(Exception):
             await asyncio.to_thread(
@@ -1173,7 +1404,7 @@ async def _fetch_blob_locked(
     last_error: CallError | None = None
 
     for peer in candidates:
-        peer_name = svc.device_name(peer)
+        peer_name = await asyncio.to_thread(svc.device_name, peer)
         retried_from_zero = False
         while True:
             offset = 0
@@ -1193,6 +1424,7 @@ async def _fetch_blob_locked(
                 device_name=peer_name,
                 ref_table=ref_table,
                 ref_id=ref_id,
+                svc_id=id(svc),
             )
             await asyncio.to_thread(
                 record_local_blob, sha, expected_size, state='fetching', kind=kind, ref_table=ref_table, ref_id=ref_id,
@@ -1225,6 +1457,7 @@ async def _fetch_blob_locked(
                         device_name=peer_name,
                         ref_table=ref_table,
                         ref_id=ref_id,
+                        svc_id=id(svc),
                     )
 
                 result = await svc.call(
@@ -1234,8 +1467,12 @@ async def _fetch_blob_locked(
                     on_event=on_event,
                     timeout=IDLE_S,
                 )
-                await asyncio.to_thread(handle.flush)
-                await asyncio.to_thread(handle.close)
+                try:
+                    await asyncio.to_thread(handle.flush)
+                finally:
+                    if not handle.closed:
+                        with contextlib.suppress(OSError):
+                            await asyncio.to_thread(handle.close)
 
                 size = result.get('size') if isinstance(result, dict) else None
                 total = result.get('total') if isinstance(result, dict) else None
@@ -1277,10 +1514,7 @@ async def _fetch_blob_locked(
                 return total
 
             except CallError as exc:
-                if not handle.closed:
-                    with contextlib.suppress(OSError):
-                        await asyncio.to_thread(handle.flush)
-                        await asyncio.to_thread(handle.close)
+                await asyncio.to_thread(_flush_and_close_quietly, handle)
                 last_error = exc
                 if exc.code in ('offline', 'interrupted', 'timeout'):
                     await _finalize_aborted_transfer(
@@ -1288,7 +1522,19 @@ async def _fetch_blob_locked(
                         ref_table=ref_table, ref_id=ref_id, kind=kind, keep_part=True,
                     )
                     break
-                if exc.code in ('bad_range', 'refused', 'corrupt'):
+                if exc.code == 'bad_range':
+                    with contextlib.suppress(OSError):
+                        await asyncio.to_thread(part.unlink)
+                    if offset > 0 and not retried_from_zero:
+                        offset = 0
+                        retried_from_zero = True
+                        continue
+                    await _finalize_aborted_transfer(
+                        svc, sha, part, expected_size=expected_size, peer=peer, peer_name=peer_name,
+                        ref_table=ref_table, ref_id=ref_id, kind=kind, keep_part=False,
+                    )
+                    break
+                if exc.code in ('refused', 'corrupt'):
                     await _finalize_aborted_transfer(
                         svc, sha, part, expected_size=expected_size, peer=peer, peer_name=peer_name,
                         ref_table=ref_table, ref_id=ref_id, kind=kind, keep_part=False,
@@ -1302,21 +1548,149 @@ async def _fetch_blob_locked(
                 )
                 break
             except BaseException:
-                if not handle.closed:
-                    with contextlib.suppress(OSError):
-                        await asyncio.to_thread(handle.flush)
-                        await asyncio.to_thread(handle.close)
+                await asyncio.to_thread(_flush_and_close_quietly, handle)
                 await _finalize_aborted_transfer(
                     svc, sha, part, expected_size=expected_size, peer=peer, peer_name=peer_name,
                     ref_table=ref_table, ref_id=ref_id, kind=kind, keep_part=True,
                 )
                 raise
+            finally:
+                if not handle.closed:
+                    await asyncio.to_thread(_flush_and_close_quietly, handle)
 
     raise last_error or CallError('failed', 'Could not fetch blob from any online device.')
 
 
 # ---------------------------------------------------------------------------
 # Pre-click availability status
+
+def _load_availability_cache(conn: sqlite3.Connection | None, svc: Any) -> dict[str, Any]:
+    if conn is None:
+        return {'pins': {}, 'blobs_by_sha': {}, 'blobs_by_ref': {}, 'device_names': {}}
+    pins: dict[tuple[str, str], set[str]] = {}
+    for r in conn.execute('SELECT owner_id, ref_table, ref_id FROM syncpins').fetchall():
+        rt, ri = str(r['ref_table'] or ''), str(r['ref_id'] or '')
+        if rt and ri:
+            pins.setdefault((rt, ri), set()).add(str(r['owner_id'] or ''))
+    blobs_by_sha: dict[str, dict[str, Any]] = {}
+    blobs_by_ref: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for r in conn.execute(
+        'SELECT sha256, state, size, pinned_offline, ref_table, ref_id FROM syncblobs'
+    ).fetchall():
+        sha = str(r['sha256'] or '')
+        rt = str(r['ref_table'] or '')
+        ri = str(r['ref_id'] or '')
+        entry = {
+            'sha256': sha,
+            'state': str(r['state'] or ''),
+            'size': int(r['size'] or 0),
+            'pinned_offline': int(r['pinned_offline'] or 0),
+            'ref_table': rt,
+            'ref_id': ri,
+        }
+        if sha:
+            blobs_by_sha[sha] = entry
+        if rt and ri:
+            blobs_by_ref.setdefault((rt, ri), []).append(entry)
+    return {
+        'pins': pins,
+        'blobs_by_sha': blobs_by_sha,
+        'blobs_by_ref': blobs_by_ref,
+        'device_names': _device_names_conn(conn, svc),
+    }
+
+
+def _is_pinned_from_cache(
+    cache: dict[str, Any],
+    *,
+    sha256: str = '',
+    ref_table: str = '',
+    ref_id: str = '',
+    owner_id: str = '',
+) -> bool:
+    pins = cache['pins']
+    blobs_by_sha = cache['blobs_by_sha']
+    blobs_by_ref = cache['blobs_by_ref']
+    rid = str(ref_id or '')
+    if ref_table and rid:
+        owners = pins.get((ref_table, rid))
+        if owners:
+            if not owner_id or owner_id in owners or '' in owners:
+                return True
+        if any(b['pinned_offline'] for b in blobs_by_ref.get((ref_table, rid), ())):
+            return True
+        ref_blob = blobs_by_sha.get(f'ref:{ref_table}:{rid}')
+        if ref_blob is not None and ref_blob['pinned_offline']:
+            return True
+    if sha256:
+        b = blobs_by_sha.get(sha256)
+        if b is not None and b['pinned_offline']:
+            if not owner_id:
+                return True
+            if (b['ref_table'] == ref_table and b['ref_id'] == rid) or b['ref_table'] == '':
+                return True
+    return False
+
+
+def _lookup_pages_head_meta_batch(conn: sqlite3.Connection, page_ids: list[str]) -> dict[str, dict[str, Any]]:
+    tables = _tables(conn)
+    if 'artifact_pages' not in tables or not page_ids:
+        return {}
+    uniq_ids = list(dict.fromkeys(str(pid) for pid in page_ids if pid))
+    if not uniq_ids:
+        return {}
+    pages_by_id: dict[str, sqlite3.Row] = {}
+    for i in range(0, len(uniq_ids), 500):
+        chunk = uniq_ids[i:i + 500]
+        marks = ', '.join('?' for _ in chunk)
+        for row in conn.execute(
+            f'SELECT id, version, head_version_id, size_bytes FROM artifact_pages WHERE id IN ({marks})',
+            chunk,
+        ).fetchall():
+            pages_by_id[str(row['id'])] = row
+    if not pages_by_id:
+        return {}
+    ver_by_id: dict[str, sqlite3.Row] = {}
+    vers_by_page: dict[str, list[sqlite3.Row]] = {}
+    if 'artifact_versions' in tables:
+        found_ids = list(pages_by_id)
+        for i in range(0, len(found_ids), 500):
+            chunk = found_ids[i:i + 500]
+            marks = ', '.join('?' for _ in chunk)
+            for v in conn.execute(
+                f'SELECT id, page_id, number, sha256, size_bytes, made_on, created '
+                f'FROM artifact_versions WHERE page_id IN ({marks})',
+                chunk,
+            ).fetchall():
+                vid = str(v['id'])
+                ver_by_id[vid] = v
+                vers_by_page.setdefault(str(v['page_id']), []).append(v)
+    out: dict[str, dict[str, Any]] = {}
+    for pid, page in pages_by_id.items():
+        head_id = str(page['head_version_id'] or '')
+        ver = ver_by_id.get(head_id) if head_id else None
+        if ver is None:
+            cand = vers_by_page.get(pid)
+            if cand:
+                ver = max(cand, key=lambda r: (int(r['number'] or 0), str(r['created'] or ''), str(r['id'])))
+        if ver is None:
+            out[pid] = {
+                'version_id': head_id,
+                'number': int(page['version'] or 1),
+                'sha256': '',
+                'size_bytes': int(page['size_bytes'] or 0),
+                'made_on': '',
+            }
+        else:
+            out[pid] = {
+                'version_id': str(ver['id']),
+                'number': int(ver['number'] or page['version'] or 1),
+                'sha256': str(ver['sha256'] or ''),
+                'size_bytes': int(ver['size_bytes'] or page['size_bytes'] or 0),
+                'made_on': str(ver['made_on'] or ''),
+            }
+    return out
+
 
 def _availability_conn(
     conn: sqlite3.Connection | None,
@@ -1329,13 +1703,19 @@ def _availability_conn(
     size: int = 0,
     owner_id: str = '',
     online_mirrors: list[str] | None = None,
+    cache: dict[str, Any] | None = None,
     svc: Any = None,
 ) -> dict[str, Any]:
     ref_table = str(ref_table or '')
     ref_id = str(ref_id or '')
     sha = str(sha256 or '')
     total = max(0, int(size or 0))
-    pinned = _is_pinned_conn(conn, sha256=sha, ref_table=ref_table, ref_id=ref_id, owner_id=owner_id) if conn is not None else False
+    if cache is not None:
+        pinned = _is_pinned_from_cache(cache, sha256=sha, ref_table=ref_table, ref_id=ref_id, owner_id=owner_id)
+        device_names: dict[str, str] | None = cache['device_names']
+    else:
+        pinned = _is_pinned_conn(conn, sha256=sha, ref_table=ref_table, ref_id=ref_id, owner_id=owner_id) if conn is not None else False
+        device_names = _device_names_conn(conn, svc) if conn is not None else None
 
     me = svc.home.identity().id if svc is not None else ''
     my_name = svc.home.identity().name if svc is not None else ''
@@ -1350,19 +1730,34 @@ def _availability_conn(
             'total': total,
         }
 
-    transfer_sha = sha or _REF_TRANSFERS.get((ref_table, ref_id), '')
-    transfer = _TRANSFERS.get(transfer_sha) if transfer_sha else None
+    transfer = _get_transfer(sha, ref_table, ref_id)
     if transfer is not None and transfer.get('state') in ('fetching', 'interrupted'):
         return {
             'state': transfer['state'],
             'device_id': str(transfer.get('device_id') or made_on or ''),
-            'device_name': str(transfer.get('device_name') or (svc.device_name(made_on) if svc and made_on else '')),
+            'device_name': str(
+                transfer.get('device_name') or (_resolve_device_name(svc, made_on, device_names) if made_on else '')
+            ),
             'pinned_offline': pinned,
             'progress': int(transfer.get('progress') or 0),
             'total': int(transfer.get('total') or total),
         }
 
-    if conn is not None:
+    if cache is not None:
+        row = cache['blobs_by_sha'].get(sha) if sha else None
+        if row is None and ref_table and ref_id:
+            ref_rows = cache['blobs_by_ref'].get((ref_table, ref_id))
+            row = ref_rows[0] if ref_rows else None
+        if row is not None and row['state'] == 'interrupted':
+            return {
+                'state': 'interrupted',
+                'device_id': str(made_on or ''),
+                'device_name': _resolve_device_name(svc, made_on, device_names) if made_on else '',
+                'pinned_offline': pinned,
+                'progress': 0,
+                'total': int(row['size'] or total),
+            }
+    elif conn is not None:
         row = None
         if sha:
             row = conn.execute('SELECT state, size FROM syncblobs WHERE sha256 = ?', (sha,)).fetchone()
@@ -1375,7 +1770,7 @@ def _availability_conn(
             return {
                 'state': 'interrupted',
                 'device_id': str(made_on or ''),
-                'device_name': svc.device_name(made_on) if svc and made_on else '',
+                'device_name': _resolve_device_name(svc, made_on, device_names) if made_on else '',
                 'pinned_offline': pinned,
                 'progress': 0,
                 'total': int(row['size'] or total),
@@ -1387,7 +1782,7 @@ def _availability_conn(
             return {
                 'state': 'remote_online',
                 'device_id': source_dev,
-                'device_name': svc.device_name(source_dev),
+                'device_name': _resolve_device_name(svc, source_dev, device_names),
                 'pinned_offline': pinned,
                 'progress': 0,
                 'total': total,
@@ -1400,7 +1795,7 @@ def _availability_conn(
             return {
                 'state': 'remote_online',
                 'device_id': m,
-                'device_name': svc.device_name(m),
+                'device_name': _resolve_device_name(svc, m, device_names),
                 'pinned_offline': pinned,
                 'progress': 0,
                 'total': total,
@@ -1408,7 +1803,7 @@ def _availability_conn(
         return {
             'state': 'remote_offline',
             'device_id': source_dev,
-            'device_name': svc.device_name(source_dev) if source_dev else '',
+            'device_name': _resolve_device_name(svc, source_dev, device_names) if source_dev else '',
             'pinned_offline': pinned,
             'progress': 0,
             'total': total,
@@ -1464,6 +1859,9 @@ def _page_availability_conn(
     page: Any,
     svc: Any,
     online_mirrors: list[str],
+    *,
+    cache: dict[str, Any] | None = None,
+    head_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     pid = str(getattr(page, 'id', '') or '')
     owner_id = str(getattr(page, 'owner_id', '') or '')
@@ -1473,14 +1871,13 @@ def _page_availability_conn(
     sha = ''
     made_on = ''
 
-    if conn is not None:
-        meta = _lookup_page_head_meta(conn, pid)
-        if meta:
-            head_id = meta.get('version_id') or head_id
-            version_num = int(meta.get('number') or version_num)
-            sha = meta.get('sha256') or ''
-            made_on = meta.get('made_on') or ''
-            size = int(meta.get('size_bytes') or size)
+    meta = head_meta if head_meta is not None else (_lookup_page_head_meta(conn, pid) if conn is not None else {})
+    if meta:
+        head_id = meta.get('version_id') or head_id
+        version_num = int(meta.get('number') or version_num)
+        sha = meta.get('sha256') or ''
+        made_on = meta.get('made_on') or ''
+        size = int(meta.get('size_bytes') or size)
 
     local_exists = False
     if head_id:
@@ -1502,10 +1899,16 @@ def _page_availability_conn(
         size=size,
         owner_id=owner_id,
         online_mirrors=online_mirrors,
+        cache=cache,
         svc=svc,
     )
-    if not avail['pinned_offline'] and head_id and conn is not None:
-        if _is_pinned_conn(conn, sha256=sha, ref_table='artifact_versions', ref_id=head_id, owner_id=owner_id):
+    if not avail['pinned_offline'] and head_id:
+        if cache is not None:
+            if _is_pinned_from_cache(cache, sha256=sha, ref_table='artifact_versions', ref_id=head_id, owner_id=owner_id):
+                avail['pinned_offline'] = True
+        elif conn is not None and _is_pinned_conn(
+            conn, sha256=sha, ref_table='artifact_versions', ref_id=head_id, owner_id=owner_id,
+        ):
             avail['pinned_offline'] = True
     return avail
 
@@ -1521,7 +1924,8 @@ def page_availability(page: Any, *, svc: Any = None) -> dict[str, Any] | None:
         return None
     online_mirrors = [d for d in svc.channels if getattr(svc, 'is_peer_mirror', lambda _x: False)(d)]
     with _open_db(svc) as conn:
-        return _page_availability_conn(conn, page, svc, online_mirrors)
+        cache = _load_availability_cache(conn, svc)
+        return _page_availability_conn(conn, page, svc, online_mirrors, cache=cache)
 
 
 def pages_availability_batch(pages: list[Any], *, svc: Any = None) -> dict[str, dict[str, Any] | None]:
@@ -1532,8 +1936,17 @@ def pages_availability_batch(pages: list[Any], *, svc: Any = None) -> dict[str, 
     online_mirrors = [d for d in svc.channels if getattr(svc, 'is_peer_mirror', lambda _x: False)(d)]
     out: dict[str, dict[str, Any] | None] = {}
     with _open_db(svc) as conn:
+        cache = _load_availability_cache(conn, svc)
+        meta_by_page = (
+            _lookup_pages_head_meta_batch(conn, [str(getattr(p, 'id', '') or '') for p in pages])
+            if conn is not None
+            else {}
+        )
         for page in pages:
-            out[str(getattr(page, 'id', '') or '')] = _page_availability_conn(conn, page, svc, online_mirrors)
+            pid = str(getattr(page, 'id', '') or '')
+            out[pid] = _page_availability_conn(
+                conn, page, svc, online_mirrors, cache=cache, head_meta=meta_by_page.get(pid, {}),
+            )
     return out
 
 
@@ -1543,22 +1956,21 @@ def _produced_file_availability_conn(
     svc: Any,
     prod_root: Path,
     online_mirrors: list[str],
+    *,
+    cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     fid = str(getattr(row, 'id', '') or '')
     owner_id = str(getattr(row, 'owner_id', '') or '')
     sha = str(getattr(row, 'sha256', '') or '')
     made_on = str(getattr(row, 'made_on', '') or '')
     size = int(getattr(row, 'size_bytes', 0) or 0)
-    me = svc.home.identity().id if svc is not None else ''
 
     local_exists = False
     if getattr(row, 'stored', False) and getattr(row, 'storage_key', ''):
         stored = _resolve_under(prod_root, str(row.storage_key))
         local_exists = bool(stored is not None and stored.is_file())
-    elif str(getattr(row, 'source', '') or '') == 'server' and getattr(row, 'path', ''):
+    if not local_exists and str(getattr(row, 'source', '') or '') == 'server' and getattr(row, 'path', ''):
         local_exists = os.path.isfile(str(row.path))
-    elif str(getattr(row, 'source', '') or '') in ('sandbox', 'pc') and (not made_on or made_on == me):
-        local_exists = True
 
     return _availability_conn(
         conn,
@@ -1570,6 +1982,7 @@ def _produced_file_availability_conn(
         size=size,
         owner_id=owner_id,
         online_mirrors=online_mirrors,
+        cache=cache,
         svc=svc,
     )
 
@@ -1585,7 +1998,8 @@ def produced_file_availability(row: Any, *, svc: Any = None) -> dict[str, Any] |
     online_mirrors = [d for d in svc.channels if getattr(svc, 'is_peer_mirror', lambda _x: False)(d)]
     prod_root = _produced_root(svc)
     with _open_db(svc) as conn:
-        return _produced_file_availability_conn(conn, row, svc, prod_root, online_mirrors)
+        cache = _load_availability_cache(conn, svc)
+        return _produced_file_availability_conn(conn, row, svc, prod_root, online_mirrors, cache=cache)
 
 
 def produced_files_availability_batch(rows: list[Any], *, svc: Any = None) -> dict[str, dict[str, Any] | None]:
@@ -1597,9 +2011,10 @@ def produced_files_availability_batch(rows: list[Any], *, svc: Any = None) -> di
     prod_root = _produced_root(svc)
     out: dict[str, dict[str, Any] | None] = {}
     with _open_db(svc) as conn:
+        cache = _load_availability_cache(conn, svc)
         for row in rows:
             out[str(getattr(row, 'id', '') or '')] = _produced_file_availability_conn(
-                conn, row, svc, prod_root, online_mirrors,
+                conn, row, svc, prod_root, online_mirrors, cache=cache,
             )
     return out
 
@@ -1661,6 +2076,7 @@ async def cancel_mirror(svc: Any) -> None:
     _MIRROR_LOCKS.pop(key, None)
     for k in [k for k in _THUMB_MISSES if k[0] == key]:
         _THUMB_MISSES.pop(k, None)
+    _clear_transfers_for_service(svc)
 
 
 def _mirror_lock(svc: Any) -> asyncio.Lock:
@@ -1699,7 +2115,15 @@ async def mirror_tick(svc: Any) -> dict[str, int]:
                 stats['pulled'] += await _pull_mirror_all(svc, budget_bytes)
 
         if is_mirror:
-            stats['evicted'] += await asyncio.to_thread(evict_to_budget, svc, budget_bytes)
+            evicted_now, sole_over = await asyncio.to_thread(_evict_to_budget_report, svc, budget_bytes)
+            stats['evicted'] += evicted_now
+            if sole_over and svc.channels:
+                confirmed = await shas_confirmed_on_peers(svc, sole_over)
+                if confirmed:
+                    evicted_more, _ = await asyncio.to_thread(
+                        _evict_to_budget_report, svc, budget_bytes, peer_confirmed_shas=confirmed,
+                    )
+                    stats['evicted'] += evicted_more
     return stats
 
 
@@ -1712,19 +2136,21 @@ def _collect_latest_small_versions(svc: Any) -> list[dict[str, Any]]:
         if not ({'artifact_pages', 'artifact_versions'} <= tables):
             return items
         owner = str(svc.engine.owner or '')
+        single = _single_person_for(svc.engine, conn)
         pages = conn.execute(
             'SELECT id, version, head_version_id FROM artifact_pages WHERE owner_id = ?',
             (owner,),
         ).fetchall()
-        for page in pages:
-            pid = str(page['id'])
-            meta = _lookup_page_head_meta(conn, pid)
+        page_ids = [str(p['id']) for p in pages]
+        meta_by_page = _lookup_pages_head_meta_batch(conn, page_ids)
+        for pid in page_ids:
+            meta = meta_by_page.get(pid) or {}
             vid = meta.get('version_id') or ''
             sha = meta.get('sha256') or ''
             size = int(meta.get('size_bytes') or 0)
             if not vid or size > EAGER_PAGE_MAX_BYTES:
                 continue
-            if not svc.engine.row_syncs('artifact_versions', vid):
+            if not _row_syncs(svc.engine, conn, 'artifact_versions', vid, tables=tables, single=single):
                 continue
             dest = _version_path(pid, vid, svc)
             if dest is None or dest.is_file():
@@ -1765,12 +2191,13 @@ async def _pull_eager_small_pages(svc: Any) -> int:
                 pulled += 1
                 continue
         except CallError as exc:
-            if exc.code == 'corrupt':
+            if exc.code != 'missing':
                 continue
             logger.debug('Blob fetch failed for page version %s: %s', item['version_id'], exc.message)
         # Fallback for legacy peers without blobs-v1 or versions lacking sha256
         if await group_files.fetch_page_version_legacy(
-            item['page_id'], item['version_id'], item['number'], item['made_on'], item['dest'], svc=svc,
+            item['page_id'], item['version_id'], item['number'], item['made_on'], item['dest'],
+            sha=item['sha256'], svc=svc,
         ):
             pulled += 1
     return pulled
@@ -1783,8 +2210,12 @@ def _collect_missing_thumbs(svc: Any) -> list[dict[str, Any]]:
     now = time.monotonic()
     svc_id = id(svc)
     with _open_db(svc) as conn:
-        if conn is None or 'produced_files' not in _tables(conn):
+        if conn is None:
             return items
+        tables = _tables(conn)
+        if 'produced_files' not in tables:
+            return items
+        single = _single_person_for(svc.engine, conn)
         rows = conn.execute(
             'SELECT id, owner_id, name, made_on, thumb_key FROM produced_files WHERE owner_id = ?',
             (owner,),
@@ -1795,7 +2226,7 @@ def _collect_missing_thumbs(svc: Any) -> list[dict[str, Any]]:
             made_on = str(row['made_on'] or '')
             if not made_on or made_on == me:
                 continue
-            if not svc.engine.row_syncs('produced_files', fid):
+            if not _row_syncs(svc.engine, conn, 'produced_files', fid, tables=tables, single=single):
                 continue
             if row['thumb_key']:
                 tp = _resolve_under(prod_root, str(row['thumb_key']))
@@ -1815,11 +2246,13 @@ async def _pull_produced_thumbs(svc: Any) -> int:
     pulled = 0
     svc_id = id(svc)
     items = await asyncio.to_thread(_collect_missing_thumbs, svc)
-    prod_root = _produced_root(svc)
+    if not items:
+        return 0
+    prod_root = await asyncio.to_thread(_produced_root, svc)
     for item in items:
         fid = item['id']
         thumb_key = f'{storage.folder_key(item["owner_id"], fid)}/thumb.jpg'
-        dest = _resolve_under(prod_root, thumb_key)
+        dest = await asyncio.to_thread(_resolve_under, prod_root, thumb_key)
         if dest is None:
             continue
         ok = await group_files.fetch_produced_thumb_into(fid, item['made_on'], dest, svc=svc)
@@ -1856,6 +2289,8 @@ def _collect_pinned_missing(svc: Any) -> list[dict[str, Any]]:
         if conn is None:
             return tasks
         tables = _tables(conn)
+        single = _single_person_for(svc.engine, conn)
+        prod_root = _produced_root(svc)
         pinned_pairs: list[tuple[str, str]] = []
         for pr in conn.execute(
             "SELECT ref_table, ref_id FROM syncpins WHERE owner_id = '' OR owner_id = ?",
@@ -1877,7 +2312,7 @@ def _collect_pinned_missing(svc: Any) -> list[dict[str, Any]]:
             if rt == 'artifact_pages' and {'artifact_pages', 'artifact_versions'} <= tables:
                 meta = _lookup_page_head_meta(conn, ri)
                 vid = meta.get('version_id') or ''
-                if not vid or not svc.engine.row_syncs('artifact_versions', vid):
+                if not vid or not _row_syncs(svc.engine, conn, 'artifact_versions', vid, tables=tables, single=single):
                     continue
                 dest = _version_path(ri, vid, svc)
                 if dest is not None and not dest.is_file():
@@ -1898,7 +2333,7 @@ def _collect_pinned_missing(svc: Any) -> list[dict[str, Any]]:
                     (ri,),
                 ).fetchone()
                 if row is None or str(row['owner_id'] or '') != owner \
-                        or not svc.engine.row_syncs('artifact_versions', ri):
+                        or not _row_syncs(svc.engine, conn, 'artifact_versions', ri, tables=tables, single=single):
                     continue
                 dest = _version_path(str(row['page_id']), ri, svc)
                 if dest is not None and not dest.is_file():
@@ -1920,10 +2355,10 @@ def _collect_pinned_missing(svc: Any) -> list[dict[str, Any]]:
                     'FROM produced_files WHERE id = ? AND owner_id = ?',
                     (ri, owner),
                 ).fetchone()
-                if row is None or not svc.engine.row_syncs('produced_files', ri):
+                if row is None or not _row_syncs(svc.engine, conn, 'produced_files', ri, tables=tables, single=single):
                     continue
                 if row['stored'] and row['storage_key']:
-                    p = _resolve_under(_produced_root(svc), str(row['storage_key']))
+                    p = _resolve_under(prod_root, str(row['storage_key']))
                     if p is not None and p.is_file():
                         continue
                 if str(row['source'] or '') == 'server' and row['path'] and os.path.isfile(str(row['path'])):
@@ -1948,7 +2383,9 @@ async def _pull_pinned_items(svc: Any) -> int:
 
     pulled = 0
     items = await asyncio.to_thread(_collect_pinned_missing, svc)
-    prod_root = _produced_root(svc)
+    if not items:
+        return 0
+    prod_root = await asyncio.to_thread(_produced_root, svc)
     for item in items:
         if getattr(svc, '_closing', False) or getattr(svc, 'engine', None) is None or not svc.channels:
             break
@@ -1968,15 +2405,17 @@ async def _pull_pinned_items(svc: Any) -> int:
                     )
                     pulled += 1
                     continue
-            except CallError:
-                pass
+            except CallError as exc:
+                if exc.code != 'missing':
+                    continue
             if await group_files.fetch_page_version_legacy(
-                item['page_id'], item['version_id'], item['number'], item['made_on'], item['dest'], svc=svc,
+                item['page_id'], item['version_id'], item['number'], item['made_on'], item['dest'],
+                sha=item['sha256'], svc=svc,
             ):
                 pulled += 1
         elif item['kind'] == 'produced_file':
             key = f"{storage.folder_key(item['owner_id'], item['id'])}/file/{storage.safe_name(item['name'])}"
-            dest = _resolve_under(prod_root, key)
+            dest = await asyncio.to_thread(_resolve_under, prod_root, key)
             if dest is None:
                 continue
             ok = await _pull_one_produced_file(svc, item, key, dest)
@@ -2009,7 +2448,7 @@ async def _pull_one_produced_file(svc: Any, item: dict[str, Any], key: str, dest
             await asyncio.to_thread(_update_produced_local, svc, str(item['id']), {'stored': 1, 'storage_key': key})
             return got or 1
         except CallError as exc:
-            if exc.code in ('corrupt', 'refused'):
+            if exc.code != 'missing':
                 return 0
             logger.debug('Blob fetch failed for produced file %s: %s', item['id'], exc.message)
 
@@ -2019,6 +2458,7 @@ async def _pull_one_produced_file(svc: Any, item: dict[str, Any], key: str, dest
             got = await group_files.receive_from_service(
                 svc, peer, 'produced_file', {'id': str(item['id'])}, dest, limit,
             )
+            await cleanup_after_legacy_fetch(dest, sha, ref_table='produced_files', ref_id=str(item['id']))
             digest = await asyncio.to_thread(file_sha256, dest)
             await asyncio.to_thread(
                 record_local_blob, digest, got, state='ready', kind=str(item.get('file_kind') or ''),
@@ -2042,6 +2482,7 @@ def _collect_mirror_missing(svc: Any, budget_bytes: int) -> tuple[list[dict[str,
         if conn is None:
             return [], budget_bytes
         tables = _tables(conn)
+        single = _single_person_for(svc.engine, conn)
         pinned_pages, _ = _pinned_ref_ids_conn(conn, 'artifact_pages', owner_id=owner)
         pinned_vers, _ = _pinned_ref_ids_conn(conn, 'artifact_versions', owner_id=owner)
         pinned_pfs, pinned_shas = _pinned_ref_ids_conn(conn, 'produced_files', owner_id=owner)
@@ -2060,7 +2501,7 @@ def _collect_mirror_missing(svc: Any, budget_bytes: int) -> tuple[list[dict[str,
                 pid = str(row['page_id'])
                 sha = str(row['sha256'] or '')
                 size = int(row['size_bytes'] or 0)
-                if size > budget_bytes or not svc.engine.row_syncs('artifact_versions', vid):
+                if size > budget_bytes or not _row_syncs(svc.engine, conn, 'artifact_versions', vid, tables=tables, single=single):
                     continue
                 dest = _version_path(pid, vid, svc)
                 if dest is None:
@@ -2099,7 +2540,7 @@ def _collect_mirror_missing(svc: Any, budget_bytes: int) -> tuple[list[dict[str,
                 fid = str(row['id'])
                 sha = str(row['sha256'] or '')
                 size = int(row['size_bytes'] or 0)
-                if size > budget_bytes or not svc.engine.row_syncs('produced_files', fid):
+                if size > budget_bytes or not _row_syncs(svc.engine, conn, 'produced_files', fid, tables=tables, single=single):
                     continue
                 local = False
                 actual_size = size
@@ -2142,7 +2583,7 @@ def _collect_mirror_missing(svc: Any, budget_bytes: int) -> tuple[list[dict[str,
                 aid = str(row['id'])
                 sha = str(row['sha256'] or '')
                 size = int(row['size_bytes'] or 0)
-                if size > budget_bytes or not svc.engine.row_syncs('artifacts', aid):
+                if size > budget_bytes or not _row_syncs(svc.engine, conn, 'artifacts', aid, tables=tables, single=single):
                     continue
                 dest = _resolve_under(img_root, row['storage_key'])
                 if dest is None:
@@ -2188,7 +2629,9 @@ async def _pull_mirror_all(svc: Any, budget_bytes: int) -> int:
 
     pulled = 0
     items, remaining_budget = await asyncio.to_thread(_collect_mirror_missing, svc, budget_bytes)
-    prod_root = _produced_root(svc)
+    if not items:
+        return 0
+    prod_root = await asyncio.to_thread(_produced_root, svc)
 
     for item in items:
         if getattr(svc, '_closing', False) or getattr(svc, 'engine', None) is None or not svc.channels:
@@ -2214,16 +2657,17 @@ async def _pull_mirror_all(svc: Any, budget_bytes: int) -> int:
                     pulled += 1
                     continue
             except CallError as exc:
-                if exc.code in ('corrupt', 'refused'):
+                if exc.code != 'missing':
                     continue
             if await group_files.fetch_page_version_legacy(
-                item['page_id'], item['version_id'], item['number'], item['made_on'], item['dest'], svc=svc,
+                item['page_id'], item['version_id'], item['number'], item['made_on'], item['dest'],
+                sha=item['sha256'], svc=svc,
             ):
                 remaining_budget = max(0, remaining_budget - int(item.get('size_bytes') or 0))
                 pulled += 1
         elif item['kind'] == 'produced_file':
             key = f"{storage.folder_key(item['owner_id'], item['id'])}/file/{storage.safe_name(item['name'])}"
-            dest = _resolve_under(prod_root, key)
+            dest = await asyncio.to_thread(_resolve_under, prod_root, key)
             if dest is None:
                 continue
             got = await _pull_one_produced_file(svc, item, key, dest, max_bytes=item_cap)
@@ -2233,6 +2677,7 @@ async def _pull_mirror_all(svc: Any, budget_bytes: int) -> int:
         elif item['kind'] == 'artifact':
             limit = min(max(int(item['size_bytes'] or 0), MAX_UPLOAD_FILE_BYTES) * 2, item_cap)
             done = False
+            skip_legacy = False
             if is_valid_sha(item['sha256']):
                 try:
                     got = await fetch_blob(
@@ -2248,13 +2693,17 @@ async def _pull_mirror_all(svc: Any, budget_bytes: int) -> int:
                     remaining_budget = max(0, remaining_budget - got)
                     done = True
                     pulled += 1
-                except CallError:
-                    pass
-            if not done:
+                except CallError as exc:
+                    if exc.code != 'missing':
+                        skip_legacy = True
+            if not done and not skip_legacy:
                 for peer in await rank_peers_async(svc, require_blobs=False):
                     try:
                         got = await group_files.receive_from_service(
                             svc, peer, 'artifact_file', {'id': item['id'], 'variant': 'original'}, item['dest'], limit,
+                        )
+                        await cleanup_after_legacy_fetch(
+                            item['dest'], item['sha256'], ref_table='artifacts', ref_id=item['id'],
                         )
                         digest = await asyncio.to_thread(file_sha256, item['dest'])
                         await asyncio.to_thread(
@@ -2269,31 +2718,54 @@ async def _pull_mirror_all(svc: Any, budget_bytes: int) -> int:
     return pulled
 
 
-def evict_to_budget(svc: Any, budget_bytes: int) -> int:
+def _candidate_is_pinned_conn(
+    conn: sqlite3.Connection,
+    sha: str,
+    *,
+    pf_ids: list[str],
+    ver_ids: list[str],
+    page_ids: list[str],
+) -> bool:
+    if _is_pinned_conn(conn, sha256=sha):
+        return True
+    for fid in pf_ids:
+        if _is_pinned_conn(conn, sha256=sha, ref_table='produced_files', ref_id=fid):
+            return True
+    for vid in ver_ids:
+        if _is_pinned_conn(conn, sha256=sha, ref_table='artifact_versions', ref_id=vid):
+            return True
+    for pid in page_ids:
+        if _is_pinned_conn(conn, sha256=sha, ref_table='artifact_pages', ref_id=pid):
+            return True
+    return _sha_is_protected_by_syncpins(conn, sha)
+
+
+def _evict_to_budget_report(
+    svc: Any,
+    budget_bytes: int,
+    *,
+    peer_confirmed_shas: set[str] | frozenset[str] | None = None,
+) -> tuple[int, list[str]]:
     """Evict oldest unpinned cached blobs LRU past ``budget_bytes``.
 
-    - NEVER emits sync tombstones (only deletes local disk copies and clears
-      local-only columns such as ``produced_files.stored/storage_key/thumb_key``).
-    - NEVER evicts ``pinned_offline = 1`` blobs (including versions whose parent
-      ``ArtifactPage`` is pinned).
-    - Deprioritizes sole-holder ``made_on == me`` blobs so copies pulled from
-      other devices are evicted before blobs created on this device.
+    Returns ``(evicted_count, remaining_unconfirmed_sole_shas_if_still_over_budget)``.
     """
     if svc is None or getattr(svc, 'engine', None) is None:
-        return 0
+        return 0, []
     me = svc.home.identity().id
+    confirmed = set(peer_confirmed_shas or ())
     evicted = 0
 
     with _open_db(svc) as conn:
         if conn is None:
-            return 0
+            return 0, []
         tables = _tables(conn)
         rows = conn.execute(
             "SELECT sha256, size, state, pinned_offline, last_used, kind, ref_table, ref_id "
             "FROM syncblobs WHERE state = 'ready'"
         ).fetchall()
         if not rows:
-            return 0
+            return 0, []
 
         # Pages pinned by ('artifact_pages', page_id) protect all their versions too.
         pinned_pages, _ = _pinned_ref_ids_conn(conn, 'artifact_pages')
@@ -2316,7 +2788,9 @@ def evict_to_budget(svc: Any, budget_bytes: int) -> int:
             pinned = bool(row['pinned_offline']) or sha in pinned_shas
             paths: list[Path] = []
             pf_ids_to_clear: list[str] = []
-            is_sole_holder = False
+            ver_ids: list[str] = []
+            page_ids: list[str] = []
+            is_local_origin = False
 
             # Resolve all local disk files referencing this sha
             if 'artifact_versions' in tables:
@@ -2326,10 +2800,13 @@ def evict_to_budget(svc: Any, budget_bytes: int) -> int:
                 ).fetchall()
                 for vr in vrows:
                     vid, pid = str(vr['id']), str(vr['page_id'])
+                    ver_ids.append(vid)
+                    page_ids.append(pid)
                     if pid in pinned_pages or vid in pinned_vers:
                         pinned = True
-                    if str(vr['made_on'] or '') == me:
-                        is_sole_holder = True
+                    made_on = str(vr['made_on'] or '')
+                    if not made_on or made_on == me:
+                        is_local_origin = True
                     vp = _version_path(pid, vid, svc)
                     if vp is not None and vp.is_file():
                         paths.append(vp)
@@ -2343,8 +2820,9 @@ def evict_to_budget(svc: Any, budget_bytes: int) -> int:
                     fid = str(pr['id'])
                     if fid in pinned_pfs:
                         pinned = True
-                    if str(pr['made_on'] or '') == me:
-                        is_sole_holder = True
+                    made_on = str(pr['made_on'] or '')
+                    if not made_on or made_on == me:
+                        is_local_origin = True
                     if pr['stored'] and pr['storage_key']:
                         sp = _resolve_under(prod_root, str(pr['storage_key']))
                         if sp is not None and sp.is_file():
@@ -2364,6 +2842,8 @@ def evict_to_budget(svc: Any, budget_bytes: int) -> int:
                         ip = _resolve_under(img_root, str(ar['storage_key']))
                         if ip is not None and ip.is_file():
                             paths.append(ip)
+                            # Local chat images lack made_on; treat as sole-holder unless a peer confirms the SHA.
+                            is_local_origin = True
 
             # Deduplicate paths and sum real disk usage across independent copies
             uniq_paths = list(dict.fromkeys(paths))
@@ -2375,37 +2855,76 @@ def evict_to_budget(svc: Any, budget_bytes: int) -> int:
                     disk_size += p.stat().st_size
             size = disk_size or int(row['size'] or 0)
             total += size
+            sole_unconfirmed = is_local_origin and sha not in confirmed
             entries.append({
                 'sha': sha,
                 'size': size,
                 'pinned': pinned,
-                'sole': 1 if is_sole_holder else 0,
+                'local_origin': 1 if is_local_origin else 0,
+                'sole_unconfirmed': sole_unconfirmed,
                 'last_used': float(row['last_used'] or 0.0),
                 'paths': uniq_paths,
                 'pf_ids': list(dict.fromkeys(pf_ids_to_clear)),
+                'ver_ids': list(dict.fromkeys(ver_ids)),
+                'page_ids': list(dict.fromkeys(page_ids)),
             })
 
         if total <= budget_bytes:
-            return 0
+            return 0, []
 
-        # Evict non-sole-holder unpinned blobs oldest-first; deprioritize sole-holder made_on blobs.
-        candidates = [e for e in entries if not e['pinned']]
-        candidates.sort(key=lambda e: (e['sole'], e['last_used'], e['sha']))
+        # EXCLUDE sole-holder blobs completely unless another peer is confirmed to hold the SHA.
+        candidates = [e for e in entries if not e['pinned'] and not e['sole_unconfirmed']]
+        candidates.sort(key=lambda e: (e['local_origin'], e['last_used'], e['sha']))
 
         for item in candidates:
             if total <= budget_bytes:
                 break
-            for p in item['paths']:
-                with contextlib.suppress(OSError):
-                    p.unlink()
-            for fid in item['pf_ids']:
-                # Local columns only -> zero sync tombstones or peer deletions; keep thumb_key intact.
-                conn.execute(
-                    "UPDATE produced_files SET stored = 0, storage_key = '' WHERE id = ?",
-                    (fid,),
-                )
-            conn.execute('DELETE FROM syncblobs WHERE sha256 = ? AND pinned_offline = 0', (item['sha'],))
+            with _PIN_EVICT_LOCK:
+                with _immediate_tx(conn):
+                    if _candidate_is_pinned_conn(
+                        conn,
+                        item['sha'],
+                        pf_ids=item['pf_ids'],
+                        ver_ids=item['ver_ids'],
+                        page_ids=item['page_ids'],
+                    ):
+                        continue
+                    for p in item['paths']:
+                        with contextlib.suppress(OSError):
+                            p.unlink()
+                    for fid in item['pf_ids']:
+                        # Local columns only -> zero sync tombstones or peer deletions; keep thumb_key intact.
+                        conn.execute(
+                            "UPDATE produced_files SET stored = 0, storage_key = '' WHERE id = ?",
+                            (fid,),
+                        )
+                    conn.execute('DELETE FROM syncblobs WHERE sha256 = ? AND pinned_offline = 0', (item['sha'],))
             total -= item['size']
             evicted += 1
 
+        remaining_sole = (
+            [e['sha'] for e in entries if not e['pinned'] and e['sole_unconfirmed']]
+            if total > budget_bytes
+            else []
+        )
+
+    return evicted, remaining_sole
+
+
+def evict_to_budget(
+    svc: Any,
+    budget_bytes: int,
+    *,
+    peer_confirmed_shas: set[str] | frozenset[str] | None = None,
+) -> int:
+    """Evict oldest unpinned cached blobs LRU past ``budget_bytes``.
+
+    - NEVER emits sync tombstones (only deletes local disk copies and clears
+      local-only columns such as ``produced_files.stored/storage_key``).
+    - NEVER evicts ``pinned_offline = 1`` blobs (including versions whose parent
+      ``ArtifactPage`` is pinned), serialized against ``set_pinned``.
+    - NEVER evicts sole-holder blobs (``made_on == me``/empty, or local
+      ``artifacts`` chat images) unless another peer is confirmed to hold the SHA.
+    """
+    evicted, _ = _evict_to_budget_report(svc, budget_bytes, peer_confirmed_shas=peer_confirmed_shas)
     return evicted

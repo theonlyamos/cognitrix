@@ -269,8 +269,10 @@ TRIGGER_AUTHORITY = frozenset({'authority_kind', 'authority_id', 'requested_by'}
 THREAD_STATE = frozenset({'snoozed_until', 'settled', 'settled_at'})
 # An artifact page's head metadata must move together so offline concurrent
 # publishes never leave a torn head (e.g. one peer's head_version_id with
-# another peer's title, version number, or size_bytes).
-PAGE_HEAD = frozenset({'head_version_id', 'version', 'title', 'format', 'size_bytes', 'updated', 'task_id'})
+# another peer's version number, format, or size_bytes). ``title`` syncs
+# independently via LWW so standalone offline renames (PATCH /artifact-pages)
+# do not revert a newer head_version_id/version/format/size_bytes.
+PAGE_HEAD = frozenset({'head_version_id', 'version', 'format', 'size_bytes', 'updated', 'task_id'})
 
 # An install-local principal stays distinguishable from a local UUID while
 # visiting another device. A round trip restores the original reference.

@@ -194,7 +194,7 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
     const params: { v: number; version_id?: string } = { v: shownVersion };
     if (activeVersionId) params.version_id = activeVersionId;
     api.get<{ url: string; version: number; version_id?: string }>(`/artifact-pages/${page.id}/frame`, { params })
-      .then(({ data }) => { if (live) setFrame({ url: data.url, version: data.version, versionId: data.version_id ?? activeVersionId }); })
+      .then(({ data }) => { if (live) setFrame({ url: data.url, version: data.version, versionId: data.version_id || activeVersionId }); })
       .catch((e) => { if (live) setNotice(errorMessage(e, tr('ui.artifacts.artifactViewer.thatVersionIsGone'))); });
     return () => { live = false; };
   }, [page, shownVersion, pinnedVersion, pinnedVersionId, activeVersionId, frame?.version, frame?.versionId]);
@@ -224,6 +224,10 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
 
   useEffect(() => {
     if (!versionsOpen) return;
+    const menu = versionsMenuRef.current;
+    const target = menu?.querySelector<HTMLButtonElement>('[role="menuitemradio"][aria-checked="true"]')
+      ?? menu?.querySelector<HTMLButtonElement>('[role="menuitemradio"]');
+    target?.focus();
     const close = (event: MouseEvent) => { if (!versionsRef.current?.contains(event.target as Node)) setVersionsOpen(false); };
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -253,7 +257,12 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
   const submitComment = async (body: string, opts: { threadId?: string; sendToAgent: boolean }) => {
     try {
       const { data } = await api.post<{ threads: CommentThread[]; agent: string; id: string }>(`/artifact-pages/${pageId}/comments`, {
-        body, thread_id: opts.threadId || '', anchor: opts.threadId ? null : draftAnchor, version: shownVersion, send_to_agent: opts.sendToAgent,
+        body,
+        thread_id: opts.threadId || '',
+        anchor: opts.threadId ? null : draftAnchor,
+        version: shownVersion,
+        ...(activeVersionId ? { version_id: activeVersionId } : {}),
+        send_to_agent: opts.sendToAgent,
       });
       setThreads(data.threads);
       setDraftAnchor(null);
@@ -478,7 +487,7 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
             </button>
           ))}
         </div>
-        {page.availability && (
+        {page.availability && owner && (
           <button
             type="button"
             disabled={pinningOffline}
@@ -628,8 +637,10 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
       )}
       {behind && (
         <div className="flex flex-none items-center gap-2 border-b border-line bg-panel-2 px-3 py-1.5 text-[12.5px] text-fg-dim">
-          {shownVersion === page.version && activeVersion?.made_on_name
-            ? `${tr('ui.artifacts.artifactViewer.concurrentEdit')} · v${shownVersion} (${activeVersion.made_on_name}).`
+          {shownVersion === page.version
+            ? (activeVersion?.made_on_name
+              ? tr('ui.artifacts.artifactViewer.concurrentEditVersionOnDevice', { shownVersion, device: activeVersion.made_on_name })
+              : tr('ui.artifacts.artifactViewer.concurrentEditVersion', { shownVersion }))
             : tr('ui.artifacts.artifactViewer.youReLookingAtVersion', { shownVersion, version: page.version })}
           <button type="button" className="font-medium text-fg underline-offset-2 hover:underline" onClick={() => { setPinnedVersion(null); setPinnedVersionId(null); }}>{tr('ui.artifacts.artifactViewer.showLatest')}</button>
         </div>

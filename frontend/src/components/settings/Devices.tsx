@@ -310,10 +310,11 @@ function ThisDevice({ status, onChange }: { status: DevicesStatus; onChange: () 
     setBudgetGb(mbToGbInput(status.this.mirror_budget_mb));
   }, [status.this.mirror_budget_mb]);
 
+  const canConfigureMirror = status.grouped && status.mine;
   const parsedGb = Number(budgetGb);
   const budgetMb = Number.isFinite(parsedGb) ? Math.round(parsedGb * 1024) : Number.NaN;
   const savedBudgetMb = status.this.mirror_budget_mb ?? DEFAULT_MIRROR_BUDGET_MB;
-  const budgetDirty = mirror && budgetMb !== savedBudgetMb;
+  const budgetDirty = canConfigureMirror && mirror && budgetMb !== savedBudgetMb;
   const dirty = name.trim() !== status.this.name || publicAddress.trim() !== status.this.public_address || budgetDirty;
 
   const toggleMirror = async (on: boolean) => {
@@ -367,40 +368,42 @@ function ThisDevice({ status, onChange }: { status: DevicesStatus; onChange: () 
       <p className="text-[12px] text-fg-dim">
         {tr('ui.settings.devices.reachableAtValueAddAnother', { value: status.this.addresses.length ? status.this.addresses.join(', ') : tr('ui.settings.devices.noAddressYet') })}
       </p>
-      <div className="border-t border-line pt-3">
-        <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
-          <div className="min-w-0 flex-1 basis-[200px]">
-            <div className="text-[13px] font-medium">{tr('ui.settings.devices.mirrorLabel')}</div>
-            <p className="mt-0.5 text-[12px] leading-snug text-fg-dim">
-              {tr('ui.settings.devices.mirrorExplain')}
-            </p>
+      {canConfigureMirror && (
+        <div className="border-t border-line pt-3">
+          <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
+            <div className="min-w-0 flex-1 basis-[200px]">
+              <div className="text-[13px] font-medium">{tr('ui.settings.devices.mirrorLabel')}</div>
+              <p className="mt-0.5 text-[12px] leading-snug text-fg-dim">
+                {tr('ui.settings.devices.mirrorExplain')}
+              </p>
+            </div>
+            <Switch
+              label={tr('ui.settings.devices.mirrorLabel')}
+              checked={mirror}
+              disabled={busy}
+              onChange={(on) => { void toggleMirror(on); }}
+            />
           </div>
-          <Switch
-            label={tr('ui.settings.devices.mirrorLabel')}
-            checked={mirror}
-            disabled={busy}
-            onChange={(on) => { void toggleMirror(on); }}
-          />
+          {mirror && (
+            <div className="mt-2.5 max-w-xs space-y-1">
+              <label className="block text-[12px] text-fg-dim">
+                {tr('ui.settings.devices.mirrorBudgetGb')}
+                <input
+                  type="number"
+                  min="0.25"
+                  max="1024"
+                  step="any"
+                  className={inputClass}
+                  value={budgetGb}
+                  disabled={busy}
+                  onChange={(e) => setBudgetGb(e.target.value)}
+                />
+              </label>
+              <p className="text-[11.5px] text-fg-dim">{tr('ui.settings.devices.mirrorBudgetHint')}</p>
+            </div>
+          )}
         </div>
-        {mirror && (
-          <div className="mt-2.5 max-w-xs space-y-1">
-            <label className="block text-[12px] text-fg-dim">
-              {tr('ui.settings.devices.mirrorBudgetGb')}
-              <input
-                type="number"
-                min="0.25"
-                max="1024"
-                step="any"
-                className={inputClass}
-                value={budgetGb}
-                disabled={busy}
-                onChange={(e) => setBudgetGb(e.target.value)}
-              />
-            </label>
-            <p className="text-[11.5px] text-fg-dim">{tr('ui.settings.devices.mirrorBudgetHint')}</p>
-          </div>
-        )}
-      </div>
+      )}
       <div className="flex items-center gap-2">
         <button type="button" className={buttonClass} disabled={!dirty || busy || !name.trim()} onClick={save}>{tr('ui.settings.devices.save')}</button>
         {error && <span className="text-[12px] text-danger">{error}</span>}
