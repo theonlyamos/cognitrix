@@ -1,10 +1,10 @@
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import TitleBar from './TitleBar';
 import { __resetDesktopUpdateStoreForTests } from '@/hooks/useDesktopUpdate';
-import type { UpdateProgress, UpdateStatus } from '@/lib/desktop';
+import { RELEASES_URL, type UpdateProgress, type UpdateStatus } from '@/lib/desktop';
 
 const MB = 1024 * 1024;
 
@@ -138,6 +138,8 @@ describe('TitleBar', () => {
     ['idle', makeStatus({ phase: 'idle', enabled: true })],
     ['checking', makeStatus({ phase: 'checking', enabled: true })],
     ['disabled', makeStatus({ phase: 'ready', version: '0.7.37', enabled: false })],
+    ['ready with null version', makeStatus({ phase: 'ready', version: null, enabled: true })],
+    ['ready with whitespace version', makeStatus({ phase: 'ready', version: '   ', enabled: true })],
   ])('hides the update pill when status is %s', async (_label, status) => {
     enableDesktop();
     mockStatusResponse(status);
@@ -145,12 +147,11 @@ describe('TitleBar', () => {
     render(<TitleBar />);
 
     expect(await screen.findByText('v0.7.36')).toBeInTheDocument();
-    // Only window controls (Minimize, Maximize, Close) should be rendered.
     const buttons = screen.getAllByRole('button');
     expect(buttons.map((b) => b.getAttribute('aria-label'))).toEqual(['Minimize', 'Maximize', 'Close']);
   });
 
-  it('shows a downloading pill and opens a progress popover with background-download copy', async () => {
+  it('shows a downloading pill (determinate & indeterminate) and portals the popover into document.body', async () => {
     enableDesktop();
     mockStatusResponse(
       makeStatus({
@@ -161,16 +162,25 @@ describe('TitleBar', () => {
       }),
     );
 
-    render(
+    const { container } = render(
       <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
         <TitleBar />
       </MemoryRouter>,
     );
 
     const pill = await screen.findByRole('button', { name: 'Downloading v0.7.37 · 14%' });
+    expect(pill).toHaveAttribute('aria-expanded', 'false');
+    expect(pill).not.toHaveAttribute('aria-controls');
+
     await userEvent.click(pill);
 
     const dialog = screen.getByRole('dialog');
+    // Portaled outside <header> directly into document.body (H3).
+    expect(container.querySelector('header')?.contains(dialog)).toBe(false);
+    expect(dialog.parentElement).toBe(document.body);
+    expect(pill).toHaveAttribute('aria-expanded', 'true');
+    expect(pill).toHaveAttribute('aria-controls', dialog.id);
+
     expect(within(dialog).getByText('Downloading Cognitrix v0.7.37')).toBeInTheDocument();
     const bar = within(dialog).getByRole('progressbar', { name: 'Update progress' });
     expect(bar).toHaveAttribute('aria-valuenow', '14');
@@ -182,13 +192,31 @@ describe('TitleBar', () => {
       'href',
       '/settings/desktop',
     );
+
+    // Indeterminate download (total: null) omits aria-valuenow and uses generic downloading pill label.
+    act(() => {
+      emitDesktopEvent(
+        'update-status',
+        makeStatus({
+          phase: 'downloading',
+          version: '0.7.37',
+          downloaded: 4 * MB,
+          total: null,
+        }),
+      );
+    });
+
+    expect(await screen.findByRole('button', { name: 'Downloading update…' })).toBeInTheDocument();
+    const indeterminateBar = within(screen.getByRole('dialog')).getByRole('progressbar', { name: 'Update progress' });
+    expect(indeterminateBar).not.toHaveAttribute('aria-valuenow');
+    expect(within(screen.getByRole('dialog')).getByText(/4\.0 MB so far/)).toBeInTheDocument();
   });
 
-  it('handles ready pill, confirmation popover, plain-text notes, Update & restart, Later deferral, dismissal, and new-version reset', async () => {
+  it('handles ready pill, metaNoCurrent, focus management (open, Escape, Later, blur), deferral, auto-close, and install', async () => {
     enableDesktop();
     mockStatusResponse(
       makeStatus({
-        current: '0.7.36',
+        current: '',
         phase: 'ready',
         version: '0.7.37',
         notes: '<b>Faster startup</b>\n- Fixed tray icon',
@@ -198,19 +226,18 @@ describe('TitleBar', () => {
     render(
       <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
         <TitleBar />
+        <button type="button">Outside target</button>
       </MemoryRouter>,
     );
 
-    // Prominent lime pill
     const readyPill = await screen.findByRole('button', { name: 'Update ready · v0.7.37' });
-    expect(readyPill).toHaveClass('bg-accent', 'text-accent-foreground');
 
-    // Click opens confirmation popover
+    // Click opens confirmation popover and moves focus into the dialog (M5).
     await userEvent.click(readyPill);
     const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveFocus();
     expect(within(dialog).getByText('Cognitrix v0.7.37 is ready')).toBeInTheDocument();
-    expect(within(dialog).getByText('Downloaded & verified · currently v0.7.36')).toBeInTheDocument();
-    // Plain text notes (HTML tags rendered literally, never injected)
+    expect(within(dialog).getByText('Downloaded & verified')).toBeInTheDocument();
     expect(within(dialog).getByText(/<b>Faster startup<\/b>/)).toBeInTheDocument();
     expect(dialog.querySelector('b')).toBeNull();
     expect(
@@ -221,31 +248,43 @@ describe('TitleBar', () => {
       '/settings/desktop',
     );
 
-    // Escape closes popover
+    // Escape closes popover and restores focus to trigger.
     await userEvent.keyboard('{Escape}');
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(readyPill).toHaveFocus();
 
-    // Re-open and close via outside click
+    // Re-open and close via outside click.
     await userEvent.click(readyPill);
     expect(screen.getByRole('dialog')).toBeInTheDocument();
     await userEvent.click(document.body);
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
-    // Re-open and click Later -> defers & closes, pill becomes muted
+    // Re-open and close via blur to an outside focusable element.
+    await userEvent.click(readyPill);
+    const openDialog = screen.getByRole('dialog');
+    const outsideBtn = screen.getByRole('button', { name: 'Outside target' });
+    fireEvent.blur(openDialog, { relatedTarget: outsideBtn });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Re-open and click Later -> defers, closes, restores focus to trigger, pill switches to muted label.
     await userEvent.click(readyPill);
     await userEvent.click(screen.getByRole('button', { name: 'Later' }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(sessionStorage.getItem('cognitrix.update.deferredVersion')).toBe('0.7.37');
 
     const deferredPill = screen.getByRole('button', { name: 'v0.7.37 ready' });
-    expect(deferredPill).toHaveClass('bg-panel-2', 'text-fg-dim');
-    expect(deferredPill).not.toHaveClass('bg-accent');
+    expect(deferredPill).toHaveFocus();
 
-    // Clicking muted pill re-opens confirmation popover
+    // Clicking deferred pill re-opens confirmation popover; transitioning to idle auto-closes it.
     await userEvent.click(deferredPill);
     expect(screen.getByRole('dialog')).toBeInTheDocument();
 
-    // Arriving new version clears deferral and restores prominent lime pill
+    act(() => {
+      emitDesktopEvent('update-status', makeStatus({ current: '0.7.36', phase: 'idle', version: null }));
+    });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Arriving new version clears deferral, shows meta with current version, and installs on click.
     act(() => {
       emitDesktopEvent(
         'update-status',
@@ -260,11 +299,34 @@ describe('TitleBar', () => {
 
     expect(sessionStorage.getItem('cognitrix.update.deferredVersion')).toBeNull();
     const newReadyPill = await screen.findByRole('button', { name: 'Update ready · v0.7.38' });
-    expect(newReadyPill).toHaveClass('bg-accent', 'text-accent-foreground');
+    await userEvent.click(newReadyPill);
+    expect(within(screen.getByRole('dialog')).getByText('Downloaded & verified · currently v0.7.36')).toBeInTheDocument();
 
-    // Clicking Update & restart invokes install_update
     await userEvent.click(screen.getByRole('button', { name: 'Update & restart' }));
     await waitFor(() => expect(tauriInvoke).toHaveBeenCalledWith('install_update', undefined));
+  });
+
+  it('opens Settings in the main window from popout mode instead of navigating in-place (M4)', async () => {
+    enableDesktop();
+    mockStatusResponse(makeStatus({ current: '0.7.36', phase: 'ready', version: '0.7.37' }));
+
+    render(
+      <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <TitleBar popout mainPath="/home?chat=c1" />
+      </MemoryRouter>,
+    );
+
+    const pill = await screen.findByRole('button', { name: 'Update ready · v0.7.37' });
+    await userEvent.click(pill);
+
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).queryByRole('link', { name: 'Settings › Desktop app' })).not.toBeInTheDocument();
+
+    const settingsBtn = within(dialog).getByRole('button', { name: 'Settings › Desktop app' });
+    await userEvent.click(settingsBtn);
+
+    expect(tauriInvoke).toHaveBeenCalledWith('show_main_window', { path: '/settings/desktop' });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
   it('shows installing indicator and disables actions while installing', async () => {
@@ -294,7 +356,7 @@ describe('TitleBar', () => {
     expect(within(dialog).getByRole('button', { name: 'Later' })).toBeDisabled();
   });
 
-  it('shows error pill, alert message, Retry update, Releases link, and Dismiss', async () => {
+  it('shows error pill, alert message, Retry update, Releases link, and Dismiss calling dismiss_update_error', async () => {
     enableDesktop();
     mockStatusResponse(
       makeStatus({
@@ -308,31 +370,50 @@ describe('TitleBar', () => {
     render(<TitleBar />);
 
     const errPill = await screen.findByRole('button', { name: 'Update failed' });
-    expect(errPill).toHaveClass('text-danger-ink');
-
     await userEvent.click(errPill);
     const dialog = screen.getByRole('dialog');
     expect(within(dialog).getByRole('alert')).toHaveTextContent('Signature check failed');
 
-    // Open releases link
     await userEvent.click(within(dialog).getByRole('button', { name: 'Open releases' }));
-    expect(tauriInvoke).toHaveBeenCalledWith('open_external', {
-      url: 'https://github.com/theonlyamos/cognitrix/releases/latest',
-    });
+    expect(tauriInvoke).toHaveBeenCalledWith('open_external', { url: RELEASES_URL });
 
-    // Retry update invokes install_update
     tauriInvoke.mockImplementation(async (command: string) => {
       if (command === 'install_update') throw new Error('Network offline');
+      if (command === 'dismiss_update_error') {
+        return makeStatus({ current: '0.7.36', phase: 'idle', version: null, error: null });
+      }
       return null;
     });
     await userEvent.click(within(dialog).getByRole('button', { name: 'Retry update' }));
     await waitFor(() => expect(tauriInvoke).toHaveBeenCalledWith('install_update', undefined));
     expect(await within(screen.getByRole('dialog')).findByRole('alert')).toHaveTextContent('Network offline');
 
-    // Dismiss closes popover and hides the error pill
     await userEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Update failed' })).not.toBeInTheDocument();
+    await waitFor(() => expect(tauriInvoke).toHaveBeenCalledWith('dismiss_update_error', undefined));
+  });
+
+  it('announces transitions to ready and error in a polite live region when closed (L9)', async () => {
+    enableDesktop();
+    mockStatusResponse(makeStatus({ current: '0.7.36', phase: 'idle' }));
+
+    const { container } = render(<TitleBar />);
+    expect(await screen.findByText('v0.7.36')).toBeInTheDocument();
+
+    const live = container.querySelector('[aria-live="polite"]');
+    expect(live).not.toBeNull();
+    expect(live).toHaveTextContent('');
+
+    act(() => {
+      emitDesktopEvent('update-status', makeStatus({ current: '0.7.36', phase: 'ready', version: '0.7.37' }));
+    });
+    await waitFor(() => expect(live).toHaveTextContent('Cognitrix v0.7.37 is ready'));
+
+    act(() => {
+      emitDesktopEvent('update-status', makeStatus({ current: '0.7.36', phase: 'error', version: '0.7.37', error: 'Oops' }));
+    });
+    await waitFor(() => expect(live).toHaveTextContent('Update failed'));
   });
 
   it('omits the Settings link when rendered outside a Router and responds to update-progress events', async () => {

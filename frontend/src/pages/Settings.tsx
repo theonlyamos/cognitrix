@@ -5,7 +5,7 @@ import type { AppList } from '@/lib/hostedApps';
 import { useUser } from '@/context/AppContext';
 import { useOptionalNotifications } from '@/context/NotificationsContext';
 import { describeUpdateProgress } from '@/lib/updateProgress';
-import { desktop, isDesktop, type DesktopSettings, type UpdateProgress } from '@/lib/desktop';
+import { desktop, isDesktop, RELEASES_URL, type DesktopSettings, type UpdateProgress } from '@/lib/desktop';
 import { hasDesktopUpdateStatusApi, useDesktopUpdate } from '@/hooks/useDesktopUpdate';
 import { Toggle, NotificationPrefsCard } from '@/pages/Notifications';
 import { useT, type MessageKey, tr } from '@/lib/i18n';
@@ -345,12 +345,15 @@ function ComputerAccess({ desktopApp }: { desktopApp: boolean }) {
   );
 }
 
-const RELEASES_URL = 'https://github.com/theonlyamos/cognitrix/releases/latest';
 const reason = (err: unknown, fallback: string) =>
   (typeof err === 'string' ? err : err instanceof Error ? err.message : fallback);
 
 function UpdateProgressBar({ progress }: { progress: UpdateProgress }) {
   const { text, percent } = describeUpdateProgress(progress);
+  const valueText =
+    progress.phase === 'installing' && !progress.version
+      ? tr('ui.titleBar.update.installing')
+      : text;
   return (
     <div className="px-3.5 pb-3">
       <div
@@ -359,67 +362,79 @@ function UpdateProgressBar({ progress }: { progress: UpdateProgress }) {
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={percent ?? undefined}
-        aria-valuetext={text}
+        aria-valuetext={valueText}
         className="h-1.5 overflow-hidden rounded-full bg-line"
       >
         {percent === null
-          ? <div className="h-full w-1/3 animate-pulse rounded-full bg-accent" />
-          : <div className="h-full rounded-full bg-accent transition-[width] duration-150" style={{ width: `${percent}%` }} />}
+          ? <div className="h-full w-1/3 animate-pulse rounded-full bg-accent-ink" />
+          : <div className="h-full rounded-full bg-accent-ink transition-[width] duration-150" style={{ width: `${percent}%` }} />}
       </div>
-      <p className="mt-1.5 font-mono text-[12px] text-fg-dim" aria-live="polite">{text}</p>
+      {progress.phase !== 'installing' && (
+        <p className="mt-1.5 font-mono text-[12px] text-fg-dim">{text}</p>
+      )}
     </div>
   );
 }
 
 /** Settings › Desktop app: the installed version and the button that updates it. */
 function UpdateRow() {
-  const { status, checking, error, install, check } = useDesktopUpdate();
+  const { status, hydrated, checking, error, install, check } = useDesktopUpdate();
   const [checkedByHand, setCheckedByHand] = useState(false);
-  const legacyFallbackCheckedRef = useRef(false);
-
-  // Older desktop shells without `update_status` only populate availability via `check_for_update`.
-  useEffect(() => {
-    if (
-      !legacyFallbackCheckedRef.current &&
-      status &&
-      !hasDesktopUpdateStatusApi() &&
-      status.phase === 'idle' &&
-      !status.enabled &&
-      !checking
-    ) {
-      legacyFallbackCheckedRef.current = true;
-      void check();
-    }
-  }, [status, checking, check]);
-
-  const handleCheck = async () => {
-    const info = await check();
-    if (info) setCheckedByHand(true);
-  };
+  const [legacyFallbackChecked, setLegacyFallbackChecked] = useState(false);
 
   const phase = status?.phase ?? 'idle';
   const downloading = phase === 'downloading';
   const installing = phase === 'installing';
-  const ready = phase === 'ready' && Boolean(status?.version);
+  const ready = phase === 'ready' && Boolean(status?.version?.trim());
   const failed = phase === 'error';
 
-  const detail = !status
+  const pendingLegacyCheck =
+    !legacyFallbackChecked &&
+    hydrated &&
+    !hasDesktopUpdateStatusApi() &&
+    !checking &&
+    (!status || (status.phase === 'idle' && !status.enabled));
+
+  // Older desktop shells without `update_status` only populate availability via `check_for_update`.
+  useEffect(() => {
+    if (pendingLegacyCheck) {
+      setLegacyFallbackChecked(true);
+      void check();
+    }
+  }, [pendingLegacyCheck, check]);
+
+  useEffect(() => {
+    if (status?.version || failed) {
+      setCheckedByHand(false);
+    }
+  }, [status?.version, failed]);
+
+  const handleCheck = async () => {
+    const info = await check();
+    setCheckedByHand(Boolean(info && info.enabled && !info.available));
+  };
+
+  const detail = !hydrated || checking || pendingLegacyCheck
     ? tr('ui.settings.updates.checking')
-    : !status.enabled
-      ? tr('ui.settings.updates.noSelfUpdate')
-      : downloading
-        ? status.version
-          ? tr('ui.settings.updates.downloadingBackground', { version: status.version })
-          : tr('ui.settings.updates.downloadingBackgroundGeneric')
-        : installing
-          ? tr('ui.settings.updates.installingVersion', { version: status.version ?? '' })
-          : ready && status.version
-            ? tr('ui.settings.updates.versionReady', { version: status.version })
-            : checking
-              ? tr('ui.settings.updates.checking')
-              : checkedByHand
-                ? tr('ui.settings.updates.newest')
-                : tr('ui.settings.updates.checksTwiceADay');
+    : failed
+      ? tr('ui.titleBar.update.failed')
+      : !status
+        ? (error ? tr('ui.titleBar.update.failed') : tr('ui.settings.updates.checksTwiceADay'))
+        : !status.enabled
+          ? tr('ui.settings.updates.noSelfUpdate')
+          : downloading
+            ? status.version
+              ? tr('ui.settings.updates.downloadingBackground', { version: status.version })
+              : tr('ui.settings.updates.downloadingBackgroundGeneric')
+            : installing
+              ? status.version
+                ? tr('ui.settings.updates.installingVersion', { version: status.version })
+                : tr('ui.titleBar.update.installing')
+              : ready && status.version
+                ? tr('ui.settings.updates.versionReady', { version: status.version })
+                : checkedByHand
+                  ? tr('ui.settings.updates.newest')
+                  : tr('ui.settings.updates.checksTwiceADay');
 
   const progress: UpdateProgress | null =
     downloading || installing
@@ -434,12 +449,18 @@ function UpdateRow() {
   return (
     <>
       <SettingRow label={tr('ui.settings.versionCurrent', { current: status?.current || '…' })} detail={detail}>
-        {status && !status.enabled && (
-          <button type="button" onClick={() => void desktop.openExternal(RELEASES_URL)} className={buttonClass}>{tr('ui.settings.openReleases')}</button>
+        {hydrated && !checking && !pendingLegacyCheck && status && !status.enabled && (
+          <button
+            type="button"
+            onClick={() => void desktop.openExternal(RELEASES_URL).catch(() => {})}
+            className={buttonClass}
+          >
+            {tr('ui.settings.openReleases')}
+          </button>
         )}
-        {status?.enabled && !ready && !downloading && !installing && (
+        {hydrated && !pendingLegacyCheck && (!status || status.enabled) && !ready && !downloading && !installing && (
           <div className="flex flex-wrap items-center gap-2">
-            {failed && status.version && (
+            {failed && status?.version && (
               <button type="button" onClick={() => void install()} disabled={checking} className={buttonClass}>
                 {tr('ui.settings.updates.retry')}
               </button>

@@ -1,9 +1,37 @@
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ThemeProvider } from '@/context/ThemeContext';
 import Settings from './Settings';
 import { isSendKey } from '@/lib/preferences';
+import { __resetDesktopUpdateStoreForTests } from '@/hooks/useDesktopUpdate';
+import { RELEASES_URL, type UpdateInfo, type UpdateStatus } from '@/lib/desktop';
+
+type EventHandler = (event: { payload: unknown }) => void;
+
+const tauriInvoke = vi.hoisted(() => vi.fn());
+const eventListeners = vi.hoisted(() => new Map<string, Set<EventHandler>>());
+const tauriListen = vi.hoisted(() =>
+  vi.fn(async (event: string, handler: EventHandler) => {
+    let set = eventListeners.get(event);
+    if (!set) {
+      set = new Set();
+      eventListeners.set(event, set);
+    }
+    set.add(handler);
+    return () => {
+      set?.delete(handler);
+    };
+  }),
+);
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: tauriInvoke,
+}));
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: tauriListen,
+}));
 
 const keys = vi.hoisted(() => ({
   listProviderKeys: vi.fn(),
@@ -65,12 +93,23 @@ const row = (id: string, source: string, extra = {}) => ({ id, source, env_var: 
 beforeEach(() => {
   Object.values(keys).forEach((fn) => fn.mockReset());
   Object.values(appSettings).forEach((fn) => fn.mockReset());
+  tauriInvoke.mockReset();
+  tauriListen.mockClear();
+  eventListeners.clear();
+  __resetDesktopUpdateStoreForTests();
+  delete (window as unknown as { __TAURI_INTERNALS__?: Record<string, unknown> }).__TAURI_INTERNALS__;
   appSettings.getAppSettings.mockResolvedValue({ can_edit: true, groups: [] });
   keys.listProviderKeys.mockResolvedValue({
     can_edit: true,
     providers: [row('openai', 'saved', { hint: '…1111' }), row('groq', 'none'), row('openrouter', 'saved', { hint: '…3f2a' })],
   });
   localStorage.clear();
+  sessionStorage.clear();
+});
+
+afterEach(() => {
+  __resetDesktopUpdateStoreForTests();
+  delete (window as unknown as { __TAURI_INTERNALS__?: Record<string, unknown> }).__TAURI_INTERNALS__;
 });
 
 describe('Settings', () => {
@@ -255,5 +294,190 @@ describe('isSendKey', () => {
     expect(post).toHaveBeenCalledWith('/auth/password', { current_password: 'old-password', new_password: 'new-password-1' });
     expect(localStorage.getItem('token')).toBe('fresh-token');
     post.mockRestore();
+  });
+});
+
+describe('Settings desktop UpdateRow', () => {
+  const basePrefs = {
+    close_to_tray: true,
+    notify_desktop: true,
+    start_with_windows: false,
+    working_folder: '/work',
+    data_folder: '/data',
+    quick_ask_shortcut: 'Alt+Space',
+    version: '0.7.36',
+  };
+
+  function makeUpdateStatus(overrides: Partial<UpdateStatus> = {}): UpdateStatus {
+    return {
+      enabled: true,
+      current: '0.7.36',
+      phase: 'idle',
+      version: null,
+      notes: null,
+      downloaded: 0,
+      total: null,
+      error: null,
+      ...overrides,
+    };
+  }
+
+  function emitDesktopEvent(event: string, payload: unknown) {
+    const handlers = eventListeners.get(event);
+    if (!handlers) return;
+    for (const handler of Array.from(handlers)) {
+      handler({ payload });
+    }
+  }
+
+  function enableDesktopWith(handlers: Record<string, unknown>) {
+    (window as unknown as { __TAURI_INTERNALS__?: Record<string, unknown> }).__TAURI_INTERNALS__ = {};
+    tauriInvoke.mockImplementation(async (command: string) => {
+      if (command in handlers) {
+        const value = handlers[command];
+        return typeof value === 'function' ? (value as () => unknown)() : value;
+      }
+      if (command === 'get_desktop_settings') return basePrefs;
+      if (command === 'list_installed_apps') return [];
+      return null;
+    });
+  }
+
+  it('shows Update failed (never newest version) after an error and resets checkedByHand when a version arrives (M1)', async () => {
+    enableDesktopWith({
+      update_status: makeUpdateStatus({ phase: 'idle' }),
+      check_for_update: {
+        enabled: true,
+        current: '0.7.36',
+        available: null,
+        notes: null,
+        downloaded: false,
+      } satisfies UpdateInfo,
+    });
+
+    renderAt('/settings/desktop');
+    expect(await screen.findByText('Cognitrix checks for new versions twice a day.')).toBeInTheDocument();
+
+    // Manual check with no update -> shows newest version.
+    fireEvent.click(screen.getByRole('button', { name: 'Check for updates' }));
+    expect(await screen.findByText('You have the newest version.')).toBeInTheDocument();
+
+    // Transition to error -> must show "Update failed" and Retry, never "You have the newest version."
+    act(() => {
+      emitDesktopEvent(
+        'update-status',
+        makeUpdateStatus({ phase: 'error', version: '0.7.37', error: 'Download failed' }),
+      );
+    });
+
+    expect(await screen.findByText('Update failed')).toBeInTheDocument();
+    expect(screen.queryByText('You have the newest version.')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Retry update' })).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('Download failed');
+
+    // Manual check that finds an available update does not mark checkedByHand.
+    tauriInvoke.mockImplementation(async (command: string) => {
+      if (command === 'get_desktop_settings') return basePrefs;
+      if (command === 'list_installed_apps') return [];
+      if (command === 'check_for_update') {
+        return {
+          enabled: true,
+          current: '0.7.36',
+          available: '0.7.37',
+          notes: 'Fixes',
+          downloaded: false,
+        } satisfies UpdateInfo;
+      }
+      return null;
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Check for updates' }));
+    await waitFor(() => expect(screen.queryByText('You have the newest version.')).not.toBeInTheDocument());
+  });
+
+  it('renders downloading, ready, installing (with null version guard and no duplicate text), and disabled releases button (L5, L8)', async () => {
+    enableDesktopWith({
+      update_status: makeUpdateStatus({
+        phase: 'downloading',
+        version: '0.7.37',
+        downloaded: 25 * 1024 * 1024,
+        total: 100 * 1024 * 1024,
+      }),
+    });
+
+    renderAt('/settings/desktop');
+    expect(await screen.findByText('Downloading version 0.7.37 in the background.')).toBeInTheDocument();
+    expect(screen.getByRole('progressbar', { name: 'Update progress' })).toHaveAttribute('aria-valuenow', '25');
+    expect(screen.getByRole('button', { name: 'Downloading…' })).toBeDisabled();
+
+    // Ready phase
+    act(() => {
+      emitDesktopEvent('update-status', makeUpdateStatus({ phase: 'ready', version: '0.7.37' }));
+    });
+    expect(
+      await screen.findByText('Version 0.7.37 is ready. Installing restarts the app and the engine.'),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Install and restart' })).toBeEnabled();
+
+    // Installing with version -> single sentence (omits duplicate in progress bar)
+    act(() => {
+      emitDesktopEvent('update-status', makeUpdateStatus({ phase: 'installing', version: '0.7.37' }));
+    });
+    expect(
+      await screen.findAllByText('Installing version 0.7.37. The app restarts in a moment.'),
+    ).toHaveLength(1);
+    expect(screen.getByRole('button', { name: 'Installing…' })).toBeDisabled();
+
+    // Installing with null version -> falls back to generic installing label (never "Installing version .")
+    act(() => {
+      emitDesktopEvent('update-status', makeUpdateStatus({ phase: 'installing', version: null }));
+    });
+    expect(await screen.findByText('Installing update…')).toBeInTheDocument();
+    expect(screen.queryByText(/Installing version \./)).not.toBeInTheDocument();
+
+    // Disabled build -> Open releases invokes open_external with RELEASES_URL
+    act(() => {
+      emitDesktopEvent('update-status', makeUpdateStatus({ enabled: false, phase: 'idle', version: null }));
+    });
+    const releasesBtn = await screen.findByRole('button', { name: 'Open releases' });
+    fireEvent.click(releasesBtn);
+    await waitFor(() => expect(tauriInvoke).toHaveBeenCalledWith('open_external', { url: RELEASES_URL }));
+  });
+
+  it('runs legacy fallback check without flashing Open releases even when get_desktop_settings lacks version (M2)', async () => {
+    let resolveCheck!: (info: UpdateInfo) => void;
+    const checkPromise = new Promise<UpdateInfo>((res) => {
+      resolveCheck = res;
+    });
+
+    enableDesktopWith({
+      update_status: null,
+      get_desktop_settings: { ...basePrefs, version: '' },
+      update_progress: null,
+      check_for_update: () => checkPromise,
+    });
+
+    renderAt('/settings/desktop');
+
+    // While checking on legacy shell, never flash "This build doesn't update itself" or "Open releases".
+    expect(await screen.findByText('Checking…')).toBeInTheDocument();
+    expect(screen.queryByText(/doesn't update itself/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Open releases' })).not.toBeInTheDocument();
+
+    await waitFor(() => expect(tauriInvoke).toHaveBeenCalledWith('check_for_update', undefined));
+
+    await act(async () => {
+      resolveCheck({
+        enabled: true,
+        current: '0.7.30',
+        available: '0.7.31',
+        notes: null,
+      });
+      await Promise.resolve();
+    });
+
+    expect(
+      await screen.findByText('Version 0.7.31 is ready. Installing restarts the app and the engine.'),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Install and restart' })).toBeInTheDocument();
   });
 });

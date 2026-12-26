@@ -6,6 +6,8 @@
  * Commands are defined in desktop/src-tauri/src/lib.rs.
  */
 
+export const RELEASES_URL = 'https://github.com/theonlyamos/cognitrix/releases';
+
 export interface EngineStatus {
   status: 'starting' | 'running' | 'stopped' | 'failed';
   url: string | null;
@@ -143,6 +145,8 @@ export const desktop = {
   fitQuickAsk: (height: number) => invokeDesktop<void>('fit_quick_ask', { height }),
   /** Current auto-update state from the desktop shell (older shells: null). */
   updateStatus: () => invokeDesktop<UpdateStatus | null>('update_status').catch(() => null),
+  /** Clears a persisted update error in the desktop shell (older shells: null). */
+  dismissUpdateError: () => invokeDesktop<UpdateStatus | null>('dismiss_update_error').catch(() => null),
   checkForUpdate: () => invokeDesktop<UpdateInfo>('check_for_update'),
   /** Downloads, installs and restarts the app. Rejects with the reason.
    *  Progress arrives as `update-progress` events (UpdateProgress | null). */
