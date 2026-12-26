@@ -29,6 +29,25 @@ const PEEK_LABEL = 'Peek';
 const CLOSE_STAGE_LABEL = 'Close Stage';
 
 const DRAG_THRESHOLD_PX = 40;
+const FOREGROUND_OVERLAY_SELECTOR = [
+  '[role="dialog"]:not(#dynamic-stage)',
+  '[role="alertdialog"]:not(#dynamic-stage)',
+  '[aria-modal="true"]:not(#dynamic-stage)',
+  'dialog[open]:not(#dynamic-stage)',
+  '[role="menu"]',
+  '[aria-controls="primary-navigation"][aria-expanded="true"]',
+].join(', ');
+
+function hasForegroundOverlay(sheetEl: HTMLElement | null): boolean {
+  const overlays = document.querySelectorAll(FOREGROUND_OVERLAY_SELECTOR);
+  for (const overlay of overlays) {
+    if (overlay !== sheetEl) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const touchIconButton =
   'grid min-h-11 min-w-11 flex-none place-items-center rounded-md text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg disabled:pointer-events-none disabled:opacity-40';
 
@@ -53,6 +72,11 @@ export function MobileStageSheet() {
   const dragStartYRef = useRef<number | null>(null);
   const didDragRef = useRef(false);
   const clearDragTimerRef = useRef<number | null>(null);
+  const sheetRef = useRef<HTMLDivElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
+
+  const isVisible = isMobileViewport && mobileState !== 'closed' && Boolean(activeTarget);
+  const isFull = isVisible && mobileState === 'full';
 
   useEffect(
     () => () => {
@@ -63,11 +87,59 @@ export function MobileStageSheet() {
     [],
   );
 
-  if (!isMobileViewport || mobileState === 'closed' || !activeTarget) {
+  useEffect(() => {
+    if (!isFull) return;
+    const blockedEvents = new WeakSet<Event>();
+    const onKeyDownCapture = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && hasForegroundOverlay(sheetRef.current)) {
+        blockedEvents.add(event);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key !== 'Escape' ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        event.shiftKey
+      ) {
+        return;
+      }
+      if (blockedEvents.has(event) || hasForegroundOverlay(sheetRef.current)) {
+        return;
+      }
+      event.preventDefault();
+      closeStage();
+    };
+    window.addEventListener('keydown', onKeyDownCapture, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDownCapture, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isFull, closeStage]);
+
+  useEffect(() => {
+    if (!isFull) return;
+    const activeEl = document.activeElement;
+    if (activeEl && sheetRef.current?.contains(activeEl)) {
+      return;
+    }
+    const previousFocus = activeEl instanceof HTMLElement ? activeEl : null;
+    (closeButtonRef.current ?? sheetRef.current)?.focus();
+    return () => {
+      if (previousFocus && previousFocus.isConnected) {
+        previousFocus.focus();
+      }
+    };
+  }, [isFull]);
+
+  if (!isVisible || !activeTarget) {
     return null;
   }
 
-  const isFull = mobileState === 'full';
   const canPopOut = stageTargetToCanonicalRoute(activeTarget) !== null;
   const title = activeTab?.label ?? stageTargetLabel(activeTarget);
 
@@ -145,13 +217,15 @@ export function MobileStageSheet() {
       )}
 
       <div
+        ref={sheetRef}
         id="dynamic-stage"
         data-stage-sheet="true"
         role={isFull ? 'dialog' : 'region'}
         aria-modal={isFull ? true : undefined}
         aria-label={STAGE_REGION_LABEL}
+        tabIndex={isFull ? -1 : undefined}
         className={cn(
-          'cx-mobile-sheet sheet-safe fixed inset-x-0 bottom-0 z-50 flex flex-col rounded-t-2xl border-t border-line bg-panel shadow-panel',
+          'cx-stage-sheet cx-mobile-sheet sheet-safe fixed inset-x-0 bottom-0 z-50 flex max-h-[92dvh] flex-col rounded-t-2xl border-t border-line bg-panel shadow-panel',
           isFull ? 'h-[92dvh]' : 'h-[46dvh]',
         )}
       >
@@ -229,6 +303,7 @@ export function MobileStageSheet() {
           </button>
 
           <button
+            ref={closeButtonRef}
             type="button"
             onClick={() => closeStage()}
             aria-label={CLOSE_STAGE_LABEL}

@@ -123,7 +123,7 @@ export function ThreadDoneToast() {
     <div
       role="status"
       data-testid="thread-done-toast"
-      className="fixed inset-x-2.5 bottom-24 z-50 flex items-center gap-2.5 rounded-xl border border-line bg-panel-2 py-2.5 pl-3 pr-2 text-[13.5px] text-fg shadow-lg md:inset-x-auto md:right-6 md:w-[336px]"
+      className="fixed inset-x-2.5 bottom-[calc(6rem+env(safe-area-inset-bottom,0px))] z-[60] flex items-center gap-2.5 rounded-xl border border-line bg-panel-2 py-2.5 pl-3 pr-2 text-[13.5px] text-fg shadow-lg md:inset-x-auto md:right-6 md:w-[336px]"
     >
       {toast.error ? (
         <span className="min-w-0 flex-1">{toast.error}</span>
@@ -136,7 +136,7 @@ export function ThreadDoneToast() {
             <b className="font-semibold">{tr('ui.threadDone.markedAsDone')}</b>
             {toast.unpinned && <span className="block text-[12px] text-fg-dim">{tr('ui.threadDone.itsPinWasRemoved')}</span>}
           </span>
-          <Button type="button" variant="ghost" size="sm" disabled={undoing} onClick={() => void undo()}>
+          <Button type="button" variant="ghost" size="sm" className="min-w-11 md:min-w-0" disabled={undoing} onClick={() => void undo()}>
             {tr('ui.threadDone.undo')}
           </Button>
         </>

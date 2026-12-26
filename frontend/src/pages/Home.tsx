@@ -67,6 +67,7 @@ import { useOptionalTheme } from '@/context/ThemeContext';
 import { PanelButton, PanelCard } from '@/components/cards/PanelCard';
 import { ChatApprovalCard } from '@/components/ChatApprovalCard';
 import { AccessRequestCard } from '@/components/AccessRequestCard';
+import { Tier2ApprovalCard, isAppControlApproval } from '@/components/widgets';
 import { announceArtifactUpdate, onArtifactUpdate, onOpenArtifact, parseStamp, publishedFrom, type ArtifactList } from '@/lib/artifactPages';
 import { desktopName, getChatSandbox, sandboxStatus, setChatSandbox, type ChatSandbox, type SandboxDesktop } from '@/lib/sandbox';
 import { RecordingCards } from '@/components/RecordingCard';
@@ -99,7 +100,7 @@ import { AgentBadge } from '@/components/StartChat';
 import { AgentPickerChip, NewChatGreeting, newChatSuggestions } from '@/components/NewChatGreeting';
 import { useOptionalUser } from '@/context/AppContext';
 import { agentModel, type PickTarget, type PickerAgent, type PickerTeam } from '@/lib/agentPicker';
-import { takeChatAutoSend, takeChatDraft } from '@/lib/chatDraft';
+import { takeChatAutoSend, takeChatDraft, takeChatPendingActiveView, type PendingActiveViewResult } from '@/lib/chatDraft';
 import { createDraftStore, useDraftHasText } from '@/lib/composerDraft';
 import { DraftTextarea } from '@/components/DraftTextarea';
 import { useLatestCallback } from '@/hooks/useLatestCallback';
@@ -134,8 +135,9 @@ import { ProjectBreadcrumb } from '@/components/ProjectBreadcrumb';
 import { ThreadDoneBanner, ThreadDoneButton, ThreadDoneHint } from '@/components/ThreadDone';
 import { canMarkDone } from '@/lib/threadDone';
 import { CHILL_PATH, isModeSwitchKey, setShellMode, setUiMode, useShellMode } from '@/lib/uiMode';
+import { stageTargetToActiveViewStage, usePublishViewContext } from '@/context/ActiveViewContext';
 import { useOptionalStage } from '@/context/StageContext';
-import { normalizeStageTarget, stageTargetKey, type StageKind, type StageTarget } from '@/lib/stage';
+import { normalizeStageTarget, stageTargetKey, type StageKind } from '@/lib/stage';
 import { TOGGLE_LIVE_VOICE_EVENT } from '@/components/AmbientRail';
 import { indexChangedFiles, matchChangedFile } from '@/lib/changedFileMatch';
 
@@ -415,68 +417,7 @@ const PACING_DIAL_OPTIONS: readonly ComposerDialOption[] = [
   ...ACTION_PACING_LEVELS.map((level) => ({ value: level.value, label: level.label, detail: level.detail })),
 ];
 
-function stageTargetToActiveViewStage(target: StageTarget): ActiveViewStageSnapshot {
-  switch (target.kind) {
-    case 'artifact':
-      return { kind: 'artifact', id: target.id };
-    case 'hosted_app':
-      return { kind: 'hosted_app', id: target.id };
-    case 'computer': {
-      const id = target.deviceId ?? target.desktop;
-      return id ? { kind: 'computer', id } : { kind: 'computer' };
-    }
-    case 'settings':
-      return { kind: 'settings', section: target.section };
-    case 'task':
-      return {
-        kind: 'task',
-        ...(target.id ? { id: target.id } : {}),
-        ...(target.filter ? { filter: target.filter } : {}),
-      };
-    case 'swarm':
-      return target.id ? { kind: 'swarm', id: target.id } : { kind: 'swarm' };
-    case 'project':
-      return {
-        kind: 'project',
-        ...(target.id ? { id: target.id } : {}),
-        ...(target.tab ? { tab: target.tab } : {}),
-      };
-    case 'inbox':
-      return {
-        kind: 'inbox',
-        ...(target.itemId ? { id: target.itemId } : {}),
-        ...(target.tab ? { tab: target.tab } : {}),
-      };
-    case 'usage':
-      return target.focus ? { kind: 'usage', focus: target.focus } : { kind: 'usage' };
-    case 'connections':
-      return {
-        kind: 'connections',
-        ...(target.connectorId ? { id: target.connectorId } : {}),
-        ...(target.subtab ? { subtab: target.subtab } : {}),
-      };
-    case 'agent':
-      return {
-        kind: 'agent',
-        ...(target.id ? { id: target.id } : {}),
-        ...(target.tab ? { tab: target.tab } : {}),
-      };
-    case 'meeting':
-      return target.id ? { kind: 'meeting', id: target.id } : { kind: 'meeting' };
-    case 'board': {
-      const id = target.postId ?? target.boardKey;
-      return id ? { kind: 'board', id } : { kind: 'board' };
-    }
-    case 'arena':
-      return target.id ? { kind: 'arena', id: target.id } : { kind: 'arena' };
-    case 'files':
-      return {
-        kind: 'files',
-        mode: target.mode,
-        ...(target.fileId ? { id: target.fileId } : {}),
-      };
-  }
-}
+const EMPTY_APPROVAL_IDS: ReadonlySet<string> = new Set();
 
 export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const chillRef = useRef(chill);
@@ -523,6 +464,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // The message box's text lives in a small store, not in this page's state,
   // so typing re-draws the box only (see lib/composerDraft.ts).
   const [draft] = useState(() => createDraftStore(takeChatDraft()));
+  const [initialPendingActiveView] = useState(takeChatPendingActiveView);
+  const pendingActiveViewRef = useRef<PendingActiveViewResult>(initialPendingActiveView);
   const setInput = draft.set;
   const hasInput = useDraftHasText(draft);
   const [waiting, setWaiting] = useState(false); // sent, before first token
@@ -674,6 +617,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   // Web tool-approval prompts + the account's auto-approve everything switch.
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const activeApprovalIds = useMemo<ReadonlySet<string>>(
+    () => (approvals.length === 0 ? EMPTY_APPROVAL_IDS : new Set(approvals.map((a) => a.request_id))),
+    [approvals],
+  );
   const respondApproval = useApprovalResponse(setApprovals);
   useApprovalSeen(approvals);
   const [question, setQuestion] = useState<QuestionRequest | null>(null);
@@ -1635,6 +1582,45 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [draftProject, setDraftProject] = useState<string | null>(null);
   const draftProjectRef = useRef<string | null>(null);
   draftProjectRef.current = draftProject;
+  const stageProjectId = stageActive && stage?.isOpen && stage.activeTarget?.kind === 'project'
+    ? (stage.activeTarget.id ?? null)
+    : null;
+  const hasChangesOpen = Boolean(changesOpen);
+  const viewContextOverride = useMemo(() => {
+    const classicStage: ActiveViewStageSnapshot | undefined = !stageActive
+      ? artifactOpen
+        ? { kind: 'artifact', id: artifactOpen }
+        : appViewOpen
+          ? { kind: 'hosted_app', id: appViewOpen }
+          : computerOpen
+            ? { kind: 'computer' }
+            : fileOpen
+              ? { kind: 'files', id: fileOpen, mode: 'file' }
+              : hasChangesOpen
+                ? { kind: 'files', mode: 'changes' }
+                : undefined
+      : undefined;
+    return {
+      session_id: activeSessionId || null,
+      project_id: activeChat?.project_id || draftProject || stageProjectId || null,
+      sidebar_open: stageActive ? stageInspectorOpen : sidebarOpen,
+      ...(!stageActive ? { stage: classicStage ?? null } : {}),
+    };
+  }, [
+    activeSessionId,
+    activeChat?.project_id,
+    draftProject,
+    stageProjectId,
+    stageActive,
+    stageInspectorOpen,
+    sidebarOpen,
+    artifactOpen,
+    appViewOpen,
+    computerOpen,
+    fileOpen,
+    hasChangesOpen,
+  ]);
+  usePublishViewContext(viewContextOverride);
   // Which device an open chat runs on is read from the server: until then its
   // folders aren't shown as this install's or another device's.
   const runsOnKnown = incognito || !activeSessionId
@@ -2286,6 +2272,19 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     [openStageTarget],
   );
 
+  const highlightTimersRef = useRef<Map<HTMLElement, number>>(new Map());
+  useEffect(() => {
+    const timers = highlightTimersRef.current;
+    return () => {
+      for (const [el, timerId] of timers.entries()) {
+        window.clearTimeout(timerId);
+        delete el.dataset.widgetHighlight;
+        el.classList.remove('ring-2', 'ring-accent', 'ring-offset-2');
+      }
+      timers.clear();
+    };
+  }, []);
+
   const { handleEvent: handleUiAction, dispatchActions: dispatchUiActions, resetSequence: resetUiActionSeq } = useUiActionBus({
     sessionId: activeSessionId,
     onOpenStage: (payload) => {
@@ -2411,17 +2410,27 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       const el = document.querySelector<HTMLElement>(`[data-widget-id="${escaped}"]`);
       if (!el) return;
       if (payload.scroll_into_view !== false && typeof el.scrollIntoView === 'function') {
-        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const prefersReduced =
+          typeof window !== 'undefined'
+          && typeof window.matchMedia === 'function'
+          && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        el.scrollIntoView({ behavior: prefersReduced ? 'auto' : 'smooth', block: 'center' });
+      }
+      const prevTimer = highlightTimersRef.current.get(el);
+      if (prevTimer !== undefined) {
+        window.clearTimeout(prevTimer);
       }
       el.dataset.widgetHighlight = 'true';
       el.classList.add('ring-2', 'ring-accent', 'ring-offset-2');
       const duration = typeof payload.duration_ms === 'number' && payload.duration_ms > 0
         ? Math.min(payload.duration_ms, 10_000)
         : 2000;
-      window.setTimeout(() => {
+      const timerId = window.setTimeout(() => {
+        highlightTimersRef.current.delete(el);
         delete el.dataset.widgetHighlight;
         el.classList.remove('ring-2', 'ring-accent', 'ring-offset-2');
       }, duration);
+      highlightTimersRef.current.set(el, timerId);
     },
   });
 
@@ -3016,52 +3025,71 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       setStopError(null);
       setPlanning(null);
       setIsStreaming(true);
+      let consumedPendingView: PendingActiveViewResult | null = null;
+      let clearedPendingView: PendingActiveViewResult | null = null;
       try {
         const editSourceImageIndex = pendingEditSource?.type === 'attachment'
           ? pending.filter((attachment) => attachment.kind === 'image')
             .findIndex((attachment) => attachment.id === pendingEditSource.attachmentId)
           : -1;
-        const stageSnapshot = stageSnapshotRef.current;
-        const activeStage: ActiveViewStageSnapshot | undefined = stageSnapshot.stageActive
-          ? (stageSnapshot.isOpen && stageSnapshot.activeTarget
-            ? stageTargetToActiveViewStage(stageSnapshot.activeTarget)
-            : undefined)
-          : artifactOpen
-            ? { kind: 'artifact', id: artifactOpen }
-            : appViewOpen
-              ? { kind: 'hosted_app', id: appViewOpen }
-              : computerOpen
-                ? { kind: 'computer' }
-                : fileOpen
-                  ? { kind: 'files', id: fileOpen, mode: 'file' }
-                  : changesOpen
-                    ? { kind: 'files', mode: 'changes' }
-                    : undefined;
-        const activeSidebarOpen = stageSnapshot.stageActive
-          ? Boolean(
-            stageSnapshot.isOpen
-            && stageSnapshot.activeTarget?.kind === 'files'
-            && stageSnapshot.activeTarget.mode === 'inspector',
-          )
-          : sidebarOpen;
-        const activeView: ActiveViewSnapshot = {
-          route: location.pathname || (chillRef.current ? CHILL_PATH : '/home'),
-          shell_mode: stageSnapshot.stageActive ? 'stage' : chillRef.current ? 'stage' : 'classic',
-          ...(activeStage ? { stage: activeStage } : {}),
-          ...(themeCtx?.mode ? { color_mode: themeCtx.mode } : {}),
-          language: getLanguage(),
-          viewport: currentViewport(),
-          voice_read_aloud: getSpeechPrefs().autoRead,
-          sidebar_open: activeSidebarOpen,
-          ...(activeSessionId ? { session_id: activeSessionId } : {}),
-          ...(activeChat?.project_id || draftProjectRef.current
-            ? { project_id: activeChat?.project_id || draftProjectRef.current || undefined }
-            : {}),
-        };
+        const pendingView = pendingActiveViewRef.current;
+        const emptyPendingView: PendingActiveViewResult = { hasOverride: false, value: null };
+        if (pendingView.hasOverride) {
+          consumedPendingView = pendingView;
+          clearedPendingView = emptyPendingView;
+        }
+        pendingActiveViewRef.current = emptyPendingView;
+        const fallbackProjectId = activeChat?.project_id || draftProjectRef.current || undefined;
+        let activeView: ActiveViewSnapshot | undefined;
+        if (pendingView.hasOverride) {
+          if (pendingView.value) {
+            activeView = {
+              ...pendingView.value,
+              ...(!pendingView.value.session_id && activeSessionId ? { session_id: activeSessionId } : {}),
+              ...(!pendingView.value.project_id && fallbackProjectId ? { project_id: fallbackProjectId } : {}),
+            };
+          }
+        } else {
+          const stageSnapshot = stageSnapshotRef.current;
+          const activeStage: ActiveViewStageSnapshot | undefined = stageSnapshot.stageActive
+            ? (stageSnapshot.isOpen && stageSnapshot.activeTarget
+              ? stageTargetToActiveViewStage(stageSnapshot.activeTarget)
+              : undefined)
+            : artifactOpen
+              ? { kind: 'artifact', id: artifactOpen }
+              : appViewOpen
+                ? { kind: 'hosted_app', id: appViewOpen }
+                : computerOpen
+                  ? { kind: 'computer' }
+                  : fileOpen
+                    ? { kind: 'files', id: fileOpen, mode: 'file' }
+                    : changesOpen
+                      ? { kind: 'files', mode: 'changes' }
+                      : undefined;
+          const activeSidebarOpen = stageSnapshot.stageActive
+            ? Boolean(
+              stageSnapshot.isOpen
+              && stageSnapshot.activeTarget?.kind === 'files'
+              && stageSnapshot.activeTarget.mode === 'inspector',
+            )
+            : sidebarOpen;
+          activeView = {
+            route: location.pathname || (chillRef.current ? CHILL_PATH : '/home'),
+            shell_mode: stageSnapshot.stageActive ? 'stage' : chillRef.current ? 'stage' : 'classic',
+            ...(activeStage ? { stage: activeStage } : {}),
+            ...(themeCtx?.mode ? { color_mode: themeCtx.mode } : {}),
+            language: getLanguage(),
+            viewport: currentViewport(),
+            voice_read_aloud: getSpeechPrefs().autoRead,
+            sidebar_open: activeSidebarOpen,
+            ...(activeSessionId ? { session_id: activeSessionId } : {}),
+            ...(fallbackProjectId ? { project_id: fallbackProjectId } : {}),
+          };
+        }
         const payload = {
           message: msg,
           execution_mode: executionMode,
-          active_view: activeView,
+          ...(activeView ? { active_view: activeView } : {}),
           ...(agentId ? { agent_id: agentId } : {}),
           ...(streamId ? { stream_id: streamId } : {}),
           // No id on a fresh thread: the server creates the session and the
@@ -3126,6 +3154,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         window.setTimeout(() => void refreshRuns(), 600);
         return true;
       } catch {
+        if (consumedPendingView && pendingActiveViewRef.current === clearedPendingView) {
+          pendingActiveViewRef.current = consumedPendingView;
+        }
         if (!opts.keepComposer) {
           setInput(text);
           setAttachments(pending);
@@ -3137,7 +3168,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         return false;
       }
     },
-    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, syncTruncatedChat, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError, draftRunsOn, setInput, markTurnAck, beforeSendFolders, resetUiActionSeq, artifactOpen, appViewOpen, computerOpen, fileOpen, changesOpen, location.pathname, themeCtx?.mode, activeChat?.project_id],
+    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, syncTruncatedChat, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError, draftRunsOn, setInput, markTurnAck, beforeSendFolders, resetUiActionSeq, artifactOpen, appViewOpen, computerOpen, fileOpen, changesOpen, sidebarOpen, location.pathname, themeCtx?.mode, activeChat?.project_id],
   );
 
   // A button on an agent's card was pressed: tell the agent, as a message.
@@ -3149,14 +3180,37 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     return send(text, 'chat', null, { keepComposer: true });
   }), [busy, isConnected, send, steer]);
 
-  // A draft handed over with "send it" (Create app): send once the chat is up.
+  // A draft handed over with "send it" (Create app / ⌘K Ask Assistant): send once the chat is up.
   const [autoSendOnce] = useState(takeChatAutoSend);
   const autoSendRef = useRef(autoSendOnce);
+  const [draftReadyTick, setDraftReadyTick] = useState(0);
+  const clearPendingDraftHandoff = useCallback(() => {
+    autoSendRef.current = false;
+    pendingActiveViewRef.current = { hasOverride: false, value: null };
+  }, []);
+  useEffect(() => {
+    const onDraftReady = () => {
+      const nextDraft = takeChatDraft();
+      const autoSend = takeChatAutoSend();
+      const pendingView = takeChatPendingActiveView();
+      pendingActiveViewRef.current = pendingView;
+      if (nextDraft) {
+        setInput(nextDraft);
+        if (!autoSend) inputRef.current?.focus();
+      }
+      autoSendRef.current = autoSend;
+      if (autoSend) {
+        setDraftReadyTick((t) => t + 1);
+      }
+    };
+    window.addEventListener('cognitrix:chat-draft-ready', onDraftReady);
+    return () => window.removeEventListener('cognitrix:chat-draft-ready', onDraftReady);
+  }, [setInput]);
   useEffect(() => {
     if (!autoSendRef.current || !isConnected || busy || !hasInput) return;
     autoSendRef.current = false;
     void send(draft.get());
-  }, [isConnected, busy, hasInput, draft, send]);
+  }, [isConnected, busy, hasInput, draft, send, draftReadyTick]);
 
   // Messages the last turn never read go out as the next one, by themselves
   // (whatever is in the box stays there).
@@ -3318,6 +3372,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const switchConversation = (id: string) => {
     setPicking(false);
     if (id === activeSessionId) { setOpeningChat(null); return; }
+    clearPendingDraftHandoff();
     if (!incognitoSidRef.current) setIncognito(false);
     leaveRunningTurn();
     resetThreadState(id);
@@ -3326,6 +3381,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   };
 
   const newConversation = () => {
+    clearPendingDraftHandoff();
     setOpeningChat(null);
     loadSeqRef.current += 1;
     openingLoadRef.current = null;
@@ -3339,6 +3395,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   const switchAgent = (id: string) => {
     if (id === agentId) return;
+    clearPendingDraftHandoff();
     setOpeningChat(null);
     // A chat of the agent being left that is still loading stays off screen.
     loadSeqRef.current += 1;
@@ -3391,6 +3448,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // to that agent first; the restore effect then opens the stored chat.
   const openChat = (chat: ChatSummary) => {
     if (chat.kind === 'team') {
+      clearPendingDraftHandoff();
       leaveRunningTurn();
       navigate(chatHref(chat, { popout }));
       return;
@@ -3575,6 +3633,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const startChatWith = (target: PickTarget) => {
     setPicking(false);
     if (target.kind === 'team') {
+      clearPendingDraftHandoff();
       leaveRunningTurn();
       navigate(newChatHref(target, { popout }));
       return;
@@ -5206,6 +5265,15 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                 <p className="text-[12.5px] leading-relaxed text-fg-dim">{tr('ui.takeover.hint')}</p>
               </PanelCard>
             </ChatApprovalCard>
+          ) : isAppControlApproval(a) ? (
+            <div key={a.request_id} className="mx-auto my-4 w-[calc(100%-3rem)] max-w-[720px]">
+              <Tier2ApprovalCard
+                approval={a}
+                autoSettle={false}
+                onApprove={() => respondApproval(a.request_id, true)}
+                onDeny={() => respondApproval(a.request_id, false)}
+              />
+            </div>
           ) : (
             <ChatApprovalCard key={a.request_id} approval={a}>
               <PanelCard
@@ -5595,6 +5663,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   onOpenFile={openChangedFile}
                   onOpenStage={handleOpenStageLink}
                   onUiActions={dispatchUiActions}
+                  activeApprovalIds={activeApprovalIds}
                   foldSteps={runFolds.folded(runOfStep.get(message.id))}
                 />
                 {message.role === 'assistant'

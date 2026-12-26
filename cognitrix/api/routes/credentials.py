@@ -285,5 +285,5 @@ async def answer_sign_in_request(request_id: str, body: SignInAnswer, ctx: AuthC
         )
         await row.save()
     forget_cached(owner)
-    await resolve_question(request_id, user_key, 'answer', option_id='saved')
+    await resolve_question(request_id, user_key, 'answer', option_id='saved', allow_secret=True)
     return {'saved': True, 'name': name}

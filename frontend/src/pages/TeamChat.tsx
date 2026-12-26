@@ -31,6 +31,7 @@ import { desktop, isDesktop } from '@/lib/desktop';
 import { tr } from '@/lib/i18n';
 import { ChatApprovalCard } from '@/components/ChatApprovalCard';
 import { AccessRequestCard } from '@/components/AccessRequestCard';
+import { Tier2ApprovalCard, isAppControlApproval } from '@/components/widgets';
 
 interface Member { id: string; name: string; handle: string; lead: boolean; provider?: string | null; model?: string | null }
 interface ChatSummary { id: string; title: string; updated_at?: string | null; running: boolean }
@@ -58,6 +59,7 @@ interface RunEvent {
 const humanizeToolName = (name: string) => name.replace(/_/g, ' ');
 
 const EVERYONE: Member = { id: '*', name: 'Everyone', handle: 'all', lead: false };
+const EMPTY_APPROVAL_IDS: ReadonlySet<string> = new Set();
 
 let nextId = 0;
 const newId = () => `gc-${Date.now()}-${nextId++}`;
@@ -132,6 +134,10 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
   const [status, setStatus] = useState<string | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
+  const activeApprovalIds = useMemo<ReadonlySet<string>>(
+    () => (approvals.length === 0 ? EMPTY_APPROVAL_IDS : new Set(approvals.map((a) => a.request_id))),
+    [approvals],
+  );
   const respondApproval = useApprovalResponse(setApprovals);
   useApprovalSeen(approvals);
   const [question, setQuestion] = useState<QuestionRequest | null>(null);
@@ -823,6 +829,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
                       isLast={index === messages.length - 1}
                       streaming={running && index === messages.length - 1 && message.role === 'assistant'}
                       foldSteps={runFolds.folded(runOfStep.get(message.id))}
+                      activeApprovalIds={activeApprovalIds}
                     />
                   </Fragment>
                 );
@@ -858,6 +865,15 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
                 onAnswer={(grant) => void respondApproval(a.request_id, !!grant, false, false, undefined, false, grant ?? undefined)}
               />
             </ChatApprovalCard>
+          ) : isAppControlApproval(a) ? (
+            <div key={a.request_id} className="mx-auto my-4 w-[calc(100%-3rem)] max-w-[720px]">
+              <Tier2ApprovalCard
+                approval={speaker ? { ...a, agent_name: speaker } : a}
+                autoSettle={false}
+                onApprove={() => respondApproval(a.request_id, true)}
+                onDeny={() => respondApproval(a.request_id, false)}
+              />
+            </div>
           ) : (
             <ChatApprovalCard key={a.request_id} approval={a}>
               <PanelCard

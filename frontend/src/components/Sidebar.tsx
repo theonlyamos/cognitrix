@@ -22,6 +22,7 @@ import { cn } from '@/lib/utils';
 type NavItem = { path: string; label: MessageKey; icon: LucideIcon; badge?: MessageKey; shortcut?: string };
 
 export const TOGGLE_SIDEBAR_EVENT = 'cognitrix:toggle-sidebar';
+export const SIDEBAR_STATE_CHANGED_EVENT = 'cognitrix:sidebar-state-changed';
 
 // Primary destinations on the permanent 52px left icon rail.
 const NAV: NavItem[] = [
@@ -82,6 +83,8 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
   const notifications = useOptionalNotifications();
   const waiting = notifications?.inbox.length ?? 0;
   const [collapsed, setCollapsed] = useState(loadCollapsed);
+  const collapsedRef = useRef(collapsed);
+  collapsedRef.current = collapsed;
   const [focusRailSlot, setFocusRailSlot] = useState<HTMLDivElement | null>(null);
 
   const under = (path: string) => location.pathname === path || location.pathname.startsWith(`${path}/`);
@@ -109,15 +112,17 @@ export default function Sidebar({ mobileOpen = false, onNavigate, onOpenSearch }
   useEffect(() => setSwarmsOpen(false), [location.pathname, location.search]);
 
   const toggle = useCallback(() => {
-    setCollapsed((c) => {
-      const next = !c;
-      try {
-        localStorage.setItem(COLLAPSED_KEY, next ? '1' : '0');
-      } catch {
-        /* ignore */
-      }
-      return next;
-    });
+    const next = !collapsedRef.current;
+    collapsedRef.current = next;
+    try {
+      localStorage.setItem(COLLAPSED_KEY, next ? '1' : '0');
+    } catch {
+      /* ignore */
+    }
+    setCollapsed(next);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event(SIDEBAR_STATE_CHANGED_EVENT));
+    }
   }, []);
 
   // Listen for Cmd/Ctrl+[ shortcut from AppLayout.

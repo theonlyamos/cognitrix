@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
+import { clearMirroredActiveView } from '@/context/ActiveViewContext';
 import { unsubscribeOnLogout } from '@/lib/push';
 import { AUTH_EXPIRED_EVENT, clearToken, getToken, refreshTokenIfOld, restoreToken, setToken } from '@/lib/session';
 import { forgetLimits } from '@/lib/harnessLimits';
@@ -58,6 +59,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
 
   const login = useCallback((user: User, token: string) => {
     // Nothing read before this sign-in (signed out, or as someone else) is shown after it.
+    clearMirroredActiveView();
     resetSharedGets();
     setToken(token);
     rememberPerson(user);
@@ -82,6 +84,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
         .catch(() => undefined);
     }
     clearToken();
+    clearMirroredActiveView();
     resetSharedGets();
     forgetLimits();
     setUser(null);
@@ -113,6 +116,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
       }
       if (verdict.kind === 'rejected') {
         if (getToken() === token) clearToken();
+        clearMirroredActiveView();
         resetSharedGets();
         setUser(null);
         setWaitingForServer(false);
@@ -150,6 +154,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
       void verify(token).then((verdict) => {
         if (verdict.kind === 'rejected' && getToken() === token) {
           clearToken();
+          clearMirroredActiveView();
           resetSharedGets();
           setUser(null);
         }

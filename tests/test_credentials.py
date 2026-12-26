@@ -464,3 +464,68 @@ async def test_review_fixes(db, monkeypatch):
     secret_box._old_keys_file().write_text(secret_box.RAW + secret_box._stretch('old-jwt', 'secrets-from-jwt').decode())
     secret_box.reset_key_cache()
     assert secret_box.unseal(sealed) == 'v'
+
+
+async def test_answer_sign_in_request_saves_to_vault_and_blocks_direct_answer(db):
+    import asyncio
+    import dataclasses
+
+    from cognitrix.api.routes import credentials as routes
+    from cognitrix.models.credential import Credential
+    from cognitrix.questions import broker
+    from cognitrix.questions.models import QuestionAction, QuestionSpec
+
+    ada = await _user('Ada', 'ada-signin@example.com')
+    user_key = str(ada.id)
+    events = []
+
+    async def emit(event):
+        events.append(event)
+
+    spec = dataclasses.replace(
+        QuestionSpec.from_tool_args(
+            prompt='Share a token: GITHUB_TOKEN',
+            options=[{'id': 'saved', 'label': 'Save'}],
+        ),
+        secret={'name': 'GITHUB_TOKEN', 'kind': 'token', 'hosts': ['api.github.com'], 'description': 'GitHub API'},
+    )
+
+    broker._PENDING.clear()
+    broker._PENDING_BY_STREAM.clear()
+    token = broker.question_turn_ctx.set(broker.QuestionTurnContext(
+        emit=emit, session_id='sess-sec', stream_id='stream-sec', user_key=user_key,
+    ))
+    task = asyncio.create_task(broker.ask_question(spec))
+    try:
+        for _ in range(100):
+            if events:
+                break
+            await asyncio.sleep(0)
+        request_id = events[0]['request_id']
+
+        # Direct answers via the generic question broker are rejected.
+        assert await broker.resolve_question(
+            request_id, user_key, QuestionAction.ANSWER, text='ghp_should_not_leak',
+        ) is False
+        assert await broker.resolve_question(
+            request_id, user_key, QuestionAction.ANSWER, option_id='saved',
+        ) is False
+        assert not task.done()
+
+        # Answering via /credentials/requests/{request_id} saves encrypted and resolves the question.
+        res = await routes.answer_sign_in_request(
+            request_id, routes.SignInAnswer(value='ghp_vault_only_secret_999'), _ctx(ada),
+        )
+        assert res == {'saved': True, 'name': 'GITHUB_TOKEN'}
+
+        answer = await asyncio.wait_for(task, timeout=1)
+        assert answer.option_id == 'saved'
+        assert 'ghp_vault_only_secret_999' not in json.dumps(answer.to_dict())
+
+        row = await Credential.find_one({'owner_id': str(ada.id), 'name': 'GITHUB_TOKEN'})
+        assert row is not None
+        assert row.secret.startswith('enc:v1:') and 'ghp_vault_only_secret_999' not in row.secret
+    finally:
+        broker.question_turn_ctx.reset(token)
+        broker._PENDING.clear()
+        broker._PENDING_BY_STREAM.clear()

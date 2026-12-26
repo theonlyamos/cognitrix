@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { chatsEdited } from '@/lib/chatNav';
@@ -227,5 +227,51 @@ describe('TeamChat and the app sidebar', () => {
     // Switching to a one-to-one chat keeps popout=1.
     fireEvent.click(await screen.findByRole('button', { name: 'Start a chat with an agent' }));
     await waitFor(() => expect(screen.getByTestId('where')).toHaveTextContent('?new=1&popout=1'));
+  });
+
+  it('renders Tier2ApprovalCard for app_control approvals without bypass buttons or nested alert/fieldset', async () => {
+    renderTeamChat();
+    await screen.findByText('Draft the launch post');
+
+    act(() => stream.emit({
+      data: {
+        type: 'approval_request',
+        request_id: 'req-team-t2',
+        tool_name: 'manage_settings',
+        categories: ['app_control'],
+        risk_level: 'high',
+        details: 'Scope: assistant; quiet_hours: off -> 22:00-07:00',
+        params: { section: 'assistant', before: 'off', after: '22:00-07:00' },
+        full_shell: true,
+        always: { kind: 'tool', label: 'manage_settings' },
+      },
+    }));
+
+    const heading = await screen.findByText('TIER 2 · PERSON-ONLY APPROVAL');
+    const card = heading.closest('[data-tier="2"]') as HTMLElement;
+    expect(card).not.toBeNull();
+    expect(card.closest('fieldset')).toBeNull();
+    expect(card.parentElement?.closest('[role="alert"]')).toBeNull();
+
+    expect(within(card).getByRole('button', { name: 'Approve once' })).toBeInTheDocument();
+    expect(within(card).getByRole('button', { name: 'Deny' })).toBeInTheDocument();
+    expect(within(card).queryByRole('button', { name: /Approve for session/i })).not.toBeInTheDocument();
+    expect(within(card).queryByRole('button', { name: /Always allow/i })).not.toBeInTheDocument();
+    expect(within(card).queryByRole('button', { name: /Allow all commands/i })).not.toBeInTheDocument();
+
+    const detail = 'Re-authenticate before approving.';
+    apiPost.mockRejectedValueOnce({ isAxiosError: true, response: { status: 409, data: { detail } } });
+    fireEvent.click(within(card).getByRole('button', { name: 'Approve once' }));
+    expect(await screen.findByText(detail)).toBeVisible();
+    expect(screen.getAllByText(detail)).toHaveLength(1);
+
+    fireEvent.click(within(card).getByRole('button', { name: 'Approve once' }));
+    await waitFor(() => {
+      expect(apiPost).toHaveBeenLastCalledWith('/agents/approval', {
+        request_id: 'req-team-t2',
+        approved: true,
+        remember: false,
+      });
+    });
   });
 });

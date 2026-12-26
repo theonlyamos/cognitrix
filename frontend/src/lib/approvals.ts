@@ -6,9 +6,12 @@ import type { InboxApproval } from '@/context/NotificationsContext';
 export async function answerApproval(item: InboxApproval, approved: boolean): Promise<void> {
   if (item.source === 'chat') {
     await api.post('/agents/approval', { request_id: item.id, approved });
-  } else if (item.task_id) {
-    await api.post(`/tasks/${item.task_id}/runs/${item.run_id}/approvals/${item.id}`, { approved });
+    return;
   }
+  if (!item.task_id) {
+    throw new Error('Cannot answer task approval without task_id.');
+  }
+  await api.post(`/tasks/${item.task_id}/runs/${item.run_id}/approvals/${item.id}`, { approved });
 }
 
 /** One line about what the tool call does: a shell command as itself. */

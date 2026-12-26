@@ -15,7 +15,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import AccountMenu from '@/components/AccountMenu';
 import { InstallIconButton } from '@/components/InstallCognitrix';
 import NotificationPopover from '@/components/NotificationPopover';
-import { TOGGLE_SIDEBAR_EVENT } from '@/components/Sidebar';
+import { SIDEBAR_STATE_CHANGED_EVENT, TOGGLE_SIDEBAR_EVENT } from '@/components/Sidebar';
 import SidebarChats from '@/components/SidebarChats';
 import { BellIcon } from '@/components/TitleBar';
 import { useOptionalNotifications } from '@/context/NotificationsContext';
@@ -102,6 +102,8 @@ export default function AmbientRail({
   const badgeCount = waiting > 0 ? waiting : unread;
 
   const [threadsPinned, setThreadsPinned] = useState(loadThreadsPinned);
+  const threadsPinnedRef = useRef(threadsPinned);
+  threadsPinnedRef.current = threadsPinned;
   const [threadsOpen, setThreadsOpen] = useState(loadThreadsPinned);
   const threadsBtnRef = useRef<HTMLButtonElement>(null);
   const threadsPopRef = useRef<HTMLDivElement>(null);
@@ -157,15 +159,17 @@ export default function AmbientRail({
   }, []);
 
   const toggleThreadsPinned = useCallback(() => {
-    setThreadsPinned((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem(THREADS_PINNED_KEY, next ? '1' : '0');
-      } catch {
-        /* ignore */
-      }
-      return next;
-    });
+    const next = !threadsPinnedRef.current;
+    threadsPinnedRef.current = next;
+    try {
+      localStorage.setItem(THREADS_PINNED_KEY, next ? '1' : '0');
+    } catch {
+      /* ignore */
+    }
+    setThreadsPinned(next);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event(SIDEBAR_STATE_CHANGED_EVENT));
+    }
   }, []);
 
   // Listen for Cmd/Ctrl+[ shortcut from AppLayout.

@@ -1259,10 +1259,29 @@ async def cancel_active_run(task: Task, run: TaskRun) -> TaskRun:
 
 
 @tasks_run_api.post('/{task_id}/cancel')
-async def cancel_task(task_id: str, ctx: AuthContext = Depends(get_auth_context)):
+async def cancel_task(
+    task_id: str,
+    ctx: AuthContext = Depends(get_auth_context),
+    run_id: str | None = None,
+):
     task = await _visible_task(task_id, ctx)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found")
+    if run_id is not None:
+        expected_run_id = run_id.strip()
+        if not expected_run_id:
+            raise HTTPException(status_code=400, detail="run_id must not be empty")
+        run = await _active_run(task_id)
+        if run is not None and run.id == expected_run_id:
+            if not run_acl_allowed(run, ctx) or not await _run_visible(task, run, ctx):
+                raise HTTPException(
+                    status_code=403,
+                    detail='Not allowed to access this task run',
+                )
+            return _public_run_projection(await cancel_active_run(task, run))
+        _check_task_allowlists(ctx, task)
+        raise HTTPException(status_code=409, detail="That task run is no longer active.")
+
     run = await _active_run(task_id)
     if run is not None:
         if not run_acl_allowed(run, ctx) or not await _run_visible(task, run, ctx):

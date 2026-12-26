@@ -131,6 +131,8 @@ vi.mock('@/lib/desktop', async (importOriginal) => {
 });
 
 import QuickAsk from './QuickAsk';
+import { ACTIVE_VIEW_STORAGE_KEY } from '@/context/ActiveViewContext';
+import { getShellMode, setShellMode } from '@/lib/uiMode';
 
 function sse(...events: Array<[string, Record<string, unknown>]>) {
   const body = events.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join('');
@@ -1058,5 +1060,256 @@ describe('QuickAsk', () => {
     // 5. Already deep turn: Shift+Enter must NOT retry again
     fireEvent.keyDown(document, { key: 'Enter', shiftKey: true });
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('merges mirrored main-window active_view into quick-ask requests and falls back to /quick when absent', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    setShellMode('stage');
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(sse(['chunk', { content: 'Fallback ok.' }], ['done', { session_id: 's-qa-1' }]))
+      .mockResolvedValueOnce(sse(['chunk', { content: 'Mirrored ok.' }], ['done', { session_id: 's-qa-1' }]));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    // 1. No mirrored view -> fallback route '/quick' + getShellMode()
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'First ask' } });
+    fireEvent.submit(input.closest('form')!);
+    expect(await screen.findByText('Fallback ok.')).toBeInTheDocument();
+    expect(fetchBody(fetchMock.mock.calls[0]).active_view).toMatchObject({
+      route: '/quick',
+      shell_mode: 'stage',
+      language: 'en',
+    });
+
+    // 2. Mirrored main-window view present -> preserved route/stage/project_id, merged session_id
+    localStorage.setItem(
+      ACTIVE_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        route: '/home',
+        shell_mode: 'stage',
+        stage: { kind: 'settings', section: 'assistant' },
+        project_id: 'proj-9',
+        summary: 'MUST NOT LEAK',
+      }),
+    );
+    fireEvent.change(input, { target: { value: 'Second ask' } });
+    fireEvent.submit(input.closest('form')!);
+    expect(await screen.findByText('Mirrored ok.')).toBeInTheDocument();
+    const mergedView = fetchBody(fetchMock.mock.calls[1]).active_view as Record<string, unknown>;
+    expect(mergedView).toMatchObject({
+      route: '/home',
+      shell_mode: 'stage',
+      stage: { kind: 'settings', section: 'assistant' },
+      project_id: 'proj-9',
+      session_id: 's-qa-1',
+      language: 'en',
+    });
+    expect(mergedView).not.toHaveProperty('summary');
+  });
+
+  it('hands off open_stage to /home?stage=...&chat=... in stage mode, falls back to full route in classic mode, and updates shellMode via setShellMode', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    sessionStorage.clear();
+    setShellMode('stage');
+    setDesktopRuntime(true);
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(sse(
+        ['ui_action', {
+          action_id: 'act-open-stage-1',
+          seq: 1,
+          action: 'open_stage',
+          payload: { target: { kind: 'settings', section: 'assistant' } },
+          session_id: 'sess-stage-1',
+          ephemeral: true,
+          emitted_at: '2026-12-26T00:00:00Z',
+        }],
+        ['done', { session_id: 'sess-stage-1' }],
+      ))
+      .mockResolvedValueOnce(sse(
+        ['ui_action', {
+          action_id: 'act-set-shell-1',
+          seq: 1,
+          action: 'set_ui',
+          payload: { key: 'shellMode', value: 'classic' },
+          session_id: 'sess-stage-2',
+          ephemeral: true,
+          emitted_at: '2026-12-26T00:00:01Z',
+        }],
+        ['ui_action', {
+          action_id: 'act-open-classic-1',
+          seq: 2,
+          action: 'open_stage',
+          payload: { target: { kind: 'settings', section: 'voice' } },
+          session_id: 'sess-stage-2',
+          ephemeral: true,
+          emitted_at: '2026-12-26T00:00:02Z',
+        }],
+        ['done', { session_id: 'sess-stage-2' }],
+      ));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+    await waitFor(() => expect(desktopEvents.has('quick-ask-open')).toBe(true));
+
+    // Show QuickAsk and submit in stage mode -> hands off to /home?stage=settings&stage_sub=assistant&chat=sess-stage-1
+    await act(async () => desktopEvents.get('quick-ask-open')?.());
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'Open assistant settings' } });
+    fireEvent.submit(input.closest('form')!);
+
+    await waitFor(() => {
+      expect(desktopSpies.showMain).toHaveBeenCalledWith(
+        '/home?stage=settings&stage_sub=assistant&chat=sess-stage-1',
+      );
+    });
+
+    // Reopen QuickAsk, set shellMode to classic via set_ui, then open_stage falls back to stageTargetToRoute
+    desktopSpies.showMain.mockClear();
+    await act(async () => desktopEvents.get('quick-ask-open')?.());
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Switch to classic and open voice' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+
+    await waitFor(() => {
+      expect(getShellMode()).toBe('classic');
+      expect(desktopSpies.showMain).toHaveBeenCalledWith('/settings/voice');
+    });
+  });
+
+  it('suppresses hijack open_stage and navigate when hidden mid-turn while still allowing refresh_store and set_ui', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    sessionStorage.clear();
+    setShellMode('stage');
+    setDesktopRuntime(true);
+
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const fetchMock = vi.fn(async () => new Response(new ReadableStream({
+      start(controller) {
+        streamController = controller;
+      },
+    }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const refreshSpy = vi.fn();
+    window.addEventListener('cognitrix:refresh-store', refreshSpy);
+
+    try {
+      render(<QuickAsk />);
+      await waitFor(() => expect(desktopEvents.has('quick-ask-hide')).toBe(true));
+      await act(async () => desktopEvents.get('quick-ask-open')?.());
+
+      const input = screen.getByRole('textbox');
+      fireEvent.change(input, { target: { value: 'Run background changes' } });
+      fireEvent.submit(input.closest('form')!);
+      await waitFor(() => expect(streamController).not.toBeNull());
+
+      // Hide QuickAsk mid-turn
+      await act(async () => desktopEvents.get('quick-ask-hide')?.());
+      desktopSpies.showMain.mockClear();
+
+      // Emit hijack open_stage + navigate AND allowed set_ui + refresh_store
+      await act(async () => {
+        const enc = new TextEncoder();
+        const events = [
+          ['ui_action', {
+            action_id: 'hidden-open-stage',
+            seq: 1,
+            action: 'open_stage',
+            payload: { target: { kind: 'inbox' } },
+            session_id: 's-hidden',
+            ephemeral: true,
+            emitted_at: '2026-12-26T00:00:00Z',
+          }],
+          ['ui_action', {
+            action_id: 'hidden-navigate',
+            seq: 2,
+            action: 'navigate',
+            payload: { path: '/swarms' },
+            session_id: 's-hidden',
+            ephemeral: true,
+            emitted_at: '2026-12-26T00:00:01Z',
+          }],
+          ['ui_action', {
+            action_id: 'hidden-set-ui',
+            seq: 3,
+            action: 'set_ui',
+            payload: { key: 'shellMode', value: 'classic' },
+            session_id: 's-hidden',
+            ephemeral: true,
+            emitted_at: '2026-12-26T00:00:02Z',
+          }],
+          ['ui_action', {
+            action_id: 'hidden-refresh',
+            seq: 4,
+            action: 'refresh_store',
+            payload: { stores: ['inbox'] },
+            session_id: 's-hidden',
+            ephemeral: true,
+            emitted_at: '2026-12-26T00:00:03Z',
+          }],
+          ['done', { session_id: 's-hidden' }],
+        ]
+          .map(([ev, data]) => `event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`)
+          .join('');
+        streamController?.enqueue(enc.encode(events));
+        streamController?.close();
+      });
+
+      await waitFor(() => expect(refreshSpy).toHaveBeenCalledTimes(1));
+      expect(getShellMode()).toBe('classic');
+      expect(desktopSpies.showMain).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('cognitrix:refresh-store', refreshSpy);
+    }
+  });
+
+  it('prefers fresh getShellMode() over stale mirrored shell_mode and omits main-window session_id on turn 1', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    setShellMode('classic');
+    localStorage.setItem(
+      ACTIVE_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        route: '/home',
+        shell_mode: 'stage',
+        session_id: 'main-window-chat-99',
+        project_id: 'proj-7',
+        _mirrored_at: Date.now(),
+      }),
+    );
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(sse(['chunk', { content: 'Turn 1 ok.' }], ['done', { session_id: 'qa-sess-1' }]))
+      .mockResolvedValueOnce(sse(['chunk', { content: 'Turn 2 ok.' }], ['done', { session_id: 'qa-sess-1' }]));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    const input = screen.getByRole('textbox');
+    // Turn 1: top-level session_id is null -> active_view must NOT leak main-window-chat-99, and shell_mode must be fresh 'classic'
+    fireEvent.change(input, { target: { value: 'First turn' } });
+    fireEvent.submit(input.closest('form')!);
+    expect(await screen.findByText('Turn 1 ok.')).toBeInTheDocument();
+
+    const turn1Body = fetchBody(fetchMock.mock.calls[0]);
+    expect(turn1Body.session_id).toBeNull();
+    const turn1View = turn1Body.active_view as Record<string, unknown>;
+    expect(turn1View).toMatchObject({
+      route: '/home',
+      shell_mode: 'classic',
+      project_id: 'proj-7',
+    });
+    expect(turn1View).not.toHaveProperty('session_id');
+
+    // Turn 2: QuickAsk now has qa-sess-1 -> active_view.session_id matches qa-sess-1
+    fireEvent.change(input, { target: { value: 'Second turn' } });
+    fireEvent.submit(input.closest('form')!);
+    expect(await screen.findByText('Turn 2 ok.')).toBeInTheDocument();
+
+    const turn2Body = fetchBody(fetchMock.mock.calls[1]);
+    expect(turn2Body.session_id).toBe('qa-sess-1');
+    expect(turn2Body.active_view).toMatchObject({
+      route: '/home',
+      shell_mode: 'classic',
+      project_id: 'proj-7',
+      session_id: 'qa-sess-1',
+    });
   });
 });

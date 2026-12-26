@@ -37,6 +37,16 @@ describe('approvals', () => {
     expect(apiPost).toHaveBeenCalledWith('/tasks/t1/runs/r1/approvals/ap1', { approved: false });
   });
 
+  it('throws when source is not chat and task_id is missing', async () => {
+    await expect(answerApproval({ ...base, source: 'task', task_id: null }, true)).rejects.toThrow(
+      /task_id/i,
+    );
+    await expect(answerApproval({ ...base, source: undefined, task_id: null }, false)).rejects.toThrow(
+      /task_id/i,
+    );
+    expect(apiPost).not.toHaveBeenCalled();
+  });
+
   it('says who asks and shows a command as itself', () => {
     expect(approvalTitle({ ...base, source: 'chat', agent_name: 'Helper' })).toBe('Helper wants to run Delete File');
     expect(approvalTitle({ ...base, task_title: 'Nightly' })).toBe('Nightly wants to run Delete File');

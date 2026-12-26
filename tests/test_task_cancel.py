@@ -198,3 +198,164 @@ async def test_cancel_active_run_uses_immutable_run_acl(monkeypatch):
         await task_routes.cancel_task(task.id, ctx)
 
     assert exc_info.value.status_code == 403
+
+
+async def test_cancel_task_with_matching_run_id_cancels_active_run(monkeypatch):
+    task = _task()
+    active_run = _run(TaskRunStatus.QUEUED)
+    store = _RunStore(_run(TaskRunStatus.QUEUED))
+    task_writes = _install_route_state(monkeypatch, task, active_run, store)
+
+    class FakeRepository:
+        def force_cancel_ready(self, _run):
+            return False
+
+        async def request_cancel(self, run_id):
+            updated = await store.update_one(
+                {'id': run_id, 'status': TaskRunStatus.QUEUED.value},
+                {
+                    'status': TaskRunStatus.CANCELLED.value,
+                    'error': 'cancelled by user',
+                    'completed_at': '2030-06-01 12:00:00',
+                },
+            )
+            return await store.get(run_id) if updated == 1 else None
+
+        async def force_cancel(self, run_id):
+            return await self.request_cancel(run_id)
+
+    monkeypatch.setattr(task_routes, 'RunRepository', FakeRepository, raising=False)
+
+    response = await task_routes.cancel_task(task.id, _jwt_ctx(), run_id=active_run.id)
+
+    assert response['id'] == active_run.id
+    assert response['status'] == TaskRunStatus.CANCELLED
+    assert store.run.status == TaskRunStatus.CANCELLED
+    assert task.status == TaskStatus.CANCELLED
+    assert any(
+        write[0] == 'update'
+        and write[2].get('status') == TaskStatus.CANCELLED.value
+        for write in task_writes
+    )
+
+
+async def test_cancel_task_with_mismatched_run_id_returns_409_without_touching_newer_run(monkeypatch):
+    task = _task()
+    newer_run = _run(TaskRunStatus.RUNNING)
+    newer_run.id = 'run-2'
+    store = _RunStore(copy.deepcopy(newer_run))
+    task_writes = _install_route_state(monkeypatch, task, newer_run, store)
+
+    class RejectRepositoryUse:
+        async def request_cancel(self, _run_id):
+            raise AssertionError('mismatched run_id must not cancel the newer active run')
+
+        async def force_cancel(self, _run_id):
+            raise AssertionError('mismatched run_id must not force-cancel the newer active run')
+
+    monkeypatch.setattr(task_routes, 'RunRepository', RejectRepositoryUse)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await task_routes.cancel_task(task.id, _jwt_ctx(), run_id='run-1')
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail == 'That task run is no longer active.'
+    assert newer_run.status == TaskRunStatus.RUNNING
+    assert store.run.status == TaskRunStatus.RUNNING
+    assert task.status == TaskStatus.IN_PROGRESS
+    assert task_writes == []
+
+
+async def test_cancel_task_with_run_id_and_no_active_run_returns_409_without_cancelling_task(monkeypatch):
+    task = _task()
+    task_writes = []
+
+    async def get_task(_task_id):
+        return task
+
+    async def no_active_run(_task_id):
+        return None
+
+    async def save_task(self):
+        task_writes.append(('save', self.status))
+
+    async def update_task(query, values):
+        task_writes.append(('update', query, values))
+        return 1
+
+    monkeypatch.setattr(Task, 'get', staticmethod(get_task))
+    monkeypatch.setattr(task_routes, '_active_run', no_active_run)
+    monkeypatch.setattr(Task, 'save', save_task)
+    monkeypatch.setattr(Task, 'update_one', staticmethod(update_task))
+
+    with pytest.raises(HTTPException) as exc_info:
+        await task_routes.cancel_task(task.id, _jwt_ctx(), run_id='run-1')
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail == 'That task run is no longer active.'
+    assert task.status == TaskStatus.IN_PROGRESS
+    assert task_writes == []
+
+
+@pytest.mark.parametrize('bad_run_id', ['', '   '])
+async def test_cancel_task_with_empty_run_id_returns_400_without_cancelling(monkeypatch, bad_run_id):
+    task = _task()
+    active_run = _run(TaskRunStatus.RUNNING)
+    store = _RunStore(copy.deepcopy(active_run))
+    task_writes = _install_route_state(monkeypatch, task, active_run, store)
+
+    class RejectRepositoryUse:
+        async def request_cancel(self, _run_id):
+            raise AssertionError('empty run_id must not cancel the active run')
+
+        async def force_cancel(self, _run_id):
+            raise AssertionError('empty run_id must not force-cancel the active run')
+
+    monkeypatch.setattr(task_routes, 'RunRepository', RejectRepositoryUse)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await task_routes.cancel_task(task.id, _jwt_ctx(), run_id=bad_run_id)
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == 'run_id must not be empty'
+    assert active_run.status == TaskRunStatus.RUNNING
+    assert store.run.status == TaskRunStatus.RUNNING
+    assert task.status == TaskStatus.IN_PROGRESS
+    assert task_writes == []
+
+
+async def test_cancel_task_with_mismatched_run_id_enforces_api_key_allowlist(monkeypatch):
+    task = _task()
+    task.team_id = 'team-restricted'
+    newer_run = _run(TaskRunStatus.RUNNING)
+    newer_run.id = 'run-2'
+
+    async def get_task(_task_id):
+        return task
+
+    async def active_run(_task_id):
+        return newer_run
+
+    class RejectRepositoryUse:
+        async def request_cancel(self, _run_id):
+            raise AssertionError('disallowed API key must not mutate the run')
+
+        async def force_cancel(self, _run_id):
+            raise AssertionError('disallowed API key must not mutate the run')
+
+    key = SimpleNamespace(
+        id='key-1',
+        team_allowed=lambda team_id: team_id == 'team-other',
+        agent_allowed=lambda _agent_id: True,
+    )
+    ctx = AuthContext(user=SimpleNamespace(id='user-1'), api_key=key)
+    monkeypatch.setattr(Task, 'get', staticmethod(get_task))
+    monkeypatch.setattr(task_routes, '_active_run', active_run)
+    monkeypatch.setattr(task_routes, 'RunRepository', RejectRepositoryUse)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await task_routes.cancel_task(task.id, ctx, run_id='run-1')
+
+    assert exc_info.value.status_code == 403
+    assert newer_run.status == TaskRunStatus.RUNNING
+    assert task.status == TaskStatus.IN_PROGRESS
