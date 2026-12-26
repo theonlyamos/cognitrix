@@ -52,6 +52,8 @@ class ArtifactPage(Model):
     public_token: str = ''
     share_version: int = 0
     """The version people it's shared with see; 0 means always the newest."""
+    share_version_id: str = ''
+    """Frozen ArtifactVersion id when share_version > 0 so syncing a sibling at the same number cannot swap viewer content."""
     pinned: bool = False
     """Shown on the owner's dashboard."""
     powers: list = Field(default_factory=list)
@@ -59,7 +61,8 @@ class ArtifactPage(Model):
     created: str = ''
     updated: str = ''
 
-    @field_validator('agent_id', 'session_id', 'task_id', 'head_version_id', 'public_token', 'created', 'updated', mode='before')
+    @field_validator('agent_id', 'session_id', 'task_id', 'head_version_id', 'public_token', 'share_version_id',
+                     'created', 'updated', mode='before')
     @classmethod
     def _text_default(cls, value):
         return _text(value)

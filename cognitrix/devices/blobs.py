@@ -453,12 +453,16 @@ def record_local_blob(
             'SELECT pinned_offline, kind, ref_table, ref_id FROM syncblobs WHERE sha256 = ?',
             (sha256,),
         ).fetchone()
-        pin_val = int(bool(pinned_offline)) if pinned_offline is not None else (
-            int(existing['pinned_offline']) if existing else 0
-        )
         kind_val = kind or (str(existing['kind']) if existing else '')
         rt_val = ref_table or (str(existing['ref_table']) if existing else '')
         ri_val = ref_id or (str(existing['ref_id']) if existing else '')
+        if pinned_offline is not None:
+            pin_val = int(bool(pinned_offline))
+        else:
+            pin_val = int(
+                bool(existing and existing['pinned_offline'])
+                or (bool(rt_val and ri_val) and _is_pinned_conn(conn, sha256=sha256, ref_table=rt_val, ref_id=ri_val))
+            )
         conn.execute(
             'INSERT OR REPLACE INTO syncblobs '
             '(sha256, size, state, pinned_offline, last_used, kind, ref_table, ref_id) '
@@ -2401,9 +2405,9 @@ async def mirror_tick(svc: Any) -> dict[str, int]:
         if svc.channels:
             stats['pulled'] += await _pull_eager_small_pages(svc)
             stats['thumbs'] += await _pull_produced_thumbs(svc)
-            stats['pulled'] += await _pull_pinned_items(svc)
-            if is_mirror:
-                stats['pulled'] += await _pull_mirror_all(svc, budget_bytes)
+        stats['pulled'] += await _pull_pinned_items(svc)
+        if svc.channels and is_mirror:
+            stats['pulled'] += await _pull_mirror_all(svc, budget_bytes)
 
         if is_mirror:
             evicted_now, sole_over = await asyncio.to_thread(_evict_to_budget_report, svc, budget_bytes)
@@ -2646,13 +2650,20 @@ def _collect_pinned_missing(svc: Any) -> list[dict[str, Any]]:
                     'FROM produced_files WHERE id = ? AND owner_id = ?',
                     (ri, owner),
                 ).fetchone()
-                if row is None or not _row_syncs(svc.engine, conn, 'produced_files', ri, tables=tables, single=single):
+                if row is None:
+                    continue
+                me = svc.home.identity().id
+                made_on = str(row['made_on'] or '')
+                is_local_origin = (not made_on) or (bool(me) and made_on == me)
+                source = str(row['source'] or '')
+                path = str(row['path'] or '')
+                if not is_local_origin and not _row_syncs(svc.engine, conn, 'produced_files', ri, tables=tables, single=single):
                     continue
                 if row['stored'] and row['storage_key']:
                     p = _resolve_under(prod_root, str(row['storage_key']))
                     if p is not None and p.is_file():
                         continue
-                if str(row['source'] or '') == 'server' and row['path'] and os.path.isfile(str(row['path'])):
+                if is_local_origin and source == 'server' and path and os.path.isfile(path):
                     continue
                 tasks.append({
                     'kind': 'produced_file',
@@ -2662,9 +2673,38 @@ def _collect_pinned_missing(svc: Any) -> list[dict[str, Any]]:
                     'sha256': str(row['sha256'] or ''),
                     'size_bytes': int(row['size_bytes'] or 0),
                     'file_kind': str(row['kind'] or ''),
-                    'made_on': str(row['made_on'] or ''),
+                    'made_on': made_on,
+                    'source': source,
+                    'path': path,
+                    'is_local_origin': is_local_origin,
                 })
     return tasks
+
+
+async def _pull_pinned_local_produced_file(svc: Any, item: dict[str, Any]) -> bool:
+    """Cache a pinned locally originated sandbox or paired-PC file through
+    ``produced_files.service.local_path`` without requiring group peers."""
+    from cognitrix.produced_files import service
+    from cognitrix.produced_files.models import ProducedFile
+
+    app_db = service._sqlite_db_path()  # noqa: SLF001
+    svc_db = str(getattr(getattr(svc, 'engine', None), 'db_path', '') or '')
+    if app_db and svc_db and os.path.realpath(app_db) != os.path.realpath(svc_db):
+        return False
+    fid = str(item['id'])
+    try:
+        row = await ProducedFile.get(fid)
+    except Exception:  # noqa: BLE001
+        logger.debug('Could not load pinned produced file %s', fid, exc_info=True)
+        return False
+    if row is None or str(getattr(row, 'owner_id', '') or '') != str(item.get('owner_id') or ''):
+        return False
+    try:
+        path = await service.local_path(row)
+    except Exception:  # noqa: BLE001
+        logger.debug('Local pinned pull failed for produced file %s', fid, exc_info=True)
+        return False
+    return bool(path is not None and await asyncio.to_thread(path.is_file))
 
 
 async def _pull_pinned_items(svc: Any) -> int:
@@ -2678,9 +2718,11 @@ async def _pull_pinned_items(svc: Any) -> int:
         return 0
     prod_root = await asyncio.to_thread(_produced_root, svc)
     for item in items:
-        if getattr(svc, '_closing', False) or getattr(svc, 'engine', None) is None or not svc.channels:
+        if getattr(svc, '_closing', False) or getattr(svc, 'engine', None) is None:
             break
         if item['kind'] == 'artifact_version':
+            if not svc.channels:
+                continue
             try:
                 if is_valid_sha(item['sha256']):
                     await fetch_blob(
@@ -2705,6 +2747,12 @@ async def _pull_pinned_items(svc: Any) -> int:
             ):
                 pulled += 1
         elif item['kind'] == 'produced_file':
+            if item.get('is_local_origin') and item.get('source') in ('sandbox', 'pc') and item.get('path'):
+                if await _pull_pinned_local_produced_file(svc, item):
+                    pulled += 1
+                    continue
+            if not svc.channels:
+                continue
             key = f"{storage.folder_key(item['owner_id'], item['id'])}/file/{storage.safe_name(item['name'])}"
             dest = await asyncio.to_thread(_resolve_under, prod_root, key)
             if dest is None:

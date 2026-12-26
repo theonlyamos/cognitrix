@@ -841,3 +841,89 @@ async def test_files_made_invalidates_sha256_and_info_when_server_file_changes(d
     await service.local_path(recomputed)
     direct = await ProducedFile.get(str(row.id))
     assert direct.sha256 == v3_sha
+
+
+@pytest.mark.sqlite_only
+async def test_mirror_tick_pulls_pinned_local_sandbox_and_pc_files_without_group_peers(db, monkeypatch):
+    from types import SimpleNamespace
+
+    from cognitrix.devices import blobs
+    from cognitrix.devices.engine import Engine
+    from cognitrix.devices.identity import Home
+    from cognitrix.produced_files import sources, storage
+    from cognitrix.produced_files.models import ProducedFile
+
+    home = Home(db.parent / 'app' / 'devices')
+    home.save_group({'id': 'grp-local-pin', 'owner': 'u1', 'joined_at': int(time.time())})
+    me = home.identity().id
+    db_path = db.parent / 'files.db'
+    engine = Engine(db_path, me, 'u1')
+    svc = SimpleNamespace(
+        home=home,
+        engine=engine,
+        channels={},
+        _closing=False,
+        mirror_enabled=lambda: False,
+        mirror_budget_mb=lambda: 1024,
+        is_peer_mirror=lambda _d: False,
+    )
+    with blobs._open_db(svc) as conn:  # noqa: SLF001
+        blobs.ensure_table(conn)
+
+    sb_row = ProducedFile(
+        owner_id='u1', agent_id='a1', session_id='s-pin', name='sandbox-out.csv',
+        path='/home/agent/sandbox-out.csv', source='sandbox', mime_type='text/csv',
+        kind='sheet', size_bytes=12, made_on=me, stored=False, storage_key='',
+    )
+    await sb_row.save()
+
+    pc_row = ProducedFile(
+        owner_id='u1', agent_id='a1', session_id='s-pin', name='pc-deck.txt',
+        path='C:/Users/me/pc-deck.txt', source='pc', device_id='pc-workstation',
+        mime_type='text/plain', kind='text', size_bytes=10, made_on=me,
+        stored=False, storage_key='',
+    )
+    await pc_row.save()
+
+    blobs.set_pinned('produced_files', str(sb_row.id), True, owner_id='u1', svc=svc)
+    blobs.set_pinned('produced_files', str(pc_row.id), True, owner_id='u1', svc=svc)
+
+    sb_bytes = b'col1,col2\n1,2\n'
+    pc_bytes = b'hello-pc!!'
+    sb_calls: list[str] = []
+    pc_calls: list[tuple[str, str]] = []
+
+    def fake_sandbox_fetch(_ws, path, dest, _max_bytes):
+        sb_calls.append(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(sb_bytes)
+        return len(sb_bytes)
+
+    async def fake_pc_fetch(device_id, _ctx, path, dest, _max_bytes):
+        pc_calls.append((device_id, path))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(pc_bytes)
+        return len(pc_bytes)
+
+    monkeypatch.setattr(sources, 'sandbox_fetch', fake_sandbox_fetch)
+    monkeypatch.setattr(sources, 'pc_fetch', fake_pc_fetch)
+    # Keep SandboxWork construction lightweight without needing Docker.
+    import cognitrix.common.sandbox_work as sw
+    monkeypatch.setattr(sw, 'SandboxWork', lambda owner, agent: SimpleNamespace(owner=owner, agent=agent))
+
+    stats = await blobs.mirror_tick(svc)
+    assert stats['pulled'] == 2
+    assert sb_calls == ['/home/agent/sandbox-out.csv']
+    assert pc_calls == [('pc-workstation', 'C:/Users/me/pc-deck.txt')]
+
+    sb_after = await ProducedFile.get(str(sb_row.id))
+    pc_after = await ProducedFile.get(str(pc_row.id))
+    assert sb_after is not None and sb_after.stored and sb_after.storage_key
+    assert pc_after is not None and pc_after.stored and pc_after.storage_key
+    assert storage.resolve(sb_after.storage_key).read_bytes() == sb_bytes
+    assert storage.resolve(pc_after.storage_key).read_bytes() == pc_bytes
+
+    sb_avail = blobs.produced_file_availability(sb_after, svc=svc)
+    pc_avail = blobs.produced_file_availability(pc_after, svc=svc)
+    assert sb_avail['state'] == 'available_offline' and sb_avail['pinned_offline'] is True
+    assert pc_avail['state'] == 'available_offline' and pc_avail['pinned_offline'] is True

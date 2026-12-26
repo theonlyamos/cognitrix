@@ -46,6 +46,7 @@ def _page(d: Device, **extra) -> str:
         'public': 0,
         'public_token': '',
         'share_version': 0,
+        'share_version_id': '',
         'pinned': 0,
         'powers': '[]',
         'created': '2026-12-26 10:00:00',
@@ -479,6 +480,7 @@ def test_local_sharing_public_sent_to_agent_and_excluded_tables_stay_local(pair)
         public=1,
         public_token='tok_' + 'x' * 24,
         share_version=1,
+        share_version_id='ver-frozen-local',
     )
     vid = _version(a, pid, 1, run_id='run-local-99')
     cid = _comment(a, pid, a.owner, 'Wake agent', sent_to_agent=1, version_id=vid)
@@ -498,11 +500,15 @@ def test_local_sharing_public_sent_to_agent_and_excluded_tables_stay_local(pair)
 
     sync(a, b)
 
-    prow = b.one('SELECT shared_with, public, public_token, share_version FROM artifact_pages WHERE id=?', pid)
+    prow = b.one(
+        'SELECT shared_with, public, public_token, share_version, share_version_id FROM artifact_pages WHERE id=?',
+        pid,
+    )
     assert prow['shared_with'] in (None, '', '{}')
     assert not prow['public']
     assert prow['public_token'] in (None, '')
     assert not prow['share_version']
+    assert prow['share_version_id'] in (None, '')
 
     vrow = b.one('SELECT run_id FROM artifact_versions WHERE id=?', vid)
     assert vrow['run_id'] in (None, '')
@@ -779,7 +785,7 @@ async def test_ensure_schema_adds_new_sync_columns_to_existing_tables(tmp_path):
     finally:
         conn.close()
 
-    assert 'head_version_id' in page_cols
+    assert {'head_version_id', 'share_version_id'} <= page_cols
     assert {'parent_version_id', 'made_on'} <= ver_cols
     assert 'version_id' in comment_cols
 

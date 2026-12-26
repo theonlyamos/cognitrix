@@ -341,10 +341,25 @@ async def viewer_version_row(
     rows: list[ArtifactVersion] | None = None,
 ) -> ArtifactVersion | None:
     """The canonical ArtifactVersion row for ``viewer_version(page, role)``:
+    the persisted ``page.share_version_id`` when view-only sharing is frozen,
     ``page.head_version_id`` when ``shown == page.version``, else the canonical
     (newest ``(created, id)``) row for ``shown``."""
     shown = int(viewer_version(page, role))
     pid = str(page.id)
+    frozen_id = (
+        str(getattr(page, 'share_version_id', '') or '')
+        if (not can_edit(role) and int(page.share_version or 0) > 0)
+        else ''
+    )
+    if frozen_id:
+        if rows is not None:
+            found = next((v for v in rows if str(v.id) == frozen_id and int(v.number) == shown), None)
+            if found is not None:
+                return found
+        else:
+            cand = await ArtifactVersion.get(frozen_id)
+            if cand is not None and str(cand.page_id) == pid and int(cand.number) == shown:
+                return cand
     head_id = str(page.head_version_id or '')
     if rows is not None:
         if shown == int(page.version or 0) and head_id:
@@ -410,20 +425,28 @@ def _write_source(page_id: str, key: str | int, content: bytes) -> Path:
     return target
 
 
-async def _prune(page_id: str, newest: int = 0, keep: int = 0, *, head_version_id: str = '') -> None:
+async def _prune(
+    page_id: str,
+    newest: int = 0,
+    keep: int = 0,
+    *,
+    head_version_id: str = '',
+    share_version_id: str = '',
+) -> None:
     """Drop sources older than the last ``MAX_VERSIONS_KEPT`` versions,
-    always preserving ``head_version_id`` and ``keep`` (``share_version``).
+    always preserving ``head_version_id``, ``share_version_id``, and ``keep`` (``share_version``).
     Supports both collision-free ``<version_id>.src`` and legacy ``<number>.src``."""
     rows = await ArtifactVersion.find({'page_id': str(page_id)}) or []
     ordered = sorted(rows, key=lambda r: (int(r.number), str(r.created or ''), str(r.id)), reverse=True)
     keep_rows = ordered[:MAX_VERSIONS_KEPT]
     keep_ids: set[str] = {str(r.id) for r in keep_rows}
     keep_numbers: set[int] = {int(r.number) for r in keep_rows}
-    if head_version_id:
-        keep_ids.add(str(head_version_id))
-        for r in ordered:
-            if str(r.id) == str(head_version_id):
-                keep_numbers.add(int(r.number))
+    for pinned_vid in (head_version_id, share_version_id):
+        if pinned_vid:
+            keep_ids.add(str(pinned_vid))
+            for r in ordered:
+                if str(r.id) == str(pinned_vid):
+                    keep_numbers.add(int(r.number))
     if keep:
         keep_numbers.add(int(keep))
         for r in ordered:
@@ -605,7 +628,13 @@ async def publish(
     await ArtifactPage.update_one({'id': str(page.id)}, changes)
     for key, value in changes.items():
         setattr(page, key, value)
-    await _prune(str(page.id), number, keep=int(page.share_version or 0), head_version_id=str(page.head_version_id or ''))
+    await _prune(
+        str(page.id),
+        number,
+        keep=int(page.share_version or 0),
+        head_version_id=str(page.head_version_id or ''),
+        share_version_id=str(getattr(page, 'share_version_id', '') or ''),
+    )
     return page, False
 
 
@@ -824,7 +853,8 @@ async def versions(page: ArtifactPage) -> list[ArtifactVersion]:
 
 async def set_sharing(page: ArtifactPage, *, people: dict[str, str] | None = None,
                       everyone: str | None = None, public: bool | None = None,
-                      share_version: int | None = None) -> ArtifactPage:
+                      share_version: int | None = None,
+                      share_version_id: str | None = None) -> ArtifactPage:
     changes: dict[str, Any] = {}
     if people is not None or everyone is not None:
         given = {k: v for k, v in shares(page).items()}
@@ -853,6 +883,47 @@ async def set_sharing(page: ArtifactPage, *, people: dict[str, str] | None = Non
         if number < 0 or number > page.version:
             raise PageError('no_version', f'Version {number} does not exist')
         changes['share_version'] = number
+        if number == 0:
+            changes['share_version_id'] = ''
+        else:
+            wanted_vid = str(share_version_id or '').strip() if share_version_id is not None else ''
+            if wanted_vid:
+                ver = await ArtifactVersion.get(wanted_vid)
+                if ver is None or str(ver.page_id) != str(page.id) or int(ver.number) != number:
+                    raise PageError('no_version', f'Version {number} does not exist')
+                changes['share_version_id'] = str(ver.id)
+            else:
+                # Preserve the already-frozen version ID if the owner re-saves sharing
+                # settings while staying frozen on the same version number.
+                existing_vid = (
+                    str(getattr(page, 'share_version_id', '') or '')
+                    if int(page.share_version or 0) == number
+                    else ''
+                )
+                resolved_vid = ''
+                if existing_vid:
+                    cand = await ArtifactVersion.get(existing_vid)
+                    if cand is not None and str(cand.page_id) == str(page.id) and int(cand.number) == number:
+                        resolved_vid = str(cand.id)
+                if not resolved_vid and number == int(page.version or 0) and page.head_version_id:
+                    cand = await ArtifactVersion.get(str(page.head_version_id))
+                    if cand is not None and str(cand.page_id) == str(page.id) and int(cand.number) == number:
+                        resolved_vid = str(cand.id)
+                if not resolved_vid:
+                    rows = await ArtifactVersion.find({'page_id': str(page.id), 'number': number}) or []
+                    if rows:
+                        resolved_vid = str(
+                            sorted(rows, key=lambda r: (str(r.created or ''), str(r.id)), reverse=True)[0].id
+                        )
+                changes['share_version_id'] = resolved_vid
+    elif share_version_id is not None:
+        wanted_vid = str(share_version_id or '').strip()
+        if wanted_vid:
+            ver = await ArtifactVersion.get(wanted_vid)
+            if ver is None or str(ver.page_id) != str(page.id) or int(ver.number) < 1 or int(ver.number) > page.version:
+                raise PageError('no_version', 'Version does not exist')
+            changes['share_version'] = int(ver.number)
+            changes['share_version_id'] = str(ver.id)
     if changes:
         await ArtifactPage.update_one({'id': str(page.id)}, changes)
         for key, value in changes.items():
@@ -971,7 +1042,11 @@ def project(page: ArtifactPage, role: str | None, *, people: dict[str, str], age
     else:
         avail = None
     shown = viewer_version(page, role)
-    visible_head = page.head_version_id if (can_edit(role) or int(shown) == int(page.version or 0)) else ''
+    visible_head = (
+        page.head_version_id
+        if (can_edit(role) or (not page.share_version and int(shown) == int(page.version or 0)))
+        else ''
+    )
     out: dict[str, Any] = {
         'id': str(page.id),
         'title': page.title,

@@ -1044,3 +1044,85 @@ async def test_read_and_check_artifact_tools_lazy_fetch_missing_source_from_peer
     assert out_check.status == 'success'
     assert seen_sources == ['<h1>Fetched from peer</h1>']
     assert fetched == [(pid, head_vid), (pid, head_vid)]
+
+
+async def test_frozen_share_version_id_survives_newer_synced_sibling_and_head_advancement(db):
+    from fastapi import HTTPException
+
+    from cognitrix.api.routes import artifact_pages as routes
+    from cognitrix.artifact_pages import store
+    from cognitrix.artifact_pages.models import ArtifactVersion
+
+    amos = await _user('Amos', 'amos_freeze@example.com')
+    kofi = await _user('Kofi', 'kofi_freeze@example.com')
+    _as(amos)
+    pid = _page_id(await _tool('publish_artifact', title='Brief', content='<h1>v1</h1>'))
+    await _tool('publish_artifact', title='Brief', content='<h1>Shared v2</h1>', artifact_id=pid)
+    page = await store.get_page(pid)
+    v2_shared_id = str(page.head_version_id)
+    assert v2_shared_id
+
+    # Owner freezes sharing on version 2 (including public link), then advances to v3.
+    sharing = await routes.set_sharing(
+        pid, routes.SharingUpdate(everyone='view', public=True, share_version=2), _ctx(amos),
+    )
+    assert sharing['share_version'] == 2
+    assert sharing['share_version_id'] == v2_shared_id
+
+    await _tool('publish_artifact', title='Brief', content='<h1>Draft v3</h1>', artifact_id=pid)
+    page = await store.get_page(pid)
+    assert page.version == 3
+    assert page.share_version == 2
+    assert page.share_version_id == v2_shared_id
+
+    # A concurrent version-2 sibling with a later created timestamp syncs in from another device.
+    v2_sib_html = '<h1>Unshared concurrent v2 sibling</h1>'
+    v2_sib = ArtifactVersion(
+        page_id=pid, number=2, size_bytes=len(v2_sib_html), sha256='f' * 64,
+        note='Synced sibling v2', made_on='dev-other', created='2099-01-01 00:00:00',
+    )
+    await v2_sib.save()
+    store.version_source_path(pid, str(v2_sib.id)).write_text(v2_sib_html, encoding='utf-8')
+
+    # Every view-only and public endpoint must remain pinned to v2_shared_id, not the newer sibling.
+    page = await store.get_page(pid)
+    assert str((await store.viewer_version_row(page, 'view')).id) == v2_shared_id
+    seen = await routes.get_page(pid, _ctx(kofi))
+    assert seen['head_version_id'] == ''
+    assert [v['id'] for v in seen['versions']] == [v2_shared_id]
+
+    src_default = await routes.page_source(pid, None, _ctx(kofi))
+    assert src_default['version_id'] == v2_shared_id
+    assert src_default['source'] == '<h1>Shared v2</h1>'
+
+    frame_info = await routes.frame_url(pid, None, _ctx(kofi))
+    assert frame_info['version_id'] == v2_shared_id
+    rendered = await routes.page_frame(frame_info['url'].rsplit('/', 1)[-1])
+    assert 'Shared v2' in rendered.body.decode('utf-8')
+    assert 'Unshared concurrent v2 sibling' not in rendered.body.decode('utf-8')
+
+    public_rendered = await routes.public_frame(page.public_token, 2)
+    assert 'Shared v2' in public_rendered.body.decode('utf-8')
+    assert 'Unshared concurrent v2 sibling' not in public_rendered.body.decode('utf-8')
+
+    for call in (
+        lambda: routes.page_source(pid, v=2, version_id=str(v2_sib.id), ctx=_ctx(kofi)),
+        lambda: routes.frame_url(pid, v=2, version_id=str(v2_sib.id), ctx=_ctx(kofi)),
+        lambda: routes.add_comment(pid, routes.CommentBody(body='hi', version=2, version_id=str(v2_sib.id)), _ctx(kofi)),
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await call()
+        assert exc.value.status_code == 404
+
+    # Re-saving sharing while keeping share_version=2 preserves the frozen ID instead of switching to v2_sib.
+    resaved = await routes.set_sharing(
+        pid, routes.SharingUpdate(everyone='view', share_version=2), _ctx(amos),
+    )
+    assert resaved['share_version_id'] == v2_shared_id
+
+    # Unfreezing (share_version=0) clears share_version_id and lets viewers see v3.
+    unfrozen = await routes.set_sharing(pid, routes.SharingUpdate(share_version=0), _ctx(amos))
+    assert unfrozen['share_version'] == 0
+    assert unfrozen['share_version_id'] == ''
+    src_live = await routes.page_source(pid, None, _ctx(kofi))
+    assert src_live['version'] == 3 and src_live['source'] == '<h1>Draft v3</h1>'

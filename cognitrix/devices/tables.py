@@ -394,7 +394,7 @@ RULES: dict[str, Rule] = {r.table: r for r in (
     # local. Pages sync when their chat syncs, when a task owns them (without a
     # chat), or when standalone.
     Rule('artifact_pages', owner='owner_id',
-         local=frozenset({'shared_with', 'public', 'public_token', 'share_version'}),
+         local=frozenset({'shared_with', 'public', 'public_token', 'share_version', 'share_version_id'}),
          parents=(('sessions', 'session_id'), ('tasks', 'task_id')), allow_orphan=True,
          copies=True, atomic=(PAGE_HEAD,)),
     Rule('artifact_versions', parent=('artifact_pages', 'page_id'),

@@ -530,6 +530,7 @@ class SharingUpdate(BaseModel):
     everyone: Literal['view', 'edit', ''] | None = None
     public: bool | None = None
     share_version: int | None = None
+    share_version_id: str | None = None
 
 
 async def _sharing_view(page: ArtifactPage, me: str) -> dict[str, Any]:
@@ -545,6 +546,7 @@ async def _sharing_view(page: ArtifactPage, me: str) -> dict[str, Any]:
         'public_url': f'/s/{page.public_token}' if page.public and page.public_token else '',
         'public_links': store.public_links_allowed(),
         'share_version': page.share_version,
+        'share_version_id': page.share_version_id,
         'version': page.version,
         'directory': sorted((p for key, p in directory.items() if key != me), key=lambda p: p['name'].lower()),
     }
@@ -576,7 +578,8 @@ async def set_sharing(page_id: str, body: SharingUpdate, ctx: AuthContext = Depe
             people[entry.user_id] = entry.role
     try:
         page = await store.set_sharing(page, people=people, everyone=body.everyone, public=body.public,
-                                       share_version=body.share_version)
+                                       share_version=body.share_version,
+                                       share_version_id=body.share_version_id)
     except store.PageError as exc:
         raise _bad(exc)
     return await _sharing_view(page, _me(ctx))
@@ -895,7 +898,9 @@ async def public_frame(public_token: str, version: int):
     page = await store.page_by_public_token(public_token)
     if page is None or version != store.viewer_version(page, None):
         raise HTTPException(status_code=404, detail='Artifact not found')
-    return await _frame_response(page, version)
+    canonical = await store.viewer_version_row(page, None)
+    canonical_vid = str(canonical.id) if canonical is not None else ''
+    return await _frame_response(page, version, version_id=canonical_vid)
 
 
 @artifact_frame_api.get('/public/artifacts/{public_token}')
