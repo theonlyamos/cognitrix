@@ -21,13 +21,13 @@ from cognitrix.app_control.active_view import (
     COLOR_MODES,
     LANGUAGES,
     STAGE_KINDS,
+    get_turn_active_view,
     normalize_settings_section,
     normalize_shell_mode,
     resolve_owned_title,
-    sanitize_active_view,
     sanitize_id,
     sanitize_inline_text,
-    turn_active_view,
+    update_turn_active_view,
 )
 from cognitrix.app_control.bus import (
     ALLOWED_INTERNAL_ROUTE_ROOTS,
@@ -433,7 +433,7 @@ register_restorers()
 
 
 async def _handle_get_active_view(user_id: str) -> ToolOutcome:
-    clean = sanitize_active_view(turn_active_view.get())
+    clean = get_turn_active_view()
     if not clean:
         return ToolOutcome.success('No active view metadata is available for this turn.')
     result = dict(clean)
@@ -529,7 +529,7 @@ async def _handle_open_stage(
     if resolved_title:
         target['label'] = resolved_title
 
-    cur_view = sanitize_active_view(turn_active_view.get()) or {}
+    cur_view = get_turn_active_view() or {}
     prev_stage = cur_view.get('stage') if isinstance(cur_view.get('stage'), dict) else None
     label = f"Opened {resolved_title or norm_kind.replace('_', ' ')} in Stage"
     stage_link = {
@@ -558,6 +558,7 @@ async def _handle_open_stage(
         undo_id=notice['undo_id'],
         ephemeral=True,
     )
+    update_turn_active_view(stage=target)
     return ToolOutcome.success(
         f'{label}.',
         undo=notice,
@@ -585,10 +586,15 @@ async def _handle_close_stage(
             return ToolOutcome.failure('invalid_id', 'Target id is invalid.')
         payload['id'] = clean_id
 
-    cur_view = sanitize_active_view(turn_active_view.get()) or {}
+    cur_view = get_turn_active_view() or {}
     prev_stage = cur_view.get('stage') if isinstance(cur_view.get('stage'), dict) else None
+    closes_prev = bool(
+        prev_stage
+        and (not payload.get('kind') or prev_stage.get('kind') == payload['kind'])
+        and (not payload.get('id') or prev_stage.get('id') == payload['id'])
+    )
     notice: dict[str, Any] | None = None
-    if prev_stage:
+    if prev_stage and closes_prev:
         record = await record_undo(
             user_id=user_id,
             session_id=session_id,
@@ -609,6 +615,8 @@ async def _handle_close_stage(
         undo_id=notice['undo_id'] if notice else None,
         ephemeral=True,
     )
+    if closes_prev:
+        update_turn_active_view(stage=None)
     return ToolOutcome.success(
         'Closed Stage.',
         undo=notice,
@@ -631,7 +639,7 @@ async def _handle_navigate(
             'Navigation is limited to allowlisted internal Cognitrix routes (e.g. /home, /settings, /tasks). External URLs and unsafe paths are not allowed.',
         )
 
-    cur_view = sanitize_active_view(turn_active_view.get()) or {}
+    cur_view = get_turn_active_view() or {}
     prev_route = cur_view.get('route') if is_allowed_internal_route(cur_view.get('route')) else None
     notice: dict[str, Any] | None = None
     if prev_route:
@@ -655,6 +663,7 @@ async def _handle_navigate(
         undo_id=notice['undo_id'] if notice else None,
         ephemeral=True,
     )
+    update_turn_active_view(route=raw_path)
     return ToolOutcome.success(
         f'Navigated to {raw_path}.',
         undo=notice,
@@ -672,7 +681,7 @@ async def _handle_set_ui(
 ) -> ToolOutcome:
     raw_key = str(key or '').strip()
     norm_key = raw_key.lower().replace('-', '_')
-    cur_view = sanitize_active_view(turn_active_view.get()) or {}
+    cur_view = get_turn_active_view() or {}
 
     if norm_key in ('shellmode', 'shell_mode', 'uimode', 'ui_mode'):
         mode_val = normalize_shell_mode(value)
@@ -698,6 +707,7 @@ async def _handle_set_ui(
             undo_id=notice['undo_id'],
             ephemeral=False,
         )
+        update_turn_active_view(shell_mode=mode_val)
         return ToolOutcome.success(
             f'Set shellMode to {mode_val}.',
             undo=notice,
@@ -734,6 +744,7 @@ async def _handle_set_ui(
                 undo_id=notice['undo_id'],
                 ephemeral=False,
             )
+            update_turn_active_view(voice_read_aloud=bval)
             return ToolOutcome.success(
                 f"Voice read aloud {'enabled' if bval else 'disabled'}.",
                 undo=notice,
@@ -745,6 +756,7 @@ async def _handle_set_ui(
             {'key': 'voiceReadAloud', 'value': bval},
             ephemeral=False,
         )
+        update_turn_active_view(voice_read_aloud=bval)
         return ToolOutcome.success(
             f"Voice read aloud {'enabled' if bval else 'disabled'}.",
             ui_action=event,
@@ -779,6 +791,7 @@ async def _handle_set_ui(
                 undo_id=notice['undo_id'],
                 ephemeral=False,
             )
+            update_turn_active_view(sidebar_open=bval)
             return ToolOutcome.success(
                 f"Sidebar {'opened' if bval else 'collapsed'}.",
                 undo=notice,
@@ -790,6 +803,7 @@ async def _handle_set_ui(
             {'key': 'sidebarOpen', 'value': bval},
             ephemeral=False,
         )
+        update_turn_active_view(sidebar_open=bval)
         return ToolOutcome.success(
             f"Sidebar {'opened' if bval else 'collapsed'}.",
             ui_action=event,
@@ -819,6 +833,7 @@ async def _handle_set_ui(
             undo_id=notice['undo_id'],
             ephemeral=False,
         )
+        update_turn_active_view(language=lang)
         return ToolOutcome.success(
             f'Language set to {lang}.',
             undo=notice,
@@ -872,6 +887,7 @@ async def _handle_set_ui(
             ephemeral=False,
         )
         await emit_ui_action('refresh_store', {'stores': ['theme']}, undo_id=notice['undo_id'], ephemeral=False)
+        update_turn_active_view(color_mode=mode_val)
         return ToolOutcome.success(
             f'Color mode set to {mode_val}.',
             undo=notice,

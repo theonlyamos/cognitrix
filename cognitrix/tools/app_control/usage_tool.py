@@ -943,7 +943,15 @@ async def _summon_provider_key_widget(user_id: str, kind: str, provider: str) ->
         )
 
     if handoff == 'provider_key_entry':
-        if prov and (prov not in providers_route.KEY_PROVIDERS or prov in providers_route.KEYLESS):
+        allowed_key_providers = sorted(
+            p for p in providers_route.KEY_PROVIDERS if p not in providers_route.KEYLESS
+        )
+        if not prov:
+            return ToolOutcome.failure(
+                'missing_provider',
+                f"Specify which provider needs an API key (e.g. {', '.join(allowed_key_providers[:8])}).",
+            )
+        if prov not in providers_route.KEY_PROVIDERS or prov in providers_route.KEYLESS:
             return ToolOutcome.failure(
                 'invalid_provider',
                 f"Provider '{provider}' does not use an API key entry card.",
@@ -956,7 +964,7 @@ async def _summon_provider_key_widget(user_id: str, kind: str, provider: str) ->
         prov = 'composio'
 
     meta = _WIDGET_HANDOFFS[handoff]
-    endpoint = meta['endpoint'].format(provider=prov or '{provider}')
+    endpoint = meta['endpoint'].format(provider=prov)
     wid = f'w_provider_{uuid.uuid4().hex[:12]}'
     widget = {
         'id': wid,

@@ -148,6 +148,85 @@ _STAGE_FILTERS: frozenset[str] = frozenset({'all', 'scheduled', 'running'})
 # Bound per web/quick-ask turn for <active-view> prompt injection and get_active_view.
 turn_active_view: ContextVar[dict[str, Any] | None] = ContextVar('turn_active_view', default=None)
 
+_UNSET = object()
+
+
+def get_turn_active_view() -> dict[str, Any] | None:
+    """Return the current turn's evolving sanitized ``active_view`` snapshot.
+
+    Uses a turn-scoped overlay on ``web_turn_ctx`` when bound so UI updates
+    applied by one tool call remain visible to subsequent tool calls even when
+    tools run inside child ``asyncio.create_task`` workers. Falls back to
+    ``turn_active_view`` directly when ``web_turn_ctx`` is absent.
+    """
+    raw = turn_active_view.get()
+    try:
+        from cognitrix.safety.approval_gate import web_turn_ctx
+
+        ctx = web_turn_ctx.get(None)
+    except Exception:
+        ctx = None
+
+    if isinstance(ctx, dict):
+        if '_active_view_base' in ctx and ctx['_active_view_base'] is raw:
+            cur = ctx.get('_active_view')
+            return sanitize_active_view(cur) if cur is not None else None
+        clean = sanitize_active_view(raw)
+        ctx['_active_view_base'] = raw
+        ctx['_active_view'] = dict(clean) if clean is not None else None
+        return clean
+
+    return sanitize_active_view(raw)
+
+
+def update_turn_active_view(
+    *,
+    stage: Any = _UNSET,
+    route: Any = _UNSET,
+    shell_mode: Any = _UNSET,
+    voice_read_aloud: Any = _UNSET,
+    sidebar_open: Any = _UNSET,
+    language: Any = _UNSET,
+    color_mode: Any = _UNSET,
+) -> dict[str, Any] | None:
+    """Apply a turn-local UI state delta so subsequent undo records snapshot the latest state."""
+    updated = dict(get_turn_active_view() or {})
+    if stage is not _UNSET:
+        if stage is None:
+            updated.pop('stage', None)
+        elif isinstance(stage, dict):
+            updated['stage'] = dict(stage)
+    if route is not _UNSET:
+        if route is None:
+            updated.pop('route', None)
+        else:
+            updated['route'] = str(route)
+    if shell_mode is not _UNSET:
+        updated['shell_mode'] = str(shell_mode)
+    if voice_read_aloud is not _UNSET:
+        updated['voice_read_aloud'] = bool(voice_read_aloud)
+    if sidebar_open is not _UNSET:
+        updated['sidebar_open'] = bool(sidebar_open)
+    if language is not _UNSET:
+        updated['language'] = str(language)
+    if color_mode is not _UNSET:
+        updated['color_mode'] = str(color_mode)
+
+    clean = sanitize_active_view(updated)
+    try:
+        from cognitrix.safety.approval_gate import web_turn_ctx
+
+        ctx = web_turn_ctx.get(None)
+    except Exception:
+        ctx = None
+
+    if isinstance(ctx, dict):
+        ctx['_active_view_base'] = turn_active_view.get()
+        ctx['_active_view'] = dict(clean) if clean is not None else None
+    else:
+        turn_active_view.set(dict(clean) if clean is not None else None)
+    return clean
+
 
 class ActiveViewStage(BaseModel):
     """Sanitized Dynamic Stage sub-object."""

@@ -294,9 +294,11 @@ def _build_connect_widget(widget_kind: str, *, target: str = '', note: str = '')
         safe_target = ch_kind
         fields = _CHANNEL_SETUP_FIELDS[ch_kind]
         title = f'Connect {ch_kind} channel'
-    if widget_kind == 'mcp_secret_headers' and not safe_target:
-        raise ValueError('mcp_secret_headers requires an existing server_id target.')
-    endpoint = spec['endpoint'].format(target=safe_target or '{id}')
+    if '{target}' in spec['endpoint'] and not safe_target:
+        if widget_kind == 'mcp_secret_headers':
+            raise ValueError('mcp_secret_headers requires an existing server_id target.')
+        raise ValueError(f'{widget_kind} requires a target (e.g. app_id).')
+    endpoint = spec['endpoint'].format(target=safe_target)
     if not endpoint.startswith('/api/v1/') or '..' in endpoint or '//' in endpoint:
         raise ValueError('Widget endpoint failed safety validation.')
     wid = f'wgt_{uuid.uuid4().hex[:12]}'

@@ -560,6 +560,68 @@ async def test_manage_app_ui_open_stage_ownership_and_undo(db):
         assert undo_res['ui_actions'][0]['action'] == 'close_stage'
 
 
+async def test_manage_app_ui_tracks_evolving_stage_snapshot_within_turn(db):
+    import asyncio
+
+    alice = await _user('Alice', 'alice-stage-seq@example.com')
+    emitted: list[dict] = []
+
+    async def capture(ev: dict):
+        emitted.append(ev)
+
+    av_tok = turn_active_view.set({
+        'route': '/home',
+        'stage': {'kind': 'artifact', 'id': 'art-A'},
+    })
+    try:
+        with _as_turn(alice, session_id='sess-seq', emit=capture):
+            # Run each tool call in a child task (mirroring agent tool workers)
+            # to verify the evolving turn snapshot survives task boundaries.
+            first = await asyncio.create_task(manage_app_ui.run(action='open_stage', kind='computer'))
+            assert first.outcome is not None and first.outcome.status == 'success'
+            assert first.outcome.undo is not None
+
+            second = await asyncio.create_task(
+                manage_app_ui.run(action='open_stage', kind='files', mode='changes')
+            )
+            assert second.outcome is not None and second.outcome.status == 'success'
+            assert second.outcome.undo is not None
+
+            # get_active_view inside the same turn sees the latest Stage.
+            viewed = await manage_app_ui.run(action='get_active_view')
+            assert viewed.outcome is not None and viewed.outcome.status == 'success'
+            assert json.loads(viewed.outcome.text)['stage'] == {'kind': 'files', 'mode': 'changes'}
+
+            # Undoing ONLY the second operation restores 'computer', NOT 'art-A'.
+            undo_second = await execute_undo(second.outcome.undo['undo_id'], user_id=str(alice.id))
+            assert undo_second['undone'] is True
+            assert undo_second['ui_actions'] == [
+                {'action': 'open_stage', 'payload': {'target': {'kind': 'computer'}}},
+            ]
+
+            # Undoing the first operation restores 'art-A'.
+            undo_first = await execute_undo(first.outcome.undo['undo_id'], user_id=str(alice.id))
+            assert undo_first['undone'] is True
+            assert undo_first['ui_actions'] == [
+                {'action': 'open_stage', 'payload': {'target': {'kind': 'artifact', 'id': 'art-A'}}},
+            ]
+
+            # Close Stage clears the turn-local Stage snapshot so a subsequent open_stage
+            # records before.stage=None and undoes by closing Stage.
+            closed = await manage_app_ui.run(action='close_stage')
+            assert closed.outcome is not None and closed.outcome.status == 'success'
+            assert closed.outcome.undo is not None
+
+            reopened = await manage_app_ui.run(action='open_stage', kind='inbox')
+            assert reopened.outcome is not None and reopened.outcome.status == 'success'
+            assert reopened.outcome.undo is not None
+            undo_reopened = await execute_undo(reopened.outcome.undo['undo_id'], user_id=str(alice.id))
+            assert undo_reopened['undone'] is True
+            assert undo_reopened['ui_actions'][0]['action'] == 'close_stage'
+    finally:
+        turn_active_view.reset(av_tok)
+
+
 async def test_manage_app_ui_navigate_rejects_external_urls(db):
     alice = await _user('Alice', 'alice-nav@example.com')
     emitted: list[dict] = []

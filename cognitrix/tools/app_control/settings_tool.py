@@ -25,7 +25,7 @@ from collections.abc import Iterable
 from typing import Any
 
 from cognitrix import app_settings, audit
-from cognitrix.app_control.active_view import sanitize_active_view, turn_active_view
+from cognitrix.app_control.active_view import get_turn_active_view, update_turn_active_view
 from cognitrix.app_control.bus import emit_ui_action
 from cognitrix.app_control.guard import (
     APP_CONTROL_RISK_CATEGORY,
@@ -818,7 +818,7 @@ async def _set_voice(
 
     if read_aloud is not None:
         val = bool(read_aloud)
-        cur_view = sanitize_active_view(turn_active_view.get()) or {}
+        cur_view = get_turn_active_view() or {}
         prev_raw = cur_view.get('voice_read_aloud')
         if isinstance(prev_raw, bool):
             if prev_raw == val:
@@ -845,6 +845,7 @@ async def _set_voice(
                     undo_id=notice['undo_id'],
                     ephemeral=False,
                 )
+                update_turn_active_view(voice_read_aloud=val)
                 parts.append(f"Set read-aloud to {'on' if val else 'off'}")
         else:
             await emit_ui_action(
@@ -852,6 +853,7 @@ async def _set_voice(
                 {'key': 'voiceReadAloud', 'value': val},
                 ephemeral=False,
             )
+            update_turn_active_view(voice_read_aloud=val)
             parts.append(f"Set read-aloud to {'on' if val else 'off'}")
 
     await emit_ui_action(
@@ -874,7 +876,7 @@ async def _set_language(user_id: str, session_id: str, language: str, values: di
     if explicit_prev in SUPPORTED_LANGUAGES:
         prev: str | None = explicit_prev
     else:
-        cur_view = sanitize_active_view(turn_active_view.get()) or {}
+        cur_view = get_turn_active_view() or {}
         view_lang = str(cur_view.get('language') or '').strip().lower()
         prev = view_lang if view_lang in SUPPORTED_LANGUAGES else None
 
@@ -904,6 +906,7 @@ async def _set_language(user_id: str, session_id: str, language: str, values: di
             undo_id=notice['undo_id'],
             ephemeral=False,
         )
+        update_turn_active_view(language=lang)
         return ToolOutcome.success(
             f'Changed interface language to {lang}.',
             undo=notice,
@@ -913,6 +916,7 @@ async def _set_language(user_id: str, session_id: str, language: str, values: di
 
     payload = {'key': 'language', 'value': lang}
     await emit_ui_action('set_ui', payload, ephemeral=False)
+    update_turn_active_view(language=lang)
     await emit_ui_action('refresh_store', {'stores': ['app_settings']}, ephemeral=False)
     return ToolOutcome.success(
         f'Changed interface language to {lang}.',

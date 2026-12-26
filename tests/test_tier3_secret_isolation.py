@@ -270,6 +270,39 @@ class TestInvariants2Through7HandoffsOutputsSSEUndoAndLogs:
         assert (await AppControlUndo.all() or []) == []
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('kind', ['', 'provider_key_entry'])
+    async def test_summon_provider_key_widget_rejects_missing_provider(self, isolated_env, kind):
+        admin = await _make_user('Admin', f'pkw-missing-{kind or "default"}@example.com', role='admin')
+        emitted: list[dict] = []
+        with _as_owner(admin, emitted=emitted):
+            res = await manage_usage.run(action='summon_provider_key_widget', kind=kind)
+
+        out = res.outcome
+        assert out.status == 'error'
+        assert out.error is not None and out.error.code == 'missing_provider'
+        assert out.widget is None
+        assert out.widgets == []
+        assert '{provider}' not in out.text
+        assert (await AppControlUndo.all() or []) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('widget_kind', ['oauth_connect', 'app_token'])
+    async def test_summon_connect_widget_rejects_missing_target_placeholder(self, isolated_env, widget_kind):
+        from cognitrix.tools.app_control.connections_tool import manage_connections
+
+        admin = await _make_user('Admin', f'cw-missing-{widget_kind}@example.com', role='admin')
+        emitted: list[dict] = []
+        with _as_owner(admin, emitted=emitted):
+            res = await manage_connections.run(action='summon_connect_widget', kind=widget_kind)
+
+        out = res.outcome
+        assert out.status == 'error'
+        assert out.error is not None and out.error.code == 'invalid_target'
+        assert out.widget is None
+        assert out.widgets == []
+        assert '{id}' not in out.text
+
+    @pytest.mark.asyncio
     async def test_zero_secret_bytes_across_outputs_sse_undo_and_audit(self, isolated_env, monkeypatch):
         from cognitrix.common.secret_box import seal
         from cognitrix.models.push_subscription import PushSubscription
