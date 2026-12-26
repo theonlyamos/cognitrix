@@ -519,7 +519,7 @@ export default function Inbox({
   }, [inbox, opened]);
   const urlWanted = embedded ? null : params.get('item');
   const activeId = urlWanted || selectedId;
-  const selected = activeId ? items.find((i) => i.id === activeId) : inbox[0];
+  const selected = activeId ? items.find((i) => i.id === activeId) : (embedded ? undefined : inbox[0]);
 
   const open = (item: InboxItem) => {
     setSelectedId(item.id);
@@ -533,8 +533,19 @@ export default function Inbox({
 
   // Sync explicit itemId prop override when provided or updated (without blocking later user picks).
   const handledPropItemRef = useRef<string | undefined>(undefined);
+  const hadPropItemRef = useRef<boolean>(Boolean(itemIdProp));
   useEffect(() => {
-    if (!itemIdProp || !inboxLoaded) return;
+    if (!itemIdProp) {
+      if (embedded && (handledPropItemRef.current !== undefined || hadPropItemRef.current)) {
+        handledPropItemRef.current = undefined;
+        hadPropItemRef.current = false;
+        setSelectedId(null);
+        setOpened(null);
+      }
+      return;
+    }
+    hadPropItemRef.current = true;
+    if (!inboxLoaded) return;
     if (handledPropItemRef.current === itemIdProp) return;
     handledPropItemRef.current = itemIdProp;
     const item = inbox.find((i) => i.id === itemIdProp);
@@ -545,7 +556,7 @@ export default function Inbox({
       setOpened(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [itemIdProp, inboxLoaded]);
+  }, [embedded, itemIdProp, inboxLoaded]);
 
   // /inbox?item=<id> opens that item (the Dashboard links alerts here).
   useEffect(() => {

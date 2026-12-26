@@ -453,12 +453,25 @@ export default function Board({
   const [params, setParams] = useSearchParams();
   const [localBoard, setLocalBoard] = useState<string>(() => boardKeyProp || 'agents');
   const [localThread, setLocalThread] = useState<string>('');
+  const prevPostIdPropRef = useRef(postIdProp);
 
   useEffect(() => {
     if (!embedded) return;
     setLocalBoard(boardKeyProp || 'agents');
     setLocalThread('');
   }, [embedded, boardKeyProp]);
+
+  useEffect(() => {
+    if (!embedded) {
+      prevPostIdPropRef.current = postIdProp;
+      return;
+    }
+    if (prevPostIdPropRef.current !== postIdProp) {
+      prevPostIdPropRef.current = postIdProp;
+      setLocalBoard(boardKeyProp || 'agents');
+      setLocalThread('');
+    }
+  }, [embedded, boardKeyProp, postIdProp]);
 
   const board = embedded ? localBoard : (params.get('board') || boardKeyProp || 'agents');
   const highlight = embedded ? (postIdProp ?? '') : (params.get('post') || postIdProp || '');
