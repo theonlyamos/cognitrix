@@ -480,4 +480,60 @@ describe('Settings desktop UpdateRow', () => {
     ).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Install and restart' })).toBeInTheDocument();
   });
+
+  it('renders Update failed and Check for updates when legacy fallback check rejects (R1)', async () => {
+    enableDesktopWith({
+      update_status: null,
+      get_desktop_settings: { ...basePrefs, version: '0.7.30' },
+      update_progress: null,
+      check_for_update: () => Promise.reject(new Error('Network offline')),
+    });
+
+    renderAt('/settings/desktop');
+
+    expect(await screen.findByText('Update failed')).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('Network offline');
+    expect(screen.getByRole('button', { name: 'Check for updates' })).toBeEnabled();
+    expect(screen.queryByText(/doesn't update itself/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Open releases' })).not.toBeInTheDocument();
+
+    // Genuine disabled legacy build after retry still renders noSelfUpdate + Open releases.
+    tauriInvoke.mockImplementation(async (command: string) => {
+      if (command === 'get_desktop_settings') return { ...basePrefs, version: '0.7.30' };
+      if (command === 'list_installed_apps') return [];
+      if (command === 'check_for_update') {
+        return {
+          enabled: false,
+          current: '0.7.30',
+          available: null,
+          notes: null,
+        } satisfies UpdateInfo;
+      }
+      return null;
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Check for updates' }));
+    expect(
+      await screen.findByText("This build doesn't update itself. Download new versions from the releases page."),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Open releases' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Check for updates' })).not.toBeInTheDocument();
+  });
+
+  it('invokes install_update when clicking Retry update in UpdateRow', async () => {
+    enableDesktopWith({
+      update_status: makeUpdateStatus({
+        phase: 'error',
+        version: '0.7.37',
+        error: 'Download interrupted',
+      }),
+      install_update: undefined,
+    });
+
+    renderAt('/settings/desktop');
+
+    const retryBtn = await screen.findByRole('button', { name: 'Retry update' });
+    fireEvent.click(retryBtn);
+
+    await waitFor(() => expect(tauriInvoke).toHaveBeenCalledWith('install_update', undefined));
+  });
 });

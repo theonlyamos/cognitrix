@@ -597,10 +597,32 @@ fn cleanup_orphans_once(app: &AppHandle) {
     });
 }
 
-fn write_staged_file(
+const MAX_STAGE_OPEN_ATTEMPTS: usize = 64;
+
+fn open_new_staged_file(path: &Path) -> std::io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    }
+}
+
+fn write_staged_file_with_seq(
     dir: &Path,
     version: &str,
     bytes: &[u8],
+    mut next_seq: impl FnMut() -> u64,
 ) -> Result<(PathBuf, [u8; 32]), String> {
     let digest = sha256(bytes);
     fs::create_dir_all(dir)
@@ -611,25 +633,30 @@ fn write_staged_file(
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
 
-    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!("update-{}-{}.bin", sanitize_version(version), seq));
+    let safe_version = sanitize_version(version);
+    let pid = std::process::id();
+
+    let mut opened: Option<(PathBuf, fs::File)> = None;
+    for _ in 0..MAX_STAGE_OPEN_ATTEMPTS {
+        let seq = next_seq();
+        let candidate = dir.join(format!("update-{safe_version}-{pid}-{seq}.bin"));
+        match open_new_staged_file(&candidate) {
+            Ok(file) => {
+                opened = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Couldn't stage update on disk: {e}")),
+        }
+    }
+
+    let (path, mut file) = opened.ok_or_else(|| {
+        format!(
+            "Couldn't stage update on disk: could not allocate unique staged filename after {MAX_STAGE_OPEN_ATTEMPTS} attempts"
+        )
+    })?;
 
     let write_result = (|| -> std::io::Result<()> {
-        #[cfg(unix)]
-        let mut file = {
-            use std::os::unix::fs::OpenOptionsExt;
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)?
-        };
-        #[cfg(not(unix))]
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-
         file.write_all(bytes)?;
         file.flush()?;
         #[cfg(unix)]
@@ -639,6 +666,7 @@ fn write_staged_file(
         }
         Ok(())
     })();
+    drop(file);
 
     if let Err(e) = write_result {
         remove_staged_file(&path);
@@ -646,6 +674,16 @@ fn write_staged_file(
     }
 
     Ok((path, digest))
+}
+
+fn write_staged_file(
+    dir: &Path,
+    version: &str,
+    bytes: &[u8],
+) -> Result<(PathBuf, [u8; 32]), String> {
+    write_staged_file_with_seq(dir, version, bytes, || {
+        STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
+    })
 }
 
 fn read_and_verify_staged_file(
@@ -1764,5 +1802,270 @@ mod tests {
         assert_eq!(state.phase, PHASE_CHECKING);
         assert!(state.end_check());
         assert_eq!(state.phase, PHASE_READY);
+    }
+
+    #[test]
+    fn write_staged_file_includes_pid_and_skips_collisions_without_unlinking() {
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cognitrix-update-collision-test-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+
+        let pid = std::process::id();
+
+        // `write_staged_file` includes the process ID and matches `is_staged_update_filename`.
+        let (path, _) = write_staged_file(&dir, "0.7.40", b"first").expect("write staged file");
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("utf8 filename");
+        assert!(
+            fname.starts_with(&format!("update-0.7.40-{pid}-")),
+            "expected filename to include pid {pid}, got {fname}"
+        );
+        assert!(fname.ends_with(".bin"));
+        assert!(is_staged_update_filename(
+            path.file_name().expect("file_name")
+        ));
+
+        // Pre-create colliding files at sequence numbers 0 and 1.
+        let collider0 = dir.join(format!("update-0.7.41-{pid}-0.bin"));
+        let collider1 = dir.join(format!("update-0.7.41-{pid}-1.bin"));
+        fs::write(&collider0, b"existing-owner-0").expect("seed collider0");
+        fs::write(&collider1, b"existing-owner-1").expect("seed collider1");
+
+        let local_seq = AtomicU64::new(0);
+        let payload = b"fresh-staged-payload";
+        let (staged_path, digest) = write_staged_file_with_seq(&dir, "0.7.41", payload, || {
+            local_seq.fetch_add(1, Ordering::Relaxed)
+        })
+        .expect("should skip collisions and succeed on seq 2");
+
+        assert_eq!(staged_path, dir.join(format!("update-0.7.41-{pid}-2.bin")));
+        assert_eq!(digest, sha256(payload));
+        assert_eq!(fs::read(&staged_path).expect("read staged"), payload);
+
+        // Pre-existing colliding files must never be unlinked or modified.
+        assert_eq!(
+            fs::read(&collider0).expect("collider0 must survive"),
+            b"existing-owner-0"
+        );
+        assert_eq!(
+            fs::read(&collider1).expect("collider1 must survive"),
+            b"existing-owner-1"
+        );
+
+        // Exhausting all retry attempts returns Err without removing the existing file.
+        let err = write_staged_file_with_seq(&dir, "0.7.41", b"blocked", || 0)
+            .expect_err("exhausted collision retries must return Err");
+        assert!(err.contains("Couldn't stage update on disk"));
+        assert_eq!(
+            fs::read(&collider0).expect("collider0 must survive after exhaustion"),
+            b"existing-owner-0"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switch_install_to_fallback_resets_progress_and_preserves_metadata() {
+        let mut state = UpdaterState::new();
+        assert_eq!(
+            state.begin_download("0.7.37".into(), Some("Fallback notes".into())),
+            BeginDownload::Started
+        );
+        state.finish_download("0.7.37".into(), Some("Fallback notes".into()), 4096, false);
+        assert_eq!(
+            state.begin_install(),
+            Ok(InstallPlan::FastPath {
+                version: "0.7.37".into(),
+                notes: Some("Fallback notes".into()),
+            })
+        );
+        assert_eq!(state.phase, PHASE_INSTALLING);
+
+        // Populate staged and error to prove `switch_install_to_fallback` clears both.
+        state.staged = Some(StagedMeta {
+            version: "0.7.37".into(),
+            notes: Some("Fallback notes".into()),
+            size: 4096,
+        });
+        state.error = Some("stale error".into());
+
+        state.switch_install_to_fallback();
+
+        assert_eq!(state.phase, PHASE_DOWNLOADING);
+        assert!(state.staged.is_none());
+        assert_eq!(state.downloaded, 0);
+        assert_eq!(state.total, None);
+        assert!(state.error.is_none());
+        assert_eq!(state.version.as_deref(), Some("0.7.37"));
+        assert_eq!(state.notes.as_deref(), Some("Fallback notes"));
+        assert_eq!(
+            state.to_progress(),
+            Some(UpdateProgress {
+                phase: PHASE_DOWNLOADING,
+                version: "0.7.37".into(),
+                downloaded: 0,
+                total: None,
+            })
+        );
+    }
+
+    #[test]
+    fn overlapping_checks_track_counter_and_preserve_checking_for_already_staged() {
+        // Two overlapping checks from idle: first end_check keeps checking, second restores idle.
+        let mut state = UpdaterState::new();
+        assert!(state.begin_check());
+        assert_eq!(state.checking_count, 1);
+        assert_eq!(state.phase, PHASE_CHECKING);
+
+        assert!(!state.begin_check());
+        assert_eq!(state.checking_count, 2);
+        assert_eq!(state.phase, PHASE_CHECKING);
+        assert!(state.should_skip_background_check());
+
+        assert!(!state.end_check());
+        assert_eq!(state.checking_count, 1);
+        assert_eq!(state.phase, PHASE_CHECKING);
+        assert!(state.should_skip_background_check());
+
+        assert!(state.end_check());
+        assert_eq!(state.checking_count, 0);
+        assert_eq!(state.phase, PHASE_IDLE);
+        assert!(!state.should_skip_background_check());
+
+        // Stage a version, then overlap two checks.
+        assert_eq!(
+            state.begin_download("0.7.37".into(), Some("Notes".into())),
+            BeginDownload::Started
+        );
+        state.finish_download("0.7.37".into(), Some("Notes".into()), 1024, false);
+        assert_eq!(state.phase, PHASE_READY);
+
+        assert!(state.begin_check());
+        assert!(!state.begin_check());
+        assert_eq!(state.checking_count, 2);
+        assert_eq!(state.phase, PHASE_CHECKING);
+
+        // First check finishes with the already-staged version while second check is still active:
+        // checking_count remains > 0, so phase stays PHASE_CHECKING.
+        state.end_check_counter();
+        assert_eq!(state.checking_count, 1);
+        assert_eq!(
+            state.begin_download("0.7.37".into(), Some("Notes".into())),
+            BeginDownload::AlreadyStaged
+        );
+        assert_eq!(state.phase, PHASE_CHECKING);
+
+        // Second check ends and restores PHASE_READY.
+        assert!(state.end_check());
+        assert_eq!(state.checking_count, 0);
+        assert_eq!(state.phase, PHASE_READY);
+        assert_eq!(state.version.as_deref(), Some("0.7.37"));
+        assert_eq!(state.notes.as_deref(), Some("Notes"));
+        assert_eq!(state.downloaded, 1024);
+        assert_eq!(state.total, Some(1024));
+
+        // Overlapping checks from ready both ending via end_check().
+        assert!(state.begin_check());
+        assert!(!state.begin_check());
+        assert!(!state.end_check());
+        assert_eq!(state.phase, PHASE_CHECKING);
+        assert!(state.end_check());
+        assert_eq!(state.phase, PHASE_READY);
+    }
+
+    #[test]
+    fn sanitize_version_handles_empty_long_and_path_traversal_inputs() {
+        assert_eq!(sanitize_version(""), "unknown");
+
+        let exact_64 = "a".repeat(64);
+        assert_eq!(sanitize_version(&exact_64), exact_64);
+
+        let over_64 = "b".repeat(100);
+        let truncated = sanitize_version(&over_64);
+        assert_eq!(truncated.len(), 64);
+        assert_eq!(truncated, "b".repeat(64));
+
+        let unicode_over_64 = "é".repeat(80);
+        let unicode_sanitized = sanitize_version(&unicode_over_64);
+        assert_eq!(unicode_sanitized.len(), 64);
+        assert_eq!(unicode_sanitized, "_".repeat(64));
+
+        assert_eq!(sanitize_version("../evil"), ".._evil");
+        assert_eq!(sanitize_version("..\\evil/sub"), ".._evil_sub");
+        assert_eq!(sanitize_version("a/b\\c:d"), "a_b_c_d");
+
+        for raw in ["../evil", "..\\evil", "../../etc/passwd", "a/b\\c:d", ".."] {
+            let sanitized = sanitize_version(raw);
+            assert!(!sanitized.contains('/'), "unexpected '/' in {sanitized}");
+            assert!(
+                !sanitized.contains('\\'),
+                "unexpected backslash in {sanitized}"
+            );
+            assert!(!sanitized.contains(':'), "unexpected ':' in {sanitized}");
+            assert!(!sanitized.contains('\0'), "unexpected NUL in {sanitized}");
+            let staged_name = format!("update-{sanitized}-{}-0.bin", std::process::id());
+            let components: Vec<_> = Path::new(&staged_name).components().collect();
+            assert_eq!(
+                components,
+                vec![std::path::Component::Normal(OsStr::new(&staged_name))]
+            );
+            assert!(is_staged_update_filename(OsStr::new(&staged_name)));
+        }
+    }
+
+    #[test]
+    fn serializes_update_progress_matching_ipc_contract() {
+        let mut state = UpdaterState::new();
+        assert_eq!(
+            state.begin_download("0.7.37".into(), Some("Notes".into())),
+            BeginDownload::Started
+        );
+        let downloading_unknown_total = state
+            .to_progress()
+            .expect("downloading phase produces UpdateProgress");
+        assert_eq!(
+            serde_json::to_value(&downloading_unknown_total).expect("downloading progress json"),
+            serde_json::json!({
+                "phase": "downloading",
+                "version": "0.7.37",
+                "downloaded": 0,
+                "total": null,
+            })
+        );
+
+        state.set_download_progress(1024, Some(2048));
+        let downloading_known_total = state
+            .to_progress()
+            .expect("downloading phase with total produces UpdateProgress");
+        assert_eq!(
+            serde_json::to_value(&downloading_known_total).expect("downloading total json"),
+            serde_json::json!({
+                "phase": "downloading",
+                "version": "0.7.37",
+                "downloaded": 1024,
+                "total": 2048,
+            })
+        );
+
+        state.enter_installing("0.7.37".into(), Some("Notes".into()), 2048);
+        let installing = state
+            .to_progress()
+            .expect("installing phase produces UpdateProgress");
+        assert_eq!(
+            serde_json::to_value(&installing).expect("installing progress json"),
+            serde_json::json!({
+                "phase": "installing",
+                "version": "0.7.37",
+                "downloaded": 2048,
+                "total": 2048,
+            })
+        );
     }
 }

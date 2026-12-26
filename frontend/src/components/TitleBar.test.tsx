@@ -470,4 +470,92 @@ describe('TitleBar', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Update & restart' }));
     expect(await screen.findByRole('button', { name: 'Downloading v0.7.38 · 10%' })).toBeInTheDocument();
   });
+
+  it('clamps popover left and width within narrow viewports and keeps max-width guard', async () => {
+    enableDesktop();
+    mockStatusResponse(makeStatus({ current: '0.7.36', phase: 'ready', version: '0.7.37' }));
+
+    const originalInnerWidth = window.innerWidth;
+    const setViewportWidth = (w: number) => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: w });
+    };
+    const makeRect = (right: number, bottom = 30): DOMRect =>
+      ({
+        x: right - 120,
+        y: bottom - 22,
+        left: right - 120,
+        top: bottom - 22,
+        right,
+        bottom,
+        width: 120,
+        height: 22,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    try {
+      setViewportWidth(360);
+      render(<TitleBar />);
+
+      const pill = await screen.findByRole('button', { name: 'Update ready · v0.7.37' });
+      let currentRect = makeRect(356);
+      vi.spyOn(pill, 'getBoundingClientRect').mockImplementation(() => currentRect);
+
+      await userEvent.click(pill);
+      const dialog = screen.getByRole('dialog');
+      expect(dialog.className).toContain('max-w-[calc(100vw-24px)]');
+      expect(parseFloat(dialog.style.left)).toBe(16);
+      expect(parseFloat(dialog.style.width)).toBe(332);
+      expect(parseFloat(dialog.style.left) + parseFloat(dialog.style.width)).toBeLessThanOrEqual(360 - 12);
+
+      // Ultra-narrow viewport shrinks width below POPOVER_WIDTH and clamps left to VIEWPORT_MARGIN.
+      setViewportWidth(300);
+      currentRect = makeRect(120);
+      act(() => {
+        fireEvent(window, new Event('resize'));
+      });
+      expect(parseFloat(dialog.style.left)).toBe(12);
+      expect(parseFloat(dialog.style.width)).toBe(276);
+      expect(parseFloat(dialog.style.left) + parseFloat(dialog.style.width)).toBeLessThanOrEqual(300 - 12);
+
+      // Medium-narrow 520px viewport with trigger flush right stays inside right margin.
+      setViewportWidth(520);
+      currentRect = makeRect(515);
+      act(() => {
+        fireEvent(window, new Event('resize'));
+      });
+      expect(parseFloat(dialog.style.left)).toBe(176);
+      expect(parseFloat(dialog.style.width)).toBe(332);
+      expect(parseFloat(dialog.style.left) + parseFloat(dialog.style.width)).toBeLessThanOrEqual(520 - 12);
+    } finally {
+      setViewportWidth(originalInnerWidth);
+    }
+  });
+
+  it('renders generic installing copy cleanly when installing with version: null', async () => {
+    enableDesktop();
+    mockStatusResponse(
+      makeStatus({
+        current: '0.7.36',
+        phase: 'installing',
+        version: null,
+        downloaded: 0,
+        total: null,
+      }),
+    );
+
+    render(<TitleBar />);
+
+    const pill = await screen.findByRole('button', { name: 'Installing update…' });
+    await userEvent.click(pill);
+
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByRole('heading', { name: 'Installing update…' })).toBeInTheDocument();
+    const bar = within(dialog).getByRole('progressbar', { name: 'Update progress' });
+    expect(bar).toHaveAttribute('aria-valuenow', '100');
+    expect(bar).toHaveAttribute('aria-valuetext', 'Installing update…');
+    expect(within(dialog).queryByText(/Installing Cognitrix v\s*…/)).not.toBeInTheDocument();
+    expect(within(dialog).queryByText(/Installing version \./)).not.toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Update & restart' })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: 'Later' })).toBeDisabled();
+  });
 });

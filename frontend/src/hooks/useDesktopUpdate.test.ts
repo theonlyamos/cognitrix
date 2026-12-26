@@ -269,7 +269,55 @@ describe('useDesktopUpdate', () => {
     expect(result.current.status?.downloaded).toBe(40);
   });
 
-  it('reconciles via updateStatus on check() when hasStatusApi is true and status is null, and synthesizes only on legacy shells (H1)', async () => {
+  it('reconciles via updateStatus on check() when hasStatusApi is true and status is null (H1)', async () => {
+    enableDesktop();
+    __resetDesktopUpdateStoreForTests({ hasStatusApi: true });
+    let updateStatusCalls = 0;
+    tauriInvoke.mockImplementation(async (command: string) => {
+      if (command === 'update_status') {
+        updateStatusCalls++;
+        if (updateStatusCalls === 1) return null;
+        return makeStatus({
+          phase: 'downloading',
+          version: '0.7.38',
+          notes: 'From status',
+          downloaded: 50,
+          total: 100,
+        });
+      }
+      if (command === 'check_for_update') {
+        return {
+          enabled: true,
+          current: '0.7.36',
+          available: '0.7.38',
+          notes: 'From check',
+          downloaded: false,
+        } satisfies UpdateInfo;
+      }
+      return null;
+    });
+
+    const { result } = renderHook(() => useDesktopUpdate());
+    await waitFor(() => expect(result.current.hydrated).toBe(true));
+    expect(hasDesktopUpdateStatusApi()).toBe(true);
+    expect(result.current.status).toBeNull();
+
+    await act(async () => {
+      await result.current.check();
+    });
+
+    expect(updateStatusCalls).toBe(2);
+    expect(result.current.status).toMatchObject({
+      phase: 'downloading',
+      version: '0.7.38',
+      notes: 'From status',
+      downloaded: 50,
+      total: 100,
+    });
+    expect(result.current.checking).toBe(false);
+  });
+
+  it('synthesizes UpdateStatus from UpdateInfo on check() only on legacy shells without updateStatus (H1)', async () => {
     enableDesktop();
     tauriInvoke.mockImplementation(async (command: string) => {
       if (command === 'update_status') return null;
@@ -616,5 +664,254 @@ describe('useDesktopUpdate', () => {
     unmount();
     expect(FakeBroadcastChannel.channels.get('cognitrix-desktop-update')?.size).toBe(1);
     peer.close();
+  });
+
+  it('resets checking to false on stop() when all subscribers unmount mid-check (R2)', async () => {
+    enableDesktop();
+    const resolveDef = deferredPromise<UpdateInfo>();
+    tauriInvoke.mockImplementation(async (command: string) => {
+      if (command === 'update_status') return makeStatus({ phase: 'idle' });
+      if (command === 'check_for_update') return resolveDef.promise;
+      return null;
+    });
+
+    const first = renderHook(() => useDesktopUpdate());
+    await waitFor(() => expect(first.result.current.hydrated).toBe(true));
+
+    let p1!: Promise<UpdateInfo | null>;
+    act(() => {
+      p1 = first.result.current.check();
+    });
+    expect(first.result.current.checking).toBe(true);
+
+    first.unmount();
+    await act(async () => {
+      resolveDef.resolve({
+        enabled: true,
+        current: '0.7.36',
+        available: null,
+        notes: null,
+        downloaded: false,
+      });
+      expect(await p1).toBeNull();
+    });
+
+    const second = renderHook(() => useDesktopUpdate());
+    expect(second.result.current.checking).toBe(false);
+    await waitFor(() => expect(second.result.current.hydrated).toBe(true));
+    expect(second.result.current.checking).toBe(false);
+
+    // Also verify rejection after unmount leaves checking false and error null on remount.
+    const rejectDef = deferredPromise<UpdateInfo>();
+    tauriInvoke.mockImplementation(async (command: string) => {
+      if (command === 'update_status') return makeStatus({ phase: 'idle' });
+      if (command === 'check_for_update') return rejectDef.promise;
+      return null;
+    });
+
+    let p2!: Promise<UpdateInfo | null>;
+    act(() => {
+      p2 = second.result.current.check();
+    });
+    expect(second.result.current.checking).toBe(true);
+
+    second.unmount();
+    await act(async () => {
+      rejectDef.reject(new Error('Cancelled'));
+      expect(await p2).toBeNull();
+    });
+
+    const third = renderHook(() => useDesktopUpdate());
+    expect(third.result.current.checking).toBe(false);
+    expect(third.result.current.error).toBeNull();
+    await waitFor(() => expect(third.result.current.hydrated).toBe(true));
+    expect(third.result.current.checking).toBe(false);
+  });
+
+  it('preserves manual check() error across late CheckGuard idle/ready update-status and clears it on active phase or new check() (R4)', async () => {
+    enableDesktop();
+    const checkDef = deferredPromise<UpdateInfo>();
+    tauriInvoke.mockImplementation(async (command: string) => {
+      if (command === 'update_status') return makeStatus({ phase: 'idle' });
+      if (command === 'check_for_update') return checkDef.promise;
+      return null;
+    });
+
+    const { result } = renderHook(() => useDesktopUpdate());
+    await waitFor(() => expect(result.current.hydrated).toBe(true));
+
+    let checkPromise!: Promise<UpdateInfo | null>;
+    act(() => {
+      checkPromise = result.current.check();
+    });
+    act(() => {
+      emitDesktopEvent('update-status', makeStatus({ phase: 'checking', version: null, error: null }));
+    });
+
+    await act(async () => {
+      checkDef.reject(new Error('Network offline'));
+      await checkPromise;
+    });
+    expect(result.current.error).toBe('Network offline');
+
+    // Late CheckGuard::drop idle event must not wipe the manual check() error.
+    act(() => {
+      emitDesktopEvent('update-status', makeStatus({ phase: 'idle', version: null, error: null }));
+    });
+    expect(result.current.status?.phase).toBe('idle');
+    expect(result.current.checking).toBe(false);
+    expect(result.current.error).toBe('Network offline');
+
+    // Active phase clears the preserved local error.
+    act(() => {
+      emitDesktopEvent(
+        'update-status',
+        makeStatus({ phase: 'downloading', version: '0.7.37', downloaded: 0, total: 100, error: null }),
+      );
+    });
+    expect(result.current.error).toBeNull();
+
+    // Same preservation when restoring ready with same version, then cleared by a new check().
+    act(() => {
+      emitDesktopEvent('update-status', makeStatus({ phase: 'ready', version: '0.7.37', error: null }));
+    });
+    tauriInvoke.mockImplementation(async (command: string) => {
+      if (command === 'check_for_update') throw new Error('Timed out');
+      return null;
+    });
+    await act(async () => {
+      await result.current.check();
+    });
+    expect(result.current.error).toBe('Timed out');
+
+    act(() => {
+      emitDesktopEvent('update-status', makeStatus({ phase: 'ready', version: '0.7.37', error: null }));
+    });
+    expect(result.current.error).toBe('Timed out');
+
+    tauriInvoke.mockImplementation(async (command: string) => {
+      if (command === 'check_for_update') {
+        return {
+          enabled: true,
+          current: '0.7.36',
+          available: '0.7.37',
+          notes: null,
+          downloaded: true,
+        } satisfies UpdateInfo;
+      }
+      return null;
+    });
+    await act(async () => {
+      await result.current.check();
+    });
+    expect(result.current.error).toBeNull();
+  });
+
+  it('resets downloaded/total on local install() error fallback (including when hasStatusApi live.phase === prev.phase) and optimistic retry download (R5)', async () => {
+    enableDesktop();
+    let updateStatusCalls = 0;
+    tauriInvoke.mockImplementation(async (command: string) => {
+      if (command === 'update_status') {
+        updateStatusCalls++;
+        return makeStatus({ phase: 'ready', version: '0.7.37', downloaded: 100, total: 100 });
+      }
+      if (command === 'install_update') throw new Error('Installer failed');
+      return null;
+    });
+
+    const { result } = renderHook(() => useDesktopUpdate());
+    await waitFor(() => expect(result.current.status?.phase).toBe('ready'));
+    expect(hasDesktopUpdateStatusApi()).toBe(true);
+
+    // live.phase ('ready') === prev.phase ('ready') -> falls back to local phase: 'error' with reset bytes.
+    await act(async () => {
+      await result.current.install();
+    });
+    expect(updateStatusCalls).toBe(2);
+    expect(result.current.status?.phase).toBe('error');
+    expect(result.current.status?.error).toBe('Installer failed');
+    expect(result.current.error).toBe('Installer failed');
+    expect(result.current.status?.downloaded).toBe(0);
+    expect(result.current.status?.total).toBeNull();
+
+    // Even if backend emitted error with stale bytes, retrying sets optimistic downloading with 0 / null.
+    act(() => {
+      emitDesktopEvent(
+        'update-status',
+        makeStatus({ phase: 'error', version: '0.7.37', downloaded: 100, total: 100, error: 'Stale bytes' }),
+      );
+    });
+    const retryDef = deferredPromise<void>();
+    tauriInvoke.mockImplementation(async (command: string) => {
+      if (command === 'install_update') return retryDef.promise;
+      return null;
+    });
+
+    act(() => {
+      void result.current.install();
+    });
+    expect(result.current.status?.phase).toBe('downloading');
+    expect(result.current.status?.downloaded).toBe(0);
+    expect(result.current.status?.total).toBeNull();
+    expect(result.current.error).toBeNull();
+
+    await act(async () => {
+      retryDef.resolve();
+      await Promise.resolve();
+    });
+  });
+
+  it('handles update-progress null by resetting downloading->idle only on legacy shells, letting update-status own modern shells', async () => {
+    enableDesktop();
+    tauriInvoke.mockImplementation(async (command: string) => {
+      if (command === 'update_status') return null;
+      if (command === 'get_desktop_settings') return { version: '0.7.30' };
+      if (command === 'update_progress') {
+        return {
+          phase: 'downloading',
+          version: '0.7.31',
+          downloaded: 50,
+          total: 100,
+        } satisfies UpdateProgress;
+      }
+      return null;
+    });
+
+    const legacy = renderHook(() => useDesktopUpdate());
+    await waitFor(() => expect(legacy.result.current.status?.phase).toBe('downloading'));
+    expect(hasDesktopUpdateStatusApi()).toBe(false);
+
+    act(() => {
+      emitDesktopEvent('update-progress', null);
+    });
+    expect(legacy.result.current.status?.phase).toBe('idle');
+    expect(legacy.result.current.status?.downloaded).toBe(0);
+    expect(legacy.result.current.status?.total).toBeNull();
+    legacy.unmount();
+
+    // Modern shell: update-progress null does not overwrite downloading; update-status owns the final phase.
+    __resetDesktopUpdateStoreForTests();
+    eventListeners.clear();
+    tauriInvoke.mockImplementation(async (command: string) => {
+      if (command === 'update_status') {
+        return makeStatus({ phase: 'downloading', version: '0.7.37', downloaded: 50, total: 100 });
+      }
+      return null;
+    });
+
+    const modern = renderHook(() => useDesktopUpdate());
+    await waitFor(() => expect(modern.result.current.status?.phase).toBe('downloading'));
+    expect(hasDesktopUpdateStatusApi()).toBe(true);
+
+    act(() => {
+      emitDesktopEvent('update-progress', null);
+    });
+    expect(modern.result.current.status?.phase).toBe('downloading');
+    expect(modern.result.current.status?.downloaded).toBe(50);
+
+    act(() => {
+      emitDesktopEvent('update-status', makeStatus({ phase: 'ready', version: '0.7.37', downloaded: 100, total: 100 }));
+    });
+    expect(modern.result.current.status?.phase).toBe('ready');
   });
 });

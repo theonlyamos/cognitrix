@@ -381,33 +381,41 @@ function UpdateRow() {
   const { status, hydrated, checking, error, install, check } = useDesktopUpdate();
   const [checkedByHand, setCheckedByHand] = useState(false);
   const [legacyFallbackChecked, setLegacyFallbackChecked] = useState(false);
+  const legacyFallbackStartedRef = useRef(false);
 
   const phase = status?.phase ?? 'idle';
   const downloading = phase === 'downloading';
   const installing = phase === 'installing';
   const ready = phase === 'ready' && Boolean(status?.version?.trim());
   const failed = phase === 'error';
+  const legacyCheckFailed = Boolean(
+    !hasDesktopUpdateStatusApi() && error && status?.phase === 'idle' && !status.enabled,
+  );
 
   const pendingLegacyCheck =
     !legacyFallbackChecked &&
     hydrated &&
     !hasDesktopUpdateStatusApi() &&
     !checking &&
+    !error &&
     (!status || (status.phase === 'idle' && !status.enabled));
 
   // Older desktop shells without `update_status` only populate availability via `check_for_update`.
+  // Guard with a ref because `check()` synchronously notifies `useSyncExternalStore` at SyncLane,
+  // which can otherwise preempt the DefaultLane `setLegacyFallbackChecked(true)` update.
   useEffect(() => {
-    if (pendingLegacyCheck) {
+    if (pendingLegacyCheck && !legacyFallbackStartedRef.current) {
+      legacyFallbackStartedRef.current = true;
       setLegacyFallbackChecked(true);
       void check();
     }
   }, [pendingLegacyCheck, check]);
 
   useEffect(() => {
-    if (status?.version || failed) {
+    if (status?.version || failed || legacyCheckFailed) {
       setCheckedByHand(false);
     }
-  }, [status?.version, failed]);
+  }, [status?.version, failed, legacyCheckFailed]);
 
   const handleCheck = async () => {
     const info = await check();
@@ -416,7 +424,7 @@ function UpdateRow() {
 
   const detail = !hydrated || checking || pendingLegacyCheck
     ? tr('ui.settings.updates.checking')
-    : failed
+    : failed || legacyCheckFailed
       ? tr('ui.titleBar.update.failed')
       : !status
         ? (error ? tr('ui.titleBar.update.failed') : tr('ui.settings.updates.checksTwiceADay'))
@@ -449,7 +457,7 @@ function UpdateRow() {
   return (
     <>
       <SettingRow label={tr('ui.settings.versionCurrent', { current: status?.current || '…' })} detail={detail}>
-        {hydrated && !checking && !pendingLegacyCheck && status && !status.enabled && (
+        {hydrated && !checking && !pendingLegacyCheck && !legacyCheckFailed && status && !status.enabled && (
           <button
             type="button"
             onClick={() => void desktop.openExternal(RELEASES_URL).catch(() => {})}
@@ -458,7 +466,7 @@ function UpdateRow() {
             {tr('ui.settings.openReleases')}
           </button>
         )}
-        {hydrated && !pendingLegacyCheck && (!status || status.enabled) && !ready && !downloading && !installing && (
+        {hydrated && !pendingLegacyCheck && (!status || status.enabled || legacyCheckFailed) && !ready && !downloading && !installing && (
           <div className="flex flex-wrap items-center gap-2">
             {failed && status?.version && (
               <button type="button" onClick={() => void install()} disabled={checking} className={buttonClass}>

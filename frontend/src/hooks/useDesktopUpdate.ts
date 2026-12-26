@@ -145,13 +145,20 @@ function syncDeferredForVersion(version: string | null): boolean {
 function applyStatus(next: UpdateStatus, opts?: { markHydrated?: boolean }): void {
   const deferredChanged = syncDeferredForVersion(next.version);
   const statusChanged = !updateStatusEqual(state.status, next);
-  const errorChanged = state.localError !== null;
+  const keepLocalError =
+    state.localError !== null &&
+    next.error === null &&
+    (next.phase === 'idle' || next.phase === 'ready') &&
+    state.status?.phase !== 'error' &&
+    (!next.version || next.version === state.status?.version);
+  const nextLocalError = keepLocalError ? state.localError : null;
+  const errorChanged = state.localError !== nextLocalError;
   const hydratedChanged = Boolean(opts?.markHydrated && !state.hydrated);
   if (!deferredChanged && !statusChanged && !errorChanged && !hydratedChanged) return;
   state = {
     ...state,
     status: next,
-    localError: null,
+    localError: nextLocalError,
     hydrated: opts?.markHydrated ? true : state.hydrated,
   };
   emit();
@@ -373,6 +380,10 @@ function stop(): void {
   runGen++;
   started = false;
   inFlightCheck = null;
+  if (state.checking) {
+    state = { ...state, checking: false };
+    snapshot = buildSnapshot();
+  }
   stopStatus?.();
   stopStatus = null;
   stopProgress?.();
@@ -522,8 +533,8 @@ async function install(): Promise<void> {
       phase: optimisticPhase,
       version: prev?.version ?? null,
       notes: prev?.notes ?? null,
-      downloaded: prev?.downloaded ?? 0,
-      total: prev?.total ?? null,
+      downloaded: optimisticPhase === 'downloading' ? 0 : (prev?.downloaded ?? 0),
+      total: optimisticPhase === 'downloading' ? null : (prev?.total ?? null),
       error: null,
     },
   };
@@ -551,8 +562,8 @@ async function install(): Promise<void> {
         phase: 'error',
         version: cur?.version ?? null,
         notes: cur?.notes ?? null,
-        downloaded: cur?.downloaded ?? 0,
-        total: cur?.total ?? null,
+        downloaded: 0,
+        total: null,
         error: msg,
       },
     };
@@ -587,10 +598,10 @@ export function hasDesktopUpdateStatusApi(): boolean {
 }
 
 /** Reset module-level store state between unit tests. */
-export function __resetDesktopUpdateStoreForTests(): void {
+export function __resetDesktopUpdateStoreForTests(opts?: { hasStatusApi?: boolean }): void {
   stop();
   listeners.clear();
-  hasStatusApi = false;
+  hasStatusApi = Boolean(opts?.hasStatusApi);
   statusEventGen = 0;
   progressEventGen = 0;
   inFlightCheck = null;
