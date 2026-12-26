@@ -467,3 +467,44 @@ async def test_show_screenshot_on_a_paired_pc_uses_the_pc(db, monkeypatch):
     assert asked == [5]
     assert outcome.status == 'success' and outcome.files[0]['info']['width'] == 100
     assert '[0] button "Save"' in outcome.text
+
+
+async def test_prune_rows_prioritizes_unshared_and_local_task_rows(db, monkeypatch):
+    from cognitrix.produced_files import service, storage
+    from cognitrix.produced_files.models import ProducedFile
+
+    removed: list[tuple[str, str]] = []
+    monkeypatch.setattr(storage, 'remove_folder', lambda owner, file_id: removed.append((owner, file_id)))
+
+    old_chat = ProducedFile(
+        owner_id='u1', session_id='s1', name='old-chat.txt', created='2026-01-01 00:00:00',
+        shared=False, shown=False,
+    )
+    newer_task = ProducedFile(
+        owner_id='u1', task_id='t1', name='task-shelf.txt', created='2026-01-02 00:00:00',
+        shared=False, shown=False,
+    )
+    shared_task = ProducedFile(
+        owner_id='u1', task_id='t1', name='task-shared.pdf', created='2026-01-03 00:00:00',
+        shared=True, shown=True,
+    )
+    shared_chat = ProducedFile(
+        owner_id='u1', session_id='s1', name='chat-shared.pdf', created='2026-01-04 00:00:00',
+        shared=True, shown=True,
+    )
+    for row in (old_chat, newer_task, shared_task, shared_chat):
+        await row.save()
+
+    # Cap 3: unshared local task shelf row is pruned before an older unshared chat row.
+    monkeypatch.setattr(service, 'MAX_ROWS_PER_OWNER', 3)
+    await service._prune_rows('u1')  # noqa: SLF001
+    remaining = {str(r.id) for r in await ProducedFile.find({'owner_id': 'u1'}) or []}
+    assert remaining == {str(old_chat.id), str(shared_task.id), str(shared_chat.id)}
+    assert removed == [('u1', str(newer_task.id))]
+
+    # Cap 2: next to go is the unshared chat row; shared deliverables remain.
+    monkeypatch.setattr(service, 'MAX_ROWS_PER_OWNER', 2)
+    await service._prune_rows('u1')  # noqa: SLF001
+    remaining = {str(r.id) for r in await ProducedFile.find({'owner_id': 'u1'}) or []}
+    assert remaining == {str(shared_task.id), str(shared_chat.id)}
+    assert removed == [('u1', str(newer_task.id)), ('u1', str(old_chat.id))]

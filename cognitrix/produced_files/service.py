@@ -92,15 +92,52 @@ async def _keep_within_quota(owner_id: str, keep: str = '') -> None:
         total -= int(r.size_bytes or 0)
 
 
+def _sqlite_db_path() -> str | None:
+    from odbms import DBMS
+
+    database = DBMS.Database
+    if getattr(database, 'dbms', '') != 'sqlite':
+        return None
+    path = str((getattr(database, 'config', {}) or {}).get('database') or '')
+    if not path or path == ':memory:' or path.startswith('file::memory:'):
+        return None
+    return path
+
+
+def _remove_folders(owner_id: str, file_ids: list[str]) -> None:
+    for file_id in file_ids:
+        storage.remove_folder(owner_id, file_id)
+
+
 async def _prune_rows(owner_id: str) -> None:
     rows = await ProducedFile.find({'owner_id': owner_id}) or []
     extra = len(rows) - MAX_ROWS_PER_OWNER
     if extra <= 0:
         return
-    rows.sort(key=lambda r: (bool(r.shared or r.shown), r.created or '', str(r.id)))
-    for r in rows[:extra]:
-        storage.remove_folder(owner_id, str(r.id))
-        await ProducedFile.delete_many({'id': str(r.id)})
+    # Prune unshared/unshown shelf rows before deliverables, and local-only
+    # task rows before synced chat rows so task volume does not evict chat
+    # files referenced by paired devices.
+    rows.sort(key=lambda r: (bool(r.shared or r.shown), not bool(r.task_id), r.created or '', str(r.id)))
+    to_prune = rows[:extra]
+    ids = [str(r.id) for r in to_prune]
+    db_path = _sqlite_db_path()
+    if db_path is not None:
+        # Local retention pruning must never emit SQLite sync tombstones, even
+        # when triggered from a task worker where devices.service is inactive.
+        from cognitrix.devices.engine import delete_local_rows
+
+        deleted = await asyncio.to_thread(delete_local_rows, db_path, 'produced_files', ids)
+        if deleted:
+            await asyncio.to_thread(_remove_folders, owner_id, deleted)
+        return
+    deleted_ids: list[str] = []
+    try:
+        for r in to_prune:
+            await ProducedFile.delete_many({'id': str(r.id)})
+            deleted_ids.append(str(r.id))
+    finally:
+        if deleted_ids:
+            await asyncio.to_thread(_remove_folders, owner_id, deleted_ids)
 
 
 def _fetcher(row: ProducedFile, path: str, *, ws: Any = None, device_ctx: dict[str, Any] | None = None):
