@@ -7,6 +7,7 @@ import logging
 import os
 import time
 import weakref
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -92,15 +93,61 @@ async def _keep_within_quota(owner_id: str, keep: str = '') -> None:
         total -= int(r.size_bytes or 0)
 
 
-async def _prune_rows(owner_id: str) -> None:
+def _sqlite_db_path() -> str | None:
+    from odbms import DBMS
+
+    database = DBMS.Database
+    if getattr(database, 'dbms', '') != 'sqlite':
+        return None
+    path = str((getattr(database, 'config', {}) or {}).get('database') or '')
+    if not path or path == ':memory:' or path.startswith('file::memory:'):
+        return None
+    return path
+
+
+def _remove_folders(owner_id: str, file_ids: list[str]) -> None:
+    for file_id in file_ids:
+        storage.remove_folder(owner_id, file_id)
+
+
+def _prune_key(row: ProducedFile) -> tuple[bool, bool, str, str]:
+    deliverable = bool(row.shared or row.shown)
+    # Within unshared shelf rows, evict local-only task clutter before chat
+    # shelf rows. Once pruning reaches shared/shown deliverables, evict oldest
+    # first so newer task outputs are not evicted ahead of older chat files.
+    return (deliverable, deliverable or not bool(row.task_id), row.created or '', str(row.id))
+
+
+async def _prune_rows(owner_id: str, keep: Iterable[str] = ()) -> None:
     rows = await ProducedFile.find({'owner_id': owner_id}) or []
     extra = len(rows) - MAX_ROWS_PER_OWNER
     if extra <= 0:
         return
-    rows.sort(key=lambda r: (bool(r.shared or r.shown), r.created or '', str(r.id)))
-    for r in rows[:extra]:
-        storage.remove_folder(owner_id, str(r.id))
-        await ProducedFile.delete_many({'id': str(r.id)})
+    protected = {str(rid) for rid in keep if rid}
+    candidates = [r for r in rows if str(r.id) not in protected]
+    if not candidates:
+        return
+    candidates.sort(key=_prune_key)
+    to_prune = candidates[:extra]
+    ids = [str(r.id) for r in to_prune]
+    db_path = _sqlite_db_path()
+    if db_path is not None:
+        # Local retention pruning must never emit SQLite sync tombstones, even
+        # when triggered from a task worker where devices.service is inactive.
+        from cognitrix.devices.engine import delete_local_rows
+
+        deleted = await asyncio.to_thread(delete_local_rows, db_path, 'produced_files', ids)
+        if deleted:
+            await asyncio.to_thread(_remove_folders, owner_id, deleted)
+        return
+    deleted_ids: list[str] = []
+    try:
+        for r in to_prune:
+            await ProducedFile.delete_many({'id': str(r.id)})
+            deleted_ids.append(str(r.id))
+    finally:
+        if deleted_ids:
+            await asyncio.to_thread(_remove_folders, owner_id, deleted_ids)
 
 
 def _fetcher(row: ProducedFile, path: str, *, ws: Any = None, device_ctx: dict[str, Any] | None = None):
@@ -300,7 +347,7 @@ async def share(paths: list[str], caption: str = '') -> tuple[list[ProducedFile]
             continue
         rows.append(row)
     if rows:
-        await _prune_rows(str(ctx.user_id))
+        await _prune_rows(str(ctx.user_id), keep=[str(r.id) for r in rows])
     return rows, errors
 
 
@@ -332,7 +379,7 @@ async def share_image(data: bytes, name: str, caption: str = '') -> ProducedFile
     except BaseException:
         await ProducedFile.delete_many({'id': str(row.id)})
         raise
-    await _prune_rows(str(ctx.user_id))
+    await _prune_rows(str(ctx.user_id), keep=[str(row.id)])
     return row
 
 
@@ -441,7 +488,7 @@ async def files_made(*, owner_id: str, agent_id: str, session_id: str, task_id: 
                 await ProducedFile.update_one({'id': str(row.id)}, {'shown': True})
                 row.shown = True
     if rows:
-        await _prune_rows(owner_id)
+        await _prune_rows(owner_id, keep=[str(r.id) for r in (*shared, *rows)])
     return [ref(r) for r in shared] + [ref(r) for r in rows]
 
 
