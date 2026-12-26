@@ -1115,6 +1115,7 @@ pub fn run() {
             update::check_for_update,
             update::install_update,
             update::update_progress,
+            update::update_status,
         ])
         .build(tauri::generate_context!())
         .expect("error while building the Cognitrix desktop app");

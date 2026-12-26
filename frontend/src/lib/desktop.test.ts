@@ -134,3 +134,28 @@ describe('desktop.openThreadWindow', () => {
     expect(tauriInvoke).not.toHaveBeenCalled();
   });
 });
+
+describe('desktop.updateStatus', () => {
+  it('returns null on web, invokes update_status on desktop, and falls back to null on error', async () => {
+    await expect(desktop.updateStatus()).resolves.toBeNull();
+    expect(tauriInvoke).not.toHaveBeenCalled();
+
+    (window as unknown as { __TAURI_INTERNALS__?: Record<string, unknown> }).__TAURI_INTERNALS__ = {};
+    const status = {
+      enabled: true,
+      current: '0.7.36',
+      phase: 'ready' as const,
+      version: '0.7.37',
+      notes: 'Bug fixes',
+      downloaded: 100,
+      total: 100,
+      error: null,
+    };
+    tauriInvoke.mockResolvedValueOnce(status);
+    await expect(desktop.updateStatus()).resolves.toEqual(status);
+    expect(tauriInvoke).toHaveBeenCalledWith('update_status', undefined);
+
+    tauriInvoke.mockRejectedValueOnce(new Error('unknown command'));
+    await expect(desktop.updateStatus()).resolves.toBeNull();
+  });
+});
