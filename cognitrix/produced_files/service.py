@@ -404,6 +404,37 @@ def _stored_path(row: ProducedFile) -> Path | None:
     return None
 
 
+async def _try_peer_cas_recovery(row: ProducedFile) -> Path | None:
+    """When an evicted local file's original source is temporarily unreachable,
+    recover its exact bytes by SHA-256 from an online group peer if available."""
+    from cognitrix.devices import blobs, files as group_files, turns
+
+    if group_files._serving.get():  # noqa: SLF001
+        return None
+    sha = str(getattr(row, 'sha256', '') or '')
+    svc = turns.sync()
+    if svc is None or not svc.channels or not blobs.is_valid_sha(sha):
+        return None
+
+    async def fetch_from_peer(dest: Path) -> int:
+        return await blobs.fetch_blob(
+            sha,
+            dest,
+            expected_size=int(getattr(row, 'size_bytes', 0) or 0),
+            limit=storage.max_file_bytes(),
+            ref_table='produced_files',
+            ref_id=str(row.id),
+            kind=str(getattr(row, 'kind', '') or ''),
+            svc=svc,
+        )
+
+    try:
+        await _store_from(row, fetch_from_peer)
+    except Exception:
+        return None
+    return await asyncio.to_thread(storage.resolve, row.storage_key)
+
+
 async def _copy_in(row: ProducedFile) -> Path:
     # Made on another of the person's devices: copied in from there
     # (devices/files.py). Its path means nothing here.
@@ -428,8 +459,19 @@ async def _copy_in(row: ProducedFile) -> Path:
             if changed or not row.info_json or not row.sha256:
                 await _describe_in_place(row, path)
             return path
+        recovered = await _try_peer_cas_recovery(row)
+        if recovered is not None:
+            return recovered
         raise SourceError(f'{row.name} was moved or deleted.')
-    await _store_from(row, _fetcher(row, row.path))
+    from cognitrix.common.sandbox_work import SandboxWorkError
+
+    try:
+        await _store_from(row, _fetcher(row, row.path))
+    except (SourceError, SandboxWorkError):
+        recovered = await _try_peer_cas_recovery(row)
+        if recovered is not None:
+            return recovered
+        raise
     return await asyncio.to_thread(storage.resolve, row.storage_key)
 
 

@@ -1168,7 +1168,9 @@ async def test_w8_bad_range_retries_from_zero_with_oversized_stale_part(two, mon
     assert not part.exists()
 
 
-async def test_w9_unstored_local_sandbox_and_pc_files_not_reported_available_offline(tmp_path, template):  # noqa: F811
+async def test_w9_unstored_local_sandbox_and_pc_files_not_reported_available_offline(tmp_path, template, monkeypatch):  # noqa: F811
+    from cognitrix.common import sandbox_work
+
     dm, sm = _make_service(tmp_path, template, 'Desktop', 'user-m', mirror=False)
     try:
         sm.home.save_group({'id': 'grp-1', 'owner': 'user-m', 'joined_at': int(time.time())})
@@ -1190,7 +1192,11 @@ async def test_w9_unstored_local_sandbox_and_pc_files_not_reported_available_off
             stored=False, storage_key='', source='server', path=str(host_file),
         )
 
+        # Neither unstored sandbox nor unstored PC files are reported available_offline.
+        monkeypatch.setattr(sandbox_work, 'sandbox_available', lambda: False)
         assert blobs.produced_file_availability(sandbox_evicted, svc=sm)['state'] == 'remote_offline'
+        monkeypatch.setattr(sandbox_work, 'sandbox_available', lambda: True)
+        assert blobs.produced_file_availability(sandbox_evicted, svc=sm)['state'] == 'remote_online'
         assert blobs.produced_file_availability(pc_evicted, svc=sm)['state'] == 'remote_offline'
         assert blobs.produced_file_availability(server_present, svc=sm)['state'] == 'available_offline'
     finally:
@@ -1346,3 +1352,104 @@ async def test_availability_async_discovers_blob_cached_on_ordinary_non_mirror_p
         assert batch_page[pid]['device_id'] == c_id
     finally:
         await asyncio.gather(sa.stop(), sc.stop(), sb.stop(), return_exceptions=True)
+
+
+async def test_produced_file_availability_accounts_for_local_sandbox_and_paired_pc(tmp_path, template, monkeypatch):  # noqa: F811
+    from cognitrix.common import sandbox_work
+    from cognitrix.computer.paired import FILES
+    from cognitrix.computer.paired.hub import Connection, hub
+
+    monkeypatch.setattr(sandbox_work, 'sandbox_available', lambda: True)
+    da, sa = _make_service(tmp_path, template, 'ServerA', 'user-a', mirror=False)
+    db, sb = _make_service(tmp_path, template, 'LaptopB', 'user-b', mirror=False)
+    try:
+        await _pair_any(sa, da.owner, sb, db.owner)
+        await _until(lambda: len(sa.channels) == 1 and len(sb.channels) == 1)
+        a_id = sa.home.identity().id
+        b_id = sb.home.identity().id
+
+        # Take LaptopB offline so ServerA is paired but has ZERO online group peers.
+        await sa._close_channel(b_id, sa.channels[b_id])  # noqa: SLF001
+        await sb.stop()
+        assert len(sa.channels) == 0
+
+        # Record a paired PC in ServerA's SQLite DB for offline-name resolution.
+        da.run(
+            "CREATE TABLE IF NOT EXISTS paired_devices (id TEXT PRIMARY KEY, name TEXT)",
+        )
+        da.run("INSERT OR REPLACE INTO paired_devices (id, name) VALUES (?, ?)", 'pc-studio', 'Studio PC')
+
+        evicted_sandbox = SimpleNamespace(
+            id='pf-local-sandbox', owner_id=da.owner, name='clip.mp4', sha256='a' * 64,
+            size_bytes=4096, made_on=a_id, stored=False, storage_key='',
+            source='sandbox', path='/workspace/clip.mp4', device_id='', kind='video',
+        )
+        evicted_pc = SimpleNamespace(
+            id='pf-local-pc', owner_id=da.owner, name='render.mp4', sha256='b' * 64,
+            size_bytes=8192, made_on=a_id, stored=False, storage_key='',
+            source='pc', path='C:/work/render.mp4', device_id='pc-studio', kind='video',
+        )
+        remote_sandbox = SimpleNamespace(
+            id='pf-remote-sandbox', owner_id=da.owner, name='other.mp4', sha256='c' * 64,
+            size_bytes=2048, made_on=b_id, stored=False, storage_key='',
+            source='sandbox', path='', device_id='', kind='video',
+        )
+
+        # 1. Local sandbox file with evicted cache is remote_online (Sandbox) when sandbox is available,
+        #    and remote_offline (Sandbox) when sandbox is disabled.
+        avail_sbx = await blobs.produced_file_availability_async(evicted_sandbox, svc=sa)
+        assert avail_sbx['state'] == 'remote_online'
+        assert avail_sbx['device_id'] == a_id
+        assert avail_sbx['device_name'] == 'Sandbox'
+
+        monkeypatch.setattr(sandbox_work, 'sandbox_available', lambda: False)
+        avail_sbx_off = await blobs.produced_file_availability_async(evicted_sandbox, svc=sa)
+        assert avail_sbx_off['state'] == 'remote_offline'
+        assert avail_sbx_off['device_name'] == 'Sandbox'
+        monkeypatch.setattr(sandbox_work, 'sandbox_available', lambda: True)
+
+        # 2. Local PC file when hub is serving and paired PC is connected -> remote_online on Studio PC.
+        monkeypatch.setattr(hub, 'serving', True)
+        loop = asyncio.get_running_loop()
+        conn_ok = Connection(
+            device_id='pc-studio', user_id=da.owner, name='Studio PC',
+            socket=None, loop=loop, powers=[FILES], paused=False,
+        )
+        hub.register(conn_ok)
+        try:
+            avail_pc_on = await blobs.produced_file_availability_async(evicted_pc, svc=sa)
+            assert avail_pc_on['state'] == 'remote_online'
+            assert avail_pc_on['device_id'] == 'pc-studio'
+            assert avail_pc_on['device_name'] == 'Studio PC'
+
+            # Paused paired PC -> remote_offline attributed to Studio PC.
+            conn_ok.paused = True
+            avail_pc_paused = await blobs.produced_file_availability_async(evicted_pc, svc=sa)
+            assert avail_pc_paused['state'] == 'remote_offline'
+            assert avail_pc_paused['device_id'] == 'pc-studio'
+            assert avail_pc_paused['device_name'] == 'Studio PC'
+        finally:
+            hub.unregister(conn_ok)
+
+        # 3. Disconnected paired PC while hub is serving -> remote_offline attributed to Studio PC
+        #    (and remote-origin sandbox row stays remote_offline attributed to LaptopB).
+        batch = await blobs.produced_files_availability_batch_async(
+            [evicted_sandbox, evicted_pc, remote_sandbox], svc=sa,
+        )
+        assert batch['pf-local-sandbox']['state'] == 'remote_online'
+        assert batch['pf-local-sandbox']['device_name'] == 'Sandbox'
+        assert batch['pf-local-pc']['state'] == 'remote_offline'
+        assert batch['pf-local-pc']['device_id'] == 'pc-studio'
+        assert batch['pf-local-pc']['device_name'] == 'Studio PC'
+        assert batch['pf-remote-sandbox']['state'] == 'remote_offline'
+        assert batch['pf-remote-sandbox']['device_id'] == b_id
+        assert batch['pf-remote-sandbox']['device_name'] == 'LaptopB'
+
+        # 4. Non-serving process (hub.serving=False) does not falsely block local PC fetch as remote_offline.
+        monkeypatch.setattr(hub, 'serving', False)
+        avail_pc_nonserving = await blobs.produced_file_availability_async(evicted_pc, svc=sa)
+        assert avail_pc_nonserving['state'] == 'remote_online'
+        assert avail_pc_nonserving['device_id'] == 'pc-studio'
+        assert avail_pc_nonserving['device_name'] == 'Studio PC'
+    finally:
+        await asyncio.gather(sa.stop(), sb.stop(), return_exceptions=True)

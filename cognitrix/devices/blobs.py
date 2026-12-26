@@ -1587,7 +1587,7 @@ async def _fetch_blob_locked(
 
 def _load_availability_cache(conn: sqlite3.Connection | None, svc: Any) -> dict[str, Any]:
     if conn is None:
-        return {'pins': {}, 'blobs_by_sha': {}, 'blobs_by_ref': {}, 'device_names': {}}
+        return {'pins': {}, 'blobs_by_sha': {}, 'blobs_by_ref': {}, 'device_names': {}, 'paired_pc_names': {}}
     pins: dict[tuple[str, str], set[str]] = {}
     for r in conn.execute('SELECT owner_id, ref_table, ref_id FROM syncpins').fetchall():
         rt, ri = str(r['ref_table'] or ''), str(r['ref_id'] or '')
@@ -1613,11 +1613,18 @@ def _load_availability_cache(conn: sqlite3.Connection | None, svc: Any) -> dict[
             blobs_by_sha[sha] = entry
         if rt and ri:
             blobs_by_ref.setdefault((rt, ri), []).append(entry)
+    paired_pc_names: dict[str, str] = {}
+    with contextlib.suppress(sqlite3.Error):
+        for r in conn.execute('SELECT id, name FROM paired_devices').fetchall():
+            did = str(r['id'] or '')
+            if did and r['name']:
+                paired_pc_names[did] = str(r['name'])
     return {
         'pins': pins,
         'blobs_by_sha': blobs_by_sha,
         'blobs_by_ref': blobs_by_ref,
         'device_names': _device_names_conn(conn, svc),
+        'paired_pc_names': paired_pc_names,
     }
 
 
@@ -1971,6 +1978,30 @@ def pages_availability_batch(pages: list[Any], *, svc: Any = None) -> dict[str, 
     return out
 
 
+def _lookup_paired_pc_name(
+    conn: sqlite3.Connection | None,
+    device_id: str,
+    svc: Any,
+    cache: dict[str, Any] | None = None,
+) -> str:
+    if not device_id:
+        return ''
+    if device_id.startswith('group:'):
+        peer = device_id[len('group:'):]
+        device_names = cache.get('device_names') if cache is not None else None
+        return _resolve_device_name(svc, peer, device_names) if peer else ''
+    if cache is not None:
+        names = cache.get('paired_pc_names')
+        if isinstance(names, dict) and device_id in names:
+            return str(names[device_id] or '')
+    if conn is not None:
+        with contextlib.suppress(sqlite3.Error):
+            r = conn.execute('SELECT name FROM paired_devices WHERE id = ? LIMIT 1', (device_id,)).fetchone()
+            if r is not None and r['name']:
+                return str(r['name'])
+    return ''
+
+
 def _produced_file_availability_conn(
     conn: sqlite3.Connection | None,
     row: Any,
@@ -1985,13 +2016,111 @@ def _produced_file_availability_conn(
     sha = str(getattr(row, 'sha256', '') or '')
     made_on = str(getattr(row, 'made_on', '') or '')
     size = int(getattr(row, 'size_bytes', 0) or 0)
+    source = str(getattr(row, 'source', '') or '')
+    path = str(getattr(row, 'path', '') or '')
+    pc_device_id = str(getattr(row, 'device_id', '') or '')
+    me = svc.home.identity().id if svc is not None else ''
+    is_local_origin = (not made_on) or (bool(me) and made_on == me)
 
     local_exists = False
     if getattr(row, 'stored', False) and getattr(row, 'storage_key', ''):
         stored = _resolve_under(prod_root, str(row.storage_key))
         local_exists = bool(stored is not None and stored.is_file())
-    if not local_exists and str(getattr(row, 'source', '') or '') == 'server' and getattr(row, 'path', ''):
-        local_exists = os.path.isfile(str(row.path))
+    if not local_exists and is_local_origin and source == 'server' and path:
+        local_exists = os.path.isfile(path)
+
+    if not local_exists and is_local_origin and source == 'sandbox' and path:
+        from cognitrix.common.sandbox_work import sandbox_available
+
+        if sandbox_available():
+            pinned = (
+                _is_pinned_from_cache(cache, sha256=sha, ref_table='produced_files', ref_id=fid, owner_id=owner_id)
+                if cache is not None
+                else (
+                    _is_pinned_conn(conn, sha256=sha, ref_table='produced_files', ref_id=fid, owner_id=owner_id)
+                    if conn is not None
+                    else False
+                )
+            )
+            return {
+                'state': 'remote_online',
+                'device_id': me,
+                'device_name': 'Sandbox',
+                'pinned_offline': pinned,
+                'progress': 0,
+                'total': max(0, size),
+            }
+        avail = _availability_conn(
+            conn,
+            'produced_files',
+            fid,
+            sha256=sha,
+            made_on=made_on,
+            local_exists=False,
+            size=size,
+            owner_id=owner_id,
+            online_mirrors=online_mirrors if is_valid_sha(sha) else [],
+            cache=cache,
+            svc=svc,
+        )
+        if avail.get('state') == 'remote_offline':
+            avail['device_id'] = me
+            avail['device_name'] = 'Sandbox'
+        return avail
+
+    if not local_exists and is_local_origin and source == 'pc' and path and pc_device_id:
+        from cognitrix.computer.paired import FILES
+        from cognitrix.computer.paired.hub import hub
+
+        pc_conn = hub.get(pc_device_id)
+        if pc_conn is not None:
+            pc_reachable = (not pc_conn.paused) and (FILES in pc_conn.powers)
+            pc_name = str(pc_conn.name or '')
+        else:
+            # When the paired-PC hub is not serving in this process, do not
+            # assume the PC is offline — allow explicit fetch/relay attempts.
+            pc_reachable = not hub.serving
+            pc_name = _lookup_paired_pc_name(conn, pc_device_id, svc, cache)
+
+        if pc_reachable:
+            pinned = (
+                _is_pinned_from_cache(cache, sha256=sha, ref_table='produced_files', ref_id=fid, owner_id=owner_id)
+                if cache is not None
+                else (
+                    _is_pinned_conn(conn, sha256=sha, ref_table='produced_files', ref_id=fid, owner_id=owner_id)
+                    if conn is not None
+                    else False
+                )
+            )
+            return {
+                'state': 'remote_online',
+                'device_id': pc_device_id,
+                'device_name': pc_name,
+                'pinned_offline': pinned,
+                'progress': 0,
+                'total': max(0, size),
+            }
+
+        # Paired PC is offline/paused/no-files: fall back to group peers only
+        # when a valid SHA-256 exists for CAS recovery; otherwise report the
+        # paired PC itself as remote_offline.
+        avail = _availability_conn(
+            conn,
+            'produced_files',
+            fid,
+            sha256=sha,
+            made_on=made_on,
+            local_exists=False,
+            size=size,
+            owner_id=owner_id,
+            online_mirrors=online_mirrors if is_valid_sha(sha) else [],
+            cache=cache,
+            svc=svc,
+        )
+        if avail.get('state') == 'remote_offline':
+            avail['device_id'] = pc_device_id
+            avail['device_name'] = pc_name
+        return avail
 
     return _availability_conn(
         conn,
@@ -2002,7 +2131,7 @@ def _produced_file_availability_conn(
         local_exists=local_exists,
         size=size,
         owner_id=owner_id,
-        online_mirrors=online_mirrors,
+        online_mirrors=online_mirrors if (not is_local_origin or is_valid_sha(sha)) else [],
         cache=cache,
         svc=svc,
     )
