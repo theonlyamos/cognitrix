@@ -116,8 +116,9 @@ type Drag =
 interface WhiteboardEditorProps {
   pageId: string;
   version: number;
+  versionId?: string;
   source: string;
-  onSaved?: (version: number, more: boolean) => void;
+  onSaved?: (version: number, more: boolean, versionId?: string) => void;
   onReload: () => void;
   /** The person changed something that isn't saved yet. */
   onChange?: () => void;
@@ -125,7 +126,7 @@ interface WhiteboardEditorProps {
 
 /** A whiteboard people edit: sticky notes, boxes, arrows between them and
  *  pen drawings, on a canvas that pans and zooms. Saves itself. */
-export function WhiteboardEditor({ pageId, version, source, onSaved, onReload, onChange }: WhiteboardEditorProps) {
+export function WhiteboardEditor({ pageId, version, versionId = '', source, onSaved, onReload, onChange }: WhiteboardEditorProps) {
   const [items, setItems] = useState<BoardItem[]>(() => parse(source));
   const [tool, setTool] = useState<Tool>('select');
   const [selected, setSelected] = useState<string | null>(null);
@@ -137,7 +138,7 @@ export function WhiteboardEditor({ pageId, version, source, onSaved, onReload, o
   const future = useRef<BoardItem[][]>([]);
   const drag = useRef<Drag | null>(null);
   const boxRef = useRef<HTMLDivElement>(null);
-  const saver = useDocumentSave(pageId, version, onSaved, onChange);
+  const saver = useDocumentSave(pageId, version, onSaved, onChange, versionId);
   const itemsRef = useRef(items);
   itemsRef.current = items;
   const byId = useMemo(() => new Map(items.map((i) => [i.id, i])), [items]);

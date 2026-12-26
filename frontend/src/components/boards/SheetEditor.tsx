@@ -34,8 +34,9 @@ export function parseTsv(text: string): string[][] {
 interface SheetEditorProps {
   pageId: string;
   version: number;
+  versionId?: string;
   source: string;
-  onSaved?: (version: number, more: boolean) => void;
+  onSaved?: (version: number, more: boolean, versionId?: string) => void;
   onReload: () => void;
   /** The person changed something that isn't saved yet. */
   onChange?: () => void;
@@ -43,7 +44,7 @@ interface SheetEditorProps {
 
 /** A spreadsheet people edit: cells, formulas, tabs, bold and number formats.
  *  Saves itself; the agent reads the same JSON (see documents.py). */
-export function SheetEditor({ pageId, version, source, onSaved, onReload, onChange }: SheetEditorProps) {
+export function SheetEditor({ pageId, version, versionId = '', source, onSaved, onReload, onChange }: SheetEditorProps) {
   const [data, setData] = useState<SheetData>(() => parse(source));
   const [tabIndex, setTabIndex] = useState(0);
   const [sel, setSel] = useState<Spot>({ r: 0, c: 0 });
@@ -62,7 +63,7 @@ export function SheetEditor({ pageId, version, source, onSaved, onReload, onChan
   const past = useRef<SheetData[]>([]);
   const future = useRef<SheetData[]>([]);
   const gridRef = useRef<HTMLDivElement>(null);
-  const saver = useDocumentSave(pageId, version, onSaved, onChange);
+  const saver = useDocumentSave(pageId, version, onSaved, onChange, versionId);
 
   const tab = data.tabs[Math.min(tabIndex, data.tabs.length - 1)];
   const sheet = useMemo(() => new Sheet(data), [data]);

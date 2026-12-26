@@ -12,9 +12,13 @@ Sources are files under ``<workdir>/artifacts/<page id>/<version>.src``.
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hashlib
+import json
 import secrets
 import shutil
+import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -44,6 +48,7 @@ MAX_VERSIONS_KEPT = 100
 MAX_PAGES_PER_USER = 500
 
 ROLE_OWNER = 'owner'
+_UNSET = object()
 
 
 class PageError(Exception):
@@ -71,8 +76,12 @@ def root_dir() -> Path:
     return path
 
 
+def _safe_id(value: str) -> str:
+    return ''.join(ch for ch in str(value or '') if ch.isalnum() or ch in '-_')
+
+
 def page_dir(page_id: str) -> Path:
-    safe = ''.join(ch for ch in str(page_id) if ch.isalnum() or ch in '-_')
+    safe = _safe_id(page_id)
     if not safe:
         raise PageError('bad_id', 'Not an artifact id', 404)
     return root_dir() / safe
@@ -80,6 +89,182 @@ def page_dir(page_id: str) -> Path:
 
 def _version_file(page_id: str, number: int) -> Path:
     return page_dir(page_id) / f'{int(number)}.src'
+
+
+def version_source_path(page_id: str, version_id: str) -> Path:
+    safe = _safe_id(version_id)
+    if not safe:
+        raise PageError('bad_id', 'Not a version id', 404)
+    return page_dir(page_id) / f'{safe}.src'
+
+
+_version_id_file = version_source_path
+
+
+def _this_device() -> str:
+    try:
+        from cognitrix.devices.files import this_device
+
+        return str(this_device() or '')
+    except Exception:
+        return ''
+
+
+def _sqlite_db() -> tuple[str | None, Any]:
+    """Return (db_path, raw_conn) when odbms is backed by SQLite, else (None, None)."""
+    try:
+        from odbms import DBMS
+
+        db = DBMS.Database
+        if getattr(db, 'dbms', '') == 'sqlite':
+            path = str((getattr(db, 'config', {}) or {}).get('database') or '')
+            if path and path != ':memory:':
+                return path, None
+            return None, getattr(db, '_conn', None)
+    except Exception:
+        pass
+    return None, None
+
+
+def _in_sync_tables(table: str, row_id: str) -> bool | None:
+    """True if ``(table, row_id)`` is present in SQLite ``syncstate`` or ``synclog``."""
+    db_path, raw_conn = _sqlite_db()
+    if not db_path and raw_conn is None:
+        return None
+    conn = None
+    try:
+        conn = sqlite3.connect(db_path, timeout=5.0) if db_path else raw_conn
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'syncstate' in tables and conn.execute(
+            'SELECT 1 FROM syncstate WHERE tbl=? AND row_id=? LIMIT 1', (table, str(row_id)),
+        ).fetchone():
+            return True
+        if 'synclog' in tables and conn.execute(
+            'SELECT 1 FROM synclog WHERE tbl=? AND row_id=? LIMIT 1', (table, str(row_id)),
+        ).fetchone():
+            return True
+        return False
+    except Exception:
+        return None
+    finally:
+        if db_path and conn is not None:
+            conn.close()
+
+
+def _version_may_be_synced(version: ArtifactVersion) -> bool:
+    """True when overwriting this version's `.src` in place could serve stale
+    bytes to paired devices that already cached or are exporting it."""
+    if version.made_on or _this_device():
+        return True
+    return bool(_in_sync_tables('artifact_versions', str(version.id)))
+
+
+async def _is_private_session(session_id: str) -> bool:
+    """True when ``session_id`` belongs to an incognito or public-link chat."""
+    if not session_id:
+        return False
+    try:
+        from cognitrix.sessions.base import Session
+
+        session = await Session.get(str(session_id))
+    except Exception:
+        return False
+    if session is None:
+        return False
+    return bool(
+        getattr(session, 'incognito', False)
+        or getattr(session, 'public_link_id', '')
+        or getattr(session, 'visitor_key', '')
+    )
+
+
+def _non_sqlite_index_path(page_id: str) -> Path:
+    return page_dir(page_id) / '.versions.json'
+
+
+def _record_non_sqlite_version(page_id: str, number: int, version_id: str) -> None:
+    """Record (number -> [version_ids]) on disk only for non-SQLite DBs so sync
+    ``read_source`` can still resolve older version_id files without a sync SQLite driver."""
+    db_path, raw_conn = _sqlite_db()
+    if db_path or raw_conn is not None:
+        return
+    try:
+        index_path = _non_sqlite_index_path(page_id)
+        data: dict[str, list[str]] = {}
+        if index_path.is_file():
+            loaded = json.loads(index_path.read_text(encoding='utf-8'))
+            if isinstance(loaded, dict):
+                data = {str(k): list(v) for k, v in loaded.items() if isinstance(v, list)}
+        key = str(int(number))
+        ids = [vid for vid in data.get(key, []) if vid != version_id]
+        ids.insert(0, str(version_id))
+        data[key] = ids
+        tmp = index_path.with_name(f'.versions.{secrets.token_hex(4)}.tmp')
+        tmp.write_text(json.dumps(data, separators=(',', ':')), encoding='utf-8')
+        tmp.replace(index_path)
+    except Exception:
+        pass
+
+
+def _lookup_version_ids_sync(page_id: str, number: int) -> list[str]:
+    """Synchronously find ArtifactVersion ids for ``(page_id, number)``, newest first."""
+    db_path, raw_conn = _sqlite_db()
+    if db_path or raw_conn is not None:
+        conn = None
+        try:
+            conn = sqlite3.connect(db_path, timeout=5.0) if db_path else raw_conn
+            rows = conn.execute(
+                'SELECT id FROM artifact_versions WHERE page_id = ? AND number = ? '
+                'ORDER BY created DESC, id DESC',
+                (str(page_id), int(number)),
+            ).fetchall()
+            return [str(r[0]) for r in rows if r and r[0]]
+        except Exception:
+            return []
+        finally:
+            if db_path and conn is not None:
+                conn.close()
+    try:
+        index_path = _non_sqlite_index_path(page_id)
+        if index_path.is_file():
+            loaded = json.loads(index_path.read_text(encoding='utf-8'))
+            if isinstance(loaded, dict):
+                ids = loaded.get(str(int(number)))
+                if isinstance(ids, list):
+                    return [str(v) for v in ids if v]
+    except Exception:
+        pass
+    return []
+
+
+def _lookup_version_number_sync(page_id: str, version_id: str) -> int | None:
+    """Synchronously look up the integer version number of ``version_id`` on ``page_id``."""
+    db_path, raw_conn = _sqlite_db()
+    if db_path or raw_conn is not None:
+        conn = None
+        try:
+            conn = sqlite3.connect(db_path, timeout=5.0) if db_path else raw_conn
+            row = conn.execute(
+                'SELECT number FROM artifact_versions WHERE page_id = ? AND id = ? LIMIT 1',
+                (str(page_id), str(version_id)),
+            ).fetchone()
+            return int(row[0]) if row and row[0] is not None else None
+        except Exception:
+            return None
+        finally:
+            if db_path and conn is not None:
+                conn.close()
+    try:
+        index_path = _non_sqlite_index_path(page_id)
+        if index_path.is_file():
+            loaded = json.loads(index_path.read_text(encoding='utf-8'))
+            if isinstance(loaded, dict):
+                for num_str, ids in loaded.items():
+                    if isinstance(ids, list) and str(version_id) in ids:
+                        return int(num_str)
+    except Exception:
+        pass
+    return None
 
 
 # ------------------------------------------------------------------ access
@@ -149,6 +334,52 @@ def viewer_version(page: ArtifactPage, role: str | None) -> int:
     return min(page.share_version, page.version)
 
 
+async def viewer_version_row(
+    page: ArtifactPage,
+    role: str | None,
+    *,
+    rows: list[ArtifactVersion] | None = None,
+) -> ArtifactVersion | None:
+    """The canonical ArtifactVersion row for ``viewer_version(page, role)``:
+    the persisted ``page.share_version_id`` when view-only sharing is frozen,
+    ``page.head_version_id`` when ``shown == page.version``, else the canonical
+    (newest ``(created, id)``) row for ``shown``."""
+    shown = int(viewer_version(page, role))
+    pid = str(page.id)
+    frozen_id = (
+        str(getattr(page, 'share_version_id', '') or '')
+        if (not can_edit(role) and int(page.share_version or 0) > 0)
+        else ''
+    )
+    if frozen_id:
+        if rows is not None:
+            found = next((v for v in rows if str(v.id) == frozen_id and int(v.number) == shown), None)
+            if found is not None:
+                return found
+        else:
+            cand = await ArtifactVersion.get(frozen_id)
+            if cand is not None and str(cand.page_id) == pid and int(cand.number) == shown:
+                return cand
+    head_id = str(page.head_version_id or '')
+    if rows is not None:
+        if shown == int(page.version or 0) and head_id:
+            found = next((v for v in rows if str(v.id) == head_id), None)
+            if found is not None:
+                return found
+        matching = [v for v in rows if int(v.number) == shown]
+        if not matching:
+            return None
+        return sorted(matching, key=lambda r: (str(r.created or ''), str(r.id)), reverse=True)[0]
+    if shown == int(page.version or 0) and head_id:
+        cand = await ArtifactVersion.get(head_id)
+        if cand is not None and str(cand.page_id) == pid:
+            return cand
+    matching = await ArtifactVersion.find({'page_id': pid, 'number': shown}) or []
+    if not matching:
+        return None
+    return sorted(matching, key=lambda r: (str(r.created or ''), str(r.id)), reverse=True)[0]
+
+
 # ------------------------------------------------------------------ publish
 
 def _clean_title(title: str) -> str:
@@ -181,26 +412,70 @@ def _clean_powers(powers: Any) -> list[str]:
     return out
 
 
-def _write_source(page_id: str, number: int, content: bytes) -> None:
+def _write_source(page_id: str, key: str | int, content: bytes) -> Path:
     folder = page_dir(page_id)
     folder.mkdir(parents=True, exist_ok=True)
-    tmp = folder / f'.{number}.tmp'
+    safe = _safe_id(str(key))
+    if not safe:
+        raise PageError('bad_id', 'Not a version id', 400)
+    target = folder / f'{safe}.src'
+    tmp = folder / f'.{safe}.tmp'
     tmp.write_bytes(content)
-    tmp.replace(_version_file(page_id, number))
+    tmp.replace(target)
+    return target
 
 
-def _prune(page_id: str, newest: int, keep: int = 0) -> None:
-    """Drop sources older than the last ``MAX_VERSIONS_KEPT``, except ``keep``:
-    the version the owner holds viewers on, which shared links still show."""
-    oldest_kept = newest - MAX_VERSIONS_KEPT
-    if oldest_kept <= 0:
-        return
-    for path in page_dir(page_id).glob('*.src'):
-        try:
-            if int(path.stem) <= oldest_kept and int(path.stem) != keep:
-                path.unlink(missing_ok=True)
-        except ValueError:
+async def _prune(
+    page_id: str,
+    newest: int = 0,
+    keep: int = 0,
+    *,
+    head_version_id: str = '',
+    share_version_id: str = '',
+) -> None:
+    """Drop sources older than the last ``MAX_VERSIONS_KEPT`` versions,
+    always preserving ``head_version_id``, ``share_version_id``, and ``keep`` (``share_version``).
+    Supports both collision-free ``<version_id>.src`` and legacy ``<number>.src``."""
+    rows = await ArtifactVersion.find({'page_id': str(page_id)}) or []
+    ordered = sorted(rows, key=lambda r: (int(r.number), str(r.created or ''), str(r.id)), reverse=True)
+    keep_rows = ordered[:MAX_VERSIONS_KEPT]
+    keep_ids: set[str] = {str(r.id) for r in keep_rows}
+    keep_numbers: set[int] = {int(r.number) for r in keep_rows}
+    for pinned_vid in (head_version_id, share_version_id):
+        if pinned_vid:
+            keep_ids.add(str(pinned_vid))
+            for r in ordered:
+                if str(r.id) == str(pinned_vid):
+                    keep_numbers.add(int(r.number))
+    if keep:
+        keep_numbers.add(int(keep))
+        for r in ordered:
+            if int(r.number) == int(keep):
+                keep_ids.add(str(r.id))
+    for r in ordered[MAX_VERSIONS_KEPT:]:
+        vid = str(r.id)
+        if vid in keep_ids:
             continue
+        _version_id_file(page_id, vid).unlink(missing_ok=True)
+        try:
+            from cognitrix.devices import blobs
+
+            blobs.forget_blob(ref_table='artifact_versions', ref_id=vid)
+        except Exception:
+            pass
+        if int(r.number) not in keep_numbers:
+            _version_file(page_id, int(r.number)).unlink(missing_ok=True)
+    # Also prune any legacy numeric <number>.src files past MAX_VERSIONS_KEPT.
+    top_number = max(int(newest or 0), max((int(r.number) for r in ordered), default=0))
+    oldest_kept = top_number - MAX_VERSIONS_KEPT
+    if oldest_kept > 0:
+        folder = page_dir(page_id)
+        if folder.is_dir():
+            for path in folder.glob('*.src'):
+                if path.stem.isdigit():
+                    num = int(path.stem)
+                    if num <= oldest_kept and num not in keep_numbers and num != int(keep or 0):
+                        path.unlink(missing_ok=True)
 
 
 async def publish(
@@ -256,6 +531,22 @@ async def publish(
             rows = await ArtifactPage.find({'owner_id': user_key, field: value}) or []
             page = next((r for r in rows if r.title.lower() == clean_title.lower()), None)
 
+    if page is not None and session_id and await _is_private_session(session_id):
+        # An incognito or public-link chat may only update a page created in a
+        # private session that has never been synced; never an already-existing
+        # synced or sync-eligible page (which would leak onto the sync bus).
+        page_is_private = bool(page.session_id) and (
+            page.session_id == session_id or await _is_private_session(page.session_id)
+        )
+        already_synced = bool(_in_sync_tables('artifact_pages', str(page.id)))
+        if already_synced or not page_is_private:
+            raise PageError(
+                'private_session',
+                'An incognito or public-link chat cannot update a synced artifact. '
+                'Leave artifact_id empty to make a new one.',
+                403,
+            )
+
     if page is not None and page.format != clean_format and (
             page.format in documents.DATA_FORMATS or clean_format in documents.DATA_FORMATS):
         if page_id:
@@ -264,6 +555,7 @@ async def publish(
         page = None  # Same title, different kind: a new artifact.
 
     digest = hashlib.sha256(raw).hexdigest()
+    made_on = _this_device()
     if page is None:
         mine = await ArtifactPage.find({'owner_id': user_key}) or []
         if len(mine) >= MAX_PAGES_PER_USER:
@@ -274,18 +566,55 @@ async def publish(
             powers=clean_powers or [], created=stamp, updated=stamp,
         )
         await page.save()
-        _write_source(str(page.id), 1, raw)
-        await ArtifactVersion(page_id=str(page.id), number=1, size_bytes=len(raw), sha256=digest,
-                              note=str(note or '')[:MAX_NOTE], agent_id=agent_id, session_id=session_id,
-                              task_id=task_id or from_task, run_id=run_id, created=stamp).save()
+        ver = ArtifactVersion(
+            page_id=str(page.id), number=1, size_bytes=len(raw), sha256=digest,
+            note=str(note or '')[:MAX_NOTE], agent_id=agent_id, session_id=session_id,
+            task_id=task_id or from_task, run_id=run_id, parent_version_id='',
+            made_on=made_on, created=stamp,
+        )
+        await ver.save()
+        _write_source(str(page.id), str(ver.id), raw)
+        _record_non_sqlite_version(str(page.id), 1, str(ver.id))
+        await ArtifactPage.update_one({'id': str(page.id)}, {'head_version_id': str(ver.id)})
+        page.head_version_id = str(ver.id)
+        try:
+            from cognitrix.devices import blobs
+
+            blobs.record_local_blob(
+                digest, len(raw), state='ready', kind='artifact_page',
+                ref_table='artifact_versions', ref_id=str(ver.id),
+            )
+        except Exception:
+            pass
         return page, True
 
     number = int(page.version or 0) + 1
-    _write_source(str(page.id), number, raw)
-    await ArtifactVersion(page_id=str(page.id), number=number, size_bytes=len(raw), sha256=digest,
-                          note=str(note or '')[:MAX_NOTE], agent_id=agent_id, session_id=session_id,
-                          task_id=task_id or from_task, run_id=run_id, created=stamp).save()
+    parent_version_id = str(page.head_version_id or '')
+    if not parent_version_id:
+        prior = await ArtifactVersion.find({'page_id': str(page.id), 'number': int(page.version or 0)}) or []
+        if prior:
+            prior_sorted = sorted(prior, key=lambda r: (str(r.created or ''), str(r.id)), reverse=True)
+            parent_version_id = str(prior_sorted[0].id)
+    ver = ArtifactVersion(
+        page_id=str(page.id), number=number, size_bytes=len(raw), sha256=digest,
+        note=str(note or '')[:MAX_NOTE], agent_id=agent_id, session_id=session_id,
+        task_id=task_id or from_task, run_id=run_id, parent_version_id=parent_version_id,
+        made_on=made_on, created=stamp,
+    )
+    await ver.save()
+    _write_source(str(page.id), str(ver.id), raw)
+    _record_non_sqlite_version(str(page.id), number, str(ver.id))
+    try:
+        from cognitrix.devices import blobs
+
+        blobs.record_local_blob(
+            digest, len(raw), state='ready', kind='artifact_page',
+            ref_table='artifact_versions', ref_id=str(ver.id),
+        )
+    except Exception:
+        pass
     changes: dict[str, Any] = {
+        'head_version_id': str(ver.id),
         'version': number, 'title': clean_title, 'format': clean_format,
         'size_bytes': len(raw), 'updated': stamp,
         # A page a task publishes is "live": kept fresh by that task. A chat
@@ -299,25 +628,42 @@ async def publish(
     await ArtifactPage.update_one({'id': str(page.id)}, changes)
     for key, value in changes.items():
         setattr(page, key, value)
-    _prune(str(page.id), number, keep=int(page.share_version or 0))
+    await _prune(
+        str(page.id),
+        number,
+        keep=int(page.share_version or 0),
+        head_version_id=str(page.head_version_id or ''),
+        share_version_id=str(getattr(page, 'share_version_id', '') or ''),
+    )
     return page, False
 
 
 EDIT_MERGE_SECONDS = 120
 
 
-async def save_edit(page: ArtifactPage, *, user_key: str, name: str, content: str, base_version: int) -> ArtifactPage:
+async def save_edit(
+    page: ArtifactPage,
+    *,
+    user_key: str,
+    name: str,
+    content: str,
+    base_version: int,
+    base_version_id: str = '',
+) -> ArtifactPage:
     """A person's edit to a sheet or whiteboard.
 
-    ``base_version`` is the version their editor started from: if an agent
-    (or someone else) saved since, the edit is refused (409) so it can't
-    silently wipe that change. Saves by the same person within a couple of
-    minutes go into the same version, so typing doesn't make hundreds."""
+    ``base_version`` (and optional ``base_version_id``) is the version their
+    editor started from: if an agent, someone else, or a synced peer saved
+    since (even at the same version number), the edit is refused (409) so it
+    can't silently wipe that change. Saves by the same person within a couple
+    of minutes go into the same version, so typing doesn't make hundreds."""
     if page.format not in documents.DATA_FORMATS:
         raise PageError('not_editable', 'Only sheets and whiteboards are edited here', 400)
     if not can_edit(role_of(page, user_key)):
         raise PageError('read_only', 'You can look at this but not change it', 403)
-    if int(base_version) != int(page.version):
+    base_vid = str(base_version_id or '').strip()
+    head_vid = str(page.head_version_id or '').strip()
+    if int(base_version) != int(page.version) or (base_vid and head_vid and base_vid != head_vid):
         raise PageError('stale', f'This changed since you opened it (now version {page.version}). '
                         'Reload to see the change, then edit again.', 409)
     try:
@@ -327,10 +673,27 @@ async def save_edit(page: ArtifactPage, *, user_key: str, name: str, content: st
     if len(raw) > MAX_BYTES:
         raise PageError('too_big', 'This is too large to save', 413)
     note = f'Edited by {name}'[:MAX_NOTE]
-    rows = await ArtifactVersion.find({'page_id': str(page.id), 'number': int(page.version)}) or []
-    last = rows[0] if rows else None
-    if last is not None and last.note == note and not last.agent_id and not last.task_id and _seconds_since(last.created) < EDIT_MERGE_SECONDS:
-        _write_source(str(page.id), int(page.version), raw)
+    last: ArtifactVersion | None = None
+    if page.head_version_id:
+        cand = await ArtifactVersion.get(page.head_version_id)
+        if cand is not None and str(cand.page_id) == str(page.id):
+            last = cand
+    if last is None:
+        rows = await ArtifactVersion.find({'page_id': str(page.id), 'number': int(page.version)}) or []
+        if rows:
+            last = sorted(rows, key=lambda r: (str(r.created or ''), str(r.id)), reverse=True)[0]
+    if (
+        last is not None
+        and last.note == note
+        and not last.agent_id
+        and not last.task_id
+        and _seconds_since(last.created) < EDIT_MERGE_SECONDS
+        and not _version_may_be_synced(last)
+    ):
+        target_key: str | int = str(last.id)
+        if not _version_id_file(str(page.id), str(last.id)).is_file() and _version_file(str(page.id), int(page.version)).is_file():
+            target_key = int(page.version)
+        _write_source(str(page.id), target_key, raw)
         stamp = now()
         await ArtifactVersion.update_one({'id': str(last.id)}, {'size_bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest(),
                                                                  'created': stamp})
@@ -356,19 +719,94 @@ def _seconds_since(stamp: str) -> float:
     return (datetime.now(UTC) - when).total_seconds()
 
 
-def read_source(page: ArtifactPage, number: int | None = None) -> str:
-    number = int(number or page.version)
-    if number < 1 or number > int(page.version):
-        raise PageError('no_version', f'Version {number} does not exist', 404)
-    path = _version_file(str(page.id), number)
-    if not path.is_file():
-        raise PageError('version_gone', f'Version {number} is too old and was removed', 404)
-    return path.read_text(encoding='utf-8', errors='replace')
+def read_source(page: ArtifactPage, number: int | None = None, *, version_id: str = '') -> str:
+    pid = str(page.id)
+    vid = str(version_id or '').strip()
+    if vid:
+        row_num = _lookup_version_number_sync(pid, vid)
+        if vid.isdigit() and row_num is None:
+            raise PageError('no_version', f'Version {vid} does not exist', 404)
+        path = _version_id_file(pid, vid)
+        if path.is_file():
+            return path.read_text(encoding='utf-8', errors='replace')
+        if row_num is None:
+            raise PageError('no_version', f'Version {vid} does not exist', 404)
+        sibling_ids = _lookup_version_ids_sync(pid, row_num)
+        if len(sibling_ids) <= 1 and 1 <= row_num <= int(page.version or 0):
+            legacy = _version_file(pid, row_num)
+            if legacy.is_file():
+                return legacy.read_text(encoding='utf-8', errors='replace')
+        raise PageError('version_gone', f'Version {row_num} is too old and was removed', 404)
+
+    resolved = int(number or page.version)
+    if resolved < 1 or resolved > int(page.version):
+        raise PageError('no_version', f'Version {resolved} does not exist', 404)
+    if resolved == int(page.version) and page.head_version_id:
+        return read_source(page, version_id=page.head_version_id)
+    candidates = _lookup_version_ids_sync(pid, resolved)
+    if candidates:
+        candidate_path = _version_id_file(pid, candidates[0])
+        if candidate_path.is_file():
+            return candidate_path.read_text(encoding='utf-8', errors='replace')
+    if len(candidates) <= 1:
+        legacy = _version_file(pid, resolved)
+        if legacy.is_file():
+            return legacy.read_text(encoding='utf-8', errors='replace')
+    raise PageError('version_gone', f'Version {resolved} is too old and was removed', 404)
 
 
-async def restore(page: ArtifactPage, number: int, user_key: str) -> ArtifactPage:
+async def read_source_async(page: ArtifactPage, number: int | None = None, *, version_id: str = '') -> str:
+    """Read a page version's source, lazily fetching it from a paired mirror or
+    peer via ``devices/files.fetch_page_version()`` when missing locally."""
+    try:
+        return read_source(page, number, version_id=version_id)
+    except PageError as exc:
+        vid = str(version_id or '').strip()
+        resolved = int(number or page.version)
+        head_delegated = not vid and resolved == int(page.version) and bool(page.head_version_id)
+        if exc.code != 'version_gone' and not ((vid or head_delegated) and exc.code == 'no_version'):
+            raise
+        pid = str(page.id)
+        target_vid = vid
+        if not target_vid:
+            resolved = int(number or page.version)
+            if resolved == int(page.version) and page.head_version_id:
+                target_vid = str(page.head_version_id)
+            else:
+                candidates = _lookup_version_ids_sync(pid, resolved)
+                if candidates:
+                    target_vid = candidates[0]
+                else:
+                    rows = await ArtifactVersion.find({'page_id': pid, 'number': resolved}) or []
+                    if rows:
+                        target_vid = str(
+                            sorted(rows, key=lambda r: (str(r.created or ''), str(r.id)), reverse=True)[0].id
+                        )
+        ver: ArtifactVersion | None = None
+        if target_vid:
+            cand = await ArtifactVersion.get(target_vid)
+            if cand is not None and str(cand.page_id) == pid:
+                ver = cand
+        if ver is None:
+            raise
+        from cognitrix.devices import files as group_files
+
+        if await group_files.fetch_page_version(page, ver):
+            return read_source(page, number, version_id=str(ver.id))
+        if ver.made_on and ver.made_on != _this_device():
+            from cognitrix.devices import turns
+
+            raise PageError(
+                'remote_offline',
+                f'This version is on {turns.name_of(ver.made_on)}, which is offline.',
+                503,
+            ) from exc
+        raise
+
+
+async def restore(page: ArtifactPage, number: int, user_key: str, *, version_id: str = '') -> ArtifactPage:
     """Publish an older version again as the newest."""
-    source = read_source(page, number)
+    source = await read_source_async(page, number, version_id=version_id)
     updated, _ = await publish(user_key=user_key, title=page.title, content=source, fmt=page.format,
                                page_id=str(page.id), note=f'Restored version {number}',
                                agent_id=page.agent_id, session_id=page.session_id)
@@ -377,6 +815,9 @@ async def restore(page: ArtifactPage, number: int, user_key: str) -> ArtifactPag
 
 async def delete_page(page: ArtifactPage) -> None:
     pid = str(page.id)
+    ver_rows: list[ArtifactVersion] = []
+    with contextlib.suppress(Exception):
+        ver_rows = list(await ArtifactVersion.find({'page_id': pid}) or [])
     for model in (ArtifactVersion, ArtifactComment, ArtifactConsent, ArtifactData):
         try:
             await model.delete_many({'page_id': pid})
@@ -385,17 +826,35 @@ async def delete_page(page: ArtifactPage) -> None:
     await ArtifactPage.delete_many({'id': pid})
     shutil.rmtree(page_dir(pid), ignore_errors=True)
 
+    def _cleanup_blobs() -> None:
+        from cognitrix.devices import blobs
+
+        with contextlib.suppress(Exception):
+            blobs.forget_blob(ref_table='artifact_pages', ref_id=pid, force_unpin=True)
+        for ver in ver_rows:
+            with contextlib.suppress(Exception):
+                blobs.forget_blob(
+                    sha256=str(ver.sha256 or ''),
+                    ref_table='artifact_versions',
+                    ref_id=str(ver.id),
+                    force_unpin=True,
+                )
+
+    with contextlib.suppress(Exception):
+        await asyncio.to_thread(_cleanup_blobs)
+
 
 async def versions(page: ArtifactPage) -> list[ArtifactVersion]:
     rows = await ArtifactVersion.find({'page_id': str(page.id)}) or []
-    return sorted(rows, key=lambda r: int(r.number), reverse=True)
+    return sorted(rows, key=lambda r: (int(r.number), str(r.created or ''), str(r.id)), reverse=True)
 
 
 # ------------------------------------------------------------------ sharing
 
 async def set_sharing(page: ArtifactPage, *, people: dict[str, str] | None = None,
                       everyone: str | None = None, public: bool | None = None,
-                      share_version: int | None = None) -> ArtifactPage:
+                      share_version: int | None = None,
+                      share_version_id: str | None = None) -> ArtifactPage:
     changes: dict[str, Any] = {}
     if people is not None or everyone is not None:
         given = {k: v for k, v in shares(page).items()}
@@ -424,6 +883,47 @@ async def set_sharing(page: ArtifactPage, *, people: dict[str, str] | None = Non
         if number < 0 or number > page.version:
             raise PageError('no_version', f'Version {number} does not exist')
         changes['share_version'] = number
+        if number == 0:
+            changes['share_version_id'] = ''
+        else:
+            wanted_vid = str(share_version_id or '').strip() if share_version_id is not None else ''
+            if wanted_vid:
+                ver = await ArtifactVersion.get(wanted_vid)
+                if ver is None or str(ver.page_id) != str(page.id) or int(ver.number) != number:
+                    raise PageError('no_version', f'Version {number} does not exist')
+                changes['share_version_id'] = str(ver.id)
+            else:
+                # Preserve the already-frozen version ID if the owner re-saves sharing
+                # settings while staying frozen on the same version number.
+                existing_vid = (
+                    str(getattr(page, 'share_version_id', '') or '')
+                    if int(page.share_version or 0) == number
+                    else ''
+                )
+                resolved_vid = ''
+                if existing_vid:
+                    cand = await ArtifactVersion.get(existing_vid)
+                    if cand is not None and str(cand.page_id) == str(page.id) and int(cand.number) == number:
+                        resolved_vid = str(cand.id)
+                if not resolved_vid and number == int(page.version or 0) and page.head_version_id:
+                    cand = await ArtifactVersion.get(str(page.head_version_id))
+                    if cand is not None and str(cand.page_id) == str(page.id) and int(cand.number) == number:
+                        resolved_vid = str(cand.id)
+                if not resolved_vid:
+                    rows = await ArtifactVersion.find({'page_id': str(page.id), 'number': number}) or []
+                    if rows:
+                        resolved_vid = str(
+                            sorted(rows, key=lambda r: (str(r.created or ''), str(r.id)), reverse=True)[0].id
+                        )
+                changes['share_version_id'] = resolved_vid
+    elif share_version_id is not None:
+        wanted_vid = str(share_version_id or '').strip()
+        if wanted_vid:
+            ver = await ArtifactVersion.get(wanted_vid)
+            if ver is None or str(ver.page_id) != str(page.id) or int(ver.number) < 1 or int(ver.number) > page.version:
+                raise PageError('no_version', 'Version does not exist')
+            changes['share_version'] = int(ver.number)
+            changes['share_version_id'] = str(ver.id)
     if changes:
         await ArtifactPage.update_one({'id': str(page.id)}, changes)
         for key, value in changes.items():
@@ -521,7 +1021,7 @@ async def origin_info(page: ArtifactPage) -> dict[str, Any] | None:
                         break
             return {'kind': 'chat', 'id': str(chat.id), 'title': title or 'Untitled chat'}
     rows = await ArtifactVersion.find({'page_id': str(page.id)}) or []
-    for row in sorted(rows, key=lambda r: r.number):
+    for row in sorted(rows, key=lambda r: (int(r.number), str(r.created or ''), str(r.id))):
         if row.task_id:
             info = await task_info(row.task_id)
             if info:
@@ -531,13 +1031,29 @@ async def origin_info(page: ArtifactPage) -> dict[str, Any] | None:
 
 
 def project(page: ArtifactPage, role: str | None, *, people: dict[str, str], agents: dict[str, str],
-            comments: int = 0) -> dict[str, Any]:
-    return {
+            comments: int = 0, availability: Any = _UNSET) -> dict[str, Any]:
+    if role == ROLE_OWNER:
+        if availability is _UNSET:
+            from cognitrix.devices import blobs
+
+            avail = blobs.page_availability(page)
+        else:
+            avail = availability
+    else:
+        avail = None
+    shown = viewer_version(page, role)
+    visible_head = (
+        page.head_version_id
+        if (can_edit(role) or (not page.share_version and int(shown) == int(page.version or 0)))
+        else ''
+    )
+    out: dict[str, Any] = {
         'id': str(page.id),
         'title': page.title,
         'format': page.format,
         'version': page.version,
-        'viewer_version': viewer_version(page, role),
+        'head_version_id': visible_head,
+        'viewer_version': shown,
         'size_bytes': page.size_bytes,
         'role': role,
         'owner': {'id': page.owner_id, 'name': people.get(page.owner_id, 'Someone')},
@@ -547,11 +1063,15 @@ def project(page: ArtifactPage, role: str | None, *, people: dict[str, str], age
         'live': bool(page.task_id),
         'access': access_label(page),
         'pinned': bool(page.pinned) if role == ROLE_OWNER else False,
+        'pinned_offline': bool(avail['pinned_offline']) if role == ROLE_OWNER and isinstance(avail, dict) else False,
         'powers': list(page.powers or []),
         'open_comments': comments,
         'created': page.created,
         'updated': page.updated,
     }
+    if role == ROLE_OWNER and avail is not None:
+        out['availability'] = avail
+    return out
 
 
 # ------------------------------------------------------------------ consent & data

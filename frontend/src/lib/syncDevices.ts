@@ -12,6 +12,11 @@ export interface SyncDevice {
   online: boolean;
   /** Advertised on a live peer connection. Offline and older status APIs omit it. */
   supports_calls?: boolean;
+  supports_blobs?: boolean;
+  /** Whether this device acts as an always-on artifact mirror for the group. */
+  mirror?: boolean;
+  /** Maximum local mirror cache budget in MB. */
+  mirror_budget_mb?: number;
   /** Unix seconds of the last change swapped with it. */
   synced_at: number | null;
   /** The address it was last reached at. */
@@ -43,8 +48,18 @@ export interface JoinState {
   waiting_for_runs?: boolean;
 }
 
+export interface ThisDevice {
+  id: string;
+  name: string;
+  addresses: string[];
+  port: number;
+  public_address: string;
+  mirror?: boolean;
+  mirror_budget_mb?: number;
+}
+
 export interface DevicesStatus {
-  this: { id: string; name: string; addresses: string[]; port: number; public_address: string };
+  this: ThisDevice;
   unavailable: string;
   listen_error?: string;
   grouped: boolean;
@@ -91,7 +106,7 @@ export interface LentComputer {
 
 export const devicesApi = {
   status: async () => (await api.get<DevicesStatus>('/devices')).data,
-  updateThis: async (body: { name?: string; public_address?: string }) =>
+  updateThis: async (body: { name?: string; public_address?: string; mirror?: boolean; mirror_budget_mb?: number }) =>
     (await api.patch<DevicesStatus>('/devices/this', body)).data,
   makeCode: async () => (await api.post<PairCode>('/devices/pair-code')).data,
   cancelCode: async () => { await api.delete('/devices/pair-code'); },

@@ -59,6 +59,8 @@ from cognitrix.db.sqlite_tuning import (
 )
 from cognitrix.devices import fresh_join, sealed
 from cognitrix.devices.tables import (
+    AGENT_PREFIX,
+    AGENT_PREFIXED_COLUMNS,
     AGENT_REF_COLUMNS,
     AGENT_REF_LISTS,
     DEVICES_TABLE,
@@ -67,6 +69,7 @@ from cognitrix.devices.tables import (
     RULES,
     UNKNOWN_DEVICE,
     Rule,
+    comment_author,
     rewrite_ref_list,
     strip_server_keys,
     task_principal,
@@ -100,6 +103,15 @@ SCHEMA = (
     'PRIMARY KEY (tbl, row_id, col))',
     'CREATE TABLE IF NOT EXISTS syncalias (tbl TEXT NOT NULL, old_id TEXT NOT NULL, new_id TEXT NOT NULL, '
     'PRIMARY KEY (tbl, old_id))',
+    'CREATE TABLE IF NOT EXISTS syncblobs (sha256 TEXT PRIMARY KEY, size INTEGER NOT NULL DEFAULT 0, '
+    "state TEXT NOT NULL DEFAULT 'ready', pinned_offline INTEGER NOT NULL DEFAULT 0, "
+    "last_used REAL NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT '', "
+    "ref_table TEXT NOT NULL DEFAULT '', ref_id TEXT NOT NULL DEFAULT '')",
+    'CREATE INDEX IF NOT EXISTS syncblobs_ref ON syncblobs (ref_table, ref_id)',
+    "CREATE TABLE IF NOT EXISTS syncpins (owner_id TEXT NOT NULL DEFAULT '', "
+    'ref_table TEXT NOT NULL, ref_id TEXT NOT NULL, created REAL NOT NULL DEFAULT 0, '
+    'PRIMARY KEY (owner_id, ref_table, ref_id))',
+    'CREATE INDEX IF NOT EXISTS syncpins_ref ON syncpins (ref_table, ref_id)',
     f'CREATE TABLE IF NOT EXISTS {DEVICES_TABLE} (id TEXT PRIMARY KEY, name TEXT, public_key TEXT, '
     'platform TEXT, version TEXT, addresses TEXT, added_at TEXT, added_by TEXT, removed_at TEXT, '
     'removed_by TEXT, created_at TEXT, updated_at TEXT, role TEXT, form TEXT)',
@@ -353,19 +365,39 @@ class Engine:
         finally:
             conn.close()
 
+    def row_syncs_on(
+        self,
+        conn: sqlite3.Connection,
+        table: str,
+        row_id: str,
+        *,
+        tables: set[str] | None = None,
+        single: bool | None = None,
+        row: sqlite3.Row | None = None,
+    ) -> bool:
+        """Connection-reusing variant of ``row_syncs`` for batch callers."""
+        rule = RULES.get(table)
+        if rule is None:
+            return False
+        tbls = tables if tables is not None else self._tables(conn)
+        if table not in tbls:
+            return False
+        if row is None:
+            row = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (str(row_id),)).fetchone()
+        if row is None:
+            return False
+        is_single = single if single is not None else self._single_person(conn)
+        return self._syncs(rule, row, is_single, conn)
+
     def row_syncs(self, table: str, row_id: str) -> bool:
         """This row goes to the other devices of the group (and so may be
         served to them): the owner's, not kept here (an incognito chat's, a
         task run's), and the row it belongs to goes too."""
-        rule = RULES.get(table)
-        if rule is None:
+        if table not in RULES:
             return False
         conn = self._conn()
         try:
-            if table not in self._tables(conn):
-                return False
-            row = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (str(row_id),)).fetchone()
-            return row is not None and self._syncs(rule, row, self._single_person(conn), conn)
+            return self.row_syncs_on(conn, table, row_id)
         finally:
             conn.close()
 
@@ -524,8 +556,43 @@ class Engine:
                 conn.execute('INSERT OR IGNORE INTO device_task_history (id, owner_id, title) '
                              'SELECT id, owner_id, title FROM tasks WHERE owner_id=? AND EXISTS '
                              '(SELECT 1 FROM task_runs WHERE task_id=tasks.id)', (self.owner,))
+            if 'artifact_pages' in tables:
+                page_rule = RULES.get('artifact_pages')
+                if page_rule is not None:
+                    drop_page_ids = [
+                        str(r['id'])
+                        for r in conn.execute('SELECT * FROM artifact_pages WHERE owner_id = ?', (self.owner,)).fetchall()
+                        if self._syncs(page_rule, r, single, conn)
+                    ]
+                    if drop_page_ids:
+                        for i in range(0, len(drop_page_ids), 500):
+                            chunk = drop_page_ids[i:i + 500]
+                            marks = ', '.join('?' for _ in chunk)
+                            for child_table, child_rule in RULES.items():
+                                if child_table in tables and child_rule.parent == ('artifact_pages', 'page_id') \
+                                        and not child_rule.owner:
+                                    cur = conn.execute(
+                                        f'DELETE FROM {_q(child_table)} WHERE page_id IN ({marks})', chunk,
+                                    )
+                                    removed += cur.rowcount or 0
+                            cur = conn.execute(f'DELETE FROM artifact_pages WHERE id IN ({marks})', chunk)
+                            removed += cur.rowcount or 0
+            if 'produced_files' in tables:
+                pf_rule = RULES.get('produced_files')
+                if pf_rule is not None:
+                    drop_pf_ids = [
+                        str(r['id'])
+                        for r in conn.execute('SELECT * FROM produced_files WHERE owner_id = ?', (self.owner,)).fetchall()
+                        if self._syncs(pf_rule, r, single, conn)
+                    ]
+                    if drop_pf_ids:
+                        for i in range(0, len(drop_pf_ids), 500):
+                            chunk = drop_pf_ids[i:i + 500]
+                            marks = ', '.join('?' for _ in chunk)
+                            cur = conn.execute(f'DELETE FROM produced_files WHERE id IN ({marks})', chunk)
+                            removed += cur.rowcount or 0
             for table, rule in RULES.items():
-                if table == DEVICES_TABLE or table not in tables or not rule.owner:
+                if table in (DEVICES_TABLE, 'artifact_pages', 'produced_files') or table not in tables or not rule.owner:
                     continue
                 cond = f'{_q(rule.owner)} = ?'
                 if rule.ownerless and single:
@@ -662,6 +729,13 @@ class Engine:
         return (conn.execute('SELECT COUNT(*) FROM users').fetchone()[0] or 0) <= 1
 
     def _ours(self, rule: Rule, row: sqlite3.Row, single: bool) -> bool:
+        if rule.optional_owner:
+            try:
+                value = row[rule.optional_owner]
+            except (IndexError, KeyError):
+                return False
+            if value not in ('', None, self.owner):
+                return False
         if not rule.owner:
             return True
         try:
@@ -681,25 +755,49 @@ class Engine:
         keys = row.keys()
         if any(column in keys and row[column] for column in rule.skip_if):
             return False
-        if rule.parent:
-            table, column = rule.parent
-            if column not in keys or not row[column]:
-                return False  # nothing it goes with (a task run's file)
+        if rule.sync_when is not None and conn is not None:
+            if not rule.sync_when(dict(row)):
+                return False
+        parents = rule.all_parents()
+        if parents:
+            chosen: tuple[str, str, Any] | None = None
+            for table, column in parents:
+                if column in keys and row[column]:
+                    chosen = (table, column, row[column])
+                    break
+            if chosen is None:
+                return rule.allow_orphan
             if conn is None:
                 return True  # checked when it was sent
+            table, _column, parent_id = chosen
             parent_rule = RULES.get(table)
             if parent_rule is None or table not in self._tables(conn):
                 return False
-            parent = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (row[column],)).fetchone()
+            parent = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (parent_id,)).fetchone()
             if parent is None or not self._syncs(parent_rule, parent, single, conn):
                 return False
         return True
 
-    def _writable(self, rule: Rule, row: sqlite3.Row, single: bool, fields: dict) -> bool:
+    def _writable(self, rule: Rule, row: sqlite3.Row, single: bool, fields: dict, conn=None) -> bool:
         """Another device's change may touch this row here: it is the group
         owner's by the rules as they are now (an ownerless row only while
         this install has one person), and not one kept on this device."""
-        return self._syncs(rule, row, single)
+        if not self._syncs(rule, row, single):
+            return False
+        if conn is not None:
+            parents = rule.all_parents()
+            if parents:
+                keys = row.keys()
+                for table, column in parents:
+                    if column in keys and row[column]:
+                        parent_rule = RULES.get(table)
+                        if parent_rule is not None and table in self._tables(conn):
+                            parent = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (row[column],)).fetchone()
+                            if parent is not None:
+                                return self._syncs(parent_rule, parent, single, conn)
+                            return bool(fields) or bool(rule.owner)
+                        break
+        return True
 
     def _session_chat_value(self, conn, session_id: str, raw_value: Any) -> Any:
         """Materialize a chat's entries from ``session_messages`` when
@@ -806,6 +904,8 @@ class Engine:
             return admission_tombstone(conn, row['id']) or value
         if column == rule.owner and value == self.owner:
             return ME
+        if column == rule.optional_owner:
+            return ME if value == self.owner else ''
         if column in rule.sealed:
             # Sealed afresh with the group key each time it goes (devices/sealed.py).
             return self.keyring.outgoing(value)
@@ -815,6 +915,7 @@ class Engine:
             if kind_col in row.keys():
                 kind = row[kind_col]
         value = task_principal(rule.table, column, value, self.owner, self.me, outgoing=True, kind=kind)
+        value = comment_author(rule.table, column, value, self.owner, self.me, outgoing=True)
         return strip_server_keys(rule.table, column, value)
 
     def _incoming(self, rule: Rule, column: str, value: Any, single: bool, origin: str) -> Any:
@@ -825,7 +926,14 @@ class Engine:
             if rule.ownerless and single and not value:
                 return value
             return SKIP
-        return task_principal(rule.table, column, value, self.owner, self.me, outgoing=False, origin=origin)
+        if column == rule.optional_owner:
+            if value == ME:
+                return self.owner
+            if value in ('', None):
+                return ''
+            return SKIP
+        value = task_principal(rule.table, column, value, self.owner, self.me, outgoing=False, origin=origin)
+        return comment_author(rule.table, column, value, self.owner, self.me, outgoing=False, origin=origin)
 
     # -- the log -------------------------------------------------------------
 
@@ -1689,21 +1797,27 @@ class Engine:
             fields[column] = [digest, stamp, self.me, size, tail]
         if not body:
             return None
-        if state['new']:
+        if state['new'] or state['deleted']:
             self._dirty_children(conn, table, row_id)
         state['deleted'] = ''
         self._save_state(conn, table, row_id, state)
         return self._append(conn, table, row_id, stamp, body)
 
     def _dirty_children(self, conn, table: str, row_id: str) -> None:
-        """A row going out for the first time: rows that belong to it (a
-        chat's pictures, made before the chat was first saved) go next."""
+        """A row becoming syncable: rows that belong to it (a chat's pictures,
+        a task's deliverables, a page's versions/comments/data) go next."""
         tables = self._tables(conn)
         for child in RULES.values():
-            if child.parent and child.parent[0] == table and child.table in tables \
-                    and child.parent[1] in self.columns(conn, child.table):
-                conn.execute(f'INSERT OR IGNORE INTO syncdirty (tbl, row_id) SELECT ?, id FROM {_q(child.table)} '
-                             f'WHERE {_q(child.parent[1])} = ?', (child.table, row_id))
+            if child.table not in tables:
+                continue
+            cols = self.columns(conn, child.table)
+            for parent_table, fk_col in child.all_parents():
+                if parent_table == table and fk_col in cols:
+                    conn.execute(
+                        f'INSERT OR IGNORE INTO syncdirty (tbl, row_id) SELECT ?, id FROM {_q(child.table)} '
+                        f'WHERE {_q(fk_col)} = ?',
+                        (child.table, row_id),
+                    )
 
     def detach(self, table: str, row_id: str) -> None:
         """A row that went out before is now kept on this device only (a saved
@@ -1860,7 +1974,7 @@ class Engine:
         state = self._state(conn, table, row_id)
         fields = state['fields']
         row = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (row_id,)).fetchone()
-        if row is not None and not self._writable(rule, row, single, fields):
+        if row is not None and not self._writable(rule, row, single, fields, conn):
             return  # someone else's row on this install: never touched from a device group
         if 'del' in body:
             if state['deleted'] and state['deleted'] >= stamp:
@@ -1905,7 +2019,16 @@ class Engine:
                 conn.execute('INSERT OR IGNORE INTO syncneeds (tbl, row_id, col) VALUES (?, ?, ?)',
                              (table, row_id, column))
         if row is None and not revive:
-            other = self._same_thing(conn, rule, row_id, body, single)
+            for parent_table, fk_col in rule.all_parents():
+                fk_change = body.get(fk_col)
+                fk_val = fk_change.get('v') if isinstance(fk_change, dict) else None
+                if fk_val and parent_table in self._tables(conn):
+                    parent_rule = RULES.get(parent_table)
+                    parent = conn.execute(f'SELECT * FROM {_q(parent_table)} WHERE id=?', (fk_val,)).fetchone()
+                    if parent is not None and parent_rule is not None and not self._syncs(parent_rule, parent, single, conn):
+                        return  # parent belongs to another person or is kept local on this install
+                    break
+            other = self._same_thing(conn, rule, row_id, body, single, entry['o'])
             if other:
                 keep = min(other, row_id)
                 if keep == other:
@@ -2010,7 +2133,35 @@ class Engine:
                     changes[column] = origin
                     fields[column] = [vhash(origin), '0', '', None, '']
         if changes:
+            all_parents = rule.all_parents()
+            if all_parents:
+                tables_now = self._tables(conn)
+                has_any_parent_val = False
+                for parent_table, fk_col in all_parents:
+                    if fk_col in changes:
+                        fk_val = changes.get(fk_col)
+                    elif row is not None and fk_col in row.keys():
+                        fk_val = row[fk_col]
+                    else:
+                        fk_val = None
+                    if fk_val:
+                        has_any_parent_val = True
+                        if parent_table in tables_now:
+                            parent_rule = RULES.get(parent_table)
+                            parent = conn.execute(
+                                f'SELECT * FROM {_q(parent_table)} WHERE id=?', (fk_val,),
+                            ).fetchone()
+                            if parent is not None and parent_rule is not None \
+                                    and not self._syncs(parent_rule, parent, single, conn):
+                                return  # target parent belongs to another person or is kept local
+                        break
+                if row is None and not revive and not rule.allow_orphan and not has_any_parent_val:
+                    # Reject explicit all-empty parent FK inserts when orphans are disallowed.
+                    if all(fk_col in body for _pt, fk_col in all_parents):
+                        return
             if row is None:
+                if rule.optional_owner and rule.optional_owner in body and rule.optional_owner not in changes:
+                    return  # rejected non-owner principal for optional_owner column
                 if rule.owner and rule.owner in columns and rule.owner not in changes:
                     # A new row is always the group owner's here.
                     changes[rule.owner] = self.owner
@@ -2037,11 +2188,15 @@ class Engine:
                 marks = ', '.join('?' for _ in names)
                 conn.execute(f'INSERT INTO {_q(table)} ({", ".join(_q(n) for n in names)}) VALUES ({marks})',
                              [row_id, *changes.values()])
+                self._dirty_children(conn, table, row_id)
             else:
                 if rule.refresh and any(c in changes and c in row.keys() and changes[c] != row[c]
                                         for c in rule.refresh[0]):
                     # Made again elsewhere: this device's copy is out of date.
-                    self.dropped.append((table, dict(row)))
+                    # Mark as refresh (not delete) so drop_copies keeps reference-level offline pins.
+                    refreshed = dict(row)
+                    refreshed['_sync_refresh'] = True
+                    self.dropped.append((table, refreshed))
                     for column, reset in rule.refresh[1]:
                         if column in columns:
                             changes[column] = reset
@@ -2142,7 +2297,7 @@ class Engine:
         moved = [ihash(x) for x in merged] != [ihash(x) for x in here]
         return json.dumps(merged, ensure_ascii=False), merged, keys, moved, here_r
 
-    def _same_thing(self, conn, rule: Rule, row_id: str, body: dict[str, Any], single: bool) -> str:
+    def _same_thing(self, conn, rule: Rule, row_id: str, body: dict[str, Any], single: bool, origin: str = '') -> str:
         """A row here that the incoming new row is really the same as."""
         table = rule.table
         if rule.singleton and rule.owner:
@@ -2161,9 +2316,15 @@ class Engine:
         if rule.match:
             if any(c not in values for c in rule.match):
                 return ''
+            params: list[Any] = []
+            for c in rule.match:
+                val = self._incoming(rule, c, values[c], single, origin)
+                if val is SKIP:
+                    return ''
+                params.append(val)
             where = ' AND '.join(f'{_q(c)} IS ?' for c in rule.match)
             for row in conn.execute(f'SELECT * FROM {_q(table)} WHERE {where} AND id != ? ORDER BY id',
-                                    [*(values[c] for c in rule.match), row_id]):
+                                    [*params, row_id]):
                 if self._syncs(rule, row, single):
                     return row['id']
         return ''
@@ -2187,6 +2348,10 @@ class Engine:
         the ids this device merged into one."""
         if column in AGENT_REF_COLUMNS and isinstance(value, str) and value:
             return self._alias(conn, 'agents', value)
+        if column in AGENT_PREFIXED_COLUMNS and isinstance(value, str) and value.startswith(AGENT_PREFIX):
+            aid = value[len(AGENT_PREFIX):]
+            if aid:
+                return AGENT_PREFIX + self._alias(conn, 'agents', aid)
         if column in AGENT_REF_LISTS and isinstance(value, str) and value.startswith('['):
             for old, new in conn.execute('SELECT old_id, new_id FROM syncalias WHERE tbl=?', ('agents',)).fetchall():
                 value = rewrite_ref_list(value, old, self._alias(conn, 'agents', new))
@@ -2202,6 +2367,11 @@ class Engine:
             for column in self.columns(conn, other):
                 if column in AGENT_REF_COLUMNS:
                     conn.execute(f'UPDATE {_q(other)} SET {_q(column)} = ? WHERE {_q(column)} = ?', (new, old))
+                elif column in AGENT_PREFIXED_COLUMNS:
+                    conn.execute(
+                        f'UPDATE {_q(other)} SET {_q(column)} = ? WHERE {_q(column)} = ?',
+                        (f'{AGENT_PREFIX}{new}', f'{AGENT_PREFIX}{old}'),
+                    )
                 elif column in AGENT_REF_LISTS:
                     for ref in conn.execute(f'SELECT rowid, {_q(column)} FROM {_q(other)} '
                                             f'WHERE typeof({_q(column)}) = \'text\' AND instr({_q(column)}, ?) > 0',

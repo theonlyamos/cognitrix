@@ -112,3 +112,115 @@ describe('Use this device as a computer', () => {
     await waitFor(() => expect(screen.getByRole('switch', { name: 'Files' })).toHaveAttribute('aria-checked', 'true'));
   });
 });
+
+describe('Always-on artifact mirror', () => {
+  it('shows a subtle Mirror badge for peers advertising mirror mode', async () => {
+    const withMirrorPeer = {
+      ...base,
+      devices: [
+        base.devices[0],
+        { ...base.devices[1], mirror: true, mirror_budget_mb: 20480 },
+      ],
+    };
+    get.mockImplementation(async (url: string) => ({ data: url === '/devices/computer' ? nothingLent : withMirrorPeer }));
+    render(<DevicesSettings />);
+    expect(await screen.findByText('Laptop')).toBeInTheDocument();
+    expect(screen.getByText('Mirror')).toBeInTheDocument();
+  });
+
+  it('toggles always-on artifact mirror and saves cache budget in GB as mirror_budget_mb', async () => {
+    const mirrorOn = {
+      ...base,
+      this: { ...base.this, mirror: true, mirror_budget_mb: 10240 },
+    };
+    let current = { ...base, this: { ...base.this, mirror: false, mirror_budget_mb: 10240 } };
+    get.mockImplementation(async (url: string) => ({ data: url === '/devices/computer' ? nothingLent : current }));
+    patch.mockImplementation(async (_url: string, body: Record<string, unknown>) => {
+      current = { ...current, this: { ...current.this, ...body } };
+      return { data: current };
+    });
+
+    render(<DevicesSettings />);
+    const toggle = await screen.findByRole('switch', { name: 'Always-on artifact mirror' });
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+    expect(screen.queryByLabelText('Cache budget (GB)')).not.toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(patch).toHaveBeenCalledWith('/devices/this', { mirror: true }));
+    expect(await screen.findByLabelText('Cache budget (GB)')).toHaveValue(10);
+
+    // Invalid budget is rejected client-side without patching
+    fireEvent.change(screen.getByLabelText('Cache budget (GB)'), { target: { value: '0.1' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(await screen.findByText(/between 0\.25 and 1024 GB/)).toBeInTheDocument();
+    expect(patch).toHaveBeenCalledTimes(1);
+
+    // Valid budget converts GB -> MB (20 GB = 20480 MB)
+    current = mirrorOn;
+    fireEvent.change(screen.getByLabelText('Cache budget (GB)'), { target: { value: '20' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(patch).toHaveBeenLastCalledWith('/devices/this', {
+      name: 'Studio PC',
+      public_address: '',
+      mirror_budget_mb: 20480,
+    }));
+  });
+
+  it('hides mirror settings when device is ungrouped or not owned by this user, and keeps Save clean', async () => {
+    const ungrouped = {
+      ...base,
+      grouped: false,
+      mine: true,
+      devices: [],
+      requests: [],
+      this: { ...base.this, mirror: true, mirror_budget_mb: 10240 },
+    };
+    get.mockImplementation(async (url: string) => ({ data: url === '/devices/computer' ? nothingLent : ungrouped }));
+    patch.mockResolvedValueOnce({ data: { ...ungrouped, this: { ...ungrouped.this, name: 'Workstation' } } });
+
+    const { unmount } = render(<DevicesSettings />);
+    const nameInput = await screen.findByLabelText('Name');
+    expect(screen.queryByRole('switch', { name: 'Always-on artifact mirror' })).toBeNull();
+    expect(screen.queryByLabelText('Cache budget (GB)')).toBeNull();
+
+    fireEvent.change(nameInput, { target: { value: 'Workstation' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(patch).toHaveBeenCalledWith('/devices/this', {
+      name: 'Workstation',
+      public_address: '',
+    }));
+    unmount();
+
+    const notMine = {
+      ...base,
+      grouped: true,
+      mine: false,
+      this: { ...base.this, mirror: true, mirror_budget_mb: 10240 },
+    };
+    get.mockImplementation(async (url: string) => ({ data: url === '/devices/computer' ? nothingLent : notMine }));
+
+    render(<DevicesSettings />);
+    expect(await screen.findByLabelText('Name')).toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: 'Always-on artifact mirror' })).toBeNull();
+    expect(screen.queryByLabelText('Cache budget (GB)')).toBeNull();
+  });
+
+  it('rolls back the mirror switch and shows an error when PATCH /devices/this fails', async () => {
+    const initial = { ...base, this: { ...base.this, mirror: false, mirror_budget_mb: 10240 } };
+    get.mockImplementation(async (url: string) => ({ data: url === '/devices/computer' ? nothingLent : initial }));
+    patch.mockRejectedValueOnce({
+      isAxiosError: true,
+      response: { status: 500, data: { detail: 'Mirror toggle failed' } },
+    });
+
+    render(<DevicesSettings />);
+    const toggle = await screen.findByRole('switch', { name: 'Always-on artifact mirror' });
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(patch).toHaveBeenCalledWith('/devices/this', { mirror: true }));
+    expect(await screen.findByText('Mirror toggle failed')).toBeInTheDocument();
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+    expect(screen.queryByLabelText('Cache budget (GB)')).toBeNull();
+  });
+});

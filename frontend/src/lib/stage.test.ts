@@ -70,6 +70,14 @@ describe('normalizeStageTarget', () => {
       kind: 'hosted_app',
       tab: 'pages',
     });
+    expect(normalizeStageTarget({ kind: 'hosted_app', tab: 'media' })).toEqual({
+      kind: 'hosted_app',
+      tab: 'media',
+    });
+    expect(normalizeStageTarget({ kind: 'hosted_app', tab: 'images' })).toEqual({
+      kind: 'hosted_app',
+      tab: 'media',
+    });
     expect(normalizeStageTarget({ kind: 'hosted_app', tab: 'all' })).toEqual({ kind: 'hosted_app' });
   });
 
@@ -186,6 +194,8 @@ describe('stageTargetToCanonicalRoute and routeToStageTarget', () => {
     });
     expect(routeToStageTarget('/apps')).toEqual({ kind: 'hosted_app' });
     expect(routeToStageTarget('/apps', '?tab=pages')).toEqual({ kind: 'hosted_app', tab: 'pages' });
+    expect(routeToStageTarget('/apps', '?tab=media')).toEqual({ kind: 'hosted_app', tab: 'media' });
+    expect(routeToStageTarget('/apps', '?tab=images')).toEqual({ kind: 'hosted_app', tab: 'media' });
     expect(routeToStageTarget('/apps/app1')).toEqual({ kind: 'hosted_app', id: 'app1' });
     expect(routeToStageTarget('/apps/new')).toBeNull();
     expect(routeToStageTarget('/settings/skills')).toEqual({
@@ -298,6 +308,16 @@ describe('serializeStageToQuery and parseStageFromSearch', () => {
       hasParam: true,
       malformed: true,
     });
+    expect(parseStageFromSearch('?stage=hosted_app&stage_sub=media')).toEqual({
+      target: { kind: 'hosted_app', tab: 'media' },
+      hasParam: true,
+      malformed: false,
+    });
+    expect(parseStageFromSearch('?stage=hosted_app&stage_sub=images')).toEqual({
+      target: { kind: 'hosted_app', tab: 'media' },
+      hasParam: true,
+      malformed: false,
+    });
     expect(parseStageFromSearch('?stage=computer:dev-1')).toEqual({
       target: { kind: 'computer', deviceId: 'dev-1' },
       hasParam: true,
@@ -325,5 +345,6 @@ describe('serializeStageToQuery and parseStageFromSearch', () => {
     });
     expect(stageTargetToCanonicalRoute({ kind: 'hosted_app' })).toBe('/apps');
     expect(stageTargetToCanonicalRoute({ kind: 'hosted_app', tab: 'pages' })).toBe('/apps?tab=pages');
+    expect(stageTargetToCanonicalRoute({ kind: 'hosted_app', tab: 'media' })).toBe('/apps?tab=media');
   });
 });

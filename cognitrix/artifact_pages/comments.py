@@ -94,7 +94,8 @@ def threads(rows: list[ArtifactComment]) -> list[dict[str, Any]]:
         return {
             'id': str(r.id), 'author_id': r.author_id, 'author_name': r.author_name,
             'is_agent': r.author_id.startswith(AGENT_PREFIX), 'body': r.body,
-            'created': r.created, 'version': r.version, 'sent_to_agent': r.sent_to_agent,
+            'created': r.created, 'version': r.version, 'version_id': r.version_id,
+            'sent_to_agent': r.sent_to_agent,
         }
 
     return [{
@@ -114,6 +115,7 @@ async def add(
     thread_id: str = '',
     anchor: Any = None,
     version: int = 0,
+    version_id: str = '',
     send_to_agent: bool = False,
 ) -> ArtifactComment:
     text = str(body or '').strip()
@@ -125,10 +127,13 @@ async def add(
         root = await ArtifactComment.get(thread_id)
         if root is None or root.page_id != str(page.id) or root.thread_id:
             raise store.PageError('no_thread', 'That comment thread is gone', 404)
+    resolved_version = int(version or page.version)
+    resolved_vid = str(version_id or (page.head_version_id if resolved_version == int(page.version or 0) else '') or '')
     row = ArtifactComment(
         page_id=str(page.id), thread_id=str(root.id) if root else '', author_id=author_id,
         author_name=author_name, body=text, anchor={} if root else _clean_anchor(anchor),
-        version=int(version or page.version), sent_to_agent=bool(send_to_agent), created=_stamp(),
+        version=resolved_version, version_id=resolved_vid,
+        sent_to_agent=bool(send_to_agent), created=_stamp(),
     )
     await row.save()
     if root is not None and root.resolved and not author_id.startswith(AGENT_PREFIX):
@@ -161,7 +166,7 @@ async def notify(page: ArtifactPage, comment: ArtifactComment, *, people: dict[s
     who = comment.author_name or people.get(comment.author_id, 'Someone')
     link = f'/artifacts/{page.id}?thread={comment.thread_id or comment.id}'
     for user_key in targets:
-        if not user_key or user_key.startswith(AGENT_PREFIX):
+        if not user_key or user_key.startswith(AGENT_PREFIX) or user_key.startswith('@device:'):
             continue
         if store.role_of(page, user_key) is None:
             continue
@@ -317,7 +322,9 @@ async def _answer(page: ArtifactPage, comment: ArtifactComment) -> None:
         if role is None:
             return
         try:
-            source = store.read_source(page, store.viewer_version(page, role))[:ANSWER_PAGE_CHARS]
+            canonical = await store.viewer_version_row(page, role) if not store.can_edit(role) else None
+            canonical_vid = str(canonical.id) if canonical is not None else ''
+            source = (await store.read_source_async(page, store.viewer_version(page, role), version_id=canonical_vid))[:ANSWER_PAGE_CHARS]
         except Exception:
             source = ''
         thread_id = comment.thread_id or str(comment.id)

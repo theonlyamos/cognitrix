@@ -571,3 +571,55 @@ def test_delete_local_rows_preserves_concurrent_explicit_delete_tombstone(pair):
     # The explicit deletion's pending tombstone must still sync to B.
     sync(a, b)
     assert b.one('SELECT COUNT(*) FROM produced_files WHERE id=?', fid)[0] == 0
+
+
+async def test_refresh_drop_preserves_offline_pin_while_delete_unpins(pair, monkeypatch):  # noqa: F811
+    from odbms import DBMS
+
+    from cognitrix.devices import blobs
+    from cognitrix.produced_files import storage
+
+    a, b = pair
+    sid = _session(a)
+    old_sha = 'a' * 64
+    new_sha = 'b' * 64
+    fid = _file(a, sid, name='deck.pdf')
+    a.run('UPDATE produced_files SET sha256=?, size_bytes=10, mtime=1.0 WHERE id=?', old_sha, fid)
+    sync(a, b)
+    b.engine.take_dropped()
+
+    removed: list[tuple[str, str]] = []
+    monkeypatch.setattr(storage, 'remove_folder', lambda owner, file_id: removed.append((owner, file_id)))
+
+    prev_db = DBMS.Database
+    await DBMS.initialize_async('sqlite', database=b.engine.db_path)
+    try:
+        # Mark file stored and pinned offline on B.
+        b.run("UPDATE produced_files SET stored=1, storage_key='k/file/deck.pdf' WHERE id=?", fid)
+        blobs.set_pinned('produced_files', fid, True, sha256=old_sha, size=10, owner_id=b.owner)
+        assert blobs.is_pinned(ref_table='produced_files', ref_id=fid, owner_id=b.owner) is True
+
+        # Device A overwrites the file (refresh path, not delete).
+        a.run('UPDATE produced_files SET sha256=?, size_bytes=20, mtime=2.0 WHERE id=?', new_sha, fid)
+        sync(a, b)
+        dropped = b.engine.take_dropped()
+        assert len(dropped) == 1 and dropped[0][0] == 'produced_files' and dropped[0][1].get('_sync_refresh') is True
+
+        await files.drop_copies(dropped)
+        assert removed == [(b.owner, fid)]
+        # Offline pin on the produced_files row MUST survive refresh invalidation,
+        # while the obsolete old_sha row is cleaned from syncblobs.
+        assert blobs.is_pinned(ref_table='produced_files', ref_id=fid, owner_id=b.owner) is True
+        with blobs._open_db(None) as conn:  # noqa: SLF001
+            assert conn.execute('SELECT 1 FROM syncblobs WHERE sha256 = ?', (old_sha,)).fetchone() is None
+
+        # Actual deletion on A MUST unpin and remove the syncpins entry on B.
+        a.run('DELETE FROM produced_files WHERE id=?', fid)
+        sync(a, b)
+        dropped_del = b.engine.take_dropped()
+        assert len(dropped_del) == 1 and not dropped_del[0][1].get('_sync_refresh')
+        await files.drop_copies(dropped_del)
+        assert blobs.is_pinned(ref_table='produced_files', ref_id=fid, owner_id=b.owner) is False
+    finally:
+        await DBMS.disconnect_async()
+        DBMS.Database = prev_db

@@ -45,14 +45,40 @@ export interface ProducedFileRef {
   info?: FileInfo;
 }
 
+export type SyncAvailabilityState =
+  | 'available_offline'
+  | 'remote_online'
+  | 'remote_offline'
+  | 'fetching'
+  | 'interrupted';
+
+/** Pre-click offline availability for a synced artifact or produced file. */
+export interface SyncAvailability {
+  state: SyncAvailabilityState;
+  device_id?: string;
+  device_name?: string;
+  pinned_offline?: boolean;
+  progress?: number;
+  total?: number;
+}
+
+export interface PinOfflineResponse {
+  ok: boolean;
+  pinned_offline: boolean;
+  availability: SyncAvailability;
+}
+
 export interface ProducedFileDetails extends ProducedFileRef {
   created: string;
   session_id: string;
   task_id: string;
   agent: { id: string; name: string } | null;
   path: string;
+  device_id?: string;
   /** A copy is here now (content links work without copying it in first). */
   available: boolean;
+  availability?: SyncAvailability;
+  pinned_offline?: boolean;
   url?: string;
   thumb_url?: string;
 }
@@ -109,17 +135,37 @@ export async function getFile(id: string, fetch = false): Promise<ProducedFileDe
 }
 
 // Links in a file's details are signed for a few hours; refetch well before.
+// Transient or unavailable states (e.g. remote_offline, fetching, interrupted)
+// expire immediately after resolution so re-mounting or rechecking never serves
+// stale offline availability for hours after a peer reconnects.
 const FRESH_MS = 4 * 60 * 60 * 1000;
-const details = new Map<string, { at: number; value: Promise<ProducedFileDetails> }>();
+const details = new Map<string, { at: number; ttl: number; value: Promise<ProducedFileDetails> }>();
+
+function detailsTtl(d: ProducedFileDetails): number {
+  const state = d.availability?.state;
+  if (!d.available || (state && state !== 'available_offline')) return 0;
+  return FRESH_MS;
+}
 
 /** A file's details (with its signed links), shared by every card that shows it. */
 export function loadDetails(id: string, force = false): Promise<ProducedFileDetails> {
   const hit = details.get(id);
-  if (hit && !force && Date.now() - hit.at < FRESH_MS) return hit.value;
-  const value = getFile(id);
-  details.set(id, { at: Date.now(), value });
-  value.catch(() => details.delete(id));
-  return value;
+  if (hit && !force && Date.now() - hit.at < hit.ttl) return hit.value;
+  const entry: { at: number; ttl: number; value: Promise<ProducedFileDetails> } = {
+    at: Date.now(),
+    ttl: FRESH_MS,
+    value: getFile(id),
+  };
+  details.set(id, entry);
+  entry.value.then(
+    (d) => {
+      if (details.get(id) === entry) entry.ttl = detailsTtl(d);
+    },
+    () => {
+      if (details.get(id) === entry) details.delete(id);
+    },
+  );
+  return entry.value;
 }
 
 export function forgetDetails(id: string) {
@@ -139,6 +185,16 @@ export async function listFiles(params: { session_id?: string; task_id?: string 
 
 export async function forgetFile(id: string): Promise<void> {
   await api.delete(`/produced-files/${encodeURIComponent(id)}`);
+}
+
+/** Pin or unpin this produced file's local copy on this device (protected from LRU eviction). */
+export async function pinProducedFileOffline(id: string, pinned: boolean): Promise<PinOfflineResponse> {
+  const { data } = await api.put<PinOfflineResponse>(
+    `/produced-files/${encodeURIComponent(id)}/pin-offline`,
+    { pinned },
+  );
+  forgetDetails(id);
+  return data;
 }
 
 function saveBlob(blob: Blob, name: string) {

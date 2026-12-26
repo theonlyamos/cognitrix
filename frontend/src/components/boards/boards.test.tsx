@@ -199,15 +199,48 @@ describe('WhiteboardEditor', () => {
 });
 
 describe('DataDocument', () => {
-  beforeEach(() => apiGet.mockReset());
+  beforeEach(() => {
+    apiGet.mockReset();
+    apiPut.mockReset();
+  });
 
   it('loads the newest copy again when the agent publishes', async () => {
-    apiGet.mockResolvedValueOnce({ data: { version: 1, source: JSON.stringify(rowsSheet([['Old']])) } });
-    const { rerender } = render(<DataDocument pageId="p1" format="sheet" latest={1} />);
+    apiGet.mockResolvedValueOnce({ data: { version: 1, version_id: 'v1-a', source: JSON.stringify(rowsSheet([['Old']])) } });
+    const { rerender } = render(<DataDocument pageId="p1" format="sheet" latest={1} latestVersionId="v1-a" />);
     await waitFor(() => expect(document.querySelector('[data-ref="A1"]')?.textContent).toBe('Old'));
-    apiGet.mockResolvedValueOnce({ data: { version: 2, source: JSON.stringify(rowsSheet([['New']])) } });
-    rerender(<DataDocument pageId="p1" format="sheet" latest={2} />);
+    apiGet.mockResolvedValueOnce({ data: { version: 2, version_id: 'v2-a', source: JSON.stringify(rowsSheet([['New']])) } });
+    rerender(<DataDocument pageId="p1" format="sheet" latest={2} latestVersionId="v2-a" />);
     await waitFor(() => expect(document.querySelector('[data-ref="A1"]')?.textContent).toBe('New'));
+  });
+
+  it('reloads on same-number head swap and sends base_version_id on save', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      apiGet.mockResolvedValueOnce({ data: { version: 2, version_id: 'v2-local', source: JSON.stringify(rowsSheet([['Local']])) } });
+      const { rerender } = render(<DataDocument pageId="p1" format="sheet" latest={2} latestVersionId="v2-local" />);
+      await waitFor(() => expect(document.querySelector('[data-ref="A1"]')?.textContent).toBe('Local'));
+
+      // Sync swaps head to a different sibling at the same version number (2).
+      apiGet.mockResolvedValueOnce({ data: { version: 2, version_id: 'v2-peer', source: JSON.stringify(rowsSheet([['Peer']])) } });
+      rerender(<DataDocument pageId="p1" format="sheet" latest={2} latestVersionId="v2-peer" />);
+      await waitFor(() => expect(document.querySelector('[data-ref="A1"]')?.textContent).toBe('Peer'));
+
+      // Editing sends base_version_id='v2-peer' and updates tracked ID from response head_version_id.
+      apiPut.mockResolvedValueOnce({ data: { version: 3, head_version_id: 'v3-mine' } });
+      const cell = document.querySelector('[data-ref="A1"]') as HTMLElement;
+      fireEvent.doubleClick(cell);
+      const input = cell.querySelector('input') as HTMLInputElement;
+      fireEvent.change(input, { target: { value: 'Edited' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+
+      await act(async () => { vi.advanceTimersByTime(SAVE_DELAY_MS + 10); });
+      await waitFor(() => expect(apiPut).toHaveBeenCalledTimes(1));
+      expect(apiPut.mock.calls[0][1]).toMatchObject({ base_version: 2, base_version_id: 'v2-peer' });
+      // Even before parent props catch up from v2-peer -> v3-mine, no spurious reload fires.
+      expect(apiGet).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

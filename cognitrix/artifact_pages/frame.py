@@ -55,11 +55,13 @@ def _key() -> str:
     return f'{JWT_SECRET_KEY}:artifact-frame'
 
 
-def frame_token(page_id: str, version: int, viewer: str) -> str:
-    payload = {
+def frame_token(page_id: str, version: int, viewer: str, *, version_id: str = '') -> str:
+    payload: dict[str, object] = {
         'p': str(page_id), 'v': int(version), 'u': str(viewer), 'aud': _AUDIENCE,
         'exp': datetime.now(UTC) + timedelta(minutes=TOKEN_MINUTES),
     }
+    if version_id:
+        payload['vid'] = str(version_id)
     return jwt.encode(payload, _key(), algorithm=JWT_ALGORITHM)
 
 

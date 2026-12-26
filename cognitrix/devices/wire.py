@@ -51,6 +51,7 @@ _spake2_core = lazy_module('spake2.spake2')
 # 1 can't apply these changes and is told to update.
 PROTO = 'cognitrix-devices/2'
 CALLS_CAPABILITY = 'calls-v1'
+BLOBS_CAPABILITY = 'blobs-v1'
 MAX_MESSAGE = 64 * 1024 * 1024
 HANDSHAKE_TIMEOUT_S = 20
 WRITE_TIMEOUT_S = 30
@@ -107,8 +108,17 @@ class Channel:
         caps = self.peer.get('caps')
         return isinstance(caps, list) and CALLS_CAPABILITY in caps
 
-    async def send(self, obj: dict[str, Any]) -> None:
-        data = zlib.compress(json.dumps(obj, separators=(',', ':'), ensure_ascii=False).encode('utf-8'), 6)
+    @property
+    def supports_blobs(self) -> bool:
+        caps = self.peer.get('caps')
+        return isinstance(caps, list) and BLOBS_CAPABILITY in caps
+
+    async def send(self, obj: dict[str, Any], *, compress: bool = True) -> None:
+        raw = json.dumps(obj, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+        # Pre-compressed/blob frames skip zlib when both sides advertise blobs-v1.
+        # Uncompressed JSON objects always start with '{' (0x7b), which never
+        # collides with a valid RFC 1950 zlib header (low nibble 0x8).
+        data = raw if (not compress and self.supports_blobs) else zlib.compress(raw, 6)
         try:
             async with asyncio.timeout(WRITE_TIMEOUT_S):
                 async with self._sending:
@@ -137,7 +147,11 @@ class Channel:
         nonce = self._got.to_bytes(12, 'big')
         self._got += 1
         try:
-            data = zlib.decompress(self._recv.decrypt(nonce, msg.data, None), bufsize=1 << 20)
+            plaintext = self._recv.decrypt(nonce, msg.data, None)
+            if self.supports_blobs and plaintext[:1] == b'{':
+                data = plaintext
+            else:
+                data = zlib.decompress(plaintext, bufsize=1 << 20)
         except Exception as exc:  # noqa: BLE001
             raise WireError('tampered', 'A message failed its check.') from exc
         obj = json.loads(data)
@@ -176,8 +190,8 @@ async def _recv_json(ws, refusals: bool = True) -> dict[str, Any]:
 
 def _hello(me: Identity, extra: dict[str, Any]) -> tuple[dict[str, Any], X25519PrivateKey]:
     key, eph = _eph()
-    hello = {'t': 'hello', 'proto': PROTO, 'device': me.id, 'pub': me.public_key, 'eph': eph,
-             'nonce': secrets.token_hex(16), 'name': me.name, **extra}
+    hello = {**extra, 't': 'hello', 'proto': PROTO, 'device': me.id, 'pub': me.public_key, 'eph': eph,
+             'nonce': secrets.token_hex(16), 'name': me.name}
     return hello, key
 
 
@@ -192,9 +206,11 @@ def _check_peer(hello: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 # sync: two devices already in the group
 
-async def accept_sync(ws, me: Identity, group_id: str, members: dict[str, dict[str, Any]]) -> Channel:
+async def accept_sync(ws, me: Identity, group_id: str, members: dict[str, dict[str, Any]], *,
+                      extra: dict[str, Any] | None = None) -> Channel:
     """Server side. ``members``: device id -> its row in the devices list."""
-    hello, key = _hello(me, {'group': group_id, 'mode': 'sync', 'caps': [CALLS_CAPABILITY]})
+    hello, key = _hello(me, {**(extra or {}), 'group': group_id, 'mode': 'sync',
+                             'caps': [CALLS_CAPABILITY, BLOBS_CAPABILITY]})
     await ws.send_str(json.dumps(hello))
     theirs = await _recv_json(ws)
     _check_peer(theirs)
@@ -226,7 +242,8 @@ async def accept_sync(ws, me: Identity, group_id: str, members: dict[str, dict[s
     return Channel(ws, s2c, c2s, theirs)
 
 
-async def dial_sync(ws, me: Identity, group_id: str, expect: dict[str, Any]) -> Channel:
+async def dial_sync(ws, me: Identity, group_id: str, expect: dict[str, Any], *,
+                    extra: dict[str, Any] | None = None) -> Channel:
     """Client side, reaching ``expect`` (its row in the devices list)."""
     theirs = await _recv_json(ws)
     _check_peer(theirs)
@@ -234,7 +251,8 @@ async def dial_sync(ws, me: Identity, group_id: str, expect: dict[str, Any]) -> 
         raise WireError('wrong_device', 'That address answers as a different device.')
     if theirs.get('group') != group_id:
         raise WireError('unknown', 'That device is in a different group.')
-    hello, key = _hello(me, {'group': group_id, 'mode': 'sync', 'caps': [CALLS_CAPABILITY], 'to': theirs['device']})
+    hello, key = _hello(me, {**(extra or {}), 'group': group_id, 'mode': 'sync',
+                             'caps': [CALLS_CAPABILITY, BLOBS_CAPABILITY], 'to': theirs['device']})
     transcript = _canon(['sync', theirs, hello])
     await ws.send_str(json.dumps({**hello, 'sig': me.sign(b'c' + transcript)}))
     ok = await _recv_json(ws, refusals=False)

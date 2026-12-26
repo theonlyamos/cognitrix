@@ -469,6 +469,8 @@ async def test_show_screenshot_on_a_paired_pc_uses_the_pc(db, monkeypatch):
     assert '[0] button "Save"' in outcome.text
 
 
+# ------------------------------------------------------------------ PR #379 & #380 regression tests
+
 async def test_prune_rows_prioritizes_unshared_and_local_task_rows(db, monkeypatch):
     from cognitrix.produced_files import service, storage
     from cognitrix.produced_files.models import ProducedFile
@@ -580,3 +582,348 @@ async def test_share_and_share_image_in_task_survive_pruning_at_chat_cap(db, mon
     fresh = [r for r in refs if r['name'] == 'fresh-note.txt']
     assert len(fresh) == 1
     assert await ProducedFile.get(fresh[0]['id']) is not None
+
+
+async def test_store_from_preserves_part_and_thumb_on_error_and_removes_empty_folder(db):
+    from cognitrix.produced_files import service, storage
+    from cognitrix.produced_files.models import ProducedFile
+
+    # Case 1: Interrupted fetch leaves a .part file and an eager thumb.jpg -> both MUST survive!
+    r1 = ProducedFile(owner_id='u1', session_id='s1', name='clip.mp4', source='sandbox',
+                      mime_type='video/mp4', kind='video', shared=True, shown=True, created=service.now())
+    await r1.save()
+    folder1 = storage.resolve(storage.folder_key('u1', str(r1.id)))
+    folder1.mkdir(parents=True, exist_ok=True)
+    thumb_path = folder1 / 'thumb.jpg'
+    thumb_path.write_bytes(b'\xff\xd8thumb')
+    part_path = None
+
+    async def fail_leaving_part(dest: Path) -> int:
+        nonlocal part_path
+        part_path = dest.with_name(f'.{dest.name}.abcdef123456.part')
+        part_path.write_bytes(b'partial-bytes')
+        dest.write_bytes(b'half-dest')
+        raise RuntimeError('connection dropped')
+
+    with pytest.raises(RuntimeError, match='connection dropped'):
+        await service._store_from(r1, fail_leaving_part)  # noqa: SLF001
+
+    assert part_path is not None and part_path.is_file() and part_path.read_bytes() == b'partial-bytes'
+    assert thumb_path.is_file() and thumb_path.read_bytes() == b'\xff\xd8thumb'
+    assert not (folder1 / 'file' / 'clip.mp4').exists()
+
+    # Case 2: Clean failure with neither .part nor thumb.jpg -> empty folder IS removed.
+    r2 = ProducedFile(owner_id='u1', session_id='s1', name='empty.bin', source='sandbox',
+                      mime_type='application/octet-stream', kind='other', shared=True, shown=True,
+                      created=service.now())
+    await r2.save()
+    folder2 = storage.resolve(storage.folder_key('u1', str(r2.id)))
+
+    async def fail_clean(dest: Path) -> int:
+        dest.write_bytes(b'temp')
+        raise RuntimeError('fetch failed')
+
+    with pytest.raises(RuntimeError, match='fetch failed'):
+        await service._store_from(r2, fail_clean)  # noqa: SLF001
+
+    assert not folder2.exists()
+
+
+async def test_store_from_preserves_existing_eager_thumb_when_preview_returns_none(db, monkeypatch):
+    from cognitrix.produced_files import previews, service, storage
+    from cognitrix.produced_files.models import ProducedFile
+
+    row = ProducedFile(owner_id='u1', session_id='s1', name='movie.mp4', source='sandbox',
+                       mime_type='video/mp4', kind='video', shared=True, shown=True, created=service.now())
+    await row.save()
+    thumb_key = f'{storage.folder_key("u1", str(row.id))}/thumb.jpg'
+    thumb_path = storage.resolve(thumb_key)
+    thumb_path.parent.mkdir(parents=True, exist_ok=True)
+    thumb_path.write_bytes(b'\xff\xd8eager-thumb')
+    await ProducedFile.update_one({'id': str(row.id)}, {'thumb_key': thumb_key})
+    row.thumb_key = thumb_key
+
+    # Simulate ffmpeg unavailable: previews.make returns thumb=None.
+    monkeypatch.setattr(previews, 'make', lambda path, kind: ({'duration': 5}, None))
+
+    async def write_video(dest: Path) -> int:
+        dest.write_bytes(b'fake-mp4-data')
+        return 13
+
+    await service._store_from(row, write_video)  # noqa: SLF001
+    refreshed = await ProducedFile.get(str(row.id))
+    assert refreshed.thumb_key == thumb_key
+    assert row.thumb_key == thumb_key
+    assert thumb_path.is_file()
+
+
+async def test_grouped_prune_rows_protects_sole_holders_and_is_idempotent(db, monkeypatch):
+    from cognitrix.devices import blobs, files as group_files
+    from cognitrix.produced_files import service, storage
+    from cognitrix.produced_files.models import PC, SANDBOX, ProducedFile
+
+    monkeypatch.setattr(service, 'MAX_ROWS_PER_OWNER', 2)
+    monkeypatch.setattr(group_files, 'this_device', lambda: 'dev-local')
+    monkeypatch.setattr(service, '_db_has_sync_triggers', lambda: True)
+
+    def _make_stored(row_id: str, name: str, data: bytes) -> tuple[str, Path]:
+        key = f'{storage.folder_key("u1", row_id)}/file/{storage.safe_name(name)}'
+        p = storage.resolve(key)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        return key, p
+
+    # 3 unstored synced rows (push total rows well above MAX_ROWS_PER_OWNER=2)
+    unstored_ids = []
+    for i in range(3):
+        r = ProducedFile(owner_id='u1', session_id='s1', name=f'remote-unstored-{i}.bin',
+                         source=SANDBOX, made_on='dev-peer', stored=False,
+                         created=f'2026-12-26 10:00:0{i}')
+        await r.save()
+        unstored_ids.append(str(r.id))
+
+    # 1 sole-holder local sandbox file (made_on == me, ephemeral -> MUST NOT be pruned)
+    sole_sandbox = ProducedFile(owner_id='u1', session_id='s1', name='sole-sandbox.bin',
+                                source=SANDBOX, path='/sandbox/sole.bin', made_on='dev-local',
+                                stored=True, created='2026-12-26 10:01:00')
+    await sole_sandbox.save()
+    sk, sp = _make_stored(str(sole_sandbox.id), 'sole-sandbox.bin', b'sole-sandbox')
+    await ProducedFile.update_one({'id': str(sole_sandbox.id)}, {'storage_key': sk})
+
+    # 1 local PC file backed by a still-present file on disk (eligible for local prune)
+    backed_file = db / 'backed.bin'
+    backed_file.write_bytes(b'backed-pc')
+    pc_backed = ProducedFile(owner_id='u1', session_id='s1', name='backed.bin',
+                             source=PC, path=str(backed_file), made_on='dev-local',
+                             stored=True, created='2026-12-26 10:01:01')
+    await pc_backed.save()
+    pk, pp = _make_stored(str(pc_backed.id), 'backed.bin', b'backed-pc')
+    await ProducedFile.update_one({'id': str(pc_backed.id)}, {'storage_key': pk})
+
+    # 2 remote stored copies (made_on == dev-peer -> eligible for local prune)
+    rem_rows = []
+    for i in range(2):
+        r = ProducedFile(owner_id='u1', session_id='s1', name=f'rem-{i}.bin',
+                         source=SANDBOX, made_on='dev-peer', stored=True,
+                         created=f'2026-12-26 10:01:0{2 + i}')
+        await r.save()
+        rk, rp = _make_stored(str(r.id), f'rem-{i}.bin', f'rem-{i}'.encode())
+        await ProducedFile.update_one({'id': str(r.id)}, {'storage_key': rk})
+        rem_rows.append((r, rp))
+
+    # Total rows = 7 (extra = 5). Local pruning removes 5 eligible oldest rows
+    # (3 unstored + pc_backed + rem-0), preserving sole_sandbox and rem-1.
+    await service._prune_rows('u1')  # noqa: SLF001
+
+    remaining = await ProducedFile.find({'owner_id': 'u1'}) or []
+    assert {str(r.id) for r in remaining} == {str(sole_sandbox.id), str(rem_rows[1][0].id)}
+    assert sp.is_file()
+    assert not pp.exists()
+    assert not rem_rows[0][1].exists()
+    assert rem_rows[1][1].is_file()
+
+    # Repeated calls when row count == MAX_ROWS_PER_OWNER must prune ZERO (no runaway eviction)!
+    await service._prune_rows('u1')  # noqa: SLF001
+    await service._prune_rows('u1')  # noqa: SLF001
+    assert (await ProducedFile.get(str(sole_sandbox.id))).stored is True and sp.is_file()
+    assert (await ProducedFile.get(str(rem_rows[1][0].id))).stored is True and rem_rows[1][1].is_file()
+    assert blobs.is_pinned(ref_table='produced_files', ref_id=str(sole_sandbox.id)) is False
+
+
+@pytest.mark.sqlite_only
+async def test_forget_and_unpaired_prune_clean_syncpins_syncblobs_and_transfers(db, monkeypatch):
+    from cognitrix.devices import blobs
+    from cognitrix.produced_files import service, storage
+    from cognitrix.produced_files.models import ProducedFile
+
+    # 1. service.forget(row) clears syncpins, syncblobs, and _TRANSFERS/_REF_TRANSFERS
+    sha1 = 'a' * 64
+    r1 = ProducedFile(owner_id='u1', session_id='s1', name='a.bin', source='server',
+                      sha256=sha1, size_bytes=5, stored=True, created=service.now())
+    await r1.save()
+    blobs.set_pinned('produced_files', str(r1.id), True, sha256=sha1, size=5, owner_id='u1')
+    blobs._set_transfer(sha1, state='interrupted', progress=2, total=5, device_id='p1', device_name='Peer',
+                        ref_table='produced_files', ref_id=str(r1.id))  # noqa: SLF001
+    assert blobs.is_pinned(sha256=sha1, ref_table='produced_files', ref_id=str(r1.id), owner_id='u1') is True
+
+    await service.forget(r1)
+    assert await ProducedFile.get(str(r1.id)) is None
+    assert blobs.is_pinned(sha256=sha1, ref_table='produced_files', ref_id=str(r1.id), owner_id='u1') is False
+    assert sha1 not in blobs._TRANSFERS  # noqa: SLF001
+    assert ('produced_files', str(r1.id)) not in blobs._REF_TRANSFERS  # noqa: SLF001
+
+    # 2. _prune_rows calls forget_blob(force_unpin=True) on locally pruned rows
+    monkeypatch.setattr(service, 'MAX_ROWS_PER_OWNER', 1)
+    monkeypatch.setattr(service, '_db_has_sync_triggers', lambda: False)
+    sha2 = 'b' * 64
+    sha3 = 'c' * 64
+    r2 = ProducedFile(owner_id='u1', session_id='s1', name='old.bin', source='server',
+                      sha256=sha2, size_bytes=5, stored=True, created='2026-12-26 09:00:00')
+    await r2.save()
+    k2 = f'{storage.folder_key("u1", str(r2.id))}/file/old.bin'
+    p2 = storage.resolve(k2)
+    p2.parent.mkdir(parents=True, exist_ok=True)
+    p2.write_bytes(b'12345')
+    await ProducedFile.update_one({'id': str(r2.id)}, {'storage_key': k2})
+    blobs.record_local_blob(sha2, 5, state='ready', ref_table='produced_files', ref_id=str(r2.id))
+    blobs._set_transfer(sha2, state='interrupted', progress=2, total=5, device_id='p1', device_name='Peer',
+                        ref_table='produced_files', ref_id=str(r2.id))  # noqa: SLF001
+
+    r3 = ProducedFile(owner_id='u1', session_id='s1', name='new.bin', source='server',
+                      sha256=sha3, size_bytes=5, stored=True, created='2026-12-26 10:00:00')
+    await r3.save()
+
+    await service._prune_rows('u1', keep={str(r3.id)})  # noqa: SLF001
+    assert await ProducedFile.get(str(r2.id)) is None
+    assert sha2 not in blobs._TRANSFERS  # noqa: SLF001
+    assert ('produced_files', str(r2.id)) not in blobs._REF_TRANSFERS  # noqa: SLF001
+    with blobs._open_db(None) as conn:  # noqa: SLF001
+        assert conn.execute('SELECT 1 FROM syncblobs WHERE sha256 = ?', (sha2,)).fetchone() is None
+
+
+async def test_files_made_invalidates_sha256_and_info_when_server_file_changes(db):
+    import hashlib
+    import os
+
+    from cognitrix.common import folders as F
+    from cognitrix.produced_files import service
+    from cognitrix.produced_files.models import ProducedFile
+
+    folder = F.Folder(str(db), F.WRITE, 'work', True)
+    target = db / 'payload.json'
+    v1_bytes = b'{"version": 1}'
+    v1_sha = hashlib.sha256(v1_bytes).hexdigest()
+    target.write_bytes(v1_bytes)
+    t1 = time.time()
+    os.utime(target, (t1, t1))
+
+    refs = await service.files_made(
+        owner_id='u1', agent_id='a1', session_id='s-refresh', task_id='', run_id='r1',
+        since=t1 - 5, folders=[folder],
+    )
+    assert [r['name'] for r in refs] == ['payload.json']
+    row = await ProducedFile.get(refs[0]['id'])
+    assert row is not None and not row.stored
+
+    # First local read describes the shelved server file in place and computes v1 sha256.
+    await service.local_path(row)
+    row = await ProducedFile.get(str(row.id))
+    assert row.sha256 == v1_sha and row.info_json
+
+    # Later turn modifies the same server file on disk.
+    v2_bytes = b'{"version": 2, "updated": true}'
+    v2_sha = hashlib.sha256(v2_bytes).hexdigest()
+    target.write_bytes(v2_bytes)
+    t2 = t1 + 10
+    os.utime(target, (t2, t2))
+
+    await service.files_made(
+        owner_id='u1', agent_id='a1', session_id='s-refresh', task_id='', run_id='r2',
+        since=t2 - 5, folders=[folder],
+    )
+    refreshed = await ProducedFile.get(str(row.id))
+    # Stale digest and preview metadata are cleared immediately, even when unstored.
+    assert refreshed.sha256 == ''
+    assert refreshed.info_json == ''
+
+    # Next local read recomputes the fresh v2 digest.
+    await service.local_path(refreshed)
+    recomputed = await ProducedFile.get(str(row.id))
+    assert recomputed.sha256 == v2_sha
+
+    # Even a direct disk edit outside files_made() invalidates and recomputes on local_path().
+    v3_bytes = b'{"version": 3, "direct": true}'
+    v3_sha = hashlib.sha256(v3_bytes).hexdigest()
+    target.write_bytes(v3_bytes)
+    t3 = t2 + 10
+    os.utime(target, (t3, t3))
+
+    await service.local_path(recomputed)
+    direct = await ProducedFile.get(str(row.id))
+    assert direct.sha256 == v3_sha
+
+
+@pytest.mark.sqlite_only
+async def test_mirror_tick_pulls_pinned_local_sandbox_and_pc_files_without_group_peers(db, monkeypatch):
+    from types import SimpleNamespace
+
+    from cognitrix.devices import blobs
+    from cognitrix.devices.engine import Engine
+    from cognitrix.devices.identity import Home
+    from cognitrix.produced_files import sources, storage
+    from cognitrix.produced_files.models import ProducedFile
+
+    home = Home(db.parent / 'app' / 'devices')
+    home.save_group({'id': 'grp-local-pin', 'owner': 'u1', 'joined_at': int(time.time())})
+    me = home.identity().id
+    db_path = db.parent / 'files.db'
+    engine = Engine(db_path, me, 'u1')
+    svc = SimpleNamespace(
+        home=home,
+        engine=engine,
+        channels={},
+        _closing=False,
+        mirror_enabled=lambda: False,
+        mirror_budget_mb=lambda: 1024,
+        is_peer_mirror=lambda _d: False,
+    )
+    with blobs._open_db(svc) as conn:  # noqa: SLF001
+        blobs.ensure_table(conn)
+
+    sb_row = ProducedFile(
+        owner_id='u1', agent_id='a1', session_id='s-pin', name='sandbox-out.csv',
+        path='/home/agent/sandbox-out.csv', source='sandbox', mime_type='text/csv',
+        kind='sheet', size_bytes=12, made_on=me, stored=False, storage_key='',
+    )
+    await sb_row.save()
+
+    pc_row = ProducedFile(
+        owner_id='u1', agent_id='a1', session_id='s-pin', name='pc-deck.txt',
+        path='C:/Users/me/pc-deck.txt', source='pc', device_id='pc-workstation',
+        mime_type='text/plain', kind='text', size_bytes=10, made_on=me,
+        stored=False, storage_key='',
+    )
+    await pc_row.save()
+
+    blobs.set_pinned('produced_files', str(sb_row.id), True, owner_id='u1', svc=svc)
+    blobs.set_pinned('produced_files', str(pc_row.id), True, owner_id='u1', svc=svc)
+
+    sb_bytes = b'col1,col2\n1,2\n'
+    pc_bytes = b'hello-pc!!'
+    sb_calls: list[str] = []
+    pc_calls: list[tuple[str, str]] = []
+
+    def fake_sandbox_fetch(_ws, path, dest, _max_bytes):
+        sb_calls.append(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(sb_bytes)
+        return len(sb_bytes)
+
+    async def fake_pc_fetch(device_id, _ctx, path, dest, _max_bytes):
+        pc_calls.append((device_id, path))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(pc_bytes)
+        return len(pc_bytes)
+
+    monkeypatch.setattr(sources, 'sandbox_fetch', fake_sandbox_fetch)
+    monkeypatch.setattr(sources, 'pc_fetch', fake_pc_fetch)
+    # Keep SandboxWork construction lightweight without needing Docker.
+    import cognitrix.common.sandbox_work as sw
+    monkeypatch.setattr(sw, 'SandboxWork', lambda owner, agent: SimpleNamespace(owner=owner, agent=agent))
+
+    stats = await blobs.mirror_tick(svc)
+    assert stats['pulled'] == 2
+    assert sb_calls == ['/home/agent/sandbox-out.csv']
+    assert pc_calls == [('pc-workstation', 'C:/Users/me/pc-deck.txt')]
+
+    sb_after = await ProducedFile.get(str(sb_row.id))
+    pc_after = await ProducedFile.get(str(pc_row.id))
+    assert sb_after is not None and sb_after.stored and sb_after.storage_key
+    assert pc_after is not None and pc_after.stored and pc_after.storage_key
+    assert storage.resolve(sb_after.storage_key).read_bytes() == sb_bytes
+    assert storage.resolve(pc_after.storage_key).read_bytes() == pc_bytes
+
+    sb_avail = blobs.produced_file_availability(sb_after, svc=svc)
+    pc_avail = blobs.produced_file_availability(pc_after, svc=svc)
+    assert sb_avail['state'] == 'available_offline' and sb_avail['pinned_offline'] is True
+    assert pc_avail['state'] == 'available_offline' and pc_avail['pinned_offline'] is True

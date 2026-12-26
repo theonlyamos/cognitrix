@@ -39,6 +39,8 @@ class ProducedFile(Model):
     mime_type: str = 'application/octet-stream'
     kind: str = 'other'
     size_bytes: int = 0
+    sha256: str = ''
+    """SHA-256 hex digest of the file's bytes (synced across paired devices)."""
     mtime: float = 0.0
     shared: bool = False
     """True when the agent shared it with Share File; False when the end-of-turn look found it."""
@@ -59,7 +61,7 @@ class ProducedFile(Model):
     it from there when it is opened (devices/files.py). '' outside a group."""
 
     @field_validator('agent_id', 'session_id', 'task_id', 'run_id', 'path', 'device_id', 'caption',
-                     'storage_key', 'thumb_key', 'info_json', 'created', 'made_on', mode='before')
+                     'storage_key', 'thumb_key', 'info_json', 'created', 'made_on', 'sha256', mode='before')
     @classmethod
     def _text_default(cls, value):
         return _text(value)

@@ -74,13 +74,25 @@ def _available(row: ProducedFile) -> bool:
     return row.source == SERVER and os.path.isfile(row.path)
 
 
-def _details(row: ProducedFile, agents: dict[str, str] | None = None) -> dict[str, Any]:
+_UNSET = object()
+
+
+def _details(row: ProducedFile, agents: dict[str, str] | None = None, *, availability: Any = _UNSET) -> dict[str, Any]:
+    if availability is _UNSET:
+        from cognitrix.devices import blobs
+
+        avail = blobs.produced_file_availability(row)
+    else:
+        avail = availability
     out = service.ref(row)
     out.update({
         'info': row.info, 'created': row.created, 'session_id': row.session_id, 'task_id': row.task_id,
         'agent': {'id': row.agent_id, 'name': (agents or {}).get(row.agent_id, '')} if row.agent_id else None,
         'path': row.path, 'device_id': row.device_id, 'available': _available(row),
+        'pinned_offline': bool(avail['pinned_offline']) if isinstance(avail, dict) else False,
     })
+    if avail is not None:
+        out['availability'] = avail
     if out['available']:
         out['url'] = f'/api/v1/produced-file-content/{_token(row, "content")}'
     if row.thumb_key:
@@ -106,20 +118,25 @@ async def _agent_names(rows: list[ProducedFile]) -> dict[str, str]:
 
 @produced_files_api.get('')
 async def list_files(session_id: str = '', task_id: str = '', ctx: AuthContext = Depends(jwt_only)):
+    from cognitrix.devices import blobs
+
     rows = await service.for_chat(_me(ctx), session_id=session_id, task_id=task_id)
     rows = rows[:500]
     agents = await _agent_names(rows)
-    return {'files': [_details(r, agents) for r in rows]}
+    avails = await blobs.produced_files_availability_batch_async(rows)
+    return {'files': [_details(r, agents, availability=avails.get(str(r.id))) for r in rows]}
 
 
 @produced_files_api.get('/{file_id}')
 async def get_file(file_id: str, fetch: bool = False, ctx: AuthContext = Depends(jwt_only)):
     """A file's details and signed links. With fetch, a file still in the
     sandbox or on a PC is copied in first (it may take a moment)."""
+    from cognitrix.devices import blobs
+
     row = await _mine(file_id, ctx)
     # Details alone never copy a file over from another device: only a
     # viewer, preview or download (fetch) does.
-    if fetch or (row.source == SERVER and not row.info_json and not service.made_elsewhere(row)):
+    if fetch or (row.source == SERVER and (not row.info_json or not row.sha256) and not service.made_elsewhere(row)):
         try:
             await service.local_path(row)
         except SourceError as exc:
@@ -128,7 +145,8 @@ async def get_file(file_id: str, fetch: bool = False, ctx: AuthContext = Depends
             logger.info('Could not copy in a produced file', exc_info=True)
             raise HTTPException(status_code=409, detail=f"Couldn't get {row.name}: {exc}")
         row = await ProducedFile.get(file_id) or row
-    return _details(row, await _agent_names([row]))
+    avail = await blobs.produced_file_availability_async(row)
+    return _details(row, await _agent_names([row]), availability=avail)
 
 
 @produced_files_api.get('/{file_id}/preview')
@@ -154,6 +172,32 @@ async def preview(file_id: str, ctx: AuthContext = Depends(jwt_only)):
         logger.info('Could not read a produced file for its preview', exc_info=True)
         raise HTTPException(status_code=422, detail=f"Couldn't read {row.name}: {exc}")
     return {'kind': row.kind}
+
+
+class PinOfflineBody(BaseModel):
+    pinned: bool = True
+
+
+@produced_files_api.put('/{file_id}/pin-offline')
+async def pin_offline(file_id: str, body: PinOfflineBody, ctx: AuthContext = Depends(jwt_only)):
+    """Pin or unpin this file's local copy on this device (protected from LRU eviction)."""
+    from cognitrix.devices import blobs
+
+    row = await _mine(file_id, ctx)
+    res = await asyncio.to_thread(
+        blobs.set_pinned,
+        'produced_files',
+        str(row.id),
+        bool(body.pinned),
+        sha256=str(getattr(row, 'sha256', '') or ''),
+        size=int(row.size_bytes or 0),
+        kind=str(row.kind or ''),
+        owner_id=_me(ctx),
+    )
+    if body.pinned:
+        blobs.schedule_mirror_if_running()
+    avail = await blobs.produced_file_availability_async(row)
+    return {'ok': True, 'pinned_offline': bool(res['pinned_offline']), 'availability': avail}
 
 
 @produced_files_api.delete('/{file_id}')

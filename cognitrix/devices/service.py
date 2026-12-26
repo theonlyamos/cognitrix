@@ -336,6 +336,9 @@ class DeviceSync:
             with contextlib.suppress(BaseException):
                 await task
         self._tasks.clear()
+        from cognitrix.devices import blobs
+
+        await blobs.cancel_mirror(self)
         for peer, channel in list(self.channels.items()):
             await self._close_channel(peer, channel)
         await self._stop_listener()
@@ -358,6 +361,32 @@ class DeviceSync:
 
     def _settings(self) -> dict[str, Any]:
         return self.home.settings()
+
+    def mirror_enabled(self) -> bool:
+        saved = self._settings().get('mirror')
+        if isinstance(saved, bool):
+            return saved
+        return device_role() == 'server'
+
+    def mirror_budget_mb(self) -> int:
+        from cognitrix.devices.blobs import DEFAULT_MIRROR_BUDGET_MB, MAX_MIRROR_BUDGET_MB, MIN_MIRROR_BUDGET_MB
+
+        saved = self._settings().get('mirror_budget_mb')
+        if isinstance(saved, int) and not isinstance(saved, bool):
+            return max(MIN_MIRROR_BUDGET_MB, min(MAX_MIRROR_BUDGET_MB, saved))
+        return DEFAULT_MIRROR_BUDGET_MB
+
+    def is_peer_mirror(self, peer: str) -> bool:
+        channel = self.channels.get(peer)
+        if channel is not None and isinstance(channel.peer.get('mirror'), bool):
+            return channel.peer['mirror']
+        info = (self._settings().get('peers') or {}).get(peer) or {}
+        if isinstance(info.get('mirror'), bool):
+            return info['mirror']
+        return False
+
+    def _sync_hello_extra(self) -> dict[str, Any]:
+        return {'mirror': self.mirror_enabled(), 'mirror_budget_mb': self.mirror_budget_mb()}
 
     def _port(self) -> int:
         if self.port_wanted is not None:
@@ -508,7 +537,8 @@ class DeviceSync:
         generation = self.generation
         members = {d['id']: d for d in await asyncio.to_thread(self.engine.devices)}
         try:
-            channel = await wire.accept_sync(ws, self.home.identity(), group['id'], members)
+            channel = await wire.accept_sync(ws, self.home.identity(), group['id'], members,
+                                             extra=self._sync_hello_extra())
         except (TimeoutError, wire.WireError) as exc:
             logger.info('Refused a sync connection: %s', exc)
             await ws.close()
@@ -553,9 +583,10 @@ class DeviceSync:
         self.last_error.pop(peer, None)
         self._remember(peer, synced=False)
         if getattr(channel, 'supports_calls', False):
-            from cognitrix.devices import computer
+            from cognitrix.devices import blobs, computer
 
             computer.on_connect(self, peer)  # it may lend itself as a computer
+            blobs.schedule_mirror(self)
         try:
             if current is not None:
                 await self._close_channel(peer, current)
@@ -718,6 +749,16 @@ class DeviceSync:
                 needs = await asyncio.to_thread(self.engine.needs)
                 if needs:
                     await channel.send({'t': 'need', 'items': [list(n) for n in needs]})
+        elif kind == 'peer_meta':
+            from cognitrix.devices import blobs
+
+            if isinstance(msg.get('mirror'), bool):
+                channel.peer['mirror'] = msg['mirror']
+            budget = msg.get('mirror_budget_mb')
+            if isinstance(budget, int) and not isinstance(budget, bool) \
+                    and blobs.MIN_MIRROR_BUDGET_MB <= budget <= blobs.MAX_MIRROR_BUDGET_MB:
+                channel.peer['mirror_budget_mb'] = budget
+            self._remember(peer, synced=False)
 
     async def _share_keys(self, but: str | None = None) -> None:
         """Tell the connected devices every group key they may have, before
@@ -887,9 +928,9 @@ class DeviceSync:
         name = str(msg.get('op') or '')
         args = msg.get('a') if isinstance(msg.get('a'), dict) else {}
 
-        async def send_event(event: dict[str, Any]) -> None:
+        async def send_event(event: dict[str, Any], *, compress: bool = True) -> None:
             await credits.acquire()
-            await channel.send({'t': 'event', 'id': call_id, 'e': event})
+            await channel.send({'t': 'event', 'id': call_id, 'e': event}, compress=compress)
 
         try:
             if name == '_sync_state':
@@ -1068,9 +1109,10 @@ class DeviceSync:
                 if row.get('removed_at') and row['id'] in self.channels:
                     await self._close_channel(row['id'], self.channels[row['id']])
         try:
-            from cognitrix.devices import hooks
+            from cognitrix.devices import blobs, hooks
 
             await hooks.changed(tables, entries)
+            blobs.schedule_mirror(self)
         except Exception:  # noqa: BLE001
             logger.exception('Could not refresh after synced changes')
 
@@ -1127,6 +1169,16 @@ class DeviceSync:
         route = self.routes_used.get(peer)
         if route:
             info['route'] = route
+        channel = self.channels.get(peer)
+        if channel is not None:
+            from cognitrix.devices import blobs
+
+            if isinstance(channel.peer.get('mirror'), bool):
+                info['mirror'] = channel.peer['mirror']
+            budget = channel.peer.get('mirror_budget_mb')
+            if isinstance(budget, int) and not isinstance(budget, bool) \
+                    and blobs.MIN_MIRROR_BUDGET_MB <= budget <= blobs.MAX_MIRROR_BUDGET_MB:
+                info['mirror_budget_mb'] = budget
         self.home.save_settings(settings)
 
     async def _capture_loop(self) -> None:
@@ -1220,7 +1272,8 @@ class DeviceSync:
             try:
                 ws = await session.ws_connect(routes.url(address, '/sync'), heartbeat=30, **routes.dial_options(address),
                                               max_msg_size=wire.MAX_MESSAGE, autoping=True)
-                channel = await wire.dial_sync(ws, self.home.identity(), group['id'], row)
+                channel = await wire.dial_sync(ws, self.home.identity(), group['id'], row,
+                                               extra=self._sync_hello_extra())
             except wire.WireError as exc:
                 await session.close()
                 if exc.code == 'removed' and self._current(group['id'], generation) \
@@ -1760,6 +1813,9 @@ class DeviceSync:
         for task in self._tasks:
             task.cancel()
         self._tasks.clear()
+        from cognitrix.devices import blobs
+
+        await blobs.cancel_mirror(self)
         for task in list(self._dials):
             task.cancel()
         self._dials.clear()
@@ -1800,19 +1856,49 @@ class DeviceSync:
         settings.pop('computer', None)  # lent to this group's devices only
         self.home.save_settings(settings)
 
-    async def update_this(self, user_id: str, name: str | None = None, public_address: str | None = None) -> None:
+    async def update_this(self, user_id: str, name: str | None = None, public_address: str | None = None, *,
+                          mirror: bool | None = None, mirror_budget_mb: int | None = None) -> None:
+        from cognitrix.devices import blobs
+
         self._check_owner(user_id)
         if name is not None:
             self.home.rename(name)
+        settings_changed = False
+        settings = self._settings()
         if public_address is not None:
-            settings = self._settings()
             cleaned = routes.clean(public_address) if public_address.strip() else ''
             if public_address.strip() and not cleaned:
                 raise DeviceError("That address doesn't look right.")
             settings['public_address'] = cleaned
+            settings_changed = True
+        mirror_changed = False
+        if mirror is not None:
+            settings['mirror'] = bool(mirror)
+            settings_changed = True
+            mirror_changed = True
+        if mirror_budget_mb is not None:
+            if isinstance(mirror_budget_mb, bool) or not isinstance(mirror_budget_mb, int) \
+                    or not (blobs.MIN_MIRROR_BUDGET_MB <= mirror_budget_mb <= blobs.MAX_MIRROR_BUDGET_MB):
+                raise DeviceError(
+                    f'Mirror budget must be between {blobs.MIN_MIRROR_BUDGET_MB} MB '
+                    f'and {blobs.MAX_MIRROR_BUDGET_MB} MB.',
+                    400,
+                )
+            settings['mirror_budget_mb'] = mirror_budget_mb
+            settings_changed = True
+            mirror_changed = True
+        if settings_changed:
             self.home.save_settings(settings)
         if self.engine is not None:
             await self._publish_self()
+            if mirror_changed:
+                meta_msg = {'t': 'peer_meta', 'mirror': self.mirror_enabled(),
+                            'mirror_budget_mb': self.mirror_budget_mb()}
+                for channel in list(self.channels.values()):
+                    if getattr(channel, 'supports_blobs', False):
+                        with contextlib.suppress(Exception):
+                            await channel.send(meta_msg)
+                blobs.schedule_mirror(self)
 
     def sync_now(self) -> None:
         self.next_try.clear()
@@ -1835,7 +1921,8 @@ class DeviceSync:
         group = self.home.group()
         out: dict[str, Any] = {
             'this': {'id': me.id, 'name': me.name, 'addresses': self.my_addresses() if self._runner else [],
-                     'port': self.port or self._port(), 'public_address': self._settings().get('public_address', '')},
+                     'port': self.port or self._port(), 'public_address': self._settings().get('public_address', ''),
+                     'mirror': self.mirror_enabled(), 'mirror_budget_mb': self.mirror_budget_mb()},
             'unavailable': self.unavailable, 'listen_error': self.listen_error,
             'grouped': bool(group and not group.get('removed')), 'removed': bool(group and group.get('removed')),
             # A removed device's former group (its names and routes) is still
@@ -1861,6 +1948,16 @@ class DeviceSync:
             item['online'] = channel is not None
             if channel is not None:
                 item['supports_calls'] = channel.supports_calls
+                item['supports_blobs'] = channel.supports_blobs
+            if item['this']:
+                item['mirror'] = self.mirror_enabled()
+                item['mirror_budget_mb'] = self.mirror_budget_mb()
+            else:
+                item['mirror'] = self.is_peer_mirror(row['id'])
+                budget = (channel.peer.get('mirror_budget_mb') if channel is not None else None) \
+                    or info.get('mirror_budget_mb')
+                if isinstance(budget, int) and not isinstance(budget, bool):
+                    item['mirror_budget_mb'] = budget
             item['synced_at'] = info.get('synced_at')
             item['route'] = self.routes_used.get(row['id']) or info.get('route') or ''
             item['error'] = '' if item['online'] else self.last_error.get(row['id'], '')

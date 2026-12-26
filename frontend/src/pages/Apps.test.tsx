@@ -100,10 +100,17 @@ describe('Library All tab', () => {
     expect(screen.getByText('Product docs')).toBeInTheDocument();
     expect(screen.queryByText('Support log')).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('tab', { name: 'Images' }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Media' }));
     expect(await screen.findByText('A red fox')).toBeInTheDocument();
     expect(screen.queryByText('Weekly numbers')).not.toBeInTheDocument();
     expect(screen.queryAllByTestId('kind-tag')).toHaveLength(0);
+  });
+
+  it('maps legacy ?tab=images URLs to the Media tab', async () => {
+    show('/apps?tab=images');
+    expect(screen.getByRole('tab', { name: 'Media' })).toHaveAttribute('aria-selected', 'true');
+    expect(await screen.findByText('A red fox')).toBeInTheDocument();
+    expect(screen.queryByText('Weekly numbers')).not.toBeInTheDocument();
   });
 });
 

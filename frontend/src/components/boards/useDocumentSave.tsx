@@ -12,10 +12,17 @@ export type SaveState = 'saved' | 'waiting' | 'saving' | 'stale' | 'error';
  *  someone else saved in between, the server refuses (409) and the editor
  *  shows "Reload" instead of wiping their change. The editor is remounted
  *  (a new React key) whenever it loads a fresh copy, so this starts over. */
-export function useDocumentSave(pageId: string, startVersion: number, onSaved?: (version: number, more: boolean) => void, onChange?: () => void) {
+export function useDocumentSave(
+  pageId: string,
+  startVersion: number,
+  onSaved?: (version: number, more: boolean, versionId?: string) => void,
+  onChange?: () => void,
+  startVersionId = '',
+) {
   const [state, setState] = useState<SaveState>('saved');
   const [message, setMessage] = useState('');
   const version = useRef(startVersion);
+  const versionId = useRef(startVersionId);
   const pending = useRef<string | null>(null);
   const timer = useRef<number | null>(null);
   const running = useRef(false);
@@ -32,9 +39,17 @@ export function useDocumentSave(pageId: string, startVersion: number, onSaved?: 
     running.current = true;
     setState('saving');
     try {
-      const { data } = await api.put<{ version: number }>(`/artifact-pages/${pageId}/content`, { content, base_version: version.current });
+      const payload: { content: string; base_version: number; base_version_id?: string } = {
+        content,
+        base_version: version.current,
+      };
+      if (versionId.current) payload.base_version_id = versionId.current;
+      const { data } = await api.put<{ version: number; head_version_id?: string }>(`/artifact-pages/${pageId}/content`, payload);
       version.current = data.version;
-      onSavedRef.current?.(data.version, pending.current !== null);
+      if (data.head_version_id) versionId.current = data.head_version_id;
+      const nextVersionId = data.head_version_id || versionId.current;
+      if (nextVersionId) onSavedRef.current?.(data.version, pending.current !== null, nextVersionId);
+      else onSavedRef.current?.(data.version, pending.current !== null);
       setState(pending.current === null ? 'saved' : 'waiting');
       setMessage('');
     } catch (e) {

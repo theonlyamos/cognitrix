@@ -40,6 +40,11 @@ function DeviceRow({ device, canManage, onRemove }: { device: SyncDevice; canMan
         </>
       }
     >
+      {!device.this && device.mirror === true && (
+        <span className="inline-flex items-center rounded-full border border-line bg-panel-2 px-2 py-0.5 font-mono text-[10.5px] tracking-[0.04em] text-fg-dim">
+          {tr('ui.settings.devices.mirrorBadge')}
+        </span>
+      )}
       {device.this ? (
         <StatusPill tone="accent">{tr('ui.settings.devices.thisDevice')}</StatusPill>
       ) : device.online ? (
@@ -280,19 +285,66 @@ function JoinDevice({ join, onChange }: { join: JoinState; onChange: () => void 
   );
 }
 
-/** This device: its name and an address other devices can reach it at. */
+const DEFAULT_MIRROR_BUDGET_MB = 10240;
+const MIN_MIRROR_BUDGET_MB = 256;
+const MAX_MIRROR_BUDGET_MB = 1048576;
+
+function mbToGbInput(mb?: number): string {
+  return String(Number(((mb ?? DEFAULT_MIRROR_BUDGET_MB) / 1024).toFixed(4)));
+}
+
+/** This device: its name, reachable address, and always-on mirror settings. */
 function ThisDevice({ status, onChange }: { status: DevicesStatus; onChange: () => void }) {
   const [name, setName] = useState(status.this.name);
   const [publicAddress, setPublicAddress] = useState(status.this.public_address);
+  const [mirror, setMirror] = useState(Boolean(status.this.mirror));
+  const [budgetGb, setBudgetGb] = useState(() => mbToGbInput(status.this.mirror_budget_mb));
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const dirty = name.trim() !== status.this.name || publicAddress.trim() !== status.this.public_address;
 
-  const save = async () => {
+  useEffect(() => {
+    setMirror(Boolean(status.this.mirror));
+  }, [status.this.mirror]);
+
+  useEffect(() => {
+    setBudgetGb(mbToGbInput(status.this.mirror_budget_mb));
+  }, [status.this.mirror_budget_mb]);
+
+  const canConfigureMirror = status.grouped && status.mine;
+  const parsedGb = Number(budgetGb);
+  const budgetMb = Number.isFinite(parsedGb) ? Math.round(parsedGb * 1024) : Number.NaN;
+  const savedBudgetMb = status.this.mirror_budget_mb ?? DEFAULT_MIRROR_BUDGET_MB;
+  const budgetDirty = canConfigureMirror && mirror && budgetMb !== savedBudgetMb;
+  const dirty = name.trim() !== status.this.name || publicAddress.trim() !== status.this.public_address || budgetDirty;
+
+  const toggleMirror = async (on: boolean) => {
+    setMirror(on);
     setBusy(true);
     setError('');
     try {
-      await devicesApi.updateThis({ name: name.trim(), public_address: publicAddress.trim() });
+      await devicesApi.updateThis({ mirror: on });
+      onChange();
+    } catch (err) {
+      setMirror(!on);
+      setError(errorMessage(err, tr('ui.settings.devices.couldNotSave')));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const save = async () => {
+    if (budgetDirty && (!Number.isFinite(budgetMb) || budgetMb < MIN_MIRROR_BUDGET_MB || budgetMb > MAX_MIRROR_BUDGET_MB)) {
+      setError(tr('ui.settings.devices.mirrorBudgetInvalid'));
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await devicesApi.updateThis({
+        name: name.trim(),
+        public_address: publicAddress.trim(),
+        ...(budgetDirty ? { mirror_budget_mb: budgetMb } : {}),
+      });
       onChange();
     } catch (err) {
       setError(errorMessage(err, tr('ui.settings.devices.couldNotSave')));
@@ -302,7 +354,7 @@ function ThisDevice({ status, onChange }: { status: DevicesStatus; onChange: () 
   };
 
   return (
-    <div className="space-y-2 px-3.5 py-3">
+    <div className="space-y-3 px-3.5 py-3">
       <div className="grid gap-2 sm:grid-cols-2">
         <label className="block text-[12px] text-fg-dim">
           {tr('ui.settings.devices.name')}
@@ -316,6 +368,42 @@ function ThisDevice({ status, onChange }: { status: DevicesStatus; onChange: () 
       <p className="text-[12px] text-fg-dim">
         {tr('ui.settings.devices.reachableAtValueAddAnother', { value: status.this.addresses.length ? status.this.addresses.join(', ') : tr('ui.settings.devices.noAddressYet') })}
       </p>
+      {canConfigureMirror && (
+        <div className="border-t border-line pt-3">
+          <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
+            <div className="min-w-0 flex-1 basis-[200px]">
+              <div className="text-[13px] font-medium">{tr('ui.settings.devices.mirrorLabel')}</div>
+              <p className="mt-0.5 text-[12px] leading-snug text-fg-dim">
+                {tr('ui.settings.devices.mirrorExplain')}
+              </p>
+            </div>
+            <Switch
+              label={tr('ui.settings.devices.mirrorLabel')}
+              checked={mirror}
+              disabled={busy}
+              onChange={(on) => { void toggleMirror(on); }}
+            />
+          </div>
+          {mirror && (
+            <div className="mt-2.5 max-w-xs space-y-1">
+              <label className="block text-[12px] text-fg-dim">
+                {tr('ui.settings.devices.mirrorBudgetGb')}
+                <input
+                  type="number"
+                  min="0.25"
+                  max="1024"
+                  step="any"
+                  className={inputClass}
+                  value={budgetGb}
+                  disabled={busy}
+                  onChange={(e) => setBudgetGb(e.target.value)}
+                />
+              </label>
+              <p className="text-[11.5px] text-fg-dim">{tr('ui.settings.devices.mirrorBudgetHint')}</p>
+            </div>
+          )}
+        </div>
+      )}
       <div className="flex items-center gap-2">
         <button type="button" className={buttonClass} disabled={!dirty || busy || !name.trim()} onClick={save}>{tr('ui.settings.devices.save')}</button>
         {error && <span className="text-[12px] text-danger">{error}</span>}
