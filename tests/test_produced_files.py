@@ -508,3 +508,75 @@ async def test_prune_rows_prioritizes_unshared_and_local_task_rows(db, monkeypat
     remaining = {str(r.id) for r in await ProducedFile.find({'owner_id': 'u1'}) or []}
     assert remaining == {str(shared_task.id), str(shared_chat.id)}
     assert removed == [('u1', str(newer_task.id)), ('u1', str(old_chat.id))]
+
+    # Cap 1 among deliverables: prune oldest first (not task-first).
+    shared_task_newer = ProducedFile(
+        owner_id='u1', task_id='t1', name='task-newer.pdf', created='2026-01-05 00:00:00',
+        shared=True, shown=True,
+    )
+    await shared_task_newer.save()
+    monkeypatch.setattr(service, 'MAX_ROWS_PER_OWNER', 1)
+    await service._prune_rows('u1')  # noqa: SLF001
+    remaining = {str(r.id) for r in await ProducedFile.find({'owner_id': 'u1'}) or []}
+    assert remaining == {str(shared_task_newer.id)}
+
+
+async def test_share_and_share_image_in_task_survive_pruning_at_chat_cap(db, monkeypatch):
+    import io as _io
+
+    from PIL import Image
+
+    from cognitrix.common import folders as F
+    from cognitrix.produced_files import service, storage
+    from cognitrix.produced_files.models import ProducedFile
+    from cognitrix.tools.utils import reset_execution_context
+
+    # Owner is already at MAX_ROWS_PER_OWNER with shared/shown chat files.
+    chat1 = ProducedFile(
+        owner_id='u1', session_id='s1', name='chat-1.pdf', created='2026-01-01 00:00:00',
+        shared=True, shown=True,
+    )
+    chat2 = ProducedFile(
+        owner_id='u1', session_id='s1', name='chat-2.pdf', created='2026-01-02 00:00:00',
+        shared=True, shown=True,
+    )
+    for row in (chat1, chat2):
+        await row.save()
+    monkeypatch.setattr(service, 'MAX_ROWS_PER_OWNER', 2)
+
+    buf = _io.BytesIO()
+    Image.new('RGB', (40, 30), (10, 20, 30)).save(buf, format='PNG')
+    _png(db / 'task-chart.png')
+
+    token = _as('u1', db, task_id='t1', agent_id='a1', run_id='r1')
+    try:
+        shot = await service.share_image(buf.getvalue(), 'shot.png', caption='Screenshot')
+        assert await ProducedFile.get(str(shot.id)) is not None
+        assert storage.resolve(shot.storage_key).is_file()
+        assert await ProducedFile.get(str(chat1.id)) is None
+
+        # A second shared output in the task keeps both the new file and the
+        # just-captured screenshot, evicting the remaining older chat file.
+        rows, errors = await service.share(['task-chart.png'], caption='Chart')
+        assert not errors and len(rows) == 1
+        shared_row = rows[0]
+        assert await ProducedFile.get(str(shared_row.id)) is not None
+        assert storage.resolve(shared_row.storage_key).is_file()
+        assert await ProducedFile.get(str(shot.id)) is not None
+        assert storage.resolve(shot.storage_key).is_file()
+        assert await ProducedFile.get(str(chat2.id)) is None
+    finally:
+        reset_execution_context(token)
+
+    # files_made() also protects the files it returns even when timestamps collide.
+    same_ts = '2026-01-01 00:00:00'
+    monkeypatch.setattr(service, 'now', lambda: same_ts)
+    since = time.time() - 2
+    (db / 'fresh-note.txt').write_text('fresh output')
+    refs = await service.files_made(
+        owner_id='u1', agent_id='a1', session_id='', task_id='t1', run_id='r2',
+        since=since, folders=[F.Folder(str(db), F.WRITE, 'work', True)],
+    )
+    fresh = [r for r in refs if r['name'] == 'fresh-note.txt']
+    assert len(fresh) == 1
+    assert await ProducedFile.get(fresh[0]['id']) is not None

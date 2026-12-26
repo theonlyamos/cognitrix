@@ -7,6 +7,7 @@ import logging
 import os
 import time
 import weakref
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -109,16 +110,25 @@ def _remove_folders(owner_id: str, file_ids: list[str]) -> None:
         storage.remove_folder(owner_id, file_id)
 
 
-async def _prune_rows(owner_id: str) -> None:
+def _prune_key(row: ProducedFile) -> tuple[bool, bool, str, str]:
+    deliverable = bool(row.shared or row.shown)
+    # Within unshared shelf rows, evict local-only task clutter before chat
+    # shelf rows. Once pruning reaches shared/shown deliverables, evict oldest
+    # first so newer task outputs are not evicted ahead of older chat files.
+    return (deliverable, deliverable or not bool(row.task_id), row.created or '', str(row.id))
+
+
+async def _prune_rows(owner_id: str, keep: Iterable[str] = ()) -> None:
     rows = await ProducedFile.find({'owner_id': owner_id}) or []
     extra = len(rows) - MAX_ROWS_PER_OWNER
     if extra <= 0:
         return
-    # Prune unshared/unshown shelf rows before deliverables, and local-only
-    # task rows before synced chat rows so task volume does not evict chat
-    # files referenced by paired devices.
-    rows.sort(key=lambda r: (bool(r.shared or r.shown), not bool(r.task_id), r.created or '', str(r.id)))
-    to_prune = rows[:extra]
+    protected = {str(rid) for rid in keep if rid}
+    candidates = [r for r in rows if str(r.id) not in protected]
+    if not candidates:
+        return
+    candidates.sort(key=_prune_key)
+    to_prune = candidates[:extra]
     ids = [str(r.id) for r in to_prune]
     db_path = _sqlite_db_path()
     if db_path is not None:
@@ -337,7 +347,7 @@ async def share(paths: list[str], caption: str = '') -> tuple[list[ProducedFile]
             continue
         rows.append(row)
     if rows:
-        await _prune_rows(str(ctx.user_id))
+        await _prune_rows(str(ctx.user_id), keep=[str(r.id) for r in rows])
     return rows, errors
 
 
@@ -369,7 +379,7 @@ async def share_image(data: bytes, name: str, caption: str = '') -> ProducedFile
     except BaseException:
         await ProducedFile.delete_many({'id': str(row.id)})
         raise
-    await _prune_rows(str(ctx.user_id))
+    await _prune_rows(str(ctx.user_id), keep=[str(row.id)])
     return row
 
 
@@ -478,7 +488,7 @@ async def files_made(*, owner_id: str, agent_id: str, session_id: str, task_id: 
                 await ProducedFile.update_one({'id': str(row.id)}, {'shown': True})
                 row.shown = True
     if rows:
-        await _prune_rows(owner_id)
+        await _prune_rows(owner_id, keep=[str(r.id) for r in (*shared, *rows)])
     return [ref(r) for r in shared] + [ref(r) for r in rows]
 
 
