@@ -1,8 +1,10 @@
+import { useEffect, useRef } from 'react';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { StageProvider, useStage, type StageContextValue } from '@/context/StageContext';
 import type { StageTarget } from '@/lib/stage';
+import { stageSwarmsSignature, type Swarm } from '@/lib/swarms';
 import StageHost from '@/components/stage/StageHost';
 import StagePane from '@/components/stage/StagePane';
 import MobileStageSheet from '@/components/stage/MobileStageSheet';
@@ -411,6 +413,139 @@ describe('StageHost', () => {
       h.stage.openStage({ kind: 'files', mode: 'file' });
     });
     expect(await screen.findByText('No file selected')).toBeInTheDocument();
+  });
+
+  it('refreshes Stage Inspector when swarm worker or ledger data changes without changing swarm id or status', async () => {
+    const makeSwarm = (workerStatus: 'running' | 'done', merged: boolean, doneCount: number): Swarm => ({
+      id: 'swarm-1',
+      session_id: 'sess-1',
+      agent_name: 'Assistant',
+      title: 'Fix PR findings',
+      mode: 'fanout',
+      status: 'running',
+      stop_reason: '',
+      judge: {},
+      ledger: {
+        total: 2,
+        done: doneCount,
+        failed: 0,
+        stopped: 0,
+        running: 2 - doneCount,
+        queued: 0,
+        tokens: 1200,
+        token_budget: 100000,
+      },
+      started_at: '2026-12-26T00:00:00Z',
+      finished_at: '',
+      workers: [
+        {
+          id: 'w-1',
+          name: 'backend-fix',
+          role: 'Coder',
+          agent_id: 'ag-1',
+          agent_name: 'Coder',
+          model: '',
+          brief: 'Fix settings validation',
+          depends_on: [],
+          may_edit: true,
+          status: workerStatus,
+          stalled: false,
+          chat_id: 'chat-w1',
+          summary: workerStatus === 'done' ? 'Done' : '',
+          error: '',
+          tokens: 600,
+          review: '',
+          changed: workerStatus === 'done' ? 2 : 0,
+          branch: 'swarm/w-1',
+          merged,
+          added_by: 'lead',
+          last_step: workerStatus === 'done' ? 'Finished' : 'Running tests',
+        },
+      ],
+    });
+
+    const runningSwarm = makeSwarm('running', false, 0);
+    const workerDoneSwarm = makeSwarm('done', false, 1);
+    const workerMergedSwarm = makeSwarm('done', true, 1);
+
+    expect(stageSwarmsSignature([runningSwarm])).toBe(stageSwarmsSignature([makeSwarm('running', false, 0)]));
+    expect(stageSwarmsSignature([workerDoneSwarm])).not.toBe(stageSwarmsSignature([runningSwarm]));
+    expect(stageSwarmsSignature([workerMergedSwarm])).not.toBe(stageSwarmsSignature([workerDoneSwarm]));
+
+    function InspectorBridge({ swarms }: { swarms: Swarm[] }) {
+      const stage = useStage();
+      const swarmsRef = useRef(swarms);
+      swarmsRef.current = swarms;
+      const sig = stageSwarmsSignature(swarms);
+      useEffect(() => {
+        const unregister = stage.registerChatSlots({
+          agentId: 'ag-1',
+          renderInspector: () => (
+            <div data-testid="stage-swarm-inspector">
+              {swarmsRef.current.map((s) => (
+                <div key={s.id}>
+                  <span data-testid="ledger-done">{s.ledger.done}/{s.ledger.total}</span>
+                  {s.workers.map((w) => (
+                    <div key={w.id}>
+                      <span data-testid="worker-status">{w.status}</span>
+                      {w.status === 'done' && w.may_edit && !w.merged && (
+                        <button type="button">Merge {w.name}</button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+          ),
+        });
+        return unregister;
+      }, [stage.registerChatSlots, sig]);
+      useEffect(() => {
+        stage.openStage({ kind: 'files', mode: 'inspector' });
+      }, [stage.openStage]);
+      return null;
+    }
+
+    const { rerender } = render(
+      <MemoryRouter initialEntries={['/']}>
+        <StageProvider>
+          <InspectorBridge swarms={[runningSwarm]} />
+          <StagePane />
+        </StageProvider>
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId('worker-status')).toHaveTextContent('running');
+    expect(screen.getByTestId('ledger-done')).toHaveTextContent('0/2');
+    expect(screen.queryByRole('button', { name: 'Merge backend-fix' })).not.toBeInTheDocument();
+
+    rerender(
+      <MemoryRouter initialEntries={['/']}>
+        <StageProvider>
+          <InspectorBridge swarms={[workerDoneSwarm]} />
+          <StagePane />
+        </StageProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('worker-status')).toHaveTextContent('done');
+      expect(screen.getByTestId('ledger-done')).toHaveTextContent('1/2');
+      expect(screen.getByRole('button', { name: 'Merge backend-fix' })).toBeInTheDocument();
+    });
+
+    rerender(
+      <MemoryRouter initialEntries={['/']}>
+        <StageProvider>
+          <InspectorBridge swarms={[workerMergedSwarm]} />
+          <StagePane />
+        </StageProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: 'Merge backend-fix' })).not.toBeInTheDocument();
+    });
   });
 
   it('catches render errors in ErrorBoundary, supports Retry and Close Stage, and resets on target key change', async () => {

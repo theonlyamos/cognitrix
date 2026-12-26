@@ -88,7 +88,7 @@ import AutoApproveConfirm from '@/components/AutoApproveConfirm';
 import ContinueOnDeviceDialog from '@/components/ContinueOnDeviceDialog';
 import { useAutoApprove } from '@/lib/autoApprove';
 import { SwarmCard } from '@/components/SwarmCard';
-import { useChatSwarms } from '@/lib/swarms';
+import { stageSwarmsSignature, useChatSwarms } from '@/lib/swarms';
 import ChatModelPicker, { type ChatModel } from '@/components/ChatModelPicker';
 import { LimitsGauge, OutOfUsageCard } from '@/components/HarnessLimits';
 import { getChatFolders, setChatFolders, type WorkFolder } from '@/lib/folders';
@@ -3913,15 +3913,47 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const stageSlotsRef = useRef(currentStageSlots);
   stageSlotsRef.current = currentStageSlots;
 
-  const agentsSlotKey = agents.map((a) => `${a.id}\x1f${a.name}\x1f${a.avatar ?? ''}`).join('\x1e');
+  const agentsSlotKey = useMemo(
+    () => agents.map((a) => `${a.id}\x1f${a.name}\x1f${a.avatar ?? ''}\x1f${agentModel(a)}`).join('\x1e'),
+    [agents],
+  );
+  const swarmsSlotKey = useMemo(
+    () => stageSwarmsSignature(chatSwarms.swarms),
+    [chatSwarms.swarms],
+  );
+  const changesSlotKey = useMemo(
+    () => JSON.stringify(chatChanges.changes ?? null),
+    [chatChanges.changes],
+  );
+  const chatItemsSlotKey = useMemo(
+    () => JSON.stringify(chatItems ?? null),
+    [chatItems],
+  );
+  const chatAppViewsSlotKey = useMemo(
+    () => JSON.stringify(chatAppViews),
+    [chatAppViews],
+  );
+  const chatFilesSlotKey = useMemo(
+    () => JSON.stringify(chatFiles),
+    [chatFiles],
+  );
+  const projectDesktopLabelsKey = useMemo(
+    () => JSON.stringify(projectDesktopLabels),
+    [projectDesktopLabels],
+  );
   const stageRenderKey = [
     picking ? '1' : '0',
     changedFilesKey,
+    changesSlotKey,
     chatChanges.working ? '1' : '0',
     chatChanges.error,
     chatPcDevice?.id ?? '',
+    chatPcDevice?.name ?? '',
+    chatPcDevice?.online ? '1' : '0',
+    chatPcDevice?.paused ? '1' : '0',
     chatDesktopName ?? '',
     computerFocus ?? '',
+    projectDesktopLabelsKey,
     String(takeOverRequest?.at ?? 0),
     agentDesktop?.name ?? '',
     agentDesktop?.held_by ?? '',
@@ -3929,17 +3961,15 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     projectDesktop ?? '',
     chatProject?.id ?? '',
     chatProject?.name ?? '',
-    workerDesktops.map((d) => `${d.name}:${d.heldBy ?? ''}`).join(','),
-    approvals.map((a) => a.request_id).join(','),
-    question?.request_id ?? '',
-    (chatItems?.pages ?? []).map((p) => `${p.id}:${p.updated ?? ''}`).join(','),
-    String(chatItems?.files.length ?? 0),
+    workerDesktops.map((d) => `${d.name}:${d.label}:${d.heldBy ?? ''}`).join(','),
+    sidebarWaiting.map((w) => `${w.id}\x1f${w.kind}\x1f${w.title}\x1f${w.detail ?? ''}`).join('\x1e'),
+    chatItemsSlotKey,
     Array.from(newPageIds).sort().join(','),
-    chatAppViews.map((v) => v.id).join(','),
+    chatAppViewsSlotKey,
     chatImages.map((img) => img.id).join(','),
-    chatFiles.map((f) => f.id).join(','),
-    chatActivity.map((a) => `${a.key}:${a.status}`).join(','),
-    chatSwarms.swarms.map((s) => `${s.id}:${s.status}`).join(','),
+    chatFilesSlotKey,
+    chatActivity.map((a) => `${a.key}\x1f${a.name}\x1f${a.status}`).join('\x1e'),
+    swarmsSlotKey,
     busy ? '1' : '0',
     foldersUnavailable ? '1' : '0',
     deviceFolders.status,
