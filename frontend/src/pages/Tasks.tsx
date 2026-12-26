@@ -76,7 +76,8 @@ export default function Tasks({ embedded = false, initialFilter }: TasksProps = 
   const [localShow, setLocalShow] = useState<Show>(() => initialFilter ?? 'all');
 
   useEffect(() => {
-    if (embedded && initialFilter) setLocalShow(initialFilter);
+    if (!embedded) return;
+    setLocalShow(initialFilter ?? 'all');
   }, [embedded, initialFilter]);
 
   const show: Show = embedded

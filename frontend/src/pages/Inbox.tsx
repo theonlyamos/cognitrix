@@ -494,7 +494,8 @@ export default function Inbox({
   const [localTab, setLocalTab] = useState<InboxTab>(() => toInboxTab(initialTab));
 
   useEffect(() => {
-    if (embedded && initialTab) setLocalTab(toInboxTab(initialTab));
+    if (!embedded) return;
+    setLocalTab(toInboxTab(initialTab));
   }, [embedded, initialTab]);
 
   const tab: InboxTab = embedded

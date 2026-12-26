@@ -217,4 +217,86 @@ describe('TaskDetail embedded runId default transcript selection', () => {
       expect(api.get).toHaveBeenCalledWith('/sessions/runs/run-latest');
     });
   });
+
+  it('preserves switching from one explicit historical run to another while a third run is active', async () => {
+    api.get.mockImplementation(async (path: string) => {
+      if (path === '/tasks/task-1') {
+        return {
+          data: {
+            id: 'task-1',
+            title: 'Weekly digest',
+            description: 'Compile updates',
+            status: 'in_progress',
+            agent_id: 'agent-1',
+          },
+        };
+      }
+      if (path === '/tasks/task-1/runs') {
+        return {
+          data: [
+            {
+              id: 'run-live',
+              task_id: 'task-1',
+              status: 'running',
+              started_at: '2026-12-25T12:00:00Z',
+              finished_at: null,
+              plan: [{ index: 0, title: 'Live step', status: 'running', agent_id: 'agent-1' }],
+            },
+            {
+              id: 'run-hist-2',
+              task_id: 'task-1',
+              status: 'completed',
+              started_at: '2026-12-24T10:00:00Z',
+              finished_at: '2026-12-24T10:01:00Z',
+              plan: [{ index: 0, title: 'Hist 2', status: 'completed', agent_id: 'agent-1' }],
+            },
+            {
+              id: 'run-hist-1',
+              task_id: 'task-1',
+              status: 'completed',
+              started_at: '2026-12-23T10:00:00Z',
+              finished_at: '2026-12-23T10:01:00Z',
+              plan: [{ index: 0, title: 'Hist 1', status: 'completed', agent_id: 'agent-1' }],
+            },
+          ],
+        };
+      }
+      if (path === '/sessions/tasks/task-1') return { data: [] };
+      if (path === '/sessions/runs/run-hist-1') return { data: [{ id: 'sess-h1', step_index: null }] };
+      if (path === '/sessions/runs/run-hist-2') return { data: [{ id: 'sess-h2', step_index: null }] };
+      if (path === '/sessions/runs/run-live') return { data: [{ id: 'sess-live', step_index: 0 }] };
+      if (path === '/sessions/sess-h1/chat') return { data: [{ role: 'assistant', content: 'Hist 1 synthesis' }] };
+      if (path === '/sessions/sess-h2/chat') return { data: [{ role: 'assistant', content: 'Hist 2 synthesis' }] };
+      if (path === '/tasks/task-1/runs/run-hist-1/result') {
+        return { data: { kind: 'text', summary: 'Hist 1 summary', body: 'Hist 1 summary' } };
+      }
+      if (path === '/tasks/task-1/runs/run-hist-2/result') {
+        return { data: { kind: 'text', summary: 'Hist 2 summary', body: 'Hist 2 summary' } };
+      }
+      return { data: [] };
+    });
+
+    const { rerender } = render(
+      <MemoryRouter>
+        <TaskDetail embedded taskId="task-1" runId="run-hist-1" />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(api.get).toHaveBeenCalledWith('/sessions/runs/run-hist-1');
+      expect(api.get).toHaveBeenCalledWith('/sessions/sess-h1/chat');
+    });
+
+    rerender(
+      <MemoryRouter>
+        <TaskDetail embedded taskId="task-1" runId="run-hist-2" />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(api.get).toHaveBeenCalledWith('/sessions/runs/run-hist-2');
+      expect(api.get).toHaveBeenCalledWith('/sessions/sess-h2/chat');
+    });
+    expect(api.get).not.toHaveBeenCalledWith('/sessions/runs/run-live');
+  });
 });

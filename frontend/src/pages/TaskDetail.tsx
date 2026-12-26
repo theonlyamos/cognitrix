@@ -697,16 +697,6 @@ export default function TaskDetail({
     dispatchLive({ type: 'reset' });
   }, [selectedRunId]);
 
-  // Sync explicit runId (prop or ?run= query) when updated without suppressing default transcript selection.
-  useEffect(() => {
-    if (prevRunIdRef.current === explicitRunId) return;
-    prevRunIdRef.current = explicitRunId;
-    if (!explicitRunId) return;
-    manualPickRef.current = false;
-    setSelectedRunId(explicitRunId);
-    setSelected(null);
-  }, [explicitRunId]);
-
   // Fetch an explicitly requested historical run when it is outside the first history page.
   useEffect(() => {
     if (!explicitRunKey || !taskId || !explicitRunId) {
@@ -738,8 +728,20 @@ export default function TaskDetail({
     };
   }, [explicitRunInPages, explicitRunId, explicitRunKey, resolvedExplicitRun?.key, runs, taskId]);
 
-  // Default run selection: honor explicit runId when present, else active run while live, else newest.
+  // Coordinate explicit runId synchronization with default run selection so a pending
+  // explicit run change (prop or ?run=) is never overwritten by an active run in the same commit.
   useEffect(() => {
+    if (prevRunIdRef.current !== explicitRunId) {
+      prevRunIdRef.current = explicitRunId;
+      if (explicitRunId) {
+        manualPickRef.current = false;
+        if (selectedRunId !== explicitRunId) {
+          setSelectedRunId(explicitRunId);
+          setSelected(null);
+        }
+        return;
+      }
+    }
     if (explicitRunId && selectedRunId === explicitRunId) {
       if (
         runs === null

@@ -73,9 +73,8 @@ export default function AgentDetail({
   );
 
   useEffect(() => {
-    if (embedded && initialTab !== undefined) {
-      setLocalTab(initialTab === 'edit' ? 'general' : initialTab);
-    }
+    if (!embedded) return;
+    setLocalTab(initialTab === 'edit' ? 'general' : initialTab);
   }, [embedded, initialTab]);
 
   const tabParam = embedded ? localTab : (initialTab ?? routeTab);

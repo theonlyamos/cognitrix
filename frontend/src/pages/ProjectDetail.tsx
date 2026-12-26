@@ -97,9 +97,8 @@ function ProjectPage({
   const [localChangesChatId, setLocalChangesChatId] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!embedded || !initialTab) return;
-    const found = TABS.find((t) => t === initialTab);
-    if (found) setLocalTab(found);
+    if (!embedded) return;
+    setLocalTab(TABS.find((t) => t === initialTab) ?? 'overview');
   }, [embedded, initialTab]);
 
   const tab: Tab = embedded ? localTab : (TABS.find((t) => t === (initialTab ?? rawTab)) ?? 'overview');
