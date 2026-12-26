@@ -125,7 +125,11 @@ async def read_artifact(artifact_id: str, version: int = 0, *, parent=None) -> T
         asked = int(version or 0) or shown
         if asked != shown and not store.can_edit(role):
             return ToolOutcome.failure('no_version', f'Only version {shown} of this artifact is shared with this person.')
-        source = store.read_source(page, asked)
+        vid = ''
+        if not store.can_edit(role):
+            canonical = await store.viewer_version_row(page, role)
+            vid = str(canonical.id) if canonical is not None else ''
+        source = await store.read_source_async(page, asked, version_id=vid)
     except store.PageError as exc:
         return _failure(exc)
     cut = len(source) > READ_LIMIT
@@ -335,7 +339,11 @@ async def check_artifact(artifact_id: str, views: list[str] | None = None, full_
     try:
         page, role = await store.page_for(str(artifact_id or '').strip(), user_key)
         shown = store.viewer_version(page, role)
-        source = store.read_source(page, shown)
+        vid = ''
+        if not store.can_edit(role):
+            canonical = await store.viewer_version_row(page, role)
+            vid = str(canonical.id) if canonical is not None else ''
+        source = await store.read_source_async(page, shown, version_id=vid)
         wanted = check.clean_views(views)
         results = await check.look(page, source, user_key, views=wanted, full_page=bool(full_page),
                                    scroll_y=int(scroll_y or 0))

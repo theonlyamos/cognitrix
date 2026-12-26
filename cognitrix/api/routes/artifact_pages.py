@@ -392,9 +392,21 @@ async def page_source(page_id: str, v: int | None = None, ctx: AuthContext = Dep
                       version_id: str = ''):
     page, role = await _page(page_id, ctx)
     number, vid = await _resolve_version(page, role, v, version_id)
+    resolved_vid = vid
+    if not resolved_vid:
+        if number == int(page.version) and page.head_version_id:
+            resolved_vid = str(page.head_version_id)
+        else:
+            from cognitrix.artifact_pages.models import ArtifactVersion
+
+            rows = await ArtifactVersion.find({'page_id': str(page.id), 'number': number}) or []
+            if rows:
+                resolved_vid = str(
+                    sorted(rows, key=lambda r: (str(r.created or ''), str(r.id)), reverse=True)[0].id
+                )
     try:
-        source = await store.read_source_async(page, number, version_id=vid)
-        return {'version': number, 'version_id': vid, 'format': page.format, 'source': source}
+        source = await store.read_source_async(page, number, version_id=resolved_vid)
+        return {'version': number, 'version_id': resolved_vid, 'format': page.format, 'source': source}
     except store.PageError as exc:
         raise _bad(exc)
 

@@ -2193,7 +2193,10 @@ class Engine:
                 if rule.refresh and any(c in changes and c in row.keys() and changes[c] != row[c]
                                         for c in rule.refresh[0]):
                     # Made again elsewhere: this device's copy is out of date.
-                    self.dropped.append((table, dict(row)))
+                    # Mark as refresh (not delete) so drop_copies keeps reference-level offline pins.
+                    refreshed = dict(row)
+                    refreshed['_sync_refresh'] = True
+                    self.dropped.append((table, refreshed))
                     for column, reset in rule.refresh[1]:
                         if column in columns:
                             changes[column] = reset

@@ -553,6 +553,7 @@ def forget_blob(
     ref_table: str = '',
     ref_id: str = '',
     force_unpin: bool = False,
+    refresh: bool = False,
     svc: Any = None,
 ) -> None:
     ref_id_str = str(ref_id or '')
@@ -578,10 +579,12 @@ def forget_blob(
                     conn, sha256, exclude_table=ref_table, exclude_id=ref_id_str, svc=svc,
                 )
                 if not still_pinned and not still_held:
-                    if force_unpin:
+                    if force_unpin or refresh:
                         conn.execute('DELETE FROM syncblobs WHERE sha256 = ?', (sha256,))
                     else:
                         conn.execute('DELETE FROM syncblobs WHERE sha256 = ? AND pinned_offline = 0', (sha256,))
+                elif refresh and still_pinned and not still_held:
+                    conn.execute("UPDATE syncblobs SET state = 'missing' WHERE sha256 = ?", (sha256,))
             if ref_table and ref_id_str:
                 rows = conn.execute(
                     'SELECT sha256 FROM syncblobs WHERE ref_table = ? AND ref_id = ?',
@@ -595,15 +598,20 @@ def forget_blob(
                     if s.startswith('ref:'):
                         if force_unpin:
                             conn.execute('DELETE FROM syncblobs WHERE sha256 = ?', (s,))
-                        else:
+                        elif not refresh:
                             conn.execute('DELETE FROM syncblobs WHERE sha256 = ? AND pinned_offline = 0', (s,))
-                    elif not _sha_is_protected_by_syncpins(conn, s) and not _sha_has_other_local_ref(
-                        conn, s, exclude_table=ref_table, exclude_id=ref_id_str, svc=svc,
-                    ):
-                        if force_unpin:
-                            conn.execute('DELETE FROM syncblobs WHERE sha256 = ?', (s,))
-                        else:
-                            conn.execute('DELETE FROM syncblobs WHERE sha256 = ? AND pinned_offline = 0', (s,))
+                    else:
+                        still_pinned = _sha_is_protected_by_syncpins(conn, s)
+                        still_held = _sha_has_other_local_ref(
+                            conn, s, exclude_table=ref_table, exclude_id=ref_id_str, svc=svc,
+                        )
+                        if not still_pinned and not still_held:
+                            if force_unpin or refresh:
+                                conn.execute('DELETE FROM syncblobs WHERE sha256 = ?', (s,))
+                            else:
+                                conn.execute('DELETE FROM syncblobs WHERE sha256 = ? AND pinned_offline = 0', (s,))
+                        elif refresh and still_pinned and not still_held:
+                            conn.execute("UPDATE syncblobs SET state = 'missing' WHERE sha256 = ?", (s,))
 
     for s in shas_to_clear:
         if not ref_table or not ref_id_str:

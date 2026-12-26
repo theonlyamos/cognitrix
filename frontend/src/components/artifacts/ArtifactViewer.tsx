@@ -660,7 +660,7 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
                 {source?.version === shownVersion && source?.versionId === activeVersionId ? source.text : 'loading…'}
               </pre>
             ) : editing ? (
-              <DataDocument pageId={page.id} format={dataFormat!} latest={page.version} onSaved={() => void load()} />
+              <DataDocument pageId={page.id} format={dataFormat!} latest={page.version} latestVersionId={page.head_version_id || ''} onSaved={() => void load()} />
             ) : frame ? (
               <ArtifactFrame url={frame.url} title={page.title} pageId={page.id} allowed={page.allowed_powers} pins={pins}
                 picking={picking} onPin={(id) => { if (id !== 'draft') { setActiveThread(id); setCommentsOpen(true); } }}

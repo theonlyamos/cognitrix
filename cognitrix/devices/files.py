@@ -637,6 +637,7 @@ async def _produced_file(peer: str, args: dict[str, Any], send) -> dict[str, Any
 def _drop_one(table: str, row: dict[str, Any]) -> None:
     from cognitrix.devices import blobs
 
+    is_refresh = bool(row.get('_sync_refresh'))
     if table == 'produced_files':
         from cognitrix.produced_files import storage
 
@@ -647,7 +648,8 @@ def _drop_one(table: str, row: dict[str, Any]) -> None:
                     sha256=str(row.get('sha256') or ''),
                     ref_table='produced_files',
                     ref_id=str(row['id']),
-                    force_unpin=True,
+                    force_unpin=not is_refresh,
+                    refresh=is_refresh,
                 )
         return
     if table == 'artifacts':
@@ -662,7 +664,12 @@ def _drop_one(table: str, row: dict[str, Any]) -> None:
                 path.unlink()
         if row.get('id'):
             with contextlib.suppress(Exception):
-                blobs.forget_blob(ref_table='artifacts', ref_id=str(row['id']), force_unpin=True)
+                blobs.forget_blob(
+                    ref_table='artifacts',
+                    ref_id=str(row['id']),
+                    force_unpin=not is_refresh,
+                    refresh=is_refresh,
+                )
         return
     if table == 'artifact_pages':
         import shutil
@@ -673,7 +680,12 @@ def _drop_one(table: str, row: dict[str, Any]) -> None:
             with contextlib.suppress(Exception):
                 shutil.rmtree(store.page_dir(str(row['id'])), ignore_errors=True)
             with contextlib.suppress(Exception):
-                blobs.forget_blob(ref_table='artifact_pages', ref_id=str(row['id']), force_unpin=True)
+                blobs.forget_blob(
+                    ref_table='artifact_pages',
+                    ref_id=str(row['id']),
+                    force_unpin=not is_refresh,
+                    refresh=is_refresh,
+                )
         return
     if table == 'artifact_versions':
         from cognitrix.artifact_pages import store
@@ -688,7 +700,8 @@ def _drop_one(table: str, row: dict[str, Any]) -> None:
                     sha256=str(row.get('sha256') or ''),
                     ref_table='artifact_versions',
                     ref_id=vid,
-                    force_unpin=True,
+                    force_unpin=not is_refresh,
+                    refresh=is_refresh,
                 )
 
 

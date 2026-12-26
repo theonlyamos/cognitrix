@@ -986,9 +986,61 @@ async def test_s2_save_edit_and_route_reject_stale_base_version_id_at_same_versi
     assert exc.value.status_code == 409
 
     # Matching base_version_id succeeds and advances version + head_version_id.
+    src_peer = await routes.page_source(pid, ctx=_ctx(amos))
+    assert src_peer['version'] == 1 and src_peer['version_id'] == str(peer_ver.id)
+
     saved = await routes.save_content(
         pid,
-        routes.ContentBody(content=new_body, base_version=1, base_version_id=str(peer_ver.id)),
+        routes.ContentBody(content=new_body, base_version=1, base_version_id=src_peer['version_id']),
         _ctx(amos),
     )
     assert saved['version'] == 2 and saved['head_version_id'] and saved['head_version_id'] != str(peer_ver.id)
+
+
+async def test_read_and_check_artifact_tools_lazy_fetch_missing_source_from_peer(db, monkeypatch):
+    from cognitrix.artifact_pages import check, store
+    from cognitrix.devices import files as device_files
+
+    amos = await _user('Amos', 'amos_lazy@example.com')
+    _as(amos)
+    pid = _page_id(await _tool('publish_artifact', title='Large Report', content='<h1>Fetched from peer</h1>'))
+    page = await store.get_page(pid)
+    head_vid = str(page.head_version_id)
+    src_path = store.version_source_path(pid, head_vid)
+    assert src_path.is_file()
+
+    # Remove the local copy to simulate an uncached (>2 MiB or historical) version on a non-mirror device.
+    src_path.unlink()
+    assert not src_path.exists()
+
+    fetched: list[tuple[str, str]] = []
+
+    async def fake_fetch(page_obj, ver_obj):
+        fetched.append((str(page_obj.id), str(ver_obj.id)))
+        store.version_source_path(str(page_obj.id), str(ver_obj.id)).write_text(
+            '<h1>Fetched from peer</h1>', encoding='utf-8',
+        )
+        return True
+
+    monkeypatch.setattr(device_files, 'fetch_page_version', fake_fetch)
+
+    out_read = await _tool('read_artifact', artifact_id=pid)
+    assert out_read.status == 'success'
+    assert 'Fetched from peer' in out_read.text
+    assert fetched == [(pid, head_vid)]
+
+    # Remove local copy again and verify check_artifact also uses the lazy-fetch path.
+    src_path.unlink()
+    seen_sources: list[str] = []
+
+    async def fake_look(page_obj, source, owner, *, views, full_page, scroll_y):
+        seen_sources.append(source)
+        return [{'view': 'desktop-light', 'ok': True, 'width': 1280, 'height': 800,
+                 'page_height': 400, 'page_width': 1280, 'shot_top': 0, 'shot_height': 400,
+                 'text_length': 17, 'screenshot': '', 'errors': [], 'console': [], 'failed': []}]
+
+    monkeypatch.setattr(check, 'look', fake_look)
+    out_check = await _tool('check_artifact', artifact_id=pid, views=['desktop-light'])
+    assert out_check.status == 'success'
+    assert seen_sources == ['<h1>Fetched from peer</h1>']
+    assert fetched == [(pid, head_vid), (pid, head_vid)]

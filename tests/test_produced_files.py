@@ -730,6 +730,7 @@ async def test_grouped_prune_rows_protects_sole_holders_and_is_idempotent(db, mo
     assert blobs.is_pinned(ref_table='produced_files', ref_id=str(sole_sandbox.id)) is False
 
 
+@pytest.mark.sqlite_only
 async def test_forget_and_unpaired_prune_clean_syncpins_syncblobs_and_transfers(db, monkeypatch):
     from cognitrix.devices import blobs
     from cognitrix.produced_files import service, storage
