@@ -37,6 +37,8 @@ const COMMANDS: &[&str] = &[
     "check_for_update",
     "install_update",
     "update_progress",
+    "update_status",
+    "dismiss_update_error",
     "take_pending_link",
 ];
 
