@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chatsEdited } from '@/lib/chatNav';
 import TeamChat from './TeamChat';
 import ChatScreen, { TeamChatLink } from './ChatScreen';
@@ -37,6 +37,10 @@ function renderTeamChat(search = '?chat=tc1') {
 }
 
 describe('TeamChat and the app sidebar', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   beforeEach(() => {
     Element.prototype.scrollTo = vi.fn();
     apiPost.mockReset().mockResolvedValue({ data: {} });
@@ -90,26 +94,112 @@ describe('TeamChat and the app sidebar', () => {
     expect(screen.queryByRole('group', { name: 'Which channel?' })).not.toBeInTheDocument();
   });
 
-  it('clears a pending question card silently when /agents/question returns 404 after server auto-submit', async () => {
+  it('clears a pending question card silently on auto-submit 404 and keeps it mounted silently on auto-submit 409', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-07-20T12:00:00Z'));
     renderTeamChat();
-    await screen.findByText('Draft the launch post');
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByText('Draft the launch post')).toBeVisible();
+
+    // 409 on auto-submit: question still pending on server -> card stays mounted with no error.
     act(() => stream.emit({ data: {
       type: 'question_request',
-      request_id: 'q-team-404',
+      request_id: 'q-team-409',
       prompt: 'Which channel?',
       options: [{ id: 'blog', label: 'Blog' }, { id: 'email', label: 'Email' }],
       allow_free_text: false,
       recommended_option_id: 'blog',
+      auto_submit_seconds: 10,
+      auto_submit_at: '2026-07-20T12:00:10Z',
     } }));
     expect(screen.getByRole('group', { name: 'Which channel?' })).toBeVisible();
 
-    apiPost.mockRejectedValueOnce({ isAxiosError: true, response: { status: 404, data: { detail: 'Not found' } } });
-    fireEvent.click(screen.getByRole('button', { name: 'Submit answer' }));
-
-    await waitFor(() => {
-      expect(screen.queryByRole('group', { name: 'Which channel?' })).not.toBeInTheDocument();
+    apiPost.mockRejectedValueOnce({ isAxiosError: true, response: { status: 409, data: { detail: 'Timer stopped' } } });
+    await act(async () => { vi.advanceTimersByTime(10_000); });
+    expect(apiPost).toHaveBeenCalledWith('/agents/question', {
+      request_id: 'q-team-409',
+      action: 'answer',
+      answers: [{ question_id: 'q1', option_ids: ['blog'] }],
+      auto_submitted: true,
     });
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('group', { name: 'Which channel?' })).toBeVisible();
+    expect(screen.queryByText(/could not be sent/i)).not.toBeInTheDocument();
+
+    // 404 on auto-submit: already resolved on server -> card clears silently with no error.
+    act(() => stream.emit({ data: {
+      type: 'question_request',
+      request_id: 'q-team-404',
+      prompt: 'Which audience?',
+      options: [{ id: 'all', label: 'Everyone' }, { id: 'beta', label: 'Beta' }],
+      allow_free_text: false,
+      recommended_option_id: 'all',
+      auto_submit_seconds: 5,
+      auto_submit_at: '2026-07-20T12:00:15Z',
+    } }));
+    expect(screen.getByRole('group', { name: 'Which audience?' })).toBeVisible();
+
+    apiPost.mockRejectedValueOnce({ isAxiosError: true, response: { status: 404, data: { detail: 'Not found' } } });
+    await act(async () => { vi.advanceTimersByTime(5_000); });
+    expect(apiPost).toHaveBeenCalledWith('/agents/question', {
+      request_id: 'q-team-404',
+      action: 'answer',
+      answers: [{ question_id: 'q1', option_ids: ['all'] }],
+      auto_submitted: true,
+    });
+    expect(screen.queryByRole('group', { name: 'Which audience?' })).not.toBeInTheDocument();
+    expect(screen.queryByText(/could not be sent/i)).not.toBeInTheDocument();
+  });
+
+  it('keeps the question card mounted and surfaces error text on manual 404 and 500, and keeps it open on stop_timer 404', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-07-20T12:00:00Z'));
+    renderTeamChat();
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByText('Draft the launch post')).toBeVisible();
+
+    act(() => stream.emit({ data: {
+      type: 'question_request',
+      request_id: 'q-team-manual',
+      prompt: 'Which tone?',
+      options: [{ id: 'warm', label: 'Warm' }, { id: 'direct', label: 'Direct' }],
+      allow_free_text: false,
+      recommended_option_id: 'warm',
+      auto_submit_seconds: 30,
+      auto_submit_at: '2026-07-20T12:00:30Z',
+    } }));
+    const card = screen.getByRole('group', { name: 'Which tone?' });
+    expect(card).toBeVisible();
+
+    // Manual answer 404 -> card stays mounted and shows aria-live error message.
+    apiPost.mockRejectedValueOnce({ isAxiosError: true, response: { status: 404, data: { detail: 'Not found' } } });
+    await act(async () => {
+      fireEvent.click(within(card).getByRole('button', { name: 'Submit answer' }));
+    });
+    expect(screen.getByRole('group', { name: 'Which tone?' })).toBeVisible();
+    const err404 = within(card).getByText('Could not send your answer. Try again.');
+    expect(err404).toBeVisible();
+    expect(err404).toHaveAttribute('aria-live', 'polite');
+
+    // Manual answer 500 -> card stays mounted and shows aria-live error message.
+    apiPost.mockRejectedValueOnce({ isAxiosError: true, response: { status: 500, data: { detail: 'Server error' } } });
+    await act(async () => {
+      fireEvent.click(within(card).getByRole('button', { name: 'Submit answer' }));
+    });
+    expect(screen.getByRole('group', { name: 'Which tone?' })).toBeVisible();
+    expect(within(card).getByText('Could not send your answer. Try again.')).toBeVisible();
+
+    // stop_timer 404 -> card stays mounted, countdown removed, no error shown.
+    apiPost.mockRejectedValueOnce({ isAxiosError: true, response: { status: 404, data: { detail: 'Timer already stopped' } } });
+    await act(async () => {
+      fireEvent.click(within(card).getByRole('button', { name: 'Stop countdown' }));
+    });
+    expect(apiPost).toHaveBeenCalledWith('/agents/question', {
+      request_id: 'q-team-manual',
+      action: 'stop_timer',
+    });
+    expect(screen.getByRole('group', { name: 'Which tone?' })).toBeVisible();
+    expect(within(card).queryByRole('timer')).not.toBeInTheDocument();
+    expect(within(card).queryByText(/Could not/i)).not.toBeInTheDocument();
   });
 
   it('times the first speaker\'s thinking while the next one works', async () => {

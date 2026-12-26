@@ -1144,6 +1144,7 @@ class SSEManager:
                         user_key=str(self.user_key or ''),
                         push=not getattr(session, 'incognito', False),
                         agent_name=getattr(self.agent, 'name', '') or '',
+                        allow_auto_submit=True,
                     ))
                     turn_ctx_stack.callback(question_turn_ctx.reset, question_token)
 

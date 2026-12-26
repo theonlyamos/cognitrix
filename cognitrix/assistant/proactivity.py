@@ -232,6 +232,7 @@ async def question_timeout_action_for(user_id: str) -> str:
     try:
         settings = await get_settings(key)
     except Exception:
+        logger.debug('Could not load question_timeout_action for %s', key, exc_info=True)
         return DEFAULT_QUESTION_TIMEOUT_ACTION
     action = getattr(settings, 'question_timeout_action', None)
     return action if action in QUESTION_TIMEOUT_ACTIONS else DEFAULT_QUESTION_TIMEOUT_ACTION

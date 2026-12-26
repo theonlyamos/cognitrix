@@ -680,6 +680,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     action: 'answer' | 'cancel' | 'stop_timer',
     answer?: QuestionAnswer,
   ) => {
+    const isAutoSubmit = action === 'answer'
+      && Boolean(answer && 'auto_submitted' in answer && answer.auto_submitted === true);
     try {
       await api.post('/agents/question', {
         request_id: current.request_id,
@@ -687,20 +689,41 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         ...answer,
       });
       if (action === 'stop_timer') {
+        if (questionRef.current?.request_id === current.request_id) {
+          questionRef.current = { ...questionRef.current, auto_submit_seconds: null, auto_submit_at: null };
+        }
         setQuestion((pending) => pending?.request_id === current.request_id
           ? { ...pending, auto_submit_seconds: null, auto_submit_at: null }
           : pending);
       } else {
-        if (questionRef.current?.request_id === current.request_id) questionRef.current = null;
-        setQuestion((pending) => pending?.request_id === current.request_id ? null : pending);
-        setWaiting(true);
+        const wasActive = questionRef.current?.request_id === current.request_id;
+        if (wasActive) {
+          questionRef.current = null;
+          setQuestion((pending) => pending?.request_id === current.request_id ? null : pending);
+          if (action !== 'cancel') setWaiting(true);
+        }
       }
     } catch (error) {
       const status = (error as { response?: { status?: number } })?.response?.status;
-      if (status === 404) {
-        if (questionRef.current?.request_id === current.request_id) questionRef.current = null;
-        setQuestion((pending) => pending?.request_id === current.request_id ? null : pending);
-        setWaiting(true);
+      if (action === 'stop_timer' && (status === 404 || status === 409)) {
+        if (questionRef.current?.request_id === current.request_id) {
+          questionRef.current = { ...questionRef.current, auto_submit_seconds: null, auto_submit_at: null };
+        }
+        setQuestion((pending) => pending?.request_id === current.request_id
+          ? { ...pending, auto_submit_seconds: null, auto_submit_at: null }
+          : pending);
+        return;
+      }
+      if (isAutoSubmit && status === 409) {
+        return;
+      }
+      if (isAutoSubmit && status === 404) {
+        const wasActive = questionRef.current?.request_id === current.request_id;
+        if (wasActive) {
+          questionRef.current = null;
+          setQuestion((pending) => pending?.request_id === current.request_id ? null : pending);
+          setWaiting(true);
+        }
         return;
       }
       throw error;

@@ -28,7 +28,7 @@ from cognitrix.common.security import (
     redact_secrets,
     require,
 )
-from cognitrix.questions.broker import resolve_question
+from cognitrix.questions.broker import has_pending_question, resolve_question
 from cognitrix.questions.models import QuestionAction
 from cognitrix.safety.permissions import normalize_agent_level, normalize_tool_permissions
 from cognitrix.session_ownership import (
@@ -1312,11 +1312,20 @@ async def approval_endpoint(request: Request, user=Depends(get_current_user), ct
 
 async def _answer_remote(user_key: str, kind: str, request_id: str, args: dict) -> bool:
     from cognitrix.devices import turns
+    from cognitrix.devices.calls import CallError
 
     prompt = turns.pending_remote(user_key, kind, request_id)
     if prompt and prompt.requires_runner(kind, args):
         raise HTTPException(status_code=409, detail=f'Open this chat on {prompt.answer_on_device} to answer.')
-    return await turns.answer(user_key, kind, request_id, args)
+    try:
+        return await turns.answer(user_key, kind, request_id, args)
+    except CallError as exc:
+        if exc.code == 'conflict':
+            raise HTTPException(
+                status_code=409,
+                detail=exc.message or 'Auto-submit rejected because the question is still pending.',
+            ) from None
+        return False
 
 
 @agents_api.get("/approval/rules", dependencies=[Depends(jwt_only)])
@@ -1391,23 +1400,54 @@ async def question_endpoint(request: Request, user=Depends(get_current_user)):
                 status_code=400,
                 detail='Answer requires exactly one of option_id, text or answers',
             )
+        if text is not None:
+            stripped = text.strip()
+            if not stripped or len(stripped) > 4000:
+                raise HTTPException(
+                    status_code=400,
+                    detail='Answer text must be between 1 and 4000 characters',
+                )
+        if answers is not None:
+            for item in answers:
+                if not isinstance(item, dict):
+                    raise HTTPException(status_code=400, detail='Invalid answers')
+                if item.get('skipped') is True:
+                    continue
+                item_text = item.get('text')
+                if item_text is not None:
+                    if not isinstance(item_text, str):
+                        raise HTTPException(status_code=400, detail='Invalid answer text')
+                    stripped_item_text = item_text.strip()
+                    if len(stripped_item_text) > 4000:
+                        raise HTTPException(
+                            status_code=400,
+                            detail='Answer text must be at most 4000 characters',
+                        )
+                    raw_ids = item.get('option_ids')
+                    has_options = isinstance(raw_ids, list) and len(raw_ids) > 0
+                    if not stripped_item_text and not has_options:
+                        raise HTTPException(
+                            status_code=400,
+                            detail='Answer text must not be blank',
+                        )
     elif option_id is not None or text is not None or answers is not None or auto_submitted is not None:
         raise HTTPException(
             status_code=400,
             detail=f'{action.value} does not accept an answer',
         )
 
+    user_key = _user_key(user)
     auto_submitted_flag = bool(auto_submitted)
     resolved = await resolve_question(
         request_id,
-        _user_key(user),
+        user_key,
         action,
         option_id=option_id,
         text=text,
         answers=answers,
         auto_submitted=auto_submitted_flag,
     )
-    if not resolved:
+    if not resolved and not has_pending_question(request_id, user_key):
         remote_args: dict[str, Any] = {
             'action': action.value,
             'option_id': option_id,
@@ -1416,8 +1456,17 @@ async def question_endpoint(request: Request, user=Depends(get_current_user)):
         }
         if auto_submitted is not None:
             remote_args['auto_submitted'] = auto_submitted_flag
-        resolved = await _answer_remote(_user_key(user), 'question', request_id, remote_args)
+        resolved = await _answer_remote(user_key, 'question', request_id, remote_args)
     if not resolved:
+        if (
+            action is QuestionAction.ANSWER
+            and auto_submitted_flag
+            and has_pending_question(request_id, user_key)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail='Auto-submit rejected because the question is still pending.',
+            )
         raise HTTPException(
             status_code=404,
             detail='Question request not found, invalid, or already resolved.',

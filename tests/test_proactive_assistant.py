@@ -373,13 +373,28 @@ async def test_question_timeout_action_setting_and_proactivity_routes(db, monkey
     view = await proactive.get_proactivity(_ctx(user))
     assert view['question_timeout_action'] == 'recommended'
 
-    # PUT /assistant/proactivity switches to 'wait' and back to 'recommended'.
+    # PUT /assistant/proactivity switches to 'wait', preserves it across unrelated edits and level='off',
+    # and switches back to 'recommended'.
     updated = await proactive.put_proactivity(
         proactive.ProactivityBody(question_timeout_action='wait'), _ctx(user),
     )
     assert updated['question_timeout_action'] == 'wait'
     assert await p.question_timeout_action_for(uid) == 'wait'
     assert (await proactive.get_proactivity(_ctx(user)))['question_timeout_action'] == 'wait'
+
+    unrelated = await proactive.put_proactivity(
+        proactive.ProactivityBody(max_pushes=4, brief_time='07:45'), _ctx(user),
+    )
+    assert unrelated['max_pushes'] == 4 and unrelated['brief_time'] == '07:45'
+    assert unrelated['question_timeout_action'] == 'wait'
+    assert await p.question_timeout_action_for(uid) == 'wait'
+
+    off = await proactive.put_proactivity(
+        proactive.ProactivityBody(level='off'), _ctx(user),
+    )
+    assert off['level'] == 'off'
+    assert off['question_timeout_action'] == 'wait'
+    assert await p.question_timeout_action_for(uid) == 'wait'
 
     updated = await proactive.put_proactivity(
         proactive.ProactivityBody(question_timeout_action='recommended'), _ctx(user),

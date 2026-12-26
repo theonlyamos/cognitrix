@@ -523,6 +523,8 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     action: 'answer' | 'cancel' | 'stop_timer',
     answer?: QuestionAnswer,
   ) => {
+    const isAutoSubmit = action === 'answer'
+      && Boolean(answer && 'auto_submitted' in answer && answer.auto_submitted === true);
     try {
       await api.post('/agents/question', { request_id: current.request_id, action, ...answer });
       if (action === 'stop_timer') {
@@ -532,7 +534,14 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
       }
     } catch (error) {
       const status = (error as { response?: { status?: number } })?.response?.status;
-      if (status === 404) {
+      if (action === 'stop_timer' && (status === 404 || status === 409)) {
+        setQuestion((q) => (q?.request_id === current.request_id ? { ...q, auto_submit_seconds: null, auto_submit_at: null } : q));
+        return;
+      }
+      if (isAutoSubmit && status === 409) {
+        return;
+      }
+      if (isAutoSubmit && status === 404) {
         setQuestion((q) => (q?.request_id === current.request_id ? null : q));
         return;
       }

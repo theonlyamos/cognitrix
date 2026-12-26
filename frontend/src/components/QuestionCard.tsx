@@ -98,7 +98,9 @@ function AskCard({ question, onAnswer, onCancel, onStopTimer }: QuestionCardProp
   const [remaining, setRemaining] = useState<number | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const submittingRef = useRef(false);
   const automaticSubmissionStarted = useRef(false);
+  const stopIntervalRef = useRef<(() => void) | null>(null);
   const answerRef = useRef(onAnswer);
   answerRef.current = onAnswer;
   const otherRef = useRef<HTMLTextAreaElement>(null);
@@ -111,32 +113,60 @@ function AskCard({ question, onAnswer, onCancel, onStopTimer }: QuestionCardProp
     automaticSubmissionStarted.current = false;
     const deadline = question.auto_submit_at ? Date.parse(question.auto_submit_at) : Number.NaN;
     if (!Number.isFinite(deadline) || !hasRecommendation) {
+      stopIntervalRef.current = null;
       setRemaining(null);
       return;
     }
+    let intervalId: number | null = null;
+    let stopped = false;
+    const stopInterval = () => {
+      stopped = true;
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+        intervalId = null;
+      }
+    };
+    stopIntervalRef.current = stopInterval;
     const tick = () => {
       const seconds = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
       setRemaining(seconds);
-      if (seconds === 0 && !automaticSubmissionStarted.current) {
-        automaticSubmissionStarted.current = true;
-        setSubmitting(true);
-        void Promise.resolve(answerRef.current({ answers: recommendedAnswers(items), auto_submitted: true })).catch(() => {
-          automaticSubmissionStarted.current = false;
-          setSubmitting(false);
-          setError(tr('ui.questionCard.theAutomaticAnswerCouldNot'));
-        });
+      if (seconds === 0) {
+        stopInterval();
+        if (!automaticSubmissionStarted.current && !submittingRef.current) {
+          automaticSubmissionStarted.current = true;
+          submittingRef.current = true;
+          setError(null);
+          setSubmitting(true);
+          void Promise.resolve(answerRef.current({ answers: recommendedAnswers(items), auto_submitted: true }))
+            .then(
+              () => {
+                submittingRef.current = false;
+                setSubmitting(false);
+              },
+              () => {
+                submittingRef.current = false;
+                setSubmitting(false);
+                setError(tr('ui.questionCard.theAutomaticAnswerCouldNot'));
+              },
+            );
+        }
       }
     };
     tick();
-    const interval = window.setInterval(tick, 250);
-    return () => window.clearInterval(interval);
+    if (!stopped) {
+      intervalId = window.setInterval(tick, 250);
+    }
+    return () => {
+      stopInterval();
+      stopIntervalRef.current = null;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [question.auto_submit_at, question.request_id, hasRecommendation]);
 
   const update = (change: Partial<Draft>) => setDrafts((all) => all.map((d, i) => (i === step ? { ...d, ...change } : d)));
 
   const pick = (optionId: string) => {
-    if (submitting) return;
+    if (submitting || submittingRef.current) return;
     if (item.multiple) {
       update({ skipped: false, picks: draft.picks.includes(optionId) ? draft.picks.filter((p) => p !== optionId) : [...draft.picks, optionId] });
     } else {
@@ -145,7 +175,7 @@ function AskCard({ question, onAnswer, onCancel, onStopTimer }: QuestionCardProp
   };
 
   const openOther = () => {
-    if (submitting) return;
+    if (submitting || submittingRef.current) return;
     update(item.multiple ? { other: true, skipped: false } : { other: true, picks: [], skipped: false });
     window.setTimeout(() => otherRef.current?.focus(), 0);
   };
@@ -153,16 +183,18 @@ function AskCard({ question, onAnswer, onCancel, onStopTimer }: QuestionCardProp
   const answered = (d: Draft) => d.picks.length > 0 || (d.other && !!d.text.trim());
 
   const submit = useCallback(async (answer: QuestionAnswer) => {
-    if (submitting) return;
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
     setError(null);
     try {
       await onAnswer(answer);
     } catch {
+      submittingRef.current = false;
       setSubmitting(false);
       setError(tr('ui.questionCard.couldNotSendYourAnswer'));
     }
-  }, [onAnswer, submitting]);
+  }, [onAnswer]);
 
   const finish = (all: Draft[]) => void submit({
     answers: items.map((it, i) => {
@@ -174,7 +206,7 @@ function AskCard({ question, onAnswer, onCancel, onStopTimer }: QuestionCardProp
   });
 
   const next = (skip = false) => {
-    if (submitting) return;
+    if (submitting || submittingRef.current) return;
     const all = drafts.map((d, i) => (i === step ? { ...d, skipped: skip } : d));
     setDrafts(all);
     if (step < total - 1) setStep(step + 1);
@@ -182,26 +214,32 @@ function AskCard({ question, onAnswer, onCancel, onStopTimer }: QuestionCardProp
   };
 
   const stopTimer = async () => {
-    if (submitting) return;
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
     setError(null);
     try {
       await onStopTimer();
+      stopIntervalRef.current?.();
       setRemaining(null);
+      submittingRef.current = false;
       setSubmitting(false);
     } catch {
+      submittingRef.current = false;
       setSubmitting(false);
       setError(tr('ui.questionCard.couldNotStopTheCountdown'));
     }
   };
 
   const cancel = async () => {
-    if (submitting) return;
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
     setError(null);
     try {
       await onCancel();
     } catch {
+      submittingRef.current = false;
       setSubmitting(false);
       setError(tr('ui.questionCard.couldNotCancelTheQuestion'));
     }

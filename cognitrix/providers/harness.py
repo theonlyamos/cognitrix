@@ -856,6 +856,9 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
             Path(settings_file).write_text(json.dumps(
                 {'mcpServers': {SERVER_NAME: {'type': 'http', 'url': tools_url}}}), encoding='utf-8')
             argv += ['--mcp-config', settings_file, '--allowedTools', f'mcp__{SERVER_NAME}']
+            # Process-wide across all MCP servers in this Claude Code subprocess
+            # (Claude Code has no per-server timeout flag); follow-up parity for
+            # copilot-cli / antigravity-cli can be added once they expose one.
             env['MCP_TOOL_TIMEOUT'] = str(TURN_TIMEOUT * 1000)
         if mode == 'ask' or (ask_reads and tools_url and mode in ('edit', 'read_only')):
             argv += ['--permission-prompt-tool', f'mcp__{SERVER_NAME}__{APPROVE_TOOL}']

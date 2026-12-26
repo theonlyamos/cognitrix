@@ -104,13 +104,17 @@ export function AssistantSettings() {
           <Segmented
             label={tr('ui.settings.assistant.howProactive')}
             value={data.level}
+            disabled={busy}
             options={[
               { value: 'off', label: tr('ui.settings.assistant.off') },
               { value: 'brief', label: tr('ui.settings.assistant.briefOnly') },
               { value: 'balanced', label: tr('ui.settings.assistant.balanced') },
               { value: 'eager', label: tr('ui.settings.assistant.eager') },
             ]}
-            onChange={(level) => void act(() => saveProactivity({ level }), tr('ui.settings.assistant.couldNotChangeTheSetting'))}
+            onChange={(level) => {
+              if (busy || level === data.level) return;
+              void act(() => saveProactivity({ level }), tr('ui.settings.assistant.couldNotChangeTheSetting'));
+            }}
           />
         </SettingRow>
         <SettingRow
@@ -120,14 +124,18 @@ export function AssistantSettings() {
           <Segmented
             label={tr('ui.settings.assistant.questionTimeout')}
             value={timeoutAction}
+            disabled={busy}
             options={[
               { value: 'recommended', label: tr('ui.settings.assistant.questionTimeoutRecommended') },
               { value: 'wait', label: tr('ui.settings.assistant.questionTimeoutWait') },
             ]}
-            onChange={(question_timeout_action) => void act(
-              () => saveProactivity({ question_timeout_action }),
-              tr('ui.settings.assistant.couldNotChangeTheSetting'),
-            )}
+            onChange={(question_timeout_action) => {
+              if (busy || question_timeout_action === timeoutAction) return;
+              void act(
+                () => saveProactivity({ question_timeout_action }),
+                tr('ui.settings.assistant.couldNotChangeTheSetting'),
+              );
+            }}
           />
         </SettingRow>
         {data.main_assistant && (

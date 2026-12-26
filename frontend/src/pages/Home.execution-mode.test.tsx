@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatMessage, ToolArtifact } from '@/context/SessionContext';
 import Home from './Home';
 
@@ -51,6 +51,11 @@ function renderHome() {
 }
 
 describe('Home explicit execution mode', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    harness.messages = [];
+  });
+
   beforeEach(() => {
     apiPost.mockReset().mockResolvedValue({ data: {} });
     apiGet.mockReset().mockResolvedValue({ data: [] });
@@ -250,5 +255,194 @@ describe('Home explicit execution mode', () => {
     } finally {
       harness.messages = [];
     }
+  });
+
+  it('forwards auto_submitted on countdown expiry and handles 404 (clears + waits) vs 409 (keeps mounted without waiting)', async () => {
+    harness.messages = [{ id: 'u1', role: 'user', content: 'Help me choose' }] as ChatMessage[];
+    const user = userEvent.setup();
+    renderHome();
+    await user.type(screen.getByRole('combobox', { name: 'Message the agent' }), 'Help me choose');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/agents/chat', expect.anything()));
+
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-07-20T12:00:00Z'));
+
+    // 409 on auto-submit: question is still pending on server -> swallow silently, keep card mounted, do NOT set waiting.
+    act(() => harness.onMessage?.({
+      type: 'question_request',
+      request_id: 'q-auto-409',
+      session_id: 'session-1',
+      prompt: 'Choose rollout?',
+      options: [{ id: 'gradual', label: 'Gradual' }, { id: 'all', label: 'All at once' }],
+      allow_free_text: false,
+      recommended_option_id: 'gradual',
+      auto_submit_seconds: 10,
+      auto_submit_at: '2026-07-20T12:00:10Z',
+    }));
+    expect(screen.getByRole('group', { name: 'Choose rollout?' })).toBeVisible();
+
+    apiPost.mockRejectedValueOnce({ isAxiosError: true, response: { status: 409, data: { detail: 'Timer stopped' } } });
+    await act(async () => { vi.advanceTimersByTime(10_000); });
+    expect(apiPost).toHaveBeenCalledWith('/agents/question', {
+      request_id: 'q-auto-409',
+      action: 'answer',
+      answers: [{ question_id: 'q1', option_ids: ['gradual'] }],
+      auto_submitted: true,
+    });
+    expect(screen.getByRole('group', { name: 'Choose rollout?' })).toBeVisible();
+    expect(screen.queryByText(/Thinking/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/could not be sent/i)).not.toBeInTheDocument();
+
+    // 404 on auto-submit: already resolved on server -> clear card and resume waiting.
+    act(() => harness.onMessage?.({
+      type: 'question_request',
+      request_id: 'q-auto-404',
+      session_id: 'session-1',
+      prompt: 'Choose region?',
+      options: [{ id: 'us', label: 'US' }, { id: 'eu', label: 'EU' }],
+      allow_free_text: false,
+      recommended_option_id: 'us',
+      auto_submit_seconds: 5,
+      auto_submit_at: '2026-07-20T12:00:15Z',
+    }));
+    expect(screen.getByRole('group', { name: 'Choose region?' })).toBeVisible();
+
+    apiPost.mockRejectedValueOnce({ isAxiosError: true, response: { status: 404, data: { detail: 'Not found' } } });
+    await act(async () => { vi.advanceTimersByTime(5_000); });
+    expect(apiPost).toHaveBeenCalledWith('/agents/question', {
+      request_id: 'q-auto-404',
+      action: 'answer',
+      answers: [{ question_id: 'q1', option_ids: ['us'] }],
+      auto_submitted: true,
+    });
+    expect(screen.queryByRole('group', { name: 'Choose region?' })).not.toBeInTheDocument();
+    expect(screen.getByText(/Thinking/i)).toBeVisible();
+  });
+
+  it('surfaces errors and keeps the card mounted on manual answer or cancel 404 and 500', async () => {
+    const user = userEvent.setup();
+    renderHome();
+    await user.type(screen.getByRole('combobox', { name: 'Message the agent' }), 'Help me choose');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/agents/chat', expect.anything()));
+
+    act(() => harness.onMessage?.({
+      type: 'question_request',
+      request_id: 'q-manual-err',
+      session_id: 'session-1',
+      prompt: 'Pick a branch?',
+      options: [{ id: 'main', label: 'Main' }, { id: 'dev', label: 'Dev' }],
+      allow_free_text: false,
+      recommended_option_id: 'main',
+    }));
+
+    // Manual answer 404: must NOT swallow; card stays mounted with error.
+    apiPost.mockRejectedValueOnce({ isAxiosError: true, response: { status: 404, data: { detail: 'Not found' } } });
+    await user.click(screen.getByRole('button', { name: 'Submit answer' }));
+    expect(await screen.findByText('Could not send your answer. Try again.')).toBeVisible();
+    expect(screen.getByRole('group', { name: 'Pick a branch?' })).toBeVisible();
+
+    // Manual answer 500: must NOT swallow; card stays mounted with error.
+    apiPost.mockRejectedValueOnce({ isAxiosError: true, response: { status: 500, data: { detail: 'Server error' } } });
+    await user.click(screen.getByRole('button', { name: 'Submit answer' }));
+    expect(await screen.findByText('Could not send your answer. Try again.')).toBeVisible();
+    expect(screen.getByRole('group', { name: 'Pick a branch?' })).toBeVisible();
+
+    // Cancel 404: must NOT swallow; card stays mounted with cancel error.
+    apiPost.mockRejectedValueOnce({ isAxiosError: true, response: { status: 404, data: { detail: 'Not found' } } });
+    await user.click(screen.getByRole('button', { name: 'Cancel question' }));
+    expect(await screen.findByText('Could not cancel the question. Try again.')).toBeVisible();
+    expect(screen.getByRole('group', { name: 'Pick a branch?' })).toBeVisible();
+
+    // Cancel 500: must NOT swallow; card stays mounted with cancel error.
+    apiPost.mockRejectedValueOnce({ isAxiosError: true, response: { status: 500, data: { detail: 'Server error' } } });
+    await user.click(screen.getByRole('button', { name: 'Cancel question' }));
+    expect(await screen.findByText('Could not cancel the question. Try again.')).toBeVisible();
+    expect(screen.getByRole('group', { name: 'Pick a branch?' })).toBeVisible();
+  });
+
+  it('keeps the card open and only clears the countdown on stop_timer 404 without setting waiting', async () => {
+    harness.messages = [{ id: 'u1', role: 'user', content: 'Help me choose' }] as ChatMessage[];
+    const user = userEvent.setup();
+    renderHome();
+    await user.type(screen.getByRole('combobox', { name: 'Message the agent' }), 'Help me choose');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/agents/chat', expect.anything()));
+
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-07-20T12:00:00Z'));
+
+    act(() => harness.onMessage?.({
+      type: 'question_request',
+      request_id: 'q-stop-404',
+      session_id: 'session-1',
+      prompt: 'Deploy now?',
+      options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }],
+      allow_free_text: false,
+      recommended_option_id: 'yes',
+      auto_submit_seconds: 30,
+      auto_submit_at: '2026-07-20T12:00:30Z',
+    }));
+    expect(screen.getByRole('timer')).toBeInTheDocument();
+
+    apiPost.mockRejectedValueOnce({ isAxiosError: true, response: { status: 404, data: { detail: 'Timer already stopped' } } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Stop countdown' }));
+    });
+
+    expect(apiPost).toHaveBeenCalledWith('/agents/question', {
+      request_id: 'q-stop-404',
+      action: 'stop_timer',
+    });
+    expect(screen.getByRole('group', { name: 'Deploy now?' })).toBeVisible();
+    expect(screen.queryByRole('timer')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Thinking/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Could not stop the countdown/i)).not.toBeInTheDocument();
+  });
+
+  it('does not set waiting on cancel or when questionRef was already cleared before post resolves', async () => {
+    harness.messages = [{ id: 'u1', role: 'user', content: 'Help me choose' }] as ChatMessage[];
+    const user = userEvent.setup();
+    renderHome();
+    await user.type(screen.getByRole('combobox', { name: 'Message the agent' }), 'Help me choose');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/agents/chat', expect.anything()));
+
+    // Cancel clears the card without setting waiting.
+    act(() => harness.onMessage?.({
+      type: 'question_request',
+      request_id: 'q-cancel',
+      session_id: 'session-1',
+      prompt: 'Cancel me?',
+      options: [{ id: 'a', label: 'A' }],
+      allow_free_text: false,
+      recommended_option_id: 'a',
+    }));
+    await user.click(screen.getByRole('button', { name: 'Cancel question' }));
+    await waitFor(() => expect(screen.queryByRole('group', { name: 'Cancel me?' })).not.toBeInTheDocument());
+    expect(screen.queryByText(/Thinking/i)).not.toBeInTheDocument();
+
+    // Answer resolving AFTER turn_complete already cleared questionRef must NOT call setWaiting(true).
+    act(() => harness.onMessage?.({
+      type: 'question_request',
+      request_id: 'q-stale',
+      session_id: 'session-1',
+      prompt: 'Stale answer?',
+      options: [{ id: 'a', label: 'A' }],
+      allow_free_text: false,
+      recommended_option_id: 'a',
+    }));
+    let resolveAnswer!: (v: unknown) => void;
+    apiPost.mockImplementationOnce(() => new Promise((resolve) => { resolveAnswer = resolve; }));
+    await user.click(screen.getByRole('button', { name: 'Submit answer' }));
+
+    // Turn finishes while POST is in flight, clearing questionRef.
+    act(() => harness.onMessage?.({ type: 'turn_complete', session_id: 'session-1' }));
+    expect(screen.queryByRole('group', { name: 'Stale answer?' })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Thinking/i)).not.toBeInTheDocument();
+
+    await act(async () => { resolveAnswer({ data: {} }); });
+    expect(screen.queryByText(/Thinking/i)).not.toBeInTheDocument();
   });
 });

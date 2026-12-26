@@ -5,6 +5,7 @@ import types
 import pytest
 
 import cognitrix.api.routes.agents as agent_routes
+import cognitrix.questions.broker as broker
 from cognitrix.questions.broker import (
     QuestionTurnContext,
     ask_question,
@@ -28,25 +29,37 @@ class SSERequest:
         return False
 
 
-async def _pending_question(user_key='user-1', stream_id='stream-1'):
+async def _pending_question(
+    user_key='user-1',
+    stream_id='stream-1',
+    *,
+    auto_submit_recommended=False,
+    allow_auto_submit=False,
+):
     emitted = []
+    ready = asyncio.Event()
 
     async def emit(event):
         emitted.append(event)
+        ready.set()
 
     token = question_turn_ctx.set(QuestionTurnContext(
         emit=emit,
         session_id='session-1',
         stream_id=stream_id,
         user_key=user_key,
+        allow_auto_submit=allow_auto_submit,
     ))
     task = asyncio.create_task(ask_question(QuestionSpec.from_tool_args(
         prompt='Continue?',
         options=[{'id': 'yes', 'label': 'Yes'}, {'id': 'no', 'label': 'No'}],
         recommended_option_id='yes',
+        auto_submit_recommended=auto_submit_recommended,
     )))
-    await asyncio.sleep(0)
-    question_turn_ctx.reset(token)
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=2)
+    finally:
+        question_turn_ctx.reset(token)
     return task, emitted[0]
 
 
@@ -165,6 +178,7 @@ async def test_direct_sse_chat_binds_question_context(monkeypatch):
     assert captured['context'].session_id == 'session-1'
     assert captured['context'].stream_id == 'stream-1'
     assert captured['context'].user_key == 'user-1'
+    assert captured['context'].allow_auto_submit is True
 
 
 @pytest.mark.asyncio
@@ -190,27 +204,76 @@ async def test_question_endpoint_takes_the_cards_answers_list():
 
 
 @pytest.mark.asyncio
+async def test_question_endpoint_rejects_blank_and_oversized_text_with_400():
+    task, event = await _pending_question(stream_id='stream-text-bounds')
+    user = types.SimpleNamespace(id='user-1')
+    rid = event['request_id']
+    try:
+        for bad_payload in (
+            {'request_id': rid, 'action': 'answer', 'text': ''},
+            {'request_id': rid, 'action': 'answer', 'text': '   \n\t '},
+            {'request_id': rid, 'action': 'answer', 'text': 'x' * 4001},
+            {
+                'request_id': rid,
+                'action': 'answer',
+                'answers': [{'question_id': 'q1', 'text': 'x' * 4001}],
+            },
+        ):
+            with pytest.raises(agent_routes.HTTPException) as exc:
+                await agent_routes.question_endpoint(JsonRequest(bad_payload), user=user)
+            assert exc.value.status_code == 400
+            assert not task.done()
+            assert broker.has_pending_question(rid, 'user-1') is True
+
+        result = await agent_routes.question_endpoint(JsonRequest({
+            'request_id': rid,
+            'action': 'answer',
+            'text': 'Valid answer',
+        }), user=user)
+        assert result == {'status': 'resolved'}
+        assert (await task).text == 'Valid answer'
+    finally:
+        if not task.done():
+            await resolve_question(rid, 'user-1', 'cancel')
+
+
+@pytest.mark.asyncio
 async def test_question_endpoint_auto_submitted_validation_and_remote_passthrough(monkeypatch):
     user = types.SimpleNamespace(id='user-1')
-    emitted = []
 
-    async def emit(event):
-        emitted.append(event)
+    # 1. Premature auto_submitted=True (>2s before auto_submit_at) returns 409 and keeps question pending.
+    monkeypatch.setattr(broker, 'AUTO_SUBMIT_SECONDS', 60.0)
+    task, event = await _pending_question(
+        stream_id='stream-premature', auto_submit_recommended=True, allow_auto_submit=True,
+    )
+    rid = event['request_id']
+    try:
+        with pytest.raises(agent_routes.HTTPException) as premature:
+            await agent_routes.question_endpoint(JsonRequest({
+                'request_id': rid,
+                'action': 'answer',
+                'option_id': 'yes',
+                'auto_submitted': True,
+            }), user=user)
+        assert premature.value.status_code == 409
+        assert not task.done()
+        assert broker.has_pending_question(rid, 'user-1') is True
+    finally:
+        if not task.done():
+            await resolve_question(rid, 'user-1', 'cancel')
+            with pytest.raises(asyncio.CancelledError):
+                await task
 
-    token = question_turn_ctx.set(QuestionTurnContext(
-        emit=emit, session_id='session-1', stream_id='stream-auto', user_key='user-1',
-    ))
-    task = asyncio.create_task(ask_question(QuestionSpec.from_tool_args(
-        prompt='Continue?',
-        options=[{'id': 'yes', 'label': 'Yes'}, {'id': 'no', 'label': 'No'}],
-        recommended_option_id='yes',
-        auto_submit_recommended=True,
-    )))
-    await asyncio.sleep(0)
-    question_turn_ctx.reset(token)
+    # 2. Within the 2s clock-skew grace window, valid auto_submitted=True resolves;
+    #    a follow-up auto_submitted=True after resolution returns 404 (not 409).
+    monkeypatch.setattr(broker, 'AUTO_SUBMIT_SECONDS', 1.0)
+    task, event = await _pending_question(
+        stream_id='stream-auto', auto_submit_recommended=True, allow_auto_submit=True,
+    )
+    rid = event['request_id']
     try:
         result = await agent_routes.question_endpoint(JsonRequest({
-            'request_id': emitted[0]['request_id'],
+            'request_id': rid,
             'action': 'answer',
             'option_id': 'yes',
             'auto_submitted': True,
@@ -219,39 +282,65 @@ async def test_question_endpoint_auto_submitted_validation_and_remote_passthroug
         answer = await task
         assert answer.option_id == 'yes'
         assert answer.auto_submitted is True
+
+        with pytest.raises(agent_routes.HTTPException) as gone:
+            await agent_routes.question_endpoint(JsonRequest({
+                'request_id': rid,
+                'action': 'answer',
+                'option_id': 'yes',
+                'auto_submitted': True,
+            }), user=user)
+        assert gone.value.status_code == 404
     finally:
         if not task.done():
-            await resolve_question(emitted[0]['request_id'], 'user-1', 'cancel')
+            await resolve_question(rid, 'user-1', 'cancel')
 
-    # Spoofed auto_submitted=True with non-recommended option records False.
-    emitted.clear()
-    token = question_turn_ctx.set(QuestionTurnContext(
-        emit=emit, session_id='session-1', stream_id='stream-spoof', user_key='user-1',
-    ))
-    task = asyncio.create_task(ask_question(QuestionSpec.from_tool_args(
-        prompt='Continue?',
-        options=[{'id': 'yes', 'label': 'Yes'}, {'id': 'no', 'label': 'No'}],
-        recommended_option_id='yes',
-        auto_submit_recommended=True,
-    )))
-    await asyncio.sleep(0)
-    question_turn_ctx.reset(token)
+    # 3. Spoofed (non-recommended) and post-stop_timer auto_submitted=True return 409 and keep pending.
+    task, event = await _pending_question(
+        stream_id='stream-spoof', auto_submit_recommended=True, allow_auto_submit=True,
+    )
+    rid = event['request_id']
     try:
-        result = await agent_routes.question_endpoint(JsonRequest({
-            'request_id': emitted[0]['request_id'],
+        with pytest.raises(agent_routes.HTTPException) as spoofed:
+            await agent_routes.question_endpoint(JsonRequest({
+                'request_id': rid,
+                'action': 'answer',
+                'option_id': 'no',
+                'auto_submitted': True,
+            }), user=user)
+        assert spoofed.value.status_code == 409
+        assert not task.done()
+
+        assert await agent_routes.question_endpoint(JsonRequest({
+            'request_id': rid,
+            'action': 'stop_timer',
+        }), user=user) == {'status': 'resolved'}
+
+        with pytest.raises(agent_routes.HTTPException) as post_stop:
+            await agent_routes.question_endpoint(JsonRequest({
+                'request_id': rid,
+                'action': 'answer',
+                'option_id': 'yes',
+                'auto_submitted': True,
+            }), user=user)
+        assert post_stop.value.status_code == 409
+        assert not task.done()
+        assert broker.has_pending_question(rid, 'user-1') is True
+
+        # Manual answer still resolves the pending question.
+        assert await agent_routes.question_endpoint(JsonRequest({
+            'request_id': rid,
             'action': 'answer',
             'option_id': 'no',
-            'auto_submitted': True,
-        }), user=user)
-        assert result == {'status': 'resolved'}
+        }), user=user) == {'status': 'resolved'}
         answer = await task
         assert answer.option_id == 'no'
         assert answer.auto_submitted is False
     finally:
         if not task.done():
-            await resolve_question(emitted[0]['request_id'], 'user-1', 'cancel')
+            await resolve_question(rid, 'user-1', 'cancel')
 
-    # Remote passthrough carries auto_submitted to _answer_remote and devices/turns._question.
+    # 4. Remote passthrough carries auto_submitted to _answer_remote and devices/turns._question.
     forwarded = []
 
     async def fake_remote(user_key, kind, request_id, args):
@@ -273,25 +362,25 @@ async def test_question_endpoint_auto_submitted_validation_and_remote_passthroug
     from cognitrix.devices import turns
 
     monkeypatch.setattr(turns, 'sync', lambda: types.SimpleNamespace(engine=types.SimpleNamespace(owner='user-1')))
-    emitted.clear()
-    token = question_turn_ctx.set(QuestionTurnContext(
-        emit=emit, session_id='session-1', stream_id='stream-remote-op', user_key='user-1',
-    ))
-    task = asyncio.create_task(ask_question(QuestionSpec.from_tool_args(
-        prompt='Continue?',
-        options=[{'id': 'yes', 'label': 'Yes'}, {'id': 'no', 'label': 'No'}],
-        recommended_option_id='yes',
-        auto_submit_recommended=True,
-    )))
-    await asyncio.sleep(0)
-    question_turn_ctx.reset(token)
+    task, event = await _pending_question(
+        stream_id='stream-remote-op', auto_submit_recommended=True, allow_auto_submit=True,
+    )
+    rid = event['request_id']
     try:
-        rid = emitted[0]['request_id']
         assert await turns._question('peer', {
             'request_id': rid, 'action': 'answer', 'option_id': 'yes', 'auto_submitted': 'yes',
         }, None) is False
         assert await turns._question('peer', {
+            'request_id': rid, 'action': 'answer', 'option_id': 'yes', 'auto_submitted': 1,
+        }, None) is False
+        assert await turns._question('peer', {
             'request_id': rid, 'action': 'cancel', 'auto_submitted': True,
+        }, None) is False
+        assert await turns._question('peer', {
+            'request_id': rid, 'action': 'stop_timer', 'auto_submitted': True,
+        }, None) is False
+        assert await turns._question('peer', {
+            'request_id': rid, 'action': 'stop_timer', 'auto_submitted': False,
         }, None) is False
         assert await turns._question('peer', {
             'request_id': rid, 'action': 'answer', 'option_id': 'yes', 'auto_submitted': True,
@@ -301,4 +390,107 @@ async def test_question_endpoint_auto_submitted_validation_and_remote_passthroug
         assert answer.auto_submitted is True
     finally:
         if not task.done():
-            await resolve_question(emitted[0]['request_id'], 'user-1', 'cancel')
+            await resolve_question(rid, 'user-1', 'cancel')
+
+    # Omitted auto_submitted on devices/turns._question resolves as manual.
+    task, event = await _pending_question(
+        stream_id='stream-remote-manual', auto_submit_recommended=True, allow_auto_submit=True,
+    )
+    rid = event['request_id']
+    try:
+        assert await turns._question('peer', {
+            'request_id': rid, 'action': 'answer', 'option_id': 'no',
+        }, None) is True
+        answer = await task
+        assert answer.option_id == 'no'
+        assert answer.auto_submitted is False
+    finally:
+        if not task.done():
+            await resolve_question(rid, 'user-1', 'cancel')
+
+
+@pytest.mark.asyncio
+async def test_remote_auto_submit_conflict_returns_409_and_keeps_question_pending(monkeypatch):
+    from cognitrix.devices import turns
+    from cognitrix.devices.calls import CallError
+
+    fake_svc = types.SimpleNamespace(engine=types.SimpleNamespace(owner='user-1'))
+    monkeypatch.setattr(turns, 'sync', lambda: fake_svc)
+
+    # On the runner: premature auto_submitted=True raises CallError('conflict', ...)
+    task, event = await _pending_question(
+        stream_id='stream-remote-conflict', auto_submit_recommended=True, allow_auto_submit=True,
+    )
+    rid = event['request_id']
+    try:
+        with pytest.raises(CallError) as exc_info:
+            await turns._question('peer', {
+                'request_id': rid, 'action': 'answer', 'option_id': 'yes', 'auto_submitted': True,
+            }, None)
+        assert exc_info.value.code == 'conflict'
+        assert not task.done()
+    finally:
+        if not task.done():
+            await resolve_question(rid, 'user-1', 'cancel')
+
+    # On the observer: turns.answer propagates CallError('conflict') and /agents/question returns 409.
+    async def fake_call(device, kind, payload):
+        raise CallError('conflict', 'Auto-submit rejected because the question is still pending.')
+
+    fake_svc.call = fake_call
+    remote_id = 'remote-conflict-req'
+    prompt = turns.RemotePrompt(device='runner-1', answer_on_device=None)
+    turns.REMOTE_REQUESTS[('user-1', 'question', remote_id)] = prompt
+    try:
+        with pytest.raises(agent_routes.HTTPException) as exc:
+            await agent_routes.question_endpoint(
+                JsonRequest({
+                    'request_id': remote_id,
+                    'action': 'answer',
+                    'option_id': 'yes',
+                    'auto_submitted': True,
+                }),
+                user=types.SimpleNamespace(id='user-1'),
+            )
+        assert exc.value.status_code == 409
+        assert turns.pending_remote('user-1', 'question', remote_id) is prompt
+    finally:
+        turns.REMOTE_REQUESTS.pop(('user-1', 'question', remote_id), None)
+
+
+@pytest.mark.asyncio
+async def test_question_endpoint_rejects_malformed_and_blank_answers_items_with_400():
+    task, event = await _pending_question(stream_id='stream-answers-400')
+    rid = event['request_id']
+    try:
+        for bad_answers in (
+            ['not-a-dict'],
+            [{'question_id': 'q1', 'text': 123}],
+            [{'question_id': 'q1', 'text': '   '}],
+        ):
+            with pytest.raises(agent_routes.HTTPException) as exc:
+                await agent_routes.question_endpoint(
+                    JsonRequest({
+                        'request_id': rid,
+                        'action': 'answer',
+                        'answers': bad_answers,
+                    }),
+                    user=types.SimpleNamespace(id='user-1'),
+                )
+            assert exc.value.status_code == 400
+            assert not task.done()
+
+        # Empty string text alongside a chosen option_ids entry remains valid.
+        result = await agent_routes.question_endpoint(
+            JsonRequest({
+                'request_id': rid,
+                'action': 'answer',
+                'answers': [{'question_id': 'q1', 'option_ids': ['yes'], 'text': ''}],
+            }),
+            user=types.SimpleNamespace(id='user-1'),
+        )
+        assert result == {'status': 'resolved'}
+        assert (await task).option_id == 'yes'
+    finally:
+        if not task.done():
+            await resolve_question(rid, 'user-1', 'cancel')

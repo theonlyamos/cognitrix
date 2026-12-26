@@ -422,7 +422,9 @@ async def answer(owner: str, kind: str, request_id: str, args: dict[str, Any]) -
         return False
     try:
         ok = bool(await svc.call(prompt.device, kind, {**args, 'request_id': request_id}))
-    except CallError:
+    except CallError as exc:
+        if exc.code == 'conflict':
+            raise
         return False
     if ok and (kind != 'question' or args.get('action') != 'stop_timer'):
         if pending_remote(owner, kind, request_id) is prompt:
@@ -904,7 +906,7 @@ async def _approval_seen(peer: str, args: dict[str, Any], send) -> bool:
 
 @op('question')
 async def _question(peer: str, args: dict[str, Any], send) -> bool:
-    from cognitrix.questions.broker import pending_secret, resolve_question
+    from cognitrix.questions.broker import has_pending_question, pending_secret, resolve_question
     from cognitrix.questions.models import QuestionAction
 
     svc = sync()
@@ -914,15 +916,26 @@ async def _question(peer: str, args: dict[str, Any], send) -> bool:
         action = QuestionAction(args.get('action'))
     except (TypeError, ValueError):
         return False
-    if action != QuestionAction.CANCEL and pending_secret(str(args.get('request_id') or ''), str(svc.engine.owner)):
+    request_id = str(args.get('request_id') or '')
+    owner = str(svc.engine.owner)
+    if action != QuestionAction.CANCEL and pending_secret(request_id, owner):
         return False
     auto_submitted = args.get('auto_submitted')
     if auto_submitted is not None and not isinstance(auto_submitted, bool):
         return False
     if action is not QuestionAction.ANSWER and auto_submitted is not None:
         return False
-    return bool(await resolve_question(
-        str(args.get('request_id') or ''), str(svc.engine.owner), action,
+    auto_submitted_flag = bool(auto_submitted)
+    resolved = bool(await resolve_question(
+        request_id, owner, action,
         option_id=args.get('option_id'), text=args.get('text'), answers=args.get('answers'),
-        auto_submitted=bool(auto_submitted),
+        auto_submitted=auto_submitted_flag,
     ))
+    if (
+        not resolved
+        and action is QuestionAction.ANSWER
+        and auto_submitted_flag
+        and has_pending_question(request_id, owner)
+    ):
+        raise CallError('conflict', 'Auto-submit rejected because the question is still pending.')
+    return resolved

@@ -1545,11 +1545,15 @@ def test_cli_harness_mcp_tool_timeouts(tmp_path):
     _, claude_plain_env = _cmd('claude-code')
     assert 'MCP_TOOL_TIMEOUT' not in claude_plain_env
 
-    # Codex sets mcp_servers.cognitrix.tool_timeout_sec in both build_command and rpc_command.
+    # Codex sets mcp_servers.cognitrix.tool_timeout_sec in new/resumed build_command and rpc_command.
     codex_argv, _ = _cmd('codex', tools_url=url)
     assert f'mcp_servers.cognitrix.tool_timeout_sec={h.TURN_TIMEOUT}' in codex_argv
+    codex_resumed, _ = _cmd('codex', tools_url=url, resume='th-1')
+    assert f'mcp_servers.cognitrix.tool_timeout_sec={h.TURN_TIMEOUT}' in codex_resumed
     codex_plain, _ = _cmd('codex')
     assert not any('tool_timeout_sec' in arg for arg in codex_plain)
+    codex_resumed_plain, _ = _cmd('codex', resume='th-1')
+    assert not any('tool_timeout_sec' in arg for arg in codex_resumed_plain)
 
     codex_rpc, _, _ = h.rpc_command('codex', 'codex', model='', effort='', cwd='/w', tools_url=url, extra_dirs=())
     assert f'mcp_servers.cognitrix.tool_timeout_sec={h.TURN_TIMEOUT}' in codex_rpc
@@ -1558,9 +1562,11 @@ def test_cli_harness_mcp_tool_timeouts(tmp_path):
     )
     assert not any('tool_timeout_sec' in arg for arg in codex_rpc_plain)
 
-    # OpenCode sets mcp.cognitrix.timeout in ms in both build_command and rpc_command.
+    # OpenCode sets mcp.cognitrix.timeout in ms only when tools_url is configured.
     _, opencode_env = _cmd('opencode', tools_url=url)
     assert json.loads(opencode_env['OPENCODE_CONFIG_CONTENT'])['mcp']['cognitrix']['timeout'] == h.TURN_TIMEOUT * 1000
+    _, opencode_plain_env = _cmd('opencode')
+    assert 'mcp' not in json.loads(opencode_plain_env['OPENCODE_CONFIG_CONTENT'])
     _, opencode_rpc_env, _ = h.rpc_command(
         'opencode', 'opencode', model='', effort='', cwd='/w', tools_url=url, extra_dirs=(),
     )
@@ -1568,3 +1574,7 @@ def test_cli_harness_mcp_tool_timeouts(tmp_path):
         json.loads(opencode_rpc_env['OPENCODE_CONFIG_CONTENT'])['mcp']['cognitrix']['timeout']
         == h.TURN_TIMEOUT * 1000
     )
+    _, opencode_rpc_plain_env, _ = h.rpc_command(
+        'opencode', 'opencode', model='', effort='', cwd='/w', tools_url=None, extra_dirs=(),
+    )
+    assert 'mcp' not in json.loads(opencode_rpc_plain_env['OPENCODE_CONFIG_CONTENT'])
