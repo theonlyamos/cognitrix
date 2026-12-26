@@ -1390,10 +1390,151 @@ describe('LiveRunStripWidget', () => {
 
     await user.click(stopBtn);
     await waitFor(() => {
-      expect(postSpy).toHaveBeenCalledWith('/tasks/task-9/cancel');
+      expect(postSpy).toHaveBeenCalledWith('/tasks/task-9/cancel?run_id=run-77');
     });
     expect(screen.getByText('cancelled')).toBeInTheDocument();
     expect(stopBtn).toBeDisabled();
+  });
+
+  it('posts /tasks/{id}/cancel without run_id when task_run omits run_id', async () => {
+    const user = userEvent.setup();
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValueOnce({ data: { status: 'cancelled' } } as never);
+
+    const widget: InlineWidgetPayload = {
+      widget_id: 'w_live_task_no_run_id',
+      kind: 'live_run_strip',
+      title: 'Unbound task',
+      can_edit: true,
+      data: {
+        entity_kind: 'task_run',
+        task_id: 'task-9',
+        status: 'running',
+      },
+    };
+
+    render(wrap(<LiveRunStripWidget widget={widget} />));
+    await user.click(screen.getByRole('button', { name: 'Stop' }));
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('/tasks/task-9/cancel');
+    });
+    expect(screen.getByText('cancelled', { selector: 'span' })).toBeInTheDocument();
+  });
+
+  it('appends run_id to custom task_run cancel stop_endpoint without duplicating existing run_id', async () => {
+    const user = userEvent.setup();
+    const postSpy = vi
+      .spyOn(api, 'post')
+      .mockResolvedValue({ data: { status: 'cancelled' } } as never);
+
+    const { rerender } = render(
+      wrap(
+        <LiveRunStripWidget
+          widget={{
+            widget_id: 'w_live_task_custom_stop',
+            kind: 'live_run_strip',
+            title: 'Custom cancel endpoint',
+            can_edit: true,
+            data: {
+              entity_kind: 'task_run',
+              task_id: 'task-9',
+              run_id: 'run-77',
+              stop_endpoint: '/api/v1/tasks/task-9/cancel',
+              status: 'running',
+            },
+          }}
+        />,
+      ),
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Stop' }));
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('/tasks/task-9/cancel?run_id=run-77');
+    });
+
+    rerender(
+      wrap(
+        <LiveRunStripWidget
+          widget={{
+            widget_id: 'w_live_task_custom_stop_query',
+            kind: 'live_run_strip',
+            title: 'Custom cancel endpoint with query',
+            can_edit: true,
+            data: {
+              entity_kind: 'task_run',
+              task_id: 'task-9',
+              run_id: 'run-77',
+              stop_endpoint: '/api/v1/tasks/task-9/cancel?reason=stale#top',
+              status: 'running',
+            },
+          }}
+        />,
+      ),
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Stop' }));
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('/tasks/task-9/cancel?reason=stale&run_id=run-77#top');
+    });
+
+    rerender(
+      wrap(
+        <LiveRunStripWidget
+          widget={{
+            widget_id: 'w_live_task_custom_stop_existing_run_id',
+            kind: 'live_run_strip',
+            title: 'Custom cancel endpoint with existing run_id',
+            can_edit: true,
+            data: {
+              entity_kind: 'task_run',
+              task_id: 'task-9',
+              run_id: 'run-77',
+              stop_endpoint: '/api/v1/tasks/task-9/cancel?run_id=run-88',
+              status: 'running',
+            },
+          }}
+        />,
+      ),
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Stop' }));
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('/tasks/task-9/cancel?run_id=run-88');
+    });
+  });
+
+  it('displays conflict error alert on HTTP 409 from Stop without marking the card stopped', async () => {
+    const user = userEvent.setup();
+    const postSpy = vi.spyOn(api, 'post').mockRejectedValueOnce({
+      isAxiosError: true,
+      response: { status: 409, data: { detail: 'That task run is no longer active.' } },
+    });
+
+    const widget: InlineWidgetPayload = {
+      widget_id: 'w_live_task_409',
+      kind: 'live_run_strip',
+      title: 'Historical task run',
+      can_edit: true,
+      data: {
+        entity_kind: 'task_run',
+        task_id: 'task-9',
+        run_id: 'run-77',
+        status: 'running',
+      },
+    };
+
+    render(wrap(<LiveRunStripWidget widget={widget} />));
+    const stopBtn = screen.getByRole('button', { name: 'Stop' });
+    await user.click(stopBtn);
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('/tasks/task-9/cancel?run_id=run-77');
+    });
+    expect(await screen.findByRole('alert')).toHaveTextContent('That task run is no longer active.');
+    expect(screen.getByText('running', { selector: 'span' })).toBeInTheDocument();
+    expect(screen.queryByText('stopped')).toBeNull();
+    expect(screen.queryByText('cancelled')).toBeNull();
+    expect(stopBtn).toBeEnabled();
   });
 
   it('prevents an in-flight poll started before Stop from resurrecting a stopped run', async () => {

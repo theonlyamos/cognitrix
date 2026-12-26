@@ -3,6 +3,7 @@ import { MemoryRouter, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SIDEBAR_STATE_CHANGED_EVENT } from '@/components/Sidebar';
 import {
+  ACTIVE_VIEW_MIRROR_HEARTBEAT_MS,
   ACTIVE_VIEW_MIRROR_TTL_MS,
   ACTIVE_VIEW_STORAGE_KEY,
   ActiveViewProvider,
@@ -372,6 +373,189 @@ describe('ActiveViewContext', () => {
       JSON.stringify({ route: '/inbox', _mirrored_at: 'not-a-number' }),
     );
     expect(readMirroredActiveView()).toBeNull();
+  });
+
+  it('refreshes _mirrored_at via heartbeat while mounted on an unchanged view past TTL', () => {
+    vi.useFakeTimers();
+    const baseTime = new Date('2026-12-26T10:00:00Z').getTime();
+    vi.setSystemTime(baseTime);
+
+    render(
+      <MemoryRouter initialEntries={['/settings/assistant']}>
+        <ActiveViewProvider>
+          <ViewProbe onChange={() => {}} />
+        </ActiveViewProvider>
+      </MemoryRouter>,
+    );
+
+    expect(JSON.parse(localStorage.getItem(ACTIVE_VIEW_STORAGE_KEY)!)._mirrored_at).toBe(baseTime);
+
+    // Advance one heartbeat interval -> timestamp refreshes even though snapshot did not change
+    act(() => {
+      vi.advanceTimersByTime(ACTIVE_VIEW_MIRROR_HEARTBEAT_MS);
+    });
+    expect(JSON.parse(localStorage.getItem(ACTIVE_VIEW_STORAGE_KEY)!)._mirrored_at).toBe(
+      baseTime + ACTIVE_VIEW_MIRROR_HEARTBEAT_MS,
+    );
+
+    // Advance past full TTL -> heartbeat keeps snapshot fresh and readable
+    act(() => {
+      vi.advanceTimersByTime(ACTIVE_VIEW_MIRROR_TTL_MS + 60_000);
+    });
+    const stored = JSON.parse(localStorage.getItem(ACTIVE_VIEW_STORAGE_KEY)!);
+    expect(stored._mirrored_at).toBe(
+      baseTime + ACTIVE_VIEW_MIRROR_HEARTBEAT_MS + ACTIVE_VIEW_MIRROR_TTL_MS,
+    );
+    expect(readMirroredActiveView()).toMatchObject({
+      route: '/settings/assistant',
+      stage: { kind: 'settings', section: 'assistant' },
+    });
+  });
+
+  it('stops heartbeat writes on unmount and expires the mirrored snapshot past TTL', () => {
+    vi.useFakeTimers();
+    const baseTime = new Date('2026-12-26T10:00:00Z').getTime();
+    vi.setSystemTime(baseTime);
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <ActiveViewProvider>
+          <ViewProbe onChange={() => {}} />
+        </ActiveViewProvider>
+      </MemoryRouter>,
+    );
+
+    expect(JSON.parse(localStorage.getItem(ACTIVE_VIEW_STORAGE_KEY)!)._mirrored_at).toBe(baseTime);
+
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    unmount();
+
+    act(() => {
+      vi.advanceTimersByTime(ACTIVE_VIEW_MIRROR_TTL_MS + 1);
+      window.dispatchEvent(new Event('focus'));
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(JSON.parse(localStorage.getItem(ACTIVE_VIEW_STORAGE_KEY)!)._mirrored_at).toBe(baseTime);
+    expect(readMirroredActiveView()).toBeNull();
+  });
+
+  it('does not start heartbeat or refresh localStorage when mirror={false}', () => {
+    vi.useFakeTimers();
+    const baseTime = new Date('2026-12-26T10:00:00Z').getTime();
+    vi.setSystemTime(baseTime);
+
+    localStorage.setItem(
+      ACTIVE_VIEW_STORAGE_KEY,
+      JSON.stringify({ route: '/projects/keep-me', _mirrored_at: baseTime }),
+    );
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+
+    render(
+      <MemoryRouter initialEntries={['/home?chat=popout-chat']}>
+        <ActiveViewProvider mirror={false}>
+          <ViewProbe onChange={() => {}} />
+        </ActiveViewProvider>
+      </MemoryRouter>,
+    );
+
+    act(() => {
+      vi.advanceTimersByTime(ACTIVE_VIEW_MIRROR_HEARTBEAT_MS);
+    });
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(JSON.parse(localStorage.getItem(ACTIVE_VIEW_STORAGE_KEY)!)).toEqual({
+      route: '/projects/keep-me',
+      _mirrored_at: baseTime,
+    });
+
+    act(() => {
+      vi.advanceTimersByTime(ACTIVE_VIEW_MIRROR_TTL_MS + 1);
+      window.dispatchEvent(new Event('focus'));
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(JSON.parse(localStorage.getItem(ACTIVE_VIEW_STORAGE_KEY)!)._mirrored_at).toBe(baseTime);
+    expect(readMirroredActiveView()).toBeNull();
+  });
+
+  it('refreshes _mirrored_at on visibilitychange (visible) and window focus when stale past heartbeat interval', () => {
+    vi.useFakeTimers();
+    const baseTime = new Date('2026-12-26T10:00:00Z').getTime();
+    vi.setSystemTime(baseTime);
+
+    render(
+      <MemoryRouter initialEntries={['/swarms']}>
+        <ActiveViewProvider>
+          <ViewProbe onChange={() => {}} />
+        </ActiveViewProvider>
+      </MemoryRouter>,
+    );
+
+    expect(JSON.parse(localStorage.getItem(ACTIVE_VIEW_STORAGE_KEY)!)._mirrored_at).toBe(baseTime);
+
+    const ownVisibilityDesc = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    const setVisibilityState = (state: DocumentVisibilityState) => {
+      Object.defineProperty(document, 'visibilityState', {
+        value: state,
+        configurable: true,
+      });
+    };
+
+    try {
+      // Focus / visibilitychange before heartbeat interval elapsed should not spam writes
+      const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+      vi.setSystemTime(baseTime + ACTIVE_VIEW_MIRROR_HEARTBEAT_MS - 1_000);
+      setVisibilityState('visible');
+      act(() => {
+        window.dispatchEvent(new Event('focus'));
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(setItemSpy).not.toHaveBeenCalled();
+      expect(JSON.parse(localStorage.getItem(ACTIVE_VIEW_STORAGE_KEY)!)._mirrored_at).toBe(baseTime);
+
+      // Jump clock past heartbeat without ticking intervals (background throttling / sleep)
+      const afterSleep1 = baseTime + ACTIVE_VIEW_MIRROR_HEARTBEAT_MS + 10_000;
+      vi.setSystemTime(afterSleep1);
+
+      // Hidden visibilitychange must not refresh
+      setVisibilityState('hidden');
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(setItemSpy).not.toHaveBeenCalled();
+
+      // Visible visibilitychange refreshes immediately
+      setVisibilityState('visible');
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(setItemSpy).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(localStorage.getItem(ACTIVE_VIEW_STORAGE_KEY)!)._mirrored_at).toBe(
+        afterSleep1,
+      );
+      expect(readMirroredActiveView()).toMatchObject({ route: '/swarms' });
+
+      // Jump clock past full TTL without ticking intervals -> window focus restores freshness
+      const afterSleep2 = afterSleep1 + ACTIVE_VIEW_MIRROR_TTL_MS + 5_000;
+      vi.setSystemTime(afterSleep2);
+      expect(readMirroredActiveView()).toBeNull();
+
+      act(() => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      expect(setItemSpy).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(localStorage.getItem(ACTIVE_VIEW_STORAGE_KEY)!)._mirrored_at).toBe(
+        afterSleep2,
+      );
+      expect(readMirroredActiveView()).toMatchObject({ route: '/swarms' });
+    } finally {
+      if (ownVisibilityDesc) {
+        Object.defineProperty(document, 'visibilityState', ownVisibilityDesc);
+      } else {
+        delete (document as unknown as Record<string, unknown>).visibilityState;
+      }
+    }
   });
 
   it('clears mirrored activeView via clearMirroredActiveView and on AppContext logout', () => {

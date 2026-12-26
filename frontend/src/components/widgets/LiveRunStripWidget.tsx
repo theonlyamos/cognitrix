@@ -61,6 +61,33 @@ interface EntityEndpoints {
   defaultStageLink: StageLink | null;
 }
 
+function bindTaskRunStopUrl(url: string, runId: string): string {
+  if (!runId) return url;
+  const hashIdx = url.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
+  const hash = hashIdx >= 0 ? url.slice(hashIdx) : '';
+  const queryIdx = beforeHash.indexOf('?');
+  const path = queryIdx >= 0 ? beforeHash.slice(0, queryIdx) : beforeHash;
+  const query = queryIdx >= 0 ? beforeHash.slice(queryIdx + 1) : '';
+
+  if (!/^\/tasks\/[^/]+\/cancel$/.test(path)) {
+    return url;
+  }
+
+  const params = new URLSearchParams(query);
+  if (params.has('run_id')) {
+    return url;
+  }
+
+  const param = `run_id=${encodeURIComponent(runId)}`;
+  const nextQuery = query
+    ? query.endsWith('&')
+      ? `${query}${param}`
+      : `${query}&${param}`
+    : param;
+  return `${path}?${nextQuery}${hash}`;
+}
+
 function resolveEntityEndpoints(
   kind: LiveEntityKind,
   data: Record<string, unknown>,
@@ -98,7 +125,12 @@ function resolveEntityEndpoints(
         : taskId
           ? `/tasks/${encodeURIComponent(taskId)}`
           : null);
-    const stopUrl = customStop ?? (taskId ? `/tasks/${encodeURIComponent(taskId)}/cancel` : null);
+    const defaultStopUrl = taskId
+      ? runId
+        ? `/tasks/${encodeURIComponent(taskId)}/cancel?run_id=${encodeURIComponent(runId)}`
+        : `/tasks/${encodeURIComponent(taskId)}/cancel`
+      : null;
+    const stopUrl = customStop ? bindTaskRunStopUrl(customStop, runId) : defaultStopUrl;
     return {
       pollUrl,
       stopUrl,

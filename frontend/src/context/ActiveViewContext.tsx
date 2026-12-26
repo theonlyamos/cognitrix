@@ -36,6 +36,7 @@ export { routeToStageTarget };
 
 export const ACTIVE_VIEW_STORAGE_KEY = 'cognitrix.activeView';
 export const ACTIVE_VIEW_MIRROR_TTL_MS = 30 * 60 * 1000;
+export const ACTIVE_VIEW_MIRROR_HEARTBEAT_MS = 5 * 60 * 1000;
 const MIRROR_THROTTLE_MS = 500;
 const SIDEBAR_COLLAPSED_KEY = 'sidebar.collapsed';
 const RAIL_THREADS_PINNED_KEY = 'cognitrix.rail.threadsPinned';
@@ -608,16 +609,20 @@ export function ActiveViewProvider({
   });
 
   // Mirror sanitized `snapshot` to localStorage[ACTIVE_VIEW_STORAGE_KEY]:
-  // immediate on initial mount, then throttled to 500ms, cleaned up on unmount.
+  // immediate on initial mount, throttled to 500ms on changes, periodically
+  // refreshed via heartbeat while mounted, and cleaned up on unmount.
   useEffect(() => {
-    if (!mirror) return;
+    if (!mirror || typeof window === 'undefined') return;
     let lastWriteAt = 0;
     let lastWrittenJson: string | null = null;
     let pending: { snapshot: ActiveViewSnapshot; json: string } | null = null;
     let timerId: number | null = null;
 
-    const flush = (entry: { snapshot: ActiveViewSnapshot; json: string }) => {
-      if (entry.json === lastWrittenJson) return;
+    const flush = (
+      entry: { snapshot: ActiveViewSnapshot; json: string },
+      force = false,
+    ) => {
+      if (!force && entry.json === lastWrittenJson) return;
       writeMirroredSnapshot(entry.snapshot);
       lastWrittenJson = entry.json;
       lastWriteAt = Date.now();
@@ -626,6 +631,17 @@ export function ActiveViewProvider({
     const serializeCurrent = (): { snapshot: ActiveViewSnapshot; json: string } | null => {
       const clean = sanitizeSnapshot(store.getSnapshot().snapshot);
       return clean ? { snapshot: clean, json: JSON.stringify(clean) } : null;
+    };
+
+    const refreshHeartbeat = () => {
+      const current = serializeCurrent();
+      if (!current) return;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+      pending = null;
+      flush(current, true);
     };
 
     const initial = serializeCurrent();
@@ -663,9 +679,36 @@ export function ActiveViewProvider({
       }
     };
 
+    const refreshIfStale = () => {
+      if (Date.now() - lastWriteAt >= ACTIVE_VIEW_MIRROR_HEARTBEAT_MS) {
+        refreshHeartbeat();
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        refreshIfStale();
+      }
+    };
+
+    const onFocus = () => {
+      refreshIfStale();
+    };
+
+    const heartbeatId = window.setInterval(refreshHeartbeat, ACTIVE_VIEW_MIRROR_HEARTBEAT_MS);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    window.addEventListener('focus', onFocus);
+
     const unsubscribe = store.subscribe(scheduleMirror);
     return () => {
       unsubscribe();
+      window.clearInterval(heartbeatId);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      window.removeEventListener('focus', onFocus);
       pending = null;
       if (timerId !== null) {
         window.clearTimeout(timerId);
