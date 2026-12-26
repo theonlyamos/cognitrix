@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { useEffect, useState, type ReactNode } from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -8,6 +9,10 @@ import MobileStageSheet from '@/components/stage/MobileStageSheet';
 
 const cssSource = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
 
+const stageHostSlot = vi.hoisted(() => ({
+  renderExtra: null as (() => ReactNode) | null,
+}));
+
 vi.mock('@/components/stage/StageHost', async () => {
   const { useOptionalStage } = await import('@/context/StageContext');
   function StageHostStub() {
@@ -15,6 +20,7 @@ vi.mock('@/components/stage/StageHost', async () => {
     return (
       <div data-testid="mobile-stage-host-stub" data-stage-kind={stage?.activeTarget?.kind ?? ''}>
         {stage?.activeTarget?.kind ?? 'empty'}
+        {stageHostSlot.renderExtra?.()}
       </div>
     );
   }
@@ -64,6 +70,7 @@ describe('MobileStageSheet', () => {
   });
 
   afterEach(() => {
+    stageHostSlot.renderExtra = null;
     vi.restoreAllMocks();
   });
 
@@ -217,5 +224,177 @@ describe('MobileStageSheet', () => {
     expect(ctxRef.current?.mobileState).toBe('closed');
     expect(document.getElementById('dynamic-stage')).toBeNull();
     expect(document.activeElement).toBe(trigger);
+  });
+
+  it('closes a nested non-modal dialog on first Escape and closes the full mobile stage on the second Escape', () => {
+    setViewportWidth(390);
+    const ctxRef: { current: StageContextValue | null } = { current: null };
+
+    function NestedThemeEditorStub() {
+      const [open, setOpen] = useState(true);
+
+      useEffect(() => {
+        if (!open) return;
+        const onKey = (event: KeyboardEvent) => {
+          if (event.key === 'Escape') {
+            setOpen(false);
+          }
+        };
+        document.addEventListener('keydown', onKey);
+        return () => document.removeEventListener('keydown', onKey);
+      }, [open]);
+
+      if (!open) return null;
+      return (
+        <div role="dialog" aria-modal="false" aria-label="Nested Theme Editor">
+          <input aria-label="Theme name" defaultValue="Custom" />
+        </div>
+      );
+    }
+
+    stageHostSlot.renderExtra = () => <NestedThemeEditorStub />;
+
+    function Harness() {
+      ctxRef.current = useStage();
+      return (
+        <>
+          <button
+            type="button"
+            onClick={() => ctxRef.current?.openStage({ kind: 'settings', section: 'appearance', label: 'Appearance' }, { source: 'user' })}
+          >
+            Open mobile stage
+          </button>
+          <MobileStageSheet />
+        </>
+      );
+    }
+
+    render(
+      <MemoryRouter
+        initialEntries={['/home']}
+        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+      >
+        <StageProvider>
+          <Harness />
+        </StageProvider>
+      </MemoryRouter>,
+    );
+
+    const trigger = screen.getByRole('button', { name: 'Open mobile stage' });
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    expect(ctxRef.current?.mobileState).toBe('full');
+    const stageSheet = document.getElementById('dynamic-stage')!;
+    const nestedDialog = screen.getByRole('dialog', { name: 'Nested Theme Editor' });
+    expect(stageSheet.contains(nestedDialog)).toBe(true);
+
+    // First Escape closes only the nested dialog (without calling preventDefault), keeping Stage open.
+    fireEvent.keyDown(screen.getByLabelText('Theme name'), { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: 'Nested Theme Editor' })).toBeNull();
+    expect(ctxRef.current?.mobileState).toBe('full');
+    expect(document.getElementById('dynamic-stage')).not.toBeNull();
+
+    // Second Escape closes the mobile Stage and restores focus to the trigger.
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(ctxRef.current?.mobileState).toBe('closed');
+    expect(document.getElementById('dynamic-stage')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('does not close the full mobile stage on Escape when a foreground overlay is open or removes itself synchronously', () => {
+    const h = mountMobileSheet(390);
+    act(() => {
+      h.stage.openStage({ kind: 'inbox', label: 'Inbox' }, { source: 'user' });
+    });
+    expect(h.stage.mobileState).toBe('full');
+
+    // Foreground alertdialog blocks Escape.
+    const alertDialog = document.createElement('div');
+    alertDialog.setAttribute('role', 'alertdialog');
+    alertDialog.textContent = 'Confirm action';
+    document.body.appendChild(alertDialog);
+    try {
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(h.stage.mobileState).toBe('full');
+      expect(document.getElementById('dynamic-stage')).not.toBeNull();
+    } finally {
+      alertDialog.remove();
+    }
+
+    // Foreground menu blocks Escape.
+    const menu = document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    menu.textContent = 'Options';
+    document.body.appendChild(menu);
+    try {
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(h.stage.mobileState).toBe('full');
+      expect(document.getElementById('dynamic-stage')).not.toBeNull();
+    } finally {
+      menu.remove();
+    }
+
+    // Open mobile navigation drawer trigger blocks Escape.
+    const navTrigger = document.createElement('button');
+    navTrigger.setAttribute('aria-controls', 'primary-navigation');
+    navTrigger.setAttribute('aria-expanded', 'true');
+    document.body.appendChild(navTrigger);
+    try {
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(h.stage.mobileState).toBe('full');
+      expect(document.getElementById('dynamic-stage')).not.toBeNull();
+    } finally {
+      navTrigger.remove();
+    }
+
+    // A dialog that synchronously removes itself from the DOM on document keydown without preventDefault().
+    const syncDialog = document.createElement('div');
+    syncDialog.setAttribute('role', 'dialog');
+    syncDialog.setAttribute('aria-modal', 'false');
+    document.body.appendChild(syncDialog);
+    const removeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        syncDialog.remove();
+      }
+    };
+    document.addEventListener('keydown', removeOnEscape);
+    try {
+      fireEvent.keyDown(syncDialog, { key: 'Escape' });
+      expect(syncDialog.isConnected).toBe(false);
+      expect(h.stage.mobileState).toBe('full');
+      expect(document.getElementById('dynamic-stage')).not.toBeNull();
+    } finally {
+      document.removeEventListener('keydown', removeOnEscape);
+      syncDialog.remove();
+    }
+
+    // Once no foreground overlay remains, Escape closes the mobile Stage.
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(h.stage.mobileState).toBe('closed');
+    expect(document.getElementById('dynamic-stage')).toBeNull();
+  });
+
+  it('ignores Escape when modifier keys are pressed', () => {
+    const h = mountMobileSheet(390);
+    act(() => {
+      h.stage.openStage({ kind: 'inbox', label: 'Inbox' }, { source: 'user' });
+    });
+    expect(h.stage.mobileState).toBe('full');
+
+    for (const modifiers of [
+      { shiftKey: true },
+      { ctrlKey: true },
+      { metaKey: true },
+      { altKey: true },
+    ]) {
+      fireEvent.keyDown(window, { key: 'Escape', ...modifiers });
+      expect(h.stage.mobileState).toBe('full');
+      expect(document.getElementById('dynamic-stage')).not.toBeNull();
+    }
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(h.stage.mobileState).toBe('closed');
+    expect(document.getElementById('dynamic-stage')).toBeNull();
   });
 });
