@@ -332,6 +332,7 @@ async def _turn(
     except asyncio.CancelledError:
         terminal = {'type': 'turn_stopped', 'content': '', 'session_id': sid}
     except TimeoutError:
+        run.error_kind = 'timeout'
         terminal = {'type': 'error', 'content': 'timed out', 'session_id': sid}
         try:
             await session.save()
@@ -339,6 +340,12 @@ async def _turn(
             logger.exception('Could not save chat %s after a timeout', sid)
     except Exception as exc:
         logger.exception('Agent-started chat turn failed')
+        from cognitrix.devices.calls import CallError
+
+        if isinstance(exc, CallError):
+            run.error_kind = 'device_call'
+        elif isinstance(exc, AgentChatError):
+            run.error_kind = 'agent_chat'
         terminal = {'type': 'error', 'content': str(exc), 'session_id': sid}
     finally:
         web_turn_ctx.reset(approval_token)
