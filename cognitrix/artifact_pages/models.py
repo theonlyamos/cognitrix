@@ -43,6 +43,8 @@ class ArtifactPage(Model):
     format: str = 'html'
     version: int = 1
     """Newest version number."""
+    head_version_id: str = ''
+    """Id of the newest ArtifactVersion row (collision-free across offline edits)."""
     size_bytes: int = 0
     shared_with: dict = Field(default_factory=dict)
     """User key (or ``*`` for everyone on the server) to ``view`` / ``edit``."""
@@ -57,7 +59,7 @@ class ArtifactPage(Model):
     created: str = ''
     updated: str = ''
 
-    @field_validator('agent_id', 'session_id', 'task_id', 'public_token', 'created', 'updated', mode='before')
+    @field_validator('agent_id', 'session_id', 'task_id', 'head_version_id', 'public_token', 'created', 'updated', mode='before')
     @classmethod
     def _text_default(cls, value):
         return _text(value)
@@ -97,9 +99,14 @@ class ArtifactVersion(Model):
     session_id: str = ''
     task_id: str = ''
     run_id: str = ''
+    parent_version_id: str = ''
+    """Previous version row id this version was derived from."""
+    made_on: str = ''
+    """The device of the person's group this version was made on."""
     created: str = ''
 
-    @field_validator('note', 'agent_id', 'session_id', 'task_id', 'run_id', 'sha256', 'created', mode='before')
+    @field_validator('note', 'agent_id', 'session_id', 'task_id', 'run_id', 'sha256', 'parent_version_id',
+                     'made_on', 'created', mode='before')
     @classmethod
     def _text_default(cls, value):
         return _text(value)
@@ -116,11 +123,13 @@ class ArtifactComment(Model):
     anchor: dict = Field(default_factory=dict)
     """Where on the page: ``x``/``y`` (0-1 of the page width/height) and ``text``."""
     version: int = 0
+    version_id: str = ''
+    """Id of the ArtifactVersion this comment was made against."""
     sent_to_agent: bool = False
     resolved: bool = False
     created: str = ''
 
-    @field_validator('thread_id', 'author_name', 'created', mode='before')
+    @field_validator('thread_id', 'author_name', 'version_id', 'created', mode='before')
     @classmethod
     def _text_default(cls, value):
         return _text(value)

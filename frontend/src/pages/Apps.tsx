@@ -24,7 +24,7 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'apps', get label() { return tr('ui.apps.apps'); } },
   { id: 'pages', get label() { return tr('ui.apps.pages'); } },
   { id: 'boards', get label() { return tr('ui.apps.sheetsBoards'); } },
-  { id: 'images', get label() { return tr('ui.apps.images'); } },
+  { id: 'media', get label() { return tr('ui.apps.media'); } },
   { id: 'documents', get label() { return tr('ui.apps.docs'); } },
   { id: 'knowledge', get label() { return tr('ui.apps.knowledge'); } },
   { id: 'shared', get label() { return tr('ui.apps.sharedWithMe'); } },
@@ -199,20 +199,26 @@ function AppsTab({ embedded = false }: { embedded?: boolean }) {
 
 export interface AppsProps {
   embedded?: boolean;
-  initialTab?: Tab;
+  initialTab?: Tab | 'images';
 }
 
-/** The Library: live apps agents built, the pages, images and documents they made, and the knowledge they read.
+function resolveTab(raw: string | null | undefined): Tab {
+  const cleaned = String(raw || '').trim().toLowerCase();
+  const normalized = cleaned === 'images' ? 'media' : cleaned;
+  return (TABS.find((t) => t.id === normalized)?.id ?? 'all') as Tab;
+}
+
+/** The Library: live apps agents built, the pages, media and documents they made, and the knowledge they read.
  *  The first tab, All, lists all of it together; the others show one kind. */
 export default function Apps({ embedded = false, initialTab }: AppsProps = {}) {
   const [params, setParams] = useSearchParams();
-  const resolvedInitialTab = (TABS.find((t) => t.id === initialTab)?.id ?? 'all') as Tab;
+  const resolvedInitialTab = resolveTab(initialTab);
   const [localTab, setLocalTab] = useState<Tab>(resolvedInitialTab);
   useEffect(() => {
     if (!embedded) return;
     setLocalTab(resolvedInitialTab);
   }, [embedded, resolvedInitialTab]);
-  const tab = embedded ? localTab : ((TABS.find((t) => t.id === params.get('tab'))?.id ?? 'all') as Tab);
+  const tab = embedded ? localTab : resolveTab(params.get('tab'));
   const selectTab = (next: Tab) => {
     if (embedded) {
       setLocalTab(next);

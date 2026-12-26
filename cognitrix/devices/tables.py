@@ -29,9 +29,10 @@ with the team) are about the people on one install, so they stay local: the
 same flag would mean a different audience on another install.
 
 Tables not listed here stay on their device. Task definitions and triggers
-sync alongside the person's agents, chats and settings, and so do saved
-sign-ins and provider keys (sealed for the group). Task run history,
-applications, artifacts and files stay on their install.
+sync alongside the person's agents, chats, artifact pages and settings, and so
+do saved sign-ins and provider keys (sealed for the group). Task run history,
+applications, per-device consents/claims and raw host file refs stay on their
+install.
 """
 from __future__ import annotations
 
@@ -63,8 +64,19 @@ class Rule:
     skip_if: tuple[str, ...] = ()
     # (table, column): the row goes only with the row it belongs to (a chat's
     # pictures go only where the chat does, never an incognito chat's). A row
-    # with no parent at all (a task run's file) stays on its device.
+    # with no parent at all stays on its device unless ``allow_orphan`` is set.
     parent: tuple[str, str] | None = None
+    # Ordered list of (table, column) parents: the first non-empty column in the
+    # row determines which parent gates sync (so an incognito session always
+    # blocks even when a task_id is also set). When none are set, syncs only if
+    # ``allow_orphan`` is True.
+    parents: tuple[tuple[str, str], ...] = ()
+    allow_orphan: bool = False
+    # Optional row-level predicate checked alongside owner/parent gating.
+    sync_when: Callable[[dict[str, Any]], bool] | None = None
+    # Column that holds either '' (shared across viewers of a synced parent) or
+    # the group owner's id (travels as '@me'), skipping other local users.
+    optional_owner: str = ''
     # The row names files this device keeps for it (a fetched copy, a
     # thumbnail): when another device deletes the row, they are removed here
     # too (devices/files.py drop_copies).
@@ -83,6 +95,11 @@ class Rule:
     # Opt in to syncing ``updated_at`` (sessions track real conversation activity
     # there, so peers preserve chat ordering across device sync).
     sync_updated_at: bool = False
+
+    def all_parents(self) -> tuple[tuple[str, str], ...]:
+        if self.parents:
+            return self.parents
+        return (self.parent,) if self.parent else ()
 
     def local_columns(self, kind: str | None = None) -> frozenset[str]:
         if self.table == 'task_triggers' and kind in ('gmail', 'folder', 'calendar', 'github'):
@@ -138,6 +155,8 @@ def starter_key(row: dict[str, Any]) -> str:
 # devices become one, these are pointed at the kept id; free text never is.
 AGENT_REF_COLUMNS = frozenset({'agent_id', 'leader_id', 'standing_agent_id'})
 AGENT_REF_LISTS = frozenset({'assigned_agents', 'agents', 'allowed_agents', 'acl_agent_ids'})
+AGENT_PREFIX = 'agent:'
+AGENT_PREFIXED_COLUMNS = frozenset({'author_id'})
 
 
 def rewrite_ref_list(value: Any, old: str, new: str) -> Any:
@@ -248,6 +267,10 @@ TRIGGER_AUTHORITY = frozenset({'authority_kind', 'authority_id', 'requested_by'}
 # settled=False with a stale settled_at. ``pinned`` syncs independently so a
 # concurrent pin on another device is preserved.
 THREAD_STATE = frozenset({'snoozed_until', 'settled', 'settled_at'})
+# An artifact page's head metadata must move together so offline concurrent
+# publishes never leave a torn head (e.g. one peer's head_version_id with
+# another peer's title, version number, or size_bytes).
+PAGE_HEAD = frozenset({'head_version_id', 'version', 'title', 'format', 'size_bytes', 'updated', 'task_id'})
 
 # An install-local principal stays distinguishable from a local UUID while
 # visiting another device. A round trip restores the original reference.
@@ -301,6 +324,34 @@ def task_principal(table: str, column: str, value: Any, owner: str, device: str,
     return value
 
 
+def comment_author(table: str, column: str, value: Any, owner: str, device: str,
+                   *, outgoing: bool, origin: str = '') -> Any:
+    """Translate human comment authors (``@me`` for the group owner,
+    ``@device:<origin>:<id>`` for other local users) while leaving
+    ``agent:<id>`` untouched for agent-reference rewriting."""
+    if table != 'artifact_comments' or column != 'author_id' or not isinstance(value, str) or not value:
+        return value
+    if value.startswith(AGENT_PREFIX):
+        return value
+    return _principal(value, owner, device, outgoing=outgoing, portable=True, origin=origin)
+
+
+def _truthy_flag(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() not in ('', '0', 'false', 'no')
+    return bool(value)
+
+
+def _produced_file_syncs(row: dict[str, Any]) -> bool:
+    """Chat files sync with their chat; task files sync only when explicitly
+    delivered (``shared`` or ``shown``), keeping unshared task shelf clutter local."""
+    if row.get('session_id'):
+        return True
+    if row.get('task_id'):
+        return _truthy_flag(row.get('shared')) or _truthy_flag(row.get('shown'))
+    return False
+
+
 RULES: dict[str, Rule] = {r.table: r for r in (
     # The group's devices themselves: who may connect, and how to reach them.
     Rule(DEVICES_TABLE),
@@ -335,14 +386,33 @@ RULES: dict[str, Rule] = {r.table: r for r in (
     # made by each device for itself. A task run's pictures stay with the run.
     Rule('artifacts', owner='user_id', local=frozenset({'thumbnail_storage_key'}), skip_if=('run_id',),
          parent=('sessions', 'session_id'), copies=True),
+    # Artifact pages, versions, comments, and page KV data: sharing/public flags
+    # stay local to each install (audience differs per server), consents and
+    # run-result claims stay per-device, and raw workspace ArtifactFile refs stay
+    # local. Pages sync when their chat syncs, when a task owns them (without a
+    # chat), or when standalone.
+    Rule('artifact_pages', owner='owner_id',
+         local=frozenset({'shared_with', 'public', 'public_token', 'share_version'}),
+         parents=(('sessions', 'session_id'), ('tasks', 'task_id')), allow_orphan=True,
+         copies=True, atomic=(PAGE_HEAD,)),
+    Rule('artifact_versions', parent=('artifact_pages', 'page_id'),
+         local=frozenset({'run_id'}), device_defaults=('made_on',),
+         copies=True, refresh=(('sha256',), ())),
+    Rule('artifact_comments', parent=('artifact_pages', 'page_id'),
+         local=frozenset({'sent_to_agent'})),
+    Rule('artifact_data', parent=('artifact_pages', 'page_id'),
+         optional_owner='user_id', match=('page_id', 'user_id', 'key')),
     # Each device keeps its own copy (stored, storage_key, thumb_key); a
     # paired PC's id is this install's. ``path`` is where the file is on the
     # device that made it (``made_on``), meaningless anywhere else: another
-    # device only ever fetches it from there. A task run's files stay put.
+    # device only ever fetches it from there. Task deliverables sync only when
+    # shared or shown; unshared task shelf clutter stays local.
     Rule('produced_files', owner='owner_id',
          local=frozenset({'stored', 'storage_key', 'thumb_key', 'device_id', 'info_json', 'path'}),
-         device_defaults=('made_on',), parent=('sessions', 'session_id'), skip_if=('task_id',), copies=True,
-         refresh=(('mtime', 'size_bytes', 'made_on'),
+         device_defaults=('made_on',),
+         parents=(('sessions', 'session_id'), ('tasks', 'task_id')),
+         sync_when=_produced_file_syncs, copies=True,
+         refresh=(('mtime', 'size_bytes', 'made_on', 'sha256'),
                   (('stored', 0), ('storage_key', ''), ('thumb_key', ''), ('info_json', '')))),
     # Tasks and their triggers: every device lists them; the task's home
     # device runs it (devices/homes.py). Its paired PC and its process are

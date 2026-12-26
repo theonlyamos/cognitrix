@@ -64,7 +64,7 @@ export type LibraryStageTab =
   | 'apps'
   | 'pages'
   | 'boards'
-  | 'images'
+  | 'media'
   | 'documents'
   | 'knowledge'
   | 'shared';
@@ -140,7 +140,7 @@ const LIBRARY_STAGE_TABS = new Set<LibraryStageTab>([
   'apps',
   'pages',
   'boards',
-  'images',
+  'media',
   'documents',
   'knowledge',
   'shared',
@@ -292,6 +292,13 @@ function sanitizeAgentTab(raw: unknown): string | undefined {
   return trimmed;
 }
 
+function normalizeLibraryTab(raw: unknown): LibraryStageTab | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const key = raw.trim().toLowerCase();
+  const mapped = key === 'images' ? 'media' : key;
+  return LIBRARY_STAGE_TABS.has(mapped as LibraryStageTab) ? (mapped as LibraryStageTab) : undefined;
+}
+
 function normalizeInboxTab(raw: unknown): InboxStageTab | undefined {
   if (typeof raw !== 'string') return undefined;
   const key = raw.trim().toLowerCase();
@@ -394,10 +401,7 @@ export function normalizeStageTarget(raw: unknown): StageTarget | null {
         : undefined;
       if (source === 'mcp_view' && !id) return null;
       const at = id ? sanitizeAppPath(raw.at) : undefined;
-      const rawTab = typeof raw.tab === 'string' ? raw.tab.trim().toLowerCase() : '';
-      const tab = !id && LIBRARY_STAGE_TABS.has(rawTab as LibraryStageTab)
-        ? (rawTab as LibraryStageTab)
-        : undefined;
+      const tab = !id ? normalizeLibraryTab(raw.tab) : undefined;
       return withLabel({
         kind: 'hosted_app',
         ...(id ? { id } : {}),
@@ -1136,10 +1140,11 @@ export function parseStageFromSearch(search: string): ParsedStageSearch {
       if (rawId) {
         candidate = { kind, id: rawId, ...(rawSub ? { source: rawSub } : {}) };
       } else {
-        if (rawSub && !LIBRARY_STAGE_TABS.has(rawSub.toLowerCase() as LibraryStageTab)) {
+        const tab = rawSub ? normalizeLibraryTab(rawSub) : undefined;
+        if (rawSub && !tab) {
           return { target: null, hasParam: true, malformed: true };
         }
-        candidate = { kind, ...(rawSub ? { tab: rawSub.toLowerCase() } : {}) };
+        candidate = { kind, ...(tab ? { tab } : {}) };
       }
       break;
     case 'computer': {

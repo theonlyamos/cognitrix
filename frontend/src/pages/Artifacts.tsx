@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { AppWindow, BookOpen, Download, FileText, Image as ImageIcon, LayoutPanelTop, MessageCircle, Pin, Plus, Search, Shapes, Table2, X, type LucideIcon } from 'lucide-react';
+import { AppWindow, AudioLines, BookOpen, Download, FileText, Image as ImageIcon, LayoutPanelTop, MessageCircle, Pin, Plus, Search, Shapes, Table2, Video, X, type LucideIcon } from 'lucide-react';
 import { ArtifactPreview } from '@/components/ArtifactPreview';
-import { FileCard as DeliveredCard } from '@/components/files/FileCards';
+import { FileCard as DeliveredCard, SyncAvailabilityBar } from '@/components/files/FileCards';
 import type { ProducedFileDetails } from '@/lib/producedFiles';
 import { useLiveRefresh } from '@/lib/useLiveRefresh';
 import { AccessBadge, LiveBadge } from '@/components/artifacts/ArtifactViewer';
@@ -11,11 +11,14 @@ import { AppTile } from '@/components/hosted-apps/AppTile';
 import type { AppList, AppSummary } from '@/lib/hostedApps';
 import type { KnowledgeCollection } from '@/pages/Knowledge';
 import { api, errorMessage } from '@/lib/api';
-import { ago, frameSrc, parseStamp, sizeLabel, type ArtifactList, type FileItem, type ImageItem, type PageSummary } from '@/lib/artifactPages';
+import {
+  ago, frameSrc, parseStamp, pinArtifactPageOffline, sizeLabel,
+  type ArtifactList, type FileItem, type ImageItem, type PageDetail, type PageSummary, type SyncAvailability,
+} from '@/lib/artifactPages';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 
-type Filter = 'all' | 'apps' | 'pages' | 'pinned' | 'live' | 'shared' | 'public' | 'images' | 'documents' | 'boards' | 'sheets' | 'whiteboards';
+type Filter = 'all' | 'apps' | 'pages' | 'pinned' | 'live' | 'shared' | 'public' | 'media' | 'documents' | 'boards' | 'sheets' | 'whiteboards';
 type Item =
   | { kind: 'page'; key: string; when: number; page: PageSummary }
   | { kind: 'image'; key: string; when: number; image: ImageItem }
@@ -25,13 +28,15 @@ type Item =
   | { kind: 'knowledge'; key: string; when: number; collection: KnowledgeCollection };
 
 /** What one thing in the Library is, shown on its card in the All tab. */
-type TagKind = 'app' | 'page' | 'sheet' | 'whiteboard' | 'image' | 'document' | 'file' | 'knowledge';
+type TagKind = 'app' | 'page' | 'sheet' | 'whiteboard' | 'image' | 'video' | 'audio' | 'document' | 'file' | 'knowledge';
 const TAGS: Record<TagKind, { icon: LucideIcon; label: () => string }> = {
   app: { icon: AppWindow, label: () => tr('ui.artifacts.kindApp') },
   page: { icon: LayoutPanelTop, label: () => tr('ui.artifacts.kindPage') },
   sheet: { icon: Table2, label: () => tr('ui.artifacts.kindSheet') },
   whiteboard: { icon: Shapes, label: () => tr('ui.artifacts.kindWhiteboard') },
   image: { icon: ImageIcon, label: () => tr('ui.artifacts.kindImage') },
+  video: { icon: Video, label: () => tr('ui.artifacts.kindVideo') },
+  audio: { icon: AudioLines, label: () => tr('ui.artifacts.kindAudio') },
   document: { icon: FileText, label: () => tr('ui.artifacts.kindDocument') },
   file: { icon: Download, label: () => tr('ui.artifacts.kindFile') },
   knowledge: { icon: BookOpen, label: () => tr('ui.artifacts.kindKnowledge') },
@@ -53,7 +58,7 @@ const FILTERS: { id: Filter; label: string }[] = [
   { id: 'boards', get label() { return tr('ui.artifacts.sheetsBoards'); } },
   { id: 'sheets', get label() { return tr('ui.artifacts.sheets'); } },
   { id: 'whiteboards', get label() { return tr('ui.artifacts.whiteboards'); } },
-  { id: 'images', get label() { return tr('ui.artifacts.images'); } },
+  { id: 'media', get label() { return tr('ui.artifacts.media'); } },
   { id: 'documents', get label() { return tr('ui.artifacts.documents'); } },
   { id: 'pinned', get label() { return tr('ui.artifacts.pinned'); } },
   { id: 'live', get label() { return tr('ui.artifacts.live'); } },
@@ -87,18 +92,23 @@ function useSeen<T extends Element>() {
 
 /** A small live picture of a page: the page itself, drawn at a quarter size.
  *  It cannot be clicked or typed into, and has none of the page's powers. */
-function PageThumb({ page, fallback }: { page: PageSummary; fallback: ReactNode }) {
+function PageThumb({ page, fallback, skip }: { page: PageSummary; fallback: ReactNode; skip?: boolean }) {
   const [ref, seen] = useSeen<HTMLDivElement>();
   const [url, setUrl] = useState('');
   const [shown, setShown] = useState(false);
   useEffect(() => {
+    if (skip) {
+      setUrl('');
+      setShown(false);
+      return;
+    }
     if (!seen) return;
     let live = true;
     api.get<{ url: string }>(`/artifact-pages/${page.id}/frame`)
       .then(({ data }) => { if (live && data?.url) setUrl(data.url); })
       .catch(() => { /* the icon stays */ });
     return () => { live = false; };
-  }, [seen, page.id, page.viewer_version]);
+  }, [seen, skip, page.id, page.viewer_version]);
   return (
     <div ref={ref} className="absolute inset-0 overflow-hidden rounded-t-[12px]">
       {!shown && <div className="flex h-full items-center justify-center">{fallback}</div>}
@@ -147,10 +157,52 @@ function FileThumb({ file, fallback }: { file: FileItem; fallback: ReactNode }) 
 }
 
 function PageCard({ page, tagged }: { page: PageSummary; tagged?: boolean }) {
-  return (
-    <Link to={`/artifacts/${page.id}`} className={cn(card, 'group hover:border-fg-dim')}>
+  const [availability, setAvailability] = useState<SyncAvailability | undefined>(page.availability);
+  const [pinnedOffline, setPinnedOffline] = useState<boolean>(Boolean(page.pinned_offline ?? page.availability?.pinned_offline));
+  const [pinning, setPinning] = useState(false);
+  const [resuming, setResuming] = useState(false);
+  const [syncError, setSyncError] = useState('');
+
+  useEffect(() => {
+    setAvailability(page.availability);
+    setPinnedOffline(Boolean(page.pinned_offline ?? page.availability?.pinned_offline));
+  }, [page.id, page.availability, page.pinned_offline]);
+
+  const isRemoteOffline = availability?.state === 'remote_offline';
+
+  const togglePinOffline = async () => {
+    setPinning(true);
+    setSyncError('');
+    try {
+      const res = await pinArtifactPageOffline(page.id, !pinnedOffline);
+      setPinnedOffline(res.pinned_offline);
+      setAvailability(res.availability);
+    } catch (e) {
+      setSyncError(errorMessage(e, tr('ui.sync.pinOfflineFailed')));
+    } finally {
+      setPinning(false);
+    }
+  };
+
+  const resume = async () => {
+    setResuming(true);
+    setSyncError('');
+    try {
+      await api.get(`/artifact-pages/${page.id}/source`);
+      const { data } = await api.get<PageDetail>(`/artifact-pages/${page.id}`);
+      if (data.availability) setAvailability(data.availability);
+      if (data.pinned_offline !== undefined) setPinnedOffline(Boolean(data.pinned_offline));
+    } catch (e) {
+      setSyncError(errorMessage(e, tr('ui.sync.resumeFailed')));
+    } finally {
+      setResuming(false);
+    }
+  };
+
+  const body = (
+    <>
       <div className="relative h-36 rounded-t-[12px] border-b border-line bg-panel-2">
-        <PageThumb page={page} fallback={page.format === 'sheet' ? <Table2 size={30} className="text-fg-dim/60" aria-label={tr('ui.artifacts.sheet')} />
+        <PageThumb page={page} skip={Boolean(availability && availability.state !== 'available_offline')} fallback={page.format === 'sheet' ? <Table2 size={30} className="text-fg-dim/60" aria-label={tr('ui.artifacts.sheet')} />
           : page.format === 'whiteboard' ? <Shapes size={30} className="text-fg-dim/60" aria-label={tr('ui.artifacts.whiteboard')} />
           : <LayoutPanelTop size={30} className="text-fg-dim/60" aria-hidden />} />
         <span className="absolute left-2.5 top-2.5 flex items-center gap-1.5">
@@ -161,7 +213,7 @@ function PageCard({ page, tagged }: { page: PageSummary; tagged?: boolean }) {
       </div>
       <div className="flex min-w-0 flex-col gap-1.5 p-3">
         {tagged && <KindTag kind={pageTag(page)} />}
-        <h3 className="truncate text-[14px] font-semibold group-hover:text-accent-ink" title={page.title}>{page.title}</h3>
+        <h3 className={cn('truncate text-[14px] font-semibold', !isRemoteOffline && 'group-hover:text-accent-ink')} title={page.title}>{page.title}</h3>
         <p className="truncate font-mono text-[11px] text-fg-dim">
           {page.role === 'owner' ? (page.agent?.name ? tr('ui.artifacts.byName', { name: page.agent.name }) : page.format === 'sheet' ? tr('ui.artifacts.sheet_542e') : page.format === 'whiteboard' ? tr('ui.artifacts.whiteboard_d70e') : tr('ui.artifacts.page')) : tr('ui.artifacts.sharedByName', { name: page.owner.name })} · {ago(page.updated)}
         </p>
@@ -172,7 +224,29 @@ function PageCard({ page, tagged }: { page: PageSummary; tagged?: boolean }) {
           )}
         </div>
       </div>
-    </Link>
+    </>
+  );
+
+  return (
+    <div className={cn(card, 'group', isRemoteOffline ? 'opacity-75' : 'hover:border-fg-dim')}>
+      {isRemoteOffline ? (
+        <div aria-disabled="true" className="flex min-w-0 flex-1 cursor-not-allowed flex-col">{body}</div>
+      ) : (
+        <Link to={`/artifacts/${page.id}`} className="flex min-w-0 flex-1 flex-col">{body}</Link>
+      )}
+      {availability && (
+        <SyncAvailabilityBar
+          availability={availability}
+          pinnedOffline={pinnedOffline}
+          pinning={pinning}
+          resuming={resuming}
+          onTogglePin={() => { void togglePinOffline(); }}
+          onResume={() => { void resume(); }}
+          className="px-3 py-2"
+        />
+      )}
+      {syncError && <p role="alert" className="px-3 pb-2 text-[11.5px] text-danger-ink">{syncError}</p>}
+    </div>
   );
 }
 
@@ -334,13 +408,24 @@ export function NewDocumentButtons() {
   );
 }
 
+/** Whether a delivered file belongs in the Media tab (images, videos, audio). */
+export const isMediaDelivered = (file: Pick<ProducedFileDetails, 'kind' | 'mime_type'>): boolean =>
+  file.kind === 'image' || file.kind === 'video' || file.kind === 'audio' || /^(image|video|audio)\//.test(file.mime_type);
+
+const deliveredTag = (file: Pick<ProducedFileDetails, 'kind' | 'mime_type'>): TagKind => {
+  if (file.kind === 'image' || file.mime_type.startsWith('image/')) return 'image';
+  if (file.kind === 'video' || file.mime_type.startsWith('video/')) return 'video';
+  if (file.kind === 'audio' || file.mime_type.startsWith('audio/')) return 'audio';
+  return 'file';
+};
+
 /** Which slice a tab of the Apps page shows. */
-export type ArtifactKind = 'all' | 'pages' | 'boards' | 'images' | 'documents' | 'shared';
+export type ArtifactKind = 'all' | 'pages' | 'boards' | 'media' | 'documents' | 'shared';
 const KIND_FILTERS: Record<ArtifactKind, Filter[]> = {
   all: ['all'],
   pages: ['pages', 'pinned', 'live', 'public'],
   boards: ['boards', 'sheets', 'whiteboards'],
-  images: ['images'],
+  media: ['media'],
   documents: ['documents'],
   shared: ['shared'],
 };
@@ -348,7 +433,7 @@ const KIND_EMPTY: Record<ArtifactKind, string> = {
   get all() { return tr('ui.artifacts.everythingYourAgentsMake'); },
   pages: 'Pages agents publish beside a chat (reports, dashboards, checklists) show up here.',
   boards: 'Spreadsheets and whiteboards you and your agents both edit. Start one here, or ask an agent for a budget, tracker or diagram.',
-  images: 'Images agents generate show up here.',
+  media: 'Images, videos and audio your agents make show up here.',
   documents: 'Documents agents write in your chats show up here.',
   shared: 'Pages other people share with you show up here.',
 };
@@ -358,13 +443,13 @@ function DeliveredItem({ file }: { file: ProducedFileDetails }) {
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
       <DeliveredCard file={file} />
-      <span className="px-1"><KindTag kind="file" /></span>
+      <span className="px-1"><KindTag kind={deliveredTag(file)} /></span>
     </div>
   );
 }
 
 /** The filters a project's Library offers (shown only when it has some of that kind). */
-const PROJECT_FILTERS: Filter[] = ['all', 'apps', 'pages', 'sheets', 'whiteboards', 'images', 'documents'];
+const PROJECT_FILTERS: Filter[] = ['all', 'apps', 'pages', 'sheets', 'whiteboards', 'media', 'documents'];
 
 /** Everything agents made: published pages, generated images and written
  *  documents. On its own it's the old Artifacts page; ``kind`` shows one
@@ -426,11 +511,18 @@ export default function Artifacts({ kind, projectId, projectEmptyAction }: {
   // A project's Library follows what its chats make while it is open.
   useLiveRefresh(() => { if (inProject) void load(); });
 
+  const delivered = data?.delivered ?? [];
+  const mediaDeliveredCount = delivered.filter(isMediaDelivered).length;
+  const docDeliveredCount = delivered.length - mediaDeliveredCount;
+
   // A project's Library offers a filter only for kinds it has.
   const filters = inProject ? FILTERS.filter((f) => PROJECT_FILTERS.includes(f.id) && (f.id === 'all' || !data || (
-    f.id === 'apps' ? apps.length > 0 : f.id === 'images' ? data.images.length > 0 : f.id === 'documents' ? data.files.length + (data.delivered?.length ?? 0) > 0
-      : f.id === 'sheets' ? data.pages.some((p) => p.format === 'sheet') : f.id === 'whiteboards' ? data.pages.some((p) => p.format === 'whiteboard')
-        : data.pages.some((p) => !isDataPage(p)))))
+    f.id === 'apps' ? apps.length > 0
+      : f.id === 'media' ? data.images.length + mediaDeliveredCount > 0
+      : f.id === 'documents' ? data.files.length + docDeliveredCount > 0
+      : f.id === 'sheets' ? data.pages.some((p) => p.format === 'sheet')
+      : f.id === 'whiteboards' ? data.pages.some((p) => p.format === 'whiteboard')
+      : data.pages.some((p) => !isDataPage(p)))))
     : kind ? FILTERS.filter((f) => KIND_FILTERS[kind].includes(f.id)) : FILTERS.filter((f) => !['sheets', 'whiteboards', 'apps'].includes(f.id));
 
   // The picked kind can disappear (its last item removed): show everything then.
@@ -460,8 +552,8 @@ export default function Artifacts({ kind, projectId, projectEmptyAction }: {
         case 'boards': return item.kind === 'page' && isDataPage(item.page);
         case 'sheets': return item.kind === 'page' && item.page.format === 'sheet';
         case 'whiteboards': return item.kind === 'page' && item.page.format === 'whiteboard';
-        case 'images': return item.kind === 'image';
-        case 'documents': return item.kind === 'file' || item.kind === 'delivered';
+        case 'media': return item.kind === 'image' || (item.kind === 'delivered' && isMediaDelivered(item.delivered));
+        case 'documents': return item.kind === 'file' || (item.kind === 'delivered' && !isMediaDelivered(item.delivered));
         case 'pinned': return item.kind === 'page' && item.page.pinned;
         case 'live': return item.kind === 'page' && item.page.live;
         case 'shared': return item.kind === 'page' && item.page.role !== 'owner';
@@ -470,10 +562,12 @@ export default function Artifacts({ kind, projectId, projectEmptyAction }: {
     }).sort((a, b) => b.when - a.when);
   }, [data, apps, collections, shownFilter, query, kind, inProject]);
 
-  const total = !data ? 0 : !kind || everything ? data.pages.length + data.images.length + data.files.length + (data.delivered?.length ?? 0) + apps.length + collections.length
-    : kind === 'images' ? data.images.length : kind === 'documents' ? data.files.length
+  const total = !data ? 0 : !kind || everything ? data.pages.length + data.images.length + data.files.length + delivered.length + apps.length + collections.length
+    : kind === 'media' ? data.images.length + mediaDeliveredCount
+    : kind === 'documents' ? data.files.length + docDeliveredCount
     : kind === 'shared' ? data.pages.filter((p) => p.role !== 'owner').length
-    : kind === 'boards' ? data.pages.filter(isDataPage).length : data.pages.filter((p) => !isDataPage(p)).length;
+    : kind === 'boards' ? data.pages.filter(isDataPage).length
+    : data.pages.filter((p) => !isDataPage(p)).length;
 
   const emptyAction = inProject ? (projectEmptyAction ?? null)
     : kind === 'boards' ? <NewDocumentButtons /> : <Link to="/home" className="rounded-md bg-accent px-4 py-2 text-[13px] font-semibold text-accent-foreground">{tr('ui.artifacts.openAChat')}</Link>;

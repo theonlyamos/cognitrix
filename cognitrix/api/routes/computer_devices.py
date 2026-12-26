@@ -126,6 +126,16 @@ async def relay_call(request: Request) -> dict[str, Any]:
         from cognitrix.devices import computer as group_computer
         row = group_computer.record(str(data.get('user_id') or ''), str(data.get('device_id') or ''))
         return {'device': group_computer.record_fields(row)}
+    if data.get('op') == 'sync_notify':
+        # A task worker saved a synced deliverable: wake device sync & eager mirroring immediately.
+        from cognitrix.devices import blobs
+        from cognitrix.devices.service import service as device_service
+
+        svc = device_service()
+        if svc.engine is not None:
+            svc.sync_now()
+            blobs.schedule_mirror(svc)
+        return {'ok': True}
     hub.serving = True
     device_id = str(data.get('device_id') or '')
     if data.get('op') == 'status':

@@ -188,5 +188,5 @@ async def test_viewers_cannot_edit_and_people_can_start_blank_ones(db):
     assert denied.value.status_code == 403
     from cognitrix.artifact_pages import store
 
-    frame_html = routes._frame_response(await store.get_page(made['id']), 1)
+    frame_html = await routes._frame_response(await store.get_page(made['id']), 1)
     assert '<svg' in frame_html.body.decode()

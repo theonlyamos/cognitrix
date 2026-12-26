@@ -2,17 +2,18 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { installIntersectionObserver, intersect, resetIntersectionObservers, uninstallIntersectionObserver } from '@/test/intersection-observer';
-import Artifacts from './Artifacts';
+import Artifacts, { isMediaDelivered } from './Artifacts';
 import { ArtifactCard } from '@/components/artifacts/ArtifactCard';
 import { onOpenArtifact, publishedFrom } from '@/lib/artifactPages';
 
 const apiGet = vi.hoisted(() => vi.fn());
 const apiPost = vi.hoisted(() => vi.fn());
+const apiPut = vi.hoisted(() => vi.fn());
 const apiDelete = vi.hoisted(() => vi.fn());
 
 vi.mock('@/lib/api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api')>()),
-  api: { get: apiGet, post: apiPost, delete: apiDelete },
+  api: { get: apiGet, post: apiPost, put: apiPut, delete: apiDelete },
 }));
 vi.mock('@/components/hosted-apps/AppTile', () => ({ AppTile: ({ app }: { app: { title: string } }) => <div>{app.title}</div> }));
 vi.mock('@/components/ArtifactPreview', () => ({ ArtifactPreview: ({ artifact }: { artifact: { id: string } }) => <div data-testid={`image-${artifact.id}`} /> }));
@@ -23,12 +24,19 @@ const page = (over: Record<string, unknown>) => ({
   access: 'private', pinned: false, powers: [], open_comments: 0, created: '2026-11-12 10:00:00', updated: '2026-11-12 10:00:00', ...over,
 });
 
+const delivered = (over: Record<string, unknown>) => ({
+  id: 'd1', name: 'demo.mp4', kind: 'video', mime_type: 'video/mp4', size: 4096, source: 'server',
+  shared: true, shown: true, created: '2026-11-11 10:00:00', session_id: 's1', task_id: '',
+  agent: { id: 'a1', name: 'Analyst' }, path: '/work/demo.mp4', available: true, ...over,
+});
+
 const LIST = {
   public_links: true,
   pages: [page({}), page({ id: 'p2', title: 'Launch plan', role: 'view', owner: { id: 'u2', name: 'Grace' }, access: 'people', open_comments: 2 }),
     page({ id: 'p3', title: 'Status board', live: true, access: 'public', task_id: 't1' })],
   images: [{ id: 'i1', kind: 'image', title: 'A red fox', mime_type: 'image/png', session_id: 's1', agent: null, width: 512, height: 512, size_bytes: 9000, created: '2026-11-11 09:00:00', updated: '2026-11-11 09:00:00' }],
   files: [{ id: 'f1', kind: 'file', title: 'notes.md', mime_type: 'text/markdown', path: '/work/notes.md', session_id: 's1', task_id: '', agent: { id: 'a1', name: 'Analyst' }, size_bytes: 900, created: '2026-11-10 09:00:00', updated: '2026-11-10 09:00:00' }],
+  delivered: [] as ReturnType<typeof delivered>[],
 };
 
 function show() {
@@ -46,6 +54,7 @@ describe('Artifacts page', () => {
   beforeEach(() => {
     apiGet.mockReset();
     apiPost.mockReset();
+    apiPut.mockReset();
     apiDelete.mockReset();
     apiGet.mockImplementation((url: string) => Promise.resolve({ data: url === '/artifact-pages' ? LIST : 'file text' }));
   });
@@ -118,6 +127,137 @@ describe('Artifacts page', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
     await waitFor(() => expect(apiDelete).toHaveBeenCalledWith('/artifact-pages/files/f1'));
+  });
+
+  it('shows images, videos, and audio in Media and non-media files in Documents', async () => {
+    const deliveredItems = [
+      delivered({ id: 'd-vid', name: 'walkthrough.mp4', kind: 'video', mime_type: 'video/mp4', created: '2026-11-11 12:00:00' }),
+      delivered({ id: 'd-aud', name: 'podcast.mp3', kind: 'audio', mime_type: 'audio/mpeg', created: '2026-11-11 11:00:00' }),
+      delivered({ id: 'd-img', name: 'chart.png', kind: 'image', mime_type: 'image/png', created: '2026-11-11 10:00:00' }),
+      delivered({ id: 'd-pdf', name: 'brief.pdf', kind: 'pdf', mime_type: 'application/pdf', created: '2026-11-11 08:00:00' }),
+    ];
+    const withDelivered = { ...LIST, delivered: deliveredItems };
+    apiGet.mockImplementation((url: string) => {
+      if (url === '/artifact-pages') return Promise.resolve({ data: withDelivered });
+      const found = deliveredItems.find((d) => url.endsWith(`/${d.id}`));
+      return Promise.resolve({ data: found ?? 'file text' });
+    });
+
+    const { unmount } = render(<MemoryRouter><Artifacts kind="media" /></MemoryRouter>);
+    expect(await screen.findByText('walkthrough.mp4')).toBeInTheDocument();
+    expect(screen.getByText('podcast.mp3')).toBeInTheDocument();
+    expect(screen.getByText('chart.png')).toBeInTheDocument();
+    expect(screen.getByTestId('image-i1')).toBeInTheDocument();
+    expect(screen.queryByText('brief.pdf')).not.toBeInTheDocument();
+    expect(screen.queryByText('notes.md')).not.toBeInTheDocument();
+    expect(screen.getAllByTestId('kind-tag').map((el) => el.textContent)).toEqual(['Video', 'Audio', 'Image']);
+    unmount();
+
+    render(<MemoryRouter><Artifacts kind="documents" /></MemoryRouter>);
+    expect(await screen.findByText('brief.pdf')).toBeInTheDocument();
+    expect(screen.getByText('notes.md')).toBeInTheDocument();
+    expect(screen.queryByText('walkthrough.mp4')).not.toBeInTheDocument();
+    expect(screen.queryByText('podcast.mp3')).not.toBeInTheDocument();
+    expect(screen.queryByText('chart.png')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('image-i1')).not.toBeInTheDocument();
+    expect(screen.getAllByTestId('kind-tag').map((el) => el.textContent)).toEqual(['File']);
+  });
+
+  it('classifies delivered files by kind or mime_type via isMediaDelivered', () => {
+    expect(isMediaDelivered({ kind: 'image', mime_type: 'application/octet-stream' })).toBe(true);
+    expect(isMediaDelivered({ kind: 'video', mime_type: 'application/octet-stream' })).toBe(true);
+    expect(isMediaDelivered({ kind: 'audio', mime_type: 'application/octet-stream' })).toBe(true);
+    expect(isMediaDelivered({ kind: 'other', mime_type: 'video/webm' })).toBe(true);
+    expect(isMediaDelivered({ kind: 'other', mime_type: 'audio/ogg' })).toBe(true);
+    expect(isMediaDelivered({ kind: 'other', mime_type: 'image/webp' })).toBe(true);
+    expect(isMediaDelivered({ kind: 'pdf', mime_type: 'application/pdf' })).toBe(false);
+    expect(isMediaDelivered({ kind: 'doc', mime_type: 'text/markdown' })).toBe(false);
+  });
+
+  it('shows pre-click offline availability states and Pin offline toggle on PageCard only when availability is present', async () => {
+    const syncList = {
+      ...LIST,
+      images: [],
+      files: [],
+      pages: [
+        page({
+          id: 'p-local',
+          title: 'Local report',
+          pinned_offline: false,
+          availability: { state: 'available_offline', device_id: 'd0', device_name: 'This PC', pinned_offline: false, progress: 100, total: 100 },
+        }),
+        page({
+          id: 'p-online',
+          title: 'Remote live doc',
+          pinned_offline: false,
+          availability: { state: 'remote_online', device_id: 'd1', device_name: 'Laptop', pinned_offline: false, progress: 0, total: 500 },
+        }),
+        page({
+          id: 'p-offline',
+          title: 'Sleeping desktop doc',
+          pinned_offline: false,
+          availability: { state: 'remote_offline', device_id: 'd2', device_name: 'Studio PC', pinned_offline: false, progress: 0, total: 500 },
+        }),
+        page({
+          id: 'p-fetch',
+          title: 'Syncing deck',
+          pinned_offline: false,
+          availability: { state: 'fetching', device_id: 'd1', device_name: 'Laptop', pinned_offline: false, progress: 600, total: 1000 },
+        }),
+        page({
+          id: 'p-interrupted',
+          title: 'Partial sheet',
+          pinned_offline: false,
+          availability: { state: 'interrupted', device_id: 'd1', device_name: 'Laptop', pinned_offline: false, progress: 300, total: 1000 },
+        }),
+      ],
+    };
+    apiGet.mockImplementation((url: string) => {
+      if (url === '/artifact-pages') return Promise.resolve({ data: syncList });
+      if (url === '/artifact-pages/p-interrupted/source') return Promise.resolve({ data: { source: 'ok', version: 3 } });
+      if (url === '/artifact-pages/p-interrupted') {
+        return Promise.resolve({
+          data: page({
+            id: 'p-interrupted',
+            title: 'Partial sheet',
+            pinned_offline: false,
+            availability: { state: 'available_offline', device_id: 'd0', device_name: 'This PC', pinned_offline: false, progress: 1000, total: 1000 },
+          }),
+        });
+      }
+      return Promise.resolve({ data: 'file text' });
+    });
+    apiPut.mockResolvedValueOnce({
+      data: {
+        ok: true,
+        pinned_offline: true,
+        availability: { state: 'available_offline', device_id: 'd0', device_name: 'This PC', pinned_offline: true, progress: 100, total: 100 },
+      },
+    });
+
+    show();
+    expect(await screen.findByText('Local report')).toBeInTheDocument();
+    expect(screen.getByText('Available offline')).toBeInTheDocument();
+    expect(screen.getByText('On Laptop')).toBeInTheDocument();
+    expect(screen.getByText('Available when Studio PC is back online')).toBeInTheDocument();
+    expect(screen.getByText('Fetching 60%')).toBeInTheDocument();
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '60');
+    expect(screen.getByRole('button', { name: 'Interrupted · Resume' })).toBeInTheDocument();
+
+    // Remote offline page is not a clickable navigation link
+    expect(screen.queryByRole('link', { name: /Sleeping desktop doc/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /Remote live doc/ })).toBeInTheDocument();
+
+    // Toggle Pin offline on the first card
+    const pinButtons = screen.getAllByRole('button', { name: 'Pin offline' });
+    fireEvent.click(pinButtons[0]);
+    await waitFor(() => expect(apiPut).toHaveBeenCalledWith('/artifact-pages/p-local/pin-offline', { pinned: true }));
+    expect(await screen.findByRole('button', { name: 'Pinned offline' })).toHaveAttribute('aria-pressed', 'true');
+
+    // Resume interrupted page
+    fireEvent.click(screen.getByRole('button', { name: 'Interrupted · Resume' }));
+    await waitFor(() => expect(apiGet).toHaveBeenCalledWith('/artifact-pages/p-interrupted/source'));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Interrupted · Resume' })).not.toBeInTheDocument());
   });
 });
 
@@ -202,5 +342,24 @@ describe("A project's Library", () => {
     await waitFor(() => expect(screen.queryByRole('tab', { name: 'Documents' })).not.toBeInTheDocument());
     expect(screen.getByRole('tab', { name: 'All' })).toHaveAttribute('aria-selected', 'true');
     expect(screen.getByText('Weekly numbers')).toBeInTheDocument();
+  });
+
+  it('splits delivered media and documents into Media and Documents filters in project Library', async () => {
+    const mediaOnly = delivered({ id: 'd-vid', name: 'demo.mp4', kind: 'video', mime_type: 'video/mp4' });
+    const docOnly = delivered({ id: 'd-pdf', name: 'spec.pdf', kind: 'pdf', mime_type: 'application/pdf' });
+    const projectWithDelivered = { ...PROJECT, images: [], files: [], delivered: [mediaOnly, docOnly] };
+    apiGet.mockImplementation((url: string) => Promise.resolve({
+      data: url === '/artifact-pages' ? projectWithDelivered
+        : url === '/hosted-apps' ? { apps: [] }
+        : url.endsWith('/d-vid') ? mediaOnly : docOnly,
+    }));
+    showProject();
+    expect(await screen.findByText('demo.mp4')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('tab', { name: 'Media' }));
+    expect(screen.getByText('demo.mp4')).toBeInTheDocument();
+    expect(screen.queryByText('spec.pdf')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('tab', { name: 'Documents' }));
+    expect(screen.getByText('spec.pdf')).toBeInTheDocument();
+    expect(screen.queryByText('demo.mp4')).not.toBeInTheDocument();
   });
 });

@@ -45,14 +45,40 @@ export interface ProducedFileRef {
   info?: FileInfo;
 }
 
+export type SyncAvailabilityState =
+  | 'available_offline'
+  | 'remote_online'
+  | 'remote_offline'
+  | 'fetching'
+  | 'interrupted';
+
+/** Pre-click offline availability for a synced artifact or produced file. */
+export interface SyncAvailability {
+  state: SyncAvailabilityState;
+  device_id?: string;
+  device_name?: string;
+  pinned_offline?: boolean;
+  progress?: number;
+  total?: number;
+}
+
+export interface PinOfflineResponse {
+  ok: boolean;
+  pinned_offline: boolean;
+  availability: SyncAvailability;
+}
+
 export interface ProducedFileDetails extends ProducedFileRef {
   created: string;
   session_id: string;
   task_id: string;
   agent: { id: string; name: string } | null;
   path: string;
+  device_id?: string;
   /** A copy is here now (content links work without copying it in first). */
   available: boolean;
+  availability?: SyncAvailability;
+  pinned_offline?: boolean;
   url?: string;
   thumb_url?: string;
 }
@@ -139,6 +165,16 @@ export async function listFiles(params: { session_id?: string; task_id?: string 
 
 export async function forgetFile(id: string): Promise<void> {
   await api.delete(`/produced-files/${encodeURIComponent(id)}`);
+}
+
+/** Pin or unpin this produced file's local copy on this device (protected from LRU eviction). */
+export async function pinProducedFileOffline(id: string, pinned: boolean): Promise<PinOfflineResponse> {
+  const { data } = await api.put<PinOfflineResponse>(
+    `/produced-files/${encodeURIComponent(id)}/pin-offline`,
+    { pinned },
+  );
+  forgetDetails(id);
+  return data;
 }
 
 function saveBlob(blob: Blob, name: string) {

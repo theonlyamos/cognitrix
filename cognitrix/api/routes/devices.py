@@ -51,12 +51,20 @@ async def get_devices(ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
 class ThisBody(BaseModel):
     name: str | None = Field(default=None, max_length=80)
     public_address: str | None = Field(default=None, max_length=300)
+    mirror: bool | None = None
+    mirror_budget_mb: int | None = Field(default=None, ge=256, le=1048576)
 
 
 @my_devices_api.patch('/this')
 async def update_this(body: ThisBody, ctx: AuthContext = Depends(jwt_only)) -> dict[str, Any]:
     user_id = _user(ctx)
-    await _call(service().update_this(user_id, body.name, body.public_address))
+    await _call(service().update_this(
+        user_id,
+        body.name,
+        body.public_address,
+        mirror=body.mirror,
+        mirror_budget_mb=body.mirror_budget_mb,
+    ))
     return await _view(user_id)
 
 

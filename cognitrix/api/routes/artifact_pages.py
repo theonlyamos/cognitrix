@@ -5,6 +5,7 @@ a public link's details and the sandboxed frame a page is shown in.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any, Literal
@@ -40,8 +41,8 @@ async def _page(page_id: str, ctx: AuthContext) -> tuple[ArtifactPage, str]:
         raise _bad(exc)
 
 
-def _frame_url(page: ArtifactPage, version: int, viewer: str) -> str:
-    return f'/api/v1/artifact-frame/{frame.frame_token(str(page.id), version, viewer)}'
+def _frame_url(page: ArtifactPage, version: int, viewer: str, *, version_id: str = '') -> str:
+    return f'/api/v1/artifact-frame/{frame.frame_token(str(page.id), version, viewer, version_id=version_id)}'
 
 
 def _my_name(ctx: AuthContext) -> str:
@@ -78,15 +79,27 @@ async def list_artifacts(ctx: AuthContext = Depends(jwt_only), session_id: str =
     With ``session_id``, only what that chat made (the chat's side panel);
     with ``task_id``, only what that task made (its results); with
     ``project_id``, the project's Library (see ``_project_library``)."""
+    from cognitrix.api.routes.produced_files import _details as delivered_row
     from cognitrix.artifacts import Artifact
+    from cognitrix.produced_files.models import ProducedFile
+    from cognitrix.projects import library
 
     me = _me(ctx)
     if project_id:
         return await _project_library(me, project_id)
     people, agents = await store.names()
     counts = await store.open_comment_counts()
-    pages = [store.project(page, role, people=people, agents=agents, comments=counts.get(str(page.id), 0))
-             for page, role in await store.visible_pages(me)]
+    visible = await store.visible_pages(me)
+    from cognitrix.devices import blobs
+
+    page_avails = await asyncio.to_thread(blobs.pages_availability_batch, [p for p, _ in visible])
+    pages = [
+        store.project(
+            page, role, people=people, agents=agents, comments=counts.get(str(page.id), 0),
+            availability=page_avails.get(str(page.id)),
+        )
+        for page, role in visible
+    ]
     images = []
     try:
         for row in await Artifact.find({'user_id': me}) or []:
@@ -95,20 +108,31 @@ async def list_artifacts(ctx: AuthContext = Depends(jwt_only), session_id: str =
     except Exception:
         images = []
     images.sort(key=lambda r: r['created'] or '', reverse=True)
-    files = [_file_row(r, agents) for r in await ArtifactFile.find({'owner_id': me}) or []]
-    files.sort(key=lambda r: r['updated'] or '', reverse=True)
+    delivered_rows = [r for r in await ProducedFile.find({'owner_id': me}) or [] if r.shown]
+    delivered_rows.sort(key=lambda r: (r.created or '', str(r.id)), reverse=True)
+    file_rows = list(await ArtifactFile.find({'owner_id': me}) or [])
     if session_id:
         pages = [p for p in pages if str(p.get('session_id') or '') == session_id]
         images = [r for r in images if str(r.get('session_id') or '') == session_id]
-        files = [r for r in files if str(r.get('session_id') or '') == session_id]
+        file_rows = [r for r in file_rows if str(r.session_id or '') == session_id]
+        delivered_rows = [r for r in delivered_rows if str(r.session_id or '') == session_id]
     if task_id:
         from cognitrix.artifact_pages.guidance import related_pages
 
         made = {str(p.id) for p in await related_pages(me, task_id=task_id)}
         pages = [p for p in pages if p['id'] in made]
         images = []
-        files = [r for r in files if str(r.get('task_id') or '') == task_id]
-    return {'pages': pages, 'images': images, 'files': files, 'public_links': store.public_links_allowed()}
+        file_rows = [r for r in file_rows if str(r.task_id or '') == task_id]
+        delivered_rows = [r for r in delivered_rows if str(r.task_id or '') == task_id]
+    delivered_rows = delivered_rows[:500]
+    files = [_file_row(r, agents) for r in library.without_delivered(file_rows, delivered_rows)]
+    files.sort(key=lambda r: r['updated'] or '', reverse=True)
+    from cognitrix.devices import blobs
+
+    pf_avails = await asyncio.to_thread(blobs.produced_files_availability_batch, delivered_rows)
+    delivered = [delivered_row(r, agents, availability=pf_avails.get(str(r.id))) for r in delivered_rows]
+    return {'pages': pages, 'images': images, 'files': files, 'delivered': delivered,
+            'public_links': store.public_links_allowed()}
 
 
 async def _project_library(me: str, project_id: str) -> dict[str, Any]:
@@ -126,9 +150,23 @@ async def _project_library(me: str, project_id: str) -> dict[str, Any]:
     where = await library.scope(me, project_id)
     people, agents = await store.names()
     counts = await store.open_comment_counts()
-    pages = [store.project(page, role, people=people, agents=agents, comments=counts.get(str(page.id), 0))
-             for page, role in await library.project_pages(me, where)]
+    proj_pages = await library.project_pages(me, where)
     delivered = await library.delivered_files(me, where)
+    from cognitrix.devices import blobs
+
+    page_avails, pf_avails = await asyncio.to_thread(
+        lambda: (
+            blobs.pages_availability_batch([p for p, _ in proj_pages]),
+            blobs.produced_files_availability_batch(delivered),
+        ),
+    )
+    pages = [
+        store.project(
+            page, role, people=people, agents=agents, comments=counts.get(str(page.id), 0),
+            availability=page_avails.get(str(page.id)),
+        )
+        for page, role in proj_pages
+    ]
     files = [_file_row(r, agents) for r in library.without_delivered(await library.project_files(me, where), delivered)]
     images = [_image_row(r, agents) for r in await library.chat_images(me, where)]
     for row, run in await library.task_images(me, where):
@@ -137,7 +175,7 @@ async def _project_library(me: str, project_id: str) -> dict[str, Any]:
     images.sort(key=lambda r: r['created'] or '', reverse=True)
     app_ids = sorted(str(app.id) for app, _ in await library.project_apps(me, where))
     return {'pages': pages, 'images': images, 'files': files,
-            'delivered': [delivered_row(r, agents) for r in delivered],
+            'delivered': [delivered_row(r, agents, availability=pf_avails.get(str(r.id))) for r in delivered],
             'public_links': store.public_links_allowed(),
             'project': {'id': project_id, 'app_ids': app_ids}}
 
@@ -145,15 +183,18 @@ async def _project_library(me: str, project_id: str) -> dict[str, Any]:
 @artifact_pages_api.get('/pinned')
 async def pinned(ctx: AuthContext = Depends(jwt_only)):
     """Pages pinned to my dashboard, with a frame address for each."""
+    from cognitrix.devices import blobs
+
     me = _me(ctx)
     people, agents = await store.names()
+    visible = [(page, role) for page, role in await store.visible_pages(me) if role == store.ROLE_OWNER and page.pinned]
+    page_avails = await asyncio.to_thread(blobs.pages_availability_batch, [p for p, _ in visible])
     out = []
-    for page, role in await store.visible_pages(me):
-        if role == store.ROLE_OWNER and page.pinned:
-            out.append({**store.project(page, role, people=people, agents=agents),
-                        'frame_url': _frame_url(page, page.version, me),
-                        'allowed_powers': await store.allowed_powers(page, me),
-                        'task': await store.task_info(page.task_id)})
+    for page, role in visible:
+        out.append({**store.project(page, role, people=people, agents=agents, availability=page_avails.get(str(page.id))),
+                    'frame_url': _frame_url(page, page.version, me, version_id=str(page.head_version_id or '')),
+                    'allowed_powers': await store.allowed_powers(page, me),
+                    'task': await store.task_info(page.task_id)})
     return {'pages': out}
 
 
@@ -221,22 +262,64 @@ async def publish_file(file_id: str, body: PublishFile | None = None, ctx: AuthC
 
 # ------------------------------------------------------------------ one page
 
+def _made_on_name(device_id: str, members: dict[str, dict[str, Any]] | None = None) -> str:
+    if not device_id:
+        return ''
+    if members is not None:
+        info = members.get(device_id)
+        return str((info or {}).get('name') or device_id) if members else device_id
+    from cognitrix.devices import turns
+
+    loaded = turns.members()
+    return str((loaded.get(device_id) or {}).get('name') or device_id) if loaded else device_id
+
+
 @artifact_pages_api.get('/{page_id}')
 async def get_page(page_id: str, ctx: AuthContext = Depends(jwt_only)):
+    from cognitrix.devices import blobs, turns
+
     page, role = await _page(page_id, ctx)
     me = _me(ctx)
     people, agents = await store.names()
     counts = await store.open_comment_counts()
     shown = store.viewer_version(page, role)
     rows = await store.versions(page)
-    return {
-        **store.project(page, role, people=people, agents=agents, comments=counts.get(str(page.id), 0)),
-        'frame_url': _frame_url(page, shown, me),
-        'versions': [{
-            'number': v.number, 'note': v.note, 'created': v.created, 'size_bytes': v.size_bytes,
+    members, avail = await asyncio.to_thread(lambda: (turns.members(), blobs.page_availability(page)))
+    if store.can_edit(role):
+        version_items = [{
+            'id': str(v.id),
+            'number': v.number,
+            'note': v.note,
+            'created': v.created,
+            'size_bytes': v.size_bytes,
             'by_task': bool(v.task_id),
-        } for v in rows] if store.can_edit(role) else [{'number': shown, 'note': '', 'created': page.updated,
-                                                         'size_bytes': page.size_bytes, 'by_task': False}],
+            'parent_version_id': v.parent_version_id,
+            'made_on': v.made_on,
+            'made_on_name': _made_on_name(v.made_on, members),
+        } for v in rows]
+        shown_vid = str(page.head_version_id or '') if int(shown) == int(page.version or 0) else ''
+    else:
+        shown_row = None
+        if int(shown) == int(page.version or 0) and page.head_version_id:
+            shown_row = next((v for v in rows if str(v.id) == str(page.head_version_id)), None)
+        if shown_row is None:
+            shown_row = next((v for v in rows if int(v.number) == int(shown)), None)
+        shown_vid = str(shown_row.id) if shown_row is not None else ''
+        version_items = [{
+            'id': shown_vid,
+            'number': shown,
+            'note': '',
+            'created': shown_row.created if shown_row is not None else page.updated,
+            'size_bytes': shown_row.size_bytes if shown_row is not None else page.size_bytes,
+            'by_task': False,
+            'parent_version_id': shown_row.parent_version_id if shown_row is not None else '',
+            'made_on': shown_row.made_on if shown_row is not None else '',
+            'made_on_name': _made_on_name(shown_row.made_on, members) if shown_row is not None else '',
+        }]
+    return {
+        **store.project(page, role, people=people, agents=agents, comments=counts.get(str(page.id), 0), availability=avail),
+        'frame_url': _frame_url(page, shown, me, version_id=shown_vid),
+        'versions': version_items,
         'task': await store.task_info(page.task_id) if page.task_id else None,
         'origin': await store.origin_info(page) if role == store.ROLE_OWNER else None,
         'allowed_powers': await store.allowed_powers(page, me),
@@ -256,21 +339,67 @@ def _version_for(page: ArtifactPage, role: str, v: int | None) -> int:
     return v
 
 
+async def _resolve_version(page: ArtifactPage, role: str, v: int | None, version_id: str = '') -> tuple[int, str]:
+    """Validate requested ``(v, version_id)`` against ``page`` and ``role``.
+
+    View-only recipients can only access ``viewer_version(page, role)`` and can
+    never pivot to unshared versions via an arbitrary ``version_id``.
+    """
+    vid = str(version_id or '').strip()
+    if not vid:
+        return _version_for(page, role, v), ''
+    from cognitrix.artifact_pages.models import ArtifactVersion
+
+    ver = await ArtifactVersion.get(vid)
+    if ver is None or str(ver.page_id) != str(page.id):
+        raise HTTPException(status_code=404, detail='Version not found')
+    ver_num = int(ver.number)
+    if v is not None and v != 0 and int(v) != ver_num:
+        raise HTTPException(status_code=404, detail='Version not found')
+    number = _version_for(page, role, ver_num)
+    return number, str(ver.id)
+
+
 @artifact_pages_api.get('/{page_id}/frame')
-async def frame_url(page_id: str, v: int | None = None, ctx: AuthContext = Depends(jwt_only)):
+async def frame_url(page_id: str, v: int | None = None, ctx: AuthContext = Depends(jwt_only),
+                    version_id: str = ''):
     page, role = await _page(page_id, ctx)
-    number = _version_for(page, role, v)
-    return {'url': _frame_url(page, number, _me(ctx)), 'version': number, 'latest': page.version}
+    number, vid = await _resolve_version(page, role, v, version_id)
+    return {'url': _frame_url(page, number, _me(ctx), version_id=vid), 'version': number,
+            'version_id': vid, 'latest': page.version}
 
 
 @artifact_pages_api.get('/{page_id}/source')
-async def page_source(page_id: str, v: int | None = None, ctx: AuthContext = Depends(jwt_only)):
+async def page_source(page_id: str, v: int | None = None, ctx: AuthContext = Depends(jwt_only),
+                      version_id: str = ''):
     page, role = await _page(page_id, ctx)
-    number = _version_for(page, role, v)
+    number, vid = await _resolve_version(page, role, v, version_id)
     try:
-        return {'version': number, 'format': page.format, 'source': store.read_source(page, number)}
+        source = await store.read_source_async(page, number, version_id=vid)
+        return {'version': number, 'version_id': vid, 'format': page.format, 'source': source}
     except store.PageError as exc:
         raise _bad(exc)
+
+
+class PinOfflineBody(BaseModel):
+    pinned: bool = True
+
+
+@artifact_pages_api.put('/{page_id}/pin-offline')
+async def pin_offline(page_id: str, body: PinOfflineBody, ctx: AuthContext = Depends(jwt_only)):
+    """Pin or unpin this artifact page's local cache on this device."""
+    from cognitrix.devices import blobs
+
+    page, role = await _page(page_id, ctx)
+    if role != store.ROLE_OWNER:
+        raise HTTPException(status_code=403, detail='Only its owner can pin it offline')
+    res = await asyncio.to_thread(
+        blobs.set_pinned, 'artifact_pages', str(page.id), bool(body.pinned), owner_id=_me(ctx),
+    )
+    if body.pinned:
+        blobs.schedule_mirror_if_running()
+    avail = await asyncio.to_thread(blobs.page_availability, page)
+    return {'ok': True, 'pinned_offline': bool(res['pinned_offline']), 'availability': avail}
 
 
 class NewDocument(BaseModel):
@@ -336,6 +465,7 @@ async def update_page(page_id: str, body: PageUpdate, ctx: AuthContext = Depends
 
 class RestoreBody(BaseModel):
     version: int
+    version_id: str = ''
 
 
 @artifact_pages_api.post('/{page_id}/restore')
@@ -343,11 +473,12 @@ async def restore_version(page_id: str, body: RestoreBody, ctx: AuthContext = De
     page, role = await _page(page_id, ctx)
     if not store.can_edit(role):
         raise HTTPException(status_code=403, detail='Only people who can edit it may restore a version')
+    number, vid = await _resolve_version(page, role, body.version, body.version_id)
     try:
-        page = await store.restore(page, body.version, page.owner_id)
+        page = await store.restore(page, number, page.owner_id, version_id=vid)
     except store.PageError as exc:
         raise _bad(exc)
-    return {'version': page.version}
+    return {'version': page.version, 'head_version_id': page.head_version_id}
 
 
 @artifact_pages_api.delete('/{page_id}')
@@ -466,6 +597,7 @@ class CommentBody(BaseModel):
     thread_id: str = ''
     anchor: dict | None = None
     version: int = 0
+    version_id: str = ''
     send_to_agent: bool = False
 
 
@@ -487,10 +619,16 @@ async def add_comment(page_id: str, body: CommentBody, ctx: AuthContext = Depend
     agent_name = agents.get(page.agent_id, '')
     wants_agent = body.send_to_agent or page_comments.mentions_agent(body.body, agent_name)
     may_send = store.can_edit(role) and bool(page.agent_id)
+    comment_version = body.version or store.viewer_version(page, role)
+    comment_vid = ''
+    if body.version_id:
+        comment_version, comment_vid = await _resolve_version(page, role, body.version or None, body.version_id)
+    elif not store.can_edit(role):
+        comment_version = store.viewer_version(page, role)
     try:
         row = await page_comments.add(page, author_id=me, author_name=_my_name(ctx), body=body.body,
                                       thread_id=body.thread_id, anchor=body.anchor,
-                                      version=body.version or page.version,
+                                      version=comment_version, version_id=comment_vid,
                                       send_to_agent=wants_agent and may_send)
     except store.PageError as exc:
         raise _bad(exc)
@@ -693,9 +831,9 @@ async def _apps_call(me: str, app: str, tool_name: str, arguments: Any, *, confi
 
 # ------------------------------------------------------------------ public + frames (no sign-in)
 
-def _frame_response(page: ArtifactPage, number: int) -> HTMLResponse:
+async def _frame_response(page: ArtifactPage, number: int, *, version_id: str = '') -> HTMLResponse:
     try:
-        source = store.read_source(page, number)
+        source = await store.read_source_async(page, number, version_id=version_id)
     except store.PageError as exc:
         raise _bad(exc)
     return HTMLResponse(
@@ -715,9 +853,12 @@ async def page_frame(token: str):
     if not claims:
         raise HTTPException(status_code=404, detail='This link expired. Reload the page.')
     page = await store.get_page(str(claims.get('p') or ''))
-    if page is None or store.role_of(page, str(claims.get('u') or '')) is None:
+    role = store.role_of(page, str(claims.get('u') or '')) if page is not None else None
+    if page is None or role is None:
         raise HTTPException(status_code=404, detail='Artifact not found')
-    return _frame_response(page, int(claims.get('v') or page.version))
+    number = int(claims.get('v') or page.version)
+    vid = str(claims.get('vid') or '')
+    return await _frame_response(page, number, version_id=vid)
 
 
 @artifact_frame_api.get('/artifact-frame/public/{public_token}/{version}', include_in_schema=False)
@@ -725,7 +866,7 @@ async def public_frame(public_token: str, version: int):
     page = await store.page_by_public_token(public_token)
     if page is None or version != store.viewer_version(page, None):
         raise HTTPException(status_code=404, detail='Artifact not found')
-    return _frame_response(page, version)
+    return await _frame_response(page, version)
 
 
 @artifact_frame_api.get('/public/artifacts/{public_token}')

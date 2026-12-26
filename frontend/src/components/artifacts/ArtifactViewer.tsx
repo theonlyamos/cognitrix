@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
-  ArrowLeft, Clock, Code2, ExternalLink, Eye, Globe, LayoutPanelTop, Lock, Maximize2, MessageCircle, Minimize2,
-  MessageSquarePlus, MoreHorizontal, Shapes, Share, Sparkles, Table2, Users, X,
+  ArrowLeft, ChevronDown, Clock, Code2, ExternalLink, Eye, GitBranch, Globe, LayoutPanelTop, Loader2, Lock,
+  Maximize2, MessageCircle, Minimize2, MessageSquarePlus, MoreHorizontal, Pin, Shapes, Share, Sparkles, Table2,
+  Users, X,
 } from 'lucide-react';
 import { api, errorMessage } from '@/lib/api';
 import {
-  ago, onArtifactUpdate, until,
-  type CommentAnchor, type CommentThread, type PageDetail,
+  ago, onArtifactUpdate, pinArtifactPageOffline, until,
+  type CommentAnchor, type CommentThread, type PageDetail, type PageVersion,
 } from '@/lib/artifactPages';
 import { ArtifactFrame, type FramePin } from '@/components/artifacts/ArtifactFrame';
 import { CommentsRail } from '@/components/artifacts/CommentsRail';
@@ -61,8 +62,11 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
   const [view, setView] = useState<'preview' | 'code'>('preview');
   /** null follows the newest version the viewer may see. */
   const [pinnedVersion, setPinnedVersion] = useState<number | null>(null);
-  const [frame, setFrame] = useState<{ url: string; version: number } | null>(null);
-  const [source, setSource] = useState<{ version: number; text: string } | null>(null);
+  const [pinnedVersionId, setPinnedVersionId] = useState<string | null>(null);
+  const [versionsOpen, setVersionsOpen] = useState(false);
+  const [pinningOffline, setPinningOffline] = useState(false);
+  const [frame, setFrame] = useState<{ url: string; version: number; versionId: string } | null>(null);
+  const [source, setSource] = useState<{ version: number; versionId: string; text: string } | null>(null);
   const [threads, setThreads] = useState<CommentThread[]>([]);
   const [canSend, setCanSend] = useState(false);
   // Someone who can only view: the agent answers their questions but changes nothing.
@@ -76,6 +80,9 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
   const [askConsent, setAskConsent] = useState(false);
   const [notice, setNotice] = useState('');
   const menuRef = useRef<HTMLDivElement>(null);
+  const versionsRef = useRef<HTMLDivElement>(null);
+  const versionsTriggerRef = useRef<HTMLButtonElement>(null);
+  const versionsMenuRef = useRef<HTMLDivElement>(null);
 
   const load = useCallback(async () => {
     try {
@@ -103,6 +110,9 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
     setFrame(null);
     setSource(null);
     setPinnedVersion(null);
+    setPinnedVersionId(null);
+    setVersionsOpen(false);
+    setPinningOffline(false);
     setView('preview');
     setThreads([]);
     setDraftAnchor(null);
@@ -125,6 +135,31 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
 
   const shownVersion = pinnedVersion ?? page?.viewer_version ?? 0;
 
+  const numberCounts = useMemo(() => {
+    const counts = new Map<number, number>();
+    for (const v of page?.versions ?? []) counts.set(v.number, (counts.get(v.number) ?? 0) + 1);
+    return counts;
+  }, [page?.versions]);
+  const hasConcurrent = useMemo(() => Array.from(numberCounts.values()).some((c) => c > 1), [numberCounts]);
+
+  const activeVersion: PageVersion | undefined = useMemo(() => {
+    if (!page?.versions.length) return undefined;
+    if (pinnedVersionId) {
+      const byId = page.versions.find((v) => v.id === pinnedVersionId);
+      if (byId) return byId;
+    }
+    if (pinnedVersion !== null) {
+      return page.versions.find((v) => v.number === pinnedVersion);
+    }
+    if (page.head_version_id) {
+      const head = page.versions.find((v) => v.id === page.head_version_id);
+      if (head) return head;
+    }
+    return page.versions.find((v) => v.number === page.viewer_version) ?? page.versions[0];
+  }, [page, pinnedVersion, pinnedVersionId]);
+
+  const activeVersionId = pinnedVersionId ?? activeVersion?.id ?? '';
+
   /** Click a place on the page to comment there: open the comments and wait for the click. */
   const startPinning = useCallback(() => {
     setView('preview');
@@ -139,37 +174,42 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
       const target = e.target as HTMLElement | null;
       if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return;
       if (e.key === 'Escape' && picking) { e.preventDefault(); setPicking(false); return; }
-      if ((e.key === 'c' || e.key === 'C') && !e.metaKey && !e.ctrlKey && !e.altKey && frame) {
+      if ((e.key === 'c' || e.key === 'C') && !e.metaKey && !e.ctrlKey && !e.altKey && frame && !versionsOpen && !menuOpen) {
         e.preventDefault();
         startPinning();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [picking, frame, startPinning]);
+  }, [picking, frame, startPinning, versionsOpen, menuOpen]);
 
   useEffect(() => {
     if (!page || !shownVersion) return;
-    if (frame?.version === shownVersion) return;
-    if (pinnedVersion === null) {
-      setFrame({ url: page.frame_url, version: page.viewer_version });
+    if (frame?.version === shownVersion && frame?.versionId === activeVersionId) return;
+    if (pinnedVersion === null && pinnedVersionId === null) {
+      setFrame({ url: page.frame_url, version: page.viewer_version, versionId: activeVersionId });
       return;
     }
     let live = true;
-    api.get<{ url: string; version: number }>(`/artifact-pages/${page.id}/frame`, { params: { v: shownVersion } })
-      .then(({ data }) => { if (live) setFrame({ url: data.url, version: data.version }); })
+    const params: { v: number; version_id?: string } = { v: shownVersion };
+    if (activeVersionId) params.version_id = activeVersionId;
+    api.get<{ url: string; version: number; version_id?: string }>(`/artifact-pages/${page.id}/frame`, { params })
+      .then(({ data }) => { if (live) setFrame({ url: data.url, version: data.version, versionId: data.version_id ?? activeVersionId }); })
       .catch((e) => { if (live) setNotice(errorMessage(e, tr('ui.artifacts.artifactViewer.thatVersionIsGone'))); });
     return () => { live = false; };
-  }, [page, shownVersion, pinnedVersion, frame?.version]);
+  }, [page, shownVersion, pinnedVersion, pinnedVersionId, activeVersionId, frame?.version, frame?.versionId]);
 
   useEffect(() => {
-    if (view !== 'code' || !page || !shownVersion || source?.version === shownVersion) return;
+    if (view !== 'code' || !page || !shownVersion) return;
+    if (source?.version === shownVersion && source?.versionId === activeVersionId) return;
     let live = true;
-    api.get<{ source: string; version: number }>(`/artifact-pages/${page.id}/source`, { params: { v: shownVersion } })
-      .then(({ data }) => { if (live) setSource({ version: data.version, text: data.source }); })
+    const params: { v: number; version_id?: string } = { v: shownVersion };
+    if (activeVersionId) params.version_id = activeVersionId;
+    api.get<{ source: string; version: number }>(`/artifact-pages/${page.id}/source`, { params })
+      .then(({ data }) => { if (live) setSource({ version: data.version, versionId: activeVersionId, text: data.source }); })
       .catch((e) => { if (live) setNotice(errorMessage(e, tr('ui.artifacts.artifactViewer.couldNotLoadTheSource'))); });
     return () => { live = false; };
-  }, [view, page, shownVersion, source?.version]);
+  }, [view, page, shownVersion, activeVersionId, source?.version, source?.versionId]);
 
   useEffect(() => {
     if (page && page.powers.length > 0 && !page.consent_asked) setAskConsent(true);
@@ -181,6 +221,21 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
     window.addEventListener('mousedown', close);
     return () => window.removeEventListener('mousedown', close);
   }, [menuOpen]);
+
+  useEffect(() => {
+    if (!versionsOpen) return;
+    const close = (event: MouseEvent) => { if (!versionsRef.current?.contains(event.target as Node)) setVersionsOpen(false); };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setVersionsOpen(false);
+        versionsTriggerRef.current?.focus();
+      }
+    };
+    window.addEventListener('mousedown', close);
+    window.addEventListener('keydown', onKey);
+    return () => { window.removeEventListener('mousedown', close); window.removeEventListener('keydown', onKey); };
+  }, [versionsOpen]);
 
   const pins: FramePin[] = useMemo(() => {
     if (!commentsOpen) return [];
@@ -246,7 +301,28 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
 
   const editor = page.role !== 'view';
   const owner = page.role === 'owner';
-  const behind = pinnedVersion !== null && pinnedVersion !== page.version;
+  const isLatestVersion = (v: PageVersion) => (
+    page.head_version_id && v.id ? v.id === page.head_version_id : v.number === page.version
+  );
+  const behind = (pinnedVersion !== null && pinnedVersion !== page.version)
+    || (pinnedVersionId !== null && Boolean(page.head_version_id) && pinnedVersionId !== page.head_version_id);
+  const pinnedOffline = Boolean(page.pinned_offline ?? page.availability?.pinned_offline);
+  const togglePinOffline = async () => {
+    if (pinningOffline) return;
+    const targetId = page.id;
+    setPinningOffline(true);
+    try {
+      const res = await pinArtifactPageOffline(targetId, !pinnedOffline);
+      setPage((prev) => (prev && prev.id === targetId ? { ...prev, pinned_offline: res.pinned_offline, availability: res.availability } : prev));
+      setNotice(res.pinned_offline
+        ? tr('ui.artifacts.artifactViewer.pinnedOfflineDone')
+        : tr('ui.artifacts.artifactViewer.unpinnedOfflineDone'));
+    } catch (e) {
+      setNotice(errorMessage(e, tr('ui.sync.pinOfflineFailed')));
+    } finally {
+      setPinningOffline(false);
+    }
+  };
   const openCount = threads.filter((t) => !t.resolved).length;
   const wide = variant === 'page' || !!expanded;
   const dataFormat = page.format === 'sheet' || page.format === 'whiteboard' ? page.format : null;
@@ -276,15 +352,122 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
         <h2 className="min-w-0 flex-shrink truncate text-[14px] font-semibold" title={page.title}>{page.title}</h2>
         {page.live && <LiveBadge />}
         {page.versions.length > 1 ? (
-          <select aria-label={tr('ui.artifacts.artifactViewer.version')} value={shownVersion}
-            onChange={(e) => { const v = Number(e.target.value); setPinnedVersion(v === page.version ? null : v); }}
-            className="h-8 w-[4.25rem] flex-none truncate rounded-md border border-line bg-panel px-1.5 font-mono text-[12px]" title={tr('ui.artifacts.artifactViewer.versions')}>
-            {page.versions.map((v) => (
-              <option key={v.number} value={v.number}>v{v.number}{v.number === page.version ? tr('ui.artifacts.artifactViewer.latest') : ''}{v.note ? ` · ${v.note.slice(0, 40)}` : ''}</option>
-            ))}
-          </select>
+          <div ref={versionsRef} className="relative flex-none">
+            <button
+              ref={versionsTriggerRef}
+              type="button"
+              onClick={() => setVersionsOpen((v) => !v)}
+              aria-haspopup="menu"
+              aria-expanded={versionsOpen}
+              aria-label={tr('ui.artifacts.artifactViewer.version')}
+              title={tr('ui.artifacts.artifactViewer.versions')}
+              className={cn(
+                'inline-flex h-8 max-w-[13rem] flex-none items-center gap-1 rounded-md border bg-panel px-2 font-mono text-[12px] hover:bg-panel-2',
+                hasConcurrent ? 'border-warn/50' : 'border-line',
+              )}
+            >
+              {hasConcurrent && <GitBranch size={12} className="flex-none text-warn-ink" aria-hidden />}
+              <span className="truncate">
+                v{shownVersion}{activeVersion?.made_on_name ? ` · ${activeVersion.made_on_name}` : ''}
+              </span>
+              <ChevronDown size={12} className="flex-none text-fg-dim" aria-hidden />
+            </button>
+            {versionsOpen && (
+              <div
+                ref={versionsMenuRef}
+                role="menu"
+                aria-label={tr('ui.artifacts.artifactViewer.versions')}
+                onKeyDown={(e) => {
+                  const items = Array.from(versionsMenuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]') ?? []);
+                  if (!items.length) return;
+                  const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    items[(idx + 1 + items.length) % items.length]?.focus();
+                  } else if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    items[(idx - 1 + items.length) % items.length]?.focus();
+                  } else if (e.key === 'Home') {
+                    e.preventDefault();
+                    items[0]?.focus();
+                  } else if (e.key === 'End') {
+                    e.preventDefault();
+                    items[items.length - 1]?.focus();
+                  }
+                }}
+                className="absolute left-0 top-full z-40 mt-1 max-h-80 w-72 overflow-y-auto rounded-[10px] border border-line bg-panel py-1 shadow-xl"
+              >
+                {hasConcurrent && (
+                  <div className="flex items-center gap-1.5 border-b border-line bg-warn/10 px-3 py-1.5 text-[11.5px] text-warn-ink">
+                    <GitBranch size={12} className="flex-none" aria-hidden />
+                    <span>{tr('ui.artifacts.artifactViewer.concurrentEditsNote')}</span>
+                  </div>
+                )}
+                {page.versions.map((v, idx) => {
+                  const rowKey = v.id || `v-${v.number}-${idx}`;
+                  const isConcurrent = (numberCounts.get(v.number) ?? 0) > 1;
+                  const isLatest = isLatestVersion(v);
+                  const isSelected = activeVersion
+                    ? (v.id && activeVersion.id ? v.id === activeVersion.id : v.number === activeVersion.number)
+                    : v.number === shownVersion;
+                  return (
+                    <button
+                      key={rowKey}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={isSelected}
+                      data-version-id={v.id || undefined}
+                      data-concurrent={isConcurrent ? 'true' : undefined}
+                      onClick={() => {
+                        if (isLatest) {
+                          setPinnedVersion(null);
+                          setPinnedVersionId(null);
+                        } else {
+                          setPinnedVersion(v.number);
+                          setPinnedVersionId(v.id ?? null);
+                        }
+                        setVersionsOpen(false);
+                        versionsTriggerRef.current?.focus();
+                      }}
+                      className={cn(
+                        'flex w-full flex-col gap-0.5 px-3 py-2 text-left text-[12.5px] hover:bg-panel-2',
+                        isSelected && 'bg-panel-2/80',
+                        isConcurrent && 'border-l-2 border-warn bg-warn/5',
+                      )}
+                    >
+                      <span className="flex flex-wrap items-center gap-1.5 font-mono text-[12px]">
+                        <span className="font-semibold text-fg">
+                          v{v.number}{v.made_on_name ? ` · ${v.made_on_name}` : ''}
+                        </span>
+                        {isLatest && (
+                          <span className="rounded bg-panel-2 px-1.5 py-px text-[10px] text-fg-dim">
+                            {tr('ui.artifacts.artifactViewer.latestTag')}
+                          </span>
+                        )}
+                        {isConcurrent && (
+                          <span className="inline-flex items-center gap-1 rounded bg-warn/15 px-1.5 py-px text-[10px] text-warn-ink">
+                            <GitBranch size={10} aria-hidden />
+                            {tr('ui.artifacts.artifactViewer.concurrentEdit')}
+                          </span>
+                        )}
+                      </span>
+                      {(v.note || v.created) && (
+                        <span className="truncate text-[11.5px] text-fg-dim">
+                          {v.note ? v.note.slice(0, 60) : ''}
+                          {v.note && v.created ? ' · ' : ''}
+                          {v.created ? ago(v.created) : ''}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         ) : (
-          <span className="flex-none rounded-md border border-line bg-panel px-1.5 py-1 font-mono text-[12px]">v{shownVersion}</span>
+          <span className="flex-none rounded-md border border-line bg-panel px-1.5 py-1 font-mono text-[12px]">
+            v{shownVersion}{activeVersion?.made_on_name ? ` · ${activeVersion.made_on_name}` : ''}
+          </span>
         )}
         <span className="min-w-1 flex-1" />
         <div role="tablist" aria-label={tr('ui.artifacts.artifactViewer.view')} className={cn('hidden flex-none rounded-lg border border-line bg-panel p-0.5', wide && 'sm:inline-flex')}>
@@ -295,6 +478,29 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
             </button>
           ))}
         </div>
+        {page.availability && (
+          <button
+            type="button"
+            disabled={pinningOffline}
+            aria-pressed={pinnedOffline}
+            aria-label={pinnedOffline ? tr('ui.sync.unpinOffline') : tr('ui.sync.pinOffline')}
+            title={pinnedOffline ? tr('ui.sync.unpinOfflineTitle') : tr('ui.sync.pinOfflineTitle')}
+            onClick={() => { void togglePinOffline(); }}
+            className={cn(
+              'inline-flex h-9 flex-none items-center gap-1.5 rounded-md border px-2.5 text-[12.5px] font-medium disabled:opacity-60 md:h-8',
+              pinnedOffline
+                ? 'border-accent/50 bg-accent/15 text-accent-ink'
+                : 'border-line bg-panel hover:bg-panel-2',
+            )}
+          >
+            {pinningOffline
+              ? <Loader2 size={14} className="animate-spin" aria-hidden />
+              : <Pin size={14} aria-hidden fill={pinnedOffline ? 'currentColor' : 'none'} />}
+            <span className={cn('hidden', wide && 'sm:inline')}>
+              {pinnedOffline ? tr('ui.sync.pinnedOffline') : tr('ui.sync.pinOffline')}
+            </span>
+          </button>
+        )}
         <button type="button" onClick={() => (picking ? setPicking(false) : startPinning())} aria-pressed={picking}
           title={tr('ui.artifacts.artifactViewer.clickAPlaceOnThe')}
           className={cn('inline-flex h-9 flex-none items-center gap-1.5 rounded-md border px-2.5 text-[12.5px] font-medium md:h-8',
@@ -333,8 +539,9 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
               )}
               {editor && behind && (
                 <button type="button" role="menuitem" className={menuItem}
-                  onClick={() => void act(async () => { await api.post(`/artifact-pages/${page.id}/restore`, { version: shownVersion }); setPinnedVersion(null); }, tr('ui.artifacts.artifactViewer.versionShownversionIsTheLatest', { shownVersion }))}>
+                  onClick={() => void act(async () => { await api.post(`/artifact-pages/${page.id}/restore`, { version: shownVersion, ...(activeVersionId ? { version_id: activeVersionId } : {}) }); setPinnedVersion(null); setPinnedVersionId(null); }, tr('ui.artifacts.artifactViewer.versionShownversionIsTheLatest', { shownVersion }))}>
                   {tr('ui.artifacts.artifactViewer.restoreVersionShownversion', { shownVersion })}
+                  {shownVersion === page.version && activeVersion?.made_on_name ? ` (${activeVersion.made_on_name})` : ''}
                 </button>
               )}
               {owner && page.session_id && (
@@ -350,7 +557,9 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
               <button type="button" role="menuitem" className={menuItem}
                 onClick={() => {
                   setMenuOpen(false);
-                  void api.get<{ source: string }>(`/artifact-pages/${page.id}/source`, { params: { v: shownVersion } }).then(({ data }) => {
+                  const params: { v: number; version_id?: string } = { v: shownVersion };
+                  if (activeVersionId) params.version_id = activeVersionId;
+                  void api.get<{ source: string }>(`/artifact-pages/${page.id}/source`, { params }).then(({ data }) => {
                     const blob = new Blob([data.source], { type: download.type });
                     const href = URL.createObjectURL(blob);
                     const link = document.createElement('a');
@@ -419,8 +628,10 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
       )}
       {behind && (
         <div className="flex flex-none items-center gap-2 border-b border-line bg-panel-2 px-3 py-1.5 text-[12.5px] text-fg-dim">
-          {tr('ui.artifacts.artifactViewer.youReLookingAtVersion', { shownVersion, version: page.version })}
-          <button type="button" className="font-medium text-fg underline-offset-2 hover:underline" onClick={() => setPinnedVersion(null)}>{tr('ui.artifacts.artifactViewer.showLatest')}</button>
+          {shownVersion === page.version && activeVersion?.made_on_name
+            ? `${tr('ui.artifacts.artifactViewer.concurrentEdit')} · v${shownVersion} (${activeVersion.made_on_name}).`
+            : tr('ui.artifacts.artifactViewer.youReLookingAtVersion', { shownVersion, version: page.version })}
+          <button type="button" className="font-medium text-fg underline-offset-2 hover:underline" onClick={() => { setPinnedVersion(null); setPinnedVersionId(null); }}>{tr('ui.artifacts.artifactViewer.showLatest')}</button>
         </div>
       )}
       {notice && (
@@ -435,7 +646,7 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
           <div className="h-full overflow-hidden border-line bg-panel md:rounded-[10px] md:border">
             {view === 'code' ? (
               <pre className="h-full overflow-auto whitespace-pre-wrap break-words p-4 font-mono text-[12px] leading-relaxed text-fg-dim">
-                {source?.version === shownVersion ? source.text : 'loading…'}
+                {source?.version === shownVersion && source?.versionId === activeVersionId ? source.text : 'loading…'}
               </pre>
             ) : editing ? (
               <DataDocument pageId={page.id} format={dataFormat!} latest={page.version} onSaved={() => void load()} />
@@ -465,7 +676,7 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
               onPick={(on) => { setPicking(on); if (on) setView('preview'); }}
               onClearAnchor={() => setDraftAnchor(null)} onSubmit={submitComment}
               onResolve={(id, resolved) => void resolve(id, resolved)}
-              onShowVersion={(v) => setPinnedVersion(v === page.version ? null : v)}
+              onShowVersion={(v) => { setPinnedVersion(v === page.version ? null : v); setPinnedVersionId(null); }}
               onClose={() => { setCommentsOpen(false); setPicking(false); }} />
           </aside>
         )}

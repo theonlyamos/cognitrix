@@ -1,8 +1,10 @@
-import type { ProducedFileDetails } from '@/lib/producedFiles';
+import type { PinOfflineResponse, ProducedFileDetails, SyncAvailability } from '@/lib/producedFiles';
 import { API_BASE, api } from '@/lib/api';
 
 import { dateLocale, tr } from '@/lib/i18n';
 // Artifacts: pages agents publish. See cognitrix/artifact_pages on the server.
+
+export type { PinOfflineResponse, SyncAvailability, SyncAvailabilityState } from '@/lib/producedFiles';
 
 export type PageRole = 'owner' | 'edit' | 'view';
 export type PageAccess = 'private' | 'people' | 'workspace' | 'public';
@@ -13,6 +15,7 @@ export interface PageSummary {
   title: string;
   format: 'html' | 'markdown' | 'sheet' | 'whiteboard';
   version: number;
+  head_version_id?: string;
   viewer_version: number;
   size_bytes: number;
   role: PageRole;
@@ -23,6 +26,8 @@ export interface PageSummary {
   live: boolean;
   access: PageAccess;
   pinned: boolean;
+  pinned_offline?: boolean;
+  availability?: SyncAvailability;
   powers: PagePower[];
   open_comments: number;
   created: string;
@@ -32,7 +37,17 @@ export interface PageSummary {
 export interface PageTask { id: string; title: string; schedule: string; next_run_at: string | null }
 /** Where an artifact came from (owner only): the chat that made it, or the task whose run did. */
 export interface PageOrigin { kind: 'chat' | 'task'; id: string; title: string }
-export interface PageVersion { number: number; note: string; created: string; size_bytes: number; by_task: boolean }
+export interface PageVersion {
+  id?: string;
+  number: number;
+  note: string;
+  created: string;
+  size_bytes: number;
+  by_task: boolean;
+  parent_version_id?: string;
+  made_on?: string;
+  made_on_name?: string;
+}
 
 export interface PageDetail extends PageSummary {
   frame_url: string;
@@ -184,4 +199,13 @@ export const previewMayCall = (kind: string): boolean => ['data.get', 'data.list
 export async function bridgeCall(pageId: string, kind: string, payload: unknown): Promise<unknown> {
   const { data } = await api.post<{ value: unknown }>(`/artifact-pages/${pageId}/bridge`, { kind, payload });
   return data.value;
+}
+
+/** Pin or unpin an artifact page's local cache on this device. */
+export async function pinArtifactPageOffline(id: string, pinned: boolean): Promise<PinOfflineResponse> {
+  const { data } = await api.put<PinOfflineResponse>(
+    `/artifact-pages/${encodeURIComponent(id)}/pin-offline`,
+    { pinned },
+  );
+  return data;
 }

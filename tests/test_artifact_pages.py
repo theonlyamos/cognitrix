@@ -458,6 +458,69 @@ async def test_written_documents_are_listed_but_code_is_not(db):
     assert report.exists() and (await routes.list_artifacts(_ctx(amos)))['files'] == []
 
 
+async def test_list_artifacts_returns_delivered_media_and_deduplicates_written_docs(db):
+    from cognitrix.api.routes import artifact_pages as routes
+    from cognitrix.artifact_pages import store
+    from cognitrix.produced_files.models import ProducedFile
+
+    amos = await _user('Amos', 'amos@example.com')
+    kofi = await _user('Kofi', 'kofi@example.com')
+    report = db / 'report.md'
+    report.write_text('# Report')
+    draft = db / 'draft.md'
+    draft.write_text('# Draft')
+    clip_video = db / 'demo.mp4'
+    clip_video.write_bytes(b'video')
+    clip_audio = db / 'voice.mp3'
+    clip_audio.write_bytes(b'audio')
+    photo = db / 'photo.png'
+    photo.write_bytes(b'png')
+    kofi_video = db / 'kofi.mp4'
+    kofi_video.write_bytes(b'kofi')
+
+    await store.record_written_file(owner_id=str(amos.id), path=str(report), agent_id='a1', session_id='s1')
+    await store.record_written_file(owner_id=str(amos.id), path=str(draft), agent_id='a1', session_id='s1')
+
+    rows = [
+        ProducedFile(owner_id=str(amos.id), agent_id='a1', session_id='s1', name='report.md', path=str(report),
+                     mime_type='text/markdown', kind='text', size_bytes=8, shared=True, shown=True,
+                     created='2026-11-12 09:00:00'),
+        ProducedFile(owner_id=str(amos.id), agent_id='a1', session_id='s1', name='demo.mp4', path=str(clip_video),
+                     mime_type='video/mp4', kind='video', size_bytes=5, shared=True, shown=True,
+                     created='2026-11-12 10:00:00'),
+        ProducedFile(owner_id=str(amos.id), agent_id='a1', task_id='t1', name='voice.mp3', path=str(clip_audio),
+                     mime_type='audio/mpeg', kind='audio', size_bytes=5, shared=True, shown=True,
+                     created='2026-11-12 11:00:00'),
+        ProducedFile(owner_id=str(amos.id), agent_id='a1', session_id='s2', name='photo.png', path=str(photo),
+                     mime_type='image/png', kind='image', size_bytes=3, shared=True, shown=True,
+                     created='2026-11-12 10:30:00'),
+        ProducedFile(owner_id=str(amos.id), agent_id='a1', session_id='s1', name='hidden.mp4', path=str(clip_video),
+                     mime_type='video/mp4', kind='video', size_bytes=5, shared=False, shown=False,
+                     created='2026-11-12 12:00:00'),
+        ProducedFile(owner_id=str(kofi.id), agent_id='a1', session_id='s9', name='kofi.mp4', path=str(kofi_video),
+                     mime_type='video/mp4', kind='video', size_bytes=4, shared=True, shown=True,
+                     created='2026-11-12 13:00:00'),
+    ]
+    for row in rows:
+        await row.save()
+
+    listed = await routes.list_artifacts(_ctx(amos))
+    assert [d['name'] for d in listed['delivered']] == ['voice.mp3', 'photo.png', 'demo.mp4', 'report.md']
+    assert [d['kind'] for d in listed['delivered']] == ['audio', 'image', 'video', 'text']
+    assert [f['title'] for f in listed['files']] == ['draft.md']
+
+    by_session = await routes.list_artifacts(_ctx(amos), session_id='s1')
+    assert [d['name'] for d in by_session['delivered']] == ['demo.mp4', 'report.md']
+    assert [f['title'] for f in by_session['files']] == ['draft.md']
+
+    by_task = await routes.list_artifacts(_ctx(amos), task_id='t1')
+    assert [d['name'] for d in by_task['delivered']] == ['voice.mp3']
+    assert by_task['files'] == []
+
+    other = await routes.list_artifacts(_ctx(kofi))
+    assert [d['name'] for d in other['delivered']] == ['kofi.mp4']
+
+
 async def test_delete_removes_everything(db):
     from cognitrix.api.routes import artifact_pages as routes
     from cognitrix.artifact_pages import store
@@ -597,3 +660,64 @@ async def test_a_viewer_question_is_answered_from_the_version_they_see(db, monke
     monkeypatch.setattr(side_questions, '_load_llm', lambda a: slow)
     await comments._answer(await store.get_page(pid), question)
     assert 'Too late.' not in [r.body for r in await comments.thread_rows(pid)]
+
+
+async def test_viewer_cannot_bypass_share_version_or_pin_offline_and_concurrent_frame_restore_work(db):
+    from fastapi import HTTPException
+
+    from cognitrix.api.routes import artifact_pages as routes
+    from cognitrix.artifact_pages import store
+    from cognitrix.artifact_pages.models import ArtifactVersion
+
+    amos = await _user('Amos', 'amos2@example.com')
+    kofi = await _user('Kofi', 'kofi2@example.com')
+    _as(amos)
+    pid = _page_id(await _tool('publish_artifact', title='Spec', content='<h1>Shared v1</h1>'))
+    await routes.set_sharing(pid, routes.SharingUpdate(everyone='view', share_version=1), _ctx(amos))
+    await _tool('publish_artifact', title='Spec', content='<h1>Secret v2</h1>', artifact_id=pid)
+
+    page = await store.get_page(pid)
+    v2_id = page.head_version_id
+    assert v2_id
+
+    # View-only user does not receive draft head_version_id and cannot pivot via ?version_id=...
+    viewer_page = await routes.get_page(pid, _ctx(kofi))
+    assert viewer_page['head_version_id'] == ''
+    assert viewer_page['viewer_version'] == 1
+    with pytest.raises(HTTPException) as exc_src:
+        await routes.page_source(pid, v=1, version_id=v2_id, ctx=_ctx(kofi))
+    assert exc_src.value.status_code == 404
+    with pytest.raises(HTTPException) as exc_num:
+        await routes.page_source(pid, v=1, version_id='2', ctx=_ctx(kofi))
+    assert exc_num.value.status_code == 404
+    with pytest.raises(HTTPException) as exc_frm:
+        await routes.frame_url(pid, v=1, version_id=v2_id, ctx=_ctx(kofi))
+    assert exc_frm.value.status_code == 404
+
+    # Non-owner cannot pin/unpin the owner's offline cache.
+    with pytest.raises(HTTPException) as exc_pin:
+        await routes.pin_offline(pid, routes.PinOfflineBody(pinned=True), ctx=_ctx(kofi))
+    assert exc_pin.value.status_code == 403
+
+    # Concurrent sibling version sharing number 2 can be previewed in /frame and restored distinctly.
+    sibling_html = '<h1>Sibling v2 from Studio PC</h1>'
+    sibling = ArtifactVersion(
+        page_id=pid, number=2, size_bytes=len(sibling_html),
+        sha256='0' * 64, note='Studio edit', made_on='dev-studio', created='2026-12-26 09:00:00',
+    )
+    await sibling.save()
+    store.version_source_path(pid, str(sibling.id)).write_text(sibling_html, encoding='utf-8')
+
+    framed = await routes.frame_url(pid, v=2, version_id=str(sibling.id), ctx=_ctx(amos))
+    assert framed['version_id'] == str(sibling.id)
+    token = framed['url'].rsplit('/', 1)[-1]
+    rendered = await routes.page_frame(token)
+    assert 'Sibling v2 from Studio PC' in rendered.body.decode('utf-8')
+    assert 'Secret v2' not in rendered.body.decode('utf-8')
+
+    restored = await routes.restore_version(
+        pid, routes.RestoreBody(version=2, version_id=str(sibling.id)), ctx=_ctx(amos),
+    )
+    assert restored['version'] == 3
+    latest_src = await routes.page_source(pid, ctx=_ctx(amos))
+    assert latest_src['source'] == sibling_html
