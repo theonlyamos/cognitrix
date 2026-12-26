@@ -31,8 +31,8 @@ function SideHeading({ children }: { children: ReactNode }) {
 /** An agent in a call: what it hears as it comes in, its question for the
  *  person, one box to talk to the call or to the agent privately, running
  *  notes and guidance on the side, its screen on demand, and Leave. */
-export function LiveCall({ meeting, agents, onBack, onChanged, onReload }: {
-  meeting: Meeting; agents: AgentLite[]; onBack: () => void; onChanged: () => void; onReload: () => Promise<unknown>;
+export function LiveCall({ meeting, agents, onBack, onChanged, onReload, embedded = false }: {
+  meeting: Meeting; agents: AgentLite[]; onBack: () => void; onChanged: () => void; onReload: () => Promise<unknown>; embedded?: boolean;
 }) {
   const [watching, setWatching] = useState(false);
   const [view, setView] = useState<View>('transcript');
@@ -223,7 +223,7 @@ export function LiveCall({ meeting, agents, onBack, onChanged, onReload }: {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <PaneHeader title={meeting.title} badge={badge} meta={meta} onBack={onBack} actions={(
+      <PaneHeader title={meeting.title} badge={badge} meta={meta} onBack={onBack} showBackOnDesktop={embedded} actions={(
         <>
           <Button type="button" size="sm" variant="ghost" aria-pressed={watching} onClick={() => setWatching((v) => !v)}>
             {watching ? <EyeOff size={14} aria-hidden /> : <Eye size={14} aria-hidden />}

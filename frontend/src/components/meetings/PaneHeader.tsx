@@ -1,16 +1,21 @@
 import type { ReactNode } from 'react';
 import { ChevronLeft } from 'lucide-react';
+import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 
 /** The top of the meeting pane: title, a status badge, one meta line, and
- *  the meeting's buttons. On a phone it also has a way back to the list. */
-export function PaneHeader({ title, badge, meta, actions, onBack }: {
-  title: string; badge?: ReactNode; meta?: ReactNode; actions?: ReactNode; onBack: () => void;
+ *  the meeting's buttons. On a phone (or when embedded single-pane) it also
+ *  has a way back to the list. */
+export function PaneHeader({ title, badge, meta, actions, onBack, showBackOnDesktop = false }: {
+  title: string; badge?: ReactNode; meta?: ReactNode; actions?: ReactNode; onBack: () => void; showBackOnDesktop?: boolean;
 }) {
   return (
     <div className="flex flex-none flex-wrap items-start gap-x-3 gap-y-2 border-b border-line px-3 py-3 md:px-6 md:py-4">
       <button type="button" onClick={onBack} aria-label={tr('ui.meetings.paneHeader.backToMeetings')}
-        className="-ml-1 flex h-10 w-9 flex-none items-center justify-center rounded-lg text-fg-dim hover:bg-panel-2 hover:text-fg md:hidden">
+        className={cn(
+          '-ml-1 flex h-10 w-9 flex-none items-center justify-center rounded-lg text-fg-dim hover:bg-panel-2 hover:text-fg',
+          !showBackOnDesktop && 'md:hidden',
+        )}>
         <ChevronLeft size={20} aria-hidden />
       </button>
       <div className="min-w-0 flex-1">

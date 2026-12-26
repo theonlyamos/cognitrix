@@ -16,6 +16,7 @@ import MarkdownMessage from '@/components/MarkdownMessage';
 import type { MatchPrefill } from '@/components/arena/NewMatchForm';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
+import { DockToStageButton } from '@/components/stage/DockToStageButton';
 
 /** Blind and not voted yet: the judge's pick waits, so it can't sway the vote. */
 function sealed(match: Match, round: ArenaRound | undefined): boolean {
@@ -28,10 +29,19 @@ function busyNow(match: Match | null): boolean {
   return match.rounds.some((r) => r.judge?.status === 'running');
 }
 
+export interface ArenaMatchProps {
+  embedded?: boolean;
+  matchId?: string;
+}
+
 /** One match: every round's answers side by side, the vote, the judge, and
  *  for code the results table with merge. */
-export default function ArenaMatch() {
-  const { matchId = '' } = useParams();
+export default function ArenaMatch({
+  embedded = false,
+  matchId: matchIdProp,
+}: ArenaMatchProps = {}) {
+  const { matchId: routeMatchId = '' } = useParams();
+  const matchId = matchIdProp ?? routeMatchId;
   const navigate = useNavigate();
   const path = `/arena/matches/${matchId}`;
   const { data, loading, error, refetch, loadedPath } = useResource<Match>(path);
@@ -135,28 +145,42 @@ export default function ArenaMatch() {
     navigate('/arena?tab=matches&new=1');
   };
 
+  const headerActions = (
+    <>
+      {m.status === 'running' && (
+        <Button size="sm" variant="outline" disabled={busy === 'stop'} onClick={() => act('stop', () => arenaApi.stop(m.id), tr('ui.arenaMatch.couldNotStopTheRound'))}>
+          <Square size={13} aria-hidden />{tr('ui.arenaMatch.stop')}
+        </Button>
+      )}
+      <Button size="sm" variant="ghost" disabled={busy === 'rematch'} onClick={() => void rematch()} aria-label={tr('ui.arenaMatch.rematch')}>
+        <RotateCcw size={14} aria-hidden /><span className="hidden sm:inline">{tr('ui.arenaMatch.rematch')}</span>
+      </Button>
+      <Button size="sm" variant="ghost" onClick={remove} aria-label={tr('ui.arenaMatch.deleteMatch')}>
+        <Trash2 size={14} aria-hidden />
+      </Button>
+      {!embedded && <DockToStageButton kind="arena" id={m.id} />}
+    </>
+  );
+
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <PageHeader title={m.title} trail={[{ label: tr('ui.arenaMatch.arena'), to: '/arena' }]}>
-        {m.status === 'running' && (
-          <Button size="sm" variant="outline" disabled={busy === 'stop'} onClick={() => act('stop', () => arenaApi.stop(m.id), tr('ui.arenaMatch.couldNotStopTheRound'))}>
-            <Square size={13} aria-hidden />{tr('ui.arenaMatch.stop')}
-          </Button>
-        )}
-        <Button size="sm" variant="ghost" disabled={busy === 'rematch'} onClick={() => void rematch()} aria-label={tr('ui.arenaMatch.rematch')}>
-          <RotateCcw size={14} aria-hidden /><span className="hidden sm:inline">{tr('ui.arenaMatch.rematch')}</span>
-        </Button>
-        <Button size="sm" variant="ghost" onClick={remove} aria-label={tr('ui.arenaMatch.deleteMatch')}>
-          <Trash2 size={14} aria-hidden />
-        </Button>
-      </PageHeader>
+      {embedded ? (
+        <header className="flex min-h-12 flex-none items-center justify-between gap-2 border-b border-line px-4 py-2">
+          <h1 className="min-w-0 flex-1 truncate text-[15px] font-semibold tracking-tight">{m.title}</h1>
+          <div className="flex flex-none items-center gap-1">{headerActions}</div>
+        </header>
+      ) : (
+        <PageHeader title={m.title} trail={[{ label: tr('ui.arenaMatch.arena'), to: '/arena' }]}>
+          {headerActions}
+        </PageHeader>
+      )}
 
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto w-full max-w-7xl space-y-5 px-4 py-5 md:px-6">
+        <div className={cn('mx-auto w-full max-w-7xl space-y-5', embedded ? 'px-4 py-3' : 'px-4 py-5 md:px-6')}>
           <Chips match={m} />
 
-          {/* Phone: one contender at a time. */}
-          <div role="tablist" aria-label={tr('ui.arenaMatch.contenders')} className="flex gap-1 rounded-lg bg-panel-2 p-1 md:hidden">
+          {/* Phone (and embedded stage pane): one contender at a time. */}
+          <div role="tablist" aria-label={tr('ui.arenaMatch.contenders')} className={cn('flex gap-1 rounded-lg bg-panel-2 p-1', !embedded && 'md:hidden')}>
             {m.contenders.map((c) => (
               <button
                 key={c.label}
@@ -164,7 +188,7 @@ export default function ArenaMatch() {
                 role="tab"
                 aria-selected={shown === c.label}
                 onClick={() => setShown(c.label)}
-                className={cn('min-h-10 flex-1 truncate rounded-md px-2 text-[13px]', shown === c.label ? 'bg-bg font-medium shadow-sm' : 'text-fg-dim')}
+                className={cn('min-h-10 flex-1 truncate rounded-md px-2 text-[13px]', embedded && 'md:min-h-8', shown === c.label ? 'bg-bg font-medium shadow-sm' : 'text-fg-dim')}
               >
                 {c.hidden ? c.label : c.name}
               </button>
@@ -175,7 +199,7 @@ export default function ArenaMatch() {
             const done = roundFinished(round) && !(round === last && running);
             return (
               <div key={round.index} className="space-y-3">
-                <RoundView match={m} round={round} shown={shown} onAnswered={() => void refetch({ silent: true })} />
+                <RoundView match={m} round={round} shown={shown} embedded={embedded} onAnswered={() => void refetch({ silent: true })} />
                 {done && (
                   <VoteBar
                     match={m}
@@ -271,8 +295,8 @@ function statusLabel(reply: ArenaReply | undefined): string {
   }
 }
 
-function RoundView({ match, round, shown, onAnswered }: {
-  match: Match; round: ArenaRound; shown: string; onAnswered: () => void;
+function RoundView({ match, round, shown, embedded = false, onAnswered }: {
+  match: Match; round: ArenaRound; shown: string; embedded?: boolean; onAnswered: () => void;
 }) {
   const winner = sealed(match, round) ? '' : roundWinner(round);
   const cols = match.contenders.length;
@@ -281,7 +305,7 @@ function RoundView({ match, round, shown, onAnswered }: {
       <div className="flex justify-end">
         <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-md bg-panel-2 px-4 py-2.5 text-[14px]">{round.prompt}</div>
       </div>
-      <div className={cn('grid gap-3', cols === 2 && 'md:grid-cols-2', cols === 3 && 'md:grid-cols-3', cols === 4 && 'md:grid-cols-2 xl:grid-cols-4')}>
+      <div className={cn('grid gap-3', !embedded && cols === 2 && 'md:grid-cols-2', !embedded && cols === 3 && 'md:grid-cols-3', !embedded && cols === 4 && 'md:grid-cols-2 xl:grid-cols-4')}>
         {match.contenders.map((c) => (
           <Column
             key={c.label}
@@ -290,7 +314,7 @@ function RoundView({ match, round, shown, onAnswered }: {
             reply={round.replies[c.label]}
             won={winner === c.label}
             onAnswered={onAnswered}
-            className={shown === c.label ? '' : 'hidden md:flex'}
+            className={shown === c.label ? '' : embedded ? 'hidden' : 'hidden md:flex'}
           />
         ))}
       </div>

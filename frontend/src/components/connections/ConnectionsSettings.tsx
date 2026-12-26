@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { Plus } from 'lucide-react';
 import { AgentEmailCard } from '@/components/AgentEmailCard';
@@ -29,15 +29,32 @@ const TABS: { id: TabId; label: string }[] = [
   { id: 'email', get label() { return tr('ui.connections.connectionsSettings.agentEmail'); } },
 ];
 
+export interface ConnectionsSettingsProps {
+  embedded?: boolean;
+  initialAnchor?: string;
+}
+
 /** Settings › Connections: the apps and MCP servers agents can use, then the
  *  saved sign-ins, chat apps and agent email, each on its own tab. */
-export function ConnectionsSettings() {
+export function ConnectionsSettings({ embedded = false, initialAnchor }: ConnectionsSettingsProps = {}) {
   const location = useLocation();
   const navigate = useNavigate();
   const [addSignal, setAddSignal] = useState(0);
-  const tab = TAB_OF_HASH[location.hash.slice(1)] ?? 'apps';
+  const resolvedAnchorTab: TabId = TAB_OF_HASH[(initialAnchor ?? '').replace(/^#/, '')] ?? 'apps';
+  const [localTab, setLocalTab] = useState<TabId>(resolvedAnchorTab);
+
+  useEffect(() => {
+    if (!embedded) return;
+    setLocalTab(resolvedAnchorTab);
+  }, [embedded, resolvedAnchorTab]);
+
+  const tab = embedded ? localTab : (TAB_OF_HASH[location.hash.slice(1)] ?? 'apps');
 
   const pick = (id: TabId) => {
+    if (embedded) {
+      setLocalTab(id);
+      return;
+    }
     const hash = HASH_OF_TAB[id];
     navigate({ pathname: location.pathname, hash: hash ? `#${hash}` : '' }, { replace: true });
   };

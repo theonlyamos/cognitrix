@@ -88,7 +88,7 @@ import AutoApproveConfirm from '@/components/AutoApproveConfirm';
 import ContinueOnDeviceDialog from '@/components/ContinueOnDeviceDialog';
 import { useAutoApprove } from '@/lib/autoApprove';
 import { SwarmCard } from '@/components/SwarmCard';
-import { useChatSwarms } from '@/lib/swarms';
+import { stageSwarmsSignature, useChatSwarms } from '@/lib/swarms';
 import ChatModelPicker, { type ChatModel } from '@/components/ChatModelPicker';
 import { LimitsGauge, OutOfUsageCard } from '@/components/HarnessLimits';
 import { getChatFolders, setChatFolders, type WorkFolder } from '@/lib/folders';
@@ -133,7 +133,10 @@ import { FilesShelf } from '@/components/files/FilesShelf';
 import { ProjectBreadcrumb } from '@/components/ProjectBreadcrumb';
 import { ThreadDoneBanner, ThreadDoneButton, ThreadDoneHint } from '@/components/ThreadDone';
 import { canMarkDone } from '@/lib/threadDone';
-import { CHILL_PATH, isModeSwitchKey, setUiMode } from '@/lib/uiMode';
+import { CHILL_PATH, isModeSwitchKey, setShellMode, setUiMode, useShellMode } from '@/lib/uiMode';
+import { useOptionalStage } from '@/context/StageContext';
+import { normalizeStageTarget, stageTargetKey, type StageKind, type StageTarget } from '@/lib/stage';
+import { TOGGLE_LIVE_VOICE_EVENT } from '@/components/AmbientRail';
 import { indexChangedFiles, matchChangedFile } from '@/lib/changedFileMatch';
 
 
@@ -412,9 +415,101 @@ const PACING_DIAL_OPTIONS: readonly ComposerDialOption[] = [
   ...ACTION_PACING_LEVELS.map((level) => ({ value: level.value, label: level.label, detail: level.detail })),
 ];
 
+function stageTargetToActiveViewStage(target: StageTarget): ActiveViewStageSnapshot {
+  switch (target.kind) {
+    case 'artifact':
+      return { kind: 'artifact', id: target.id };
+    case 'hosted_app':
+      return { kind: 'hosted_app', id: target.id };
+    case 'computer': {
+      const id = target.deviceId ?? target.desktop;
+      return id ? { kind: 'computer', id } : { kind: 'computer' };
+    }
+    case 'settings':
+      return { kind: 'settings', section: target.section };
+    case 'task':
+      return {
+        kind: 'task',
+        ...(target.id ? { id: target.id } : {}),
+        ...(target.filter ? { filter: target.filter } : {}),
+      };
+    case 'swarm':
+      return target.id ? { kind: 'swarm', id: target.id } : { kind: 'swarm' };
+    case 'project':
+      return {
+        kind: 'project',
+        ...(target.id ? { id: target.id } : {}),
+        ...(target.tab ? { tab: target.tab } : {}),
+      };
+    case 'inbox':
+      return {
+        kind: 'inbox',
+        ...(target.itemId ? { id: target.itemId } : {}),
+        ...(target.tab ? { tab: target.tab } : {}),
+      };
+    case 'usage':
+      return target.focus ? { kind: 'usage', focus: target.focus } : { kind: 'usage' };
+    case 'connections':
+      return {
+        kind: 'connections',
+        ...(target.connectorId ? { id: target.connectorId } : {}),
+        ...(target.subtab ? { subtab: target.subtab } : {}),
+      };
+    case 'agent':
+      return {
+        kind: 'agent',
+        ...(target.id ? { id: target.id } : {}),
+        ...(target.tab ? { tab: target.tab } : {}),
+      };
+    case 'meeting':
+      return target.id ? { kind: 'meeting', id: target.id } : { kind: 'meeting' };
+    case 'board': {
+      const id = target.postId ?? target.boardKey;
+      return id ? { kind: 'board', id } : { kind: 'board' };
+    }
+    case 'arena':
+      return target.id ? { kind: 'arena', id: target.id } : { kind: 'arena' };
+    case 'files':
+      return {
+        kind: 'files',
+        mode: target.mode,
+        ...(target.fileId ? { id: target.fileId } : {}),
+      };
+  }
+}
+
 export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const chillRef = useRef(chill);
   chillRef.current = chill;
+  // The address names the chat on screen: /home?chat=<id>. A link, a bookmark
+  // or the back button opens that chat; opening a chat here updates the address.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const popout = isPopoutSearch(searchParams);
+  const shellMode = useShellMode();
+  const stage = useOptionalStage();
+  const stageActive = shellMode === 'stage' && !popout && !chill && stage !== null;
+  const stageOpenStage = stage?.openStage ?? null;
+  const stageCloseStage = stage?.closeStage ?? null;
+  const stageCloseTab = stage?.closeTab ?? null;
+  const stageToggleStage = stage?.toggleStage ?? null;
+  const stageRegisterChatSlots = stage?.registerChatSlots ?? null;
+  const hasStageContext = stage !== null;
+  const stageInspectorOpen = Boolean(
+    stageActive
+    && stage.isOpen
+    && stage.activeTarget?.kind === 'files'
+    && stage.activeTarget.mode === 'inspector',
+  );
+  const stageSnapshotRef = useRef({
+    stageActive,
+    isOpen: stage?.isOpen ?? false,
+    activeTarget: stage?.activeTarget ?? null,
+  });
+  stageSnapshotRef.current = {
+    stageActive,
+    isOpen: stage?.isOpen ?? false,
+    activeTarget: stage?.activeTarget ?? null,
+  };
   const { messages, addMessage, attachArtifactsToLatestUser: attachArtifactsToLatestUserFromSession, addArtifactsToLastUser, appendToLastMessage, setIsStreaming, addToolCall, resolveToolCall, attachFilesMade, stopRunningTools, failRunningTools, markTurnDuration, markThinkingTime, markReplySaved, clearMessages, setMessages } = useSession();
   const attachArtifactsToLatestUser = attachArtifactsToLatestUserFromSession ?? addArtifactsToLastUser;
   const messagesRef = useRef(messages);
@@ -706,31 +801,39 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setAppViewExpanded(false);
   }, []);
   const showArtifact = useCallback((id: string) => {
-    setComputerOpen(false);
-    setFileOpen(null);
-    setAppViewOpen(null);
-    setChangesOpen(null);
-    setArtifactOpen(id);
     setNewPageIds((prev) => {
       if (!prev.has(id)) return prev;
       const next = new Set(prev);
       next.delete(id);
       return next;
     });
-  }, []);
+    if (stageActive && stageOpenStage) {
+      stageOpenStage({ kind: 'artifact', id }, { source: 'user' });
+      return;
+    }
+    setComputerOpen(false);
+    setFileOpen(null);
+    setAppViewOpen(null);
+    setChangesOpen(null);
+    setArtifactOpen(id);
+  }, [stageActive, stageOpenStage]);
   const closeArtifact = useCallback(() => {
     setArtifactOpen(null);
     setArtifactExpanded(false);
   }, []);
   useEffect(() => onOpenArtifact(showArtifact), [showArtifact]);
   const showFile = useCallback((id: string) => {
+    if (stageActive && stageOpenStage) {
+      stageOpenStage({ kind: 'files', mode: 'file', fileId: id }, { source: 'user' });
+      return;
+    }
     setComputerOpen(false);
     setArtifactOpen(null);
     setArtifactExpanded(false);
     setAppViewOpen(null);
     setChangesOpen(null);
     setFileOpen(id);
-  }, []);
+  }, [stageActive, stageOpenStage]);
   useEffect(() => onOpenFile(showFile), [showFile]);
   useEffect(() => {
     if (!fileExpanded) return;
@@ -739,13 +842,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     return () => window.removeEventListener('keydown', onKey);
   }, [fileExpanded]);
   const showAppView = useCallback((id: string) => {
+    if (stageActive && stageOpenStage) {
+      stageOpenStage({ kind: 'hosted_app', id, source: 'mcp_view' }, { source: 'user' });
+      return;
+    }
     setComputerOpen(false);
     setFileOpen(null);
     setChangesOpen(null);
     setArtifactOpen(null);
     setArtifactExpanded(false);
     setAppViewOpen(id);
-  }, []);
+  }, [stageActive, stageOpenStage]);
   useEffect(() => onOpenAppView(showAppView), [showAppView]);
   useEffect(() => {
     if (!appViewExpanded) return;
@@ -1074,13 +1181,18 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // side panel's Changes section and the diff viewer share one copy.
   const chatChanges = useChatChanges(activeSessionId, busy);
   const openChanges = useCallback((source?: string, path?: string) => {
+    const seq = ++changesOpenSeq.current;
+    if (stageActive && stageOpenStage) {
+      stageOpenStage({ kind: 'files', mode: 'changes', source, path, seq }, { source: 'user' });
+      return;
+    }
     setComputerOpen(false);
     setFileOpen(null);
     setArtifactOpen(null);
     setArtifactExpanded(false);
     setAppViewOpen(null);
-    setChangesOpen({ source, path, seq: ++changesOpenSeq.current });
-  }, []);
+    setChangesOpen({ source, path, seq });
+  }, [stageActive, stageOpenStage]);
   // Normalized once per distinct changed-file list (keyed by content so a poll
   // returning the same files keeps the callbacks, and the markdown, stable).
   const changedFilesKey = useMemo(() => {
@@ -1206,7 +1318,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // Workers keep going after the lead's turn ends, so watch while a swarm runs.
   const swarmWorking = chatSwarms.swarms.some((s) => s.status === 'running');
   useEffect(() => {
-    if (!sandboxOn || !(sidebarOpen || busy || swarmWorking)) return;
+    if (!sandboxOn || !(sidebarOpen || stageInspectorOpen || busy || swarmWorking)) return;
     let alive = true;
     const check = () => {
       if (document.hidden) return;
@@ -1215,13 +1327,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     check();
     const timer = window.setInterval(check, 5000);
     return () => { alive = false; window.clearInterval(timer); };
-  }, [sandboxOn, sidebarOpen, busy, swarmWorking]);
+  }, [sandboxOn, sidebarOpen, stageInspectorOpen, busy, swarmWorking]);
 
   // Ctrl+. (Cmd+. on a Mac) opens and closes the panel.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (chill || event.key !== '.' || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
+      if (event.defaultPrevented || chill || event.key !== '.' || !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return;
       event.preventDefault();
+      if (stageActive && stageToggleStage) {
+        stageToggleStage();
+        return;
+      }
       // Same as the header button: with an artifact or the computer showing,
       // the shortcut closes the whole right column.
       if (sidebarOpen || artifactOpen || appViewOpen || computerOpen || changesOpen || fileOpen) {
@@ -1237,7 +1353,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [chill, sidebarOpen, artifactOpen, appViewOpen, computerOpen, changesOpen, fileOpen, closeArtifact, closeAppView, closeChanges, closeFile, setSidebar]);
+  }, [chill, stageActive, stageToggleStage, sidebarOpen, artifactOpen, appViewOpen, computerOpen, changesOpen, fileOpen, closeArtifact, closeAppView, closeChanges, closeFile, setSidebar]);
   // Spoken replies: when a turn ends and "read replies aloud" is on, read the
   // answer. Sending a new message stops whatever was being read.
   // Live voice mode reads replies itself and keeps speaking across turns.
@@ -1624,9 +1740,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const hasChatPages = (chatItems?.pages.length ?? 0) > 0;
   const anyDesktop = !!agentDesktop || workerDesktops.length > 0;
   useEffect(() => {
-    if (chill || loadSidebarOpen() !== null || !isWideScreen()) return;
+    if (chill || stageActive || loadSidebarOpen() !== null || !isWideScreen()) return;
     if (hasChatPages || anyDesktop) setSidebar(true);
-  }, [chill, hasChatPages, anyDesktop, setSidebar]);
+  }, [chill, stageActive, hasChatPages, anyDesktop, setSidebar]);
   // ── Project team ──
   // The chat's agent leads the project's agents: it plans a feature, the
   // person starts the plan from its card, and the parts run at the same time.
@@ -2114,7 +2230,14 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   }, []);
 
   const openStageTarget = useCallback(
-    (target: Record<string, unknown>, opts?: { expanded?: boolean; fallbackRoute?: string }) => {
+    (target: Record<string, unknown>, opts?: { expanded?: boolean; fallbackRoute?: string; source?: 'user' | 'assistant' }) => {
+      if (stageActive && stageOpenStage) {
+        const normalized = normalizeStageTarget(target);
+        if (normalized) {
+          stageOpenStage(normalized, { source: opts?.source ?? 'assistant', expanded: opts?.expanded });
+          return;
+        }
+      }
       const kind = typeof target.kind === 'string' ? target.kind.trim().toLowerCase() : '';
       const id = typeof target.id === 'string' ? target.id.trim() : '';
       if (kind === 'artifact' && id) {
@@ -2153,12 +2276,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         navigate(route);
       }
     },
-    [showArtifact, showAppView, showFile, openChanges, closeFile, closeArtifact, closeAppView, closeChanges, navigate],
+    [stageActive, stageOpenStage, showArtifact, showAppView, showFile, openChanges, closeFile, closeArtifact, closeAppView, closeChanges, navigate],
   );
 
   const handleOpenStageLink = useCallback(
-    (stage: Record<string, unknown>, link: StageLink) => {
-      openStageTarget(stage, { fallbackRoute: link.route });
+    (stageTarget: Record<string, unknown>, link: StageLink) => {
+      openStageTarget(stageTarget, { fallbackRoute: link.route, source: 'user' });
     },
     [openStageTarget],
   );
@@ -2166,11 +2289,18 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const { handleEvent: handleUiAction, dispatchActions: dispatchUiActions, resetSequence: resetUiActionSeq } = useUiActionBus({
     sessionId: activeSessionId,
     onOpenStage: (payload) => {
-      openStageTarget(payload.target, { expanded: payload.expanded });
+      openStageTarget(payload.target, { source: 'assistant', expanded: payload.expanded });
     },
     onCloseStage: (payload) => {
       const kind = typeof payload.kind === 'string' ? payload.kind.trim().toLowerCase() : '';
       const id = typeof payload.id === 'string' ? payload.id.trim() : '';
+      if (stageActive && stageCloseStage) {
+        stageCloseStage({
+          kind: (kind || undefined) as StageKind | undefined,
+          id: id || undefined,
+        });
+        return;
+      }
       if (kind === 'artifact') {
         if (!id || artifactOpen === id) closeArtifact();
         return;
@@ -2200,20 +2330,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     onSetUi: (payload) => {
       if (payload.key === 'shellMode') {
         const val = String(payload.value || '').toLowerCase();
-        const isPopout = isPopoutSearch(new URLSearchParams(location.search));
-        if (val === 'stage' || val === 'chill') {
-          setUiMode('chill');
-          if (!chillRef.current && !isPopout) navigate(CHILL_PATH);
-        } else {
+        const nextShellMode = val === 'stage' || val === 'chill' ? 'stage' : 'classic';
+        setShellMode(nextShellMode);
+        if (nextShellMode === 'classic' && chillRef.current) {
+          const isPopout = isPopoutSearch(new URLSearchParams(location.search));
           setUiMode('full');
-          if (chillRef.current) {
-            stopSpeaking();
-            navigate(
-              activeRef.current && !incognitoRef.current
-                ? chatHref({ id: activeRef.current, kind: 'agent' }, { popout: isPopout })
-                : withPopout('/home', isPopout),
-            );
-          }
+          stopSpeaking();
+          navigate(
+            activeRef.current && !incognitoRef.current
+              ? chatHref({ id: activeRef.current, kind: 'agent' }, { popout: isPopout })
+              : withPopout('/home', isPopout),
+          );
         }
         return;
       }
@@ -2230,7 +2357,16 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         return;
       }
       if (payload.key === 'sidebarOpen') {
-        setSidebar(Boolean(payload.value));
+        const nextOpen = Boolean(payload.value);
+        if (stageActive && stageOpenStage && stageCloseTab) {
+          if (nextOpen) {
+            stageOpenStage({ kind: 'files', mode: 'inspector' }, { source: 'assistant' });
+          } else {
+            stageCloseTab(stageTargetKey({ kind: 'files', mode: 'inspector' }));
+          }
+          return;
+        }
+        setSidebar(nextOpen);
         return;
       }
       if (payload.key === 'language') {
@@ -2885,26 +3021,38 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           ? pending.filter((attachment) => attachment.kind === 'image')
             .findIndex((attachment) => attachment.id === pendingEditSource.attachmentId)
           : -1;
-        const activeStage: ActiveViewStageSnapshot | undefined = artifactOpen
-          ? { kind: 'artifact', id: artifactOpen }
-          : appViewOpen
-            ? { kind: 'hosted_app', id: appViewOpen }
-            : computerOpen
-              ? { kind: 'computer' }
-              : fileOpen
-                ? { kind: 'files', id: fileOpen, mode: 'file' }
-                : changesOpen
-                  ? { kind: 'files', mode: 'changes' }
-                  : undefined;
+        const stageSnapshot = stageSnapshotRef.current;
+        const activeStage: ActiveViewStageSnapshot | undefined = stageSnapshot.stageActive
+          ? (stageSnapshot.isOpen && stageSnapshot.activeTarget
+            ? stageTargetToActiveViewStage(stageSnapshot.activeTarget)
+            : undefined)
+          : artifactOpen
+            ? { kind: 'artifact', id: artifactOpen }
+            : appViewOpen
+              ? { kind: 'hosted_app', id: appViewOpen }
+              : computerOpen
+                ? { kind: 'computer' }
+                : fileOpen
+                  ? { kind: 'files', id: fileOpen, mode: 'file' }
+                  : changesOpen
+                    ? { kind: 'files', mode: 'changes' }
+                    : undefined;
+        const activeSidebarOpen = stageSnapshot.stageActive
+          ? Boolean(
+            stageSnapshot.isOpen
+            && stageSnapshot.activeTarget?.kind === 'files'
+            && stageSnapshot.activeTarget.mode === 'inspector',
+          )
+          : sidebarOpen;
         const activeView: ActiveViewSnapshot = {
           route: location.pathname || (chillRef.current ? CHILL_PATH : '/home'),
-          shell_mode: chillRef.current ? 'stage' : 'classic',
+          shell_mode: stageSnapshot.stageActive ? 'stage' : chillRef.current ? 'stage' : 'classic',
           ...(activeStage ? { stage: activeStage } : {}),
           ...(themeCtx?.mode ? { color_mode: themeCtx.mode } : {}),
           language: getLanguage(),
           viewport: currentViewport(),
           voice_read_aloud: getSpeechPrefs().autoRead,
-          sidebar_open: sidebarOpen,
+          sidebar_open: activeSidebarOpen,
           ...(activeSessionId ? { session_id: activeSessionId } : {}),
           ...(activeChat?.project_id || draftProjectRef.current
             ? { project_id: activeChat?.project_id || draftProjectRef.current || undefined }
@@ -3238,11 +3386,6 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       setReworkError(errorMessage(error, tr('ui.home.couldNotBranchThisChat')));
     }
   });
-
-  // The address names the chat on screen: /home?chat=<id>. A link, a bookmark
-  // or the back button opens that chat; opening a chat here updates the address.
-  const [searchParams, setSearchParams] = useSearchParams();
-  const popout = isPopoutSearch(searchParams);
 
   // Open any chat from the combined list. A chat with another agent switches
   // to that agent first; the restore effect then opens the stored chat.
@@ -3678,6 +3821,315 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     ? { ...activeChat, settled: !!activeChat.settled && !doneRunning }
     : null;
   const chatStarted = parseStamp(activeChat?.datetime || activeChat?.updated_at)?.toLocaleString(dateLocale(), { dateStyle: 'medium', timeStyle: 'short' });
+  const chatMessageCount = useMemo(
+    () => messages.filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content.trim()).length,
+    [messages],
+  );
+
+  // AmbientRail's Live Voice orb (and Alt+V) dispatches a window event on /home,
+  // or navigates to /home?voice=1 from other routes.
+  const linkedVoice = searchParams.get('voice');
+  useEffect(() => {
+    if (linkedVoice !== '1') return;
+    if (popout) {
+      setSearchParams((prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete('voice');
+        return next;
+      }, { replace: true });
+      return;
+    }
+    if (!isConnected) return;
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      next.delete('voice');
+      return next;
+    }, { replace: true });
+    setLiveVoice(true);
+  }, [linkedVoice, popout, isConnected, setSearchParams]);
+
+  useEffect(() => {
+    const onToggleLiveVoice = () => {
+      if (popout || !isConnected) return;
+      setLiveVoice((v) => !v);
+    };
+    window.addEventListener(TOGGLE_LIVE_VOICE_EVENT, onToggleLiveVoice);
+    return () => window.removeEventListener(TOGGLE_LIVE_VOICE_EVENT, onToggleLiveVoice);
+  }, [popout, isConnected]);
+
+  // Register Home's live chat panel renderers with StageContext when Stage mode
+  // is active. Keep a ref for volatile callbacks/wrappers and key the effect
+  // purely on primitive content signatures (excluding composer draft text) so
+  // typing or fresh hook array references never churn StageContext.
+  const currentStageSlots = {
+    activeSessionId,
+    agentId,
+    agents,
+    picking,
+    addQuote,
+    quoteFromFile,
+    send,
+    chatChanges,
+    copyBack,
+    chatPcDevice,
+    chatDesktopName,
+    computerFocus,
+    projectDesktopLabels,
+    projectDesktopAgents,
+    takeOverRequest,
+    agentDesktop,
+    sandboxOn,
+    projectDesktop,
+    chatProject,
+    workerDesktops,
+    sidebarWaiting,
+    respondApproval,
+    stick,
+    chatItems,
+    newPageIds,
+    showArtifact,
+    chatAppViews,
+    showAppView,
+    chatImages,
+    chatFiles,
+    chatActivity,
+    chatSwarms,
+    openWorkerChat,
+    busy,
+    foldersUnavailable,
+    deviceFolders,
+    shownFolders,
+    changeFolders,
+    folderPickerKey,
+    incognito,
+    recordOn,
+    changeRecord,
+    openChanges,
+    agentById,
+    reasoning,
+    chatMessageCount,
+    chatStarted,
+  };
+  const stageSlotsRef = useRef(currentStageSlots);
+  stageSlotsRef.current = currentStageSlots;
+
+  const agentsSlotKey = useMemo(
+    () => agents.map((a) => `${a.id}\x1f${a.name}\x1f${a.avatar ?? ''}\x1f${agentModel(a)}`).join('\x1e'),
+    [agents],
+  );
+  const swarmsSlotKey = useMemo(
+    () => stageSwarmsSignature(chatSwarms.swarms),
+    [chatSwarms.swarms],
+  );
+  const changesSlotKey = useMemo(
+    () => JSON.stringify(chatChanges.changes ?? null),
+    [chatChanges.changes],
+  );
+  const chatItemsSlotKey = useMemo(
+    () => JSON.stringify(chatItems ?? null),
+    [chatItems],
+  );
+  const chatAppViewsSlotKey = useMemo(
+    () => JSON.stringify(chatAppViews),
+    [chatAppViews],
+  );
+  const chatFilesSlotKey = useMemo(
+    () => JSON.stringify(chatFiles),
+    [chatFiles],
+  );
+  const projectDesktopLabelsKey = useMemo(
+    () => JSON.stringify(projectDesktopLabels),
+    [projectDesktopLabels],
+  );
+  const stageRenderKey = [
+    picking ? '1' : '0',
+    changedFilesKey,
+    changesSlotKey,
+    chatChanges.working ? '1' : '0',
+    chatChanges.error,
+    chatPcDevice?.id ?? '',
+    chatPcDevice?.name ?? '',
+    chatPcDevice?.online ? '1' : '0',
+    chatPcDevice?.paused ? '1' : '0',
+    chatDesktopName ?? '',
+    computerFocus ?? '',
+    projectDesktopLabelsKey,
+    String(takeOverRequest?.at ?? 0),
+    agentDesktop?.name ?? '',
+    agentDesktop?.held_by ?? '',
+    sandboxOn ? '1' : '0',
+    projectDesktop ?? '',
+    chatProject?.id ?? '',
+    chatProject?.name ?? '',
+    workerDesktops.map((d) => `${d.name}:${d.label}:${d.heldBy ?? ''}`).join(','),
+    sidebarWaiting.map((w) => `${w.id}\x1f${w.kind}\x1f${w.title}\x1f${w.detail ?? ''}`).join('\x1e'),
+    chatItemsSlotKey,
+    Array.from(newPageIds).sort().join(','),
+    chatAppViewsSlotKey,
+    chatImages.map((img) => img.id).join(','),
+    chatFilesSlotKey,
+    chatActivity.map((a) => `${a.key}\x1f${a.name}\x1f${a.status}`).join('\x1e'),
+    swarmsSlotKey,
+    busy ? '1' : '0',
+    foldersUnavailable ? '1' : '0',
+    deviceFolders.status,
+    deviceFolders.error,
+    deviceFolders.source ? '1' : '0',
+    (deviceFolders.folders ?? shownFolders).map((f) => `${f.path}:${f.access ?? ''}`).join('\x1f'),
+    folderPickerKey,
+    incognito ? '1' : '0',
+    recordOn ? '1' : '0',
+    reasoning,
+    String(chatMessageCount),
+    chatStarted ?? '',
+  ].join('\x1d');
+
+  useEffect(() => {
+    if (!stageRegisterChatSlots) return;
+    if (!stageActive) {
+      stageRegisterChatSlots(null);
+      return;
+    }
+    const unregister = stageRegisterChatSlots({
+      sessionId: activeSessionId,
+      agentId,
+      agents: stageSlotsRef.current.agents.map((a) => ({ id: String(a.id), name: a.name })),
+      onQuoteFromFile: (quote) => stageSlotsRef.current.addQuote(quote),
+      onSendMessage: (text) => { void stageSlotsRef.current.send(text); },
+      renderArtifact: (target) => (
+        <ArtifactViewer
+          pageId={target.id}
+          variant="panel"
+          initialThread={target.threadId ?? null}
+          onClose={() => stageCloseStage?.()}
+          onGone={() => stageCloseTab?.(stageTargetKey(target))}
+        />
+      ),
+      renderAppView: (target) => (
+        target.id ? (
+          <AppViewPanel
+            viewId={target.id}
+            onClose={() => stageCloseStage?.()}
+            onGone={() => stageCloseTab?.(stageTargetKey(target))}
+            onSendMessage={(text) => { void stageSlotsRef.current.send(text); }}
+          />
+        ) : null
+      ),
+      renderFile: (target) => (
+        target.fileId ? (
+          <FileViewer
+            fileId={target.fileId}
+            onClose={() => stageCloseStage?.()}
+            onQuote={stageSlotsRef.current.quoteFromFile}
+          />
+        ) : null
+      ),
+      renderChanges: (target) => (
+        <ChangesPanel
+          key={target.seq}
+          state={stageSlotsRef.current.chatChanges}
+          initialSource={target.source}
+          initialPath={target.path}
+          onClose={() => stageCloseStage?.()}
+          onCopyBack={stageSlotsRef.current.copyBack}
+        />
+      ),
+      renderComputer: (target) => {
+        const s = stageSlotsRef.current;
+        return s.chatPcDevice ? (
+          <PcScreenPanel device={s.chatPcDevice} onClose={() => stageCloseStage?.()} />
+        ) : (
+          <ComputerPanel
+            agents={s.agents.map((a) => ({ id: String(a.id), name: a.name }))}
+            focusAgentId={s.agentId}
+            focusDesktop={s.chatDesktopName}
+            requestedDesktop={target.desktop ?? s.computerFocus}
+            desktopLabels={s.projectDesktopLabels}
+            desktopAgents={s.projectDesktopAgents}
+            takeOverRequest={s.takeOverRequest}
+            onTakeOverStarted={() => setTakeOverRequest(null)}
+            onClose={() => stageCloseStage?.()}
+          />
+        );
+      },
+      renderInspector: () => {
+        const s = stageSlotsRef.current;
+        if (!s.agentId || s.picking) return null;
+        return (
+          <ChatSidebar
+            onClose={() => stageCloseStage?.()}
+            desktop={s.agentDesktop?.name ?? null}
+            sandboxOn={s.sandboxOn}
+            desktopHeldBy={s.agentDesktop?.held_by}
+            desktopLabel={s.projectDesktop ? s.chatProject?.name : null}
+            otherDesktops={s.workerDesktops}
+            pc={s.chatPcDevice}
+            onOpenComputer={(desktop) => {
+              setComputerFocus(desktop ?? null);
+              stageOpenStage?.({ kind: 'computer', desktop: desktop ?? undefined }, { source: 'user' });
+            }}
+            waiting={s.sidebarWaiting}
+            onApprove={(id) => void s.respondApproval(id, true)}
+            onDeny={(id) => void s.respondApproval(id, false)}
+            onShowWaiting={() => {
+              if (!isWideScreen()) stageCloseStage?.();
+              window.setTimeout(() => s.stick.follow(true), 0);
+            }}
+            pages={s.chatItems?.pages ?? []}
+            newPageIds={s.newPageIds}
+            onOpenArtifact={s.showArtifact}
+            appViews={s.chatAppViews}
+            onOpenAppView={s.showAppView}
+            images={s.chatImages}
+            files={s.chatItems?.files ?? []}
+            madeFiles={s.chatFiles}
+            activity={s.chatActivity}
+            swarms={s.chatSwarms.swarms}
+            onStopSwarm={s.chatSwarms.stop}
+            onStopWorker={s.chatSwarms.stopWorker}
+            onMergeWorker={s.chatSwarms.merge}
+            onStartPlan={s.chatSwarms.startPlan}
+            onDropPlan={s.chatSwarms.dropPlan}
+            onOpenChat={s.openWorkerChat}
+            busy={s.busy}
+            folders={s.foldersUnavailable ? [] : s.deviceFolders.folders ?? s.shownFolders}
+            onChangeFolders={s.deviceFolders.source ? s.deviceFolders.change : s.changeFolders}
+            folderSource={s.deviceFolders.source}
+            folderLoad={s.deviceFolders.source ? s.deviceFolders : undefined}
+            folderPickerKey={s.folderPickerKey}
+            foldersDisabled={s.busy || s.foldersUnavailable}
+            sessionId={s.activeSessionId}
+            record={s.activeSessionId && !s.incognito ? { on: s.recordOn, onChange: s.changeRecord } : undefined}
+            changes={s.chatChanges.changes?.sources ?? []}
+            onOpenChanges={s.openChanges}
+            about={{
+              agentId: s.agentId,
+              agentName: s.agentById.get(s.agentId)?.name || 'Agent',
+              avatar: s.agentById.get(s.agentId)?.avatar,
+              model: agentModel(s.agentById.get(s.agentId)),
+              reasoning: s.reasoning || 'agent default',
+              messages: s.chatMessageCount,
+              started: s.chatStarted,
+              incognito: s.incognito,
+            }}
+          />
+        );
+      },
+    });
+    return () => {
+      unregister();
+    };
+  }, [
+    stageActive,
+    stageRegisterChatSlots,
+    stageOpenStage,
+    stageCloseStage,
+    stageCloseTab,
+    activeSessionId,
+    agentId,
+    agentsSlotKey,
+    stageRenderKey,
+  ]);
 
 
   // The message box: in the middle of a new chat's greeting, else at the bottom.
@@ -4553,6 +5005,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     navigate(CHILL_PATH);
   }, [navigate, popout]);
   useEffect(() => {
+    if (hasStageContext) return;
     const onKey = (event: KeyboardEvent) => {
       if (!isModeSwitchKey(event)) return;
       if (popout && !chill) return;
@@ -4562,7 +5015,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [chill, popout, switchToFull, switchToChill]);
+  }, [hasStageContext, chill, popout, switchToFull, switchToChill]);
   useEffect(() => { if (chill) setUiMode('chill'); }, [chill]);
 
   const chillComposer = (
@@ -4732,6 +5185,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                       onClick={() => {
                         const desktop = a.takeover?.desktop || 'main';
                         void respondApproval(a.request_id, true);
+                        if (stageActive && stageOpenStage) {
+                          const at = Date.now();
+                          setTakeOverRequest({ desktop, at });
+                          stageOpenStage({ kind: 'computer', desktop, takeOverAt: at }, { source: 'user' });
+                          return;
+                        }
                         closeArtifact(); closeAppView(); closeChanges(); closeFile();
                         setTakeOverRequest({ desktop, at: Date.now() });
                         setComputerOpen(true);
@@ -4932,7 +5391,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                 <span className="sr-only md:not-sr-only">{reconnecting ? tr('ui.home.reconnecting') : tr('ui.home.reconnect_4804')}</span>
               </Button>
             )}
-            {!popout && (
+            {!popout && !stageActive && (
               <>
                 {/* Chill / Full, the same switch chill mode shows; a single icon on phones. */}
                 <ModeSwitch chill={false} onChill={switchToChill} onFull={() => {}} className="chill hidden sm:flex" />
@@ -4946,6 +5405,16 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   <svg aria-hidden width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="9" /><path d="M8.5 14.5c1 1 2.2 1.5 3.5 1.5s2.5-.5 3.5-1.5" /><path d="M9 9.5h.01M15 9.5h.01" /></svg>
                 </button>
               </>
+            )}
+            {stageActive && stage.isMobileViewport && stage.tabs.length > 0 && stage.mobileState === 'closed' && (
+              <button
+                type="button"
+                onClick={() => stage.setMobileState('peek')}
+                className="inline-flex min-h-11 flex-none items-center gap-1 rounded-full border border-line bg-panel-2 px-3 text-[12px] font-medium text-fg transition-colors hover:border-fg-dim"
+              >
+                {/* i18n-ignore */}
+                <span>Stage · {stage.tabs.length} ↗</span>
+              </button>
             )}
             {activeSessionId && !incognito && !picking && hasOtherGroupDevices && (
               <button
@@ -4987,27 +5456,35 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                 <svg aria-hidden width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M5 7l5 5-5 5" /><path d="M12 18h7" /></svg>
               </button>
             )}
-            {agentId && !picking && (
+            {agentId && !picking && (() => {
+              const inspectorOpen = stageActive ? stageInspectorOpen : sidebarShown;
+              return (
               <button
                 type="button"
                 onClick={() => {
+                  if (stageActive) {
+                    if (inspectorOpen) stage.closeTab(stageTargetKey({ kind: 'files', mode: 'inspector' }));
+                    else stage.openStage({ kind: 'files', mode: 'inspector' }, { source: 'user' });
+                    return;
+                  }
                   if (sidebarShown) { closeArtifact(); closeChanges(); closeFile(); setComputerOpen(false); setSidebar(false); }
                   else setSidebar(true);
                 }}
-                aria-pressed={sidebarShown}
+                aria-pressed={inspectorOpen}
                 aria-label={tr('ui.home.chatSidebar')}
-                title={tr('ui.home.valueTheChatSidebarCtrl', { value: sidebarShown ? 'Close' : 'Open' })}
+                title={tr('ui.home.valueTheChatSidebarCtrl', { value: inspectorOpen ? 'Close' : 'Open' })}
                 className={cn(
                   'relative inline-flex h-11 min-w-11 flex-none items-center justify-center gap-2 rounded-lg px-2.5 text-[12.5px] text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg md:h-9 md:min-w-9',
-                  sidebarShown && 'bg-panel-2 text-fg',
+                  inspectorOpen && 'bg-panel-2 text-fg',
                 )}
               >
                 {agentDesktop && <span aria-hidden className="h-[7px] w-[7px] flex-none animate-pulse rounded-full bg-accent" />}
                 {sidebarWaiting.length > 0 && <span aria-hidden className="h-[7px] w-[7px] flex-none rounded-full bg-warn" />}
-                {sidebarSummary && !sidebarShown && <span className="hidden whitespace-nowrap xl:inline">{sidebarSummary}</span>}
+                {sidebarSummary && !inspectorOpen && <span className="hidden whitespace-nowrap xl:inline">{sidebarSummary}</span>}
                 <svg aria-hidden width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M15 4v16" /></svg>
               </button>
-            )}
+              );
+            })()}
           </div>
         </header>
 
@@ -5231,6 +5708,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         )}
       </div>
 
+      {!stageActive && (
+      <>
       {artifactOpen && (
         <aside className={cn('fixed inset-0 z-40 flex flex-col border-line bg-panel pb-safe pt-safe px-safe',
           !artifactExpanded && 'md:static md:z-auto md:w-[min(46vw,720px)] md:flex-none md:border-l md:p-0')}>
@@ -5370,6 +5849,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             }}
           />
         </aside>
+      )}
+      </>
       )}
       {handoffOpen && activeSessionId && !incognito && (
         <ContinueOnDeviceDialog

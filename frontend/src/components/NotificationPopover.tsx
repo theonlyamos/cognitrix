@@ -1,6 +1,9 @@
-import { useEffect, useRef, type RefObject } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useEffect, useRef, type MouseEvent as ReactMouseEvent, type RefObject } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useNotifications, type AppNotification } from '@/context/NotificationsContext';
+import { useOptionalStage } from '@/context/StageContext';
+import { routeToStageTarget, type InboxStageTab } from '@/lib/stage';
+import { useShellMode } from '@/lib/uiMode';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 
@@ -16,12 +19,12 @@ export function timeAgo(ms: number): string {
 
 const NEEDS_YOU = new Set(['approval', 'question']);
 
-export function NotificationRow({ n, onOpen }: { n: AppNotification; onOpen: (n: AppNotification) => void }) {
+export function NotificationRow({ n, onOpen }: { n: AppNotification; onOpen: (n: AppNotification, event?: ReactMouseEvent<HTMLButtonElement>) => void }) {
   const urgent = NEEDS_YOU.has(n.event) || n.event === 'engine' || n.event === 'task_failed';
   return (
       <button
         type="button"
-        onClick={() => onOpen(n)}
+        onClick={(event) => onOpen(n, event)}
         className="flex w-full items-start gap-3 rounded-lg px-2.5 py-2.5 text-left transition-colors hover:bg-panel-2"
       >
         <span
@@ -49,6 +52,9 @@ export default function NotificationPopover({ onClose, placement = 'below', trig
   triggerRef?: RefObject<HTMLElement | null>;
 }) {
   const { notifications, markAllRead, markRead, inbox } = useNotifications();
+  const shellMode = useShellMode();
+  const stage = useOptionalStage();
+  const location = useLocation();
   const navigate = useNavigate();
   const ref = useRef<HTMLDivElement>(null);
 
@@ -72,10 +78,31 @@ export default function NotificationPopover({ onClose, placement = 'below', trig
     };
   }, [onClose, triggerRef]);
 
-  const open = (n: AppNotification) => {
+  const canOpenInStage = (event?: ReactMouseEvent<HTMLElement>) => {
+    const unmodified = !event || (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0);
+    return shellMode === 'stage' && location.pathname === '/home' && Boolean(stage) && unmodified;
+  };
+
+  const open = (n: AppNotification, event?: ReactMouseEvent<HTMLButtonElement>) => {
     markRead(n.id);
     onClose();
-    if (n.href) navigate(n.href);
+    if (!n.href) return;
+    if (canOpenInStage(event) && stage) {
+      const target = routeToStageTarget(n.href);
+      if (target) {
+        stage.openStage(target, { source: 'user' });
+        return;
+      }
+    }
+    navigate(n.href);
+  };
+
+  const openInboxLink = (tab: InboxStageTab) => (event: ReactMouseEvent<HTMLAnchorElement>) => {
+    if (canOpenInStage(event) && stage) {
+      event.preventDefault();
+      stage.openStage({ kind: 'inbox', tab }, { source: 'user' });
+    }
+    onClose();
   };
 
   const recent = notifications.slice(0, 8);
@@ -101,7 +128,7 @@ export default function NotificationPopover({ onClose, placement = 'below', trig
       {inbox.length > 0 && (
         <Link
           to="/inbox"
-          onClick={onClose}
+          onClick={openInboxLink('waiting')}
           className="mx-2 mt-2 flex min-h-11 items-center gap-2 rounded-lg border border-warn/40 bg-warn/10 px-3 py-2.5 text-[13px] md:min-h-0"
         >
           <span className="font-mono text-[10px] tracking-[0.1em] text-warn-ink">{tr('ui.notificationPopover.needsYouLength', { length: inbox.length })}</span>
@@ -120,8 +147,8 @@ export default function NotificationPopover({ onClose, placement = 'below', trig
         </ul>
       )}
       <div className="flex justify-between border-t border-line px-3.5 py-1.5 text-[12.5px] md:py-2.5">
-        <Link to="/inbox" onClick={onClose} className="inline-flex min-h-11 items-center text-accent-ink hover:underline md:min-h-0">{tr('ui.notificationPopover.openInbox')}</Link>
-        <Link to="/inbox?tab=recent" onClick={onClose} className="inline-flex min-h-11 items-center text-fg-dim hover:text-fg md:min-h-0">{tr('ui.notificationPopover.allNotificationsAndSettings')}</Link>
+        <Link to="/inbox" onClick={openInboxLink('waiting')} className="inline-flex min-h-11 items-center text-accent-ink hover:underline md:min-h-0">{tr('ui.notificationPopover.openInbox')}</Link>
+        <Link to="/inbox?tab=recent" onClick={openInboxLink('recent')} className="inline-flex min-h-11 items-center text-fg-dim hover:text-fg md:min-h-0">{tr('ui.notificationPopover.allNotificationsAndSettings')}</Link>
       </div>
     </div>
   );

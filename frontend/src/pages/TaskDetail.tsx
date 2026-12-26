@@ -36,6 +36,7 @@ import {
 } from '@/lib/task-run-events';
 import { tr, dateLocale } from '@/lib/i18n';
 import type { DevicesStatus } from '@/lib/syncDevices';
+import { DockToStageButton } from '@/components/stage/DockToStageButton';
 
 interface TaskData {
   id?: string;
@@ -414,13 +415,25 @@ function DurableToolCalls({
   );
 }
 
+export interface TaskDetailProps {
+  embedded?: boolean;
+  taskId?: string;
+  runId?: string;
+}
+
 /** Task details: TaskRun history in the sidebar, the selected run's steps
  *  panel + per-step transcript on the right. The active run is polled live
  *  (task status, plan step statuses, the watched step's transcript). */
-export default function TaskDetail() {
-  const { taskId } = useParams();
+export default function TaskDetail({
+  embedded = false,
+  taskId: taskIdProp,
+  runId: runIdProp,
+}: TaskDetailProps = {}) {
+  const { taskId: routeTaskId } = useParams();
+  const taskId = taskIdProp ?? routeTaskId;
   const [searchParams] = useSearchParams();
-  const [showAutomation, setShowAutomation] = useState(() => searchParams.get('automation') === '1');
+  const explicitRunId = runIdProp ?? (!embedded ? searchParams.get('run') || undefined : undefined);
+  const [showAutomation, setShowAutomation] = useState(() => !embedded && searchParams.get('automation') === '1');
   // Steps and the token counts are how the answer was reached: folded until asked for.
   const [stepsOpen, setStepsOpen] = useState<boolean | null>(null);
   const [usageOpen, setUsageOpen] = useState(false);
@@ -432,8 +445,10 @@ export default function TaskDetail() {
   const { data: taskSessions } = useResource<LegacySession[]>(taskId ? `/sessions/tasks/${taskId}` : null);
   const legacy = useMemo(() => (taskSessions || []).filter((s) => !s.run_id), [taskSessions]);
 
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(() => explicitRunId ?? null);
   const [olderRuns, setOlderRuns] = useState<TaskRunRecord[]>([]);
+  const [resolvedExplicitRun, setResolvedExplicitRun] = useState<{ key: string; run: TaskRunRecord } | null>(null);
+  const [explicitRunMissingKey, setExplicitRunMissingKey] = useState<string | null>(null);
   const [olderRunsLoading, setOlderRunsLoading] = useState(false);
   const [olderRunsExhausted, setOlderRunsExhausted] = useState(false);
   const [olderRunsError, setOlderRunsError] = useState('');
@@ -441,6 +456,7 @@ export default function TaskDetail() {
   // Selected transcript: a plan step index, the synthesis session, or a legacy session id.
   const [selected, setSelected] = useState<number | 'synthesis' | { legacy: string } | null>(null);
   const manualPickRef = useRef(false);
+  const prevRunIdRef = useRef<string | undefined>(explicitRunId);
   const [stepSessions, setStepSessions] = useState<Record<string, Record<string, string>>>({});
   const [liveStepSessions, setLiveStepSessions] = useState<Record<string, Record<string, string>>>({});
   const [chats, setChats] = useState<Record<string, BackendChatEntry[]>>({});
@@ -462,14 +478,23 @@ export default function TaskDetail() {
     initialTaskRunLiveState,
   );
 
+  const explicitRunKey = taskId && explicitRunId ? `${taskId}:${explicitRunId}` : null;
+  const pagedRuns = useMemo(() => [...(runs || []), ...olderRuns], [olderRuns, runs]);
+  const explicitRunInPages = useMemo(
+    () => Boolean(explicitRunId && pagedRuns.some((r) => r.id === explicitRunId)),
+    [explicitRunId, pagedRuns],
+  );
   const visibleRuns = useMemo(() => {
     const seen = new Set<string>();
-    return [...(runs || []), ...olderRuns].filter((run) => {
+    const pinned = resolvedExplicitRun && resolvedExplicitRun.key === explicitRunKey
+      ? [resolvedExplicitRun.run]
+      : [];
+    return [...pagedRuns, ...pinned].filter((run) => {
       if (seen.has(run.id)) return false;
       seen.add(run.id);
       return true;
     });
-  }, [olderRuns, runs]);
+  }, [explicitRunKey, pagedRuns, resolvedExplicitRun]);
   const selectedRun = useMemo(
     () => visibleRuns.find((r) => r.id === selectedRunId) || null,
     [selectedRunId, visibleRuns],
@@ -672,8 +697,60 @@ export default function TaskDetail() {
     dispatchLive({ type: 'reset' });
   }, [selectedRunId]);
 
-  // Default run selection: the active run while live, else the newest.
+  // Fetch an explicitly requested historical run when it is outside the first history page.
   useEffect(() => {
+    if (!explicitRunKey || !taskId || !explicitRunId) {
+      setResolvedExplicitRun(null);
+      setExplicitRunMissingKey(null);
+      return;
+    }
+    if (runs === null) return;
+    if (explicitRunInPages) {
+      setExplicitRunMissingKey(null);
+      return;
+    }
+    if (resolvedExplicitRun?.key === explicitRunKey) return;
+
+    let cancelled = false;
+    setExplicitRunMissingKey(null);
+    api.get<TaskRunRecord>(`/tasks/${taskId}/runs/${encodeURIComponent(explicitRunId)}`)
+      .then((res) => {
+        if (cancelled) return;
+        setResolvedExplicitRun({ key: explicitRunKey, run: res.data });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setResolvedExplicitRun(null);
+        setExplicitRunMissingKey(explicitRunKey);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [explicitRunInPages, explicitRunId, explicitRunKey, resolvedExplicitRun?.key, runs, taskId]);
+
+  // Coordinate explicit runId synchronization with default run selection so a pending
+  // explicit run change (prop or ?run=) is never overwritten by an active run in the same commit.
+  useEffect(() => {
+    if (prevRunIdRef.current !== explicitRunId) {
+      prevRunIdRef.current = explicitRunId;
+      if (explicitRunId) {
+        manualPickRef.current = false;
+        if (selectedRunId !== explicitRunId) {
+          setSelectedRunId(explicitRunId);
+          setSelected(null);
+        }
+        return;
+      }
+    }
+    if (explicitRunId && selectedRunId === explicitRunId) {
+      if (
+        runs === null
+        || visibleRuns.some((r) => r.id === explicitRunId)
+        || explicitRunMissingKey !== explicitRunKey
+      ) {
+        return;
+      }
+    }
     if (activeRun && selectedRunId !== activeRun.id) {
       setSelectedRunId(activeRun.id);
       manualPickRef.current = false;
@@ -683,7 +760,7 @@ export default function TaskDetail() {
       setSelectedRunId(newestRun.id);
       manualPickRef.current = false;
     }
-  }, [activeRun, newestRun, selectedRun, selectedRunId]);
+  }, [activeRun, explicitRunId, explicitRunKey, explicitRunMissingKey, newestRun, runs, selectedRun, selectedRunId, visibleRuns]);
 
   // Load the step→session map when the selected run changes; pick a default step.
   useEffect(() => {
@@ -1183,23 +1260,30 @@ export default function TaskDetail() {
       </MobileSheet>
 
       {/* Runs sidebar */}
-      <aside className={cn('hidden w-60 flex-none flex-col border-r border-line bg-panel', manyRuns && 'md:flex')}>
-        {runsPanel()}
-      </aside>
+      {!embedded && (
+        <aside className={cn('hidden w-60 flex-none flex-col border-r border-line bg-panel', manyRuns && 'md:flex')}>
+          {runsPanel()}
+        </aside>
+      )}
 
       {/* Main pane */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="app-page-header flex min-h-14 flex-none flex-row flex-nowrap items-center gap-2 border-b border-line py-2 pl-16 pr-4 md:flex-wrap md:px-6">
+        <header className={cn(
+          'app-page-header flex min-h-14 flex-none flex-row flex-nowrap items-center gap-2 border-b border-line py-2 md:flex-wrap',
+          embedded ? 'px-4' : 'pl-16 pr-4 md:px-6',
+        )}>
           <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-          <Link
-            to="/tasks"
-            aria-label={tr('ui.taskDetail.backToTasks')}
-            className="grid h-11 w-11 flex-none place-items-center rounded border border-line text-fg-dim transition-colors hover:border-fg-dim hover:text-fg md:h-8 md:w-8"
-          >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M15 6l-6 6 6 6" /></svg>
-          </Link>
+          {!embedded && (
+            <Link
+              to="/tasks"
+              aria-label={tr('ui.taskDetail.backToTasks')}
+              className="grid h-11 w-11 flex-none place-items-center rounded border border-line text-fg-dim transition-colors hover:border-fg-dim hover:text-fg md:h-8 md:w-8"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M15 6l-6 6 6 6" /></svg>
+            </Link>
+          )}
           <div className="min-w-0 overflow-hidden">
-            <div className="hidden md:block"><Trail steps={[{ label: tr('ui.taskDetail.tasks'), to: '/tasks' }]} /></div>
+            {!embedded && <div className="hidden md:block"><Trail steps={[{ label: tr('ui.taskDetail.tasks'), to: '/tasks' }]} /></div>}
             <h1 className="text-[14px] font-semibold leading-tight tracking-tight max-md:line-clamp-2 md:truncate md:text-[15px]">{task?.title || tr('ui.taskDetail.task')}</h1>
           </div>
           </div>
@@ -1292,6 +1376,7 @@ export default function TaskDetail() {
             )}
             <DesktopMoreMenu actions={mobileActions.filter((action) => action.key === 'schedule')} />
             <MobileHeaderActions id="task-actions" actions={mobileActions} />
+            {!embedded && <DockToStageButton kind="task" id={taskId} sub={selectedRunId ?? undefined} />}
             {actionStatus && <span role="status" className="sr-only">{actionStatus}</span>}
           </div>
         </header>
@@ -1402,7 +1487,10 @@ export default function TaskDetail() {
           <button
             ref={mobileRunsTriggerRef}
             type="button"
-            className="flex min-h-11 w-full flex-none items-center gap-2 border-b border-line px-4 text-left font-mono text-[10.5px] text-fg-dim transition-colors hover:bg-panel-2 md:hidden"
+            className={cn(
+              'flex min-h-11 w-full flex-none items-center gap-2 border-b border-line px-4 text-left font-mono text-[10.5px] text-fg-dim transition-colors hover:bg-panel-2',
+              !embedded && 'md:hidden',
+            )}
             aria-label={tr('ui.taskDetail.openRunDetailsStatusStepsdone', { status: selectedRun.status, stepsDone, length: plan.length })}
             aria-controls="mobile-run-details"
             aria-expanded={mobileRunsOpen}

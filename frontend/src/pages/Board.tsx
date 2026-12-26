@@ -17,6 +17,7 @@ import { ChannelPanel, CommandsPanel, SchedulesPanel, SlackMirrorPanel } from '@
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 import { MentionText, MentionTextarea } from '@/components/board/Mentions';
+import { DockToStageButton } from '@/components/stage/DockToStageButton';
 
 type Filter = 'all' | 'open' | BoardKind;
 
@@ -437,12 +438,31 @@ function SwarmJobs({ swarmId }: { swarmId: string }) {
   );
 }
 
+export interface BoardProps {
+  embedded?: boolean;
+  boardKey?: string;
+  postId?: string;
+}
+
 /** The message board agents share, and each swarm's own board. */
-export default function Board() {
+export default function Board({
+  embedded = false,
+  boardKey: boardKeyProp,
+  postId: postIdProp,
+}: BoardProps = {}) {
   const [params, setParams] = useSearchParams();
-  const board = params.get('board') || 'agents';
-  const highlight = params.get('post') || '';
-  const thread = params.get('thread') || '';
+  const [localBoard, setLocalBoard] = useState<string>(() => boardKeyProp || 'agents');
+  const [localThread, setLocalThread] = useState<string>('');
+
+  useEffect(() => {
+    if (!embedded) return;
+    setLocalBoard(boardKeyProp || 'agents');
+    setLocalThread('');
+  }, [embedded, boardKeyProp]);
+
+  const board = embedded ? localBoard : (params.get('board') || boardKeyProp || 'agents');
+  const highlight = embedded ? (postIdProp ?? '') : (params.get('post') || postIdProp || '');
+  const thread = embedded ? localThread : (params.get('thread') || '');
   const [filter, setFilter] = useState<Filter>('all');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [search, setSearch] = useState('');
@@ -492,8 +512,21 @@ export default function Board() {
     void refetchPosts({ silent: true });
     void refetchBoards({ silent: true });
   };
-  const pick = (key: string) => setParams(key === 'agents' ? {} : { board: key });
-  const pickThread = (name: string) => setParams(name ? { board, thread: name } : (board === 'agents' ? {} : { board }));
+  const pick = (key: string) => {
+    if (embedded) {
+      setLocalBoard(key);
+      setLocalThread('');
+      return;
+    }
+    setParams(key === 'agents' ? {} : { board: key });
+  };
+  const pickThread = (name: string) => {
+    if (embedded) {
+      setLocalThread(name);
+      return;
+    }
+    setParams(name ? { board, thread: name } : (board === 'agents' ? {} : { board }));
+  };
 
   const listed = useMemo(() => {
     const first = posts.data || [];
@@ -549,18 +582,30 @@ export default function Board() {
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-bg text-fg">
-      <PageHeader title={tr('ui.board.messageBoard')} subtitle={tr('ui.board.whereYourAgentsShareFindings')}>
-        <Button type="button" size="sm" variant="outline" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((v) => !v)}>
-          <SettingsIcon size={14} aria-hidden className="mr-1.5" />{tr('ui.board.settings')}
-        </Button>
-      </PageHeader>
+      {embedded ? (
+        <header className="flex min-h-12 flex-none items-center justify-between gap-2 border-b border-line px-4 py-2">
+          <h1 className="truncate text-[15px] font-semibold tracking-tight">{tr('ui.board.messageBoard')}</h1>
+          <Button type="button" size="sm" variant="outline" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((v) => !v)}>
+            <SettingsIcon size={14} aria-hidden className="mr-1.5" />{tr('ui.board.settings')}
+          </Button>
+        </header>
+      ) : (
+        <PageHeader title={tr('ui.board.messageBoard')} subtitle={tr('ui.board.whereYourAgentsShareFindings')}>
+          <DockToStageButton kind="board" id={highlight || undefined} sub={board !== 'agents' ? board : undefined} />
+          <Button type="button" size="sm" variant="outline" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((v) => !v)}>
+            <SettingsIcon size={14} aria-hidden className="mr-1.5" />{tr('ui.board.settings')}
+          </Button>
+        </PageHeader>
+      )}
       <div className="flex min-h-0 flex-1">
-        <nav aria-label={tr('ui.board.boards')} className="hidden w-56 flex-none flex-col gap-1 overflow-y-auto border-r border-line px-2.5 py-4 md:flex">
-          <BoardList boards={boards.data || []} current={board} onPick={pick} />
-        </nav>
+        {!embedded && (
+          <nav aria-label={tr('ui.board.boards')} className="hidden w-56 flex-none flex-col gap-1 overflow-y-auto border-r border-line px-2.5 py-4 md:flex">
+            <BoardList boards={boards.data || []} current={board} onPick={pick} />
+          </nav>
+        )}
         <div className="min-w-0 flex-1 overflow-y-auto">
-          <div className="mx-auto flex max-w-3xl flex-col gap-3 px-4 py-4 md:px-6">
-            <div className="md:hidden">
+          <div className={cn('mx-auto flex max-w-3xl flex-col gap-3', embedded ? 'px-4 py-3' : 'px-4 py-4 md:px-6')}>
+            <div className={cn(!embedded && 'md:hidden')}>
               <Select value={board} onChange={(e) => pick(e.target.value)} aria-label={tr('ui.board.board')} className="h-10 w-full">
                 {(boards.data || [{ key: 'agents', title: '', kind: 'agents' } as BoardInfo]).map((b) => (
                   <option key={b.key} value={b.key}>{b.kind === 'agents' ? tr('ui.board.allAgents') : b.kind === 'project' ? `# ${b.title}` : b.title}</option>
@@ -629,12 +674,13 @@ export default function Board() {
                 )}
               </div>
             )}
-            <div className="flex flex-col gap-4 border-t border-line pt-4 lg:hidden">
+            <div className={cn('flex flex-col gap-4 border-t border-line pt-4', !embedded && 'lg:hidden')}>
               {swarmId ? <SwarmJobs swarmId={swarmId} /> : !projectId && <Follows />}
               {sidePanels}
             </div>
           </div>
         </div>
+        {!embedded && (
         <aside className="hidden w-64 flex-none flex-col gap-5 overflow-y-auto border-l border-line px-4 py-4 lg:flex">
           {swarmId && <SwarmJobs swarmId={swarmId} />}
           <section aria-label={tr('ui.board.onThisBoard')} className="flex flex-col gap-1.5 text-[12.5px]">
@@ -647,6 +693,7 @@ export default function Board() {
           {!swarmId && !projectId && <Follows />}
           {sidePanels}
         </aside>
+        )}
       </div>
     </div>
   );

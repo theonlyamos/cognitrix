@@ -16,6 +16,7 @@ import { desktop, type InstalledApp } from '@/lib/desktop';
 import { installedChanged, refreshShortcutIcons, useInstalledApp } from '@/lib/installedApps';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
+import { DockToStageButton } from '@/components/stage/DockToStageButton';
 
 /** The app's icon, and (for people who can change the app) a way to pick another. */
 function IconPicker({ app, canEdit, busy, act }: {
@@ -257,9 +258,15 @@ function openChat(app: Detail): void {
   }
 }
 
+export interface AppDetailProps {
+  embedded?: boolean;
+  appId?: string;
+}
+
 /** /apps/:appId: the running app with its versions, log and sharing. */
-export default function AppDetail() {
-  const { appId = '' } = useParams();
+export default function AppDetail({ embedded = false, appId: appIdProp }: AppDetailProps = {}) {
+  const { appId: routeAppId = '' } = useParams();
+  const appId = appIdProp ?? routeAppId;
   const navigate = useNavigate();
   const { app, setApp, error, load } = useApp(appId);
   const [frame, setFrame] = useState('');
@@ -323,20 +330,28 @@ export default function AppDetail() {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <header className="app-page-header flex flex-none items-center gap-2 border-b border-line bg-panel py-2 pl-16 pr-3 md:gap-3 md:px-4">
-        <Link to="/apps?tab=apps" aria-label={tr('ui.appDetail.allApps')} className="grid h-9 w-9 flex-none place-items-center rounded-md text-fg-dim hover:bg-panel-2 hover:text-fg"><ArrowLeft size={16} /></Link>
+      <header className={cn(
+        'app-page-header flex flex-none items-center gap-2 border-b border-line bg-panel py-2',
+        embedded ? 'px-3' : 'pl-16 pr-3 md:gap-3 md:px-4',
+      )}>
+        {!embedded && (
+          <Link to="/apps?tab=apps" aria-label={tr('ui.appDetail.allApps')} className="grid h-9 w-9 flex-none place-items-center rounded-md text-fg-dim hover:bg-panel-2 hover:text-fg"><ArrowLeft size={16} /></Link>
+        )}
         <AppIcon title={app.title} slug={app.slug} src={app.icon_url} size={28} />
         <h1 className="min-w-0 truncate text-[15px] font-semibold">{app.title}</h1>
         <AppStatusBadge app={app} className="hidden sm:inline-flex" />
-        <button type="button" onClick={() => void copy()} title={tr('ui.appDetail.copyTheLink')}
-          className="hidden min-w-0 items-center gap-1.5 truncate rounded-md border border-line bg-bg px-2 py-1 font-mono text-[11.5px] text-fg-dim hover:text-fg lg:inline-flex">
-          {copied ? <Check size={12} /> : <Copy size={12} />}{appLink(app).replace(/^https?:\/\//, '')}
-        </button>
+        {!embedded && (
+          <button type="button" onClick={() => void copy()} title={tr('ui.appDetail.copyTheLink')}
+            className="hidden min-w-0 items-center gap-1.5 truncate rounded-md border border-line bg-bg px-2 py-1 font-mono text-[11.5px] text-fg-dim hover:text-fg lg:inline-flex">
+            {copied ? <Check size={12} /> : <Copy size={12} />}{appLink(app).replace(/^https?:\/\//, '')}
+          </button>
+        )}
         <div className="ml-auto flex flex-none items-center gap-2">
-          {app.role !== 'view' && <button type="button" className={cn(button, 'hidden md:inline-flex')} onClick={editInChat}><Pencil size={14} />{tr('ui.appDetail.editInChat')}</button>}
+          {!embedded && app.role !== 'view' && <button type="button" className={cn(button, 'hidden md:inline-flex')} onClick={editInChat}><Pencil size={14} />{tr('ui.appDetail.editInChat')}</button>}
           {live && <button type="button" className={cn(button, 'w-9 justify-center px-0')} onClick={openFull} aria-label={tr('ui.appDetail.fullScreen')} title={tr('ui.appDetail.fullScreenEscToCome')}><Maximize2 size={14} /></button>}
           {live && <button type="button" className={cn(button, 'hidden md:inline-flex')} onClick={() => void openAppWindow(app).catch(() => openFull())} title={tr('ui.appDetail.openInItsOwnWindow')}><ExternalLink size={14} />{tr('ui.appDetail.open')}</button>}
-          {live && <InstallAppButton app={app} installed={installed} onChanged={() => void reloadInstalled()} className="hidden md:inline-flex" />}
+          {!embedded && live && <InstallAppButton app={app} installed={installed} onChanged={() => void reloadInstalled()} className="hidden md:inline-flex" />}
+          {!embedded && <DockToStageButton kind="hosted_app" id={app.id} />}
           {app.role === 'owner' ? (
             <button type="button" className={cn(button, 'border-transparent bg-accent text-accent-foreground hover:bg-accent/90')} onClick={() => setSharing(true)} aria-label={tr('ui.appDetail.share')}>
               <Share2 size={14} /><span className="hidden md:inline">{tr('ui.appDetail.share')}</span>
@@ -347,8 +362,8 @@ export default function AppDetail() {
         </div>
       </header>
 
-      {/* Phone: one thing at a time. */}
-      <nav role="tablist" aria-label={tr('ui.appDetail.appSections')} className="flex flex-none gap-1 overflow-x-auto border-b border-line px-2 md:hidden">
+      {/* Phone (and embedded stage pane): one thing at a time. */}
+      <nav role="tablist" aria-label={tr('ui.appDetail.appSections')} className={cn('flex flex-none gap-1 overflow-x-auto border-b border-line px-2', !embedded && 'md:hidden')}>
         {(['app', 'access', 'versions', 'logs', 'overview'] as PhoneTab[]).filter((t) => mayOpen(t, app.role)).map((t) => (
           <button key={t} type="button" role="tab" aria-selected={phoneTab === t} onClick={() => { setPhoneTab(t); if (t !== 'app') setSide(t); }}
             className={cn('-mb-px border-b-2 px-3 py-2.5 text-[13px]', phoneTab === t ? 'border-accent font-medium' : 'border-transparent text-fg-dim')}>
@@ -356,11 +371,12 @@ export default function AppDetail() {
           </button>
         ))}
       </nav>
-      <div className="flex min-h-0 flex-1 flex-col md:hidden">
+      <div className={cn('flex min-h-0 flex-1 flex-col', !embedded && 'md:hidden')}>
         {phoneTab === 'app' ? <div className="min-h-0 flex-1 p-2"><div className="h-full overflow-hidden rounded-[10px] border border-line">{appFrame}</div></div>
           : <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-4">{sideBody}</div>}
       </div>
 
+      {!embedded && (
       <div className="hidden min-h-0 flex-1 md:flex">
         <div className="min-w-0 flex-1 p-4"><div className="h-full overflow-hidden rounded-[10px] border border-line bg-panel">{appFrame}</div></div>
         <aside className="flex w-[360px] flex-none flex-col border-l border-line bg-panel">
@@ -375,6 +391,7 @@ export default function AppDetail() {
           <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-4">{sideBody}</div>
         </aside>
       </div>
+      )}
       <AppBridgeDialogs title={app.title} ask={ask} confirm={confirm} />
       {sharing && <AppShareDialog app={app} onClose={() => setSharing(false)} onChanged={setApp} />}
     </div>

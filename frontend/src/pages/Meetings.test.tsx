@@ -235,3 +235,50 @@ it('changes a call\'s settings while the agent is in it, and speaks, mutes and h
     speaking: { mic: 'manual', follow_ups: true },
   });
 });
+
+it('keeps the back-to-meetings button visible on desktop in embedded Stage mode for finished and live meetings', async () => {
+  const finished: MeetingSummary = {
+    id: 'm10', title: 'Architecture review', filename: '', agent_id: 'a1', status: 'done',
+    progress: '', seconds: 900, error: '', created_at: '2026-11-28T10:00:00Z',
+    has_transcript: true, kind: 'recording',
+  };
+  const live: MeetingSummary = {
+    id: 'm11', title: 'Incident bridge', filename: '', agent_id: 'a1', status: 'live',
+    progress: 'listening', seconds: 120, error: '', created_at: '2026-11-28T11:00:00Z',
+    has_transcript: true, kind: 'live', platform: 'meet', bot_name: 'Ada', in_call: true,
+  };
+  vi.spyOn(api, 'get').mockImplementation(async (path) => {
+    switch (path) {
+      case '/agents': return { data: [{ id: 'a1', name: 'Ada' }] };
+      case '/meetings': return { data: { meetings: [finished, live], voice_ready: true, ffmpeg: true } };
+      case '/meetings/calendar': return { data: { connected: false, calls: [] } };
+      case '/meetings/m10': return { data: { ...finished, transcript: '[00:01] Notes', notes: 'Done notes.' } };
+      case '/meetings/m11': return { data: { ...live, transcript: '[00:01] Live', notes: '' } };
+      default: throw new Error(`Unexpected GET ${path}`);
+    }
+  });
+  HTMLElement.prototype.scrollIntoView = vi.fn();
+
+  render(
+    <MemoryRouter initialEntries={['/home']} future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+      <Meetings embedded />
+    </MemoryRouter>,
+  );
+
+  const list = await screen.findByRole('navigation', { name: 'Meetings' });
+  fireEvent.click(within(list).getByText('Architecture review'));
+  expect(await screen.findByText('Done notes.')).toBeInTheDocument();
+
+  const finishedBack = screen.getByRole('button', { name: 'Back to meetings' });
+  expect(finishedBack).not.toHaveClass('md:hidden');
+  fireEvent.click(finishedBack);
+
+  const returnedList = await screen.findByRole('navigation', { name: 'Meetings' });
+  fireEvent.click(within(returnedList).getByText('Incident bridge'));
+  expect(await screen.findByRole('button', { name: 'Leave' })).toBeInTheDocument();
+
+  const liveBack = screen.getByRole('button', { name: 'Back to meetings' });
+  expect(liveBack).not.toHaveClass('md:hidden');
+  fireEvent.click(liveBack);
+  expect(await screen.findByRole('navigation', { name: 'Meetings' })).toBeInTheDocument();
+});

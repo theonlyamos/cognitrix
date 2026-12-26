@@ -14,6 +14,7 @@ import NewMatchForm, { type MatchPrefill } from '@/components/arena/NewMatchForm
 import ContenderPicker from '@/components/arena/ContenderPicker';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
+import { DockToStageButton } from '@/components/stage/DockToStageButton';
 
 type Tab = 'matches' | 'leaderboard' | 'sets';
 
@@ -45,20 +46,37 @@ function takePrefill(): MatchPrefill | null {
   }
 }
 
-export default function Arena() {
+export interface ArenaProps {
+  embedded?: boolean;
+}
+
+export default function Arena({ embedded = false }: ArenaProps = {}) {
   const [params, setParams] = useSearchParams();
-  const tab = (['matches', 'leaderboard', 'sets'].includes(params.get('tab') ?? '') ? params.get('tab') : 'matches') as Tab;
-  const creating = params.get('new') === '1';
+  const [localTab, setLocalTab] = useState<Tab>('matches');
+  const [localCreating, setLocalCreating] = useState(false);
+  const tab = embedded
+    ? localTab
+    : ((['matches', 'leaderboard', 'sets'].includes(params.get('tab') ?? '') ? params.get('tab') : 'matches') as Tab);
+  const creating = embedded ? localCreating : params.get('new') === '1';
   const [prefill] = useState<MatchPrefill | null>(() => (creating ? takePrefill() : null));
   const options = useResource<ArenaOptions>('/arena/options');
   const matches = useResource<{ matches: ArenaSummary[] }>(tab === 'matches' ? '/arena/matches' : null);
 
   const setTab = (next: Tab) => {
+    if (embedded) {
+      setLocalTab(next);
+      return;
+    }
     const p = new URLSearchParams(params);
     p.set('tab', next);
     setParams(p, { replace: true });
   };
   const setCreating = (on: boolean) => {
+    if (embedded) {
+      setLocalCreating(on);
+      setLocalTab('matches');
+      return;
+    }
     const p = new URLSearchParams(params);
     if (on) p.set('new', '1');
     else p.delete('new');
@@ -68,13 +86,25 @@ export default function Arena() {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <PageHeader title={tr('ui.arena.arena')} subtitle={tr('ui.arena.giveSeveralAgentsOrModels')}>
-        {!creating && (
-          <Button size="sm" onClick={() => setCreating(true)}>
-            <Plus size={15} strokeWidth={2.2} aria-hidden />{tr('ui.arena.newMatch')}
-          </Button>
-        )}
-      </PageHeader>
+      {embedded ? (
+        <header className="flex min-h-12 flex-none items-center justify-between gap-2 border-b border-line px-4 py-2">
+          <h1 className="truncate text-[15px] font-semibold tracking-tight">{tr('ui.arena.arena')}</h1>
+          {!creating && (
+            <Button size="sm" onClick={() => setCreating(true)}>
+              <Plus size={15} strokeWidth={2.2} aria-hidden />{tr('ui.arena.newMatch')}
+            </Button>
+          )}
+        </header>
+      ) : (
+        <PageHeader title={tr('ui.arena.arena')} subtitle={tr('ui.arena.giveSeveralAgentsOrModels')}>
+          <DockToStageButton kind="arena" sub={tab === 'matches' ? undefined : tab} />
+          {!creating && (
+            <Button size="sm" onClick={() => setCreating(true)}>
+              <Plus size={15} strokeWidth={2.2} aria-hidden />{tr('ui.arena.newMatch')}
+            </Button>
+          )}
+        </PageHeader>
+      )}
       <ListToolbar>
         <FilterChips<Tab>
           label={tr('ui.arena.arena')}
@@ -88,9 +118,9 @@ export default function Arena() {
         />
       </ListToolbar>
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto w-full max-w-6xl px-4 py-5 md:px-6">
+        <div className={cn('mx-auto w-full max-w-6xl', embedded ? 'px-4 py-3' : 'px-4 py-5 md:px-6')}>
           {tab === 'matches' && (
-            <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
+            <div className={cn('grid gap-6', !embedded && 'lg:grid-cols-[minmax(0,1fr)_320px]')}>
               <div className="min-w-0 space-y-4">
                 {creating && options.data && (
                   <NewMatchForm options={options.data} prefill={prefill} onCancel={() => setCreating(false)} />
@@ -98,9 +128,11 @@ export default function Arena() {
                 {creating && options.error && <ErrorState message={options.error} onRetry={() => options.refetch()} />}
                 <MatchList state={matches} onNew={() => setCreating(true)} creating={creating} />
               </div>
-              <aside className="hidden lg:block">
-                <Leaderboard compact />
-              </aside>
+              {!embedded && (
+                <aside className="hidden lg:block">
+                  <Leaderboard compact />
+                </aside>
+              )}
             </div>
           )}
           {tab === 'leaderboard' && <Leaderboard />}

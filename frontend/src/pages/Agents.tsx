@@ -12,6 +12,8 @@ import { modelName } from '@/lib/plain';
 import Teams from '@/pages/Teams';
 import type { OnboardingStatus, StarterAgent } from '@/components/AssistantSetup';
 import { tr } from '@/lib/i18n';
+import { DockToStageButton } from '@/components/stage/DockToStageButton';
+import { cn } from '@/lib/utils';
 
 interface Agent {
   id: string;
@@ -25,13 +27,18 @@ interface Agent {
   owner_id?: string | null;
 }
 
-export default function Agents() {
+export interface AgentsProps {
+  embedded?: boolean;
+}
+
+export default function Agents({ embedded = false }: AgentsProps = {}) {
   const { data, loading, error, refetch } = useResource<Agent[]>('/agents');
   // Drop phantom null-id rows (leftover default "Assistant" agents).
   const agents = (data ?? []).filter((a) => a.id);
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
-  const tab: 'agents' | 'teams' = params.get('tab') === 'teams' ? 'teams' : 'agents';
+  const [localTab, setLocalTab] = useState<'agents' | 'teams'>('agents');
+  const tab: 'agents' | 'teams' = embedded ? localTab : (params.get('tab') === 'teams' ? 'teams' : 'agents');
   const [query, setQuery] = useState('');
   const needle = query.trim().toLowerCase();
   const shown = needle ? agents.filter((a) => `${a.name} ${a.description ?? ''}`.toLowerCase().includes(needle)) : agents;
@@ -83,25 +90,45 @@ export default function Agents() {
     }
   };
 
+  const headerActions = (
+    <>
+      <input ref={fileInput} type="file" accept=".json,application/json" className="hidden" aria-label={tr('ui.agents.agentFile')} onChange={importFile} />
+      {tab === 'agents' && (
+        // A phone keeps the action as an icon, so the page title still fits.
+        <Button type="button" size="sm" variant="ghost" aria-label={tr('ui.agents.import')} title={tr('ui.agents.import')}
+          className="w-11 px-0 sm:w-auto sm:px-3" onClick={() => fileInput.current?.click()}>
+          <Upload size={16} aria-hidden className="sm:hidden" />
+          <span className="hidden sm:inline">{tr('ui.agents.import')}</span>
+        </Button>
+      )}
+      {!embedded && <DockToStageButton kind="agent" sub={tab === 'teams' ? 'teams' : undefined} />}
+      {tab === 'agents' ? <NewButton to="/agents/new" label={tr('ui.agents.newAgent_d200')} /> : <NewButton to="/teams/new" label={tr('ui.agents.newTeam')} />}
+    </>
+  );
+
   return (
     <div className="flex-1 flex flex-col h-full min-w-0 overflow-hidden bg-bg text-fg">
-      <PageHeader title={tr('ui.agents.agents')} subtitle={tr('ui.agents.theAssistantsThatWorkFor')}>
-        <input ref={fileInput} type="file" accept=".json,application/json" className="hidden" aria-label={tr('ui.agents.agentFile')} onChange={importFile} />
-        {tab === 'agents' && (
-          // A phone keeps the action as an icon, so the page title still fits.
-          <Button type="button" size="sm" variant="ghost" aria-label={tr('ui.agents.import')} title={tr('ui.agents.import')}
-            className="w-11 px-0 sm:w-auto sm:px-3" onClick={() => fileInput.current?.click()}>
-            <Upload size={16} aria-hidden className="sm:hidden" />
-            <span className="hidden sm:inline">{tr('ui.agents.import')}</span>
-          </Button>
-        )}
-        {tab === 'agents' ? <NewButton to="/agents/new" label={tr('ui.agents.newAgent_d200')} /> : <NewButton to="/teams/new" label={tr('ui.agents.newTeam')} />}
-      </PageHeader>
+      {embedded ? (
+        <header className="flex min-h-12 flex-none items-center justify-between gap-2 border-b border-line px-4 py-2">
+          <h1 className="truncate text-[15px] font-semibold tracking-tight">{tr('ui.agents.agents')}</h1>
+          <div className="flex flex-none items-center gap-1.5">{headerActions}</div>
+        </header>
+      ) : (
+        <PageHeader title={tr('ui.agents.agents')} subtitle={tr('ui.agents.theAssistantsThatWorkFor')}>
+          {headerActions}
+        </PageHeader>
+      )}
       <ListToolbar>
         <FilterChips<'agents' | 'teams'>
           label={tr('ui.agents.show')}
           value={tab}
-          onChange={(next) => setParams(next === 'teams' ? { tab: 'teams' } : {}, { replace: true })}
+          onChange={(next) => {
+            if (embedded) {
+              setLocalTab(next);
+              return;
+            }
+            setParams(next === 'teams' ? { tab: 'teams' } : {}, { replace: true });
+          }}
           options={[{ id: 'agents', label: tr('ui.agents.agents') }, { id: 'teams', label: tr('ui.agents.teams') }]}
         />
         {tab === 'agents' && agents.length > 6 && <ListSearch value={query} onChange={setQuery} placeholder={tr('ui.agents.searchAgents')} />}
@@ -144,7 +171,10 @@ export default function Agents() {
               <li key={a.id}>
                 <Link
                   to={`/agents/${a.id}`}
-                  className="group flex items-center gap-3 border-b border-line px-4 py-3 transition-colors hover:bg-panel-2 md:px-6"
+                  className={cn(
+                    'group flex items-center gap-3 border-b border-line transition-colors hover:bg-panel-2',
+                    embedded ? 'px-4 py-2.5' : 'px-4 py-3 md:px-6',
+                  )}
                 >
                   <AgentBadge name={a.name} avatar={a.avatar} size="lg" />
                   <div className="min-w-0 flex-1">

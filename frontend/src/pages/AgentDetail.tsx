@@ -38,6 +38,7 @@ import SharingTab from '@/components/agent/SharingTab';
 import TestsTab from '@/components/agent/TestsTab';
 import { modelName } from '@/lib/plain';
 import { tr } from '@/lib/i18n';
+import { DockToStageButton } from '@/components/stage/DockToStageButton';
 
 const TAB_VIEWS: Record<TabId, (props: TabProps) => JSX.Element> = {
   overview: OverviewTab,
@@ -54,8 +55,29 @@ const TAB_VIEWS: Record<TabId, (props: TabProps) => JSX.Element> = {
 
 const isTab = (value: string | undefined): value is TabId => TABS.some((t) => t.id === value);
 
-export default function AgentDetail() {
-  const { agentId, tab: tabParam } = useParams();
+export interface AgentDetailProps {
+  embedded?: boolean;
+  agentId?: string;
+  initialTab?: string;
+}
+
+export default function AgentDetail({
+  embedded = false,
+  agentId: agentIdProp,
+  initialTab,
+}: AgentDetailProps = {}) {
+  const { agentId: routeAgentId, tab: routeTab } = useParams();
+  const agentId = agentIdProp ?? routeAgentId;
+  const [localTab, setLocalTab] = useState<string | undefined>(
+    () => (initialTab === 'edit' ? 'general' : initialTab),
+  );
+
+  useEffect(() => {
+    if (!embedded) return;
+    setLocalTab(initialTab === 'edit' ? 'general' : initialTab);
+  }, [embedded, initialTab]);
+
+  const tabParam = embedded ? localTab : (initialTab ?? routeTab);
   const navigate = useNavigate();
   const { data: agent, loading, error: loadError, refetch, setData: setAgent } = useResource<AgentRecord>(
     agentId ? `/agents/${agentId}` : null,
@@ -107,14 +129,21 @@ export default function AgentDetail() {
     document.getElementById(`agent-part-${section}`)?.scrollIntoView?.({ block: 'start' });
   }, [tabParam, ready]);
 
-  if (tabParam === 'edit') return <Navigate to={`/agents/${agentId}/general`} replace />;
+  if (!embedded && tabParam === 'edit') return <Navigate to={`/agents/${agentId}/general`} replace />;
   const role = agent?.my_role || 'owner';
   const tabs = groupsFor(role);
   // The address may name any section; the tab is the group that holds it.
-  const part: TabId = isTab(tabParam) && tabsFor(role).some((t) => t.id === tabParam) ? tabParam : 'overview';
+  const effectivePart = tabParam === 'edit' ? 'general' : tabParam;
+  const part: TabId = isTab(effectivePart) && tabsFor(role).some((t) => t.id === effectivePart) ? effectivePart : 'overview';
   const group = tabs.find((t) => t.parts.includes(part)) ?? tabs[0];
   const tab: TabId = group.id;
-  const goTo = (next: TabId) => navigate(next === 'overview' ? `/agents/${agentId}` : `/agents/${agentId}/${next}`);
+  const goTo = (next: TabId) => {
+    if (embedded) {
+      setLocalTab(next);
+      return;
+    }
+    navigate(next === 'overview' ? `/agents/${agentId}` : `/agents/${agentId}/${next}`);
+  };
 
   const save = async () => {
     if (!agent || !draft) return;
@@ -194,23 +223,34 @@ export default function AgentDetail() {
 
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-bg text-fg">
-      <header className="app-page-header flex min-h-14 flex-none flex-row flex-nowrap items-center gap-2 border-b border-line py-2 pl-16 pr-4 md:px-8">
-        <nav aria-label={tr('ui.agentDetail.breadcrumb')} className="flex min-w-0 flex-1 items-center gap-1.5 text-[13px] text-fg-dim">
-          <Link to="/agents" className="hover:text-fg hover:underline">{tr('ui.agentDetail.agents')}</Link>
-          <span aria-hidden>›</span>
-          <span className="truncate text-fg" aria-current="page">{agent.name}</span>
-        </nav>
+      <header className={cn(
+        'app-page-header flex flex-none flex-row flex-nowrap items-center gap-2 border-b border-line py-2',
+        embedded ? 'min-h-12 px-4' : 'min-h-14 pl-16 pr-4 md:px-8',
+      )}>
+        {embedded ? (
+          <span className="min-w-0 flex-1 truncate text-[14px] font-semibold text-fg">{agent.name}</span>
+        ) : (
+          <nav aria-label={tr('ui.agentDetail.breadcrumb')} className="flex min-w-0 flex-1 items-center gap-1.5 text-[13px] text-fg-dim">
+            <Link to="/agents" className="hover:text-fg hover:underline">{tr('ui.agentDetail.agents')}</Link>
+            <span aria-hidden>›</span>
+            <span className="truncate text-fg" aria-current="page">{agent.name}</span>
+          </nav>
+        )}
         <div className="flex flex-none items-center gap-2">
           <button type="button" onClick={() => openChat()} className={cn(primaryButtonClass, 'px-3 md:px-4')}>
             {tr('ui.agentDetail.chat_2ced')}<span className="hidden sm:inline">{' '}{tr('ui.agentDetail.withAgent')}</span>
           </button>
           <Link to={`/tasks/new?agentId=${encodeURIComponent(agent.id)}`} className={cn(buttonClass, 'hidden md:inline-flex')}>{tr('ui.agentDetail.newTask')}</Link>
+          {!embedded && <DockToStageButton kind="agent" id={agent.id} sub={tab} />}
           <MobileHeaderActions id={`agent-${agent.id}-actions`} actions={mobileActions} />
         </div>
       </header>
 
       <div className="flex-1 overflow-y-auto">
-        <div className="mx-auto w-full max-w-[928px] px-4 pb-28 pt-5 md:px-8 md:pt-7">
+        <div className={cn(
+          'mx-auto w-full max-w-[928px]',
+          embedded ? 'px-4 pb-20 pt-4' : 'px-4 pb-28 pt-5 md:px-8 md:pt-7',
+        )}>
           <div className="flex items-center gap-3.5">
             <div aria-hidden className="grid h-12 w-12 flex-none place-items-center rounded-[10px] border border-accent bg-accent/10 text-[17px] font-bold text-accent-ink">
               {initials(draft.name || agent.name)}

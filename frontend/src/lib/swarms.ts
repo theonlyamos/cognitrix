@@ -216,6 +216,12 @@ export function progressLabel(swarm: Swarm): string {
   return parts.join(', ');
 }
 
+/** Content signature for a chat's swarms so Stage slot renderers refresh when
+ *  worker statuses, merge state, or ledger counts change during polling. */
+export function stageSwarmsSignature(swarms: Swarm[]): string {
+  return JSON.stringify(swarms);
+}
+
 /** The swarms of one chat, refreshed every few seconds while any is running
  *  (or while the chat is busy, when one may be about to start). */
 export function useChatSwarms(sessionId: string | null, busy: boolean) {

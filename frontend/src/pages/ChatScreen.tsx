@@ -1,6 +1,7 @@
-import { lazy, Suspense } from 'react';
-import { Navigate, useParams, useSearchParams } from 'react-router-dom';
+import { lazy, Suspense, useEffect } from 'react';
+import { Navigate, useLocation, useParams, useSearchParams } from 'react-router-dom';
 import { isPopoutSearch } from '@/lib/chatNav';
+import { setShellMode } from '@/lib/uiMode';
 
 const Home = lazy(() => import('@/pages/Home'));
 const TeamChat = lazy(() => import('@/pages/TeamChat'));
@@ -16,13 +17,13 @@ export default function ChatScreen() {
   );
 }
 
-/** /chill: chill mode, one box and the main assistant. */
+/** /chill: permanently migrated to Dynamic Stage on /home. */
 export function ChillChatScreen() {
-  return (
-    <Suspense fallback={<div className="h-full min-w-0 flex-1 bg-bg" />}>
-      <Home chill />
-    </Suspense>
-  );
+  const { search } = useLocation();
+  useEffect(() => {
+    setShellMode('stage');
+  }, []);
+  return <Navigate to={`/home${search}`} replace />;
 }
 
 /** /teams/:teamId/chat, the team chat's old address. */

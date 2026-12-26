@@ -1,10 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { Download, KeyRound, LogOut, Monitor, Moon, Settings, Sparkles, Sun, type LucideIcon } from 'lucide-react';
+import { Columns2, Download, KeyRound, LogOut, Monitor, Moon, PanelLeft, Settings, Sparkles, Sun, type LucideIcon } from 'lucide-react';
 import { Link, useLocation } from 'react-router-dom';
 import { useUser } from '@/context/AppContext';
 import { useTheme, type ThemeMode } from '@/context/ThemeContext';
+import { useOptionalStage } from '@/context/StageContext';
 import { useT, tr } from '@/lib/i18n';
+import { setShellMode, useShellMode, type ShellMode } from '@/lib/uiMode';
 import { cn } from '@/lib/utils';
 import { OPEN_WHATS_NEW_EVENT } from '@/components/WhatsNew';
 import { useInstallAction } from '@/components/InstallCognitrix';
@@ -15,6 +17,13 @@ const THEMES: { mode: ThemeMode; label: 'appearance.theme.light' | 'appearance.t
   { mode: 'system', label: 'appearance.theme.system', Icon: Monitor },
 ];
 
+const SHELL_MODES: { mode: ShellMode; label: string; Icon: LucideIcon }[] = [
+  // i18n-ignore
+  { mode: 'stage', label: 'Dynamic Stage', Icon: Columns2 },
+  // i18n-ignore
+  { mode: 'classic', label: 'Classic', Icon: PanelLeft },
+];
+
 /**
  * The sidebar's account button: your name and email, opening a menu with
  * Settings, API Keys, What's new, the theme and Sign out (same look as the composer's + menu).
@@ -23,6 +32,8 @@ export default function AccountMenu({ collapsed, rail = false, onNavigate }: { c
   const t = useT();
   const { user, logout } = useUser();
   const { mode, setMode } = useTheme();
+  const shellMode = useShellMode();
+  const stage = useOptionalStage();
   const location = useLocation();
   const [open, setOpen] = useState(false);
   const install = useInstallAction();
@@ -83,14 +94,24 @@ export default function AccountMenu({ collapsed, rail = false, onNavigate }: { c
   const here = location.pathname.startsWith('/settings') || location.pathname.startsWith('/api-keys');
   const initial = (user?.name?.[0] || 'U').toUpperCase();
   const item = 'flex w-full min-h-11 items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-[14px] transition-colors hover:bg-panel-2 md:min-h-0 md:text-[13px] [&>svg]:h-[15px] [&>svg]:w-[15px] [&>svg]:flex-none [&>svg]:text-fg-dim';
-  const link = (to: string, label: string, Icon: LucideIcon) => {
+  const handleSettingsClick = (event: ReactMouseEvent<HTMLAnchorElement>) => {
+    const unmodified = !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0;
+    if (shellMode === 'stage' && stage && location.pathname === '/home' && unmodified) {
+      event.preventDefault();
+      stage.openStage({ kind: 'settings', section: 'account' }, { source: 'user' });
+    }
+    setOpen(false);
+    onNavigate?.();
+  };
+
+  const link = (to: string, label: string, Icon: LucideIcon, onClick?: (event: ReactMouseEvent<HTMLAnchorElement>) => void) => {
     const active = location.pathname.startsWith(to);
     return (
       <Link
         to={to}
         role="menuitem"
         aria-current={active ? 'page' : undefined}
-        onClick={() => { setOpen(false); onNavigate?.(); }}
+        onClick={onClick ?? (() => { setOpen(false); onNavigate?.(); })}
         className={cn(item, active && 'bg-panel-2 text-fg')}
       >
         <Icon strokeWidth={1.9} aria-hidden="true" />
@@ -149,7 +170,7 @@ export default function AccountMenu({ collapsed, rail = false, onNavigate }: { c
             <div className="truncate font-mono text-[10.5px] text-fg-dim">{user?.email}</div>
           </div>
           <div className="mx-1 my-1 h-px bg-line" />
-          {link('/settings', t('nav.settings'), Settings)}
+          {link('/settings', t('nav.settings'), Settings, handleSettingsClick)}
           {link('/api-keys', t('nav.apiKeys'), KeyRound)}
           <button
             type="button"
@@ -171,6 +192,34 @@ export default function AccountMenu({ collapsed, rail = false, onNavigate }: { c
               <span className="flex-1">{tr('ui.installApp.installApp')}</span>
             </button>
           )}
+          <div className="mx-1 my-1 h-px bg-line" />
+          <div className="px-2.5 pb-1 pt-1.5 font-mono text-[10px] tracking-[0.14em] text-fg-dim">{t('nav.workspace')}</div>
+          <div
+            role="radiogroup"
+            // i18n-ignore
+            aria-label="Workspace mode"
+            className="grid grid-cols-2 gap-1 px-1.5 pb-1.5"
+          >
+            {SHELL_MODES.map(({ mode: m, label, Icon }) => {
+              const on = shellMode === m;
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  role="radio"
+                  aria-checked={on}
+                  onClick={() => setShellMode(m)}
+                  className={cn(
+                    'flex min-h-11 flex-col items-center justify-center gap-1 rounded border px-1.5 text-[11.5px] transition-colors md:min-h-0 md:py-1.5',
+                    on ? 'border-accent bg-accent text-accent-foreground' : 'border-line text-fg-dim hover:border-fg-dim hover:text-fg',
+                  )}
+                >
+                  <Icon className="h-[14px] w-[14px]" strokeWidth={1.9} aria-hidden="true" />
+                  <span className="truncate">{label}</span>
+                </button>
+              );
+            })}
+          </div>
           <div className="mx-1 my-1 h-px bg-line" />
           <div className="px-2.5 pb-1 pt-1.5 font-mono text-[10px] tracking-[0.14em] text-fg-dim">{t('appearance.theme').toUpperCase()}</div>
           <div role="radiogroup" aria-label={t('appearance.theme')} className="grid grid-cols-3 gap-1 px-1.5 pb-1.5">

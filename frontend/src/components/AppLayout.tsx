@@ -1,6 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router-dom';
+import AmbientRail from '@/components/AmbientRail';
 import Sidebar, { TOGGLE_SIDEBAR_EVENT } from '@/components/Sidebar';
+import StagePane from '@/components/stage/StagePane';
+import MobileStageSheet from '@/components/stage/MobileStageSheet';
 import TitleBar from '@/components/TitleBar';
 import CommandPalette from '@/components/CommandPalette';
 import AppAlerts from '@/components/AppAlerts';
@@ -9,30 +12,40 @@ import AssistantSetup from '@/components/AssistantSetup';
 import WhatsNew from '@/components/WhatsNew';
 import { ThreadDoneToast } from '@/components/ThreadDone';
 import { NotificationsProvider } from '@/context/NotificationsContext';
+import { StageProvider, useOptionalStage } from '@/context/StageContext';
 import { isPopoutSearch, newChatHref } from '@/lib/chatNav';
 import { isDesktop, onDesktopEvent, invokeDesktop } from '@/lib/desktop';
 import { tr } from '@/lib/i18n';
-import { CHILL_NEW_PATH, CHILL_PATH, getUiMode, isLandingPath, isModeSwitchKey } from '@/lib/uiMode';
+import { CHILL_PATH, isModeSwitchKey, setShellMode, useShellMode, type ShellMode } from '@/lib/uiMode';
+import { cn } from '@/lib/utils';
 
-/** Persistent shell: the sidebar (with every chat) and alerts mount once;
- *  pages swap through the Outlet. */
+/** Persistent shell: the navigation rail/sidebar, Dynamic Stage, and alerts
+ *  mount once; pages swap through the Outlet. */
 export default function AppLayout() {
   const { search } = useLocation();
   const popout = isPopoutSearch(search);
+  const shellMode = useShellMode();
   return (
     <NotificationsProvider suppressBackground={popout}>
-      <AppShell />
+      <StageProvider disabled={shellMode !== 'stage' || popout}>
+        <AppShell shellMode={shellMode} />
+      </StageProvider>
     </NotificationsProvider>
   );
 }
 
-function AppShell() {
+function AppShell({ shellMode }: { shellMode: ShellMode }) {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const { pathname, search } = useLocation();
   const navigate = useNavigate();
+  const stage = useOptionalStage();
   const chill = pathname === CHILL_PATH;
   const popout = isPopoutSearch(search);
+  const showStage = shellMode === 'stage' && !popout && pathname === '/home';
+  const stageSplitActive = Boolean(
+    showStage && stage?.isOpen && !stage.isMobileViewport && !stage.isTabletViewport,
+  );
   const mainPath = (() => {
     if (!popout) return undefined;
     const params = new URLSearchParams(search);
@@ -41,30 +54,15 @@ function AppShell() {
     return qs ? `${pathname}?${qs}` : pathname;
   })();
 
-  // The app opens in chill mode when that's where the person left it.
-  // Only once, when the app opens: never again on later page changes.
-  const startRef = useRef<{ pathname: string; search: string } | null>({ pathname, search });
-  useEffect(() => {
-    const start = startRef.current;
-    startRef.current = null;
-    if (start && !popout && getUiMode() === 'chill' && isLandingPath(start.pathname, start.search)) navigate(CHILL_PATH, { replace: true });
-  }, [navigate, popout]);
-
-  // Ctrl+Shift+. switches to chill mode from any page, on a new chat. The
-  // chat screens handle it themselves so the open chat comes along.
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (!isModeSwitchKey(event) || pathname === '/home' || pathname === CHILL_PATH) return;
-      event.preventDefault();
-      navigate(CHILL_NEW_PATH);
-    };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [navigate, pathname]);
-
-  // Ctrl/Cmd+K opens the command palette everywhere; Ctrl/Cmd+[ toggles the
-  // chat & project column (Rail-Only Focus Mode); Ctrl/Cmd+N starts a new chat
-  // in the desktop app; G D / G A / G P jump to Dashboard, Agents, Projects.
+  // Global workspace shortcuts:
+  // - Ctrl/Cmd+Shift+. toggles Dynamic Stage <-> Classic Dual-Rail
+  // - Ctrl/Cmd+Shift+\ expands/restores open Stage
+  // - Alt+ArrowLeft / Alt+ArrowRight navigates Stage history
+  // - Ctrl/Cmd+K toggles CommandPalette
+  // - Ctrl/Cmd+[ toggles the sidebar / threads drawer
+  // - Ctrl/Cmd+N starts a new chat in desktop builds
+  // - Escape closes the non-mobile Stage when no modal/menu/drawer is open
+  // - G D / G A / G P / G I jump or summon Stage views
   useEffect(() => {
     let chordTimer: number | null = null;
     let gPending = false;
@@ -82,6 +80,56 @@ function AppShell() {
       return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
     };
     const onKey = (event: KeyboardEvent) => {
+      if (isModeSwitchKey(event)) {
+        if (!popout && !event.defaultPrevented) {
+          clearChord();
+          event.preventDefault();
+          setShellMode(shellMode === 'stage' ? 'classic' : 'stage');
+        }
+        return;
+      }
+
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        event.shiftKey &&
+        !event.altKey &&
+        (event.code === 'Backslash' || event.key === '\\' || event.key === '|')
+      ) {
+        if (
+          shellMode === 'stage' &&
+          !popout &&
+          stage?.isOpen &&
+          !event.defaultPrevented &&
+          !isEditable(event.target)
+        ) {
+          clearChord();
+          event.preventDefault();
+          stage.toggleExpand();
+        }
+        return;
+      }
+
+      if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+        if (
+          shellMode === 'stage' &&
+          !popout &&
+          stage?.isOpen &&
+          !event.defaultPrevented &&
+          !isEditable(event.target)
+        ) {
+          if (event.key === 'ArrowLeft' && stage.canGoBack) {
+            clearChord();
+            event.preventDefault();
+            stage.goBack();
+          } else if (event.key === 'ArrowRight' && stage.canGoForward) {
+            clearChord();
+            event.preventDefault();
+            stage.goForward();
+          }
+        }
+        return;
+      }
+
       if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
         const key = event.key.toLowerCase();
         if (key === 'k') {
@@ -100,6 +148,25 @@ function AppShell() {
         return;
       }
 
+      if (event.key === 'Escape' && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+        clearChord();
+        if (
+          shellMode === 'stage' &&
+          !popout &&
+          stage?.isOpen &&
+          !stage.isMobileViewport &&
+          !mobileNavOpen &&
+          !paletteOpen &&
+          !event.defaultPrevented &&
+          !isEditable(event.target) &&
+          !document.querySelector('[role="dialog"]:not(#dynamic-stage), [role="menu"]')
+        ) {
+          event.preventDefault();
+          stage.closeStage();
+        }
+        return;
+      }
+
       if (event.defaultPrevented || chill || popout || paletteOpen || event.ctrlKey || event.metaKey || event.altKey || isEditable(event.target)) {
         if (gPending) clearChord();
         return;
@@ -107,15 +174,22 @@ function AppShell() {
       const key = event.key.toLowerCase();
       if (gPending) {
         clearChord();
+        const openInStage = shellMode === 'stage' && pathname === '/home' && stage !== null;
         if (key === 'd') {
           event.preventDefault();
           navigate('/dashboard');
         } else if (key === 'a') {
           event.preventDefault();
-          navigate('/agents');
+          if (openInStage) stage.openStage({ kind: 'agent' }, { source: 'user' });
+          else navigate('/agents');
         } else if (key === 'p') {
           event.preventDefault();
-          navigate('/projects');
+          if (openInStage) stage.openStage({ kind: 'project' }, { source: 'user' });
+          else navigate('/projects');
+        } else if (key === 'i') {
+          event.preventDefault();
+          if (openInStage) stage.openStage({ kind: 'inbox' }, { source: 'user' });
+          else navigate('/inbox');
         }
         return;
       }
@@ -129,7 +203,7 @@ function AppShell() {
       clearChord();
       document.removeEventListener('keydown', onKey);
     };
-  }, [chill, navigate, paletteOpen, popout]);
+  }, [chill, mobileNavOpen, navigate, paletteOpen, pathname, popout, shellMode, stage]);
 
   // The tray menu and quick ask ask the main window to open a page.
   useEffect(() => {
@@ -204,11 +278,36 @@ function AppShell() {
           onClick={() => setMobileNavOpen(false)}
         />
       )}
-      <Sidebar mobileOpen={mobileNavOpen} onNavigate={() => setMobileNavOpen(false)} onOpenSearch={() => setPaletteOpen(true)} />
+      {shellMode === 'stage' ? (
+        <AmbientRail
+          mobileOpen={mobileNavOpen}
+          onNavigate={() => setMobileNavOpen(false)}
+          onOpenSearch={() => setPaletteOpen(true)}
+          searchOpen={paletteOpen}
+        />
+      ) : (
+        <Sidebar
+          mobileOpen={mobileNavOpen}
+          onNavigate={() => setMobileNavOpen(false)}
+          onOpenSearch={() => setPaletteOpen(true)}
+        />
+      )}
       </>)}
-      <main id="main-content" className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <main
+        id="main-content"
+        className={cn(
+          'flex min-h-0 min-w-0 flex-1 flex-col',
+          stageSplitActive && 'lg:min-w-[380px]',
+        )}
+      >
         <Outlet />
       </main>
+      {showStage && (
+        <>
+          <StagePane popout={popout} />
+          <MobileStageSheet />
+        </>
+      )}
       {/* "Marked as done · Undo", from the chat header or a sidebar row. */}
       <ThreadDoneToast />
       </div>
