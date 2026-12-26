@@ -4,6 +4,7 @@ import { MemoryRouter, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
 import { ActiveViewProvider, useActiveView } from '@/context/ActiveViewContext';
+import { StageProvider, useStage } from '@/context/StageContext';
 import type { ChatMessage } from '@/context/SessionContext';
 import {
   saveChatAutoSend,
@@ -11,6 +12,7 @@ import {
   saveChatPendingActiveView,
 } from '@/lib/chatDraft';
 import type { ActiveViewSnapshot } from '@/lib/uiActions';
+import { setShellMode } from '@/lib/uiMode';
 import Home from './Home';
 
 const harness = vi.hoisted(() => ({
@@ -595,5 +597,54 @@ describe('PR 2.3 Home & ChatMessageRow wiring', () => {
         }),
       }),
     ]);
+  });
+
+  it('clears published stage when switching from Stage mode to Classic mode with no classic panel open', async () => {
+    setShellMode('stage');
+    let openStageFn: ReturnType<typeof useStage>['openStage'] | null = null;
+
+    function StageController() {
+      const stage = useStage();
+      openStageFn = stage.openStage;
+      return null;
+    }
+
+    render(
+      <MemoryRouter initialEntries={['/home?chat=chat-pr23']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <StageProvider>
+          <ActiveViewProvider>
+            <StageController />
+            <Home />
+            <ActiveViewEcho />
+          </ActiveViewProvider>
+        </StageProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      const snapshot = JSON.parse(screen.getByTestId('active-view-echo').textContent || '{}') as ActiveViewSnapshot;
+      expect(snapshot.session_id).toBe('chat-pr23');
+    });
+
+    act(() => {
+      openStageFn?.({ kind: 'settings', section: 'assistant' });
+    });
+
+    await waitFor(() => {
+      const snapshot = JSON.parse(screen.getByTestId('active-view-echo').textContent || '{}') as ActiveViewSnapshot;
+      expect(snapshot.stage).toEqual({ kind: 'settings', section: 'assistant' });
+    });
+
+    act(() => {
+      setShellMode('classic');
+    });
+
+    await waitFor(() => {
+      const snapshot = JSON.parse(screen.getByTestId('active-view-echo').textContent || '{}') as ActiveViewSnapshot;
+      expect(snapshot.shell_mode).toBe('classic');
+      expect(snapshot.stage).toBeUndefined();
+    });
+
+    setShellMode('stage');
   });
 });

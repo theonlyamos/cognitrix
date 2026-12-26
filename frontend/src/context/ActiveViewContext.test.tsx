@@ -433,6 +433,105 @@ describe('ActiveViewContext', () => {
     });
     expect(latest!.snapshot.sidebar_open).toBe(true);
   });
+
+  it('includes query-selected entities from full-page routes in snapshot.stage and localStorage mirror', () => {
+    const cases: Array<{
+      entry: string;
+      route: string;
+      expectedStage: Record<string, unknown>;
+    }> = [
+      {
+        entry: '/swarms?open=sw-42',
+        route: '/swarms',
+        expectedStage: { kind: 'swarm', id: 'sw-42' },
+      },
+      {
+        entry: '/meetings?open=mtg-7',
+        route: '/meetings',
+        expectedStage: { kind: 'meeting', id: 'mtg-7' },
+      },
+      {
+        entry: '/inbox?tab=recent&item=it-9',
+        route: '/inbox',
+        expectedStage: { kind: 'inbox', id: 'it-9', tab: 'recent' },
+      },
+      {
+        entry: '/board?board=ops&post=post-3',
+        route: '/board',
+        expectedStage: { kind: 'board', id: 'post-3' },
+      },
+    ];
+
+    for (const c of cases) {
+      localStorage.clear();
+      let latest: ActiveViewState | null = null;
+      const { unmount } = render(
+        <MemoryRouter initialEntries={[c.entry]}>
+          <ActiveViewProvider>
+            <ViewProbe onChange={(s) => { latest = s; }} />
+          </ActiveViewProvider>
+        </MemoryRouter>,
+      );
+
+      expect(latest!.snapshot.route).toBe(c.route);
+      expect(latest!.snapshot.stage).toEqual(c.expectedStage);
+      expect(readMirroredActiveView()).toMatchObject({
+        route: c.route,
+        stage: c.expectedStage,
+      });
+      unmount();
+    }
+  });
+
+  it('clears derived Stage target, project_id, and summary when shell mode switches from stage to classic', () => {
+    let latest: ActiveViewState | null = null;
+    let openStageFn: ReturnType<typeof useStage>['openStage'] | null = null;
+
+    function StageController() {
+      const stage = useStage();
+      openStageFn = stage.openStage;
+      return null;
+    }
+
+    render(
+      <MemoryRouter initialEntries={['/home?chat=sess-1']}>
+        <StageProvider>
+          <ActiveViewProvider>
+            <StageController />
+            <ViewProbe onChange={(s) => { latest = s; }} />
+          </ActiveViewProvider>
+        </StageProvider>
+      </MemoryRouter>,
+    );
+
+    act(() => {
+      openStageFn?.({ kind: 'project', id: 'proj-5', tab: 'tasks' });
+    });
+
+    expect(latest!.snapshot.stage).toEqual({ kind: 'project', id: 'proj-5', tab: 'tasks' });
+    expect(latest!.snapshot.project_id).toBe('proj-5');
+    expect(latest!.summary).toBe('Project');
+
+    // Switching to Classic mode hides Stage even though StageProvider retains its state.
+    act(() => {
+      setShellMode('classic');
+    });
+
+    expect(latest!.snapshot.shell_mode).toBe('classic');
+    expect(latest!.snapshot.stage).toBeUndefined();
+    expect(latest!.snapshot.project_id).toBeUndefined();
+    expect(latest!.summary).toBe('Assistant');
+
+    // Switching back to Stage mode restores the retained Stage target.
+    act(() => {
+      setShellMode('stage');
+    });
+
+    expect(latest!.snapshot.shell_mode).toBe('stage');
+    expect(latest!.snapshot.stage).toEqual({ kind: 'project', id: 'proj-5', tab: 'tasks' });
+    expect(latest!.snapshot.project_id).toBe('proj-5');
+    expect(latest!.summary).toBe('Project');
+  });
 });
 
 describe('chatDraft helpers', () => {

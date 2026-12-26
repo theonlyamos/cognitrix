@@ -1604,7 +1604,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       session_id: activeSessionId || null,
       project_id: activeChat?.project_id || draftProject || stageProjectId || null,
       sidebar_open: stageActive ? stageInspectorOpen : sidebarOpen,
-      ...(classicStage ? { stage: classicStage } : {}),
+      ...(!stageActive ? { stage: classicStage ?? null } : {}),
     };
   }, [
     activeSessionId,

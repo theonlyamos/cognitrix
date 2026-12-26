@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { CheckCircle2, HelpCircle, Inbox, Lock, ShieldCheck } from 'lucide-react';
+import type { CardAnswer, QuestionItem } from '@/components/QuestionCard';
 import {
   Tier2ApprovalCard,
   isAppControlApproval,
@@ -331,6 +332,68 @@ function SecretQuestionRow({
   );
 }
 
+interface StructuredQuestionDraft {
+  picks: string[];
+  text: string;
+  skipped: boolean;
+}
+
+function normalizeQuestionItems(q: InboxQuestion['question']): QuestionItem[] {
+  const rawQuestions = Array.isArray(q.questions) ? q.questions : [];
+  const valid = rawQuestions.filter(
+    (entry): entry is QuestionItem =>
+      Boolean(entry) &&
+      typeof entry === 'object' &&
+      !Array.isArray(entry) &&
+      typeof (entry as QuestionItem).id === 'string' &&
+      typeof (entry as QuestionItem).prompt === 'string',
+  );
+  if (valid.length > 0) {
+    return valid.map((it) => {
+      const options = Array.isArray(it.options) ? it.options : [];
+      return {
+        ...it,
+        options,
+        multiple: Boolean(it.multiple && options.length > 0),
+        allow_free_text: it.allow_free_text ?? (options.length === 0),
+      };
+    });
+  }
+  const options = Array.isArray(q.options) ? q.options : [];
+  const recommendedMany = Array.isArray(q.recommended_option_ids)
+    ? q.recommended_option_ids.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+    : undefined;
+  return [
+    {
+      id: 'q1',
+      prompt: String(q.prompt || q.header || 'Agent question'), // i18n-ignore
+      details: typeof q.details === 'string' ? q.details : undefined,
+      options,
+      multiple: Boolean(q.multiple && options.length > 0),
+      allow_free_text: q.allow_free_text ?? true,
+      recommended_option_id: q.recommended_option_id ?? null,
+      ...(recommendedMany && recommendedMany.length > 0 ? { recommended_option_ids: recommendedMany } : {}),
+    },
+  ];
+}
+
+function recommendedSetFor(it: QuestionItem): Set<string> {
+  const set = new Set<string>();
+  if (Array.isArray(it.recommended_option_ids)) {
+    for (const id of it.recommended_option_ids) {
+      if (typeof id === 'string' && id) set.add(id);
+    }
+  }
+  if (typeof it.recommended_option_id === 'string' && it.recommended_option_id) {
+    set.add(it.recommended_option_id);
+  }
+  return set;
+}
+
+function emptyDraft(): StructuredQuestionDraft {
+  return { picks: [], text: '', skipped: false };
+}
+
 function QuestionRow({
   item,
   canEdit,
@@ -344,20 +407,33 @@ function QuestionRow({
   onAnswered: (id: string) => void;
   onSettled: (id: string, state: Tier2SettledState) => void;
 }) {
+  const q = item.question ?? { request_id: item.id };
+  const requestId = typeof q.request_id === 'string' && q.request_id.trim() ? q.request_id.trim() : item.id;
+  const secretSpec = parseSecretSpec(q.secret);
+  const items = useMemo(() => normalizeQuestionItems(q), [q]);
+  const isStructured = items.length > 1 || items.some((it) => Boolean(it.multiple));
+
   const [busy, setBusy] = useState(false);
   const [text, setText] = useState('');
+  const [step, setStep] = useState(0);
+  const [drafts, setDrafts] = useState<StructuredQuestionDraft[]>(() => items.map(() => emptyDraft()));
   const [error, setError] = useState<string | null>(null);
-  const q = item.question ?? { request_id: item.id };
-  const secretSpec = parseSecretSpec(q.secret);
+
+  useEffect(() => {
+    setStep(0);
+    setDrafts(items.map(() => emptyDraft()));
+    setText('');
+    setError(null);
+  }, [requestId, items.length]);
 
   const submitAnswer = useCallback(
-    async (body: { option_id?: string; text?: string }) => {
+    async (body: { option_id?: string; text?: string; answers?: CardAnswer[] }) => {
       if (!canEdit || busy) return;
       setBusy(true);
       setError(null);
       try {
         await api.post('/agents/question', {
-          request_id: item.id,
+          request_id: requestId,
           action: 'answer',
           ...body,
         });
@@ -375,7 +451,7 @@ function QuestionRow({
         setBusy(false);
       }
     },
-    [canEdit, busy, item.id, onAnswered, onSettled],
+    [canEdit, busy, requestId, item.id, onAnswered, onSettled],
   );
 
   if (secretSpec !== null) {
@@ -397,6 +473,205 @@ function QuestionRow({
 
   const answerOnDevice = extractAnswerOnDevice(q);
 
+  if (isStructured) {
+    const safeStep = Math.min(step, Math.max(0, items.length - 1));
+    const cur = items[safeStep];
+    const draft = drafts[safeStep] ?? emptyDraft();
+    const recommendedIds = recommendedSetFor(cur);
+    const stepAnswered = draft.picks.length > 0 || Boolean(draft.text.trim());
+    const isLast = safeStep === items.length - 1;
+
+    const updateCurrent = (updater: (prev: StructuredQuestionDraft) => StructuredQuestionDraft) => {
+      setDrafts((prev) =>
+        items.map((_, idx) => {
+          const base = prev[idx] ?? emptyDraft();
+          return idx === safeStep ? updater(base) : base;
+        }),
+      );
+    };
+
+    const toggleOption = (optionId: string) => {
+      if (!canEdit || busy) return;
+      updateCurrent((prev) => {
+        if (cur.multiple) {
+          const exists = prev.picks.includes(optionId);
+          return {
+            ...prev,
+            skipped: false,
+            picks: exists ? prev.picks.filter((id) => id !== optionId) : [...prev.picks, optionId],
+          };
+        }
+        return {
+          picks: [optionId],
+          text: '',
+          skipped: false,
+        };
+      });
+    };
+
+    const advance = (skip = false) => {
+      if (!canEdit || busy) return;
+      if (!skip && !stepAnswered) return;
+      const nextDrafts = items.map((_, idx) => {
+        const base = drafts[idx] ?? emptyDraft();
+        if (idx !== safeStep) return base;
+        return skip ? { picks: [], text: '', skipped: true } : { ...base, skipped: false };
+      });
+      setDrafts(nextDrafts);
+      if (!isLast) {
+        setStep(safeStep + 1);
+        return;
+      }
+      const answers: CardAnswer[] = items.map((it, idx) => {
+        const d = nextDrafts[idx] ?? emptyDraft();
+        const trimmed = d.text.trim();
+        if (d.skipped || (d.picks.length === 0 && !trimmed)) {
+          return { question_id: it.id, skipped: true };
+        }
+        if (!it.multiple && trimmed) {
+          return { question_id: it.id, text: trimmed };
+        }
+        return {
+          question_id: it.id,
+          ...(d.picks.length > 0 ? { option_ids: d.picks } : {}),
+          ...(trimmed ? { text: trimmed } : {}),
+        };
+      });
+      void submitAnswer({ answers });
+    };
+
+    return (
+      <div className="rounded-xl border border-info-ink/35 border-l-4 border-l-info-ink bg-panel p-3 text-[13px] text-fg">
+        <div className="flex items-center gap-1.5 font-mono text-[10.5px] uppercase tracking-wider text-info-ink">
+          <HelpCircle size={13} aria-hidden="true" />
+          <span>
+            {/* i18n-ignore */}
+            {items.length > 1 ? `Question ${safeStep + 1} of ${items.length}` : 'Question'}
+            {item.agent_name ? ` · ${item.agent_name}` : ''}
+          </span>
+        </div>
+        <div className="mt-1.5 font-medium text-fg">{cur.prompt}</div>
+        {cur.details && <p className="mt-1 text-[12px] text-fg-dim">{cur.details}</p>}
+        {cur.multiple && !answerOnDevice && (
+          <p className="mt-1 font-mono text-[11px] text-fg-dim">
+            {/* i18n-ignore */}
+            Select one or more
+          </p>
+        )}
+        {answerOnDevice && (
+          <p className="mt-1.5 text-[12px] text-warn-ink">
+            {/* i18n-ignore */}
+            {`Open this chat on ${answerOnDevice} to answer.`}
+          </p>
+        )}
+
+        {!answerOnDevice && cur.options.length > 0 && (
+          <div
+            className="mt-2.5 flex flex-wrap gap-1.5"
+            role={cur.multiple ? 'group' : 'radiogroup'}
+            aria-label={cur.prompt}
+          >
+            {cur.options.map((opt) => {
+              const selected = draft.picks.includes(opt.id);
+              const recommended = recommendedIds.has(opt.id);
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role={cur.multiple ? 'checkbox' : 'radio'}
+                  aria-checked={selected}
+                  disabled={!canEdit || busy}
+                  onClick={() => toggleOption(opt.id)}
+                  className={cn(
+                    'min-h-[36px] rounded-lg border px-2.5 py-1 text-left text-[12.5px] transition-colors disabled:opacity-50',
+                    selected
+                      ? 'border-accent bg-accent/15 font-medium text-fg'
+                      : recommended
+                        ? 'border-accent-ink/70 bg-accent/5 text-fg hover:border-accent-ink'
+                        : 'border-line bg-panel-2 text-fg hover:border-fg-dim',
+                  )}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {!answerOnDevice && (cur.allow_free_text !== false || cur.options.length === 0) && (
+          <div className="mt-2.5">
+            <input
+              type="text"
+              aria-label={cur.options.length > 0 ? 'Other answer' : 'Reply to question'} // i18n-ignore
+              placeholder={cur.options.length > 0 ? 'Or type another answer…' : 'Type your answer…'} // i18n-ignore
+              disabled={!canEdit || busy}
+              value={draft.text}
+              onChange={(e) => {
+                const val = e.target.value;
+                updateCurrent((prev) => ({
+                  ...prev,
+                  text: val,
+                  skipped: false,
+                  ...(!cur.multiple && val.trim() ? { picks: [] } : {}),
+                }));
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && stepAnswered) {
+                  e.preventDefault();
+                  advance(false);
+                }
+              }}
+              className="h-9 w-full rounded-lg border border-line bg-panel-2 px-2.5 text-[12.5px] text-fg outline-none focus:border-accent disabled:opacity-50"
+            />
+          </div>
+        )}
+
+        {!answerOnDevice && (
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={!canEdit || busy}
+              onClick={() => advance(true)}
+              className="inline-flex min-h-[36px] items-center rounded-lg border border-line bg-panel-2 px-2.5 py-1 text-[12px] text-fg-dim hover:text-fg disabled:opacity-50"
+            >
+              {/* i18n-ignore */}
+              Skip
+            </button>
+            <span className="flex-1" />
+            {safeStep > 0 && (
+              <button
+                type="button"
+                disabled={!canEdit || busy}
+                onClick={() => setStep(safeStep - 1)}
+                className="inline-flex min-h-[36px] items-center rounded-lg border border-line bg-panel-2 px-2.5 py-1 text-[12px] font-medium text-fg disabled:opacity-50"
+              >
+                {/* i18n-ignore */}
+                Back
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={!canEdit || busy || !stepAnswered}
+              onClick={() => advance(false)}
+              className="inline-flex min-h-[36px] items-center rounded-lg bg-accent px-3 py-1 text-[12.5px] font-medium text-accent-foreground disabled:opacity-50"
+            >
+              {/* i18n-ignore */}
+              {isLast ? (items.length > 1 ? 'Send answers' : 'Send answer') : 'Next'}
+            </button>
+          </div>
+        )}
+
+        {error && (
+          <p role="alert" className="mt-2 text-[12px] text-danger-ink">
+            {error}
+          </p>
+        )}
+      </div>
+    );
+  }
+
+  const single = items[0];
+
   return (
     <div className="rounded-xl border border-info-ink/35 border-l-4 border-l-info-ink bg-panel p-3 text-[13px] text-fg">
       <div className="flex items-center gap-1.5 font-mono text-[10.5px] uppercase tracking-wider text-info-ink">
@@ -404,12 +679,9 @@ function QuestionRow({
         {/* i18n-ignore */}
         <span>Question{item.agent_name ? ` · ${item.agent_name}` : ''}</span>
       </div>
-      <div className="mt-1.5 font-medium text-fg">
-        {/* i18n-ignore */}
-        {String(q.prompt || q.header || 'Agent question')}
-      </div>
-      {typeof q.details === 'string' && q.details && (
-        <p className="mt-1 text-[12px] text-fg-dim">{q.details}</p>
+      <div className="mt-1.5 font-medium text-fg">{single.prompt}</div>
+      {single.details && (
+        <p className="mt-1 text-[12px] text-fg-dim">{single.details}</p>
       )}
       {answerOnDevice && (
         <p className="mt-1.5 text-[12px] text-warn-ink">
@@ -418,9 +690,9 @@ function QuestionRow({
         </p>
       )}
 
-      {!answerOnDevice && Array.isArray(q.options) && q.options.length > 0 && (
+      {!answerOnDevice && single.options.length > 0 && (
         <div className="mt-2.5 flex flex-wrap gap-1.5">
-          {q.options.map((opt) => (
+          {single.options.map((opt) => (
             <button
               key={opt.id}
               type="button"
@@ -428,7 +700,7 @@ function QuestionRow({
               onClick={() => void submitAnswer({ option_id: opt.id })}
               className={cn(
                 'min-h-[36px] rounded-lg border px-2.5 py-1 text-left text-[12.5px] transition-colors disabled:opacity-50',
-                opt.id === q.recommended_option_id
+                opt.id === single.recommended_option_id
                   ? 'border-accent-ink bg-accent/10 font-medium text-fg'
                   : 'border-line bg-panel-2 text-fg hover:border-fg-dim',
               )}
@@ -439,7 +711,7 @@ function QuestionRow({
         </div>
       )}
 
-      {!answerOnDevice && q.allow_free_text !== false && (
+      {!answerOnDevice && (single.allow_free_text !== false || single.options.length === 0) && (
         <form
           className="mt-2.5 flex gap-2"
           onSubmit={(e) => {

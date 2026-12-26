@@ -12,7 +12,7 @@ import { useLocation } from 'react-router-dom';
 import { SIDEBAR_STATE_CHANGED_EVENT, TOGGLE_SIDEBAR_EVENT } from '@/components/Sidebar';
 import { useOptionalStage } from '@/context/StageContext';
 import { useOptionalTheme } from '@/context/ThemeContext';
-import { useChatNav } from '@/lib/chatNav';
+import { isPopoutSearch, useChatNav } from '@/lib/chatNav';
 import { useLanguage } from '@/lib/i18n';
 import { useSpeechPrefs } from '@/lib/speech';
 import {
@@ -341,15 +341,23 @@ function computeState(
   overrides: Map<number, ActiveViewPublishOverride>,
 ): ActiveViewState {
   const onHome = base.pathname === '/home' || base.pathname === CHILL_PATH;
+  const stageVisibleOnHome =
+    base.pathname === '/home' &&
+    base.shellMode === 'stage' &&
+    !isPopoutSearch(base.search) &&
+    base.stageOpen &&
+    Boolean(base.stageTarget);
   const derivedRouteTarget = onHome
     ? null
     : routeToStageTarget(base.pathname, base.search, base.hash);
 
   let route = cleanRoute(base.pathname) ?? '/';
   let stage: ActiveViewStageSnapshot | undefined =
-    onHome && base.stageOpen && base.stageTarget
+    stageVisibleOnHome && base.stageTarget
       ? stageTargetToActiveViewStage(base.stageTarget)
-      : undefined;
+      : derivedRouteTarget
+        ? stageTargetToActiveViewStage(derivedRouteTarget)
+        : undefined;
   let routeStageTarget: StageTarget | null = derivedRouteTarget;
   let sidebarOpen = base.sidebarOpen;
 
@@ -359,13 +367,14 @@ function computeState(
   let sessionId: string | undefined = cleanString(base.activeChatId, 64) ?? urlChatId;
 
   let projectId: string | undefined =
-    onHome && base.stageOpen && base.stageTarget?.kind === 'project'
+    stageVisibleOnHome && base.stageTarget?.kind === 'project'
       ? base.stageTarget.id
       : derivedRouteTarget?.kind === 'project'
         ? derivedRouteTarget.id
         : undefined;
 
   let overrideSummary: string | null | undefined;
+  let hasStageOverride = false;
 
   for (const patch of overrides.values()) {
     if (patch.route !== undefined) {
@@ -373,6 +382,7 @@ function computeState(
       if (nextRoute) route = nextRoute;
     }
     if (patch.stage !== undefined) {
+      hasStageOverride = true;
       stage = patch.stage === null ? undefined : sanitizeStageSnapshot(patch.stage);
     }
     if (patch.session_id !== undefined) {
@@ -386,6 +396,9 @@ function computeState(
     }
     if (patch.routeStageTarget !== undefined) {
       routeStageTarget = patch.routeStageTarget;
+      if (!onHome && !hasStageOverride) {
+        stage = routeStageTarget ? stageTargetToActiveViewStage(routeStageTarget) : undefined;
+      }
     }
     if (patch.summary !== undefined) {
       overrideSummary = patch.summary;
@@ -408,7 +421,7 @@ function computeState(
   let summary = '';
   if (typeof overrideSummary === 'string' && overrideSummary.trim()) {
     summary = overrideSummary.trim();
-  } else if (onHome && base.stageOpen && base.stageTarget) {
+  } else if (stageVisibleOnHome && base.stageTarget) {
     summary = stageTargetLabel(base.stageTarget);
   } else if (routeStageTarget) {
     summary = stageTargetLabel(routeStageTarget);
@@ -554,8 +567,10 @@ export function ActiveViewProvider({
   }, []);
 
   const onHome = location.pathname === '/home' || location.pathname === CHILL_PATH;
-  const stageOpen = Boolean(stage?.isOpen && stage.activeTarget);
-  const stageTarget = stage?.activeTarget ?? null;
+  const stageVisibleOnHome =
+    location.pathname === '/home' && shellMode === 'stage' && !isPopoutSearch(location.search);
+  const stageOpen = stageVisibleOnHome && Boolean(stage?.isOpen && stage.activeTarget);
+  const stageTarget = stageVisibleOnHome ? (stage?.activeTarget ?? null) : null;
   const sidebarOpen =
     shellMode === 'stage'
       ? onHome

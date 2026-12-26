@@ -1099,6 +1099,154 @@ describe('InboxStackWidget', () => {
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
   });
+
+  it('collects all answers across multi-question and multi-select inbox requests before posting answers[]', async () => {
+    const user = userEvent.setup();
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ data: { ok: true } } as never);
+
+    const multiQuestionItem: InboxQuestion = {
+      kind: 'question',
+      id: 'q-multi-1',
+      session_id: 's1',
+      stream_id: 'st1',
+      agent_name: 'Assistant',
+      created_at: null,
+      question: {
+        request_id: 'q-multi-1',
+        prompt: 'Which environment?',
+        options: [
+          { id: 'staging', label: 'Staging' },
+          { id: 'prod', label: 'Production' },
+        ],
+        allow_free_text: false,
+        questions: [
+          {
+            id: 'env',
+            prompt: 'Which environment?',
+            options: [
+              { id: 'staging', label: 'Staging' },
+              { id: 'prod', label: 'Production' },
+            ],
+            multiple: false,
+            allow_free_text: false,
+          },
+          {
+            id: 'checks',
+            prompt: 'Which checks should run?',
+            options: [
+              { id: 'lint', label: 'Lint' },
+              { id: 'unit', label: 'Unit tests' },
+              { id: 'e2e', label: 'E2E' },
+            ],
+            multiple: true,
+            allow_free_text: true,
+          },
+          {
+            id: 'notes',
+            prompt: 'Any release notes?',
+            options: [],
+            multiple: false,
+            allow_free_text: true,
+          },
+        ],
+      },
+    };
+
+    render(
+      wrap(
+        <InboxStackWidget
+          widget={{ widget_id: 'w_multi_q', kind: 'inbox_stack', can_edit: true, data: { items: [multiQuestionItem] } }}
+        />,
+      ),
+    );
+
+    // Step 1 of 3: clicking a single-select option must NOT immediately resolve the request.
+    expect(screen.getByText('Question 1 of 3 · Assistant')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Next' })).toBeDisabled();
+    await user.click(screen.getByRole('radio', { name: 'Staging' }));
+    expect(postSpy).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: 'Next' }));
+    expect(screen.getByText('Question 2 of 3 · Assistant')).toBeInTheDocument();
+
+    // Step 2 of 3 (multi-select): select two options without prematurely submitting.
+    const lintBox = screen.getByRole('checkbox', { name: 'Lint' });
+    const unitBox = screen.getByRole('checkbox', { name: 'Unit tests' });
+    await user.click(lintBox);
+    await user.click(unitBox);
+    expect(lintBox).toHaveAttribute('aria-checked', 'true');
+    expect(unitBox).toHaveAttribute('aria-checked', 'true');
+    expect(postSpy).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: 'Next' }));
+    expect(screen.getByText('Question 3 of 3 · Assistant')).toBeInTheDocument();
+
+    // Step 3 of 3: Skip marks only the 3rd question skipped and posts the full answers array.
+    await user.click(screen.getByRole('button', { name: 'Skip' }));
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('/agents/question', {
+        request_id: 'q-multi-1',
+        action: 'answer',
+        answers: [
+          { question_id: 'env', option_ids: ['staging'] },
+          { question_id: 'checks', option_ids: ['lint', 'unit'] },
+          { question_id: 'notes', skipped: true },
+        ],
+      });
+    });
+    expect(await screen.findByText('✓ All caught up · 1 answered')).toBeInTheDocument();
+  });
+
+  it('supports single multi-select inbox questions without resolving on the first click', async () => {
+    const user = userEvent.setup();
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ data: { ok: true } } as never);
+
+    const multiSelectItem: InboxQuestion = {
+      kind: 'question',
+      id: 'q-ms-1',
+      session_id: 's1',
+      stream_id: 'st1',
+      agent_name: 'Assistant',
+      created_at: null,
+      question: {
+        request_id: 'q-ms-1',
+        prompt: 'Select target platforms',
+        multiple: true,
+        allow_free_text: false,
+        options: [
+          { id: 'web', label: 'Web' },
+          { id: 'desktop', label: 'Desktop' },
+          { id: 'mobile', label: 'Mobile' },
+        ],
+      },
+    };
+
+    render(
+      wrap(
+        <InboxStackWidget
+          widget={{ widget_id: 'w_ms_q', kind: 'inbox_stack', can_edit: true, data: { items: [multiSelectItem] } }}
+        />,
+      ),
+    );
+
+    const sendBtn = screen.getByRole('button', { name: 'Send answer' });
+    expect(sendBtn).toBeDisabled();
+
+    await user.click(screen.getByRole('checkbox', { name: 'Web' }));
+    await user.click(screen.getByRole('checkbox', { name: 'Mobile' }));
+    expect(postSpy).not.toHaveBeenCalled();
+    expect(sendBtn).toBeEnabled();
+
+    await user.click(sendBtn);
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('/agents/question', {
+        request_id: 'q-ms-1',
+        action: 'answer',
+        answers: [{ question_id: 'q1', option_ids: ['web', 'mobile'] }],
+      });
+    });
+  });
 });
 
 describe('LiveRunStripWidget', () => {

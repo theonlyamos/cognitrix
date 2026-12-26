@@ -478,4 +478,32 @@ describe('CommandPalette', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId('location')).toHaveTextContent('/home?stage=inbox');
   });
+
+  it('preserves query-selected entity IDs in saved pending active_view when Ask Assistant is triggered from /swarms?open=<id>', () => {
+    const onClose = vi.fn();
+    render(
+      <MemoryRouter initialEntries={['/swarms?open=sw-42']}>
+        <StageProvider>
+          <ActiveViewProvider>
+            <CommandPalette open onClose={onClose} />
+            <LocationEcho />
+          </ActiveViewProvider>
+        </StageProvider>
+      </MemoryRouter>,
+    );
+
+    const input = screen.getByRole('textbox', { name: /search chats/i });
+    fireEvent.change(input, { target: { value: 'why did this worker stall?' } });
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: true });
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(takeChatPendingActiveView()).toEqual({
+      hasOverride: true,
+      value: expect.objectContaining({
+        route: '/swarms',
+        stage: { kind: 'swarm', id: 'sw-42' },
+      }),
+    });
+    expect(screen.getByTestId('location')).toHaveTextContent('/home?stage=swarm%3Asw-42');
+  });
 });

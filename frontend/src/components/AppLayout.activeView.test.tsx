@@ -121,14 +121,18 @@ describe('AppLayout ActiveViewProvider & ThreadDoneToast polish', () => {
       expect(screen.getByTestId('av-summary')).toHaveTextContent('Models');
     });
 
-    // Toggling shell mode updates ActiveViewContext shell_mode to classic and back
+    // Toggling shell mode updates ActiveViewContext shell_mode to classic (clearing hidden stage) and back
     await userEvent.keyboard('{Control>}{Shift>}.{/Shift}{/Control}');
     await waitFor(() => {
       expect(screen.getByTestId('av-shell-mode')).toHaveTextContent('classic');
+      expect(screen.getByTestId('av-stage-kind')).toBeEmptyDOMElement();
+      expect(screen.getByTestId('av-summary')).toHaveTextContent('Assistant');
     });
     await userEvent.keyboard('{Control>}{Shift>}.{/Shift}{/Control}');
     await waitFor(() => {
       expect(screen.getByTestId('av-shell-mode')).toHaveTextContent('stage');
+      expect(screen.getByTestId('av-stage-kind')).toHaveTextContent('settings');
+      expect(screen.getByTestId('av-summary')).toHaveTextContent('Models');
     });
   });
 
