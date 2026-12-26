@@ -1271,6 +1271,14 @@ async def chat_endpoint(
         raise _not_found()
     message['session_id'] = binding.session_id
     message['agent_id'] = binding.agent_id
+    from cognitrix.app_control.active_view import sanitize_active_view
+
+    raw_active_view = data.get('active_view') if 'active_view' in data else message.get('active_view')
+    clean_active_view = sanitize_active_view(raw_active_view)
+    if clean_active_view is not None:
+        message['active_view'] = clean_active_view
+    else:
+        message.pop('active_view', None)
     manager = await _session_stream(request, ctx, binding, create=False)
     await manager.action_queue.put(message)
     return {'status': 'Message sent'}

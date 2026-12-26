@@ -13,6 +13,7 @@ import { applyWaitingOrder, hasOpenOverlay, isAtOrNearBottom, isInteractiveEleme
 import { useSession, type ChatMessage, type ToolArtifact, type ToolUse } from '@/context/SessionContext';
 import { useSSE, type SSEEvent } from '@/hooks/useSSE';
 import { useEventStream } from '@/hooks/useEventStream';
+import { useUiActionBus } from '@/hooks/useUiActionBus';
 import { fetchChatRuns, replayBoundary, useChatRuns, type ChatRunSummary } from '@/hooks/useChatRuns';
 import { parseSavedReply } from '@/lib/savedReply';
 import { useResource } from '@/hooks/useResource';
@@ -52,7 +53,16 @@ import { ChangesPanel } from '@/components/changes/ChangesPanel';
 import { FileViewer } from '@/components/files/FileViewer';
 import { listFiles, onOpenFile, parseFileRefs, type ProducedFileDetails } from '@/lib/producedFiles';
 import { parseLookedPage } from '@/lib/pageContent';
-import { parseNoticesFromOutcome, parseWidgetsFromOutcome, subscribeUiSync } from '@/lib/uiActions';
+import {
+  currentViewport,
+  isSafeInternalRoute,
+  parseNoticesFromOutcome,
+  parseWidgetsFromOutcome,
+  stageTargetToRoute,
+  type ActiveViewSnapshot,
+  type ActiveViewStageSnapshot,
+  type StageLink,
+} from '@/lib/uiActions';
 import { useOptionalTheme } from '@/context/ThemeContext';
 import { PanelButton, PanelCard } from '@/components/cards/PanelCard';
 import { ChatApprovalCard } from '@/components/ChatApprovalCard';
@@ -99,14 +109,14 @@ import { usePaginatedChat } from '@/hooks/usePaginatedChat';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { CHATS_EDITED, chatHref, chatsStale, isPopoutSearch, newChatHref, setChatNav, withPopout, type ChatsEditedDetail } from '@/lib/chatNav';
 import { compareChatTimeDesc, type ChatRanOn } from '@/lib/chatGroups';
-import { getSpeechPrefs, speakText, stopSpeaking } from '@/lib/speech';
+import { getSpeechPrefs, setSpeechPrefs, speakText, stopSpeaking } from '@/lib/speech';
 import { setViewingChat } from '@/lib/chatPresence';
 import { scriptCode, useApprovalResponse, type ApprovalRequest } from '@/hooks/useApprovalResponse';
 import { useApprovalSeen } from '@/hooks/useApprovalSeen';
 import { useIsPhone } from '@/hooks/useIsPhone';
 import { ACCEPT_ATTR, attachmentLimitsForHost, checkFiles, type Attachment } from '@/lib/chatAttachments';
 import { uploadAttachmentsForChat } from '@/lib/chunkedUpload';
-import { tr, dateLocale } from '@/lib/i18n';
+import { tr, dateLocale, getLanguage, setLanguage, LANGUAGES, type LanguageCode } from '@/lib/i18n';
 import ComputerChip from '@/components/ComputerChip';
 import { devicesApi, pendingRunsOnSave, type RunsOn, type SyncDevice } from '@/lib/syncDevices';
 import { PcScreenPanel } from '@/components/PcScreen';
@@ -413,15 +423,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
    *  turn ends, before a re-render brings `messages` up to date. */
   const replyTextRef = useRef('');
   const user = useOptionalUser();
-  const refreshTheme = useOptionalTheme()?.refresh;
-  useEffect(() => {
-    if (!refreshTheme) return;
-    return subscribeUiSync((msg) => {
-      if (msg.type === 'refresh_store' && msg.stores.includes('theme')) {
-        void refreshTheme();
-      }
-    });
-  }, [refreshTheme]);
+  const themeCtx = useOptionalTheme();
+  const refreshTheme = themeCtx?.refresh;
   // The message box's text lives in a small store, not in this page's state,
   // so typing re-draws the box only (see lib/composerDraft.ts).
   const [draft] = useState(() => createDraftStore(takeChatDraft()));
@@ -808,6 +811,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // Every chat, with any agent or team, for the sidebar. Refreshed whenever
   // the current agent's list changes.
   const navigate = useNavigate();
+  const location = useLocation();
   const { data: teamsData } = useResource<PickerTeam[]>('/teams');
   const teams = useMemo(() => (teamsData || []).filter((t) => t.id), [teamsData]);
   const { data: allChatsData, refetch: refetchAllChats, setData: setAllChatsData } = useResource<ChatSummary[]>('/sessions/chats');
@@ -2049,7 +2053,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const restoreHeldRef = useRef<string | null>(null);
   // Chill mode opened with ?new=1 (from the Home page or another page that
   // isn't a chat): start blank, even after chill settles on its assistant.
-  const { search: startSearch } = useLocation();
+  const startSearch = location.search;
   const freshStartRef = useRef(chill && new URLSearchParams(startSearch).get('new') === '1');
   useEffect(() => { if (activeSessionId) freshStartRef.current = false; }, [activeSessionId]);
   useEffect(() => {
@@ -2108,6 +2112,182 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       resendRef.current = unsent.map((m) => m.content).join('\n\n');
     }
   }, []);
+
+  const openStageTarget = useCallback(
+    (target: Record<string, unknown>, opts?: { expanded?: boolean; fallbackRoute?: string }) => {
+      const kind = typeof target.kind === 'string' ? target.kind.trim().toLowerCase() : '';
+      const id = typeof target.id === 'string' ? target.id.trim() : '';
+      if (kind === 'artifact' && id) {
+        showArtifact(id);
+        if (opts?.expanded) setArtifactExpanded(true);
+        return;
+      }
+      if (kind === 'hosted_app' && id) {
+        showAppView(id);
+        if (opts?.expanded) setAppViewExpanded(true);
+        return;
+      }
+      if (kind === 'computer') {
+        closeFile();
+        closeArtifact();
+        closeAppView();
+        closeChanges();
+        setComputerOpen(true);
+        return;
+      }
+      if (kind === 'files') {
+        if (id) {
+          showFile(id);
+          if (opts?.expanded) setFileExpanded(true);
+          return;
+        }
+        if (target.mode === 'changes') {
+          openChanges();
+          return;
+        }
+      }
+      const route =
+        (opts?.fallbackRoute && isSafeInternalRoute(opts.fallbackRoute) ? opts.fallbackRoute : null)
+        ?? stageTargetToRoute(target);
+      if (route) {
+        navigate(route);
+      }
+    },
+    [showArtifact, showAppView, showFile, openChanges, closeFile, closeArtifact, closeAppView, closeChanges, navigate],
+  );
+
+  const handleOpenStageLink = useCallback(
+    (stage: Record<string, unknown>, link: StageLink) => {
+      openStageTarget(stage, { fallbackRoute: link.route });
+    },
+    [openStageTarget],
+  );
+
+  const { handleEvent: handleUiAction, dispatchActions: dispatchUiActions, resetSequence: resetUiActionSeq } = useUiActionBus({
+    sessionId: activeSessionId,
+    onOpenStage: (payload) => {
+      openStageTarget(payload.target, { expanded: payload.expanded });
+    },
+    onCloseStage: (payload) => {
+      const kind = typeof payload.kind === 'string' ? payload.kind.trim().toLowerCase() : '';
+      const id = typeof payload.id === 'string' ? payload.id.trim() : '';
+      if (kind === 'artifact') {
+        if (!id || artifactOpen === id) closeArtifact();
+        return;
+      }
+      if (kind === 'hosted_app') {
+        if (!id || appViewOpen === id) closeAppView();
+        return;
+      }
+      if (kind === 'computer') {
+        setComputerOpen(false);
+        return;
+      }
+      if (kind === 'files') {
+        closeFile();
+        closeChanges();
+        return;
+      }
+      closeFile();
+      closeArtifact();
+      closeAppView();
+      closeChanges();
+      setComputerOpen(false);
+    },
+    onNavigate: (payload) => {
+      navigate(payload.path, { replace: Boolean(payload.replace) });
+    },
+    onSetUi: (payload) => {
+      if (payload.key === 'shellMode') {
+        const val = String(payload.value || '').toLowerCase();
+        const isPopout = isPopoutSearch(new URLSearchParams(location.search));
+        if (val === 'stage' || val === 'chill') {
+          setUiMode('chill');
+          if (!chillRef.current && !isPopout) navigate(CHILL_PATH);
+        } else {
+          setUiMode('full');
+          if (chillRef.current) {
+            stopSpeaking();
+            navigate(
+              activeRef.current && !incognitoRef.current
+                ? chatHref({ id: activeRef.current, kind: 'agent' }, { popout: isPopout })
+                : withPopout('/home', isPopout),
+            );
+          }
+        }
+        return;
+      }
+      if (payload.key === 'themeMode' || payload.key === 'colorMode') {
+        const modeVal = String(payload.value || '').toLowerCase();
+        if (modeVal === 'light' || modeVal === 'dark' || modeVal === 'system') {
+          themeCtx?.setMode(modeVal);
+        }
+        void refreshTheme?.();
+        return;
+      }
+      if (payload.key === 'theme') {
+        void refreshTheme?.();
+        return;
+      }
+      if (payload.key === 'sidebarOpen') {
+        setSidebar(Boolean(payload.value));
+        return;
+      }
+      if (payload.key === 'language') {
+        const raw = String(payload.value || '').trim().toLowerCase();
+        if (!raw) {
+          setLanguage('');
+        } else {
+          const match = LANGUAGES.find((l) => l.code === raw)?.code as LanguageCode | undefined;
+          if (match) setLanguage(match);
+        }
+        return;
+      }
+      if (payload.key === 'voiceReadAloud') {
+        setSpeechPrefs({ autoRead: Boolean(payload.value) });
+      }
+    },
+    onRefreshStore: (payload) => {
+      if (payload.stores.includes('theme')) {
+        void refreshTheme?.();
+      }
+      if (payload.stores.includes('sessions')) {
+        void refetchConvos({ silent: true });
+        void refetchAllChats({ silent: true });
+      }
+      if (payload.stores.includes('agents')) {
+        void refetchAgents({ silent: true });
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('cognitrix:refresh-store', { detail: payload }));
+      }
+    },
+    onManageThread: () => {
+      void refetchConvos({ silent: true });
+      void refetchAllChats({ silent: true });
+    },
+    onHighlightWidget: (payload) => {
+      if (typeof document === 'undefined') return;
+      const escaped =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(payload.widget_id)
+          : payload.widget_id.replace(/["\\]/g, '\\$&');
+      const el = document.querySelector<HTMLElement>(`[data-widget-id="${escaped}"]`);
+      if (!el) return;
+      if (payload.scroll_into_view !== false && typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      el.dataset.widgetHighlight = 'true';
+      el.classList.add('ring-2', 'ring-accent', 'ring-offset-2');
+      const duration = typeof payload.duration_ms === 'number' && payload.duration_ms > 0
+        ? Math.min(payload.duration_ms, 10_000)
+        : 2000;
+      window.setTimeout(() => {
+        delete el.dataset.widgetHighlight;
+        el.classList.remove('ring-2', 'ring-accent', 'ring-offset-2');
+      }, duration);
+    },
+  });
 
   // When the open chat last heard anything from its turn (text, a tool, a
   // status). A long quiet stretch shows "Still working…" (see below).
@@ -2346,21 +2526,14 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           break;
         }
         case 'ui_action': {
-          const action = (event as { action?: unknown }).action;
-          const payload = (event as { payload?: unknown }).payload;
-          if (action === 'refresh_store' && payload && typeof payload === 'object') {
-            const stores = (payload as { stores?: unknown }).stores;
-            if (Array.isArray(stores) && stores.includes('theme')) {
-              void refreshTheme?.();
-            }
-          }
+          handleUiAction(event);
           break;
         }
         default:
           break;
       }
     },
-    [appendToLastMessage, attachArtifactsToLatestUser, addMessage, addToolCall, resolveToolCall, attachFilesMade, markThinkingTime, markReplySaved, agentId, finishTurn, refetchConvos, showArtifact, showAppView, takeUnsent, followChatModel, markTurnAck, refreshTheme],
+    [appendToLastMessage, attachArtifactsToLatestUser, addMessage, addToolCall, resolveToolCall, attachFilesMade, markThinkingTime, markReplySaved, agentId, finishTurn, refetchConvos, showArtifact, showAppView, takeUnsent, followChatModel, markTurnAck, handleUiAction],
   );
 
   // Open the stream once we know which agent to use (or that there are none),
@@ -2686,6 +2859,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       clearStopFallback();
       pendingTurnTierRef.current = null;
       turnGenerationRef.current += 1;
+      resetUiActionSeq();
       // Keep a record of what was attached in the visible user message.
       const shown = pending.length
         ? `${msg}${msg ? '\n' : ''}📎 ${pending.map((a) => a.name).join(', ')}`
@@ -2711,9 +2885,35 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           ? pending.filter((attachment) => attachment.kind === 'image')
             .findIndex((attachment) => attachment.id === pendingEditSource.attachmentId)
           : -1;
+        const activeStage: ActiveViewStageSnapshot | undefined = artifactOpen
+          ? { kind: 'artifact', id: artifactOpen }
+          : appViewOpen
+            ? { kind: 'hosted_app', id: appViewOpen }
+            : computerOpen
+              ? { kind: 'computer' }
+              : fileOpen
+                ? { kind: 'files', id: fileOpen, mode: 'file' }
+                : changesOpen
+                  ? { kind: 'files', mode: 'changes' }
+                  : undefined;
+        const activeView: ActiveViewSnapshot = {
+          route: location.pathname || (chillRef.current ? CHILL_PATH : '/home'),
+          shell_mode: chillRef.current ? 'stage' : 'classic',
+          ...(activeStage ? { stage: activeStage } : {}),
+          ...(themeCtx?.mode ? { color_mode: themeCtx.mode } : {}),
+          language: getLanguage(),
+          viewport: currentViewport(),
+          voice_read_aloud: getSpeechPrefs().autoRead,
+          sidebar_open: sidebarOpen,
+          ...(activeSessionId ? { session_id: activeSessionId } : {}),
+          ...(activeChat?.project_id || draftProjectRef.current
+            ? { project_id: activeChat?.project_id || draftProjectRef.current || undefined }
+            : {}),
+        };
         const payload = {
           message: msg,
           execution_mode: executionMode,
+          active_view: activeView,
           ...(agentId ? { agent_id: agentId } : {}),
           ...(streamId ? { stream_id: streamId } : {}),
           // No id on a fresh thread: the server creates the session and the
@@ -2789,7 +2989,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         return false;
       }
     },
-    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, syncTruncatedChat, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError, draftRunsOn, setInput, markTurnAck, beforeSendFolders],
+    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, syncTruncatedChat, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError, draftRunsOn, setInput, markTurnAck, beforeSendFolders, resetUiActionSeq, artifactOpen, appViewOpen, computerOpen, fileOpen, changesOpen, location.pathname, themeCtx?.mode, activeChat?.project_id],
   );
 
   // A button on an agent's card was pressed: tell the agent, as a message.
@@ -4916,6 +5116,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   supersededCards={supersededCards.get(message.id)}
                   canOpenFile={canOpenChangedFile}
                   onOpenFile={openChangedFile}
+                  onOpenStage={handleOpenStageLink}
+                  onUiActions={dispatchUiActions}
                   foldSteps={runFolds.folded(runOfStep.get(message.id))}
                 />
                 {message.role === 'assistant'

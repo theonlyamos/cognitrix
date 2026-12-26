@@ -89,6 +89,10 @@ class UndoInProgress(UndoError):
     """Another undo execution for this record is currently in flight (HTTP 409)."""
 
 
+class UndoConflict(UndoError):
+    """Restoring the prior state conflicts with another existing resource (HTTP 409)."""
+
+
 class UndoStale(UndoError):
     """Live state changed after the mutation was recorded (HTTP 409)."""
 
@@ -671,6 +675,14 @@ async def execute_undo(
         raise UndoForbidden('Admin access is required to undo this change.')
 
     restorer = _RESTORERS.get(record.target_kind)
+    if restorer is None:
+        try:
+            from cognitrix.tools.app_control import register_restorers as _register_app_control_restorers
+
+            _register_app_control_restorers()
+        except Exception:
+            logger.debug('Could not lazily load app-control restorers', exc_info=True)
+        restorer = _RESTORERS.get(record.target_kind)
     if restorer is None:
         raise UndoError(f'No undo restorer registered for target kind "{record.target_kind}".')
 

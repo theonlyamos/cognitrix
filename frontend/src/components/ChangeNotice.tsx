@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { useOptionalTheme } from '@/context/ThemeContext';
 import {
   broadcastUiSync,
+  dispatchLocalUiActions,
   executeAppControlUndo,
   fetchUndoStatuses,
   isSafeInternalRoute,
@@ -28,6 +29,63 @@ const CATEGORY_GLYPH: Record<ChangeNoticeCategory, string> = {
 
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
+function extractCoveredRefreshStores(uiActions: unknown[]): Set<string> {
+  const covered = new Set<string>();
+  for (const raw of uiActions) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const rec = raw as Record<string, unknown>;
+    if (rec.action !== 'refresh_store') continue;
+    const payload = rec.payload;
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) continue;
+    const stores = (payload as Record<string, unknown>).stores;
+    if (!Array.isArray(stores)) continue;
+    for (const store of stores) {
+      if (typeof store === 'string' && store.trim()) covered.add(store.trim());
+    }
+  }
+  return covered;
+}
+
+function applyUndoSideEffects(
+  refreshStores: string[],
+  uiActions: unknown[],
+  opts: {
+    onUiActions?: (actions: unknown[]) => void;
+    refreshTheme?: () => void | Promise<unknown>;
+  },
+): void {
+  const uniqueStores = Array.from(
+    new Set(refreshStores.map((s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean)),
+  );
+  const covered = extractCoveredRefreshStores(uiActions);
+  const missingStores = uniqueStores.filter((s) => !covered.has(s));
+  const actions: unknown[] = [...uiActions];
+  if (missingStores.length > 0) {
+    actions.push({ action: 'refresh_store', payload: { stores: missingStores } });
+  }
+  if (actions.length === 0) return;
+
+  if (opts.onUiActions) {
+    opts.onUiActions(actions);
+    return;
+  }
+
+  const notified = dispatchLocalUiActions(actions);
+  if (notified === 0 && uniqueStores.length > 0) {
+    if (uniqueStores.includes('theme')) {
+      void opts.refreshTheme?.();
+    }
+    broadcastUiSync({ type: 'refresh_store', stores: uniqueStores });
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('cognitrix:refresh-store', {
+          detail: { stores: uniqueStores, entity_id: null },
+        }),
+      );
+    }
+  }
+}
+
 type NoticeViewState = 'applied' | 'busy' | 'undone' | 'stale' | 'expired' | 'forbidden' | 'error';
 
 function isTimestampExpired(iso?: string | null): boolean {
@@ -43,6 +101,7 @@ function resolveInitialState(
   const effective = externalState ?? notice.state;
   if (effective === 'undone') return 'undone';
   if (effective === 'expired') return 'expired';
+  if (effective === 'stale') return 'stale';
   if (notice.undo_id && isTimestampExpired(notice.expires_at)) return 'expired';
   return 'applied';
 }
@@ -96,6 +155,8 @@ export interface ChangeNoticeProps {
   onStateChange?: (undoId: string, next: ChangeNoticeState) => void;
   /** Optional handler to open a Stage target instead of navigating. */
   onOpenStage?: (stage: Record<string, unknown>, link: StageLink) => void;
+  /** Optional handler to apply UI actions returned by the Undo endpoint. */
+  onUiActions?: (actions: unknown[]) => void;
   /** Compact styling when displayed inside an expanded ChangeNoticeGroup. */
   nested?: boolean;
   /** Disable individual undo actions while a parent bulk Undo all is running. */
@@ -108,6 +169,7 @@ export function ChangeNotice({
   externalError,
   onStateChange,
   onOpenStage,
+  onUiActions,
   nested = false,
   disabled = false,
 }: ChangeNoticeProps) {
@@ -144,6 +206,8 @@ export function ChangeNotice({
     } else if (externalState === 'expired') {
       setViewState('expired');
       setStaleDetail(null);
+    } else if (externalState === 'stale') {
+      setViewState('stale');
     }
   }, [externalState]);
 
@@ -215,12 +279,10 @@ export function ChangeNotice({
         // request is in flight (e.g. a parent ChangeNoticeGroup collapses).
         onStateChange?.(undoId, 'undone');
         broadcastUiSync({ type: 'undo_settled', undo_id: undoId, state: 'undone' });
-        if (res.refresh_stores?.length) {
-          if (res.refresh_stores.includes('theme')) {
-            void refreshTheme?.();
-          }
-          broadcastUiSync({ type: 'refresh_store', stores: res.refresh_stores });
-        }
+        applyUndoSideEffects(res.refresh_stores ?? [], res.ui_actions ?? [], {
+          onUiActions,
+          refreshTheme,
+        });
         if (mountedRef.current) {
           setViewState('undone');
         }
@@ -243,7 +305,7 @@ export function ChangeNotice({
         }
       }
     },
-    [notice.undo_id, disabled, onStateChange, refreshTheme],
+    [notice.undo_id, disabled, onStateChange, onUiActions, refreshTheme],
   );
 
   const glyph = CATEGORY_GLYPH[notice.category] ?? CATEGORY_GLYPH.setting;
@@ -376,9 +438,10 @@ export function ChangeNotice({
 export interface ChangeNoticeGroupProps {
   notices: ChangeNoticePayload[];
   onOpenStage?: (stage: Record<string, unknown>, link: StageLink) => void;
+  onUiActions?: (actions: unknown[]) => void;
 }
 
-export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupProps) {
+export function ChangeNoticeGroup({ notices, onOpenStage, onUiActions }: ChangeNoticeGroupProps) {
   const theme = useOptionalTheme();
   const refreshTheme = theme?.refresh;
 
@@ -476,6 +539,7 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
         externalError={undoId ? errorsById[undoId] ?? null : null}
         onStateChange={handleStateChange}
         onOpenStage={onOpenStage}
+        onUiActions={onUiActions}
       />
     );
   }
@@ -484,6 +548,7 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
     if (notice.undo_id && statesById[notice.undo_id]) return statesById[notice.undo_id];
     if (notice.state === 'undone') return 'undone';
     if (notice.state === 'expired') return 'expired';
+    if (notice.state === 'stale') return 'stale';
     if (notice.undo_id && isTimestampExpired(notice.expires_at)) return 'expired';
     return 'applied';
   };
@@ -500,6 +565,7 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
     if (bulkBusy || !remainingApplied.length) return;
     setBulkBusy(true);
     const refreshStores = new Set<string>();
+    const pendingUiActions: unknown[] = [];
     // Strictly LIFO: undo from the last applied change back to the first.
     const lifoQueue = [...remainingApplied].reverse();
 
@@ -511,6 +577,9 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
           broadcastUiSync({ type: 'undo_settled', undo_id: item.undo_id, state: 'undone' });
           for (const store of res.refresh_stores ?? []) {
             refreshStores.add(store);
+          }
+          if (res.ui_actions?.length) {
+            pendingUiActions.push(...res.ui_actions);
           }
           if (!mountedRef.current) break;
           setStatesById((prev) => ({ ...prev, [item.undo_id]: 'undone' }));
@@ -539,13 +608,10 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
       if (mountedRef.current) {
         setBulkBusy(false);
       }
-      if (refreshStores.size > 0) {
-        const stores = Array.from(refreshStores);
-        if (refreshStores.has('theme')) {
-          void refreshTheme?.();
-        }
-        broadcastUiSync({ type: 'refresh_store', stores });
-      }
+      applyUndoSideEffects(Array.from(refreshStores), pendingUiActions, {
+        onUiActions,
+        refreshTheme,
+      });
     }
   };
 
@@ -607,6 +673,7 @@ export function ChangeNoticeGroup({ notices, onOpenStage }: ChangeNoticeGroupPro
                 externalError={undoId ? errorsById[undoId] ?? null : null}
                 onStateChange={handleStateChange}
                 onOpenStage={onOpenStage}
+                onUiActions={onUiActions}
                 disabled={bulkBusy}
                 nested
               />

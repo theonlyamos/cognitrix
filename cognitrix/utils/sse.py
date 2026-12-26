@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import time
 from typing import Any
 
@@ -731,6 +732,9 @@ class SSEManager:
         model_token = None
         swarm_token = None
         last_service_tier: str | None = None
+        from cognitrix.app_control.active_view import sanitize_active_view, turn_active_view
+
+        active_view = sanitize_active_view(action.get('active_view'))
 
         async def emit(payload):
             nonlocal last_service_tier
@@ -958,6 +962,8 @@ class SSEManager:
                     if action.get(k) is not None
                 }
                 options.update(attended=True, caller_limit='', bypass_permissions=bool(action.get('bypass_permissions')))
+                if active_view is not None:
+                    options['active_view'] = active_view
                 if action.get('device_folders') is not None:
                     # A new chat's folders on the device it runs on, checked there.
                     options['device_folders'] = action['device_folders']
@@ -1113,14 +1119,23 @@ class SSEManager:
                         set_media_turn_context,
                     )
 
+                    origin = str(action.get('origin') or '').strip()
+                    if not origin:
+                        origin = 'desktop' if os.environ.get('COGNITRIX_DESKTOP') == '1' else 'web'
                     token = web_turn_ctx.set({
                         'emit': emit,
                         'session_id': session.id,
                         'bypass': bypass,
                         'user_key': self.user_key,
                         'agent_name': getattr(self.agent, 'name', '') or '',
+                        'origin': origin,
+                        '_ui_seq': 0,
+                        'incognito': bool(getattr(session, 'incognito', False)),
                     })
                     turn_ctx_stack.callback(web_turn_ctx.reset, token)
+
+                    active_view_token = turn_active_view.set(active_view)
+                    turn_ctx_stack.callback(turn_active_view.reset, active_view_token)
 
                     question_token = question_turn_ctx.set(QuestionTurnContext(
                         emit=emit,

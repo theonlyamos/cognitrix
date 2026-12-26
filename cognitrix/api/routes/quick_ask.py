@@ -17,7 +17,7 @@ from dataclasses import replace
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from sse_starlette.sse import EventSourceResponse
 
 from cognitrix.agents import access as agent_access
@@ -32,6 +32,7 @@ from cognitrix.api.routes.agents import (
     _user_key,
     _visible_agent_or_404,
 )
+from cognitrix.app_control.active_view import sanitize_active_view
 from cognitrix.common.security import AuthContext, get_auth_context, jwt_only, require
 from cognitrix.sessions.quick_ask import (
     MAX_QUICK_ASK_MESSAGE_CHARS,
@@ -58,6 +59,12 @@ class QuickAskRequest(BaseModel):
     input_source: QuickAskInputSource = 'keyboard'
     target_window: QuickAskTargetWindow | None = None
     retry_full: bool = False
+    active_view: dict[str, Any] | None = None
+
+    @field_validator('active_view', mode='before')
+    @classmethod
+    def _sanitize_active_view(cls, value: Any) -> dict[str, Any] | None:
+        return sanitize_active_view(value)
 
 
 def _is_desktop() -> bool:
@@ -159,6 +166,7 @@ async def quick_ask(
                 retry_full=body.retry_full,
                 timeout=CHAT_TIMEOUT,
                 is_api_key=is_api_key,
+                active_view=body.active_view,
             )
         except asyncio.CancelledError:
             raise

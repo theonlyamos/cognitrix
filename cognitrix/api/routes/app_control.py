@@ -88,5 +88,13 @@ async def execute_undo_route(
                 'stage_link': exc.stage_link,
             },
         ) from None
+    except undo_store.UndoConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                'message': str(exc),
+                'code': 'undo_conflict',
+            },
+        ) from None
     except undo_store.UndoError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None

@@ -21,7 +21,45 @@ export type StoreKey =
   | 'sandbox';
 
 export type ChangeNoticeCategory = 'theme' | 'setting' | 'memory' | 'thread' | 'ui';
-export type ChangeNoticeState = 'applied' | 'undone' | 'expired';
+export type ChangeNoticeState = 'applied' | 'undone' | 'expired' | 'stale';
+
+export type InlineWidgetTier = 0 | 1 | 2 | 3;
+
+export interface InlineWidgetField {
+  name: string;
+  label: string;
+  type: 'password' | 'text' | 'textarea' | 'number' | 'toggle' | 'secret_map' | 'hosts' | string;
+  required?: boolean;
+  placeholder?: string;
+}
+
+export type ActiveViewShellMode = 'stage' | 'classic';
+export type ActiveViewColorMode = 'light' | 'dark' | 'system';
+export type ActiveViewViewport = 'desktop' | 'tablet' | 'mobile';
+
+export interface ActiveViewStageSnapshot {
+  kind: string;
+  id?: string;
+  section?: string;
+  tab?: string;
+  subtab?: string;
+  mode?: string;
+  focus?: string;
+  filter?: string;
+}
+
+export interface ActiveViewSnapshot {
+  route?: string;
+  shell_mode?: ActiveViewShellMode;
+  stage?: ActiveViewStageSnapshot;
+  color_mode?: ActiveViewColorMode;
+  language?: string;
+  viewport?: ActiveViewViewport;
+  voice_read_aloud?: boolean;
+  sidebar_open?: boolean;
+  project_id?: string;
+  session_id?: string;
+}
 
 export interface StageLink {
   label: string;
@@ -43,6 +81,12 @@ export interface InlineWidgetPayload {
   widget_id?: string;
   kind: string;
   title?: string;
+  subtitle?: string;
+  tier?: InlineWidgetTier;
+  can_edit?: boolean;
+  undo_id?: string | null;
+  stage_link?: StageLink | null;
+  data?: Record<string, unknown>;
   target?: string;
   props?: Record<string, unknown>;
 }
@@ -52,7 +96,7 @@ export interface UiActionPayloadMap {
   close_stage: { kind?: string | null; id?: string | null };
   navigate: { path: string; replace?: boolean };
   set_ui: {
-    key: 'language' | 'shellMode' | 'sidebarOpen' | 'themeMode' | 'voiceReadAloud';
+    key: 'language' | 'shellMode' | 'sidebarOpen' | 'themeMode' | 'colorMode' | 'theme' | 'voiceReadAloud';
     value: string | boolean;
     previous?: string | boolean | null;
   };
@@ -65,13 +109,12 @@ export interface UiActionPayloadMap {
       | 'unpin'
       | 'snooze'
       | 'unsnooze'
+      | 'done'
       | 'settle'
       | 'reopen'
       | 'archive'
       | 'unarchive'
-      | 'move_project'
-      | 'open'
-      | 'new';
+      | 'move_project';
     target_session_id?: string | null;
     title?: string | null;
     project_id?: string | null;
@@ -124,22 +167,141 @@ export type UiSyncMessage =
 export const UI_SYNC_CHANNEL = 'cognitrix:ui-sync';
 
 const VALID_CATEGORIES = new Set<ChangeNoticeCategory>(['theme', 'setting', 'memory', 'thread', 'ui']);
-const VALID_STATES = new Set<ChangeNoticeState>(['applied', 'undone', 'expired']);
-const SAFE_INTERNAL_ROUTE = /^\/(?!\/)[A-Za-z0-9/_?=&.%+-]{0,512}$/;
+const VALID_STATES = new Set<ChangeNoticeState>(['applied', 'undone', 'expired', 'stale']);
+const SAFE_INTERNAL_ROUTE = /^\/(?!\/)[A-Za-z0-9/_?=&.%+-]{0,512}(?:#[A-Za-z0-9_-]{1,64})?$/;
 
-/** Return true only for safe app-internal routes without `..` path traversal segments. */
-export function isSafeInternalRoute(route: string): boolean {
-  if (typeof route !== 'string' || !SAFE_INTERNAL_ROUTE.test(route)) return false;
-  const pathOnly = route.split('?', 1)[0].split('#', 1)[0];
-  for (const segment of pathOnly.split('/')) {
-    if (segment === '..') return false;
+const ALLOWED_INTERNAL_ROUTE_ROOTS = new Set([
+  'home',
+  'dashboard',
+  'chill',
+  'chat',
+  'agents',
+  'tasks',
+  'teams',
+  'api-keys',
+  'inbox',
+  'automations',
+  'apps',
+  'artifacts',
+  'knowledge',
+  'projects',
+  'meetings',
+  'swarms',
+  'board',
+  'payments',
+  'arena',
+  'notifications',
+  'settings',
+]);
+
+function fullyDecodeSegment(segment: string): string | null {
+  let cur = segment;
+  for (let i = 0; i < 5; i += 1) {
+    let next: string;
     try {
-      if (decodeURIComponent(segment) === '..') return false;
+      next = decodeURIComponent(cur);
     } catch {
+      return null;
+    }
+    if (next === cur) return cur;
+    cur = next;
+  }
+  try {
+    return decodeURIComponent(cur) === cur ? cur : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Return true only for safe, allowlisted app-internal routes without traversal segments. */
+export function isSafeInternalRoute(route: unknown): route is string {
+  if (typeof route !== 'string') return false;
+  const raw = route.trim();
+  if (!raw || !raw.startsWith('/') || raw.startsWith('//') || raw.includes('\\')) return false;
+  if (!SAFE_INTERNAL_ROUTE.test(raw)) return false;
+  const pathOnly = raw.split('?', 1)[0].split('#', 1)[0];
+  if (pathOnly.includes('//')) return false;
+  const segments = pathOnly.split('/').filter(Boolean);
+  if (segments.length === 0) return false;
+  for (const segment of segments) {
+    const decoded = fullyDecodeSegment(segment);
+    if (
+      decoded === null
+      || decoded === '.'
+      || decoded === '..'
+      || decoded.includes('/')
+      || decoded.includes('\\')
+      || /[\x00-\x1f\x7f]/.test(decoded)
+    ) {
       return false;
     }
   }
-  return true;
+  return ALLOWED_INTERNAL_ROUTE_ROOTS.has(segments[0].toLowerCase());
+}
+
+/** Map a Dynamic Stage target object to a safe allowlisted internal route, or null. */
+export function stageTargetToRoute(target: Record<string, unknown>): string | null {
+  const kind = typeof target.kind === 'string' ? target.kind.trim().toLowerCase() : '';
+  const id = typeof target.id === 'string' ? target.id.trim() : '';
+  const section = typeof target.section === 'string' ? target.section.trim().toLowerCase() : '';
+  const anchor = typeof target.anchor === 'string' ? target.anchor.trim() : '';
+  let route: string | null = null;
+  switch (kind) {
+    case 'settings':
+      route = section ? `/settings/${section}${anchor ? `#${anchor}` : ''}` : '/settings';
+      break;
+    case 'artifact':
+      route = id ? `/artifacts/${id}` : '/apps?tab=pages';
+      break;
+    case 'hosted_app':
+      route = id ? `/apps/${id}` : '/apps';
+      break;
+    case 'task':
+      route = id ? `/tasks/${id}` : '/tasks';
+      break;
+    case 'swarm':
+      route = '/swarms';
+      break;
+    case 'project':
+      route = id ? `/projects/${id}` : '/projects';
+      break;
+    case 'inbox':
+      route = '/inbox';
+      break;
+    case 'usage':
+      route = '/settings/usage';
+      break;
+    case 'connections': {
+      const subtab = typeof target.subtab === 'string' ? target.subtab.trim().toLowerCase() : '';
+      route = subtab === 'channels' ? '/settings/apps#chat-apps' : '/settings/apps';
+      break;
+    }
+    case 'agent':
+      route = id ? `/agents/${id}` : '/agents';
+      break;
+    case 'meeting':
+      route = '/meetings';
+      break;
+    case 'board':
+      route = '/board';
+      break;
+    case 'arena':
+      route = id ? `/arena/${id}` : '/arena';
+      break;
+    default:
+      route = null;
+  }
+  return route && isSafeInternalRoute(route) ? route : null;
+}
+
+/** Return the current viewport bucket for active_view snapshots. */
+export function currentViewport(): ActiveViewViewport {
+  if (typeof window === 'undefined' || typeof window.innerWidth !== 'number') {
+    return 'desktop';
+  }
+  if (window.innerWidth < 768) return 'mobile';
+  if (window.innerWidth < 1024) return 'tablet';
+  return 'desktop';
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -228,14 +390,29 @@ export function parseInlineWidget(raw: unknown): InlineWidgetPayload | null {
   if (!isRecord(raw)) return null;
   const kind = nonEmptyString(raw.kind);
   if (!kind) return null;
-  const widgetId = nonEmptyString(raw.widget_id);
+  const widgetId = nonEmptyString(raw.widget_id) ?? nonEmptyString(raw.id);
   const title = nonEmptyString(raw.title);
+  const subtitle = nonEmptyString(raw.subtitle);
+  const tier: InlineWidgetTier | undefined =
+    raw.tier === 0 || raw.tier === 1 || raw.tier === 2 || raw.tier === 3
+      ? raw.tier
+      : undefined;
+  const canEdit = typeof raw.can_edit === 'boolean' ? raw.can_edit : undefined;
+  const undoId = raw.undo_id === null ? null : nonEmptyString(raw.undo_id);
+  const stageLink = raw.stage_link === null ? null : parseStageLink(raw.stage_link) ?? undefined;
+  const data = isRecord(raw.data) ? raw.data : undefined;
   const target = nonEmptyString(raw.target);
   const props = isRecord(raw.props) ? raw.props : undefined;
   return {
     kind,
     ...(widgetId ? { widget_id: widgetId } : {}),
     ...(title ? { title } : {}),
+    ...(subtitle ? { subtitle } : {}),
+    ...(tier !== undefined ? { tier } : {}),
+    ...(canEdit !== undefined ? { can_edit: canEdit } : {}),
+    ...(undoId !== undefined ? { undo_id: undoId } : {}),
+    ...(stageLink !== undefined ? { stage_link: stageLink } : {}),
+    ...(data ? { data } : {}),
     ...(target ? { target } : {}),
     ...(props ? { props } : {}),
   };
@@ -439,5 +616,36 @@ export function subscribeUiSync(handler: UiSyncListener): () => void {
     if (uiSyncListeners.size === 0) {
       closeSharedUiSyncChannel();
     }
+  };
+}
+
+type LocalUiActionListener = (actions: unknown[]) => void;
+
+const localUiActionListeners = new Set<LocalUiActionListener>();
+
+/**
+ * Dispatch tab-local UI actions (such as those returned by an Undo HTTP response)
+ * to active `useUiActionBus` subscribers in the current tab only — never over
+ * BroadcastChannel so other browser tabs are never hijacked.
+ */
+export function dispatchLocalUiActions(actions: unknown[]): number {
+  if (!Array.isArray(actions) || actions.length === 0) return 0;
+  let notified = 0;
+  for (const listener of Array.from(localUiActionListeners)) {
+    try {
+      listener(actions);
+      notified += 1;
+    } catch {
+      // Isolate individual listener errors.
+    }
+  }
+  return notified;
+}
+
+/** Subscribe to tab-local UI actions (Undo responses, etc.). */
+export function subscribeLocalUiActions(handler: LocalUiActionListener): () => void {
+  localUiActionListeners.add(handler);
+  return () => {
+    localUiActionListeners.delete(handler);
   };
 }

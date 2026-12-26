@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { TerminalDrawer } from './TerminalDrawer';
 
 const api = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), put: vi.fn(), patch: vi.fn(), delete: vi.fn() }));
@@ -171,6 +171,10 @@ describe('TerminalDrawer + XtermView focus and selection integration', () => {
     );
 
     expect(await screen.findByRole('tab', { selected: true })).toHaveTextContent('bash-2');
+    await waitFor(() => {
+      expect(xtermRuntime.instances).toHaveLength(2);
+      expect(rafQueue.length).toBeGreaterThan(0);
+    });
     act(() => { rafQueue.splice(0).forEach((cb) => cb(0)); });
 
     // Initial visible tab (t2 = instances[1]) gets focus when find bar is closed.

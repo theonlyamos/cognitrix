@@ -1151,6 +1151,9 @@ async def chat_endpoint(request: Request, user=Depends(get_current_user)):
                 )
             service_tier = normalize_service_tier(data.get('service_tier'))
             action_pacing = normalize_action_pacing(data.get('action_pacing'))
+            from cognitrix.app_control.active_view import sanitize_active_view
+
+            active_view = sanitize_active_view(data.get('active_view'))
             await manager.action_queue.put({
                 'type': 'chat_message',
                 'content': data.get('message', ''),
@@ -1169,6 +1172,7 @@ async def chat_endpoint(request: Request, user=Depends(get_current_user)):
                 **({'chat_model': chat_model} if chat_model is not None else {}),
                 'execution_mode': execution_mode.value,
                 'timezone': _request_timezone(),
+                **({'active_view': active_view} if active_view is not None else {}),
                 **({'folders': folders} if folders is not None else {}),
                 **({'device_folders': device_folders} if device_folders is not None else {}),
                 **({'incognito': True} if data.get('incognito') and not data.get('session_id') else {}),

@@ -105,6 +105,14 @@ from cognitrix.tools.sandbox_work import (
 from cognitrix.tools.swarm import done_with_files, spawn_workers, swarm, swarm_team
 from cognitrix.tools.delegate import delegate
 from cognitrix.tools.agent_admin import create_agent, delete_agent, update_agent
+from cognitrix.tools.app_control import (
+    manage_app_ui,
+    manage_connections,
+    manage_settings,
+    manage_skills,
+    manage_system,
+    manage_usage,
+)
 from cognitrix.tools.theme import set_theme
 from cognitrix.tools.triggers import (
     add_task_trigger,
@@ -194,4 +202,6 @@ __all__ = [
     'clipboard_write', 'wait_in_window', 'upload_file', 'run_page_script',
     'run_action_plan', 'show_on_screen', 'do_in_window',
     'ask_to_take_over',
+    'manage_settings', 'manage_usage', 'manage_connections',
+    'manage_skills', 'manage_app_ui', 'manage_system',
 ]
