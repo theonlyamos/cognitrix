@@ -11,6 +11,7 @@ import { FileViewerHost } from '@/components/files/FileViewer';
 import AssistantSetup from '@/components/AssistantSetup';
 import WhatsNew from '@/components/WhatsNew';
 import { ThreadDoneToast } from '@/components/ThreadDone';
+import { ActiveViewProvider } from '@/context/ActiveViewContext';
 import { NotificationsProvider } from '@/context/NotificationsContext';
 import { StageProvider, useOptionalStage } from '@/context/StageContext';
 import { isPopoutSearch, newChatHref } from '@/lib/chatNav';
@@ -28,7 +29,9 @@ export default function AppLayout() {
   return (
     <NotificationsProvider suppressBackground={popout}>
       <StageProvider disabled={shellMode !== 'stage' || popout}>
-        <AppShell shellMode={shellMode} />
+        <ActiveViewProvider>
+          <AppShell shellMode={shellMode} />
+        </ActiveViewProvider>
       </StageProvider>
     </NotificationsProvider>
   );

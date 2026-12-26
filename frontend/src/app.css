@@ -606,14 +606,16 @@ html.dark .cx-chat-row-btn[aria-current="page"]::before {
   box-shadow: var(--ring);
 }
 
-.cx-stage-sheet {
+.cx-stage-sheet,
+.cx-mobile-sheet {
   background: var(--panel);
   border-top: 1px solid var(--line);
   color: var(--fg);
   box-shadow: 0 -12px 32px rgb(var(--fg-rgb) / .14);
   transition: height .2s cubic-bezier(.16, .84, .3, 1), transform .2s cubic-bezier(.16, .84, .3, 1);
 }
-html.dark .cx-stage-sheet {
+html.dark .cx-stage-sheet,
+html.dark .cx-mobile-sheet {
   box-shadow: 0 -16px 40px rgb(var(--bg-rgb) / .65);
 }
 
@@ -636,13 +638,31 @@ html.dark .cx-stage-sheet {
   to { opacity: 1; transform: none; }
 }
 
+[data-widget-highlight="true"] {
+  outline: 2px solid color-mix(in oklab, var(--accent-ink) 70%, transparent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 4px color-mix(in oklab, var(--accent) 22%, transparent);
+  transition: box-shadow .2s ease, outline-color .2s ease;
+  animation: cx-widget-highlight-pulse 1.2s ease-out 1;
+}
+html.dark [data-widget-highlight="true"] {
+  outline-color: color-mix(in oklab, var(--accent) 85%, transparent);
+  box-shadow: 0 0 0 4px color-mix(in oklab, var(--accent) 26%, transparent);
+}
+@keyframes cx-widget-highlight-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in oklab, var(--accent) 45%, transparent); }
+  55% { box-shadow: 0 0 0 6px color-mix(in oklab, var(--accent) 26%, transparent); }
+  100% { box-shadow: 0 0 0 4px color-mix(in oklab, var(--accent) 22%, transparent); }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .cx-stage-pane,
   .cx-stage-resizer,
-  .cx-stage-sheet {
+  .cx-stage-sheet,
+  .cx-mobile-sheet,
+  .cx-stage-sync-pill,
+  [data-widget-highlight="true"] {
     transition: none;
-  }
-  .cx-stage-sync-pill {
     animation: none;
   }
 }

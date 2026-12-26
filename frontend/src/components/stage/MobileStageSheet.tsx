@@ -151,7 +151,7 @@ export function MobileStageSheet() {
         aria-modal={isFull ? true : undefined}
         aria-label={STAGE_REGION_LABEL}
         className={cn(
-          'cx-mobile-sheet sheet-safe fixed inset-x-0 bottom-0 z-50 flex flex-col rounded-t-2xl border-t border-line bg-panel shadow-panel',
+          'cx-stage-sheet cx-mobile-sheet sheet-safe fixed inset-x-0 bottom-0 z-50 flex max-h-[92dvh] flex-col rounded-t-2xl border-t border-line bg-panel shadow-panel',
           isFull ? 'h-[92dvh]' : 'h-[46dvh]',
         )}
       >

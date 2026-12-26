@@ -76,6 +76,8 @@ interface ChatMessageRowProps {
   onOpenStage?: (stage: Record<string, unknown>, link: StageLink) => void;
   /** Dispatches UI actions returned by a Tier 1 Undo response. */
   onUiActions?: (actions: unknown[]) => void;
+  /** Request IDs of approvals already shown as live chat cards, so inline inbox_stack widgets suppress duplicates. */
+  activeApprovalIds?: ReadonlySet<string> | string[];
   /** A step row (tool or assistant) in a finished turn whose run header is
    *  folded: tool chips and thinking blocks go, while anything the person
    *  sees or acts on (reply words, cards, answered questions, notices,
@@ -167,6 +169,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   onOpenFile,
   onOpenStage,
   onUiActions,
+  activeApprovalIds,
   foldSteps = false,
 }: ChatMessageRowProps) {
   if (message.role === 'tool') {
@@ -231,7 +234,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
               {tool.status !== 'running' && signInNeeded(tool.result) && <SignInNeededNotice app={signInNeeded(tool.result)!} />}
               {tool.status === 'done' && <MemoryNotice toolName={tool.name} result={tool.result} />}
               {tool.status !== 'running' && !!tool.notices?.length && <ChangeNoticeGroup notices={tool.notices} onOpenStage={onOpenStage} onUiActions={onUiActions} />}
-              {tool.status !== 'running' && !!tool.widgets?.length && <WidgetGroup widgets={tool.widgets} onOpenStage={onOpenStage} />}
+              {tool.status !== 'running' && !!tool.widgets?.length && <WidgetGroup widgets={tool.widgets} onOpenStage={onOpenStage} activeApprovalIds={activeApprovalIds} />}
               {tool.status !== 'running' && !tool.notices?.length && <ThemeNotice toolName={tool.name} result={tool.result} />}
               {tool.status === 'done' && !supersededCards?.split(',').includes(tool.id || String(index)) && <ArtifactCard toolName={tool.name} result={tool.result} />}
               {tool.status === 'done' && <AppViewCard result={tool.result} />}
