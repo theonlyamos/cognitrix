@@ -123,8 +123,11 @@ export function MobileStageSheet() {
 
   useEffect(() => {
     if (!isFull) return;
-    const previousFocus =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const activeEl = document.activeElement;
+    if (activeEl && sheetRef.current?.contains(activeEl)) {
+      return;
+    }
+    const previousFocus = activeEl instanceof HTMLElement ? activeEl : null;
     (closeButtonRef.current ?? sheetRef.current)?.focus();
     return () => {
       if (previousFocus && previousFocus.isConnected) {

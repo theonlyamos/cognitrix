@@ -397,4 +397,48 @@ describe('MobileStageSheet', () => {
     expect(h.stage.mobileState).toBe('closed');
     expect(document.getElementById('dynamic-stage')).toBeNull();
   });
+
+  it('keeps focus on an in-sheet text input when promoting from peek to full and does not refocus it on demote', () => {
+    stageHostSlot.renderExtra = () => (
+      <input type="text" aria-label="Stage search" />
+    );
+
+    const h = mountMobileSheet(390);
+    act(() => {
+      h.stage.openStage({ kind: 'inbox', label: 'Inbox' }, { source: 'assistant' });
+    });
+    expect(h.stage.mobileState).toBe('peek');
+
+    const input = screen.getByLabelText('Stage search');
+    act(() => {
+      input.focus();
+      fireEvent.focusIn(input);
+    });
+
+    expect(h.stage.mobileState).toBe('full');
+    expect(document.activeElement).toBe(input);
+    expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Close Stage' }));
+
+    const peekButton = screen.getByRole('button', { name: 'Peek' });
+    act(() => {
+      peekButton.focus();
+      fireEvent.click(peekButton);
+    });
+    expect(h.stage.mobileState).toBe('peek');
+    expect(document.activeElement).not.toBe(input);
+
+    act(() => {
+      input.focus();
+      fireEvent.focusIn(input);
+    });
+    expect(h.stage.mobileState).toBe('full');
+    expect(document.activeElement).toBe(input);
+
+    act(() => {
+      input.blur();
+      fireEvent.click(screen.getByTestId('mobile-stage-scrim'));
+    });
+    expect(h.stage.mobileState).toBe('peek');
+    expect(document.activeElement).not.toBe(input);
+  });
 });
