@@ -224,6 +224,37 @@ class TestInvariants2Through7HandoffsOutputsSSEUndoAndLogs:
         assert vapid_wgt['data']['fields'][0]['name'] == 'COGNITRIX_VAPID_PRIVATE_KEY'
         assert vapid_wgt['data']['fields'][0]['type'] == 'password'
 
+        # Generic secret handoffs must require a registered setting key instead of falling back to "value"
+        for generic_kind in ('auth_secret_card', 'secret_setting', 'secret'):
+            with _as_owner(admin, emitted=emitted):
+                missing_key = (await manage_settings.run(action='summon_settings_widget', kind=generic_kind)).outcome
+                unknown_key = (
+                    await manage_settings.run(
+                        action='summon_settings_widget',
+                        kind=generic_kind,
+                        key='NOT_A_REGISTERED_SETTING',
+                    )
+                ).outcome
+            assert missing_key.status == 'error'
+            assert missing_key.error is not None and missing_key.error.code == 'invalid_input'
+            assert missing_key.widget is None
+            assert unknown_key.status == 'error'
+            assert unknown_key.error is not None and unknown_key.error.code == 'unknown_setting'
+            assert unknown_key.widget is None
+
+        # auth_secret_card with a registered setting key succeeds with the exact setting field name
+        with _as_owner(admin, emitted=emitted):
+            concrete_card = (
+                await manage_settings.run(
+                    action='summon_settings_widget',
+                    kind='auth_secret_card',
+                    key='COGNITRIX_VAPID_PRIVATE_KEY',
+                )
+            ).outcome
+        assert concrete_card.status == 'success', concrete_card.text
+        assert concrete_card.widget is not None
+        assert concrete_card.widget['data']['fields'][0]['name'] == 'COGNITRIX_VAPID_PRIVATE_KEY'
+
         assert (await AppControlUndo.all() or []) == []
 
     @pytest.mark.asyncio

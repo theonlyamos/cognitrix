@@ -1287,29 +1287,29 @@ _SETTINGS_SECRET_FIELDS: dict[str, list[dict[str, Any]]] = {
 }
 
 
-def _settings_widget_fields(card_kind: str, target_key: str, title: str) -> list[dict[str, Any]]:
+def _settings_widget_fields(card_kind: str, target_key: str) -> list[dict[str, Any]] | None:
     if card_kind in _SETTINGS_SECRET_FIELDS:
         return [dict(f) for f in _SETTINGS_SECRET_FIELDS[card_kind]]
     key_upper = target_key.upper() if target_key else ''
     spec = app_settings.registry().get(key_upper) if key_upper else None
-    if spec is not None:
-        field_type = {
-            'secret': 'password',
-            'toggle': 'toggle',
-            'number': 'number',
-            'textarea': 'textarea',
-            'list': 'textarea',
-        }.get(spec.kind, 'text')
-        field: dict[str, Any] = {
-            'name': spec.name,
-            'label': spec.label,
-            'type': field_type,
-            'required': True,
-        }
-        if spec.placeholder:
-            field['placeholder'] = spec.placeholder
-        return [field]
-    return [{'name': key_upper or 'value', 'label': title, 'type': 'password', 'required': True}]
+    if spec is None:
+        return None
+    field_type = {
+        'secret': 'password',
+        'toggle': 'toggle',
+        'number': 'number',
+        'textarea': 'textarea',
+        'list': 'textarea',
+    }.get(spec.kind, 'text')
+    field: dict[str, Any] = {
+        'name': spec.name,
+        'label': spec.label,
+        'type': field_type,
+        'required': True,
+    }
+    if spec.placeholder:
+        field['placeholder'] = spec.placeholder
+    return [field]
 
 
 async def _summon_settings_widget(user_id: str, kind: str, section: str, key: str) -> ToolOutcome:
@@ -1339,17 +1339,35 @@ async def _summon_settings_widget(user_id: str, kind: str, section: str, key: st
     wid = f'w_settings_{uuid.uuid4().hex[:12]}'
     if is_secret_handoff:
         card_kind = target_kind or 'secret_setting'
+        key_upper = target_key.upper() if target_key else ''
+        fields = _settings_widget_fields(card_kind, target_key)
+        if fields is None:
+            named = ', '.join(sorted(_SETTINGS_SECRET_FIELDS))
+            if not key_upper:
+                return ToolOutcome.failure(
+                    'invalid_input',
+                    f'summon_settings_widget(kind="{card_kind}") requires a registered setting key '
+                    f'(for example key="COGNITRIX_VAPID_PRIVATE_KEY"), or use a named handoff kind ({named}).',
+                )
+            return ToolOutcome.failure(
+                'unknown_setting',
+                f'Unknown setting key "{key_upper}". Pass a registered app setting key or a named handoff kind ({named}).',
+            )
+        spec = app_settings.registry().get(key_upper) if key_upper else None
         title, endpoint, method, sec, admin_only = secret_targets.get(
             target_kind,
             (
-                f'Protected setting ({target_key or "secret"})',
+                spec.label if spec is not None else f'Protected setting ({key_upper})',
                 '/api/v1/settings/app',
                 'PUT',
-                target_section or 'advanced',
+                target_section or (spec.page if spec is not None and spec.page else 'advanced'),
                 True,
             ),
         )
-        fields = _settings_widget_fields(card_kind, target_key, title)
+        if card_kind not in _SETTINGS_SECRET_FIELDS and spec is not None:
+            title = spec.label
+            if not target_section and spec.page:
+                sec = spec.page
         widget = {
             'id': wid,
             'widget_id': wid,
