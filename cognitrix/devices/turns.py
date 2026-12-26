@@ -241,8 +241,18 @@ async def hold(session: Any):
     async def claim(peer: str) -> str | None:
         if peer == me:
             return _reserve(svc, sid, me, token, local=True)
+        was_contacted = peer in contacted
         contacted.add(peer)
-        return await svc.call(peer, 'turn_claim', args, timeout=5)
+        try:
+            conflict = await svc.call(peer, 'turn_claim', args, timeout=5)
+        except CallError as exc:
+            if exc.code == 'unknown' or (exc.code == 'offline' and not was_contacted):
+                contacted.discard(peer)
+            elif exc.code in ('timeout', 'interrupted'):
+                timed_out.add(peer)
+            raise
+        timed_out.discard(peer)
+        return conflict
 
     async def beat() -> None:
         while True:
@@ -250,7 +260,6 @@ async def hold(session: Any):
             for peer in sorted(online_peers()):
                 try:
                     conflict = await claim(peer)
-                    timed_out.discard(peer)
                     if conflict and conflict < me:
                         # Two offline turns met. Both sides choose the same
                         # survivor; the higher device id gives up its turn.
@@ -274,10 +283,6 @@ async def hold(session: Any):
             except CallError as exc:
                 if peer == me or exc.code not in _UNREACHABLE_CLAIM_CODES:
                     raise
-                if exc.code in ('offline', 'unknown'):
-                    contacted.discard(peer)
-                elif exc.code == 'timeout':
-                    timed_out.add(peer)
                 logger.warning('Could not confirm turn reservation on %s (%s); continuing locally', peer, exc.code)
                 continue
             if conflict:

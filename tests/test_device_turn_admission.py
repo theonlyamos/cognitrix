@@ -355,8 +355,7 @@ async def test_hold_continues_locally_when_peer_turn_claim_is_unreachable(code, 
 
     monkeypatch.setattr(runner, 'call', failing_call)
     monkeypatch.setattr(Session, 'get', AsyncMock(return_value=None))
-    update_mock = AsyncMock()
-    monkeypatch.setattr(Session, 'update_one', update_mock)
+    monkeypatch.setattr(Session, 'update_one', AsyncMock())
 
     entered, release = asyncio.Event(), asyncio.Event()
     task = asyncio.create_task(enter(runner, session, entered, release))
@@ -372,7 +371,51 @@ async def test_hold_continues_locally_when_peer_turn_claim_is_unreachable(code, 
     releases = [item for item in recorded if item[1].get('release')]
     if code in ('offline', 'unknown'):
         assert not releases
-    elif code == 'timeout':
+    else:
+        assert len(releases) == 1 and releases[0][2] == 2
+
+
+@pytest.mark.parametrize('code', ['timeout', 'interrupted', 'unknown'])
+async def test_heartbeat_error_updates_release_bookkeeping(code, devices, monkeypatch):
+    runner, _peer = devices
+    session = chat(runner, id=f'heartbeat-{code}')
+    monkeypatch.setattr(Session, 'get', AsyncMock(return_value=None))
+    monkeypatch.setattr(Session, 'update_one', AsyncMock())
+    monkeypatch.setattr(turns, 'BEAT_S', 0.02)
+
+    recorded: list[tuple[str, dict, float | None]] = []
+    beat_failed = asyncio.Event()
+    acquires = 0
+
+    async def flaky_call(target, op, args, _on_event=None, timeout=None):
+        nonlocal acquires
+        recorded.append((op, dict(args), timeout))
+        if args.get('release'):
+            return None
+        acquires += 1
+        if code == 'unknown':
+            if acquires >= 2:
+                beat_failed.set()
+            raise calls.CallError('unknown', 'peer lacks turn_claim')
+        if acquires >= 2:
+            beat_failed.set()
+            raise calls.CallError(code, f'peer {code} on beat')
+        return None
+
+    monkeypatch.setattr(runner, 'call', flaky_call)
+    entered, release = asyncio.Event(), asyncio.Event()
+    task = asyncio.create_task(enter(runner, session, entered, release))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        await asyncio.wait_for(beat_failed.wait(), 5)
+    finally:
+        release.set()
+        await task
+
+    releases = [item for item in recorded if item[1].get('release')]
+    if code == 'unknown':
+        assert not releases
+    else:
         assert len(releases) == 1 and releases[0][2] == 2
 
 
