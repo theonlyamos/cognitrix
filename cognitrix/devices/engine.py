@@ -196,6 +196,63 @@ def _q(name: str) -> str:
     return '"' + str(name).replace('"', '""') + '"'
 
 
+def delete_local_rows(db_path: str, table: str, row_ids: Iterable[str]) -> list[str]:
+    """Delete rows on this device only without emitting sync tombstones.
+
+    Removes the rows from ``table`` and clears any resulting ``syncdirty``,
+    ``syncstate``, and ``syncneeds`` rows inside one ``BEGIN IMMEDIATE``
+    transaction, so a concurrent capture (in this process or another) never
+    broadcasts a delete tombstone to paired devices. Rows already deleted
+    before this transaction starts are left untouched in sync bookkeeping so an
+    explicit user deletion's pending tombstone is never swallowed.
+    """
+    ids = list(dict.fromkeys(str(rid) for rid in row_ids if rid))
+    if not ids:
+        return []
+
+    def _run() -> list[str]:
+        conn = sqlite3.connect(str(db_path), timeout=SQLITE_CONNECT_TIMEOUT_SECONDS, isolation_level=None)
+        apply_sqlite_pragmas(conn)
+        deleted: list[str] = []
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if table not in tables:
+                conn.execute('COMMIT')
+                return []
+            has_dirty = 'syncdirty' in tables
+            has_state = 'syncstate' in tables
+            has_needs = 'syncneeds' in tables
+            quoted = _q(table)
+            for start in range(0, len(ids), 200):
+                batch = ids[start:start + 200]
+                marks = ', '.join('?' for _ in batch)
+                existing = [str(r[0]) for r in conn.execute(
+                    f'SELECT id FROM {quoted} WHERE id IN ({marks})', batch
+                )]
+                if not existing:
+                    continue
+                emarks = ', '.join('?' for _ in existing)
+                conn.execute(f'DELETE FROM {quoted} WHERE id IN ({emarks})', existing)
+                if has_dirty:
+                    conn.execute(f'DELETE FROM syncdirty WHERE tbl=? AND row_id IN ({emarks})', [table, *existing])
+                if has_state:
+                    conn.execute(f'DELETE FROM syncstate WHERE tbl=? AND row_id IN ({emarks})', [table, *existing])
+                if has_needs:
+                    conn.execute(f'DELETE FROM syncneeds WHERE tbl=? AND row_id IN ({emarks})', [table, *existing])
+                deleted.extend(existing)
+            conn.execute('COMMIT')
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+        finally:
+            conn.close()
+        return deleted
+
+    return retry_sqlite_locked_sync(_run)
+
+
 class Engine:
     """Sync bookkeeping for one database file. Thread-safe per call (each call
     opens its own connection); callers serialise calls that write."""

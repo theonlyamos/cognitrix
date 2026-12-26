@@ -469,7 +469,120 @@ async def test_show_screenshot_on_a_paired_pc_uses_the_pc(db, monkeypatch):
     assert '[0] button "Save"' in outcome.text
 
 
-# ------------------------------------------------------------------ PR #380 regression tests (C4, C5, W10, S4)
+# ------------------------------------------------------------------ PR #379 & #380 regression tests
+
+async def test_prune_rows_prioritizes_unshared_and_local_task_rows(db, monkeypatch):
+    from cognitrix.produced_files import service, storage
+    from cognitrix.produced_files.models import ProducedFile
+
+    removed: list[tuple[str, str]] = []
+    monkeypatch.setattr(storage, 'remove_folder', lambda owner, file_id: removed.append((owner, file_id)))
+
+    old_chat = ProducedFile(
+        owner_id='u1', session_id='s1', name='old-chat.txt', created='2026-01-01 00:00:00',
+        shared=False, shown=False,
+    )
+    newer_task = ProducedFile(
+        owner_id='u1', task_id='t1', name='task-shelf.txt', created='2026-01-02 00:00:00',
+        shared=False, shown=False,
+    )
+    shared_task = ProducedFile(
+        owner_id='u1', task_id='t1', name='task-shared.pdf', created='2026-01-03 00:00:00',
+        shared=True, shown=True,
+    )
+    shared_chat = ProducedFile(
+        owner_id='u1', session_id='s1', name='chat-shared.pdf', created='2026-01-04 00:00:00',
+        shared=True, shown=True,
+    )
+    for row in (old_chat, newer_task, shared_task, shared_chat):
+        await row.save()
+
+    # Cap 3: unshared local task shelf row is pruned before an older unshared chat row.
+    monkeypatch.setattr(service, 'MAX_ROWS_PER_OWNER', 3)
+    await service._prune_rows('u1')  # noqa: SLF001
+    remaining = {str(r.id) for r in await ProducedFile.find({'owner_id': 'u1'}) or []}
+    assert remaining == {str(old_chat.id), str(shared_task.id), str(shared_chat.id)}
+    assert removed == [('u1', str(newer_task.id))]
+
+    # Cap 2: next to go is the unshared chat row; shared deliverables remain.
+    monkeypatch.setattr(service, 'MAX_ROWS_PER_OWNER', 2)
+    await service._prune_rows('u1')  # noqa: SLF001
+    remaining = {str(r.id) for r in await ProducedFile.find({'owner_id': 'u1'}) or []}
+    assert remaining == {str(shared_task.id), str(shared_chat.id)}
+    assert removed == [('u1', str(newer_task.id)), ('u1', str(old_chat.id))]
+
+    # Cap 1 among deliverables: prune oldest first (not task-first).
+    shared_task_newer = ProducedFile(
+        owner_id='u1', task_id='t1', name='task-newer.pdf', created='2026-01-05 00:00:00',
+        shared=True, shown=True,
+    )
+    await shared_task_newer.save()
+    monkeypatch.setattr(service, 'MAX_ROWS_PER_OWNER', 1)
+    await service._prune_rows('u1')  # noqa: SLF001
+    remaining = {str(r.id) for r in await ProducedFile.find({'owner_id': 'u1'}) or []}
+    assert remaining == {str(shared_task_newer.id)}
+
+
+async def test_share_and_share_image_in_task_survive_pruning_at_chat_cap(db, monkeypatch):
+    import io as _io
+
+    from PIL import Image
+
+    from cognitrix.common import folders as F
+    from cognitrix.produced_files import service, storage
+    from cognitrix.produced_files.models import ProducedFile
+    from cognitrix.tools.utils import reset_execution_context
+
+    # Owner is already at MAX_ROWS_PER_OWNER with shared/shown chat files.
+    chat1 = ProducedFile(
+        owner_id='u1', session_id='s1', name='chat-1.pdf', created='2026-01-01 00:00:00',
+        shared=True, shown=True,
+    )
+    chat2 = ProducedFile(
+        owner_id='u1', session_id='s1', name='chat-2.pdf', created='2026-01-02 00:00:00',
+        shared=True, shown=True,
+    )
+    for row in (chat1, chat2):
+        await row.save()
+    monkeypatch.setattr(service, 'MAX_ROWS_PER_OWNER', 2)
+
+    buf = _io.BytesIO()
+    Image.new('RGB', (40, 30), (10, 20, 30)).save(buf, format='PNG')
+    _png(db / 'task-chart.png')
+
+    token = _as('u1', db, task_id='t1', agent_id='a1', run_id='r1')
+    try:
+        shot = await service.share_image(buf.getvalue(), 'shot.png', caption='Screenshot')
+        assert await ProducedFile.get(str(shot.id)) is not None
+        assert storage.resolve(shot.storage_key).is_file()
+        assert await ProducedFile.get(str(chat1.id)) is None
+
+        # A second shared output in the task keeps both the new file and the
+        # just-captured screenshot, evicting the remaining older chat file.
+        rows, errors = await service.share(['task-chart.png'], caption='Chart')
+        assert not errors and len(rows) == 1
+        shared_row = rows[0]
+        assert await ProducedFile.get(str(shared_row.id)) is not None
+        assert storage.resolve(shared_row.storage_key).is_file()
+        assert await ProducedFile.get(str(shot.id)) is not None
+        assert storage.resolve(shot.storage_key).is_file()
+        assert await ProducedFile.get(str(chat2.id)) is None
+    finally:
+        reset_execution_context(token)
+
+    # files_made() also protects the files it returns even when timestamps collide.
+    same_ts = '2026-01-01 00:00:00'
+    monkeypatch.setattr(service, 'now', lambda: same_ts)
+    since = time.time() - 2
+    (db / 'fresh-note.txt').write_text('fresh output')
+    refs = await service.files_made(
+        owner_id='u1', agent_id='a1', session_id='', task_id='t1', run_id='r2',
+        since=since, folders=[F.Folder(str(db), F.WRITE, 'work', True)],
+    )
+    fresh = [r for r in refs if r['name'] == 'fresh-note.txt']
+    assert len(fresh) == 1
+    assert await ProducedFile.get(fresh[0]['id']) is not None
+
 
 async def test_store_from_preserves_part_and_thumb_on_error_and_removes_empty_folder(db):
     from cognitrix.produced_files import service, storage
@@ -544,7 +657,7 @@ async def test_store_from_preserves_existing_eager_thumb_when_preview_returns_no
     assert thumb_path.is_file()
 
 
-async def test_grouped_prune_rows_caps_by_stored_count_and_protects_sole_holders(db, monkeypatch):
+async def test_grouped_prune_rows_protects_sole_holders_and_is_idempotent(db, monkeypatch):
     from cognitrix.devices import blobs, files as group_files
     from cognitrix.produced_files import service, storage
     from cognitrix.produced_files.models import PC, SANDBOX, ProducedFile
@@ -561,13 +674,15 @@ async def test_grouped_prune_rows_caps_by_stored_count_and_protects_sole_holders
         return key, p
 
     # 3 unstored synced rows (push total rows well above MAX_ROWS_PER_OWNER=2)
+    unstored_ids = []
     for i in range(3):
         r = ProducedFile(owner_id='u1', session_id='s1', name=f'remote-unstored-{i}.bin',
                          source=SANDBOX, made_on='dev-peer', stored=False,
                          created=f'2026-12-26 10:00:0{i}')
         await r.save()
+        unstored_ids.append(str(r.id))
 
-    # 1 sole-holder local sandbox file (made_on == me, ephemeral -> MUST NOT be evicted)
+    # 1 sole-holder local sandbox file (made_on == me, ephemeral -> MUST NOT be pruned)
     sole_sandbox = ProducedFile(owner_id='u1', session_id='s1', name='sole-sandbox.bin',
                                 source=SANDBOX, path='/sandbox/sole.bin', made_on='dev-local',
                                 stored=True, created='2026-12-26 10:01:00')
@@ -575,7 +690,7 @@ async def test_grouped_prune_rows_caps_by_stored_count_and_protects_sole_holders
     sk, sp = _make_stored(str(sole_sandbox.id), 'sole-sandbox.bin', b'sole-sandbox')
     await ProducedFile.update_one({'id': str(sole_sandbox.id)}, {'storage_key': sk})
 
-    # 1 local PC file backed by a still-present file on disk (eligible for eviction)
+    # 1 local PC file backed by a still-present file on disk (eligible for local prune)
     backed_file = db / 'backed.bin'
     backed_file.write_bytes(b'backed-pc')
     pc_backed = ProducedFile(owner_id='u1', session_id='s1', name='backed.bin',
@@ -585,7 +700,7 @@ async def test_grouped_prune_rows_caps_by_stored_count_and_protects_sole_holders
     pk, pp = _make_stored(str(pc_backed.id), 'backed.bin', b'backed-pc')
     await ProducedFile.update_one({'id': str(pc_backed.id)}, {'storage_key': pk})
 
-    # 2 remote stored copies (made_on == dev-peer -> eligible for eviction)
+    # 2 remote stored copies (made_on == dev-peer -> eligible for local prune)
     rem_rows = []
     for i in range(2):
         r = ProducedFile(owner_id='u1', session_id='s1', name=f'rem-{i}.bin',
@@ -596,17 +711,18 @@ async def test_grouped_prune_rows_caps_by_stored_count_and_protects_sole_holders
         await ProducedFile.update_one({'id': str(r.id)}, {'storage_key': rk})
         rem_rows.append((r, rp))
 
-    # Total rows = 7 (extra = 5), stored_synced = 4 (stored_extra = 4 - 2 = 2).
-    # First prune must evict at most 2 stored copies (NOT 5!) and never evict sole_sandbox.
+    # Total rows = 7 (extra = 5). Local pruning removes 5 eligible oldest rows
+    # (3 unstored + pc_backed + rem-0), preserving sole_sandbox and rem-1.
     await service._prune_rows('u1')  # noqa: SLF001
 
-    assert (await ProducedFile.get(str(sole_sandbox.id))).stored is True and sp.is_file()
-    # pc_backed (oldest eligible) and rem-0 (second oldest eligible) evicted; rem-1 stays!
-    assert (await ProducedFile.get(str(pc_backed.id))).stored is False and not pp.exists()
-    assert (await ProducedFile.get(str(rem_rows[0][0].id))).stored is False and not rem_rows[0][1].exists()
-    assert (await ProducedFile.get(str(rem_rows[1][0].id))).stored is True and rem_rows[1][1].is_file()
+    remaining = await ProducedFile.find({'owner_id': 'u1'}) or []
+    assert {str(r.id) for r in remaining} == {str(sole_sandbox.id), str(rem_rows[1][0].id)}
+    assert sp.is_file()
+    assert not pp.exists()
+    assert not rem_rows[0][1].exists()
+    assert rem_rows[1][1].is_file()
 
-    # Repeated calls when stored_synced == 2 <= MAX_ROWS_PER_OWNER must evict ZERO (no runaway eviction)!
+    # Repeated calls when row count == MAX_ROWS_PER_OWNER must prune ZERO (no runaway eviction)!
     await service._prune_rows('u1')  # noqa: SLF001
     await service._prune_rows('u1')  # noqa: SLF001
     assert (await ProducedFile.get(str(sole_sandbox.id))).stored is True and sp.is_file()
@@ -635,7 +751,7 @@ async def test_forget_and_unpaired_prune_clean_syncpins_syncblobs_and_transfers(
     assert sha1 not in blobs._TRANSFERS  # noqa: SLF001
     assert ('produced_files', str(r1.id)) not in blobs._REF_TRANSFERS  # noqa: SLF001
 
-    # 2. Unpaired _prune_rows calls forget_blob(force_unpin=True) on deleted rows
+    # 2. _prune_rows calls forget_blob(force_unpin=True) on locally pruned rows
     monkeypatch.setattr(service, 'MAX_ROWS_PER_OWNER', 1)
     monkeypatch.setattr(service, '_db_has_sync_triggers', lambda: False)
     sha2 = 'b' * 64

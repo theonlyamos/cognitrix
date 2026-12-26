@@ -506,3 +506,68 @@ async def test_a_picture_no_device_has_isnt_asked_for_on_every_view(monkeypatch)
     assert not await files.fetch_artifact(picture, 'original', None)
     assert not await files.fetch_artifact(picture, 'original', None)
     assert asked == ['chat-1']
+
+
+async def test_local_row_pruning_does_not_tombstone_synced_files_on_peers(pair, monkeypatch):  # noqa: F811
+    from odbms import DBMS
+
+    from cognitrix.produced_files import service as produced_service
+    from cognitrix.produced_files import storage
+    from cognitrix.produced_files.models import ProducedFile
+
+    a, b = pair
+    sid = _session(a)
+    older = _file(a, sid, name='older.txt', created='2026-01-01 00:00:00')
+    newer = _file(a, sid, name='newer.txt', created='2026-01-02 00:00:00')
+    sync(a, b)
+    b.engine.take_dropped()
+
+    removed: list[tuple[str, str]] = []
+    monkeypatch.setattr(storage, 'remove_folder', lambda owner, file_id: removed.append((owner, file_id)))
+    monkeypatch.setattr(produced_service, 'MAX_ROWS_PER_OWNER', 1)
+    # Simulate a process (such as a task worker) where devices.service is not running.
+    monkeypatch.setattr(service_module, '_service', None)
+
+    prev_db = DBMS.Database
+    await DBMS.initialize_async('sqlite', database=a.engine.db_path)
+    try:
+        await produced_service._prune_rows(a.owner)  # noqa: SLF001
+        sync(a, b)
+
+        # Pruned locally on A (and its local folder removed), but preserved on B with no tombstone.
+        assert a.one('SELECT COUNT(*) FROM produced_files WHERE id=?', older)[0] == 0
+        assert a.one('SELECT COUNT(*) FROM produced_files WHERE id=?', newer)[0] == 1
+        assert removed == [(a.owner, older)]
+        assert b.one('SELECT COUNT(*) FROM produced_files WHERE id=?', older)[0] == 1
+        assert b.one('SELECT COUNT(*) FROM produced_files WHERE id=?', newer)[0] == 1
+        assert b.engine.take_dropped() == []
+        assert a.one("SELECT COUNT(*) FROM synclog WHERE tbl='produced_files' AND row_id=? AND body LIKE '%\"del\"%'",
+                     older)[0] == 0
+
+        # Explicit user deletion (forget) still emits a tombstone and removes the file on B.
+        kept_row = await ProducedFile.get(newer)
+        assert kept_row is not None
+        await produced_service.forget(kept_row)
+        sync(a, b)
+        assert b.one('SELECT COUNT(*) FROM produced_files WHERE id=?', newer)[0] == 0
+    finally:
+        await DBMS.disconnect_async()
+        DBMS.Database = prev_db
+
+
+def test_delete_local_rows_preserves_concurrent_explicit_delete_tombstone(pair):  # noqa: F811
+    from cognitrix.devices.engine import delete_local_rows
+
+    a, b = pair
+    sid = _session(a)
+    fid = _file(a, sid)
+    sync(a, b)
+    assert b.one('SELECT COUNT(*) FROM produced_files WHERE id=?', fid)[0] == 1
+
+    # Simulate explicit deletion occurring before local pruning acquires the SQLite write lock.
+    a.run('DELETE FROM produced_files WHERE id=?', fid)
+    assert delete_local_rows(a.engine.db_path, 'produced_files', [fid]) == []
+
+    # The explicit deletion's pending tombstone must still sync to B.
+    sync(a, b)
+    assert b.one('SELECT COUNT(*) FROM produced_files WHERE id=?', fid)[0] == 0

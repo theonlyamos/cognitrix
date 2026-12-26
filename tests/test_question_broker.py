@@ -173,3 +173,50 @@ async def test_deadline_auto_submits_recommended_answer_without_cancelling_futur
     assert answer.auto_submitted is True
     assert pending_question('user-1', 'stream-1') is None
     assert events[0]['auto_submit_at'].endswith('Z')
+
+
+def _secret_spec():
+    import dataclasses
+
+    spec = QuestionSpec.from_tool_args(
+        prompt='Share a token: GITHUB_TOKEN',
+        options=[{'id': 'saved', 'label': 'Save'}],
+    )
+    return dataclasses.replace(spec, secret={'name': 'GITHUB_TOKEN', 'kind': 'token', 'hosts': ['api.github.com']})
+
+
+@pytest.mark.asyncio
+async def test_secret_question_rejects_default_answer_and_requires_allow_secret():
+    task, events = await _start(_secret_spec())
+    request_id = events[0]['request_id']
+
+    assert await resolve_question(
+        request_id, 'user-1', QuestionAction.ANSWER, text='ghp_plaintext_secret',
+    ) is False
+    assert await resolve_question(
+        request_id, 'user-1', QuestionAction.ANSWER, option_id='saved',
+    ) is False
+    assert await resolve_question(
+        request_id, 'user-1', QuestionAction.ANSWER,
+        answers=[{'question_id': 'q1', 'option_ids': ['saved']}],
+    ) is False
+    assert not task.done()
+    assert pending_question('user-1', 'stream-1') is not None
+
+    assert await resolve_question(
+        request_id, 'user-1', QuestionAction.ANSWER, option_id='saved', allow_secret=True,
+    ) is True
+    answer = await task
+    assert answer.option_id == 'saved'
+    assert answer.text == 'Save'
+
+
+@pytest.mark.asyncio
+async def test_secret_question_cancel_still_works_without_allow_secret():
+    task, events = await _start(_secret_spec())
+    request_id = events[0]['request_id']
+
+    assert await resolve_question(request_id, 'user-1', QuestionAction.CANCEL) is True
+    with pytest.raises(QuestionTurnCancelled):
+        await task
+    assert not broker._PENDING

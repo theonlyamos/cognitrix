@@ -78,6 +78,7 @@ WATCH_SECONDS = 20.0
 INLINE_WAIT_SECONDS = 1500.0
 
 _RATE_LIMIT = re.compile(r'\b(429|rate.?limit|overloaded|too many requests|quota)\b', re.IGNORECASE)
+_NON_MODEL_ERROR_KINDS = frozenset({'device_call', 'agent_chat', 'timeout'})
 
 
 def worker_timeout() -> float:
@@ -2500,6 +2501,7 @@ async def _turn_ended(live: _Live, swarm_id: str, name: str, status: str, reply:
         return
 
     if status == 'error' and not capped and _override(worker) and not live.raw.get(name) \
+            and getattr(run, 'error_kind', '') not in _NON_MODEL_ERROR_KINDS \
             and await _may_go_on(live, swarm, name) and await _own_model_allowed(swarm, worker):
         # The model picked for it failed before it did anything (retired, no
         # credit, a key taken away): once more on its agent's own model.
@@ -3039,14 +3041,16 @@ async def _run_inline(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text: s
         # What it did is kept for writing its result up (see _turn_ended).
         status = 'error'
         live.worked[name], chunks = _inline_turn(session, chunks), []
-        live.runs[name] = _Failure('timed out')
+        live.runs[name] = _Failure('timed out', error_kind='timeout')
     except Exception as exc:
         logger.exception('Inline swarm worker %s failed', name)
+        from cognitrix.devices.calls import CallError
+
         status = 'error'
         if session is not None:
             live.worked[name] = _inline_turn(session, chunks)
         chunks = []
-        live.runs[name] = _Failure(str(exc))
+        live.runs[name] = _Failure(str(exc), error_kind='device_call' if isinstance(exc, CallError) else '')
     inbox = live.inboxes.pop(name, None)
     if inbox is not None:
         inbox.finish({'type': 'turn_stopped' if status == 'stopped' else 'turn_complete', 'content': ''})
@@ -3082,6 +3086,7 @@ def _turn_limit(live: _Live) -> float:
 class _Failure:
     """Stands in for a chat run so an inline failure keeps its message."""
     message: str
+    error_kind: str = ''
 
     @property
     def events(self) -> list[dict[str, Any]]:

@@ -2,6 +2,7 @@ import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, 
 import { UNSAFE_NavigationContext } from 'react-router-dom';
 import { API_BASE, browserTimezone, detailText } from '@/lib/api';
 import { useOptionalTheme } from '@/context/ThemeContext';
+import { readMirroredActiveView, stageTargetToQueryParams } from '@/context/ActiveViewContext';
 import { useResource } from '@/hooks/useResource';
 import { useUiActionBus } from '@/hooks/useUiActionBus';
 import { LIGHT } from '@/lib/sharedGet';
@@ -13,7 +14,7 @@ import { VoiceActivityDetector } from '@/lib/vad';
 import { cn } from '@/lib/utils';
 import { getLanguage, LANGUAGES, setLanguage, tr, type LanguageCode } from '@/lib/i18n';
 import { setSpeechPrefs } from '@/lib/speech';
-import { getUiMode, setUiMode } from '@/lib/uiMode';
+import { getShellMode, setShellMode } from '@/lib/uiMode';
 import {
   currentViewport,
   isSafeInternalRoute,
@@ -438,16 +439,28 @@ export default function QuickAsk() {
       }
     },
     onNavigate: (payload) => {
+      if (!shownRef.current) return;
       navigateFromQuickAsk(payload.path, Boolean(payload.replace));
     },
-    onOpenStage: (payload) => {
+    onOpenStage: (payload, event) => {
+      if (!shownRef.current) return;
+      if (getShellMode() === 'stage') {
+        const qs = stageTargetToQueryParams(payload.target);
+        if (qs) {
+          const params = new URLSearchParams(qs);
+          const activeChatId = sessionId || event.session_id;
+          if (activeChatId) params.set('chat', activeChatId);
+          navigateFromQuickAsk(`/home?${params.toString()}`, false);
+          return;
+        }
+      }
       const route = stageTargetToRoute(payload.target);
       if (route) navigateFromQuickAsk(route, false);
     },
     onSetUi: (payload) => {
       if (payload.key === 'shellMode') {
         const val = String(payload.value || '').toLowerCase();
-        setUiMode(val === 'stage' || val === 'chill' ? 'chill' : 'full');
+        setShellMode(val === 'stage' || val === 'chill' ? 'stage' : 'classic');
         return;
       }
       if (payload.key === 'themeMode' || payload.key === 'colorMode') {
@@ -830,14 +843,19 @@ export default function QuickAsk() {
       // list read before it is not handed out again (lib/sharedGet.ts).
       const send = (session: string | null) => {
         noteServerChange();
+        const mirrored = readMirroredActiveView();
         const activeView: ActiveViewSnapshot = {
-          route: '/quick',
-          shell_mode: getUiMode() === 'chill' ? 'stage' : 'classic',
+          ...(mirrored ?? { route: '/quick' }),
+          shell_mode: getShellMode(),
           ...(themeCtx?.mode ? { color_mode: themeCtx.mode } : {}),
           language: getLanguage(),
-          viewport: currentViewport(),
-          ...(session ? { session_id: session } : {}),
+          viewport: mirrored?.viewport ?? currentViewport(),
         };
+        if (session) {
+          activeView.session_id = session;
+        } else {
+          delete activeView.session_id;
+        }
         return fetch(`${API_BASE}/agents/${activeAgentId}/quick-ask`, {
           method: 'POST',
           headers: {

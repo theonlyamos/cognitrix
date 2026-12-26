@@ -9,6 +9,7 @@ import logging
 import os
 import time
 import weakref
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -202,102 +203,122 @@ async def _keep_within_quota(owner_id: str, keep: str = '') -> None:
         total -= int(r.size_bytes or 0)
 
 
-async def _prune_rows(owner_id: str, keep: set[str] | None = None) -> None:
+def _sqlite_db_path() -> str | None:
+    from odbms import DBMS
+
+    database = DBMS.Database
+    if getattr(database, 'dbms', '') != 'sqlite':
+        return None
+    path = str((getattr(database, 'config', {}) or {}).get('database') or '')
+    if not path or path == ':memory:' or path.startswith('file::memory:'):
+        return None
+    return path
+
+
+def _remove_folders(owner_id: str, file_ids: list[str]) -> None:
+    for file_id in file_ids:
+        storage.remove_folder(owner_id, file_id)
+
+
+def _forget_pruned_blobs(entries: list[tuple[str, str]]) -> None:
+    from cognitrix.devices import blobs
+
+    for rid, sha in entries:
+        with contextlib.suppress(Exception):
+            blobs.forget_blob(sha256=sha, ref_table='produced_files', ref_id=rid, force_unpin=True)
+
+
+def _prune_key(row: ProducedFile) -> tuple[bool, bool, str, str]:
+    deliverable = bool(row.shared or row.shown)
+    # Within unshared shelf rows, evict local-only task clutter before chat
+    # shelf rows. Once pruning reaches shared/shown deliverables, evict oldest
+    # first so newer task outputs are not evicted ahead of older chat files.
+    return (deliverable, deliverable or not bool(row.task_id), row.created or '', str(row.id))
+
+
+async def _prune_rows(owner_id: str, keep: Iterable[str] = ()) -> None:
     from cognitrix.devices import blobs, files as group_files, turns
 
     rows = await ProducedFile.find({'owner_id': owner_id}) or []
     extra = len(rows) - MAX_ROWS_PER_OWNER
     if extra <= 0:
         return
-    keep_ids = set(keep or ())
+    protected = {str(rid) for rid in keep if rid}
     pinned_ids, pinned_shas = await asyncio.to_thread(blobs.pinned_ref_ids, 'produced_files', owner_id=owner_id)
+    candidates = [
+        r for r in rows
+        if str(r.id) not in protected
+        and str(r.id) not in pinned_ids
+        and not (getattr(r, 'sha256', '') and str(r.sha256) in pinned_shas)
+    ]
+    if not candidates:
+        return
+
     me = group_files.this_device()
     grouped = bool(me) or await asyncio.to_thread(_db_has_sync_triggers)
     if grouped:
-        unsynced = [r for r in rows if not (r.session_id or r.shared or r.shown)]
-        unsynced.sort(key=lambda r: (r.created or '', str(r.id)))
-        pruned = 0
-        for r in unsynced:
-            if pruned >= extra:
-                break
-            rid = str(r.id)
-            sha = str(getattr(r, 'sha256', '') or '')
-            if rid in keep_ids or rid in pinned_ids or (sha and sha in pinned_shas):
+        # Protect stored local-origin sole-holder copies (e.g. ephemeral sandbox
+        # files) that are neither backed by a still-present local path nor
+        # confirmed on a paired peer.
+        local_stored_ids: set[str] = set()
+        backed_local_ids: set[str] = set()
+        shas_to_confirm: list[str] = []
+        for r in candidates:
+            if not r.stored:
                 continue
-            await asyncio.to_thread(storage.remove_folder, owner_id, rid)
-            await ProducedFile.delete_many({'id': rid})
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(
-                    blobs.forget_blob, sha256=sha, ref_table='produced_files', ref_id=rid, force_unpin=True,
-                )
-            pruned += 1
-        stored_synced = [
-            r for r in rows
-            if (r.session_id or r.shared or r.shown) and r.stored
-        ]
-        # Cap stored-copy eviction by the count of STORED rows (never total row
-        # count), so repeated calls cannot cause runaway eviction.
-        stored_extra = len(stored_synced) - MAX_ROWS_PER_OWNER
-        if stored_extra > 0:
-            stored_synced.sort(key=lambda r: (bool(r.shared or r.shown), r.created or '', str(r.id)))
-            local_origin_ids: set[str] = set()
-            backed_local_ids: set[str] = set()
-            shas_to_confirm: list[str] = []
-            for r in stored_synced:
-                rid = str(r.id)
+            made_on = str(getattr(r, 'made_on', '') or '')
+            is_local = (not made_on) or (bool(me) and made_on == me) or (not me and bool(getattr(r, 'path', '')))
+            if not is_local:
+                continue
+            rid = str(r.id)
+            local_stored_ids.add(rid)
+            if r.source in (SERVER, PC) and r.path and await asyncio.to_thread(_is_regular_file, str(r.path)):
+                backed_local_ids.add(rid)
+            else:
                 sha = str(getattr(r, 'sha256', '') or '')
-                if rid in keep_ids or rid in pinned_ids or (sha and sha in pinned_shas):
-                    continue
-                made_on = str(getattr(r, 'made_on', '') or '')
-                is_local = (not made_on) or (bool(me) and made_on == me) or (not me and bool(getattr(r, 'path', '')))
-                if not is_local:
-                    continue
-                local_origin_ids.add(rid)
-                if r.source in (SERVER, PC) and r.path and await asyncio.to_thread(_is_regular_file, str(r.path)):
-                    backed_local_ids.add(rid)
-                elif blobs.is_valid_sha(sha):
+                if blobs.is_valid_sha(sha):
                     shas_to_confirm.append(sha)
-            svc = turns.sync()
-            peer_confirmed = (
-                await blobs.shas_confirmed_on_peers(svc, shas_to_confirm)
-                if (svc is not None and shas_to_confirm)
-                else set()
+        svc = turns.sync()
+        peer_confirmed = (
+            await blobs.shas_confirmed_on_peers(svc, shas_to_confirm)
+            if (svc is not None and shas_to_confirm)
+            else set()
+        )
+        candidates = [
+            r for r in candidates
+            if not (
+                str(r.id) in local_stored_ids
+                and str(r.id) not in backed_local_ids
+                and str(getattr(r, 'sha256', '') or '') not in peer_confirmed
             )
-            evicted = 0
-            for r in stored_synced:
-                if evicted >= stored_extra:
-                    break
-                rid = str(r.id)
-                sha = str(getattr(r, 'sha256', '') or '')
-                if rid in keep_ids or rid in pinned_ids or (sha and sha in pinned_shas):
-                    continue
-                # Exclude sole-holder local copies not confirmed on a peer or
-                # backed by a still-present local path (protects ephemeral sandbox files).
-                if rid in local_origin_ids and rid not in backed_local_ids and sha not in peer_confirmed:
-                    continue
-                await asyncio.to_thread(storage.remove_folder, owner_id, rid)
-                await ProducedFile.update_one({'id': rid}, {'stored': False, 'storage_key': '', 'thumb_key': ''})
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(blobs.forget_blob, sha256=sha, ref_table='produced_files', ref_id=rid)
-                evicted += 1
-        return
+        ]
+        if not candidates:
+            return
 
-    rows.sort(key=lambda r: (bool(r.shared or r.shown), r.created or '', str(r.id)))
-    pruned = 0
-    for r in rows:
-        if pruned >= extra:
-            break
-        rid = str(r.id)
-        sha = str(getattr(r, 'sha256', '') or '')
-        if rid in keep_ids or rid in pinned_ids or (sha and sha in pinned_shas):
-            continue
-        await asyncio.to_thread(storage.remove_folder, owner_id, rid)
-        await ProducedFile.delete_many({'id': rid})
-        with contextlib.suppress(Exception):
-            await asyncio.to_thread(
-                blobs.forget_blob, sha256=sha, ref_table='produced_files', ref_id=rid, force_unpin=True,
-            )
-        pruned += 1
+    candidates.sort(key=_prune_key)
+    to_prune = candidates[:extra]
+    ids = [str(r.id) for r in to_prune]
+    sha_by_id = {str(r.id): str(getattr(r, 'sha256', '') or '') for r in to_prune}
+    db_path = _sqlite_db_path()
+    if db_path is not None:
+        # Local retention pruning must never emit SQLite sync tombstones, even
+        # when triggered from a task worker where devices.service is inactive.
+        from cognitrix.devices.engine import delete_local_rows
+
+        deleted = await asyncio.to_thread(delete_local_rows, db_path, 'produced_files', ids)
+        if deleted:
+            await asyncio.to_thread(_remove_folders, owner_id, deleted)
+            await asyncio.to_thread(_forget_pruned_blobs, [(rid, sha_by_id.get(rid, '')) for rid in deleted])
+        return
+    deleted_ids: list[str] = []
+    try:
+        for r in to_prune:
+            await ProducedFile.delete_many({'id': str(r.id)})
+            deleted_ids.append(str(r.id))
+    finally:
+        if deleted_ids:
+            await asyncio.to_thread(_remove_folders, owner_id, deleted_ids)
+            await asyncio.to_thread(_forget_pruned_blobs, [(rid, sha_by_id.get(rid, '')) for rid in deleted_ids])
 
 
 def _fetcher(row: ProducedFile, path: str, *, ws: Any = None, device_ctx: dict[str, Any] | None = None):
@@ -507,7 +528,7 @@ async def share(paths: list[str], caption: str = '') -> tuple[list[ProducedFile]
             continue
         rows.append(row)
     if rows:
-        await _prune_rows(str(ctx.user_id), keep={str(r.id) for r in rows})
+        await _prune_rows(str(ctx.user_id), keep=[str(r.id) for r in rows])
     return rows, errors
 
 
@@ -539,7 +560,7 @@ async def share_image(data: bytes, name: str, caption: str = '') -> ProducedFile
     except BaseException:
         await ProducedFile.delete_many({'id': str(row.id)})
         raise
-    await _prune_rows(str(ctx.user_id), keep={str(row.id)})
+    await _prune_rows(str(ctx.user_id), keep=[str(row.id)])
     return row
 
 
@@ -656,7 +677,7 @@ async def files_made(*, owner_id: str, agent_id: str, session_id: str, task_id: 
                 row.shown = True
                 await _notify_web_sync(row)
     if rows:
-        await _prune_rows(owner_id, keep={str(r.id) for r in rows})
+        await _prune_rows(owner_id, keep=[str(r.id) for r in (*shared, *rows)])
     return [ref(r) for r in shared] + [ref(r) for r in rows]
 
 

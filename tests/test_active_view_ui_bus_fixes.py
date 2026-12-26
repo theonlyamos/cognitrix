@@ -739,3 +739,31 @@ async def test_quick_ask_full_session_turn_ui_action_frame_has_full_payload_and_
     assert out_payload['action'] == 'refresh_store'
     assert out_payload['payload'] == {'stores': ['theme']}
     assert out_payload['session_id'] == 'qa-frame-1'
+
+
+@pytest.mark.parametrize(
+    'tab',
+    ['all', 'apps', 'pages', 'boards', 'images', 'documents', 'knowledge', 'shared'],
+)
+def test_active_view_preserves_all_library_stage_tabs(tab):
+    clean = sanitize_active_view({
+        'route': '/library',
+        'stage': {'kind': 'hosted_app', 'tab': tab},
+    })
+    assert clean == {
+        'route': '/library',
+        'stage': {'kind': 'hosted_app', 'tab': tab},
+    }
+    block = format_active_view_block(clean)
+    assert f'stage: kind=hosted_app tab={tab}' in block
+
+
+def test_active_view_still_strips_unknown_stage_tab():
+    clean = sanitize_active_view({
+        'route': '/library',
+        'stage': {'kind': 'hosted_app', 'tab': 'not_a_real_tab'},
+    })
+    assert clean == {
+        'route': '/library',
+        'stage': {'kind': 'hosted_app'},
+    }

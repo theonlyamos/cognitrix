@@ -491,7 +491,7 @@ export default function Inbox({
   // It stays on screen (and in its place in the list) until you move on.
   const [opened, setOpened] = useState<{ item: InboxItem; index: number } | null>(null);
   const [params, setParams] = useSearchParams();
-  const [localTab, setLocalTab] = useState<InboxTab>(() => toInboxTab(initialTab));
+  const [localTab, setLocalTab] = useState<InboxTab>(() => (embedded && itemIdProp ? 'needs' : toInboxTab(initialTab)));
 
   useEffect(() => {
     if (!embedded) return;
@@ -519,7 +519,7 @@ export default function Inbox({
   }, [inbox, opened]);
   const urlWanted = embedded ? null : params.get('item');
   const activeId = urlWanted || selectedId;
-  const selected = activeId ? items.find((i) => i.id === activeId) : inbox[0];
+  const selected = activeId ? items.find((i) => i.id === activeId) : (embedded ? undefined : inbox[0]);
 
   const open = (item: InboxItem) => {
     setSelectedId(item.id);
@@ -533,8 +533,22 @@ export default function Inbox({
 
   // Sync explicit itemId prop override when provided or updated (without blocking later user picks).
   const handledPropItemRef = useRef<string | undefined>(undefined);
+  const hadPropItemRef = useRef<boolean>(Boolean(itemIdProp));
   useEffect(() => {
-    if (!itemIdProp || !inboxLoaded) return;
+    if (!itemIdProp) {
+      if (embedded && (handledPropItemRef.current !== undefined || hadPropItemRef.current)) {
+        handledPropItemRef.current = undefined;
+        hadPropItemRef.current = false;
+        setSelectedId(null);
+        setOpened(null);
+      }
+      return;
+    }
+    hadPropItemRef.current = true;
+    if (embedded && handledPropItemRef.current !== itemIdProp) {
+      setLocalTab('needs');
+    }
+    if (!inboxLoaded) return;
     if (handledPropItemRef.current === itemIdProp) return;
     handledPropItemRef.current = itemIdProp;
     const item = inbox.find((i) => i.id === itemIdProp);
@@ -545,7 +559,7 @@ export default function Inbox({
       setOpened(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [itemIdProp, inboxLoaded]);
+  }, [embedded, itemIdProp, inboxLoaded]);
 
   // /inbox?item=<id> opens that item (the Dashboard links alerts here).
   useEffect(() => {
