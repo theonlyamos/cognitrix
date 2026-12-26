@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import { useLocation } from 'react-router-dom';
-import { TOGGLE_SIDEBAR_EVENT } from '@/components/Sidebar';
+import { SIDEBAR_STATE_CHANGED_EVENT, TOGGLE_SIDEBAR_EVENT } from '@/components/Sidebar';
 import { useOptionalStage } from '@/context/StageContext';
 import { useOptionalTheme } from '@/context/ThemeContext';
 import { useChatNav } from '@/lib/chatNav';
@@ -35,6 +35,7 @@ import { CHILL_PATH, useShellMode } from '@/lib/uiMode';
 export { routeToStageTarget };
 
 export const ACTIVE_VIEW_STORAGE_KEY = 'cognitrix.activeView';
+export const ACTIVE_VIEW_MIRROR_TTL_MS = 30 * 60 * 1000;
 const MIRROR_THROTTLE_MS = 500;
 const SIDEBAR_COLLAPSED_KEY = 'sidebar.collapsed';
 const RAIL_THREADS_PINNED_KEY = 'cognitrix.rail.threadsPinned';
@@ -235,14 +236,37 @@ export function stageTargetToQueryParams(target: StageTarget | Record<string, un
   return params.toString();
 }
 
+/** Clear the mirrored main-window `ActiveViewSnapshot` from localStorage (e.g. on logout). */
+export function clearMirroredActiveView(): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.removeItem(ACTIVE_VIEW_STORAGE_KEY);
+  } catch {
+    /* storage blocked */
+  }
+}
+
 /** Safely read and validate the mirrored main-window `ActiveViewSnapshot` from localStorage. */
-export function readMirroredActiveView(): ActiveViewSnapshot | null {
+export function readMirroredActiveView(now = Date.now()): ActiveViewSnapshot | null {
   if (typeof localStorage === 'undefined') return null;
   try {
     const raw = localStorage.getItem(ACTIVE_VIEW_STORAGE_KEY);
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
-    return sanitizeSnapshot(parsed);
+    if (!isRecord(parsed)) return null;
+    const isEnvelope = 'view' in parsed && isRecord(parsed.view);
+    const candidate = isEnvelope ? parsed.view : parsed;
+    const stampedAt = isEnvelope ? parsed.updatedAt : parsed._mirrored_at;
+    if (stampedAt !== undefined) {
+      if (
+        typeof stampedAt !== 'number' ||
+        !Number.isFinite(stampedAt) ||
+        now - stampedAt > ACTIVE_VIEW_MIRROR_TTL_MS
+      ) {
+        return null;
+      }
+    }
+    return sanitizeSnapshot(candidate);
   } catch {
     return null;
   }
@@ -464,16 +488,25 @@ const ActiveViewStoreContext = createContext<ActiveViewStore | null>(null);
 const noopSubscribe = (): (() => void) => () => {};
 const getNullSnapshot = (): ActiveViewState | null => null;
 
-function writeMirroredSnapshot(serialized: string): void {
+function writeMirroredSnapshot(snapshot: ActiveViewSnapshot): void {
   if (typeof localStorage === 'undefined') return;
   try {
-    localStorage.setItem(ACTIVE_VIEW_STORAGE_KEY, serialized);
+    localStorage.setItem(
+      ACTIVE_VIEW_STORAGE_KEY,
+      JSON.stringify({ ...snapshot, _mirrored_at: Date.now() }),
+    );
   } catch {
     /* storage blocked or quota exceeded */
   }
 }
 
-export function ActiveViewProvider({ children }: { children: ReactNode }) {
+export function ActiveViewProvider({
+  children,
+  mirror = true,
+}: {
+  children: ReactNode;
+  mirror?: boolean;
+}) {
   const location = useLocation();
   const shellMode = useShellMode();
   const stage = useOptionalStage();
@@ -492,12 +525,13 @@ export function ActiveViewProvider({ children }: { children: ReactNode }) {
       const next = currentViewport();
       setViewport((prev) => (prev === next ? prev : next));
     };
-    const onSidebarChange = () => {
+    const syncSidebarState = () => {
+      setClassicSidebarOpen(readClassicSidebarOpen());
+      setRailThreadsPinned(readRailThreadsPinned());
+    };
+    const onToggleSidebar = () => {
       // Sidebar writes localStorage in its own toggle listener; defer read to next microtask.
-      queueMicrotask(() => {
-        setClassicSidebarOpen(readClassicSidebarOpen());
-        setRailThreadsPinned(readRailThreadsPinned());
-      });
+      queueMicrotask(syncSidebarState);
     };
     const onStorage = (event: StorageEvent) => {
       if (event.key === null || event.key === SIDEBAR_COLLAPSED_KEY) {
@@ -508,11 +542,13 @@ export function ActiveViewProvider({ children }: { children: ReactNode }) {
       }
     };
     window.addEventListener('resize', onResize);
-    window.addEventListener(TOGGLE_SIDEBAR_EVENT, onSidebarChange);
+    window.addEventListener(TOGGLE_SIDEBAR_EVENT, onToggleSidebar);
+    window.addEventListener(SIDEBAR_STATE_CHANGED_EVENT, syncSidebarState);
     window.addEventListener('storage', onStorage);
     return () => {
       window.removeEventListener('resize', onResize);
-      window.removeEventListener(TOGGLE_SIDEBAR_EVENT, onSidebarChange);
+      window.removeEventListener(TOGGLE_SIDEBAR_EVENT, onToggleSidebar);
+      window.removeEventListener(SIDEBAR_STATE_CHANGED_EVENT, syncSidebarState);
       window.removeEventListener('storage', onStorage);
     };
   }, []);
@@ -559,32 +595,33 @@ export function ActiveViewProvider({ children }: { children: ReactNode }) {
   // Mirror sanitized `snapshot` to localStorage[ACTIVE_VIEW_STORAGE_KEY]:
   // immediate on initial mount, then throttled to 500ms, cleaned up on unmount.
   useEffect(() => {
+    if (!mirror) return;
     let lastWriteAt = 0;
     let lastWrittenJson: string | null = null;
-    let pendingJson: string | null = null;
+    let pending: { snapshot: ActiveViewSnapshot; json: string } | null = null;
     let timerId: number | null = null;
 
-    const flush = (json: string) => {
-      if (json === lastWrittenJson) return;
-      writeMirroredSnapshot(json);
-      lastWrittenJson = json;
+    const flush = (entry: { snapshot: ActiveViewSnapshot; json: string }) => {
+      if (entry.json === lastWrittenJson) return;
+      writeMirroredSnapshot(entry.snapshot);
+      lastWrittenJson = entry.json;
       lastWriteAt = Date.now();
     };
 
-    const serializeCurrent = (): string | null => {
+    const serializeCurrent = (): { snapshot: ActiveViewSnapshot; json: string } | null => {
       const clean = sanitizeSnapshot(store.getSnapshot().snapshot);
-      return clean ? JSON.stringify(clean) : null;
+      return clean ? { snapshot: clean, json: JSON.stringify(clean) } : null;
     };
 
-    const initialJson = serializeCurrent();
-    if (initialJson) {
-      flush(initialJson);
+    const initial = serializeCurrent();
+    if (initial) {
+      flush(initial);
     }
 
     const scheduleMirror = () => {
-      const nextJson = serializeCurrent();
-      if (!nextJson || nextJson === lastWrittenJson) {
-        pendingJson = null;
+      const next = serializeCurrent();
+      if (!next || next.json === lastWrittenJson) {
+        pending = null;
         return;
       }
       const now = Date.now();
@@ -594,17 +631,17 @@ export function ActiveViewProvider({ children }: { children: ReactNode }) {
           window.clearTimeout(timerId);
           timerId = null;
         }
-        pendingJson = null;
-        flush(nextJson);
+        pending = null;
+        flush(next);
         return;
       }
-      pendingJson = nextJson;
+      pending = next;
       if (timerId === null) {
         timerId = window.setTimeout(() => {
           timerId = null;
-          if (pendingJson !== null) {
-            const toWrite = pendingJson;
-            pendingJson = null;
+          if (pending !== null) {
+            const toWrite = pending;
+            pending = null;
             flush(toWrite);
           }
         }, Math.max(0, MIRROR_THROTTLE_MS - elapsed));
@@ -614,13 +651,13 @@ export function ActiveViewProvider({ children }: { children: ReactNode }) {
     const unsubscribe = store.subscribe(scheduleMirror);
     return () => {
       unsubscribe();
-      pendingJson = null;
+      pending = null;
       if (timerId !== null) {
         window.clearTimeout(timerId);
         timerId = null;
       }
     };
-  }, [store]);
+  }, [mirror, store]);
 
   return (
     <ActiveViewStoreContext.Provider value={store}>

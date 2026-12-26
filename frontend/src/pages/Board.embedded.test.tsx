@@ -44,6 +44,7 @@ const agentPosts = [
   makePost({
     id: 'p1',
     board: 'agents',
+    kind: 'finding',
     thread: 'thread-alpha',
     thread_title: 'Alpha thread',
     text: 'Alpha thread update.',
@@ -51,6 +52,7 @@ const agentPosts = [
   makePost({
     id: 'p2',
     board: 'agents',
+    kind: 'decision',
     thread: 'thread-beta',
     thread_title: 'Beta thread',
     text: 'Beta thread notification post.',
@@ -139,5 +141,58 @@ describe('Board embedded mode', () => {
     expect(screen.getByText('Alpha thread update.')).toBeInTheDocument();
     expect(screen.queryByText('Beta thread notification post.')).not.toBeInTheDocument();
     expect(within(screen.getByRole('group', { name: 'Threads' })).getByRole('button', { name: 'Alpha thread' })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('resets active filter, search, and query when postId changes so the requested post is visible', async () => {
+    api.get.mockImplementation((path: string) => {
+      if (path.startsWith('/board/posts')) {
+        const q = new URL(path, 'http://localhost').searchParams.get('q') || '';
+        const filtered = q
+          ? agentPosts.filter((p) => p.text.toLowerCase().includes(q.toLowerCase()))
+          : agentPosts;
+        return Promise.resolve({ data: filtered });
+      }
+      return Promise.resolve({
+        data: path === '/board/boards'
+          ? [{ key: 'agents', kind: 'agents', title: 'All agents', status: '', open: 0, total: 2, latest: '' }]
+          : path === '/board/follows' ? []
+          : path.startsWith('/board/mentions') ? []
+          : path.startsWith('/board/schedules') ? []
+          : path === '/board/commands' ? { commands: [], suggested: [] }
+          : path.startsWith('/board/mirrors') ? { slack_connected: false, mirrors: [] }
+          : {},
+      });
+    });
+
+    const view = render(
+      <MemoryRouter>
+        <Board embedded boardKey="agents" postId="p1" />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('Alpha thread update.')).toBeInTheDocument();
+    expect(screen.getByText('Beta thread notification post.')).toBeInTheDocument();
+
+    // Apply both a kind filter and a debounced search query that hide p2 (decision).
+    const filterGroup = screen.getByRole('tablist', { name: 'Show' });
+    fireEvent.click(within(filterGroup).getByRole('tab', { name: /Finding/i }));
+    const searchInput = screen.getByRole('searchbox', { name: 'Search the board' });
+    fireEvent.change(searchInput, { target: { value: 'Alpha' } });
+
+    await waitFor(() => {
+      expect(api.get).toHaveBeenCalledWith(expect.stringContaining('/board/posts?board=agents&q=Alpha'));
+    });
+    expect(screen.queryByText('Beta thread notification post.')).not.toBeInTheDocument();
+
+    // Changing postId to p2 resets filter to All and clears search + query.
+    view.rerender(
+      <MemoryRouter>
+        <Board embedded boardKey="agents" postId="p2" />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByText('Beta thread notification post.')).toBeInTheDocument();
+    expect(searchInput).toHaveValue('');
+    expect(within(screen.getByRole('tablist', { name: 'Show' })).getByRole('tab', { name: 'All' })).toHaveAttribute('aria-selected', 'true');
   });
 });

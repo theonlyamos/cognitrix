@@ -206,7 +206,7 @@ export function Tier2ApprovalCard({
         }
       } catch (err) {
         const status = getHttpStatus(err);
-        if (status === 409 || status === 404) {
+        if (status === 404 || (status === 409 && approval.source === 'task')) {
           setLocalSettled('resolved_elsewhere');
         } else if (status === 410) {
           setLocalSettled('expired');
@@ -217,7 +217,7 @@ export function Tier2ApprovalCard({
         setLocalBusy(false);
       }
     },
-    [isBusy, effectiveSettled, onApprove, onDeny, requestId, autoSettle],
+    [isBusy, effectiveSettled, onApprove, onDeny, requestId, autoSettle, approval.source],
   );
 
   if (effectiveSettled) {
@@ -315,7 +315,11 @@ export function Tier2ApprovalCard({
         {nonDevice ? (
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-[12.5px] text-warn-ink">
-              {'Review & approve on a signed-in Cognitrix device.' /* i18n-ignore */}
+              {approval.answer_on_device
+                ? // i18n-ignore
+                  `Open this chat on ${approval.answer_on_device} to approve.`
+                : 'Review & approve on a signed-in Cognitrix device.' /* i18n-ignore */
+              }
             </p>
             <button
               type="button"

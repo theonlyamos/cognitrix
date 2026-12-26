@@ -176,6 +176,7 @@ async def resolve_question(
     option_id: str | None = None,
     text: str | None = None,
     answers: list[Any] | None = None,
+    allow_secret: bool = False,
 ) -> bool:
     pending = _PENDING.get(str(request_id))
     if pending is None or pending.context.user_key != str(user_key) or pending.future.done():
@@ -198,6 +199,10 @@ async def resolve_question(
             return False
         pending.future.set_result(_CANCELLED)
         return True
+
+    # Secret sign-in prompts must only be answered via the credential vault route.
+    if pending.spec.secret and not allow_secret:
+        return False
 
     items = pending.spec.items
     if given:

@@ -11,7 +11,7 @@ import {
 } from '@/lib/chatDraft';
 import { modelName, statusLabel } from '@/lib/plain';
 import { tr } from '@/lib/i18n';
-import { CHILL_PATH, useShellMode } from '@/lib/uiMode';
+import { useShellMode } from '@/lib/uiMode';
 import type { StageTarget } from '@/lib/stage';
 import { useOptionalStage } from '@/context/StageContext';
 import {
@@ -104,7 +104,9 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
   const stage = useOptionalStage();
   const activeView = useOptionalActiveView();
   const stageFirst = shellMode === 'stage' && !popout;
-  const onHome = pathname === '/home' || pathname === CHILL_PATH;
+  const hasTeamParam = Boolean(new URLSearchParams(search).get('team'));
+  const onAgentHome = pathname === '/home' && !hasTeamParam;
+  const canOpenStageInPlace = pathname === '/home' && Boolean(stage);
 
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
@@ -129,7 +131,8 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
     setActive(0);
     setContextDetached(false);
     setSearching(false);
-    requestAnimationFrame(() => inputRef.current?.focus());
+    inputRef.current?.focus();
+    const raf = requestAnimationFrame(() => inputRef.current?.focus());
     // Fresh lists each time it opens; failures just leave a group empty.
     api.get<AgentLite[]>('/agents', { params: LIGHT }).then((r) => setAgents(r.data ?? [])).catch(() => {});
     api.get<TaskLite[]>('/tasks').then((r) => setTasks(r.data ?? [])).catch(() => {});
@@ -142,7 +145,20 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
       .then((r) => setCollections(Array.isArray(r.data) ? r.data : r.data?.collections ?? []))
       .catch(() => {});
     api.get<{ memories: MemoryLite[] }>('/memories').then((r) => setMemories(r.data?.memories ?? [])).catch(() => {});
+    return () => cancelAnimationFrame(raf);
   }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onGlobalKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, [open, onClose]);
 
   // Words in a chat's messages, not just its title (three letters or more).
   useEffect(() => {
@@ -183,24 +199,24 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
       saveChatAutoSend(true);
       saveChatPendingActiveView(contextDetached ? null : (activeView?.snapshot ?? null));
       onClose();
-      if (stageFirst && !onHome && activeView?.routeStageTarget && !contextDetached) {
+      if (stageFirst && !onAgentHome && activeView?.routeStageTarget && !contextDetached) {
         const qs = stageTargetToQueryParams(activeView.routeStageTarget);
         navigate(qs ? `/home?${qs}` : '/home');
         return;
       }
-      if (onHome) {
+      if (onAgentHome) {
         window.dispatchEvent(new CustomEvent('cognitrix:chat-draft-ready'));
         return;
       }
       navigate(popout ? withPopout('/home', true) : '/home');
     },
-    [activeView, contextDetached, navigate, onClose, onHome, popout, stageFirst],
+    [activeView, contextDetached, navigate, onAgentHome, onClose, popout, stageFirst],
   );
 
   const openStageOrRoute = useCallback(
     (target: StageTarget, fullRoute: string, forceFull = false) => {
       if (!forceFull && stageFirst) {
-        if (onHome && stage) {
+        if (canOpenStageInPlace && stage) {
           stage.openStage(target, { source: 'user' });
           return;
         }
@@ -212,7 +228,7 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
       }
       navigate(popout ? withPopout(fullRoute, true) : fullRoute);
     },
-    [navigate, onHome, popout, stage, stageFirst],
+    [canOpenStageInPlace, navigate, popout, stage, stageFirst],
   );
 
   const items = useMemo<Item[]>(() => {
@@ -434,7 +450,10 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
               <button
                 type="button"
                 aria-label={REMOVE_CONTEXT_LABEL}
-                onClick={() => setContextDetached(true)}
+                onClick={() => {
+                  setContextDetached(true);
+                  inputRef.current?.focus();
+                }}
                 className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded-full text-accent-ink transition-colors hover:bg-accent/20"
               >
                 ×
@@ -460,33 +479,41 @@ export default function CommandPalette({ open, onClose }: { open: boolean; onClo
                   <div className="px-2.5 pb-1 pt-3 text-[12px] font-medium text-fg-dim first:pt-1.5">{GROUP_WORDS[header].label}</div>
                 )}
                 <div
-                  id={`palette-${item.id}`}
-                  role="option"
-                  aria-selected={index === safeActive}
                   data-index={index}
                   onMouseMove={() => setActive(index)}
-                  onClick={() => choose(item, false)}
                   className={cn(
-                    'flex cursor-pointer items-center gap-3 rounded-[10px] px-2.5 py-2',
-                    isAskRow && 'border-l-2 border-l-accent-ink bg-accent/10',
+                    'flex items-center rounded-[10px]',
+                    isAskRow && 'bg-accent/10',
                     index === safeActive && (isAskRow ? 'bg-accent/15' : 'bg-accent/10'),
                   )}
                 >
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-[14px] font-medium">{item.label}</span>
-                    {item.hint && <span className="block truncate text-[12px] text-fg-dim">{item.hint}</span>}
-                  </span>
-                  {item.shortcut && <span className="font-mono text-[10.5px] text-fg-dim">{item.shortcut}</span>}
+                  <div
+                    id={`palette-${item.id}`}
+                    role="option"
+                    aria-selected={index === safeActive}
+                    onClick={() => choose(item, false)}
+                    className={cn(
+                      'flex min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-[10px] px-2.5 py-2',
+                      isAskRow && 'border-l-2 border-l-accent-ink',
+                    )}
+                  >
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[14px] font-medium">{item.label}</span>
+                      {item.hint && <span className="block truncate text-[12px] text-fg-dim">{item.hint}</span>}
+                    </span>
+                    {item.shortcut && <span className="font-mono text-[10.5px] text-fg-dim">{item.shortcut}</span>}
+                  </div>
                   {canOpenFullPage && (
                     <button
                       type="button"
+                      tabIndex={-1}
                       aria-label={OPEN_FULL_PAGE_LABEL}
                       title={OPEN_FULL_PAGE_LABEL}
                       onClick={(e) => {
                         e.stopPropagation();
                         choose(item, true);
                       }}
-                      className="inline-flex h-6 w-6 flex-none items-center justify-center rounded-md border border-transparent text-[12px] text-fg-dim transition-colors hover:border-line hover:bg-panel hover:text-fg"
+                      className="mr-2 inline-flex h-6 w-6 flex-none items-center justify-center rounded-md border border-transparent text-[12px] text-fg-dim transition-colors hover:border-line hover:bg-panel hover:text-fg"
                     >
                       ↗
                     </button>

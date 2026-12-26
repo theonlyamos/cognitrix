@@ -144,4 +144,38 @@ describe('Inbox embedded mode', () => {
     expect(screen.getByLabelText('Waiting on you')).toHaveClass('hidden');
     expect(screen.getByText('All 3 folders copied.')).toBeInTheDocument();
   });
+
+  it('switches from Recent tab back to Needs you when a new itemId prop arrives', () => {
+    const view = render(
+      <MemoryRouter>
+        <Inbox embedded />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: /Recent/i }));
+    expect(screen.queryByLabelText('Waiting on you')).not.toBeInTheDocument();
+
+    view.rerender(
+      <MemoryRouter>
+        <Inbox embedded itemId="a1" />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole('tab', { name: /Needs you/i })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeInTheDocument();
+    expect(screen.getByText('ls -la')).toBeInTheDocument();
+
+    // Switching back to Recent manually works, and another new itemId switches back to Needs you again.
+    fireEvent.click(screen.getByRole('tab', { name: /Recent/i }));
+    expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
+
+    view.rerender(
+      <MemoryRouter>
+        <Inbox embedded itemId="n1" />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole('tab', { name: /Needs you/i })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByText('All 3 folders copied.')).toBeInTheDocument();
+  });
 });

@@ -160,4 +160,62 @@ describe('MobileStageSheet', () => {
     expect(reducedMotionBlock).toContain('transition: none;');
     expect(reducedMotionBlock).toContain('animation: none;');
   });
+
+  it('closes the full modal on Escape and manages focus on open and close', () => {
+    setViewportWidth(390);
+    const ctxRef: { current: StageContextValue | null } = { current: null };
+
+    function Harness() {
+      ctxRef.current = useStage();
+      return (
+        <>
+          <button
+            type="button"
+            onClick={() => ctxRef.current?.openStage({ kind: 'inbox', label: 'Inbox' }, { source: 'user' })}
+          >
+            Open mobile stage
+          </button>
+          <MobileStageSheet />
+        </>
+      );
+    }
+
+    render(
+      <MemoryRouter
+        initialEntries={['/home']}
+        future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
+      >
+        <StageProvider>
+          <Harness />
+        </StageProvider>
+      </MemoryRouter>,
+    );
+
+    const trigger = screen.getByRole('button', { name: 'Open mobile stage' });
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+
+    // Peek mode does not close on Escape.
+    act(() => {
+      ctxRef.current?.openStage({ kind: 'inbox', label: 'Inbox' }, { source: 'assistant' });
+    });
+    expect(ctxRef.current?.mobileState).toBe('peek');
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(ctxRef.current?.mobileState).toBe('peek');
+    expect(document.getElementById('dynamic-stage')).not.toBeNull();
+
+    // Opening full modal moves focus into the dialog (close button).
+    trigger.focus();
+    fireEvent.click(trigger);
+    expect(ctxRef.current?.mobileState).toBe('full');
+    const dialog = screen.getByRole('dialog', { name: 'Dynamic Stage' });
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Close Stage' }));
+
+    // Pressing Escape dismisses the full modal and restores focus to the trigger.
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(ctxRef.current?.mobileState).toBe('closed');
+    expect(document.getElementById('dynamic-stage')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
 });

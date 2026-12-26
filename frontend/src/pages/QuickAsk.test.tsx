@@ -1261,4 +1261,55 @@ describe('QuickAsk', () => {
       window.removeEventListener('cognitrix:refresh-store', refreshSpy);
     }
   });
+
+  it('prefers fresh getShellMode() over stale mirrored shell_mode and omits main-window session_id on turn 1', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    setShellMode('classic');
+    localStorage.setItem(
+      ACTIVE_VIEW_STORAGE_KEY,
+      JSON.stringify({
+        route: '/home',
+        shell_mode: 'stage',
+        session_id: 'main-window-chat-99',
+        project_id: 'proj-7',
+        _mirrored_at: Date.now(),
+      }),
+    );
+
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(sse(['chunk', { content: 'Turn 1 ok.' }], ['done', { session_id: 'qa-sess-1' }]))
+      .mockResolvedValueOnce(sse(['chunk', { content: 'Turn 2 ok.' }], ['done', { session_id: 'qa-sess-1' }]));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    const input = screen.getByRole('textbox');
+    // Turn 1: top-level session_id is null -> active_view must NOT leak main-window-chat-99, and shell_mode must be fresh 'classic'
+    fireEvent.change(input, { target: { value: 'First turn' } });
+    fireEvent.submit(input.closest('form')!);
+    expect(await screen.findByText('Turn 1 ok.')).toBeInTheDocument();
+
+    const turn1Body = fetchBody(fetchMock.mock.calls[0]);
+    expect(turn1Body.session_id).toBeNull();
+    const turn1View = turn1Body.active_view as Record<string, unknown>;
+    expect(turn1View).toMatchObject({
+      route: '/home',
+      shell_mode: 'classic',
+      project_id: 'proj-7',
+    });
+    expect(turn1View).not.toHaveProperty('session_id');
+
+    // Turn 2: QuickAsk now has qa-sess-1 -> active_view.session_id matches qa-sess-1
+    fireEvent.change(input, { target: { value: 'Second turn' } });
+    fireEvent.submit(input.closest('form')!);
+    expect(await screen.findByText('Turn 2 ok.')).toBeInTheDocument();
+
+    const turn2Body = fetchBody(fetchMock.mock.calls[1]);
+    expect(turn2Body.session_id).toBe('qa-sess-1');
+    expect(turn2Body.active_view).toMatchObject({
+      route: '/home',
+      shell_mode: 'classic',
+      project_id: 'proj-7',
+      session_id: 'qa-sess-1',
+    });
+  });
 });

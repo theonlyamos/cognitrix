@@ -1,4 +1,5 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import React from 'react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,8 +12,9 @@ import {
   Tier2ApprovalCard,
   isAppControlApproval,
   isTerminalRunStatus,
+  resolveSafeApiEndpoint,
 } from '@/components/widgets';
-import type { InboxApproval } from '@/context/NotificationsContext';
+import type { InboxApproval, InboxQuestion } from '@/context/NotificationsContext';
 import { api } from '@/lib/api';
 import { normalizeStageTarget } from '@/lib/stage';
 import type { InlineWidgetPayload } from '@/lib/uiActions';
@@ -197,6 +199,98 @@ describe('AuthSecretCardWidget', () => {
       handoffWidget.stage_link,
     );
   });
+
+  it('computes pair-code expiry from numeric expires_in, counts down, shows Generate new code, and cleans up copy timer on unmount', async () => {
+    vi.useFakeTimers();
+    const requestSpy = vi
+      .spyOn(api, 'request')
+      .mockResolvedValueOnce({ data: { code: 'PAIR-1234', expires_in: 3 } } as never)
+      .mockResolvedValueOnce({ data: { code: 'PAIR-5678', expires_in: 30 } } as never);
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const pairWidget: InlineWidgetPayload = {
+      widget_id: 'w_pair_expiry',
+      kind: 'auth_secret_card',
+      title: 'Pair a new device',
+      tier: 3,
+      can_edit: true,
+      data: {
+        card_kind: 'pair_new_device',
+        endpoint: '/api/v1/devices/pair-code',
+        method: 'POST',
+        fields: [],
+      },
+    };
+
+    const { unmount } = render(wrap(<AuthSecretCardWidget widget={pairWidget} />));
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Generate pairing code' }));
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText('PAIR-1234')).toBeInTheDocument();
+    expect(screen.getByText('Expires in 3s')).toBeInTheDocument();
+
+    // Click Copy and unmount before 1500ms timeout fires; timer should be cleared cleanly.
+    const clearTimeoutSpy = vi.spyOn(window, 'clearTimeout');
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
+      await Promise.resolve();
+    });
+    expect(writeText).toHaveBeenCalledWith('PAIR-1234');
+    expect(screen.getByText('Copied')).toBeInTheDocument();
+
+    // Advance past 3s expiry -> shows "Code expired" and "Generate new code".
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3100);
+    });
+    expect(screen.getByText('Code expired')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Generate new code' })).toBeInTheDocument();
+
+    // Regenerate new code.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Generate new code' }));
+      await Promise.resolve();
+    });
+    expect(requestSpy).toHaveBeenCalledTimes(2);
+    expect(screen.getByText('PAIR-5678')).toBeInTheDocument();
+    expect(screen.getByText('Expires in 30s')).toBeInTheDocument();
+
+    // Trigger another copy timer then unmount immediately to verify clearTimeout runs.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
+      await Promise.resolve();
+    });
+    clearTimeoutSpy.mockClear();
+    unmount();
+    expect(clearTimeoutSpy).toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('enforces explicit endpoint allowlist in resolveSafeApiEndpoint', () => {
+    expect(resolveSafeApiEndpoint('/api/v1/providers/keys/openai')).toBe('/providers/keys/openai');
+    expect(resolveSafeApiEndpoint('/api/v1/providers/chatgpt/plan/sign-in')).toBe('/providers/chatgpt/plan/sign-in');
+    expect(resolveSafeApiEndpoint('/api/v1/settings/app')).toBe('/settings/app');
+    expect(resolveSafeApiEndpoint('/api/v1/audio/settings')).toBe('/audio/settings');
+    expect(resolveSafeApiEndpoint('/api/v1/tailscale/connect')).toBe('/tailscale/connect');
+    expect(resolveSafeApiEndpoint('/api/v1/devices/pair-code')).toBe('/devices/pair-code');
+    expect(resolveSafeApiEndpoint('/api/v1/mcp/servers/s1')).toBe('/mcp/servers/s1');
+    expect(resolveSafeApiEndpoint('/api/v1/channels/slack')).toBe('/channels/slack');
+    expect(resolveSafeApiEndpoint('/api/v1/credentials')).toBe('/credentials');
+
+    // Disallowed prefixes and prefix-confusion paths must be rejected.
+    expect(resolveSafeApiEndpoint('/api/v1/admin/users')).toBeNull();
+    expect(resolveSafeApiEndpoint('/api/v1/agents/approval')).toBeNull();
+    expect(resolveSafeApiEndpoint('/api/v1/tailscale-evil/connect')).toBeNull();
+    expect(resolveSafeApiEndpoint('/api/v1/providers/keys/')).toBeNull();
+    expect(resolveSafeApiEndpoint('/api/v1/credentials-extra')).toBeNull();
+  });
 });
 
 describe('SettingsCardWidget', () => {
@@ -225,7 +319,7 @@ describe('SettingsCardWidget', () => {
             label: 'Reply tone',
             type: 'select',
             value: 'balanced',
-            endpoint: '/api/v1/assistant/prefs',
+            endpoint: '/api/v1/audio/settings',
             method: 'PATCH',
             options: [
               { value: 'concise', label: 'Concise' },
@@ -272,13 +366,16 @@ describe('SettingsCardWidget', () => {
     await user.selectOptions(select, 'concise');
     await waitFor(() => {
       expect(requestSpy).toHaveBeenCalledWith({
-        url: '/assistant/prefs',
+        url: '/audio/settings',
         method: 'PATCH',
         data: { tone: 'concise' },
       });
     });
     expect(select).toHaveValue('concise');
 
+    // Verify radiogroup uses aria-labelledby (no <label htmlFor> targeting a div).
+    const radiogroup = screen.getByRole('radiogroup', { name: 'Density' });
+    expect(radiogroup).toHaveAttribute('aria-labelledby');
     await user.click(screen.getByRole('radio', { name: 'Compact' }));
     await waitFor(() => {
       expect(requestSpy).toHaveBeenCalledWith({
@@ -290,6 +387,7 @@ describe('SettingsCardWidget', () => {
     expect(screen.getByRole('radio', { name: 'Compact' })).toHaveAttribute('aria-checked', 'true');
 
     const numInput = screen.getByLabelText('Max steps');
+    const callsBeforeNum = requestSpy.mock.calls.length;
     await user.clear(numInput);
     await user.type(numInput, '12');
     await user.click(screen.getByRole('button', { name: 'Apply' }));
@@ -300,6 +398,8 @@ describe('SettingsCardWidget', () => {
         data: { values: { max_steps: 12 } },
       });
     });
+    // Blur + Apply click must be deduplicated into a single API request.
+    expect(requestSpy.mock.calls.length - callsBeforeNum).toBe(1);
 
     await user.click(screen.getByRole('button', { name: 'Open in Stage' }));
     expect(onOpenStage).toHaveBeenCalledWith(
@@ -387,6 +487,108 @@ describe('SettingsCardWidget', () => {
     expect(screen.getByText('quiet_hours')).toBeInTheDocument();
     expect(getSpy).not.toHaveBeenCalled();
     expect(requestSpy).not.toHaveBeenCalled();
+  });
+
+  it('reverts control values on Undo and resets undoState on a subsequent non-undoable edit', async () => {
+    const user = userEvent.setup();
+    const requestSpy = vi
+      .spyOn(api, 'request')
+      .mockResolvedValueOnce({ data: { ok: true, undo_id: 'undo-42' } } as never)
+      .mockResolvedValueOnce({ data: { ok: true } } as never);
+    const postSpy = vi
+      .spyOn(api, 'post')
+      .mockResolvedValueOnce({ data: { status: 'undone', undone: true, undo_id: 'undo-42' } } as never);
+
+    const widget: InlineWidgetPayload = {
+      widget_id: 'w_settings_undo',
+      kind: 'settings_card',
+      title: 'Assistant',
+      can_edit: true,
+      data: {
+        endpoint: '/api/v1/settings/app',
+        method: 'PUT',
+        controls: [
+          { key: 'proactive', label: 'Proactive check-ins', type: 'toggle', value: false },
+        ],
+      },
+    };
+
+    render(wrap(<SettingsCardWidget widget={widget} />));
+    const toggle = screen.getByLabelText('Proactive check-ins');
+    expect(toggle).not.toBeChecked();
+
+    await user.click(toggle);
+    await waitFor(() => expect(toggle).toBeChecked());
+    const undoBtn = await screen.findByRole('button', { name: 'Undo' });
+
+    await user.click(undoBtn);
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('/app-control/undo/undo-42', {});
+    });
+    expect(toggle).not.toBeChecked();
+    expect(screen.getByText('Undone')).toBeInTheDocument();
+
+    // Subsequent edit without undo_id must clear "Undone" badge and activeUndoId.
+    await user.click(toggle);
+    await waitFor(() => {
+      expect(requestSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(toggle).toBeChecked();
+    expect(screen.queryByText('Undone')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull();
+  });
+
+  it('blocks overlapping requests with in-flight guard and validates numeric min/max bounds', async () => {
+    const user = userEvent.setup();
+    let resolveFirst!: (val: unknown) => void;
+    const firstPromise = new Promise((resolve) => {
+      resolveFirst = resolve;
+    });
+    const requestSpy = vi.spyOn(api, 'request').mockReturnValueOnce(firstPromise as never);
+
+    const widget: InlineWidgetPayload = {
+      widget_id: 'w_settings_guard',
+      kind: 'settings_card',
+      title: 'Limits',
+      can_edit: true,
+      data: {
+        endpoint: '/api/v1/settings/app',
+        method: 'PUT',
+        controls: [
+          { key: 'a', label: 'Toggle A', type: 'toggle', value: false },
+          { key: 'b', label: 'Toggle B', type: 'toggle', value: false },
+          { key: 'max_steps', label: 'Max steps', type: 'number', value: 10, min: 1, max: 50 },
+        ],
+      },
+    };
+
+    render(wrap(<SettingsCardWidget widget={widget} />));
+    const toggleA = screen.getByLabelText('Toggle A');
+    const toggleB = screen.getByLabelText('Toggle B');
+
+    fireEvent.click(toggleA);
+    fireEvent.click(toggleB);
+    expect(requestSpy).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveFirst({ data: { ok: true } });
+      await firstPromise;
+    });
+
+    // Out-of-range numeric values must show inline error and not call API.
+    const numInput = screen.getByLabelText('Max steps');
+    await user.clear(numInput);
+    await user.type(numInput, '999');
+    await user.click(screen.getByRole('button', { name: 'Apply' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Max steps must be at most 50.');
+    expect(requestSpy).toHaveBeenCalledTimes(1);
+
+    await user.clear(numInput);
+    await user.type(numInput, '0');
+    await user.click(screen.getByRole('button', { name: 'Apply' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Max steps must be at least 1.');
+    expect(requestSpy).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -502,6 +704,46 @@ describe('Tier2ApprovalCard & isAppControlApproval', () => {
       expect(screen.queryByRole('button')).toBeNull();
     }
   });
+
+  it('keeps chat approval open with inline error on HTTP 409, while settling task approval 409 as resolved_elsewhere', async () => {
+    const user = userEvent.setup();
+    const err409 = {
+      isAxiosError: true,
+      response: { status: 409, data: { detail: 'Open this chat on Laptop to answer.' } },
+    };
+
+    const { rerender } = render(
+      <Tier2ApprovalCard
+        approval={{
+          request_id: 'req-chat-409',
+          tool_name: 'manage_settings',
+          source: 'chat',
+        }}
+        onApprove={vi.fn().mockRejectedValueOnce(err409)}
+        onDeny={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Approve once' }));
+    expect(await screen.findByText('Open this chat on Laptop to answer.')).toBeInTheDocument();
+    expect(screen.queryByText('Resolved on another device')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Approve once' })).toBeEnabled();
+
+    rerender(
+      <Tier2ApprovalCard
+        approval={{
+          request_id: 'req-task-409',
+          tool_name: 'manage_settings',
+          source: 'task',
+        }}
+        onApprove={vi.fn().mockRejectedValueOnce(err409)}
+        onDeny={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Approve once' }));
+    expect(await screen.findByText('Resolved on another device')).toBeInTheDocument();
+  });
 });
 
 describe('InboxStackWidget', () => {
@@ -564,13 +806,22 @@ describe('InboxStackWidget', () => {
     expect(await screen.findByText('✓ All caught up · 1 answered')).toBeInTheDocument();
   });
 
-  it('supports string[] activeApprovalIds and handles 409/404 resolved_elsewhere and 410 expired states', async () => {
+  it('supports string[] activeApprovalIds and handles 404/task-409 resolved_elsewhere, 410 expired, and chat-409 inline error', async () => {
     const user = userEvent.setup();
-    vi.spyOn(api, 'post').mockImplementation(async (url, body) => {
+    const postSpy = vi.spyOn(api, 'post').mockImplementation(async (url, body) => {
       if (url === '/agents/approval/seen') return { data: { ok: true } } as never;
-      const reqId = (body as { request_id?: string })?.request_id;
-      if (reqId === 'apr-409') {
+      if (url === '/tasks/task-1/runs/run-1/approvals/apr-task-409') {
         throw { response: { status: 409 } };
+      }
+      const reqId = (body as { request_id?: string })?.request_id;
+      if (reqId === 'apr-chat-409') {
+        throw {
+          isAxiosError: true,
+          response: { status: 409, data: { detail: 'Open this chat on Work Mac to answer.' } },
+        };
+      }
+      if (reqId === 'apr-404') {
+        throw { response: { status: 404 } };
       }
       if (reqId === 'apr-410') {
         throw { response: { status: 410 } };
@@ -585,25 +836,268 @@ describe('InboxStackWidget', () => {
       data: {
         items: [
           makeApproval({ id: 'apr-dup', details: 'Duplicate item' }),
-          makeApproval({ id: 'apr-409', details: 'Resolved elsewhere item' }),
-          makeApproval({ id: 'apr-410', details: 'Expired item' }),
+          makeApproval({
+            id: 'apr-task-409',
+            source: 'task',
+            task_id: 'task-1',
+            run_id: 'run-1',
+            details: 'Task resolved elsewhere item',
+          }),
+          makeApproval({ id: 'apr-chat-409', source: 'chat', details: 'Chat device-locked 409 item' }),
+          makeApproval({ id: 'apr-404', source: 'chat', details: 'Chat 404 item' }),
+          makeApproval({ id: 'apr-410', source: 'chat', details: 'Expired item' }),
         ],
       },
     };
 
     render(wrap(<InboxStackWidget widget={widget} activeApprovalIds={['apr-dup']} />));
     expect(screen.queryByText('Duplicate item')).toBeNull();
-    expect(screen.getByText('Resolved elsewhere item')).toBeInTheDocument();
-    expect(screen.getByText('Expired item')).toBeInTheDocument();
+    expect(screen.getByTestId('inbox-pending-count')).toHaveTextContent('4');
+
+    // /agents/approval/seen must only be posted for chat approvals, never for task approvals.
+    await waitFor(() => {
+      const seenIds = postSpy.mock.calls
+        .filter(([u]) => u === '/agents/approval/seen')
+        .map(([, b]) => (b as { request_id?: string })?.request_id);
+      expect(seenIds).toEqual(['apr-chat-409', 'apr-404', 'apr-410']);
+    });
 
     const approveButtons = screen.getAllByRole('button', { name: 'Approve once' });
-    expect(approveButtons).toHaveLength(2);
+    expect(approveButtons).toHaveLength(4);
 
+    // 1. Task 409 settles as resolved_elsewhere and decrements pending badge count.
     await user.click(approveButtons[0]);
     expect(await screen.findByText('Resolved on another device')).toBeInTheDocument();
+    expect(screen.getByTestId('inbox-pending-count')).toHaveTextContent('3');
 
-    await user.click(screen.getByRole('button', { name: 'Approve once' }));
+    // 2. Chat 409 stays unsettled with inline error and keeps pending badge count at 3.
+    await user.click(screen.getAllByRole('button', { name: 'Approve once' })[0]);
+    expect(await screen.findByText('Open this chat on Work Mac to answer.')).toBeInTheDocument();
+    expect(screen.getByTestId('inbox-pending-count')).toHaveTextContent('3');
+
+    // 3. Chat 404 settles as resolved_elsewhere and decrements badge to 2.
+    await user.click(screen.getAllByRole('button', { name: 'Approve once' })[1]);
+    await waitFor(() => {
+      expect(screen.getAllByText('Resolved on another device')).toHaveLength(2);
+    });
+    expect(screen.getByTestId('inbox-pending-count')).toHaveTextContent('2');
+
+    // 4. Chat 410 settles as expired and decrements badge to 1 (the unsettled chat-409 item).
+    await user.click(screen.getAllByRole('button', { name: 'Approve once' })[1]);
     expect(await screen.findByText('Request expired')).toBeInTheDocument();
+    expect(screen.getByTestId('inbox-pending-count')).toHaveTextContent('1');
+  });
+
+  it('routes q.secret sign-in questions directly to /credentials/requests/{id} with masked inputs and never /agents/question', async () => {
+    const user = userEvent.setup();
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ data: { saved: true } } as never);
+
+    const tokenSecretQuestion: InboxQuestion = {
+      kind: 'question',
+      id: 'q-secret-tok',
+      session_id: 's1',
+      stream_id: 'st1',
+      agent_name: 'Assistant',
+      created_at: null,
+      question: {
+        request_id: 'q-secret-tok',
+        prompt: 'Provide GitHub API token',
+        allow_free_text: true,
+        secret: {
+          name: 'github_token',
+          kind: 'token',
+          hosts: ['api.github.com'],
+          hint: 'Personal access token with repo scope',
+        },
+      },
+    };
+
+    const basicSecretQuestion: InboxQuestion = {
+      kind: 'question',
+      id: 'q-secret-basic',
+      session_id: 's1',
+      stream_id: 'st2',
+      agent_name: 'Assistant',
+      created_at: null,
+      question: {
+        request_id: 'q-secret-basic',
+        prompt: 'Provide Jira basic sign-in',
+        allow_free_text: true,
+        secret: {
+          name: 'jira_login',
+          kind: 'basic',
+          hosts: ['jira.example.com'],
+        },
+      },
+    };
+
+    const widget: InlineWidgetPayload = {
+      widget_id: 'w_inbox_secret',
+      kind: 'inbox_stack',
+      can_edit: true,
+      data: { items: [tokenSecretQuestion, basicSecretQuestion] },
+    };
+
+    render(wrap(<InboxStackWidget widget={widget} />));
+
+    // Must never render free-text /agents/question reply box.
+    expect(screen.queryByLabelText('Reply to question')).toBeNull();
+    expect(screen.getAllByText('Saved directly to your vault — never sent to the model')).toHaveLength(2);
+
+    const tokenInput = screen.getByLabelText('github_token');
+    expect(tokenInput).toHaveAttribute('type', 'password');
+    expect(tokenInput).toHaveAttribute('autocomplete', 'new-password');
+
+    await user.type(tokenInput, 'ghp_topsecret_token');
+    await user.click(screen.getAllByRole('button', { name: 'Save to vault' })[0]);
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('/credentials/requests/q-secret-tok', {
+        value: 'ghp_topsecret_token',
+      });
+    });
+    expect(postSpy).not.toHaveBeenCalledWith('/agents/question', expect.objectContaining({ action: 'answer' }));
+
+    // Basic credentials form: username + masked password.
+    const userInput = screen.getByLabelText('Username');
+    const passInput = screen.getByLabelText('Password');
+    expect(passInput).toHaveAttribute('type', 'password');
+    expect(passInput).toHaveAttribute('autocomplete', 'new-password');
+
+    // Simulate 409 error first -> wipes secret inputs and stays unsettled with inline error.
+    postSpy.mockRejectedValueOnce({
+      isAxiosError: true,
+      response: { status: 409, data: { detail: 'Open this chat on Desktop to save the sign-in.' } },
+    });
+
+    await user.type(userInput, 'alice');
+    await user.type(passInput, 's3cr3t!');
+    await user.click(screen.getByRole('button', { name: 'Save to vault' }));
+
+    expect(await screen.findByText('Open this chat on Desktop to save the sign-in.')).toBeInTheDocument();
+    expect(passInput).toHaveValue('');
+    expect(userInput).toHaveValue('');
+    expect(screen.queryByText('Resolved on another device')).toBeNull();
+
+    // Decline posts cancel to /agents/question without leaking any secret.
+    await user.click(screen.getByRole('button', { name: 'Decline' }));
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('/agents/question', {
+        request_id: 'q-secret-basic',
+        action: 'cancel',
+      });
+    });
+  });
+
+  it('keeps chat question unsettled with inline error on HTTP 409', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, 'post').mockRejectedValueOnce({
+      isAxiosError: true,
+      response: { status: 409, data: { detail: 'Open this chat on Laptop to answer.' } },
+    });
+
+    const questionItem: InboxQuestion = {
+      kind: 'question',
+      id: 'q-chat-409',
+      session_id: 's1',
+      stream_id: 'st1',
+      agent_name: 'Assistant',
+      created_at: null,
+      question: {
+        request_id: 'q-chat-409',
+        prompt: 'Which branch?',
+        allow_free_text: true,
+      },
+    };
+
+    render(
+      wrap(
+        <InboxStackWidget
+          widget={{ widget_id: 'w_q_409', kind: 'inbox_stack', can_edit: true, data: { items: [questionItem] } }}
+        />,
+      ),
+    );
+
+    await user.type(screen.getByLabelText('Reply to question'), 'main');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+
+    expect(await screen.findByText('Open this chat on Laptop to answer.')).toBeInTheDocument();
+    expect(screen.queryByText('Resolved on another device')).toBeNull();
+  });
+
+  it('renders non-app_control approvals neutrally without Tier 2 branding and forwards answer_on_device', () => {
+    vi.spyOn(api, 'post').mockResolvedValue({ data: { ok: true } } as never);
+
+    const standardApproval = makeApproval({
+      id: 'apr-bash',
+      tool_name: 'bash',
+      categories: ['shell'],
+      details: 'Run tests',
+      params: { command: 'npm test' },
+    });
+
+    const deviceLockedAppControl = makeApproval({
+      id: 'apr-device',
+      tool_name: 'manage_settings',
+      categories: ['app_control'],
+      details: 'Change theme',
+      answer_on_device: 'Office MacBook',
+    } as Partial<InboxApproval> & { categories?: string[]; answer_on_device?: string });
+
+    render(
+      wrap(
+        <InboxStackWidget
+          widget={{
+            widget_id: 'w_mixed',
+            kind: 'inbox_stack',
+            can_edit: true,
+            data: { items: [standardApproval, deviceLockedAppControl] },
+          }}
+        />,
+      ),
+    );
+
+    // Non-app_control approval gets neutral Allow / Deny without Tier 2 banner.
+    expect(screen.getByText('Run tests')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Allow' })).toBeInTheDocument();
+    // Only the single app_control approval should carry the Tier 2 banner.
+    expect(screen.getAllByText('TIER 2 · PERSON-ONLY APPROVAL')).toHaveLength(1);
+    expect(screen.getAllByText('Auto-reviewer disabled')).toHaveLength(1);
+    // answer_on_device is forwarded and shown on the device-locked card.
+    expect(screen.getByText('Open this chat on Office MacBook to approve.')).toBeInTheDocument();
+  });
+
+  it('fetches /inbox directly and resolves out of Loading state under React.StrictMode', async () => {
+    const getSpy = vi.spyOn(api, 'get').mockResolvedValue({
+      data: {
+        items: [
+          makeApproval({
+            id: 'apr-strict-1',
+            tool_name: 'bash',
+            categories: ['shell'],
+            details: 'Loaded under StrictMode',
+          }),
+        ],
+      },
+    } as never);
+    vi.spyOn(api, 'post').mockResolvedValue({ data: { ok: true } } as never);
+
+    render(
+      <React.StrictMode>
+        {wrap(
+          <InboxStackWidget
+            widget={{ widget_id: 'w_strict', kind: 'inbox_stack', can_edit: true, data: {} }}
+          />,
+        )}
+      </React.StrictMode>,
+    );
+
+    expect(await screen.findByText('Loaded under StrictMode')).toBeInTheDocument();
+    expect(screen.queryByText('Loading inbox…')).toBeNull();
+    expect(getSpy).toHaveBeenCalledWith(
+      '/inbox',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
   });
 });
 
@@ -670,7 +1164,10 @@ describe('LiveRunStripWidget', () => {
       await vi.advanceTimersByTimeAsync(2500);
     });
     expect(getSpy).toHaveBeenCalledTimes(1);
-    expect(getSpy).toHaveBeenCalledWith('/swarms/sw-42');
+    expect(getSpy).toHaveBeenCalledWith(
+      '/swarms/sw-42',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
     expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '50');
 
     // Switch tab to hidden -> polling must pause completely.
@@ -749,6 +1246,157 @@ describe('LiveRunStripWidget', () => {
     });
     expect(screen.getByText('cancelled')).toBeInTheDocument();
     expect(stopBtn).toBeDisabled();
+  });
+
+  it('prevents an in-flight poll started before Stop from resurrecting a stopped run', async () => {
+    vi.useFakeTimers();
+    let resolveStalePoll!: (val: unknown) => void;
+    const stalePollPromise = new Promise((resolve) => {
+      resolveStalePoll = resolve;
+    });
+    const getSpy = vi.spyOn(api, 'get').mockReturnValueOnce(stalePollPromise as never);
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValueOnce({ data: { status: 'stopped' } } as never);
+
+    const widget: InlineWidgetPayload = {
+      widget_id: 'w_live_race',
+      kind: 'live_run_strip',
+      title: 'Race swarm',
+      can_edit: true,
+      data: {
+        entity_kind: 'swarm',
+        swarm_id: 'sw-race',
+        status: 'running',
+        ledger: { total: 4, done: 1, failed: 0, stopped: 0 },
+      },
+    };
+
+    render(wrap(<LiveRunStripWidget widget={widget} />));
+
+    // Trigger poll tick so a request is in flight.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+    expect(getSpy).toHaveBeenCalledTimes(1);
+
+    // Click Stop while poll is still in flight.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+      await Promise.resolve();
+    });
+    expect(postSpy).toHaveBeenCalledWith('/swarms/sw-race/stop');
+    expect(screen.getByText('stopped')).toBeInTheDocument();
+
+    // Now the stale poll resolves late with "running" — it MUST be ignored.
+    await act(async () => {
+      resolveStalePoll({
+        data: { status: 'running', ledger: { total: 4, done: 2, failed: 0, stopped: 0 } },
+      });
+      await stalePollPromise;
+    });
+    expect(screen.getByText('stopped')).toBeInTheDocument();
+    expect(screen.queryByText('running')).toBeNull();
+    vi.useRealTimers();
+  });
+
+  it('stops polling and shows an inline error on HTTP 404 or 403', async () => {
+    vi.useFakeTimers();
+    const getSpy = vi.spyOn(api, 'get').mockRejectedValueOnce({
+      isAxiosError: true,
+      response: { status: 404, data: { detail: 'Swarm not found' } },
+    });
+
+    const { rerender } = render(
+      wrap(
+        <LiveRunStripWidget
+          widget={{
+            widget_id: 'w_live_404',
+            kind: 'live_run_strip',
+            title: 'Vanished swarm',
+            data: { entity_kind: 'swarm', swarm_id: 'sw-404', status: 'running' },
+          }}
+        />,
+      ),
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('alert')).toHaveTextContent('Swarm not found');
+
+    // Subsequent ticks must not poll again.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(7500);
+    });
+    expect(getSpy).toHaveBeenCalledTimes(1);
+
+    // Also verify 403 stops polling.
+    getSpy.mockRejectedValueOnce({
+      isAxiosError: true,
+      response: { status: 403, data: { detail: 'Forbidden' } },
+    });
+    rerender(
+      wrap(
+        <LiveRunStripWidget
+          widget={{
+            widget_id: 'w_live_403',
+            kind: 'live_run_strip',
+            title: 'Forbidden swarm',
+            data: { entity_kind: 'swarm', swarm_id: 'sw-403', status: 'running' },
+          }}
+        />,
+      ),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+    expect(getSpy).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('alert')).toHaveTextContent('Forbidden');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(7500);
+    });
+    expect(getSpy).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
+  });
+
+  it('clamps ledger progress percent to [0, 100] and guards NaN/Infinity', () => {
+    const { rerender } = render(
+      wrap(
+        <LiveRunStripWidget
+          widget={{
+            widget_id: 'w_live_clamp_hi',
+            kind: 'live_run_strip',
+            title: 'Overflow ledger',
+            data: {
+              entity_kind: 'swarm',
+              swarm_id: 'sw-hi',
+              status: 'completed',
+              ledger: { total: 2, done: 5, failed: 1, stopped: 0 },
+            },
+          }}
+        />,
+      ),
+    );
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '100');
+
+    rerender(
+      wrap(
+        <LiveRunStripWidget
+          widget={{
+            widget_id: 'w_live_clamp_nan',
+            kind: 'live_run_strip',
+            title: 'NaN ledger',
+            data: {
+              entity_kind: 'swarm',
+              swarm_id: 'sw-nan',
+              status: 'running',
+              ledger: { total: Number.NaN, done: Number.POSITIVE_INFINITY, failed: -3, stopped: 0 },
+            },
+          }}
+        />,
+      ),
+    );
+    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '0');
   });
 });
 

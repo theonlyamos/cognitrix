@@ -491,7 +491,7 @@ export default function Inbox({
   // It stays on screen (and in its place in the list) until you move on.
   const [opened, setOpened] = useState<{ item: InboxItem; index: number } | null>(null);
   const [params, setParams] = useSearchParams();
-  const [localTab, setLocalTab] = useState<InboxTab>(() => toInboxTab(initialTab));
+  const [localTab, setLocalTab] = useState<InboxTab>(() => (embedded && itemIdProp ? 'needs' : toInboxTab(initialTab)));
 
   useEffect(() => {
     if (!embedded) return;
@@ -545,6 +545,9 @@ export default function Inbox({
       return;
     }
     hadPropItemRef.current = true;
+    if (embedded && handledPropItemRef.current !== itemIdProp) {
+      setLocalTab('needs');
+    }
     if (!inboxLoaded) return;
     if (handledPropItemRef.current === itemIdProp) return;
     handledPropItemRef.current = itemIdProp;

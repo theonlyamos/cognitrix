@@ -1,6 +1,6 @@
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
 import { ActiveViewProvider, useActiveView } from '@/context/ActiveViewContext';
@@ -42,6 +42,16 @@ const CHATS = vi.hoisted(() => [
     team_id: null,
     project_id: 'proj-42',
     updated_at: '2026-12-26T10:00:00Z',
+  },
+  {
+    id: 'chat-pr23-other',
+    title: 'Other chat',
+    message_count: 1,
+    kind: 'agent',
+    agent_id: 'agent-1',
+    team_id: null,
+    project_id: 'proj-99',
+    updated_at: '2026-12-26T09:00:00Z',
   },
 ]);
 
@@ -86,7 +96,7 @@ vi.mock('@/hooks/useResource', () => ({
 vi.mock('@/hooks/useSSE', () => ({
   useSSE: ({ onMessage }: { onMessage: (event: Record<string, unknown> & { type: string }) => void }) => {
     harness.onMessage = onMessage;
-    return { isConnected: true, error: null, reconnect: vi.fn(), streamId: 'stream-pr23' };
+    return { isConnected: true, error: null, reconnect: vi.fn(), rotateStream: vi.fn(), streamId: 'stream-pr23' };
   },
 }));
 
@@ -401,5 +411,189 @@ describe('PR 2.3 Home & ChatMessageRow wiring', () => {
       clearTimeoutSpy.mockRestore();
       targetEl.remove();
     }
+  });
+
+  it('renders Tier2ApprovalCard directly without nested fieldset/alert or duplicate error text', async () => {
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={['/home?chat=chat-pr23']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <Home />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => expect(apiGet).toHaveBeenCalled());
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    act(() => {
+      harness.onMessage?.({
+        type: 'approval_request',
+        request_id: 'req-tier2-err',
+        tool_name: 'manage_settings',
+        categories: ['app_control'],
+        risk_level: 'high',
+        details: 'Scope: assistant; quiet_hours: off -> 22:00-07:00',
+        params: { section: 'assistant', before: 'off', after: '22:00-07:00' },
+      });
+    });
+
+    const tier2Card = await screen.findByText('TIER 2 · PERSON-ONLY APPROVAL');
+    const tier2Container = tier2Card.closest('[data-tier="2"]') as HTMLElement;
+    expect(tier2Container).not.toBeNull();
+    expect(tier2Container.closest('fieldset')).toBeNull();
+    expect(tier2Container.parentElement?.closest('[role="alert"]')).toBeNull();
+    expect(tier2Container.querySelectorAll('fieldset')).toHaveLength(1);
+
+    const detail = 'Approval rejected by server.';
+    apiPost.mockRejectedValueOnce({ isAxiosError: true, response: { status: 409, data: { detail } } });
+    await user.click(within(tier2Container).getByRole('button', { name: 'Approve once' }));
+
+    expect(await screen.findByText(detail)).toBeVisible();
+    expect(screen.getAllByText(detail)).toHaveLength(1);
+  });
+
+  it('clears queued chat-draft-ready autosend and pending active_view when switching chats while busy', async () => {
+    const user = userEvent.setup();
+
+    function SwitchChatTrigger() {
+      const navigate = useNavigate();
+      return (
+        <button type="button" onClick={() => navigate('/home?chat=chat-pr23-other')}>
+          Switch to other chat
+        </button>
+      );
+    }
+
+    render(
+      <MemoryRouter initialEntries={['/home?chat=chat-pr23']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <ActiveViewProvider>
+          <Home />
+          <ActiveViewEcho />
+          <SwitchChatTrigger />
+        </ActiveViewProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      const snapshot = JSON.parse(screen.getByTestId('active-view-echo').textContent || '{}') as ActiveViewSnapshot;
+      expect(snapshot.session_id).toBe('chat-pr23');
+    });
+
+    // Trigger an in-flight turn on chat-pr23 so busy becomes true.
+    act(() => {
+      saveChatDraft('Initial turn');
+      saveChatAutoSend(true);
+      window.dispatchEvent(new CustomEvent('cognitrix:chat-draft-ready'));
+    });
+
+    await waitFor(() => {
+      expect(apiPost).toHaveBeenCalledWith(
+        '/agents/chat',
+        expect.objectContaining({ message: 'Initial turn', session_id: 'chat-pr23' }),
+      );
+    });
+
+    // While still busy on chat-pr23, queue a new draft + pending active_view via chat-draft-ready.
+    const staleSnapshot: ActiveViewSnapshot = {
+      route: '/settings/assistant',
+      shell_mode: 'stage',
+      stage: { kind: 'settings', section: 'assistant' },
+    };
+    act(() => {
+      saveChatDraft('Queued while busy');
+      saveChatAutoSend(true);
+      saveChatPendingActiveView(staleSnapshot);
+      window.dispatchEvent(new CustomEvent('cognitrix:chat-draft-ready'));
+    });
+
+    // Switch explicitly to chat-pr23-other while busy; queued autosend must NOT fire into the new chat.
+    await user.click(screen.getByRole('button', { name: 'Switch to other chat' }));
+    await waitFor(() => {
+      const snapshot = JSON.parse(screen.getByTestId('active-view-echo').textContent || '{}') as ActiveViewSnapshot;
+      expect(snapshot.session_id).toBe('chat-pr23-other');
+    });
+
+    const chatCallsAfterSwitch = apiPost.mock.calls.filter(([url]) => url === '/agents/chat');
+    expect(chatCallsAfterSwitch).toHaveLength(1);
+
+    // Manually sending in the new chat must NOT inherit the stale pending active_view from chat-pr23.
+    await user.click(screen.getByRole('button', { name: /^Send/i }));
+    await waitFor(() => {
+      const calls = apiPost.mock.calls.filter(([url]) => url === '/agents/chat');
+      expect(calls).toHaveLength(2);
+    });
+
+    const secondChatCall = apiPost.mock.calls.filter(([url]) => url === '/agents/chat')[1];
+    expect(secondChatCall[1]).toEqual(
+      expect.objectContaining({
+        session_id: 'chat-pr23-other',
+        active_view: expect.objectContaining({
+          route: '/home',
+          session_id: 'chat-pr23-other',
+          project_id: 'proj-99',
+        }),
+      }),
+    );
+    expect((secondChatCall[1] as { active_view?: ActiveViewSnapshot }).active_view?.stage).toBeUndefined();
+  });
+
+  it('preserves pendingActiveViewRef on failed send so retrying keeps the attached active_view context', async () => {
+    const user = userEvent.setup();
+    apiPost.mockRejectedValueOnce(new Error('network error'));
+
+    render(
+      <MemoryRouter initialEntries={['/home?chat=chat-pr23']} future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <ActiveViewProvider>
+          <Home />
+          <ActiveViewEcho />
+        </ActiveViewProvider>
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      const snapshot = JSON.parse(screen.getByTestId('active-view-echo').textContent || '{}') as ActiveViewSnapshot;
+      expect(snapshot.session_id).toBe('chat-pr23');
+    });
+
+    const pendingSnapshot: ActiveViewSnapshot = {
+      route: '/settings/assistant',
+      shell_mode: 'stage',
+      stage: { kind: 'settings', section: 'assistant' },
+    };
+
+    act(() => {
+      saveChatDraft('Retry with view context');
+      saveChatAutoSend(true);
+      saveChatPendingActiveView(pendingSnapshot);
+      window.dispatchEvent(new CustomEvent('cognitrix:chat-draft-ready'));
+    });
+
+    // First attempt fails and restores composer draft + pendingActiveViewRef.
+    await waitFor(() => {
+      expect(apiPost).toHaveBeenCalledTimes(1);
+    });
+
+    // Retry sending manually from the restored composer draft.
+    const sendButton = await screen.findByRole('button', { name: /^Send/i });
+    await user.click(sendButton);
+
+    await waitFor(() => {
+      expect(apiPost).toHaveBeenCalledTimes(2);
+    });
+
+    expect(apiPost.mock.calls[1]).toEqual([
+      '/agents/chat',
+      expect.objectContaining({
+        message: 'Retry with view context',
+        active_view: expect.objectContaining({
+          route: '/settings/assistant',
+          shell_mode: 'stage',
+          stage: { kind: 'settings', section: 'assistant' },
+          session_id: 'chat-pr23',
+          project_id: 'proj-42',
+        }),
+      }),
+    ]);
   });
 });

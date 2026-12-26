@@ -3025,13 +3025,20 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       setStopError(null);
       setPlanning(null);
       setIsStreaming(true);
+      let consumedPendingView: PendingActiveViewResult | null = null;
+      let clearedPendingView: PendingActiveViewResult | null = null;
       try {
         const editSourceImageIndex = pendingEditSource?.type === 'attachment'
           ? pending.filter((attachment) => attachment.kind === 'image')
             .findIndex((attachment) => attachment.id === pendingEditSource.attachmentId)
           : -1;
         const pendingView = pendingActiveViewRef.current;
-        pendingActiveViewRef.current = { hasOverride: false, value: null };
+        const emptyPendingView: PendingActiveViewResult = { hasOverride: false, value: null };
+        if (pendingView.hasOverride) {
+          consumedPendingView = pendingView;
+          clearedPendingView = emptyPendingView;
+        }
+        pendingActiveViewRef.current = emptyPendingView;
         const fallbackProjectId = activeChat?.project_id || draftProjectRef.current || undefined;
         let activeView: ActiveViewSnapshot | undefined;
         if (pendingView.hasOverride) {
@@ -3147,6 +3154,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         window.setTimeout(() => void refreshRuns(), 600);
         return true;
       } catch {
+        if (consumedPendingView && pendingActiveViewRef.current === clearedPendingView) {
+          pendingActiveViewRef.current = consumedPendingView;
+        }
         if (!opts.keepComposer) {
           setInput(text);
           setAttachments(pending);
@@ -3174,6 +3184,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const [autoSendOnce] = useState(takeChatAutoSend);
   const autoSendRef = useRef(autoSendOnce);
   const [draftReadyTick, setDraftReadyTick] = useState(0);
+  const clearPendingDraftHandoff = useCallback(() => {
+    autoSendRef.current = false;
+    pendingActiveViewRef.current = { hasOverride: false, value: null };
+  }, []);
   useEffect(() => {
     const onDraftReady = () => {
       const nextDraft = takeChatDraft();
@@ -3184,8 +3198,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         setInput(nextDraft);
         if (!autoSend) inputRef.current?.focus();
       }
+      autoSendRef.current = autoSend;
       if (autoSend) {
-        autoSendRef.current = true;
         setDraftReadyTick((t) => t + 1);
       }
     };
@@ -3358,6 +3372,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const switchConversation = (id: string) => {
     setPicking(false);
     if (id === activeSessionId) { setOpeningChat(null); return; }
+    clearPendingDraftHandoff();
     if (!incognitoSidRef.current) setIncognito(false);
     leaveRunningTurn();
     resetThreadState(id);
@@ -3366,6 +3381,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   };
 
   const newConversation = () => {
+    clearPendingDraftHandoff();
     setOpeningChat(null);
     loadSeqRef.current += 1;
     openingLoadRef.current = null;
@@ -3379,6 +3395,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
 
   const switchAgent = (id: string) => {
     if (id === agentId) return;
+    clearPendingDraftHandoff();
     setOpeningChat(null);
     // A chat of the agent being left that is still loading stays off screen.
     loadSeqRef.current += 1;
@@ -3431,6 +3448,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // to that agent first; the restore effect then opens the stored chat.
   const openChat = (chat: ChatSummary) => {
     if (chat.kind === 'team') {
+      clearPendingDraftHandoff();
       leaveRunningTurn();
       navigate(chatHref(chat, { popout }));
       return;
@@ -3615,6 +3633,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const startChatWith = (target: PickTarget) => {
     setPicking(false);
     if (target.kind === 'team') {
+      clearPendingDraftHandoff();
       leaveRunningTurn();
       navigate(newChatHref(target, { popout }));
       return;
@@ -5247,14 +5266,14 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               </PanelCard>
             </ChatApprovalCard>
           ) : isAppControlApproval(a) ? (
-            <ChatApprovalCard key={a.request_id} approval={a}>
+            <div key={a.request_id} className="mx-auto my-4 w-[calc(100%-3rem)] max-w-[720px]">
               <Tier2ApprovalCard
                 approval={a}
                 autoSettle={false}
                 onApprove={() => respondApproval(a.request_id, true)}
                 onDeny={() => respondApproval(a.request_id, false)}
               />
-            </ChatApprovalCard>
+            </div>
           ) : (
             <ChatApprovalCard key={a.request_id} approval={a}>
               <PanelCard

@@ -12,6 +12,7 @@ import {
   executeAppControlUndo,
   isSafeInternalRoute,
   parseUndoError,
+  subscribeUiSync,
   type InlineWidgetPayload,
   type StageLink,
 } from '@/lib/uiActions';
@@ -199,6 +200,20 @@ export function SettingsCardWidget({ widget, onOpenStage }: SettingsCardWidgetPr
     return init;
   });
   const committedRef = useRef<Record<string, boolean | string | number>>({ ...values });
+  const preUndoSnapshotRef = useRef<{
+    undoId: string;
+    values: Record<string, boolean | string | number>;
+  } | null>(null);
+  const inFlightRef = useRef(false);
+  const requestSeqRef = useRef(0);
+
+  const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [controlError, setControlError] = useState<{
+    ctrl: ParsedControl;
+    nextValue: boolean | string | number;
+    message: string;
+    retryable?: boolean;
+  } | null>(null);
 
   const controlsKey = useMemo(() => JSON.stringify(controls), [controls]);
   const latestControlsRef = useRef(controls);
@@ -211,17 +226,14 @@ export function SettingsCardWidget({ widget, onOpenStage }: SettingsCardWidgetPr
       next[c.key] = c.initialValue;
       if (c.type === 'number') drafts[c.key] = String(c.initialValue);
     }
+    requestSeqRef.current += 1;
+    inFlightRef.current = false;
     committedRef.current = next;
+    preUndoSnapshotRef.current = null;
+    setSavingKey(null);
     setValues(next);
     setNumberDrafts(drafts);
   }, [controlsKey]);
-
-  const [savingKey, setSavingKey] = useState<string | null>(null);
-  const [controlError, setControlError] = useState<{
-    ctrl: ParsedControl;
-    nextValue: boolean | string | number;
-    message: string;
-  } | null>(null);
 
   const [activeUndoId, setActiveUndoId] = useState<string | null>(widget.undo_id ?? null);
   const [undoState, setUndoState] = useState<'idle' | 'busy' | 'undone' | 'error'>('idle');
@@ -233,6 +245,37 @@ export function SettingsCardWidget({ widget, onOpenStage }: SettingsCardWidgetPr
     setUndoError(null);
   }, [widget.undo_id]);
 
+  const restorePreUndoSnapshot = useCallback((undoId: string) => {
+    const snap = preUndoSnapshotRef.current;
+    if (!snap || snap.undoId !== undoId) return;
+    const restored = { ...snap.values };
+    committedRef.current = restored;
+    setValues(restored);
+    const nextDrafts: Record<string, string> = {};
+    for (const c of latestControlsRef.current) {
+      if (c.type === 'number' && c.key in restored) {
+        nextDrafts[c.key] = String(restored[c.key]);
+      }
+    }
+    setNumberDrafts((prev) => ({ ...prev, ...nextDrafts }));
+    preUndoSnapshotRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    if (!activeUndoId) return undefined;
+    return subscribeUiSync((msg) => {
+      if (msg.type !== 'undo_settled' || msg.undo_id !== activeUndoId) return;
+      if (msg.state === 'undone') {
+        restorePreUndoSnapshot(activeUndoId);
+        setUndoState('undone');
+        setUndoError(null);
+      } else if (msg.state === 'expired') {
+        setUndoState('error');
+        setUndoError('Undo window expired.'); // i18n-ignore
+      }
+    });
+  }, [activeUndoId, restorePreUndoSnapshot]);
+
   const theme = useOptionalTheme();
   const refreshTheme = theme?.refresh;
   const [fallbackMode, setFallbackMode] = useState<ThemeMode>('system');
@@ -241,8 +284,43 @@ export function SettingsCardWidget({ widget, onOpenStage }: SettingsCardWidgetPr
 
   const applyControlChange = useCallback(
     async (ctrl: ParsedControl, nextValue: boolean | string | number) => {
-      if (!canEdit) return;
-      const previousCommitted = committedRef.current[ctrl.key] ?? ctrl.initialValue;
+      if (!canEdit || inFlightRef.current) return;
+
+      if (ctrl.type === 'number') {
+        const num = typeof nextValue === 'number' ? nextValue : Number(nextValue);
+        if (!Number.isFinite(num)) {
+          setControlError({
+            ctrl,
+            nextValue,
+            message: `Enter a valid number for ${ctrl.label}.`, // i18n-ignore
+            retryable: false,
+          });
+          return;
+        }
+        if (ctrl.min !== undefined && num < ctrl.min) {
+          setControlError({
+            ctrl,
+            nextValue: num,
+            message: `${ctrl.label} must be at least ${ctrl.min}.`, // i18n-ignore
+            retryable: false,
+          });
+          return;
+        }
+        if (ctrl.max !== undefined && num > ctrl.max) {
+          setControlError({
+            ctrl,
+            nextValue: num,
+            message: `${ctrl.label} must be at most ${ctrl.max}.`, // i18n-ignore
+            retryable: false,
+          });
+          return;
+        }
+      }
+
+      const previousSnapshot = { ...committedRef.current };
+      const previousCommitted = previousSnapshot[ctrl.key] ?? ctrl.initialValue;
+      const seq = ++requestSeqRef.current;
+      inFlightRef.current = true;
 
       setValues((prev) => ({ ...prev, [ctrl.key]: nextValue }));
       if (ctrl.type === 'number') {
@@ -262,11 +340,15 @@ export function SettingsCardWidget({ widget, onOpenStage }: SettingsCardWidgetPr
             ctrl,
             nextValue,
             message: 'Could not save setting.', // i18n-ignore
+            retryable: false,
           });
         } else {
           committedRef.current = { ...committedRef.current, [ctrl.key]: nextValue };
         }
-        setSavingKey(null);
+        if (requestSeqRef.current === seq) {
+          inFlightRef.current = false;
+          setSavingKey(null);
+        }
         return;
       }
 
@@ -281,12 +363,22 @@ export function SettingsCardWidget({ widget, onOpenStage }: SettingsCardWidgetPr
           method: ctrl.method,
           data: payload,
         });
+        if (requestSeqRef.current !== seq) return;
         committedRef.current = { ...committedRef.current, [ctrl.key]: nextValue };
         if (res.data && typeof res.data.undo_id === 'string' && res.data.undo_id.trim()) {
-          setActiveUndoId(res.data.undo_id.trim());
+          const nextUndoId = res.data.undo_id.trim();
+          preUndoSnapshotRef.current = { undoId: nextUndoId, values: previousSnapshot };
+          setActiveUndoId(nextUndoId);
           setUndoState('idle');
+          setUndoError(null);
+        } else {
+          preUndoSnapshotRef.current = null;
+          setActiveUndoId(null);
+          setUndoState('idle');
+          setUndoError(null);
         }
       } catch (err) {
+        if (requestSeqRef.current !== seq) return;
         // Roll back to last committed value on failure.
         setValues((prev) => ({ ...prev, [ctrl.key]: previousCommitted }));
         if (ctrl.type === 'number') {
@@ -296,20 +388,63 @@ export function SettingsCardWidget({ widget, onOpenStage }: SettingsCardWidgetPr
           ctrl,
           nextValue,
           message: errorMessage(err, 'Could not save setting.'), // i18n-ignore
+          retryable: true,
         });
       } finally {
-        setSavingKey(null);
+        if (requestSeqRef.current === seq) {
+          inFlightRef.current = false;
+          setSavingKey(null);
+        }
       }
     },
     [canEdit],
   );
 
+  const commitNumberDraft = useCallback(
+    (ctrl: ParsedControl, explicitSubmit = false) => {
+      if (!canEdit || inFlightRef.current) return;
+      const raw = (numberDrafts[ctrl.key] ?? '').trim();
+      const committed = committedRef.current[ctrl.key] ?? ctrl.initialValue;
+      if (raw === '') {
+        if (explicitSubmit) {
+          setControlError({
+            ctrl,
+            nextValue: committed,
+            message: `Enter a valid number for ${ctrl.label}.`, // i18n-ignore
+            retryable: false,
+          });
+        }
+        return;
+      }
+      const num = Number(raw);
+      if (!Number.isFinite(num)) {
+        setControlError({
+          ctrl,
+          nextValue: committed,
+          message: `Enter a valid number for ${ctrl.label}.`, // i18n-ignore
+          retryable: false,
+        });
+        return;
+      }
+      if (num === committed) {
+        if (explicitSubmit) setControlError(null);
+        return;
+      }
+      void applyControlChange(ctrl, num);
+    },
+    [canEdit, numberDrafts, applyControlChange],
+  );
+
   const handleUndo = useCallback(async () => {
-    if (!activeUndoId || undoState === 'busy' || undoState === 'undone') return;
+    if (!activeUndoId || undoState === 'busy' || undoState === 'undone' || inFlightRef.current) return;
+    const seq = ++requestSeqRef.current;
+    inFlightRef.current = true;
     setUndoState('busy');
     setUndoError(null);
     try {
       const res = await executeAppControlUndo(activeUndoId);
+      if (requestSeqRef.current !== seq) return;
+      restorePreUndoSnapshot(activeUndoId);
       setUndoState('undone');
       broadcastUiSync({ type: 'undo_settled', undo_id: activeUndoId, state: 'undone' });
       const stores = res.refresh_stores ?? [];
@@ -321,6 +456,7 @@ export function SettingsCardWidget({ widget, onOpenStage }: SettingsCardWidgetPr
         dispatchLocalUiActions(res.ui_actions);
       }
     } catch (err) {
+      if (requestSeqRef.current !== seq) return;
       const parsed = parseUndoError(err);
       setUndoState('error');
       if (parsed.kind === 'expired') {
@@ -332,8 +468,12 @@ export function SettingsCardWidget({ widget, onOpenStage }: SettingsCardWidgetPr
       } else {
         setUndoError('Could not undo this change.'); // i18n-ignore
       }
+    } finally {
+      if (requestSeqRef.current === seq) {
+        inFlightRef.current = false;
+      }
     }
-  }, [activeUndoId, undoState, refreshTheme]);
+  }, [activeUndoId, undoState, refreshTheme, restorePreUndoSnapshot]);
 
   const effectiveStageLink: StageLink | null =
     stageLink
@@ -381,7 +521,7 @@ export function SettingsCardWidget({ widget, onOpenStage }: SettingsCardWidgetPr
           {activeUndoId && undoState !== 'undone' && (
             <button
               type="button"
-              disabled={!canEdit || undoState === 'busy'}
+              disabled={!canEdit || undoState === 'busy' || savingKey !== null}
               onClick={() => void handleUndo()}
               className="inline-flex min-h-[32px] items-center gap-1 rounded-md border border-line bg-panel-2 px-2 py-1 text-[12px] font-medium text-fg hover:text-accent-ink disabled:opacity-50"
             >
@@ -409,15 +549,22 @@ export function SettingsCardWidget({ widget, onOpenStage }: SettingsCardWidgetPr
         <div className="mt-3 divide-y divide-line rounded-lg border border-line bg-panel-2/40">
           {controls.map((ctrl) => {
             const ctrlId = `${uid}-${ctrl.key}`;
+            const labelId = `${ctrlId}-label`;
             const curVal = values[ctrl.key] ?? ctrl.initialValue;
-            const disabled = !canEdit || savingKey !== null;
+            const disabled = !canEdit || savingKey !== null || undoState === 'busy';
 
             return (
               <div key={ctrl.key} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
                 <div className="min-w-0 flex-1 basis-[180px]">
-                  <label htmlFor={ctrlId} className="block text-[12.5px] font-medium text-fg">
-                    {ctrl.label}
-                  </label>
+                  {ctrl.type === 'segmented' ? (
+                    <span id={labelId} className="block text-[12.5px] font-medium text-fg">
+                      {ctrl.label}
+                    </span>
+                  ) : (
+                    <label htmlFor={ctrlId} className="block text-[12.5px] font-medium text-fg">
+                      {ctrl.label}
+                    </label>
+                  )}
                   {ctrl.description && (
                     <p className="text-[11.5px] text-fg-dim">{ctrl.description}</p>
                   )}
@@ -452,9 +599,8 @@ export function SettingsCardWidget({ widget, onOpenStage }: SettingsCardWidgetPr
 
                 {ctrl.type === 'segmented' && (
                   <div
-                    id={ctrlId}
                     role="radiogroup"
-                    aria-label={ctrl.label}
+                    aria-labelledby={labelId}
                     className="inline-flex gap-0.5 rounded-lg border border-line bg-panel p-0.5"
                   >
                     {ctrl.options.map((opt) => {
@@ -492,21 +638,11 @@ export function SettingsCardWidget({ widget, onOpenStage }: SettingsCardWidgetPr
                       onChange={(e) =>
                         setNumberDrafts((prev) => ({ ...prev, [ctrl.key]: e.target.value }))
                       }
-                      onBlur={() => {
-                        const raw = numberDrafts[ctrl.key] ?? '';
-                        const num = Number(raw);
-                        if (raw.trim() !== '' && Number.isFinite(num) && num !== curVal) {
-                          void applyControlChange(ctrl, num);
-                        }
-                      }}
+                      onBlur={() => commitNumberDraft(ctrl, false)}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') {
                           e.preventDefault();
-                          const raw = numberDrafts[ctrl.key] ?? '';
-                          const num = Number(raw);
-                          if (raw.trim() !== '' && Number.isFinite(num) && num !== curVal) {
-                            void applyControlChange(ctrl, num);
-                          }
+                          commitNumberDraft(ctrl, true);
                         }
                       }}
                       className="h-9 w-24 rounded-lg border border-line bg-panel px-2 font-mono text-[12.5px] text-fg outline-none focus:border-accent disabled:opacity-50"
@@ -514,13 +650,7 @@ export function SettingsCardWidget({ widget, onOpenStage }: SettingsCardWidgetPr
                     <button
                       type="button"
                       disabled={disabled}
-                      onClick={() => {
-                        const raw = numberDrafts[ctrl.key] ?? '';
-                        const num = Number(raw);
-                        if (raw.trim() !== '' && Number.isFinite(num)) {
-                          void applyControlChange(ctrl, num);
-                        }
-                      }}
+                      onClick={() => commitNumberDraft(ctrl, true)}
                       className="inline-flex h-9 items-center rounded-lg border border-line bg-panel px-2.5 text-[12px] font-medium text-fg hover:text-accent-ink disabled:opacity-50"
                     >
                       {/* i18n-ignore */}
@@ -537,10 +667,10 @@ export function SettingsCardWidget({ widget, onOpenStage }: SettingsCardWidgetPr
       {controls.length === 0 && section === 'appearance' && (
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-panel-2/40 px-3 py-2.5">
           {/* i18n-ignore */}
-          <span className="text-[12.5px] font-medium text-fg">Color mode</span>
+          <span id={`${uid}-color-mode-label`} className="text-[12.5px] font-medium text-fg">Color mode</span>
           <div
             role="radiogroup"
-            aria-label="Color mode" // i18n-ignore
+            aria-labelledby={`${uid}-color-mode-label`}
             className="inline-flex gap-0.5 rounded-lg border border-line bg-panel p-0.5"
           >
             {APPEARANCE_MODES.map((m) => {
@@ -599,14 +729,17 @@ export function SettingsCardWidget({ widget, onOpenStage }: SettingsCardWidgetPr
           className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-danger-ink/35 bg-danger/10 px-2.5 py-2 text-[12px] text-danger-ink"
         >
           <span>{controlError.message}</span>
-          <button
-            type="button"
-            onClick={() => void applyControlChange(controlError.ctrl, controlError.nextValue)}
-            className="rounded border border-danger-ink/35 bg-panel px-2 py-0.5 text-[11.5px] font-medium text-danger-ink hover:bg-panel-2"
-          >
-            {/* i18n-ignore */}
-            Retry
-          </button>
+          {controlError.retryable !== false && (
+            <button
+              type="button"
+              disabled={!canEdit || savingKey !== null || undoState === 'busy'}
+              onClick={() => void applyControlChange(controlError.ctrl, controlError.nextValue)}
+              className="rounded border border-danger-ink/35 bg-panel px-2 py-0.5 text-[11.5px] font-medium text-danger-ink hover:bg-panel-2 disabled:opacity-50"
+            >
+              {/* i18n-ignore */}
+              Retry
+            </button>
+          )}
         </div>
       )}
 

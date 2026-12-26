@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { Check, Copy, ExternalLink, Eye, EyeOff, Lock, ShieldCheck } from 'lucide-react';
 import { SignInWaiting, useChatGPTSignIn } from '@/components/settings/ChatGPTPlan';
@@ -16,6 +16,25 @@ type AllowedWidgetMethod = 'POST' | 'PUT' | 'PATCH';
 
 const ALLOWED_METHODS = new Set<AllowedWidgetMethod>(['POST', 'PUT', 'PATCH']);
 const SECRET_FIELD_NAME_RE = /(secret|password|passwd|token|api_key|apikey|private_key|auth_key|credential|headers|env|value)/i;
+
+const ALLOWED_WIDGET_ENDPOINT_PREFIXES = [
+  '/providers/keys/',
+  '/providers/chatgpt/plan/sign-in',
+  '/settings/app',
+  '/audio/settings',
+  '/tailscale',
+  '/devices/pair-code',
+  '/mcp/',
+  '/channels/',
+  '/credentials',
+] as const;
+
+function matchesAllowedPrefix(pathOnly: string, prefix: string): boolean {
+  if (prefix.endsWith('/')) {
+    return pathOnly.startsWith(prefix) && pathOnly.length > prefix.length;
+  }
+  return pathOnly === prefix || pathOnly.startsWith(`${prefix}/`);
+}
 
 function hasControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -40,7 +59,10 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
  * whitespace, or `{placeholder}` templates. Strips the leading `/api/v1` prefix
  * because `api` (`@/lib/api`) already sets `baseURL` to `.../api/v1`.
  */
-export function resolveSafeApiEndpoint(raw: unknown): string | null {
+export function resolveSafeApiEndpoint(
+  raw: unknown,
+  allowedPrefixes: readonly string[] = ALLOWED_WIDGET_ENDPOINT_PREFIXES,
+): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed.startsWith('/api/v1/') || trimmed.length > 512) return null;
@@ -83,7 +105,12 @@ export function resolveSafeApiEndpoint(raw: unknown): string | null {
       return null;
     }
   }
-  return trimmed.slice('/api/v1'.length);
+  const normalized = trimmed.slice('/api/v1'.length);
+  const normalizedPath = pathOnly.slice('/api/v1'.length);
+  if (!allowedPrefixes.some((prefix) => matchesAllowedPrefix(normalizedPath, prefix))) {
+    return null;
+  }
+  return normalized;
 }
 
 function resolveMethod(raw: unknown): AllowedWidgetMethod {
@@ -180,9 +207,12 @@ function extractPairCode(data: unknown): { code: string; expiresAt?: string } | 
       ? data.pair_code.trim()
       : '';
   if (!raw) return null;
-  const expiresAt = typeof data.expires_at === 'string' && data.expires_at.trim()
+  let expiresAt = typeof data.expires_at === 'string' && data.expires_at.trim()
     ? data.expires_at.trim()
     : undefined;
+  if (!expiresAt && typeof data.expires_in === 'number' && Number.isFinite(data.expires_in) && data.expires_in > 0) {
+    expiresAt = new Date(Date.now() + data.expires_in * 1000).toISOString();
+  }
   return { code: raw, ...(expiresAt ? { expiresAt } : {}) };
 }
 
@@ -273,6 +303,19 @@ export function AuthSecretCardWidget({ widget, onOpenStage }: AuthSecretCardWidg
   const [pairCode, setPairCode] = useState<{ code: string; expiresAt?: string } | null>(null);
   const [remainingSeconds, setRemainingSeconds] = useState<number | null>(null);
   const [copiedCode, setCopiedCode] = useState(false);
+  const mountedRef = useRef(true);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const chatGPTSignIn = useChatGPTSignIn(() => {
     setValues({});
@@ -484,8 +527,15 @@ export function AuthSecretCardWidget({ widget, onOpenStage }: AuthSecretCardWidg
   const handleCopyCode = useCallback(() => {
     if (!pairCode?.code) return;
     void navigator.clipboard?.writeText(pairCode.code).then(() => {
+      if (!mountedRef.current) return;
       setCopiedCode(true);
-      window.setTimeout(() => setCopiedCode(false), 1500);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) setCopiedCode(false);
+      }, 1500);
     }).catch(() => {});
   }, [pairCode]);
 

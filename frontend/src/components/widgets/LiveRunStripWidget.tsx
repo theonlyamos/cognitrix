@@ -9,6 +9,18 @@ import { cn } from '@/lib/utils';
 type LiveEntityKind = 'swarm' | 'task_run' | 'meeting' | 'hosted_app';
 
 const POLL_MS = 2500;
+const LIVE_RUN_ENDPOINT_PREFIXES = ['/swarms/', '/tasks/', '/meetings/', '/hosted-apps/'] as const;
+
+function getHttpStatus(err: unknown): number | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const e = err as { response?: { status?: number }; status?: number };
+  return e.response?.status ?? e.status;
+}
+
+function clampPercent(raw: number): number {
+  if (!Number.isFinite(raw)) return 0;
+  return Math.max(0, Math.min(100, Math.round(raw)));
+}
 
 const TERMINAL_STATES = new Set([
   'completed',
@@ -54,8 +66,8 @@ function resolveEntityEndpoints(
   data: Record<string, unknown>,
   target?: string,
 ): EntityEndpoints {
-  const customPoll = resolveSafeApiEndpoint(data.endpoint);
-  const customStop = resolveSafeApiEndpoint(data.stop_endpoint);
+  const customPoll = resolveSafeApiEndpoint(data.endpoint, LIVE_RUN_ENDPOINT_PREFIXES);
+  const customStop = resolveSafeApiEndpoint(data.stop_endpoint, LIVE_RUN_ENDPOINT_PREFIXES);
 
   if (kind === 'swarm') {
     const swarmId = str(data.swarm_id) || str(data.entity_id) || str(data.id) || str(target);
@@ -159,24 +171,28 @@ function computeProgress(
   const numericProgress =
     typeof rawProgress === 'number' && Number.isFinite(rawProgress)
       ? rawProgress <= 1 && rawProgress > 0
-        ? Math.round(rawProgress * 100)
-        : Math.max(0, Math.min(100, Math.round(rawProgress)))
+        ? clampPercent(rawProgress * 100)
+        : clampPercent(rawProgress)
       : typeof payload.percent === 'number' && Number.isFinite(payload.percent)
-        ? Math.max(0, Math.min(100, Math.round(payload.percent)))
+        ? clampPercent(payload.percent)
         : null;
 
   if (kind === 'swarm' && isRecord(payload.ledger)) {
-    const total = Number(payload.ledger.total ?? 0);
-    const done = Number(payload.ledger.done ?? 0);
-    const failed = Number(payload.ledger.failed ?? 0);
-    const stopped = Number(payload.ledger.stopped ?? 0);
+    const totalRaw = Number(payload.ledger.total ?? 0);
+    const doneRaw = Number(payload.ledger.done ?? 0);
+    const failedRaw = Number(payload.ledger.failed ?? 0);
+    const stoppedRaw = Number(payload.ledger.stopped ?? 0);
+    const total = Number.isFinite(totalRaw) && totalRaw > 0 ? totalRaw : 0;
+    const done = Number.isFinite(doneRaw) && doneRaw > 0 ? doneRaw : 0;
+    const failed = Number.isFinite(failedRaw) && failedRaw > 0 ? failedRaw : 0;
+    const stopped = Number.isFinite(stoppedRaw) && stoppedRaw > 0 ? stoppedRaw : 0;
     const ended = done + failed + stopped;
-    const pct = total > 0 ? Math.round((ended / total) * 100) : isTerminalRunStatus(status) ? 100 : 0;
+    const pct = total > 0 ? clampPercent((ended / total) * 100) : isTerminalRunStatus(status) ? 100 : 0;
     const summaryParts = [`${done} of ${total} done`];
     if (failed > 0) summaryParts.push(`${failed} failed`); // i18n-ignore
     if (stopped > 0) summaryParts.push(`${stopped} stopped`); // i18n-ignore
     return {
-      percent: numericProgress ?? pct,
+      percent: clampPercent(numericProgress ?? pct),
       summary: explicitSummary || summaryParts.join(', '),
     };
   }
@@ -186,29 +202,30 @@ function computeProgress(
     const finished = payload.plan.filter(
       (s) => isRecord(s) && isTerminalRunStatus(s.status),
     ).length;
-    const pct = Math.round((finished / total) * 100);
+    const pct = clampPercent((finished / total) * 100);
     return {
-      percent: numericProgress ?? pct,
+      percent: clampPercent(numericProgress ?? pct),
       summary: explicitSummary || `${finished} of ${total} steps`,
     };
   }
 
   if (kind === 'meeting') {
     const progressText = typeof rawProgress === 'string' ? rawProgress.trim() : '';
-    const pct = numericProgress ?? (isTerminalRunStatus(status) ? 100 : 50);
+    const pct = clampPercent(numericProgress ?? (isTerminalRunStatus(status) ? 100 : 50));
     return {
       percent: pct,
       summary: explicitSummary || progressText || status || 'live',
     };
   }
 
-  const fallbackPct =
+  const fallbackPct = clampPercent(
     numericProgress
     ?? (status === 'completed' || status === 'done'
       ? 100
       : isTerminalRunStatus(status)
         ? 0
-        : 45);
+        : 45),
+  );
   return {
     percent: fallbackPct,
     summary: explicitSummary || (typeof rawProgress === 'string' ? rawProgress.trim() : '') || status,
@@ -262,25 +279,43 @@ export function LiveRunStripWidget({ widget, onOpenStage }: LiveRunStripWidgetPr
 
   const [snapshot, setSnapshot] = useState<Record<string, unknown>>(() => data);
   const [stopping, setStopping] = useState(false);
+  const [pollStopped, setPollStopped] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [hidden, setHidden] = useState<boolean>(() => isDocumentHidden());
   const mountedRef = useRef(true);
+  const inFlightRef = useRef(false);
+  const pollAbortRef = useRef<AbortController | null>(null);
+  const epochRef = useRef(0);
+
+  const abortActivePoll = useCallback(() => {
+    if (pollAbortRef.current) {
+      pollAbortRef.current.abort();
+      pollAbortRef.current = null;
+    }
+    inFlightRef.current = false;
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      epochRef.current += 1;
+      abortActivePoll();
     };
-  }, []);
+  }, [abortActivePoll]);
 
   const dataKey = useMemo(() => JSON.stringify(data), [data]);
   const latestDataRef = useRef(data);
   latestDataRef.current = data;
 
   useEffect(() => {
+    epochRef.current += 1;
+    abortActivePoll();
     setSnapshot(latestDataRef.current);
+    setStopping(false);
+    setPollStopped(false);
     setErrorText(null);
-  }, [dataKey, widget.widget_id]);
+  }, [dataKey, widget.widget_id, endpoints.pollUrl, abortActivePoll]);
 
   useEffect(() => {
     if (typeof document === 'undefined') return undefined;
@@ -295,51 +330,82 @@ export function LiveRunStripWidget({ widget, onOpenStage }: LiveRunStripWidgetPr
 
   const status = str(snapshot.status).toLowerCase() || 'running';
   const terminal = isTerminalRunStatus(status);
-  const active = !terminal;
+  const active = !terminal && !pollStopped;
 
   const pollOnce = useCallback(async () => {
-    if (!endpoints.pollUrl) return;
+    if (!endpoints.pollUrl || inFlightRef.current) return;
+    inFlightRef.current = true;
+    const epoch = epochRef.current;
+    const controller = new AbortController();
+    pollAbortRef.current = controller;
     try {
-      const res = await api.get<Record<string, unknown>>(endpoints.pollUrl);
-      if (!mountedRef.current) return;
+      const res = await api.get<Record<string, unknown>>(endpoints.pollUrl, {
+        signal: controller.signal,
+      });
+      if (!mountedRef.current || epoch !== epochRef.current || controller.signal.aborted) return;
       if (isRecord(res.data)) {
         setSnapshot((prev) => ({ ...prev, ...res.data }));
       }
-    } catch {
-      // Transient polling errors keep last known snapshot; next tick retries.
+    } catch (err) {
+      if (!mountedRef.current || epoch !== epochRef.current || controller.signal.aborted) return;
+      const httpStatus = getHttpStatus(err);
+      if (httpStatus === 404 || httpStatus === 403 || httpStatus === 401) {
+        epochRef.current += 1;
+        setPollStopped(true);
+        setErrorText(
+          errorMessage(
+            err,
+            httpStatus === 404
+              ? 'Run is no longer available.' // i18n-ignore
+              : 'You do not have permission to view this run.', // i18n-ignore
+          ),
+        );
+      }
+    } finally {
+      if (pollAbortRef.current === controller) {
+        pollAbortRef.current = null;
+      }
+      if (epoch === epochRef.current) {
+        inFlightRef.current = false;
+      }
     }
   }, [endpoints.pollUrl]);
 
   useEffect(() => {
-    if (!endpoints.pollUrl || !active || hidden) return undefined;
+    if (!endpoints.pollUrl || !active || hidden || stopping) return undefined;
     const timer = window.setInterval(() => {
       if (isDocumentHidden()) return;
       void pollOnce();
     }, POLL_MS);
     return () => {
       window.clearInterval(timer);
+      abortActivePoll();
     };
-  }, [endpoints.pollUrl, active, hidden, pollOnce]);
+  }, [endpoints.pollUrl, active, hidden, stopping, pollOnce, abortActivePoll]);
 
   const handleStop = useCallback(async () => {
     if (!endpoints.stopUrl || terminal || !canEdit || stopping) return;
+    let activeEpoch = ++epochRef.current;
+    abortActivePoll();
     setStopping(true);
     setErrorText(null);
     try {
       const res = await api.post<Record<string, unknown>>(endpoints.stopUrl);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || epochRef.current !== activeEpoch) return;
+      activeEpoch = ++epochRef.current;
+      abortActivePoll();
       if (isRecord(res.data) && str(res.data.status)) {
         setSnapshot((prev) => ({ ...prev, ...res.data }));
       } else {
         setSnapshot((prev) => ({ ...prev, status: 'stopped' }));
       }
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || epochRef.current !== activeEpoch) return;
       setErrorText(errorMessage(err, 'Could not stop run.')); // i18n-ignore
     } finally {
-      if (mountedRef.current) setStopping(false);
+      if (mountedRef.current && epochRef.current === activeEpoch) setStopping(false);
     }
-  }, [endpoints.stopUrl, terminal, canEdit, stopping]);
+  }, [endpoints.stopUrl, terminal, canEdit, stopping, abortActivePoll]);
 
   const { percent, summary } = computeProgress(entityKind, snapshot, status);
   const title =

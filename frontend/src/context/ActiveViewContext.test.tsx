@@ -1,9 +1,12 @@
 import { act, render, renderHook, screen } from '@testing-library/react';
 import { MemoryRouter, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SIDEBAR_STATE_CHANGED_EVENT } from '@/components/Sidebar';
 import {
+  ACTIVE_VIEW_MIRROR_TTL_MS,
   ACTIVE_VIEW_STORAGE_KEY,
   ActiveViewProvider,
+  clearMirroredActiveView,
   readMirroredActiveView,
   routeToStageTarget,
   stageTargetToActiveViewStage,
@@ -14,6 +17,7 @@ import {
   type ActiveViewPublishOverride,
   type ActiveViewState,
 } from '@/context/ActiveViewContext';
+import { UserProvider, useUser } from '@/context/AppContext';
 import { StageProvider, useStage } from '@/context/StageContext';
 import { ThemeProvider } from '@/context/ThemeContext';
 import { setChatNav } from '@/lib/chatNav';
@@ -312,6 +316,122 @@ describe('ActiveViewContext', () => {
     expect(stageTargetToActiveViewStage(target!)).toEqual({ kind: 'settings', section: 'assistant' });
     expect(stageTargetToQueryParams(target!)).toBe('stage=settings&stage_sub=assistant');
     expect(stageTargetToQueryParams({ kind: 'invalid' })).toBeNull();
+  });
+
+  it('skips localStorage mirroring when mirror={false} while keeping local ActiveView state working', () => {
+    localStorage.setItem(
+      ACTIVE_VIEW_STORAGE_KEY,
+      JSON.stringify({ route: '/projects/keep-me', _mirrored_at: Date.now() }),
+    );
+    let latest: ActiveViewState | null = null;
+
+    render(
+      <MemoryRouter initialEntries={['/home?chat=popout-chat']}>
+        <ActiveViewProvider mirror={false}>
+          <ViewProbe onChange={(s) => { latest = s; }} />
+        </ActiveViewProvider>
+      </MemoryRouter>,
+    );
+
+    expect(latest!.snapshot.route).toBe('/home');
+    expect(latest!.snapshot.session_id).toBe('popout-chat');
+    expect(readMirroredActiveView()).toEqual({ route: '/projects/keep-me' });
+  });
+
+  it('stamps mirrored snapshots with _mirrored_at, expires stale snapshots past TTL, and strips _mirrored_at on read', () => {
+    vi.useFakeTimers();
+    const baseTime = new Date('2026-12-26T10:00:00Z').getTime();
+    vi.setSystemTime(baseTime);
+
+    render(
+      <MemoryRouter initialEntries={['/inbox']}>
+        <ActiveViewProvider>
+          <ViewProbe onChange={() => {}} />
+        </ActiveViewProvider>
+      </MemoryRouter>,
+    );
+
+    const stored = JSON.parse(localStorage.getItem(ACTIVE_VIEW_STORAGE_KEY)!);
+    expect(stored._mirrored_at).toBe(baseTime);
+
+    const fresh = readMirroredActiveView();
+    expect(fresh).toMatchObject({ route: '/inbox' });
+    expect(fresh).not.toHaveProperty('_mirrored_at');
+
+    // Just within TTL -> still valid
+    vi.setSystemTime(baseTime + ACTIVE_VIEW_MIRROR_TTL_MS);
+    expect(readMirroredActiveView()).toMatchObject({ route: '/inbox' });
+
+    // Past TTL -> expired (returns null)
+    vi.setSystemTime(baseTime + ACTIVE_VIEW_MIRROR_TTL_MS + 1);
+    expect(readMirroredActiveView()).toBeNull();
+
+    // Invalid timestamp -> rejected
+    localStorage.setItem(
+      ACTIVE_VIEW_STORAGE_KEY,
+      JSON.stringify({ route: '/inbox', _mirrored_at: 'not-a-number' }),
+    );
+    expect(readMirroredActiveView()).toBeNull();
+  });
+
+  it('clears mirrored activeView via clearMirroredActiveView and on AppContext logout', () => {
+    localStorage.setItem(
+      ACTIVE_VIEW_STORAGE_KEY,
+      JSON.stringify({ route: '/projects/secret-proj', _mirrored_at: Date.now() }),
+    );
+    clearMirroredActiveView();
+    expect(localStorage.getItem(ACTIVE_VIEW_STORAGE_KEY)).toBeNull();
+
+    // Verify UserProvider.logout clears mirrored activeView
+    localStorage.setItem(
+      ACTIVE_VIEW_STORAGE_KEY,
+      JSON.stringify({ route: '/projects/user-a-proj', _mirrored_at: Date.now() }),
+    );
+    let logoutFn: (() => void) | null = null;
+    function LogoutHarness() {
+      const { logout } = useUser();
+      logoutFn = logout;
+      return null;
+    }
+
+    render(
+      <UserProvider>
+        <LogoutHarness />
+      </UserProvider>,
+    );
+
+    act(() => {
+      logoutFn?.();
+    });
+    expect(localStorage.getItem(ACTIVE_VIEW_STORAGE_KEY)).toBeNull();
+    expect(readMirroredActiveView()).toBeNull();
+  });
+
+  it('updates sidebar_open in the same tab when SIDEBAR_STATE_CHANGED_EVENT fires', () => {
+    setShellMode('classic');
+    let latest: ActiveViewState | null = null;
+
+    render(
+      <MemoryRouter initialEntries={['/dashboard']}>
+        <ActiveViewProvider>
+          <ViewProbe onChange={(s) => { latest = s; }} />
+        </ActiveViewProvider>
+      </MemoryRouter>,
+    );
+
+    expect(latest!.snapshot.sidebar_open).toBe(true);
+
+    act(() => {
+      localStorage.setItem('sidebar.collapsed', '1');
+      window.dispatchEvent(new Event(SIDEBAR_STATE_CHANGED_EVENT));
+    });
+    expect(latest!.snapshot.sidebar_open).toBe(false);
+
+    act(() => {
+      localStorage.setItem('sidebar.collapsed', '0');
+      window.dispatchEvent(new Event(SIDEBAR_STATE_CHANGED_EVENT));
+    });
+    expect(latest!.snapshot.sidebar_open).toBe(true);
   });
 });
 

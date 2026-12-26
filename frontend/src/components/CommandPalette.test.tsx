@@ -239,10 +239,12 @@ describe('CommandPalette', () => {
     fireEvent.click(screen.getByRole('option', { name: /Open inbox/i }));
     expect(screen.getByTestId('stage-state')).toHaveTextContent('"kind":"inbox"');
 
-    // Clicking trailing ↗ button on Swarms opens full page /swarms
+    // Clicking trailing ↗ button on Swarms opens full page /swarms, and ↗ is a sibling (not nested inside role="option")
     const swarmsOption = screen.getByRole('option', { name: /Swarms/i });
-    const fullPageBtn = swarmsOption.querySelector('button[aria-label="Open full page"]') as HTMLButtonElement;
+    expect(swarmsOption.querySelector('button')).toBeNull();
+    const fullPageBtn = swarmsOption.parentElement?.querySelector('button[aria-label="Open full page"]') as HTMLButtonElement;
     expect(fullPageBtn).toBeTruthy();
+    expect(fullPageBtn.tabIndex).toBe(-1);
     fireEvent.click(fullPageBtn);
     expect(screen.getByTestId('location')).toHaveTextContent('/swarms');
   });
@@ -391,5 +393,89 @@ describe('CommandPalette', () => {
 
     fireEvent.click(screen.getByRole('option', { name: /Open inbox/i }));
     expect(screen.getByTestId('location')).toHaveTextContent('/inbox?popout=1');
+  });
+
+  it('closes on Escape when input is not focused and returns focus to input after detaching context', () => {
+    const onClose = vi.fn();
+    render(
+      <MemoryRouter initialEntries={['/settings/assistant']}>
+        <StageProvider>
+          <ActiveViewProvider>
+            <button type="button">Outside trigger</button>
+            <CommandPalette open onClose={onClose} />
+          </ActiveViewProvider>
+        </StageProvider>
+      </MemoryRouter>,
+    );
+
+    const input = screen.getByRole('textbox', { name: /search chats/i });
+    // Input is focused synchronously on open
+    expect(document.activeElement).toBe(input);
+
+    // Detaching screen context restores focus to input
+    const detachBtn = screen.getByRole('button', { name: 'Remove screen context' });
+    detachBtn.focus();
+    fireEvent.click(detachBtn);
+    expect(document.activeElement).toBe(input);
+
+    // Moving focus outside input still allows Escape to close the palette
+    const outsideBtn = screen.getByRole('button', { name: 'Outside trigger' });
+    outsideBtn.focus();
+    expect(document.activeElement).toBe(outsideBtn);
+    fireEvent.keyDown(outsideBtn, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('navigates to /home instead of dispatching in-place draft event when Ask Assistant is triggered on /home?team=<id>', () => {
+    const onClose = vi.fn();
+    const readySpy = vi.fn();
+    window.addEventListener('cognitrix:chat-draft-ready', readySpy);
+
+    try {
+      render(
+        <MemoryRouter initialEntries={['/home?team=team-123']}>
+          <StageProvider>
+            <ActiveViewProvider>
+              <CommandPalette open onClose={onClose} />
+              <LocationEcho />
+            </ActiveViewProvider>
+          </StageProvider>
+        </MemoryRouter>,
+      );
+
+      const input = screen.getByRole('textbox', { name: /search chats/i });
+      fireEvent.change(input, { target: { value: 'draft a rollout plan' } });
+      fireEvent.click(screen.getByRole('option', { name: /Ask Assistant: "draft a rollout plan"/i }));
+
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(readySpy).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem(CHAT_DRAFT_KEY)).toBe('draft a rollout plan');
+      expect(sessionStorage.getItem(CHAT_AUTOSEND_KEY)).toBe('1');
+      expect(screen.getByTestId('location')).toHaveTextContent('/home');
+    } finally {
+      window.removeEventListener('cognitrix:chat-draft-ready', readySpy);
+    }
+  });
+
+  it('navigates to /home?stage=... instead of opening Stage invisibly when triggered from /chill', async () => {
+    const onClose = vi.fn();
+    render(
+      <MemoryRouter initialEntries={['/chill']}>
+        <StageProvider>
+          <ActiveViewProvider>
+            <CommandPalette open onClose={onClose} />
+            <LocationEcho />
+            <StageEcho />
+          </ActiveViewProvider>
+        </StageProvider>
+      </MemoryRouter>,
+    );
+
+    await screen.findByText('Weekly digest');
+    expect(screen.getByTestId('location')).toHaveTextContent('/chill');
+    fireEvent.click(screen.getByRole('option', { name: /Open inbox/i }));
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('location')).toHaveTextContent('/home?stage=inbox');
   });
 });

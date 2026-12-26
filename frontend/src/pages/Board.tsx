@@ -453,12 +453,19 @@ export default function Board({
   const [params, setParams] = useSearchParams();
   const [localBoard, setLocalBoard] = useState<string>(() => boardKeyProp || 'agents');
   const [localThread, setLocalThread] = useState<string>('');
+  const [filter, setFilter] = useState<Filter>('all');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [search, setSearch] = useState('');
+  const [query, setQuery] = useState('');
   const prevPostIdPropRef = useRef(postIdProp);
 
   useEffect(() => {
     if (!embedded) return;
     setLocalBoard(boardKeyProp || 'agents');
     setLocalThread('');
+    setFilter('all');
+    setSearch('');
+    setQuery('');
   }, [embedded, boardKeyProp]);
 
   useEffect(() => {
@@ -470,16 +477,15 @@ export default function Board({
       prevPostIdPropRef.current = postIdProp;
       setLocalBoard(boardKeyProp || 'agents');
       setLocalThread('');
+      setFilter('all');
+      setSearch('');
+      setQuery('');
     }
   }, [embedded, boardKeyProp, postIdProp]);
 
   const board = embedded ? localBoard : (params.get('board') || boardKeyProp || 'agents');
   const highlight = embedded ? (postIdProp ?? '') : (params.get('post') || postIdProp || '');
   const thread = embedded ? localThread : (params.get('thread') || '');
-  const [filter, setFilter] = useState<Filter>('all');
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [search, setSearch] = useState('');
-  const [query, setQuery] = useState('');
   useEffect(() => {
     const timer = window.setTimeout(() => setQuery(search.trim()), 300);
     return () => window.clearTimeout(timer);

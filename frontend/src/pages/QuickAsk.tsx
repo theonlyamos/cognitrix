@@ -845,16 +845,17 @@ export default function QuickAsk() {
         noteServerChange();
         const mirrored = readMirroredActiveView();
         const activeView: ActiveViewSnapshot = {
-          ...(mirrored ?? {
-            route: '/quick',
-            shell_mode: getShellMode(),
-          }),
-          shell_mode: mirrored?.shell_mode ?? getShellMode(),
+          ...(mirrored ?? { route: '/quick' }),
+          shell_mode: getShellMode(),
           ...(themeCtx?.mode ? { color_mode: themeCtx.mode } : {}),
           language: getLanguage(),
           viewport: mirrored?.viewport ?? currentViewport(),
-          ...(session ? { session_id: session } : {}),
         };
+        if (session) {
+          activeView.session_id = session;
+        } else {
+          delete activeView.session_id;
+        }
         return fetch(`${API_BASE}/agents/${activeAgentId}/quick-ask`, {
           method: 'POST',
           headers: {

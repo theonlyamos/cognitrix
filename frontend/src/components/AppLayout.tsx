@@ -29,7 +29,7 @@ export default function AppLayout() {
   return (
     <NotificationsProvider suppressBackground={popout}>
       <StageProvider disabled={shellMode !== 'stage' || popout}>
-        <ActiveViewProvider>
+        <ActiveViewProvider mirror={!popout}>
           <AppShell shellMode={shellMode} />
         </ActiveViewProvider>
       </StageProvider>

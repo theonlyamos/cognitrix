@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import AppLayout from '@/components/AppLayout';
-import { useActiveView } from '@/context/ActiveViewContext';
+import { ACTIVE_VIEW_STORAGE_KEY, readMirroredActiveView, useActiveView } from '@/context/ActiveViewContext';
 import { useOptionalStage } from '@/context/StageContext';
 import { ThemeProvider } from '@/context/ThemeContext';
 import { dismissDoneToast, markThreadDone } from '@/lib/threadDone';
@@ -60,6 +60,7 @@ function ActiveViewProbe() {
       <div data-testid="av-shell-mode">{activeView.snapshot.shell_mode ?? ''}</div>
       <div data-testid="av-stage-kind">{activeView.snapshot.stage?.kind ?? ''}</div>
       <div data-testid="av-stage-section">{activeView.snapshot.stage?.section ?? ''}</div>
+      <div data-testid="av-sidebar-open">{String(activeView.snapshot.sidebar_open)}</div>
       <div data-testid="av-summary">{activeView.summary}</div>
       <button
         type="button"
@@ -200,5 +201,59 @@ describe('AppLayout ActiveViewProvider & ThreadDoneToast polish', () => {
 
     const dismissBtn = screen.getByRole('button', { name: 'Dismiss' });
     expect(dismissBtn).toHaveClass('h-11', 'w-11');
+  });
+
+  it('does not overwrite localStorage cognitrix.activeView when mounted in popout=1 mode', () => {
+    const existing = {
+      route: '/projects/main-proj',
+      shell_mode: 'stage',
+      project_id: 'main-proj',
+      _mirrored_at: Date.now(),
+    };
+    localStorage.setItem(ACTIVE_VIEW_STORAGE_KEY, JSON.stringify(existing));
+
+    renderWithAppLayout(['/home?chat=c1&popout=1']);
+
+    // Local consumer inside popout still receives live snapshot
+    expect(screen.getByTestId('av-route')).toHaveTextContent('/home');
+    // Main window's mirrored snapshot in localStorage is preserved untouched
+    expect(readMirroredActiveView()).toMatchObject({
+      route: '/projects/main-proj',
+      project_id: 'main-proj',
+    });
+  });
+
+  it('syncs same-tab Sidebar collapse and AmbientRail pin clicks into ActiveViewContext without toggle loops', async () => {
+    // 1. Classic mode: clicking Collapse / Expand sidebar updates sidebar_open in the same tab
+    localStorage.setItem('shellMode', 'classic');
+    const classicView = renderWithAppLayout(['/dashboard']);
+    expect(screen.getByTestId('av-sidebar-open')).toHaveTextContent('true');
+
+    await userEvent.click(screen.getByRole('button', { name: /collapse/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('av-sidebar-open')).toHaveTextContent('false');
+    });
+
+    await userEvent.click(screen.getByRole('button', { name: /expand/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('av-sidebar-open')).toHaveTextContent('true');
+    });
+    classicView.unmount();
+
+    // 2. Stage mode off /home: pinning/unpinning AmbientRail threads drawer updates sidebar_open in the same tab
+    localStorage.setItem('shellMode', 'stage');
+    renderWithAppLayout(['/dashboard']);
+    expect(screen.getByTestId('av-sidebar-open')).toHaveTextContent('false');
+
+    await userEvent.click(screen.getByRole('button', { name: /projects and chats/i }));
+    await userEvent.click(screen.getByRole('button', { name: 'Pin drawer' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('av-sidebar-open')).toHaveTextContent('true');
+    });
+
+    await userEvent.click(screen.getByRole('button', { name: 'Unpin drawer' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('av-sidebar-open')).toHaveTextContent('false');
+    });
   });
 });
