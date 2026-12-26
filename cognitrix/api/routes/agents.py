@@ -1357,7 +1357,7 @@ async def question_endpoint(request: Request, user=Depends(get_current_user)):
     data = await request.json()
     if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail='Invalid question action')
-    allowed = {'request_id', 'action', 'option_id', 'text', 'answers'}
+    allowed = {'request_id', 'action', 'option_id', 'text', 'answers', 'auto_submitted'}
     if set(data) - allowed:
         raise HTTPException(status_code=400, detail='Invalid question action fields')
 
@@ -1382,18 +1382,22 @@ async def question_endpoint(request: Request, user=Depends(get_current_user)):
     answers = data.get('answers')
     if answers is not None and (not isinstance(answers, list) or len(answers) > 4):
         raise HTTPException(status_code=400, detail='Invalid answers')
+    auto_submitted = data.get('auto_submitted')
+    if auto_submitted is not None and not isinstance(auto_submitted, bool):
+        raise HTTPException(status_code=400, detail='Invalid auto_submitted')
     if action is QuestionAction.ANSWER:
         if sum(v is not None for v in (option_id, text, answers)) != 1:
             raise HTTPException(
                 status_code=400,
                 detail='Answer requires exactly one of option_id, text or answers',
             )
-    elif option_id is not None or text is not None or answers is not None:
+    elif option_id is not None or text is not None or answers is not None or auto_submitted is not None:
         raise HTTPException(
             status_code=400,
             detail=f'{action.value} does not accept an answer',
         )
 
+    auto_submitted_flag = bool(auto_submitted)
     resolved = await resolve_question(
         request_id,
         _user_key(user),
@@ -1401,10 +1405,18 @@ async def question_endpoint(request: Request, user=Depends(get_current_user)):
         option_id=option_id,
         text=text,
         answers=answers,
+        auto_submitted=auto_submitted_flag,
     )
     if not resolved:
-        resolved = await _answer_remote(_user_key(user), 'question', request_id, {
-            'action': action.value, 'option_id': option_id, 'text': text, 'answers': answers})
+        remote_args: dict[str, Any] = {
+            'action': action.value,
+            'option_id': option_id,
+            'text': text,
+            'answers': answers,
+        }
+        if auto_submitted is not None:
+            remote_args['auto_submitted'] = auto_submitted_flag
+        resolved = await _answer_remote(_user_key(user), 'question', request_id, remote_args)
     if not resolved:
         raise HTTPException(
             status_code=404,

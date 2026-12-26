@@ -218,4 +218,37 @@ describe('Home explicit execution mode', () => {
       text: 'Neither, try C',
     }));
   });
+
+  it('clears the question card and resumes waiting when question_resolved arrives from the server', async () => {
+    harness.messages = [{ id: 'u1', role: 'user', content: 'Help me choose' }] as ChatMessage[];
+    try {
+      const user = userEvent.setup();
+      renderHome();
+      await user.type(screen.getByRole('combobox', { name: 'Message the agent' }), 'Help me choose');
+      await user.click(screen.getByRole('button', { name: 'Send' }));
+
+      act(() => harness.onMessage?.({
+        type: 'question_request',
+        request_id: 'question-3',
+        session_id: 'session-1',
+        prompt: 'Pick a default?',
+        options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }],
+        allow_free_text: false,
+        recommended_option_id: 'a',
+      }));
+      expect(screen.getByRole('group', { name: 'Pick a default?' })).toBeVisible();
+      expect(screen.queryByText(/Thinking/i)).not.toBeInTheDocument();
+
+      // Unrelated resolution leaves the active card untouched.
+      act(() => harness.onMessage?.({ type: 'question_resolved', request_id: 'other-id', session_id: 'session-1' }));
+      expect(screen.getByRole('group', { name: 'Pick a default?' })).toBeVisible();
+      expect(screen.queryByText(/Thinking/i)).not.toBeInTheDocument();
+
+      act(() => harness.onMessage?.({ type: 'question_resolved', request_id: 'question-3', session_id: 'session-1' }));
+      expect(screen.queryByRole('group', { name: 'Pick a default?' })).not.toBeInTheDocument();
+      expect(screen.getByText(/Thinking/i)).toBeVisible();
+    } finally {
+      harness.messages = [];
+    }
+  });
 });

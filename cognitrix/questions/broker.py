@@ -56,6 +56,10 @@ class PendingQuestion:
             'request_id': self.request_id,
             'session_id': self.context.session_id,
             **self.spec.to_event(),
+            'auto_submit_seconds': (
+                max(1, int(round(AUTO_SUBMIT_SECONDS)))
+                if deadline is not None else None
+            ),
             'auto_submit_at': (
                 deadline.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
                 if deadline is not None else None
@@ -110,6 +114,27 @@ async def _auto_submit_if_due(pending: PendingQuestion) -> None:
         ))
 
 
+async def _should_auto_submit(spec: QuestionSpec, user_key: str) -> bool:
+    if spec.secret or not spec.can_auto_submit_recommended:
+        return False
+    if spec.respect_timeout_preference:
+        from cognitrix.assistant import proactivity
+
+        action = await proactivity.question_timeout_action_for(user_key)
+        return action == 'recommended'
+    return bool(spec.auto_submit_recommended)
+
+
+def _matches_recommended_items(parsed: tuple[ItemAnswer, ...]) -> bool:
+    return bool(parsed) and all(
+        not ans.skipped
+        and not ans.text
+        and bool(ans.item.recommended_option_ids)
+        and set(ans.option_ids) == set(ans.item.recommended_option_ids)
+        for ans in parsed
+    )
+
+
 async def ask_question(spec: QuestionSpec) -> QuestionAnswer:
     context = question_turn_ctx.get()
     if context is None or context.emit is None:
@@ -120,11 +145,15 @@ async def ask_question(spec: QuestionSpec) -> QuestionAnswer:
     if key in _PENDING_BY_STREAM:
         raise RuntimeError('A question is already pending for this turn')
 
+    effective_auto_submit = await _should_auto_submit(spec, context.user_key)
+    if key in _PENDING_BY_STREAM:
+        raise RuntimeError('A question is already pending for this turn')
+
     request_id = f'question-{uuid.uuid4().hex}'
     future = asyncio.get_running_loop().create_future()
     deadline = (
         datetime.now(timezone.utc) + timedelta(seconds=AUTO_SUBMIT_SECONDS)
-        if spec.auto_submit_recommended else None
+        if effective_auto_submit else None
     )
     pending = PendingQuestion(request_id, context, spec, future, deadline)
     _PENDING[request_id] = pending
@@ -176,6 +205,7 @@ async def resolve_question(
     option_id: str | None = None,
     text: str | None = None,
     answers: list[Any] | None = None,
+    auto_submitted: bool = False,
     allow_secret: bool = False,
 ) -> bool:
     pending = _PENDING.get(str(request_id))
@@ -188,14 +218,20 @@ async def resolve_question(
 
     given = answers is not None
     if normalized_action is QuestionAction.STOP_TIMER:
-        if given or option_id is not None or text is not None or pending.auto_submit_at is None:
+        if (
+            given
+            or option_id is not None
+            or text is not None
+            or auto_submitted
+            or pending.auto_submit_at is None
+        ):
             return False
         pending.auto_submit_at = None
         await pending.context.emit(pending.event())
         return True
 
     if normalized_action is QuestionAction.CANCEL:
-        if given or option_id is not None or text is not None:
+        if given or option_id is not None or text is not None or auto_submitted:
             return False
         pending.future.set_result(_CANCELLED)
         return True
@@ -221,7 +257,13 @@ async def resolve_question(
             parsed = tuple(ItemAnswer.parse(item, by_id[item.id]) for item in items)
         except QuestionValidationError:
             return False
-        pending.future.set_result(QuestionAnswer.of_items(parsed))
+        effective_auto = (
+            bool(auto_submitted)
+            and pending.auto_submit_at is not None
+            and not pending.spec.secret
+            and _matches_recommended_items(parsed)
+        )
+        pending.future.set_result(QuestionAnswer.of_items(parsed, auto_submitted=effective_auto))
         return True
 
     has_option = option_id is not None
@@ -234,14 +276,30 @@ async def resolve_question(
         if option is None:
             return False
         if len(items) == 1 and not first.multiple:
-            pending.future.set_result(QuestionAnswer.option(option.id, option.label))
+            effective_auto = (
+                bool(auto_submitted)
+                and pending.auto_submit_at is not None
+                and not pending.spec.secret
+                and bool(first.recommended_option_ids)
+                and set(first.recommended_option_ids) == {option.id}
+            )
+            pending.future.set_result(
+                QuestionAnswer.option(option.id, option.label, auto_submitted=effective_auto)
+            )
         else:
             # A chat app or voice answered the first question; the rest
             # were not shown there.
-            pending.future.set_result(QuestionAnswer.of_items((
+            parsed = (
                 ItemAnswer(first, (option.id,)),
                 *(ItemAnswer(item, skipped=True) for item in items[1:]),
-            )))
+            )
+            effective_auto = (
+                bool(auto_submitted)
+                and pending.auto_submit_at is not None
+                and not pending.spec.secret
+                and _matches_recommended_items(parsed)
+            )
+            pending.future.set_result(QuestionAnswer.of_items(parsed, auto_submitted=effective_auto))
         return True
 
     normalized_text = str(text or '').strip()

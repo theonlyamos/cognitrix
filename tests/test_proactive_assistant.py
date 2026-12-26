@@ -356,3 +356,54 @@ async def test_a_brief_run_that_published_nothing_is_not_completed(db):  # noqa:
     await brief.publish(str(user.id), SimpleNamespace(id='a1', name='Jarvis'), 'run-brief-1',
                         '2026-11-21', 'Nothing needs you.', [])
     assert await _brief_published(run)
+
+
+async def test_question_timeout_action_setting_and_proactivity_routes(db, monkeypatch):  # noqa: F811
+    from pydantic import ValidationError
+
+    from cognitrix.api.routes import proactive
+    from cognitrix.assistant import proactivity as p
+
+    user = await _user()
+    uid = str(user.id)
+
+    # Defaults to 'recommended' and is exposed on GET /assistant/proactivity.
+    assert await p.question_timeout_action_for(uid) == 'recommended'
+    assert await p.question_timeout_action_for('') == 'recommended'
+    view = await proactive.get_proactivity(_ctx(user))
+    assert view['question_timeout_action'] == 'recommended'
+
+    # PUT /assistant/proactivity switches to 'wait' and back to 'recommended'.
+    updated = await proactive.put_proactivity(
+        proactive.ProactivityBody(question_timeout_action='wait'), _ctx(user),
+    )
+    assert updated['question_timeout_action'] == 'wait'
+    assert await p.question_timeout_action_for(uid) == 'wait'
+    assert (await proactive.get_proactivity(_ctx(user)))['question_timeout_action'] == 'wait'
+
+    updated = await proactive.put_proactivity(
+        proactive.ProactivityBody(question_timeout_action='recommended'), _ctx(user),
+    )
+    assert updated['question_timeout_action'] == 'recommended'
+    assert await p.question_timeout_action_for(uid) == 'recommended'
+
+    # Invalid values are rejected by save_settings and ProactivityBody, and normalized on model load.
+    with pytest.raises(ValueError, match='question_timeout_action'):
+        await p.save_settings(uid, question_timeout_action='cancel')
+    with pytest.raises(ValidationError):
+        proactive.ProactivityBody(question_timeout_action='cancel')
+    assert p.ProactivitySettings(user_id=uid, question_timeout_action=None).question_timeout_action == 'recommended'
+    assert p.ProactivitySettings(user_id=uid, question_timeout_action='bogus').question_timeout_action == 'recommended'
+
+    # get_settings backfills None/empty values, and question_timeout_action_for falls back on DB error.
+    row = await p.ProactivitySettings.find_one({'user_id': uid})
+    assert row is not None
+    await p.ProactivitySettings.update_one({'id': row.id}, {'question_timeout_action': ''})
+    loaded = await p.get_settings(uid)
+    assert loaded.question_timeout_action == 'recommended'
+
+    async def broken(_uid):
+        raise RuntimeError('db not initialized')
+
+    monkeypatch.setattr(p, 'get_settings', broken)
+    assert await p.question_timeout_action_for(uid) == 'recommended'

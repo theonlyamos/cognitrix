@@ -90,7 +90,10 @@ describe('QuestionCard', () => {
     expect(screen.getByText(/Using recommendation in 60s/)).toBeInTheDocument();
     await act(async () => { vi.advanceTimersByTime(60_000); });
     expect(onAnswer).toHaveBeenCalledTimes(1);
-    expect(onAnswer).toHaveBeenCalledWith({ answers: [{ question_id: 'q1', option_ids: ['deep'] }] });
+    expect(onAnswer).toHaveBeenCalledWith({
+      answers: [{ question_id: 'q1', option_ids: ['deep'] }],
+      auto_submitted: true,
+    });
   });
 
   it('can stop the automatic choice without cancelling the question', async () => {

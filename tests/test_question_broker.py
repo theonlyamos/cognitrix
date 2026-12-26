@@ -154,6 +154,7 @@ async def test_stop_timer_reemits_state_and_keeps_question_pending(monkeypatch):
     ) is True
     assert events[-1]['request_id'] == request_id
     assert events[-1]['auto_submit_at'] is None
+    assert events[-1]['auto_submit_seconds'] is None
     await asyncio.sleep(0.05)
     assert not task.done(), 'the expired pre-stop wait must recheck the cleared deadline'
 
@@ -220,3 +221,216 @@ async def test_secret_question_cancel_still_works_without_allow_secret():
     with pytest.raises(QuestionTurnCancelled):
         await task
     assert not broker._PENDING
+
+
+@pytest.mark.asyncio
+async def test_respect_timeout_preference_honors_recommended_and_wait_modes(monkeypatch):
+    import dataclasses
+
+    from cognitrix.assistant import proactivity
+
+    monkeypatch.setattr(broker, 'AUTO_SUBMIT_SECONDS', 0.01)
+
+    # Default 'recommended' auto-submits even when auto_submit_recommended=False.
+    async def rec_action(_user_key):
+        return 'recommended'
+
+    monkeypatch.setattr(proactivity, 'question_timeout_action_for', rec_action)
+    spec = dataclasses.replace(
+        QuestionSpec.from_tool_args(
+            prompt='Choose',
+            options=[
+                {'id': 'background', 'label': 'Background'},
+                {'id': 'chat', 'label': 'Keep in chat'},
+            ],
+            recommended_option_id='background',
+            auto_submit_recommended=False,
+        ),
+        respect_timeout_preference=True,
+    )
+    assert spec.can_auto_submit_recommended is True
+    task, events = await _start(spec)
+    assert events[0]['auto_submit_at'] is not None
+    assert events[0]['auto_submit_seconds'] == 1
+    answer = await asyncio.wait_for(task, timeout=1)
+    assert answer.option_id == 'background'
+    assert answer.auto_submitted is True
+
+    # 'wait' disables auto-submit even when auto_submit_recommended=True.
+    async def wait_action(_user_key):
+        return 'wait'
+
+    monkeypatch.setattr(proactivity, 'question_timeout_action_for', wait_action)
+    spec_wait = dataclasses.replace(_choice(auto=True), respect_timeout_preference=True)
+    task, events = await _start(spec_wait)
+    assert events[0]['auto_submit_at'] is None
+    assert events[0]['auto_submit_seconds'] is None
+    await asyncio.sleep(0.03)
+    assert not task.done()
+    assert await resolve_question(events[0]['request_id'], 'user-1', QuestionAction.CANCEL) is True
+    with pytest.raises(QuestionTurnCancelled):
+        await task
+
+
+@pytest.mark.asyncio
+async def test_unrecommended_free_text_secret_and_direct_specs_do_not_auto_submit(monkeypatch):
+    import dataclasses
+
+    from cognitrix.assistant import proactivity
+
+    monkeypatch.setattr(broker, 'AUTO_SUBMIT_SECONDS', 0.01)
+
+    async def rec_action(_user_key):
+        return 'recommended'
+
+    monkeypatch.setattr(proactivity, 'question_timeout_action_for', rec_action)
+
+    # Unrecommended choice question waits cleanly.
+    unrec = dataclasses.replace(_choice(auto=False), respect_timeout_preference=True)
+    assert unrec.can_auto_submit_recommended is False
+    task, events = await _start(unrec)
+    assert events[0]['auto_submit_at'] is None
+    assert events[0]['auto_submit_seconds'] is None
+    await asyncio.sleep(0.03)
+    assert not task.done()
+    await resolve_question(events[0]['request_id'], 'user-1', QuestionAction.CANCEL)
+    with pytest.raises(QuestionTurnCancelled):
+        await task
+
+    # Free-text question waits cleanly.
+    free = dataclasses.replace(
+        QuestionSpec.from_tool_args(prompt='Name?', allow_free_text=True),
+        respect_timeout_preference=True,
+    )
+    assert free.can_auto_submit_recommended is False
+    task, events = await _start(free)
+    assert events[0]['auto_submit_at'] is None
+    assert events[0]['auto_submit_seconds'] is None
+    await asyncio.sleep(0.03)
+    assert not task.done()
+    await resolve_question(events[0]['request_id'], 'user-1', QuestionAction.CANCEL)
+    with pytest.raises(QuestionTurnCancelled):
+        await task
+
+    # Secret prompt never auto-submits even with a recommended option and respect_timeout_preference=True.
+    secret = dataclasses.replace(
+        QuestionSpec.from_tool_args(
+            prompt='Share token',
+            options=[{'id': 'saved', 'label': 'Save'}],
+            recommended_option_id='saved',
+            auto_submit_recommended=True,
+        ),
+        secret={'name': 'TOKEN', 'kind': 'token', 'hosts': ['example.com']},
+        respect_timeout_preference=True,
+    )
+    assert secret.can_auto_submit_recommended is False
+    task, events = await _start(secret)
+    assert events[0]['auto_submit_at'] is None
+    assert events[0]['auto_submit_seconds'] is None
+    await asyncio.sleep(0.03)
+    assert not task.done()
+    await resolve_question(events[0]['request_id'], 'user-1', QuestionAction.CANCEL)
+    with pytest.raises(QuestionTurnCancelled):
+        await task
+
+    # Direct caller (like swarm._confirm) without respect_timeout_preference=True never silently auto-submits.
+    direct = QuestionSpec.from_tool_args(
+        prompt='Start 5 workers?',
+        options=[{'id': 'start', 'label': 'Start'}, {'id': 'no', 'label': 'No'}],
+        recommended_option_id='start',
+        auto_submit_recommended=False,
+    )
+    task, events = await _start(direct)
+    assert events[0]['auto_submit_at'] is None
+    assert events[0]['auto_submit_seconds'] is None
+    await asyncio.sleep(0.03)
+    assert not task.done()
+    await resolve_question(events[0]['request_id'], 'user-1', QuestionAction.CANCEL)
+    with pytest.raises(QuestionTurnCancelled):
+        await task
+
+
+@pytest.mark.asyncio
+async def test_resolve_question_honors_auto_submitted_only_when_active_and_recommended(monkeypatch):
+    monkeypatch.setattr(broker, 'AUTO_SUBMIT_SECONDS', 60.0)
+
+    # 1. Active deadline + matching recommended option -> auto_submitted=True.
+    task, events = await _start(_choice(auto=True))
+    assert await resolve_question(
+        events[0]['request_id'], 'user-1', QuestionAction.ANSWER,
+        option_id='background', auto_submitted=True,
+    ) is True
+    answer = await task
+    assert answer.option_id == 'background'
+    assert answer.auto_submitted is True
+
+    # 2. Active deadline + non-recommended option -> auto_submitted=False (cannot spoof).
+    task, events = await _start(_choice(auto=True))
+    assert await resolve_question(
+        events[0]['request_id'], 'user-1', QuestionAction.ANSWER,
+        option_id='chat', auto_submitted=True,
+    ) is True
+    answer = await task
+    assert answer.option_id == 'chat'
+    assert answer.auto_submitted is False
+
+    # 3. Stopped timer + recommended option -> auto_submitted=False.
+    task, events = await _start(_choice(auto=True))
+    rid = events[0]['request_id']
+    assert await resolve_question(rid, 'user-1', QuestionAction.STOP_TIMER) is True
+    assert await resolve_question(
+        rid, 'user-1', QuestionAction.ANSWER,
+        option_id='background', auto_submitted=True,
+    ) is True
+    answer = await task
+    assert answer.option_id == 'background'
+    assert answer.auto_submitted is False
+
+    # 4. Multi-question answers: all recommended -> True; any non-recommended -> False.
+    batch = QuestionSpec.from_tool_args(
+        questions=[
+            {
+                'id': 'q1', 'prompt': 'One?',
+                'options': [{'id': 'a', 'label': 'A'}, {'id': 'b', 'label': 'B'}],
+                'recommended_option_id': 'a',
+            },
+            {
+                'id': 'q2', 'prompt': 'Two?', 'multiple': True,
+                'options': [{'id': 'x', 'label': 'X'}, {'id': 'y', 'label': 'Y'}],
+                'recommended_option_ids': ['x', 'y'],
+            },
+        ],
+        auto_submit_recommended=True,
+    )
+    task, events = await _start(batch)
+    assert await resolve_question(
+        events[0]['request_id'], 'user-1', QuestionAction.ANSWER,
+        answers=[
+            {'question_id': 'q1', 'option_ids': ['a']},
+            {'question_id': 'q2', 'option_ids': ['y', 'x']},
+        ],
+        auto_submitted=True,
+    ) is True
+    answer = await task
+    assert answer.auto_submitted is True
+
+    task, events = await _start(batch)
+    assert await resolve_question(
+        events[0]['request_id'], 'user-1', QuestionAction.ANSWER,
+        answers=[
+            {'question_id': 'q1', 'option_ids': ['b']},
+            {'question_id': 'q2', 'option_ids': ['x', 'y']},
+        ],
+        auto_submitted=True,
+    ) is True
+    answer = await task
+    assert answer.auto_submitted is False
+
+    # 5. Non-answer actions reject auto_submitted=True.
+    task, events = await _start(_choice(auto=True))
+    rid = events[0]['request_id']
+    assert await resolve_question(rid, 'user-1', QuestionAction.STOP_TIMER, auto_submitted=True) is False
+    assert await resolve_question(rid, 'user-1', QuestionAction.CANCEL, auto_submitted=True) is False
+    assert await resolve_question(rid, 'user-1', QuestionAction.CANCEL) is True
+    with pytest.raises(QuestionTurnCancelled):
+        await task

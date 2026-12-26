@@ -32,6 +32,8 @@ logger = logging.getLogger('cognitrix.log')
 
 LEVELS = ('off', 'brief', 'balanced', 'eager')
 DEFAULT_LEVEL = 'balanced'
+QUESTION_TIMEOUT_ACTIONS = ('recommended', 'wait')
+DEFAULT_QUESTION_TIMEOUT_ACTION = 'recommended'
 # What a new setup starts on (first sign-in). People set up earlier keep
 # Balanced and are offered the switch once (agents/all_tools.py).
 NEW_SETUP_LEVEL = 'eager'
@@ -90,11 +92,18 @@ class ProactivitySettings(Model):
     """What the free change check saw last time a check-in ran."""
     mail_cursor: str = ''
     """Gmail history id (or Outlook cursor) the main assistant's mail check read up to."""
+    question_timeout_action: str = DEFAULT_QUESTION_TIMEOUT_ACTION
+    """What happens when an Ask User prompt times out: 'recommended' or 'wait'."""
 
     @field_validator('level', mode='before')
     @classmethod
     def _level(cls, value):
         return value if value in LEVELS else DEFAULT_LEVEL
+
+    @field_validator('question_timeout_action', mode='before')
+    @classmethod
+    def _question_timeout_action(cls, value):
+        return value if value in QUESTION_TIMEOUT_ACTIONS else DEFAULT_QUESTION_TIMEOUT_ACTION
 
     @field_validator('quiet_start', 'quiet_end', 'brief_time', 'timezone', 'last_seen_at', 'last_brief_day',
                      'last_fingerprint', 'mail_cursor', 'last_review_start', 'finished_review_start', 'last_dream_start',
@@ -207,7 +216,25 @@ async def get_settings(user_id: str) -> ProactivitySettings:
                            ('backoff', 1)):
         if getattr(row, field, None) is None:
             setattr(row, field, default)
+    if (
+        not getattr(row, 'question_timeout_action', None)
+        or row.question_timeout_action not in QUESTION_TIMEOUT_ACTIONS
+    ):
+        row.question_timeout_action = DEFAULT_QUESTION_TIMEOUT_ACTION
     return row
+
+
+async def question_timeout_action_for(user_id: str) -> str:
+    """Whether timed-out Ask User prompts continue with recommended options or wait."""
+    key = str(user_id or '').strip()
+    if not key:
+        return DEFAULT_QUESTION_TIMEOUT_ACTION
+    try:
+        settings = await get_settings(key)
+    except Exception:
+        return DEFAULT_QUESTION_TIMEOUT_ACTION
+    action = getattr(settings, 'question_timeout_action', None)
+    return action if action in QUESTION_TIMEOUT_ACTIONS else DEFAULT_QUESTION_TIMEOUT_ACTION
 
 
 async def start_new_setup(user_id: str) -> ProactivitySettings:
@@ -238,6 +265,10 @@ async def save_settings(user_id: str, **fields: Any) -> ProactivitySettings:
         if fields['level'] not in LEVELS:
             raise ValueError('Choose Off, Brief only, Balanced or Eager')
         changes['level'] = fields['level']
+    if fields.get('question_timeout_action') is not None:
+        if fields['question_timeout_action'] not in QUESTION_TIMEOUT_ACTIONS:
+            raise ValueError('Choose recommended or wait for question_timeout_action')
+        changes['question_timeout_action'] = fields['question_timeout_action']
     for key, label in (('quiet_start', 'Quiet hours start'), ('quiet_end', 'Quiet hours end'),
                        ('brief_time', 'The brief time')):
         if fields.get(key) is not None:
@@ -295,6 +326,11 @@ def view(settings: ProactivitySettings) -> dict[str, Any]:
         'timezone': settings.timezone or '',
         'muted': muted_topics(settings),
         'backoff': settings.backoff or 1,
+        'question_timeout_action': (
+            settings.question_timeout_action
+            if settings.question_timeout_action in QUESTION_TIMEOUT_ACTIONS
+            else DEFAULT_QUESTION_TIMEOUT_ACTION
+        ),
     }
 
 

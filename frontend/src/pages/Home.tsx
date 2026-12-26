@@ -624,6 +624,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const respondApproval = useApprovalResponse(setApprovals);
   useApprovalSeen(approvals);
   const [question, setQuestion] = useState<QuestionRequest | null>(null);
+  const questionRef = useRef<QuestionRequest | null>(question);
+  questionRef.current = question;
   // Auto-approve everything: saved on the account, so the server answers
   // every card itself (browser, desktop app, chat apps, tasks).
   const autoApprove = useAutoApprove();
@@ -689,12 +691,14 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           ? { ...pending, auto_submit_seconds: null, auto_submit_at: null }
           : pending);
       } else {
+        if (questionRef.current?.request_id === current.request_id) questionRef.current = null;
         setQuestion((pending) => pending?.request_id === current.request_id ? null : pending);
         setWaiting(true);
       }
     } catch (error) {
       const status = (error as { response?: { status?: number } })?.response?.status;
       if (status === 404) {
+        if (questionRef.current?.request_id === current.request_id) questionRef.current = null;
         setQuestion((pending) => pending?.request_id === current.request_id ? null : pending);
         setWaiting(true);
         return;
@@ -1963,6 +1967,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setStopError(null);
     setPlanning(null);
     setApprovals([]);
+    questionRef.current = null;
     setQuestion(null);
     setIsStreaming(false);
     setFollowSid(null);
@@ -2043,6 +2048,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         setStopError(null);
         setPlanning(null);
         setApprovals([]);
+        questionRef.current = null;
         setQuestion(null);
         if (run) {
           // Still working on the server: show what it has done so far and
@@ -2109,6 +2115,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setIsStreaming(false);
     setPlanning(null);
     setApprovals([]);
+    questionRef.current = null;
     setQuestion(null);
     setFollowSid(null);
     if (reason === 'stopped') stopRunningTools();
@@ -2650,6 +2657,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             && Array.isArray(req.options)
             && typeof req.allow_free_text === 'boolean'
           ) {
+            questionRef.current = req;
             setQuestion(req);
             setWaiting(false);
             setStreaming(false);
@@ -2657,7 +2665,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           break;
         }
         case 'question_resolved': {
-          setQuestion((pending) => pending?.request_id === event.request_id ? null : pending);
+          const rid = event.request_id;
+          if (rid && questionRef.current?.request_id === rid) {
+            questionRef.current = null;
+            setQuestion((pending) => pending?.request_id === rid ? null : pending);
+            setWaiting(true);
+          }
           break;
         }
         case 'recording': {

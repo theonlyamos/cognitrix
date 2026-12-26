@@ -45,7 +45,7 @@ export interface QuestionRequest {
 }
 
 export interface CardAnswer { question_id: string; option_ids?: string[]; text?: string; skipped?: boolean }
-export type QuestionAnswer = { option_id: string } | { text: string } | { answers: CardAnswer[] };
+export type QuestionAnswer = { option_id: string } | { text: string } | { answers: CardAnswer[]; auto_submitted?: boolean };
 
 interface QuestionCardProps {
   question: QuestionRequest;
@@ -120,7 +120,7 @@ function AskCard({ question, onAnswer, onCancel, onStopTimer }: QuestionCardProp
       if (seconds === 0 && !automaticSubmissionStarted.current) {
         automaticSubmissionStarted.current = true;
         setSubmitting(true);
-        void Promise.resolve(answerRef.current({ answers: recommendedAnswers(items) })).catch(() => {
+        void Promise.resolve(answerRef.current({ answers: recommendedAnswers(items), auto_submitted: true })).catch(() => {
           automaticSubmissionStarted.current = false;
           setSubmitting(false);
           setError(tr('ui.questionCard.theAutomaticAnswerCouldNot'));

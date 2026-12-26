@@ -916,7 +916,13 @@ async def _question(peer: str, args: dict[str, Any], send) -> bool:
         return False
     if action != QuestionAction.CANCEL and pending_secret(str(args.get('request_id') or ''), str(svc.engine.owner)):
         return False
+    auto_submitted = args.get('auto_submitted')
+    if auto_submitted is not None and not isinstance(auto_submitted, bool):
+        return False
+    if action is not QuestionAction.ANSWER and auto_submitted is not None:
+        return False
     return bool(await resolve_question(
         str(args.get('request_id') or ''), str(svc.engine.owner), action,
         option_id=args.get('option_id'), text=args.get('text'), answers=args.get('answers'),
+        auto_submitted=bool(auto_submitted),
     ))

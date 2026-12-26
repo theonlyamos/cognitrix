@@ -412,6 +412,11 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
         if (req.request_id && req.prompt && Array.isArray(req.options)) setQuestion(req);
         break;
       }
+      case 'question_resolved': {
+        const rid = (event as { request_id?: string }).request_id;
+        if (rid) setQuestion((pending) => (pending?.request_id === rid ? null : pending));
+        break;
+      }
       case 'error':
         if (event.content) setMessages((prev) => [...prev, { id: newId(), role: 'assistant', content: `Error: ${event.content}`, speaker: speakerRef.current || undefined }]);
         finish();
@@ -518,11 +523,20 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     action: 'answer' | 'cancel' | 'stop_timer',
     answer?: QuestionAnswer,
   ) => {
-    await api.post('/agents/question', { request_id: current.request_id, action, ...answer });
-    if (action === 'stop_timer') {
-      setQuestion((q) => (q?.request_id === current.request_id ? { ...q, auto_submit_seconds: null, auto_submit_at: null } : q));
-    } else {
-      setQuestion((q) => (q?.request_id === current.request_id ? null : q));
+    try {
+      await api.post('/agents/question', { request_id: current.request_id, action, ...answer });
+      if (action === 'stop_timer') {
+        setQuestion((q) => (q?.request_id === current.request_id ? { ...q, auto_submit_seconds: null, auto_submit_at: null } : q));
+      } else {
+        setQuestion((q) => (q?.request_id === current.request_id ? null : q));
+      }
+    } catch (error) {
+      const status = (error as { response?: { status?: number } })?.response?.status;
+      if (status === 404) {
+        setQuestion((q) => (q?.request_id === current.request_id ? null : q));
+        return;
+      }
+      throw error;
     }
   }, []);
 

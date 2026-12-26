@@ -84,7 +84,11 @@ async def test_question_endpoint_resolves_only_the_owners_answer():
 @pytest.mark.parametrize('payload', [
     {'request_id': 'x', 'action': 'answer'},
     {'request_id': 'x', 'action': 'answer', 'option_id': 'a', 'text': 'both'},
+    {'request_id': 'x', 'action': 'answer', 'option_id': 'a', 'auto_submitted': 'yes'},
+    {'request_id': 'x', 'action': 'answer', 'option_id': 'a', 'auto_submitted': 1},
     {'request_id': 'x', 'action': 'cancel', 'text': 'not allowed'},
+    {'request_id': 'x', 'action': 'cancel', 'auto_submitted': True},
+    {'request_id': 'x', 'action': 'stop_timer', 'auto_submitted': False},
     {'request_id': 'x', 'action': 'unknown'},
     {'request_id': 'x', 'action': 'cancel', 'extra': True},
 ])
@@ -183,3 +187,118 @@ async def test_question_endpoint_takes_the_cards_answers_list():
     finally:
         if not task.done():
             await resolve_question(event['request_id'], 'user-1', 'cancel')
+
+
+@pytest.mark.asyncio
+async def test_question_endpoint_auto_submitted_validation_and_remote_passthrough(monkeypatch):
+    user = types.SimpleNamespace(id='user-1')
+    emitted = []
+
+    async def emit(event):
+        emitted.append(event)
+
+    token = question_turn_ctx.set(QuestionTurnContext(
+        emit=emit, session_id='session-1', stream_id='stream-auto', user_key='user-1',
+    ))
+    task = asyncio.create_task(ask_question(QuestionSpec.from_tool_args(
+        prompt='Continue?',
+        options=[{'id': 'yes', 'label': 'Yes'}, {'id': 'no', 'label': 'No'}],
+        recommended_option_id='yes',
+        auto_submit_recommended=True,
+    )))
+    await asyncio.sleep(0)
+    question_turn_ctx.reset(token)
+    try:
+        result = await agent_routes.question_endpoint(JsonRequest({
+            'request_id': emitted[0]['request_id'],
+            'action': 'answer',
+            'option_id': 'yes',
+            'auto_submitted': True,
+        }), user=user)
+        assert result == {'status': 'resolved'}
+        answer = await task
+        assert answer.option_id == 'yes'
+        assert answer.auto_submitted is True
+    finally:
+        if not task.done():
+            await resolve_question(emitted[0]['request_id'], 'user-1', 'cancel')
+
+    # Spoofed auto_submitted=True with non-recommended option records False.
+    emitted.clear()
+    token = question_turn_ctx.set(QuestionTurnContext(
+        emit=emit, session_id='session-1', stream_id='stream-spoof', user_key='user-1',
+    ))
+    task = asyncio.create_task(ask_question(QuestionSpec.from_tool_args(
+        prompt='Continue?',
+        options=[{'id': 'yes', 'label': 'Yes'}, {'id': 'no', 'label': 'No'}],
+        recommended_option_id='yes',
+        auto_submit_recommended=True,
+    )))
+    await asyncio.sleep(0)
+    question_turn_ctx.reset(token)
+    try:
+        result = await agent_routes.question_endpoint(JsonRequest({
+            'request_id': emitted[0]['request_id'],
+            'action': 'answer',
+            'option_id': 'no',
+            'auto_submitted': True,
+        }), user=user)
+        assert result == {'status': 'resolved'}
+        answer = await task
+        assert answer.option_id == 'no'
+        assert answer.auto_submitted is False
+    finally:
+        if not task.done():
+            await resolve_question(emitted[0]['request_id'], 'user-1', 'cancel')
+
+    # Remote passthrough carries auto_submitted to _answer_remote and devices/turns._question.
+    forwarded = []
+
+    async def fake_remote(user_key, kind, request_id, args):
+        forwarded.append((user_key, kind, request_id, args))
+        return True
+
+    monkeypatch.setattr(agent_routes, '_answer_remote', fake_remote)
+    result = await agent_routes.question_endpoint(JsonRequest({
+        'request_id': 'remote-q1',
+        'action': 'answer',
+        'option_id': 'yes',
+        'auto_submitted': True,
+    }), user=user)
+    assert result == {'status': 'resolved'}
+    assert forwarded == [('user-1', 'question', 'remote-q1', {
+        'action': 'answer', 'option_id': 'yes', 'text': None, 'answers': None, 'auto_submitted': True,
+    })]
+
+    from cognitrix.devices import turns
+
+    monkeypatch.setattr(turns, 'sync', lambda: types.SimpleNamespace(engine=types.SimpleNamespace(owner='user-1')))
+    emitted.clear()
+    token = question_turn_ctx.set(QuestionTurnContext(
+        emit=emit, session_id='session-1', stream_id='stream-remote-op', user_key='user-1',
+    ))
+    task = asyncio.create_task(ask_question(QuestionSpec.from_tool_args(
+        prompt='Continue?',
+        options=[{'id': 'yes', 'label': 'Yes'}, {'id': 'no', 'label': 'No'}],
+        recommended_option_id='yes',
+        auto_submit_recommended=True,
+    )))
+    await asyncio.sleep(0)
+    question_turn_ctx.reset(token)
+    try:
+        rid = emitted[0]['request_id']
+        assert await turns._question('peer', {
+            'request_id': rid, 'action': 'answer', 'option_id': 'yes', 'auto_submitted': 'yes',
+        }, None) is False
+        assert await turns._question('peer', {
+            'request_id': rid, 'action': 'cancel', 'auto_submitted': True,
+        }, None) is False
+        assert await turns._question('peer', {
+            'request_id': rid, 'action': 'answer', 'option_id': 'yes', 'auto_submitted': True,
+        }, None) is True
+        answer = await task
+        assert answer.option_id == 'yes'
+        assert answer.auto_submitted is True
+    finally:
+        if not task.done():
+            await resolve_question(emitted[0]['request_id'], 'user-1', 'cancel')

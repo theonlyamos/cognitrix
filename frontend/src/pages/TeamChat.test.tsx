@@ -70,6 +70,48 @@ describe('TeamChat and the app sidebar', () => {
     expect(screen.queryByText(detail)).not.toBeInTheDocument();
   });
 
+  it('clears a pending question card when question_resolved matches its request_id', async () => {
+    renderTeamChat();
+    await screen.findByText('Draft the launch post');
+    act(() => stream.emit({ data: {
+      type: 'question_request',
+      request_id: 'q-team-1',
+      prompt: 'Which channel?',
+      options: [{ id: 'blog', label: 'Blog' }, { id: 'email', label: 'Email' }],
+      allow_free_text: false,
+      recommended_option_id: 'blog',
+    } }));
+    expect(screen.getByRole('group', { name: 'Which channel?' })).toBeVisible();
+
+    act(() => stream.emit({ data: { type: 'question_resolved', request_id: 'other' } }));
+    expect(screen.getByRole('group', { name: 'Which channel?' })).toBeVisible();
+
+    act(() => stream.emit({ data: { type: 'question_resolved', request_id: 'q-team-1' } }));
+    expect(screen.queryByRole('group', { name: 'Which channel?' })).not.toBeInTheDocument();
+  });
+
+  it('clears a pending question card silently when /agents/question returns 404 after server auto-submit', async () => {
+    renderTeamChat();
+    await screen.findByText('Draft the launch post');
+    act(() => stream.emit({ data: {
+      type: 'question_request',
+      request_id: 'q-team-404',
+      prompt: 'Which channel?',
+      options: [{ id: 'blog', label: 'Blog' }, { id: 'email', label: 'Email' }],
+      allow_free_text: false,
+      recommended_option_id: 'blog',
+    } }));
+    expect(screen.getByRole('group', { name: 'Which channel?' })).toBeVisible();
+
+    apiPost.mockRejectedValueOnce({ isAxiosError: true, response: { status: 404, data: { detail: 'Not found' } } });
+    fireEvent.click(screen.getByRole('button', { name: 'Submit answer' }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('group', { name: 'Which channel?' })).not.toBeInTheDocument();
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
   it('times the first speaker\'s thinking while the next one works', async () => {
     renderTeamChat();
     await screen.findByText('Draft the launch post');
