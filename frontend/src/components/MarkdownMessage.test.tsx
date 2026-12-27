@@ -409,9 +409,16 @@ describe('MarkdownMessage file links', () => {
 
   it('keeps the usual filter for images', () => {
     const { container } = renderMd('![a](file:///example/picture.png) ![b](https://example.com/b.png)');
-    const [local, web] = Array.from(container.querySelectorAll('img'));
-    expect(local.getAttribute('src') ?? '').toBe('');
-    expect(web.getAttribute('src')).toBe('https://example.com/b.png');
+    // file:/// is blocked to plain alt text only; external https:// is click-to-load by default
+    expect(container.querySelectorAll('img')).toHaveLength(0);
+    expect(screen.getByText('a')).toBeTruthy();
+    expect(screen.getByText('b')).toBeTruthy();
+    expect(screen.getByText('example.com')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load inline' }));
+    const imgs = Array.from(container.querySelectorAll('img'));
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0].getAttribute('src')).toBe('https://example.com/b.png');
   });
 
   it('still drops javascript links', () => {

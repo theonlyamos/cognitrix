@@ -33,9 +33,9 @@ import { thinkBlocks, thinkingLive } from '@/lib/savedReply';
 
 // Fetched as soon as the chat page loads, alongside the chat itself, so the
 // first reply doesn't wait for it (it is not part of the app's first bundle).
-const loadMarkdown = () => import('@/components/MarkdownMessage');
-const MarkdownMessage = lazy(loadMarkdown);
-void loadMarkdown().catch(() => {});
+const loadStreamingMessage = () => import('@/components/StreamingMessage');
+const StreamingMessage = lazy(loadStreamingMessage);
+void loadStreamingMessage().catch(() => {});
 
 const humanizeTool = (name: string) => name.replace(/_/g, ' ');
 const isShowCard = (name: string) => name.toLowerCase().replace(/_/g, ' ').trim() === 'show card';
@@ -238,8 +238,13 @@ export const ChatMessageRow = memo(function ChatMessageRow({
               {tool.status !== 'running' && !tool.notices?.length && <ThemeNotice toolName={tool.name} result={tool.result} />}
               {tool.status === 'done' && !supersededCards?.split(',').includes(tool.id || String(index)) && <ArtifactCard toolName={tool.name} result={tool.result} />}
               {tool.status === 'done' && <AppViewCard result={tool.result} />}
-              {tool.status === 'done' && tool.card && <InfoCard card={tool.card} />}
-              {tool.status === 'running' && isShowCard(tool.name) && <InfoCardPending />}
+              {tool.status === 'done' && tool.card ? (
+                <InfoCard key={tool.card.id || tool.id || index} card={tool.card} />
+              ) : tool.status === 'running' && isShowCard(tool.name) ? (
+                tool.card
+                  ? <InfoCard key={tool.card.id || tool.id || index} card={tool.card} />
+                  : <InfoCardPending />
+              ) : null}
               {tool.status === 'done' && <AppCard toolName={tool.name} result={tool.result} />}
               {tool.status === 'done' && !!tool.files?.length && <FileCards files={tool.files} caption={tool.files[0].caption} />}
               {/* The tab the agent looked at in the person's browser: the newest look at each page in a turn. */}
@@ -309,8 +314,10 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   // Written by someone this chat is shared with (sessions/sharing.py).
   const guest = isUser ? splitAuthor(message.content) : null;
   const guestAuthor = guest?.author ?? null;
+  const isStreamingRow = Boolean(isLast && streaming);
   // A reply ending "Next step: …" gets a one-tap yes (the latest reply only).
-  const step = !isUser && onNextStep && !(isLast && streaming) ? nextStep(reply) : null;
+  const step = !isUser && onNextStep && !isStreamingRow ? nextStep(reply) : null;
+  const streamContent = step && !isStreamingRow ? step.rest : reply;
   // A thought-only assistant step (before tool calls, or still thinking) has no
   // reply of its own, so it shouldn't show a message timestamp underneath.
   const thoughtOnly = !isUser && !reply.trim() && !filesMade.length;
@@ -337,38 +344,34 @@ export const ChatMessageRow = memo(function ChatMessageRow({
               <div className="mt-1 font-mono text-[10.5px] text-fg-dim">{tr('ui.chatMessageRow.sentWhileTheAgentWas')}</div>
             )}
           </>
-        ) : isLast && streaming ? (
-          <>
-            {(reasoning || thinkingNow) && (
-              <ThinkingBlock
-                text={reasoning}
-                live={thinkingNow && thinkingLive(message)}
-                ms={message.thinkingMs}
-                clockKey={`${message.id}:${thinkBlocks(message.content)}`}
-                className={thoughtOnly && thinkingNow ? 'mb-0' : undefined}
-              />
-            )}
-            {(reply || !thinkingNow) && (
-              <div className="whitespace-pre-wrap break-words leading-relaxed" data-reply-source="">
-                {reply}
-                <span className="caret" />
-              </div>
-            )}
-          </>
         ) : (
           <>
-            {showReasoning && (
+            {(isStreamingRow ? (reasoning || thinkingNow) : showReasoning) && (
               <ThinkingBlock
                 text={reasoning}
-                live={false}
+                live={isStreamingRow && thinkingNow && thinkingLive(message)}
                 ms={message.thinkingMs}
-                className={thoughtOnly ? 'mb-0' : undefined}
+                clockKey={isStreamingRow ? `${message.id}:${thinkBlocks(message.content)}` : undefined}
+                className={thoughtOnly && (!isStreamingRow || thinkingNow) ? 'mb-0' : undefined}
               />
             )}
-            {reply.trim() && (
+            {(isStreamingRow ? (reply || !thinkingNow) : Boolean(reply.trim())) && (
               <div className="md break-words" data-reply-source="">
-                <Suspense fallback={<div className="whitespace-pre-wrap break-words leading-relaxed">{reply}</div>}>
-                  <MarkdownMessage content={step ? step.rest : reply} canOpenFile={canOpenFile} onOpenFile={onOpenFile} />
+                <Suspense
+                  fallback={(
+                    <div className="whitespace-pre-wrap break-words leading-relaxed">
+                      {streamContent}
+                      {isStreamingRow && <span className="caret" />}
+                    </div>
+                  )}
+                >
+                  <StreamingMessage
+                    stableId={message.id}
+                    content={streamContent}
+                    streaming={isStreamingRow}
+                    canOpenFile={canOpenFile}
+                    onOpenFile={onOpenFile}
+                  />
                 </Suspense>
               </div>
             )}

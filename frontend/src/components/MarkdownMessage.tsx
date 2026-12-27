@@ -1,5 +1,5 @@
 import { Children, Component, createContext, isValidElement, lazy, memo, Suspense, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
-import { Check, Copy } from 'lucide-react';
+import { Check, Copy, Image as ImageIcon } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
 import { defaultUrlTransform, type Components, type UrlTransform } from 'react-markdown';
@@ -95,11 +95,53 @@ function PreBlock({ children }: { children?: ReactNode }) {
   return <CodeBlock>{children}</CodeBlock>;
 }
 
+const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpeg|gif|webp);base64,/i;
+const MAX_DATA_IMAGE_LENGTH = 1_000_000;
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function isSafeInlineImageSrc(src: string): boolean {
+  if (!src || hasControlChars(src)) return false;
+  if (src.startsWith('/') && !src.startsWith('//') && !src.startsWith('/\\')) return true;
+  if (/^blob:/i.test(src) && src.length > 5) return true;
+  if (SAFE_DATA_IMAGE_RE.test(src) && src.length <= MAX_DATA_IMAGE_LENGTH) return true;
+  return false;
+}
+
+function parseExternalImageSrc(src: string): { url: string; hostname: string } | null {
+  if (!src || !/^https?:\/\//i.test(src) || hasControlChars(src)) return null;
+  try {
+    const parsed = new URL(src);
+    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname) {
+      return { url: parsed.href, hostname: parsed.hostname };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 /** Keep a file link's URL for the link component, which shows it as a path
- * (the default empties it, so it opened the chat page itself). Every other
- * URL, images' included, goes through react-markdown's usual filter. */
-const urlTransform: UrlTransform = (url, key, node) =>
-  key === 'href' && node.tagName === 'a' && localFilePath(url) ? url : defaultUrlTransform(url);
+ * (the default empties it, so it opened the chat page itself). Images keep
+ * only safe inline sources or external http(s) URLs (which render as
+ * click-to-load placeholders); unsafe schemes are stripped. */
+const urlTransform: UrlTransform = (url, key, node) => {
+  if (key === 'href' && node.tagName === 'a' && localFilePath(url)) return url;
+  if (key === 'src' && node.tagName === 'img') {
+    const trimmed = url.trim();
+    if (isSafeInlineImageSrc(trimmed)) return trimmed;
+    const external = parseExternalImageSrc(trimmed);
+    if (external) return external.url;
+    return '';
+  }
+  return defaultUrlTransform(url);
+};
 
 interface FileLinkContextValue {
   canOpenFile?: (path: string) => boolean;
@@ -197,9 +239,102 @@ function MarkdownLink({ href, children }: { href?: string; children?: ReactNode 
   );
 }
 
+function MarkdownImage({ src, alt, title }: { src?: string; alt?: string; title?: string }) {
+  const trimmed = (src ?? '').trim();
+  const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+
+  if (isSafeInlineImageSrc(trimmed)) {
+    return (
+      <img
+        src={trimmed}
+        alt={alt ?? ''}
+        title={title}
+        loading="lazy"
+        referrerPolicy="no-referrer"
+        className="my-2 max-w-full rounded-lg"
+      />
+    );
+  }
+
+  const external = parseExternalImageSrc(trimmed);
+  if (external) {
+    const loaded = loadedUrl === external.url;
+    const failed = failedUrl === external.url;
+
+    if (loaded) {
+      return (
+        <span className="my-1.5 inline-flex max-w-full flex-col gap-1 align-middle">
+          {!failed ? (
+            <img
+              src={external.url}
+              alt={alt ?? ''}
+              title={title}
+              loading="lazy"
+              referrerPolicy="no-referrer"
+              onError={() => setFailedUrl(external.url)}
+              className="max-w-full rounded-lg"
+            />
+          ) : (
+            <span className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-line bg-panel px-2.5 py-1.5 text-[12px] text-fg-dim">
+              <ImageIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                {alt ? `${alt} — ` : ''}
+                Could not load inline (may be blocked by strict CSP).
+              </span>
+              <a
+                href={external.url}
+                target="_blank"
+                rel="noopener noreferrer nofollow"
+                className="text-accent-ink underline underline-offset-2 hover:brightness-110"
+              >
+                Open image
+              </a>
+            </span>
+          )}
+        </span>
+      );
+    }
+
+    return (
+      <span
+        data-external-image=""
+        className="my-1.5 inline-flex max-w-full flex-wrap items-center gap-2 rounded-lg border border-line bg-panel px-2.5 py-1.5 text-[12px] text-fg-dim align-middle"
+      >
+        <ImageIcon className="h-3.5 w-3.5 shrink-0 text-fg-dim" aria-hidden="true" />
+        <span className="min-w-0 truncate text-fg">{alt || 'External image'}</span>
+        <span className="font-mono text-[11px] text-fg-dim">{external.hostname}</span>
+        <button
+          type="button"
+          onClick={() => {
+            setFailedUrl(null);
+            setLoadedUrl(external.url);
+          }}
+          className="cursor-pointer rounded border border-line bg-panel-2 px-2 py-0.5 text-[11px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent-ink"
+        >
+          Load inline
+        </button>
+        <a
+          href={external.url}
+          target="_blank"
+          rel="noopener noreferrer nofollow"
+          className="text-[11px] text-accent-ink underline underline-offset-2 hover:brightness-110"
+        >
+          Open image
+        </a>
+      </span>
+    );
+  }
+
+  return alt ? <span className="text-fg-dim">{alt}</span> : null;
+}
+
 const mdComponents: Components = {
   a({ href, children }) {
     return <MarkdownLink href={href}>{children}</MarkdownLink>;
+  },
+  img({ src, alt, title }) {
+    return <MarkdownImage src={src} alt={alt} title={title} />;
   },
   pre({ children }) {
     return <PreBlock>{children}</PreBlock>;
