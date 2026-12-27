@@ -216,3 +216,82 @@ def grouped() -> bool:
 def is_member(device_id: str) -> bool:
     svc = _sync()
     return svc is not None and any(d['id'] == device_id for d in _members(svc))
+
+
+def _local_authority_override(
+    owner: Any,
+    authority_kind: str | None,
+    authority_id: str | None,
+    requested_by: str | None,
+) -> bool:
+    """True when this task's schedule/wake authority is bound to this device
+    (a local API key or another local user's JWT grant per ``runs_here``)."""
+    from cognitrix.devices.tables import is_foreign_principal
+
+    if is_foreign_principal(authority_id) or is_foreign_principal(requested_by):
+        return False
+    return bool(
+        (authority_kind == 'api_key' and authority_id)
+        or (authority_kind == 'jwt' and requested_by and requested_by != owner)
+    )
+
+
+def home_online(task: Any, now: float | None = None) -> bool:
+    """True when ``task`` is owned by another online (or recently seen) member device."""
+    svc = _sync()
+    if svc is None or not owns_group(getattr(task, 'owner_id', None)):
+        return False
+    home = str(getattr(task, 'home_device', '') or '')
+    me = svc.home.identity().id
+    if not home or home == me or not is_member(home):
+        return False
+    return _seen_recently(svc, home, time.time() if now is None else now)
+
+
+def delegates_to_remote_home(task: Any, now: float | None = None) -> bool:
+    """True when ``task`` delegates scheduled execution to another online home device
+    (excluding unscheduled tasks and local API-key or non-owner JWT schedules)."""
+    if not home_online(task, now=now):
+        return False
+    owner = getattr(task, 'owner_id', None)
+    sched_on = bool(getattr(task, 'schedule_enabled', False))
+    wake_on = bool(getattr(task, 'wake_pending', False))
+    if not sched_on and not wake_on:
+        return False
+    if sched_on and _local_authority_override(
+        owner,
+        getattr(task, 'schedule_authority_kind', None),
+        getattr(task, 'schedule_authority_id', None),
+        getattr(task, 'schedule_requested_by', None),
+    ):
+        return False
+    if wake_on and not sched_on and _local_authority_override(
+        owner,
+        getattr(task, 'wake_authority_kind', None),
+        getattr(task, 'wake_authority_id', None),
+        getattr(task, 'wake_requested_by', None),
+    ):
+        return False
+    return True
+
+
+def current_device_id(owner: str | None = None) -> str | None:
+    """This device's id when participating in a group for ``owner``, else None."""
+    svc = _sync()
+    if svc is not None:
+        if owner is not None and not owns_group(owner):
+            return None
+        return str(svc.home.identity().id)
+    try:
+        from cognitrix.devices import identity
+
+        local_service = _service()
+        storage = local_service.home if local_service is not None else identity.home()
+        group = storage.group()
+        if not group or group.get('removed') or group.get('leaving'):
+            return None
+        if owner is not None and str(group.get('owner')) != str(owner):
+            return None
+        return str(storage.identity().id)
+    except Exception:
+        return None
