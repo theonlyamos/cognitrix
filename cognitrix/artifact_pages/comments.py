@@ -322,9 +322,12 @@ async def _answer(page: ArtifactPage, comment: ArtifactComment) -> None:
         if role is None:
             return
         try:
-            canonical = await store.viewer_version_row(page, role) if not store.can_edit(role) else None
-            canonical_vid = str(canonical.id) if canonical is not None else ''
-            source = (await store.read_source_async(page, store.viewer_version(page, role), version_id=canonical_vid))[:ANSWER_PAGE_CHARS]
+            if store.can_edit(role):
+                shown, canonical_vid = store.viewer_version(page, role), ''
+            else:
+                shown, canonical = await store.viewer_version_resolved(page, role)
+                canonical_vid = str(canonical.id) if canonical is not None else ''
+            source = (await store.read_source_async(page, shown, version_id=canonical_vid))[:ANSWER_PAGE_CHARS]
         except Exception:
             source = ''
         thread_id = comment.thread_id or str(comment.id)

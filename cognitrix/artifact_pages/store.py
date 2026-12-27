@@ -331,7 +331,16 @@ def viewer_version(page: ArtifactPage, role: str | None) -> int:
     everyone else the one the owner chose to share (or the newest)."""
     if can_edit(role) or not page.share_version:
         return page.version
+    if str(getattr(page, 'share_version_id', '') or ''):
+        return int(page.share_version)
     return min(page.share_version, page.version)
+
+
+def _fallback_viewer_version(page: ArtifactPage, role: str | None) -> int:
+    """Fallback viewer version number when no persisted ``share_version_id`` row exists."""
+    if can_edit(role) or not page.share_version:
+        return int(page.version or 0)
+    return min(int(page.share_version), int(page.version or 0))
 
 
 async def viewer_version_row(
@@ -340,11 +349,12 @@ async def viewer_version_row(
     *,
     rows: list[ArtifactVersion] | None = None,
 ) -> ArtifactVersion | None:
-    """The canonical ArtifactVersion row for ``viewer_version(page, role)``:
-    the persisted ``page.share_version_id`` when view-only sharing is frozen,
-    ``page.head_version_id`` when ``shown == page.version``, else the canonical
-    (newest ``(created, id)``) row for ``shown``."""
-    shown = int(viewer_version(page, role))
+    """The canonical ArtifactVersion row for a viewer:
+    the persisted ``page.share_version_id`` when view-only sharing is frozen
+    (independently of ``page.version`` so a sync convergence to a lower-numbered
+    head cannot swap frozen viewer/public content), ``page.head_version_id`` when
+    ``shown == page.version``, else the canonical (newest ``(created, id)``) row
+    for ``shown``."""
     pid = str(page.id)
     frozen_id = (
         str(getattr(page, 'share_version_id', '') or '')
@@ -353,13 +363,14 @@ async def viewer_version_row(
     )
     if frozen_id:
         if rows is not None:
-            found = next((v for v in rows if str(v.id) == frozen_id and int(v.number) == shown), None)
+            found = next((v for v in rows if str(v.id) == frozen_id and int(v.number) >= 1), None)
             if found is not None:
                 return found
         else:
             cand = await ArtifactVersion.get(frozen_id)
-            if cand is not None and str(cand.page_id) == pid and int(cand.number) == shown:
+            if cand is not None and str(cand.page_id) == pid and int(cand.number) >= 1:
                 return cand
+    shown = _fallback_viewer_version(page, role)
     head_id = str(page.head_version_id or '')
     if rows is not None:
         if shown == int(page.version or 0) and head_id:
@@ -378,6 +389,21 @@ async def viewer_version_row(
     if not matching:
         return None
     return sorted(matching, key=lambda r: (str(r.created or ''), str(r.id)), reverse=True)[0]
+
+
+async def viewer_version_resolved(
+    page: ArtifactPage,
+    role: str | None,
+    *,
+    rows: list[ArtifactVersion] | None = None,
+) -> tuple[int, ArtifactVersion | None]:
+    """Authoritative ``(version_number, ArtifactVersion | None)`` for ``role``.
+    When frozen on ``share_version_id``, returns that saved row and its own
+    ``number`` regardless of whether sync lowered ``page.version``."""
+    row = await viewer_version_row(page, role, rows=rows)
+    if row is not None:
+        return int(row.number), row
+    return _fallback_viewer_version(page, role), None
 
 
 # ------------------------------------------------------------------ publish
@@ -732,7 +758,7 @@ def read_source(page: ArtifactPage, number: int | None = None, *, version_id: st
         if row_num is None:
             raise PageError('no_version', f'Version {vid} does not exist', 404)
         sibling_ids = _lookup_version_ids_sync(pid, row_num)
-        if len(sibling_ids) <= 1 and 1 <= row_num <= int(page.version or 0):
+        if len(sibling_ids) <= 1 and row_num >= 1:
             legacy = _version_file(pid, row_num)
             if legacy.is_file():
                 return legacy.read_text(encoding='utf-8', errors='replace')
@@ -880,10 +906,10 @@ async def set_sharing(page: ArtifactPage, *, people: dict[str, str] | None = Non
             changes['public_token'] = secrets.token_urlsafe(24)
     if share_version is not None:
         number = int(share_version)
-        if number < 0 or number > page.version:
+        if number < 0:
             raise PageError('no_version', f'Version {number} does not exist')
-        changes['share_version'] = number
         if number == 0:
+            changes['share_version'] = 0
             changes['share_version_id'] = ''
         else:
             wanted_vid = str(share_version_id or '').strip() if share_version_id is not None else ''
@@ -891,6 +917,7 @@ async def set_sharing(page: ArtifactPage, *, people: dict[str, str] | None = Non
                 ver = await ArtifactVersion.get(wanted_vid)
                 if ver is None or str(ver.page_id) != str(page.id) or int(ver.number) != number:
                     raise PageError('no_version', f'Version {number} does not exist')
+                changes['share_version'] = number
                 changes['share_version_id'] = str(ver.id)
             else:
                 # Preserve the already-frozen version ID if the owner re-saves sharing
@@ -915,12 +942,15 @@ async def set_sharing(page: ArtifactPage, *, people: dict[str, str] | None = Non
                         resolved_vid = str(
                             sorted(rows, key=lambda r: (str(r.created or ''), str(r.id)), reverse=True)[0].id
                         )
+                if not resolved_vid and number > int(page.version or 0):
+                    raise PageError('no_version', f'Version {number} does not exist')
+                changes['share_version'] = number
                 changes['share_version_id'] = resolved_vid
     elif share_version_id is not None:
         wanted_vid = str(share_version_id or '').strip()
         if wanted_vid:
             ver = await ArtifactVersion.get(wanted_vid)
-            if ver is None or str(ver.page_id) != str(page.id) or int(ver.number) < 1 or int(ver.number) > page.version:
+            if ver is None or str(ver.page_id) != str(page.id) or int(ver.number) < 1:
                 raise PageError('no_version', 'Version does not exist')
             changes['share_version'] = int(ver.number)
             changes['share_version_id'] = str(ver.id)
@@ -1031,7 +1061,8 @@ async def origin_info(page: ArtifactPage) -> dict[str, Any] | None:
 
 
 def project(page: ArtifactPage, role: str | None, *, people: dict[str, str], agents: dict[str, str],
-            comments: int = 0, availability: Any = _UNSET) -> dict[str, Any]:
+            comments: int = 0, availability: Any = _UNSET,
+            shown_version: int | None = None) -> dict[str, Any]:
     if role == ROLE_OWNER:
         if availability is _UNSET:
             from cognitrix.devices import blobs
@@ -1041,7 +1072,7 @@ def project(page: ArtifactPage, role: str | None, *, people: dict[str, str], age
             avail = availability
     else:
         avail = None
-    shown = viewer_version(page, role)
+    shown = int(shown_version) if shown_version is not None else viewer_version(page, role)
     visible_head = (
         page.head_version_id
         if (can_edit(role) or (not page.share_version and int(shown) == int(page.version or 0)))
