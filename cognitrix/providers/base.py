@@ -1484,13 +1484,19 @@ class LLM(Model):
 
 
 def _credit_cooldown_response(llm: 'LLM', remaining: float, *, stream: bool = False) -> LLMResponse:
-    from cognitrix.providers import backup
+    from cognitrix.providers import backup, harness
 
     secs = max(1, int(round(remaining))) if remaining > 0 else int(backup.COOLDOWN_SECONDS[backup.CREDIT])
-    msg = (
-        f'{backup.provider_label(llm.provider)} is out of credit '
-        f'(in cooldown for {secs}s). Add credit with the provider or switch to another model.'
-    )
+    if harness.is_harness(getattr(llm, 'provider', None)):
+        msg = (
+            f'{backup.provider_label(llm.provider)} is out of usage '
+            f'(in cooldown for {secs}s). Wait for your usage limit to reset or switch to another model.'
+        )
+    else:
+        msg = (
+            f'{backup.provider_label(llm.provider)} is out of credit '
+            f'(in cooldown for {secs}s). Add credit with the provider or switch to another model.'
+        )
     resp = LLMResponse(llm_response=msg, error=msg)
     if stream:
         resp.current_chunk = msg
@@ -1502,8 +1508,9 @@ async def _with_backup(llm: 'LLM', once: Any, prompt: list[dict[str, Any]], stre
     """Run the request; when the provider itself fails, run it on the backup model."""
     from cognitrix.providers import backup, harness
 
-    async def on_backup(spare: 'LLM', reason: str, tell: bool) -> Any:
-        backup.record_fallback(spare.provider)
+    async def on_backup(spare: 'LLM', reason: str, tell: bool, *, record: bool = True) -> Any:
+        if record:
+            backup.record_fallback(spare.provider, spare)
         if tell:
             await backup.tell_owner(llm, spare, reason)
         clear_harness = not harness.is_harness(spare.provider)
@@ -1521,11 +1528,18 @@ async def _with_backup(llm: 'LLM', once: Any, prompt: list[dict[str, Any]], stre
             return reply
 
         async def observed():
-            obs_token = harness.turn.set(None) if clear_harness else None
             iterator = reply.__aiter__()
             marked = False
             try:
-                async for item in iterator:
+                while True:
+                    obs_token = harness.turn.set(None) if clear_harness else None
+                    try:
+                        item = await anext(iterator)
+                    except StopAsyncIteration:
+                        break
+                    finally:
+                        if obs_token is not None:
+                            harness.turn.reset(obs_token)
                     if not marked and getattr(item, 'error', None):
                         spare_reason = backup.failure_reason(item.error)
                         if spare_reason:
@@ -1533,13 +1547,14 @@ async def _with_backup(llm: 'LLM', once: Any, prompt: list[dict[str, Any]], stre
                             marked = True
                     yield item
             finally:
-                try:
-                    closer = getattr(iterator, 'aclose', None)
-                    if closer is not None:
+                closer = getattr(iterator, 'aclose', None)
+                if closer is not None:
+                    close_token = harness.turn.set(None) if clear_harness else None
+                    try:
                         await closer()
-                finally:
-                    if obs_token is not None:
-                        harness.turn.reset(obs_token)
+                    finally:
+                        if close_token is not None:
+                            harness.turn.reset(close_token)
 
         return observed()
 
@@ -1576,7 +1591,7 @@ async def _with_backup(llm: 'LLM', once: Any, prompt: list[dict[str, Any]], stre
             # exclude other models on the same key and enter cooldown even if
             # no spare is available.
             backup.mark_down(llm, reason)
-        spare = spare_for(reason) if reason else None
+        spare = spare_for(reason) if (reason and backup.allows_fallback(result)) else None
         if spare is None:
             return result
         logger.warning('%s %s: using %s:%s', llm.provider, reason, spare.provider, spare.model)
@@ -1584,18 +1599,30 @@ async def _with_backup(llm: 'LLM', once: Any, prompt: list[dict[str, Any]], stre
 
     async def guarded():
         iterator = result.__aiter__()
+        preflight: list[Any] = []
+        first = None
         try:
-            first = await anext(iterator)
+            while True:
+                item = await anext(iterator)
+                if backup.is_preflight(item) and not getattr(item, 'error', None):
+                    preflight.append(item)
+                    continue
+                first = item
+                break
         except StopAsyncIteration:
+            for item in preflight:
+                yield item
             return
         reason = backup.failure_reason(getattr(first, 'error', None))
         if reason:
             backup.mark_down(llm, reason)
-        spare = spare_for(reason) if reason else None
+        spare = spare_for(reason) if (reason and backup.allows_fallback(first)) else None
         if spare is None:
             # Closing this stream early must close the provider's stream too,
             # here and now: task accounting settles the call when it closes.
             try:
+                for item in preflight:
+                    yield item
                 yield first
                 async for item in iterator:
                     yield item
@@ -1612,13 +1639,13 @@ async def _with_backup(llm: 'LLM', once: Any, prompt: list[dict[str, Any]], stre
             except Exception:
                 pass
         logger.warning('%s %s: using %s:%s', llm.provider, reason, spare.provider, spare.model)
-        backup.record_fallback(spare.provider)
+        backup.record_fallback(spare.provider, spare)
         tell = backup.first_time(llm, reason)
         if tell and backup.show_notice.get() and not kwds.get('response_format', llm.response_format):
             # Only the piece is shown; a consumer that builds the saved text
             # from llm_response of later pieces is not affected.
             yield LLMResponse(current_chunk=backup.notice(llm, spare, reason))
-        other = (await on_backup(spare, reason, tell)).__aiter__()
+        other = (await on_backup(spare, reason, tell, record=False)).__aiter__()
         try:
             async for item in other:
                 yield item

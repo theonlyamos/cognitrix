@@ -71,6 +71,47 @@ def format_run_timestamp(value: Any) -> str | None:
         return parsed.strftime(RUN_TIMESTAMP_FORMAT)
 
 
+def local_to_utc_timestamp(value: Any) -> str | None:
+    """Convert a naive-local or aware datetime/ISO string (e.g. odbms created_at)
+    to UTC RUN_TIMESTAMP_FORMAT."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.astimezone()
+        return dt.astimezone(timezone.utc).replace(tzinfo=None).strftime(RUN_TIMESTAMP_FORMAT)
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            parsed = datetime.strptime(text.replace("T", " ")[:19], RUN_TIMESTAMP_FORMAT)
+        except ValueError:
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.astimezone()
+    return parsed.astimezone(timezone.utc).replace(tzinfo=None).strftime(RUN_TIMESTAMP_FORMAT)
+
+
+def run_utc_timestamp(run: Any) -> str | None:
+    """Return a TaskRun's best timestamp normalized to UTC RUN_TIMESTAMP_FORMAT."""
+    primary = format_run_timestamp(
+        getattr(run, "completed_at", None)
+        or getattr(run, "started_at", None)
+        or getattr(run, "queued_at", None)
+    )
+    if primary:
+        return primary
+    created_at = getattr(run, "created_at", None)
+    if created_at is None and callable(getattr(run, "json", None)):
+        try:
+            created_at = run.json().get("created_at")
+        except Exception:
+            created_at = None
+    return local_to_utc_timestamp(created_at)
+
+
 def final_result_update(value: StepResult | str | dict[str, Any]) -> dict[str, Any]:
     """Build one patch for the typed result and its legacy text projection."""
     result = StepResult.from_stored(value)

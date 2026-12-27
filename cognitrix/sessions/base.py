@@ -3033,6 +3033,7 @@ class Session(Model):
                         )
                 except Exception:
                     logger.debug('Could not start speculative lookups', exc_info=True)
+            pinned_backup_llm: Any = None
             while True:  # The loop now primarily handles tool calls, not initial message processing
                 if MAX_TOOL_ROUNDS and tool_rounds >= MAX_TOOL_ROUNDS and not wrap_up_requested and agent.llm.supports_tool_use:
                     # One last call without tools, so the user gets a summary
@@ -3087,13 +3088,8 @@ class Session(Model):
                         else agent.llm
                     )
                     _turn_provider = str(_turn_llm.provider).lower()
-                    _backup_ready = bool(
-                        _harness.is_harness(_turn_provider)
-                        and _backup.known_down(_turn_llm)
-                        and _backup.backup_for(_turn_llm) is not None
-                    )
                     shown_text = None
-                    if _harness.is_harness(_turn_provider) and not _backup_ready:
+                    if pinned_backup_llm is None and _harness.is_harness(_turn_provider):
                         from cognitrix.projects.context import get as _turn_project_get
                         from cognitrix.tools.utils import ToolExecutionContext as _TEC
                         shown_text = _ShownText() if stream and record_history else None
@@ -3139,10 +3135,12 @@ class Session(Model):
 
                     _backup.show_notice.set(True)
                     _fallback_providers: list[str] = []
-                    _fallback_token = _backup.watch_fallback(_fallback_providers)
+                    _fallback_llms: list[Any] = []
+                    _fallback_token = _backup.watch_fallback(_fallback_providers, _fallback_llms)
                     # The prompt is now a complete history, not a single message
                     from cognitrix.providers import chat_model as _chat_model
                     _called_model = _chat_model.running(agent)
+                    _round_llm = pinned_backup_llm if pinned_backup_llm is not None else agent.llm
                     _round_tools = _sent_tools()
                     _predicted_source: str | None = None
                     if not _round_tools:
@@ -3169,9 +3167,14 @@ class Session(Model):
                         from cognitrix.providers import prediction as _prediction
 
                         with _prediction.with_predicted_output(_predicted_source):
-                            llm_result = await agent.llm(prompt, stream=stream, tools=_round_tools)
+                            llm_result = await _round_llm(prompt, stream=stream, tools=_round_tools)
                     else:
-                        llm_result = await agent.llm(prompt, stream=stream, tools=_round_tools)
+                        llm_result = await _round_llm(prompt, stream=stream, tools=_round_tools)
+
+                    if _fallback_llms and not _harness.is_harness(_fallback_llms[-1].provider):
+                        pinned_backup_llm = _fallback_llms[-1]
+                        if shown_text is not None:
+                            shown_text = None
 
                     if stream:
                         async_iter = llm_result  # type: ignore[arg-type]
@@ -3186,6 +3189,8 @@ class Session(Model):
                     # CLI, whose words are saved with its tool cards).
                     live_api_steps = stream and interface != 'cli' and shown_text is None
                     async for response in async_iter:  # type: ignore[misc]
+                        if _fallback_llms and not _harness.is_harness(_fallback_llms[-1].provider):
+                            pinned_backup_llm = _fallback_llms[-1]
                         if shown_text is not None and _fallback_providers and not _harness.is_harness(_fallback_providers[-1]):
                             # A CLI harness fell back to a non-harness API backup model
                             # before producing output: handle streaming, reasoning, and
@@ -3577,11 +3582,20 @@ class Session(Model):
                         break
 
                     # A model the agent just switched to failed its first call
-                    # (a misspelt name, say): the chat goes back and the agent
-                    # is told, instead of every later message failing too.
+                    # (a misspelt name, say — or a broken CLI harness that had to
+                    # fall back to a backup model): the chat goes back and, when
+                    # no answer was produced yet, the agent is told.
+                    _response_errored = bool(response and getattr(response, 'error', None))
+                    _harness_fell_back = bool(_harness.is_harness(_called_model[0]) and _fallback_providers)
+                    _active_trial = self.__dict__.get('_chat_model_trial')
+                    _trial_for_called = bool(
+                        isinstance(_active_trial, dict)
+                        and tuple(_active_trial.get('to') or ()) == tuple(_called_model)
+                    )
+                    _trial_failed = _response_errored or (_harness_fell_back and _trial_for_called)
                     _went_back = _chat_model.end_trial(
-                        self, agent, _called_model, failed=bool(response and getattr(response, 'error', None)))
-                    if _went_back:
+                        self, agent, _called_model, failed=_trial_failed)
+                    if _went_back and _response_errored:
                         prompt = [*prompt, {'role': 'user', 'type': 'text', 'content': _went_back}]
                         continue
 

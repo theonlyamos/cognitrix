@@ -336,7 +336,12 @@ def _is_automation(task: Task, trigger_count: int) -> bool:
 
 
 async def _automation_summary(task: Task, triggers: list[TaskTrigger], ctx: AuthContext) -> dict[str, Any]:
-    latest = await RunRepository().latest_run(task.id)
+    from cognitrix.api.routes import tasks as _task_routes
+    from cognitrix.devices import homes
+    from cognitrix.tasks.run import format_run_timestamp, run_utc_timestamp
+
+    raw_latest = await RunRepository().latest_run(task.id)
+    latest = raw_latest
     # Same rule as the run endpoints: on a shared task you only see runs you may open.
     if latest is not None and not (run_acl_allowed(latest, ctx) and await _run_visible(task, latest, ctx)):
         latest = None
@@ -350,16 +355,21 @@ async def _automation_summary(task: Task, triggers: list[TaskTrigger], ctx: Auth
             'completed_at': latest.completed_at,
             'result': (latest.result or '')[:300],
         }
-    from cognitrix.tasks.run import format_run_timestamp
-
+    hidden_local = raw_latest is not None and latest is None
+    if hidden_local:
+        allow_synced = False
+    elif getattr(task, 'owner_id', None) is not None:
+        allow_synced = True
+    else:
+        allow_synced = await _task_routes.is_admin(getattr(ctx, 'user', None))
     synced_status = str(getattr(task, 'last_run_status', None) or '').strip().lower()
     synced_at = format_run_timestamp(getattr(task, 'last_run_at', None))
-    if synced_status in ('completed', 'failed', 'cancelled') and synced_at:
+    synced_device = str(getattr(task, 'last_run_device', None) or '').strip()
+    local_device = homes.current_device_id(getattr(task, 'owner_id', None))
+    same_local_device = latest is not None and bool(local_device and synced_device == local_device)
+    if allow_synced and not same_local_device and synced_status in ('completed', 'failed', 'cancelled') and synced_at:
         active = latest is not None and getattr(latest.status, 'value', latest.status) in ('queued', 'running', 'cancelling')
-        local_at = (
-            format_run_timestamp(latest.completed_at or latest.started_at or latest.queued_at)
-            if latest is not None else None
-        )
+        local_at = run_utc_timestamp(latest) if latest is not None else None
         if not active and (local_at is None or synced_at > local_at):
             last_run = {
                 'id': None,

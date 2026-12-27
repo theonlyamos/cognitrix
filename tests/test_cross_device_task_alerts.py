@@ -359,3 +359,494 @@ def test_home_online_helper_edge_cases(monkeypatch):
     assert homes.home_online(SimpleNamespace(home_device='pc', owner_id='user'), now=now) is False
     assert homes.home_online(SimpleNamespace(home_device='departed', owner_id='user'), now=now) is False
     assert homes.home_online(SimpleNamespace(home_device='vps', owner_id='other-user'), now=now) is False
+
+
+# --- Codex + Audit regression tests ------------------------------------------
+
+@pytest.mark.asyncio
+async def test_set_task_status_uses_completed_at_and_respects_newer_synced_outcome(monkeypatch):
+    """Codex P2 + High #3: _set_task_status stamps run_rec.completed_at (not utc_now)
+    and refuses to overwrite a newer synced outcome."""
+    _group(monkeypatch, 'pc', online=['vps'])
+    writes = []
+
+    async def update_one(query, values):
+        writes.append((query, values))
+        return 1
+
+    task = Task(_id='t-comp', owner_id='user', title='Job', description='Work')
+
+    async def get_same(_tid):
+        return task
+
+    monkeypatch.setattr(Task, 'update_one', staticmethod(update_one))
+    monkeypatch.setattr(Task, 'get', staticmethod(get_same))
+
+    await _set_task_status(task, TaskStatus.COMPLETED, completed_at='2026-12-26 12:34:56')
+    assert len(writes) == 1
+    assert writes[0][1]['last_run_at'] == '2026-12-26 12:34:56'
+    assert writes[0][1]['last_run_status'] == 'completed'
+    assert writes[0][1]['last_run_device'] == 'pc'
+
+    # If the DB row already has a newer synced completion from vps, an older local
+    # failure must not clobber last_run_* or regress status to failed.
+    writes.clear()
+    fresh = Task(
+        _id='t-comp',
+        owner_id='user',
+        title='Job',
+        description='Work',
+        status=TaskStatus.IN_PROGRESS,
+        last_run_status='completed',
+        last_run_at='2026-12-26 15:00:00',
+        last_run_device='vps',
+    )
+
+    async def get_fresh(_tid):
+        return fresh
+
+    monkeypatch.setattr(Task, 'get', staticmethod(get_fresh))
+    await _set_task_status(task, TaskStatus.FAILED, completed_at='2026-12-26 14:59:55')
+    assert len(writes) == 1
+    assert writes[0][1] == {'status': 'completed'}
+
+
+@pytest.mark.asyncio
+async def test_routes_ignore_synced_override_for_same_device_local_run(monkeypatch):
+    """Codex P2 + High #3: _synced_run_projection, _automation_summary, and
+    agent_overview keep the local run (preserving run_id/result/trigger_kind) when
+    last_run_device matches this device and a local run exists."""
+    import cognitrix.api.routes.agents as agents_routes
+    import cognitrix.api.routes.automations as auto_routes
+    import cognitrix.api.routes.tasks as task_routes
+    from cognitrix.tasks.automation import TriggerEvent
+    from cognitrix.tasks.repository import RunRepository
+    from cognitrix.tasks.run import run_acl_snapshot
+
+    _group(monkeypatch, 'pc', online=['vps'])
+    local_run = TaskRun(
+        _id='run-local-1',
+        task_id='t-same',
+        status=TaskRunStatus.COMPLETED,
+        trigger_kind='schedule',
+        queued_at='2026-12-26 10:00:00',
+        started_at='2026-12-26 10:00:01',
+        completed_at='2026-12-26 10:00:05',
+        result='Local run output',
+        requested_by='user',
+        **run_acl_snapshot(team_id=None, agent_ids=['ag-1']),
+    )
+    # Suppose last_run_at is 1 second later than completed_at on the same device.
+    task = Task(
+        _id='t-same',
+        owner_id='user',
+        title='Local task',
+        description='Work',
+        assigned_agents=['ag-1'],
+        status=TaskStatus.COMPLETED,
+        last_run_status='completed',
+        last_run_at='2026-12-26 10:00:06',
+        last_run_device='pc',
+    )
+
+    # 1) _synced_run_projection
+    assert task_routes._synced_run_projection(task, local_run, {}) is None
+
+    # 2) _automation_summary
+    async def latest_run(_self, _tid):
+        return local_run
+
+    async def no_events(_q):
+        return []
+
+    async def not_admin(_user):
+        return False
+
+    monkeypatch.setattr(RunRepository, 'latest_run', latest_run)
+    monkeypatch.setattr(TriggerEvent, 'find', staticmethod(no_events))
+    monkeypatch.setattr('cognitrix.agents.access.is_admin', not_admin)
+    ctx = SimpleNamespace(
+        user=SimpleNamespace(id='user'),
+        api_key=None,
+        team_allowed=lambda _id: True,
+        agent_allowed=lambda _id: True,
+    )
+    summary = await auto_routes._automation_summary(task, [], ctx)
+    assert summary['last_run']['id'] == 'run-local-1'
+    assert summary['last_run']['trigger_kind'] == 'schedule'
+    assert summary['last_run']['result'] == 'Local run output'
+
+    # 3) agent_overview
+    from cognitrix.sessions.base import Session
+    from cognitrix.tasks import approvals
+    from cognitrix.teams.base import Team
+
+    async def fake_visible_agent(_aid, _ctx):
+        return SimpleNamespace(id='ag-1', name='Bot')
+
+    async def fake_all_tasks():
+        return [task]
+
+    async def fake_find_runs(_q):
+        return [local_run]
+
+    async def fake_empty(*_a, **_kw):
+        return []
+
+    monkeypatch.setattr(agents_routes, '_visible_agent_or_404', fake_visible_agent)
+    monkeypatch.setattr(Session, 'find', staticmethod(fake_empty))
+    monkeypatch.setattr(Task, 'all', staticmethod(fake_all_tasks))
+    monkeypatch.setattr(TaskRun, 'find', staticmethod(fake_find_runs))
+    monkeypatch.setattr(approvals.TaskApproval, 'find', staticmethod(fake_empty))
+    monkeypatch.setattr(Team, 'all', staticmethod(fake_empty))
+    monkeypatch.setattr('cognitrix.agents.access.visible_agents', fake_empty)
+
+    overview = await agents_routes.agent_overview('ag-1', ctx)
+    assert overview['tasks'][0]['last_run_at'] == '2026-12-26 10:00:05'
+    assert overview['tasks'][0]['last_run_status'] == 'completed'
+
+
+def test_signals_utc_at_preserves_iso_offsets_and_local_created_at_converts_to_utc(monkeypatch):
+    """High #5: signals._utc_at() converts explicit ISO timezone offsets to UTC
+    instead of slicing [:19], and run_utc_timestamp converts naive-local created_at."""
+    from datetime import UTC
+    from cognitrix.tasks.run import run_utc_timestamp
+
+    assert signals._utc_at('2026-12-27T12:00:00+02:00') == datetime(2026, 12, 27, 10, 0, 0, tzinfo=UTC)
+    assert signals._utc_at('2026-12-27T05:00:00-05:00') == datetime(2026, 12, 27, 10, 0, 0, tzinfo=UTC)
+    assert signals._utc_at('2026-12-27T10:00:00Z') == datetime(2026, 12, 27, 10, 0, 0, tzinfo=UTC)
+
+    # Synced completion at 12:00+05:00 (= 07:00 UTC) is OLDER than local failure at 09:00 UTC,
+    # so it must NOT suppress the alert!
+    now = time.time()
+    _group(monkeypatch, 'pc', seen={'vps': now - 3600})
+    task = Task(
+        _id='t-tz',
+        owner_id='user',
+        title='TZ task',
+        description='Work',
+        home_device='vps',
+        schedule_enabled=True,
+        last_run_status='completed',
+        last_run_at='2026-12-27T12:00:00+05:00',
+        last_run_device='vps',
+    )
+    local_fail = _failed_run('t-tz', 'r-tz', '2026-12-27 09:00:00')
+    assert signals._stale_local_failure(task, local_fail) is False
+
+    # run_utc_timestamp prefers completed_at/started_at/queued_at and converts aware/naive created_at.
+    run_with_offset = SimpleNamespace(
+        completed_at=None, started_at=None, queued_at=None, created_at='2026-12-27T14:30:00+02:00',
+    )
+    assert run_utc_timestamp(run_with_offset) == '2026-12-27 12:30:00'
+    run_with_completed = SimpleNamespace(
+        completed_at='2026-12-27 11:00:00', started_at=None, queued_at=None, created_at='2026-12-27 23:00:00',
+    )
+    assert run_utc_timestamp(run_with_completed) == '2026-12-27 11:00:00'
+
+
+@pytest.mark.asyncio
+async def test_stale_local_failure_does_not_suppress_local_authority_or_fresh_local_failure(monkeypatch):
+    """High #6: home_online(task) only suppresses local failures when the task
+    delegates scheduled execution to its remote home AND the latest synced outcome
+    is not a fresh local failure."""
+    _group(monkeypatch, 'pc', online=['vps'])
+    runs = [
+        _failed_run('t-auth', 'r-1', '2026-12-26 04:05:00', error='Key error'),
+        _failed_run('t-auth', 'r-2', '2026-12-27 04:05:00', error='Key error'),
+    ]
+
+    # 1) Local API-key schedule runs on pc (per homes.py), so must alert even when vps is online.
+    local_key_task = Task(
+        _id='t-auth',
+        owner_id='user',
+        title='API-key scheduled task',
+        description='Work',
+        home_device='vps',
+        schedule_enabled=True,
+        schedule_authority_kind='api_key',
+        schedule_authority_id='local-key-1',
+    )
+    _mock_tasks_and_runs(monkeypatch, [local_key_task], {'t-auth': runs})
+    items = await signals._tasks('user', datetime.now())
+    assert len([i for i in items if i.kind == 'failing']) == 1
+
+    # 2) Foreign API-key schedule runs on vps, so IS suppressed when vps is online.
+    foreign_key_task = Task(
+        _id='t-auth',
+        owner_id='user',
+        title='Foreign API-key scheduled task',
+        description='Work',
+        home_device='vps',
+        schedule_enabled=True,
+        schedule_authority_kind='api_key',
+        schedule_authority_id='@device:vps:key-1',
+    )
+    _mock_tasks_and_runs(monkeypatch, [foreign_key_task], {'t-auth': runs})
+    items = await signals._tasks('user', datetime.now())
+    assert not any(i.kind == 'failing' for i in items)
+
+    # 3) Local non-owner JWT schedule runs on pc -> must alert.
+    local_jwt_task = Task(
+        _id='t-auth',
+        owner_id='user',
+        title='Other-user JWT task',
+        description='Work',
+        home_device='vps',
+        schedule_enabled=True,
+        schedule_authority_kind='jwt',
+        schedule_requested_by='other-local-user',
+    )
+    _mock_tasks_and_runs(monkeypatch, [local_jwt_task], {'t-auth': runs})
+    items = await signals._tasks('user', datetime.now())
+    assert len([i for i in items if i.kind == 'failing']) == 1
+
+    # 4) Fresh local failure (synced_device == current_device_id and synced_at >= local_at) -> must alert!
+    fresh_local_fail_task = Task(
+        _id='t-auth',
+        owner_id='user',
+        title='Fresh local failure task',
+        description='Work',
+        home_device='vps',
+        schedule_enabled=True,
+        last_run_status='failed',
+        last_run_at='2026-12-27 04:05:00',
+        last_run_device='pc',
+    )
+    _mock_tasks_and_runs(monkeypatch, [fresh_local_fail_task], {'t-auth': runs})
+    items = await signals._tasks('user', datetime.now())
+    assert len([i for i in items if i.kind == 'failing']) == 1
+
+    # 5) Unscheduled manual task failing locally -> must alert even when vps is online.
+    manual_task = Task(
+        _id='t-auth',
+        owner_id='user',
+        title='Manual task',
+        description='Work',
+        home_device='vps',
+        schedule_enabled=False,
+    )
+    _mock_tasks_and_runs(monkeypatch, [manual_task], {'t-auth': runs})
+    items = await signals._tasks('user', datetime.now())
+    assert len([i for i in items if i.kind == 'failing']) == 1
+
+
+@pytest.mark.asyncio
+async def test_completion_clears_stuck_in_progress_when_synced_outcome_supersedes(monkeypatch):
+    """Medium #7: Under clock skew, when a newer synced outcome supersedes an older
+    local terminal run while Task.status is still in_progress, completion writes
+    only {'status': synced_status} without touching last_run_*."""
+    head = TaskRunHead(_id='t-skew', task_id='t-skew', latest_run_id='r-skew')
+    local_run = _failed_run('t-skew', 'r-skew', '2026-12-26 10:00:00')
+    task = Task(
+        _id='t-skew',
+        title='Skewed task',
+        description='Work',
+        status=TaskStatus.IN_PROGRESS,
+        last_run_status='completed',
+        last_run_at='2026-12-26 10:00:05',
+        last_run_device='vps',
+    )
+    writes = []
+
+    async def all_heads():
+        return [head]
+
+    async def get_task(_tid):
+        return task
+
+    async def update_task(query, values):
+        writes.append((query, values))
+        if 'status' in values:
+            task.status = TaskStatus(values['status'])
+        return 1
+
+    monkeypatch.setattr(TaskRunHead, 'all', staticmethod(all_heads))
+    monkeypatch.setattr(Task, 'get', staticmethod(get_task))
+    monkeypatch.setattr(Task, 'update_one', staticmethod(update_task))
+
+    class Repo:
+        async def latest_run(self, _tid):
+            return local_run
+
+    repaired = await reconcile_terminal_task_statuses(repository=Repo())
+    assert repaired == ['t-skew']
+    assert writes == [({'id': 't-skew'}, {'status': 'completed'})]
+    assert task.last_run_at == '2026-12-26 10:00:05'
+    assert task.last_run_device == 'vps'
+
+
+@pytest.mark.sqlite_only
+def test_sync_drops_older_or_empty_last_run_despite_higher_hlc(pair):
+    """Medium #8: An incoming sync entry with a higher HLC but an older (or empty)
+    last_run_at must not regress existing last_run_* or task status."""
+    a, b = pair
+    task_id = str(uuid.uuid4())
+    a.run(
+        "INSERT INTO tasks (id, title, description, owner_id, status, last_run_status, last_run_at, last_run_device) "
+        "VALUES (?, 'Skew sync', 'Desc', ?, 'completed', 'completed', '2026-12-27 10:00:00', 'aaaa')",
+        task_id, a.owner,
+    )
+    sync(a, b)
+
+    # Peer B writes an OLDER timestamp later (so it gets a strictly higher HLC stamp).
+    b.run(
+        "UPDATE tasks SET status='failed', last_run_status='failed', "
+        "last_run_at='2026-12-26 10:00:00', last_run_device='bbbb' WHERE id=?",
+        task_id,
+    )
+    sync(b, a)
+    assert a.one('SELECT status, last_run_status, last_run_at, last_run_device FROM tasks WHERE id=?', task_id)[:] == (
+        'completed', 'completed', '2026-12-27 10:00:00', 'aaaa',
+    )
+
+    # Peer B writes an empty last_run_at with a higher HLC stamp -> also rejected on A.
+    b.run(
+        "UPDATE tasks SET last_run_status='failed', last_run_at='', last_run_device='bbbb' WHERE id=?",
+        task_id,
+    )
+    sync(b, a)
+    assert a.one('SELECT status, last_run_status, last_run_at, last_run_device FROM tasks WHERE id=?', task_id)[:] == (
+        'completed', 'completed', '2026-12-27 10:00:00', 'aaaa',
+    )
+
+    # Peer B writes an ISO-offset timestamp that is earlier in UTC (11:00+02:00 == 09:00 UTC < 10:00 UTC).
+    b.run(
+        "UPDATE tasks SET last_run_status='failed', last_run_at='2026-12-27T11:00:00+02:00', "
+        "last_run_device='bbbb' WHERE id=?",
+        task_id,
+    )
+    sync(b, a)
+    assert a.one('SELECT status, last_run_status, last_run_at, last_run_device FROM tasks WHERE id=?', task_id)[:] == (
+        'completed', 'completed', '2026-12-27 10:00:00', 'aaaa',
+    )
+
+
+@pytest.mark.asyncio
+async def test_shared_task_and_acl_hidden_runs_do_not_leak_via_last_run_fallback(monkeypatch):
+    """Medium #9: On shared tasks (owner_id is None), non-admins must not see
+    task.last_run_* fallback; and when local runs exist but are hidden by ACL,
+    synced last_run_* must not be projected either."""
+    import cognitrix.api.routes.agents as agents_routes
+    import cognitrix.api.routes.automations as auto_routes
+    from cognitrix.sessions.base import Session
+    from cognitrix.tasks import approvals
+    from cognitrix.tasks.automation import TriggerEvent
+    from cognitrix.tasks.repository import RunRepository
+    from cognitrix.tasks.run import run_acl_snapshot
+    from cognitrix.teams.base import Team
+
+    shared_task = Task(
+        _id='t-shared',
+        owner_id=None,
+        title='Shared automation',
+        description='Work',
+        assigned_agents=['ag-1'],
+        status=TaskStatus.COMPLETED,
+        last_run_status='completed',
+        last_run_at='2026-12-26 10:00:00',
+        last_run_device='vps',
+    )
+    hidden_run = TaskRun(
+        _id='r-other',
+        task_id='t-shared',
+        status=TaskRunStatus.COMPLETED,
+        completed_at='2026-12-26 10:00:00',
+        requested_by='other-user',
+        **run_acl_snapshot(team_id=None, agent_ids=['ag-1']),
+    )
+
+    async def no_events(_q):
+        return []
+
+    async def fake_visible_agent(_aid, _ctx):
+        return SimpleNamespace(id='ag-1', name='Bot')
+
+    async def fake_empty(*_a, **_kw):
+        return []
+
+    monkeypatch.setattr(TriggerEvent, 'find', staticmethod(no_events))
+    monkeypatch.setattr(agents_routes, '_visible_agent_or_404', fake_visible_agent)
+    monkeypatch.setattr(Session, 'find', staticmethod(fake_empty))
+    monkeypatch.setattr(approvals.TaskApproval, 'find', staticmethod(fake_empty))
+    monkeypatch.setattr(Team, 'all', staticmethod(fake_empty))
+    monkeypatch.setattr('cognitrix.agents.access.visible_agents', fake_empty)
+
+    # 1) Shared task with NO local runs: non-admin does NOT get last_run_* projection; admin DOES.
+    async def no_latest(_self, _tid):
+        return None
+
+    async def all_shared():
+        return [shared_task]
+
+    monkeypatch.setattr(RunRepository, 'latest_run', no_latest)
+    monkeypatch.setattr(Task, 'all', staticmethod(all_shared))
+    monkeypatch.setattr(TaskRun, 'find', staticmethod(fake_empty))
+
+    user_ctx = SimpleNamespace(
+        user=SimpleNamespace(id='user-b'),
+        api_key=None,
+        team_allowed=lambda _id: True,
+        agent_allowed=lambda _id: True,
+    )
+
+    async def is_not_admin(_u):
+        return False
+
+    monkeypatch.setattr('cognitrix.agents.access.is_admin', is_not_admin)
+    monkeypatch.setattr('cognitrix.api.routes.tasks.is_admin', is_not_admin)
+    auto_non_admin = await auto_routes._automation_summary(shared_task, [], user_ctx)
+    assert auto_non_admin['last_run'] is None
+    ov_non_admin = await agents_routes.agent_overview('ag-1', user_ctx)
+    assert ov_non_admin['tasks'][0]['last_run_at'] is None
+    assert ov_non_admin['tasks'][0]['last_run_status'] is None
+
+    async def is_yes_admin(_u):
+        return True
+
+    monkeypatch.setattr('cognitrix.agents.access.is_admin', is_yes_admin)
+    monkeypatch.setattr('cognitrix.api.routes.tasks.is_admin', is_yes_admin)
+    auto_admin = await auto_routes._automation_summary(shared_task, [], user_ctx)
+    assert auto_admin['last_run']['status'] == 'completed'
+    ov_admin = await agents_routes.agent_overview('ag-1', user_ctx)
+    assert ov_admin['tasks'][0]['last_run_status'] == 'completed'
+
+    # 2) Owned task where a local run exists but is hidden by ACL (e.g. restricted API key) -> no fallback!
+    owned_task = Task(
+        _id='t-owned-acl',
+        owner_id='user-b',
+        title='Owned task',
+        description='Work',
+        assigned_agents=['ag-1'],
+        status=TaskStatus.COMPLETED,
+        last_run_status='completed',
+        last_run_at='2026-12-26 10:00:00',
+        last_run_device='vps',
+    )
+    restricted_ctx = SimpleNamespace(
+        user=SimpleNamespace(id='user-b'),
+        api_key=SimpleNamespace(id='k1'),
+        team_allowed=lambda _id: True,
+        agent_allowed=lambda _id: False,
+    )
+
+    async def hidden_latest(_self, _tid):
+        return hidden_run
+
+    async def all_owned():
+        return [owned_task]
+
+    async def find_hidden(_q):
+        return [hidden_run]
+
+    monkeypatch.setattr('cognitrix.agents.access.is_admin', is_not_admin)
+    monkeypatch.setattr('cognitrix.api.routes.tasks.is_admin', is_not_admin)
+    monkeypatch.setattr(RunRepository, 'latest_run', hidden_latest)
+    monkeypatch.setattr(Task, 'all', staticmethod(all_owned))
+    monkeypatch.setattr(TaskRun, 'find', staticmethod(find_hidden))
+
+    auto_hidden = await auto_routes._automation_summary(owned_task, [], restricted_ctx)
+    assert auto_hidden['last_run'] is None
+    ov_hidden = await agents_routes.agent_overview('ag-1', restricted_ctx)
+    assert ov_hidden['tasks'][0]['last_run_at'] is None
+    assert ov_hidden['tasks'][0]['last_run_status'] is None

@@ -317,9 +317,817 @@ async def test_harness_primary_falls_back_to_api_backup_with_tools_and_clears_tu
     # Non-harness API backup receives full API tool definitions and a cleared harness.turn.
     assert seen_calls[1]['tools'] == sample_tools
     assert seen_calls[1]['turn_info'] is None
-    assert fallback_seen and fallback_seen[-1] == 'anthropic'
+    assert fallback_seen == ['anthropic']
     assert 'Antigravity CLI needs sign-in' in chunks[0]
     assert chunks[-1] == 'Backup answer'
+
+
+# --- Codex + Audit regression tests ------------------------------------------
+
+@pytest.mark.asyncio
+async def test_no_backup_fallback_after_harness_native_tool_card_without_text(workdir, tmp_path, monkeypatch):
+    """Codex P1: When a CLI harness runs a native tool card (show_tool) without
+    yielding a stream chunk first and then hits an auth error, _with_backup must
+    NOT replay the prompt on the API backup (both streaming and non-streaming)."""
+    from cognitrix.config import settings
+
+    state = _install_scripted_agy(tmp_path, monkeypatch)
+    monkeypatch.setenv('FAKE_MODE', 'tool_then_auth')
+    keys = {'anthropic': 'sk-ant'}
+    monkeypatch.setattr(type(settings), 'has_api_key', lambda self, p: p in keys)
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: keys.get(p, ''))
+    app_settings.override('COGNITRIX_BACKUP_MODEL', 'anthropic:claude-sonnet-5-6')
+
+    real_generate = LLMManager.generate_response
+    providers_called: list[str] = []
+
+    async def spy_generate(llm, prompt, stream=False, tools=None, **kwds):
+        providers_called.append(llm.provider)
+        return await real_generate(llm, prompt, stream=stream, tools=tools, **kwds)
+
+    monkeypatch.setattr(LLMManager, 'generate_response', staticmethod(spy_generate))
+
+    folder = Folder(str(tmp_path), WRITE, 'work', True)
+    shown_cards: list[dict] = []
+
+    async def show_tool(card):
+        shown_cards.append(card)
+
+    primary = LLM(provider='antigravity-cli', model='')
+    fallback_seen: list[str] = []
+    fb_token = backup.watch_fallback(fallback_seen)
+    turn_token = h.turn.set(h.TurnInfo(
+        session_id='chat-tool-no-backup',
+        folders=(folder,),
+        host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+        show_tool=show_tool,
+    ))
+    try:
+        items = [r async for r in await primary([{'role': 'user', 'content': 'Do work'}], stream=True)]
+    finally:
+        h.turn.reset(turn_token)
+        backup.unwatch_fallback(fb_token)
+
+    assert len(shown_cards) >= 1
+    assert len(items) == 1 and items[0].error is not None
+    assert 'Authentication required' in items[0].error
+    assert backup.allows_fallback(items[0]) is False
+    assert providers_called == ['antigravity-cli']
+    assert fallback_seen == []
+    assert int(state.read_text().strip()) == 1
+
+    # Also verify non-streaming (harness.respond) blocks API backup fallback after tool execution.
+    backup.reset()
+    providers_called.clear()
+    shown_cards.clear()
+    state.unlink()
+    fb_token = backup.watch_fallback(fallback_seen)
+    turn_token = h.turn.set(h.TurnInfo(
+        session_id='chat-tool-no-backup-sync',
+        folders=(folder,),
+        host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+        show_tool=show_tool,
+    ))
+    try:
+        resp = await primary([{'role': 'user', 'content': 'Do work'}], stream=False)
+    finally:
+        h.turn.reset(turn_token)
+        backup.unwatch_fallback(fb_token)
+
+    assert len(shown_cards) >= 1
+    assert resp.error is not None and 'Authentication required' in resp.error
+    assert backup.allows_fallback(resp) is False
+    assert providers_called == ['antigravity-cli']
+    assert fallback_seen == []
+
+
+@pytest.mark.asyncio
+async def test_no_backup_fallback_after_harness_lent_tool_execution(workdir, tmp_path, monkeypatch):
+    """Codex P1: Executing a real harness.py lent tool (call_lent) without any
+    streamed text chunk before an auth error must prevent _with_backup from
+    replaying on an API backup."""
+    from cognitrix.config import settings
+
+    state = _install_scripted_agy(tmp_path, monkeypatch)
+    # Script waits for a signal file written by our test after call_lent runs, then fails with auth error.
+    lent_done = tmp_path / 'lent_done.flag'
+    script = tmp_path / 'scripted_agy_lent.py'
+    script.write_text(textwrap.dedent('''\
+        import json, os, sys, time
+        _ = [json.loads(line) for line in sys.stdin if line.strip()]
+        flag = os.environ['LENT_DONE_FLAG']
+        deadline = time.monotonic() + 5.0
+        while not os.path.exists(flag) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        print(json.dumps({'event': 'result', 'result': {
+            'conversation_id': '', 'status': 'ERROR', 'response': '',
+            'error': 'Authentication required',
+        }}), flush=True)
+        sys.exit(1)
+    '''))
+    launcher = tmp_path / 'agy_lent'
+    launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
+    launcher.chmod(launcher.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv('COGNITRIX_ANTIGRAVITY_CLI_PATH', str(launcher))
+    monkeypatch.setenv('LENT_DONE_FLAG', str(lent_done))
+
+    keys = {'anthropic': 'sk-ant'}
+    monkeypatch.setattr(type(settings), 'has_api_key', lambda self, p: p in keys)
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: keys.get(p, ''))
+    app_settings.override('COGNITRIX_BACKUP_MODEL', 'anthropic:claude-sonnet-5-6')
+
+    real_bridge = h.Bridge
+    real_generate = LLMManager.generate_response
+    lent_calls: list[tuple[str, dict]] = []
+    providers_called: list[str] = []
+
+    def spy_bridge(*args, **kwargs):
+        bridge = real_bridge(*args, **kwargs)
+        call_lent = kwargs['call_tool']
+        orig_start = bridge.start
+
+        async def wrapped_start():
+            started = await orig_start()
+
+            async def _trigger_lent():
+                await asyncio.sleep(0.05)
+                await call_lent('Memory', {'action': 'save'})
+                lent_done.write_text('ok')
+
+            asyncio.create_task(_trigger_lent())
+            return started
+
+        bridge.start = wrapped_start
+        return bridge
+
+    async def spy_generate(llm, prompt, stream=False, tools=None, **kwds):
+        providers_called.append(llm.provider)
+        if llm.provider == 'antigravity-cli':
+            return await real_generate(llm, prompt, stream=stream, tools=tools, **kwds)
+        ok = LLMResponse(llm_response='Unexpected backup')
+        ok.current_chunk = 'Unexpected backup'
+
+        async def _ok():
+            yield ok
+
+        return _ok() if stream else ok
+
+    monkeypatch.setattr(h, 'Bridge', spy_bridge)
+    monkeypatch.setattr(LLMManager, 'generate_response', staticmethod(spy_generate))
+
+    async def call_tool(name, args):
+        lent_calls.append((name, args))
+        return 'saved'
+
+    folder = Folder(str(tmp_path), WRITE, 'work', True)
+    lent_tool_def = {
+        'type': 'function',
+        'function': {
+            'name': 'Memory',
+            'description': 'Save memory',
+            'parameters': {'type': 'object', 'properties': {'action': {'type': 'string'}}},
+        },
+    }
+    primary = LLM(provider='antigravity-cli', model='')
+    fallback_seen: list[str] = []
+    fb_token = backup.watch_fallback(fallback_seen)
+    turn_token = h.turn.set(h.TurnInfo(
+        session_id='chat-lent-real',
+        folders=(folder,),
+        host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+        tools=(lent_tool_def,),
+        call_tool=call_tool,
+    ))
+    try:
+        items = [r async for r in await primary([{'role': 'user', 'content': 'Save'}], stream=True)]
+    finally:
+        h.turn.reset(turn_token)
+        backup.unwatch_fallback(fb_token)
+
+    assert lent_calls == [('Memory', {'action': 'save'})]
+    assert providers_called == ['antigravity-cli']
+    assert fallback_seen == []
+    assert len(items) == 1 and items[0].error is not None
+    assert 'Authentication required' in items[0].error
+    assert backup.allows_fallback(items[0]) is False
+    assert not state.exists()
+
+
+@pytest.mark.asyncio
+async def test_session_turn_pins_api_backup_even_if_harness_cooldown_expires_mid_turn(monkeypatch):
+    """High #1: Once Round 0 falls back from a CLI harness to an API backup,
+    Round 1+ stays pinned on that API backup even if the harness cooldown expires
+    during Round 0 tool execution."""
+    from cognitrix.config import settings
+    from cognitrix.sessions.base import Session
+
+    keys = {'anthropic': 'sk-ant'}
+    monkeypatch.setattr(type(settings), 'has_api_key', lambda self, p: p in keys)
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: keys.get(p, ''))
+    app_settings.override('COGNITRIX_BACKUP_MODEL', 'anthropic:claude-sonnet-5-6')
+
+    call_log: list[dict] = []
+    api_round = 0
+    agy_err = 'Antigravity CLI failed: Authentication required'
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kwds):
+        nonlocal api_round
+        if not stream:
+            return LLMResponse(llm_response='Title')
+        call_log.append({
+            'provider': llm.provider,
+            'turn_set': h.turn.get() is not None,
+            'roles': [m.get('role') for m in prompt if isinstance(m, dict)],
+        })
+        if llm.provider == 'antigravity-cli':
+            err = LLMResponse(llm_response=agy_err, error=agy_err)
+            err.current_chunk = agy_err
+
+            async def fail_gen():
+                yield err
+
+            return fail_gen()
+        api_round += 1
+        if api_round == 1:
+            tc = LLMResponse(
+                llm_response='',
+                tool_calls=[{'name': 'slow_tool', 'arguments': {}, 'tool_call_id': 'tc-1'}],
+            )
+            tc.current_chunk = ''
+
+            async def r1():
+                yield tc
+
+            return r1()
+        final = LLMResponse()
+        final.add_chunk('All done')
+        final.current_chunk = 'All done'
+
+        async def r2():
+            yield final
+
+        return r2()
+
+    monkeypatch.setattr(LLMManager, 'generate_response', staticmethod(fake_generate))
+
+    class _FakeTool:
+        name = 'slow_tool'
+        supported_interfaces = None
+
+        def to_dict_format(self):
+            return {'type': 'function', 'function': {'name': 'slow_tool', 'parameters': {'type': 'object'}}}
+
+    class _CtxMgr:
+        async def build_prompt(self, agent, session):
+            return [{'role': 'system', 'content': 'Sys'}, *session.chat]
+
+    class _FakeAgent:
+        id = 'agent-pin'
+        name = 'Assistant'
+        owner_id = 'user-1'
+        tools = [_FakeTool()]
+        knowledge = []
+        sub_agents = []
+        automation = {}
+        llm = LLM(provider='antigravity-cli', model='gemini-3.1-pro-high')
+
+        def get_context_manager(self):
+            return _CtxMgr()
+
+        def process_prompt(self, payload):
+            if isinstance(payload, dict) and payload.get('type') == 'tool_calls_result':
+                return [
+                    {'role': 'tool', 'type': 'text', 'tool_call_id': r['tool_call_id'], 'content': r['data']}
+                    for r in payload['result']
+                ]
+            return {'role': 'user', 'type': 'text', 'content': str(payload)}
+
+        async def call_tools(self, tool_calls, interface='web'):
+            # Simulate HARNESS_AUTH_COOLDOWN_SECONDS expiring mid-turn!
+            backup.reset()
+            return {
+                'type': 'tool_calls_result',
+                'result': [{
+                    'tool_call_id': tc['tool_call_id'],
+                    'data': 'tool-output',
+                    'success': True,
+                    'outcome': {'status': 'success', 'text': 'tool-output'},
+                } for tc in tool_calls],
+            }
+
+    session = Session(agent_id='agent-pin', user_id='user-1')
+    session.chat = []
+    emitted: list[dict] = []
+
+    async def noop(*_a, **_kw):
+        return None
+
+    async def no_files(*_a, **_kw):
+        return []
+
+    monkeypatch.setattr(Session, 'save', noop)
+    monkeypatch.setattr(Session, '_checkpoint', noop)
+    monkeypatch.setattr(Session, '_maybe_compact_turn', noop)
+    monkeypatch.setattr(Session, '_files_made', no_files)
+
+    await session(
+        {'message': 'Run slow tool'},
+        _FakeAgent(),
+        interface='web',
+        stream=True,
+        output=lambda item: asyncio.sleep(0, result=emitted.append(item)),
+        wsquery={'type': 'chat', 'action': 'reply'},
+        record_history=True,
+        persist_history=False,
+    )
+
+    # Round 1 stayed on pinned anthropic backup (did NOT revert to antigravity-cli)
+    # and received Round 0's assistant(tool_calls) and tool result messages.
+    assert [c['provider'] for c in call_log] == ['antigravity-cli', 'anthropic', 'anthropic']
+    assert call_log[2]['turn_set'] is False
+    assert 'tool' in call_log[2]['roles']
+    assert any(m.get('role') == 'assistant' and m.get('content') == 'All done' for m in session.chat)
+
+
+@pytest.mark.asyncio
+async def test_session_always_installs_turn_info_avoiding_backup_ready_toctou(monkeypatch):
+    """High #2: Even when backup.known_down is initially True before calling
+    agent.llm, TurnInfo is installed so if cooldown expires right before
+    _with_backup runs, the CLI harness still receives valid harness.turn."""
+    from cognitrix.config import settings
+    from cognitrix.sessions.base import Session
+
+    keys = {'anthropic': 'sk-ant'}
+    monkeypatch.setattr(type(settings), 'has_api_key', lambda self, p: p in keys)
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: keys.get(p, ''))
+    app_settings.override('COGNITRIX_BACKUP_MODEL', 'anthropic:claude-sonnet-5-6')
+
+    primary = LLM(provider='antigravity-cli', model='gemini-3.1-pro-high')
+    backup.mark_down(primary, backup.PERMISSION)
+
+    # Simulate cooldown expiring right as _with_backup checks known_down.
+    monkeypatch.setattr(backup, 'known_down', lambda _llm: '')
+
+    seen_turn: list[object] = []
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kwds):
+        if not stream:
+            return LLMResponse(llm_response='Title')
+        seen_turn.append(h.turn.get())
+        ok = LLMResponse()
+        ok.add_chunk('CLI worked')
+        ok.current_chunk = 'CLI worked'
+
+        async def _gen():
+            yield ok
+
+        return _gen()
+
+    monkeypatch.setattr(LLMManager, 'generate_response', staticmethod(fake_generate))
+
+    class _CtxMgr:
+        async def build_prompt(self, agent, session):
+            return [{'role': 'system', 'content': 'Sys'}, *session.chat]
+
+    class _FakeAgent:
+        id = 'agent-toctou'
+        name = 'Assistant'
+        owner_id = 'user-1'
+        tools = []
+        knowledge = []
+        sub_agents = []
+        automation = {}
+        llm = primary
+
+        def get_context_manager(self):
+            return _CtxMgr()
+
+        def process_prompt(self, payload):
+            return {'role': 'user', 'type': 'text', 'content': str(payload)}
+
+    session = Session(agent_id='agent-toctou', user_id='user-1')
+    session.chat = []
+
+    async def noop(*_a, **_kw):
+        return None
+
+    async def no_files(*_a, **_kw):
+        return []
+
+    monkeypatch.setattr(Session, 'save', noop)
+    monkeypatch.setattr(Session, '_checkpoint', noop)
+    monkeypatch.setattr(Session, '_maybe_compact_turn', noop)
+    monkeypatch.setattr(Session, '_files_made', no_files)
+
+    await session(
+        {'message': 'Hi'},
+        _FakeAgent(),
+        interface='web',
+        stream=True,
+        output=noop,
+        wsquery={'type': 'chat', 'action': 'reply'},
+        record_history=True,
+        persist_history=False,
+    )
+
+    assert len(seen_turn) == 1
+    assert isinstance(seen_turn[0], h.TurnInfo)
+
+
+@pytest.mark.asyncio
+async def test_observed_backup_stream_never_holds_contextvar_token_across_yield(monkeypatch):
+    """High #4: observed() resets harness.turn around each anext() and aclose()
+    so closing the stream from another task/context never raises ValueError."""
+    from cognitrix.config import settings
+
+    keys = {'anthropic': 'sk-ant'}
+    monkeypatch.setattr(type(settings), 'has_api_key', lambda self, p: p in keys)
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: keys.get(p, ''))
+    app_settings.override('COGNITRIX_BACKUP_MODEL', 'anthropic:claude-sonnet-5-6')
+
+    backup_turns: list[object] = []
+    closed_turn: list[object] = []
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kwds):
+        if llm.provider == 'antigravity-cli':
+            err = LLMResponse(llm_response='Authentication required', error='Authentication required')
+            err.current_chunk = err.error
+
+            async def fail_gen():
+                yield err
+
+            return fail_gen()
+
+        async def ok_gen():
+            try:
+                backup_turns.append(h.turn.get())
+                c1 = LLMResponse(llm_response='part1')
+                c1.current_chunk = 'part1'
+                yield c1
+                backup_turns.append(h.turn.get())
+                c2 = LLMResponse(llm_response='part1 part2')
+                c2.current_chunk = ' part2'
+                yield c2
+            finally:
+                closed_turn.append(h.turn.get())
+
+        return ok_gen()
+
+    monkeypatch.setattr(LLMManager, 'generate_response', staticmethod(fake_generate))
+
+    outer_info = h.TurnInfo(session_id='s-obs', folders=(), host_process_mode=HostProcessMode.TRUSTED_LOCAL)
+    primary = LLM(provider='antigravity-cli', model='gemini-3.1-pro-high')
+    backup.mark_down(primary, backup.PERMISSION)
+
+    token = h.turn.set(outer_info)
+    try:
+        stream_gen = await primary([{'role': 'user', 'content': 'hi'}], stream=True)
+        first = await anext(stream_gen)
+        assert first.current_chunk == 'part1'
+        # Between yields, the caller's outer harness.turn MUST be intact (not held cleared).
+        assert h.turn.get() is outer_info
+        # Closing the generator from a separate asyncio Task (different Context) must not raise!
+        await asyncio.create_task(stream_gen.aclose())
+    finally:
+        h.turn.reset(token)
+
+    assert backup_turns == [None]
+    assert closed_turn == [None]
+
+
+def test_claude_code_startup_error_stops_process_instead_of_exit_later(workdir, tmp_path, monkeypatch):
+    """Medium #10: claude-code emits result(is_error=true) which sets answered=True;
+    on retry/error the process must be stopped with _stop, never detached via _exit_later."""
+    script = tmp_path / 'fake_claude_err.py'
+    script.write_text(textwrap.dedent('''\
+        import json, os, sys, time
+        state = os.environ['CLAUDE_STATE']
+        pids = os.environ['CLAUDE_PIDS']
+        try:
+            n = int(open(state).read().strip())
+        except OSError:
+            n = 0
+        n += 1
+        open(state, 'w').write(str(n))
+        with open(pids, 'a') as fh:
+            fh.write(f'{n}:{os.getpid()}\\n')
+        for _line in sys.stdin:
+            if n == 1:
+                print(json.dumps({
+                    'type': 'result', 'subtype': 'error', 'is_error': True,
+                    'result': 'Not logged in. Please run /login',
+                }), flush=True)
+                time.sleep(2.0)
+                break
+            print(json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'cs-ok'}), flush=True)
+            print(json.dumps({
+                'type': 'result', 'subtype': 'success', 'is_error': False,
+                'result': 'Claude recovered',
+            }), flush=True)
+            break
+    '''))
+    launcher = tmp_path / 'claude'
+    launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
+    launcher.chmod(launcher.stat().st_mode | stat.S_IEXEC)
+    state = tmp_path / 'claude_attempts.txt'
+    pids_file = tmp_path / 'claude_pids.txt'
+    monkeypatch.setenv('COGNITRIX_CLAUDE_CODE_PATH', str(launcher))
+    monkeypatch.setenv('CLAUDE_STATE', str(state))
+    monkeypatch.setenv('CLAUDE_PIDS', str(pids_file))
+    monkeypatch.setattr(h, 'STARTUP_RETRY_DELAYS', (0.0,))
+
+    exit_later_calls = []
+    stop_calls = []
+    real_exit_later = h._exit_later
+    real_stop = h._stop
+
+    def spy_exit_later(proc, chat_id):
+        exit_later_calls.append(proc.pid)
+        return real_exit_later(proc, chat_id)
+
+    def spy_stop(proc):
+        stop_calls.append(proc.pid)
+        return real_stop(proc)
+
+    monkeypatch.setattr(h, '_exit_later', spy_exit_later)
+    monkeypatch.setattr(h, '_stop', spy_stop)
+
+    folder = Folder(str(tmp_path), WRITE, 'work', True)
+    _, last = asyncio.run(_run_harness(
+        LLM(provider='claude-code', model=''),
+        [{'role': 'user', 'content': 'Hi'}],
+        folder,
+        chat='chat-claude-err',
+    ))
+    assert last.error is None
+    assert last.llm_response == 'Claude recovered'
+    assert int(state.read_text().strip()) == 2
+    by_attempt = dict(line.split(':') for line in pids_file.read_text().splitlines() if ':' in line)
+    attempt1_pid = int(by_attempt['1'])
+    # Attempt 1 errored & retried -> MUST be stopped with _stop, NEVER detached via _exit_later.
+    assert attempt1_pid in stop_calls
+    assert attempt1_pid not in exit_later_calls
+
+    # Also verify non-retrying claude-code error stops the process rather than detaching it.
+    state.unlink()
+    pids_file.unlink()
+    stop_calls.clear()
+    exit_later_calls.clear()
+    monkeypatch.setattr(h, 'STARTUP_RETRY_DELAYS', ())
+    _, last_err = asyncio.run(_run_harness(
+        LLM(provider='claude-code', model=''),
+        [{'role': 'user', 'content': 'Hi'}],
+        folder,
+        chat='chat-claude-err-noretry',
+    ))
+    assert last_err.error is not None
+    assert len(stop_calls) == 1
+    assert exit_later_calls == []
+
+
+def test_transient_startup_error_anchors_tokens_and_blocks_billing_when_typed_other():
+    """Low #11: is_billing_or_quota_error runs even when typed_other=True, and
+    dns/tls/ssl require word boundaries."""
+    assert h._is_transient_startup_error('HTTP 402 payment required: connection reset', typed_other=True) is False
+    assert h._is_transient_startup_error('insufficient_quota after timeout', typed_other=True) is False
+    assert h._is_transient_startup_error('missing details in tool arguments') is False
+    assert h._is_transient_startup_error('invalid classless selector') is False
+    assert h._is_transient_startup_error('invalid operands for operator') is False
+    assert h._is_transient_startup_error('DNS lookup failed') is True
+    assert h._is_transient_startup_error('TLS handshake failed') is True
+    assert h._is_transient_startup_error('SSL certificate verify failed') is True
+
+
+@pytest.mark.asyncio
+async def test_preflight_think_notes_do_not_block_startup_retry_or_backup_fallback(workdir, tmp_path, monkeypatch):
+    """Low #12: Read-only / works_elsewhere pre-flight <think> notes must not
+    block harness startup retry or backup fallback before CLI output/tools."""
+    from cognitrix.common.folders import READ
+    from cognitrix.config import settings
+
+    state = _install_scripted_agy(tmp_path, monkeypatch)
+    ro_folder = Folder(str(tmp_path), READ, 'docs', True)
+
+    # 1) Read-only chat retries cleanly on startup auth error and shows preflight note once on success.
+    monkeypatch.setenv('FAKE_MODE', 'auth_then_ok')
+    shown, last = await _run_harness(
+        LLM(provider='antigravity-cli', model=''),
+        [{'role': 'user', 'content': 'Read docs'}],
+        ro_folder,
+        chat='chat-ro-retry',
+    )
+    assert last.error is None
+    assert last.llm_response == 'Recovered!'
+    assert int(state.read_text().strip()) == 2
+    assert shown.count("'docs' is read only in this chat") == 1
+
+    # 2) Persistent startup auth failure on a read-only chat falls back to API backup without leaking CLI note.
+    state.unlink()
+    monkeypatch.setenv('FAKE_MODE', 'always_auth')
+    keys = {'anthropic': 'sk-ant'}
+    monkeypatch.setattr(type(settings), 'has_api_key', lambda self, p: p in keys)
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: keys.get(p, ''))
+    app_settings.override('COGNITRIX_BACKUP_MODEL', 'anthropic:claude-sonnet-5-6')
+
+    real_generate = LLMManager.generate_response
+
+    async def hybrid_generate(llm, prompt, stream=False, tools=None, **kwds):
+        if llm.provider == 'antigravity-cli':
+            return await real_generate(llm, prompt, stream=stream, tools=tools, **kwds)
+        ok = LLMResponse(llm_response='API backup answer')
+        ok.current_chunk = 'API backup answer'
+
+        async def _ok():
+            yield ok
+
+        return _ok() if stream else ok
+
+    monkeypatch.setattr(LLMManager, 'generate_response', staticmethod(hybrid_generate))
+    primary = LLM(provider='antigravity-cli', model='')
+    fallback_seen: list[str] = []
+    fb_token = backup.watch_fallback(fallback_seen)
+    turn_token = h.turn.set(h.TurnInfo(
+        session_id='chat-ro-backup',
+        folders=(ro_folder,),
+        host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+    ))
+    try:
+        chunks = [
+            r.current_chunk
+            async for r in await primary([{'role': 'user', 'content': 'Read docs'}], stream=True)
+        ]
+    finally:
+        h.turn.reset(turn_token)
+        backup.unwatch_fallback(fb_token)
+
+    assert fallback_seen == ['anthropic']
+    assert chunks[-1] == 'API backup answer'
+    assert not any('read only in this chat' in c for c in chunks)
+
+    # 3) base._with_backup also discards preflight-marked chunks before a startup error.
+    backup.reset()
+    fallback_seen.clear()
+
+    async def preflight_stream_generate(llm, prompt, stream=False, tools=None, **kwds):
+        if llm.provider == 'antigravity-cli':
+            pf = backup.mark_preflight(LLMResponse(current_chunk='<think>preflight\n'))
+            err = LLMResponse(llm_response='Authentication required', error='Authentication required')
+            err.current_chunk = err.error
+
+            async def _gen():
+                yield pf
+                yield err
+
+            return _gen()
+        ok = LLMResponse(llm_response='Backup ok')
+        ok.current_chunk = 'Backup ok'
+
+        async def _ok():
+            yield ok
+
+        return _ok()
+
+    monkeypatch.setattr(LLMManager, 'generate_response', staticmethod(preflight_stream_generate))
+    fb_token = backup.watch_fallback(fallback_seen)
+    try:
+        chunks2 = [r.current_chunk async for r in await primary([{'role': 'user', 'content': 'Hi'}], stream=True)]
+    finally:
+        backup.unwatch_fallback(fb_token)
+
+    assert fallback_seen == ['anthropic']
+    assert chunks2[-1] == 'Backup ok'
+    assert not any('preflight' in c for c in chunks2)
+
+
+@pytest.mark.asyncio
+async def test_harness_credit_notice_and_owner_alert_use_usage_wording(monkeypatch):
+    """Low #12: Harness CREDIT notices/alerts/cooldown messages talk about
+    usage/quota rather than API credit."""
+    from cognitrix.providers.base import _credit_cooldown_response
+    from cognitrix import usage
+    from cognitrix.tasks import automation
+
+    harness_llm = LLM(provider='antigravity-cli', model='gemini-3.1-pro-high')
+    spare = LLM(provider='anthropic', model='claude-sonnet-5-6', api_key='sk-test')
+
+    line = backup.notice(harness_llm, spare, backup.CREDIT)
+    assert 'is out of usage' in line
+    assert 'credit' not in line.lower()
+
+    blocked = _credit_cooldown_response(harness_llm, 120)
+    assert 'is out of usage' in (blocked.error or '')
+    assert 'usage limit' in (blocked.error or '').lower()
+    assert 'credit' not in (blocked.error or '').lower()
+
+    posted: list[tuple[str, str, str]] = []
+
+    async def fake_notify(user_id, title, body, **_kw):
+        posted.append((user_id, title, body))
+
+    monkeypatch.setattr(usage, 'current_owner', lambda: {'user_id': 'u-1'})
+    monkeypatch.setattr(automation, 'create_notification', fake_notify)
+    await backup.tell_owner(harness_llm, spare, backup.CREDIT)
+    assert len(posted) == 1
+    assert 'is out of usage' in posted[0][1]
+    assert 'usage limit' in posted[0][2].lower()
+    assert 'add credit' not in posted[0][2].lower()
+
+
+@pytest.mark.asyncio
+async def test_switch_model_trial_reverts_when_broken_cli_harness_falls_back(monkeypatch):
+    """Low #12: If the agent switched to a CLI harness on trial and its first call
+    had to fall back to an API backup, end_trial marks the trial failed and reverts
+    session.chat_model without duplicating the reply."""
+    from cognitrix.config import settings
+    from cognitrix.providers import chat_model
+    from cognitrix.sessions.base import Session
+
+    keys = {'anthropic': 'sk-ant'}
+    monkeypatch.setattr(type(settings), 'has_api_key', lambda self, p: p in keys)
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: keys.get(p, ''))
+    app_settings.override('COGNITRIX_BACKUP_MODEL', 'anthropic:claude-sonnet-5-6')
+
+    calls: list[str] = []
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kwds):
+        if not stream:
+            return LLMResponse(llm_response='Title')
+        calls.append(llm.provider)
+        if llm.provider == 'antigravity-cli':
+            err = LLMResponse(llm_response='Authentication required', error='Authentication required')
+            err.current_chunk = err.error
+
+            async def _fail():
+                yield err
+
+            return _fail()
+        ok = LLMResponse()
+        ok.add_chunk('Answered by backup')
+        ok.current_chunk = 'Answered by backup'
+
+        async def _ok():
+            yield ok
+
+        return _ok()
+
+    monkeypatch.setattr(LLMManager, 'generate_response', staticmethod(fake_generate))
+
+    class _CtxMgr:
+        async def build_prompt(self, agent, session):
+            return [{'role': 'system', 'content': 'Sys'}, *session.chat]
+
+    class _FakeAgent:
+        id = 'agent-trial'
+        name = 'Assistant'
+        owner_id = 'user-1'
+        tools = []
+        knowledge = []
+        sub_agents = []
+        automation = {}
+        llm = LLM(provider='anthropic', model='claude-sonnet-5-6')
+
+        def get_context_manager(self):
+            return _CtxMgr()
+
+        def process_prompt(self, payload):
+            return {'role': 'user', 'type': 'text', 'content': str(payload)}
+
+    session = Session(agent_id='agent-trial', user_id='user-1')
+    session.chat = []
+    session.chat_model = {
+        'provider': 'antigravity-cli',
+        'model': 'gemini-3.1-pro-high',
+        'agent_id': 'agent-trial',
+    }
+    chat_model.start_trial(session, before={}, to=('antigravity-cli', 'gemini-3.1-pro-high'))
+
+    async def noop(*_a, **_kw):
+        return None
+
+    async def no_files(*_a, **_kw):
+        return []
+
+    monkeypatch.setattr(Session, 'save', noop)
+    monkeypatch.setattr(Session, '_checkpoint', noop)
+    monkeypatch.setattr(Session, '_maybe_compact_turn', noop)
+    monkeypatch.setattr(Session, '_files_made', no_files)
+
+    await session(
+        {'message': 'Test switched CLI'},
+        _FakeAgent(),
+        interface='web',
+        stream=True,
+        output=noop,
+        wsquery={'type': 'chat', 'action': 'reply'},
+        record_history=True,
+        persist_history=False,
+    )
+
+    assert calls == ['antigravity-cli', 'anthropic']
+    assert session.chat_model == {}
+    assistant_msgs = [m for m in session.chat if m.get('role') == 'assistant']
+    assert len(assistant_msgs) == 1
+    assert assistant_msgs[0]['content'] == 'Answered by backup'
 
 
 @pytest.mark.asyncio

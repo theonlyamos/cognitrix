@@ -52,9 +52,11 @@ REASON_TEXT = {
 NOTIFY_EVERY_SECONDS = 6 * 3600
 
 _in_backup: contextvars.ContextVar[bool] = contextvars.ContextVar('cognitrix_in_backup', default=False)
-_fallback_sink: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
+_fallback_sink: contextvars.ContextVar[tuple[list[str], list[Any] | None] | None] = contextvars.ContextVar(
     'cognitrix_backup_fallback_sink', default=None
 )
+_NO_BACKUP_ATTR = '_backup_ineligible'
+_PREFLIGHT_ATTR = '_backup_preflight'
 show_notice: contextvars.ContextVar[bool] = contextvars.ContextVar('cognitrix_backup_notice', default=False)
 """Set by a chat turn: the reply may open with a line saying a backup model answered."""
 _down: dict[str, tuple[float, str]] = {}
@@ -467,8 +469,11 @@ def backup_for(llm: Any) -> Any | None:
 def _reason_text(llm: Any, reason: str) -> str:
     from cognitrix.providers.harness import is_harness
 
-    if is_harness(getattr(llm, 'provider', None)) and reason in (KEY, PERMISSION):
-        return 'needs sign-in'
+    if is_harness(getattr(llm, 'provider', None)):
+        if reason in (KEY, PERMISSION):
+            return 'needs sign-in'
+        if reason == CREDIT:
+            return 'is out of usage'
     return REASON_TEXT.get(reason, 'failed')
 
 
@@ -516,6 +521,11 @@ async def tell_owner(llm: Any, backup: Any, reason: str) -> None:
 
     if is_harness(getattr(llm, 'provider', None)) and reason in (KEY, PERMISSION):
         fix = f'Sign in to {provider_label(llm.provider)} on this computer, or it will be tried again in a few minutes.'
+    elif is_harness(getattr(llm, 'provider', None)) and reason == CREDIT:
+        fix = (
+            f'Wait for your {provider_label(llm.provider)} usage limit to reset, '
+            'or change the agent to another model.'
+        )
     else:
         fix = {
             KEY: 'Check its key in Settings, Models and keys.',
@@ -538,19 +548,48 @@ async def tell_owner(llm: Any, backup: Any, reason: str) -> None:
         logger.debug('Could not post the backup model alert', exc_info=True)
 
 
-def watch_fallback(sink: list[str]) -> contextvars.Token:
-    """Register a per-call list that receives the backup provider name on fallback."""
-    return _fallback_sink.set(sink)
+def watch_fallback(sink: list[str], llms: list[Any] | None = None) -> contextvars.Token:
+    """Register per-call lists that receive the backup provider name (and optionally
+    the selected backup LLM instance) on fallback."""
+    return _fallback_sink.set((sink, llms))
 
 
 def unwatch_fallback(token: contextvars.Token) -> None:
     _fallback_sink.reset(token)
 
 
-def record_fallback(provider: str) -> None:
-    sink = _fallback_sink.get()
-    if sink is not None:
-        sink.append(str(provider or '').lower())
+def record_fallback(provider: str, llm: Any = None) -> None:
+    entry = _fallback_sink.get()
+    if entry is not None:
+        providers, llms = entry
+        providers.append(str(provider or '').lower())
+        if llms is not None and llm is not None:
+            llms.append(llm)
+
+
+def mark_after_progress(response: Any) -> Any:
+    """Mark an error response as occurring after real output or tool side effects,
+    so backup fallback must not replay the request on another model."""
+    if response is not None and hasattr(response, '__dict__'):
+        response.__dict__[_NO_BACKUP_ATTR] = True
+    return response
+
+
+def allows_fallback(response: Any) -> bool:
+    """True when ``response`` failed cleanly before any output or tool execution."""
+    return not bool(getattr(response, '__dict__', {}).get(_NO_BACKUP_ATTR, False))
+
+
+def mark_preflight(response: Any) -> Any:
+    """Mark a pre-flight informational chunk emitted before the provider has started."""
+    if response is not None and hasattr(response, '__dict__'):
+        response.__dict__[_PREFLIGHT_ATTR] = True
+    return response
+
+
+def is_preflight(response: Any) -> bool:
+    """True for pre-flight informational chunks that should not block startup fallback."""
+    return bool(getattr(response, '__dict__', {}).get(_PREFLIGHT_ATTR, False))
 
 
 def active() -> bool:

@@ -1808,8 +1808,8 @@ _TRANSIENT_STARTUP_RE = re.compile(
     r'|connection (?:error|refused|reset|closed|aborted|timed out)'
     r'|could not connect|failed to connect|unable to connect|fetch failed'
     r'|econnrefused|econnreset|enetunreach|ehostunreach|etimedout|eai_again|enotfound'
-    r'|getaddrinfo|name or service not known|temporary failure in name resolution|dns'
-    r'|tls|ssl|socket hang up|timed out|timeout'
+    r'|getaddrinfo|name or service not known|temporary failure in name resolution'
+    r'|\b(?:dns|tls|ssl)\b|socket hang up|timed out|timeout'
     r'|service unavailable|bad gateway|gateway time-?out|\b50[234]\b|\b529\b|overloaded',
     re.I,
 )
@@ -1836,13 +1836,13 @@ def _is_transient_startup_error(detail: str, *, typed_other: bool = False) -> bo
                 return False
         except Exception:  # noqa: BLE001
             pass
-        try:
-            from cognitrix.providers import backup as _backup
+    try:
+        from cognitrix.providers import backup as _backup
 
-            if _backup.is_billing_or_quota_error(text):
-                return False
-        except Exception:  # noqa: BLE001
-            pass
+        if _backup.is_billing_or_quota_error(text):
+            return False
+    except Exception:  # noqa: BLE001
+        pass
     return bool(_TRANSIENT_STARTUP_RE.search(text))
 
 
@@ -1908,6 +1908,14 @@ async def _stream_attempt(
     emitted_any = False
     lent_called = False
     retrying = False
+    preflight_notes: list[str] = []
+    calls = 0
+    running: dict[str, dict[str, Any]] = {}
+    lent_ids: set[str] = set()
+    background: list[tuple[set[str], list[str]]] = []
+    steered = 0
+    pending = ''
+    final_text = ''
     info: TurnInfo | None = None
     chat_id: str | None = None
     usage: dict[str, int] | None = None
@@ -1923,10 +1931,40 @@ async def _stream_attempt(
             return (main if main in split else biggest) or main
         return main
 
-    def fail(msg: str) -> LLMResponse:
+    def _has_progress() -> bool:
+        return bool(
+            emitted_any
+            or calls > 0
+            or lent_ids
+            or lent_called
+            or running
+            or background
+            or handed
+            or steered > 0
+            or (response.llm_response or '').strip()
+            or pending.strip()
+            or final_text.strip()
+        )
+
+    def _take_preflight() -> LLMResponse | None:
+        nonlocal in_reasoning
+        if not preflight_notes:
+            return None
+        notes = ''.join(preflight_notes)
+        preflight_notes.clear()
+        response.add_reasoning_chunk(notes)
+        response.current_chunk = ('' if in_reasoning else '<think>') + notes
+        in_reasoning = True
+        return response
+
+    def fail(msg: str, *, after_progress: bool = False) -> LLMResponse:
+        from cognitrix.providers import backup as _backup
+
         fields = timer.finish(error=True, usage=usage, model=_resolved_model())
         err = LLMResponse(llm_response=msg, error=msg, timing=dict(fields))
         err.current_chunk = msg
+        if after_progress:
+            _backup.mark_after_progress(err)
         return err
 
     try:
@@ -1993,19 +2031,11 @@ async def _stream_attempt(
             if not works_there:
                 note = (f"This chat's files and commands are on {elsewhere}, and {harness.label} runs on this "
                         "computer, so it only reads here.\n")
-                response.add_reasoning_chunk(note)
-                response.current_chunk = '<think>' + note
-                in_reasoning = True
-                emitted_any = True
-                yield response
+                preflight_notes.append(note)
         elif primary is not None and mode != 'read_only' and not primary.writable:
             mode = 'read_only'
             note = f"'{primary.label}' is read only in this chat, so {harness.label} can't change files.\n"
-            response.add_reasoning_chunk(note)
-            response.current_chunk = '<think>' + note
-            in_reasoning = True
-            emitted_any = True
-            yield response
+            preflight_notes.append(note)
 
         chat_id = info.session_id if info is not None else None
         instructions, earlier, new_message, users = split_prompt(messages)
@@ -2040,11 +2070,7 @@ async def _stream_attempt(
                 mode = 'read_only'
                 note = (f"'{inner.label}' is read only inside '{outer.label}', and {harness.label} can't "
                         "keep out of it on its own, so it only reads this turn.\n")
-            response.add_reasoning_chunk(note)
-            response.current_chunk = ('' if in_reasoning else '<think>') + note
-            in_reasoning = True
-            emitted_any = True
-            yield response
+            preflight_notes.append(note)
         can_ask = mode == 'ask' and key in ASK_HARNESSES and info is not None and approver is not None
         extra_dirs, held = extra_folders(chat_folders, cwd, mode if mode != 'ask' or can_ask else 'edit', key)
         # Lend the CLI this agent's own tools for the turn (harness_bridge.py),
@@ -2299,29 +2325,20 @@ async def _stream_attempt(
         """Per-call usage added up by the model each call used (Copilot)."""
         context = 0
         window = 0
-        calls = 0
         errors: list[str] = []
         limit_out: Event | None = None
         typed_other = False
-        final_text = ''
         final_text_at: float | None = None
-        pending = ''
         pending_at: float | None = None
         # The chat's tool cards for the CLI's own calls (sessions/base.py); without
         # them (the command line) a call shows as one line of the reasoning.
         show_tool = info.show_tool if info is not None else None
         show_status = info.show_status if info is not None else None
-        background: list[tuple[set[str], list[str]]] = []
-        """Background work the CLI started and that hasn't ended: its ids, what it is."""
         lent_names = frozenset(bridge.tool_names()) if bridge is not None else frozenset()
-        running: dict[str, dict[str, Any]] = {}
-        lent_ids: set[str] = set()
         turn_tag = uuid.uuid4().hex[:8]
         fresh_row = False
         """A card went out since the last text: what comes next starts a new reply row."""
         deadline = time.monotonic() + TURN_TIMEOUT
-        steered = 0
-        """Messages the CLI read mid-turn: they count as the person's in the chat."""
         ended_turns = 0
         streamed = False
         """Text came since the CLI's last finished turn (Claude Code's result)."""
@@ -2413,6 +2430,8 @@ async def _stream_attempt(
                         match = 0  # reworded on the way: the oldest one handed over
                     if match is not None and steer is not None:
                         messages_taken, _t = handed.pop(match)
+                        if (pf := _take_preflight()) is not None:
+                            yield pf
                         # Words shown so far end here: the message goes under them.
                         if pending:
                             note = pending.strip() + '\n'
@@ -2529,6 +2548,8 @@ async def _stream_attempt(
                             continue
                         event.activity = harness_tools.line(cards[0]) + '\n'
                     elif cards:
+                        if (pf := _take_preflight()) is not None:
+                            yield pf
                         if pending:
                             # Text followed by more work was a progress note, not the answer.
                             note = pending.strip() + '\n'
@@ -2550,6 +2571,8 @@ async def _stream_attempt(
                     else:
                         continue
                 if event.barrier is not None:
+                    if (pf := _take_preflight()) is not None:
+                        yield pf
                     if pending:
                         # Whole-message text before a lent call was a progress
                         # note: it goes above the call's card, not after it.
@@ -2570,6 +2593,8 @@ async def _stream_attempt(
                     continue
                 if event.activity:
                     emitted_any = True
+                    if (pf := _take_preflight()) is not None:
+                        yield pf
                     if pending:
                         # Text followed by more work was a progress note, not the answer.
                         event.activity, pending, pending_at = pending.strip() + '\n' + event.activity, '', None
@@ -2588,6 +2613,8 @@ async def _stream_attempt(
                     response.reasoning_done, response.reasoning_done_ms = False, None
                 if event.text and whole:
                     emitted_any = True
+                    if (pf := _take_preflight()) is not None:
+                        yield pf
                     if pending:
                         response.add_reasoning_chunk(pending.strip() + '\n')
                         response.current_chunk = (pending.strip() + '\n') if in_reasoning else '<think>' + pending.strip() + '\n'
@@ -2599,6 +2626,8 @@ async def _stream_attempt(
                     continue
                 if event.text:
                     emitted_any = True
+                    if (pf := _take_preflight()) is not None:
+                        yield pf
                     chunk = event.text
                     if chunk.strip() and not buffered_text:
                         streamed = True
@@ -2666,12 +2695,17 @@ async def _stream_attempt(
             record_usage({**usage, **fill, **extra_timing})
 
         if pending.strip():
+            if (pf := _take_preflight()) is not None:
+                yield pf
             timer.text(at=pending_at, whole_message=True)
             chunk = pending.strip()
             response.add_chunk(chunk)
             response.current_chunk = ('\n</think>\n' + chunk) if in_reasoning else chunk
             in_reasoning = False
             yield response
+        if not (response.llm_response or '').strip() and final_text.strip():
+            if (pf := _take_preflight()) is not None:
+                yield pf
         closing = '\n</think>\n' if in_reasoning else ''
         if not (response.llm_response or '').strip() and final_text.strip():
             timer.text(at=final_text_at, whole_message=True)
@@ -2679,19 +2713,7 @@ async def _stream_attempt(
             closing += final_text.strip()
         if errors or (code not in (0, None) and not (response.llm_response or '').strip()):
             detail = errors[-1] if errors else (_stderr_hint(proc) or f'it exited with code {code}')
-            has_progress = bool(
-                emitted_any
-                or calls > 0
-                or lent_ids
-                or lent_called
-                or running
-                or background
-                or handed
-                or steered > 0
-                or (response.llm_response or '').strip()
-                or pending.strip()
-                or final_text.strip()
-            )
+            has_progress = _has_progress()
             is_quota = limit_out is not None or (not typed_other and _limits().limit_hit(detail))
             if (
                 can_retry
@@ -2711,8 +2733,11 @@ async def _stream_attempt(
                 msg = _out_of_usage(key, harness.label, detail, limit_out, model)
             if any(w in detail.lower() for w in ('login', 'log in', 'sign in', 'auth', 'credential')):
                 msg += f' Sign in to {harness.label} on this computer first ({harness.install_hint.split(", then ")[-1]}).'
-            yield fail(msg)
+            yield fail(msg, after_progress=has_progress)
             return
+        if (pf := _take_preflight()) is not None:
+            yield pf
+            closing = '\n</think>\n' + closing if not closing.startswith('\n</think>\n') else closing
         await close_cards('done')
         saved_tools_dir = ''
         if not rpc and key == 'antigravity-cli':
@@ -2741,7 +2766,7 @@ async def _stream_attempt(
         raise
     except Exception as exc:  # noqa: BLE001 - shown in the chat
         logger.exception('Coding agent turn failed: %s', exc)
-        yield fail(f'{harness.label} failed: {exc}')
+        yield fail(f'{harness.label} failed: {exc}', after_progress=_has_progress())
     finally:
         if timer.done is None and not retrying:
             timer.finish(error=True, usage=usage, model=_resolved_model())
@@ -2764,7 +2789,7 @@ async def _stream_attempt(
             await asyncio.gather(*helpers, return_exceptions=True)
         if proc is not None:
             proc.detached = True  # type: ignore[attr-defined]  # this turn reads no more of it
-            if answered and proc.poll() is None:
+            if answered and not retrying and not errors and proc.poll() is None:
                 _exit_later(proc, chat_id)
             else:
                 _stop(proc)

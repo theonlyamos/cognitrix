@@ -1749,10 +1749,11 @@ async def agent_overview(agent_id: str, ctx: AuthContext = Depends(get_auth_cont
     from cognitrix.agents.access import is_admin as _is_admin
     from cognitrix.api.routes.sessions import _session_summary, _visible_remote_sessions, is_arena_chat
     from cognitrix.api.routes.tasks import _run_visible
+    from cognitrix.devices import homes
     from cognitrix.session_ownership import principal_key
     from cognitrix.tasks import approvals
     from cognitrix.tasks.base import Task
-    from cognitrix.tasks.run import TaskRun, run_acl_allowed
+    from cognitrix.tasks.run import TaskRun, format_run_timestamp, run_acl_allowed, run_utc_timestamp
     from cognitrix.teams.base import Team
 
     agent = await _visible_agent_or_404(agent_id, ctx)
@@ -1789,12 +1790,13 @@ async def agent_overview(agent_id: str, ctx: AuthContext = Depends(get_auth_cont
         task_titles[str(task.id)] = task.title
         # Same run visibility as the task's own run list: on a shared task,
         # people only see the runs they started.
+        all_runs = list(await TaskRun.find({'task_id': task.id}) or [])
         runs = [
-            r for r in await TaskRun.find({'task_id': task.id}) or []
+            r for r in all_runs
             if run_acl_allowed(r, ctx) and await _run_visible(task, r, ctx, admin=admin)
         ]
         stamped = sorted(
-            ((_when(r.json().get('created_at') or r.queued_at), r) for r in runs),
+            ((run_utc_timestamp(r) or '', r) for r in runs),
             key=lambda pair: pair[0], reverse=True,
         )
         for when, run in stamped:
@@ -1806,9 +1808,14 @@ async def agent_overview(agent_id: str, ctx: AuthContext = Depends(get_auth_cont
         last_run_at = last[0] if last else None
         last_run_status = str(getattr(last[1].status, 'value', last[1].status)) if last else None
         task_status = str(getattr(task.status, 'value', task.status) or 'pending')
+        hidden_local = len(runs) < len(all_runs)
+        allow_synced = not hidden_local and (getattr(task, 'owner_id', None) is not None or admin)
         synced_status = str(getattr(task, 'last_run_status', None) or '').strip().lower()
-        synced_at = _when(getattr(task, 'last_run_at', None))
-        if synced_status in ('completed', 'failed', 'cancelled') and synced_at:
+        synced_at = format_run_timestamp(getattr(task, 'last_run_at', None))
+        synced_device = str(getattr(task, 'last_run_device', None) or '').strip()
+        local_device = homes.current_device_id(getattr(task, 'owner_id', None))
+        same_local_device = last is not None and bool(local_device and synced_device == local_device)
+        if allow_synced and not same_local_device and synced_status in ('completed', 'failed', 'cancelled') and synced_at:
             local_active = last_run_status in ('queued', 'running', 'cancelling')
             if not local_active and (not last_run_at or synced_at > last_run_at):
                 last_run_at = synced_at

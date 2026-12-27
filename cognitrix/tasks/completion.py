@@ -59,11 +59,17 @@ async def project_task_status(
             local_completed = format_run_timestamp(getattr(latest, "completed_at", None))
             task = await Task.get(task_id)
             if _synced_outcome_supersedes(task, local_completed):
+                synced_val = str(task.last_run_status).strip().lower()
                 try:
-                    return TaskStatus(str(task.last_run_status))
+                    synced_enum = TaskStatus(synced_val)
                 except ValueError:
-                    return status
-            if local_completed:
+                    synced_enum = status
+                current = getattr(task.status, "value", task.status)
+                if current == synced_val:
+                    return synced_enum
+                updates = {"status": synced_val}
+                status = synced_enum
+            elif local_completed:
                 updates["last_run_status"] = status.value
                 updates["last_run_at"] = local_completed
                 updates["last_run_device"] = homes.current_device_id(
@@ -110,7 +116,11 @@ async def reconcile_terminal_task_statuses(
         if task is None:
             continue
         if _synced_outcome_supersedes(task, format_run_timestamp(getattr(latest, "completed_at", None))):
-            continue
+            synced_val = str(task.last_run_status).strip().lower()
+            try:
+                expected = TaskStatus(synced_val)
+            except ValueError:
+                continue
         current = getattr(task.status, "value", task.status)
         if current == expected.value:
             continue

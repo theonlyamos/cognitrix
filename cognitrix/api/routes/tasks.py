@@ -278,6 +278,9 @@ _SYNCED_TERMINAL_STATUSES = {
 def _synced_run_projection(task: Task, latest: TaskRun | None, data: dict) -> dict | None:
     """Return a projection from synced cross-device outcome fields when they
     supersede local run history (no local run, or a newer synced terminal run)."""
+    from cognitrix.devices import homes
+    from cognitrix.tasks.run import run_utc_timestamp
+
     synced_status = str(getattr(task, 'last_run_status', None) or '').strip().lower()
     synced_at = format_run_timestamp(getattr(task, 'last_run_at', None))
     pair = _SYNCED_TERMINAL_STATUSES.get(synced_status)
@@ -286,9 +289,11 @@ def _synced_run_projection(task: Task, latest: TaskRun | None, data: dict) -> di
     if latest is not None:
         if latest.status in _ACTIVE_RUN_STATUSES:
             return None
-        local_at = format_run_timestamp(
-            latest.completed_at or latest.started_at or latest.queued_at or latest.json().get('created_at')
-        )
+        synced_device = str(getattr(task, 'last_run_device', None) or '').strip()
+        local_device = homes.current_device_id(getattr(task, 'owner_id', None))
+        if local_device and synced_device == local_device:
+            return None
+        local_at = run_utc_timestamp(latest)
         if local_at is not None and synced_at <= local_at:
             return None
     data['run_id'] = None

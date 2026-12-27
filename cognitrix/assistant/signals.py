@@ -86,11 +86,21 @@ def _at(value: Any) -> datetime | None:
 
 
 def _utc_at(value: Any) -> datetime | None:
-    """A stored naive-UTC string ('YYYY-MM-DD HH:MM:SS') as aware UTC."""
+    """Parse a stored UTC or ISO-8601 timestamp (preserving explicit offsets) as aware UTC."""
     if not value:
         return None
+    if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    text = str(value).strip()
+    if not text:
+        return None
     try:
-        return datetime.strptime(str(value).replace('T', ' ')[:19], '%Y-%m-%d %H:%M:%S').replace(tzinfo=UTC)
+        parsed = datetime.fromisoformat(text.replace('Z', '+00:00'))
+        return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    except ValueError:
+        pass
+    try:
+        return datetime.strptime(text.replace('T', ' ')[:19], '%Y-%m-%d %H:%M:%S').replace(tzinfo=UTC)
     except ValueError:
         return None
 
@@ -183,7 +193,14 @@ def _run_utc_at(run: Any) -> datetime | None:
         dt = _utc_at(getattr(run, attr, None))
         if dt is not None:
             return dt
-    local_dt = _at(getattr(run, 'created_at', None))
+    created = getattr(run, 'created_at', None)
+    if isinstance(created, str) and created.strip():
+        try:
+            parsed = datetime.fromisoformat(created.strip().replace('Z', '+00:00'))
+            return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.astimezone().astimezone(UTC)
+        except ValueError:
+            pass
+    local_dt = _at(created)
     if local_dt is not None:
         return local_dt.astimezone(UTC)
     return None
@@ -191,17 +208,30 @@ def _run_utc_at(run: Any) -> datetime | None:
 
 def _stale_local_failure(task: Any, last_run: Any) -> bool:
     """True when local failed runs should not alert because another device
-    owns this task while online, or a newer synced run succeeded elsewhere."""
+    owns this task's scheduled execution while online, or a newer synced run
+    succeeded elsewhere."""
     from cognitrix.devices import homes
     from cognitrix.tasks.run import TaskRunStatus
 
     synced_status = str(getattr(task, 'last_run_status', None) or '').strip().lower()
     synced_at = _utc_at(getattr(task, 'last_run_at', None))
+    synced_device = str(getattr(task, 'last_run_device', None) or '').strip()
     local_at = _run_utc_at(last_run)
     if synced_status == TaskRunStatus.COMPLETED.value and synced_at is not None:
         if local_at is None or synced_at >= local_at:
             return True
-    return homes.home_online(task)
+    if not homes.delegates_to_remote_home(task):
+        return False
+    current_dev = homes.current_device_id(getattr(task, 'owner_id', None))
+    if (
+        synced_status == TaskRunStatus.FAILED.value
+        and current_dev
+        and synced_device == current_dev
+        and synced_at is not None
+        and (local_at is None or synced_at >= local_at)
+    ):
+        return False
+    return True
 
 
 async def _tasks(user_id: str, now: datetime) -> list[Item]:

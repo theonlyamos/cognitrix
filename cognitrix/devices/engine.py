@@ -65,6 +65,7 @@ from cognitrix.devices.tables import (
     AGENT_REF_LISTS,
     DEVICES_TABLE,
     GROUP_ONLY_TABLES,
+    LAST_RUN,
     ME,
     RULES,
     UNKNOWN_DEVICE,
@@ -2193,12 +2194,20 @@ class Engine:
                              [row_id, *changes.values()])
                 self._dirty_children(conn, table, row_id)
             else:
-                if table == 'tasks' and 'status' in columns:
-                    synced_status = changes.get('last_run_status')
-                    if synced_status in ('completed', 'failed', 'cancelled') and row['status'] != 'in_progress':
-                        incoming_at = str(changes.get('last_run_at') or '')
-                        existing_at = str(row['last_run_at'] or '') if 'last_run_at' in row.keys() else ''
-                        if not existing_at or not incoming_at or incoming_at >= existing_at:
+                if table == 'tasks' and any(col in changes for col in LAST_RUN):
+                    from cognitrix.tasks.run import format_run_timestamp
+
+                    incoming_at = format_run_timestamp(changes.get('last_run_at'))
+                    existing_at = (
+                        format_run_timestamp(row['last_run_at'])
+                        if 'last_run_at' in row.keys() else None
+                    )
+                    if existing_at and (not incoming_at or incoming_at < existing_at):
+                        for col in LAST_RUN:
+                            changes.pop(col, None)
+                    elif 'status' in columns:
+                        synced_status = changes.get('last_run_status')
+                        if synced_status in ('completed', 'failed', 'cancelled') and row['status'] != 'in_progress':
                             changes['status'] = synced_status
                 if rule.refresh and any(c in changes and c in row.keys() and changes[c] != row[c]
                                         for c in rule.refresh[0]):
@@ -2210,8 +2219,9 @@ class Engine:
                     for column, reset in rule.refresh[1]:
                         if column in columns:
                             changes[column] = reset
-                sets = ', '.join(f'{_q(c)} = ?' for c in changes)
-                conn.execute(f'UPDATE {_q(table)} SET {sets} WHERE id=?', [*changes.values(), row_id])
+                if changes:
+                    sets = ', '.join(f'{_q(c)} = ?' for c in changes)
+                    conn.execute(f'UPDATE {_q(table)} SET {sets} WHERE id=?', [*changes.values(), row_id])
             if table == 'sessions' and 'chat' in changes:
                 self._sync_session_messages(conn, row_id, parse_list(changes['chat']) or [])
         # Columns this device has that the entry didn't name: remember them as
