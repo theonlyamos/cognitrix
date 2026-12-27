@@ -342,8 +342,6 @@ async def get_page(page_id: str, ctx: AuthContext = Depends(jwt_only)):
 def _version_for(page: ArtifactPage, role: str, v: int | None) -> int:
     if v is None or v == 0:
         return store.viewer_version(page, role)
-    if not store.can_edit(role) and v != store.viewer_version(page, role):
-        raise HTTPException(status_code=404, detail='Version not found')
     if v < 1 or v > page.version:
         raise HTTPException(status_code=404, detail='Version not found')
     return v
@@ -361,6 +359,8 @@ async def _resolve_version(page: ArtifactPage, role: str, v: int | None, version
     vid = str(version_id or '').strip()
     if not store.can_edit(role):
         shown, canonical = await store.viewer_version_resolved(page, role)
+        if canonical is None and store.has_frozen_share_id(page, role):
+            raise HTTPException(status_code=404, detail='Version not found')
         if v is not None and v != 0 and int(v) != shown:
             raise HTTPException(status_code=404, detail='Version not found')
         canonical_vid = str(canonical.id) if canonical is not None else ''
@@ -662,7 +662,7 @@ async def add_comment(page_id: str, body: CommentBody, ctx: AuthContext = Depend
     if body.version_id:
         comment_version, comment_vid = await _resolve_version(page, role, body.version or None, body.version_id)
     elif not store.can_edit(role):
-        comment_version, comment_vid = await _resolve_version(page, role, None, '')
+        comment_version, comment_vid = await _resolve_version(page, role, body.version or None, '')
     try:
         row = await page_comments.add(page, author_id=me, author_name=_my_name(ctx), body=body.body,
                                       thread_id=body.thread_id, anchor=body.anchor,
@@ -906,6 +906,8 @@ async def public_frame(public_token: str, version: int):
     if page is None:
         raise HTTPException(status_code=404, detail='Artifact not found')
     shown, canonical = await store.viewer_version_resolved(page, None)
+    if canonical is None and store.has_frozen_share_id(page, None):
+        raise HTTPException(status_code=404, detail='Artifact not found')
     if version != shown:
         raise HTTPException(status_code=404, detail='Artifact not found')
     canonical_vid = str(canonical.id) if canonical is not None else ''

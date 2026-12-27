@@ -326,6 +326,15 @@ async def page_by_public_token(token: str) -> ArtifactPage | None:
     return page if page is not None and page.public else None
 
 
+def has_frozen_share_id(page: ArtifactPage, role: str | None) -> bool:
+    """True when a view-only/public caller is pinned to an explicit ``share_version_id``."""
+    return (
+        not can_edit(role)
+        and int(page.share_version or 0) > 0
+        and bool(str(getattr(page, 'share_version_id', '') or ''))
+    )
+
+
 def viewer_version(page: ArtifactPage, role: str | None) -> int:
     """The version someone sees by default: owners and editors the newest,
     everyone else the one the owner chose to share (or the newest)."""
@@ -352,9 +361,10 @@ async def viewer_version_row(
     """The canonical ArtifactVersion row for a viewer:
     the persisted ``page.share_version_id`` when view-only sharing is frozen
     (independently of ``page.version`` so a sync convergence to a lower-numbered
-    head cannot swap frozen viewer/public content), ``page.head_version_id`` when
-    ``shown == page.version``, else the canonical (newest ``(created, id)``) row
-    for ``shown``."""
+    head cannot swap frozen viewer/public content; fails closed to ``None`` if
+    that frozen row is missing or belongs to another page), ``page.head_version_id``
+    when ``shown == page.version``, else the canonical (newest ``(created, id)``)
+    row for ``shown``."""
     pid = str(page.id)
     frozen_id = (
         str(getattr(page, 'share_version_id', '') or '')
@@ -363,13 +373,14 @@ async def viewer_version_row(
     )
     if frozen_id:
         if rows is not None:
-            found = next((v for v in rows if str(v.id) == frozen_id and int(v.number) >= 1), None)
-            if found is not None:
-                return found
-        else:
-            cand = await ArtifactVersion.get(frozen_id)
-            if cand is not None and str(cand.page_id) == pid and int(cand.number) >= 1:
-                return cand
+            return next(
+                (v for v in rows if str(v.id) == frozen_id and str(v.page_id) == pid and int(v.number) >= 1),
+                None,
+            )
+        cand = await ArtifactVersion.get(frozen_id)
+        if cand is not None and str(cand.page_id) == pid and int(cand.number) >= 1:
+            return cand
+        return None
     shown = _fallback_viewer_version(page, role)
     head_id = str(page.head_version_id or '')
     if rows is not None:
@@ -399,10 +410,14 @@ async def viewer_version_resolved(
 ) -> tuple[int, ArtifactVersion | None]:
     """Authoritative ``(version_number, ArtifactVersion | None)`` for ``role``.
     When frozen on ``share_version_id``, returns that saved row and its own
-    ``number`` regardless of whether sync lowered ``page.version``."""
+    ``number`` regardless of whether sync lowered ``page.version``; when that
+    frozen row is missing or orphaned, fails closed with
+    ``(int(page.share_version), None)``."""
     row = await viewer_version_row(page, role, rows=rows)
     if row is not None:
         return int(row.number), row
+    if has_frozen_share_id(page, role):
+        return int(page.share_version), None
     return _fallback_viewer_version(page, role), None
 
 
@@ -921,7 +936,8 @@ async def set_sharing(page: ArtifactPage, *, people: dict[str, str] | None = Non
                 changes['share_version_id'] = str(ver.id)
             else:
                 # Preserve the already-frozen version ID if the owner re-saves sharing
-                # settings while staying frozen on the same version number.
+                # settings while staying frozen on the same version number. Never
+                # silently re-bind a missing/orphaned existing_vid to a sibling or head.
                 existing_vid = (
                     str(getattr(page, 'share_version_id', '') or '')
                     if int(page.share_version or 0) == number
@@ -932,18 +948,21 @@ async def set_sharing(page: ArtifactPage, *, people: dict[str, str] | None = Non
                     cand = await ArtifactVersion.get(existing_vid)
                     if cand is not None and str(cand.page_id) == str(page.id) and int(cand.number) == number:
                         resolved_vid = str(cand.id)
-                if not resolved_vid and number == int(page.version or 0) and page.head_version_id:
-                    cand = await ArtifactVersion.get(str(page.head_version_id))
-                    if cand is not None and str(cand.page_id) == str(page.id) and int(cand.number) == number:
-                        resolved_vid = str(cand.id)
-                if not resolved_vid:
-                    rows = await ArtifactVersion.find({'page_id': str(page.id), 'number': number}) or []
-                    if rows:
-                        resolved_vid = str(
-                            sorted(rows, key=lambda r: (str(r.created or ''), str(r.id)), reverse=True)[0].id
-                        )
-                if not resolved_vid and number > int(page.version or 0):
-                    raise PageError('no_version', f'Version {number} does not exist')
+                    else:
+                        resolved_vid = existing_vid
+                else:
+                    if number == int(page.version or 0) and page.head_version_id:
+                        cand = await ArtifactVersion.get(str(page.head_version_id))
+                        if cand is not None and str(cand.page_id) == str(page.id) and int(cand.number) == number:
+                            resolved_vid = str(cand.id)
+                    if not resolved_vid:
+                        rows = await ArtifactVersion.find({'page_id': str(page.id), 'number': number}) or []
+                        if rows:
+                            resolved_vid = str(
+                                sorted(rows, key=lambda r: (str(r.created or ''), str(r.id)), reverse=True)[0].id
+                            )
+                    if not resolved_vid and number > int(page.version or 0):
+                        raise PageError('no_version', f'Version {number} does not exist')
                 changes['share_version'] = number
                 changes['share_version_id'] = resolved_vid
     elif share_version_id is not None:

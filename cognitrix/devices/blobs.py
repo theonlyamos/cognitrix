@@ -13,6 +13,7 @@ import binascii
 import contextlib
 import hashlib
 import inspect
+import json
 import logging
 import os
 import re
@@ -2411,19 +2412,47 @@ async def mirror_tick(svc: Any) -> dict[str, int]:
                 stats['pulled'] += await _pull_eager_small_pages(svc)
             stats['thumbs'] += await _pull_produced_thumbs(svc)
         stats['pulled'] += await _pull_pinned_items(svc)
-        if svc.channels and is_mirror:
-            stats['pulled'] += await _pull_mirror_all(svc, budget_bytes)
 
         if is_mirror:
-            evicted_now, sole_over = await asyncio.to_thread(_evict_to_budget_report, svc, budget_bytes)
+            confirmed: set[str] = set()
+            probed_shas: set[str] = set()
+            window_shas: set[str] = set()
+            if svc.channels:
+                local_unpinned_shas = await asyncio.to_thread(_collect_local_origin_unpinned_shas, svc)
+                if local_unpinned_shas:
+                    probed_shas.update(local_unpinned_shas)
+                    confirmed = await shas_confirmed_on_peers(svc, local_unpinned_shas)
+                pulled_now, window_shas = await _pull_mirror_all(
+                    svc, budget_bytes, peer_confirmed_shas=confirmed,
+                )
+                stats['pulled'] += pulled_now
+            else:
+                _, _, window_shas = await asyncio.to_thread(
+                    _collect_mirror_plan, svc, budget_bytes, peer_confirmed_shas=confirmed,
+                )
+
+            evicted_now, sole_over = await asyncio.to_thread(
+                _evict_to_budget_report,
+                svc,
+                budget_bytes,
+                peer_confirmed_shas=confirmed,
+                preferred_shas=window_shas,
+            )
             stats['evicted'] += evicted_now
             if sole_over and svc.channels:
-                confirmed = await shas_confirmed_on_peers(svc, sole_over)
-                if confirmed:
-                    evicted_more, _ = await asyncio.to_thread(
-                        _evict_to_budget_report, svc, budget_bytes, peer_confirmed_shas=confirmed,
-                    )
-                    stats['evicted'] += evicted_more
+                extra = [s for s in sole_over if s not in probed_shas]
+                if extra:
+                    more_confirmed = await shas_confirmed_on_peers(svc, extra)
+                    if more_confirmed:
+                        confirmed |= more_confirmed
+                        evicted_more, _ = await asyncio.to_thread(
+                            _evict_to_budget_report,
+                            svc,
+                            budget_bytes,
+                            peer_confirmed_shas=confirmed,
+                            preferred_shas=window_shas,
+                        )
+                        stats['evicted'] += evicted_more
     return stats
 
 
@@ -2497,7 +2526,7 @@ async def _pull_eager_small_pages(svc: Any) -> int:
         # Fallback for legacy peers without blobs-v1 or versions lacking sha256
         if await group_files.fetch_page_version_legacy(
             item['page_id'], item['version_id'], item['number'], item['made_on'], item['dest'],
-            sha=item['sha256'], svc=svc,
+            sha=item['sha256'], limit=EAGER_PAGE_MAX_BYTES, svc=svc,
         ):
             pulled += 1
     return pulled
@@ -2815,21 +2844,267 @@ async def _pull_one_produced_file(svc: Any, item: dict[str, Any], key: str, dest
     return 0
 
 
-def _collect_mirror_missing(svc: Any, budget_bytes: int) -> tuple[list[dict[str, Any]], int]:
+def _artifact_origin_conn(conn: sqlite3.Connection, artifact_id: str, tables: set[str]) -> str:
+    """Return the originating device id for an ``artifacts`` row from ``syncstate``/``synclog``,
+    or ``''`` when the row has no sync metadata (created locally)."""
+    if not artifact_id:
+        return ''
+    if 'syncstate' in tables:
+        row = conn.execute(
+            "SELECT fields FROM syncstate WHERE tbl = 'artifacts' AND row_id = ?",
+            (artifact_id,),
+        ).fetchone()
+        if row is not None and row['fields']:
+            with contextlib.suppress(ValueError, TypeError):
+                fields = json.loads(row['fields'])
+                if isinstance(fields, dict):
+                    for col in ('storage_key', 'sha256', 'created_at', 'session_id'):
+                        entry = fields.get(col)
+                        if isinstance(entry, list) and len(entry) >= 3 and entry[2]:
+                            return str(entry[2])
+                    for entry in fields.values():
+                        if isinstance(entry, list) and len(entry) >= 3 and entry[2]:
+                            return str(entry[2])
+    if 'synclog' in tables:
+        row = conn.execute(
+            "SELECT origin FROM synclog WHERE tbl = 'artifacts' AND row_id = ? ORDER BY seq ASC LIMIT 1",
+            (artifact_id,),
+        ).fetchone()
+        if row is not None and row['origin']:
+            return str(row['origin'])
+    return ''
+
+
+def _all_pinned_sets_conn(conn: sqlite3.Connection) -> tuple[set[str], set[str], set[str], set[str], set[str]]:
+    pinned_pages, page_shas = _pinned_ref_ids_conn(conn, 'artifact_pages')
+    pinned_vers, ver_shas = _pinned_ref_ids_conn(conn, 'artifact_versions')
+    pinned_pfs, pf_shas = _pinned_ref_ids_conn(conn, 'produced_files')
+    pinned_arts, art_shas = _pinned_ref_ids_conn(conn, 'artifacts')
+    return pinned_pages, pinned_vers, pinned_pfs, pinned_arts, (page_shas | ver_shas | pf_shas | art_shas)
+
+
+def _scan_ready_blobs_conn(conn: sqlite3.Connection, svc: Any) -> tuple[list[dict[str, Any]], int]:
+    """Scan ``syncblobs WHERE state = 'ready'`` and resolve every synced,
+    owner-owned on-disk reference across ``artifact_versions``, ``produced_files``,
+    and ``artifacts``. Returns ``(entries, total_disk_bytes)``."""
+    me = svc.home.identity().id
+    owner = str(svc.engine.owner or '')
+    tables = _tables(conn)
+    single = _single_person_for(svc.engine, conn)
+    rows = conn.execute(
+        "SELECT sha256, size, state, pinned_offline, last_used, kind, ref_table, ref_id "
+        "FROM syncblobs WHERE state = 'ready'"
+    ).fetchall()
+    if not rows:
+        return [], 0
+
+    pinned_pages, pinned_vers, pinned_pfs, pinned_arts, pinned_shas = _all_pinned_sets_conn(conn)
+    entries: list[dict[str, Any]] = []
+    total = 0
+    prod_root = _produced_root(svc)
+    img_root = _images_root(svc)
+    ver_cols = _table_columns(conn, 'artifact_versions') if 'artifact_versions' in tables else set()
+    pf_cols = _table_columns(conn, 'produced_files') if 'produced_files' in tables else set()
+    art_cols = _table_columns(conn, 'artifacts') if 'artifacts' in tables else set()
+    ver_created_sel = 'av.created' if 'created' in ver_cols else "'' AS created"
+    pf_created_sel = 'created' if 'created' in pf_cols else "'' AS created"
+    art_created_sel = 'created_at' if 'created_at' in art_cols else "'' AS created_at"
+    art_run_sel = 'run_id' if 'run_id' in art_cols else 'NULL AS run_id'
+
+    for row in rows:
+        sha = str(row['sha256'] or '')
+        if not sha or sha.startswith('ref:'):
+            continue
+        rt = str(row['ref_table'] or '')
+        ri = str(row['ref_id'] or '')
+        pinned = bool(row['pinned_offline']) or sha in pinned_shas
+        paths: list[Path] = []
+        pf_ids_to_clear: list[str] = []
+        ver_ids: list[str] = []
+        page_ids: list[str] = []
+        recency_keys: list[tuple[str, str]] = []
+        is_local_origin = False
+
+        if {'artifact_versions', 'artifact_pages'} <= tables:
+            vrows = list(conn.execute(
+                f'SELECT av.id, av.page_id, av.number, av.made_on, av.sha256, {ver_created_sel}, ap.owner_id '
+                'FROM artifact_versions av '
+                'JOIN artifact_pages ap ON ap.id = av.page_id '
+                'WHERE av.sha256 = ?',
+                (sha,),
+            ).fetchall())
+            seen_vids = {str(vr['id']) for vr in vrows}
+            if rt == 'artifact_versions' and ri and ri not in seen_vids:
+                extra_vr = conn.execute(
+                    f'SELECT av.id, av.page_id, av.number, av.made_on, av.sha256, {ver_created_sel}, ap.owner_id '
+                    'FROM artifact_versions av '
+                    'JOIN artifact_pages ap ON ap.id = av.page_id '
+                    'WHERE av.id = ?',
+                    (ri,),
+                ).fetchone()
+                if extra_vr is not None and (not extra_vr['sha256'] or str(extra_vr['sha256']) == sha):
+                    vrows.append(extra_vr)
+            for vr in vrows:
+                if str(vr['owner_id'] or '') != owner:
+                    continue
+                vid, pid = str(vr['id']), str(vr['page_id'])
+                if not _row_syncs(svc.engine, conn, 'artifact_versions', vid, tables=tables, single=single):
+                    continue
+                ver_ids.append(vid)
+                page_ids.append(pid)
+                if pid in pinned_pages or vid in pinned_vers:
+                    pinned = True
+                made_on = str(vr['made_on'] or '')
+                if not made_on or made_on == me:
+                    is_local_origin = True
+                vp = _version_path(pid, vid, svc)
+                if vp is not None and vp.is_file():
+                    paths.append(vp)
+                    recency_keys.append((str(vr['created'] or ''), vid))
+
+        if 'produced_files' in tables and 'sha256' in pf_cols:
+            prows = list(conn.execute(
+                f'SELECT id, owner_id, made_on, sha256, stored, storage_key, thumb_key, {pf_created_sel} '
+                'FROM produced_files WHERE sha256 = ?',
+                (sha,),
+            ).fetchall())
+            seen_fids = {str(pr['id']) for pr in prows}
+            if rt == 'produced_files' and ri and ri not in seen_fids:
+                extra_pr = conn.execute(
+                    f'SELECT id, owner_id, made_on, sha256, stored, storage_key, thumb_key, {pf_created_sel} '
+                    'FROM produced_files WHERE id = ?',
+                    (ri,),
+                ).fetchone()
+                if extra_pr is not None and (not extra_pr['sha256'] or str(extra_pr['sha256']) == sha):
+                    prows.append(extra_pr)
+            for pr in prows:
+                if str(pr['owner_id'] or '') != owner:
+                    continue
+                fid = str(pr['id'])
+                if not _row_syncs(svc.engine, conn, 'produced_files', fid, tables=tables, single=single):
+                    continue
+                if fid in pinned_pfs:
+                    pinned = True
+                made_on = str(pr['made_on'] or '')
+                if not made_on or made_on == me:
+                    is_local_origin = True
+                if pr['stored'] and pr['storage_key']:
+                    sp = _resolve_under(prod_root, str(pr['storage_key']))
+                    if sp is not None and sp.is_file():
+                        paths.append(sp)
+                        pf_ids_to_clear.append(fid)
+                        recency_keys.append((str(pr['created'] or ''), fid))
+
+        if 'artifacts' in tables:
+            art_rows = []
+            if 'sha256' in art_cols:
+                art_rows.extend(conn.execute(
+                    f'SELECT id, user_id, {art_run_sel}, storage_key, {art_created_sel} '
+                    'FROM artifacts WHERE sha256 = ?',
+                    (sha,),
+                ).fetchall())
+            if rt == 'artifacts' and ri:
+                ar = conn.execute(
+                    f'SELECT id, user_id, {art_run_sel}, storage_key, {art_created_sel} '
+                    'FROM artifacts WHERE id = ?',
+                    (ri,),
+                ).fetchone()
+                if ar is not None:
+                    art_rows.append(ar)
+            seen_aids: set[str] = set()
+            for ar in art_rows:
+                aid = str(ar['id'] or '')
+                if aid and aid in seen_aids:
+                    continue
+                if aid:
+                    seen_aids.add(aid)
+                if ar['run_id'] is not None or str(ar['user_id'] or '') != owner:
+                    continue
+                if not _row_syncs(svc.engine, conn, 'artifacts', aid, tables=tables, single=single):
+                    continue
+                if aid in pinned_arts:
+                    pinned = True
+                if ar['storage_key']:
+                    ip = _resolve_under(img_root, str(ar['storage_key']))
+                    if ip is not None and ip.is_file():
+                        paths.append(ip)
+                        recency_keys.append((str(ar['created_at'] or ''), aid))
+                        origin = _artifact_origin_conn(conn, aid, tables)
+                        if not origin or origin == me:
+                            is_local_origin = True
+
+        uniq_paths = list(dict.fromkeys(paths))
+        if not uniq_paths:
+            continue
+        disk_size = 0
+        for p in uniq_paths:
+            with contextlib.suppress(OSError):
+                disk_size += p.stat().st_size
+        size = disk_size or int(row['size'] or 0)
+        total += size
+        created_key, sort_id_key = max(recency_keys) if recency_keys else ('', '')
+        entries.append({
+            'sha': sha,
+            'size': size,
+            'pinned': pinned,
+            'is_local_origin': is_local_origin,
+            'last_used': float(row['last_used'] or 0.0),
+            'created': created_key,
+            'sort_id': sort_id_key,
+            'paths': uniq_paths,
+            'pf_ids': list(dict.fromkeys(pf_ids_to_clear)),
+            'ver_ids': list(dict.fromkeys(ver_ids)),
+            'page_ids': list(dict.fromkeys(page_ids)),
+        })
+
+    return entries, total
+
+
+def _collect_local_origin_unpinned_shas(svc: Any) -> list[str]:
+    """Return valid SHAs of locally-present, unpinned, synced local-origin blobs
+    so ``mirror_tick`` can probe peer confirmation once and keep selection and
+    eviction aligned."""
+    if svc is None or getattr(svc, 'engine', None) is None:
+        return []
+    with _open_db(svc) as conn:
+        if conn is None:
+            return []
+        entries, _ = _scan_ready_blobs_conn(conn, svc)
+        return [e['sha'] for e in entries if not e['pinned'] and e['is_local_origin'] and is_valid_sha(e['sha'])]
+
+
+def _collect_mirror_plan(
+    svc: Any,
+    budget_bytes: int,
+    *,
+    peer_confirmed_shas: set[str] | frozenset[str] | None = None,
+) -> tuple[list[dict[str, Any]], int, set[str]]:
     """Collect synced blobs missing locally on a mirror device that fit inside the
     newest ``budget_bytes`` window (preventing infinite download-then-evict thrashing).
-    Returns ``(missing_items, remaining_budget_bytes)``.
+
+    Reserves on-disk space in ``used`` for every local blob eviction cannot drop
+    (pinned blobs of any size, including > ``budget_bytes``, and unconfirmed
+    sole-holder local-origin blobs). Returns ``(missing_items, remaining_budget_bytes, window_shas)``.
     """
     all_entries: list[dict[str, Any]] = []
     owner = str(svc.engine.owner or '')
+    me = svc.home.identity().id
+    confirmed = set(peer_confirmed_shas or ())
     with _open_db(svc) as conn:
         if conn is None:
-            return [], budget_bytes
+            return [], budget_bytes, set()
         tables = _tables(conn)
         single = _single_person_for(svc.engine, conn)
-        pinned_pages, _ = _pinned_ref_ids_conn(conn, 'artifact_pages', owner_id=owner)
-        pinned_vers, _ = _pinned_ref_ids_conn(conn, 'artifact_versions', owner_id=owner)
-        pinned_pfs, pinned_shas = _pinned_ref_ids_conn(conn, 'produced_files', owner_id=owner)
+        pinned_pages, pinned_vers, pinned_pfs, pinned_arts, pinned_shas = _all_pinned_sets_conn(conn)
+
+        ref_to_sha: dict[tuple[str, str], str] = {}
+        for srow in conn.execute(
+            "SELECT sha256, ref_table, ref_id FROM syncblobs "
+            "WHERE state = 'ready' AND ref_table != '' AND ref_id != ''"
+        ).fetchall():
+            s = str(srow['sha256'] or '')
+            if s and not s.startswith('ref:'):
+                ref_to_sha.setdefault((str(srow['ref_table']), str(srow['ref_id'])), s)
 
         # 1. All synced ArtifactVersions
         if {'artifact_pages', 'artifact_versions'} <= tables:
@@ -2843,18 +3118,23 @@ def _collect_mirror_missing(svc: Any, budget_bytes: int) -> tuple[list[dict[str,
             for row in rows:
                 vid = str(row['id'])
                 pid = str(row['page_id'])
-                sha = str(row['sha256'] or '')
-                size = int(row['size_bytes'] or 0)
-                if size > budget_bytes or not _row_syncs(svc.engine, conn, 'artifact_versions', vid, tables=tables, single=single):
+                if not _row_syncs(svc.engine, conn, 'artifact_versions', vid, tables=tables, single=single):
                     continue
                 dest = _version_path(pid, vid, svc)
                 if dest is None:
                     continue
+                sha = str(row['sha256'] or '') or ref_to_sha.get(('artifact_versions', vid), '')
+                size = int(row['size_bytes'] or 0)
                 local = dest.is_file()
                 actual_size = size
                 if local:
                     with contextlib.suppress(OSError):
                         actual_size = dest.stat().st_size
+                pinned = pid in pinned_pages or vid in pinned_vers or bool(sha and sha in pinned_shas)
+                made_on = str(row['made_on'] or '')
+                is_local_origin = not made_on or made_on == me
+                if not local and (pinned or actual_size > budget_bytes):
+                    continue
                 all_entries.append({
                     'kind': 'artifact_version',
                     'page_id': pid,
@@ -2862,12 +3142,13 @@ def _collect_mirror_missing(svc: Any, budget_bytes: int) -> tuple[list[dict[str,
                     'number': int(row['number'] or 1),
                     'sha256': sha,
                     'size_bytes': actual_size,
-                    'made_on': str(row['made_on'] or ''),
+                    'made_on': made_on,
                     'created': str(row['created'] or ''),
                     'sort_id': vid,
                     'dest': dest,
                     'local': local,
-                    'pinned': pid in pinned_pages or vid in pinned_vers or (sha and sha in pinned_shas),
+                    'pinned': pinned,
+                    'is_local_origin': is_local_origin,
                 })
 
         # 2. All synced ProducedFiles
@@ -2882,22 +3163,27 @@ def _collect_mirror_missing(svc: Any, budget_bytes: int) -> tuple[list[dict[str,
             prod_root = _produced_root(svc)
             for row in rows:
                 fid = str(row['id'])
-                sha = str(row['sha256'] or '')
-                size = int(row['size_bytes'] or 0)
-                if size > budget_bytes or not _row_syncs(svc.engine, conn, 'produced_files', fid, tables=tables, single=single):
+                if not _row_syncs(svc.engine, conn, 'produced_files', fid, tables=tables, single=single):
                     continue
+                sha = str(row['sha256'] or '') or ref_to_sha.get(('produced_files', fid), '')
+                size = int(row['size_bytes'] or 0)
                 local = False
+                dest: Path | None = None
                 actual_size = size
                 if row['stored'] and row['storage_key']:
                     p = _resolve_under(prod_root, str(row['storage_key']))
                     if p is not None and p.is_file():
                         local = True
+                        dest = p
                         with contextlib.suppress(OSError):
                             actual_size = p.stat().st_size
                 elif str(row['source'] or '') == 'server' and row['path'] and os.path.isfile(str(row['path'])):
-                    local = True
-                    with contextlib.suppress(OSError):
-                        actual_size = os.path.getsize(str(row['path']))
+                    continue
+                pinned = fid in pinned_pfs or bool(sha and sha in pinned_shas)
+                made_on = str(row['made_on'] or '')
+                is_local_origin = not made_on or made_on == me
+                if not local and (pinned or actual_size > budget_bytes):
+                    continue
                 all_entries.append({
                     'kind': 'produced_file',
                     'id': fid,
@@ -2906,11 +3192,13 @@ def _collect_mirror_missing(svc: Any, budget_bytes: int) -> tuple[list[dict[str,
                     'sha256': sha,
                     'size_bytes': actual_size,
                     'file_kind': str(row['kind'] or ''),
-                    'made_on': str(row['made_on'] or ''),
+                    'made_on': made_on,
                     'created': str(row['created'] or ''),
                     'sort_id': fid,
+                    'dest': dest,
                     'local': local,
-                    'pinned': fid in pinned_pfs or (sha and sha in pinned_shas),
+                    'pinned': pinned,
+                    'is_local_origin': is_local_origin,
                 })
 
         # 3. All synced Artifacts (chat images)
@@ -2925,18 +3213,23 @@ def _collect_mirror_missing(svc: Any, budget_bytes: int) -> tuple[list[dict[str,
             img_root = _images_root(svc)
             for row in rows:
                 aid = str(row['id'])
-                sha = str(row['sha256'] or '')
-                size = int(row['size_bytes'] or 0)
-                if size > budget_bytes or not _row_syncs(svc.engine, conn, 'artifacts', aid, tables=tables, single=single):
+                if not _row_syncs(svc.engine, conn, 'artifacts', aid, tables=tables, single=single):
                     continue
                 dest = _resolve_under(img_root, row['storage_key'])
                 if dest is None:
                     continue
+                sha = str(row['sha256'] or '') or ref_to_sha.get(('artifacts', aid), '')
+                size = int(row['size_bytes'] or 0)
                 local = dest.is_file()
                 actual_size = size
                 if local:
                     with contextlib.suppress(OSError):
                         actual_size = dest.stat().st_size
+                pinned = aid in pinned_arts or bool(sha and sha in pinned_shas)
+                origin = _artifact_origin_conn(conn, aid, tables)
+                is_local_origin = not origin or origin == me
+                if not local and (pinned or actual_size > budget_bytes):
+                    continue
                 all_entries.append({
                     'kind': 'artifact',
                     'id': aid,
@@ -2947,37 +3240,86 @@ def _collect_mirror_missing(svc: Any, budget_bytes: int) -> tuple[list[dict[str,
                     'sort_id': aid,
                     'dest': dest,
                     'local': local,
-                    'pinned': bool(sha and sha in pinned_shas),
+                    'pinned': pinned,
+                    'is_local_origin': is_local_origin,
                 })
 
-    used = sum(int(e['size_bytes'] or 0) for e in all_entries if e['pinned'] and e['local'])
-    unpinned = [e for e in all_entries if not e['pinned']]
-    unpinned.sort(key=lambda e: (e['created'], e['sort_id']), reverse=True)
+    protected_shas: set[str] = set()
+    for e in all_entries:
+        if not e['local']:
+            continue
+        sha = e['sha256']
+        sole_unconfirmed = bool(e['is_local_origin'] and (not sha or sha not in confirmed))
+        e['protected'] = bool(e['pinned'] or sole_unconfirmed)
+        if e['protected'] and sha:
+            protected_shas.add(sha)
+
+    used = 0
+    seen_protected_paths: set[Path] = set()
+    evictable: list[dict[str, Any]] = []
+    for e in all_entries:
+        sha = e['sha256']
+        is_protected = bool(e.get('protected') or (e['local'] and sha and sha in protected_shas))
+        if is_protected:
+            dest = e.get('dest')
+            if dest is None or dest not in seen_protected_paths:
+                if dest is not None:
+                    seen_protected_paths.add(dest)
+                used += max(0, int(e['size_bytes'] or 0))
+        elif not e['pinned']:
+            evictable.append(e)
+
+    evictable.sort(key=lambda e: (e['created'], e['sort_id']), reverse=True)
     missing: list[dict[str, Any]] = []
+    window_shas: set[str] = set()
     remaining = max(0, budget_bytes - used)
     kept_local = 0
-    for e in unpinned:
+    for e in evictable:
         sz = max(0, int(e['size_bytes'] or 0))
         if sz > remaining:
             continue
         remaining -= sz
+        if e['sha256']:
+            window_shas.add(e['sha256'])
         if e['local']:
             kept_local += sz
         else:
             missing.append(e)
-    return missing, max(0, budget_bytes - used - kept_local)
+    return missing, max(0, budget_bytes - used - kept_local), window_shas
 
 
-async def _pull_mirror_all(svc: Any, budget_bytes: int) -> int:
+def _collect_mirror_missing(
+    svc: Any,
+    budget_bytes: int,
+    *,
+    peer_confirmed_shas: set[str] | frozenset[str] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Collect synced blobs missing locally on a mirror device that fit inside the
+    newest ``budget_bytes`` window. Returns ``(missing_items, remaining_budget_bytes)``.
+    """
+    missing, remaining_budget, _ = _collect_mirror_plan(
+        svc, budget_bytes, peer_confirmed_shas=peer_confirmed_shas,
+    )
+    return missing, remaining_budget
+
+
+async def _pull_mirror_all(
+    svc: Any,
+    budget_bytes: int,
+    *,
+    peer_confirmed_shas: set[str] | frozenset[str] | None = None,
+) -> tuple[int, set[str]]:
     from cognitrix.artifact_pages import store
     from cognitrix.devices import files as group_files
     from cognitrix.media.staging import MAX_UPLOAD_FILE_BYTES
     from cognitrix.produced_files import storage
 
     pulled = 0
-    items, remaining_budget = await asyncio.to_thread(_collect_mirror_missing, svc, budget_bytes)
+    items, remaining_budget, window_shas = await asyncio.to_thread(
+        _collect_mirror_plan, svc, budget_bytes, peer_confirmed_shas=peer_confirmed_shas,
+    )
     if not items:
-        return 0
+        return 0, window_shas
     prod_root = await asyncio.to_thread(_produced_root, svc)
 
     # Pull oldest-to-newest within the selected budget window so syncblobs.last_used
@@ -3004,16 +3346,22 @@ async def _pull_mirror_all(svc: Any, budget_bytes: int) -> int:
                         svc=svc,
                     )
                     remaining_budget = max(0, remaining_budget - got)
+                    window_shas.add(item['sha256'])
                     pulled += 1
                     continue
             except CallError as exc:
                 if exc.code != 'missing':
                     continue
-            if await group_files.fetch_page_version_legacy(
+            got = await group_files.fetch_page_version_legacy(
                 item['page_id'], item['version_id'], item['number'], item['made_on'], item['dest'],
-                sha=item['sha256'], svc=svc,
-            ):
-                remaining_budget = max(0, remaining_budget - int(item.get('size_bytes') or 0))
+                sha=item['sha256'], limit=min(store.MAX_BYTES, item_cap), svc=svc,
+            )
+            if got > 0:
+                remaining_budget = max(0, remaining_budget - got)
+                with contextlib.suppress(OSError):
+                    digest = await asyncio.to_thread(file_sha256, item['dest'])
+                    if digest:
+                        window_shas.add(digest)
                 pulled += 1
         elif item['kind'] == 'produced_file':
             key = f"{storage.folder_key(item['owner_id'], item['id'])}/file/{storage.safe_name(item['name'])}"
@@ -3023,6 +3371,13 @@ async def _pull_mirror_all(svc: Any, budget_bytes: int) -> int:
             got = await _pull_one_produced_file(svc, item, key, dest, max_bytes=item_cap)
             if got > 0:
                 remaining_budget = max(0, remaining_budget - got)
+                if item['sha256']:
+                    window_shas.add(item['sha256'])
+                else:
+                    with contextlib.suppress(OSError):
+                        digest = await asyncio.to_thread(file_sha256, dest)
+                        if digest:
+                            window_shas.add(digest)
                 pulled += 1
         elif item['kind'] == 'artifact':
             limit = min(max(int(item['size_bytes'] or 0), MAX_UPLOAD_FILE_BYTES) * 2, item_cap)
@@ -3041,6 +3396,7 @@ async def _pull_mirror_all(svc: Any, budget_bytes: int) -> int:
                         svc=svc,
                     )
                     remaining_budget = max(0, remaining_budget - got)
+                    window_shas.add(item['sha256'])
                     done = True
                     pulled += 1
                 except CallError as exc:
@@ -3061,11 +3417,13 @@ async def _pull_mirror_all(svc: Any, budget_bytes: int) -> int:
                             ref_table='artifacts', ref_id=item['id'], svc=svc,
                         )
                         remaining_budget = max(0, remaining_budget - got)
+                        if digest:
+                            window_shas.add(digest)
                         pulled += 1
                         break
                     except CallError:
                         continue
-    return pulled
+    return pulled, window_shas
 
 
 def _candidate_is_pinned_conn(
@@ -3095,136 +3453,36 @@ def _evict_to_budget_report(
     budget_bytes: int,
     *,
     peer_confirmed_shas: set[str] | frozenset[str] | None = None,
+    preferred_shas: set[str] | frozenset[str] | None = None,
 ) -> tuple[int, list[str]]:
-    """Evict oldest unpinned cached blobs LRU past ``budget_bytes``.
+    """Evict oldest unpinned cached synced blobs LRU past ``budget_bytes``.
 
     Returns ``(evicted_count, remaining_unconfirmed_sole_shas_if_still_over_budget)``.
     """
     if svc is None or getattr(svc, 'engine', None) is None:
         return 0, []
-    me = svc.home.identity().id
     confirmed = set(peer_confirmed_shas or ())
+    preferred = set(preferred_shas or ())
     evicted = 0
 
     with _open_db(svc) as conn:
         if conn is None:
             return 0, []
-        tables = _tables(conn)
-        rows = conn.execute(
-            "SELECT sha256, size, state, pinned_offline, last_used, kind, ref_table, ref_id "
-            "FROM syncblobs WHERE state = 'ready'"
-        ).fetchall()
-        if not rows:
+        entries, total = _scan_ready_blobs_conn(conn, svc)
+        if not entries or total <= budget_bytes:
             return 0, []
 
-        # Pages pinned by ('artifact_pages', page_id) protect all their versions too.
-        pinned_pages, _ = _pinned_ref_ids_conn(conn, 'artifact_pages')
-        pinned_pfs, pinned_shas = _pinned_ref_ids_conn(conn, 'produced_files')
-        pinned_vers, _ = _pinned_ref_ids_conn(conn, 'artifact_versions')
-
-        entries: list[dict[str, Any]] = []
-        total = 0
-        prod_root = _produced_root(svc)
-        img_root = _images_root(svc)
-        pf_cols = _table_columns(conn, 'produced_files') if 'produced_files' in tables else set()
-        art_cols = _table_columns(conn, 'artifacts') if 'artifacts' in tables else set()
-
-        for row in rows:
-            sha = str(row['sha256'] or '')
-            if not sha or sha.startswith('ref:'):
-                continue
-            rt = str(row['ref_table'] or '')
-            ri = str(row['ref_id'] or '')
-            pinned = bool(row['pinned_offline']) or sha in pinned_shas
-            paths: list[Path] = []
-            pf_ids_to_clear: list[str] = []
-            ver_ids: list[str] = []
-            page_ids: list[str] = []
-            is_local_origin = False
-
-            # Resolve all local disk files referencing this sha
-            if 'artifact_versions' in tables:
-                vrows = conn.execute(
-                    'SELECT id, page_id, number, made_on FROM artifact_versions WHERE sha256 = ?',
-                    (sha,),
-                ).fetchall()
-                for vr in vrows:
-                    vid, pid = str(vr['id']), str(vr['page_id'])
-                    ver_ids.append(vid)
-                    page_ids.append(pid)
-                    if pid in pinned_pages or vid in pinned_vers:
-                        pinned = True
-                    made_on = str(vr['made_on'] or '')
-                    if not made_on or made_on == me:
-                        is_local_origin = True
-                    vp = _version_path(pid, vid, svc)
-                    if vp is not None and vp.is_file():
-                        paths.append(vp)
-
-            if 'produced_files' in tables and 'sha256' in pf_cols:
-                prows = conn.execute(
-                    'SELECT id, made_on, stored, storage_key, thumb_key FROM produced_files WHERE sha256 = ?',
-                    (sha,),
-                ).fetchall()
-                for pr in prows:
-                    fid = str(pr['id'])
-                    if fid in pinned_pfs:
-                        pinned = True
-                    made_on = str(pr['made_on'] or '')
-                    if not made_on or made_on == me:
-                        is_local_origin = True
-                    if pr['stored'] and pr['storage_key']:
-                        sp = _resolve_under(prod_root, str(pr['storage_key']))
-                        if sp is not None and sp.is_file():
-                            paths.append(sp)
-                            pf_ids_to_clear.append(fid)
-
-            if 'artifacts' in tables:
-                art_rows = []
-                if 'sha256' in art_cols:
-                    art_rows.extend(conn.execute('SELECT storage_key FROM artifacts WHERE sha256 = ?', (sha,)).fetchall())
-                if rt == 'artifacts' and ri:
-                    ar = conn.execute('SELECT storage_key FROM artifacts WHERE id = ?', (ri,)).fetchone()
-                    if ar is not None:
-                        art_rows.append(ar)
-                for ar in art_rows:
-                    if ar['storage_key']:
-                        ip = _resolve_under(img_root, str(ar['storage_key']))
-                        if ip is not None and ip.is_file():
-                            paths.append(ip)
-                            # Local chat images lack made_on; treat as sole-holder unless a peer confirms the SHA.
-                            is_local_origin = True
-
-            # Deduplicate paths and sum real disk usage across independent copies
-            uniq_paths = list(dict.fromkeys(paths))
-            if not uniq_paths:
-                continue
-            disk_size = 0
-            for p in uniq_paths:
-                with contextlib.suppress(OSError):
-                    disk_size += p.stat().st_size
-            size = disk_size or int(row['size'] or 0)
-            total += size
-            sole_unconfirmed = is_local_origin and sha not in confirmed
-            entries.append({
-                'sha': sha,
-                'size': size,
-                'pinned': pinned,
-                'local_origin': 1 if is_local_origin else 0,
-                'sole_unconfirmed': sole_unconfirmed,
-                'last_used': float(row['last_used'] or 0.0),
-                'paths': uniq_paths,
-                'pf_ids': list(dict.fromkeys(pf_ids_to_clear)),
-                'ver_ids': list(dict.fromkeys(ver_ids)),
-                'page_ids': list(dict.fromkeys(page_ids)),
-            })
-
-        if total <= budget_bytes:
-            return 0, []
+        for e in entries:
+            e['sole_unconfirmed'] = bool(e['is_local_origin'] and e['sha'] not in confirmed)
 
         # EXCLUDE sole-holder blobs completely unless another peer is confirmed to hold the SHA.
+        # Confirmed local-origin blobs compete on equal footing by recency/LRU, with ties broken
+        # oldest-first by (created, sort_id) instead of sha; items outside the selected mirror
+        # window are dropped ahead of window items so reads of an older cached blob can't thrash.
         candidates = [e for e in entries if not e['pinned'] and not e['sole_unconfirmed']]
-        candidates.sort(key=lambda e: (e['local_origin'], e['last_used'], e['sha']))
+        candidates.sort(
+            key=lambda e: (1 if e['sha'] in preferred else 0, e['last_used'], e['created'], e['sort_id'], e['sha'])
+        )
 
         for item in candidates:
             if total <= budget_bytes:
@@ -3248,7 +3506,8 @@ def _evict_to_budget_report(
                             "UPDATE produced_files SET stored = 0, storage_key = '' WHERE id = ?",
                             (fid,),
                         )
-                    conn.execute('DELETE FROM syncblobs WHERE sha256 = ? AND pinned_offline = 0', (item['sha'],))
+                    if not _sha_has_other_local_ref(conn, item['sha'], svc=svc):
+                        conn.execute('DELETE FROM syncblobs WHERE sha256 = ? AND pinned_offline = 0', (item['sha'],))
             total -= item['size']
             evicted += 1
 
