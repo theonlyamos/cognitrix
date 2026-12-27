@@ -30,16 +30,20 @@ _TERMINAL_RUN_STATUSES = {
 
 
 def _synced_outcome_supersedes(task: Task | None, latest_completed_at: str | None) -> bool:
-    """True when another device already synced a newer terminal outcome."""
+    """True when another device already synced a newer (or same-second winning) terminal outcome."""
     if task is None:
         return False
     synced_status = str(getattr(task, "last_run_status", None) or "").strip().lower()
     synced_at = format_run_timestamp(getattr(task, "last_run_at", None))
     if synced_status not in ("completed", "failed", "cancelled") or not synced_at:
         return False
-    if not latest_completed_at:
+    if not latest_completed_at or synced_at > latest_completed_at:
         return True
-    return synced_at > latest_completed_at
+    if synced_at == latest_completed_at:
+        synced_device = str(getattr(task, "last_run_device", None) or "").strip()
+        if synced_device and synced_device != homes.current_device_id(getattr(task, "owner_id", None)):
+            return True
+    return False
 
 
 async def project_task_status(

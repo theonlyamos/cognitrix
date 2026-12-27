@@ -1311,3 +1311,165 @@ def test_synclog_prune_and_compact_keep_winning_last_run_entry_with_lower_hlc(tm
         'SELECT 1 FROM synclog WHERE origin=? AND seq=?',
         a_entries[0]['o'], a_entries[0]['s'],
     ) is None
+
+
+@pytest.mark.asyncio
+async def test_same_second_remote_synced_winner_is_preserved_by_reconcile_and_project(monkeypatch):
+    """A same-second HLC-winning outcome synced from another device must not be
+    overwritten or republished by local recovery/projection."""
+    _group(monkeypatch, 'pc', online=['vps'])
+    same_ts = '2026-12-27 12:02:00'
+    head = TaskRunHead(_id='t-tie-remote', task_id='t-tie-remote', latest_run_id='r-local-ok')
+    local_run = TaskRun(
+        _id='r-local-ok',
+        task_id='t-tie-remote',
+        status=TaskRunStatus.COMPLETED,
+        queued_at=same_ts,
+        started_at=same_ts,
+        completed_at=same_ts,
+    )
+    task = Task(
+        _id='t-tie-remote',
+        owner_id='user',
+        title='Same-second tie',
+        description='Work',
+        status=TaskStatus.IN_PROGRESS,
+        last_run_status='failed',
+        last_run_at=same_ts,
+        last_run_device='vps',
+    )
+    writes: list[tuple[dict, dict]] = []
+
+    async def all_heads():
+        return [head]
+
+    async def get_task(_tid):
+        return task
+
+    async def update_task(query, values):
+        writes.append((query, dict(values)))
+        if 'status' in values:
+            task.status = TaskStatus(values['status'])
+        if 'last_run_status' in values:
+            task.last_run_status = values['last_run_status']
+        if 'last_run_at' in values:
+            task.last_run_at = values['last_run_at']
+        if 'last_run_device' in values:
+            task.last_run_device = values['last_run_device']
+        return 1
+
+    monkeypatch.setattr(TaskRunHead, 'all', staticmethod(all_heads))
+    monkeypatch.setattr(Task, 'get', staticmethod(get_task))
+    monkeypatch.setattr(Task, 'update_one', staticmethod(update_task))
+
+    class Repo:
+        async def latest_run(self, _tid):
+            return local_run
+
+    repaired = await reconcile_terminal_task_statuses(repository=Repo())
+    assert repaired == ['t-tie-remote']
+    assert writes == [({'id': 't-tie-remote'}, {'status': 'failed'})]
+    assert task.status == TaskStatus.FAILED
+    assert task.last_run_status == 'failed'
+    assert task.last_run_at == same_ts
+    assert task.last_run_device == 'vps'
+
+    # Subsequent recovery and direct projection are no-ops (no oscillation/republish).
+    writes.clear()
+    assert await reconcile_terminal_task_statuses(repository=Repo()) == []
+    assert await project_task_status('t-tie-remote', repository=Repo()) == TaskStatus.FAILED
+    assert writes == []
+
+
+@pytest.mark.asyncio
+async def test_same_second_same_device_rerun_still_projects_local_outcome(monkeypatch):
+    """A rerun finishing on the same device within the same second still projects
+    its new terminal outcome (both in a device group and standalone)."""
+    same_ts = '2026-12-27 12:02:00'
+
+    # Paired same-device case: last_run_device matches current_device_id ('pc').
+    _group(monkeypatch, 'pc', online=['vps'])
+    head = TaskRunHead(_id='t-tie-local', task_id='t-tie-local', latest_run_id='r-local-rerun')
+    local_rerun = TaskRun(
+        _id='r-local-rerun',
+        task_id='t-tie-local',
+        status=TaskRunStatus.COMPLETED,
+        queued_at=same_ts,
+        started_at=same_ts,
+        completed_at=same_ts,
+    )
+    task = Task(
+        _id='t-tie-local',
+        owner_id='user',
+        title='Same-device rerun',
+        description='Work',
+        status=TaskStatus.FAILED,
+        last_run_status='failed',
+        last_run_at=same_ts,
+        last_run_device='pc',
+    )
+    writes: list[tuple[dict, dict]] = []
+
+    async def all_heads():
+        return [head]
+
+    async def get_task(_tid):
+        return task
+
+    async def update_task(query, values):
+        writes.append((query, dict(values)))
+        if 'status' in values:
+            task.status = TaskStatus(values['status'])
+        if 'last_run_status' in values:
+            task.last_run_status = values['last_run_status']
+        if 'last_run_at' in values:
+            task.last_run_at = values['last_run_at']
+        if 'last_run_device' in values:
+            task.last_run_device = values['last_run_device']
+        return 1
+
+    monkeypatch.setattr(TaskRunHead, 'all', staticmethod(all_heads))
+    monkeypatch.setattr(Task, 'get', staticmethod(get_task))
+    monkeypatch.setattr(Task, 'update_one', staticmethod(update_task))
+
+    class Repo:
+        async def latest_run(self, _tid):
+            return local_rerun
+
+    repaired = await reconcile_terminal_task_statuses(repository=Repo())
+    assert repaired == ['t-tie-local']
+    assert writes == [
+        (
+            {'id': 't-tie-local'},
+            {
+                'status': 'completed',
+                'last_run_status': 'completed',
+                'last_run_at': same_ts,
+                'last_run_device': 'pc',
+            },
+        ),
+    ]
+    assert task.status == TaskStatus.COMPLETED
+    assert task.last_run_status == 'completed'
+    assert task.last_run_device == 'pc'
+
+    # Standalone (unpaired) same-second rerun also projects cleanly.
+    monkeypatch.setattr(homes, 'current_device_id', lambda _owner=None: None)
+    task.status = TaskStatus.FAILED
+    task.last_run_status = 'failed'
+    task.last_run_device = None
+    writes.clear()
+
+    status = await project_task_status('t-tie-local', repository=Repo())
+    assert status == TaskStatus.COMPLETED
+    assert writes == [
+        (
+            {'id': 't-tie-local'},
+            {
+                'status': 'completed',
+                'last_run_status': 'completed',
+                'last_run_at': same_ts,
+                'last_run_device': None,
+            },
+        ),
+    ]
