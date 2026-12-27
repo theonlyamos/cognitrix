@@ -271,10 +271,15 @@ def _stamp(value: Any) -> str:
 
 async def items(user_key: str, where: Scope) -> list[dict[str, Any]]:
     """Everything in the project's library, as plain rows, newest first."""
+    from cognitrix.artifact_pages import store as page_store
+
     out: list[dict[str, Any]] = []
     for page, role in await project_pages(user_key, where):
+        shown_ver = page.version
+        if not page_store.can_edit(role) and int(page.share_version or 0) > 0:
+            shown_ver, _ = await page_store.viewer_version_resolved(page, role)
         out.append({'id': str(page.id), 'kind': page.format if page.format != 'html' else 'page',
-                    'title': page.title, 'version': page.version, 'agent_id': page.agent_id, 'role': role,
+                    'title': page.title, 'version': shown_ver, 'agent_id': page.agent_id, 'role': role,
                     'updated': page.updated or page.created or ''})
     delivered = await delivered_files(user_key, where)
     for row in without_delivered(await project_files(user_key, where), delivered):

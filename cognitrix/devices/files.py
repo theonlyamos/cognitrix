@@ -323,15 +323,28 @@ async def _artifact_file(peer: str, args: dict[str, Any], send) -> dict[str, Any
 # -- artifact page version sources -----------------------------------------------
 
 
-async def fetch_page_version_legacy(page_id: str, version_id: str, number: int, made_on: str, dest: Path,
-                                    *, sha: str = '', svc: Any = None) -> bool:
-    """Legacy fallback RPC for fetching an ``ArtifactVersion`` source."""
+async def fetch_page_version_legacy(
+    page_id: str,
+    version_id: str,
+    number: int,
+    made_on: str,
+    dest: Path,
+    *,
+    sha: str = '',
+    limit: int | None = None,
+    svc: Any = None,
+) -> int:
+    """Legacy fallback RPC for fetching an ``ArtifactVersion`` source.
+    Returns actual bytes written, or ``0`` on failure."""
     from cognitrix.artifact_pages import store
     from cognitrix.devices import blobs
 
     svc = svc or _sync()
     if svc is None or _serving.get():
-        return False
+        return 0
+    max_bytes = store.MAX_BYTES if limit is None else max(0, int(limit))
+    if max_bytes <= 0:
+        return 0
     for peer in await blobs.rank_peers_async(svc, preferred=made_on, require_blobs=False):
         try:
             got = await _receive(
@@ -339,7 +352,7 @@ async def fetch_page_version_legacy(page_id: str, version_id: str, number: int, 
                 'artifact_page_source',
                 {'page_id': str(page_id), 'version_id': str(version_id), 'number': int(number)},
                 dest,
-                store.MAX_BYTES,
+                max_bytes,
                 svc=svc,
             )
             await blobs.cleanup_after_legacy_fetch(dest, sha, ref_table='artifact_versions', ref_id=str(version_id))
@@ -349,13 +362,13 @@ async def fetch_page_version_legacy(page_id: str, version_id: str, number: int, 
                     blobs.record_local_blob, digest, got, state='ready', kind='artifact_page',
                     ref_table='artifact_versions', ref_id=str(version_id), svc=svc,
                 )
-            return True
+            return int(got)
         except CallError as exc:
             logger.debug('Page version %s not fetched from %s: %s', version_id, peer, exc.message)
         except OSError:
             logger.warning('Could not keep page version %s fetched from peer', version_id, exc_info=True)
-            return False
-    return False
+            return 0
+    return 0
 
 
 async def fetch_page_version(page: Any, version: Any, *, dest: Path | None = None, svc: Any = None) -> bool:
@@ -400,9 +413,9 @@ async def fetch_page_version(page: Any, version: Any, *, dest: Path | None = Non
             if exc.code != 'missing':
                 return False
             logger.debug('CAS fetch for page version %s fell back to legacy RPC: %s', vid, exc.message)
-    return await fetch_page_version_legacy(
+    return bool(await fetch_page_version_legacy(
         pid, vid, int(getattr(version, 'number', 1) or 1), made_on, target, sha=sha, svc=svc,
-    )
+    ))
 
 
 @op('artifact_page_source')

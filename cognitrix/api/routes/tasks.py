@@ -32,6 +32,7 @@ from cognitrix.tasks.run import (
     TaskRun,
     TaskRunHead,
     TaskRunStatus,
+    format_run_timestamp,
     run_acl_allowed,
 )
 from cognitrix.tasks.scheduler import (
@@ -152,6 +153,9 @@ def _task_json(task: Task) -> dict:
         data.pop('wake_authority_kind', None)
         data.pop('wake_authority_id', None)
         data.pop('deleted_at', None)
+        data.pop('last_run_status', None)
+        data.pop('last_run_at', None)
+        data.pop('last_run_device', None)
         from cognitrix.tasks.reports import effective_report_to, public_creator
         data['created_by'] = public_creator(data.get('created_by'))
         data['report_to_effective'] = effective_report_to(task)
@@ -204,6 +208,8 @@ async def _update_existing_task_if_live(task: Task, *, move_home: bool = False, 
     # Sync can stamp these while the edit is in flight. Only an explicit,
     # authorized move may update the home and the budget origin is immutable.
     data.pop("automation_budget_device", None)
+    for field in ('last_run_status', 'last_run_at', 'last_run_device'):
+        data.pop(field, None)
     if not move_home:
         data.pop("home_device", None)
 
@@ -265,10 +271,89 @@ def _run_authority(ctx: AuthContext) -> tuple[str, str | None]:
     return ("jwt", user_id) if user_id else ("system", None)
 
 
-async def _task_projection(task: Task) -> dict:
+_SYNCED_TERMINAL_STATUSES = {
+    TaskRunStatus.COMPLETED.value: (TaskStatus.COMPLETED, TaskRunStatus.COMPLETED),
+    TaskRunStatus.FAILED.value: (TaskStatus.FAILED, TaskRunStatus.FAILED),
+    TaskRunStatus.CANCELLED.value: (TaskStatus.CANCELLED, TaskRunStatus.CANCELLED),
+}
+
+
+async def _allow_synced_run_outcome(
+    task: Task,
+    ctx: AuthContext | None,
+    *,
+    hidden_local: bool = False,
+    admin: bool | None = None,
+) -> bool:
+    """Whether synced ``Task.last_run_*`` metadata may be projected for ``ctx``.
+
+    Synced ``last_run_*`` carries no immutable ACL snapshot (unlike ``TaskRun``),
+    so API keys fail closed (matching ``run_acl_allowed`` for pre-snapshot rows),
+    hidden local runs block fallback, and shared tasks require an admin.
+    """
+    if hidden_local:
+        return False
+    if ctx is None:
+        return True
+    if getattr(ctx, 'api_key', None) is not None:
+        return False
+    if getattr(task, 'owner_id', None) is not None:
+        return True
+    if admin is not None:
+        return bool(admin)
+    return await is_admin(getattr(ctx, 'user', None))
+
+
+def _synced_run_projection(
+    task: Task,
+    latest: TaskRun | None,
+    data: dict,
+    *,
+    allow_synced: bool = True,
+) -> dict | None:
+    """Return a projection from synced cross-device outcome fields when they
+    supersede local run history (no local run, or a newer synced terminal run)."""
+    from cognitrix.devices import homes
+    from cognitrix.tasks.run import run_utc_timestamp
+
+    if not allow_synced:
+        return None
+    synced_status = str(getattr(task, 'last_run_status', None) or '').strip().lower()
+    synced_at = format_run_timestamp(getattr(task, 'last_run_at', None))
+    pair = _SYNCED_TERMINAL_STATUSES.get(synced_status)
+    if pair is None or not synced_at:
+        return None
+    if latest is not None:
+        if latest.status in _ACTIVE_RUN_STATUSES:
+            return None
+        synced_device = str(getattr(task, 'last_run_device', None) or '').strip()
+        local_device = homes.current_device_id(getattr(task, 'owner_id', None))
+        if local_device and synced_device == local_device:
+            return None
+        local_at = run_utc_timestamp(latest)
+        if local_at is not None and synced_at <= local_at:
+            return None
+    data['run_id'] = None
+    data['run_status'] = pair[1]
+    data['run_started_at'] = None
+    data['run_completed_at'] = synced_at
+    data['status'] = pair[0]
+    return data
+
+
+async def _task_projection(task: Task, ctx: AuthContext | None = None) -> dict:
     """Project TaskRun lifecycle state over the legacy Task status cache."""
     data = _task_json(task)
-    latest = await RunRepository().latest_run(task.id)
+    raw_latest = await RunRepository().latest_run(task.id)
+    latest = raw_latest
+    if ctx is not None and latest is not None:
+        if not (run_acl_allowed(latest, ctx) and await _run_visible(task, latest, ctx)):
+            latest = None
+    hidden_local = raw_latest is not None and latest is None
+    allow_synced = await _allow_synced_run_outcome(task, ctx, hidden_local=hidden_local)
+    synced = _synced_run_projection(task, latest, data, allow_synced=allow_synced)
+    if synced is not None:
+        return synced
     if latest is None:
         data['run_id'] = None
         data['run_status'] = None
@@ -707,7 +792,7 @@ async def list_tasks(ctx: AuthContext = Depends(get_auth_context)):
     tasks = await Task.all()
     user_key = _user_key(ctx)
     tasks = [task for task in tasks if not task.deleted_at and can_view(task, user_key)]
-    return await asyncio.gather(*[_task_projection(task) for task in tasks])
+    return await asyncio.gather(*[_task_projection(task, ctx) for task in tasks])
 
 @tasks_api.post('')
 async def save_task(request: Request, task: Task, background_tasks: BackgroundTasks,
@@ -795,6 +880,9 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
     task.wake_pending = bool(task.wake_pending)
     # Only Create Task records an agent as a task's creator.
     task.created_by = getattr(stored, 'created_by', None) if stored is not None else None
+    # Synced last-run metadata is server-owned.
+    for field in ('last_run_status', 'last_run_at', 'last_run_device'):
+        setattr(task, field, getattr(stored, field, None) if stored is not None else None)
     from cognitrix.tasks.reports import validate_report_fields
     report_error = validate_report_fields(task.report_to, task.report_only_on)
     if not report_error and task.result_artifact not in RESULT_ARTIFACT_MODES:
@@ -953,7 +1041,7 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
 
     if autostart_run is not None:
         return _task_projection_for_run(task, autostart_run)
-    return await _task_projection(task)
+    return await _task_projection(task, ctx)
 
 
 class TaskAssignment(BaseModel):
@@ -975,7 +1063,7 @@ async def assign_task(task_id: str, body: TaskAssignment,
         {'id': task_id},
         {'assigned_agents': task.assigned_agents, 'team_id': task.team_id},
     )
-    return await _task_projection(task)
+    return await _task_projection(task, ctx)
 
 
 async def _unattended_start() -> bool:
@@ -1569,7 +1657,7 @@ async def load_task(task_id: str, ctx: AuthContext = Depends(get_auth_context)):
     task = await _visible_task(task_id, ctx)
     if not task:
         return {}
-    data = await _task_projection(task)
+    data = await _task_projection(task, ctx)
     if ctx.api_key is None and task.owner_id == _user_key(ctx) and homes.owns_group(task.owner_id):
         data['effective_home_device'] = homes.effective_home(task)
     return data

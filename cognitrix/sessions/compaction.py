@@ -547,13 +547,22 @@ def _resolve_turn_llm(session: Any, agent: Any = None, llm: Any = None) -> Any:
     if agent is None:
         return None
     from cognitrix.providers import chat_model as _chat_model
-    from cognitrix.providers.base import build_turn_llm, effective_turn_llm, turn_llm_override
+    from cognitrix.providers.base import (
+        build_turn_llm,
+        effective_turn_llm,
+        turn_llm_override,
+        turn_pinned_backup_llm,
+    )
 
     base_llm = getattr(agent, 'llm', None)
     if base_llm is None:
         return None
+    base_id = getattr(base_llm, 'id', None)
+    pinned = turn_pinned_backup_llm.get()
+    if base_id is not None and pinned is not None and pinned[0] == base_id:
+        return pinned[1]
     override = turn_llm_override.get()
-    if override is not None and override[0] == getattr(base_llm, 'id', None):
+    if override is not None and override[0] == base_id:
         return override[1]
     try:
         want = _chat_model.stored(session, agent)

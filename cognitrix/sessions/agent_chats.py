@@ -262,6 +262,7 @@ async def _turn(
     })
     question_token = question_turn_ctx.set(QuestionTurnContext(
         emit=emit, session_id=sid, stream_id=f'agent-chat-{sid}', user_key=user_key,
+        allow_auto_submit=bool(attended),
     ))
     terminal: dict[str, Any] = {'type': 'turn_complete', 'content': '', 'session_id': sid}
     # Replies from chats it started, and the person's own messages, reach a

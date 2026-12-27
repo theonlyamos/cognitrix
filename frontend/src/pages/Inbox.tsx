@@ -153,7 +153,9 @@ function QuestionDetail({ item, onDone }: { item: InboxQuestion; onDone: () => v
         subtitle={typeof q.details === 'string' && q.details ? q.details : itemSource(item)}
         footer={(
           <>
-            <span className="text-[12.5px] text-fg-dim">{tr('ui.inbox.chatQuestionsAnswerThemselvesWith')}</span>
+            {q.auto_submit_at && (
+              <span className="text-[12.5px] text-fg-dim">{tr('ui.inbox.chatQuestionsAnswerThemselvesWith')}</span>
+            )}
             <span className="flex-1" />
             <Link to="/home" className="text-[13px] text-accent-ink hover:underline">{tr('ui.inbox.openTheChat')}</Link>
           </>

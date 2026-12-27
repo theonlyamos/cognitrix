@@ -94,13 +94,16 @@ async def list_artifacts(ctx: AuthContext = Depends(jwt_only), session_id: str =
 
     owner_pages = [p for p, role in visible if role == store.ROLE_OWNER]
     page_avails = await blobs.pages_availability_batch_async(owner_pages) if owner_pages else {}
-    pages = [
-        store.project(
+    pages = []
+    for page, role in visible:
+        shown_ver: int | None = None
+        if not store.can_edit(role) and int(page.share_version or 0) > 0:
+            shown_ver, _ = await store.viewer_version_resolved(page, role)
+        pages.append(store.project(
             page, role, people=people, agents=agents, comments=counts.get(str(page.id), 0),
             availability=page_avails.get(str(page.id)) if role == store.ROLE_OWNER else None,
-        )
-        for page, role in visible
-    ]
+            shown_version=shown_ver,
+        ))
     images = []
     try:
         for row in await Artifact.find({'user_id': me}) or []:
@@ -158,13 +161,16 @@ async def _project_library(me: str, project_id: str) -> dict[str, Any]:
     owner_proj_pages = [p for p, role in proj_pages if role == store.ROLE_OWNER]
     page_avails = await blobs.pages_availability_batch_async(owner_proj_pages) if owner_proj_pages else {}
     pf_avails = await blobs.produced_files_availability_batch_async(delivered)
-    pages = [
-        store.project(
+    pages = []
+    for page, role in proj_pages:
+        shown_ver: int | None = None
+        if not store.can_edit(role) and int(page.share_version or 0) > 0:
+            shown_ver, _ = await store.viewer_version_resolved(page, role)
+        pages.append(store.project(
             page, role, people=people, agents=agents, comments=counts.get(str(page.id), 0),
             availability=page_avails.get(str(page.id)) if role == store.ROLE_OWNER else None,
-        )
-        for page, role in proj_pages
-    ]
+            shown_version=shown_ver,
+        ))
     files = [_file_row(r, agents) for r in library.without_delivered(await library.project_files(me, where), delivered)]
     images = [_image_row(r, agents) for r in await library.chat_images(me, where)]
     for row, run in await library.task_images(me, where):
@@ -280,7 +286,6 @@ async def get_page(page_id: str, ctx: AuthContext = Depends(jwt_only)):
     me = _me(ctx)
     people, agents = await store.names()
     counts = await store.open_comment_counts()
-    shown = store.viewer_version(page, role)
     rows = await store.versions(page)
     if role == store.ROLE_OWNER:
         members = await asyncio.to_thread(turns.members)
@@ -289,7 +294,7 @@ async def get_page(page_id: str, ctx: AuthContext = Depends(jwt_only)):
         members, avail = await asyncio.to_thread(turns.members), None
     else:
         members, avail = {}, None
-    shown_row = await store.viewer_version_row(page, role, rows=rows)
+    shown, shown_row = await store.viewer_version_resolved(page, role, rows=rows)
     if store.can_edit(role):
         version_items = [{
             'id': str(v.id),
@@ -319,7 +324,10 @@ async def get_page(page_id: str, ctx: AuthContext = Depends(jwt_only)):
             'made_on_name': '',
         }]
     return {
-        **store.project(page, role, people=people, agents=agents, comments=counts.get(str(page.id), 0), availability=avail),
+        **store.project(
+            page, role, people=people, agents=agents, comments=counts.get(str(page.id), 0),
+            availability=avail, shown_version=shown,
+        ),
         'frame_url': _frame_url(page, shown, me, version_id=shown_vid),
         'versions': version_items,
         'task': await store.task_info(page.task_id) if page.task_id else None,
@@ -334,8 +342,6 @@ async def get_page(page_id: str, ctx: AuthContext = Depends(jwt_only)):
 def _version_for(page: ArtifactPage, role: str, v: int | None) -> int:
     if v is None or v == 0:
         return store.viewer_version(page, role)
-    if not store.can_edit(role) and v != store.viewer_version(page, role):
-        raise HTTPException(status_code=404, detail='Version not found')
     if v < 1 or v > page.version:
         raise HTTPException(status_code=404, detail='Version not found')
     return v
@@ -352,10 +358,11 @@ async def _resolve_version(page: ArtifactPage, role: str, v: int | None, version
     """
     vid = str(version_id or '').strip()
     if not store.can_edit(role):
-        shown = int(store.viewer_version(page, role))
+        shown, canonical = await store.viewer_version_resolved(page, role)
+        if canonical is None and store.has_frozen_share_id(page, role):
+            raise HTTPException(status_code=404, detail='Version not found')
         if v is not None and v != 0 and int(v) != shown:
             raise HTTPException(status_code=404, detail='Version not found')
-        canonical = await store.viewer_version_row(page, role)
         canonical_vid = str(canonical.id) if canonical is not None else ''
         if vid:
             if not canonical_vid or vid != canonical_vid:
@@ -655,7 +662,7 @@ async def add_comment(page_id: str, body: CommentBody, ctx: AuthContext = Depend
     if body.version_id:
         comment_version, comment_vid = await _resolve_version(page, role, body.version or None, body.version_id)
     elif not store.can_edit(role):
-        comment_version, comment_vid = await _resolve_version(page, role, None, '')
+        comment_version, comment_vid = await _resolve_version(page, role, body.version or None, '')
     try:
         row = await page_comments.add(page, author_id=me, author_name=_my_name(ctx), body=body.body,
                                       thread_id=body.thread_id, anchor=body.anchor,
@@ -896,11 +903,15 @@ async def page_frame(token: str):
 @artifact_frame_api.get('/artifact-frame/public/{public_token}/{version}', include_in_schema=False)
 async def public_frame(public_token: str, version: int):
     page = await store.page_by_public_token(public_token)
-    if page is None or version != store.viewer_version(page, None):
+    if page is None:
         raise HTTPException(status_code=404, detail='Artifact not found')
-    canonical = await store.viewer_version_row(page, None)
+    shown, canonical = await store.viewer_version_resolved(page, None)
+    if canonical is None and store.has_frozen_share_id(page, None):
+        raise HTTPException(status_code=404, detail='Artifact not found')
+    if version != shown:
+        raise HTTPException(status_code=404, detail='Artifact not found')
     canonical_vid = str(canonical.id) if canonical is not None else ''
-    return await _frame_response(page, version, version_id=canonical_vid)
+    return await _frame_response(page, shown, version_id=canonical_vid)
 
 
 @artifact_frame_api.get('/public/artifacts/{public_token}')
@@ -908,8 +919,10 @@ async def public_page(public_token: str):
     page = await store.page_by_public_token(public_token)
     if page is None:
         raise HTTPException(status_code=404, detail='This link was turned off or never existed')
+    number, canonical = await store.viewer_version_resolved(page, None)
+    if canonical is None and store.has_frozen_share_id(page, None):
+        raise HTTPException(status_code=404, detail='This link was turned off or never existed')
     people, agents = await store.names()
-    number = store.viewer_version(page, None)
     return {
         'title': page.title, 'format': page.format, 'version': number, 'updated': page.updated,
         'owner': people.get(page.owner_id, ''), 'agent': agents.get(page.agent_id, ''),
