@@ -3176,10 +3176,13 @@ class Session(Model):
                     else:
                         llm_result = await _round_llm(prompt, stream=stream, tools=_round_tools)
 
-                    if _harness.is_harness(_turn_provider) and _fallback_llms and not _harness.is_harness(_fallback_llms[-1].provider):
-                        pinned_backup_llm = _fallback_llms[-1]
-                        if shown_text is not None:
-                            shown_text = None
+                    if (
+                        shown_text is not None
+                        and _harness.is_harness(_turn_provider)
+                        and _fallback_llms
+                        and not _harness.is_harness(_fallback_llms[-1].provider)
+                    ):
+                        shown_text = None
 
                     if stream:
                         async_iter = llm_result  # type: ignore[arg-type]
@@ -3193,9 +3196,11 @@ class Session(Model):
                     # A streamed API turn in a chat window (not a coding agent
                     # CLI, whose words are saved with its tool cards).
                     live_api_steps = stream and interface != 'cli' and shown_text is None
+                    _round_errored = False
+                    _followed_mid_turn = False
                     async for response in async_iter:  # type: ignore[misc]
-                        if _harness.is_harness(_turn_provider) and _fallback_llms and not _harness.is_harness(_fallback_llms[-1].provider):
-                            pinned_backup_llm = _fallback_llms[-1]
+                        if getattr(response, 'error', None):
+                            _round_errored = True
                         if shown_text is not None and _fallback_providers and not _harness.is_harness(_fallback_providers[-1]):
                             # A CLI harness fell back to a non-harness API backup model
                             # before producing output: handle streaming, reasoning, and
@@ -3491,6 +3496,7 @@ class Session(Model):
                                 try:
                                     if _chat_model.follow(self, agent, mid_turn=True):
                                         pinned_backup_llm = None
+                                        _followed_mid_turn = True
                                 except Exception:
                                     logger.debug('Could not follow the chat model', exc_info=True)
 
@@ -3591,6 +3597,15 @@ class Session(Model):
                     # rolls back a failed CLI trial.
                     _response_errored = bool(response and getattr(response, 'error', None))
                     _harness_fell_back = bool(_harness.is_harness(_called_model[0]) and _fallback_providers)
+                    if (
+                        not _response_errored
+                        and not _round_errored
+                        and not _followed_mid_turn
+                        and _harness.is_harness(_turn_provider)
+                        and _fallback_llms
+                        and not _harness.is_harness(_fallback_llms[-1].provider)
+                    ):
+                        pinned_backup_llm = _fallback_llms[-1]
                     _active_trial = self.__dict__.get('_chat_model_trial')
                     _trial_for_called = bool(
                         isinstance(_active_trial, dict)
@@ -3599,9 +3614,12 @@ class Session(Model):
                     _trial_failed = _response_errored or (_harness_fell_back and _trial_for_called)
                     _went_back = _chat_model.end_trial(
                         self, agent, _called_model, failed=_trial_failed)
-                    if _went_back and _response_errored and not stop_turn:
-                        prompt = [*prompt, {'role': 'user', 'type': 'text', 'content': _went_back}]
-                        continue
+                    if _went_back:
+                        if _response_errored or not _harness.is_harness(_chat_model.running(agent)[0]):
+                            pinned_backup_llm = None
+                        if _response_errored and not stop_turn:
+                            prompt = [*prompt, {'role': 'user', 'type': 'text', 'content': _went_back}]
+                            continue
 
                     # Deny-loop breaker or templated reply fired inside the stream loop: end the turn.
                     if stop_turn:

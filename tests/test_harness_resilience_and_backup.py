@@ -1563,3 +1563,123 @@ async def test_switch_model_trial_reverts_when_harness_fallback_ends_via_templat
     assert any(m.get('templated_reply') is True for m in session.chat)
     assert session.chat_model == {}
     assert '_chat_model_trial' not in session.__dict__
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stream', [True, False])
+async def test_switch_model_trial_rollback_retries_prior_model_when_cli_and_backup_both_error(monkeypatch, stream):
+    """Re-audit Medium: When a chat on a healthy prior model starts a Switch Model
+    trial to a CLI harness, and BOTH the CLI harness and its API backup error on
+    Round 0, end_trial must roll back and retry on the restored healthy prior model
+    rather than letting pinned_backup_llm re-call the broken backup."""
+    from cognitrix.config import settings
+    from cognitrix.providers import chat_model
+    from cognitrix.sessions.base import Session
+
+    keys = {'openai': 'sk-oai', 'anthropic': 'sk-ant'}
+    monkeypatch.setattr(type(settings), 'has_api_key', lambda self, p: p in keys)
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: keys.get(p, ''))
+    app_settings.override('COGNITRIX_BACKUP_MODEL', 'anthropic:claude-sonnet-5-6')
+
+    calls: list[tuple[str, str]] = []
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kwds):
+        calls.append((llm.provider, llm.model))
+        if llm.provider == 'antigravity-cli':
+            err = LLMResponse(llm_response='Authentication required', error='Authentication required')
+            err.current_chunk = err.error
+            if not stream:
+                return err
+
+            async def _fail_cli():
+                yield err
+
+            return _fail_cli()
+        if llm.provider == 'anthropic':
+            err = LLMResponse(
+                llm_response='400 invalid request: bad request',
+                error='400 invalid request: bad request',
+            )
+            err.current_chunk = err.error
+            if not stream:
+                return err
+
+            async def _fail_backup():
+                yield err
+
+            return _fail_backup()
+        ok = LLMResponse()
+        ok.add_chunk('Recovered on openai')
+        ok.current_chunk = 'Recovered on openai'
+        if not stream:
+            return ok
+
+        async def _ok_prior():
+            yield ok
+
+        return _ok_prior()
+
+    monkeypatch.setattr(LLMManager, 'generate_response', staticmethod(fake_generate))
+
+    class _CtxMgr:
+        async def build_prompt(self, agent, session):
+            return [{'role': 'system', 'content': 'Sys'}, *session.chat]
+
+    class _FakeAgent:
+        id = 'agent-trial-both-fail'
+        name = 'Assistant'
+        owner_id = 'user-1'
+        tools = []
+        knowledge = []
+        sub_agents = []
+        automation = {}
+        llm = LLM(provider='openai', model='gpt-5', api_key='sk-oai')
+
+        def get_context_manager(self):
+            return _CtxMgr()
+
+        def process_prompt(self, payload):
+            return {'role': 'user', 'type': 'text', 'content': str(payload)}
+
+    session = Session(agent_id='agent-trial-both-fail', user_id='user-1')
+    session.chat = []
+    session.chat_model = {
+        'provider': 'antigravity-cli',
+        'model': 'gemini-3.1-pro-high',
+        'agent_id': 'agent-trial-both-fail',
+    }
+    chat_model.start_trial(session, before={}, to=('antigravity-cli', 'gemini-3.1-pro-high'))
+
+    async def noop(*_a, **_kw):
+        return None
+
+    async def no_files(*_a, **_kw):
+        return []
+
+    monkeypatch.setattr(Session, 'save', noop)
+    monkeypatch.setattr(Session, '_checkpoint', noop)
+    monkeypatch.setattr(Session, '_maybe_compact_turn', noop)
+    monkeypatch.setattr(Session, '_files_made', no_files)
+
+    await session(
+        {'message': 'Test CLI trial with failing backup'},
+        _FakeAgent(),
+        interface='web',
+        stream=stream,
+        output=noop,
+        wsquery={'type': 'chat', 'action': 'reply'},
+        record_history=True,
+        persist_history=False,
+    )
+
+    assert calls == [
+        ('antigravity-cli', 'gemini-3.1-pro-high'),
+        ('anthropic', 'claude-sonnet-5-6'),
+        ('openai', 'gpt-5'),
+    ]
+    assert session.chat_model == {}
+    assert '_chat_model_trial' not in session.__dict__
+    assert session.__dict__.get('_last_turn_error') is None
+    assistant_msgs = [m for m in session.chat if m.get('role') == 'assistant']
+    assert len(assistant_msgs) == 1
+    assert assistant_msgs[0]['content'] == 'Recovered on openai'
