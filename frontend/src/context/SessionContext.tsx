@@ -1,6 +1,7 @@
-import React, { createContext, useCallback, useContext, useState, type SetStateAction } from 'react';
+import React, { createContext, useCallback, useContext, useRef, useState, type SetStateAction } from 'react';
 import { useGroupedText } from '@/hooks/useGroupedText';
-import type { Card } from '@/lib/cards';
+import { parseCard, type Card } from '@/lib/cards';
+import { registerInteractiveCard } from '@/lib/interactiveCardRegistry';
 import type { SentPage } from '@/lib/pageContent';
 import { withSavedReply, withThinkingTime, type SavedReply } from '@/lib/savedReply';
 import type { ProducedFileRef } from '@/lib/producedFiles';
@@ -72,6 +73,14 @@ export interface ChatMessage {
   closed?: boolean;
 }
 
+export interface CardDeltaEvent {
+  type?: string;
+  tool_call_id?: string;
+  session_id?: string;
+  card?: unknown;
+  seq?: number;
+}
+
 interface SessionContextType {
   messages: ChatMessage[];
   currentAgentId: string | null;
@@ -84,7 +93,9 @@ interface SessionContextType {
   /** A tool started: append a running chip to the current tool row, or open one. */
   addToolCall: (name: string, opts?: { id?: string; params?: string }) => void;
   /** A tool finished: flip its most-recent running chip to done/error + result. */
-  resolveToolCall: (name: string, status: 'done' | 'error', opts?: { id?: string; result?: string; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[]; page?: SentPage; notices?: ChangeNoticePayload[]; widgets?: InlineWidgetPayload[] }) => void;
+  resolveToolCall: (name: string, status: 'done' | 'error', opts?: { id?: string; sessionId?: string; result?: string; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[]; page?: SentPage; notices?: ChangeNoticePayload[]; widgets?: InlineWidgetPayload[] }) => void;
+  /** Live `card_delta` SSE update: patch the running `show_card` tool in-place. */
+  applyCardDelta: (event: CardDeltaEvent) => void;
   /** The files a turn made: shown under its final reply. */
   attachFilesMade: (files: ProducedFileRef[]) => void;
   /** Mark every still-running tool in the active transcript as user-stopped. */
@@ -101,6 +112,11 @@ interface SessionContextType {
   setMessages: (messages: ChatMessage[]) => void;
   setAgentId: (agentId: string | null) => void;
   setIsStreaming: (isStreaming: boolean) => void;
+}
+
+function isShowCardToolName(name: string): boolean {
+  const normalized = name.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  return normalized === 'show_card' || normalized.endsWith('__show_card');
 }
 
 /** The chat with `content` added to the reply being written (or a new reply started). */
@@ -130,6 +146,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   const [messages, setMessagesState] = useState<ChatMessage[]>([]);
   const [currentAgentId, setCurrentAgentId] = useState<string | null>(null);
   const [isStreaming, setIsStreaming] = useState(false);
+  const settledToolIdsRef = useRef<Set<string>>(new Set());
 
   // Streamed words reach the page in small groups, a few times a second.
   const words = useGroupedText((text) => setMessagesState(prev => withAppendedText(prev, text)));
@@ -174,6 +191,9 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   // already a tool row (consecutive tool rounds with no text between), else
   // open a new row — a text reply in between naturally splits the rows.
   const addToolCall = useCallback((name: string, opts?: { id?: string; params?: string }) => {
+    if (opts?.id) {
+      settledToolIdsRef.current.delete(opts.id);
+    }
     change(prev => {
       const chip: ToolUse = { id: opts?.id, name, status: 'running', params: opts?.params };
       const last = prev[prev.length - 1];
@@ -192,7 +212,18 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
 
   // A tool finished: flip the matching running chip to done/error and attach its
   // result. Pair by tool_call_id when present, else by name (most recent running).
-  const resolveToolCall = useCallback((name: string, status: 'done' | 'error', opts?: { id?: string; result?: string; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[]; page?: SentPage; notices?: ChangeNoticePayload[]; widgets?: InlineWidgetPayload[] }) => {
+  const resolveToolCall = useCallback((name: string, status: 'done' | 'error', opts?: { id?: string; sessionId?: string; result?: string; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[]; page?: SentPage; notices?: ChangeNoticePayload[]; widgets?: InlineWidgetPayload[] }) => {
+    if (opts?.id) {
+      const settled = settledToolIdsRef.current;
+      settled.add(opts.id);
+      if (settled.size > 500) {
+        const oldest = settled.values().next().value;
+        if (oldest !== undefined) settled.delete(oldest);
+      }
+    }
+    if (opts?.card) {
+      registerInteractiveCard(opts.sessionId, opts.card);
+    }
     change(prev => {
       for (let i = prev.length - 1; i >= 0; i--) {
         const m = prev[i];
@@ -256,6 +287,36 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     });
   }, [change]);
 
+  // Streamed interactive card update: patch the matching running `show_card`
+  // tool entry in-place so the message row keeps its ID and avoids remounting.
+  const applyCardDelta = useCallback((event: CardDeltaEvent) => {
+    if (event.tool_call_id && settledToolIdsRef.current.has(event.tool_call_id)) return;
+    const card = parseCard(event.card);
+    if (!card) return;
+    registerInteractiveCard(event.session_id, card);
+    change(prev => {
+      for (let i = prev.length - 1; i >= 0; i--) {
+        const m = prev[i];
+        if (m.role !== 'tool' || !m.tools) continue;
+        let hit = -1;
+        for (let j = m.tools.length - 1; j >= 0; j--) {
+          const t = m.tools[j];
+          if (t.status !== 'running') continue;
+          if (event.tool_call_id ? t.id === event.tool_call_id : isShowCardToolName(t.name)) {
+            hit = j;
+            break;
+          }
+        }
+        if (hit === -1) continue;
+        const tools = m.tools.map((t, j) => (j === hit ? { ...t, card } : t));
+        const copy = [...prev];
+        copy[i] = { ...m, tools };
+        return copy;
+      }
+      return prev;
+    });
+  }, [change]);
+
   const stopRunningTools = useCallback(() => {
     change(prev => prev.map(message => {
       if (!message.tools?.some(tool => tool.status === 'running')) return message;
@@ -285,6 +346,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   }, [change]);
 
   const clearMessages = useCallback(() => {
+    settledToolIdsRef.current.clear();
     change([]);
   }, [change]);
 
@@ -350,6 +412,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       appendToLastMessage,
       addToolCall,
       resolveToolCall,
+      applyCardDelta,
       attachFilesMade,
       stopRunningTools,
       failRunningTools,

@@ -26,6 +26,8 @@ const CHAT_EVENT_TYPES = new Set([
   'recording',
   // Live app-control UI sync events (cognitrix/app_control/bus.py).
   'ui_action',
+  // Streaming interactive card deltas (Show Card).
+  'card_delta',
 ]);
 
 export interface SSEEvent {

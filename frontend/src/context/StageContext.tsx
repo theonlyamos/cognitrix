@@ -225,6 +225,8 @@ function targetEntityId(target: StageTarget): string | undefined {
       return target.fileId ?? target.path;
     case 'usage':
       return target.focus;
+    case 'interactive':
+      return target.cardId;
   }
 }
 
