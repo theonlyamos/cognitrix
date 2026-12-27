@@ -1997,3 +1997,35 @@ async def test_pinned_backup_llm_resets_on_turn_exception(monkeypatch):
     pin_var = getattr(providers_base, 'turn_pinned_backup_llm', None)
     assert pin_var is not None and pin_var.get() is None
     assert effective_turn_llm(agent.llm) is agent.llm
+
+
+@pytest.mark.asyncio
+async def test_harness_stream_aclose_awaits_attempt_cleanup_synchronously(monkeypatch):
+    """Codex P2 (PR #384): Closing harness.stream() after receiving a chunk must
+    explicitly await _stream_attempt.aclose() before returning so RPC driver,
+    subprocess, and bridge teardown finish synchronously."""
+    events: list[str] = []
+
+    async def fake_stream_attempt(llm, messages, effort='', *, timer, can_retry=False):
+        try:
+            first = LLMResponse(llm_response='chunk-1')
+            first.current_chunk = 'chunk-1'
+            yield first
+            second = LLMResponse(llm_response='chunk-1 chunk-2')
+            second.current_chunk = ' chunk-2'
+            yield second
+        finally:
+            await asyncio.sleep(0)
+            events.append('attempt_cleanup_done')
+
+    monkeypatch.setattr(h, '_stream_attempt', fake_stream_attempt)
+    monkeypatch.setattr(h, 'STARTUP_RETRY_DELAYS', (0.0,))
+
+    llm = LLM(provider='antigravity-cli', model='gemini-3.1-pro-high')
+    gen = h.stream(llm, [{'role': 'user', 'content': 'Hi'}])
+    chunk = await anext(gen)
+    assert chunk.current_chunk == 'chunk-1'
+    assert events == []
+
+    await gen.aclose()
+    assert events == ['attempt_cleanup_done']

@@ -1130,3 +1130,184 @@ async def test_api_key_fails_closed_for_synced_last_run_with_no_local_runs(monke
     proj_jwt = await task_routes._task_projection(owned_task, jwt_owner_ctx)
     assert proj_jwt['run_status'] == TaskRunStatus.COMPLETED
     assert proj_jwt['run_completed_at'] == '2026-12-26 10:00:00'
+
+
+@pytest.mark.sqlite_only
+@pytest.mark.parametrize('delivery_order', ['a_then_b', 'b_then_a'])
+def test_disconnected_last_run_converges_regardless_of_hlc_and_delivery_order(
+    tmp_path, template, delivery_order,
+):
+    """Codex P2 (PR #384): When disconnected devices capture completions out of
+    timestamp order (A: 12:01 at lower HLC; B: 12:00 at higher HLC), both peers
+    must converge on A's newer completion in either delivery order while
+    non-LAST_RUN columns keep pure HLC ordering."""
+    import json
+    from test_device_sync import Device
+
+    work = tmp_path / delivery_order
+    work.mkdir()
+    a = Device(work, template, 'aaaa', 'user-a')
+    b = Device(work, template, 'bbbb', 'user-b')
+
+    task_id = str(uuid.uuid4())
+    a.run(
+        "INSERT INTO tasks (id, title, description, owner_id, status) VALUES (?, 'Initial', 'Desc', ?, 'pending')",
+        task_id, a.owner,
+    )
+    sync(a, b)
+
+    # Disconnected: A captures a newer completion (12:01) first (lower HLC).
+    a.run(
+        "UPDATE tasks SET title='Title A', status='completed', last_run_status='completed', "
+        "last_run_at='2026-12-27 12:01:00', last_run_device='aaaa' WHERE id=?",
+        task_id,
+    )
+    a_entries = a.engine.capture()
+    assert len(a_entries) == 1
+
+    # B captures an older delayed failure (12:00) later with a strictly higher HLC.
+    time.sleep(0.005)
+    b.run(
+        "UPDATE tasks SET title='Title B', status='failed', last_run_status='failed', "
+        "last_run_at='2026-12-27 12:00:00', last_run_device='bbbb' WHERE id=?",
+        task_id,
+    )
+    b_entries = b.engine.capture()
+    assert len(b_entries) == 1
+    assert b_entries[0]['h'] > a_entries[0]['h']
+
+    if delivery_order == 'a_then_b':
+        a.engine.apply(b_entries)
+        b.engine.apply(a_entries)
+    else:
+        b.engine.apply(a_entries)
+        a.engine.apply(b_entries)
+
+    expected = ('Title B', 'completed', 'completed', '2026-12-27 12:01:00', 'aaaa')
+    for dev in (a, b):
+        row = dev.one(
+            'SELECT title, status, last_run_status, last_run_at, last_run_device FROM tasks WHERE id=?',
+            task_id,
+        )
+        assert row[:] == expected
+        fields = json.loads(
+            dev.one("SELECT fields FROM syncstate WHERE tbl='tasks' AND row_id=?", task_id)[0]
+        )
+        for col in ('last_run_status', 'last_run_at', 'last_run_device'):
+            assert fields[col][1] == a_entries[0]['h']
+        assert dev.engine.capture() == []
+
+    # Same-second tie breaks consistently by higher HLC on both devices.
+    a.run(
+        "UPDATE tasks SET status='completed', last_run_status='completed', "
+        "last_run_at='2026-12-27 12:02:00', last_run_device='aaaa' WHERE id=?",
+        task_id,
+    )
+    tie_a = a.engine.capture()
+    time.sleep(0.005)
+    b.run(
+        "UPDATE tasks SET status='failed', last_run_status='failed', "
+        "last_run_at='2026-12-27 12:02:00', last_run_device='bbbb' WHERE id=?",
+        task_id,
+    )
+    tie_b = b.engine.capture()
+    assert tie_b[0]['h'] > tie_a[0]['h']
+
+    if delivery_order == 'a_then_b':
+        a.engine.apply(tie_b)
+        b.engine.apply(tie_a)
+    else:
+        b.engine.apply(tie_a)
+        a.engine.apply(tie_b)
+
+    for dev in (a, b):
+        row = dev.one(
+            'SELECT status, last_run_status, last_run_at, last_run_device FROM tasks WHERE id=?',
+            task_id,
+        )
+        assert row[:] == ('failed', 'failed', '2026-12-27 12:02:00', 'bbbb')
+        assert dev.engine.capture() == []
+
+
+@pytest.mark.sqlite_only
+def test_synclog_prune_and_compact_keep_winning_last_run_entry_with_lower_hlc(tmp_path, template):
+    """Codex P2 (PR #384): _prune() and compact() must not drop an older-HLC
+    LAST_RUN entry whose last_run_at is newer than an incoming higher-HLC entry,
+    so a relay still delivers the winning completion to third peers; a truly
+    newer completion prunes the superseded entry."""
+    import json
+    from test_device_sync import Device
+
+    a = Device(tmp_path, template, 'aaaa', 'user-a')
+    b = Device(tmp_path, template, 'bbbb', 'user-b')
+    relay = Device(tmp_path, template, 'rrrr', 'user-r')
+    late = Device(tmp_path, template, 'cccc', 'user-c')
+
+    task_id = str(uuid.uuid4())
+    a.run(
+        "INSERT INTO tasks (id, title, description, owner_id, status) VALUES (?, 'Relayed', 'Desc', ?, 'pending')",
+        task_id, a.owner,
+    )
+    sync(a, relay, b)
+
+    # Disconnected: A completes at 12:01 (lower HLC), B captures delayed 12:00 failure (higher HLC).
+    a.run(
+        "UPDATE tasks SET status='completed', last_run_status='completed', "
+        "last_run_at='2026-12-27 12:01:00', last_run_device='aaaa' WHERE id=?",
+        task_id,
+    )
+    a_entries = a.engine.capture()
+    assert len(a_entries) == 1
+
+    time.sleep(0.005)
+    b.run(
+        "UPDATE tasks SET status='failed', last_run_status='failed', "
+        "last_run_at='2026-12-27 12:00:00', last_run_device='bbbb' WHERE id=?",
+        task_id,
+    )
+    b_entries = b.engine.capture()
+    assert len(b_entries) == 1
+    assert b_entries[0]['h'] > a_entries[0]['h']
+
+    # Relay receives A's winning entry first, then B's higher-HLC losing entry.
+    relay.engine.apply(a_entries)
+    relay.engine.apply(b_entries)
+
+    kept_a = relay.one(
+        'SELECT body FROM synclog WHERE origin=? AND seq=?',
+        a_entries[0]['o'], a_entries[0]['s'],
+    )
+    assert kept_a is not None
+    kept_body = json.loads(kept_a[0])
+    assert kept_body['last_run_status'] == {'v': 'completed'}
+    assert kept_body['last_run_at'] == {'v': '2026-12-27 12:01:00'}
+    assert kept_body['last_run_device'] == {'v': 'aaaa'}
+
+    # Periodic compaction also preserves A's winning entry.
+    relay.engine.compact()
+    assert relay.one(
+        'SELECT 1 FROM synclog WHERE origin=? AND seq=?',
+        a_entries[0]['o'], a_entries[0]['s'],
+    ) is not None
+
+    # A late-joining peer syncing solely from relay converges to A's 12:01 success.
+    sync(relay, late)
+    assert late.one(
+        'SELECT status, last_run_status, last_run_at, last_run_device FROM tasks WHERE id=?',
+        task_id,
+    )[:] == ('completed', 'completed', '2026-12-27 12:01:00', 'aaaa')
+
+    # Once a genuinely newer completion arrives (12:05, higher HLC), _prune drops A's superseded entry.
+    time.sleep(0.005)
+    b.run(
+        "UPDATE tasks SET status='completed', last_run_status='completed', "
+        "last_run_at='2026-12-27 12:05:00', last_run_device='bbbb' WHERE id=?",
+        task_id,
+    )
+    b_newer = b.engine.capture()
+    assert len(b_newer) == 1
+    relay.engine.apply(b_newer)
+    assert relay.one(
+        'SELECT 1 FROM synclog WHERE origin=? AND seq=?',
+        a_entries[0]['o'], a_entries[0]['s'],
+    ) is None

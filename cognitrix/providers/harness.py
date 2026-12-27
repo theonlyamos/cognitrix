@@ -1857,10 +1857,16 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
     try:
         for attempt in range(len(retry_delays) + 1):
             can_retry = attempt < len(retry_delays)
+            attempt_iter = _stream_attempt(llm, messages, effort, timer=timer, can_retry=can_retry)
             try:
-                async for item in _stream_attempt(llm, messages, effort, timer=timer, can_retry=can_retry):
-                    yield item
-                return
+                try:
+                    async for item in attempt_iter:
+                        yield item
+                    return
+                finally:
+                    aclose = getattr(attempt_iter, 'aclose', None)
+                    if aclose is not None:
+                        await aclose()
             except _RetryableStartupError as exc:
                 delay = retry_delays[attempt]
                 logger.warning(
