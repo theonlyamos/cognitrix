@@ -13,7 +13,7 @@
       "colors": {
         "panel": "#ffffff", "panel-2": "#eeeee9", "line": "rgba(0,0,0,.11)",
         "fg-dim": "#5a5f5c", "on-accent": "#0b0c0e", "accent-ink": "#4e6b00", "focus": "#4e6b00",
-        "danger": "#c23528", "danger-ink": "#c23528", "ok": "#3f7d20",
+        "danger": "#c23528", "danger-ink": "#c23528", "ok": "#3f7d20", "ok-ink": "#2f6814",
         "warn": "#ffb86b", "on-warn": "#0b0c0e", "warn-ink": "#a15c00",
         "info": "#7cc4ff", "info-ink": "#1f6f8b", "violet": "#b48cff", "violet-ink": "#6b46c1",
         "syn-num": "#a15c00", "syn-alt": "#1f6f8b"
@@ -26,7 +26,7 @@
       "colors": {
         "panel": "#141619", "panel-2": "#1c1f23", "line": "rgba(255,255,255,.09)",
         "fg-dim": "#8b8f8b", "on-accent": "#0b0c0e", "accent-ink": "#c6f24e", "focus": "#c6f24e",
-        "danger": "#ff6b5e", "danger-ink": "#ff6b5e", "ok": "#9fe870",
+        "danger": "#ff6b5e", "danger-ink": "#ff6b5e", "ok": "#9fe870", "ok-ink": "#9fe870",
         "warn": "#ffb86b", "on-warn": "#0b0c0e", "warn-ink": "#ffb86b",
         "info": "#7cc4ff", "info-ink": "#7cc4ff", "violet": "#b48cff", "violet-ink": "#c9b0ff",
         "syn-num": "#e5b567", "syn-alt": "#6fb3d2"

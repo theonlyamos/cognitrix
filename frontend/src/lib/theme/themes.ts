@@ -19,7 +19,7 @@ export type Appearance = 'light' | 'dark';
 export const TOKENS = [
   'bg', 'panel', 'panel-2', 'line', 'fg', 'fg-dim',
   'accent', 'on-accent', 'accent-ink', 'focus',
-  'danger', 'danger-ink', 'ok',
+  'danger', 'danger-ink', 'ok', 'ok-ink',
   'warn', 'on-warn', 'warn-ink', 'info', 'info-ink', 'violet', 'violet-ink',
   'syn-num', 'syn-alt',
 ] as const;
@@ -29,7 +29,7 @@ const TOKEN_SET: ReadonlySet<string> = new Set(TOKENS);
 /** Tokens with an `-rgb` twin (Tailwind opacity classes such as bg-accent/15). */
 const RGB_TWINS: ReadonlySet<TokenName> = new Set([
   'bg', 'panel', 'panel-2', 'fg', 'fg-dim', 'accent', 'on-accent', 'accent-ink',
-  'danger', 'danger-ink', 'ok', 'warn', 'on-warn', 'warn-ink', 'info', 'info-ink', 'violet', 'violet-ink',
+  'danger', 'danger-ink', 'ok', 'ok-ink', 'warn', 'on-warn', 'warn-ink', 'info', 'info-ink', 'violet', 'violet-ink',
 ]);
 
 /** Plain words for the editor's Advanced list. */
@@ -37,7 +37,7 @@ export const TOKEN_LABELS: Record<TokenName, string> = {
   bg: 'Background', panel: 'Panels', 'panel-2': 'Raised panels, code', line: 'Borders',
   fg: 'Text', 'fg-dim': 'Secondary text', accent: 'Accent', 'on-accent': 'Text on accent',
   'accent-ink': 'Accent as text, links', focus: 'Focus ring', danger: 'Danger', 'danger-ink': 'Danger text',
-  ok: 'Success', warn: 'Warning badges', 'on-warn': 'Text on warning', 'warn-ink': 'Warning text',
+  ok: 'Success', 'ok-ink': 'Success text', warn: 'Warning badges', 'on-warn': 'Text on warning', 'warn-ink': 'Warning text',
   info: 'Info tint', 'info-ink': 'Info text', violet: 'Violet tint', 'violet-ink': 'Violet text',
   'syn-num': 'Code: numbers', 'syn-alt': 'Code: strings',
 };
@@ -173,9 +173,9 @@ export function parseThemeFile(raw: unknown): ThemeFile {
 
 export type TokenValues = Record<TokenName, string>;
 
-const DEFAULT_SEMANTIC: Record<Appearance, Record<'danger' | 'ok' | 'warn-ink' | 'info-ink' | 'violet-ink' | 'syn-num' | 'syn-alt', string>> = {
-  light: { danger: '#c23528', ok: '#3f7d20', 'warn-ink': '#a15c00', 'info-ink': '#1f6f8b', 'violet-ink': '#6b46c1', 'syn-num': '#a15c00', 'syn-alt': '#1f6f8b' },
-  dark: { danger: '#ff6b5e', ok: '#9fe870', 'warn-ink': '#ffb86b', 'info-ink': '#7cc4ff', 'violet-ink': '#c9b0ff', 'syn-num': '#e5b567', 'syn-alt': '#6fb3d2' },
+const DEFAULT_SEMANTIC: Record<Appearance, Record<'danger' | 'ok' | 'ok-ink' | 'warn-ink' | 'info-ink' | 'violet-ink' | 'syn-num' | 'syn-alt', string>> = {
+  light: { danger: '#c23528', ok: '#3f7d20', 'ok-ink': '#2f6814', 'warn-ink': '#a15c00', 'info-ink': '#1f6f8b', 'violet-ink': '#6b46c1', 'syn-num': '#a15c00', 'syn-alt': '#1f6f8b' },
+  dark: { danger: '#ff6b5e', ok: '#9fe870', 'ok-ink': '#9fe870', 'warn-ink': '#ffb86b', 'info-ink': '#7cc4ff', 'violet-ink': '#c9b0ff', 'syn-num': '#e5b567', 'syn-alt': '#6fb3d2' },
 };
 
 /**
@@ -218,6 +218,7 @@ export function deriveTokens(variant: ThemeVariant, appearance: Appearance, cont
     danger,
     'danger-ink': pick('danger-ink', () => danger),
     ok: ink('ok', 3),
+    'ok-ink': ink('ok-ink', 4.5),
     warn: pick('warn', () => '#ffb86b'),
     'on-warn': pick('on-warn', () => textOn(o.warn ?? '#ffb86b')),
     'warn-ink': warnInk,
@@ -253,6 +254,31 @@ export function themeVariables(theme: ThemeFile, appearance: Appearance): Record
   return vars;
 }
 
+const RESOLVED_EXTRA_VARS = [
+  '--chart-1', '--chart-2', '--chart-3', '--chart-4', '--chart-5',
+  '--font-ui', '--font-code', '--r1', '--r2',
+] as const;
+
+/**
+ * Computed CSS variable values currently active on `document.documentElement`,
+ * for forwarding the active theme into sandboxed iframes (ArtifactFrame, Embed).
+ */
+export function getResolvedThemeTokens(): Record<string, string> {
+  if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') return {};
+  const style = getComputedStyle(document.documentElement);
+  const out: Record<string, string> = {};
+  for (const name of TOKENS) {
+    const key = `--${name}`;
+    const value = style.getPropertyValue(key).trim();
+    if (value) out[key] = value;
+  }
+  for (const key of RESOLVED_EXTRA_VARS) {
+    const value = style.getPropertyValue(key).trim();
+    if (value) out[key] = value;
+  }
+  return out;
+}
+
 /** Pairs a reader should be able to read, with how well they do. For warnings in the editor. */
 export function contrastWarnings(tokens: TokenValues): string[] {
   const out: string[] = [];
@@ -265,6 +291,7 @@ export function contrastWarnings(tokens: TokenValues): string[] {
   check('Text', tokens.fg, 4.5);
   check('Secondary text', tokens['fg-dim'], 4.5);
   check('Accent as text', tokens['accent-ink'], 4.5);
+  check('Success text', tokens['ok-ink'], 4.5);
   check('Focus ring', tokens.focus, 3);
   if (isHex(tokens.accent) && isHex(tokens['on-accent']) && contrastRatio(tokens.accent, tokens['on-accent']) < 4.5) {
     out.push('Text on accent buttons is hard to read.');
