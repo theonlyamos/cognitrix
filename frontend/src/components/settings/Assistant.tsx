@@ -1,7 +1,14 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { errorMessage } from '@/lib/api';
-import { enableProactive, getProactivity, saveProactivity, type Proactivity, type ProactivityLevel } from '@/lib/proactive';
+import {
+  enableProactive,
+  getProactivity,
+  saveProactivity,
+  type Proactivity,
+  type ProactivityLevel,
+  type QuestionTimeoutAction,
+} from '@/lib/proactive';
 import { Group, Segmented, SettingRow, SubHeading, buttonClass, primaryButtonClass, quietButtonClass } from '@/components/settings/ui';
 import { money } from '@/lib/plain';
 import { tr } from '@/lib/i18n';
@@ -16,6 +23,12 @@ function levelDetail(level: ProactivityLevel): string {
     case 'eager': return tr('ui.settings.assistant.checkInsTheBriefMeeting');
     default: return tr('ui.settings.assistant.checkInsTheMorningBrief');
   }
+}
+
+function questionTimeoutDetail(action: QuestionTimeoutAction): string {
+  return action === 'wait'
+    ? tr('ui.settings.assistant.questionTimeoutWaitDetail')
+    : tr('ui.settings.assistant.questionTimeoutRecommendedDetail');
 }
 
 /** ", about $0.12": a rough cost at the assistant's model price, or nothing when unknown. */
@@ -65,6 +78,7 @@ export function AssistantSettings() {
   const changed = draft.quiet_start !== data.quiet_start || draft.quiet_end !== data.quiet_end || draft.brief_time !== data.brief_time
     || draft.max_pushes !== String(data.max_pushes) || draft.daily_tokens !== String(data.daily_tokens);
   const off = data.level === 'off';
+  const timeoutAction: QuestionTimeoutAction = data.question_timeout_action === 'wait' ? 'wait' : 'recommended';
   const zone = data.timezone || data.browser_timezone || 'UTC';
 
   return (
@@ -90,13 +104,38 @@ export function AssistantSettings() {
           <Segmented
             label={tr('ui.settings.assistant.howProactive')}
             value={data.level}
+            disabled={busy}
             options={[
               { value: 'off', label: tr('ui.settings.assistant.off') },
               { value: 'brief', label: tr('ui.settings.assistant.briefOnly') },
               { value: 'balanced', label: tr('ui.settings.assistant.balanced') },
               { value: 'eager', label: tr('ui.settings.assistant.eager') },
             ]}
-            onChange={(level) => void act(() => saveProactivity({ level }), tr('ui.settings.assistant.couldNotChangeTheSetting'))}
+            onChange={(level) => {
+              if (busy || level === data.level) return;
+              void act(() => saveProactivity({ level }), tr('ui.settings.assistant.couldNotChangeTheSetting'));
+            }}
+          />
+        </SettingRow>
+        <SettingRow
+          label={tr('ui.settings.assistant.questionTimeout')}
+          detail={questionTimeoutDetail(timeoutAction)}
+        >
+          <Segmented
+            label={tr('ui.settings.assistant.questionTimeout')}
+            value={timeoutAction}
+            disabled={busy}
+            options={[
+              { value: 'recommended', label: tr('ui.settings.assistant.questionTimeoutRecommended') },
+              { value: 'wait', label: tr('ui.settings.assistant.questionTimeoutWait') },
+            ]}
+            onChange={(question_timeout_action) => {
+              if (busy || question_timeout_action === timeoutAction) return;
+              void act(
+                () => saveProactivity({ question_timeout_action }),
+                tr('ui.settings.assistant.couldNotChangeTheSetting'),
+              );
+            }}
           />
         </SettingRow>
         {data.main_assistant && (

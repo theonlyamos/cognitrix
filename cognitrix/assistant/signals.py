@@ -86,11 +86,21 @@ def _at(value: Any) -> datetime | None:
 
 
 def _utc_at(value: Any) -> datetime | None:
-    """A stored naive-UTC string ('YYYY-MM-DD HH:MM:SS') as aware UTC."""
+    """Parse a stored UTC or ISO-8601 timestamp (preserving explicit offsets) as aware UTC."""
     if not value:
         return None
+    if isinstance(value, datetime):
+        return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    text = str(value).strip()
+    if not text:
+        return None
     try:
-        return datetime.strptime(str(value).replace('T', ' ')[:19], '%Y-%m-%d %H:%M:%S').replace(tzinfo=UTC)
+        parsed = datetime.fromisoformat(text.replace('Z', '+00:00'))
+        return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    except ValueError:
+        pass
+    try:
+        return datetime.strptime(text.replace('T', ' ')[:19], '%Y-%m-%d %H:%M:%S').replace(tzinfo=UTC)
     except ValueError:
         return None
 
@@ -177,6 +187,60 @@ async def _waiting(user_id: str, now: datetime) -> tuple[list[Item], list[Item]]
     return waiting, stalled
 
 
+def _run_utc_at(run: Any) -> datetime | None:
+    """When ``run`` finished (or started/queued), as aware UTC."""
+    for attr in ('completed_at', 'started_at', 'queued_at'):
+        dt = _utc_at(getattr(run, attr, None))
+        if dt is not None:
+            return dt
+    created = getattr(run, 'created_at', None)
+    if isinstance(created, str) and created.strip():
+        try:
+            parsed = datetime.fromisoformat(created.strip().replace('Z', '+00:00'))
+            return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.astimezone().astimezone(UTC)
+        except ValueError:
+            pass
+    local_dt = _at(created)
+    if local_dt is not None:
+        return local_dt.astimezone(UTC)
+    return None
+
+
+_DELEGATED_TRIGGER_KINDS = frozenset({'schedule', 'wake'})
+
+
+def _is_delegated_run(run: Any) -> bool:
+    """True when ``run`` came from a scheduled/wake trigger (or is a legacy
+    pre-trigger_kind scheduler row) whose execution delegates to the home device."""
+    trigger_kind = str(getattr(run, 'trigger_kind', None) or '').strip().lower()
+    if trigger_kind:
+        return trigger_kind in _DELEGATED_TRIGGER_KINDS
+    if getattr(run, 'trigger_event_id', None):
+        return False
+    actor_key = str(getattr(run, 'actor_key', None) or '').strip().lower()
+    if actor_key.startswith(('jwt:', 'api_key:')):
+        return False
+    return True
+
+
+def _stale_local_failure(task: Any, last_run: Any) -> bool:
+    """True when local failed runs should not alert because another device
+    owns this task's scheduled execution while online, or a newer synced run
+    succeeded elsewhere."""
+    from cognitrix.devices import homes
+    from cognitrix.tasks.run import TaskRunStatus
+
+    synced_status = str(getattr(task, 'last_run_status', None) or '').strip().lower()
+    synced_at = _utc_at(getattr(task, 'last_run_at', None))
+    local_at = _run_utc_at(last_run)
+    if synced_status == TaskRunStatus.COMPLETED.value and synced_at is not None:
+        if local_at is None or synced_at >= local_at:
+            return True
+    if not homes.delegates_to_remote_home(task):
+        return False
+    return _is_delegated_run(last_run)
+
+
 async def _tasks(user_id: str, now: datetime) -> list[Item]:
     """Tasks that failed twice in a row, and runs stuck far past normal."""
     from cognitrix.tasks.base import Task
@@ -199,10 +263,11 @@ async def _tasks(user_id: str, now: datetime) -> list[Item]:
         status = lambda r: getattr(r.status, 'value', r.status)  # noqa: E731
         if len(recent) == FAILED_IN_A_ROW and all(status(r) == TaskRunStatus.FAILED.value for r in recent):
             last = recent[-1]
-            reason = str(last.error or '').strip().splitlines()[0][:140] if last.error else ''
-            items.append(Item('failing', f'"{task.title}" failed {FAILED_IN_A_ROW} times in a row',
-                              reason, key=f'failing:{task.id}:{last.id}', blocking=bool(task.schedule_enabled),
-                              href=f'/tasks/{task.id}'))
+            if not _stale_local_failure(task, last):
+                reason = str(last.error or '').strip().splitlines()[0][:140] if last.error else ''
+                items.append(Item('failing', f'"{task.title}" failed {FAILED_IN_A_ROW} times in a row',
+                                  reason, key=f'failing:{task.id}:{last.id}', blocking=bool(task.schedule_enabled),
+                                  href=f'/tasks/{task.id}'))
         latest = runs[-1]
         if status(latest) == TaskRunStatus.RUNNING.value:
             started = _utc_at(latest.started_at)

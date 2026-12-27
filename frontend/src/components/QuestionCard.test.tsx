@@ -90,7 +90,10 @@ describe('QuestionCard', () => {
     expect(screen.getByText(/Using recommendation in 60s/)).toBeInTheDocument();
     await act(async () => { vi.advanceTimersByTime(60_000); });
     expect(onAnswer).toHaveBeenCalledTimes(1);
-    expect(onAnswer).toHaveBeenCalledWith({ answers: [{ question_id: 'q1', option_ids: ['deep'] }] });
+    expect(onAnswer).toHaveBeenCalledWith({
+      answers: [{ question_id: 'q1', option_ids: ['deep'] }],
+      auto_submitted: true,
+    });
   });
 
   it('can stop the automatic choice without cancelling the question', async () => {
@@ -186,5 +189,186 @@ describe('QuestionCard', () => {
     await userEvent.keyboard('{Enter}');
     expect(onCancel).toHaveBeenCalledTimes(1);
     expect(onAnswer).not.toHaveBeenCalled();
+  });
+
+  it('auto-submits recommended answers for all questions on a multi-question card', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-07-20T12:00:00Z'));
+    const onAnswer = vi.fn().mockResolvedValue(undefined);
+    render(
+      <QuestionCard
+        question={question({
+          auto_submit_seconds: 30,
+          auto_submit_at: '2026-07-20T12:00:30Z',
+          questions: [
+            {
+              id: 'db',
+              prompt: 'Which database?',
+              options: [{ id: 'sqlite', label: 'SQLite' }, { id: 'pg', label: 'Postgres' }],
+              recommended_option_id: 'sqlite',
+            },
+            {
+              id: 'auth',
+              prompt: 'Which sign-ins?',
+              multiple: true,
+              options: [{ id: 'google', label: 'Google' }, { id: 'github', label: 'GitHub' }],
+              recommended_option_ids: ['google', 'github'],
+            },
+          ],
+        })}
+        onAnswer={onAnswer}
+        onCancel={vi.fn()}
+        onStopTimer={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/Using recommendation in 30s/)).toBeInTheDocument();
+    await act(async () => { vi.advanceTimersByTime(30_000); });
+    expect(onAnswer).toHaveBeenCalledTimes(1);
+    expect(onAnswer).toHaveBeenCalledWith({
+      answers: [
+        { question_id: 'db', option_ids: ['sqlite'] },
+        { question_id: 'auth', option_ids: ['google', 'github'] },
+      ],
+      auto_submitted: true,
+    });
+  });
+
+  it('suppresses the countdown when only some questions have recommendations', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-07-20T12:00:00Z'));
+    const onAnswer = vi.fn().mockResolvedValue(undefined);
+    render(
+      <QuestionCard
+        question={question({
+          auto_submit_seconds: 30,
+          auto_submit_at: '2026-07-20T12:00:30Z',
+          questions: [
+            {
+              id: 'db',
+              prompt: 'Which database?',
+              options: [{ id: 'sqlite', label: 'SQLite' }, { id: 'pg', label: 'Postgres' }],
+              recommended_option_id: 'sqlite',
+            },
+            {
+              id: 'name',
+              prompt: 'Project name?',
+              options: [],
+              allow_free_text: true,
+            },
+          ],
+        })}
+        onAnswer={onAnswer}
+        onCancel={vi.fn()}
+        onStopTimer={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByRole('timer')).not.toBeInTheDocument();
+    await act(async () => { vi.advanceTimersByTime(35_000); });
+    expect(onAnswer).not.toHaveBeenCalled();
+  });
+
+  it('does not fire auto-submit when a manual submit is already in flight across the deadline', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-07-20T12:00:00Z'));
+    let resolveManual!: () => void;
+    const onAnswer = vi.fn().mockImplementationOnce(() => new Promise<void>((resolve) => { resolveManual = resolve; }));
+    render(
+      <QuestionCard
+        question={question({
+          auto_submit_seconds: 10,
+          auto_submit_at: '2026-07-20T12:00:10Z',
+        })}
+        onAnswer={onAnswer}
+        onCancel={vi.fn()}
+        onStopTimer={vi.fn()}
+      />,
+    );
+
+    act(() => {
+      screen.getByRole('radio', { name: /Quick pass/i }).click();
+    });
+    act(() => {
+      screen.getByRole('button', { name: 'Submit answer' }).click();
+    });
+    expect(onAnswer).toHaveBeenCalledTimes(1);
+    expect(onAnswer).toHaveBeenCalledWith({ answers: [{ question_id: 'q1', option_ids: ['quick'] }] });
+
+    await act(async () => { vi.advanceTimersByTime(15_000); });
+    expect(onAnswer).toHaveBeenCalledTimes(1);
+
+    await act(async () => { resolveManual(); });
+    await act(async () => { vi.advanceTimersByTime(5_000); });
+    expect(onAnswer).toHaveBeenCalledTimes(1);
+  });
+
+  it('removes the countdown timer after stopTimer resolves and never auto-submits', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-07-20T12:00:00Z'));
+    const onAnswer = vi.fn().mockResolvedValue(undefined);
+    const onStopTimer = vi.fn().mockResolvedValue(undefined);
+    render(
+      <QuestionCard
+        question={question({
+          auto_submit_seconds: 10,
+          auto_submit_at: '2026-07-20T12:00:10Z',
+        })}
+        onAnswer={onAnswer}
+        onCancel={vi.fn()}
+        onStopTimer={onStopTimer}
+      />,
+    );
+
+    expect(screen.getByRole('timer')).toBeInTheDocument();
+    await act(async () => {
+      screen.getByRole('button', { name: 'Stop countdown' }).click();
+    });
+    expect(onStopTimer).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('timer')).not.toBeInTheDocument();
+
+    await act(async () => { vi.advanceTimersByTime(15_000); });
+    expect(screen.queryByRole('timer')).not.toBeInTheDocument();
+    expect(onAnswer).not.toHaveBeenCalled();
+  });
+
+  it('recovers from auto-submit rejection without a 250ms retry storm and allows manual retry', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-07-20T12:00:00Z'));
+    const onAnswer = vi.fn()
+      .mockRejectedValueOnce(new Error('network error'))
+      .mockResolvedValueOnce(undefined);
+    render(
+      <QuestionCard
+        question={question({
+          auto_submit_seconds: 5,
+          auto_submit_at: '2026-07-20T12:00:05Z',
+        })}
+        onAnswer={onAnswer}
+        onCancel={vi.fn()}
+        onStopTimer={vi.fn()}
+      />,
+    );
+
+    await act(async () => { vi.advanceTimersByTime(5_000); });
+    expect(onAnswer).toHaveBeenCalledTimes(1);
+    expect(onAnswer).toHaveBeenLastCalledWith({
+      answers: [{ question_id: 'q1', option_ids: ['deep'] }],
+      auto_submitted: true,
+    });
+    expect(screen.getByText('The automatic answer could not be sent. Choose an option to continue.')).toBeVisible();
+
+    // Advance well past several 250ms ticks: must NOT retry automatically.
+    await act(async () => { vi.advanceTimersByTime(2_500); });
+    expect(onAnswer).toHaveBeenCalledTimes(1);
+
+    // User can manually submit afterward.
+    const submitBtn = screen.getByRole('button', { name: 'Submit answer' });
+    expect(submitBtn).toBeEnabled();
+    await act(async () => { submitBtn.click(); });
+    expect(onAnswer).toHaveBeenCalledTimes(2);
+    expect(onAnswer).toHaveBeenLastCalledWith({
+      answers: [{ question_id: 'q1', option_ids: ['deep'] }],
+    });
   });
 });

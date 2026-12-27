@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { desktop, isValidThreadId, safeAppPath, systemNotify } from './desktop';
+import { desktop, isValidThreadId, RELEASES_URL, safeAppPath, systemNotify } from './desktop';
 
 const tauriInvoke = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({
@@ -29,6 +29,12 @@ afterEach(() => {
   vi.unstubAllGlobals();
   delete (navigator as unknown as { serviceWorker?: unknown }).serviceWorker;
   delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+});
+
+describe('RELEASES_URL', () => {
+  it('points to the Cognitrix GitHub releases page', () => {
+    expect(RELEASES_URL).toBe('https://github.com/theonlyamos/cognitrix/releases');
+  });
 });
 
 describe('safeAppPath', () => {
@@ -132,5 +138,55 @@ describe('desktop.openThreadWindow', () => {
     await expect(desktop.openThreadWindow('../bad')).rejects.toThrow('Invalid thread id');
     await expect(desktop.openThreadWindow('sess-1', { teamId: 'bad&q=1' })).rejects.toThrow('Invalid team id');
     expect(tauriInvoke).not.toHaveBeenCalled();
+  });
+});
+
+describe('desktop.updateStatus', () => {
+  it('returns null on web, invokes update_status on desktop, and falls back to null on error', async () => {
+    await expect(desktop.updateStatus()).resolves.toBeNull();
+    expect(tauriInvoke).not.toHaveBeenCalled();
+
+    (window as unknown as { __TAURI_INTERNALS__?: Record<string, unknown> }).__TAURI_INTERNALS__ = {};
+    const status = {
+      enabled: true,
+      current: '0.7.36',
+      phase: 'ready' as const,
+      version: '0.7.37',
+      notes: 'Bug fixes',
+      downloaded: 100,
+      total: 100,
+      error: null,
+    };
+    tauriInvoke.mockResolvedValueOnce(status);
+    await expect(desktop.updateStatus()).resolves.toEqual(status);
+    expect(tauriInvoke).toHaveBeenCalledWith('update_status', undefined);
+
+    tauriInvoke.mockRejectedValueOnce(new Error('unknown command'));
+    await expect(desktop.updateStatus()).resolves.toBeNull();
+  });
+});
+
+describe('desktop.dismissUpdateError', () => {
+  it('returns null on web, invokes dismiss_update_error on desktop, and falls back to null on older shells', async () => {
+    await expect(desktop.dismissUpdateError()).resolves.toBeNull();
+    expect(tauriInvoke).not.toHaveBeenCalled();
+
+    (window as unknown as { __TAURI_INTERNALS__?: Record<string, unknown> }).__TAURI_INTERNALS__ = {};
+    const cleared = {
+      enabled: true,
+      current: '0.7.36',
+      phase: 'idle' as const,
+      version: null,
+      notes: null,
+      downloaded: 0,
+      total: null,
+      error: null,
+    };
+    tauriInvoke.mockResolvedValueOnce(cleared);
+    await expect(desktop.dismissUpdateError()).resolves.toEqual(cleared);
+    expect(tauriInvoke).toHaveBeenCalledWith('dismiss_update_error', undefined);
+
+    tauriInvoke.mockRejectedValueOnce(new Error('unknown command: dismiss_update_error'));
+    await expect(desktop.dismissUpdateError()).resolves.toBeNull();
   });
 });

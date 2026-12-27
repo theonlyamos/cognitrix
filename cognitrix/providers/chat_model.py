@@ -170,11 +170,21 @@ def start_trial(session: Any, before: Any, to: tuple[str, str]) -> None:
     session.__dict__[_TRIAL] = {'before': before, 'to': to}
 
 
+def _overridden_llm(agent: Any) -> Any:
+    from cognitrix.providers.base import turn_llm_override
+
+    llm = getattr(agent, 'llm', None)
+    if llm is None:
+        return None
+    override = turn_llm_override.get()
+    if override is not None and override[0] == getattr(llm, 'id', None):
+        return override[1]
+    return llm
+
+
 def running(agent: Any) -> tuple[str, str]:
     """(provider, model) a call on the agent's own LLM reaches right now."""
-    from cognitrix.providers.base import effective_turn_llm
-
-    llm = effective_turn_llm(getattr(agent, 'llm', None))
+    llm = _overridden_llm(agent)
     return (str(getattr(llm, 'provider', '') or '').lower(), str(getattr(llm, 'model', '') or ''))
 
 
@@ -287,9 +297,7 @@ def current(session: Any, agent: Any) -> tuple[str, str]:
     want = stored(session, agent) if session is not None else None
     if want:
         return want['provider'], want['model']
-    from cognitrix.providers.base import effective_turn_llm
-
-    llm = effective_turn_llm(getattr(agent, 'llm', None))
+    llm = _overridden_llm(agent)
     if llm is None:
         return _own(agent)
     return str(llm.provider or '').lower(), str(llm.model or '')

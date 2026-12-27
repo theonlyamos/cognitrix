@@ -1,9 +1,12 @@
 import { api } from '@/lib/api';
 
 export type ProactivityLevel = 'off' | 'brief' | 'balanced' | 'eager';
+export type QuestionTimeoutAction = 'recommended' | 'wait';
 
 export interface Proactivity {
   level: ProactivityLevel;
+  /** What happens when a question card's 60s countdown runs out. */
+  question_timeout_action: QuestionTimeoutAction;
   /** 'HH:MM' in your time zone. */
   quiet_start: string;
   quiet_end: string;
@@ -33,7 +36,7 @@ export async function getProactivity(): Promise<Proactivity> {
 }
 
 export async function saveProactivity(input: Partial<Pick<Proactivity,
-  'level' | 'quiet_start' | 'quiet_end' | 'max_pushes' | 'brief_time' | 'daily_tokens' | 'muted'>>): Promise<Proactivity> {
+  'level' | 'question_timeout_action' | 'quiet_start' | 'quiet_end' | 'max_pushes' | 'brief_time' | 'daily_tokens' | 'muted'>>): Promise<Proactivity> {
   return (await api.put<Proactivity>('/assistant/proactivity', input)).data;
 }
 

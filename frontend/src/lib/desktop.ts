@@ -6,6 +6,8 @@
  * Commands are defined in desktop/src-tauri/src/lib.rs.
  */
 
+export const RELEASES_URL = 'https://github.com/theonlyamos/cognitrix/releases';
+
 export interface EngineStatus {
   status: 'starting' | 'running' | 'stopped' | 'failed';
   url: string | null;
@@ -50,8 +52,14 @@ export function isDesktop(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
-async function core() {
-  return import('@tauri-apps/api/core');
+let coreMod: Promise<typeof import('@tauri-apps/api/core')> | null = null;
+function core() {
+  return (coreMod ??= import('@tauri-apps/api/core'));
+}
+
+let eventMod: Promise<typeof import('@tauri-apps/api/event')> | null = null;
+function eventApi() {
+  return (eventMod ??= import('@tauri-apps/api/event'));
 }
 
 export async function invokeDesktop<T>(command: string, args?: Record<string, unknown>): Promise<T | null> {
@@ -63,7 +71,7 @@ export async function invokeDesktop<T>(command: string, args?: Record<string, un
 /** Listen for an event from the shell. Returns an unsubscribe function. */
 export async function onDesktopEvent<T>(event: string, handler: (payload: T) => void): Promise<() => void> {
   if (!isDesktop()) return () => {};
-  const { listen } = await import('@tauri-apps/api/event');
+  const { listen } = await eventApi();
   return listen<T>(event, (e) => handler(e.payload));
 }
 
@@ -135,6 +143,10 @@ export const desktop = {
     invokeDesktop<void>('set_quick_ask_mode', { computerMode }),
   /** Quick ask sizes its window to its content (CSS pixels); it stays docked above the taskbar. */
   fitQuickAsk: (height: number) => invokeDesktop<void>('fit_quick_ask', { height }),
+  /** Current auto-update state from the desktop shell (older shells: null). */
+  updateStatus: () => invokeDesktop<UpdateStatus | null>('update_status').catch(() => null),
+  /** Clears a persisted update error in the desktop shell (older shells: null). */
+  dismissUpdateError: () => invokeDesktop<UpdateStatus | null>('dismiss_update_error').catch(() => null),
   checkForUpdate: () => invokeDesktop<UpdateInfo>('check_for_update'),
   /** Downloads, installs and restarts the app. Rejects with the reason.
    *  Progress arrives as `update-progress` events (UpdateProgress | null). */
@@ -160,6 +172,19 @@ export interface AppTray {
   items: { id: string; label: string }[];
 }
 
+export type UpdatePhase = 'idle' | 'checking' | 'downloading' | 'ready' | 'installing' | 'error';
+
+export interface UpdateStatus {
+  enabled: boolean;
+  current: string;
+  phase: UpdatePhase;
+  version: string | null;
+  notes: string | null;
+  downloaded: number;
+  total: number | null;
+  error: string | null;
+}
+
 export interface UpdateInfo {
   /** This build can update itself (a signed release build). */
   enabled: boolean;
@@ -167,6 +192,8 @@ export interface UpdateInfo {
   /** The newer version, when there is one. */
   available: string | null;
   notes: string | null;
+  /** True when the update has already been downloaded and verified in the background. */
+  downloaded?: boolean;
 }
 
 export interface UpdateProgress {

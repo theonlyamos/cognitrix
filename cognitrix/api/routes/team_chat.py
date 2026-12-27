@@ -591,6 +591,7 @@ async def _run_turn(
         push=True,
         agent_name=getattr(team, 'name', '') or '',
         href=f'/home?team={team.id}&chat={session_id}',
+        allow_auto_submit=True,
     ))
     effort_token = turn_reasoning_effort.set(effort)
     media_token = None

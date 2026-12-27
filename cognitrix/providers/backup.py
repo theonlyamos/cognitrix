@@ -7,7 +7,8 @@ model instead of ending the turn with an error.
 Which backup: the agent's own (``llm.backup_provider`` / ``llm.backup_model``),
 else the one named in Settings (``COGNITRIX_BACKUP_MODEL``, "provider:model"),
 else the first other provider that has a saved key, on its default model.
-Agents on a coding agent CLI have no backup: the CLI runs its own tools.
+Agents on a coding agent CLI may fall back to a non-harness API backup model
+when the CLI fails before producing output or tool calls.
 
 A failed provider is remembered for a while (``_down``) so the next steps of
 the same turn go straight to the backup instead of failing and waiting again.
@@ -36,6 +37,10 @@ KEY, CREDIT, RATE, DOWN, PERMISSION = 'key', 'credit', 'rate', 'down', 'permissi
 # Only HTTP 401 (KEY) and billing exhaustion (CREDIT) are key-wide; HTTP 403
 # and text-only auth/permission errors (PERMISSION) stay per-model.
 COOLDOWN_SECONDS = {KEY: 30 * 60, CREDIT: 10 * 60, PERMISSION: 10 * 60, RATE: 5 * 60, DOWN: 3 * 60}
+# Signed-in CLI harnesses frequently hit transient auth/credential-store errors
+# right after OS wake from sleep; keep their auth cooldown short so normal runs
+# resume quickly once network/OAuth settles.
+HARNESS_AUTH_COOLDOWN_SECONDS = 3 * 60
 _ACCOUNT_SCOPED_REASONS = frozenset({CREDIT, KEY})
 REASON_TEXT = {
     KEY: 'refused its key',
@@ -47,6 +52,11 @@ REASON_TEXT = {
 NOTIFY_EVERY_SECONDS = 6 * 3600
 
 _in_backup: contextvars.ContextVar[bool] = contextvars.ContextVar('cognitrix_in_backup', default=False)
+_fallback_sink: contextvars.ContextVar[tuple[list[str], list[Any] | None] | None] = contextvars.ContextVar(
+    'cognitrix_backup_fallback_sink', default=None
+)
+_NO_BACKUP_ATTR = '_backup_ineligible'
+_PREFLIGHT_ATTR = '_backup_preflight'
 show_notice: contextvars.ContextVar[bool] = contextvars.ContextVar('cognitrix_backup_notice', default=False)
 """Set by a chat turn: the reply may open with a line saying a backup model answered."""
 _down: dict[str, tuple[float, str]] = {}
@@ -96,7 +106,8 @@ _CREDIT_TEXT = re.compile(
     # "billing" alone is not enough: a refused request can mention a field of that name.
     r'|billing[_ ](?:hard[_ ])?limit|billing[_ ]not[_ ]active'
     r'|payment required'
-    r'|reached (?:its|your) usage limit',
+    r'|reached (?:its|your) usage limit'
+    r'|is out of usage\b',
     re.I,
 )
 _HTTP_401 = re.compile(
@@ -119,6 +130,7 @@ _HTTP_429 = re.compile(
 _CREDIT = re.compile(f'{_HTTP_402.pattern}|{_CREDIT_TEXT.pattern}', re.I)
 _KEY = re.compile(
     r'invalid[_ ]api[_ ]key|incorrect api key|invalid x-api-key|authentication[_ ]error'
+    r'|authentication required|authentication failed|not logged in|login required|sign in to [^\n]{1,60} first'
     r'|unauthori[sz]ed|api key (?:not valid|expired|is invalid)|permission[_ ]denied', re.I)
 _RATE = re.compile(
     r'\b429\b|rate[_ -]?limit|too many requests|resource[_ ]exhausted'
@@ -127,7 +139,9 @@ _RATE = re.compile(
 )
 _DOWN = re.compile(
     r'\b50[0234]\b|\b529\b|overloaded|service unavailable|bad gateway|gateway time-?out|internal server error'
-    r'|connection error|connection refused|connection reset|could not connect|timed out|timeout'
+    r'|connection error|connection refused|connection reset|could not connect|failed to connect|unable to connect'
+    r'|fetch failed|socket hang up|network(?: is)? unreachable|timed out|timeout'
+    r'|econnrefused|econnreset|enetunreach|ehostunreach|etimedout|eai_again|enotfound'
     r'|name or service not known|temporary failure in name resolution|getaddrinfo', re.I)
 
 
@@ -309,7 +323,7 @@ def _lookup(table: dict[str, tuple[float, str]], key: str) -> tuple[str, float]:
     return hit[1], remaining
 
 
-def _cooldown_seconds(reason: str) -> float:
+def _cooldown_seconds(reason: str, llm: Any = None) -> float:
     if reason == CREDIT:
         from cognitrix import app_settings
 
@@ -319,6 +333,11 @@ def _cooldown_seconds(reason: str) -> float:
                 return max(0.0, float(raw))
             except ValueError:
                 pass
+    if llm is not None and reason in (KEY, PERMISSION):
+        from cognitrix.providers.harness import is_harness
+
+        if is_harness(getattr(llm, 'provider', None)):
+            return float(HARNESS_AUTH_COOLDOWN_SECONDS)
     return float(COOLDOWN_SECONDS.get(reason, 180))
 
 
@@ -342,7 +361,7 @@ def cooldown_remaining(llm: Any) -> tuple[str, float]:
 def mark_down(llm: Any, reason: str, ttl: float | None = None) -> None:
     if not reason:
         return
-    duration = _cooldown_seconds(reason) if ttl is None else max(0.0, float(ttl))
+    duration = _cooldown_seconds(reason, llm) if ttl is None else max(0.0, float(ttl))
     if duration <= 0:
         return
     expires = time.monotonic() + duration
@@ -404,10 +423,9 @@ def backup_for(llm: Any) -> Any | None:
     from cognitrix import app_settings
     from cognitrix.config import settings
     from cognitrix.providers.base import LLM
-    from cognitrix.providers.harness import is_harness
 
     primary = (llm.provider or '').lower()
-    if is_harness(primary) or not enabled():
+    if not enabled():
         return None
     choices: list[tuple[str, str]] = []
     own = (str(getattr(llm, 'backup_provider', '') or '').lower(), str(getattr(llm, 'backup_model', '') or ''))
@@ -448,18 +466,34 @@ def backup_for(llm: Any) -> Any | None:
     return None
 
 
+def _reason_text(llm: Any, reason: str) -> str:
+    from cognitrix.providers.harness import is_harness
+
+    if is_harness(getattr(llm, 'provider', None)):
+        if reason in (KEY, PERMISSION):
+            return 'needs sign-in'
+        if reason == CREDIT:
+            return 'is out of usage'
+    return REASON_TEXT.get(reason, 'failed')
+
+
 def notice(llm: Any, backup: Any, reason: str) -> str:
-    return (f'_{provider_label(llm.provider)} {REASON_TEXT.get(reason, "failed")}, '
+    return (f'_{provider_label(llm.provider)} {_reason_text(llm, reason)}, '
             f'so this reply uses {backup.model} ({provider_label(backup.provider)})._\n\n')
 
 
 def provider_label(provider: str) -> str:
+    from cognitrix.providers.harness import HARNESSES
+
+    key = (provider or '').lower()
+    if key in HARNESSES:
+        return HARNESSES[key].label
     names = {
         'openai': 'OpenAI', 'chatgpt': 'ChatGPT', 'anthropic': 'Anthropic', 'google': 'Google',
         'vertex': 'Google Vertex AI', 'openrouter': 'OpenRouter', 'bedrock': 'Amazon Bedrock', 'groq': 'Groq', 'cerebras': 'Cerebras', 'ollama': 'Ollama',
         'together': 'Together', 'cohere': 'Cohere',
     }
-    return names.get((provider or '').lower(), (provider or 'The provider').title())
+    return names.get(key, (provider or 'The provider').title())
 
 
 def first_time(llm: Any, reason: str) -> bool:
@@ -483,25 +517,79 @@ async def tell_owner(llm: Any, backup: Any, reason: str) -> None:
     user_id = str(owner.get('user_id') or '')
     if not user_id:
         return
-    fix = {
-        KEY: 'Check its key in Settings, Models and keys.',
-        PERMISSION: 'Check model access or pick another model in Settings, Models and keys.',
-        CREDIT: 'Add credit with the provider, or change the agent to another model.',
-        RATE: 'It will be tried again in a few minutes.',
-        DOWN: 'It will be tried again in a few minutes.',
-    }.get(reason, '')
+    from cognitrix.providers.harness import is_harness
+
+    if is_harness(getattr(llm, 'provider', None)) and reason in (KEY, PERMISSION):
+        fix = f'Sign in to {provider_label(llm.provider)} on this computer, or it will be tried again in a few minutes.'
+    elif is_harness(getattr(llm, 'provider', None)) and reason == CREDIT:
+        fix = (
+            f'Wait for your {provider_label(llm.provider)} usage limit to reset, '
+            'or change the agent to another model.'
+        )
+    else:
+        fix = {
+            KEY: 'Check its key in Settings, Models and keys.',
+            PERMISSION: 'Check model access or pick another model in Settings, Models and keys.',
+            CREDIT: 'Add credit with the provider, or change the agent to another model.',
+            RATE: 'It will be tried again in a few minutes.',
+            DOWN: 'It will be tried again in a few minutes.',
+        }.get(reason, '')
     try:
         from cognitrix.tasks.automation import create_notification
 
         await create_notification(
             user_id,
-            f'{provider_label(llm.provider)} {REASON_TEXT.get(reason, "failed")}',
+            f'{provider_label(llm.provider)} {_reason_text(llm, reason)}',
             f'Your agents are using {backup.model} ({provider_label(backup.provider)}) as a backup '
-            f'instead of {llm.model}. {fix}'.strip(),
+            f'instead of {llm.model or provider_label(llm.provider)}. {fix}'.strip(),
             link='/settings/models',
         )
     except Exception:
         logger.debug('Could not post the backup model alert', exc_info=True)
+
+
+def watch_fallback(sink: list[str], llms: list[Any] | None = None) -> contextvars.Token:
+    """Register per-call lists that receive the backup provider name (and optionally
+    the selected backup LLM instance) on fallback."""
+    return _fallback_sink.set((sink, llms))
+
+
+def unwatch_fallback(token: contextvars.Token) -> None:
+    _fallback_sink.reset(token)
+
+
+def record_fallback(provider: str, llm: Any = None) -> None:
+    entry = _fallback_sink.get()
+    if entry is not None:
+        providers, llms = entry
+        providers.append(str(provider or '').lower())
+        if llms is not None and llm is not None:
+            llms.append(llm)
+
+
+def mark_after_progress(response: Any) -> Any:
+    """Mark an error response as occurring after real output or tool side effects,
+    so backup fallback must not replay the request on another model."""
+    if response is not None and hasattr(response, '__dict__'):
+        response.__dict__[_NO_BACKUP_ATTR] = True
+    return response
+
+
+def allows_fallback(response: Any) -> bool:
+    """True when ``response`` failed cleanly before any output or tool execution."""
+    return not bool(getattr(response, '__dict__', {}).get(_NO_BACKUP_ATTR, False))
+
+
+def mark_preflight(response: Any) -> Any:
+    """Mark a pre-flight informational chunk emitted before the provider has started."""
+    if response is not None and hasattr(response, '__dict__'):
+        response.__dict__[_PREFLIGHT_ATTR] = True
+    return response
+
+
+def is_preflight(response: Any) -> bool:
+    """True for pre-flight informational chunks that should not block startup fallback."""
+    return bool(getattr(response, '__dict__', {}).get(_PREFLIGHT_ATTR, False))
 
 
 def active() -> bool:

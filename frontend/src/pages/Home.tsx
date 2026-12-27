@@ -624,6 +624,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const respondApproval = useApprovalResponse(setApprovals);
   useApprovalSeen(approvals);
   const [question, setQuestion] = useState<QuestionRequest | null>(null);
+  const questionRef = useRef<QuestionRequest | null>(question);
+  questionRef.current = question;
   // Auto-approve everything: saved on the account, so the server answers
   // every card itself (browser, desktop app, chat apps, tasks).
   const autoApprove = useAutoApprove();
@@ -678,6 +680,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     action: 'answer' | 'cancel' | 'stop_timer',
     answer?: QuestionAnswer,
   ) => {
+    const isAutoSubmit = action === 'answer'
+      && Boolean(answer && 'auto_submitted' in answer && answer.auto_submitted === true);
     try {
       await api.post('/agents/question', {
         request_id: current.request_id,
@@ -685,18 +689,41 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         ...answer,
       });
       if (action === 'stop_timer') {
+        if (questionRef.current?.request_id === current.request_id) {
+          questionRef.current = { ...questionRef.current, auto_submit_seconds: null, auto_submit_at: null };
+        }
         setQuestion((pending) => pending?.request_id === current.request_id
           ? { ...pending, auto_submit_seconds: null, auto_submit_at: null }
           : pending);
       } else {
-        setQuestion((pending) => pending?.request_id === current.request_id ? null : pending);
-        setWaiting(true);
+        const wasActive = questionRef.current?.request_id === current.request_id;
+        if (wasActive) {
+          questionRef.current = null;
+          setQuestion((pending) => pending?.request_id === current.request_id ? null : pending);
+          if (action !== 'cancel') setWaiting(true);
+        }
       }
     } catch (error) {
       const status = (error as { response?: { status?: number } })?.response?.status;
-      if (status === 404) {
-        setQuestion((pending) => pending?.request_id === current.request_id ? null : pending);
-        setWaiting(true);
+      if (action === 'stop_timer' && (status === 404 || status === 409)) {
+        if (questionRef.current?.request_id === current.request_id) {
+          questionRef.current = { ...questionRef.current, auto_submit_seconds: null, auto_submit_at: null };
+        }
+        setQuestion((pending) => pending?.request_id === current.request_id
+          ? { ...pending, auto_submit_seconds: null, auto_submit_at: null }
+          : pending);
+        return;
+      }
+      if (isAutoSubmit && status === 409) {
+        return;
+      }
+      if (isAutoSubmit && status === 404) {
+        const wasActive = questionRef.current?.request_id === current.request_id;
+        if (wasActive) {
+          questionRef.current = null;
+          setQuestion((pending) => pending?.request_id === current.request_id ? null : pending);
+          setWaiting(true);
+        }
         return;
       }
       throw error;
@@ -1963,6 +1990,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setStopError(null);
     setPlanning(null);
     setApprovals([]);
+    questionRef.current = null;
     setQuestion(null);
     setIsStreaming(false);
     setFollowSid(null);
@@ -2043,6 +2071,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         setStopError(null);
         setPlanning(null);
         setApprovals([]);
+        questionRef.current = null;
         setQuestion(null);
         if (run) {
           // Still working on the server: show what it has done so far and
@@ -2109,6 +2138,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setIsStreaming(false);
     setPlanning(null);
     setApprovals([]);
+    questionRef.current = null;
     setQuestion(null);
     setFollowSid(null);
     if (reason === 'stopped') stopRunningTools();
@@ -2650,6 +2680,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             && Array.isArray(req.options)
             && typeof req.allow_free_text === 'boolean'
           ) {
+            questionRef.current = req;
             setQuestion(req);
             setWaiting(false);
             setStreaming(false);
@@ -2657,7 +2688,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           break;
         }
         case 'question_resolved': {
-          setQuestion((pending) => pending?.request_id === event.request_id ? null : pending);
+          const rid = event.request_id;
+          if (rid && questionRef.current?.request_id === rid) {
+            questionRef.current = null;
+            setQuestion((pending) => pending?.request_id === rid ? null : pending);
+            setWaiting(true);
+          }
           break;
         }
         case 'recording': {
