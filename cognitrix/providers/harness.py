@@ -856,6 +856,10 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
             Path(settings_file).write_text(json.dumps(
                 {'mcpServers': {SERVER_NAME: {'type': 'http', 'url': tools_url}}}), encoding='utf-8')
             argv += ['--mcp-config', settings_file, '--allowedTools', f'mcp__{SERVER_NAME}']
+            # Process-wide across all MCP servers in this Claude Code subprocess
+            # (Claude Code has no per-server timeout flag); follow-up parity for
+            # copilot-cli / antigravity-cli can be added once they expose one.
+            env['MCP_TOOL_TIMEOUT'] = str(TURN_TIMEOUT * 1000)
         if mode == 'ask' or (ask_reads and tools_url and mode in ('edit', 'read_only')):
             argv += ['--permission-prompt-tool', f'mcp__{SERVER_NAME}__{APPROVE_TOOL}']
         # '=' form: --add-dir takes several values and would swallow what follows.
@@ -896,7 +900,8 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
             # No quotes (they don't survive .cmd wrappers): Codex reads a value
             # that isn't valid TOML as a plain string.
             argv += ['-c', f'mcp_servers.{SERVER_NAME}.url={tools_url}',
-                     '-c', f'mcp_servers.{SERVER_NAME}.default_tools_approval_mode=approve']
+                     '-c', f'mcp_servers.{SERVER_NAME}.default_tools_approval_mode=approve',
+                     '-c', f'mcp_servers.{SERVER_NAME}.tool_timeout_sec={TURN_TIMEOUT}']
         if resume:
             argv += [resume]
         return argv + ['-'], env
@@ -934,7 +939,10 @@ def build_command(key: str, program: str, *, mode: str, model: str, effort: str,
         if prompt_file:
             config['instructions'] = [Path(prompt_file).as_posix()]
         if tools_url:
-            config['mcp'] = {SERVER_NAME: {'type': 'remote', 'url': tools_url, 'enabled': True, 'oauth': False}}
+            config['mcp'] = {SERVER_NAME: {
+                'type': 'remote', 'url': tools_url, 'enabled': True, 'oauth': False,
+                'timeout': TURN_TIMEOUT * 1000,
+            }}
         env['OPENCODE_CONFIG_CONTENT'] = json.dumps(config)
         argv = [program, 'run', '--format', 'json', '--dir', cwd]
         if model:
@@ -995,7 +1003,8 @@ def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, to
         argv = [program, 'app-server']
         if tools_url:
             argv += ['-c', f'mcp_servers.{SERVER_NAME}.url={tools_url}',
-                     '-c', f'mcp_servers.{SERVER_NAME}.default_tools_approval_mode=approve']
+                     '-c', f'mcp_servers.{SERVER_NAME}.default_tools_approval_mode=approve',
+                     '-c', f'mcp_servers.{SERVER_NAME}.tool_timeout_sec={TURN_TIMEOUT}']
         if fast:
             argv += ['-c', 'service_tier=fast']
         return argv, {}, []
@@ -1021,7 +1030,10 @@ def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, to
         if prompt_file:
             config['instructions'] = [Path(prompt_file).as_posix()]
         if tools_url:
-            config['mcp'] = {SERVER_NAME: {'type': 'remote', 'url': tools_url, 'enabled': True, 'oauth': False}}
+            config['mcp'] = {SERVER_NAME: {
+                'type': 'remote', 'url': tools_url, 'enabled': True, 'oauth': False,
+                'timeout': TURN_TIMEOUT * 1000,
+            }}
         env['OPENCODE_CONFIG_CONTENT'] = json.dumps(config)
     elif key in ('copilot-cli', 'antigravity-cli') and tools_url:
         # On the session, not agy's per-turn workspace folder: a resumed agy

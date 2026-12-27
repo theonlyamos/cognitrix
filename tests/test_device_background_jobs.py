@@ -128,3 +128,31 @@ async def test_merge_rejoin_keeps_live_group_job_preferences(two):
         assert device.one('SELECT level FROM proactivity_settings WHERE user_id=?', device.owner)[0] == 'brief'
         assert tuple(device.one('SELECT review_enabled, dream_enabled FROM memory_settings WHERE user_id=?',
                                 device.owner)) == (1, 1)
+
+
+@pytest.mark.sqlite_only
+async def test_question_timeout_action_syncs_and_survives_pause_copied_jobs(pair):
+    from odbms import DBMS
+
+    from cognitrix.assistant import proactivity as p
+    from cognitrix.devices import tables as device_tables
+
+    a, b = pair
+    rule = device_tables.rule('proactivity_settings')
+    assert rule is not None
+    assert 'question_timeout_action' not in rule.skipped_columns()
+
+    await DBMS.initialize_async('sqlite', database=str(a.path))
+    await p.save_settings(a.owner, level='eager', question_timeout_action='wait')
+    sync(a, b)
+
+    await DBMS.initialize_async('sqlite', database=str(b.path))
+    assert (await p.get_settings(b.owner)).question_timeout_action == 'wait'
+    assert await p.question_timeout_action_for(b.owner) == 'wait'
+
+    tables = {row[0] for row in b.run("SELECT name FROM sqlite_master WHERE type='table'")}
+    p.pause_copied_jobs(b.db, b.owner, tables)
+    paused = await p.get_settings(b.owner)
+    assert paused.level == 'off'
+    assert paused.question_timeout_action == 'wait'
+    assert await p.question_timeout_action_for(b.owner) == 'wait'

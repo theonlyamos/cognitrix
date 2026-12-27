@@ -129,6 +129,8 @@ export interface InboxQuestion {
     options?: { id: string; label: string; description?: string | null }[];
     allow_free_text?: boolean;
     recommended_option_id?: string | null;
+    auto_submit_seconds?: number | null;
+    auto_submit_at?: string | null;
     [key: string]: unknown;
   };
   created_at: string | null;

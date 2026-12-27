@@ -49,12 +49,13 @@ export function SettingRow({
 }
 
 export function Segmented<T extends string>({
-  label, value, options, onChange,
+  label, value, options, onChange, disabled,
 }: {
   label: string;
   value: T;
   options: { value: T; label: string }[];
   onChange: (v: T) => void;
+  disabled?: boolean;
 }) {
   return (
     <div role="radiogroup" aria-label={label} className="flex w-full gap-0.5 rounded-lg border border-line p-0.5 sm:inline-flex sm:w-auto">
@@ -64,9 +65,10 @@ export function Segmented<T extends string>({
           type="button"
           role="radio"
           aria-checked={value === o.value}
+          disabled={disabled}
           onClick={() => onChange(o.value)}
           className={cn(
-            'min-h-10 flex-1 rounded-md px-2 py-1 text-[12.5px] leading-tight sm:h-8 sm:min-h-0 sm:flex-none sm:px-2.5 sm:py-0 md:h-7',
+            'min-h-10 flex-1 rounded-md px-2 py-1 text-[12.5px] leading-tight disabled:cursor-not-allowed disabled:opacity-60 sm:h-8 sm:min-h-0 sm:flex-none sm:px-2.5 sm:py-0 md:h-7',
             value === o.value ? 'bg-panel-2 font-medium text-fg' : 'text-fg-dim hover:text-fg',
           )}
         >
