@@ -219,6 +219,8 @@ export function stageTargetToActiveViewStage(target: StageTarget): ActiveViewSta
         mode: target.mode,
         ...(target.fileId ? { id: target.fileId } : {}),
       };
+    case 'interactive':
+      return { kind: 'interactive', id: target.cardId };
   }
 }
 

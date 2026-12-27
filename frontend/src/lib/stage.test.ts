@@ -14,8 +14,9 @@ import {
 } from '@/lib/stage';
 
 describe('stage constants', () => {
-  it('exposes the canonical 15 StageKind values and 17 SettingsSectionId values', () => {
-    expect(STAGE_KINDS).toHaveLength(15);
+  it('exposes the canonical 16 StageKind values and 17 SettingsSectionId values', () => {
+    expect(STAGE_KINDS).toHaveLength(16);
+    expect(STAGE_KINDS).toContain('interactive');
     expect(SETTINGS_SECTIONS).toHaveLength(17);
   });
 });
@@ -242,7 +243,7 @@ describe('stageTargetToCanonicalRoute and routeToStageTarget', () => {
 });
 
 describe('serializeStageToQuery and parseStageFromSearch', () => {
-  it('round-trips representative targets across all 15 kinds', () => {
+  it('round-trips representative targets across all 16 kinds', () => {
     const samples: StageTarget[] = [
       { kind: 'artifact', id: 'art-1', threadId: 'th-2' },
       { kind: 'hosted_app', id: 'app-1', source: 'hosted' },
@@ -266,6 +267,7 @@ describe('serializeStageToQuery and parseStageFromSearch', () => {
       { kind: 'arena', id: 'ar-1' },
       { kind: 'files', mode: 'file', fileId: 'f-1' },
       { kind: 'files', mode: 'changes' },
+      { kind: 'interactive', cardId: 'card-1' },
     ];
 
     for (const sample of samples) {

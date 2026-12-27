@@ -57,20 +57,38 @@ describe('ArtifactFrame theme sync', () => {
     act(() => {
       window.dispatchEvent(new MessageEvent('message', { data: { cognitrix: 1, type: 'ready' }, source: win }));
     });
-    expect(posted).toContainEqual({ cognitrix: 1, type: 'theme', theme: 'light' });
+    expect(posted).toContainEqual({
+      cognitrix: 1,
+      type: 'theme',
+      theme: 'light',
+      tokens: expect.any(Object),
+      reduceMotion: expect.any(Boolean),
+    });
 
     posted.length = 0;
     act(() => {
       screen.getByRole('button', { name: 'toggle-theme' }).click();
     });
     expect(iframe.style.colorScheme).toBe('dark');
-    expect(posted).toContainEqual({ cognitrix: 1, type: 'theme', theme: 'dark' });
+    expect(posted).toContainEqual({
+      cognitrix: 1,
+      type: 'theme',
+      theme: 'dark',
+      tokens: expect.any(Object),
+      reduceMotion: expect.any(Boolean),
+    });
 
     // A subsequent ready (e.g. iframe reload) receives the updated live theme.
     posted.length = 0;
     act(() => {
       window.dispatchEvent(new MessageEvent('message', { data: { cognitrix: 1, type: 'ready' }, source: win }));
     });
-    expect(posted).toContainEqual({ cognitrix: 1, type: 'theme', theme: 'dark' });
+    expect(posted).toContainEqual({
+      cognitrix: 1,
+      type: 'theme',
+      theme: 'dark',
+      tokens: expect.any(Object),
+      reduceMotion: expect.any(Boolean),
+    });
   });
 });

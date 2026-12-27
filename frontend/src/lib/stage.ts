@@ -1,6 +1,6 @@
 import { isSafeInternalRoute } from '@/lib/uiActions';
 
-/** Canonical 15-kind Dynamic Stage discriminator shared across frontend, ui_action bus, and URL sync. */
+/** Canonical 16-kind Dynamic Stage discriminator shared across frontend, ui_action bus, and URL sync. */
 export const STAGE_KINDS = [
   'artifact',
   'hosted_app',
@@ -17,6 +17,7 @@ export const STAGE_KINDS = [
   'board',
   'arena',
   'files',
+  'interactive',
 ] as const;
 
 export type StageKind = (typeof STAGE_KINDS)[number];
@@ -98,6 +99,13 @@ export type StageTarget =
       source?: string;
       path?: string;
       seq?: number;
+      label?: string;
+    }
+  | {
+      kind: 'interactive';
+      cardId: string;
+      sessionId?: string;
+      title?: string;
       label?: string;
     };
 
@@ -367,7 +375,7 @@ export function normalizeSettingsSection(
   return anchor ? { section: 'account', anchor } : { section: 'account' };
 }
 
-/** Validate and normalize an unknown Stage target payload against the canonical 15-kind allowlist. */
+/** Validate and normalize an unknown Stage target payload against the canonical 16-kind allowlist. */
 export function normalizeStageTarget(raw: unknown): StageTarget | null {
   if (!isRecord(raw)) return null;
   const rawKind = typeof raw.kind === 'string' ? raw.kind.trim().toLowerCase() : '';
@@ -559,6 +567,19 @@ export function normalizeStageTarget(raw: unknown): StageTarget | null {
         ...(seq !== undefined ? { seq } : {}),
       });
     }
+
+    case 'interactive': {
+      const cardId = sanitizeId(raw.cardId ?? raw.card_id ?? raw.id);
+      if (!cardId) return null;
+      const sessionId = sanitizeId(raw.sessionId ?? raw.session_id);
+      const title = sanitizeLabel(raw.title);
+      return withLabel({
+        kind: 'interactive',
+        cardId,
+        ...(sessionId ? { sessionId } : {}),
+        ...(title ? { title } : {}),
+      });
+    }
   }
 }
 
@@ -603,6 +624,8 @@ export function stageTargetKey(target: StageTarget): string {
         return `files:changes:${target.source ?? 'chat'}`;
       }
       return 'files:inspector';
+    case 'interactive':
+      return `interactive:${target.cardId}`;
   }
 }
 
@@ -655,6 +678,8 @@ export function stageTargetLabel(target: StageTarget): string {
         return base || 'File';
       }
       return 'Inspector';
+    case 'interactive':
+      return target.title?.trim() || 'Interactive View';
   }
 }
 
@@ -668,6 +693,7 @@ export function stageTargetToCanonicalRoute(target: StageTarget): string | null 
   switch (target.kind) {
     case 'computer':
     case 'files':
+    case 'interactive':
       return null;
 
     case 'artifact': {
@@ -1089,6 +1115,12 @@ export function serializeStageToQuery(target: StageTarget): SerializedStageQuery
         stage: target.fileId ? `files:${target.fileId}` : 'files',
         stage_sub: target.mode,
       };
+
+    case 'interactive':
+      return {
+        stage: 'interactive',
+        stage_sub: target.cardId,
+      };
   }
 }
 
@@ -1255,6 +1287,17 @@ export function parseStageFromSearch(search: string): ParsedStageSearch {
         ...(rawSub ? { mode: rawSub } : {}),
       };
       break;
+    case 'interactive': {
+      if (rawId && rawSub) {
+        return { target: null, hasParam: true, malformed: true };
+      }
+      const cardId = rawSub ?? rawId;
+      if (!cardId || !sanitizeId(cardId)) {
+        return { target: null, hasParam: true, malformed: true };
+      }
+      candidate = { kind, cardId };
+      break;
+    }
   }
 
   const target = normalizeStageTarget(candidate);
