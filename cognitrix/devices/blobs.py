@@ -2385,12 +2385,16 @@ def _mirror_lock(svc: Any) -> asyncio.Lock:
 async def mirror_tick(svc: Any) -> dict[str, int]:
     """One mirroring pass:
 
-    1. All devices: eagerly pull latest ``ArtifactVersion`` sources ``<= 2 MiB``,
-       ``ProducedFile`` thumbnails, and any locally ``pinned_offline=1`` items.
-    2. Always-On Mirror devices (``svc.mirror_enabled()``): eagerly pull all
-       synced blobs (``ArtifactVersion``, ``ProducedFile``, ``Artifact``) within
-       ``mirror_budget_mb``, then enforce LRU eviction respecting ``pinned_offline``
-       and deprioritizing sole-holder ``made_on`` blobs.
+    1. Non-mirror devices: eagerly pull latest ``ArtifactVersion`` sources
+       ``<= 2 MiB``, ``ProducedFile`` thumbnails, and any locally
+       ``pinned_offline=1`` items.
+    2. Always-On Mirror devices (``svc.mirror_enabled()``): pull ``ProducedFile``
+       thumbnails and locally ``pinned_offline=1`` items, then pull synced blobs
+       (``ArtifactVersion``, ``ProducedFile``, ``Artifact``) within the single
+       ``mirror_budget_mb`` window (so latest small pages obey the same budget
+       and cannot download-then-evict thrash), then enforce LRU eviction
+       respecting ``pinned_offline`` and deprioritizing sole-holder ``made_on``
+       blobs.
     """
     stats = {'pulled': 0, 'thumbs': 0, 'evicted': 0}
     if svc is None or getattr(svc, 'engine', None) is None:
@@ -2403,7 +2407,8 @@ async def mirror_tick(svc: Any) -> dict[str, int]:
         budget_bytes = max(MIN_MIRROR_BUDGET_MB, min(MAX_MIRROR_BUDGET_MB, budget_mb)) * 1024 * 1024
 
         if svc.channels:
-            stats['pulled'] += await _pull_eager_small_pages(svc)
+            if not is_mirror:
+                stats['pulled'] += await _pull_eager_small_pages(svc)
             stats['thumbs'] += await _pull_produced_thumbs(svc)
         stats['pulled'] += await _pull_pinned_items(svc)
         if svc.channels and is_mirror:
@@ -2950,14 +2955,17 @@ def _collect_mirror_missing(svc: Any, budget_bytes: int) -> tuple[list[dict[str,
     unpinned.sort(key=lambda e: (e['created'], e['sort_id']), reverse=True)
     missing: list[dict[str, Any]] = []
     remaining = max(0, budget_bytes - used)
+    kept_local = 0
     for e in unpinned:
         sz = max(0, int(e['size_bytes'] or 0))
         if sz > remaining:
             continue
         remaining -= sz
-        if not e['local']:
+        if e['local']:
+            kept_local += sz
+        else:
             missing.append(e)
-    return missing, max(0, budget_bytes - used)
+    return missing, max(0, budget_bytes - used - kept_local)
 
 
 async def _pull_mirror_all(svc: Any, budget_bytes: int) -> int:
@@ -2972,7 +2980,10 @@ async def _pull_mirror_all(svc: Any, budget_bytes: int) -> int:
         return 0
     prod_root = await asyncio.to_thread(_produced_root, svc)
 
-    for item in items:
+    # Pull oldest-to-newest within the selected budget window so syncblobs.last_used
+    # stays aligned with recency order and LRU eviction drops the oldest mirrored
+    # item first when a newer item later arrives.
+    for item in reversed(items):
         if getattr(svc, '_closing', False) or getattr(svc, 'engine', None) is None or not svc.channels:
             break
         if remaining_budget <= 0:

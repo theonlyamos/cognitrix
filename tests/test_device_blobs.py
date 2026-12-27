@@ -1453,3 +1453,68 @@ async def test_produced_file_availability_accounts_for_local_sandbox_and_paired_
         assert avail_pc_nonserving['device_name'] == 'Studio PC'
     finally:
         await asyncio.gather(sa.stop(), sb.stop(), return_exceptions=True)
+
+
+async def test_mirror_tick_applies_budget_to_eager_small_pages_without_thrashing(two, tmp_path, monkeypatch):  # noqa: F811
+    """On a mirror whose latest small-page sources exceed its budget, mirror_tick
+    must respect the budget window instead of downloading every small page via
+    _pull_eager_small_pages() and immediately evicting/re-downloading them."""
+    da, dm, sa, sm = two
+    sa.workdir = tmp_path / 'a-work'
+    sm.workdir = tmp_path / 'm-work'
+    monkeypatch.setattr(blobs, 'MIN_MIRROR_BUDGET_MB', 1)
+    monkeypatch.setattr(blobs, 'schedule_mirror', lambda _svc: None)
+    sa.home.save_settings({'mirror': False, 'mirror_budget_mb': 10240})
+    sm.home.save_settings({'mirror': True, 'mirror_budget_mb': 1})
+    await _pair(sa, sm)
+    await _until(lambda: len(sa.channels) == 1 and len(sm.channels) == 1)
+
+    a_id = sa.home.identity().id
+    page_size = 400 * 1024  # 400 KiB <= EAGER_PAGE_MAX_BYTES (2 MiB); 5 pages = 2.0 MiB > 1 MiB budget
+    created_pages: list[tuple[str, str, bytes]] = []
+    for idx in range(1, 6):
+        payload = (f'page-{idx}-'.encode() * ((page_size // 7) + 1))[:page_size]
+        sha = _sha(payload)
+        pid = _page(da, title=f'Small Page {idx}', size_bytes=page_size)
+        vid = _version(da, pid, 1, sha256=sha, size_bytes=page_size, made_on=a_id)
+        da.run('UPDATE artifact_versions SET created=? WHERE id=?', f'2026-12-26 00:00:0{idx}', vid)
+        da.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid, pid)
+        _write_page_src(sa, pid, vid, payload)
+        created_pages.append((pid, vid, payload))
+
+    for _, vid, _ in created_pages:
+        assert await _until(lambda v=vid: dm.one('SELECT id FROM artifact_versions WHERE id=?', v) is not None)
+
+    # Tick 1: pulls ONLY the 2 newest small pages that fit inside the 1 MiB budget, with 0 evictions.
+    stats1 = await blobs.mirror_tick(sm)
+    assert stats1['pulled'] == 2
+    assert stats1['evicted'] == 0
+    present = [blobs._version_path(pid, vid, sm).is_file() for pid, vid, _ in created_pages]  # noqa: SLF001
+    assert present == [False, False, False, True, True]
+
+    # Tick 2: steady state -> 0 pulled, 0 evicted (no download-then-evict thrashing).
+    stats2 = await blobs.mirror_tick(sm)
+    assert stats2['pulled'] == 0
+    assert stats2['evicted'] == 0
+
+    # Tick 3: a 6th newer small page arrives -> pulls only page 6 and evicts only page 4 (oldest kept).
+    payload6 = (b'page-6-' * ((page_size // 7) + 1))[:page_size]
+    sha6 = _sha(payload6)
+    pid6 = _page(da, title='Small Page 6', size_bytes=page_size)
+    vid6 = _version(da, pid6, 1, sha256=sha6, size_bytes=page_size, made_on=a_id)
+    da.run('UPDATE artifact_versions SET created=? WHERE id=?', '2026-12-26 00:00:06', vid6)
+    da.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid6, pid6)
+    _write_page_src(sa, pid6, vid6, payload6)
+    created_pages.append((pid6, vid6, payload6))
+    assert await _until(lambda: dm.one('SELECT id FROM artifact_versions WHERE id=?', vid6) is not None)
+
+    stats3 = await blobs.mirror_tick(sm)
+    assert stats3['pulled'] == 1
+    assert stats3['evicted'] == 1
+    present3 = [blobs._version_path(pid, vid, sm).is_file() for pid, vid, _ in created_pages]  # noqa: SLF001
+    assert present3 == [False, False, False, False, True, True]
+
+    # Tick 4: steady state again -> 0 pulled, 0 evicted (no LRU cascade).
+    stats4 = await blobs.mirror_tick(sm)
+    assert stats4['pulled'] == 0
+    assert stats4['evicted'] == 0
