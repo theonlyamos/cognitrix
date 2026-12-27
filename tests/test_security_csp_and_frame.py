@@ -1,0 +1,443 @@
+"""Phase 0 security hardening tests: CSP (desktop + web + allowlist),
+Tauri navigation scheme restriction, and artifact frame sanitization & theme bridge.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _parse_csp_directives(policy: str) -> dict[str, str]:
+    directives: dict[str, str] = {}
+    for part in policy.split(';'):
+        part = part.strip()
+        if not part:
+            continue
+        name, _, value = part.partition(' ')
+        directives[name] = value.strip()
+    return directives
+
+
+# ---------------------------------------------------------------------------
+# 1. Desktop & Web CSP + COGNITRIX_IMAGE_ALLOWLIST
+# ---------------------------------------------------------------------------
+
+def test_default_csp_blocks_blanket_external_images(monkeypatch):
+    from cognitrix.api import main
+
+    monkeypatch.delenv('COGNITRIX_CSP', raising=False)
+    monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+    monkeypatch.delenv('COGNITRIX_IMAGE_ALLOWLIST', raising=False)
+
+    policy = main._content_security_policy()
+    assert policy == main._DEFAULT_CSP
+    directives = _parse_csp_directives(policy)
+    assert directives['img-src'] == "'self' data: blob:"
+    assert 'https:' not in directives['img-src']
+    assert 'http:' not in directives['img-src']
+    assert directives['script-src'] == "'self'"
+    assert directives['object-src'] == "'none'"
+    assert directives['frame-ancestors'] == "'none'"
+
+
+def test_desktop_csp_is_strict_and_reenabled(monkeypatch, tmp_path):
+    from cognitrix.api import main
+
+    build = tmp_path / 'dist'
+    build.mkdir()
+    (build / 'index.html').write_text('<!doctype html><title>Cognitrix</title>', encoding='utf-8')
+    monkeypatch.setattr(main, 'FRONTEND_BUILD_DIR', build)
+    monkeypatch.delenv('COGNITRIX_CSP', raising=False)
+    monkeypatch.delenv('COGNITRIX_IMAGE_ALLOWLIST', raising=False)
+    monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
+
+    policy = main._content_security_policy()
+    assert policy == main._DESKTOP_CSP
+    assert policy != ''
+
+    directives = _parse_csp_directives(policy)
+    assert directives['default-src'] == "'self'"
+    assert directives['script-src'] == "'self'"
+    assert directives['style-src'] == "'self' 'unsafe-inline'"
+    assert directives['img-src'] == "'self' data: blob:"
+    assert directives['media-src'] == "'self' data: blob:"
+    assert directives['font-src'] == "'self' data:"
+    assert directives['connect-src'] == (
+        "'self' http://127.0.0.1:* ws://127.0.0.1:* ws: wss: "
+        "ipc: http://ipc.localhost https://ipc.localhost"
+    )
+    assert directives['worker-src'] == "'self' blob:"
+    assert directives['object-src'] == "'none'"
+    assert directives['base-uri'] == "'self'"
+    assert directives['form-action'] == "'self'"
+    assert directives['frame-ancestors'] == "'none'"
+
+    # Tailscale requests still receive the tighter web _DEFAULT_CSP (no Tauri IPC).
+    tailscale_policy = main._content_security_policy(through_tailscale=True)
+    assert tailscale_policy == main._DEFAULT_CSP
+    assert 'ipc:' not in tailscale_policy
+
+    # SecurityHeaders middleware sends _DESKTOP_CSP on HTML pages.
+    client = TestClient(main.app)
+    res = client.get('/home')
+    assert res.status_code == 200
+    assert res.headers['content-security-policy'] == main._DESKTOP_CSP
+
+
+def test_csp_off_and_custom_override_work_on_desktop_and_web(monkeypatch):
+    from cognitrix.api import main
+
+    monkeypatch.delenv('COGNITRIX_IMAGE_ALLOWLIST', raising=False)
+    for desktop in (False, True):
+        if desktop:
+            monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
+        else:
+            monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+
+        for off_val in ('off', 'OFF', '0', 'false', 'none'):
+            monkeypatch.setenv('COGNITRIX_CSP', off_val)
+            assert main._content_security_policy() == ''
+
+        monkeypatch.setenv('COGNITRIX_CSP', "default-src 'self'; object-src 'none'")
+        assert main._content_security_policy() == "default-src 'self'; object-src 'none'"
+
+
+def test_image_allowlist_valid_hosts_via_env_and_app_settings(monkeypatch):
+    from cognitrix import app_settings
+    from cognitrix.api import main
+
+    monkeypatch.delenv('COGNITRIX_CSP', raising=False)
+    monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+    monkeypatch.delenv('COGNITRIX_IMAGE_ALLOWLIST', raising=False)
+
+    # Via env var (also works when app_settings._env_fallback is False).
+    monkeypatch.setattr(app_settings, '_env_fallback', False)
+    monkeypatch.setenv(
+        'COGNITRIX_IMAGE_ALLOWLIST',
+        'https://cdn.example.com, https://IMAGES.Example.Org:8443, https://cdn.example.com',
+    )
+    web_policy = main._content_security_policy()
+    web_directives = _parse_csp_directives(web_policy)
+    assert web_directives['img-src'] == "'self' data: blob: https://cdn.example.com https://images.example.org:8443"
+
+    # Desktop CSP also honors COGNITRIX_IMAGE_ALLOWLIST.
+    monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
+    desktop_policy = main._content_security_policy()
+    desktop_directives = _parse_csp_directives(desktop_policy)
+    assert desktop_directives['img-src'] == "'self' data: blob: https://cdn.example.com https://images.example.org:8443"
+    assert 'ipc:' in desktop_directives['connect-src']
+
+    # App setting override takes precedence over env var.
+    app_settings.override('COGNITRIX_IMAGE_ALLOWLIST', 'https://assets.cognitrix.dev')
+    try:
+        overridden = _parse_csp_directives(main._content_security_policy())
+        assert overridden['img-src'] == "'self' data: blob: https://assets.cognitrix.dev"
+    finally:
+        app_settings.override('COGNITRIX_IMAGE_ALLOWLIST', None)
+
+
+@pytest.mark.parametrize('bad_entry', [
+    "https://cdn.example.com; script-src 'unsafe-inline'",
+    "https://cdn.example.com https://other.example.com",
+    "https://cdn.example.com\nscript-src 'unsafe-inline'",
+    "https://cdn.example.com\r\nX-Injected: 1",
+    "https://*.example.com",
+    "*",
+    "http://insecure.example.com",
+    "javascript:alert(1)",
+    "data:text/html,<script>alert(1)</script>",
+    "https://cdn.example.com/path",
+    "https://cdn.example.com?q=1",
+    "https://cdn.example.com#frag",
+    "https://user:pass@cdn.example.com",
+    "https://bad_host.example.com",
+    "https://-leading.example.com",
+    "https://cdn.example.com:99999",
+    "'unsafe-inline'",
+    "https://cdn.example.com\\evil",
+])
+def test_image_allowlist_rejects_injection_and_malformed_entries(monkeypatch, bad_entry):
+    from cognitrix.api import main
+
+    monkeypatch.delenv('COGNITRIX_CSP', raising=False)
+    monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+
+    assert main._parse_image_allowlist(bad_entry) == []
+
+    # Mixed with a valid origin: only the valid origin survives.
+    monkeypatch.setenv('COGNITRIX_IMAGE_ALLOWLIST', f'https://good.example.com, {bad_entry}')
+    policy = main._content_security_policy()
+    directives = _parse_csp_directives(policy)
+    assert directives['img-src'] == "'self' data: blob: https://good.example.com"
+    assert len(directives) == len(_parse_csp_directives(main._DEFAULT_CSP))
+
+
+# ---------------------------------------------------------------------------
+# 2. Tauri desktop navigation hardening (desktop/src-tauri/src/lib.rs)
+# ---------------------------------------------------------------------------
+
+def test_tauri_allow_navigation_blocks_data_scheme():
+    lib_rs = (REPO_ROOT / 'desktop' / 'src-tauri' / 'src' / 'lib.rs').read_text(encoding='utf-8')
+
+    match = re.search(
+        r'pub\(crate\)\s+fn\s+allow_navigation\s*\([^)]*\)\s*->\s*bool\s*\{(?P<body>.*?)\n\}',
+        lib_rs,
+        re.DOTALL,
+    )
+    assert match is not None, 'allow_navigation function not found in desktop/src-tauri/src/lib.rs'
+    body = match.group('body')
+
+    # Must block top-level data: navigation.
+    assert 'url.scheme() == "data"' not in body
+    assert '"data"' not in body
+
+    # Must keep the intended allowed schemes/origins.
+    assert 'if local_app || engine || dev_ui || url.scheme() == "about" || url.scheme() == "blob"' in body
+
+    # External browser fallback must also never open data: URLs.
+    browser_match = re.search(
+        r'fn\s+is_browser_link\s*\([^)]*\)\s*->\s*bool\s*\{(?P<body>.*?)\n\}',
+        lib_rs,
+        re.DOTALL,
+    )
+    assert browser_match is not None
+    assert 'matches!(url.scheme(), "http" | "https" | "mailto")' in browser_match.group('body')
+
+
+# ---------------------------------------------------------------------------
+# 3. Artifact frame.py Markdown sanitization & theme token bridge
+# ---------------------------------------------------------------------------
+
+def _extract_markdown_script(doc: str) -> str:
+    scripts = re.findall(r'<script>(.*?)</script>', doc, re.DOTALL)
+    assert len(scripts) >= 2
+    return scripts[-1]
+
+
+def test_frame_markdown_sanitization_and_theme_bridge_present():
+    from cognitrix.artifact_pages import frame
+
+    doc = frame.render('# Hello', 'markdown', 'Test')
+    script = _extract_markdown_script(doc)
+
+    # Uses inert <template> and strips all dangerous tags/attrs/URLs.
+    assert 'document.createElement("template")' in script
+    assert 'sanitizeMarkdown(tpl.content)' in script
+    for tag in ('script', 'iframe', 'object', 'embed', 'form', 'base', 'meta', 'link', 'style', 'template'):
+        assert tag in script
+    assert 'name.indexOf("on")===0||name==="srcdoc"' in script
+    for attr in ('href', 'src', 'action', 'formaction', 'xlink:href'):
+        assert f'"{attr}"' in script
+    assert 'javascript:' in script and 'vbscript:' in script and 'text\\/html' in script
+
+    # Runtime theme handler validates CSS custom properties and reduceMotion.
+    assert '/^--[a-z0-9-]+$/' in frame.RUNTIME
+    assert 'url\\s*\\(' in frame.RUNTIME
+    assert 'dataset.cognitrixReduceMotion' in frame.RUNTIME
+    assert 'dataset.cognitrixTheme' in frame.RUNTIME
+    assert 'data-cognitrix-reduce-motion="true"' in frame.BASE_STYLE
+
+
+def test_frame_runtime_and_markdown_sanitizer_behavior_in_node():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node is not installed in this environment')
+
+    from cognitrix.artifact_pages import frame
+
+    md_script = _extract_markdown_script(frame.render('# Test', 'markdown', 'Test'))
+    fn_match = re.search(r'(function sanitizeMarkdown\(root\)\{.*?\})if\(window\.marked\)', md_script)
+    assert fn_match is not None, 'sanitizeMarkdown function not found in rendered markdown script'
+    sanitize_fn_src = fn_match.group(1)
+
+    node_env = {k: v for k, v in os.environ.items() if k not in ('LD_LIBRARY_PATH', 'LD_PRELOAD')}
+
+    # 1. Verify both RUNTIME and the rendered markdown script are valid JS syntax.
+    for label, js in (('RUNTIME', frame.RUNTIME), ('markdown_script', md_script)):
+        check = subprocess.run([node, '--check'], input=js, text=True, capture_output=True, timeout=15, env=node_env)
+        assert check.returncode == 0, f'{label} JS syntax error: {check.stderr}'
+
+    # 2. Execute RUNTIME theme handler with valid + malicious payloads.
+    runtime_harness = r"""
+const listeners = {};
+const dispatched = [];
+const styleProps = {};
+const docEl = {
+  dataset: {},
+  scrollWidth: 800,
+  scrollHeight: 600,
+  style: {
+    cursor: '',
+    setProperty(k, v) { styleProps[k] = v; },
+  },
+};
+const parentWin = { postMessage() {} };
+globalThis.parent = parentWin;
+globalThis.window = {
+  addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+  dispatchEvent(ev) { dispatched.push(ev); },
+  pageXOffset: 0,
+  pageYOffset: 0,
+};
+globalThis.document = {
+  documentElement: docEl,
+  body: { scrollHeight: 600, style: {} },
+  addEventListener() {},
+};
+globalThis.CustomEvent = function(type, init) { this.type = type; this.detail = init && init.detail; };
+globalThis.setInterval = () => 0;
+
+""" + frame.RUNTIME + r"""
+
+const onMessage = listeners.message[0];
+
+// Ignored: wrong source
+onMessage({
+  source: {},
+  data: { cognitrix: 1, type: 'theme', theme: 'dark', tokens: { '--spoof': '#fff' }, reduceMotion: true },
+});
+
+// Accepted: valid + malicious tokens
+onMessage({
+  source: parentWin,
+  data: {
+    cognitrix: 1,
+    type: 'theme',
+    theme: 'dark',
+    reduceMotion: true,
+    tokens: {
+      '--bg-primary': '#0b0c0e',
+      '--accent-color': 'rgb(198, 242, 78)',
+      '--font-size-1': '15px',
+      'background': 'red',
+      '--BadUpper': '#fff',
+      '--bad_underscore': '#fff',
+      '--semicolon': 'red; color: blue',
+      '--brace-open': '{ color: red }',
+      '--brace-close': 'red } body { color: blue',
+      '--url-exfil': 'url(https://evil.example/leak.png)',
+      '--url-spaced': 'URL (https://evil.example/leak.png)',
+      '--newline': 'red\ncolor: blue',
+      '--backslash': 'red\\75rl(x)',
+      '--non-string': 123,
+      '--too-long': 'a'.repeat(300),
+      '--empty': '   ',
+    },
+  },
+});
+
+console.log(JSON.stringify({
+  dataset: docEl.dataset,
+  styleProps,
+  dispatched,
+}));
+"""
+    res = subprocess.run([node, '-e', runtime_harness], text=True, capture_output=True, timeout=15, env=node_env)
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out['dataset'] == {'cognitrixTheme': 'dark', 'cognitrixReduceMotion': 'true'}
+    assert out['styleProps'] == {
+        '--bg-primary': '#0b0c0e',
+        '--accent-color': 'rgb(198, 242, 78)',
+        '--font-size-1': '15px',
+    }
+    assert len(out['dispatched']) == 1
+    assert out['dispatched'][0] == {
+        'type': 'cognitrix:theme',
+        'detail': {
+            'theme': 'dark',
+            'tokens': {
+                '--bg-primary': '#0b0c0e',
+                '--accent-color': 'rgb(198, 242, 78)',
+                '--font-size-1': '15px',
+            },
+            'reduceMotion': True,
+        },
+    }
+
+    # 3. Execute sanitizeMarkdown against dangerous elements, attributes, and URL schemes.
+    sanitizer_harness = sanitize_fn_src + r"""
+
+function makeEl(tag, attrs) {
+  const el = {
+    tag: tag.toLowerCase(),
+    removed: false,
+    attributes: Object.entries(attrs || {}).map(([name, value]) => ({ name, value })),
+    remove() { this.removed = true; },
+    removeAttribute(name) { this.attributes = this.attributes.filter(a => a.name !== name); },
+    removeAttributeNS(_ns, local) { this.attributes = this.attributes.filter(a => a.name !== 'xlink:' + local); },
+  };
+  return el;
+}
+
+const nodes = [
+  makeEl('script', {}),
+  makeEl('iframe', { src: 'https://evil.example', srcdoc: '<p>x</p>' }),
+  makeEl('object', { data: 'evil.swf' }),
+  makeEl('embed', { src: 'evil.swf' }),
+  makeEl('form', { action: 'https://evil.example' }),
+  makeEl('base', { href: 'https://evil.example' }),
+  makeEl('meta', { 'http-equiv': 'refresh' }),
+  makeEl('link', { rel: 'stylesheet', href: 'https://evil.example/a.css' }),
+  makeEl('style', {}),
+  makeEl('template', {}),
+  makeEl('img', { src: 'data:image/png;base64,iVBORw0KGgo=', onerror: 'alert(1)', ONLOAD: 'alert(2)' }),
+  makeEl('img', { src: 'data:text/html,<script>alert(1)</script>' }),
+  makeEl('img', { src: 'data:application/javascript,alert(1)' }),
+  makeEl('img', { src: '//evil.example/tracker.png' }),
+  makeEl('a', { href: 'javascript:alert(1)', onclick: 'alert(2)' }),
+  makeEl('a', { href: '  JaVa\tScRiPt:alert(1)' }),
+  makeEl('a', { href: 'vbscript:msgbox(1)' }),
+  makeEl('a', { href: 'data:text/html;base64,PHNjcmlwdD4=' }),
+  makeEl('a', { href: '//evil.example/phish' }),
+  makeEl('a', { href: 'https://cognitrix.dev/docs' }),
+  makeEl('button', { formaction: 'javascript:alert(1)', srcdoc: '<script>' }),
+  makeEl('use', { 'xlink:href': 'javascript:alert(1)' }),
+];
+
+const root = {
+  querySelectorAll(selector) {
+    if (selector === '*') return nodes.filter(n => !n.removed);
+    const wanted = new Set(selector.split(',').map(s => s.trim().toLowerCase()));
+    return nodes.filter(n => !n.removed && wanted.has(n.tag));
+  },
+};
+
+sanitizeMarkdown(root);
+
+console.log(JSON.stringify(nodes.map(n => ({
+  tag: n.tag,
+  removed: n.removed,
+  attrs: Object.fromEntries(n.attributes.map(a => [a.name, a.value])),
+}))));
+"""
+    sres = subprocess.run([node, '-e', sanitizer_harness], text=True, capture_output=True, timeout=15, env=node_env)
+    assert sres.returncode == 0, sres.stderr
+    sanitized = json.loads(sres.stdout)
+
+    # First 10 nodes are dangerous tags -> all removed.
+    for entry in sanitized[:10]:
+        assert entry['removed'] is True, f"Expected <{entry['tag']}> to be removed"
+
+    remaining = sanitized[10:]
+    assert remaining[0] == {'tag': 'img', 'removed': False, 'attrs': {'src': 'data:image/png;base64,iVBORw0KGgo='}}
+    assert remaining[1] == {'tag': 'img', 'removed': False, 'attrs': {}}
+    assert remaining[2] == {'tag': 'img', 'removed': False, 'attrs': {}}
+    assert remaining[3] == {'tag': 'img', 'removed': False, 'attrs': {}}
+    assert remaining[4] == {'tag': 'a', 'removed': False, 'attrs': {}}
+    assert remaining[5] == {'tag': 'a', 'removed': False, 'attrs': {}}
+    assert remaining[6] == {'tag': 'a', 'removed': False, 'attrs': {}}
+    assert remaining[7] == {'tag': 'a', 'removed': False, 'attrs': {}}
+    assert remaining[8] == {'tag': 'a', 'removed': False, 'attrs': {}}
+    assert remaining[9] == {'tag': 'a', 'removed': False, 'attrs': {'href': 'https://cognitrix.dev/docs'}}
+    assert remaining[10] == {'tag': 'button', 'removed': False, 'attrs': {}}
+    assert remaining[11] == {'tag': 'use', 'removed': False, 'attrs': {}}
