@@ -337,8 +337,6 @@ def _is_automation(task: Task, trigger_count: int) -> bool:
 
 async def _automation_summary(task: Task, triggers: list[TaskTrigger], ctx: AuthContext) -> dict[str, Any]:
     from cognitrix.api.routes import tasks as _task_routes
-    from cognitrix.devices import homes
-    from cognitrix.tasks.run import format_run_timestamp, run_utc_timestamp
 
     raw_latest = await RunRepository().latest_run(task.id)
     latest = raw_latest
@@ -359,22 +357,16 @@ async def _automation_summary(task: Task, triggers: list[TaskTrigger], ctx: Auth
     allow_synced = await _task_routes._allow_synced_run_outcome(
         task, ctx, hidden_local=hidden_local,
     )
-    synced_status = str(getattr(task, 'last_run_status', None) or '').strip().lower()
-    synced_at = format_run_timestamp(getattr(task, 'last_run_at', None))
-    synced_device = str(getattr(task, 'last_run_device', None) or '').strip()
-    local_device = homes.current_device_id(getattr(task, 'owner_id', None))
-    same_local_device = latest is not None and bool(local_device and synced_device == local_device)
-    if allow_synced and not same_local_device and synced_status in ('completed', 'failed', 'cancelled') and synced_at:
-        active = latest is not None and getattr(latest.status, 'value', latest.status) in ('queued', 'running', 'cancelling')
-        local_at = run_utc_timestamp(latest) if latest is not None else None
-        if not active and (local_at is None or synced_at > local_at):
-            last_run = {
-                'id': None,
-                'status': synced_status,
-                'trigger_kind': None,
-                'completed_at': synced_at,
-                'result': '',
-            }
+    synced = _task_routes._synced_run_outcome(task, latest, allow_synced=allow_synced)
+    if synced is not None:
+        synced_status, synced_at = synced
+        last_run = {
+            'id': None,
+            'status': synced_status,
+            'trigger_kind': None,
+            'completed_at': synced_at,
+            'result': '',
+        }
     pending_events = await TriggerEvent.find({'task_id': task.id, 'status': PENDING}) or []
     return {
         'id': task.id,

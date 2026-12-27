@@ -1473,3 +1473,215 @@ async def test_same_second_same_device_rerun_still_projects_local_outcome(monkey
             },
         ),
     ]
+
+
+def _setup_api_projection_mocks(monkeypatch, task: Task, local_run: TaskRun):
+    """Wire minimal mocks for _task_projection, _automation_summary, and agent_overview."""
+    import cognitrix.api.routes.agents as agents_routes
+    from cognitrix.sessions.base import Session
+    from cognitrix.tasks import approvals
+    from cognitrix.tasks.automation import TriggerEvent
+    from cognitrix.tasks.repository import RunRepository
+    from cognitrix.teams.base import Team
+
+    async def latest_run(_self, _tid):
+        return local_run
+
+    async def find_runs(_q):
+        return [local_run]
+
+    async def all_tasks():
+        return [task]
+
+    async def fake_visible_agent(_aid, _ctx):
+        return SimpleNamespace(id='ag-1', name='Bot')
+
+    async def fake_empty(*_a, **_kw):
+        return []
+
+    async def is_not_admin(_u):
+        return False
+
+    monkeypatch.setattr(RunRepository, 'latest_run', latest_run)
+    monkeypatch.setattr(TaskRun, 'find', staticmethod(find_runs))
+    monkeypatch.setattr(Task, 'all', staticmethod(all_tasks))
+    monkeypatch.setattr(TriggerEvent, 'find', staticmethod(fake_empty))
+    monkeypatch.setattr(agents_routes, '_visible_agent_or_404', fake_visible_agent)
+    monkeypatch.setattr(Session, 'find', staticmethod(fake_empty))
+    monkeypatch.setattr(approvals.TaskApproval, 'find', staticmethod(fake_empty))
+    monkeypatch.setattr(Team, 'all', staticmethod(fake_empty))
+    monkeypatch.setattr('cognitrix.agents.access.visible_agents', fake_empty)
+    monkeypatch.setattr('cognitrix.agents.access.is_admin', is_not_admin)
+    monkeypatch.setattr('cognitrix.api.routes.tasks.is_admin', is_not_admin)
+    return SimpleNamespace(
+        user=SimpleNamespace(id='user'),
+        api_key=None,
+        team_allowed=lambda _id: True,
+        agent_allowed=lambda _id: True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('projection', ['task_projection', 'automation_summary', 'agent_overview'])
+async def test_api_projections_surface_same_second_remote_synced_winner(monkeypatch, projection):
+    """Codex P2 (PR #384): When a remote device wins a same-second tie by HLC
+    (e.g. remote failure vs local success at the exact same second), all three
+    API projections (_task_projection, _automation_summary, agent_overview)
+    surface the winning remote outcome instead of the losing local run."""
+    import cognitrix.api.routes.agents as agents_routes
+    import cognitrix.api.routes.automations as auto_routes
+    import cognitrix.api.routes.tasks as task_routes
+    from cognitrix.tasks.run import run_acl_snapshot
+
+    _group(monkeypatch, 'pc', online=['vps'])
+    same_ts = '2026-12-27 12:02:00'
+    local_run = TaskRun(
+        _id='r-local-win-lost',
+        task_id='t-api-tie-remote',
+        status=TaskRunStatus.COMPLETED,
+        trigger_kind='schedule',
+        queued_at=same_ts,
+        started_at=same_ts,
+        completed_at=same_ts,
+        result='Stale local success',
+        requested_by='user',
+        **run_acl_snapshot(team_id=None, agent_ids=['ag-1']),
+    )
+    task = Task(
+        _id='t-api-tie-remote',
+        owner_id='user',
+        title='Same-second remote winner',
+        description='Work',
+        assigned_agents=['ag-1'],
+        status=TaskStatus.FAILED,
+        last_run_status='failed',
+        last_run_at=same_ts,
+        last_run_device='vps',
+    )
+    ctx = _setup_api_projection_mocks(monkeypatch, task, local_run)
+
+    if projection == 'task_projection':
+        proj = await task_routes._task_projection(task, ctx)
+        assert proj['status'] == TaskStatus.FAILED
+        assert proj['run_status'] == TaskRunStatus.FAILED
+        assert proj['run_id'] is None
+        assert proj['run_started_at'] is None
+        assert proj['run_completed_at'] == same_ts
+    elif projection == 'automation_summary':
+        summary = await auto_routes._automation_summary(task, [], ctx)
+        assert summary['last_run'] == {
+            'id': None,
+            'status': 'failed',
+            'trigger_kind': None,
+            'completed_at': same_ts,
+            'result': '',
+        }
+    else:
+        overview = await agents_routes.agent_overview('ag-1', ctx)
+        assert overview['tasks'][0]['status'] == 'failed'
+        assert overview['tasks'][0]['last_run_status'] == 'failed'
+        assert overview['tasks'][0]['last_run_at'] == same_ts
+
+    # A locally active run in the same second still takes precedence over synced outcome.
+    active_run = TaskRun(
+        _id='r-local-active',
+        task_id='t-api-tie-remote',
+        status=TaskRunStatus.RUNNING,
+        trigger_kind='manual',
+        queued_at=same_ts,
+        started_at=same_ts,
+        requested_by='user',
+        **run_acl_snapshot(team_id=None, agent_ids=['ag-1']),
+    )
+    _setup_api_projection_mocks(monkeypatch, task, active_run)
+
+    if projection == 'task_projection':
+        proj_active = await task_routes._task_projection(task, ctx)
+        assert proj_active['status'] == TaskStatus.IN_PROGRESS
+        assert proj_active['run_status'] == TaskRunStatus.RUNNING
+        assert proj_active['run_id'] == 'r-local-active'
+    elif projection == 'automation_summary':
+        summary_active = await auto_routes._automation_summary(task, [], ctx)
+        assert summary_active['last_run']['id'] == 'r-local-active'
+        assert summary_active['last_run']['status'] == 'running'
+    else:
+        overview_active = await agents_routes.agent_overview('ag-1', ctx)
+        assert overview_active['tasks'][0]['last_run_status'] == 'running'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('paired', 'last_run_device'),
+    [
+        (True, 'pc'),
+        (True, None),
+        (True, ''),
+        (False, None),
+        (False, ''),
+    ],
+)
+async def test_api_projections_keep_local_run_on_same_device_or_standalone_tie(
+    monkeypatch, paired, last_run_device,
+):
+    """On a same-second tie, same-device reruns (last_run_device == current_device_id)
+    and standalone/unattributed rows (empty last_run_device) must keep showing
+    the local run across _task_projection, _automation_summary, and agent_overview."""
+    import cognitrix.api.routes.agents as agents_routes
+    import cognitrix.api.routes.automations as auto_routes
+    import cognitrix.api.routes.tasks as task_routes
+    from cognitrix.tasks.run import run_acl_snapshot
+
+    if paired:
+        _group(monkeypatch, 'pc', online=['vps'])
+    else:
+        monkeypatch.setattr(homes, 'current_device_id', lambda _owner=None: None)
+
+    same_ts = '2026-12-27 12:02:00'
+    local_run = TaskRun(
+        _id='r-local-tie',
+        task_id='t-api-tie-local',
+        status=TaskRunStatus.COMPLETED,
+        trigger_kind='schedule',
+        queued_at=same_ts,
+        started_at=same_ts,
+        completed_at=same_ts,
+        result='Local tie result',
+        requested_by='user',
+        **run_acl_snapshot(team_id=None, agent_ids=['ag-1']),
+    )
+    task = Task(
+        _id='t-api-tie-local',
+        owner_id='user',
+        title='Same-second local tie',
+        description='Work',
+        assigned_agents=['ag-1'],
+        status=TaskStatus.COMPLETED,
+        last_run_status='failed',
+        last_run_at=same_ts,
+        last_run_device=last_run_device,
+    )
+    ctx = _setup_api_projection_mocks(monkeypatch, task, local_run)
+
+    # 1) _task_projection keeps the local run and its metadata.
+    proj = await task_routes._task_projection(task, ctx)
+    assert proj['status'] == TaskStatus.COMPLETED
+    assert proj['run_status'] == TaskRunStatus.COMPLETED
+    assert proj['run_id'] == 'r-local-tie'
+    assert proj['run_started_at'] == same_ts
+    assert proj['run_completed_at'] == same_ts
+
+    # 2) _automation_summary keeps the local run and its metadata.
+    summary = await auto_routes._automation_summary(task, [], ctx)
+    assert summary['last_run'] == {
+        'id': 'r-local-tie',
+        'status': 'completed',
+        'trigger_kind': 'schedule',
+        'completed_at': same_ts,
+        'result': 'Local tie result',
+    }
+
+    # 3) agent_overview keeps the local run status and timestamp.
+    overview = await agents_routes.agent_overview('ag-1', ctx)
+    assert overview['tasks'][0]['status'] == 'completed'
+    assert overview['tasks'][0]['last_run_status'] == 'completed'
+    assert overview['tasks'][0]['last_run_at'] == same_ts
