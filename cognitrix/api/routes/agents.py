@@ -1748,7 +1748,7 @@ async def agent_overview(agent_id: str, ctx: AuthContext = Depends(get_auth_cont
     from cognitrix.agents.access import can_view
     from cognitrix.agents.access import is_admin as _is_admin
     from cognitrix.api.routes.sessions import _session_summary, _visible_remote_sessions, is_arena_chat
-    from cognitrix.api.routes.tasks import _run_visible
+    from cognitrix.api.routes.tasks import _allow_synced_run_outcome, _run_visible
     from cognitrix.devices import homes
     from cognitrix.session_ownership import principal_key
     from cognitrix.tasks import approvals
@@ -1809,7 +1809,9 @@ async def agent_overview(agent_id: str, ctx: AuthContext = Depends(get_auth_cont
         last_run_status = str(getattr(last[1].status, 'value', last[1].status)) if last else None
         task_status = str(getattr(task.status, 'value', task.status) or 'pending')
         hidden_local = len(runs) < len(all_runs)
-        allow_synced = not hidden_local and (getattr(task, 'owner_id', None) is not None or admin)
+        allow_synced = await _allow_synced_run_outcome(
+            task, ctx, hidden_local=hidden_local, admin=admin,
+        )
         synced_status = str(getattr(task, 'last_run_status', None) or '').strip().lower()
         synced_at = format_run_timestamp(getattr(task, 'last_run_at', None))
         synced_device = str(getattr(task, 'last_run_device', None) or '').strip()

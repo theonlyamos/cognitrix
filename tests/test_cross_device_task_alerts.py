@@ -20,7 +20,16 @@ from cognitrix.tasks.orchestrator import _set_task_status
 from cognitrix.tasks.run import RUN_TIMESTAMP_FORMAT, TaskRun, TaskRunHead, TaskRunStatus
 
 
-def _failed_run(task_id: str, run_id: str, at: str, error: str = 'Authentication required') -> TaskRun:
+def _failed_run(
+    task_id: str,
+    run_id: str,
+    at: str,
+    error: str = 'Authentication required',
+    *,
+    trigger_kind: str | None = None,
+    actor_key: str | None = None,
+    trigger_event_id: str | None = None,
+) -> TaskRun:
     return TaskRun(
         _id=run_id,
         task_id=task_id,
@@ -29,6 +38,9 @@ def _failed_run(task_id: str, run_id: str, at: str, error: str = 'Authentication
         started_at=at,
         completed_at=at,
         error=error,
+        trigger_kind=trigger_kind,
+        actor_key=actor_key,
+        trigger_event_id=trigger_event_id,
     )
 
 
@@ -55,10 +67,13 @@ async def test_non_home_device_suppresses_stale_local_failures_when_home_is_onli
         description='Run daily brief',
         home_device='vps',
         schedule_enabled=True,
+        last_run_status='failed',
+        last_run_at='2026-12-24 04:05:00',
+        last_run_device='pc',
     )
     runs = [
-        _failed_run('t-1', 'r-1', '2026-12-23 04:05:00'),
-        _failed_run('t-1', 'r-2', '2026-12-24 04:05:00'),
+        _failed_run('t-1', 'r-1', '2026-12-23 04:05:00', trigger_kind='schedule', actor_key='scheduler'),
+        _failed_run('t-1', 'r-2', '2026-12-24 04:05:00', trigger_kind='schedule', actor_key='scheduler'),
     ]
     _mock_tasks_and_runs(monkeypatch, [task], {'t-1': runs})
 
@@ -601,11 +616,11 @@ async def test_stale_local_failure_does_not_suppress_local_authority_or_fresh_lo
     items = await signals._tasks('user', datetime.now())
     assert len([i for i in items if i.kind == 'failing']) == 1
 
-    # 4) Fresh local failure (synced_device == current_device_id and synced_at >= local_at) -> must alert!
+    # 4) Explicit local manual run failure on a scheduled task -> must alert even when vps is online!
     fresh_local_fail_task = Task(
         _id='t-auth',
         owner_id='user',
-        title='Fresh local failure task',
+        title='Fresh local manual failure task',
         description='Work',
         home_device='vps',
         schedule_enabled=True,
@@ -613,7 +628,11 @@ async def test_stale_local_failure_does_not_suppress_local_authority_or_fresh_lo
         last_run_at='2026-12-27 04:05:00',
         last_run_device='pc',
     )
-    _mock_tasks_and_runs(monkeypatch, [fresh_local_fail_task], {'t-auth': runs})
+    manual_runs = [
+        _failed_run('t-auth', 'r-m1', '2026-12-26 04:05:00', error='Key error', trigger_kind='manual'),
+        _failed_run('t-auth', 'r-m2', '2026-12-27 04:05:00', error='Key error', trigger_kind='manual'),
+    ]
+    _mock_tasks_and_runs(monkeypatch, [fresh_local_fail_task], {'t-auth': manual_runs})
     items = await signals._tasks('user', datetime.now())
     assert len([i for i in items if i.kind == 'failing']) == 1
 
@@ -850,3 +869,264 @@ async def test_shared_task_and_acl_hidden_runs_do_not_leak_via_last_run_fallback
     ov_hidden = await agents_routes.agent_overview('ag-1', restricted_ctx)
     assert ov_hidden['tasks'][0]['last_run_at'] is None
     assert ov_hidden['tasks'][0]['last_run_status'] is None
+
+
+# --- PR #384 re-audit regression tests ---------------------------------------
+
+@pytest.mark.asyncio
+async def test_delegated_fallback_failures_suppressed_with_local_last_run_stamp_while_explicit_local_runs_alert(
+    monkeypatch,
+):
+    """Re-audit Finding #1: When pc took over a scheduled/wake run while vps was
+    offline and stamped last_run_device='pc', coming back online (even on a
+    mixed-version vps or before vps's next scheduled run) must suppress delegated
+    ('schedule', 'wake', legacy) failures while still alerting on explicit
+    non-scheduled/manual/event/webhook local runs."""
+    _group(monkeypatch, 'pc', online=['vps'])
+    task = Task(
+        _id='t-reaudit-1',
+        owner_id='user',
+        title='Daily brief',
+        description='Run brief',
+        home_device='vps',
+        schedule_enabled=True,
+        last_run_status='failed',
+        last_run_at='2026-12-27 04:05:00',
+        last_run_device='pc',
+    )
+
+    # Delegated scheduled, wake, and legacy scheduler rows are suppressed once vps is online.
+    for kwargs in (
+        {'trigger_kind': 'schedule', 'actor_key': 'scheduler'},
+        {'trigger_kind': 'wake', 'actor_key': 'scheduler'},
+        {'trigger_kind': None, 'actor_key': 'scheduler'},
+        {'trigger_kind': None, 'actor_key': None},
+    ):
+        runs = [
+            _failed_run('t-reaudit-1', 'r-1', '2026-12-26 04:05:00', **kwargs),
+            _failed_run('t-reaudit-1', 'r-2', '2026-12-27 04:05:00', **kwargs),
+        ]
+        _mock_tasks_and_runs(monkeypatch, [task], {'t-reaudit-1': runs})
+        items = await signals._tasks('user', datetime.now())
+        assert not any(i.kind == 'failing' for i in items), f'should suppress {kwargs}'
+
+    # Explicit non-scheduled local runs (manual, webhook, agent, brief, UI/API start, trigger event)
+    # still alert even while vps is online.
+    for kwargs in (
+        {'trigger_kind': 'manual', 'actor_key': 'jwt:user1'},
+        {'trigger_kind': 'webhook', 'actor_key': 'scheduler'},
+        {'trigger_kind': 'email', 'actor_key': 'scheduler'},
+        {'trigger_kind': 'agent', 'actor_key': 'jwt:user1'},
+        {'trigger_kind': 'brief', 'actor_key': 'jwt:user1'},
+        {'trigger_kind': None, 'actor_key': 'jwt:user1'},
+        {'trigger_kind': None, 'actor_key': 'api_key:key1'},
+        {'trigger_kind': None, 'actor_key': 'scheduler', 'trigger_event_id': 'ev-1'},
+    ):
+        runs = [
+            _failed_run('t-reaudit-1', 'r-1', '2026-12-26 04:05:00', **kwargs),
+            _failed_run('t-reaudit-1', 'r-2', '2026-12-27 04:05:00', **kwargs),
+        ]
+        _mock_tasks_and_runs(monkeypatch, [task], {'t-reaudit-1': runs})
+        items = await signals._tasks('user', datetime.now())
+        failing = [i for i in items if i.kind == 'failing']
+        assert len(failing) == 1, f'should alert for {kwargs}'
+
+
+@pytest.mark.sqlite_only
+def test_dropped_stale_or_empty_last_run_does_not_poison_syncstate_hlc(pair):
+    """Re-audit Finding #3: Dropping a stale or empty LAST_RUN entry with a higher
+    HLC (t3) must restore prior syncstate HLC (t1) so a genuinely newer entry at
+    intermediate HLC (t2, t1 < t2 < t3) is still accepted and capture() does not
+    spurious-dirty re-emit."""
+    import json
+
+    a, _b = pair
+    task_id = str(uuid.uuid4())
+    a.run(
+        "INSERT INTO tasks (id, title, description, owner_id, status, last_run_status, last_run_at, last_run_device) "
+        "VALUES (?, 'HLC guard', 'Desc', ?, 'completed', 'completed', '2026-12-27 10:00:00', 'aaaa')",
+        task_id, a.owner,
+    )
+    initial_entries = a.engine.capture()
+    assert initial_entries
+    t1 = initial_entries[0]['h']
+    # Build higher HLCs using engine's 13-digit ms + 5-digit counter + origin format: t1 < t2 < t3 < t4.
+    ms = int(t1[:13])
+    t2 = f'{ms + 1000:013d}00000cccc'
+    t3 = f'{ms + 2000:013d}00000bbbb'
+    t4 = f'{ms + 3000:013d}00000bbbb'
+
+    def _state_fields():
+        raw = a.one("SELECT fields FROM syncstate WHERE tbl='tasks' AND row_id=?", task_id)[0]
+        return json.loads(raw)
+
+    assert _state_fields()['last_run_at'][1] == t1
+
+    # 1) Apply stale LAST_RUN from Device B at higher HLC t3 -> dropped, HLC stays t1, no dirty re-emit.
+    stale_b = {
+        'v': 1,
+        'o': 'bbbb',
+        's': 1,
+        'h': t3,
+        't': 'tasks',
+        'r': task_id,
+        'b': {
+            'last_run_status': {'v': 'failed'},
+            'last_run_at': {'v': '2026-12-26 10:00:00'},
+            'last_run_device': {'v': 'bbbb'},
+        },
+    }
+    a.engine.apply([stale_b])
+    assert a.one('SELECT status, last_run_status, last_run_at, last_run_device FROM tasks WHERE id=?', task_id)[:] == (
+        'completed', 'completed', '2026-12-27 10:00:00', 'aaaa',
+    )
+    assert _state_fields()['last_run_at'][1] == t1
+    assert _state_fields()['last_run_status'][1] == t1
+    assert _state_fields()['last_run_device'][1] == t1
+    assert a.engine.capture() == []
+
+    # 2) Apply genuinely newer LAST_RUN from Device C at intermediate HLC t2 (t1 < t2 < t3) -> ACCEPTED!
+    newer_c = {
+        'v': 1,
+        'o': 'cccc',
+        's': 1,
+        'h': t2,
+        't': 'tasks',
+        'r': task_id,
+        'b': {
+            'last_run_status': {'v': 'failed'},
+            'last_run_at': {'v': '2026-12-27 12:00:00'},
+            'last_run_device': {'v': 'cccc'},
+        },
+    }
+    a.engine.apply([newer_c])
+    assert a.one('SELECT status, last_run_status, last_run_at, last_run_device FROM tasks WHERE id=?', task_id)[:] == (
+        'failed', 'failed', '2026-12-27 12:00:00', 'cccc',
+    )
+    assert _state_fields()['last_run_at'][1] == t2
+    assert a.engine.capture() == []
+
+    # 3) Apply empty last_run_at at even higher HLC t4 -> dropped, HLC stays t2, no dirty re-emit.
+    empty_b = {
+        'v': 1,
+        'o': 'bbbb',
+        's': 2,
+        'h': t4,
+        't': 'tasks',
+        'r': task_id,
+        'b': {
+            'last_run_status': {'v': 'completed'},
+            'last_run_at': {'v': ''},
+            'last_run_device': {'v': 'bbbb'},
+        },
+    }
+    a.engine.apply([empty_b])
+    assert a.one('SELECT status, last_run_status, last_run_at, last_run_device FROM tasks WHERE id=?', task_id)[:] == (
+        'failed', 'failed', '2026-12-27 12:00:00', 'cccc',
+    )
+    assert _state_fields()['last_run_at'][1] == t2
+    assert a.engine.capture() == []
+
+
+@pytest.mark.asyncio
+async def test_api_key_fails_closed_for_synced_last_run_with_no_local_runs(monkeypatch):
+    """Re-audit Finding #4: When an owned task has 0 local TaskRun rows and only
+    synced task.last_run_* metadata (which has no immutable ACL snapshot), API keys
+    must fail closed across automations, agents, and tasks routes."""
+    import cognitrix.api.routes.agents as agents_routes
+    import cognitrix.api.routes.automations as auto_routes
+    import cognitrix.api.routes.tasks as task_routes
+    from cognitrix.sessions.base import Session
+    from cognitrix.tasks import approvals
+    from cognitrix.tasks.automation import TriggerEvent
+    from cognitrix.tasks.repository import RunRepository
+    from cognitrix.teams.base import Team
+
+    owned_task = Task(
+        _id='t-api-synced',
+        owner_id='user-b',
+        team_id='team-secret',
+        title='Synced owned task',
+        description='Work',
+        assigned_agents=['ag-1'],
+        status=TaskStatus.COMPLETED,
+        last_run_status='completed',
+        last_run_at='2026-12-26 10:00:00',
+        last_run_device='vps',
+    )
+
+    async def no_latest(_self, _tid):
+        return None
+
+    async def no_rows(*_a, **_kw):
+        return []
+
+    async def all_owned():
+        return [owned_task]
+
+    async def fake_visible_agent(_aid, _ctx):
+        return SimpleNamespace(id='ag-1', name='Bot')
+
+    async def is_not_admin(_u):
+        return False
+
+    monkeypatch.setattr(RunRepository, 'latest_run', no_latest)
+    monkeypatch.setattr(TriggerEvent, 'find', staticmethod(no_rows))
+    monkeypatch.setattr(agents_routes, '_visible_agent_or_404', fake_visible_agent)
+    monkeypatch.setattr(Session, 'find', staticmethod(no_rows))
+    monkeypatch.setattr(Task, 'all', staticmethod(all_owned))
+    monkeypatch.setattr(TaskRun, 'find', staticmethod(no_rows))
+    monkeypatch.setattr(approvals.TaskApproval, 'find', staticmethod(no_rows))
+    monkeypatch.setattr(Team, 'all', staticmethod(no_rows))
+    monkeypatch.setattr('cognitrix.agents.access.visible_agents', no_rows)
+    monkeypatch.setattr('cognitrix.agents.access.is_admin', is_not_admin)
+    monkeypatch.setattr('cognitrix.api.routes.tasks.is_admin', is_not_admin)
+
+    restricted_key_ctx = SimpleNamespace(
+        user=SimpleNamespace(id='user-b'),
+        api_key=SimpleNamespace(id='k-restricted'),
+        team_allowed=lambda _id: False,
+        agent_allowed=lambda _id: False,
+    )
+    broad_key_ctx = SimpleNamespace(
+        user=SimpleNamespace(id='user-b'),
+        api_key=SimpleNamespace(id='k-broad'),
+        team_allowed=lambda _id: True,
+        agent_allowed=lambda _id: True,
+    )
+    jwt_owner_ctx = SimpleNamespace(
+        user=SimpleNamespace(id='user-b'),
+        api_key=None,
+        team_allowed=lambda _id: True,
+        agent_allowed=lambda _id: True,
+    )
+
+    # Both restricted and broad API keys fail closed (no immutable ACL snapshot on last_run_*).
+    for key_ctx in (restricted_key_ctx, broad_key_ctx):
+        auto_out = await auto_routes._automation_summary(owned_task, [], key_ctx)
+        assert auto_out['last_run'] is None
+
+        ov_out = await agents_routes.agent_overview('ag-1', key_ctx)
+        assert ov_out['tasks'][0]['last_run_at'] is None
+        assert ov_out['tasks'][0]['last_run_status'] is None
+
+        proj_out = await task_routes._task_projection(owned_task, key_ctx)
+        assert proj_out['run_id'] is None
+        assert proj_out['run_status'] is None
+        assert proj_out['run_completed_at'] is None
+        assert 'last_run_status' not in proj_out
+        assert 'last_run_at' not in proj_out
+        assert 'last_run_device' not in proj_out
+
+    # JWT owner still gets the synced cross-device outcome across all three routes.
+    auto_jwt = await auto_routes._automation_summary(owned_task, [], jwt_owner_ctx)
+    assert auto_jwt['last_run']['status'] == 'completed'
+    assert auto_jwt['last_run']['completed_at'] == '2026-12-26 10:00:00'
+
+    ov_jwt = await agents_routes.agent_overview('ag-1', jwt_owner_ctx)
+    assert ov_jwt['tasks'][0]['last_run_status'] == 'completed'
+    assert ov_jwt['tasks'][0]['last_run_at'] == '2026-12-26 10:00:00'
+
+    proj_jwt = await task_routes._task_projection(owned_task, jwt_owner_ctx)
+    assert proj_jwt['run_status'] == TaskRunStatus.COMPLETED
+    assert proj_jwt['run_completed_at'] == '2026-12-26 10:00:00'

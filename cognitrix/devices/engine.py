@@ -2046,6 +2046,11 @@ class Engine:
                 fields = state['fields']
                 row = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (row_id,)).fetchone()
         changes: dict[str, Any] = {}
+        prev_last_run_fields = (
+            {col: list(fields[col]) for col in LAST_RUN if col in fields}
+            if table == 'tasks'
+            else {}
+        )
         for column, change in body.items():
             if column not in columns or column in skip or not isinstance(change, dict):
                 continue
@@ -2205,6 +2210,10 @@ class Engine:
                     if existing_at and (not incoming_at or incoming_at < existing_at):
                         for col in LAST_RUN:
                             changes.pop(col, None)
+                            if col in prev_last_run_fields:
+                                fields[col] = prev_last_run_fields[col]
+                            else:
+                                fields.pop(col, None)
                     elif 'status' in columns:
                         synced_status = changes.get('last_run_status')
                         if synced_status in ('completed', 'failed', 'cancelled') and row['status'] != 'in_progress':

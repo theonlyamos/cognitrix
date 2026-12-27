@@ -3078,7 +3078,8 @@ class Session(Model):
                     # with Switch Model a step ago): this call goes to it.
                     try:
                         from cognitrix.providers import chat_model as _chat_model
-                        _chat_model.follow(self, agent, mid_turn=tool_rounds > 0)
+                        if _chat_model.follow(self, agent, mid_turn=tool_rounds > 0):
+                            pinned_backup_llm = None
                     except Exception:
                         logger.debug('Could not follow the chat model', exc_info=True)
                     # A CLI picked for this chat in the model picker counts too.
@@ -3139,8 +3140,12 @@ class Session(Model):
                     _fallback_token = _backup.watch_fallback(_fallback_providers, _fallback_llms)
                     # The prompt is now a complete history, not a single message
                     from cognitrix.providers import chat_model as _chat_model
-                    _called_model = _chat_model.running(agent)
                     _round_llm = pinned_backup_llm if pinned_backup_llm is not None else agent.llm
+                    _called_model = (
+                        (str(_round_llm.provider or '').lower(), str(_round_llm.model or ''))
+                        if pinned_backup_llm is not None
+                        else _chat_model.running(agent)
+                    )
                     _round_tools = _sent_tools()
                     _predicted_source: str | None = None
                     if not _round_tools:
@@ -3171,7 +3176,7 @@ class Session(Model):
                     else:
                         llm_result = await _round_llm(prompt, stream=stream, tools=_round_tools)
 
-                    if _fallback_llms and not _harness.is_harness(_fallback_llms[-1].provider):
+                    if _harness.is_harness(_turn_provider) and _fallback_llms and not _harness.is_harness(_fallback_llms[-1].provider):
                         pinned_backup_llm = _fallback_llms[-1]
                         if shown_text is not None:
                             shown_text = None
@@ -3189,7 +3194,7 @@ class Session(Model):
                     # CLI, whose words are saved with its tool cards).
                     live_api_steps = stream and interface != 'cli' and shown_text is None
                     async for response in async_iter:  # type: ignore[misc]
-                        if _fallback_llms and not _harness.is_harness(_fallback_llms[-1].provider):
+                        if _harness.is_harness(_turn_provider) and _fallback_llms and not _harness.is_harness(_fallback_llms[-1].provider):
                             pinned_backup_llm = _fallback_llms[-1]
                         if shown_text is not None and _fallback_providers and not _harness.is_harness(_fallback_providers[-1]):
                             # A CLI harness fell back to a non-harness API backup model
@@ -3484,7 +3489,8 @@ class Session(Model):
                                 # applies now, so compaction and the next prompt
                                 # are sized to the model that will read them.
                                 try:
-                                    _chat_model.follow(self, agent, mid_turn=True)
+                                    if _chat_model.follow(self, agent, mid_turn=True):
+                                        pinned_backup_llm = None
                                 except Exception:
                                     logger.debug('Could not follow the chat model', exc_info=True)
 
@@ -3577,14 +3583,12 @@ class Session(Model):
                     if response is not None:
                         _capture_response_timing(response)
 
-                    # Deny-loop breaker fired inside the stream loop: end the turn.
-                    if stop_turn:
-                        break
-
                     # A model the agent just switched to failed its first call
                     # (a misspelt name, say — or a broken CLI harness that had to
                     # fall back to a backup model): the chat goes back and, when
-                    # no answer was produced yet, the agent is told.
+                    # no answer was produced yet, the agent is told. Run before
+                    # ``stop_turn`` so a templated reply or deny-loop stop still
+                    # rolls back a failed CLI trial.
                     _response_errored = bool(response and getattr(response, 'error', None))
                     _harness_fell_back = bool(_harness.is_harness(_called_model[0]) and _fallback_providers)
                     _active_trial = self.__dict__.get('_chat_model_trial')
@@ -3595,9 +3599,13 @@ class Session(Model):
                     _trial_failed = _response_errored or (_harness_fell_back and _trial_for_called)
                     _went_back = _chat_model.end_trial(
                         self, agent, _called_model, failed=_trial_failed)
-                    if _went_back and _response_errored:
+                    if _went_back and _response_errored and not stop_turn:
                         prompt = [*prompt, {'role': 'user', 'type': 'text', 'content': _went_back}]
                         continue
+
+                    # Deny-loop breaker or templated reply fired inside the stream loop: end the turn.
+                    if stop_turn:
+                        break
 
                     # Provider/transport error: already surfaced to the user above;
                     # don't persist it as a normal answer or re-prompt the tool loop.

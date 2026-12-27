@@ -206,6 +206,23 @@ def _run_utc_at(run: Any) -> datetime | None:
     return None
 
 
+_DELEGATED_TRIGGER_KINDS = frozenset({'schedule', 'wake'})
+
+
+def _is_delegated_run(run: Any) -> bool:
+    """True when ``run`` came from a scheduled/wake trigger (or is a legacy
+    pre-trigger_kind scheduler row) whose execution delegates to the home device."""
+    trigger_kind = str(getattr(run, 'trigger_kind', None) or '').strip().lower()
+    if trigger_kind:
+        return trigger_kind in _DELEGATED_TRIGGER_KINDS
+    if getattr(run, 'trigger_event_id', None):
+        return False
+    actor_key = str(getattr(run, 'actor_key', None) or '').strip().lower()
+    if actor_key.startswith(('jwt:', 'api_key:')):
+        return False
+    return True
+
+
 def _stale_local_failure(task: Any, last_run: Any) -> bool:
     """True when local failed runs should not alert because another device
     owns this task's scheduled execution while online, or a newer synced run
@@ -215,23 +232,13 @@ def _stale_local_failure(task: Any, last_run: Any) -> bool:
 
     synced_status = str(getattr(task, 'last_run_status', None) or '').strip().lower()
     synced_at = _utc_at(getattr(task, 'last_run_at', None))
-    synced_device = str(getattr(task, 'last_run_device', None) or '').strip()
     local_at = _run_utc_at(last_run)
     if synced_status == TaskRunStatus.COMPLETED.value and synced_at is not None:
         if local_at is None or synced_at >= local_at:
             return True
     if not homes.delegates_to_remote_home(task):
         return False
-    current_dev = homes.current_device_id(getattr(task, 'owner_id', None))
-    if (
-        synced_status == TaskRunStatus.FAILED.value
-        and current_dev
-        and synced_device == current_dev
-        and synced_at is not None
-        and (local_at is None or synced_at >= local_at)
-    ):
-        return False
-    return True
+    return _is_delegated_run(last_run)
 
 
 async def _tasks(user_id: str, now: datetime) -> list[Item]:

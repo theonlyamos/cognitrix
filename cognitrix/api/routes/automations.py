@@ -356,12 +356,9 @@ async def _automation_summary(task: Task, triggers: list[TaskTrigger], ctx: Auth
             'result': (latest.result or '')[:300],
         }
     hidden_local = raw_latest is not None and latest is None
-    if hidden_local:
-        allow_synced = False
-    elif getattr(task, 'owner_id', None) is not None:
-        allow_synced = True
-    else:
-        allow_synced = await _task_routes.is_admin(getattr(ctx, 'user', None))
+    allow_synced = await _task_routes._allow_synced_run_outcome(
+        task, ctx, hidden_local=hidden_local,
+    )
     synced_status = str(getattr(task, 'last_run_status', None) or '').strip().lower()
     synced_at = format_run_timestamp(getattr(task, 'last_run_at', None))
     synced_device = str(getattr(task, 'last_run_device', None) or '').strip()

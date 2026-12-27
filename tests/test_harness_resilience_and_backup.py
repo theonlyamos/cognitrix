@@ -1284,3 +1284,282 @@ async def test_session_turn_falls_back_from_harness_to_api_backup_with_tool_call
     assert len(reply_saved) == 2
     assert reply_saved[-1]['words'] == 'Tool said pong'
     assert any(m.get('role') == 'assistant' and m.get('content') == 'Tool said pong' for m in session.chat)
+
+
+# --- PR #384 re-audit regression tests ---------------------------------------
+
+@pytest.mark.asyncio
+async def test_api_fallback_does_not_pin_backup_or_hijack_mid_turn_switch_model(monkeypatch):
+    """Re-audit Finding #2: When an API primary falls back on Round 0 to an API
+    backup, pinned_backup_llm must NOT be pinned and must NOT hijack a mid-turn
+    Switch Model trial on Round 1 (and if the switched model fails, end_trial
+    must roll back session.chat_model instead of falsely passing it)."""
+    from cognitrix.config import settings
+    from cognitrix.providers import chat_model
+    from cognitrix.sessions.base import Session
+
+    keys = {'google': 'sk-goo', 'anthropic': 'sk-ant', 'openai': 'sk-oai'}
+    monkeypatch.setattr(type(settings), 'has_api_key', lambda self, p: p in keys)
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: keys.get(p, ''))
+    app_settings.override('COGNITRIX_BACKUP_MODEL', 'anthropic:claude-sonnet-5-6')
+
+    call_log: list[tuple[str, str]] = []
+    anthropic_calls = 0
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kwds):
+        nonlocal anthropic_calls
+        if not stream:
+            return LLMResponse(llm_response='Title')
+        call_log.append((llm.provider, llm.model))
+        if llm.provider == 'google':
+            err = LLMResponse(llm_response='503 service unavailable', error='503 service unavailable')
+            err.current_chunk = err.error
+
+            async def _fail_google():
+                yield err
+
+            return _fail_google()
+        if llm.provider == 'anthropic':
+            anthropic_calls += 1
+            if anthropic_calls == 1:
+                tc = LLMResponse(
+                    llm_response='',
+                    tool_calls=[{'name': 'switch_model', 'arguments': {'model': 'openai:gpt-6.2-sol'}, 'tool_call_id': 'tc-sw'}],
+                )
+                tc.current_chunk = ''
+
+                async def _r0():
+                    yield tc
+
+                return _r0()
+            ok = LLMResponse()
+            ok.add_chunk('Recovered after trial rollback')
+            ok.current_chunk = 'Recovered after trial rollback'
+
+            async def _r2():
+                yield ok
+
+            return _r2()
+        # Switched trial target (openai:gpt-6.2-sol) fails on its first call (e.g., bad model name).
+        err = LLMResponse(llm_response='invalid model gpt-6.2-sol', error='invalid model gpt-6.2-sol')
+        err.current_chunk = err.error
+
+        async def _fail_openai():
+            yield err
+
+        return _fail_openai()
+
+    monkeypatch.setattr(LLMManager, 'generate_response', staticmethod(fake_generate))
+
+    class _SwitchTool:
+        name = 'switch_model'
+        supported_interfaces = None
+
+        def to_dict_format(self):
+            return {'type': 'function', 'function': {'name': 'switch_model', 'parameters': {'type': 'object'}}}
+
+    class _CtxMgr:
+        async def build_prompt(self, agent, session):
+            return [{'role': 'system', 'content': 'Sys'}, *session.chat]
+
+    session = Session(agent_id='agent-api-sw', user_id='user-1')
+    session.chat = []
+    session.chat_model = {}
+
+    class _FakeAgent:
+        id = 'agent-api-sw'
+        name = 'Assistant'
+        owner_id = 'user-1'
+        tools = [_SwitchTool()]
+        knowledge = []
+        sub_agents = []
+        automation = {}
+        llm = LLM(provider='google', model='gemini-3.1-pro', api_key='sk-goo')
+
+        def get_context_manager(self):
+            return _CtxMgr()
+
+        def process_prompt(self, payload):
+            if isinstance(payload, dict) and payload.get('type') == 'tool_calls_result':
+                return [
+                    {'role': 'tool', 'type': 'text', 'tool_call_id': r['tool_call_id'], 'content': r['data']}
+                    for r in payload['result']
+                ]
+            return {'role': 'user', 'type': 'text', 'content': str(payload)}
+
+        async def call_tools(self, tool_calls, interface='web'):
+            # Simulate Switch Model tool starting a mid-turn trial to openai:gpt-6.2-sol.
+            chat_model.remember(session, self, {'provider': 'openai', 'model': 'gpt-6.2-sol'})
+            chat_model.start_trial(session, before={}, to=('openai', 'gpt-6.2-sol'))
+            return {
+                'type': 'tool_calls_result',
+                'result': [{
+                    'tool_call_id': tc['tool_call_id'],
+                    'data': 'Switched to openai/gpt-6.2-sol',
+                    'success': True,
+                    'outcome': {'status': 'success', 'text': 'Switched to openai/gpt-6.2-sol'},
+                } for tc in tool_calls],
+            }
+
+    async def noop(*_a, **_kw):
+        return None
+
+    async def no_files(*_a, **_kw):
+        return []
+
+    monkeypatch.setattr(Session, 'save', noop)
+    monkeypatch.setattr(Session, '_checkpoint', noop)
+    monkeypatch.setattr(Session, '_maybe_compact_turn', noop)
+    monkeypatch.setattr(Session, '_files_made', no_files)
+
+    await session(
+        {'message': 'Switch to openai and answer'},
+        _FakeAgent(),
+        interface='web',
+        stream=True,
+        output=noop,
+        wsquery={'type': 'chat', 'action': 'reply'},
+        record_history=True,
+        persist_history=False,
+    )
+
+    # Round 0: google failed -> fell back to anthropic, which called switch_model.
+    # Round 1: actually called openai/gpt-6.2-sol (NOT hijacked by pinned anthropic!),
+    # saw the invalid-model error, rolled back session.chat_model to {}, and retried.
+    assert ('openai', 'gpt-6.2-sol') in call_log
+    assert call_log[:3] == [
+        ('google', 'gemini-3.1-pro'),
+        ('anthropic', 'claude-sonnet-5-6'),
+        ('openai', 'gpt-6.2-sol'),
+    ]
+    assert session.chat_model == {}
+    assert '_chat_model_trial' not in session.__dict__
+
+
+@pytest.mark.asyncio
+async def test_switch_model_trial_reverts_when_harness_fallback_ends_via_templated_reply_stop_turn(monkeypatch):
+    """Re-audit Finding #5: When a chat switches on trial to a broken CLI harness
+    and Round 0 falls back to an API backup whose tool call triggers
+    templated_reply_used (stop_turn=True), end_trial must still run before break
+    and roll back session.chat_model off the broken CLI."""
+    from cognitrix.config import settings
+    from cognitrix.providers import chat_model
+    from cognitrix.sessions.base import Session
+
+    keys = {'anthropic': 'sk-ant'}
+    monkeypatch.setattr(type(settings), 'has_api_key', lambda self, p: p in keys)
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: keys.get(p, ''))
+    app_settings.override('COGNITRIX_BACKUP_MODEL', 'anthropic:claude-sonnet-5-6')
+    app_settings.override('COGNITRIX_TEMPLATED_REPLIES', 'true')
+
+    calls: list[str] = []
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kwds):
+        if not stream:
+            return LLMResponse(llm_response='Theme')
+        calls.append(llm.provider)
+        if llm.provider == 'antigravity-cli':
+            err = LLMResponse(llm_response='Authentication required', error='Authentication required')
+            err.current_chunk = err.error
+
+            async def _fail():
+                yield err
+
+            return _fail()
+        tc = LLMResponse(
+            llm_response='',
+            tool_calls=[{'name': 'set_theme', 'arguments': {'theme': 'dark'}, 'tool_call_id': 'tc-theme'}],
+        )
+        tc.current_chunk = ''
+
+        async def _ok():
+            yield tc
+
+        return _ok()
+
+    monkeypatch.setattr(LLMManager, 'generate_response', staticmethod(fake_generate))
+
+    class _ThemeTool:
+        name = 'set_theme'
+        supported_interfaces = None
+
+        def to_dict_format(self):
+            return {
+                'type': 'function',
+                'function': {
+                    'name': 'set_theme',
+                    'parameters': {'type': 'object', 'properties': {'theme': {'type': 'string'}}},
+                },
+            }
+
+    class _CtxMgr:
+        async def build_prompt(self, agent, session):
+            return [{'role': 'system', 'content': 'Sys'}, *session.chat]
+
+    class _FakeAgent:
+        id = 'agent-stop-trial'
+        name = 'Assistant'
+        owner_id = 'user-1'
+        tools = [_ThemeTool()]
+        knowledge = []
+        sub_agents = []
+        automation = {}
+        llm = LLM(provider='anthropic', model='claude-sonnet-5-6', api_key='sk-ant')
+
+        def get_context_manager(self):
+            return _CtxMgr()
+
+        def process_prompt(self, payload):
+            if isinstance(payload, dict) and payload.get('type') == 'tool_calls_result':
+                return [
+                    {'role': 'tool', 'type': 'text', 'tool_call_id': r['tool_call_id'], 'content': r['data']}
+                    for r in payload['result']
+                ]
+            return {'role': 'user', 'type': 'text', 'content': str(payload)}
+
+        async def call_tools(self, tool_calls, interface='web'):
+            return {
+                'type': 'tool_calls_result',
+                'result': [{
+                    'tool_call_id': tc['tool_call_id'],
+                    'data': 'Theme set to dark.',
+                    'success': True,
+                    'outcome': {'status': 'success', 'text': 'Theme set to dark.'},
+                } for tc in tool_calls],
+            }
+
+    session = Session(agent_id='agent-stop-trial', user_id='user-1')
+    session.chat = []
+    session.chat_model = {
+        'provider': 'antigravity-cli',
+        'model': 'gemini-3.1-pro-high',
+        'agent_id': 'agent-stop-trial',
+    }
+    chat_model.start_trial(session, before={}, to=('antigravity-cli', 'gemini-3.1-pro-high'))
+
+    async def noop(*_a, **_kw):
+        return None
+
+    async def no_files(*_a, **_kw):
+        return []
+
+    monkeypatch.setattr(Session, 'save', noop)
+    monkeypatch.setattr(Session, '_checkpoint', noop)
+    monkeypatch.setattr(Session, '_maybe_compact_turn', noop)
+    monkeypatch.setattr(Session, '_files_made', no_files)
+
+    await session(
+        {'message': 'Set theme to dark'},
+        _FakeAgent(),
+        interface='web',
+        stream=True,
+        output=noop,
+        wsquery={'type': 'chat', 'action': 'reply'},
+        record_history=True,
+        persist_history=False,
+    )
+
+    assert calls == ['antigravity-cli', 'anthropic']
+    assert any(m.get('templated_reply') is True for m in session.chat)
+    assert session.chat_model == {}
+    assert '_chat_model_trial' not in session.__dict__
