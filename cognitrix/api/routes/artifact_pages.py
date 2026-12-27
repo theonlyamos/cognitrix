@@ -919,8 +919,10 @@ async def public_page(public_token: str):
     page = await store.page_by_public_token(public_token)
     if page is None:
         raise HTTPException(status_code=404, detail='This link was turned off or never existed')
+    number, canonical = await store.viewer_version_resolved(page, None)
+    if canonical is None and store.has_frozen_share_id(page, None):
+        raise HTTPException(status_code=404, detail='This link was turned off or never existed')
     people, agents = await store.names()
-    number, _ = await store.viewer_version_resolved(page, None)
     return {
         'title': page.title, 'format': page.format, 'version': number, 'updated': page.updated,
         'owner': people.get(page.owner_id, ''), 'agent': agents.get(page.agent_id, ''),

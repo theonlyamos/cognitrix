@@ -1313,6 +1313,11 @@ async def test_orphaned_or_cross_page_share_version_id_fails_closed_and_set_shar
                 await call()
             assert exc.value.status_code == 404
 
+        with pytest.raises(HTTPException) as pub_exc:
+            await routes.public_page(page.public_token)
+        assert pub_exc.value.status_code == 404
+        assert pub_exc.value.detail == 'This link was turned off or never existed'
+
         _as(kofi)
         out_read = await _tool('read_artifact', artifact_id=pid)
         assert out_read.status != 'success'

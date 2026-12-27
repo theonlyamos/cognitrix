@@ -2908,6 +2908,7 @@ def _scan_ready_blobs_conn(conn: sqlite3.Connection, svc: Any) -> tuple[list[dic
     art_cols = _table_columns(conn, 'artifacts') if 'artifacts' in tables else set()
     ver_created_sel = 'av.created' if 'created' in ver_cols else "'' AS created"
     pf_created_sel = 'created' if 'created' in pf_cols else "'' AS created"
+    pf_sha_sel = 'sha256' if 'sha256' in pf_cols else "'' AS sha256"
     art_created_sel = 'created_at' if 'created_at' in art_cols else "'' AS created_at"
     art_run_sel = 'run_id' if 'run_id' in art_cols else 'NULL AS run_id'
 
@@ -2922,6 +2923,7 @@ def _scan_ready_blobs_conn(conn: sqlite3.Connection, svc: Any) -> tuple[list[dic
         pf_ids_to_clear: list[str] = []
         ver_ids: list[str] = []
         page_ids: list[str] = []
+        art_ids: list[str] = []
         recency_keys: list[tuple[str, str]] = []
         is_local_origin = False
 
@@ -2950,28 +2952,30 @@ def _scan_ready_blobs_conn(conn: sqlite3.Connection, svc: Any) -> tuple[list[dic
                 vid, pid = str(vr['id']), str(vr['page_id'])
                 if not _row_syncs(svc.engine, conn, 'artifact_versions', vid, tables=tables, single=single):
                     continue
-                ver_ids.append(vid)
-                page_ids.append(pid)
-                if pid in pinned_pages or vid in pinned_vers:
-                    pinned = True
-                made_on = str(vr['made_on'] or '')
-                if not made_on or made_on == me:
-                    is_local_origin = True
                 vp = _version_path(pid, vid, svc)
                 if vp is not None and vp.is_file():
                     paths.append(vp)
+                    ver_ids.append(vid)
+                    page_ids.append(pid)
                     recency_keys.append((str(vr['created'] or ''), vid))
+                    if pid in pinned_pages or vid in pinned_vers:
+                        pinned = True
+                    made_on = str(vr['made_on'] or '')
+                    if not made_on or made_on == me:
+                        is_local_origin = True
 
-        if 'produced_files' in tables and 'sha256' in pf_cols:
-            prows = list(conn.execute(
-                f'SELECT id, owner_id, made_on, sha256, stored, storage_key, thumb_key, {pf_created_sel} '
-                'FROM produced_files WHERE sha256 = ?',
-                (sha,),
-            ).fetchall())
+        if 'produced_files' in tables:
+            prows = []
+            if 'sha256' in pf_cols:
+                prows.extend(conn.execute(
+                    f'SELECT id, owner_id, made_on, sha256, stored, storage_key, thumb_key, {pf_created_sel} '
+                    'FROM produced_files WHERE sha256 = ?',
+                    (sha,),
+                ).fetchall())
             seen_fids = {str(pr['id']) for pr in prows}
             if rt == 'produced_files' and ri and ri not in seen_fids:
                 extra_pr = conn.execute(
-                    f'SELECT id, owner_id, made_on, sha256, stored, storage_key, thumb_key, {pf_created_sel} '
+                    f'SELECT id, owner_id, made_on, {pf_sha_sel}, stored, storage_key, thumb_key, {pf_created_sel} '
                     'FROM produced_files WHERE id = ?',
                     (ri,),
                 ).fetchone()
@@ -2983,17 +2987,17 @@ def _scan_ready_blobs_conn(conn: sqlite3.Connection, svc: Any) -> tuple[list[dic
                 fid = str(pr['id'])
                 if not _row_syncs(svc.engine, conn, 'produced_files', fid, tables=tables, single=single):
                     continue
-                if fid in pinned_pfs:
-                    pinned = True
-                made_on = str(pr['made_on'] or '')
-                if not made_on or made_on == me:
-                    is_local_origin = True
                 if pr['stored'] and pr['storage_key']:
                     sp = _resolve_under(prod_root, str(pr['storage_key']))
                     if sp is not None and sp.is_file():
                         paths.append(sp)
                         pf_ids_to_clear.append(fid)
                         recency_keys.append((str(pr['created'] or ''), fid))
+                        if fid in pinned_pfs:
+                            pinned = True
+                        made_on = str(pr['made_on'] or '')
+                        if not made_on or made_on == me:
+                            is_local_origin = True
 
         if 'artifacts' in tables:
             art_rows = []
@@ -3022,13 +3026,14 @@ def _scan_ready_blobs_conn(conn: sqlite3.Connection, svc: Any) -> tuple[list[dic
                     continue
                 if not _row_syncs(svc.engine, conn, 'artifacts', aid, tables=tables, single=single):
                     continue
-                if aid in pinned_arts:
-                    pinned = True
                 if ar['storage_key']:
                     ip = _resolve_under(img_root, str(ar['storage_key']))
                     if ip is not None and ip.is_file():
                         paths.append(ip)
+                        art_ids.append(aid)
                         recency_keys.append((str(ar['created_at'] or ''), aid))
+                        if aid in pinned_arts:
+                            pinned = True
                         origin = _artifact_origin_conn(conn, aid, tables)
                         if not origin or origin == me:
                             is_local_origin = True
@@ -3055,6 +3060,7 @@ def _scan_ready_blobs_conn(conn: sqlite3.Connection, svc: Any) -> tuple[list[dic
             'pf_ids': list(dict.fromkeys(pf_ids_to_clear)),
             'ver_ids': list(dict.fromkeys(ver_ids)),
             'page_ids': list(dict.fromkeys(page_ids)),
+            'art_ids': list(dict.fromkeys(art_ids)),
         })
 
     return entries, total
@@ -3433,6 +3439,7 @@ def _candidate_is_pinned_conn(
     pf_ids: list[str],
     ver_ids: list[str],
     page_ids: list[str],
+    art_ids: Iterable[str] = (),
 ) -> bool:
     if _is_pinned_conn(conn, sha256=sha):
         return True
@@ -3445,7 +3452,10 @@ def _candidate_is_pinned_conn(
     for pid in page_ids:
         if _is_pinned_conn(conn, sha256=sha, ref_table='artifact_pages', ref_id=pid):
             return True
-    return _sha_is_protected_by_syncpins(conn, sha)
+    for aid in art_ids:
+        if _is_pinned_conn(conn, sha256=sha, ref_table='artifacts', ref_id=aid):
+            return True
+    return False
 
 
 def _evict_to_budget_report(
@@ -3495,6 +3505,7 @@ def _evict_to_budget_report(
                         pf_ids=item['pf_ids'],
                         ver_ids=item['ver_ids'],
                         page_ids=item['page_ids'],
+                        art_ids=item['art_ids'],
                     ):
                         continue
                     for p in item['paths']:

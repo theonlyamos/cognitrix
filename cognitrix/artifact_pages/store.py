@@ -943,14 +943,8 @@ async def set_sharing(page: ArtifactPage, *, people: dict[str, str] | None = Non
                     if int(page.share_version or 0) == number
                     else ''
                 )
-                resolved_vid = ''
-                if existing_vid:
-                    cand = await ArtifactVersion.get(existing_vid)
-                    if cand is not None and str(cand.page_id) == str(page.id) and int(cand.number) == number:
-                        resolved_vid = str(cand.id)
-                    else:
-                        resolved_vid = existing_vid
-                else:
+                resolved_vid = existing_vid
+                if not resolved_vid:
                     if number == int(page.version or 0) and page.head_version_id:
                         cand = await ArtifactVersion.get(str(page.head_version_id))
                         if cand is not None and str(cand.page_id) == str(page.id) and int(cand.number) == number:
