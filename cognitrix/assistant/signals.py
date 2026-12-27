@@ -177,6 +177,33 @@ async def _waiting(user_id: str, now: datetime) -> tuple[list[Item], list[Item]]
     return waiting, stalled
 
 
+def _run_utc_at(run: Any) -> datetime | None:
+    """When ``run`` finished (or started/queued), as aware UTC."""
+    for attr in ('completed_at', 'started_at', 'queued_at'):
+        dt = _utc_at(getattr(run, attr, None))
+        if dt is not None:
+            return dt
+    local_dt = _at(getattr(run, 'created_at', None))
+    if local_dt is not None:
+        return local_dt.astimezone(UTC)
+    return None
+
+
+def _stale_local_failure(task: Any, last_run: Any) -> bool:
+    """True when local failed runs should not alert because another device
+    owns this task while online, or a newer synced run succeeded elsewhere."""
+    from cognitrix.devices import homes
+    from cognitrix.tasks.run import TaskRunStatus
+
+    synced_status = str(getattr(task, 'last_run_status', None) or '').strip().lower()
+    synced_at = _utc_at(getattr(task, 'last_run_at', None))
+    local_at = _run_utc_at(last_run)
+    if synced_status == TaskRunStatus.COMPLETED.value and synced_at is not None:
+        if local_at is None or synced_at >= local_at:
+            return True
+    return homes.home_online(task)
+
+
 async def _tasks(user_id: str, now: datetime) -> list[Item]:
     """Tasks that failed twice in a row, and runs stuck far past normal."""
     from cognitrix.tasks.base import Task
@@ -199,10 +226,11 @@ async def _tasks(user_id: str, now: datetime) -> list[Item]:
         status = lambda r: getattr(r.status, 'value', r.status)  # noqa: E731
         if len(recent) == FAILED_IN_A_ROW and all(status(r) == TaskRunStatus.FAILED.value for r in recent):
             last = recent[-1]
-            reason = str(last.error or '').strip().splitlines()[0][:140] if last.error else ''
-            items.append(Item('failing', f'"{task.title}" failed {FAILED_IN_A_ROW} times in a row',
-                              reason, key=f'failing:{task.id}:{last.id}', blocking=bool(task.schedule_enabled),
-                              href=f'/tasks/{task.id}'))
+            if not _stale_local_failure(task, last):
+                reason = str(last.error or '').strip().splitlines()[0][:140] if last.error else ''
+                items.append(Item('failing', f'"{task.title}" failed {FAILED_IN_A_ROW} times in a row',
+                                  reason, key=f'failing:{task.id}:{last.id}', blocking=bool(task.schedule_enabled),
+                                  href=f'/tasks/{task.id}'))
         latest = runs[-1]
         if status(latest) == TaskRunStatus.RUNNING.value:
             started = _utc_at(latest.started_at)

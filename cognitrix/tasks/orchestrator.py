@@ -609,8 +609,19 @@ async def _set_task_status(task: 'Task', status, *, append_result: str | None = 
     run (minutes) — a full-row save at the end would clobber any edits the
     user made on the edit page mid-run. Results are re-read fresh before
     appending for the same reason."""
+    from cognitrix.devices import homes
+    from cognitrix.tasks.base import TaskStatus
+    from cognitrix.tasks.run import utc_now
+
     task_cls = type(task)
-    updates: dict[str, Any] = {'status': status.value}
+    status_val = getattr(status, 'value', status)
+    updates: dict[str, Any] = {'status': status_val}
+    if status_val in (TaskStatus.COMPLETED.value, TaskStatus.FAILED.value, TaskStatus.CANCELLED.value):
+        finished_at = utc_now()
+        device_id = homes.current_device_id(getattr(task, 'owner_id', None))
+        updates['last_run_status'] = status_val
+        updates['last_run_at'] = finished_at
+        updates['last_run_device'] = device_id
     if append_result is not None:
         fresh = await task_cls.get(task.id)
         results = list((fresh.results if fresh else task.results) or [])
@@ -619,6 +630,10 @@ async def _set_task_status(task: 'Task', status, *, append_result: str | None = 
         task.results = results
     await task_cls.update_one({'id': task.id}, updates)
     task.status = status
+    if 'last_run_status' in updates:
+        task.last_run_status = updates['last_run_status']
+        task.last_run_at = updates['last_run_at']
+        task.last_run_device = updates['last_run_device']
 
 
 # ------------------------------------------------------------------- entry

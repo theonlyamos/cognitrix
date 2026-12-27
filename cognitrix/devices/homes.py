@@ -216,3 +216,37 @@ def grouped() -> bool:
 def is_member(device_id: str) -> bool:
     svc = _sync()
     return svc is not None and any(d['id'] == device_id for d in _members(svc))
+
+
+def home_online(task: Any, now: float | None = None) -> bool:
+    """True when ``task`` is owned by another online (or recently seen) member device."""
+    svc = _sync()
+    if svc is None or not owns_group(getattr(task, 'owner_id', None)):
+        return False
+    home = str(getattr(task, 'home_device', '') or '')
+    me = svc.home.identity().id
+    if not home or home == me or not is_member(home):
+        return False
+    return _seen_recently(svc, home, time.time() if now is None else now)
+
+
+def current_device_id(owner: str | None = None) -> str | None:
+    """This device's id when participating in a group for ``owner``, else None."""
+    svc = _sync()
+    if svc is not None:
+        if owner is not None and not owns_group(owner):
+            return None
+        return str(svc.home.identity().id)
+    try:
+        from cognitrix.devices import identity
+
+        local_service = _service()
+        storage = local_service.home if local_service is not None else identity.home()
+        group = storage.group()
+        if not group or group.get('removed') or group.get('leaving'):
+            return None
+        if owner is not None and str(group.get('owner')) != str(owner):
+            return None
+        return str(storage.identity().id)
+    except Exception:
+        return None

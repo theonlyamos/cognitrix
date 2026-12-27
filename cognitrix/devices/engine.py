@@ -2183,13 +2183,23 @@ class Engine:
                         fields[column] = [vhash(UNKNOWN_DEVICE), '0', '', None, '']
                 if table == 'tasks' and 'status' in columns:
                     # Local lifecycle cache; raw SQLite inserts bypass model defaults.
-                    changes['status'] = 'pending'
+                    synced_status = changes.get('last_run_status')
+                    changes['status'] = (
+                        synced_status if synced_status in ('completed', 'failed', 'cancelled') else 'pending'
+                    )
                 names = ['id', *changes]
                 marks = ', '.join('?' for _ in names)
                 conn.execute(f'INSERT INTO {_q(table)} ({", ".join(_q(n) for n in names)}) VALUES ({marks})',
                              [row_id, *changes.values()])
                 self._dirty_children(conn, table, row_id)
             else:
+                if table == 'tasks' and 'status' in columns:
+                    synced_status = changes.get('last_run_status')
+                    if synced_status in ('completed', 'failed', 'cancelled') and row['status'] != 'in_progress':
+                        incoming_at = str(changes.get('last_run_at') or '')
+                        existing_at = str(row['last_run_at'] or '') if 'last_run_at' in row.keys() else ''
+                        if not existing_at or not incoming_at or incoming_at >= existing_at:
+                            changes['status'] = synced_status
                 if rule.refresh and any(c in changes and c in row.keys() and changes[c] != row[c]
                                         for c in rule.refresh[0]):
                     # Made again elsewhere: this device's copy is out of date.

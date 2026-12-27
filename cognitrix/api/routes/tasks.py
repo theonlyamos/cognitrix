@@ -32,6 +32,7 @@ from cognitrix.tasks.run import (
     TaskRun,
     TaskRunHead,
     TaskRunStatus,
+    format_run_timestamp,
     run_acl_allowed,
 )
 from cognitrix.tasks.scheduler import (
@@ -204,6 +205,8 @@ async def _update_existing_task_if_live(task: Task, *, move_home: bool = False, 
     # Sync can stamp these while the edit is in flight. Only an explicit,
     # authorized move may update the home and the budget origin is immutable.
     data.pop("automation_budget_device", None)
+    for field in ('last_run_status', 'last_run_at', 'last_run_device'):
+        data.pop(field, None)
     if not move_home:
         data.pop("home_device", None)
 
@@ -265,10 +268,44 @@ def _run_authority(ctx: AuthContext) -> tuple[str, str | None]:
     return ("jwt", user_id) if user_id else ("system", None)
 
 
+_SYNCED_TERMINAL_STATUSES = {
+    TaskRunStatus.COMPLETED.value: (TaskStatus.COMPLETED, TaskRunStatus.COMPLETED),
+    TaskRunStatus.FAILED.value: (TaskStatus.FAILED, TaskRunStatus.FAILED),
+    TaskRunStatus.CANCELLED.value: (TaskStatus.CANCELLED, TaskRunStatus.CANCELLED),
+}
+
+
+def _synced_run_projection(task: Task, latest: TaskRun | None, data: dict) -> dict | None:
+    """Return a projection from synced cross-device outcome fields when they
+    supersede local run history (no local run, or a newer synced terminal run)."""
+    synced_status = str(getattr(task, 'last_run_status', None) or '').strip().lower()
+    synced_at = format_run_timestamp(getattr(task, 'last_run_at', None))
+    pair = _SYNCED_TERMINAL_STATUSES.get(synced_status)
+    if pair is None or not synced_at:
+        return None
+    if latest is not None:
+        if latest.status in _ACTIVE_RUN_STATUSES:
+            return None
+        local_at = format_run_timestamp(
+            latest.completed_at or latest.started_at or latest.queued_at or latest.json().get('created_at')
+        )
+        if local_at is not None and synced_at <= local_at:
+            return None
+    data['run_id'] = None
+    data['run_status'] = pair[1]
+    data['run_started_at'] = None
+    data['run_completed_at'] = synced_at
+    data['status'] = pair[0]
+    return data
+
+
 async def _task_projection(task: Task) -> dict:
     """Project TaskRun lifecycle state over the legacy Task status cache."""
     data = _task_json(task)
     latest = await RunRepository().latest_run(task.id)
+    synced = _synced_run_projection(task, latest, data)
+    if synced is not None:
+        return synced
     if latest is None:
         data['run_id'] = None
         data['run_status'] = None
@@ -795,6 +832,9 @@ async def save_task(request: Request, task: Task, background_tasks: BackgroundTa
     task.wake_pending = bool(task.wake_pending)
     # Only Create Task records an agent as a task's creator.
     task.created_by = getattr(stored, 'created_by', None) if stored is not None else None
+    # Synced last-run metadata is server-owned.
+    for field in ('last_run_status', 'last_run_at', 'last_run_device'):
+        setattr(task, field, getattr(stored, field, None) if stored is not None else None)
     from cognitrix.tasks.reports import validate_report_fields
     report_error = validate_report_fields(task.report_to, task.report_only_on)
     if not report_error and task.result_artifact not in RESULT_ARTIFACT_MODES:

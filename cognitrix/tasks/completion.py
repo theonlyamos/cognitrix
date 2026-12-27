@@ -6,9 +6,10 @@ import logging
 import uuid
 from types import SimpleNamespace
 
+from cognitrix.devices import homes
 from cognitrix.tasks.base import Task, TaskStatus
 from cognitrix.tasks.repository import RunRepository
-from cognitrix.tasks.run import TaskRunHead, TaskRunStatus
+from cognitrix.tasks.run import TaskRunHead, TaskRunStatus, format_run_timestamp
 from cognitrix.utils.webhooks import notify_completion
 
 logger = logging.getLogger("cognitrix.log")
@@ -21,6 +22,24 @@ _TASK_STATUS = {
     TaskRunStatus.FAILED: TaskStatus.FAILED,
     TaskRunStatus.CANCELLED: TaskStatus.CANCELLED,
 }
+_TERMINAL_RUN_STATUSES = {
+    TaskRunStatus.COMPLETED,
+    TaskRunStatus.FAILED,
+    TaskRunStatus.CANCELLED,
+}
+
+
+def _synced_outcome_supersedes(task: Task | None, latest_completed_at: str | None) -> bool:
+    """True when another device already synced a newer terminal outcome."""
+    if task is None:
+        return False
+    synced_status = str(getattr(task, "last_run_status", None) or "").strip().lower()
+    synced_at = format_run_timestamp(getattr(task, "last_run_at", None))
+    if synced_status not in ("completed", "failed", "cancelled") or not synced_at:
+        return False
+    if not latest_completed_at:
+        return True
+    return synced_at > latest_completed_at
 
 
 async def project_task_status(
@@ -35,9 +54,24 @@ async def project_task_status(
         if latest is None:
             return None
         status = _TASK_STATUS[latest.status]
+        updates: dict[str, object] = {"status": status.value}
+        if latest.status in _TERMINAL_RUN_STATUSES:
+            local_completed = format_run_timestamp(getattr(latest, "completed_at", None))
+            task = await Task.get(task_id)
+            if _synced_outcome_supersedes(task, local_completed):
+                try:
+                    return TaskStatus(str(task.last_run_status))
+                except ValueError:
+                    return status
+            if local_completed:
+                updates["last_run_status"] = status.value
+                updates["last_run_at"] = local_completed
+                updates["last_run_device"] = homes.current_device_id(
+                    getattr(task, "owner_id", None) if task is not None else None
+                )
         await Task.update_one(
             {"id": task_id},
-            {"status": status.value},
+            updates,
         )
         after = await repository.latest_run(task_id)
         if (
@@ -69,15 +103,13 @@ async def reconcile_terminal_task_statuses(
         latest = await repository.latest_run(head.task_id)
         if latest is None or latest.id != head.latest_run_id:
             continue
-        if latest.status not in {
-            TaskRunStatus.COMPLETED,
-            TaskRunStatus.FAILED,
-            TaskRunStatus.CANCELLED,
-        }:
+        if latest.status not in _TERMINAL_RUN_STATUSES:
             continue
         expected = _TASK_STATUS[latest.status]
         task = await Task.get(head.task_id)
         if task is None:
+            continue
+        if _synced_outcome_supersedes(task, format_run_timestamp(getattr(latest, "completed_at", None))):
             continue
         current = getattr(task.status, "value", task.status)
         if current == expected.value:

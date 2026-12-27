@@ -1803,10 +1803,21 @@ async def agent_overview(agent_id: str, ctx: AuthContext = Depends(get_auth_cont
                 if str(getattr(run.status, 'value', run.status)) == 'failed':
                     failed_week += 1
         last = stamped[0] if stamped else None
+        last_run_at = last[0] if last else None
+        last_run_status = str(getattr(last[1].status, 'value', last[1].status)) if last else None
+        task_status = str(getattr(task.status, 'value', task.status) or 'pending')
+        synced_status = str(getattr(task, 'last_run_status', None) or '').strip().lower()
+        synced_at = _when(getattr(task, 'last_run_at', None))
+        if synced_status in ('completed', 'failed', 'cancelled') and synced_at:
+            local_active = last_run_status in ('queued', 'running', 'cancelling')
+            if not local_active and (not last_run_at or synced_at > last_run_at):
+                last_run_at = synced_at
+                last_run_status = synced_status
+                task_status = synced_status
         tasks_out.append({
             'id': task.id,
             'title': task.title,
-            'status': str(getattr(task.status, 'value', task.status) or 'pending'),
+            'status': task_status,
             'schedule_enabled': bool(task.schedule_enabled),
             'schedule_at': task.schedule_at,
             'schedule_interval': task.schedule_interval,
@@ -1815,8 +1826,8 @@ async def agent_overview(agent_id: str, ctx: AuthContext = Depends(get_auth_cont
             'wake_at': task.wake_at if task.wake_pending else None,
             'wake_reason': task.wake_reason if task.wake_pending else None,
             'max_runs_per_day': task.max_runs_per_day,
-            'last_run_at': last[0] if last else None,
-            'last_run_status': str(getattr(last[1].status, 'value', last[1].status)) if last else None,
+            'last_run_at': last_run_at,
+            'last_run_status': last_run_status,
         })
 
     pending: list[dict] = []

@@ -259,6 +259,9 @@ SCHEDULE = frozenset({'schedule_at', 'schedule_interval', 'schedule_cron', 'sche
                       'pre_check_command', 'pre_check_timeout'})
 WAKE = frozenset({'wake_at', 'wake_reason', 'wake_pending', 'wake_requested_by',
                   'wake_authority_kind', 'wake_authority_id'})
+# Last finished run outcome across devices moves together so peers never see
+# one device's status paired with another device's completion timestamp.
+LAST_RUN = frozenset({'last_run_status', 'last_run_at', 'last_run_device'})
 TRIGGER_AUTHORITY = frozenset({'authority_kind', 'authority_id', 'requested_by'})
 # Snooze and settle are one mutually exclusive lifecycle decision: settling
 # clears snoozed_until and sets settled_at, reopening clears settled_at, and
@@ -421,7 +424,7 @@ RULES: dict[str, Rule] = {r.table: r for r in (
     # this install's; an API key it reports with is too.
     Rule('tasks', owner='owner_id', local=frozenset({'pid', 'computer', 'status', 'results', 'callback_url', 'callback_key_id',
                                                      'pre_check_last_skipped_at', 'pre_check_last_status'}),
-         device_defaults=('home_device', 'automation_budget_device'), atomic=(SCHEDULE, WAKE)),
+         device_defaults=('home_device', 'automation_budget_device'), atomic=(SCHEDULE, WAKE, LAST_RUN)),
     Rule('task_triggers', owner='owner_id', local=frozenset({'pending_secret', 'pending_secret_until', 'credential_name'}),
          device_defaults=('source_device',), atomic=(TRIGGER_AUTHORITY,)),
     Rule('task_callback_receipts', owner='owner_id', local=frozenset({'lease_token', 'retry_at', 'attempts'})),

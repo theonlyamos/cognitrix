@@ -350,6 +350,24 @@ async def _automation_summary(task: Task, triggers: list[TaskTrigger], ctx: Auth
             'completed_at': latest.completed_at,
             'result': (latest.result or '')[:300],
         }
+    from cognitrix.tasks.run import format_run_timestamp
+
+    synced_status = str(getattr(task, 'last_run_status', None) or '').strip().lower()
+    synced_at = format_run_timestamp(getattr(task, 'last_run_at', None))
+    if synced_status in ('completed', 'failed', 'cancelled') and synced_at:
+        active = latest is not None and getattr(latest.status, 'value', latest.status) in ('queued', 'running', 'cancelling')
+        local_at = (
+            format_run_timestamp(latest.completed_at or latest.started_at or latest.queued_at)
+            if latest is not None else None
+        )
+        if not active and (local_at is None or synced_at > local_at):
+            last_run = {
+                'id': None,
+                'status': synced_status,
+                'trigger_kind': None,
+                'completed_at': synced_at,
+                'result': '',
+            }
     pending_events = await TriggerEvent.find({'task_id': task.id, 'status': PENDING}) or []
     return {
         'id': task.id,

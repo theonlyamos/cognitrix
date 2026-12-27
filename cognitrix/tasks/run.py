@@ -48,6 +48,29 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).replace(tzinfo=None).strftime(RUN_TIMESTAMP_FORMAT)
 
 
+def format_run_timestamp(value: Any) -> str | None:
+    """Normalise a naive-UTC / aware datetime or ISO string to RUN_TIMESTAMP_FORMAT."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        dt = value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
+        return dt.strftime(RUN_TIMESTAMP_FORMAT)
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        return parsed.strftime(RUN_TIMESTAMP_FORMAT)
+    except ValueError:
+        try:
+            parsed = datetime.strptime(text.replace("T", " ")[:19], RUN_TIMESTAMP_FORMAT)
+        except ValueError:
+            return None
+        return parsed.strftime(RUN_TIMESTAMP_FORMAT)
+
+
 def final_result_update(value: StepResult | str | dict[str, Any]) -> dict[str, Any]:
     """Build one patch for the typed result and its legacy text projection."""
     result = StepResult.from_stored(value)
