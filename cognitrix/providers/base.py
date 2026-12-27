@@ -2248,6 +2248,7 @@ class LLMManager:
                     if extra:
                         tool_call_accum[idx]['extra_content'] = extra
                     fn = getattr(dtc, 'function', None) or (dtc.get('function') if isinstance(dtc, dict) else None)
+                    a = None
                     if fn:
                         n = getattr(fn, 'name', None) or (fn.get('name') if isinstance(fn, dict) else None)
                         a = getattr(fn, 'arguments', None) or (fn.get('arguments') if isinstance(fn, dict) else None)
@@ -2257,6 +2258,21 @@ class LLMManager:
                             tool_call_accum[idx]['arguments'] = (tool_call_accum[idx]['arguments'] or '') + (a or '')
                     if tc_id:
                         tool_call_accum[idx]['tool_call_id'] = tc_id
+                    if a:
+                        try:
+                            from cognitrix.cards.stream import is_streamable_ui_tool, tool_arg_delta_sink
+
+                            sink = tool_arg_delta_sink.get()
+                            if sink is not None:
+                                tc_name = (tool_call_accum[idx].get('name') or '').strip()
+                                if is_streamable_ui_tool(tc_name):
+                                    sink(
+                                        str(tool_call_accum[idx].get('tool_call_id') or f'call_{idx}'),
+                                        tc_name,
+                                        str(a),
+                                    )
+                        except Exception:
+                            logger.debug('Card delta sink error ignored', exc_info=True)
                 if reasoning:
                     response.add_reasoning_chunk(reasoning)
                 if delta_tc:

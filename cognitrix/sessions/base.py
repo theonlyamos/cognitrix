@@ -2937,6 +2937,16 @@ class Session(Model):
                 _pinned_backup_token = None
             if llm is not None:
                 _pinned_backup_token = _turn_pinned_backup.set((agent.llm.id, llm))
+        from cognitrix.cards.stream import CardDeltaStream, tool_arg_delta_sink
+
+        card_delta_stream: CardDeltaStream | None = None
+        card_delta_token: Any = None
+        if interface in ('web', 'ws') and output is not None:
+            card_delta_stream = CardDeltaStream(
+                emit=output,
+                session_id=str(self.id) if getattr(self, 'id', None) is not None else None,
+            )
+            card_delta_token = tool_arg_delta_sink.set(card_delta_stream)
         try:
             # The chat's last CLI, closing down after its answer, has finished
             # writing before this turn's baseline is taken.
@@ -3923,6 +3933,13 @@ class Session(Model):
             if not self.last_turn_error:
                 self.__dict__['_last_turn_error'] = f"Error: the turn failed ({type(e).__name__}: {e})"
         finally:
+            if card_delta_token is not None:
+                tool_arg_delta_sink.reset(card_delta_token)
+            if card_delta_stream is not None:
+                try:
+                    await card_delta_stream.drain()
+                except Exception:
+                    logger.debug('Could not drain card delta stream', exc_info=True)
             _set_pinned_backup(None)
             try:
                 if speculative_cache is not None:

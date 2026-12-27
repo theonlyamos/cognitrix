@@ -562,7 +562,20 @@ async def stream(
                     in_reasoning = False
                     yield response
                 elif delta.type == 'input_json_delta' and event.index in calls:
-                    calls[event.index]['json'] += delta.partial_json or ''
+                    partial = delta.partial_json or ''
+                    calls[event.index]['json'] += partial
+                    if partial:
+                        try:
+                            from cognitrix.cards.stream import is_streamable_ui_tool, tool_arg_delta_sink
+
+                            sink = tool_arg_delta_sink.get()
+                            if sink is not None:
+                                call = calls[event.index]
+                                call_name = str(call.get('name') or '')
+                                if is_streamable_ui_tool(call_name):
+                                    sink(str(call.get('id') or f'call_{event.index}'), call_name, str(partial))
+                        except Exception:
+                            logger.debug('Card delta sink error ignored', exc_info=True)
             elif kind == 'message_delta':
                 last_delta = event.delta
                 stop_reason = event.delta.stop_reason or stop_reason

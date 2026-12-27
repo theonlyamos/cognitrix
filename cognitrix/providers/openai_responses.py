@@ -1013,6 +1013,8 @@ class _EventAccumulator:
         self.timer = timer
         self.response = LLMResponse()
         self.calls: list[dict[str, Any]] = []
+        self._pending_calls: dict[str, dict[str, str]] = {}
+        self._pending_calls_by_index: dict[int, dict[str, str]] = {}
         self.in_reasoning = False
         self.finish_reason: str | None = None
         self.completed = False
@@ -1058,7 +1060,17 @@ class _EventAccumulator:
             return False, False
 
         if kind == 'response.output_item.added':
-            if _field(_field(event, 'item'), 'type') == 'function_call':
+            item = _field(event, 'item')
+            if _field(item, 'type') == 'function_call':
+                item_id = str(_field(item, 'id') or '')
+                call_id = str(_field(item, 'call_id') or item_id or '')
+                name = str(_field(item, 'name') or '')
+                out_idx = _field(event, 'output_index')
+                meta = {'call_id': call_id, 'name': name}
+                if item_id:
+                    self._pending_calls[item_id] = meta
+                if isinstance(out_idx, int):
+                    self._pending_calls_by_index[out_idx] = meta
                 self.response.end_reasoning()
                 if self.in_reasoning:
                     self.response.current_chunk = '\n</think>\n'
@@ -1067,9 +1079,34 @@ class _EventAccumulator:
                     return True, False
             return False, False
 
+        if kind == 'response.function_call_arguments.delta':
+            delta = _field(event, 'delta', '') or ''
+            if delta:
+                try:
+                    from cognitrix.cards.stream import is_streamable_ui_tool, tool_arg_delta_sink
+
+                    sink = tool_arg_delta_sink.get()
+                    if sink is not None:
+                        item_id = str(_field(event, 'item_id') or '')
+                        out_idx = _field(event, 'output_index')
+                        meta = self._pending_calls.get(item_id) if item_id else None
+                        if meta is None and isinstance(out_idx, int):
+                            meta = self._pending_calls_by_index.get(out_idx)
+                        if meta and is_streamable_ui_tool(meta.get('name')):
+                            tid = meta.get('call_id') or item_id or (
+                                f'call_{out_idx}' if isinstance(out_idx, int) else 'call_0'
+                            )
+                            sink(str(tid), str(meta['name']), str(delta))
+                except Exception:
+                    logger.debug('Card delta sink error ignored', exc_info=True)
+            return False, False
+
         if kind == 'response.output_item.done':
             item = _field(event, 'item')
             if _field(item, 'type') == 'function_call':
+                item_id = str(_field(item, 'id') or '')
+                if item_id:
+                    self._pending_calls.pop(item_id, None)
                 self.calls.append({
                     'name': str(_field(item, 'name', '') or ''),
                     'arguments': _field(item, 'arguments', '') or '{}',

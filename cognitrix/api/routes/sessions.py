@@ -3,13 +3,16 @@
 import asyncio
 import json
 import logging
-from datetime import datetime, timedelta
+import math
+import re
+import weakref
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from cognitrix.api.fast_json import json_response
 from cognitrix.common.security import (
@@ -18,6 +21,7 @@ from cognitrix.common.security import (
     get_auth_context,
     jwt_only,
 )
+from cognitrix.db import Model
 from cognitrix.session_ownership import (
     LifecycleToken,
     OwnershipConflict,
@@ -1158,6 +1162,10 @@ async def _delete_owned(session_id: str, ctx: AuthContext) -> None:
             await SideQuestion.delete_many({'session_id': session_id})
         except Exception:
             logger.debug('Could not delete side questions for %s', session_id, exc_info=True)
+        try:
+            await _clear_card_states_for_session(session_id)
+        except Exception:
+            logger.debug('Could not delete card states for %s', session_id, exc_info=True)
         # The binding is the last row deleted, after exact resource cleanup and
         # Session deletion both succeeded.
         await finish_delete(token)
@@ -1543,6 +1551,242 @@ async def clear_side_questions(session_id: str, ctx: AuthContext = Depends(get_a
     return {'removed': removed}
 
 
+_CARD_ID_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,128}$')
+_CARD_STATE_MAX_KEYS = 64
+_CARD_STATE_MAX_DEPTH = 3
+_CARD_STATE_MAX_BYTES = 16_384
+_CARD_STATE_MAX_PER_SESSION = 256
+_CARD_STATE_BLOCKED_KEYS = frozenset({'__proto__', 'constructor', 'prototype'})
+_CARD_STATE_INDEX = 'ux_card_states_session_card'
+_CARD_STATE_ENSURED_DBS: weakref.WeakSet[Any] = weakref.WeakSet()
+_CARD_STATE_ENSURE_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+class CardState(Model):
+    """Per-(session, card) interactive state snapshot persisted across reloads/devices."""
+
+    session_id: str
+    card_id: str
+    user_id: str = ''
+    state: dict[str, Any] = Field(default_factory=dict)
+    updated_at: str = ''
+
+    @field_validator('session_id', 'card_id', 'user_id', 'updated_at', mode='before')
+    @classmethod
+    def _coerce_text(cls, value: Any) -> str:
+        return '' if value is None else str(value)
+
+    @field_validator('state', mode='before')
+    @classmethod
+    def _coerce_state(cls, value: Any) -> dict[str, Any]:
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                return {}
+        return value if isinstance(value, dict) else {}
+
+
+class CardStatePatch(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    state: dict[str, Any]
+
+
+async def _ensure_card_state_table() -> bool:
+    """Ensure ``card_states`` table and ``(session_id, card_id)`` unique index exist."""
+    try:
+        database = CardState._db()
+    except Exception:
+        return False
+    if database is None:
+        return False
+    try:
+        if database in _CARD_STATE_ENSURED_DBS:
+            return True
+    except TypeError:
+        pass
+    loop = asyncio.get_running_loop()
+    lock = _CARD_STATE_ENSURE_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _CARD_STATE_ENSURE_LOCKS[loop] = lock
+    async with lock:
+        try:
+            database = CardState._db()
+        except Exception:
+            return False
+        if database is None:
+            return False
+        try:
+            if database in _CARD_STATE_ENSURED_DBS:
+                return True
+        except TypeError:
+            pass
+        await CardState.create_table_async()
+        dbms = getattr(database, 'dbms', '')
+        try:
+            if dbms in ('sqlite', 'postgresql', 'mongodb'):
+                await database.create_index(
+                    CardState.table_name(),
+                    ['session_id', 'card_id'],
+                    unique=True,
+                    name=_CARD_STATE_INDEX,
+                )
+            elif dbms == 'mysql':
+                from cognitrix.config import _create_mysql_index
+
+                await _create_mysql_index(database, CardState, _CARD_STATE_INDEX, ('session_id', 'card_id'), True)
+        except Exception:
+            logger.debug('Could not create card_states unique index', exc_info=True)
+        try:
+            _CARD_STATE_ENSURED_DBS.add(database)
+        except TypeError:
+            pass
+        return True
+
+
+async def _clear_card_states_for_session(session_id: str) -> None:
+    if not await _ensure_card_state_table():
+        return
+    await CardState.delete_many({'session_id': str(session_id)})
+
+
+def _validate_card_id(card_id: str) -> str:
+    if not isinstance(card_id, str) or not _CARD_ID_RE.fullmatch(card_id):
+        raise HTTPException(
+            status_code=422,
+            detail='card_id must match ^[A-Za-z0-9_.:-]{1,128}$',
+        )
+    return card_id
+
+
+def _validate_card_state_node(value: Any, depth: int) -> None:
+    if value is None or isinstance(value, (bool, int, str)):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise HTTPException(status_code=422, detail='Card state numbers must be finite')
+        return
+    if isinstance(value, dict):
+        if depth > _CARD_STATE_MAX_DEPTH:
+            raise HTTPException(
+                status_code=422,
+                detail=f'Card state exceeds maximum nesting depth of {_CARD_STATE_MAX_DEPTH}',
+            )
+        if len(value) > _CARD_STATE_MAX_KEYS:
+            raise HTTPException(
+                status_code=422,
+                detail=f'Card state may contain at most {_CARD_STATE_MAX_KEYS} keys',
+            )
+        for key, item in value.items():
+            if not isinstance(key, str) or not key:
+                raise HTTPException(status_code=422, detail='Card state keys must be non-empty strings')
+            if key in _CARD_STATE_BLOCKED_KEYS or key.startswith('__'):
+                raise HTTPException(status_code=422, detail=f'Forbidden card state key: {key}')
+            _validate_card_state_node(item, depth + 1)
+        return
+    if isinstance(value, list):
+        if depth > _CARD_STATE_MAX_DEPTH:
+            raise HTTPException(
+                status_code=422,
+                detail=f'Card state exceeds maximum nesting depth of {_CARD_STATE_MAX_DEPTH}',
+            )
+        for item in value:
+            _validate_card_state_node(item, depth + 1)
+        return
+    raise HTTPException(status_code=422, detail='Card state must contain only JSON-compatible values')
+
+
+def _validate_card_state(state: Any) -> dict[str, Any]:
+    if not isinstance(state, dict):
+        raise HTTPException(status_code=422, detail='state must be a JSON object')
+    _validate_card_state_node(state, 1)
+    try:
+        serialized = json.dumps(state, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode('utf-8')
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f'Card state is not valid JSON: {exc}') from None
+    if len(serialized) > _CARD_STATE_MAX_BYTES:
+        raise HTTPException(
+            status_code=422,
+            detail=f'Card state exceeds maximum size of {_CARD_STATE_MAX_BYTES} bytes',
+        )
+    return json.loads(serialized.decode('utf-8'))
+
+
+@sessions_api.get('/{session_id}/cards/state', dependencies=[Depends(jwt_only)])
+async def get_card_states(
+    session_id: str,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    """Return persisted interactive card state snapshots for an owned session."""
+    _, session = await _load_authorized_session(session_id, ctx, hydrate_chat=False)
+    await _ensure_card_state_table()
+    rows = await CardState.find({'session_id': str(session.id)}) or []
+    states: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if row.card_id:
+            states[str(row.card_id)] = dict(row.state) if isinstance(row.state, dict) else {}
+    return {'states': states}
+
+
+@sessions_api.patch('/{session_id}/cards/{card_id}/state', dependencies=[Depends(jwt_only)])
+async def patch_card_state(
+    session_id: str,
+    card_id: str,
+    body: CardStatePatch,
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    """Persist an interactive card state snapshot for an owned session."""
+    clean_card_id = _validate_card_id(card_id)
+    clean_state = _validate_card_state(body.state)
+    _, session = await _load_authorized_session(session_id, ctx, hydrate_chat=False)
+    await _ensure_card_state_table()
+
+    sid = str(session.id)
+    user_id = principal_key(ctx.user)
+    now_iso = datetime.now(UTC).isoformat().replace('+00:00', 'Z')
+
+    existing = await CardState.find_one({'session_id': sid, 'card_id': clean_card_id})
+    if existing is not None:
+        existing.state = clean_state
+        existing.user_id = user_id
+        existing.updated_at = now_iso
+        await existing.save()
+        saved = dict(existing.state)
+    else:
+        existing_rows = await CardState.find({'session_id': sid}) or []
+        if len(existing_rows) >= _CARD_STATE_MAX_PER_SESSION:
+            raise HTTPException(
+                status_code=422,
+                detail=f'Session reached maximum of {_CARD_STATE_MAX_PER_SESSION} persisted card states',
+            )
+        row = CardState(
+            session_id=sid,
+            card_id=clean_card_id,
+            user_id=user_id,
+            state=clean_state,
+            updated_at=now_iso,
+        )
+        try:
+            await row.save()
+            saved = dict(row.state)
+        except Exception:
+            # Handle concurrent first-insert race on (session_id, card_id).
+            raced = await CardState.find_one({'session_id': sid, 'card_id': clean_card_id})
+            if raced is None:
+                raise
+            raced.state = clean_state
+            raced.user_id = user_id
+            raced.updated_at = now_iso
+            await raced.save()
+            saved = dict(raced.state)
+
+    return {'ok': True, 'card_id': clean_card_id, 'state': saved}
+
+
 @sessions_api.delete('/{session_id}/chat')
 async def delete_chat(
     session_id: str,
@@ -1553,6 +1797,10 @@ async def delete_chat(
     try:
         session.chat = []
         await session.save()
+        try:
+            await _clear_card_states_for_session(session_id)
+        except Exception:
+            logger.debug('Could not clear card states for %s', session_id, exc_info=True)
         await _cleanup_for_token(token)
         await finish_clear(token)
     except Exception as error:
