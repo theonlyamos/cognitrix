@@ -1683,3 +1683,317 @@ async def test_switch_model_trial_rollback_retries_prior_model_when_cli_and_back
     assistant_msgs = [m for m in session.chat if m.get('role') == 'assistant']
     assert len(assistant_msgs) == 1
     assert assistant_msgs[0]['content'] == 'Recovered on openai'
+
+
+@pytest.mark.asyncio
+async def test_pinned_backup_llm_drives_prompt_budgeting_and_compaction_after_harness_fallback(monkeypatch):
+    """PR #384 review finding: After a CLI harness (1M window) falls back to a
+    smaller-window API backup and pins it for subsequent rounds, _maybe_compact_turn,
+    build_prompt, and compaction must see the pinned backup via effective_turn_llm
+    without altering turn_llm_override, and reset cleanly when the turn ends."""
+    from cognitrix.config import settings
+    from cognitrix.providers import base as providers_base
+    from cognitrix.providers.base import effective_turn_llm, turn_llm_override
+    from cognitrix.sessions.base import Session
+    from cognitrix.sessions.context import SlidingWindowContextManager
+    from cognitrix.utils.tokens import estimate_tokens
+
+    keys = {'anthropic': 'sk-ant'}
+    monkeypatch.setattr(type(settings), 'has_api_key', lambda self, p: p in keys)
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: keys.get(p, ''))
+    app_settings.override('COGNITRIX_BACKUP_MODEL', 'anthropic:claude-sonnet-4-5')
+
+    calls: list[tuple[str, str]] = []
+    api_round = 0
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kwds):
+        nonlocal api_round
+        if not stream:
+            return LLMResponse(llm_response='Summary')
+        calls.append((llm.provider, llm.model))
+        if llm.provider == 'antigravity-cli':
+            err = LLMResponse(llm_response='Authentication required', error='Authentication required')
+            err.current_chunk = err.error
+
+            async def _fail():
+                yield err
+
+            return _fail()
+
+        api_round += 1
+        if api_round == 1:
+            tc = LLMResponse(
+                llm_response='',
+                tool_calls=[{'name': 'echo_tool', 'arguments': {'text': 'ping'}, 'tool_call_id': 'tc-1'}],
+            )
+            tc.current_chunk = ''
+
+            async def _round1():
+                yield tc
+
+            return _round1()
+
+        final = LLMResponse()
+        final.add_chunk('Tool said pong')
+        final.current_chunk = 'Tool said pong'
+
+        async def _round2():
+            yield final
+
+        return _round2()
+
+    monkeypatch.setattr(LLMManager, 'generate_response', staticmethod(fake_generate))
+
+    class _EchoTool:
+        name = 'echo_tool'
+        supported_interfaces = None
+
+        def to_dict_format(self):
+            return {
+                'type': 'function',
+                'function': {
+                    'name': 'echo_tool',
+                    'description': 'Echo text',
+                    'parameters': {'type': 'object', 'properties': {'text': {'type': 'string'}}},
+                },
+            }
+
+    build_observations: list[dict] = []
+    compact_observations: list[tuple[str, str, int]] = []
+    real_ctx = SlidingWindowContextManager(max_messages=20)
+
+    class _SpyCtxMgr:
+        async def build_prompt(self, agent, session):
+            eff = effective_turn_llm(agent.llm)
+            built = await real_ctx.build_prompt(agent, session)
+            build_observations.append({
+                'provider': eff.provider,
+                'model': eff.model,
+                'window': eff.get_context_window(),
+                'override': turn_llm_override.get(),
+                'tokens': estimate_tokens(built),
+            })
+            return built
+
+    class _FakeAgent:
+        id = 'agent-pin-budget'
+        name = 'Assistant'
+        owner_id = 'user-1'
+        tools = [_EchoTool()]
+        knowledge = []
+        sub_agents = []
+        automation = {}
+        llm = LLM(provider='antigravity-cli', model='gemini-3.1-pro-high')
+
+        def formatted_system_prompt(self):
+            return 'You are helpful.'
+
+        def get_context_manager(self):
+            return _SpyCtxMgr()
+
+        def process_prompt(self, payload):
+            if isinstance(payload, dict) and payload.get('type') == 'tool_calls_result':
+                return [
+                    {'role': 'tool', 'type': 'text', 'tool_call_id': r['tool_call_id'], 'content': r['data']}
+                    for r in payload['result']
+                ]
+            return {'role': 'user', 'type': 'text', 'content': str(payload)}
+
+        async def call_tools(self, tool_calls, interface='web'):
+            return {
+                'type': 'tool_calls_result',
+                'result': [{
+                    'tool_call_id': tc['tool_call_id'],
+                    'data': 'pong',
+                    'success': True,
+                    'outcome': {'status': 'success', 'text': 'pong'},
+                } for tc in tool_calls],
+            }
+
+    # Pre-seed history (~250k tokens): fits inside Antigravity's 1M window,
+    # but exceeds Anthropic Sonnet 4.5's 200k window.
+    session = Session(agent_id='agent-pin-budget', user_id='user-1')
+    session.chat = []
+    for i in range(5):
+        session.chat.append({'role': 'user', 'type': 'text', 'content': f'Old prompt {i}: ' + ('x' * 100_000)})
+        session.chat.append({'role': 'assistant', 'type': 'text', 'content': f'Old reply {i}: ' + ('y' * 100_000)})
+
+    async def spy_compact_turn(self, agent):
+        eff = effective_turn_llm(agent.llm)
+        compact_observations.append((eff.provider, eff.model, eff.get_context_window()))
+        return False
+
+    async def noop(*_a, **_kw):
+        return None
+
+    async def no_files(*_a, **_kw):
+        return []
+
+    monkeypatch.setattr(Session, 'save', noop)
+    monkeypatch.setattr(Session, '_checkpoint', noop)
+    monkeypatch.setattr(Session, '_maybe_compact_turn', spy_compact_turn)
+    monkeypatch.setattr(Session, '_files_made', no_files)
+
+    agent = _FakeAgent()
+    await session(
+        {'message': 'Check ping'},
+        agent,
+        interface='web',
+        stream=True,
+        output=noop,
+        wsquery={'type': 'chat', 'action': 'reply'},
+        record_history=True,
+        persist_history=False,
+    )
+
+    assert calls == [
+        ('antigravity-cli', 'gemini-3.1-pro-high'),
+        ('anthropic', 'claude-sonnet-4-5'),
+        ('anthropic', 'claude-sonnet-4-5'),
+    ]
+    # Round 0 initial build_prompt saw the CLI harness (1M) and kept all 250k history.
+    assert len(build_observations) == 2
+    assert (build_observations[0]['provider'], build_observations[0]['model'], build_observations[0]['window']) == (
+        'antigravity-cli', 'gemini-3.1-pro-high', 1_000_000
+    )
+    assert build_observations[0]['tokens'] > 200_000
+    # After Round 0 fell back to anthropic:claude-sonnet-4-5 (200k), both
+    # _maybe_compact_turn and Round 1's build_prompt saw the pinned backup and
+    # trimmed the prompt to fit within the 200k window.
+    assert compact_observations == [('anthropic', 'claude-sonnet-4-5', 200_000)]
+    assert (build_observations[1]['provider'], build_observations[1]['model'], build_observations[1]['window']) == (
+        'anthropic', 'claude-sonnet-4-5', 200_000
+    )
+    assert build_observations[1]['tokens'] < 200_000
+    assert build_observations[1]['override'] is None
+    # Pin is reset cleanly when the turn ends.
+    pin_var = getattr(providers_base, 'turn_pinned_backup_llm', None)
+    assert pin_var is not None and pin_var.get() is None
+    assert effective_turn_llm(agent.llm) is agent.llm
+
+
+@pytest.mark.asyncio
+async def test_pinned_backup_llm_resets_on_turn_exception(monkeypatch):
+    """If an exception aborts a turn after pinning a fallback backup,
+    turn_pinned_backup_llm must still be reset via its token in finally."""
+    from cognitrix.config import settings
+    from cognitrix.errors import ExecutionControlError
+    from cognitrix.providers import base as providers_base
+    from cognitrix.providers.base import effective_turn_llm
+    from cognitrix.sessions.base import Session
+
+    keys = {'anthropic': 'sk-ant'}
+    monkeypatch.setattr(type(settings), 'has_api_key', lambda self, p: p in keys)
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: keys.get(p, ''))
+    app_settings.override('COGNITRIX_BACKUP_MODEL', 'anthropic:claude-sonnet-4-5')
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kwds):
+        if llm.provider == 'antigravity-cli':
+            err = LLMResponse(llm_response='Authentication required', error='Authentication required')
+            err.current_chunk = err.error
+
+            async def _fail():
+                yield err
+
+            return _fail()
+        tc = LLMResponse(
+            llm_response='',
+            tool_calls=[{'name': 'echo_tool', 'arguments': {'text': 'ping'}, 'tool_call_id': 'tc-1'}],
+        )
+        tc.current_chunk = ''
+
+        async def _round1():
+            yield tc
+
+        return _round1()
+
+    monkeypatch.setattr(LLMManager, 'generate_response', staticmethod(fake_generate))
+
+    class _EchoTool:
+        name = 'echo_tool'
+        supported_interfaces = None
+
+        def to_dict_format(self):
+            return {
+                'type': 'function',
+                'function': {'name': 'echo_tool', 'parameters': {'type': 'object'}},
+            }
+
+    seen_before_boom: list[str] = []
+
+    class _BoomCtxMgr:
+        def __init__(self):
+            self.calls = 0
+
+        async def build_prompt(self, agent, session):
+            self.calls += 1
+            if self.calls == 2:
+                seen_before_boom.append(effective_turn_llm(agent.llm).provider)
+                raise ExecutionControlError('abort turn')
+            return [{'role': 'system', 'content': 'Sys'}, *session.chat]
+
+    ctx = _BoomCtxMgr()
+
+    class _FakeAgent:
+        id = 'agent-pin-exc'
+        name = 'Assistant'
+        owner_id = 'user-1'
+        tools = [_EchoTool()]
+        knowledge = []
+        sub_agents = []
+        automation = {}
+        llm = LLM(provider='antigravity-cli', model='gemini-3.1-pro-high')
+
+        def get_context_manager(self):
+            return ctx
+
+        def process_prompt(self, payload):
+            if isinstance(payload, dict) and payload.get('type') == 'tool_calls_result':
+                return [
+                    {'role': 'tool', 'type': 'text', 'tool_call_id': r['tool_call_id'], 'content': r['data']}
+                    for r in payload['result']
+                ]
+            return {'role': 'user', 'type': 'text', 'content': str(payload)}
+
+        async def call_tools(self, tool_calls, interface='web'):
+            return {
+                'type': 'tool_calls_result',
+                'result': [{
+                    'tool_call_id': tc['tool_call_id'],
+                    'data': 'pong',
+                    'success': True,
+                    'outcome': {'status': 'success', 'text': 'pong'},
+                } for tc in tool_calls],
+            }
+
+    session = Session(agent_id='agent-pin-exc', user_id='user-1')
+    session.chat = []
+
+    async def noop(*_a, **_kw):
+        return None
+
+    async def no_files(*_a, **_kw):
+        return []
+
+    monkeypatch.setattr(Session, 'save', noop)
+    monkeypatch.setattr(Session, '_checkpoint', noop)
+    monkeypatch.setattr(Session, '_maybe_compact_turn', noop)
+    monkeypatch.setattr(Session, '_files_made', no_files)
+
+    agent = _FakeAgent()
+    with pytest.raises(ExecutionControlError, match='abort turn'):
+        await session(
+            {'message': 'Trigger abort'},
+            agent,
+            interface='web',
+            stream=True,
+            output=noop,
+            wsquery={'type': 'chat', 'action': 'reply'},
+            record_history=True,
+            persist_history=False,
+        )
+
+    assert seen_before_boom == ['anthropic']
+    pin_var = getattr(providers_base, 'turn_pinned_backup_llm', None)
+    assert pin_var is not None and pin_var.get() is None
+    assert effective_turn_llm(agent.llm) is agent.llm

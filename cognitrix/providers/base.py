@@ -939,6 +939,12 @@ stable_system_prefix: contextvars.ContextVar[str] = contextvars.ContextVar('stab
 turn_llm_override: contextvars.ContextVar['tuple[str, LLM] | None'] = contextvars.ContextVar(
     'turn_llm_override', default=None
 )
+# A non-harness API backup pinned for the rest of a CLI harness turn after
+# fallback: kept separate from turn_llm_override so chat-picker / Switch Model
+# state and harness detection stay unchanged while effective_turn_llm sees it.
+turn_pinned_backup_llm: contextvars.ContextVar['tuple[str, LLM] | None'] = contextvars.ContextVar(
+    'turn_pinned_backup_llm', default=None
+)
 
 # Model providers a chat can switch to for one turn. The coding agent CLIs
 # (harness.HARNESSES) can be picked too; the session then runs the turn on the
@@ -985,12 +991,19 @@ def _current_model(provider: str, model: str) -> str:
 
 
 def effective_turn_llm(llm: Any) -> Any:
-    """The LLM a call on ``llm`` really reaches this turn: the model picked in
-    the chat window when there is one (turn_llm_override), else ``llm``.
-    Anything sized to the model (prompt budget, compaction) should read this."""
-    override = turn_llm_override.get()
-    if llm is not None and override is not None and override[0] == getattr(llm, 'id', None):
-        return override[1]
+    """The LLM a call on ``llm`` really reaches this turn: a pinned fallback
+    backup (turn_pinned_backup_llm), else the model picked in the chat window
+    (turn_llm_override), else ``llm``. Anything sized to the model (prompt
+    budget, compaction) should read this."""
+    if llm is not None:
+        llm_id = getattr(llm, 'id', None)
+        if llm_id is not None:
+            pinned = turn_pinned_backup_llm.get()
+            if pinned is not None and pinned[0] == llm_id:
+                return pinned[1]
+        override = turn_llm_override.get()
+        if override is not None and override[0] == llm_id:
+            return override[1]
     return llm
 
 

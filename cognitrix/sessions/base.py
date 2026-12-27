@@ -2922,7 +2922,21 @@ class Session(Model):
         # compared again when it ends, so the changes view also shows what
         # shell commands and coding agent CLIs changed (file_changes/turns.py).
         from cognitrix.file_changes import turns as _file_snapshots
+        from cognitrix.providers.base import turn_pinned_backup_llm as _turn_pinned_backup
         file_snapshot = None
+        pinned_backup_llm: Any = None
+        _pinned_backup_token: Any = None
+
+        def _set_pinned_backup(llm: Any) -> None:
+            nonlocal pinned_backup_llm, _pinned_backup_token
+            if llm is pinned_backup_llm:
+                return
+            pinned_backup_llm = llm
+            if _pinned_backup_token is not None:
+                _turn_pinned_backup.reset(_pinned_backup_token)
+                _pinned_backup_token = None
+            if llm is not None:
+                _pinned_backup_token = _turn_pinned_backup.set((agent.llm.id, llm))
         try:
             # The chat's last CLI, closing down after its answer, has finished
             # writing before this turn's baseline is taken.
@@ -3033,7 +3047,6 @@ class Session(Model):
                         )
                 except Exception:
                     logger.debug('Could not start speculative lookups', exc_info=True)
-            pinned_backup_llm: Any = None
             while True:  # The loop now primarily handles tool calls, not initial message processing
                 if MAX_TOOL_ROUNDS and tool_rounds >= MAX_TOOL_ROUNDS and not wrap_up_requested and agent.llm.supports_tool_use:
                     # One last call without tools, so the user gets a summary
@@ -3076,10 +3089,12 @@ class Session(Model):
                     from cognitrix.providers.base import turn_llm_override as _turn_override
                     # The chat's model (picked in the chat box, or by the agent
                     # with Switch Model a step ago): this call goes to it.
+                    _pinned_before_round = pinned_backup_llm
                     try:
                         from cognitrix.providers import chat_model as _chat_model
                         if _chat_model.follow(self, agent, mid_turn=tool_rounds > 0):
-                            pinned_backup_llm = None
+                            _set_pinned_backup(None)
+                            _pinned_before_round = None
                     except Exception:
                         logger.debug('Could not follow the chat model', exc_info=True)
                     # A CLI picked for this chat in the model picker counts too.
@@ -3495,7 +3510,7 @@ class Session(Model):
                                 # are sized to the model that will read them.
                                 try:
                                     if _chat_model.follow(self, agent, mid_turn=True):
-                                        pinned_backup_llm = None
+                                        _set_pinned_backup(None)
                                         _followed_mid_turn = True
                                 except Exception:
                                     logger.debug('Could not follow the chat model', exc_info=True)
@@ -3552,6 +3567,18 @@ class Session(Model):
                                         stop_turn = True
                                         break
 
+                                # Pin a CLI->API fallback before compaction and
+                                # prompt building so Round N+1 fits its window.
+                                if (
+                                    not _round_errored
+                                    and not getattr(response, 'error', None)
+                                    and not _followed_mid_turn
+                                    and _harness.is_harness(_turn_provider)
+                                    and _fallback_llms
+                                    and not _harness.is_harness(_fallback_llms[-1].provider)
+                                ):
+                                    _set_pinned_backup(_fallback_llms[-1])
+
                                 if record_history:
                                     try:
                                         await self._maybe_compact_turn(agent)
@@ -3597,15 +3624,16 @@ class Session(Model):
                     # rolls back a failed CLI trial.
                     _response_errored = bool(response and getattr(response, 'error', None))
                     _harness_fell_back = bool(_harness.is_harness(_called_model[0]) and _fallback_providers)
-                    if (
-                        not _response_errored
-                        and not _round_errored
-                        and not _followed_mid_turn
+                    if _response_errored or _round_errored:
+                        if _pinned_before_round is None:
+                            _set_pinned_backup(None)
+                    elif (
+                        not _followed_mid_turn
                         and _harness.is_harness(_turn_provider)
                         and _fallback_llms
                         and not _harness.is_harness(_fallback_llms[-1].provider)
                     ):
-                        pinned_backup_llm = _fallback_llms[-1]
+                        _set_pinned_backup(_fallback_llms[-1])
                     _active_trial = self.__dict__.get('_chat_model_trial')
                     _trial_for_called = bool(
                         isinstance(_active_trial, dict)
@@ -3616,10 +3644,21 @@ class Session(Model):
                         self, agent, _called_model, failed=_trial_failed)
                     if _went_back:
                         if _response_errored or not _harness.is_harness(_chat_model.running(agent)[0]):
-                            pinned_backup_llm = None
+                            _set_pinned_backup(None)
                         if _response_errored and not stop_turn:
                             prompt = [*prompt, {'role': 'user', 'type': 'text', 'content': _went_back}]
                             continue
+                        if called_tools and not stop_turn and pinned_backup_llm is None:
+                            if record_history:
+                                try:
+                                    await self._maybe_compact_turn(agent)
+                                except ExecutionControlError:
+                                    raise
+                                except Exception:
+                                    logger.warning("Turn compaction failed", exc_info=True)
+                            prompt = await agent.get_context_manager().build_prompt(agent, self)
+                            round_note = '\n\n'.join(filter(None, (turn_note, _coordinator.nudge(agent, doing_so_far))))
+                            prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), round_note), _browser_block(turn_browser, browser_turn, browser_offer_note))
 
                     # Deny-loop breaker or templated reply fired inside the stream loop: end the turn.
                     if stop_turn:
@@ -3884,6 +3923,7 @@ class Session(Model):
             if not self.last_turn_error:
                 self.__dict__['_last_turn_error'] = f"Error: the turn failed ({type(e).__name__}: {e})"
         finally:
+            _set_pinned_backup(None)
             try:
                 if speculative_cache is not None:
                     try:
