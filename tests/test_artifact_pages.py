@@ -1126,3 +1126,359 @@ async def test_frozen_share_version_id_survives_newer_synced_sibling_and_head_ad
     assert unfrozen['share_version_id'] == ''
     src_live = await routes.page_source(pid, None, _ctx(kofi))
     assert src_live['version'] == 3 and src_live['source'] == '<h1>Draft v3</h1>'
+
+
+async def test_frozen_share_version_id_survives_sync_lowering_head_version(db):
+    from fastapi import HTTPException
+
+    from cognitrix.api.routes import artifact_pages as routes
+    from cognitrix.artifact_pages import store
+    from cognitrix.artifact_pages.models import ArtifactPage, ArtifactVersion
+
+    amos = await _user('Amos', 'amos_lower_head@example.com')
+    kofi = await _user('Kofi', 'kofi_lower_head@example.com')
+    _as(amos)
+    pid = _page_id(await _tool('publish_artifact', title='Spec', content='<h1>v1</h1>'))
+    await _tool('publish_artifact', title='Spec', content='<h1>v2</h1>', artifact_id=pid)
+    await _tool('publish_artifact', title='Spec', content='<h1>Frozen v3</h1>', artifact_id=pid)
+    page = await store.get_page(pid)
+    v3_shared_id = str(page.head_version_id)
+    assert page.version == 3 and v3_shared_id
+
+    # Owner freezes sharing on version 3 (viewers + public link).
+    sharing = await routes.set_sharing(
+        pid, routes.SharingUpdate(everyone='view', public=True, share_version=3), _ctx(amos),
+    )
+    assert sharing['share_version'] == 3
+    assert sharing['share_version_id'] == v3_shared_id
+
+    # Multi-device sync converges PAGE_HEAD to a concurrent version-2 head with a later HLC.
+    v2_sync_html = '<h1>Synced lower head v2</h1>'
+    v2_sync = ArtifactVersion(
+        page_id=pid, number=2, size_bytes=len(v2_sync_html), sha256='e' * 64,
+        note='Synced concurrent v2 head', made_on='dev-other', created='2099-01-01 00:00:00',
+    )
+    await v2_sync.save()
+    store.version_source_path(pid, str(v2_sync.id)).write_text(v2_sync_html, encoding='utf-8')
+    await ArtifactPage.update_one({'id': pid}, {
+        'version': 2,
+        'head_version_id': str(v2_sync.id),
+        'size_bytes': len(v2_sync_html),
+    })
+
+    # Every view-only, tool, and public endpoint must still serve the frozen v3 row,
+    # never falling back to the synced lower-numbered v2 head.
+    page = await store.get_page(pid)
+    assert page.version == 2
+    assert page.head_version_id == str(v2_sync.id)
+    shown_num, shown_row = await store.viewer_version_resolved(page, 'view')
+    assert shown_num == 3 and shown_row is not None and str(shown_row.id) == v3_shared_id
+
+    listed = await routes.list_artifacts(_ctx(kofi))
+    listed_page = next(p for p in listed['pages'] if p['id'] == pid)
+    assert listed_page['viewer_version'] == 3
+    assert listed_page['head_version_id'] == ''
+
+    seen = await routes.get_page(pid, _ctx(kofi))
+    assert seen['viewer_version'] == 3
+    assert seen['head_version_id'] == ''
+    assert [(v['number'], v['id']) for v in seen['versions']] == [(3, v3_shared_id)]
+
+    src_default = await routes.page_source(pid, None, _ctx(kofi))
+    assert src_default['version'] == 3
+    assert src_default['version_id'] == v3_shared_id
+    assert src_default['source'] == '<h1>Frozen v3</h1>'
+
+    frame_info = await routes.frame_url(pid, None, _ctx(kofi))
+    assert frame_info['version'] == 3 and frame_info['version_id'] == v3_shared_id
+    rendered = await routes.page_frame(frame_info['url'].rsplit('/', 1)[-1])
+    assert 'Frozen v3' in rendered.body.decode('utf-8')
+    assert 'Synced lower head v2' not in rendered.body.decode('utf-8')
+
+    pub_info = await routes.public_page(page.public_token)
+    assert pub_info['version'] == 3
+    assert pub_info['frame_url'].endswith('/3')
+    pub_rendered = await routes.public_frame(page.public_token, 3)
+    assert 'Frozen v3' in pub_rendered.body.decode('utf-8')
+    assert 'Synced lower head v2' not in pub_rendered.body.decode('utf-8')
+
+    # Requests for the synced lower-numbered head (v2) must be rejected for view-only/public callers.
+    for call in (
+        lambda: routes.public_frame(page.public_token, 2),
+        lambda: routes.page_source(pid, v=2, ctx=_ctx(kofi)),
+        lambda: routes.page_source(pid, v=2, version_id=str(v2_sync.id), ctx=_ctx(kofi)),
+        lambda: routes.frame_url(pid, v=2, ctx=_ctx(kofi)),
+        lambda: routes.frame_url(pid, v=2, version_id=str(v2_sync.id), ctx=_ctx(kofi)),
+        lambda: routes.add_comment(pid, routes.CommentBody(body='hi', version=2, version_id=str(v2_sync.id)), _ctx(kofi)),
+    ):
+        with pytest.raises(HTTPException) as exc:
+            await call()
+        assert exc.value.status_code == 404
+
+    _as(kofi)
+    read_default = await _tool('read_artifact', artifact_id=pid)
+    assert read_default.status == 'success'
+    assert 'Frozen v3' in read_default.text and 'Synced lower head v2' not in read_default.text
+    read_v2 = await _tool('read_artifact', artifact_id=pid, version=2)
+    assert read_v2.status != 'success' and 'Only version 3' in (read_v2.text or str(read_v2.error))
+
+    # Owner re-saving sharing on v3 still succeeds and preserves v3_shared_id;
+    # unfreezing switches viewers to the converged v2 head.
+    _as(amos)
+    resaved = await routes.set_sharing(
+        pid, routes.SharingUpdate(everyone='view', share_version=3), _ctx(amos),
+    )
+    assert resaved['share_version'] == 3 and resaved['share_version_id'] == v3_shared_id
+
+    unfrozen = await routes.set_sharing(pid, routes.SharingUpdate(share_version=0), _ctx(amos))
+    assert unfrozen['share_version'] == 0 and unfrozen['share_version_id'] == ''
+    src_live = await routes.page_source(pid, None, _ctx(kofi))
+    assert src_live['version'] == 2 and src_live['version_id'] == str(v2_sync.id)
+    assert src_live['source'] == v2_sync_html
+
+
+async def test_orphaned_or_cross_page_share_version_id_fails_closed_and_set_sharing_does_not_rebind(db, monkeypatch):
+    """Finding 3: When page.share_version > 0 and page.share_version_id is
+    missing or belongs to another page, viewer_version_row/resolved and every
+    view-only/public/tool/comment caller must fail closed instead of falling
+    back to an unshared head/sibling, and set_sharing must not silently re-bind."""
+    from cognitrix.agents import access
+    from cognitrix.api.routes import artifact_pages as routes
+    from cognitrix.artifact_pages import check, comments, store
+    from cognitrix.artifact_pages.models import ArtifactPage, ArtifactVersion
+    from cognitrix.sessions import side_questions
+
+    amos = await _user('Amos', 'amos_orphan@example.com')
+    kofi = await _user('Kofi', 'kofi_orphan@example.com')
+    _as(amos)
+    pid = _page_id(await _tool('publish_artifact', title='Frozen Doc', content='<h1>v1</h1>'))
+    await _tool('publish_artifact', title='Frozen Doc', content='<h1>Secret v2</h1>', artifact_id=pid)
+    await _tool('publish_artifact', title='Frozen Doc', content='<h1>Shared v3</h1>', artifact_id=pid)
+    page = await store.get_page(pid)
+    v3_shared_id = str(page.head_version_id)
+    await ArtifactPage.update_one({'id': pid}, {'agent_id': 'a1'})
+    await routes.set_sharing(
+        pid, routes.SharingUpdate(everyone='view', public=True, share_version=3), _ctx(amos),
+    )
+
+    # Lower page.version to 2 (synced unshared head) and also create a second page with its own version.
+    v2_rows = await ArtifactVersion.find({'page_id': pid, 'number': 2}) or []
+    v2_id = str(v2_rows[0].id)
+    await ArtifactPage.update_one({'id': pid}, {'version': 2, 'head_version_id': v2_id})
+
+    other_pid = _page_id(await _tool('publish_artifact', title='Other Doc', content='<h1>Other Secret</h1>'))
+    other_page = await store.get_page(other_pid)
+    other_vid = str(other_page.head_version_id)
+
+    llm_calls = []
+
+    async def fake_llm(messages, stream=False):
+        llm_calls.append(messages)
+        return SimpleNamespace(llm_response='Should never run', error=None)
+
+    async def fake_agent(owner, agent_id=None):
+        return AGENT
+
+    look_calls = []
+
+    async def fake_look(page_obj, source, owner, *, views, full_page, scroll_y):
+        look_calls.append(source)
+        return []
+
+    monkeypatch.setattr(access, 'find_visible_agent', fake_agent)
+    monkeypatch.setattr(side_questions, '_load_llm', lambda a: fake_llm)
+    monkeypatch.setattr(check, 'look', fake_look)
+
+    # Delete v3 row (orphaned) and then also point share_version_id to other_vid (cross-page).
+    await ArtifactVersion.delete_many({'id': v3_shared_id})
+    for bad_vid in (v3_shared_id, other_vid):
+        await ArtifactPage.update_one({'id': pid}, {'share_version': 3, 'share_version_id': bad_vid})
+        page = await store.get_page(pid)
+        all_rows = await store.versions(page)
+
+        assert await store.viewer_version_row(page, 'view') is None
+        assert await store.viewer_version_row(page, 'view', rows=all_rows) is None
+        assert await store.viewer_version_resolved(page, 'view') == (3, None)
+        assert await store.viewer_version_resolved(page, None) == (3, None)
+
+        for call in (
+            lambda: routes.page_source(pid, None, _ctx(kofi)),
+            lambda: routes.page_source(pid, v=3, ctx=_ctx(kofi)),
+            lambda: routes.frame_url(pid, None, _ctx(kofi)),
+            lambda: routes.public_frame(page.public_token, 3),
+            lambda: routes.public_frame(page.public_token, 2),
+            lambda: routes.add_comment(pid, routes.CommentBody(body='hi'), _ctx(kofi)),
+        ):
+            with pytest.raises(HTTPException) as exc:
+                await call()
+            assert exc.value.status_code == 404
+
+        with pytest.raises(HTTPException) as pub_exc:
+            await routes.public_page(page.public_token)
+        assert pub_exc.value.status_code == 404
+        assert pub_exc.value.detail == 'This link was turned off or never existed'
+
+        _as(kofi)
+        out_read = await _tool('read_artifact', artifact_id=pid)
+        assert out_read.status != 'success'
+        assert 'Secret v2' not in (out_read.text or '')
+        assert 'Other Secret' not in (out_read.text or '')
+
+        out_check = await _tool('check_artifact', artifact_id=pid, views=['desktop-light'])
+        assert out_check.status != 'success'
+        assert look_calls == []
+
+        question = await comments.add(page, author_id=str(kofi.id), author_name='Kofi', body='What does it say?')
+        await comments._answer(page, question)
+        assert llm_calls == []
+
+        # Re-saving sharing while keeping share_version=3 must NOT silently re-bind to v2 or another sibling.
+        _as(amos)
+        resaved = await routes.set_sharing(
+            pid, routes.SharingUpdate(everyone='view', share_version=3), _ctx(amos),
+        )
+        assert resaved['share_version'] == 3
+        assert resaved['share_version_id'] == bad_vid
+
+
+async def test_frozen_share_lower_head_comments_check_library_legacy_source_and_owner_publish(db, monkeypatch):
+    """Covers Finding 6 + untested paths:
+    - list_artifacts tool & projects/library.py display viewer_version for non-editors
+    - routes._project_library resolves viewer_version for non-editors
+    - check_artifact tool & comments._answer use frozen share_version_id above page.version
+    - view-only add_comment rejects mismatched body.version without body.version_id (404)
+    - read_source legacy <number>.src fallback works when row_num > page.version
+    - set_sharing(share_version_id=...) accepts ver.number > page.version
+    - owner publishing after sync lowered page.version preserves frozen share_version_id
+    """
+    from cognitrix.agents import access
+    from cognitrix.api.routes import artifact_pages as routes
+    from cognitrix.artifact_pages import check, comments, store
+    from cognitrix.artifact_pages.models import ArtifactPage, ArtifactVersion
+    from cognitrix.projects import library
+    from cognitrix.projects import store as project_store
+    from cognitrix.sessions import side_questions
+    from cognitrix.sessions.index import ChatIndex
+
+    amos = await _user('Amos', 'amos_full@example.com')
+    kofi = await _user('Kofi', 'kofi_full@example.com')
+
+    # Put the page in a session indexed under Kofi's project so library & _project_library include it.
+    proj = await project_store.create(str(kofi.id), {'name': 'Review Project'})
+    await ChatIndex(session_id='sess-proj-1', user_id=str(kofi.id), project_id=str(proj.id)).save()
+
+    _as(amos, session_id='sess-proj-1', agent_id='a1')
+    pid = _page_id(await _tool('publish_artifact', title='Quarterly Plan', content='<h1>v1</h1>'))
+    await _tool('publish_artifact', title='Quarterly Plan', content='<h1>v2</h1>', artifact_id=pid)
+    await _tool('publish_artifact', title='Quarterly Plan', content='<h1>Frozen v3</h1>', artifact_id=pid)
+    page = await store.get_page(pid)
+    v3_shared_id = str(page.head_version_id)
+
+    await routes.set_sharing(
+        pid, routes.SharingUpdate(everyone='view', public=True, share_version=3), _ctx(amos),
+    )
+
+    # Sync lowers page.version to 2 with a concurrent synced v2 head.
+    v2_sync_html = '<h1>Synced lower head v2</h1>'
+    v2_sync = ArtifactVersion(
+        page_id=pid, number=2, size_bytes=len(v2_sync_html), sha256='d' * 64,
+        note='Synced v2', made_on='dev-other', created='2099-01-01 00:00:00',
+    )
+    await v2_sync.save()
+    store.version_source_path(pid, str(v2_sync.id)).write_text(v2_sync_html, encoding='utf-8')
+    await ArtifactPage.update_one({'id': pid}, {
+        'version': 2, 'head_version_id': str(v2_sync.id), 'size_bytes': len(v2_sync_html),
+    })
+    page = await store.get_page(pid)
+
+    # 1. Finding 6: list_artifacts tool & library.items & routes._project_library show version 3 to view-only Kofi.
+    _as(kofi)
+    listed_tool = await _tool('list_artifacts')
+    assert listed_tool.status == 'success'
+    assert 'Quarterly Plan' in listed_tool.text
+    assert 'version 3' in listed_tool.text and 'version 2' not in listed_tool.text
+
+    where = await library.scope(str(kofi.id), str(proj.id))
+    lib_items = await library.items(str(kofi.id), where)
+    lib_page = next(i for i in lib_items if i['id'] == pid)
+    assert lib_page['version'] == 3
+
+    proj_lib = await routes.list_artifacts(_ctx(kofi), project_id=str(proj.id))
+    proj_page = next(p for p in proj_lib['pages'] if p['id'] == pid)
+    assert proj_page['viewer_version'] == 3
+
+    # 2. check_artifact tool as view-only Kofi renders frozen v3, not lowered head v2.
+    checked_sources: list[str] = []
+
+    async def fake_look(page_obj, source, owner, *, views, full_page, scroll_y):
+        checked_sources.append(source)
+        return [{'view': 'desktop-light', 'ok': True, 'width': 1280, 'height': 800,
+                 'page_height': 400, 'page_width': 1280, 'shot_top': 0, 'shot_height': 400,
+                 'text_length': 9, 'screenshot': '', 'errors': [], 'console': [], 'failed': []}]
+
+    monkeypatch.setattr(check, 'look', fake_look)
+    out_check = await _tool('check_artifact', artifact_id=pid, views=['desktop-light'])
+    assert out_check.status == 'success'
+    assert 'version 3' in out_check.text
+    assert checked_sources == ['<h1>Frozen v3</h1>']
+
+    # 3. comments._answer as view-only Kofi answers from frozen v3, never lowered head v2.
+    seen_prompts: list[str] = []
+
+    async def fake_llm(messages, stream=False):
+        seen_prompts.append(messages[1]['content'])
+        return SimpleNamespace(llm_response='Answered from v3.', error=None)
+
+    async def fake_agent(owner, agent_id=None):
+        return AGENT
+
+    monkeypatch.setattr(access, 'find_visible_agent', fake_agent)
+    monkeypatch.setattr(side_questions, '_load_llm', lambda a: fake_llm)
+    q = await comments.add(page, author_id=str(kofi.id), author_name='Kofi', body='Summary?')
+    await comments._answer(page, q)
+    assert len(seen_prompts) == 1
+    assert 'Frozen v3' in seen_prompts[0] and 'Synced lower head v2' not in seen_prompts[0]
+    assert [r.body for r in await comments.thread_rows(pid)][-1] == 'Answered from v3.'
+
+    # 4. Finding 6: view-only add_comment with mismatched body.version (no version_id) returns 404,
+    #    while matching body.version=3 succeeds with canonical v3_shared_id.
+    with pytest.raises(HTTPException) as exc:
+        await routes.add_comment(pid, routes.CommentBody(body='Wrong ver', version=2), _ctx(kofi))
+    assert exc.value.status_code == 404
+
+    ok_comment = await routes.add_comment(pid, routes.CommentBody(body='Right ver', version=3), _ctx(kofi))
+    saved_c = next(t for t in ok_comment['threads'] if t['body'] == 'Right ver')
+    assert saved_c['version'] == 3 and saved_c['version_id'] == v3_shared_id
+
+    # 5. read_source legacy <number>.src fallback when row_num (3) > page.version (2).
+    id_file = store.version_source_path(pid, v3_shared_id)
+    legacy_file = store._version_file(pid, 3)  # noqa: SLF001
+    id_file.rename(legacy_file)
+    try:
+        assert store.read_source(page, version_id=v3_shared_id) == '<h1>Frozen v3</h1>'
+    finally:
+        legacy_file.rename(id_file)
+
+    # 6. set_sharing(share_version_id=...) works when ver.number (3) > page.version (2).
+    _as(amos)
+    await routes.set_sharing(pid, routes.SharingUpdate(share_version=0), _ctx(amos))
+    refrozen = await routes.set_sharing(
+        pid, routes.SharingUpdate(share_version_id=v3_shared_id), _ctx(amos),
+    )
+    assert refrozen['share_version'] == 3 and refrozen['share_version_id'] == v3_shared_id
+
+    # 7. Owner publishes a new version after sync lowered page.version from 3 to 2:
+    #    owner gets a new v3 head, while view-only Kofi & public link remain frozen on v3_shared_id.
+    await _tool('publish_artifact', title='Quarterly Plan', content='<h1>Owner new v3</h1>', artifact_id=pid)
+    page_after = await store.get_page(pid)
+    assert page_after.version == 3
+    assert page_after.head_version_id != v3_shared_id
+    assert page_after.share_version == 3 and page_after.share_version_id == v3_shared_id
+
+    owner_src = await routes.page_source(pid, None, _ctx(amos))
+    assert owner_src['source'] == '<h1>Owner new v3</h1>'
+    viewer_src = await routes.page_source(pid, None, _ctx(kofi))
+    assert viewer_src['version_id'] == v3_shared_id and viewer_src['source'] == '<h1>Frozen v3</h1>'
+    pub_resp = await routes.public_frame(page_after.public_token, 3)
+    assert 'Frozen v3' in pub_resp.body.decode('utf-8')
+    assert 'Owner new v3' not in pub_resp.body.decode('utf-8')

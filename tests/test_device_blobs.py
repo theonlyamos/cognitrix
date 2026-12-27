@@ -1453,3 +1453,760 @@ async def test_produced_file_availability_accounts_for_local_sandbox_and_paired_
         assert avail_pc_nonserving['device_name'] == 'Studio PC'
     finally:
         await asyncio.gather(sa.stop(), sb.stop(), return_exceptions=True)
+
+
+async def test_mirror_tick_applies_budget_to_eager_small_pages_without_thrashing(two, tmp_path, monkeypatch):  # noqa: F811
+    """On a mirror whose latest small-page sources exceed its budget, mirror_tick
+    must respect the budget window instead of downloading every small page via
+    _pull_eager_small_pages() and immediately evicting/re-downloading them."""
+    da, dm, sa, sm = two
+    sa.workdir = tmp_path / 'a-work'
+    sm.workdir = tmp_path / 'm-work'
+    monkeypatch.setattr(blobs, 'MIN_MIRROR_BUDGET_MB', 1)
+    monkeypatch.setattr(blobs, 'schedule_mirror', lambda _svc: None)
+    sa.home.save_settings({'mirror': False, 'mirror_budget_mb': 10240})
+    sm.home.save_settings({'mirror': True, 'mirror_budget_mb': 1})
+    await _pair(sa, sm)
+    await _until(lambda: len(sa.channels) == 1 and len(sm.channels) == 1)
+
+    a_id = sa.home.identity().id
+    page_size = 400 * 1024  # 400 KiB <= EAGER_PAGE_MAX_BYTES (2 MiB); 5 pages = 2.0 MiB > 1 MiB budget
+    created_pages: list[tuple[str, str, bytes]] = []
+    for idx in range(1, 6):
+        payload = (f'page-{idx}-'.encode() * ((page_size // 7) + 1))[:page_size]
+        sha = _sha(payload)
+        pid = _page(da, title=f'Small Page {idx}', size_bytes=page_size)
+        vid = _version(da, pid, 1, sha256=sha, size_bytes=page_size, made_on=a_id)
+        da.run('UPDATE artifact_versions SET created=? WHERE id=?', f'2026-12-26 00:00:0{idx}', vid)
+        da.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid, pid)
+        _write_page_src(sa, pid, vid, payload)
+        created_pages.append((pid, vid, payload))
+
+    for _, vid, _ in created_pages:
+        assert await _until(lambda v=vid: dm.one('SELECT id FROM artifact_versions WHERE id=?', v) is not None)
+
+    # Tick 1: pulls ONLY the 2 newest small pages that fit inside the 1 MiB budget, with 0 evictions.
+    stats1 = await blobs.mirror_tick(sm)
+    assert stats1['pulled'] == 2
+    assert stats1['evicted'] == 0
+    present = [blobs._version_path(pid, vid, sm).is_file() for pid, vid, _ in created_pages]  # noqa: SLF001
+    assert present == [False, False, False, True, True]
+
+    # Tick 2: steady state -> 0 pulled, 0 evicted (no download-then-evict thrashing).
+    stats2 = await blobs.mirror_tick(sm)
+    assert stats2['pulled'] == 0
+    assert stats2['evicted'] == 0
+
+    # Tick 3: a 6th newer small page arrives -> pulls only page 6 and evicts only page 4 (oldest kept).
+    payload6 = (b'page-6-' * ((page_size // 7) + 1))[:page_size]
+    sha6 = _sha(payload6)
+    pid6 = _page(da, title='Small Page 6', size_bytes=page_size)
+    vid6 = _version(da, pid6, 1, sha256=sha6, size_bytes=page_size, made_on=a_id)
+    da.run('UPDATE artifact_versions SET created=? WHERE id=?', '2026-12-26 00:00:06', vid6)
+    da.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid6, pid6)
+    _write_page_src(sa, pid6, vid6, payload6)
+    created_pages.append((pid6, vid6, payload6))
+    assert await _until(lambda: dm.one('SELECT id FROM artifact_versions WHERE id=?', vid6) is not None)
+
+    stats3 = await blobs.mirror_tick(sm)
+    assert stats3['pulled'] == 1
+    assert stats3['evicted'] == 1
+    present3 = [blobs._version_path(pid, vid, sm).is_file() for pid, vid, _ in created_pages]  # noqa: SLF001
+    assert present3 == [False, False, False, False, True, True]
+
+    # Tick 4: steady state again -> 0 pulled, 0 evicted (no LRU cascade).
+    stats4 = await blobs.mirror_tick(sm)
+    assert stats4['pulled'] == 0
+    assert stats4['evicted'] == 0
+
+
+async def test_mirror_tick_no_thrash_with_older_local_origin_unconfirmed_and_confirmed(two, tmp_path, monkeypatch):  # noqa: F811
+    """Finding 1: An older unconfirmed local-origin blob reserves its space in
+    _collect_mirror_missing so mirror_tick reaches steady state; once an online
+    peer confirms holding its SHA, it competes on equal footing and is evicted
+    cleanly without infinite thrashing."""
+    da, dm, sa, sm = two
+    sa.workdir = tmp_path / 'a-work'
+    sm.workdir = tmp_path / 'm-work'
+    monkeypatch.setattr(blobs, 'MIN_MIRROR_BUDGET_MB', 1)
+    monkeypatch.setattr(blobs, 'schedule_mirror', lambda _svc: None)
+    sa.home.save_settings({'mirror': False, 'mirror_budget_mb': 10240})
+    sm.home.save_settings({'mirror': True, 'mirror_budget_mb': 1})
+    await _pair(sa, sm)
+    await _until(lambda: len(sa.channels) == 1 and len(sm.channels) == 1)
+
+    a_id = sa.home.identity().id
+    m_id = sm.home.identity().id
+
+    # Older local-origin page created on the mirror itself (600 KiB).
+    local_size = 600 * 1024
+    local_payload = (b'local-m-' * ((local_size // 8) + 1))[:local_size]
+    local_sha = _sha(local_payload)
+    local_pid = _page(dm, title='Local Sole Page', size_bytes=local_size)
+    local_vid = _version(
+        dm, local_pid, 1, sha256=local_sha, size_bytes=local_size,
+        made_on=m_id, created='2026-12-26 00:00:01',
+    )
+    dm.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', local_vid, local_pid)
+    local_path = _write_page_src(sm, local_pid, local_vid, local_payload)
+    blobs.record_local_blob(
+        local_sha, local_size, state='ready', kind='artifact_page',
+        ref_table='artifact_versions', ref_id=local_vid, svc=sm,
+    )
+    assert await _until(lambda: da.one('SELECT id FROM artifact_versions WHERE id=?', local_vid) is not None)
+    # Peer A does NOT have local_payload on disk yet -> local_sha is sole unconfirmed!
+    assert blobs.resolve_authorized_sha(sa, local_sha) is None
+
+    # Peer A creates 3 newer 400 KiB pages (1200 KiB total > 1 MiB budget).
+    rem_size = 400 * 1024
+    remote_pages: list[tuple[str, str]] = []
+    for idx in range(1, 4):
+        payload = (f'rem-{idx}-'.encode() * ((rem_size // 6) + 1))[:rem_size]
+        sha = _sha(payload)
+        pid = _page(da, title=f'Remote Page {idx}', size_bytes=rem_size)
+        vid = _version(
+            da, pid, 1, sha256=sha, size_bytes=rem_size,
+            made_on=a_id, created=f'2026-12-26 00:00:0{idx + 1}',
+        )
+        da.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid, pid)
+        _write_page_src(sa, pid, vid, payload)
+        remote_pages.append((pid, vid))
+    for _, vid in remote_pages:
+        assert await _until(lambda v=vid: dm.one('SELECT id FROM artifact_versions WHERE id=?', v) is not None)
+
+    # Tick 1 (unconfirmed): 600 KiB reserved for local_vid -> pulls ONLY newest remote page (400 KiB), 0 evicted.
+    stats1 = await blobs.mirror_tick(sm)
+    assert stats1['pulled'] == 1
+    assert stats1['evicted'] == 0
+    assert local_path.is_file()
+    assert [blobs._version_path(p, v, sm).is_file() for p, v in remote_pages] == [False, False, True]  # noqa: SLF001
+
+    # Tick 2 (unconfirmed): steady state -> 0 pulled, 0 evicted.
+    stats2 = await blobs.mirror_tick(sm)
+    assert stats2['pulled'] == 0
+    assert stats2['evicted'] == 0
+
+    # Now Peer A gets a local copy of local_payload so blob_have confirms local_sha!
+    _write_page_src(sa, local_pid, local_vid, local_payload)
+    assert blobs.resolve_authorized_sha(sa, local_sha) is not None
+
+    # Tick 3 (confirmed): local_vid is now evictable on equal footing -> pulls remote page 2 and evicts local_vid.
+    stats3 = await blobs.mirror_tick(sm)
+    assert stats3['pulled'] == 1
+    assert stats3['evicted'] == 1
+    assert not local_path.exists()
+    assert [blobs._version_path(p, v, sm).is_file() for p, v in remote_pages] == [False, True, True]  # noqa: SLF001
+
+    # Tick 4 (confirmed): steady state -> 0 pulled, 0 evicted.
+    stats4 = await blobs.mirror_tick(sm)
+    assert stats4['pulled'] == 0
+    assert stats4['evicted'] == 0
+
+
+async def test_mirror_tick_no_thrash_with_mirrored_remote_chat_images(two, tmp_path, monkeypatch):  # noqa: F811
+    """Finding 1: Mirrored remote `artifacts` chat images must NOT be treated as
+    local-origin sole-holders, so newer remote blobs can evict older mirrored
+    chat images cleanly without infinite thrashing."""
+    from odbms import DBMS
+
+    from cognitrix.config import settings
+
+    da, dm, sa, sm = two
+    sa.workdir = tmp_path / 'a-work'
+    sm.workdir = tmp_path / 'm-work'
+    monkeypatch.setattr(blobs, 'MIN_MIRROR_BUDGET_MB', 1)
+    monkeypatch.setattr(blobs, 'schedule_mirror', lambda _svc: None)
+    sa.home.save_settings({'mirror': False, 'mirror_budget_mb': 10240})
+    sm.home.save_settings({'mirror': True, 'mirror_budget_mb': 1})
+    await _pair(sa, sm)
+    await _until(lambda: len(sa.channels) == 1 and len(sm.channels) == 1)
+
+    await DBMS.initialize_async('sqlite', database=str(da.path))
+    monkeypatch.setattr(settings, 'workdir', sa.workdir)
+    monkeypatch.setattr(service_module, '_service', sa)
+
+    a_id = sa.home.identity().id
+    sid = _session(da)
+    img_size = 400 * 1024
+    img_paths_m: list[Path] = []
+    for idx in range(1, 3):
+        aid = str(uuid.uuid4())
+        key = f'{sid}/{aid}.png'
+        data = (f'img-{idx}-'.encode() * ((img_size // 6) + 1))[:img_size]
+        da.run(
+            'INSERT INTO artifacts (id, session_id, user_id, storage_key, mime_type, size_bytes, created_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?)',
+            aid, sid, da.owner, key, 'image/png', img_size, f'2026-12-26 00:00:0{idx}',
+        )
+        src_a = blobs._resolve_under(blobs._images_root(sa), key)  # noqa: SLF001
+        src_a.parent.mkdir(parents=True, exist_ok=True)
+        src_a.write_bytes(data)
+        assert await _until(lambda a=aid: dm.one('SELECT id FROM artifacts WHERE id=?', a) is not None)
+        img_paths_m.append(blobs._resolve_under(blobs._images_root(sm), key))  # noqa: SLF001
+
+    # Tick 1: pulls both remote chat images (800 KiB <= 1 MiB) cleanly.
+    stats1 = await blobs.mirror_tick(sm)
+    assert stats1['pulled'] == 2
+    assert stats1['evicted'] == 0
+    assert all(p.is_file() for p in img_paths_m)
+
+    # Tick 2: steady state -> 0 pulled, 0 evicted.
+    stats2 = await blobs.mirror_tick(sm)
+    assert stats2['pulled'] == 0
+    assert stats2['evicted'] == 0
+
+    # Peer A adds 2 newer 400 KiB pages.
+    page_paths_m: list[Path] = []
+    for idx in range(3, 5):
+        payload = (f'pg-{idx}-'.encode() * ((img_size // 5) + 1))[:img_size]
+        sha = _sha(payload)
+        pid = _page(da, title=f'Newer Page {idx}', size_bytes=img_size)
+        vid = _version(
+            da, pid, 1, sha256=sha, size_bytes=img_size,
+            made_on=a_id, created=f'2026-12-26 00:00:0{idx}',
+        )
+        da.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid, pid)
+        _write_page_src(sa, pid, vid, payload)
+        assert await _until(lambda v=vid: dm.one('SELECT id FROM artifact_versions WHERE id=?', v) is not None)
+        page_paths_m.append(blobs._version_path(pid, vid, sm))  # noqa: SLF001
+
+    # Tick 3: pulls both newer pages and evicts both older mirrored remote chat images.
+    stats3 = await blobs.mirror_tick(sm)
+    assert stats3['pulled'] == 2
+    assert stats3['evicted'] == 2
+    assert all(not p.exists() for p in img_paths_m)
+    assert all(p.is_file() for p in page_paths_m)
+
+    # Tick 4: steady state -> 0 pulled, 0 evicted.
+    stats4 = await blobs.mirror_tick(sm)
+    assert stats4['pulled'] == 0
+    assert stats4['evicted'] == 0
+
+
+async def test_mirror_tick_oversized_pinned_local_and_non_synced_syncblobs_no_thrash(two, tmp_path, monkeypatch):  # noqa: F811
+    """Finding 2:
+    1. A pinned local blob larger than budget_bytes must count toward `used` in
+       _collect_mirror_missing so mirror_tick doesn't pull and immediately evict.
+    2. Non-synced (incognito) and non-owner rows in syncblobs must be excluded
+       from mirror eviction and budget accounting just like _collect_mirror_missing."""
+    da, dm, sa, sm = two
+    sa.workdir = tmp_path / 'a-work'
+    sm.workdir = tmp_path / 'm-work'
+    monkeypatch.setattr(blobs, 'MIN_MIRROR_BUDGET_MB', 1)
+    monkeypatch.setattr(blobs, 'schedule_mirror', lambda _svc: None)
+    sa.home.save_settings({'mirror': False, 'mirror_budget_mb': 10240})
+    sm.home.save_settings({'mirror': True, 'mirror_budget_mb': 1})
+    await _pair(sa, sm)
+    await _until(lambda: len(sa.channels) == 1 and len(sm.channels) == 1)
+
+    a_id = sa.home.identity().id
+    budget_bytes = 1024 * 1024
+
+    # 1. Oversized pinned local ArtifactVersion (1.2 MiB > 1 MiB budget) on mirror M.
+    big_size = 1200 * 1024
+    big_data = (b'pinned-big-' * ((big_size // 11) + 1))[:big_size]
+    big_sha = _sha(big_data)
+    big_pid = _page(da, title='Pinned Giant', size_bytes=big_size)
+    big_vid = _version(
+        da, big_pid, 1, sha256=big_sha, size_bytes=big_size,
+        made_on=a_id, created='2026-12-26 00:00:01',
+    )
+    da.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', big_vid, big_pid)
+    _write_page_src(sa, big_pid, big_vid, big_data)
+    assert await _until(lambda: dm.one('SELECT id FROM artifact_versions WHERE id=?', big_vid) is not None)
+    big_path_m = _write_page_src(sm, big_pid, big_vid, big_data)
+    blobs.record_local_blob(
+        big_sha, big_size, state='ready', kind='artifact_page',
+        ref_table='artifact_versions', ref_id=big_vid, pinned_offline=True, svc=sm,
+    )
+    blobs.set_pinned('artifact_pages', big_pid, True, sha256=big_sha, size=big_size, owner_id=dm.owner, svc=sm)
+
+    # Peer A also has 2 newer 400 KiB synced pages.
+    rem_size = 400 * 1024
+    remote_paths_m: list[Path] = []
+    for idx in range(1, 3):
+        payload = (f'rem2-{idx}-'.encode() * ((rem_size // 7) + 1))[:rem_size]
+        sha = _sha(payload)
+        pid = _page(da, title=f'Remote Small {idx}', size_bytes=rem_size)
+        vid = _version(
+            da, pid, 1, sha256=sha, size_bytes=rem_size,
+            made_on=a_id, created=f'2026-12-26 00:00:0{idx + 1}',
+        )
+        da.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid, pid)
+        _write_page_src(sa, pid, vid, payload)
+        assert await _until(lambda v=vid: dm.one('SELECT id FROM artifact_versions WHERE id=?', v) is not None)
+        remote_paths_m.append(blobs._version_path(pid, vid, sm))  # noqa: SLF001
+
+    # _collect_mirror_missing accounts for the oversized pinned local file -> 0 remaining, 0 missing.
+    missing, remaining = blobs._collect_mirror_missing(sm, budget_bytes)  # noqa: SLF001
+    assert missing == [] and remaining == 0
+
+    stats1 = await blobs.mirror_tick(sm)
+    assert stats1['pulled'] == 0 and stats1['evicted'] == 0
+    assert big_path_m.is_file()
+    assert all(not p.exists() for p in remote_paths_m)
+
+    # 2. Unpin and remove the oversized blob; add local incognito + foreign-owner syncblobs rows (700 KiB each).
+    blobs.set_pinned('artifact_pages', big_pid, False, sha256=big_sha, owner_id=dm.owner, svc=sm)
+    big_path_m.unlink()
+    dm.run('DELETE FROM syncblobs WHERE sha256=?', big_sha)
+
+    priv_size = 700 * 1024
+    incog_sid = _session(dm, incognito=1)
+    incog_data = (b'incog-' * ((priv_size // 6) + 1))[:priv_size]
+    incog_sha = _sha(incog_data)
+    incog_pid = _page(dm, session_id=incog_sid, title='Private Incognito', size_bytes=priv_size)
+    incog_vid = _version(dm, incog_pid, 1, sha256=incog_sha, size_bytes=priv_size, made_on=a_id)
+    incog_path = _write_page_src(sm, incog_pid, incog_vid, incog_data)
+    blobs.record_local_blob(
+        incog_sha, priv_size, state='ready', kind='artifact_page',
+        ref_table='artifact_versions', ref_id=incog_vid, svc=sm,
+    )
+
+    foreign_data = (b'other-' * ((priv_size // 6) + 1))[:priv_size]
+    foreign_sha = _sha(foreign_data)
+    foreign_pid = _page(dm, owner_id='other-user', title='Foreign Page', size_bytes=priv_size)
+    foreign_vid = _version(dm, foreign_pid, 1, sha256=foreign_sha, size_bytes=priv_size, made_on=a_id)
+    foreign_path = _write_page_src(sm, foreign_pid, foreign_vid, foreign_data)
+    blobs.record_local_blob(
+        foreign_sha, priv_size, state='ready', kind='artifact_page',
+        ref_table='artifact_versions', ref_id=foreign_vid, svc=sm,
+    )
+
+    # Mirror pulls both 400 KiB synced pages (800 KiB <= 1 MiB) and leaves incognito & foreign files untouched!
+    stats2 = await blobs.mirror_tick(sm)
+    assert stats2['pulled'] == 2 and stats2['evicted'] == 0
+    assert all(p.is_file() for p in remote_paths_m)
+    assert incog_path.is_file() and foreign_path.is_file()
+
+    # Steady state on next tick: 0 pulled, 0 evicted, private/foreign files still intact.
+    stats3 = await blobs.mirror_tick(sm)
+    assert stats3['pulled'] == 0 and stats3['evicted'] == 0
+    assert incog_path.is_file() and foreign_path.is_file()
+
+
+async def test_mirror_tick_coarse_clock_ties_and_touch_blob_do_not_oscillate(two, tmp_path, monkeypatch):  # noqa: F811
+    """Finding 4:
+    1. Equal last_used timestamps break ties oldest-first by (created, sort_id)
+       instead of sha.
+    2. touch_blob reads on an older cached blob do not cause tick-to-tick
+       eviction/re-download oscillation when a newer blob arrives."""
+    da, dm, sa, sm = two
+    sa.workdir = tmp_path / 'a-work'
+    sm.workdir = tmp_path / 'm-work'
+    monkeypatch.setattr(blobs, 'MIN_MIRROR_BUDGET_MB', 1)
+    monkeypatch.setattr(blobs, 'schedule_mirror', lambda _svc: None)
+    sa.home.save_settings({'mirror': False, 'mirror_budget_mb': 10240})
+    sm.home.save_settings({'mirror': True, 'mirror_budget_mb': 1})
+    await _pair(sa, sm)
+    await _until(lambda: len(sa.channels) == 1 and len(sm.channels) == 1)
+
+    a_id = sa.home.identity().id
+    page_size = 400 * 1024
+
+    # Find two payloads where the NEWER payload has a lexicographically SMALLER sha256 than the OLDER one.
+    p_old_bytes = (b'older-payload-a-' * ((page_size // 16) + 1))[:page_size]
+    p_new_bytes = (b'newer-payload-b-' * ((page_size // 16) + 1))[:page_size]
+    if _sha(p_new_bytes) > _sha(p_old_bytes):
+        p_old_bytes, p_new_bytes = p_new_bytes, p_old_bytes
+    assert _sha(p_new_bytes) < _sha(p_old_bytes)
+
+    # Part 1: standalone evict_to_budget tie-breaks identical last_used by (created, sort_id), not sha.
+    pid_old = _page(da, title='Tie Old', size_bytes=page_size)
+    vid_old = _version(
+        da, pid_old, 1, sha256=_sha(p_old_bytes), size_bytes=page_size,
+        made_on=a_id, created='2026-12-26 00:00:01',
+    )
+    da.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid_old, pid_old)
+    _write_page_src(sa, pid_old, vid_old, p_old_bytes)
+
+    pid_new = _page(da, title='Tie New', size_bytes=page_size)
+    vid_new = _version(
+        da, pid_new, 1, sha256=_sha(p_new_bytes), size_bytes=page_size,
+        made_on=a_id, created='2026-12-26 00:00:02',
+    )
+    da.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid_new, pid_new)
+    _write_page_src(sa, pid_new, vid_new, p_new_bytes)
+
+    assert await _until(lambda: dm.one('SELECT id FROM artifact_versions WHERE id=?', vid_new) is not None)
+
+    # Coarse clock: both pulls record identical last_used = 1700000000.0.
+    clock = [1700000000.0]
+    monkeypatch.setattr(blobs.time, 'time', lambda: clock[0])
+
+    stats1 = await blobs.mirror_tick(sm)
+    assert stats1['pulled'] == 2 and stats1['evicted'] == 0
+    old_m = blobs._version_path(pid_old, vid_old, sm)  # noqa: SLF001
+    new_m = blobs._version_path(pid_new, vid_new, sm)  # noqa: SLF001
+    assert old_m.is_file() and new_m.is_file()
+
+    # Standalone evict_to_budget(500 KiB) with identical last_used must evict older (created=00:00:01)
+    # even though newer has a lexicographically smaller sha256!
+    ev_tie = blobs.evict_to_budget(sm, budget_bytes=500 * 1024)
+    assert ev_tie == 1
+    assert not old_m.exists() and new_m.is_file()
+
+    # Re-pull old so both old and new are on disk again, then touch OLD with a higher timestamp
+    # (simulating a peer reading the older cached blob via blob_get -> touch_blob).
+    stats_refill = await blobs.mirror_tick(sm)
+    assert stats_refill['pulled'] == 1 and stats_refill['evicted'] == 0
+    clock[0] = 1700000500.0
+    blobs.touch_blob(_sha(p_old_bytes), svc=sm)
+    assert dm.one('SELECT last_used FROM syncblobs WHERE sha256=?', _sha(p_old_bytes))['last_used'] == 1700000500.0
+    assert dm.one('SELECT last_used FROM syncblobs WHERE sha256=?', _sha(p_new_bytes))['last_used'] == 1700000000.0
+
+    # Now a 3rd newer page arrives (created=00:00:03).
+    p3_bytes = (b'newest-payload-3-' * ((page_size // 17) + 1))[:page_size]
+    pid3 = _page(da, title='Newest 3', size_bytes=page_size)
+    vid3 = _version(
+        da, pid3, 1, sha256=_sha(p3_bytes), size_bytes=page_size,
+        made_on=a_id, created='2026-12-26 00:00:03',
+    )
+    da.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid3, pid3)
+    _write_page_src(sa, pid3, vid3, p3_bytes)
+    assert await _until(lambda: dm.one('SELECT id FROM artifact_versions WHERE id=?', vid3) is not None)
+    p3_m = blobs._version_path(pid3, vid3, sm)  # noqa: SLF001
+
+    # Tick pulls p3 and evicts OLD (outside newest window), NOT NEW (even though OLD was touched later).
+    clock[0] = 1700000600.0
+    stats2 = await blobs.mirror_tick(sm)
+    assert stats2['pulled'] == 1 and stats2['evicted'] == 1
+    assert not old_m.exists() and new_m.is_file() and p3_m.is_file()
+
+    # Next tick is steady state (zero oscillation).
+    stats3 = await blobs.mirror_tick(sm)
+    assert stats3['pulled'] == 0 and stats3['evicted'] == 0
+
+
+async def test_legacy_page_version_fallback_enforces_item_cap_and_tracks_actual_bytes(two, tmp_path, monkeypatch):  # noqa: F811
+    """Finding 5: fetch_page_version_legacy must enforce `limit`, return actual
+    bytes written (0 on failure), and _pull_mirror_all must pass item_cap and
+    decrement remaining_budget by actual bytes written rather than DB size_bytes."""
+    da, dm, sa, sm = two
+    sa.workdir = tmp_path / 'a-work'
+    sm.workdir = tmp_path / 'm-work'
+    monkeypatch.setattr(blobs, 'MIN_MIRROR_BUDGET_MB', 1)
+    monkeypatch.setattr(blobs, 'schedule_mirror', lambda _svc: None)
+    sa.home.save_settings({'mirror': False, 'mirror_budget_mb': 10240})
+    sm.home.save_settings({'mirror': True, 'mirror_budget_mb': 1})
+    await _pair(sa, sm)
+    await _until(lambda: len(sa.channels) == 1 and len(sm.channels) == 1)
+
+    a_id = sa.home.identity().id
+    monkeypatch.setattr(service_module, '_service', sa)
+
+    # Two legacy pages (sha256='' so _pull_mirror_all uses fetch_page_version_legacy)
+    # whose DB size_bytes under-reports actual file sizes (700 KiB + 500 KiB > 1 MiB).
+    data1 = (b'legacy-one-' * ((700 * 1024 // 11) + 1))[:700 * 1024]
+    pid1 = _page(da, title='Legacy 1', size_bytes=100)
+    vid1 = _version(da, pid1, 1, sha256='', size_bytes=100, made_on=a_id, created='2026-12-26 00:00:01')
+    da.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid1, pid1)
+    _write_page_src(sa, pid1, vid1, data1)
+
+    data2 = (b'legacy-two-' * ((500 * 1024 // 11) + 1))[:500 * 1024]
+    pid2 = _page(da, title='Legacy 2', size_bytes=100)
+    vid2 = _version(da, pid2, 1, sha256='', size_bytes=100, made_on=a_id, created='2026-12-26 00:00:02')
+    da.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid2, pid2)
+    _write_page_src(sa, pid2, vid2, data2)
+
+    assert await _until(lambda: dm.one('SELECT id FROM artifact_versions WHERE id=?', vid2) is not None)
+
+    # Direct limit enforcement: refusing > limit returns 0 and writes nothing.
+    probe_dest = sm.workdir / 'probe-legacy.src'
+    refused = await files.fetch_page_version_legacy(
+        pid1, vid1, 1, a_id, probe_dest, limit=200 * 1024, svc=sm,
+    )
+    assert refused == 0
+    assert not probe_dest.exists()
+
+    # Direct success: returns exact bytes written.
+    got_exact = await files.fetch_page_version_legacy(
+        pid1, vid1, 1, a_id, probe_dest, limit=800 * 1024, svc=sm,
+    )
+    assert got_exact == len(data1)
+    assert probe_dest.read_bytes() == data1
+    probe_dest.unlink()
+    dm.run('DELETE FROM syncblobs')
+
+    # Mirror pull with 1 MiB budget: pulls Legacy 1 (700 KiB), decrements remaining_budget
+    # by actual 700 KiB (~324 KiB left), then Legacy 2 (500 KiB > 324 KiB item_cap) is refused!
+    pulled, _window = await blobs._pull_mirror_all(sm, 1024 * 1024)  # noqa: SLF001
+    assert pulled == 1
+    p1_m = blobs._version_path(pid1, vid1, sm)  # noqa: SLF001
+    p2_m = blobs._version_path(pid2, vid2, sm)  # noqa: SLF001
+    assert p1_m.is_file() and p1_m.stat().st_size == len(data1)
+    assert not p2_m.exists()
+
+
+async def test_mirror_tick_shared_sha_unstored_or_nonlocal_local_origin_no_thrash(two, tmp_path, monkeypatch):  # noqa: F811
+    """Shared-SHA scenario A: an unstored local `source='server'` ProducedFile or
+    a non-local local-origin ArtifactVersion sharing SHA S with an on-disk
+    mirrored remote ArtifactVersion must not mark S as local-origin in
+    `_scan_ready_blobs_conn` and cause infinite download-evict thrashing."""
+    da, dm, sa, sm = two
+    sa.workdir = tmp_path / 'a-work'
+    sm.workdir = tmp_path / 'm-work'
+    monkeypatch.setattr(blobs, 'MIN_MIRROR_BUDGET_MB', 1)
+    monkeypatch.setattr(blobs, 'schedule_mirror', lambda _svc: None)
+    sa.home.save_settings({'mirror': False, 'mirror_budget_mb': 10240})
+    sm.home.save_settings({'mirror': True, 'mirror_budget_mb': 1})
+    await _pair(sa, sm)
+    await _until(lambda: len(sa.channels) == 1 and len(sm.channels) == 1)
+
+    a_id = sa.home.identity().id
+    m_id = sm.home.identity().id
+    blob_size = 600 * 1024
+
+    # Sub-case A1: mirrored remote v_rem (made_on=A, on disk on M) shares sha_a1
+    # with an unstored local source='server' ProducedFile (stored=0, made_on=M).
+    # Peer A does NOT hold sha_a1 on disk so sha_a1 is unconfirmed on peers.
+    payload_a1 = (b'shared-a1-' * ((blob_size // 10) + 1))[:blob_size]
+    sha_a1 = _sha(payload_a1)
+    pid_rem1 = _page(da, title='Remote Shared A1', size_bytes=blob_size)
+    vid_rem1 = _version(
+        da, pid_rem1, 1, sha256=sha_a1, size_bytes=blob_size,
+        made_on=a_id, created='2026-12-26 00:00:01',
+    )
+    da.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid_rem1, pid_rem1)
+    assert await _until(lambda: dm.one('SELECT id FROM artifact_versions WHERE id=?', vid_rem1) is not None)
+    rem1_path_m = _write_page_src(sm, pid_rem1, vid_rem1, payload_a1)
+    blobs.record_local_blob(
+        sha_a1, blob_size, state='ready', kind='artifact_page',
+        ref_table='artifact_versions', ref_id=vid_rem1, svc=sm,
+    )
+    assert blobs.resolve_authorized_sha(sa, sha_a1) is None
+
+    server_file = tmp_path / 'local-server-copy.bin'
+    server_file.write_bytes(payload_a1)
+    _produced(
+        dm,
+        name='local-server-copy.bin',
+        source='server',
+        path=str(server_file),
+        size_bytes=blob_size,
+        sha256=sha_a1,
+        made_on=m_id,
+        stored=0,
+        storage_key='',
+        created='2026-12-26 00:00:01',
+    )
+
+    payload_new1 = (b'newer-a1-' * ((blob_size // 9) + 1))[:blob_size]
+    sha_new1 = _sha(payload_new1)
+    pid_new1 = _page(da, title='Newer A1', size_bytes=blob_size)
+    vid_new1 = _version(
+        da, pid_new1, 1, sha256=sha_new1, size_bytes=blob_size,
+        made_on=a_id, created='2026-12-26 00:00:02',
+    )
+    da.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid_new1, pid_new1)
+    _write_page_src(sa, pid_new1, vid_new1, payload_new1)
+    assert await _until(lambda: dm.one('SELECT id FROM artifact_versions WHERE id=?', vid_new1) is not None)
+    new1_path_m = blobs._version_path(pid_new1, vid_new1, sm)  # noqa: SLF001
+
+    stats1 = await blobs.mirror_tick(sm)
+    assert stats1 == {'pulled': 1, 'thumbs': 0, 'evicted': 1}
+    assert new1_path_m.is_file()
+    assert not rem1_path_m.exists()
+    assert server_file.is_file()
+
+    stats2 = await blobs.mirror_tick(sm)
+    assert stats2 == {'pulled': 0, 'thumbs': 0, 'evicted': 0}
+    assert new1_path_m.is_file()
+    assert not rem1_path_m.exists()
+
+    # Sub-case A2: mirrored remote v_rem2 (made_on=A, on disk on M, older) shares
+    # sha_a2 with a non-local/pruned local-origin ArtifactVersion (made_on=M, not on disk).
+    # Remove v_new1 from M's disk & syncblobs so A2 starts cleanly with 1 MiB budget.
+    new1_path_m.unlink()
+    dm.run('DELETE FROM syncblobs')
+
+    payload_a2 = (b'shared-a2-' * ((blob_size // 10) + 1))[:blob_size]
+    sha_a2 = _sha(payload_a2)
+    pid_rem2 = _page(da, title='Remote Shared A2', size_bytes=blob_size)
+    vid_rem2 = _version(
+        da, pid_rem2, 1, sha256=sha_a2, size_bytes=blob_size,
+        made_on=a_id, created='2026-12-26 00:00:03',
+    )
+    da.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid_rem2, pid_rem2)
+    assert await _until(lambda: dm.one('SELECT id FROM artifact_versions WHERE id=?', vid_rem2) is not None)
+    rem2_path_m = _write_page_src(sm, pid_rem2, vid_rem2, payload_a2)
+    blobs.record_local_blob(
+        sha_a2, blob_size, state='ready', kind='artifact_page',
+        ref_table='artifact_versions', ref_id=vid_rem2, svc=sm,
+    )
+    assert blobs.resolve_authorized_sha(sa, sha_a2) is None
+
+    # Pruned/non-local local-origin ArtifactVersion sharing sha_a2 (no file on disk).
+    pid_local_pruned = _page(dm, title='Pruned Local Origin', size_bytes=blob_size)
+    vid_local_pruned = _version(
+        dm, pid_local_pruned, 1, sha256=sha_a2, size_bytes=blob_size,
+        made_on=m_id, created='2026-12-26 00:00:03',
+    )
+    dm.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid_local_pruned, pid_local_pruned)
+    assert not blobs._version_path(pid_local_pruned, vid_local_pruned, sm).exists()  # noqa: SLF001
+
+    payload_new2 = (b'newer-a2-' * ((blob_size // 9) + 1))[:blob_size]
+    sha_new2 = _sha(payload_new2)
+    pid_new2 = _page(da, title='Newer A2', size_bytes=blob_size)
+    vid_new2 = _version(
+        da, pid_new2, 1, sha256=sha_new2, size_bytes=blob_size,
+        made_on=a_id, created='2026-12-26 00:00:04',
+    )
+    da.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid_new2, pid_new2)
+    _write_page_src(sa, pid_new2, vid_new2, payload_new2)
+    assert await _until(lambda: dm.one('SELECT id FROM artifact_versions WHERE id=?', vid_new2) is not None)
+    new2_path_m = blobs._version_path(pid_new2, vid_new2, sm)  # noqa: SLF001
+
+    stats3 = await blobs.mirror_tick(sm)
+    assert stats3 == {'pulled': 1, 'thumbs': 0, 'evicted': 1}
+    assert new2_path_m.is_file()
+    assert not rem2_path_m.exists()
+
+    stats4 = await blobs.mirror_tick(sm)
+    assert stats4 == {'pulled': 0, 'thumbs': 0, 'evicted': 0}
+    assert new2_path_m.is_file()
+    assert not rem2_path_m.exists()
+
+
+async def test_mirror_tick_shared_sha_nonlocal_pinned_row_no_thrash(two, tmp_path, monkeypatch):  # noqa: F811
+    """Shared-SHA scenario B: an unpinned on-disk mirrored remote copy sharing
+    SHA S with a non-local older version of a second pinned ArtifactPage must
+    agree between `_collect_mirror_plan` and eviction so repeated `mirror_tick`
+    calls converge without infinite download-evict thrashing."""
+    da, dm, sa, sm = two
+    sa.workdir = tmp_path / 'a-work'
+    sm.workdir = tmp_path / 'm-work'
+    monkeypatch.setattr(blobs, 'MIN_MIRROR_BUDGET_MB', 1)
+    monkeypatch.setattr(blobs, 'schedule_mirror', lambda _svc: None)
+    sa.home.save_settings({'mirror': False, 'mirror_budget_mb': 10240})
+    sm.home.save_settings({'mirror': True, 'mirror_budget_mb': 1})
+    await _pair(sa, sm)
+    await _until(lambda: len(sa.channels) == 1 and len(sm.channels) == 1)
+
+    a_id = sa.home.identity().id
+    blob_size = 600 * 1024
+
+    # Page P1 (unpinned): mirrored remote v_rem (sha_shared, 600 KiB, older) on disk on M.
+    payload_shared = (b'shared-pin-' * ((blob_size // 11) + 1))[:blob_size]
+    sha_shared = _sha(payload_shared)
+    pid1 = _page(da, title='Unpinned Remote Copy', size_bytes=blob_size)
+    vid_rem = _version(
+        da, pid1, 1, sha256=sha_shared, size_bytes=blob_size,
+        made_on=a_id, created='2026-12-26 00:00:01',
+    )
+    da.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid_rem, pid1)
+    _write_page_src(sa, pid1, vid_rem, payload_shared)
+
+    # Page P2 (pinned): older v1 shares sha_shared (NOT on disk on M), while
+    # head v2 (small, different SHA) IS on disk on M and pinned offline.
+    head_payload = b'<h1>Pinned head v2</h1>'
+    head_sha = _sha(head_payload)
+    pid2 = _page(da, title='Pinned Page', version=2, size_bytes=len(head_payload))
+    vid_p2_old = _version(
+        da, pid2, 1, sha256=sha_shared, size_bytes=blob_size,
+        made_on=a_id, created='2026-12-26 00:00:01',
+    )
+    vid_p2_head = _version(
+        da, pid2, 2, sha256=head_sha, size_bytes=len(head_payload),
+        made_on=a_id, created='2026-12-26 00:00:02',
+    )
+    da.run('UPDATE artifact_pages SET version=2, head_version_id=? WHERE id=?', vid_p2_head, pid2)
+    _write_page_src(sa, pid2, vid_p2_head, head_payload)
+
+    assert await _until(lambda: dm.one('SELECT id FROM artifact_versions WHERE id=?', vid_p2_head) is not None)
+    assert await _until(lambda: dm.one('SELECT id FROM artifact_versions WHERE id=?', vid_rem) is not None)
+
+    rem_path_m = _write_page_src(sm, pid1, vid_rem, payload_shared)
+    blobs.record_local_blob(
+        sha_shared, blob_size, state='ready', kind='artifact_page',
+        ref_table='artifact_versions', ref_id=vid_rem, svc=sm,
+    )
+    head_path_m = _write_page_src(sm, pid2, vid_p2_head, head_payload)
+    blobs.set_pinned('artifact_pages', pid2, True, owner_id=dm.owner, svc=sm)
+    assert not blobs._version_path(pid2, vid_p2_old, sm).exists()  # noqa: SLF001
+
+    # Newer 600 KiB blob v_new on Peer A.
+    payload_new = (b'newer-pin-' * ((blob_size // 10) + 1))[:blob_size]
+    sha_new = _sha(payload_new)
+    pid3 = _page(da, title='Newer Page', size_bytes=blob_size)
+    vid_new = _version(
+        da, pid3, 1, sha256=sha_new, size_bytes=blob_size,
+        made_on=a_id, created='2026-12-26 00:00:03',
+    )
+    da.run('UPDATE artifact_pages SET head_version_id=? WHERE id=?', vid_new, pid3)
+    _write_page_src(sa, pid3, vid_new, payload_new)
+    assert await _until(lambda: dm.one('SELECT id FROM artifact_versions WHERE id=?', vid_new) is not None)
+    new_path_m = blobs._version_path(pid3, vid_new, sm)  # noqa: SLF001
+
+    # Tick 1 pulls v_new and evicts unpinned v_rem (not v_new!), keeping P2's pinned head intact.
+    stats1 = await blobs.mirror_tick(sm)
+    assert stats1 == {'pulled': 1, 'thumbs': 0, 'evicted': 1}
+    assert new_path_m.is_file()
+    assert head_path_m.is_file()
+    assert not rem_path_m.exists()
+
+    # Tick 2 converges with zero thrashing.
+    stats2 = await blobs.mirror_tick(sm)
+    assert stats2 == {'pulled': 0, 'thumbs': 0, 'evicted': 0}
+    assert new_path_m.is_file()
+    assert head_path_m.is_file()
+    assert not rem_path_m.exists()
+
+
+def test_scan_ready_blobs_legacy_produced_files_without_sha256_column(tmp_path):
+    """Finding 3: `_scan_ready_blobs_conn` and `evict_to_budget` still discover
+    and evict cached `produced_files` on legacy schemas lacking `sha256` via the
+    `ref_table == 'produced_files'` fallback."""
+    db_path = tmp_path / 'legacy.db'
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    blobs.ensure_table(conn)
+    conn.execute(
+        'CREATE TABLE produced_files ('
+        'id TEXT PRIMARY KEY, owner_id TEXT, made_on TEXT, '
+        'stored INTEGER, storage_key TEXT, thumb_key TEXT, created TEXT)'
+    )
+    owner = 'owner-legacy'
+    fid = 'pf-legacy-1'
+    payload = b'legacy-produced-data-' * 1024
+    sha = _sha(payload)
+    key = f'{owner}/{fid}/file/legacy.bin'
+    conn.execute(
+        'INSERT INTO produced_files (id, owner_id, made_on, stored, storage_key, thumb_key, created) '
+        'VALUES (?, ?, ?, 1, ?, "", "2026-12-26 00:00:01")',
+        (fid, owner, 'peer-a', key),
+    )
+    conn.execute(
+        'INSERT INTO syncblobs (sha256, size, state, pinned_offline, last_used, kind, ref_table, ref_id) '
+        'VALUES (?, ?, "ready", 0, 100.0, "other", "produced_files", ?)',
+        (sha, len(payload), fid),
+    )
+    conn.commit()
+    conn.close()
+
+    svc = SimpleNamespace(
+        workdir=tmp_path / 'work',
+        home=SimpleNamespace(identity=lambda: SimpleNamespace(id='mirror-m')),
+        engine=SimpleNamespace(
+            db_path=str(db_path),
+            owner=owner,
+            row_syncs_on=lambda _conn, _tbl, _rid, **_kw: True,
+        ),
+    )
+    cached = blobs._resolve_under(blobs._produced_root(svc), key)  # noqa: SLF001
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    cached.write_bytes(payload)
+
+    with blobs._open_db(svc) as check_conn:  # noqa: SLF001
+        entries, total = blobs._scan_ready_blobs_conn(check_conn, svc)  # noqa: SLF001
+    assert total == len(payload)
+    assert len(entries) == 1
+    assert entries[0]['sha'] == sha
+    assert entries[0]['pf_ids'] == [fid]
+
+    evicted = blobs.evict_to_budget(svc, budget_bytes=0)
+    assert evicted == 1
+    assert not cached.exists()
+    with blobs._open_db(svc) as check_conn:  # noqa: SLF001
+        row = check_conn.execute('SELECT stored, storage_key FROM produced_files WHERE id = ?', (fid,)).fetchone()
+        assert row['stored'] == 0 and row['storage_key'] == ''

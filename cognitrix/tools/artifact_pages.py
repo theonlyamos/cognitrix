@@ -121,14 +121,16 @@ async def read_artifact(artifact_id: str, version: int = 0, *, parent=None) -> T
     try:
         page, role = await store.page_for(wanted, user_key)
         # Someone the page is shared with reads the version the owner shares, no other.
-        shown = store.viewer_version(page, role)
+        if store.can_edit(role):
+            shown, vid = store.viewer_version(page, role), ''
+        else:
+            shown, canonical = await store.viewer_version_resolved(page, role)
+            if canonical is None and store.has_frozen_share_id(page, role):
+                return ToolOutcome.failure('no_version', f'Version {shown} does not exist.')
+            vid = str(canonical.id) if canonical is not None else ''
         asked = int(version or 0) or shown
         if asked != shown and not store.can_edit(role):
             return ToolOutcome.failure('no_version', f'Only version {shown} of this artifact is shared with this person.')
-        vid = ''
-        if not store.can_edit(role):
-            canonical = await store.viewer_version_row(page, role)
-            vid = str(canonical.id) if canonical is not None else ''
         source = await store.read_source_async(page, asked, version_id=vid)
     except store.PageError as exc:
         return _failure(exc)
@@ -338,10 +340,12 @@ async def check_artifact(artifact_id: str, views: list[str] | None = None, full_
 
     try:
         page, role = await store.page_for(str(artifact_id or '').strip(), user_key)
-        shown = store.viewer_version(page, role)
-        vid = ''
-        if not store.can_edit(role):
-            canonical = await store.viewer_version_row(page, role)
+        if store.can_edit(role):
+            shown, vid = store.viewer_version(page, role), ''
+        else:
+            shown, canonical = await store.viewer_version_resolved(page, role)
+            if canonical is None and store.has_frozen_share_id(page, role):
+                return ToolOutcome.failure('no_version', f'Version {shown} does not exist.')
             vid = str(canonical.id) if canonical is not None else ''
         source = await store.read_source_async(page, shown, version_id=vid)
         wanted = check.clean_views(views)
@@ -487,7 +491,10 @@ async def list_artifacts(query: str = '', where: str = 'all', *, parent=None) ->
         if role != store.ROLE_OWNER:
             made.append(f'shared by {people.get(page.owner_id, "someone")}, your access: {role}')
         extra = f'; {", ".join(made)}' if made else ''
-        lines.append(f'- "{page.title}" (artifact_id {page.id}, {page.format}, version {page.version}, '
+        shown_ver = page.version
+        if not store.can_edit(role) and int(page.share_version or 0) > 0:
+            shown_ver, _ = await store.viewer_version_resolved(page, role)
+        lines.append(f'- "{page.title}" (artifact_id {page.id}, {page.format}, version {shown_ver}, '
                      f'updated {str(page.updated)[:10]}{extra})')
     if len(rows) > LIST_LIMIT:
         lines.append(f'...and {len(rows) - LIST_LIMIT} more; narrow it down with query.')
