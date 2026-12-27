@@ -1796,15 +1796,100 @@ class _CliTimer:
         return fields
 
 
+STARTUP_RETRY_DELAYS: tuple[float, ...] = (2.0, 4.0)
+"""Backoff delays (seconds) for transient CLI startup auth/network failures
+before any assistant output or tool execution occurs (e.g. OS wake from sleep)."""
+
+_TRANSIENT_STARTUP_RE = re.compile(
+    r'authentication required|authentication failed|authentication[_ ]error'
+    r'|not logged in|please (?:run /login|log ?in|sign ?in)|sign in to|login required'
+    r'|unauthori[sz]ed|oauth|token refresh|refresh token|credential|keychain|keyring'
+    r'|network(?: is)? unreachable|no internet|offline|not connected'
+    r'|connection (?:error|refused|reset|closed|aborted|timed out)'
+    r'|could not connect|failed to connect|unable to connect|fetch failed'
+    r'|econnrefused|econnreset|enetunreach|ehostunreach|etimedout|eai_again|enotfound'
+    r'|getaddrinfo|name or service not known|temporary failure in name resolution|dns'
+    r'|tls|ssl|socket hang up|timed out|timeout'
+    r'|service unavailable|bad gateway|gateway time-?out|\b50[234]\b|\b529\b|overloaded',
+    re.I,
+)
+
+
+class _RetryableStartupError(RuntimeError):
+    """Internal signal to retry a CLI attempt that failed cleanly at startup."""
+
+
+def _startup_retry_delays() -> tuple[float, ...]:
+    return tuple(max(0.0, float(d)) for d in STARTUP_RETRY_DELAYS)
+
+
+def _is_transient_startup_error(detail: str, *, typed_other: bool = False) -> bool:
+    """True for transient CLI startup auth/OAuth/network failures safe to retry
+    before any assistant output or tool execution has started. Never retries
+    quota/usage-limit/billing errors or invalid CLI argument errors."""
+    text = str(detail or '').strip()
+    if not text:
+        return False
+    if not typed_other:
+        try:
+            if _limits().limit_hit(text):
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from cognitrix.providers import backup as _backup
+
+            if _backup.is_billing_or_quota_error(text):
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+    return bool(_TRANSIENT_STARTUP_RE.search(text))
+
+
 async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> AsyncIterator[LLMResponse]:
     """Run one chat turn on the CLI, yielded like base.py's stream handler."""
+    key = str(llm.provider).lower()
+    harness = HARNESSES[key]
+    raw_model = str(getattr(llm, 'model', '') or '').strip()
+    model = '' if (raw_model in ('default', 'auto') and key != 'copilot-cli') else raw_model
+    timer = _CliTimer(key, model)
+    retry_delays = _startup_retry_delays()
+    try:
+        for attempt in range(len(retry_delays) + 1):
+            can_retry = attempt < len(retry_delays)
+            try:
+                async for item in _stream_attempt(llm, messages, effort, timer=timer, can_retry=can_retry):
+                    yield item
+                return
+            except _RetryableStartupError as exc:
+                delay = retry_delays[attempt]
+                logger.warning(
+                    '%s startup failed (%s); retrying in %.1fs (attempt %d/%d)',
+                    harness.label, exc, delay, attempt + 1, len(retry_delays),
+                )
+                if delay > 0:
+                    await asyncio.sleep(delay)
+    finally:
+        if timer.done is None:
+            timer.finish(error=True)
+
+
+async def _stream_attempt(
+    llm: Any,
+    messages: list[dict[str, Any]],
+    effort: str = '',
+    *,
+    timer: _CliTimer,
+    can_retry: bool = False,
+) -> AsyncIterator[LLMResponse]:
+    """One CLI process attempt; raises _RetryableStartupError on a retryable
+    startup failure before any output or tool execution."""
     from cognitrix.providers.base import record_usage
 
     key = str(llm.provider).lower()
     harness = HARNESSES[key]
     raw_model = str(getattr(llm, 'model', '') or '').strip()
     model = '' if (raw_model in ('default', 'auto') and key != 'copilot-cli') else raw_model
-    timer = _CliTimer(key, model)
     response = LLMResponse()
     proc: subprocess.Popen | None = None
     driver: Any = None
@@ -1820,6 +1905,10 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
     """Messages handed to the CLI that it hasn't shown it took yet (steer_ack)."""
     answered = False
     """Claude Code gave its result and was told nothing more is coming."""
+    emitted_any = False
+    lent_called = False
+    retrying = False
+    info: TurnInfo | None = None
     chat_id: str | None = None
     usage: dict[str, int] | None = None
     by_model: dict[str, dict[str, int]] | None = None
@@ -1907,6 +1996,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                 response.add_reasoning_chunk(note)
                 response.current_chunk = '<think>' + note
                 in_reasoning = True
+                emitted_any = True
                 yield response
         elif primary is not None and mode != 'read_only' and not primary.writable:
             mode = 'read_only'
@@ -1914,6 +2004,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             response.add_reasoning_chunk(note)
             response.current_chunk = '<think>' + note
             in_reasoning = True
+            emitted_any = True
             yield response
 
         chat_id = info.session_id if info is not None else None
@@ -1952,6 +2043,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             response.add_reasoning_chunk(note)
             response.current_chunk = ('' if in_reasoning else '<think>') + note
             in_reasoning = True
+            emitted_any = True
             yield response
         can_ask = mode == 'ask' and key in ASK_HARNESSES and info is not None and approver is not None
         extra_dirs, held = extra_folders(chat_folders, cwd, mode if mode != 'ask' or can_ask else 'edit', key)
@@ -1997,6 +2089,8 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             real_call = info.call_tool
 
             async def call_lent(name: str, arguments: dict[str, Any]) -> Any:
+                nonlocal lent_called
+                lent_called = True
                 # A lent tool shows its own card (sessions/base.py). Let the
                 # chat close any reasoning shown so far first, so the card
                 # lands after it and what follows starts a fresh reply row.
@@ -2337,6 +2431,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                         fresh_row = True
                     continue
                 if event.bg_start:
+                    emitted_any = True
                     ids, what = event.bg_start
                     have = next((b for b in background if b[0] & set(ids)), None)
                     if have is None:
@@ -2418,7 +2513,9 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                     final_text = event.final_text
                     if final_text.strip() and final_text_at is None:
                         final_text_at = time.monotonic()
+                        emitted_any = True
                 if event.tool is not None:
+                    emitted_any = True
                     call = event.tool
                     if (call['id'] and call['id'] in lent_ids) or call['raw_name'] in harness_tools.HIDDEN \
                             or harness_tools.is_lent(call['raw_name'], call['server'], lent_names):
@@ -2472,6 +2569,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                         event.barrier.set_result(None)
                     continue
                 if event.activity:
+                    emitted_any = True
                     if pending:
                         # Text followed by more work was a progress note, not the answer.
                         event.activity, pending, pending_at = pending.strip() + '\n' + event.activity, '', None
@@ -2489,6 +2587,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                     yield response
                     response.reasoning_done, response.reasoning_done_ms = False, None
                 if event.text and whole:
+                    emitted_any = True
                     if pending:
                         response.add_reasoning_chunk(pending.strip() + '\n')
                         response.current_chunk = (pending.strip() + '\n') if in_reasoning else '<think>' + pending.strip() + '\n'
@@ -2499,6 +2598,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                     pending_at = time.monotonic() if pending.strip() else None
                     continue
                 if event.text:
+                    emitted_any = True
                     chunk = event.text
                     if chunk.strip() and not buffered_text:
                         streamed = True
@@ -2579,11 +2679,35 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             closing += final_text.strip()
         if errors or (code not in (0, None) and not (response.llm_response or '').strip()):
             detail = errors[-1] if errors else (_stderr_hint(proc) or f'it exited with code {code}')
+            has_progress = bool(
+                emitted_any
+                or calls > 0
+                or lent_ids
+                or lent_called
+                or running
+                or background
+                or handed
+                or steered > 0
+                or (response.llm_response or '').strip()
+                or pending.strip()
+                or final_text.strip()
+            )
+            is_quota = limit_out is not None or (not typed_other and _limits().limit_hit(detail))
+            if (
+                can_retry
+                and not has_progress
+                and not is_quota
+                and _is_transient_startup_error(detail, typed_other=typed_other)
+            ):
+                retrying = True
+                if info is not None and steer is not None:
+                    info.steer = steer
+                raise _RetryableStartupError(detail)
             await close_cards('error', detail)
             err_fields = timer.finish(error=True, usage=usage, model=_resolved_model())
             record(err_fields)
             msg = f'{harness.label} failed: {detail}'
-            if limit_out is not None or (not typed_other and _limits().limit_hit(detail)):
+            if is_quota:
                 msg = _out_of_usage(key, harness.label, detail, limit_out, model)
             if any(w in detail.lower() for w in ('login', 'log in', 'sign in', 'auth', 'credential')):
                 msg += f' Sign in to {harness.label} on this computer first ({harness.install_hint.split(", then ")[-1]}).'
@@ -2609,6 +2733,8 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
             record(fields)
         response.current_chunk = closing
         yield response
+    except _RetryableStartupError:
+        raise
     except ExecutionControlError:
         raise
     except asyncio.CancelledError:
@@ -2617,22 +2743,25 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
         logger.exception('Coding agent turn failed: %s', exc)
         yield fail(f'{harness.label} failed: {exc}')
     finally:
-        if timer.done is None:
+        if timer.done is None and not retrying:
             timer.finish(error=True, usage=usage, model=_resolved_model())
         # Handed over but never shown taken: not known to be read, so they wait
         # again (the turn's end returns them unsent).
         for messages_taken, _t in handed:
             steer.refuse(messages_taken)
         handed.clear()
-        try:
-            _limits().refresh_soon(key)
-        except Exception:  # noqa: BLE001
-            pass
+        if not retrying:
+            try:
+                _limits().refresh_soon(key)
+            except Exception:  # noqa: BLE001
+                pass
         if driver is not None:
             await driver.cancel()
         for task in helpers:
             if not task.done():
                 task.cancel()
+        if retrying and helpers:
+            await asyncio.gather(*helpers, return_exceptions=True)
         if proc is not None:
             proc.detached = True  # type: ignore[attr-defined]  # this turn reads no more of it
             if answered and proc.poll() is None:
@@ -2641,7 +2770,7 @@ async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> 
                 _stop(proc)
         if bridge is not None:
             await bridge.stop()
-        if bridge is not None and lent and key == 'antigravity-cli' and not bridge.listed:
+        if not retrying and bridge is not None and lent and key == 'antigravity-cli' and not bridge.listed:
             # The tools reach agy through a workspace folder; say so if it never looked.
             logger.warning('%s did not load the lent Cognitrix tools this turn.', harness.label)
         if held_tools_dir:

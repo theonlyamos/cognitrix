@@ -3061,6 +3061,8 @@ class Session(Model):
                         # capture) so the step output isn't silently empty.
                         await output({'type': wsquery.get('type'), 'content': stop_msg, 'action': wsquery.get('action'), 'complete': False})
                     break
+                _harness_token = None
+                _fallback_token = None
                 try:
                     response: LLMResponse = LLMResponse()
                     called_tools: bool = False
@@ -3068,6 +3070,7 @@ class Session(Model):
 
                     # A coding agent CLI provider runs in this chat's folder
                     # and resumes its own session (providers/harness.py).
+                    from cognitrix.providers import backup as _backup
                     from cognitrix.providers import harness as _harness
                     from cognitrix.providers.base import turn_llm_override as _turn_override
                     # The chat's model (picked in the chat box, or by the agent
@@ -3079,12 +3082,18 @@ class Session(Model):
                         logger.debug('Could not follow the chat model', exc_info=True)
                     # A CLI picked for this chat in the model picker counts too.
                     _picked = _turn_override.get()
-                    _turn_provider = str(
-                        _picked[1].provider if _picked is not None and _picked[0] == agent.llm.id
-                        else agent.llm.provider
-                    ).lower()
+                    _turn_llm = (
+                        _picked[1] if _picked is not None and _picked[0] == agent.llm.id
+                        else agent.llm
+                    )
+                    _turn_provider = str(_turn_llm.provider).lower()
+                    _backup_ready = bool(
+                        _harness.is_harness(_turn_provider)
+                        and _backup.known_down(_turn_llm)
+                        and _backup.backup_for(_turn_llm) is not None
+                    )
                     shown_text = None
-                    if _harness.is_harness(_turn_provider):
+                    if _harness.is_harness(_turn_provider) and not _backup_ready:
                         from cognitrix.projects.context import get as _turn_project_get
                         from cognitrix.tools.utils import ToolExecutionContext as _TEC
                         shown_text = _ShownText() if stream and record_history else None
@@ -3093,7 +3102,7 @@ class Session(Model):
                         _live_folders = self._live_turn_folders_fn(
                             turn_folders, inherited_folders, _ctx, _bound_project)
                         _initial_folders = _live_folders()
-                        _harness.turn.set(_harness.TurnInfo(
+                        _harness_token = _harness.turn.set(_harness.TurnInfo(
                             # Per chat and agent: teammates in a group chat share the
                             # chat id and must not resume each other's CLI session.
                             session_id=f'{self.id}:{agent.id}' if persist_history or record_history else None,
@@ -3128,8 +3137,9 @@ class Session(Model):
                                    if record_history and self._steering_run() is not None else None),
                         ))
 
-                    from cognitrix.providers import backup as _backup
                     _backup.show_notice.set(True)
+                    _fallback_providers: list[str] = []
+                    _fallback_token = _backup.watch_fallback(_fallback_providers)
                     # The prompt is now a complete history, not a single message
                     from cognitrix.providers import chat_model as _chat_model
                     _called_model = _chat_model.running(agent)
@@ -3176,6 +3186,12 @@ class Session(Model):
                     # CLI, whose words are saved with its tool cards).
                     live_api_steps = stream and interface != 'cli' and shown_text is None
                     async for response in async_iter:  # type: ignore[misc]
+                        if shown_text is not None and _fallback_providers and not _harness.is_harness(_fallback_providers[-1]):
+                            # A CLI harness fell back to a non-harness API backup model
+                            # before producing output: handle streaming, reasoning, and
+                            # native tool calls identically to a direct API turn.
+                            shown_text = None
+                            live_api_steps = stream and interface != 'cli'
                         _capture_response_timing(response)
                         thought_ms: int | None = None
                         if shown_text is not None:
@@ -3728,6 +3744,11 @@ class Session(Model):
                     except Exception:
                         logger.exception("Could not report the turn error")
                     break # Exit on error
+                finally:
+                    if _fallback_token is not None:
+                        _backup.unwatch_fallback(_fallback_token)
+                    if _harness_token is not None:
+                        _harness.turn.reset(_harness_token)
 
             if self.last_turn_error and record_history:
                 # Close the failed turn in history. Without this the user's

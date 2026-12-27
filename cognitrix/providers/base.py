@@ -1500,13 +1500,20 @@ def _credit_cooldown_response(llm: 'LLM', remaining: float, *, stream: bool = Fa
 async def _with_backup(llm: 'LLM', once: Any, prompt: list[dict[str, Any]], stream: bool, tools: Any,
                        kwds: dict[str, Any]) -> Any:
     """Run the request; when the provider itself fails, run it on the backup model."""
-    from cognitrix.providers import backup
+    from cognitrix.providers import backup, harness
 
     async def on_backup(spare: 'LLM', reason: str, tell: bool) -> Any:
+        backup.record_fallback(spare.provider)
         if tell:
             await backup.tell_owner(llm, spare, reason)
-        with backup.using_backup():
-            reply = await spare(prompt, stream=stream, tools=tools, **kwds)
+        clear_harness = not harness.is_harness(spare.provider)
+        turn_token = harness.turn.set(None) if clear_harness else None
+        try:
+            with backup.using_backup():
+                reply = await spare(prompt, stream=stream, tools=tools, **kwds)
+        finally:
+            if turn_token is not None:
+                harness.turn.reset(turn_token)
         if not stream:
             spare_reason = backup.failure_reason(getattr(reply, 'error', None))
             if spare_reason:
@@ -1514,6 +1521,7 @@ async def _with_backup(llm: 'LLM', once: Any, prompt: list[dict[str, Any]], stre
             return reply
 
         async def observed():
+            obs_token = harness.turn.set(None) if clear_harness else None
             iterator = reply.__aiter__()
             marked = False
             try:
@@ -1525,9 +1533,13 @@ async def _with_backup(llm: 'LLM', once: Any, prompt: list[dict[str, Any]], stre
                             marked = True
                     yield item
             finally:
-                closer = getattr(iterator, 'aclose', None)
-                if closer is not None:
-                    await closer()
+                try:
+                    closer = getattr(iterator, 'aclose', None)
+                    if closer is not None:
+                        await closer()
+                finally:
+                    if obs_token is not None:
+                        harness.turn.reset(obs_token)
 
         return observed()
 
@@ -1600,6 +1612,7 @@ async def _with_backup(llm: 'LLM', once: Any, prompt: list[dict[str, Any]], stre
             except Exception:
                 pass
         logger.warning('%s %s: using %s:%s', llm.provider, reason, spare.provider, spare.model)
+        backup.record_fallback(spare.provider)
         tell = backup.first_time(llm, reason)
         if tell and backup.show_notice.get() and not kwds.get('response_format', llm.response_format):
             # Only the piece is shown; a consumer that builds the saved text
