@@ -1,13 +1,15 @@
 // Worker-agnostic QuickJS-WASM sandbox engine for Cognitrix Intelligent UI Phase 2.
 // Can run inside a Dedicated Web Worker (browser/Tauri) OR directly in Node/Vitest.
 
+import RELEASE_SYNC from '@jitl/quickjs-wasmfile-release-sync';
 import {
-  getQuickJS,
+  newQuickJSWASMModuleFromVariant,
+  newVariant,
   type QuickJSContext,
   type QuickJSHandle,
   type QuickJSRuntime,
   type QuickJSWASMModule,
-} from 'quickjs-emscripten';
+} from 'quickjs-emscripten-core';
 import { compileUiJsx } from '../lib/jsxToH';
 import {
   EVENT_CPU_MS,
@@ -29,6 +31,8 @@ export type QuickJsModuleLoader = () => Promise<QuickJSWASMModule>;
 
 export interface QuickJsSandboxEngineOptions {
   loadModule?: QuickJsModuleLoader;
+  wasmBinary?: ArrayBuffer;
+  wasmModule?: WebAssembly.Module;
   memoryLimitBytes?: number;
   stackSizeBytes?: number;
   mountCpuMs?: number;
@@ -56,13 +60,40 @@ interface RawRenderPayload {
   stateSnapshot: unknown;
 }
 
-let cachedModulePromise: Promise<QuickJSWASMModule> | null = null;
+let cachedFallbackModulePromise: Promise<QuickJSWASMModule> | null = null;
+
+/**
+ * Instantiates QuickJS-WASM directly from a host-provided ArrayBuffer or compiled
+ * WebAssembly.Module using Emscripten's `instantiateWasm` hook (via `newVariant`),
+ * performing ZERO `fetch()` or `XMLHttpRequest` calls inside the Worker so strict
+ * `connect-src 'none'` CSP policies are preserved.
+ */
+export async function loadQuickJsFromWasm(init: {
+  wasmBinary?: ArrayBuffer;
+  wasmModule?: WebAssembly.Module;
+}): Promise<QuickJSWASMModule> {
+  let compiledModule = init.wasmModule;
+  if (!compiledModule && init.wasmBinary) {
+    compiledModule = await WebAssembly.compile(init.wasmBinary);
+  }
+  if (compiledModule) {
+    const variant = newVariant(RELEASE_SYNC, {
+      wasmModule: compiledModule,
+      ...(init.wasmBinary ? { wasmBinary: init.wasmBinary } : {}),
+    });
+    return newQuickJSWASMModuleFromVariant(variant);
+  }
+  return newQuickJSWASMModuleFromVariant(RELEASE_SYNC);
+}
 
 async function defaultLoadQuickJsModule(): Promise<QuickJSWASMModule> {
-  if (!cachedModulePromise) {
-    cachedModulePromise = getQuickJS();
+  if (!cachedFallbackModulePromise) {
+    cachedFallbackModulePromise = newQuickJSWASMModuleFromVariant(RELEASE_SYNC).catch((err) => {
+      cachedFallbackModulePromise = null;
+      throw err;
+    });
   }
-  return cachedModulePromise;
+  return cachedFallbackModulePromise;
 }
 
 const RUNTIME_BOOTSTRAP_SOURCE = buildQuickJsUiRuntimeBootstrap();
@@ -130,9 +161,14 @@ export class QuickJsSandboxEngine {
   private readonly updateCpuMs: number;
   private readonly instances = new Map<string, SandboxInstance>();
   private module: QuickJSWASMModule | null = null;
+  private modulePromise: Promise<QuickJSWASMModule> | null = null;
+  private wasmBinary?: ArrayBuffer;
+  private wasmModule?: WebAssembly.Module;
 
   constructor(options: QuickJsSandboxEngineOptions = {}) {
     this.loadModule = options.loadModule ?? defaultLoadQuickJsModule;
+    this.wasmBinary = options.wasmBinary;
+    this.wasmModule = options.wasmModule;
     this.memoryLimitBytes = options.memoryLimitBytes ?? WORKER_MEMORY_LIMIT_BYTES;
     this.stackSizeBytes = options.stackSizeBytes ?? WORKER_STACK_SIZE_BYTES;
     this.mountCpuMs = options.mountCpuMs ?? MOUNT_CPU_MS;
@@ -141,10 +177,28 @@ export class QuickJsSandboxEngine {
   }
 
   private async ensureModule(): Promise<QuickJSWASMModule> {
-    if (!this.module) {
-      this.module = await this.loadModule();
+    if (this.module) return this.module;
+    if (!this.modulePromise) {
+      const loader =
+        this.wasmModule || this.wasmBinary
+          ? () =>
+              loadQuickJsFromWasm({
+                wasmBinary: this.wasmBinary,
+                wasmModule: this.wasmModule,
+              })
+          : this.loadModule;
+      this.modulePromise = loader().then(
+        (mod) => {
+          this.module = mod;
+          return mod;
+        },
+        (err) => {
+          this.modulePromise = null;
+          throw err;
+        },
+      );
     }
-    return this.module;
+    return this.modulePromise;
   }
 
   public hasInstance(instanceId: string): boolean {
@@ -157,6 +211,8 @@ export class QuickJsSandboxEngine {
 
   public async handleRequest(req: WorkerRequest): Promise<WorkerResponse> {
     switch (req.type) {
+      case 'init_wasm':
+        return this.handleInitWasm(req);
       case 'mount':
         return this.handleMount(req);
       case 'update_code':
@@ -167,6 +223,38 @@ export class QuickJsSandboxEngine {
         return this.handleHydrate(req);
       case 'unmount':
         return this.handleUnmount(req);
+    }
+  }
+
+  private async handleInitWasm(
+    req: Extract<WorkerRequest, { type: 'init_wasm' }>,
+  ): Promise<WorkerResponse> {
+    try {
+      if (req.wasmModule) {
+        this.wasmModule = req.wasmModule;
+      }
+      if (req.wasmBinary) {
+        this.wasmBinary = req.wasmBinary;
+      }
+      if (!this.module) {
+        this.modulePromise = null;
+        await this.ensureModule();
+      }
+      return {
+        type: 'wasm_ready',
+        requestId: req.requestId,
+        instanceId: req.instanceId,
+      };
+    } catch (err) {
+      return {
+        type: 'error',
+        requestId: req.requestId,
+        instanceId: req.instanceId,
+        rev: 0,
+        code: 'WASM_INIT_FAILED',
+        message: err instanceof Error ? err.message : String(err),
+        recoverable: false,
+      };
     }
   }
 

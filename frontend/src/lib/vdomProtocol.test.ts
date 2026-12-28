@@ -246,6 +246,93 @@ describe('validateVNodeTree', () => {
     expect(img.props.url).toBe('/api/v1/artifacts/a1/image');
   });
 
+  it('normalizes id -> nodeId ONLY for ArtifactImage and FilePreview while stripping id on all primitives', () => {
+    const res = validateVNodeTree({
+      kind: 'element',
+      tag: 'Stack',
+      props: { id: 'bad', gap: 'md' },
+      children: [
+        {
+          kind: 'element',
+          tag: 'ArtifactImage',
+          props: { id: 'a1', alt: 'Diagram' },
+          children: [],
+        },
+        {
+          kind: 'element',
+          tag: 'FilePreview',
+          props: { id: '  f1  ' },
+          children: [],
+        },
+        {
+          kind: 'element',
+          tag: 'ArtifactImage',
+          props: { id: 'fallback-ignored', artifactId: 'art-42' },
+          children: [],
+        },
+        {
+          kind: 'element',
+          tag: 'FilePreview',
+          props: { id: 'fallback-ignored', fileId: 'file-7' },
+          children: [],
+        },
+        {
+          kind: 'element',
+          tag: 'ArtifactImage',
+          props: { id: 'fallback-ignored', nodeId: 'explicit-n1' },
+          children: [],
+        },
+        {
+          kind: 'element',
+          tag: 'ArtifactImage',
+          props: { id: '   ' },
+          children: [],
+        },
+      ],
+    });
+
+    expect(res.ok).toBe(true);
+    if (!res.ok || !res.tree || res.tree.kind !== 'element') return;
+
+    // <Stack id="bad" /> -> id stripped with no nodeId
+    expect(res.tree.props.id).toBeUndefined();
+    expect('id' in res.tree.props).toBe(false);
+    expect(res.tree.props.nodeId).toBeUndefined();
+    expect(res.tree.props.gap).toBe('md');
+
+    // <ArtifactImage id="a1" /> -> props.nodeId === 'a1' with no props.id
+    const img1 = res.tree.children[0] as VElementNode;
+    expect(img1.props.nodeId).toBe('a1');
+    expect(img1.props.id).toBeUndefined();
+    expect('id' in img1.props).toBe(false);
+    expect(img1.props.alt).toBe('Diagram');
+
+    // <FilePreview id="  f1  " /> -> props.nodeId === 'f1' with no props.id
+    const file1 = res.tree.children[1] as VElementNode;
+    expect(file1.props.nodeId).toBe('f1');
+    expect('id' in file1.props).toBe(false);
+
+    // Explicit artifactId / fileId / nodeId preserved and NOT overwritten by id
+    const img2 = res.tree.children[2] as VElementNode;
+    expect(img2.props.artifactId).toBe('art-42');
+    expect(img2.props.nodeId).toBeUndefined();
+    expect('id' in img2.props).toBe(false);
+
+    const file2 = res.tree.children[3] as VElementNode;
+    expect(file2.props.fileId).toBe('file-7');
+    expect(file2.props.nodeId).toBeUndefined();
+    expect('id' in file2.props).toBe(false);
+
+    const img3 = res.tree.children[4] as VElementNode;
+    expect(img3.props.nodeId).toBe('explicit-n1');
+    expect('id' in img3.props).toBe(false);
+
+    // Empty / whitespace-only id is ignored
+    const imgBlank = res.tree.children[5] as VElementNode;
+    expect(imgBlank.props.nodeId).toBeUndefined();
+    expect('id' in imgBlank.props).toBe(false);
+  });
+
   it('enforces MAX_VNODES, MAX_DEPTH, and MAX_TEXT_BYTES caps', () => {
     // Exceed MAX_VNODES (300)
     const manyChildren = Array.from({ length: MAX_VNODES }, (_, i) => ({

@@ -8,6 +8,9 @@ importers:
 
   .:
     dependencies:
+      '@jitl/quickjs-wasmfile-release-sync':
+        specifier: 0.32.0
+        version: 0.32.0
       '@novnc/novnc':
         specifier: 1.6.0
         version: 1.6.0
@@ -52,6 +55,9 @@ importers:
         version: 1.4.4
       quickjs-emscripten:
         specifier: ^0.32.0
+        version: 0.32.0
+      quickjs-emscripten-core:
+        specifier: 0.32.0
         version: 0.32.0
       react:
         specifier: ^18.3.1

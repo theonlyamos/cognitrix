@@ -1326,11 +1326,17 @@ class JsxCompiler {
       const attrName = this.src.slice(attrStart, this.pos);
       const attrLower = attrName.toLowerCase();
 
+      // Allow `id` on ArtifactImage/FilePreview so validateVNodeTree() can normalize it
+      // into `props.nodeId` (and strip `id`). All other primitives still reject `id`.
+      const isMediaHydrationId =
+        attrName === 'id' && (tag === 'ArtifactImage' || tag === 'FilePreview');
+
       if (
-        FORBIDDEN_JSX_PROPS_STATIC.has(attrName) ||
-        FORBIDDEN_JSX_PROPS_STATIC.has(attrLower) ||
-        FORBIDDEN_PROPS.has(attrName) ||
-        attrLower.startsWith('data-')
+        !isMediaHydrationId &&
+        (FORBIDDEN_JSX_PROPS_STATIC.has(attrName) ||
+          FORBIDDEN_JSX_PROPS_STATIC.has(attrLower) ||
+          FORBIDDEN_PROPS.has(attrName) ||
+          attrLower.startsWith('data-'))
       ) {
         throw new CompileFailure(
           'FORBIDDEN_PROP',

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { QuickJsSandboxEngine } from '../workers/quickjsSandboxEngine';
 import {
@@ -13,6 +15,13 @@ import {
   type WorkerRequest,
   type WorkerResponse,
 } from './vdomProtocol';
+
+const nodeRequire = createRequire(import.meta.url);
+function readReleaseSyncWasmBinary(): ArrayBuffer {
+  const wasmPath = nodeRequire.resolve('@jitl/quickjs-wasmfile-release-sync/wasm');
+  const buf = readFileSync(wasmPath);
+  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+}
 
 /**
  * In-process WorkerLike backed by a REAL QuickJsSandboxEngine (real QuickJS-WASM).
@@ -388,6 +397,132 @@ describe('QuickJsSandboxEngine (real QuickJS-WASM)', () => {
     expect(details.hasFunction).toBe(false);
     expect(details.hasUseState).toBe(true);
   });
+
+  it('strips and freezes AsyncFunction, GeneratorFunction, and AsyncGeneratorFunction constructors', async () => {
+    const engine = makeEngine();
+    const res = await engine.handleRequest({
+      type: 'mount',
+      requestId: 'sec-fn-protos',
+      instanceId: 'sec-fn-protos',
+      code: `
+        export default function FnProtoProbe() {
+          const k = "con" + "structor";
+          const attempts = {
+            asyncDirect: false,
+            genDirect: false,
+            asyncGenDirect: false,
+            asyncProto: false,
+            genProto: false,
+            asyncGenProto: false,
+            asyncFrozen: Object.isFrozen(Object.getPrototypeOf(async function () {})),
+            genFrozen: Object.isFrozen(Object.getPrototypeOf(function* () {})),
+            asyncGenFrozen: Object.isFrozen(Object.getPrototypeOf(async function* () {})),
+            asyncCtorType: typeof Object.getPrototypeOf(async function () {})[k],
+            genCtorType: typeof Object.getPrototypeOf(function* () {})[k],
+            asyncGenCtorType: typeof Object.getPrototypeOf(async function* () {})[k],
+          };
+          try {
+            Object.getPrototypeOf(async function () {})[k]("return 1")();
+            attempts.asyncProto = true;
+          } catch (_) {}
+          try {
+            Object.getPrototypeOf(function* () {})[k]("return 2")();
+            attempts.genProto = true;
+          } catch (_) {}
+          try {
+            Object.getPrototypeOf(async function* () {})[k]("return 3")();
+            attempts.asyncGenProto = true;
+          } catch (_) {}
+          try {
+            (async function () {})[k]("return 1")();
+            attempts.asyncDirect = true;
+          } catch (_) {}
+          try {
+            (function* () {})[k]("return 2")();
+            attempts.genDirect = true;
+          } catch (_) {}
+          try {
+            (async function* () {})[k]("return 3")();
+            attempts.asyncGenDirect = true;
+          } catch (_) {}
+
+          return <Metric label="FnProtos" value="OK" details={attempts} />;
+        }
+      `,
+      rev: 1,
+    });
+
+    expect(res.type).toBe('tree_full');
+    if (res.type !== 'tree_full' || !res.tree || res.tree.kind !== 'element') return;
+
+    const details = res.tree.props.details as Record<string, unknown>;
+    expect(details.asyncProto).toBe(false);
+    expect(details.genProto).toBe(false);
+    expect(details.asyncGenProto).toBe(false);
+    expect(details.asyncDirect).toBe(false);
+    expect(details.genDirect).toBe(false);
+    expect(details.asyncGenDirect).toBe(false);
+    expect(details.asyncFrozen).toBe(true);
+    expect(details.genFrozen).toBe(true);
+    expect(details.asyncGenFrozen).toBe(true);
+    expect(details.asyncCtorType).toBe('undefined');
+    expect(details.genCtorType).toBe('undefined');
+    expect(details.asyncGenCtorType).toBe('undefined');
+  });
+
+  it('boots QuickJsSandboxEngine via init_wasm with zero fetch() calls when connect-src none blocks fetch', async () => {
+    const wasmBinary = readReleaseSyncWasmBinary();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+      throw new Error('CSP_BLOCKED');
+    });
+
+    try {
+      const engine = makeEngine();
+      const initRes = await engine.handleRequest({
+        type: 'init_wasm',
+        requestId: 'init-1',
+        instanceId: '__worker__',
+        wasmBinary,
+      });
+      expect(initRes).toEqual({
+        type: 'wasm_ready',
+        requestId: 'init-1',
+        instanceId: '__worker__',
+      });
+
+      const mountRes = await engine.handleRequest({
+        type: 'mount',
+        requestId: 'm-csp-1',
+        instanceId: 'csp-widget',
+        code: `
+          export default function CspWidget() {
+            const [count] = useState(42);
+            return (
+              <Stack>
+                <Metric label="Value" value={count} />
+                <ArtifactImage id="a1" alt="Preview" />
+              </Stack>
+            );
+          }
+        `,
+        rev: 1,
+      });
+
+      expect(mountRes.type).toBe('tree_full');
+      if (mountRes.type === 'tree_full' && mountRes.tree?.kind === 'element') {
+        expect((mountRes.tree.children[0] as VElementNode).props.value).toBe(42);
+        const img = mountRes.tree.children[1] as VElementNode;
+        expect(img.tag).toBe('ArtifactImage');
+        expect(img.props.nodeId).toBe('a1');
+        expect('id' in img.props).toBe(false);
+      }
+
+      // Worker MUST NOT have invoked fetch() at any point during WASM init or mount.
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });
 
 describe('QuickJsWorkerPool (2-Worker pool, watchdog, isolation & WASM fallback)', () => {
@@ -528,5 +663,84 @@ describe('QuickJsWorkerPool (2-Worker pool, watchdog, isolation & WASM fallback)
     }
     expect(spawnCount).toBe(0);
     expect(pool.getActiveWorkerCount()).toBe(0);
+  });
+
+  it('pre-loads WASM binary once on host and sends init_wasm to workers (and respawns) with zero Worker fetch() calls', async () => {
+    const wasmBinary = readReleaseSyncWasmBinary();
+    const initMessagesBySlot: number[] = [];
+    const loadWasmSpy = vi.fn(async () => wasmBinary);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+      throw new Error('CSP_BLOCKED');
+    });
+
+    try {
+      const factory: WorkerFactory = (slotIndex) => {
+        const inner = createRealQuickJsTestWorker({
+          shouldHang: (req) => req.instanceId === 'hang-w' && req.type === 'event',
+        });
+        return {
+          get onmessage() {
+            return inner.onmessage;
+          },
+          set onmessage(fn) {
+            inner.onmessage = fn;
+          },
+          get onerror() {
+            return inner.onerror;
+          },
+          set onerror(fn) {
+            inner.onerror = fn;
+          },
+          postMessage(req: WorkerRequest) {
+            if (req.type === 'init_wasm') {
+              initMessagesBySlot.push(slotIndex);
+            }
+            inner.postMessage(req);
+          },
+          terminate() {
+            inner.terminate();
+          },
+        };
+      };
+
+      const pool = new QuickJsWorkerPool({
+        poolSize: 2,
+        watchdogMs: 80,
+        workerFactory: factory,
+        loadWasmBinary: loadWasmSpy,
+      });
+      pools.push(pool);
+
+      const code = `
+        export default function Counter() {
+          const [n, setN] = useState(5);
+          return <Slider value={n} onChange={(v) => setN(v)} />;
+        }
+      `;
+
+      const m0 = await pool.mount('w0', code, { rev: 1 });
+      expect(m0.type).toBe('tree_full');
+      const m1 = await pool.mount('w1', code, { rev: 1 });
+      expect(m1.type).toBe('tree_full');
+      const mHang = await pool.mount('hang-w', code, { rev: 1 });
+      expect(mHang.type).toBe('tree_full');
+
+      // Trigger watchdog on slot 0 -> slot 0 respawns and MUST receive init_wasm again
+      const hangRes = await pool.dispatchEvent('hang-w', 'h_0', 1);
+      expect(hangRes.type).toBe('error');
+
+      // Dispatch on surviving healthy widget w0 (triggers/awaits respawn + init_wasm + remount)
+      const after = await pool.dispatchEvent('w0', 'h_0', 10);
+      expect(after.type).toBe('tree_patch');
+
+      // Host WASM binary loader was called ONCE (cached across both slots and respawn)
+      expect(loadWasmSpy).toHaveBeenCalledTimes(1);
+      // init_wasm was sent to slot 0, slot 1, and respawned slot 0
+      expect(initMessagesBySlot).toEqual([0, 1, 0]);
+      // Zero fetch() calls occurred inside any Worker
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

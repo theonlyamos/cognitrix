@@ -126,6 +126,13 @@ export type PatchOp =
 
 export type WorkerRequest =
   | {
+      type: 'init_wasm';
+      requestId: string;
+      instanceId: string;
+      wasmBinary?: ArrayBuffer;
+      wasmModule?: WebAssembly.Module;
+    }
+  | {
       type: 'mount';
       requestId: string;
       instanceId: string;
@@ -162,6 +169,11 @@ export type WorkerRequest =
     };
 
 export type WorkerResponse =
+  | {
+      type: 'wasm_ready';
+      requestId: string;
+      instanceId: string;
+    }
   | {
       type: 'tree_full';
       requestId: string;
@@ -564,6 +576,23 @@ export function validateVNodeTree(raw: unknown): ValidateVNodeTreeResult {
           if (!cloned.ok) return cloned;
           if (!cloned.omit) {
             props[propKey] = cloned.value;
+          }
+        }
+
+        // For media hydration primitives ONLY (`ArtifactImage` / `FilePreview`), normalize
+        // a non-empty string `id` into `props.nodeId` when no explicit hydration ID prop
+        // (`nodeId`, `artifactId`, `fileId`) is already set. `id` itself stays stripped.
+        if (isMediaTag(tag)) {
+          const hasHydrationId =
+            (typeof props.nodeId === 'string' && props.nodeId.trim().length > 0) ||
+            (typeof props.artifactId === 'string' && props.artifactId.trim().length > 0) ||
+            (typeof props.fileId === 'string' && props.fileId.trim().length > 0);
+          if (!hasHydrationId && typeof rawProps.id === 'string' && rawProps.id.trim().length > 0) {
+            const clonedId = cloneSafeValue(rawProps.id.trim(), textBudget, 0, tag, 'nodeId');
+            if (!clonedId.ok) return clonedId;
+            if (!clonedId.omit) {
+              props.nodeId = clonedId.value;
+            }
           }
         }
       }

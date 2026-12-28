@@ -111,12 +111,13 @@ describe('compileUiJsx static security rejections', () => {
     }
   });
 
-  it('statically rejects forbidden props (dangerouslySetInnerHTML, style=, className=, data-*, string on*)', () => {
+  it('statically rejects forbidden props (dangerouslySetInnerHTML, style=, className=, data-*, string on*, id on normal primitives)', () => {
     for (const src of [
       '<Callout dangerouslySetInnerHTML={{ __html: "<b>x</b>" }} />',
       '<Stack style={{ background: "url(https://evil.tld)" }} />',
       '<Stack className="fixed inset-0 z-[99999]" />',
       '<Stack class="evil" />',
+      '<Stack id="bad" />',
       '<Stack data-secret="1" />',
       '<ActionBar onClick="alert(1)" />',
     ]) {
@@ -124,6 +125,10 @@ describe('compileUiJsx static security rejections', () => {
       expect(res.ok).toBe(false);
       if (!res.ok) expect(['FORBIDDEN_PROP', 'FORBIDDEN_IDENTIFIER']).toContain(res.code);
     }
+
+    // Media hydration primitives permit `id` in JSX so validateVNodeTree() normalizes it to `nodeId`.
+    expect(compileUiJsx('<ArtifactImage id="a1" />').ok).toBe(true);
+    expect(compileUiJsx('<FilePreview id="f1" />').ok).toBe(true);
   });
 
   it('statically rejects banned globals, dynamic import(, and prototype accessors', () => {

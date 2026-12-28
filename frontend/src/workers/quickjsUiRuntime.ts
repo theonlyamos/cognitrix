@@ -559,8 +559,12 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
     });
   }
 
-  // Capture Function.prototype before removing globalThis.Function
+  // Capture Function, AsyncFunction, GeneratorFunction, and AsyncGeneratorFunction
+  // prototypes before removing globalThis.Function.
   const fnProto = Function.prototype;
+  const asyncFnProto = Object.getPrototypeOf(async function () {});
+  const genFnProto = Object.getPrototypeOf(function* () {});
+  const asyncGenFnProto = Object.getPrototypeOf(async function* () {});
 
   // Strip dynamic code execution entrypoints inside the guest context
   try {
@@ -569,20 +573,29 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
   try {
     delete globalThis.Function;
   } catch (_) {}
-  try {
-    Object.defineProperty(fnProto, "constructor", {
-      value: undefined,
-      writable: false,
-      enumerable: false,
-      configurable: false,
-    });
-  } catch (_) {}
+
+  const fnProtos = [fnProto, asyncFnProto, genFnProto, asyncGenFnProto];
+  for (let i = 0; i < fnProtos.length; i += 1) {
+    try {
+      if (fnProtos[i]) {
+        Object.defineProperty(fnProtos[i], "constructor", {
+          value: undefined,
+          writable: false,
+          enumerable: false,
+          configurable: false,
+        });
+      }
+    } catch (_) {}
+  }
 
   // Freeze built-in prototypes inside the guest JSContext to stop prototype pollution
   const toFreeze = [
     Object.prototype,
     Array.prototype,
     fnProto,
+    asyncFnProto,
+    genFnProto,
+    asyncGenFnProto,
     String.prototype,
     Number.prototype,
     Boolean.prototype,

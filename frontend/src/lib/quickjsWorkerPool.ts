@@ -1,6 +1,7 @@
 // Lazy 2-Worker QuickJS-WASM pool with 500ms RPC watchdog, single-instance fault
 // isolation, automatic worker respawn, and healthy widget remount from stateSnapshot.
 
+import quickjsWasmUrl from '@jitl/quickjs-wasmfile-release-sync/wasm?url';
 import {
   RPC_WATCHDOG_MS,
   clonePrototypeFreeRecord,
@@ -10,6 +11,31 @@ import {
 } from './vdomProtocol';
 
 export const DEFAULT_WORKER_POOL_SIZE = 2;
+export const DEFAULT_WASM_INIT_TIMEOUT_MS = 5_000;
+
+let cachedHostWasmBinaryPromise: Promise<ArrayBuffer> | null = null;
+
+/**
+ * Fetches the QuickJS release-sync WASM binary on the HOST main thread (where
+ * `connect-src 'self'` permits `/assets/*.wasm`), caching the ArrayBuffer so
+ * sandboxed Workers with `connect-src 'none'` never call `fetch()`.
+ */
+export function fetchQuickJsWasmBinary(): Promise<ArrayBuffer> {
+  if (!cachedHostWasmBinaryPromise) {
+    cachedHostWasmBinaryPromise = fetch(quickjsWasmUrl, { credentials: 'same-origin' })
+      .then((res) => {
+        if (!res.ok) {
+          throw new Error(`Failed to fetch QuickJS WASM (${res.status}): ${quickjsWasmUrl}`);
+        }
+        return res.arrayBuffer();
+      })
+      .catch((err) => {
+        cachedHostWasmBinaryPromise = null;
+        throw err;
+      });
+  }
+  return cachedHostWasmBinaryPromise;
+}
 
 const MINIMAL_WASM_MODULE = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
 
@@ -42,7 +68,9 @@ export type WorkerFactory = (slotIndex: number) => WorkerLike;
 export interface QuickJsWorkerPoolOptions {
   poolSize?: number;
   watchdogMs?: number;
+  initTimeoutMs?: number;
   workerFactory?: WorkerFactory;
+  loadWasmBinary?: () => Promise<ArrayBuffer>;
   wasmSupported?: () => boolean;
   onInstanceFaulted?: (instanceId: string, code: string, message: string) => void;
   onInstanceRemounted?: (instanceId: string, response: WorkerResponse) => void;
@@ -68,6 +96,7 @@ interface PendingRpc {
 interface WorkerSlot {
   index: number;
   worker: WorkerLike | null;
+  initPromise: Promise<void> | null;
   generation: number;
   instances: Map<string, TrackedInstance>;
   pending: Map<string, PendingRpc>;
@@ -83,7 +112,9 @@ function defaultWorkerFactory(): WorkerLike {
 export class QuickJsWorkerPool {
   private readonly poolSize: number;
   private readonly watchdogMs: number;
+  private readonly initTimeoutMs: number;
   private readonly workerFactory: WorkerFactory;
+  private readonly loadWasmBinary: (() => Promise<ArrayBuffer>) | null;
   private readonly wasmCheck: () => boolean;
   private readonly onInstanceFaulted?: (instanceId: string, code: string, message: string) => void;
   private readonly onInstanceRemounted?: (instanceId: string, response: WorkerResponse) => void;
@@ -91,6 +122,7 @@ export class QuickJsWorkerPool {
   private readonly slots: WorkerSlot[];
   private readonly instanceToSlot = new Map<string, number>();
   private readonly faultedInstances = new Set<string>();
+  private wasmBinaryPromise: Promise<ArrayBuffer> | null = null;
   private nextSlotCursor = 0;
   private reqCounter = 0;
   private disposed = false;
@@ -98,7 +130,12 @@ export class QuickJsWorkerPool {
   constructor(options: QuickJsWorkerPoolOptions = {}) {
     this.poolSize = Math.max(1, options.poolSize ?? DEFAULT_WORKER_POOL_SIZE);
     this.watchdogMs = options.watchdogMs ?? RPC_WATCHDOG_MS;
+    this.initTimeoutMs = options.initTimeoutMs ?? DEFAULT_WASM_INIT_TIMEOUT_MS;
     this.workerFactory = options.workerFactory ?? defaultWorkerFactory;
+    // Always pre-fetch WASM on the host main thread for real browser Workers (so
+    // Workers with `connect-src 'none'` never call fetch()), or when explicitly provided.
+    this.loadWasmBinary =
+      options.loadWasmBinary ?? (options.workerFactory ? null : fetchQuickJsWasmBinary);
     this.wasmCheck = options.wasmSupported ?? isWasmSupported;
     this.onInstanceFaulted = options.onInstanceFaulted;
     this.onInstanceRemounted = options.onInstanceRemounted;
@@ -108,6 +145,7 @@ export class QuickJsWorkerPool {
       this.slots.push({
         index: i,
         worker: null,
+        initPromise: null,
         generation: 0,
         instances: new Map(),
         pending: new Map(),
@@ -208,36 +246,89 @@ export class QuickJsWorkerPool {
     pending.resolve(response);
   }
 
-  private sendToSlot(
-    slot: WorkerSlot,
-    request: WorkerRequest,
-    options?: { internal?: boolean },
-  ): Promise<WorkerResponse> {
-    if (this.disposed) {
-      return Promise.resolve({
-        type: 'error',
-        requestId: request.requestId,
-        instanceId: request.instanceId,
-        rev: 'rev' in request && typeof request.rev === 'number' ? request.rev : 0,
-        code: 'POOL_DISPOSED',
-        message: 'Worker pool has been disposed.',
-        recoverable: false,
+  private getHostWasmBinary(): Promise<ArrayBuffer> {
+    if (!this.loadWasmBinary) {
+      return Promise.reject(new Error('No host WASM binary loader configured.'));
+    }
+    if (!this.wasmBinaryPromise) {
+      this.wasmBinaryPromise = this.loadWasmBinary().catch((err) => {
+        this.wasmBinaryPromise = null;
+        throw err;
       });
     }
+    return this.wasmBinaryPromise;
+  }
 
+  private ensureWorkerInitialized(slot: WorkerSlot): Promise<void> {
+    if (!this.loadWasmBinary) {
+      this.ensureWorker(slot);
+      return Promise.resolve();
+    }
+    if (slot.initPromise) {
+      return slot.initPromise;
+    }
+
+    const expectedGeneration = slot.generation;
+    const initTask = (async () => {
+      const wasmBinary = await this.getHostWasmBinary();
+      if (this.disposed || slot.generation !== expectedGeneration) return;
+      this.ensureWorker(slot);
+
+      const initReq: WorkerRequest = {
+        type: 'init_wasm',
+        requestId: this.nextRequestId('init'),
+        instanceId: '__worker__',
+        wasmBinary,
+      };
+      const res = await this.postRawToSlot(slot, initReq, {
+        internal: true,
+        timeoutMs: Math.max(this.watchdogMs, this.initTimeoutMs),
+      });
+      if (res.type !== 'wasm_ready') {
+        const msg = res.type === 'error' ? res.message : `Unexpected init_wasm response: ${res.type}`;
+        throw new Error(msg);
+      }
+    })().catch((err) => {
+      if (slot.initPromise === initTask) {
+        slot.initPromise = null;
+      }
+      if (slot.generation === expectedGeneration && slot.worker) {
+        const dead = slot.worker;
+        slot.worker = null;
+        dead.onmessage = null;
+        dead.onerror = null;
+        try {
+          dead.terminate();
+        } catch {
+          // Ignore terminate errors
+        }
+      }
+      throw err;
+    });
+
+    slot.initPromise = initTask;
+    return initTask;
+  }
+
+  private postRawToSlot(
+    slot: WorkerSlot,
+    request: WorkerRequest,
+    options?: { internal?: boolean; timeoutMs?: number },
+  ): Promise<WorkerResponse> {
     const worker = this.ensureWorker(slot);
     const generation = slot.generation;
+    const timeoutMs = options?.timeoutMs ?? this.watchdogMs;
 
     return new Promise<WorkerResponse>((resolve) => {
       const timer = setTimeout(() => {
         if (this.disposed || slot.generation !== generation) return;
         void this.recoverSlot(
           slot,
-          request.instanceId,
+          request.type === 'init_wasm' ? null : request.instanceId,
           'WATCHDOG_TIMEOUT',
-          `Widget exceeded ${this.watchdogMs}ms execution watchdog and was terminated.`,
+          `Widget exceeded ${timeoutMs}ms execution watchdog and was terminated.`,
         );
-      }, this.watchdogMs);
+      }, timeoutMs);
 
       slot.pending.set(request.requestId, {
         requestId: request.requestId,
@@ -265,6 +356,59 @@ export class QuickJsWorkerPool {
     });
   }
 
+  private async sendToSlot(
+    slot: WorkerSlot,
+    request: WorkerRequest,
+    options?: { internal?: boolean },
+  ): Promise<WorkerResponse> {
+    if (this.disposed) {
+      return {
+        type: 'error',
+        requestId: request.requestId,
+        instanceId: request.instanceId,
+        rev: 'rev' in request && typeof request.rev === 'number' ? request.rev : 0,
+        code: 'POOL_DISPOSED',
+        message: 'Worker pool has been disposed.',
+        recoverable: false,
+      };
+    }
+
+    try {
+      await this.ensureWorkerInitialized(slot);
+    } catch (err) {
+      const tracked = slot.instances.get(request.instanceId);
+      if (tracked && request.type === 'mount' && !tracked.mounted) {
+        slot.instances.delete(request.instanceId);
+        if (this.instanceToSlot.get(request.instanceId) === slot.index) {
+          this.instanceToSlot.delete(request.instanceId);
+        }
+      }
+      return {
+        type: 'error',
+        requestId: request.requestId,
+        instanceId: request.instanceId,
+        rev: 'rev' in request && typeof request.rev === 'number' ? request.rev : 0,
+        code: 'WASM_INIT_FAILED',
+        message: err instanceof Error ? err.message : String(err),
+        recoverable: false,
+      };
+    }
+
+    if (this.disposed) {
+      return {
+        type: 'error',
+        requestId: request.requestId,
+        instanceId: request.instanceId,
+        rev: 'rev' in request && typeof request.rev === 'number' ? request.rev : 0,
+        code: 'POOL_DISPOSED',
+        message: 'Worker pool has been disposed.',
+        recoverable: false,
+      };
+    }
+
+    return this.postRawToSlot(slot, request, options);
+  }
+
   private async recoverSlot(
     slot: WorkerSlot,
     offendingInstanceId: string | null,
@@ -277,6 +421,7 @@ export class QuickJsWorkerPool {
     slot.generation += 1;
     const deadWorker = slot.worker;
     slot.worker = null;
+    slot.initPromise = null;
     if (deadWorker) {
       deadWorker.onmessage = null;
       deadWorker.onerror = null;
@@ -340,7 +485,6 @@ export class QuickJsWorkerPool {
 
     const recoveryTask = (async () => {
       if (this.disposed) return;
-      this.ensureWorker(slot);
 
       const remountedOk = new Set<string>();
       for (const inst of survivingInstances) {
@@ -364,7 +508,11 @@ export class QuickJsWorkerPool {
             this.instanceToSlot.delete(inst.instanceId);
           }
           this.faultedInstances.add(inst.instanceId);
-          this.onInstanceFaulted?.(inst.instanceId, res.code, res.message);
+          this.onInstanceFaulted?.(
+            inst.instanceId,
+            res.type === 'error' ? res.code : 'REMOUNT_FAILED',
+            res.type === 'error' ? res.message : `Unexpected remount response: ${res.type}`,
+          );
         }
       }
 
@@ -654,6 +802,7 @@ export class QuickJsWorkerPool {
       }
       slot.pending.clear();
       slot.instances.clear();
+      slot.initPromise = null;
       if (slot.worker) {
         slot.worker.onmessage = null;
         slot.worker.onerror = null;
