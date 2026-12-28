@@ -125,10 +125,10 @@ async def test_card_press_succeeds_after_cache_clear_and_repopulates_cache(db, m
 
     # Send card (populates in-memory cache), then clear cache to simulate engine restart.
     await service._send_card(channel, 'c1', card, buttons=True)
-    assert card['id'] in service._cards
+    assert (channel.id, card['id']) in service._cards
 
     service._cards.clear()
-    assert card['id'] not in service._cards
+    assert (channel.id, card['id']) not in service._cards
 
     # Button press should recover card from SessionMessage, run the turn, and re-populate cache.
     await service._on_button(channel.id, ButtonPress('c1', 'p1', f'cd:{card["id"]}:0', '1'))
@@ -137,7 +137,7 @@ async def test_card_press_succeeds_after_cache_clear_and_repopulates_cache(db, m
     assert transport.acks[-1] == 'You pressed Email to team.'
     expected_msg = button_message(card, buttons_of(card)[0])
     assert rec_session.prompts[-1] == expected_msg
-    assert service._cards.get(card['id']) == card
+    assert service._cards.get((channel.id, card['id'])) == (str(session.id), card)
 
     # Subsequent lookup must hit the re-populated in-memory cache without querying SessionMessage.
     async def fail_db(*args, **kwargs):
@@ -165,11 +165,11 @@ async def test_card_press_recovers_after_cache_eviction_and_caps_200_entries(db)
         service._remember_card(channel, other['id'], other)
 
     assert len(service._cards) == 200
-    assert card['id'] not in service._cards
+    assert (channel.id, card['id']) not in service._cards
 
     recovered = await service._find_card(channel, card['id'])
     assert recovered == card
-    assert card['id'] in service._cards
+    assert (channel.id, card['id']) in service._cards
     assert len(service._cards) == 200
 
 
@@ -206,7 +206,7 @@ async def test_card_press_rejects_card_from_another_channel_or_user(db):
 
     # Populate cache via channel_a first: cross-channel access must fail even while hot in memory.
     await service._send_card(channel_a, 'c1', card_a, buttons=True)
-    assert card_a['id'] in service._cards
+    assert (channel_a.id, card_a['id']) in service._cards
 
     for foreign in (channel_b_same_user, channel_c_other_user, channel_forged_session, channel_no_session):
         outcome = await service._card_press(foreign, card_a['id'], '0')
@@ -220,7 +220,7 @@ async def test_card_press_rejects_card_from_another_channel_or_user(db):
         outcome = await service._card_press(foreign, card_a['id'], '0')
         assert outcome == 'This card has expired. Send a message instead.'
         assert foreign.id not in service._turns
-    assert card_a['id'] not in service._cards
+    assert all(cid != card_a['id'] for _ch, cid in service._cards)
 
 
 async def test_find_card_refreshes_session_id_from_db_when_channel_copy_is_stale(db):
@@ -233,7 +233,131 @@ async def test_find_card_refreshes_session_id_from_db_when_channel_copy_is_stale
 
     found = await service._find_card(stale_channel, card['id'])
     assert found == card
-    assert service._cards.get(card['id']) == card
+    assert service._cards.get((channel.id, card['id'])) == (str(session.id), card)
+
+
+async def test_find_card_fails_closed_on_db_errors_and_missing_ownership(db, monkeypatch):
+    # SEC-3 / BE-7: DB exceptions, empty user_id, missing ownership, and empty channel/session ids fail closed.
+    from cognitrix.session_ownership import SessionOwnership
+
+    card = normalize(SAMPLE_CARD_SPEC)
+    session = await _make_session_with_card('u1', 'a1', card)
+    channel = await _make_channel(user_id='u1', chat_id='c1', peer_id='p1', session_id=str(session.id))
+    service = ChannelService(transport_factory=lambda _c: FakeTransport())
+
+    # Never cache when channel_id or session_id is empty.
+    service._remember_card(channel.model_copy(update={'id': ''}), card['id'], card)
+    service._remember_card(channel.model_copy(update={'session_id': ''}), card['id'], card)
+    assert service._cards == {}
+
+    # Empty channel user_id fails closed.
+    assert await service._find_card(channel.model_copy(update={'user_id': ''}), card['id']) is None
+
+    # DB error during SessionOwnership.find_one fails closed.
+    async def boom(*_a, **_k):
+        raise RuntimeError('db down')
+
+    monkeypatch.setattr(SessionOwnership, 'find_one', boom)
+    assert await service._find_card(channel, card['id']) is None
+    monkeypatch.undo()
+
+    # DB error during Session.get_metadata fails closed.
+    monkeypatch.setattr(Session, 'get_metadata', boom)
+    assert await service._find_card(channel, card['id']) is None
+    monkeypatch.undo()
+
+    # Unbound legacy session without a matching non-empty user_id fails closed.
+    orphan = Session(agent_id='a1', user_id='')
+    orphan.chat = list(session.chat)
+    await orphan.save()
+    ch_orphan = await _make_channel(
+        user_id='u1', chat_id='c9', peer_id='p9', session_id=str(orphan.id), bot_token='9:z'
+    )
+    assert await service._find_card(ch_orphan, card['id']) is None
+
+
+async def test_new_and_agent_commands_evict_cached_channel_cards(db):
+    # SEC-3 / BE-7: /new and /agent commands must evict cached cards for that channel only.
+    card_a = normalize(SAMPLE_CARD_SPEC)
+    card_b = normalize({'title': 'Channel B', 'buttons': [{'label': 'Go', 'action': 'go'}]})
+    s_a = await _make_session_with_card('u1', 'a1', card_a)
+    s_b = await _make_session_with_card('u1', 'a1', card_b)
+
+    ch_a = await _make_channel(user_id='u1', chat_id='c1', peer_id='p1', session_id=str(s_a.id), bot_token='1:a')
+    ch_b = await _make_channel(user_id='u1', chat_id='c2', peer_id='p2', session_id=str(s_b.id), bot_token='2:b')
+
+    service = ChannelService(transport_factory=lambda _c: FakeTransport())
+    service._transports[ch_a.id] = FakeTransport()
+    service._transports[ch_b.id] = FakeTransport()
+    agent1 = SimpleNamespace(name='Alpha', id='a1')
+    agent2 = SimpleNamespace(name='Beta', id='a2')
+    service._agent = lambda _c: _async(agent1)
+    service._agents = lambda _u: _async([agent1, agent2])
+
+    await service._send_card(ch_a, 'c1', card_a, buttons=True)
+    await service._send_card(ch_b, 'c2', card_b, buttons=True)
+    assert (ch_a.id, card_a['id']) in service._cards
+    assert (ch_b.id, card_b['id']) in service._cards
+
+    # /new evicts only ch_a's cached cards.
+    await service._command(ch_a, 'new', '')
+    assert (ch_a.id, card_a['id']) not in service._cards
+    assert (ch_b.id, card_b['id']) in service._cards
+
+    # After /new, pressing the old card fails (reloaded channel has session_id == '').
+    fresh_a = await ChatChannel.get(ch_a.id)
+    assert await service._card_press(fresh_a, card_a['id'], '0') == 'This card has expired. Send a message instead.'
+
+    # Re-seed ch_a and verify /agent evicts only ch_a's cached cards.
+    await ChatChannel.update_one({'id': ch_a.id}, {'session_id': str(s_a.id)})
+    ch_a_refreshed = await ChatChannel.get(ch_a.id)
+    await service._send_card(ch_a_refreshed, 'c1', card_a, buttons=True)
+    assert (ch_a.id, card_a['id']) in service._cards
+
+    await service._command(ch_a_refreshed, 'agent', 'Beta')
+    assert (ch_a.id, card_a['id']) not in service._cards
+    assert (ch_b.id, card_b['id']) in service._cards
+
+
+async def test_card_press_passes_evaluated_state_and_derived_to_button_message(db):
+    # BE-12(5): channel button press passes evaluated state + derived to button_message for includeState.
+    v2_card = normalize({
+        'version': 2,
+        'title': 'Order',
+        'state': {'price': 25, 'qty': 4},
+        'derived': {'total': 'price * qty'},
+        'children': [
+            {
+                'type': 'Actions',
+                'buttons': [
+                    {
+                        'label': 'Confirm order',
+                        'action': 'confirm_order',
+                        'includeState': ['qty', 'total'],
+                    },
+                ],
+            },
+        ],
+    })
+    session = await _make_session_with_card('u1', 'a1', v2_card)
+    channel = await _make_channel(user_id='u1', chat_id='c1', peer_id='p1', session_id=str(session.id))
+
+    transport = FakeTransport()
+    service = ChannelService(transport_factory=lambda _c: transport)
+    service._transports[channel.id] = transport
+    service._connected.add(channel.id)
+
+    rec_session = RecordingSession(str(session.id))
+    service._agent = lambda _c: _async(SimpleNamespace(name='Sales', id='a1'))
+    service._session = lambda _c, _a: _async(rec_session)
+
+    await service._on_button(channel.id, ButtonPress('c1', 'p1', f'cd:{v2_card["id"]}:0', '1'))
+    await service._turns[channel.id]
+
+    assert transport.acks[-1] == 'You pressed Confirm order.'
+    assert rec_session.prompts[-1] == (
+        '[Pressed "Confirm order" on card "Order" (action: confirm_order, state: {"qty":4,"total":100})]'
+    )
 
 
 # --- Quick Ask card & card_delta forwarding ----------------------------------

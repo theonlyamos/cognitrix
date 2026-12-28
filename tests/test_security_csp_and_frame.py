@@ -229,15 +229,34 @@ def test_frame_markdown_sanitization_and_theme_bridge_present():
     doc = frame.render('# Hello', 'markdown', 'Test')
     script = _extract_markdown_script(doc)
 
-    # Uses inert <template> and strips all dangerous tags/attrs/URLs.
+    # Uses inert <template> and strict allowlist sanitizer + meta CSP.
     assert 'document.createElement("template")' in script
     assert 'sanitizeMarkdown(tpl.content)' in script
-    for tag in ('script', 'iframe', 'object', 'embed', 'form', 'base', 'meta', 'link', 'style', 'template'):
+    assert 'ALLOWED_TAGS' in script
+    assert 'GLOBAL_ATTRS' in script
+    assert 'TAG_ATTRS' in script
+    assert 'http-equiv="Content-Security-Policy"' in doc
+    for tag in ('script', 'iframe', 'object', 'embed', 'style', 'template', 'svg', 'math', 'foreignobject'):
         assert tag in script
-    assert 'name.indexOf("on")===0||name==="srcdoc"' in script
-    for attr in ('href', 'src', 'action', 'formaction', 'xlink:href'):
-        assert f'"{attr}"' in script
-    assert 'javascript:' in script and 'vbscript:' in script and 'text\\/html' in script
+
+    # Tightened fmt == 'markdown' CSP drops unsafe-eval, allow-forms, allow-modals, allow-popups-to-escape-sandbox.
+    md_csp = frame.content_security_policy('markdown')
+    md_directives = _parse_csp_directives(md_csp)
+    assert "'unsafe-eval'" not in md_directives['script-src']
+    assert 'https://cdn.jsdelivr.net' in md_directives['script-src']
+    assert md_directives['connect-src'] == "'none'"
+    assert md_directives['form-action'] == "'none'"
+    assert md_directives['base-uri'] == "'none'"
+    assert 'allow-scripts' in md_directives['sandbox']
+    assert 'allow-same-origin' not in md_directives['sandbox']
+    assert 'allow-forms' not in md_directives['sandbox']
+    assert 'allow-modals' not in md_directives['sandbox']
+    assert 'allow-popups-to-escape-sandbox' not in md_directives['sandbox']
+
+    # Default HTML CSP remains backward-compatible for interactive HTML artifacts.
+    html_csp = frame.content_security_policy()
+    assert 'sandbox allow-scripts' in html_csp
+    assert 'allow-same-origin' not in html_csp
 
     # Runtime theme handler validates CSS custom properties and reduceMotion.
     assert '/^--[a-z0-9-]+$/' in frame.RUNTIME
@@ -390,18 +409,37 @@ const nodes = [
   makeEl('link', { rel: 'stylesheet', href: 'https://evil.example/a.css' }),
   makeEl('style', {}),
   makeEl('template', {}),
-  makeEl('img', { src: 'data:image/png;base64,iVBORw0KGgo=', onerror: 'alert(1)', ONLOAD: 'alert(2)' }),
+  makeEl('svg', { onload: 'alert(1)' }),
+  makeEl('set', { attributeName: 'href', to: 'javascript:alert(1)' }),
+  makeEl('animate', { attributeName: 'href', values: 'javascript:alert(1)' }),
+  makeEl('animateMotion', { path: 'M0,0' }),
+  makeEl('animateTransform', { attributeName: 'transform' }),
+  makeEl('math', {}),
+  makeEl('foreignObject', {}),
+  makeEl('use', { 'xlink:href': 'javascript:alert(1)' }),
+  makeEl('button', { formaction: 'javascript:alert(1)', srcdoc: '<script>' }),
+  makeEl('input', { type: 'text', value: 'x' }),
+  makeEl('input', { type: 'checkbox' }),
+  makeEl('img', { src: 'data:image/png;base64,iVBORw0KGgo=', onerror: 'alert(1)', ONLOAD: 'alert(2)', style: 'width:1px', alt: 'ok' }),
   makeEl('img', { src: 'data:text/html,<script>alert(1)</script>' }),
-  makeEl('img', { src: 'data:application/javascript,alert(1)' }),
+  makeEl('img', { src: 'data:image/svg+xml;base64,PHN2Zz4=' }),
+  makeEl('img', { src: 'https://evil.example/tracker.png' }),
   makeEl('img', { src: '//evil.example/tracker.png' }),
-  makeEl('a', { href: 'javascript:alert(1)', onclick: 'alert(2)' }),
+  makeEl('img', { src: '/\\evil.example/tracker.png' }),
+  makeEl('img', { src: '/assets/chart.png' }),
+  makeEl('a', { href: 'javascript:alert(1)', onclick: 'alert(2)', style: 'color:red' }),
   makeEl('a', { href: '  JaVa\tScRiPt:alert(1)' }),
   makeEl('a', { href: 'vbscript:msgbox(1)' }),
   makeEl('a', { href: 'data:text/html;base64,PHNjcmlwdD4=' }),
   makeEl('a', { href: '//evil.example/phish' }),
-  makeEl('a', { href: 'https://cognitrix.dev/docs' }),
-  makeEl('button', { formaction: 'javascript:alert(1)', srcdoc: '<script>' }),
-  makeEl('use', { 'xlink:href': 'javascript:alert(1)' }),
+  makeEl('a', { href: '/\\evil.example/phish' }),
+  makeEl('a', { href: 'https://cognitrix.dev/docs', target: '_blank', rel: 'noopener' }),
+  makeEl('a', { href: 'mailto:team@cognitrix.dev' }),
+  makeEl('a', { href: '#section-1' }),
+  makeEl('a', { href: '/docs/guide' }),
+  makeEl('div', { style: 'background:url(https://evil.example/leak)', class: 'note' }),
+  makeEl('code', { class: 'language-mermaid', style: 'color:red' }),
+  makeEl('input', { type: 'checkbox', disabled: '', checked: '', onclick: 'alert(1)', style: 'display:block' }),
 ];
 
 const root = {
@@ -424,20 +462,30 @@ console.log(JSON.stringify(nodes.map(n => ({
     assert sres.returncode == 0, sres.stderr
     sanitized = json.loads(sres.stdout)
 
-    # First 10 nodes are dangerous tags -> all removed.
-    for entry in sanitized[:10]:
+    # First 21 nodes are disallowed tags (including SVG, SMIL <set>/<animate*>, <math>, <foreignObject>,
+    # <use>, <button>, and non-disabled/non-checkbox <input>) -> all removed with attrs stripped.
+    for entry in sanitized[:21]:
         assert entry['removed'] is True, f"Expected <{entry['tag']}> to be removed"
+        assert entry['attrs'] == {}, f"Expected <{entry['tag']}> attrs stripped, got {entry['attrs']}"
 
-    remaining = sanitized[10:]
-    assert remaining[0] == {'tag': 'img', 'removed': False, 'attrs': {'src': 'data:image/png;base64,iVBORw0KGgo='}}
+    remaining = sanitized[21:]
+    assert remaining[0] == {'tag': 'img', 'removed': False, 'attrs': {'src': 'data:image/png;base64,iVBORw0KGgo=', 'alt': 'ok'}}
     assert remaining[1] == {'tag': 'img', 'removed': False, 'attrs': {}}
     assert remaining[2] == {'tag': 'img', 'removed': False, 'attrs': {}}
     assert remaining[3] == {'tag': 'img', 'removed': False, 'attrs': {}}
-    assert remaining[4] == {'tag': 'a', 'removed': False, 'attrs': {}}
-    assert remaining[5] == {'tag': 'a', 'removed': False, 'attrs': {}}
-    assert remaining[6] == {'tag': 'a', 'removed': False, 'attrs': {}}
+    assert remaining[4] == {'tag': 'img', 'removed': False, 'attrs': {}}
+    assert remaining[5] == {'tag': 'img', 'removed': False, 'attrs': {}}
+    assert remaining[6] == {'tag': 'img', 'removed': False, 'attrs': {'src': '/assets/chart.png'}}
     assert remaining[7] == {'tag': 'a', 'removed': False, 'attrs': {}}
     assert remaining[8] == {'tag': 'a', 'removed': False, 'attrs': {}}
-    assert remaining[9] == {'tag': 'a', 'removed': False, 'attrs': {'href': 'https://cognitrix.dev/docs'}}
-    assert remaining[10] == {'tag': 'button', 'removed': False, 'attrs': {}}
-    assert remaining[11] == {'tag': 'use', 'removed': False, 'attrs': {}}
+    assert remaining[9] == {'tag': 'a', 'removed': False, 'attrs': {}}
+    assert remaining[10] == {'tag': 'a', 'removed': False, 'attrs': {}}
+    assert remaining[11] == {'tag': 'a', 'removed': False, 'attrs': {}}
+    assert remaining[12] == {'tag': 'a', 'removed': False, 'attrs': {}}
+    assert remaining[13] == {'tag': 'a', 'removed': False, 'attrs': {'href': 'https://cognitrix.dev/docs', 'target': '_blank', 'rel': 'noopener'}}
+    assert remaining[14] == {'tag': 'a', 'removed': False, 'attrs': {'href': 'mailto:team@cognitrix.dev'}}
+    assert remaining[15] == {'tag': 'a', 'removed': False, 'attrs': {'href': '#section-1'}}
+    assert remaining[16] == {'tag': 'a', 'removed': False, 'attrs': {'href': '/docs/guide'}}
+    assert remaining[17] == {'tag': 'div', 'removed': False, 'attrs': {'class': 'note'}}
+    assert remaining[18] == {'tag': 'code', 'removed': False, 'attrs': {'class': 'language-mermaid'}}
+    assert remaining[19] == {'tag': 'input', 'removed': False, 'attrs': {'type': 'checkbox', 'disabled': '', 'checked': ''}}

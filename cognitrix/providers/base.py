@@ -2256,7 +2256,7 @@ class LLMManager:
                             tool_call_accum[idx]['name'] = (tool_call_accum[idx]['name'] or '') + (n or '')
                         if a:
                             tool_call_accum[idx]['arguments'] = (tool_call_accum[idx]['arguments'] or '') + (a or '')
-                    if tc_id:
+                    if tc_id and not tool_call_accum[idx].get('_streamed_id'):
                         tool_call_accum[idx]['tool_call_id'] = tc_id
                     if a:
                         try:
@@ -2266,8 +2266,13 @@ class LLMManager:
                             if sink is not None:
                                 tc_name = (tool_call_accum[idx].get('name') or '').strip()
                                 if is_streamable_ui_tool(tc_name):
+                                    resolved_tid = tool_call_accum[idx].get('tool_call_id')
+                                    if not resolved_tid:
+                                        resolved_tid = f'call_{idx}'
+                                        tool_call_accum[idx]['tool_call_id'] = resolved_tid
+                                    tool_call_accum[idx]['_streamed_id'] = True
                                     sink(
-                                        str(tool_call_accum[idx].get('tool_call_id') or f'call_{idx}'),
+                                        str(resolved_tid),
                                         tc_name,
                                         str(a),
                                     )

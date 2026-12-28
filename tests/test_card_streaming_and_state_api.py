@@ -39,6 +39,36 @@ def test_close_partial_json_complete_and_open_strings():
     assert close_partial_json('{"title": "hi \\u0041') == {'title': 'hi A'}
 
 
+def test_close_partial_json_drops_trailing_unpaired_utf16_high_surrogates():
+    # BE-8: streaming truncation mid-surrogate pair must never emit lone surrogates
+    for raw in (
+        '{"title": "Rocket \\uD83D',
+        '{"title": "Rocket \\uD83D\\',
+        '{"title": "Rocket \\uD83D\\uDE',
+        '{"title": "Rocket \\uD800',
+        '{"title": "Rocket \\uDBFF',
+        '{"title": "Rocket \\uD83D\\uD83E',
+    ):
+        parsed = close_partial_json(raw)
+        assert parsed == {'title': 'Rocket '}
+        # Must encode cleanly as UTF-8 without UnicodeEncodeError
+        json.dumps(parsed, ensure_ascii=False).encode('utf-8')
+
+    # Complete UTF-16 surrogate pair decodes cleanly to the emoji
+    complete = close_partial_json('{"title": "Rocket \\uD83D\\uDE80')
+    assert complete == {'title': 'Rocket \U0001f680'}
+    json.dumps(complete, ensure_ascii=False).encode('utf-8')
+
+    # Complete pair followed by truncated next high surrogate keeps the complete pair
+    mixed = close_partial_json('{"title": "\\uD83D\\uDE80 and \\uD83D\\uDE')
+    assert mixed == {'title': '\U0001f680 and '}
+    json.dumps(mixed, ensure_ascii=False).encode('utf-8')
+
+    # Literal escaped backslash before "uD83D" is NOT a surrogate escape
+    escaped_bs = close_partial_json('{"title": "\\\\uD83D')
+    assert escaped_bs == {'title': '\\uD83D'}
+
+
 def test_close_partial_json_trims_trailing_syntax_and_incomplete_tokens():
     # Trailing comma
     assert close_partial_json('{"title": "Hi",') == {'title': 'Hi'}
@@ -188,6 +218,70 @@ def test_card_delta_stream_json_string_card_argument():
     assert ev['card']['blocks'][0]['text'] == 'Hel'
 
 
+@pytest.mark.asyncio
+async def test_card_delta_stream_serializes_async_emits_and_coalesces_to_latest():
+    # BE-2: slower older delta must never overtake newer delta; intermediate
+    # deltas queued while an emit is in-flight coalesce to the latest snapshot.
+    started_titles: list[str] = []
+    finished_titles: list[str] = []
+    first_emit_started = asyncio.Event()
+    release_first_emit = asyncio.Event()
+
+    async def slow_emit(ev: dict[str, Any]) -> None:
+        title = ev['card']['title']
+        started_titles.append(title)
+        if title == 'V1':
+            first_emit_started.set()
+            await release_first_emit.wait()
+        finished_titles.append(title)
+
+    stream = CardDeltaStream(emit=slow_emit, min_interval_s=0.0, min_bytes=1)
+    assert stream.feed('tc-ord', 'show_card', '{"card":{"title":"V1"}}') is not None
+    await asyncio.wait_for(first_emit_started.wait(), timeout=2.0)
+
+    # While V1 is blocked, push V2, V3, V4 on the same tool_call_id.
+    stream.clear_buffers()
+    assert stream.feed('tc-ord', 'show_card', '{"card":{"title":"V2"}}') is not None
+    stream.clear_buffers()
+    assert stream.feed('tc-ord', 'show_card', '{"card":{"title":"V3"}}') is not None
+    stream.clear_buffers()
+    assert stream.feed('tc-ord', 'show_card', '{"card":{"title":"V4"}}') is not None
+
+    release_first_emit.set()
+    await asyncio.wait_for(stream.drain(), timeout=2.0)
+
+    # V1 finished strictly before V4 started; V2/V3 were coalesced away.
+    assert started_titles == ['V1', 'V4']
+    assert finished_titles == ['V1', 'V4']
+
+
+@pytest.mark.asyncio
+async def test_card_delta_stream_cancel_stops_in_flight_worker_and_drops_pending():
+    emit_started = asyncio.Event()
+    cancelled_seen = False
+
+    async def blocking_emit(_ev: dict[str, Any]) -> None:
+        nonlocal cancelled_seen
+        emit_started.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled_seen = True
+            raise
+
+    stream = CardDeltaStream(emit=blocking_emit, min_interval_s=0.0, min_bytes=1)
+    assert stream.feed('tc-c', 'show_card', '{"card":{"title":"Pending"}}') is not None
+    await asyncio.wait_for(emit_started.wait(), timeout=2.0)
+
+    await asyncio.wait_for(stream.cancel(), timeout=2.0)
+    assert cancelled_seen is True
+    assert stream._pending_events == {}
+    assert stream._buffers == {}
+    # Post-cancel feeds are silently ignored
+    stream.feed('tc-c', 'show_card', '{"card":{"title":"AfterCancel"}}')
+    assert stream._worker_task is None
+
+
 # ---------------------------------------------------------------------------
 # 3. Provider adapter opt-in streaming hooks
 # ---------------------------------------------------------------------------
@@ -280,6 +374,73 @@ async def test_openai_compatible_provider_opt_in_delta_sink():
     finally:
         tool_arg_delta_sink.reset(token)
     assert final2 is not None and not final2.error and len(final2.tool_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_provider_materializes_fallback_tool_call_id_when_missing():
+    # BE-10: when dtc.id is omitted, streamed card_delta and finalized tool call
+    # must share the exact same materialized fallback tool_call_id.
+    from cognitrix.providers.base import LLMManager
+
+    chunks = [
+        SimpleNamespace(
+            usage=None,
+            service_tier=None,
+            choices=[SimpleNamespace(
+                finish_reason=None,
+                delta=SimpleNamespace(
+                    content=None,
+                    tool_calls=[SimpleNamespace(
+                        index=0,
+                        id=None,
+                        function=SimpleNamespace(name='show_card', arguments='{"card":{"title":"NoId'),
+                    )],
+                ),
+            )],
+        ),
+        SimpleNamespace(
+            usage=None,
+            service_tier=None,
+            choices=[SimpleNamespace(
+                finish_reason='tool_calls',
+                delta=SimpleNamespace(
+                    content=None,
+                    tool_calls=[SimpleNamespace(
+                        index=0,
+                        id=None,
+                        function=SimpleNamespace(name=None, arguments=' Card"}}'),
+                    )],
+                ),
+            )],
+        ),
+    ]
+
+    async def _fake_stream():
+        for c in chunks:
+            yield c
+
+    class _FakeClient:
+        class chat:
+            class completions:
+                @staticmethod
+                async def create(**_kwargs):
+                    return _fake_stream()
+
+    recorded: list[tuple[str, str, str]] = []
+    token = tool_arg_delta_sink.set(lambda tid, name, delta: recorded.append((tid, name, delta)))
+    try:
+        final = None
+        async for resp in LLMManager._handle_streaming_response(_FakeClient(), {'model': 'gemini-compat', 'stream': True}):
+            final = resp
+    finally:
+        tool_arg_delta_sink.reset(token)
+
+    assert recorded == [
+        ('call_0', 'show_card', '{"card":{"title":"NoId'),
+        ('call_0', 'show_card', ' Card"}}'),
+    ]
+    assert final is not None and len(final.tool_calls) == 1
+    assert final.tool_calls[0]['tool_call_id'] == 'call_0'
 
 
 @pytest.mark.asyncio
@@ -500,7 +661,7 @@ async def test_chat_run_coalesces_card_delta_in_place_and_cleans_up_on_tool_comp
         assert [e['type'] for e in run.events] == ['generate', 'card_delta', 'tool']
         assert run.events[1]['tool_call_id'] == 'tc2'
 
-        # Updating tc2 after tc1 removal still coalesces in-place (index shifted cleanly)
+        # Updating tc2 after tc1 removal re-appends at the tail so _event_seqs stays strictly monotonic
         run.record({
             'type': 'card_delta',
             'tool_call_id': 'tc2',
@@ -509,7 +670,10 @@ async def test_chat_run_coalesces_card_delta_in_place_and_cleans_up_on_tool_comp
             'session_id': 's1',
         })
         assert len(run.events) == 3
-        assert run.events[1]['card']['title'] == 'Other 10'
+        assert [e['type'] for e in run.events] == ['generate', 'tool', 'card_delta']
+        assert run.events[-1]['card']['title'] == 'Other 10'
+        assert run._event_seqs == sorted(run._event_seqs)
+        assert len(set(run._event_seqs)) == len(run._event_seqs)
 
         # Erroring tc2 also cleans up its superseded card_delta
         run.record({
@@ -576,6 +740,101 @@ async def test_chat_run_live_follower_sees_card_delta_updates_and_terminal_tool(
         assert ('card_delta', 'V2') in seen
         assert ('tool', 'completed') in seen
         assert seen[-1][0] == 'turn_complete'
+    finally:
+        chat_runs._RUNS.clear()
+
+
+@pytest.mark.asyncio
+async def test_chat_run_interleaved_generate_card_delta_status_preserves_monotonic_seqs_and_replay():
+    # BE-1: updating card_delta after interleaved generate/status events must keep
+    # _event_seqs strictly monotonic and never cause live or reconnecting followers
+    # to skip events.
+    chat_runs._RUNS.clear()
+    try:
+        run = chat_runs.start_run('u1', 'a1', 's-interleave')
+        live_seen: list[tuple[str, Any]] = []
+
+        async def _follow(out: list[tuple[str, Any]]) -> None:
+            async for ev in run.follow(idle_timeout=0.05):
+                if ev is chat_runs.IDLE:
+                    continue
+                detail = (
+                    ev.get('content')
+                    or ev.get('message')
+                    or (ev.get('card') or {}).get('title')
+                    or ev.get('status')
+                )
+                out.append((ev['type'], detail))
+
+        live_task = asyncio.create_task(_follow(live_seen))
+        await asyncio.sleep(0.01)
+
+        run.record({'type': 'generate', 'content': 'Intro ', 'session_id': 's-interleave'})
+        run.record({
+            'type': 'card_delta',
+            'tool_call_id': 'tc1',
+            'card': {'id': 'card_stream_tc1', 'title': 'Delta 1', 'blocks': []},
+            'complete': False,
+            'session_id': 's-interleave',
+        })
+        run.record({'type': 'status', 'message': 'working-1', 'session_id': 's-interleave'})
+        run.record({'type': 'generate', 'content': 'Mid ', 'session_id': 's-interleave'})
+        # Updating tc1 must re-append at tail, NOT bump seq in place before status/Mid!
+        run.record({
+            'type': 'card_delta',
+            'tool_call_id': 'tc1',
+            'card': {'id': 'card_stream_tc1', 'title': 'Delta 2', 'blocks': []},
+            'complete': False,
+            'session_id': 's-interleave',
+        })
+        assert run._event_seqs == sorted(run._event_seqs)
+        assert len(set(run._event_seqs)) == len(run._event_seqs)
+
+        # Mid-turn reconnect follower joins right after Delta 2 was re-appended.
+        reconnect_seen: list[tuple[str, Any]] = []
+        reconnect_task = asyncio.create_task(_follow(reconnect_seen))
+        await asyncio.sleep(0.02)
+
+        run.record({'type': 'status', 'message': 'working-2', 'session_id': 's-interleave'})
+        run.record({'type': 'generate', 'content': 'Tail', 'session_id': 's-interleave'})
+        run.record({
+            'type': 'card_delta',
+            'tool_call_id': 'tc1',
+            'card': {'id': 'card_stream_tc1', 'title': 'Delta 3', 'blocks': []},
+            'complete': False,
+            'session_id': 's-interleave',
+        })
+        assert run._event_seqs == sorted(run._event_seqs)
+        await asyncio.sleep(0.01)
+
+        run.record({
+            'type': 'tool',
+            'status': 'completed',
+            'tool_name': 'Show Card',
+            'tool_call_id': 'tc1',
+            'session_id': 's-interleave',
+        })
+        run.finish({'type': 'turn_complete', 'content': '', 'session_id': 's-interleave'})
+
+        await asyncio.wait_for(live_task, timeout=2.0)
+        await asyncio.wait_for(reconnect_task, timeout=2.0)
+
+        # Neither live nor reconnecting follower skipped status or generate events.
+        for label, seq in (('live', live_seen), ('reconnect', reconnect_seen)):
+            assert ('generate', 'Intro ') in seq, f'{label} missed Intro: {seq}'
+            assert ('status', 'working-1') in seq, f'{label} missed working-1: {seq}'
+            assert ('generate', 'Mid ') in seq, f'{label} missed Mid: {seq}'
+            assert ('status', 'working-2') in seq, f'{label} missed working-2: {seq}'
+            assert ('generate', 'Tail') in seq, f'{label} missed Tail: {seq}'
+            assert ('tool', 'completed') in seq, f'{label} missed tool completed: {seq}'
+            assert seq[-1][0] == 'turn_complete', f'{label} did not end with turn_complete: {seq}'
+
+        # Full post-finish replay gets every non-superseded event cleanly.
+        post_seen: list[tuple[str, Any]] = []
+        await _follow(post_seen)
+        assert [t for t, _ in post_seen] == [
+            'generate', 'status', 'generate', 'status', 'generate', 'tool', 'turn_complete'
+        ]
     finally:
         chat_runs._RUNS.clear()
 
@@ -715,6 +974,133 @@ async def test_session_run_turn_binds_and_resets_tool_arg_delta_sink(tmp_path, m
     assert tool_arg_delta_sink.get() is None
 
 
+@pytest.mark.asyncio
+async def test_session_run_turn_drains_card_deltas_before_tool_started_and_clears_buffers(tmp_path, monkeypatch):
+    # BE-2: card_delta must finish draining before tool started/completed is emitted,
+    # and buffers must be cleared between LLM rounds so fallback IDs never bleed.
+    from odbms import DBMS
+
+    import cognitrix.agents  # noqa: F401
+    import cognitrix.tools  # noqa: F401
+    from cognitrix.file_changes import turns as file_snapshots
+    from cognitrix.models import Agent
+    from cognitrix.providers import harness as _harness
+    from cognitrix.providers.base import LLM
+    from cognitrix.sessions.base import Session
+    from cognitrix.tools import code_mode as _code_mode
+    from cognitrix.utils.llm_response import LLMResponse
+
+    await DBMS.initialize_async('sqlite', database=str(tmp_path / 'turn-order.db'))
+    await Session.create_table_async()
+
+    session = Session(agent_id='agent-1', user_id='user-1')
+    await session.save()
+
+    event_log: list[tuple[str, str | None, str | None]] = []
+    round_num = [0]
+
+    async def slow_output(payload: dict[str, Any]) -> None:
+        if isinstance(payload, dict) and payload.get('type') == 'card_delta':
+            await asyncio.sleep(0.02)
+            event_log.append(('card_delta', payload.get('tool_call_id'), (payload.get('card') or {}).get('title')))
+        elif isinstance(payload, dict) and payload.get('type') == 'tool':
+            event_log.append((f"tool:{payload.get('status')}", payload.get('tool_call_id'), payload.get('tool_name')))
+
+    async def noop_async(*_a, **_k):
+        return None
+
+    async def fake_build_prompt(_self, _agent, _session):
+        return [
+            {'role': 'system', 'type': 'text', 'content': 'BASE_SYSTEM'},
+            {'role': 'user', 'type': 'text', 'content': 'hi'},
+        ]
+
+    async def fake_generate(_llm, _prompt, stream=False, tools=None, **_kw):
+        round_num[0] += 1
+        current = round_num[0]
+        sink = tool_arg_delta_sink.get()
+        if current == 1:
+            if sink is not None:
+                sink('call_0', 'show_card', '{"card":{"title":"Round 1"}}')
+            async def _gen1():
+                r = LLMResponse(llm_response='')
+                r.current_chunk = ''
+                r.tool_calls = [{'name': 'show_card', 'arguments': {'card': {'title': 'Round 1'}}, 'tool_call_id': 'call_0'}]
+                r.finish_reason = 'tool_calls'
+                yield r
+            return _gen1()
+        if sink is not None:
+            # Same fallback ID 'call_0' in round 2 must start from a clean buffer
+            sink('call_0', 'show_card', '{"card":{"title":"Round 2"}}')
+        async def _gen2():
+            r = LLMResponse(llm_response='All set')
+            r.current_chunk = 'All set'
+            r.finish_reason = 'stop'
+            yield r
+        return _gen2()
+
+    async def fake_call_tools(_self, tool_calls, interface='web'):
+        return {
+            'type': 'tool_calls_result',
+            'result': [
+                {
+                    'tool_call_id': tc['tool_call_id'],
+                    'name': tc['name'],
+                    'data': 'ok',
+                    'success': True,
+                    'outcome': {'status': 'success', 'text': 'ok'},
+                }
+                for tc in tool_calls
+            ],
+        }
+
+    monkeypatch.setattr('cognitrix.providers.base.LLMManager.generate_response', staticmethod(fake_generate))
+    monkeypatch.setattr('cognitrix.memory.hybrid_context.HybridContextManager.build_prompt', fake_build_prompt)
+    monkeypatch.setattr(Agent, 'call_tools', fake_call_tools)
+    monkeypatch.setattr(Session, 'set_ran_on', noop_async)
+    monkeypatch.setattr(Session, '_checkpoint', noop_async)
+    monkeypatch.setattr(Session, '_save_default_folders', noop_async)
+    monkeypatch.setattr(Session, 'save', noop_async)
+    monkeypatch.setattr(Session, '_turn_sandbox', lambda _self, _a, _i, ctx=None: False)
+    monkeypatch.setattr(file_snapshots, 'start', noop_async)
+    monkeypatch.setattr(_harness, '_wait_exited', noop_async)
+    monkeypatch.setattr(_code_mode, 'turn_tools', lambda _a: [])
+    monkeypatch.setattr('cognitrix.computer.sandbox.client.sandbox_mode', lambda: '')
+
+    agent = Agent(
+        id='agent-1',
+        name='Assistant',
+        llm=LLM(
+            provider='openai',
+            base_url='http://localhost:9/v1',
+            api_key='sk-test',
+            model='gpt-test',
+            supports_tool_use=True,
+        ),
+        system_prompt='You are {name}.',
+        tools=[],
+        owner_id='user-1',
+        permission_level='allow',
+    )
+
+    await session._run_turn(
+        'hi',
+        agent,
+        interface='web',
+        stream=True,
+        output=slow_output,
+        wsquery={'type': 'generate', 'action': 'chat_message'},
+        save_history=False,
+    )
+    assert tool_arg_delta_sink.get() is None
+    assert event_log == [
+        ('card_delta', 'call_0', 'Round 1'),
+        ('tool:started', 'call_0', 'show_card'),
+        ('tool:completed', 'call_0', 'show_card'),
+        ('card_delta', 'call_0', 'Round 2'),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # 6. Server Card State Sync Endpoints (PATCH / GET)
 # ---------------------------------------------------------------------------
@@ -841,8 +1227,8 @@ async def test_card_state_endpoints_validation_rejections(tmp_path):
     ctx = _auth_ctx('alice')
     sid = str(session.id)
 
-    # Invalid card_id values
-    for bad_id in ('', 'bad id', 'a/b', 'x' * 129, 'card$1'):
+    # Invalid card_id values (including SEC-5 blocked / dunder keys)
+    for bad_id in ('', 'bad id', 'a/b', 'x' * 129, 'card$1', '__proto__', 'constructor', 'prototype', '__dunder'):
         with pytest.raises(HTTPException) as exc:
             await routes.patch_card_state(sid, bad_id, CardStatePatch(state={'a': 1}), ctx)
         assert exc.value.status_code == 422
@@ -883,11 +1269,21 @@ async def test_card_state_endpoints_validation_rejections(tmp_path):
             await routes.patch_card_state(sid, 'card_proto', CardStatePatch(state=bad_state), ctx)
         assert exc_proto.value.status_code == 422
 
-    # Serialized size > 16,384 bytes rejected
-    oversized = {'blob': 'x' * 16_400}
+    # BE-3: up to 32,768 bytes allowed; > 32,768 bytes rejected
+    ok_20kb = {'blob': 'x' * 20_000}
+    res_20kb = await routes.patch_card_state(sid, 'card_20kb', CardStatePatch(state=ok_20kb), ctx)
+    assert res_20kb['ok'] is True
+
+    oversized = {'blob': 'x' * 32_800}
     with pytest.raises(HTTPException) as exc_size:
         await routes.patch_card_state(sid, 'card_big', CardStatePatch(state=oversized), ctx)
     assert exc_size.value.status_code == 422
+
+    # SEC-5: total visited node cap (> 2000 values rejected even when under 32 KB)
+    too_many_nodes = {'items': [1] * 2_005}
+    with pytest.raises(HTTPException) as exc_nodes:
+        await routes.patch_card_state(sid, 'card_nodes', CardStatePatch(state=too_many_nodes), ctx)
+    assert exc_nodes.value.status_code == 422
 
     # Non-finite float rejected
     with pytest.raises(HTTPException) as exc_nan:
@@ -959,4 +1355,79 @@ async def test_card_states_cleared_on_session_clear_and_delete(tmp_path, monkeyp
 
     # Deleting s2 drops s2 card states
     await routes.delete_session(str(s2.id), ctx)
+    assert (await CardState.find({'session_id': str(s2.id)}) or []) == []
+
+
+@pytest.mark.asyncio
+async def test_card_state_empty_patch_deletes_row_and_schema_and_device_cleanup(tmp_path, monkeypatch):
+    # BE-11: empty {} patch deletes row, config._ensure_schema registers table +
+    # unique index, _ensure_card_state_table guards active tx & index failures,
+    # get/patch check bool return, and devices/chats._clean_up_deleted clears CardState.
+    from odbms import DBMS
+
+    from cognitrix.api.routes import sessions as routes
+    from cognitrix.api.routes.sessions import CardState, CardStatePatch
+    from cognitrix.config import _ensure_schema
+    from cognitrix.devices import chats as device_chats
+    from cognitrix.session_ownership import SessionOwnership
+
+    db_file = str(tmp_path / 'card-state-be11.db')
+    await DBMS.initialize_async('sqlite', database=db_file)
+    await _ensure_schema()
+
+    # Verify table & unique index ux_card_states_session_card exist immediately after _ensure_schema().
+    idx_rows = await DBMS.Database.query("PRAGMA index_list('card_states')")
+    idx_map = {row['name']: row for row in (idx_rows or [])}
+    assert 'ux_card_states_session_card' in idx_map
+    assert int(idx_map['ux_card_states_session_card']['unique']) == 1
+
+    s1 = await _create_owned_session('alice')
+    ctx = _auth_ctx('alice')
+    sid = str(s1.id)
+
+    # Empty patch deletes existing CardState row instead of leaving tombstone.
+    await routes.patch_card_state(sid, 'card_reset', CardStatePatch(state={'x': 1}), ctx)
+    assert len(await CardState.find({'session_id': sid}) or []) == 1
+    reset_res = await routes.patch_card_state(sid, 'card_reset', CardStatePatch(state={}), ctx)
+    assert reset_res == {'ok': True, 'card_id': 'card_reset', 'state': {}}
+    assert (await CardState.find({'session_id': sid}) or []) == []
+    assert await routes.get_card_states(sid, ctx) == {'states': {}}
+
+    # Active transaction guard: do NOT cache DB in _CARD_STATE_ENSURED_DBS while inside a transaction.
+    routes._CARD_STATE_ENSURED_DBS.clear()
+    db = CardState._db()
+    monkeypatch.setattr(routes, '_in_transaction', lambda _db: True)
+    assert await routes._ensure_card_state_table() is True
+    assert db not in routes._CARD_STATE_ENSURED_DBS
+
+    # Index failure: return False and do NOT cache DB in _CARD_STATE_ENSURED_DBS.
+    monkeypatch.setattr(routes, '_in_transaction', lambda _db: False)
+    async def fail_index(*_a, **_k):
+        raise RuntimeError('index boom')
+
+    monkeypatch.setattr(db, 'create_index', fail_index)
+    assert await routes._ensure_card_state_table() is False
+    assert db not in routes._CARD_STATE_ENSURED_DBS
+
+    # get_card_states & patch_card_state check bool return and raise 503 when unavailable.
+    with pytest.raises(HTTPException) as get_503:
+        await routes.get_card_states(sid, ctx)
+    assert get_503.value.status_code == 503
+    with pytest.raises(HTTPException) as patch_503:
+        await routes.patch_card_state(sid, 'card_fail', CardStatePatch(state={'a': 1}), ctx)
+    assert patch_503.value.status_code == 503
+    monkeypatch.undo()
+
+    # Synced delete via devices/chats._clean_up_deleted clears CardState rows.
+    s2 = await _create_owned_session('alice')
+    await routes.patch_card_state(str(s2.id), 'card_sync', CardStatePatch(state={'k': 'v'}), ctx)
+    assert len(await CardState.find({'session_id': str(s2.id)}) or []) == 1
+    binding = await SessionOwnership.find_one({'session_id': str(s2.id)})
+    assert binding is not None
+
+    async def noop_cleanup(**_kwargs):
+        return None
+
+    monkeypatch.setattr(routes, 'cleanup_owned_session_resources', noop_cleanup)
+    await device_chats._clean_up_deleted(binding)
     assert (await CardState.find({'session_id': str(s2.id)}) or []) == []

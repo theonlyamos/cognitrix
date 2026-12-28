@@ -594,6 +594,7 @@ _INDEXES = (
     ('ix_sessions_project', 'cognitrix.sessions.base:Session', ('project_id',), False),
     ('ix_sessions_public_link', 'cognitrix.sessions.base:Session', ('public_link_id',), False),
     ('ux_session_messages_session_seq', 'cognitrix.sessions.messages:SessionMessage', ('session_id', 'seq'), True),
+    ('ux_card_states_session_card', 'cognitrix.sessions.base:CardState', ('session_id', 'card_id'), True),
     ('ix_chat_indexes_user', 'cognitrix.sessions.index:ChatIndex', ('user_id',), False),
     ('ix_chat_indexes_session', 'cognitrix.sessions.index:ChatIndex', ('session_id',), False),
     ('ix_ready_compactions_session', 'cognitrix.sessions.compaction:ReadyCompaction', ('session_id',), False),
@@ -674,7 +675,7 @@ async def _ensure_schema():
     from cognitrix.recordings import MODELS as RECORDING_MODELS
     from cognitrix.safety.command_rules import MODELS as COMMAND_RULE_MODELS
     from cognitrix.session_ownership import SessionOwnership
-    from cognitrix.sessions.base import Session
+    from cognitrix.sessions.base import CardState, Session
     from cognitrix.sessions.compaction import ReadyCompaction
     from cognitrix.sessions.index import ChatIndex
     from cognitrix.sessions.messages import SessionMessage
@@ -765,6 +766,7 @@ async def _ensure_schema():
         AuditEvent,
         ChatIndex,
         ReadyCompaction,
+        CardState,
         KnowledgeCollection,
         KnowledgeDocument,
         Invite, PushSubscription, ComputerAppPermission,

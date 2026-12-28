@@ -193,15 +193,7 @@ class ChatRun:
         if kind == 'card_delta':
             tid = event.get('tool_call_id')
             if isinstance(tid, str) and tid:
-                existing_idx = self._card_delta_indices.get(tid)
-                if existing_idx is not None and 0 <= existing_idx < len(self.events):
-                    self.events[existing_idx] = dict(event)
-                    if existing_idx < len(self._event_recorded_at):
-                        self._event_recorded_at[existing_idx] = time.monotonic()
-                    if existing_idx < len(self._event_seqs):
-                        self._event_seqs[existing_idx] = self._alloc_seq()
-                    self._notify()
-                    return
+                self._remove_card_delta(tid)
                 if len(self.events) < MAX_EVENTS_PER_RUN:
                     self.events.append(dict(event))
                     self._event_recorded_at.append(time.monotonic())
