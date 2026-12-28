@@ -3,6 +3,7 @@
 // shape on the tool outcome; this file re-validates every field before render.
 
 import { isBlockedKey } from '@/lib/cardExpr';
+import { normalizeStageTarget, type StageTarget } from '@/lib/stage';
 
 export type ExprRef = { $expr: string };
 export type ExprOr<T> = T | ExprRef;
@@ -19,7 +20,7 @@ export function isExprRef(v: unknown): v is ExprRef {
 
 export type CardTone = 'neutral' | 'good' | 'bad' | 'ok' | 'warn' | 'danger' | 'info';
 export type CardCalloutTone = 'neutral' | 'info' | 'ok' | 'warn' | 'danger';
-export type CardProgressTone = 'neutral' | 'ok' | 'warn' | 'danger';
+export type CardProgressTone = 'neutral' | 'info' | 'ok' | 'warn' | 'danger';
 export type CardProgressStepStatus = 'pending' | 'active' | 'done' | 'error';
 export type CardChartKind = 'bar' | 'line' | 'area' | 'pie' | 'scatter';
 export type CardGap = 'xs' | 'sm' | 'md' | 'lg';
@@ -33,7 +34,7 @@ export type CardLocalOp =
   | { op: 'reset'; keys?: string[] };
 
 export interface CardRepeat {
-  items: string;
+  items: string | unknown[];
   keyExpr?: string;
   as?: string;
   template?: CardBlock;
@@ -65,7 +66,7 @@ export interface CardButton {
   includeState?: string[];
   repeatable?: boolean;
   copyText?: ExprOr<string>;
-  stageTarget?: Record<string, unknown>;
+  stageTarget?: StageTarget;
 }
 
 export interface CardSeries {
@@ -181,7 +182,7 @@ export type CardBlock =
       value?: ExprOr<number>;
       max?: ExprOr<number>;
       tone?: ExprOr<CardProgressTone>;
-      steps?: CardProgressStep[];
+      steps?: ExprOr<CardProgressStep[]>;
     })
   | (CardBlockBase & {
       type: 'slider';
@@ -194,12 +195,14 @@ export type CardBlock =
       format?: 'number' | 'currency' | 'percent';
       currency?: string;
       description?: ExprOr<string>;
+      disabled?: boolean;
     })
   | (CardBlockBase & {
       type: 'toggle';
       label: ExprOr<string>;
       stateKey: string;
       description?: ExprOr<string>;
+      disabled?: boolean;
     })
   | (CardBlockBase & {
       type: 'select';
@@ -208,6 +211,7 @@ export type CardBlock =
       options: CardSelectOption[];
       variant?: 'auto' | 'segmented' | 'dropdown';
       description?: ExprOr<string>;
+      disabled?: boolean;
     })
   | (CardBlockBase & {
       type: 'input';
@@ -220,6 +224,7 @@ export type CardBlock =
       max?: number;
       step?: number;
       description?: ExprOr<string>;
+      disabled?: boolean;
     })
   | (CardBlockBase & {
       type: 'embed';
@@ -230,7 +235,7 @@ export type CardBlock =
     })
   | (CardBlockBase & {
       type: 'repeat';
-      items: string;
+      items: string | unknown[];
       keyExpr?: string;
       as?: string;
       template: CardBlock;
@@ -251,22 +256,41 @@ const MAX_IMAGE_DATA_BYTES = 1_000_000;
 const MAX_STATE_KEYS = 64;
 const MAX_STATE_DEPTH = 3;
 const MAX_EXPR_CHARS = 512;
-const MAX_EMBED_HTML_CHARS = 100_000;
+export const MAX_EMBED_HTML_BYTES = 128 * 1024;
 const MAX_EMBED_HEIGHT = 560;
 const MIN_EMBED_HEIGHT = 120;
+const MAX_REPEAT_ITEMS = 50;
+const MAX_BUTTON_STATE_JSON = 1024;
 
 const DATA_IMAGE_RE = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\s]+$/i;
-const SAFE_API_IMAGE_RE = /^\/api\/v1\/[^\s\\]*$/;
+const SAFE_API_IMAGE_RE = /^\/api\/v1\/[^\s\\]+$/;
 const SAFE_LINK_PREFIX_RE = /^(https?:\/\/|\/(?!\/))/;
 const ACTION_ID_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 
 const CHART_KINDS: ReadonlySet<string> = new Set(['bar', 'line', 'area', 'pie', 'scatter']);
 const CARD_TONES: ReadonlySet<string> = new Set(['neutral', 'good', 'bad', 'ok', 'warn', 'danger', 'info']);
 const CALLOUT_TONES: ReadonlySet<string> = new Set(['neutral', 'info', 'ok', 'warn', 'danger']);
-const PROGRESS_TONES: ReadonlySet<string> = new Set(['neutral', 'ok', 'warn', 'danger']);
+const PROGRESS_TONES: ReadonlySet<string> = new Set(['neutral', 'info', 'ok', 'warn', 'danger']);
 const STEP_STATUSES: ReadonlySet<string> = new Set(['pending', 'active', 'done', 'error']);
 const GAPS: ReadonlySet<string> = new Set(['xs', 'sm', 'md', 'lg']);
 const SURFACES: ReadonlySet<string> = new Set(['none', 'subtle', 'panel']);
+
+const textEncoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+function utf8ByteLength(text: string): number {
+  if (textEncoder) return textEncoder.encode(text).length;
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else bytes += 3;
+  }
+  return bytes;
+}
 
 const isObj = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const str = (v: unknown): string => (typeof v === 'string' ? v : typeof v === 'number' && Number.isFinite(v) ? String(v) : '');
@@ -339,6 +363,9 @@ function normalizeProgressTone(raw: unknown): ExprOr<CardProgressTone> {
 function normalizeStepStatus(raw: unknown): ExprOr<CardProgressStepStatus> {
   if (isExprRef(raw)) return { $expr: raw.$expr.trim().slice(0, MAX_EXPR_CHARS) };
   const s = str(raw).toLowerCase();
+  if (s === 'complete' || s === 'completed' || s === 'ok') return 'done';
+  if (s === 'running' || s === 'in_progress' || s === 'current') return 'active';
+  if (s === 'failed' || s === 'danger') return 'error';
   return STEP_STATUSES.has(s) ? (s as CardProgressStepStatus) : 'pending';
 }
 
@@ -378,9 +405,33 @@ export function classifyCardImageUrl(raw: string): { ok: true; url: string; exte
   }
 
   if (url.startsWith('/')) {
-    if (url.startsWith('//') || !SAFE_API_IMAGE_RE.test(url)) return { ok: false };
+    if (url.includes('//') || !SAFE_API_IMAGE_RE.test(url)) return { ok: false };
     const pathOnly = url.split(/[?#]/)[0];
-    if (pathOnly.split('/').some((seg) => seg === '..')) return { ok: false };
+    if (!SAFE_API_IMAGE_RE.test(pathOnly)) return { ok: false };
+    let decoded = pathOnly;
+    for (let round = 0; round < 5; round += 1) {
+      if (decoded.includes('//') || decoded.includes('\\') || hasControlChars(decoded)) {
+        return { ok: false };
+      }
+      if (decoded.split('/').some((seg) => seg === '..')) return { ok: false };
+      let next: string;
+      try {
+        next = decodeURIComponent(decoded);
+      } catch {
+        return { ok: false };
+      }
+      if (next === decoded) break;
+      decoded = next;
+    }
+    if (decoded.includes('//') || decoded.includes('\\') || hasControlChars(decoded)) {
+      return { ok: false };
+    }
+    if (decoded.split('/').some((seg) => seg === '..')) return { ok: false };
+    try {
+      if (decodeURIComponent(decoded) !== decoded) return { ok: false };
+    } catch {
+      return { ok: false };
+    }
     return { ok: true, url, external: false };
   }
 
@@ -472,6 +523,24 @@ function parseVisibleWhen(raw: unknown): string | undefined {
   return undefined;
 }
 
+function parseRepeatItems(rawItems: unknown): string | unknown[] | undefined {
+  if (isExprRef(rawItems)) {
+    const expr = rawItems.$expr.trim().slice(0, MAX_EXPR_CHARS);
+    return expr || undefined;
+  }
+  if (typeof rawItems === 'string') {
+    const expr = rawItems.trim().slice(0, MAX_EXPR_CHARS);
+    return expr || undefined;
+  }
+  if (Array.isArray(rawItems)) {
+    return rawItems.slice(0, MAX_REPEAT_ITEMS).map((entry) => {
+      const cleaned = sanitizeStateValue(entry, 1);
+      return cleaned === undefined ? null : cleaned;
+    });
+  }
+  return undefined;
+}
+
 function parseRepeat(raw: unknown, depth: number): CardRepeat | undefined {
   if (typeof raw === 'string') {
     const items = raw.trim().slice(0, MAX_EXPR_CHARS);
@@ -479,13 +548,13 @@ function parseRepeat(raw: unknown, depth: number): CardRepeat | undefined {
   }
   if (!isObj(raw)) return undefined;
   const rawItems = raw.items ?? raw.expr ?? raw.source ?? raw.each;
-  const items = isExprRef(rawItems) ? rawItems.$expr.trim() : str(rawItems).trim();
-  if (!items) return undefined;
+  const items = parseRepeatItems(rawItems);
+  if (items === undefined) return undefined;
   const keyExpr = parseVisibleWhen(raw.keyExpr);
   const asAlias = str(raw.as).trim();
   const template = raw.template !== undefined && depth < MAX_BLOCK_DEPTH ? parseBlock(raw.template, depth + 1) : null;
   return {
-    items: items.slice(0, MAX_EXPR_CHARS),
+    items,
     ...(keyExpr ? { keyExpr } : {}),
     ...(asAlias && !isBlockedKey(asAlias) ? { as: asAlias.slice(0, 32) } : {}),
     ...(template ? { template } : {}),
@@ -555,8 +624,12 @@ function parseButton(raw: unknown): CardButton | null {
 
   // Stage pop-out button
   if (rawKind === 'stage') {
-    const stageTarget = isObj(raw.stageTarget) ? raw.stageTarget : undefined;
-    return { label, kind: 'stage', style, ...(stageTarget ? { stageTarget } : {}) };
+    if (raw.stageTarget !== undefined && raw.stageTarget !== null) {
+      const normalized = normalizeStageTarget(raw.stageTarget);
+      if (!normalized) return null;
+      return { label, kind: 'stage', style, stageTarget: normalized };
+    }
+    return { label, kind: 'stage', style };
   }
 
   // Copy button
@@ -814,7 +887,7 @@ function parseBlock(raw: unknown, depth = 0): CardBlock | null {
         type: 'grid',
         ...(cols !== undefined ? { cols } : {}),
         ...(GAPS.has(gap) ? { gap: gap as CardGap } : {}),
-        ...(minColWidth !== undefined && minColWidth >= 80 && minColWidth <= 600 ? { minColWidth: Math.round(minColWidth) } : {}),
+        ...(minColWidth !== undefined && minColWidth >= 80 && minColWidth <= 640 ? { minColWidth: Math.round(minColWidth) } : {}),
         blocks,
       };
     }
@@ -913,23 +986,31 @@ function parseBlock(raw: unknown, depth = 0): CardBlock | null {
       const value = exprOrNum(raw.value);
       const max = exprOrNum(raw.max);
       const tone = normalizeProgressTone(raw.tone);
-      const steps = Array.isArray(raw.steps)
-        ? raw.steps
-            .filter(isObj)
-            .map((s): CardProgressStep | null => {
-              const stepLabel = exprOrStr(s.label);
-              if (!stepLabel) return null;
-              const detail = exprOrStr(s.detail);
-              return {
-                label: stepLabel,
-                status: normalizeStepStatus(s.status),
-                ...(detail ? { detail } : {}),
-              };
-            })
-            .filter((s): s is CardProgressStep => s !== null)
-        : undefined;
-      if (mode === 'steps' && (!steps || steps.length === 0)) return null;
-      if (value === undefined && (!steps || steps.length === 0)) return null;
+      let steps: ExprOr<CardProgressStep[]> | undefined;
+      if (isExprRef(raw.steps)) {
+        steps = { $expr: raw.steps.$expr.trim().slice(0, MAX_EXPR_CHARS) };
+      } else if (Array.isArray(raw.steps)) {
+        const parsedSteps = raw.steps
+          .map((s): CardProgressStep | null => {
+            if (typeof s === 'string' && s.trim()) {
+              return { label: s.trim(), status: 'pending' };
+            }
+            if (!isObj(s)) return null;
+            const stepLabel = exprOrStr(s.label ?? s.title ?? s.name);
+            if (!stepLabel) return null;
+            const detail = exprOrStr(s.detail ?? s.description);
+            return {
+              label: stepLabel,
+              status: normalizeStepStatus(s.status),
+              ...(detail ? { detail } : {}),
+            };
+          })
+          .filter((s): s is CardProgressStep => s !== null);
+        if (parsedSteps.length > 0) steps = parsedSteps;
+      }
+      const hasSteps = Boolean(steps && (isExprRef(steps) || steps.length > 0));
+      if (mode === 'steps' && !hasSteps) return null;
+      if (value === undefined && !hasSteps) return null;
       return {
         ...meta,
         type: 'progress',
@@ -938,7 +1019,7 @@ function parseBlock(raw: unknown, depth = 0): CardBlock | null {
         ...(value !== undefined ? { value } : {}),
         ...(max !== undefined ? { max } : {}),
         tone,
-        ...(steps && steps.length > 0 ? { steps } : {}),
+        ...(hasSteps && steps ? { steps } : {}),
       };
     }
 
@@ -965,6 +1046,7 @@ function parseBlock(raw: unknown, depth = 0): CardBlock | null {
         ...(format === 'number' || format === 'currency' || format === 'percent' ? { format } : {}),
         ...(currency && /^[A-Z]{3}$/.test(currency) ? { currency } : {}),
         ...(description ? { description } : {}),
+        ...(typeof raw.disabled === 'boolean' ? { disabled: raw.disabled } : {}),
       };
     }
 
@@ -979,6 +1061,7 @@ function parseBlock(raw: unknown, depth = 0): CardBlock | null {
         label,
         stateKey,
         ...(description ? { description } : {}),
+        ...(typeof raw.disabled === 'boolean' ? { disabled: raw.disabled } : {}),
       };
     }
 
@@ -1010,6 +1093,7 @@ function parseBlock(raw: unknown, depth = 0): CardBlock | null {
         options,
         ...(variant === 'auto' || variant === 'segmented' || variant === 'dropdown' ? { variant } : {}),
         ...(description ? { description } : {}),
+        ...(typeof raw.disabled === 'boolean' ? { disabled: raw.disabled } : {}),
       };
     }
 
@@ -1036,6 +1120,7 @@ function parseBlock(raw: unknown, depth = 0): CardBlock | null {
         ...(max !== undefined ? { max } : {}),
         ...(step !== undefined && step > 0 ? { step } : {}),
         ...(description ? { description } : {}),
+        ...(typeof raw.disabled === 'boolean' ? { disabled: raw.disabled } : {}),
       };
     }
 
@@ -1043,7 +1128,7 @@ function parseBlock(raw: unknown, depth = 0): CardBlock | null {
       const title = str(raw.title).trim();
       const html = typeof raw.html === 'string' ? raw.html : '';
       const fallback = str(raw.fallback).trim();
-      if (!title || !html || !fallback || html.length > MAX_EMBED_HTML_CHARS) return null;
+      if (!title || !html || !fallback || utf8ByteLength(html) > MAX_EMBED_HTML_BYTES) return null;
       const rawHeight = num(raw.height);
       const height =
         rawHeight !== undefined
@@ -1062,8 +1147,8 @@ function parseBlock(raw: unknown, depth = 0): CardBlock | null {
     case 'repeat': {
       if (depth >= MAX_BLOCK_DEPTH) return null;
       const rawItems = raw.items ?? raw.expr ?? raw.source ?? raw.each;
-      const items = isExprRef(rawItems) ? rawItems.$expr.trim() : str(rawItems).trim();
-      if (!items) return null;
+      const items = parseRepeatItems(rawItems);
+      if (items === undefined) return null;
       const template = parseBlock(raw.template, depth + 1);
       if (!template) return null;
       const keyExpr = parseVisibleWhen(raw.keyExpr);
@@ -1071,7 +1156,7 @@ function parseBlock(raw: unknown, depth = 0): CardBlock | null {
       return {
         ...meta,
         type: 'repeat',
-        items: items.slice(0, MAX_EXPR_CHARS),
+        items,
         ...(keyExpr ? { keyExpr } : {}),
         ...(asAlias && !isBlockedKey(asAlias) ? { as: asAlias.slice(0, 32) } : {}),
         template,
@@ -1106,6 +1191,10 @@ export function parseCard(value: unknown): Card | null {
   };
 }
 
+function collapseInlineText(raw: string): string {
+  return raw.replace(/[\r\n]+/g, ' ').trim();
+}
+
 /** What the agent is told when a button is pressed (matches the server's
  *  cognitrix.cards.button_message). Includes allowlisted `includeState` keys as `, state: {...}`. */
 export function buttonMessage(
@@ -1113,39 +1202,48 @@ export function buttonMessage(
   button: CardButton,
   state?: Record<string, unknown>,
 ): string {
-  const label = isExprRef(button.label) ? button.action || 'button' : button.label;
-  const valueStr = button.value && !isExprRef(button.value) ? button.value : '';
+  const rawAction = (button.action || 'button').trim();
+  const action = ACTION_ID_RE.test(rawAction) ? rawAction : 'button';
+  const rawLabel = isExprRef(button.label) ? action : button.label;
+  const label = collapseInlineText(rawLabel).slice(0, 60) || action.slice(0, 60) || 'button';
+  const title = collapseInlineText(card.title || 'card').slice(0, 200) || 'card';
+  const valueStr = button.value && !isExprRef(button.value) ? collapseInlineText(button.value) : '';
+
   const parts: string[] = [];
   if (valueStr) {
     parts.push(`value: ${valueStr}`);
   }
   if (button.includeState && button.includeState.length > 0 && state && isObj(state)) {
-    const picked: Record<string, unknown> = {};
-    let hasAny = false;
+    const trimmed: Record<string, unknown> = {};
+    let lastValidJson = '';
     for (const key of button.includeState) {
       if (!key || isBlockedKey(key)) continue;
-      if (Object.prototype.hasOwnProperty.call(state, key) && state[key] !== undefined) {
-        picked[key] = state[key];
-        hasAny = true;
-      }
-    }
-    if (hasAny) {
+      if (!Object.prototype.hasOwnProperty.call(state, key) || state[key] === undefined) continue;
+      const candidate = { ...trimmed, [key]: state[key] };
       try {
-        const serialized = JSON.stringify(picked);
-        if (serialized && serialized.length <= 1024) {
-          parts.push(`state: ${serialized}`);
+        const serialized = JSON.stringify(candidate);
+        if (serialized && serialized.length <= MAX_BUTTON_STATE_JSON) {
+          trimmed[key] = state[key];
+          lastValidJson = serialized;
+        } else {
+          break;
         }
       } catch {
-        // Ignore unserializable state
+        break;
       }
+    }
+    if (lastValidJson) {
+      parts.push(`state: ${lastValidJson}`);
     }
   }
   const extra = parts.length > 0 ? `, ${parts.join(', ')}` : '';
-  return `[Pressed "${label}" on card "${card.title || 'card'}" (action: ${button.action || 'button'}${extra})]`;
+  return `[Pressed "${label}" on card "${title}" (action: ${action}${extra})]`;
 }
 
-const PRESS_RE =
-  /^\[Pressed "(.{1,60}?)" on card "(.{0,200}?)" \(action: ([A-Za-z0-9_.:-]{1,64})(?:, value: .*?)?(?:, state: (\{[\s\S]*\}))?\)\]$/;
+const PRESS_PREFIX = '[Pressed "';
+const PRESS_ON_CARD = '" on card "';
+const PRESS_ACTION_SEP = '" (action: ';
+const PRESS_SUFFIX = ')]';
 
 export interface ParsedPress {
   label: string;
@@ -1154,21 +1252,61 @@ export interface ParsedPress {
   state?: Record<string, unknown>;
 }
 
-/** A button-press message, shown in the chat as a small line, or null. */
+/** A button-press message, shown in the chat as a small line, or null.
+ *  Linear single-pass parser: avoids regex backtracking and prevents `value` from spoofing `state`. */
 export function parsePress(text: string): ParsedPress | null {
-  const match = PRESS_RE.exec(text.trim());
-  if (!match) return null;
-  const result: ParsedPress = { label: match[1], card: match[2], action: match[3] };
-  if (match[4]) {
+  const s = text.trim();
+  if (!s.startsWith(PRESS_PREFIX) || !s.endsWith(PRESS_SUFFIX)) return null;
+
+  const labelStart = PRESS_PREFIX.length;
+  const onCardIdx = s.indexOf(PRESS_ON_CARD, labelStart);
+  if (onCardIdx === -1) return null;
+  const label = s.slice(labelStart, onCardIdx);
+  if (label.length < 1 || label.length > 60 || label.includes('\n') || label.includes('\r')) {
+    return null;
+  }
+
+  const cardStart = onCardIdx + PRESS_ON_CARD.length;
+  const actionSepIdx = s.indexOf(PRESS_ACTION_SEP, cardStart);
+  if (actionSepIdx === -1) return null;
+  const card = s.slice(cardStart, actionSepIdx);
+  if (card.length > 200 || card.includes('\n') || card.includes('\r')) {
+    return null;
+  }
+
+  const bodyStart = actionSepIdx + PRESS_ACTION_SEP.length;
+  const bodyEnd = s.length - PRESS_SUFFIX.length;
+  if (bodyStart >= bodyEnd) return null;
+
+  const commaIdx = s.indexOf(',', bodyStart);
+  const actionEnd = commaIdx === -1 || commaIdx > bodyEnd ? bodyEnd : commaIdx;
+  const action = s.slice(bodyStart, actionEnd);
+  if (!ACTION_ID_RE.test(action)) return null;
+
+  const result: ParsedPress = { label, card, action };
+  if (actionEnd === bodyEnd) return result;
+
+  const tail = s.slice(actionEnd, bodyEnd);
+  if (tail.startsWith(', state: ')) {
+    const stateRaw = tail.slice(', state: '.length);
+    if (!stateRaw.startsWith('{') || !stateRaw.endsWith('}')) return null;
     try {
-      const parsed: unknown = JSON.parse(match[4]);
+      const parsed: unknown = JSON.parse(stateRaw);
       const clean = parseStateObject(parsed);
       if (clean) result.state = clean;
     } catch {
       // Malformed state JSON: still recognize the button press header
     }
+    return result;
   }
-  return result;
+
+  if (tail.startsWith(', value: ')) {
+    // Value is opaque text; do not scan inside it for `, state:` (prevents value->state spoofing).
+    if (tail.includes('\n') || tail.includes('\r')) return null;
+    return result;
+  }
+
+  return null;
 }
 
 const ACTION_EVENT = 'cognitrix:card-action';

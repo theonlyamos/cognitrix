@@ -10,6 +10,11 @@ import { SessionProvider, useSession } from '@/context/SessionContext';
 import { StageProvider, useStage, type StageContextValue } from '@/context/StageContext';
 import { ThemeProvider } from '@/context/ThemeContext';
 import { api } from '@/lib/api';
+import {
+  clearCardStateStoreForTests,
+  getCardOverrides,
+  setCardStateKey,
+} from '@/lib/cardStateStore';
 import type { Card } from '@/lib/cards';
 import {
   clearInteractiveCardRegistry,
@@ -63,6 +68,7 @@ const SAMPLE_CARD: Card = {
 
 beforeEach(() => {
   clearInteractiveCardRegistry();
+  clearCardStateStoreForTests();
   localStorage.clear();
   document.documentElement.classList.remove('dark', 'reduce-motion');
   document.documentElement.removeAttribute('style');
@@ -71,6 +77,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   clearInteractiveCardRegistry();
+  clearCardStateStoreForTests();
   vi.restoreAllMocks();
   document.documentElement.classList.remove('dark', 'reduce-motion');
   document.documentElement.removeAttribute('style');
@@ -431,5 +438,235 @@ describe('SessionContext card_delta handling', () => {
     expect(result.current.messages[0].tools?.[0].status).toBe('done');
     expect(result.current.messages[0].tools?.[0].card?.title).toBe('Q4 Budget Final');
     expect(getInteractiveCard('sess-delta', SAMPLE_CARD.id)?.title).toBe('Q4 Budget Final');
+  });
+
+  it('synthesizes a running show_card chip when card_delta arrives before tool started and deduplicates addToolCall in-place (FE-1)', () => {
+    const { result } = renderHook(() => useSession(), { wrapper });
+
+    act(() => {
+      result.current.applyCardDelta({
+        type: 'card_delta',
+        tool_call_id: 'call_early_1',
+        session_id: 'sess-early',
+        card: SAMPLE_CARD,
+        seq: 1,
+      });
+    });
+
+    expect(result.current.messages).toHaveLength(1);
+    expect(result.current.messages[0].tools).toHaveLength(1);
+    expect(result.current.messages[0].tools?.[0]).toMatchObject({
+      id: 'call_early_1',
+      name: 'show_card',
+      status: 'running',
+      card: SAMPLE_CARD,
+    });
+    const rowId = result.current.messages[0].id;
+
+    // Subsequent addToolCall with matching id updates the chip in-place, preserving streamed card
+    act(() => {
+      result.current.addToolCall('Show_Card', { id: 'call_early_1', params: '{"title":"Q4"}' });
+    });
+
+    expect(result.current.messages).toHaveLength(1);
+    expect(result.current.messages[0].id).toBe(rowId);
+    expect(result.current.messages[0].tools).toHaveLength(1);
+    expect(result.current.messages[0].tools?.[0]).toMatchObject({
+      id: 'call_early_1',
+      name: 'Show_Card',
+      status: 'running',
+      params: '{"title":"Q4"}',
+      card: SAMPLE_CARD,
+    });
+  });
+
+  it('enforces seq monotonicity, settles tools on stop/fail without registry overwrite, and migrates state on card.id flip (FE-2, FE-4)', () => {
+    const { result } = renderHook(() => useSession(), { wrapper });
+
+    // Out-of-order and duplicate seq dropped
+    act(() => {
+      result.current.applyCardDelta({
+        type: 'card_delta',
+        tool_call_id: 'call_seq_1',
+        session_id: 'sess-seq',
+        card: { ...SAMPLE_CARD, id: 'tmp-card-id', title: 'Seq 2' },
+        seq: 2,
+      });
+      result.current.applyCardDelta({
+        type: 'card_delta',
+        tool_call_id: 'call_seq_1',
+        session_id: 'sess-seq',
+        card: { ...SAMPLE_CARD, id: 'tmp-card-id', title: 'Stale Seq 1' },
+        seq: 1,
+      });
+      result.current.applyCardDelta({
+        type: 'card_delta',
+        tool_call_id: 'call_seq_1',
+        session_id: 'sess-seq',
+        card: { ...SAMPLE_CARD, id: 'tmp-card-id', title: 'Dup Seq 2' },
+        seq: 2,
+      });
+    });
+
+    expect(result.current.messages[0].tools?.[0].card?.title).toBe('Seq 2');
+    expect(getInteractiveCard('sess-seq', 'tmp-card-id')?.title).toBe('Seq 2');
+
+    // User edits card state under tmp-card-id, then resolveToolCall flips to final-card-id
+    setCardStateKey('sess-seq', 'tmp-card-id', 'qty', 9);
+    act(() => {
+      result.current.resolveToolCall('show_card', 'done', {
+        id: 'call_seq_1',
+        sessionId: 'sess-seq',
+        card: { ...SAMPLE_CARD, id: 'final-card-id', title: 'Final Card' },
+      });
+    });
+
+    expect(getCardOverrides('sess-seq', 'tmp-card-id')).toEqual({});
+    expect(getCardOverrides('sess-seq', 'final-card-id')).toEqual({ qty: 9 });
+    expect(getInteractiveCard('sess-seq', 'tmp-card-id')).toBeUndefined();
+    expect(getInteractiveCard('sess-seq', 'final-card-id')?.title).toBe('Final Card');
+
+    // stopRunningTools and failRunningTools settle running tool IDs so late deltas are ignored
+    act(() => {
+      result.current.applyCardDelta({
+        type: 'card_delta',
+        tool_call_id: 'call_stop_1',
+        session_id: 'sess-stop',
+        card: { ...SAMPLE_CARD, id: 'stop-card', title: 'Before Stop' },
+        seq: 1,
+      });
+      result.current.stopRunningTools();
+      result.current.applyCardDelta({
+        type: 'card_delta',
+        tool_call_id: 'call_stop_1',
+        session_id: 'sess-stop',
+        card: { ...SAMPLE_CARD, id: 'stop-card', title: 'After Stop Stale' },
+        seq: 2,
+      });
+    });
+
+    expect(getInteractiveCard('sess-stop', 'stop-card')?.title).toBe('Before Stop');
+
+    act(() => {
+      result.current.applyCardDelta({
+        type: 'card_delta',
+        tool_call_id: 'call_fail_1',
+        session_id: 'sess-fail',
+        card: { ...SAMPLE_CARD, id: 'fail-card', title: 'Before Fail' },
+        seq: 1,
+      });
+      result.current.failRunningTools('Network error');
+      result.current.applyCardDelta({
+        type: 'card_delta',
+        tool_call_id: 'call_fail_1',
+        session_id: 'sess-fail',
+        card: { ...SAMPLE_CARD, id: 'fail-card', title: 'After Fail Stale' },
+        seq: 2,
+      });
+    });
+
+    expect(getInteractiveCard('sess-fail', 'fail-card')?.title).toBe('Before Fail');
+  });
+});
+
+describe('FE-5 InteractiveStageView loading indicator & save race guard + FE-8 ArtifactFrame guards', () => {
+  it('shows loading indicator while chat history is loading and guards async save across card switches (FE-5)', async () => {
+    const ctxRef: { current: StageContextValue | null } = { current: null };
+    const cardA: Card = { ...SAMPLE_CARD, id: 'card_a', title: 'Card A' };
+    const cardB: Card = { ...SAMPLE_CARD, id: 'card_b', title: 'Card B' };
+    registerInteractiveCard('sess-fe5', cardA);
+    registerInteractiveCard('sess-fe5', cardB);
+
+    function Harness({ loadingHistory, cardId }: { loadingHistory: boolean; cardId: string }) {
+      const stage = useStage();
+      ctxRef.current = stage;
+      const registerChatSlots = stage.registerChatSlots;
+      React.useEffect(() => {
+        return registerChatSlots({ sessionId: 'sess-fe5', loadingHistory });
+      }, [registerChatSlots, loadingHistory]);
+      return React.createElement<StageHostProps>(StageHost, {
+        target: { kind: 'interactive', cardId, sessionId: 'sess-fe5' },
+      });
+    }
+
+    const { rerender } = render(
+      React.createElement(
+        MemoryRouter,
+        { initialEntries: ['/home'], future: { v7_startTransition: true, v7_relativeSplatPath: true } },
+        React.createElement(StageProvider, null, React.createElement(Harness, { loadingHistory: true, cardId: 'unloaded_card' })),
+      ),
+    );
+
+    expect(await screen.findByTestId('interactive-stage-loading', {}, { timeout: 5000 })).toBeInTheDocument();
+
+    rerender(
+      React.createElement(
+        MemoryRouter,
+        { initialEntries: ['/home'], future: { v7_startTransition: true, v7_relativeSplatPath: true } },
+        React.createElement(StageProvider, null, React.createElement(Harness, { loadingHistory: false, cardId: 'unloaded_card' })),
+      ),
+    );
+    expect(await screen.findByTestId('interactive-stage-empty')).toBeInTheDocument();
+
+    // Switch to Card A, start async save, switch to Card B before it resolves -> must NOT leak saved badge or open artifact
+    let resolveSave!: (val: unknown) => void;
+    vi.spyOn(api, 'post').mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSave = resolve; }) as never,
+    );
+
+    rerender(
+      React.createElement(
+        MemoryRouter,
+        { initialEntries: ['/home'], future: { v7_startTransition: true, v7_relativeSplatPath: true } },
+        React.createElement(StageProvider, null, React.createElement(Harness, { loadingHistory: false, cardId: 'card_a' })),
+      ),
+    );
+    const saveBtn = await screen.findByRole('button', { name: 'Save as Artifact' });
+    fireEvent.click(saveBtn);
+
+    // Switch to Card B while Card A save is still pending
+    rerender(
+      React.createElement(
+        MemoryRouter,
+        { initialEntries: ['/home'], future: { v7_startTransition: true, v7_relativeSplatPath: true } },
+        React.createElement(StageProvider, null, React.createElement(Harness, { loadingHistory: false, cardId: 'card_b' })),
+      ),
+    );
+    expect(await screen.findByRole('heading', { name: 'Card B' })).toBeInTheDocument();
+
+    resolveSave({ data: { id: 'art-stale', title: 'Card A' } });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(screen.queryByText('Saved as Artifact')).toBeNull();
+    expect(ctxRef.current?.activeTarget).toBeNull();
+  });
+
+  it('ignores ArtifactFrame messages with null source, non-object data, or non-string id/kind (FE-8)', () => {
+    render(
+      React.createElement(
+        ThemeProvider,
+        null,
+        React.createElement(ArtifactFrame, {
+          url: '/api/v1/artifact-frame/guard',
+          title: 'Guarded frame',
+        }),
+      ),
+    );
+
+    const iframe = screen.getByTitle('Guarded frame') as HTMLIFrameElement;
+    const win = iframe.contentWindow!;
+    const postSpy = vi.spyOn(win, 'postMessage');
+
+    // Null source, primitive data, non-string kind/id must all be ignored without throwing
+    act(() => {
+      window.dispatchEvent(new MessageEvent('message', { data: { cognitrix: 1, type: 'ready' }, source: null }));
+      window.dispatchEvent(new MessageEvent('message', { data: 'not-an-object', source: win }));
+      window.dispatchEvent(new MessageEvent('message', { data: null, source: win }));
+      window.dispatchEvent(new MessageEvent('message', { data: { cognitrix: 1, type: 'call', id: '1', kind: 12345 }, source: win }));
+      window.dispatchEvent(new MessageEvent('message', { data: { cognitrix: 1, type: 'call', id: 99, kind: 'download' }, source: win }));
+    });
+
+    expect(postSpy).not.toHaveBeenCalled();
   });
 });

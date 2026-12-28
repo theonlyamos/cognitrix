@@ -10,6 +10,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { tr } from '@/lib/i18n';
 
 export type CardCalloutTone = 'neutral' | 'info' | 'ok' | 'warn' | 'danger';
 
@@ -33,35 +34,35 @@ const TONE_CONFIG: Record<
 > = {
   neutral: {
     Icon: MessageSquare,
-    label: 'Note',
+    get label() { return tr('ui.cards.primitives.cardCallout.note'); },
     borderClass: 'border-l-fg-dim',
     bgClass: 'bg-panel-2/60',
     iconClass: 'text-fg-dim',
   },
   info: {
     Icon: Info,
-    label: 'Information',
+    get label() { return tr('ui.cards.primitives.cardCallout.information'); },
     borderClass: 'border-l-info-ink',
     bgClass: 'bg-info/10',
     iconClass: 'text-info-ink',
   },
   ok: {
     Icon: CheckCircle2,
-    label: 'Success',
+    get label() { return tr('ui.cards.primitives.cardCallout.success'); },
     borderClass: 'border-l-[var(--ok-ink,var(--ok))]',
     bgClass: 'bg-ok/10',
     iconClass: 'text-[var(--ok-ink,var(--ok))]',
   },
   warn: {
     Icon: AlertTriangle,
-    label: 'Warning',
+    get label() { return tr('ui.cards.primitives.cardCallout.warning'); },
     borderClass: 'border-l-warn-ink',
     bgClass: 'bg-warn/10',
     iconClass: 'text-warn-ink',
   },
   danger: {
     Icon: AlertOctagon,
-    label: 'Error',
+    get label() { return tr('ui.cards.primitives.cardCallout.error'); },
     borderClass: 'border-l-danger-ink',
     bgClass: 'bg-danger/10',
     iconClass: 'text-danger-ink',
@@ -77,14 +78,18 @@ export function CardCallout({
 }: CardCalloutProps) {
   const [collapsed, setCollapsed] = useState(collapsible ? defaultCollapsed : false);
   const bodyId = useId();
-  const { Icon, label, borderClass, bgClass, iconClass } = TONE_CONFIG[tone];
+  const safeTone: CardCalloutTone =
+    typeof tone === 'string' && Object.prototype.hasOwnProperty.call(TONE_CONFIG, tone)
+      ? tone
+      : 'neutral';
+  const { Icon, label, borderClass, bgClass, iconClass } = TONE_CONFIG[safeTone] ?? TONE_CONFIG.neutral;
 
   const isExpanded = !collapsible || !collapsed;
 
   return (
     <div
-      role={tone === 'danger' ? 'alert' : 'note'}
-      data-tone={tone}
+      role={safeTone === 'danger' ? 'alert' : 'note'}
+      data-tone={safeTone}
       className={cn(
         'rounded-md border border-line border-l-[3px] px-3.5 py-2.5 text-fg',
         borderClass,

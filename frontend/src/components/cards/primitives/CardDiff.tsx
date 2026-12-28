@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Columns2, Rows2, UnfoldVertical } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { tr } from '@/lib/i18n';
 
 export interface CardDiffProps {
   title?: string;
@@ -293,14 +294,14 @@ export function CardDiff({
             <span className="text-[var(--ok-ink,var(--ok))]">
               <span aria-hidden="true">+</span>
               {diff.added}
-              <span className="sr-only"> additions</span>
+              <span className="sr-only">{' '}{tr('ui.cards.primitives.cardDiff.additions')}</span>
             </span>
           )}
           {diff.removed > 0 && (
             <span className="text-danger-ink">
               <span aria-hidden="true">-</span>
               {diff.removed}
-              <span className="sr-only"> removals</span>
+              <span className="sr-only">{' '}{tr('ui.cards.primitives.cardDiff.removals')}</span>
             </span>
           )}
         </span>
@@ -308,14 +309,14 @@ export function CardDiff({
 
       {diff.truncated && !identical && (
         <div className="border-b border-line bg-warn/10 px-3 py-1.5 font-mono text-[11px] text-warn-ink">
-          Showing first {MAX_LINES_PER_SIDE} lines per side (input had {diff.totalBefore} / {diff.totalAfter} lines).
+          {tr('ui.cards.primitives.cardDiff.showingFirstMaxLinesPer', { MAX_LINES_PER_SIDE, totalBefore: diff.totalBefore, totalAfter: diff.totalAfter })}
         </div>
       )}
 
       {identical ? (
         <div className="flex items-center gap-2 px-3 py-3 text-[13px] text-fg-dim">
           <Check className="h-4 w-4 text-[var(--ok-ink,var(--ok))]" aria-hidden="true" />
-          <span>No differences</span>
+          <span>{tr('ui.cards.primitives.cardDiff.noDifferences')}</span>
         </div>
       ) : resolvedLayout === 'split' ? (
         <div className="overflow-x-auto">
@@ -343,10 +344,10 @@ export function CardDiff({
                         <button
                           type="button"
                           onClick={() => expandChunk(chunk.id)}
-                          className="flex min-h-9 w-full items-center justify-center gap-1.5 px-3 py-1 font-sans text-[11.5px] text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg motion-reduce:transition-none"
+                          className="flex min-h-11 w-full items-center justify-center gap-1.5 px-3 py-1 font-sans text-[11.5px] text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg motion-reduce:transition-none md:min-h-9"
                         >
                           <UnfoldVertical className="h-3.5 w-3.5" aria-hidden="true" />
-                          Show {chunk.lines.length} unchanged lines
+                          {tr('ui.cards.primitives.cardDiff.showLengthUnchangedLines', { length: chunk.lines.length })}
                         </button>
                       </td>
                     </tr>
@@ -368,7 +369,7 @@ export function CardDiff({
                       {row.left?.op === 'remove' ? (
                         <>
                           <span aria-hidden="true">-</span>
-                          <span className="sr-only">Removed</span>
+                          <span className="sr-only">{tr('ui.cards.primitives.cardDiff.removed')}</span>
                         </>
                       ) : (
                         ''
@@ -396,7 +397,7 @@ export function CardDiff({
                       {row.right?.op === 'add' ? (
                         <>
                           <span aria-hidden="true">+</span>
-                          <span className="sr-only">Added</span>
+                          <span className="sr-only">{tr('ui.cards.primitives.cardDiff.added')}</span>
                         </>
                       ) : (
                         ''
@@ -434,10 +435,10 @@ export function CardDiff({
                         <button
                           type="button"
                           onClick={() => expandChunk(chunk.id)}
-                          className="flex min-h-9 w-full items-center justify-center gap-1.5 px-3 py-1 font-sans text-[11.5px] text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg motion-reduce:transition-none"
+                          className="flex min-h-11 w-full items-center justify-center gap-1.5 px-3 py-1 font-sans text-[11.5px] text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg motion-reduce:transition-none md:min-h-9"
                         >
                           <UnfoldVertical className="h-3.5 w-3.5" aria-hidden="true" />
-                          Show {chunk.lines.length} unchanged lines
+                          {tr('ui.cards.primitives.cardDiff.showLengthUnchangedLines', { length: chunk.lines.length })}
                         </button>
                       </td>
                     </tr>
@@ -460,12 +461,12 @@ export function CardDiff({
                       {line.op === 'add' ? (
                         <>
                           <span aria-hidden="true">+</span>
-                          <span className="sr-only">Added</span>
+                          <span className="sr-only">{tr('ui.cards.primitives.cardDiff.added')}</span>
                         </>
                       ) : line.op === 'remove' ? (
                         <>
                           <span aria-hidden="true">-</span>
-                          <span className="sr-only">Removed</span>
+                          <span className="sr-only">{tr('ui.cards.primitives.cardDiff.removed')}</span>
                         </>
                       ) : (
                         ''

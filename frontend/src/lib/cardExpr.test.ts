@@ -137,6 +137,13 @@ describe('cardExpr built-in helpers', () => {
     expect(evaluateExpr('max([])')).toBeNull();
     expect(evaluateExpr('round(3.14159, 2)')).toBe(3.14);
     expect(evaluateExpr('round(1.005, 2)')).toBe(1.01);
+    expect(evaluateExpr('round(-1.005, 2)')).toBe(-1.01);
+    expect(evaluateExpr('round(2.5)')).toBe(3);
+    expect(evaluateExpr('round(-2.5)')).toBe(-3);
+    expect(evaluateExpr('round(-0.5)')).toBe(-1);
+    expect(Object.is(evaluateExpr('round(-0.001, 2)'), 0)).toBe(true);
+    expect(evaluateExpr('round(15, -1)')).toBe(20);
+    expect(evaluateExpr('round(-15, -1)')).toBe(-20);
     expect(evaluateExpr('round(3.6)')).toBe(4);
     expect(evaluateExpr('floor(3.9)')).toBe(3);
     expect(evaluateExpr('ceil(3.1)')).toBe(4);
@@ -198,6 +205,15 @@ describe('cardExpr built-in helpers', () => {
     expect(evaluateExpr('trim("  hi  ")')).toBe('hi');
     expect(evaluateExpr('concat("a", "-", 2, null)')).toBe('a-2');
     expect(evaluateExpr('contains("hello world", "world")')).toBe(true);
+    expect(evaluateExpr('contains("hello world", null)')).toBe(false);
+    expect(evaluateExpr('filter(rows, "name", "contains", null)', { rows })).toEqual([]);
+    expect(evaluateExpr('contains(obj, "a")', { obj: { a: 1 } })).toBe(true);
+    expect(evaluateExpr('contains(obj, "b")', { obj: { a: 1 } })).toBe(false);
+    expect(evaluateExpr('contains(obj, "toString")', { obj: { a: 1 } })).toBe(false);
+    expect(evaluateExpr('contains(obj, "__proto__")', { obj: { a: 1 } })).toBe(false);
+    expect(
+      evaluateExpr('pluck(filter(rows, "meta", "contains", "region"), "name")', { rows }),
+    ).toEqual(['Beta', 'Alpha', 'Gamma', 'Delta']);
     expect(evaluateExpr('contains([1, 2, 3], 2)')).toBe(true);
     expect(evaluateExpr('contains([1, 2, 3], 4)')).toBe(false);
     expect(evaluateExpr('startsWith("cognitrix", "cog")')).toBe(true);

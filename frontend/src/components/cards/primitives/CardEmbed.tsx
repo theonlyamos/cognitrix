@@ -5,6 +5,7 @@ import { useReducedMotion } from '@/hooks/useReducedMotion';
 import { PRESETS, themeVariables, type Appearance } from '@/lib/theme/themes';
 import { themeFor } from '@/lib/theme/store';
 import { cn } from '@/lib/utils';
+import { tr } from '@/lib/i18n';
 
 export interface CardEmbedProps {
   title: string;
@@ -56,6 +57,8 @@ function collectResolvedTokens(
 
 function buildSrcDoc(html: string): string {
   const themeBridgeScript = `(function(){
+  var TOKEN_NAME_RE=/^--[a-z0-9-]+$/;
+  var UNSAFE_VAL_RE=/[;{}\\\\\\r\\n]|url\\s*\\(/i;
   function applyTheme(d){
     if(!d||d.cognitrix!==1||d.type!=='theme')return;
     var root=document.documentElement;
@@ -67,14 +70,15 @@ function buildSrcDoc(html: string): string {
       var keys=Object.keys(d.tokens);
       for(var i=0;i<keys.length;i++){
         var k=keys[i];
-        if(k.indexOf('--')===0&&typeof d.tokens[k]==='string'){
-          root.style.setProperty(k,d.tokens[k]);
+        var v=d.tokens[k];
+        if(TOKEN_NAME_RE.test(k)&&typeof v==='string'&&v.length<=256&&!UNSAFE_VAL_RE.test(v)){
+          root.style.setProperty(k,v);
         }
       }
     }
     try{window.dispatchEvent(new CustomEvent('cognitrix:theme',{detail:d}));}catch(_){}
   }
-  window.addEventListener('message',function(e){applyTheme(e&&e.data);});
+  window.addEventListener('message',function(e){if(!e||e.source!==window.parent)return;applyTheme(e.data);});
   try{window.parent.postMessage({cognitrix:1,type:'ready'},'*');}catch(_){}
 })();`;
 
@@ -104,6 +108,7 @@ export function CardEmbed({
   streaming = false,
 }: CardEmbedProps) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const readyHandledRef = useRef(false);
   const [showFallback, setShowFallback] = useState(false);
   const themeCtx = useOptionalTheme();
   const osReducedMotion = useReducedMotion();
@@ -146,12 +151,18 @@ export function CardEmbed({
   }, [appearance, fallbackVars, reduceMotion]);
 
   useEffect(() => {
+    readyHandledRef.current = false;
+  }, [doc, streaming, showFallback]);
+
+  useEffect(() => {
     if (streaming || showFallback) return undefined;
     sendTheme();
     const onMessage = (event: MessageEvent) => {
+      if (readyHandledRef.current) return;
       if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) return;
       const msg = event.data as { cognitrix?: number; type?: string } | null;
       if (msg?.cognitrix === 1 && msg.type === 'ready') {
+        readyHandledRef.current = true;
         sendTheme();
       }
     };
@@ -166,19 +177,18 @@ export function CardEmbed({
         <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-fg">{title}</span>
         <button
           type="button"
-          aria-pressed={showFallback}
           onClick={() => setShowFallback((prev) => !prev)}
           className="inline-flex min-h-11 items-center gap-1.5 rounded border border-line bg-panel px-2 py-1 font-mono text-[11px] text-fg-dim transition-colors hover:border-fg-dim hover:text-fg motion-reduce:transition-none md:min-h-7"
         >
           {showFallback ? (
             <>
               <AppWindow className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Interactive</span>
+              <span>{tr('ui.cards.primitives.cardEmbed.interactive')}</span>
             </>
           ) : (
             <>
               <FileText className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Fallback</span>
+              <span>{tr('ui.cards.primitives.cardEmbed.fallback')}</span>
             </>
           )}
         </button>
@@ -200,7 +210,7 @@ export function CardEmbed({
           className="flex flex-col items-center justify-center gap-2 bg-panel-2/40 px-4 text-center text-[12.5px] text-fg-dim"
         >
           <Loader2 className="h-4 w-4 animate-spin text-accent-ink motion-reduce:animate-none" aria-hidden="true" />
-          <span>Preparing interactive view…</span>
+          <span>{tr('ui.cards.primitives.cardEmbed.preparingInteractiveView')}</span>
         </div>
       ) : (
         <iframe

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Check, Copy, FileCode } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { tr } from '@/lib/i18n';
 
 export interface CardCodeProps {
   code: string;
@@ -80,6 +81,27 @@ function tokenizeLine(line: string, language?: string): ReactNode {
   return nodes.length > 0 ? nodes : ' ';
 }
 
+function fallbackCopyText(text: string): boolean {
+  if (typeof document === 'undefined' || !document.body) return false;
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  textarea.style.pointerEvents = 'none';
+  document.body.appendChild(textarea);
+  textarea.select();
+  let ok = false;
+  try {
+    ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+  } catch {
+    ok = false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
+  return ok;
+}
+
 export function CardCode({
   code,
   language,
@@ -89,6 +111,7 @@ export function CardCode({
   copyable = true,
 }: CardCodeProps) {
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout>>();
 
   useEffect(() => () => clearTimeout(timerRef.current), []);
@@ -102,14 +125,25 @@ export function CardCode({
   const highlighted = useMemo(() => new Set(highlightLines ?? []), [highlightLines]);
 
   const handleCopy = async () => {
-    try {
-      if (!navigator.clipboard?.writeText) return;
-      await navigator.clipboard.writeText(code);
+    setCopyError(false);
+    let ok = false;
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(code);
+        ok = true;
+      } catch {
+        ok = fallbackCopyText(code);
+      }
+    } else {
+      ok = fallbackCopyText(code);
+    }
+    if (ok) {
       setCopied(true);
       clearTimeout(timerRef.current);
       timerRef.current = setTimeout(() => setCopied(false), 1500);
-    } catch {
+    } else {
       setCopied(false);
+      setCopyError(true);
     }
   };
 
@@ -134,25 +168,34 @@ export function CardCode({
             <button
               type="button"
               onClick={() => void handleCopy()}
-              aria-label={copied ? 'Copied code' : 'Copy code'}
+              aria-label={copied ? tr('ui.cards.primitives.cardCode.copiedCode') : tr('ui.cards.primitives.cardCode.copyCode')}
               className="ml-auto inline-flex min-h-11 min-w-11 items-center justify-center gap-1.5 rounded border border-line bg-panel-2 px-2 py-1 font-mono text-[11px] text-fg-dim transition-colors hover:border-fg-dim hover:text-fg motion-reduce:transition-none md:min-h-7 md:min-w-0"
             >
               {copied ? (
                 <>
                   <Check className="h-3.5 w-3.5 text-[var(--ok-ink,var(--ok))]" aria-hidden="true" />
-                  <span className="text-[var(--ok-ink,var(--ok))]">Copied</span>
+                  <span className="text-[var(--ok-ink,var(--ok))]">{tr('ui.cards.primitives.cardCode.copied')}</span>
                 </>
               ) : (
                 <>
                   <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Copy</span>
+                  <span>{tr('ui.cards.primitives.cardCode.copy')}</span>
                 </>
               )}
             </button>
           )}
           <span role="status" aria-live="polite" className="sr-only">
-            {copied ? 'Code copied to clipboard' : ''}
+            {copied ? tr('ui.cards.primitives.cardCode.codeCopiedToClipboard') : copyError ? tr('ui.cards.primitives.cardCode.couldNotCopyCodeTo') : ''}
           </span>
+        </div>
+      )}
+      {copyError && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="border-b border-line bg-panel px-3 py-1 font-mono text-[11px] text-danger-ink"
+        >
+          {tr('ui.cards.primitives.cardCode.couldNotCopyCodeTo')}
         </div>
       )}
 
@@ -172,7 +215,7 @@ export function CardCode({
                     isHighlighted && 'border-l-2 border-accent bg-accent/15 pl-[10px]',
                   )}
                 >
-                  {isHighlighted && <span className="sr-only">Highlighted line </span>}
+                  {isHighlighted && <span className="sr-only">{tr('ui.cards.primitives.cardCode.highlightedLine')}{' '}</span>}
                   {showLineNumbers && (
                     <span
                       aria-hidden="true"

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { BookmarkPlus, Check, Layers, Loader2 } from 'lucide-react';
 import { InfoCard } from '@/components/cards/InfoCard';
 import { useOptionalStage } from '@/context/StageContext';
@@ -17,6 +17,8 @@ const SAVING_LABEL = 'Saving…';
 // i18n-ignore
 const SAVED_LABEL = 'Saved as Artifact';
 // i18n-ignore
+const LOADING_VIEW_MESSAGE = 'Loading interactive view…';
+// i18n-ignore
 const EMPTY_STATE_MESSAGE = 'This interactive view is no longer available.';
 // i18n-ignore
 const CLOSE_STAGE_LABEL = 'Close Stage';
@@ -31,6 +33,7 @@ export interface InteractiveStageViewProps {
 export function InteractiveStageView({ target, onClose }: InteractiveStageViewProps) {
   const stage = useOptionalStage();
   const resolvedSessionId = target.sessionId ?? stage?.chatSlots?.sessionId ?? undefined;
+  const loadingHistory = Boolean(stage?.chatSlots?.loadingHistory);
   const sessionCard = useInteractiveCard(resolvedSessionId, target.cardId);
   const localCard = useInteractiveCard(undefined, target.cardId);
   const card = sessionCard ?? localCard;
@@ -38,6 +41,26 @@ export function InteractiveStageView({ target, onClose }: InteractiveStageViewPr
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState<{ id: string; title: string } | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+
+  const mountedRef = useRef(true);
+  const saveSeqRef = useRef(0);
+  const activeTargetRef = useRef({ sessionId: resolvedSessionId, cardId: target.cardId });
+  activeTargetRef.current = { sessionId: resolvedSessionId, cardId: target.cardId };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      saveSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    saveSeqRef.current += 1;
+    setSaving(false);
+    setSaved(null);
+    setSaveError(null);
+  }, [resolvedSessionId, target.cardId]);
 
   const heading =
     target.title?.trim() ||
@@ -47,25 +70,52 @@ export function InteractiveStageView({ target, onClose }: InteractiveStageViewPr
 
   const handleSave = async () => {
     if (!card || saving) return;
+    const reqSeq = ++saveSeqRef.current;
+    const sessionAtStart = resolvedSessionId;
+    const cardIdAtStart = target.cardId;
+    const isStale = () =>
+      !mountedRef.current ||
+      saveSeqRef.current !== reqSeq ||
+      activeTargetRef.current.sessionId !== sessionAtStart ||
+      activeTargetRef.current.cardId !== cardIdAtStart;
+
     setSaving(true);
     setSaveError(null);
     try {
-      const overrides = getCardOverrides(resolvedSessionId, card.id);
+      const overrides = getCardOverrides(sessionAtStart, card.id);
       const snapshotState = evaluateDerived({ ...(card.state ?? {}), ...overrides }, card.derived);
       const created = await saveCardAsArtifact(
         card,
         Object.keys(snapshotState).length > 0 ? snapshotState : undefined,
       );
+      if (isStale()) return;
       setSaved(created);
       stage?.openStage({ kind: 'artifact', id: created.id, label: created.title });
     } catch (err) {
+      if (isStale()) return;
       setSaveError(errorMessage(err, SAVE_FAILED_FALLBACK));
     } finally {
-      setSaving(false);
+      if (mountedRef.current && saveSeqRef.current === reqSeq) {
+        setSaving(false);
+      }
     }
   };
 
   if (!card) {
+    if (loadingHistory) {
+      return (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex h-full min-h-[240px] items-center justify-center gap-2 p-6 text-[13px] text-fg-dim"
+          data-testid="interactive-stage-loading"
+        >
+          <Loader2 size={16} className="animate-spin text-accent-ink" aria-hidden="true" />
+          <span>{LOADING_VIEW_MESSAGE}</span>
+        </div>
+      );
+    }
+
     return (
       <div
         className="flex h-full min-h-[240px] items-center justify-center p-6"

@@ -48,6 +48,7 @@ import { AppViewPanel } from '@/components/appviews/AppViewPanel';
 import { announceAppViewUpdate, appViewFrom, listAppViews, onOpenAppView, type AppViewSummary } from '@/lib/appViews';
 import { onCardAction, parseCard, requestCardAction } from '@/lib/cards';
 import { hydrateSessionCardStates } from '@/lib/cardStateStore';
+import { registerInteractiveCard } from '@/lib/interactiveCardRegistry';
 import { copyBackMessage, useChatChanges, type ChangeSource } from '@/lib/fileChanges';
 import { ChangesCards } from '@/components/changes/ChangesCard';
 import { ChangesPanel } from '@/components/changes/ChangesPanel';
@@ -982,6 +983,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // The same, for drawing: while a chat loads, show an empty transcript with
   // the box at the bottom instead of flashing the new-chat greeting.
   const [openingChat, setOpeningChatState] = useState<string | null>(linkedAtStart);
+  const [loadingHistory, setLoadingHistory] = useState(false);
   const setOpeningChat = useCallback((id: string | null) => {
     openingChatRef.current = id;
     setOpeningChatState(id);
@@ -1874,11 +1876,23 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const shownFrom = tail.start;
   const collapseTail = tail.collapse;
   const tailTopWatch = tail.topRef;
+  const registerHistoryCards = useCallback((sessionId: string | null | undefined, history: ChatMessage[]) => {
+    for (const msg of history) {
+      if (!msg.tools?.length) continue;
+      for (const tool of msg.tools) {
+        if (tool.card) {
+          registerInteractiveCard(sessionId, tool.card);
+        }
+      }
+    }
+  }, []);
+
   const paginatedChat = usePaginatedChat({
     autoLoadEnabled: shownFrom === 0 && !stick.atBottom,
     root: () => transcriptRef.current,
     beforePrepend: captureAnchor,
     onPrepend: ({ messages: nextHistory, prevHistoryCount, mergedRaw, startIndex, total }) => {
+      registerHistoryCards(activeRef.current, nextHistory);
       if (followSidRef.current && activeRunRef.current) {
         const run = activeRunRef.current;
         const globalBoundary = replayBoundary(mergedRaw, run, { startIndex, total });
@@ -2040,6 +2054,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       // ending, a run poll) must not take its place.
       if (openingChatRef.current && openingChatRef.current !== id) return false;
       const seq = ++loadSeqRef.current;
+      setLoadingHistory(true);
       try {
         const [loaded, runs] = await Promise.all([
           loadInitialChat(id),
@@ -2065,6 +2080,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         const run = runs.find((item) => item.session_id === id);
         const committed = commitInitialChat(loaded);
         const { messages: history, rawMessages, startIndex, total } = committed;
+        registerHistoryCards(id, history);
         setMessages(history);
         const historyTiers = extractHistoryServiceTiers(rawMessages, history);
         setServedTiers((prev) => (sameChat ? { ...prev, ...historyTiers } : historyTiers));
@@ -2123,9 +2139,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         ) return false;
         if (agentId) localStorage.removeItem(sessionKey(agentId));
         return false;
+      } finally {
+        if (seq === loadSeqRef.current) setLoadingHistory(false);
       }
     },
-    [adoptSession, agentId, clearComposerMedia, commitInitialChat, loadInitialChat, setIsStreaming, setMessages, setOpeningChat],
+    [adoptSession, agentId, clearComposerMedia, commitInitialChat, loadInitialChat, registerHistoryCards, setIsStreaming, setMessages, setOpeningChat],
   );
 
   const finishTurn = useCallback((
@@ -4087,6 +4105,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     chatStarted ?? '',
   ].join('\x1d');
 
+  const stageLoadingHistory = Boolean(openingChat) || loadingHistory || (!convosReady && !activeSessionId);
+
   useEffect(() => {
     if (!stageRegisterChatSlots) return;
     if (!stageActive) {
@@ -4095,6 +4115,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     }
     const unregister = stageRegisterChatSlots({
       sessionId: activeSessionId,
+      loadingHistory: stageLoadingHistory,
       agentId,
       agents: stageSlotsRef.current.agents.map((a) => ({ id: String(a.id), name: a.name })),
       onQuoteFromFile: (quote) => stageSlotsRef.current.addQuote(quote),
@@ -4229,6 +4250,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     stageCloseStage,
     stageCloseTab,
     activeSessionId,
+    stageLoadingHistory,
     agentId,
     agentsSlotKey,
     stageRenderKey,

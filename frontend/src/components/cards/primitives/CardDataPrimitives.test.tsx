@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -7,6 +9,13 @@ import { CardCode } from '@/components/cards/primitives/CardCode';
 import { CardCallout } from '@/components/cards/primitives/CardCallout';
 import { CardProgress } from '@/components/cards/primitives/CardProgress';
 import { CARD_EMBED_CSP, CardEmbed } from '@/components/cards/primitives/CardEmbed';
+import {
+  CardInput,
+  CardSelect,
+  CardSlider,
+  CardTable,
+  CardToggle,
+} from '@/components/cards/primitives/CardControls';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -163,6 +172,76 @@ describe('CardChart', () => {
 
     await userEvent.click(screen.getByRole('button', { name: /Mobile/ }));
     expect(onSelectPoint).toHaveBeenCalledWith(1, 'Mobile');
+  });
+
+  it('guards shrinking labels (UI-2), zero-total empty ring (UI-13), keyboard legend focus/activation (UI-8), and 44px legend buttons (UI-17)', async () => {
+    const onSelectPoint = vi.fn();
+    const { rerender } = render(
+      <CardChart
+        chart={{
+          kind: 'pie',
+          title: 'Shrinking Pie',
+          labels: ['A', 'B', 'C'],
+          series: [{ name: 'Val', values: [10, 20, 30] }],
+        }}
+        onSelectPoint={onSelectPoint}
+      />,
+    );
+
+    const btnC = screen.getByRole('button', { name: /C/ });
+    expect(btnC.className).toContain('min-h-11');
+    // Focus legend button -> updates tooltip via onFocus (UI-8)
+    fireEvent.focus(btnC);
+    expect(screen.getByTestId('chart-tooltip')).toHaveTextContent('C');
+
+    // Pressing Enter on legend button must NOT be hijacked by parent handleKeyDown (UI-8)
+    fireEvent.keyDown(btnC, { key: 'Enter' });
+    expect(onSelectPoint).not.toHaveBeenCalled();
+
+    // Shrink labels from 3 to 1 while inspectedIndex was 2 -> must NOT throw (UI-2)
+    rerender(
+      <CardChart
+        chart={{
+          kind: 'pie',
+          title: 'Shrinking Pie',
+          labels: ['Only'],
+          series: [{ name: 'Val', values: [0] }],
+        }}
+        onSelectPoint={onSelectPoint}
+      />,
+    );
+
+    // Zero total draws neutral dashed empty ring and shows 0% (UI-13)
+    const emptyRing = screen.getByTestId('pie-empty-ring');
+    expect(emptyRing).toHaveAttribute('stroke', 'var(--line)');
+    expect(emptyRing).toHaveAttribute('stroke-dasharray', '4 4');
+    expect(screen.getByRole('button', { name: /Only/ })).toHaveTextContent('0%');
+
+    // Also verify non-pie CardChart survives shrinking labels while inspectedIndex is out of range (UI-2)
+    rerender(
+      <CardChart
+        chart={{
+          kind: 'bar',
+          title: 'Shrinking Bar',
+          labels: ['M1', 'M2', 'M3'],
+          series: [{ name: 'S', values: [1, 2, 3] }],
+        }}
+      />,
+    );
+    const barGroup = screen.getByRole('group', { name: 'Shrinking Bar' });
+    fireEvent.keyDown(barGroup, { key: 'End' });
+    expect(screen.getByTestId('chart-tooltip')).toHaveTextContent('M3');
+    rerender(
+      <CardChart
+        chart={{
+          kind: 'bar',
+          title: 'Shrinking Bar',
+          labels: ['M1'],
+          series: [{ name: 'S', values: [Number.NaN] }],
+        }}
+      />,
+    );
+    expect(screen.queryByTestId('chart-tooltip')).not.toBeInTheDocument();
   });
 });
 
@@ -472,7 +551,206 @@ describe('CardEmbed', () => {
     expect(screen.getByTestId('embed-fallback')).toHaveTextContent('C major chord progression (C4-E4-G4)');
 
     const backBtn = screen.getByRole('button', { name: 'Interactive' });
+    expect(backBtn).not.toHaveAttribute('aria-pressed');
     await userEvent.click(backBtn);
     expect(screen.getByTitle('Audio Synth')).toBeInTheDocument();
+  });
+
+  it('throttles/one-shots ready handler and validates e.source & CSS tokens in themeBridgeScript (SEC-6)', () => {
+    render(
+      <CardEmbed
+        title="Security Demo"
+        html="<p>Test</p>"
+        fallback="Fallback text"
+      />,
+    );
+    const iframe = screen.getByTitle('Security Demo') as HTMLIFrameElement;
+    const srcDoc = iframe.getAttribute('srcdoc') ?? '';
+    expect(srcDoc).toContain('e.source!==window.parent');
+    expect(srcDoc).toContain('TOKEN_NAME_RE=/^--[a-z0-9-]+$/');
+    expect(srcDoc).toContain('v.length<=256');
+    expect(srcDoc).toContain('url\\s*\\(');
+
+    const postMessage = vi.fn();
+    const fakeWin = { postMessage };
+    Object.defineProperty(iframe, 'contentWindow', {
+      value: fakeWin,
+      configurable: true,
+    });
+
+    // Dispatch multiple ready messages — only first triggers sendTheme
+    window.dispatchEvent(new MessageEvent('message', { source: fakeWin as unknown as Window, data: { cognitrix: 1, type: 'ready' } }));
+    window.dispatchEvent(new MessageEvent('message', { source: fakeWin as unknown as Window, data: { cognitrix: 1, type: 'ready' } }));
+    window.dispatchEvent(new MessageEvent('message', { source: fakeWin as unknown as Window, data: { cognitrix: 1, type: 'ready' } }));
+    expect(postMessage).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('UI-1, UI-9, UI-11, UI-12, UI-14, UI-15, UI-16, UI-17, UI-18 regressions', () => {
+  it('CardCallout & CardProgress handle info tone and unknown runtime tone/status safely (UI-1, BE-4)', () => {
+    const { container: c1 } = render(
+      <CardCallout tone={'bogus' as never} text="Safe callout" />,
+    );
+    expect(c1.firstElementChild).toHaveAttribute('data-tone', 'neutral');
+
+    const { container: c2 } = render(
+      <CardProgress mode="bar" label="Info" value={50} max={100} tone="info" />,
+    );
+    expect(c2.firstElementChild).toHaveAttribute('data-tone', 'info');
+
+    const { container: c3 } = render(
+      <CardProgress mode="bar" label="Unknown" value={50} max={100} tone={'bogus' as never} />,
+    );
+    expect(c3.firstElementChild).toHaveAttribute('data-tone', 'neutral');
+
+    render(
+      <CardProgress
+        mode="steps"
+        steps={[{ label: 'Step X', status: 'unknown_status' as never }]}
+      />,
+    );
+    expect(screen.getByText('Pending')).toHaveClass('sr-only');
+  });
+
+  it('CardCode falls back to execCommand copy and shows error notice on failure (UI-14)', async () => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+    const execOk = vi.fn().mockReturnValue(true);
+    Object.defineProperty(document, 'execCommand', { value: execOk, configurable: true });
+
+    const { rerender } = render(<CardCode code="const x = 1;" language="ts" />);
+    await userEvent.click(screen.getByRole('button', { name: 'Copy code' }));
+    expect(execOk).toHaveBeenCalledWith('copy');
+    expect(screen.getByRole('button', { name: 'Copied code' })).toBeInTheDocument();
+
+    const execFail = vi.fn().mockReturnValue(false);
+    Object.defineProperty(document, 'execCommand', { value: execFail, configurable: true });
+    rerender(<CardCode code="const y = 2;" language="ts" />);
+    await userEvent.click(screen.getByRole('button', { name: /Cop(y|ied)/ }));
+    expect(screen.getAllByText('Could not copy code to clipboard.').length).toBeGreaterThan(0);
+  });
+
+  it('CardTable partitions non-numeric placeholders consistently after numbers and uses role=grid when selectable (UI-9, UI-17)', async () => {
+    render(
+      <CardTable
+        title="Metrics"
+        columns={['Name', 'Score']}
+        numeric={[false, true]}
+        sortable
+        searchable
+        rows={[
+          ['Missing', '—'],
+          ['High', '100'],
+          ['Low', '5'],
+          ['AlsoMissing', 'N/A'],
+        ]}
+        onSelectRow={vi.fn()}
+      />,
+    );
+
+    const grid = screen.getByRole('grid');
+    const sortBtn = screen.getByRole('button', { name: 'Score' });
+    expect(sortBtn.className).toContain('min-h-11');
+
+    // Ascending: 5, 100, then non-numeric placeholders
+    await userEvent.click(sortBtn);
+    const ascNames = [...grid.querySelectorAll('tbody tr')].map((tr) => tr.querySelector('td')?.textContent);
+    expect(ascNames.slice(0, 2)).toEqual(['Low', 'High']);
+    expect(ascNames.slice(2)).toEqual(['Missing', 'AlsoMissing']);
+
+    // Descending: 100, 5, then non-numeric placeholders still at the bottom
+    await userEvent.click(sortBtn);
+    const descNames = [...grid.querySelectorAll('tbody tr')].map((tr) => tr.querySelector('td')?.textContent);
+    expect(descNames.slice(0, 2)).toEqual(['High', 'Low']);
+    expect(descNames.slice(2)).toEqual(['AlsoMissing', 'Missing']);
+  });
+
+  it('CardInput number uses text+decimal, keeps out-of-range error on blur, and wires aria-describedby (UI-11, UI-17)', async () => {
+    const onChange = vi.fn();
+    render(
+      <CardInput
+        label="Seats"
+        value={5}
+        inputType="number"
+        min={1}
+        max={10}
+        description="Between 1 and 10"
+        onChange={onChange}
+      />,
+    );
+
+    const input = screen.getByLabelText('Seats') as HTMLInputElement;
+    expect(input).toHaveAttribute('type', 'text');
+    expect(input).toHaveAttribute('inputmode', 'decimal');
+    const desc = screen.getByText('Between 1 and 10');
+    expect(input.getAttribute('aria-describedby')).toBe(desc.id);
+
+    // Typing "-" is not wiped and typing out-of-range value preserves error across blur
+    await userEvent.clear(input);
+    await userEvent.type(input, '-');
+    expect(input.value).toBe('-');
+    await userEvent.type(input, '5');
+    expect(input.value).toBe('-5');
+    fireEvent.blur(input);
+    expect(input.value).toBe('-5');
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent('Must be at least 1');
+    expect(input.getAttribute('aria-describedby')).toBe(alert.id);
+  });
+
+  it('CardSelect segmented radiogroup implements roving tabIndex and moves focus on Arrow keys (UI-12)', () => {
+    const onChange = vi.fn();
+    render(
+      <CardSelect
+        label="Mode"
+        value="a"
+        variant="segmented"
+        options={[
+          { value: 'a', label: 'Alpha' },
+          { value: 'b', label: 'Beta' },
+          { value: 'c', label: 'Gamma' },
+        ]}
+        onChange={onChange}
+      />,
+    );
+
+    const radios = screen.getAllByRole('radio');
+    expect(radios[0]).toHaveAttribute('tabindex', '0');
+    expect(radios[1]).toHaveAttribute('tabindex', '-1');
+    expect(radios[2]).toHaveAttribute('tabindex', '-1');
+
+    radios[0].focus();
+    fireEvent.keyDown(screen.getByRole('radiogroup'), { key: 'ArrowRight' });
+    expect(onChange).toHaveBeenCalledWith('b');
+    expect(document.activeElement).toBe(radios[1]);
+  });
+
+  it('CardSlider sanitizes degenerate bounds and uses accent-accent-ink without appearance-none (UI-16) and CardToggle has expanded touch target (UI-17)', () => {
+    render(
+      <>
+        <CardSlider label="Degenerate" value={5} min={10} max={5} step={-2} onChange={vi.fn()} />
+        <CardToggle label="Enabled" checked={false} onChange={vi.fn()} />
+      </>,
+    );
+
+    const slider = screen.getByLabelText('Degenerate') as HTMLInputElement;
+    expect(slider).toBeDisabled();
+    expect(slider.min).toBe('10');
+    expect(slider.max).toBe('10');
+    expect(slider.step).toBe('1');
+    expect(slider.className).not.toContain('appearance-none');
+    expect(slider.className).toContain('accent-accent-ink');
+
+    const toggle = screen.getByRole('switch', { name: 'Enabled' });
+    expect(toggle.className).toContain('before:-inset-y-2.5');
+  });
+
+  it('app.css drops paint containment on .cui-root, uses --ok-ink for hljs-string, removes dead .cui-diff-split, and defines @container cui layout helpers (UI-15, UI-18)', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
+    expect(css).toContain('contain: layout style;');
+    expect(css).not.toContain('contain: layout style paint;');
+    expect(css).toContain('.md .hljs-string, .md .hljs-regexp, .md .hljs-addition { color: var(--ok-ink, var(--ok)); }');
+    expect(css).not.toContain('.cui-diff-split');
+    expect(css).toContain('.cui-stack-row');
+    expect(css).toContain('.cui-grid-cols-2');
   });
 });

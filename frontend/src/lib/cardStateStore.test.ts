@@ -14,6 +14,7 @@ import {
   getCardOverrides,
   getPressedButton,
   hydrateSessionCardStates,
+  migrateCardState,
   patchCardState,
   resetCardState,
   setCardStateKey,
@@ -115,7 +116,8 @@ describe('cardStateStore', () => {
     patchCardState('local', 'many-keys', many);
     expect(Object.keys(getCardOverrides('local', 'many-keys')).length).toBe(MAX_CARD_KEYS);
 
-    // Max 16 KB per card
+    // Max 32 KB per card (aligned with backend MAX_STATE_BYTES = 32_768)
+    expect(MAX_CARD_BYTES).toBe(32 * 1024);
     setCardStateKey('local', 'size-card', 'small', 'ok');
     setCardStateKey('local', 'size-card', 'huge', 'x'.repeat(MAX_CARD_BYTES + 100));
     expect(getCardOverrides('local', 'size-card')).toEqual({ small: 'ok' });
@@ -253,5 +255,124 @@ describe('cardStateStore', () => {
     // Offline hydration fails silently without throwing
     getSpy.mockRejectedValueOnce(new Error('503 Service Unavailable'));
     await expect(hydrateSessionCardStates('sess-h')).resolves.toBeUndefined();
+  });
+
+  it('guards resetPendingByCard and in-flight hydration with monotonic mutationVersion (FE-6)', async () => {
+    vi.useFakeTimers();
+
+    // 1. In-flight PATCH v1 resolving after resetCardState (v2) must NOT clear resetPendingByCard
+    let resolvePatch1!: (val: unknown) => void;
+    const patchSpy = vi
+      .spyOn(api, 'patch')
+      .mockImplementationOnce(
+        () => new Promise((resolve) => { resolvePatch1 = resolve; }) as never,
+      )
+      .mockResolvedValue({ data: { ok: true } } as never);
+
+    setCardStateKey('sess-race', 'c1', 'qty', 5);
+    await vi.advanceTimersByTimeAsync(SYNC_DEBOUNCE_MS);
+    expect(patchSpy).toHaveBeenCalledTimes(1);
+
+    // User resets while PATCH #1 is still in flight
+    resetCardState('sess-race', 'c1');
+    expect(getCardOverrides('sess-race', 'c1')).toEqual({});
+
+    // PATCH #1 resolves late — must NOT clear resetPendingByCard
+    resolvePatch1({ data: { ok: true } });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const getSpy = vi.spyOn(api, 'get').mockResolvedValueOnce({
+      data: { states: { c1: { qty: 5 } } },
+    } as never);
+    await hydrateSessionCardStates('sess-race');
+    expect(getCardOverrides('sess-race', 'c1')).toEqual({});
+
+    // 2. Slow GET started before a local edit/reset must not clobber mutations made while GET was in flight
+    let resolveSlowGet!: (val: unknown) => void;
+    getSpy.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSlowGet = resolve; }) as never,
+    );
+    const hydratePromise = hydrateSessionCardStates('sess-race');
+
+    // Local mutation happens while GET is in flight
+    setCardStateKey('sess-race', 'c2', 'mode', 'fresh');
+    resolveSlowGet({ data: { states: { c2: { mode: 'stale', extra: 'stale' } } } });
+    await hydratePromise;
+
+    expect(getCardOverrides('sess-race', 'c2')).toEqual({ mode: 'fresh' });
+  });
+
+  it('keeps getCardSnapshot pure (no localStorage reads/writes during render) and allows server updates to non-dirty fields (FE-6)', async () => {
+    // Seed stale localStorage before load (simulates reload with another device's older local cache)
+    localStorage.setItem(
+      CARD_STATE_STORAGE_KEY,
+      JSON.stringify({
+        v: 1,
+        cards: {
+          'sess-sync:c1': {
+            overrides: { shared: 'stale-local', dirtyField: 'old-local' },
+            updatedAt: 100,
+          },
+        },
+      }),
+    );
+    localStorage.setItem(LEGACY_PRESSED_STORAGE_KEY, JSON.stringify({ leg1: 'Done' }));
+
+    // Trigger one-time ensureLoaded via initial hook mount
+    const { rerender } = renderHook(({ id }) => useCardState('sess-sync', id), {
+      initialProps: { id: 'c1' },
+    });
+
+    // Subsequent renders of untouched cards must perform ZERO localStorage reads or writes
+    const getItemSpy = vi.spyOn(Storage.prototype, 'getItem');
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem');
+    rerender({ id: 'untouched-card' });
+    rerender({ id: 'leg1' });
+    expect(getItemSpy).not.toHaveBeenCalled();
+    expect(setItemSpy).not.toHaveBeenCalled();
+    getItemSpy.mockRestore();
+    setItemSpy.mockRestore();
+
+    // Mark only dirtyField locally; shared remains non-dirty from stale localStorage
+    setCardStateKey('sess-sync', 'c1', 'dirtyField', 'user-new');
+    vi.spyOn(api, 'get').mockResolvedValueOnce({
+      data: {
+        states: {
+          c1: { shared: 'server-cross-device', dirtyField: 'server-old' },
+        },
+      },
+    } as never);
+
+    await hydrateSessionCardStates('sess-sync');
+    expect(getCardOverrides('sess-sync', 'c1')).toEqual({
+      shared: 'server-cross-device',
+      dirtyField: 'user-new',
+    });
+  });
+
+  it('migrates overrides and dirty keys across card IDs without clobbering existing target keys (FE-2)', async () => {
+    setCardStateKey('sess-mig', 'tmp-stream-id', 'qty', 7);
+    setCardStateKey('sess-mig', 'tmp-stream-id', 'shared', 'from-old');
+    setCardStateKey('sess-mig', 'final-id', 'shared', 'keep-target');
+
+    migrateCardState('sess-mig', 'tmp-stream-id', 'final-id');
+
+    expect(getCardOverrides('sess-mig', 'tmp-stream-id')).toEqual({});
+    expect(getCardOverrides('sess-mig', 'final-id')).toEqual({
+      shared: 'keep-target',
+      qty: 7,
+    });
+
+    // Migrated dirty key `qty` is still protected during hydration
+    vi.spyOn(api, 'get').mockResolvedValueOnce({
+      data: { states: { 'final-id': { qty: 1, serverKey: 'ok' } } },
+    } as never);
+    await hydrateSessionCardStates('sess-mig');
+    expect(getCardOverrides('sess-mig', 'final-id')).toEqual({
+      shared: 'keep-target',
+      qty: 7,
+      serverKey: 'ok',
+    });
   });
 });
