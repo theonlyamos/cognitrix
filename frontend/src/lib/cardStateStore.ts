@@ -491,9 +491,15 @@ async function flushServerSync(sessionId: string, cardId: string): Promise<void>
     }
   } catch {
     // Offline or backend unavailable: local overrides and pending metadata
-    // remain persisted in localStorage.
+    // remain persisted in localStorage. If the entry was already evicted from
+    // local storage while this sync was in flight, drop its stale pending
+    // metadata so a later hydration cannot send an empty payload and wipe the server.
     if (generation === storeGeneration && getStateMutationVersion(key) === versionAtSend) {
       evictedPendingPayloads.delete(key);
+      if (!entries.has(key)) {
+        dirtyKeysByCard.delete(key);
+        resetPendingByCard.delete(key);
+      }
     }
   } finally {
     if (generation === storeGeneration) {
@@ -1083,7 +1089,7 @@ export async function hydrateSessionCardStates(sessionId: string): Promise<void>
     pendingCardIds.push(cid);
   };
   for (const [key, dirty] of dirtyKeysByCard) {
-    if (dirty.size > 0) {
+    if (dirty.size > 0 && entries.has(key)) {
       collectPending(key);
     }
   }
