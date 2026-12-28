@@ -18,6 +18,7 @@ from ...api.routes.automations import automations_api, hooks_api
 from ...api.routes.base import api_router
 from ...api.routes.board import board_api
 from ...api.routes.browser import browser_api
+from ...api.routes.card_embed import card_embed_frame_api
 from ...api.routes.channels import channel_hooks_api, channels_api
 from ...api.routes.chat_sharing import chat_sharing_api
 from ...api.routes.computer import computer_api
@@ -69,6 +70,7 @@ api_router.include_router(public_api)
 api_router.include_router(public_agent_api)
 api_router.include_router(public_links_api)
 api_router.include_router(artifact_frame_api)
+api_router.include_router(card_embed_frame_api)
 api_router.include_router(produced_file_content_api)
 api_router.include_router(app_view_frame_api)
 api_router.include_router(hooks_api)

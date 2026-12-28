@@ -302,4 +302,22 @@ describe('cards.ts BE-9/FE-7 buttonMessage & linear parsePress', () => {
     expect(elapsed).toBeLessThan(50);
     expect(res?.state).toBeUndefined();
   });
+
+  it('escapes backslashes before pipes in Markdown table cells (renderCardToMarkdown)', () => {
+    const card: Card = {
+      id: 'escape-cell',
+      title: 'Escaping',
+      blocks: [
+        {
+          type: 'table',
+          columns: ['Path', 'Note'],
+          rows: [
+            ['C:\\dir\\', 'a\\|b'],
+          ],
+        },
+      ],
+    };
+    const md = renderCardToMarkdown(card);
+    expect(md).toContain('| C:\\\\dir\\\\ | a\\\\\\|b |');
+  });
 });

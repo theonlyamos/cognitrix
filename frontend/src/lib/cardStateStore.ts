@@ -384,6 +384,7 @@ function scheduleServerSync(sessionId: string | null | undefined, cardId: string
       () => {
         if (getMutationVersion(key) === versionAtSend) {
           resetPendingByCard.delete(key);
+          dirtyKeysByCard.delete(key);
         }
       },
       () => {
@@ -742,30 +743,37 @@ export function setPressedButton(
   notifyKey(key);
 }
 
-function extractHydratedCardStates(data: unknown): Array<[string, Record<string, unknown>]> {
-  const result: Array<[string, Record<string, unknown>]> = [];
-  if (!isPlainObject(data)) return result;
+function extractHydratedCardStates(data: unknown): Map<string, Record<string, unknown>> | null {
+  if (!isPlainObject(data)) return null;
+  const result = new Map<string, Record<string, unknown>>();
 
   // Shape 1: { items: [{ card_id, state }] }
-  if (Array.isArray(data.items)) {
+  if (objectHasOwn(data, 'items')) {
+    if (!Array.isArray(data.items)) return null;
     for (const item of data.items) {
       if (!isPlainObject(item)) continue;
       const cid = typeof item.card_id === 'string' ? item.card_id : typeof item.cardId === 'string' ? item.cardId : '';
-      if (cid && isPlainObject(item.state)) {
-        result.push([cid, item.state]);
+      if (cid && !isBlockedKey(cid) && isPlainObject(item.state)) {
+        result.set(cid, item.state);
       }
     }
     return result;
   }
 
   // Shape 2: { states: { [cardId]: stateObj } }, { card_states: ... }, or { cards: ... }
-  const mapSource = isPlainObject(data.states)
-    ? data.states
-    : isPlainObject(data.card_states)
-      ? data.card_states
-      : isPlainObject(data.cards)
-        ? data.cards
-        : data;
+  let mapSource: Record<string, unknown>;
+  if (objectHasOwn(data, 'states')) {
+    if (!isPlainObject(data.states)) return null;
+    mapSource = data.states;
+  } else if (objectHasOwn(data, 'card_states')) {
+    if (!isPlainObject(data.card_states)) return null;
+    mapSource = data.card_states;
+  } else if (objectHasOwn(data, 'cards')) {
+    if (!isPlainObject(data.cards)) return null;
+    mapSource = data.cards;
+  } else {
+    mapSource = data;
+  }
 
   for (const cid of Object.keys(mapSource)) {
     if (isBlockedKey(cid)) continue;
@@ -777,9 +785,9 @@ function extractHydratedCardStates(data: unknown): Array<[string, Record<string,
       isPlainObject(raw.state) &&
       Object.keys(raw).every((k) => k === 'state' || k === 'updated_at' || k === 'updatedAt' || k === 'card_id' || k === 'cardId')
     ) {
-      result.push([cid, raw.state]);
+      result.set(cid, raw.state);
     } else {
-      result.push([cid, raw]);
+      result.set(cid, raw);
     }
   }
 
@@ -801,23 +809,48 @@ export async function hydrateSessionCardStates(sessionId: string): Promise<void>
     return;
   }
 
-  const pairs = extractHydratedCardStates(data);
-  if (pairs.length === 0) return;
+  const remoteByCardId = extractHydratedCardStates(data);
+  if (remoteByCardId === null) return;
+
+  const sessionPrefix = `${sessionId}:`;
+  const targetKeys = new Map<string, Record<string, unknown> | undefined>();
+
+  // Include all cards currently cached for this session so cards reset/deleted
+  // on another device have their non-dirty cached overrides reconciled away.
+  for (const existingKey of entries.keys()) {
+    if (existingKey.startsWith(sessionPrefix)) {
+      targetKeys.set(existingKey, undefined);
+    }
+  }
+  for (const [cid, rawRemote] of remoteByCardId) {
+    targetKeys.set(cardKey(sessionId, cid), rawRemote);
+  }
+
+  if (targetKeys.size === 0) return;
 
   const changedKeys: string[] = [];
 
-  for (const [cid, rawRemote] of pairs) {
-    const key = cardKey(sessionId, cid);
+  for (const [key, rawRemote] of targetKeys) {
     // Do not clobber a card that was locally reset while reset PATCH is pending
     // or mutated locally while this GET was in flight.
     if (resetPendingByCard.has(key)) continue;
     if (getMutationVersion(key) !== (versionSnapshot.get(key) ?? 0)) continue;
 
-    const remoteClean = sanitizeStateObject(rawRemote);
+    const remoteClean = rawRemote ? sanitizeStateObject(rawRemote) : {};
     const prev = entries.get(key);
     const dirty = dirtyKeysByCard.get(key);
     const merged: Record<string, ExprValue> = prev ? { ...prev.overrides } : {};
     let changed = false;
+
+    // Remove cached non-dirty overrides that are absent from the server snapshot
+    // (e.g., card reset or field cleared on another device).
+    for (const field of Object.keys(merged)) {
+      if (dirty?.has(field)) continue;
+      if (!objectHasOwn(remoteClean, field)) {
+        delete merged[field];
+        changed = true;
+      }
+    }
 
     for (const field of Object.keys(remoteClean)) {
       // Never clobber locally dirty keys edited in this session,
@@ -838,13 +871,21 @@ export async function hydrateSessionCardStates(sessionId: string): Promise<void>
     }
 
     if (changed) {
-      const updated: StoredCardEntry = {
-        overrides: merged,
-        updatedAt: prev?.updatedAt ?? nextTimestamp(),
-        ...(prev?.pressed !== undefined ? { pressed: prev.pressed } : {}),
-      };
-      entries.set(key, updated);
-      updateSnapshot(key, updated);
+      if (
+        Object.keys(merged).length === 0 &&
+        (prev?.pressed === undefined || prev.pressed === null)
+      ) {
+        entries.delete(key);
+        snapshots.delete(key);
+      } else {
+        const updated: StoredCardEntry = {
+          overrides: merged,
+          updatedAt: prev?.updatedAt ?? nextTimestamp(),
+          ...(prev?.pressed !== undefined ? { pressed: prev.pressed } : {}),
+        };
+        entries.set(key, updated);
+        updateSnapshot(key, updated);
+      }
       changedKeys.push(key);
     }
   }

@@ -375,4 +375,106 @@ describe('cardStateStore', () => {
       serverKey: 'ok',
     });
   });
+
+  it('reconciles deleted cards and omitted non-dirty fields during hydration while preserving pending local edits', async () => {
+    vi.useFakeTimers();
+
+    // Seed localStorage with pre-existing cached state for two cards in sess-rec
+    // plus an unrelated session that must not be touched.
+    localStorage.setItem(
+      CARD_STATE_STORAGE_KEY,
+      JSON.stringify({
+        v: 1,
+        cards: {
+          'sess-rec:c-reset': {
+            overrides: { qty: 9 },
+            pressed: 'Approved',
+            updatedAt: 100,
+          },
+          'sess-rec:c-partial': {
+            overrides: { keep: 'old', dropped: 'stale' },
+            updatedAt: 101,
+          },
+          'other-sess:c-keep': {
+            overrides: { qty: 4 },
+            updatedAt: 102,
+          },
+        },
+      }),
+    );
+
+    const { result } = renderHook(() => useCardState('sess-rec', 'c-reset', { qty: 1 }));
+    expect(result.current.overrides).toEqual({ qty: 9 });
+    expect(result.current.state.qty).toBe(9);
+    expect(result.current.pressed).toBe('Approved');
+
+    // 1. Server returns { states: {} } (another device reset all cards in sess-rec)
+    const getSpy = vi.spyOn(api, 'get').mockResolvedValueOnce({
+      data: { states: {} },
+    } as never);
+
+    await act(async () => {
+      await hydrateSessionCardStates('sess-rec');
+    });
+    expect(getCardOverrides('sess-rec', 'c-reset')).toEqual({});
+    expect(result.current.overrides).toEqual({});
+    expect(result.current.state.qty).toBe(1);
+    expect(result.current.pressed).toBe('Approved');
+    expect(getCardOverrides('sess-rec', 'c-partial')).toEqual({});
+    // Other session remains untouched
+    expect(getCardOverrides('other-sess', 'c-keep')).toEqual({ qty: 4 });
+
+    // 2. Partial server snapshot drops non-dirty omitted fields while keeping pending local dirty edits
+    clearCardStateStoreForTests();
+    localStorage.setItem(
+      CARD_STATE_STORAGE_KEY,
+      JSON.stringify({
+        v: 1,
+        cards: {
+          'sess-rec:c-partial': {
+            overrides: { keep: 'v1', dropped: 'stale', pendingLocal: 'old' },
+            updatedAt: 200,
+          },
+        },
+      }),
+    );
+    // Make a pending local edit to pendingLocal (not yet synced)
+    setCardStateKey('sess-rec', 'c-partial', 'pendingLocal', 'fresh-local');
+    getSpy.mockResolvedValueOnce({
+      data: { states: { 'c-partial': { keep: 'v2' } } },
+    } as never);
+    await act(async () => {
+      await hydrateSessionCardStates('sess-rec');
+    });
+    expect(getCardOverrides('sess-rec', 'c-partial')).toEqual({
+      keep: 'v2',
+      pendingLocal: 'fresh-local',
+    });
+
+    // 3. Once debounced PATCH completes, the synced key becomes reconcilable on a subsequent server reset
+    const patchSpy = vi.spyOn(api, 'patch').mockResolvedValue({ data: { ok: true } } as never);
+    await vi.advanceTimersByTimeAsync(SYNC_DEBOUNCE_MS);
+    expect(patchSpy).toHaveBeenCalledTimes(1);
+
+    getSpy.mockResolvedValueOnce({ data: { states: {} } } as never);
+    await act(async () => {
+      await hydrateSessionCardStates('sess-rec');
+    });
+    expect(getCardOverrides('sess-rec', 'c-partial')).toEqual({});
+
+    // 4. Malformed non-object / invalid wrapper response does NOT wipe cached overrides
+    setCardStateKey('sess-rec', 'c-safe', 'x', 42);
+    await vi.advanceTimersByTimeAsync(SYNC_DEBOUNCE_MS);
+    getSpy.mockResolvedValueOnce({ data: null } as never);
+    await act(async () => {
+      await hydrateSessionCardStates('sess-rec');
+    });
+    expect(getCardOverrides('sess-rec', 'c-safe')).toEqual({ x: 42 });
+
+    getSpy.mockResolvedValueOnce({ data: { states: 'invalid' } } as never);
+    await act(async () => {
+      await hydrateSessionCardStates('sess-rec');
+    });
+    expect(getCardOverrides('sess-rec', 'c-safe')).toEqual({ x: 42 });
+  });
 });

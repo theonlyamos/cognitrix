@@ -105,7 +105,7 @@ interface MdScope {
 }
 
 function escapeCell(raw: string): string {
-  return raw.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
+  return raw.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
 }
 
 function formatStateValue(value: unknown): string {

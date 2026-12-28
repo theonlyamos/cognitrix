@@ -8,7 +8,7 @@ import { CardDiff } from '@/components/cards/primitives/CardDiff';
 import { CardCode } from '@/components/cards/primitives/CardCode';
 import { CardCallout } from '@/components/cards/primitives/CardCallout';
 import { CardProgress } from '@/components/cards/primitives/CardProgress';
-import { CARD_EMBED_CSP, CardEmbed } from '@/components/cards/primitives/CardEmbed';
+import { CARD_EMBED_CSP, CARD_EMBED_FRAME_PATH, CardEmbed } from '@/components/cards/primitives/CardEmbed';
 import {
   CardInput,
   CardSelect,
@@ -482,13 +482,13 @@ describe('CardEmbed', () => {
     expect(screen.getByTitle('Interactive Plot')).toHaveStyle({ height: '320px' });
   });
 
-  it('enforces strict opaque sandbox, exact CSP meta tag, referrerPolicy, and theme bridge payload', () => {
+  it('serves embeds via server-hosted sandbox frame (no srcDoc), enforces opaque sandbox, and posts render+theme payload', () => {
     document.documentElement.classList.add('dark', 'reduce-motion');
 
     render(
       <CardEmbed
         title="Sandbox Demo"
-        html="<canvas id='c'></canvas>"
+        html="<canvas id='c'></canvas><script>window.__ran=1</script>"
         fallback="Canvas summary"
       />,
     );
@@ -504,13 +504,12 @@ describe('CardEmbed', () => {
     expect(sandbox).not.toContain('allow-forms');
 
     expect(iframe.getAttribute('referrerpolicy')).toBe('no-referrer');
+    expect(iframe.getAttribute('srcdoc')).toBeNull();
+    expect(iframe.getAttribute('src')).toMatch(new RegExp(`${CARD_EMBED_FRAME_PATH.replace(/\//g, '\\/')}$`));
+    expect(CARD_EMBED_CSP).toContain("connect-src 'none'");
+    expect(CARD_EMBED_CSP).toContain("script-src 'unsafe-inline'");
 
-    const srcDoc = iframe.getAttribute('srcdoc') ?? '';
-    expect(srcDoc).toContain(`<meta http-equiv="Content-Security-Policy" content="${CARD_EMBED_CSP}">`);
-    expect(srcDoc).toContain("d.cognitrix!==1||d.type!=='theme'");
-    expect(srcDoc).toContain("<canvas id='c'></canvas>");
-
-    // Verify theme postMessage on load & ready
+    // Verify atomic render+theme postMessage on load
     const postMessage = vi.fn();
     Object.defineProperty(iframe, 'contentWindow', {
       value: { postMessage },
@@ -518,10 +517,12 @@ describe('CardEmbed', () => {
     });
 
     fireEvent.load(iframe);
+    expect(postMessage).toHaveBeenCalledTimes(1);
     expect(postMessage).toHaveBeenCalledWith(
       expect.objectContaining({
         cognitrix: 1,
-        type: 'theme',
+        type: 'render',
+        html: "<canvas id='c'></canvas><script>window.__ran=1</script>",
         theme: 'dark',
         reduceMotion: true,
         tokens: expect.objectContaining({
@@ -556,7 +557,7 @@ describe('CardEmbed', () => {
     expect(screen.getByTitle('Audio Synth')).toBeInTheDocument();
   });
 
-  it('throttles/one-shots ready handler and validates e.source & CSS tokens in themeBridgeScript (SEC-6)', () => {
+  it('throttles/one-shots ready handler and ignores messages from foreign window sources (SEC-6)', () => {
     render(
       <CardEmbed
         title="Security Demo"
@@ -565,11 +566,8 @@ describe('CardEmbed', () => {
       />,
     );
     const iframe = screen.getByTitle('Security Demo') as HTMLIFrameElement;
-    const srcDoc = iframe.getAttribute('srcdoc') ?? '';
-    expect(srcDoc).toContain('e.source!==window.parent');
-    expect(srcDoc).toContain('TOKEN_NAME_RE=/^--[a-z0-9-]+$/');
-    expect(srcDoc).toContain('v.length<=256');
-    expect(srcDoc).toContain('url\\s*\\(');
+    expect(iframe.getAttribute('srcdoc')).toBeNull();
+    expect(iframe.getAttribute('src')).toContain(CARD_EMBED_FRAME_PATH);
 
     const postMessage = vi.fn();
     const fakeWin = { postMessage };
@@ -578,11 +576,19 @@ describe('CardEmbed', () => {
       configurable: true,
     });
 
-    // Dispatch multiple ready messages — only first triggers sendTheme
+    // Foreign source is ignored
+    window.dispatchEvent(new MessageEvent('message', { source: window, data: { cognitrix: 1, type: 'ready' } }));
+    expect(postMessage).not.toHaveBeenCalled();
+
+    // Dispatch multiple ready messages from iframe — only first triggers sendRender
     window.dispatchEvent(new MessageEvent('message', { source: fakeWin as unknown as Window, data: { cognitrix: 1, type: 'ready' } }));
     window.dispatchEvent(new MessageEvent('message', { source: fakeWin as unknown as Window, data: { cognitrix: 1, type: 'ready' } }));
     window.dispatchEvent(new MessageEvent('message', { source: fakeWin as unknown as Window, data: { cognitrix: 1, type: 'ready' } }));
     expect(postMessage).toHaveBeenCalledTimes(1);
+    expect(postMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ cognitrix: 1, type: 'render', html: '<p>Test</p>' }),
+      '*',
+    );
   });
 });
 

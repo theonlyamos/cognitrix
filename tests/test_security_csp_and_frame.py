@@ -510,3 +510,235 @@ async def test_artifact_frame_route_applies_format_specific_csp(monkeypatch):
     html_page = SimpleNamespace(format='html', title='Widget')
     html_resp = await artifact_pages._frame_response(html_page, 1)
     assert html_resp.headers['content-security-policy'] == frame.content_security_policy('html')
+
+
+def test_card_embed_frame_endpoint_serves_independent_restrictive_csp(monkeypatch):
+    from cognitrix.api import main
+    from cognitrix.cards import embed_frame
+
+    monkeypatch.delenv('COGNITRIX_CSP', raising=False)
+    monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+
+    client = TestClient(main.app)
+    res = client.get(embed_frame.CARD_EMBED_FRAME_PATH)
+    assert res.status_code == 200
+    assert res.headers['content-type'].startswith('text/html')
+    assert res.headers['x-content-type-options'] == 'nosniff'
+    assert res.headers['referrer-policy'] == 'no-referrer'
+
+    policy = res.headers['content-security-policy']
+    assert policy == embed_frame.card_embed_csp()
+    directives = _parse_csp_directives(policy)
+    assert directives['default-src'] == "'none'"
+    # Independent of SPA's script-src 'self': allows inline scripts inside the opaque sandbox only.
+    assert directives['script-src'] == "'unsafe-inline'"
+    assert "'unsafe-eval'" not in directives['script-src']
+    assert directives['style-src'] == "'unsafe-inline'"
+    assert directives['img-src'] == 'data: blob:'
+    assert directives['font-src'] == 'data:'
+    assert directives['connect-src'] == "'none'"
+    assert directives['frame-src'] == "'none'"
+    assert directives['worker-src'] == "'none'"
+    assert directives['form-action'] == "'none'"
+    assert directives['base-uri'] == "'none'"
+    assert directives['sandbox'] == 'allow-scripts'
+    assert 'allow-same-origin' not in directives['sandbox']
+    assert "'self'" in directives['frame-ancestors']
+
+    # Desktop mode includes Tauri origins in frame-ancestors
+    monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
+    desktop_res = client.get(embed_frame.CARD_EMBED_FRAME_PATH)
+    assert desktop_res.status_code == 200
+    desktop_directives = _parse_csp_directives(desktop_res.headers['content-security-policy'])
+    assert 'tauri://localhost' in desktop_directives['frame-ancestors']
+
+
+def test_card_embed_shell_runtime_validation_and_one_shot_render():
+    from cognitrix.cards import embed_frame
+
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node is not installed')
+    node_env = {k: v for k, v in os.environ.items() if k != 'LD_LIBRARY_PATH'}
+
+    harness = r"""
+const shellScript = """ + json.dumps(embed_frame.SHELL_SCRIPT) + r""";
+
+function runScenario({ framed }) {
+  const listeners = {};
+  const parentPosted = [];
+  const dispatched = [];
+  const styleProps = {};
+  const classes = new Set();
+  const docEl = {
+    dataset: {},
+    classList: { toggle(name, on) { if (on) classes.add(name); else classes.delete(name); } },
+    style: {
+      colorScheme: '',
+      setProperty(k, v) { styleProps[k] = v; },
+    },
+  };
+
+  const makeNode = (tag, text, attrs = {}) => ({
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    textContent: text,
+    attrs: { ...attrs },
+    childNodes: [],
+    parentNode: null,
+    hasAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name); },
+    getAttribute(name) { return this.attrs[name] ?? ''; },
+    setAttribute(name, val) { this.attrs[name] = String(val); },
+    appendChild(child) {
+      child.parentNode = this;
+      this.childNodes.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx >= 0) this.childNodes.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    },
+    replaceChild(next, prev) {
+      const idx = this.childNodes.indexOf(prev);
+      if (idx >= 0) {
+        next.parentNode = this;
+        this.childNodes[idx] = next;
+        prev.parentNode = null;
+      }
+      return prev;
+    },
+    get firstChild() { return this.childNodes[0] || null; },
+    querySelectorAll(sel) {
+      if (sel !== 'script') return [];
+      return this.childNodes.filter(n => n.tagName === 'SCRIPT');
+    },
+  });
+
+  const head = makeNode('head', '');
+  const body = makeNode('body', '');
+  const executedScripts = [];
+  const origBodyReplace = body.replaceChild.bind(body);
+  body.replaceChild = (next, prev) => {
+    if (next.tagName === 'SCRIPT') executedScripts.push(next.textContent);
+    return origBodyReplace(next, prev);
+  };
+
+  const parentWin = { postMessage(msg, target) { parentPosted.push({ msg, target }); } };
+  const fakeWindow = {
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    dispatchEvent(ev) { dispatched.push(ev); },
+  };
+  fakeWindow.parent = framed ? parentWin : fakeWindow;
+
+  globalThis.window = fakeWindow;
+  globalThis.CustomEvent = class { constructor(type, init) { this.type = type; this.detail = init?.detail; } };
+  globalThis.Event = class { constructor(type) { this.type = type; } };
+  globalThis.DOMParser = class {
+    parseFromString(html) {
+      const pHead = makeNode('head', '');
+      const pBody = makeNode('body', '');
+      pHead.appendChild(makeNode('style', '.demo{color:var(--accent)}'));
+      pHead.appendChild(makeNode('base', '', { href: 'https://evil.example/' }));
+      pBody.appendChild(makeNode('div', html));
+      pBody.appendChild(makeNode('script', 'window.__inline = 1;'));
+      pBody.appendChild(makeNode('script', 'evil()', { src: 'https://evil.example/a.js' }));
+      return { head: pHead, body: pBody };
+    }
+  };
+  globalThis.document = {
+    documentElement: docEl,
+    head,
+    body,
+    createElement(tag) { return makeNode(tag, ''); },
+    importNode(node) { return makeNode(node.tagName.toLowerCase(), node.textContent, node.attrs); },
+    dispatchEvent(ev) { dispatched.push(ev); },
+  };
+
+  eval(shellScript);
+
+  const emit = (source, data) => {
+    for (const fn of listeners.message || []) fn({ source, data });
+  };
+
+  // Foreign source must be rejected
+  emit({}, {
+    cognitrix: 1,
+    type: 'render',
+    html: '<p>hijack</p>',
+    theme: 'dark',
+    tokens: { '--accent': '#ff0000' },
+  });
+
+  // Legitimate first render from parent
+  emit(parentWin, {
+    cognitrix: 1,
+    type: 'render',
+    html: '<p>first</p>',
+    theme: 'dark',
+    reduceMotion: true,
+    tokens: {
+      '--accent': '#c6f24e',
+      '--bad-url': 'url(https://evil.example/leak)',
+      '--bad-semi': 'red; color: blue',
+      'not-custom': '#fff',
+    },
+  });
+
+  // Second render must be ignored (one-shot)
+  emit(parentWin, {
+    cognitrix: 1,
+    type: 'render',
+    html: '<p>second</p>',
+    theme: 'light',
+    tokens: { '--accent': '#000000' },
+  });
+
+  // Subsequent theme update must still apply
+  emit(parentWin, {
+    cognitrix: 1,
+    type: 'theme',
+    theme: 'light',
+    reduceMotion: false,
+    tokens: { '--accent': '#111111' },
+  });
+
+  return {
+    parentPosted,
+    styleProps,
+    classes: Array.from(classes),
+    dataset: docEl.dataset,
+    headTags: head.childNodes.map(n => n.tagName),
+    bodyDivs: body.childNodes.filter(n => n.tagName === 'DIV').map(n => n.textContent),
+    executedScripts,
+    themeEvents: dispatched.filter(e => e.type === 'cognitrix:theme').map(e => e.detail),
+  };
+}
+
+console.log(JSON.stringify({
+  framed: runScenario({ framed: true }),
+  topLevel: runScenario({ framed: false }),
+}));
+"""
+    res = subprocess.run([node, '-e', harness], text=True, capture_output=True, timeout=15, env=node_env)
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+
+    # Top-level navigation does not post ready and refuses all messages
+    assert out['topLevel']['parentPosted'] == []
+    assert out['topLevel']['executedScripts'] == []
+    assert out['topLevel']['bodyDivs'] == []
+
+    # Framed execution
+    framed = out['framed']
+    assert framed['parentPosted'] == [{'msg': {'cognitrix': 1, 'type': 'ready'}, 'target': '*'}]
+    assert framed['headTags'] == ['STYLE']  # <base> ignored
+    assert framed['bodyDivs'] == ['<p>first</p>']  # foreign source & second render ignored
+    assert framed['executedScripts'] == ['window.__inline = 1;']  # external src script stripped
+    assert framed['styleProps'] == {'--accent': '#111111'}  # invalid tokens rejected, theme update applied
+    assert framed['dataset'] == {'cognitrixTheme': 'light', 'cognitrixReduceMotion': 'false'}
+    assert framed['themeEvents'] == [
+        {'theme': 'dark', 'tokens': {'--accent': '#c6f24e'}, 'reduceMotion': True},
+        {'theme': 'light', 'tokens': {'--accent': '#111111'}, 'reduceMotion': False},
+    ]

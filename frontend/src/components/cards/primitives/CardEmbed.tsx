@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AppWindow, FileText, Loader2 } from 'lucide-react';
 import { useOptionalTheme } from '@/context/ThemeContext';
 import { useReducedMotion } from '@/hooks/useReducedMotion';
+import { frameSrc } from '@/lib/artifactPages';
 import { PRESETS, themeVariables, type Appearance } from '@/lib/theme/themes';
 import { themeFor } from '@/lib/theme/store';
 import { cn } from '@/lib/utils';
@@ -19,8 +20,10 @@ const MIN_EMBED_HEIGHT = 120;
 const MAX_EMBED_HEIGHT = 560;
 const DEFAULT_EMBED_HEIGHT = 320;
 
+export const CARD_EMBED_FRAME_PATH = '/api/v1/card-embed-frame';
+
 export const CARD_EMBED_CSP =
-  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'";
 
 const EXPORTED_CSS_TOKENS = [
   '--bg', '--bg-rgb', '--panel', '--panel-rgb', '--panel-2', '--panel-2-rgb', '--line',
@@ -55,51 +58,6 @@ function collectResolvedTokens(
   return tokens;
 }
 
-function buildSrcDoc(html: string): string {
-  const themeBridgeScript = `(function(){
-  var TOKEN_NAME_RE=/^--[a-z0-9-]+$/;
-  var UNSAFE_VAL_RE=/[;{}\\\\\\r\\n]|url\\s*\\(/i;
-  function applyTheme(d){
-    if(!d||d.cognitrix!==1||d.type!=='theme')return;
-    var root=document.documentElement;
-    var dark=d.theme==='dark';
-    root.classList.toggle('dark',dark);
-    root.style.colorScheme=dark?'dark':'light';
-    root.classList.toggle('reduce-motion',Boolean(d.reduceMotion));
-    if(d.tokens&&typeof d.tokens==='object'){
-      var keys=Object.keys(d.tokens);
-      for(var i=0;i<keys.length;i++){
-        var k=keys[i];
-        var v=d.tokens[k];
-        if(TOKEN_NAME_RE.test(k)&&typeof v==='string'&&v.length<=256&&!UNSAFE_VAL_RE.test(v)){
-          root.style.setProperty(k,v);
-        }
-      }
-    }
-    try{window.dispatchEvent(new CustomEvent('cognitrix:theme',{detail:d}));}catch(_){}
-  }
-  window.addEventListener('message',function(e){if(!e||e.source!==window.parent)return;applyTheme(e.data);});
-  try{window.parent.postMessage({cognitrix:1,type:'ready'},'*');}catch(_){}
-})();`;
-
-  return [
-    '<!doctype html>',
-    '<html>',
-    '<head>',
-    '<meta charset="utf-8">',
-    `<meta http-equiv="Content-Security-Policy" content="${CARD_EMBED_CSP}">`,
-    '<style>',
-    'html,body{margin:0;padding:0;background:var(--panel);color:var(--fg);font-family:var(--font-ui,system-ui,sans-serif);}',
-    'html.reduce-motion *,html.reduce-motion ::before,html.reduce-motion ::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important;}',
-    '@media (prefers-reduced-motion:reduce){*,::before,::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important;}}',
-    '</style>',
-    `<script>${themeBridgeScript}</script>`,
-    '</head>',
-    `<body>${html}</body>`,
-    '</html>',
-  ].join('\n');
-}
-
 export function CardEmbed({
   title,
   html,
@@ -108,7 +66,7 @@ export function CardEmbed({
   streaming = false,
 }: CardEmbedProps) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
-  const readyHandledRef = useRef(false);
+  const renderedRef = useRef(false);
   const [showFallback, setShowFallback] = useState(false);
   const themeCtx = useOptionalTheme();
   const osReducedMotion = useReducedMotion();
@@ -123,7 +81,7 @@ export function CardEmbed({
     (typeof document !== 'undefined' && document.documentElement.classList.contains('reduce-motion'));
 
   const clampedHeight = clampEmbedHeight(height);
-  const doc = useMemo(() => buildSrcDoc(html), [html]);
+  const iframeSrc = frameSrc(CARD_EMBED_FRAME_PATH);
 
   const fallbackVars = useMemo(() => {
     const activeTheme = themeCtx?.preview
@@ -150,25 +108,55 @@ export function CardEmbed({
     );
   }, [appearance, fallbackVars, reduceMotion]);
 
+  const sendRender = useCallback(() => {
+    const win = iframeRef.current?.contentWindow;
+    if (!win) return;
+    const tokens = collectResolvedTokens(fallbackVars);
+    win.postMessage(
+      {
+        cognitrix: 1,
+        type: 'render',
+        html,
+        theme: appearance,
+        tokens,
+        reduceMotion,
+      },
+      '*',
+    );
+  }, [html, appearance, fallbackVars, reduceMotion]);
+
+  const liveRenderRef = useRef(sendRender);
+  liveRenderRef.current = sendRender;
+
   useEffect(() => {
-    readyHandledRef.current = false;
-  }, [doc, streaming, showFallback]);
+    renderedRef.current = false;
+  }, [html, streaming, showFallback]);
 
   useEffect(() => {
     if (streaming || showFallback) return undefined;
-    sendTheme();
     const onMessage = (event: MessageEvent) => {
-      if (readyHandledRef.current) return;
+      if (renderedRef.current) return;
       if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) return;
       const msg = event.data as { cognitrix?: number; type?: string } | null;
       if (msg?.cognitrix === 1 && msg.type === 'ready') {
-        readyHandledRef.current = true;
-        sendTheme();
+        renderedRef.current = true;
+        liveRenderRef.current();
       }
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
+  }, [streaming, showFallback, html]);
+
+  useEffect(() => {
+    if (streaming || showFallback || !renderedRef.current) return;
+    sendTheme();
   }, [streaming, showFallback, sendTheme]);
+
+  const handleLoad = useCallback(() => {
+    if (renderedRef.current) return;
+    renderedRef.current = true;
+    liveRenderRef.current();
+  }, []);
 
   return (
     <div className="overflow-hidden rounded-md border border-line bg-panel text-fg">
@@ -214,12 +202,13 @@ export function CardEmbed({
         </div>
       ) : (
         <iframe
+          key={html}
           ref={iframeRef}
           sandbox="allow-scripts"
-          srcDoc={doc}
+          src={iframeSrc}
           title={title}
           referrerPolicy="no-referrer"
-          onLoad={sendTheme}
+          onLoad={handleLoad}
           style={{ height: `${clampedHeight}px` }}
           className={cn('block w-full border-0 bg-panel')}
         />
