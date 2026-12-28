@@ -21,39 +21,40 @@ CARD_TOOL_CATEGORY = 'cards'
 @tool(category=CARD_TOOL_CATEGORY, retryable=False, max_attempts=1,
       supported_interfaces=['web', 'ws', 'task'], occupies_execution_slot=False)
 async def show_card(card: dict[str, Any] | str, *, parent=None) -> ToolOutcome:
-    """Show a card in the chat: key numbers, a small table, a chart and buttons, laid out neatly.
-    Use it for structured results the person scans or acts on (a status, a comparison, a report summary,
-    choices to pick from). Keep plain answers as text, and use Publish Artifact for a full page.
+    """Show a static or reactive card in the chat: KPIs, tables, charts, diffs, code, interactive controls, and buttons.
+    Use it for structured results the person scans, explores, or acts on (status, calculator, comparison, report summary,
+    choices). Keep plain answers as text, and use Publish Artifact for a full saved page.
     After the card, add a sentence or two with the takeaway; don't repeat the card's numbers.
 
-    Short form (parts drawn in the order you write them):
+    Short form (parts drawn in order):
     {"title": "Weekly sales", "subtitle": "Nov 7-13",
-     "fields": [{"label": "Revenue", "value": "$48,210", "change": "+12%", "tone": "good"},
-                {"label": "Refunds", "value": "1.8%", "change": "+0.6 pt", "tone": "bad"}],
+     "fields": [{"label": "Revenue", "value": "$48,210", "change": "+12%", "tone": "good", "unit": "USD", "sparkline": [41, 44, 48]}],
      "chart": {"kind": "bar", "title": "Revenue by day", "unit": "$k",
                "labels": ["Mon", "Tue"], "series": [{"name": "Revenue", "values": [5.1, 6.2]}]},
-     "table": {"title": "Top products", "columns": ["Product", "Units"], "rows": [["Linen shirt", 212]]},
+     "table": {"title": "Top products", "columns": ["Product", "Units"], "rows": [["Linen shirt", 212]], "searchable": true, "sortable": true},
      "text": "Markdown text",
      "buttons": [{"label": "Email to team", "action": "email_team", "style": "primary"},
                  {"label": "Open report", "url": "https://..."}]}
-    chart and table may also be lists. Chart kind is "bar", "line", "area" or "pie"; data may also be
-    [{"label", "value"}]. Field tone is "good", "bad" or "neutral". A button with a url opens it;
-    other buttons need an action id (and may carry a "value"). Limits: tables 8 columns and 50 rows,
-    4 charts of 40 points, 6 buttons.
 
-    For a custom order or sections, write a tree instead: {"type": "Card", "props": {"title"},
-    "children": [{"type": "Fields", "children": [{"type": "Field", "props": {...}}]}, {"type": "Section",
-    "props": {"title"}, "children": [...]}, {"type": "Chart", "props": {...}}, {"type": "Table", ...},
-    {"type": "Text", ...}, {"type": "Image", "props": {"url", "alt"}}, {"type": "Divider"},
-    {"type": "Actions", "children": [{"type": "Button", ...}, {"type": "LinkButton", ...}]}]}.
-    json-render's flat {"root", "elements"} form also works.
+    Reactive v2 cards add "state" (<=64 keys, <=32KB, depth <=3), "derived" (safe exprs: math, filter, sortBy, pluck,
+    sum, avg, fmtCurrency, fmtPercent, fmtNumber, fmtCompact, coalesce), {"$expr": "..."} on dynamic values,
+    "visibleWhen": "expr", and "repeat": {"items": "expr", "keyExpr": "item.id", "template": {...}} (<=50 items).
 
-    When the person presses a Button you get a message like
-    [Pressed "Email to team" on card "Weekly sales" (action: email_team)] and should do that.
-    Buttons don't do anything by themselves.
+    Tree form (nesting depth <=4, <=120 elements; json-render {"root", "elements"} also works):
+    - Layout: Stack (direction, gap, surface, divider), Grid (cols 1..4|"auto"), Tabs (variant, stateKey, tabs), Section, Divider
+    - Data/Status: Fields/Field/Metric (unit, sparkline), Chart (bar|line|area|pie|scatter, referenceLine, selectStateKey),
+      Table (searchable, sortable, maxVisibleRows, selectStateKey), Diff (before, after, layout), Code (code, language, filename, highlightLines),
+      Callout (tone: neutral|info|ok|warn|danger, text, collapsible), Progress (bar|steps), Text, Image (data:image/... base64, /api/v1/..., or https://)
+    - Controls (bound via stateKey): Slider (min, max, step, format), Toggle, Select (options, variant), Input (inputType: text|number|search)
+    - Actions (<=6 buttons): kind "agent_message" (action, value, includeState, repeatable), "local" (ops: set|toggle|inc|reset),
+      "stage" (pop out to Stage), "copy" (copyText), or "link" (https:// or internal /path)
+    - Escape hatch: Embed (title, html <=128KB, required non-empty fallback text, height 120..560)
+
+    When the person presses an agent_message button you receive
+    [Pressed "Email to team" on card "Weekly sales" (action: email_team)] (plus allowlisted state if includeState is set).
 
     Args:
-        card (dict): The card, as described above.
+        card (dict): The card specification, as described above.
     """
     if isinstance(card, str):
         try:
