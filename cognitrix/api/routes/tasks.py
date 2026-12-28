@@ -304,6 +304,40 @@ async def _allow_synced_run_outcome(
     return await is_admin(getattr(ctx, 'user', None))
 
 
+def _synced_run_outcome(
+    task: Task,
+    latest: TaskRun | None,
+    *,
+    allow_synced: bool = True,
+) -> tuple[str, str] | None:
+    """Return ``(synced_status, synced_at)`` when synced cross-device metadata
+    supersedes local run history for API projections, or ``None`` otherwise."""
+    from cognitrix.devices import homes
+    from cognitrix.tasks.completion import _synced_outcome_supersedes
+    from cognitrix.tasks.run import run_utc_timestamp
+
+    if not allow_synced:
+        return None
+    if latest is not None:
+        status = str(getattr(latest.status, 'value', latest.status) or '').strip().lower()
+        if status in _ACTIVE_RUN_STATUSES:
+            return None
+        synced_device = str(getattr(task, 'last_run_device', None) or '').strip()
+        local_device = homes.current_device_id(getattr(task, 'owner_id', None))
+        if local_device and synced_device == local_device:
+            return None
+        local_at = run_utc_timestamp(latest)
+    else:
+        local_at = None
+    if not _synced_outcome_supersedes(task, local_at):
+        return None
+    synced_status = str(getattr(task, 'last_run_status', None) or '').strip().lower()
+    synced_at = format_run_timestamp(getattr(task, 'last_run_at', None))
+    if not synced_at:
+        return None
+    return synced_status, synced_at
+
+
 def _synced_run_projection(
     task: Task,
     latest: TaskRun | None,
@@ -312,27 +346,15 @@ def _synced_run_projection(
     allow_synced: bool = True,
 ) -> dict | None:
     """Return a projection from synced cross-device outcome fields when they
-    supersede local run history (no local run, or a newer synced terminal run)."""
-    from cognitrix.devices import homes
-    from cognitrix.tasks.run import run_utc_timestamp
-
-    if not allow_synced:
+    supersede local run history (no local run, or a newer/same-second winning
+    synced terminal run)."""
+    synced = _synced_run_outcome(task, latest, allow_synced=allow_synced)
+    if synced is None:
         return None
-    synced_status = str(getattr(task, 'last_run_status', None) or '').strip().lower()
-    synced_at = format_run_timestamp(getattr(task, 'last_run_at', None))
+    synced_status, synced_at = synced
     pair = _SYNCED_TERMINAL_STATUSES.get(synced_status)
-    if pair is None or not synced_at:
+    if pair is None:
         return None
-    if latest is not None:
-        if latest.status in _ACTIVE_RUN_STATUSES:
-            return None
-        synced_device = str(getattr(task, 'last_run_device', None) or '').strip()
-        local_device = homes.current_device_id(getattr(task, 'owner_id', None))
-        if local_device and synced_device == local_device:
-            return None
-        local_at = run_utc_timestamp(latest)
-        if local_at is not None and synced_at <= local_at:
-            return None
     data['run_id'] = None
     data['run_status'] = pair[1]
     data['run_started_at'] = None
