@@ -71,7 +71,6 @@ def test_literals_numbers_strings_booleans_null_arrays():
     assert evaluate_expr('null') is None
     assert evaluate_expr('[]') == []
     assert evaluate_expr('[1, "two", true, null, [3, 4]]') == [1, 'two', True, None, [3, 4]]
-    assert evaluate_expr('[1, 2,]') == [1, 2]
     assert evaluate_expr(r'"a\"b\\c\nd\te"') == 'a"b\\c\nd\te'
     assert evaluate_expr(r"'it\'s\tok'") == "it's\tok"
 
@@ -81,8 +80,19 @@ def test_invalid_literals_and_syntax_errors():
         '',
         '   ',
         '1e400',
+        '1' + '0' * 400,
+        '1.',
+        '1. + 2',
+        '1.2.3',
         '1e',
         '12abc',
+        '[1, 2,]',
+        'max(1, 2,)',
+        '$foo',
+        'a$b',
+        'café',
+        '"line1\nline2"',
+        "'line1\rline2'",
         '"unterminated',
         "'unterminated",
         r'"bad\xescape"',
@@ -109,6 +119,11 @@ def test_non_finite_runtime_arithmetic_becomes_none():
     assert evaluate_expr('1e308 * 10') is None
     assert evaluate_expr('a + 1', {'a': float('nan')}) is None
     assert evaluate_expr('a + 1', {'a': float('inf')}) is None
+    assert evaluate_expr('a + 1', {'a': 10 ** 400}) is None
+    assert evaluate_expr('a * b', {'a': 10 ** 200, 'b': 10 ** 200}) is None
+    assert evaluate_expr('a + b', {'a': 10 ** 308, 'b': 10 ** 308}) is None
+    assert evaluate_expr('a / b', {'a': 10 ** 308, 'b': 1e-10}) is None
+    assert evaluate_expr('sum([a, b])', {'a': 10 ** 308, 'b': 10 ** 308}) is None
 
 
 # ---------------------------------------------------------------------------
@@ -239,10 +254,12 @@ def test_short_circuit_evaluation():
 
 def test_math_builtins():
     assert evaluate_expr('sum([1, 2, 3.5, null, "x"])') == 6.5
+    assert evaluate_expr('sum(1, 2, 3)') == 6
     assert evaluate_expr('sum([])') == 0
     assert evaluate_expr('sum(null)') == 0
 
     assert evaluate_expr('avg([2, 4, 6])') == 4.0
+    assert evaluate_expr('avg(1, 2, 3)') == 2.0
     assert evaluate_expr('avg([2, null, 6])') == 4.0
     assert evaluate_expr('avg([])') is None
     assert evaluate_expr('avg(null)') is None
@@ -335,8 +352,10 @@ def test_string_builtins():
     assert evaluate_expr('upper("HeLLo")') == 'HELLO'
     assert evaluate_expr('trim("  hi\\t\\n ")') == 'hi'
     assert evaluate_expr('concat("A", "-", 1, null, "!")') == 'A-1!'
+    assert evaluate_expr('concat(["a", "b"])') == 'ab'
     assert evaluate_expr('concat()') == ''
     assert evaluate_expr('contains("hello world", "world")') is True
+    assert evaluate_expr('contains("hello world", null)') is False
     assert evaluate_expr('contains("hello world", "xyz")') is False
     assert evaluate_expr('contains([1, 2, 3], 2)') is True
     assert evaluate_expr('contains([1, 2, 3], 9)') is False
@@ -366,15 +385,17 @@ def test_formatting_and_coalesce_builtins():
 
     assert evaluate_expr('fmtNumber(1234567)') == '1,234,567'
     assert evaluate_expr('fmtNumber(1234.5)') == '1,234.5'
+    assert evaluate_expr('fmtNumber(1.123456)') == '1.1235'
     assert evaluate_expr('fmtNumber(1234.567, 2)') == '1,234.57'
     assert evaluate_expr('fmtNumber(1234.5, 0)') == '1,235'
     assert evaluate_expr('fmtNumber(null)') == ''
 
-    assert evaluate_expr('fmtCompact(12500)') == '12.5k'
+    assert evaluate_expr('fmtCompact(1500)') == '1.5K'
+    assert evaluate_expr('fmtCompact(12500)') == '12.5K'
     assert evaluate_expr('fmtCompact(1500000)') == '1.5M'
     assert evaluate_expr('fmtCompact(2000000000)') == '2B'
     assert evaluate_expr('fmtCompact(3500000000000)') == '3.5T'
-    assert evaluate_expr('fmtCompact(-12500)') == '-12.5k'
+    assert evaluate_expr('fmtCompact(-12500)') == '-12.5K'
     assert evaluate_expr('fmtCompact(950)') == '950'
     assert evaluate_expr('fmtCompact(999950)') == '1M'
     assert evaluate_expr('fmtCompact(0)') == '0'

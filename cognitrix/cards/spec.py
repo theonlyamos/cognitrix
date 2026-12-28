@@ -30,14 +30,18 @@ import json
 import math
 import re
 import secrets
+from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import unquote
 
 from cognitrix.cards.expr import (
     BLOCKED_KEYS,
+    MAX_OUTPUT_CHARS,
     ExprError,
+    bounded_serialize,
     evaluate_derived,
     evaluate_expr,
+    extract_state_refs,
     validate_expr,
 )
 
@@ -120,10 +124,79 @@ _ALIASES = {
 
 _ACTION_ID = re.compile(r'^[A-Za-z0-9_.:-]{1,64}$')
 _DATA_IMAGE = re.compile(r'^data:image/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\s]+$')
-_SAFE_HTTP_URL = re.compile(r'^https?://[^\s/?#\x00-\x1f\x7f]+(?:[/?#][^\s\x00-\x1f\x7f]*)?$')
-_SAFE_HTTPS_URL = re.compile(r'^https://[^\s/?#\x00-\x1f\x7f]+(?:[/?#][^\s\x00-\x1f\x7f]*)?$')
+_SAFE_HTTP_URL = re.compile(r'^https?://[^\s/?#\\\x00-\x1f\x7f]+(?:[/?#][^\s\\\x00-\x1f\x7f]*)?$')
+_SAFE_HTTPS_URL = re.compile(r'^https://[^\s/?#\\\x00-\x1f\x7f]+(?:[/?#][^\s\\\x00-\x1f\x7f]*)?$')
 _SAFE_INTERNAL_URL = re.compile(r'^/(?!/)[^\s\\\x00-\x1f\x7f]*$')
 _SAFE_API_IMAGE = re.compile(r'^/api/v1/[^\s\\\x00-\x1f\x7f]+$')
+_META_REFRESH_RE = re.compile(
+    r'<\s*meta(?:/|\s)[^<>]*\bhttp-equiv\s*=\s*(?:"\s*refresh\s*"|\'\s*refresh\s*\'|refresh(?:\s|/|>|$))',
+    re.IGNORECASE,
+)
+
+
+class _MetaRefreshDetector(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.found = False
+
+    def _check_attrs(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self.found or tag.lower() != 'meta':
+            return
+        for name, val in attrs:
+            if name and name.lower() == 'http-equiv' and val is not None and val.strip().lower() == 'refresh':
+                self.found = True
+                return
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._check_attrs(tag, attrs)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._check_attrs(tag, attrs)
+
+
+def _has_meta_refresh(html: str) -> bool:
+    if _META_REFRESH_RE.search(html):
+        return True
+    detector = _MetaRefreshDetector()
+    try:
+        detector.feed(html)
+        detector.close()
+    except Exception:
+        return True
+    return detector.found
+
+
+def _iteratively_unquote(text: str, max_rounds: int = 8) -> str | None:
+    cur = text
+    for _ in range(max_rounds):
+        nxt = unquote(cur)
+        if nxt == cur:
+            return cur
+        cur = nxt
+    return None
+
+
+def _is_safe_api_image_url(url: str) -> bool:
+    if not _SAFE_API_IMAGE.match(url) or '//' in url:
+        return False
+    decoded_full = _iteratively_unquote(url)
+    if decoded_full is None:
+        return False
+    if '\\' in decoded_full or any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in decoded_full):
+        return False
+    path_only = url.split('?', 1)[0].split('#', 1)[0]
+    decoded_path = _iteratively_unquote(path_only)
+    if decoded_path is None:
+        return False
+    if not decoded_path.startswith('/api/v1/'):
+        return False
+    if '//' in decoded_path or '\\' in decoded_path or '..' in decoded_path:
+        return False
+    return True
+
+
+def _collapse_newlines(text: str) -> str:
+    return re.sub(r'[\r\n]+', ' ', text).strip()
 
 
 class CardError(ValueError):
@@ -180,7 +253,11 @@ def _number(value: Any) -> float | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, int | float):
-        return float(value) if math.isfinite(float(value)) else None
+        try:
+            f = float(value)
+        except OverflowError:
+            return None
+        return f if math.isfinite(f) else None
     if isinstance(value, str):
         cleaned = re.sub(r'[,$€£%\s]', '', value)
         try:
@@ -195,7 +272,10 @@ def _exact_number(value: Any) -> int | float | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value
+        try:
+            return value if math.isfinite(value) else None
+        except OverflowError:
+            return None
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     return None
@@ -285,6 +365,13 @@ def _check_json_value(value: Any, path: str, c: _Checker, depth: int) -> tuple[b
     if value is None or isinstance(value, bool | str):
         return True, value
     if isinstance(value, int):
+        try:
+            if not math.isfinite(value):
+                c.bad(path, 'integer value is out of finite range')
+                return False, None
+        except OverflowError:
+            c.bad(path, 'integer value is out of finite range')
+            return False, None
         return True, value
     if isinstance(value, float):
         if not math.isfinite(value):
@@ -367,23 +454,86 @@ def _normalize_derived(raw_derived: Any, state_keys: set[str], c: _Checker) -> d
         c.bad('derived', f'at most {MAX_DERIVED_KEYS} derived keys (got {len(raw_derived)})')
         if c.strict:
             return {}
-    clean: dict[str, str] = {}
-    available = set(state_keys)
+
+    # Pass 1: validate key names, reject collisions with state_keys / reserved / blocked keys.
+    candidates: dict[str, str] = {}
     for k, expr_src in list(raw_derived.items())[:MAX_DERIVED_KEYS]:
         key = _check_safe_key(k, f'derived.{k}', c, forbid_reserved=True)
         if key is None:
             continue
+        if key in state_keys:
+            c.bad(f'derived.{key}', f'derived key "{key}" collides with state key')
+            continue
+        if key in candidates:
+            c.bad(f'derived.{key}', f'duplicate derived key "{key}"')
+            continue
         if not isinstance(expr_src, str) or not expr_src.strip():
             c.bad(f'derived.{key}', 'derived value must be a non-empty expression string')
             continue
+        candidates[key] = expr_src.strip()
+
+    if not candidates:
+        return {}
+
+    # Pass 2: validate every derived expression against state_keys | valid derived keys
+    # so valid topological forward references are accepted.
+    available = state_keys | set(candidates.keys())
+    parsed: dict[str, Any] = {}
+    clean: dict[str, str] = {}
+    for key, expr_src in candidates.items():
         try:
-            validate_expr(expr_src, known_state_keys=available, allow_item=False)
+            ast = validate_expr(expr_src, known_state_keys=available, allow_item=False)
         except ExprError as exc:
             c.bad(f'derived.{key}', str(exc))
             continue
-        clean[key] = expr_src.strip()
-        available.add(key)
-    return clean
+        parsed[key] = ast
+        clean[key] = expr_src
+
+    if not parsed:
+        return {}
+
+    # Pass 3: Kahn topological sort to detect cycles immediately during normalize().
+    valid_keys = list(parsed.keys())
+    valid_set = set(valid_keys)
+    dropped_candidates = set(candidates.keys()) - valid_set
+    dependents: dict[str, list[str]] = {k: [] for k in valid_keys}
+    in_degree: dict[str, int] = {}
+    self_cyclic: set[str] = set()
+    broken_dep: set[str] = set()
+
+    for key in valid_keys:
+        refs = extract_state_refs(parsed[key])
+        if refs & dropped_candidates:
+            broken_dep.add(key)
+            in_degree[key] = 1
+            continue
+        key_deps = refs & valid_set
+        if key in key_deps:
+            c.bad(f'derived.{key}', f'cyclic derived expression: "{key}" references itself')
+            self_cyclic.add(key)
+        in_degree[key] = len(key_deps)
+        for dep in key_deps:
+            dependents[dep].append(key)
+
+    queue = [k for k in valid_keys if in_degree[k] == 0]
+    acyclic: set[str] = set()
+    while queue:
+        cur = queue.pop(0)
+        acyclic.add(cur)
+        for nxt in dependents[cur]:
+            if nxt in broken_dep:
+                continue
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                queue.append(nxt)
+
+    remaining = [k for k in valid_keys if k not in acyclic and k not in broken_dep]
+    if remaining:
+        non_self = [k for k in remaining if k not in self_cyclic]
+        if non_self:
+            c.bad('derived', f'cyclic derived expressions detected: {", ".join(non_self)}')
+
+    return {k: clean[k] for k in valid_keys if k in acyclic}
 
 
 def _unflatten(spec: dict[str, Any], c: _Checker) -> dict[str, Any] | None:
@@ -1016,10 +1166,8 @@ def _image(props: dict[str, Any], path: str, c: _Checker) -> dict[str, Any] | No
         return None
     if _DATA_IMAGE.match(url) and len(url) <= MAX_IMAGE_DATA:
         return {'type': 'image', 'url': url, 'alt': alt, 'external': False}
-    if _SAFE_API_IMAGE.match(url) and '//' not in url:
-        decoded_path = unquote(url.split('?', 1)[0].split('#', 1)[0])
-        if '..' not in decoded_path.split('/') and '\\' not in decoded_path:
-            return {'type': 'image', 'url': url, 'alt': alt, 'external': False}
+    if _is_safe_api_image_url(url):
+        return {'type': 'image', 'url': url, 'alt': alt, 'external': False}
     if _SAFE_HTTPS_URL.match(url):
         return {'type': 'image', 'url': url[:2000], 'alt': alt, 'external': True}
     c.bad(path, 'an Image needs an https url, same-origin /api/v1/... path, '
@@ -1399,6 +1547,9 @@ def _embed(props: dict[str, Any], path: str, c: _Checker) -> dict[str, Any] | No
         return None
     if len(html.encode('utf-8')) > MAX_EMBED_HTML:
         c.bad(path, f'Embed html exceeds maximum size ({MAX_EMBED_HTML} bytes)')
+        return None
+    if _has_meta_refresh(html):
+        c.bad(path, 'Embed html cannot contain <meta http-equiv="refresh">')
         return None
     fallback = _text(props.get('fallback'), MAX_TEXT)
     if not fallback:
@@ -1871,6 +2022,11 @@ def _walk(blocks: list[dict[str, Any]]):
             tpl = block.get('template')
             if isinstance(tpl, dict):
                 yield from _walk([tpl])
+        repeat_cfg = block.get('repeat')
+        if isinstance(repeat_cfg, dict):
+            tpl = repeat_cfg.get('template')
+            if isinstance(tpl, dict):
+                yield from _walk([tpl])
 
 
 def buttons_of(card: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1892,23 +2048,27 @@ def _serialize_button_state(state: dict[str, Any], allowlist: list[str]) -> str:
     if not filtered:
         return ''
     try:
-        encoded = json.dumps(filtered, separators=(',', ':'), ensure_ascii=False)
+        encoded = json.dumps(filtered, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
     except (TypeError, ValueError):
-        return ''
-    if len(encoded) <= MAX_BUTTON_STATE_JSON:
+        encoded = ''
+    if encoded and len(encoded) <= MAX_BUTTON_STATE_JSON:
         return encoded
-    # Trim trailing keys first to stay valid JSON within MAX_BUTTON_STATE_JSON.
+    # Trim trailing keys to stay valid JSON within MAX_BUTTON_STATE_JSON.
+    # If even the first allowlisted key exceeds the limit, omit state entirely.
     trimmed: dict[str, Any] = {}
     for k, v in filtered.items():
         candidate = {**trimmed, k: v}
-        cand_str = json.dumps(candidate, separators=(',', ':'), ensure_ascii=False)
+        try:
+            cand_str = json.dumps(candidate, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError):
+            continue
         if len(cand_str) <= MAX_BUTTON_STATE_JSON:
             trimmed[k] = v
         else:
             break
     if trimmed:
-        return json.dumps(trimmed, separators=(',', ':'), ensure_ascii=False)
-    return encoded[:MAX_BUTTON_STATE_JSON - 3] + '...'
+        return json.dumps(trimmed, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+    return ''
 
 
 def button_message(
@@ -1919,14 +2079,17 @@ def button_message(
     """What the agent is told when someone presses a button."""
     parts: list[str] = []
     if button.get('value'):
-        parts.append(f'value: {button["value"]}')
+        clean_value = _collapse_newlines(str(button['value']))
+        if clean_value:
+            parts.append(f'value: {clean_value}')
     if isinstance(state, dict) and isinstance(button.get('includeState'), list) and button['includeState']:
         state_json = _serialize_button_state(state, button['includeState'])
         if state_json:
             parts.append(f'state: {state_json}')
     extra = (', ' + ', '.join(parts)) if parts else ''
-    title = card.get('title') or 'card'
-    return f'[Pressed "{button["label"]}" on card "{title}" (action: {button["action"]}{extra})]'
+    title = _collapse_newlines(str(card.get('title') or '')) or 'card'
+    label = _collapse_newlines(str(button.get('label') or ''))
+    return f'[Pressed "{label}" on card "{title}" (action: {button["action"]}{extra})]'
 
 
 # ---------------------------------------------------------------------------
@@ -1956,13 +2119,7 @@ def _resolve_val(value: Any, state: dict[str, Any], item: Any = None, index: int
 
 def _resolve_str(value: Any, state: dict[str, Any], item: Any = None, index: int | None = None) -> str:
     resolved = _resolve_val(value, state, item=item, index=index)
-    if resolved is None:
-        return ''
-    if isinstance(resolved, bool):
-        return 'true' if resolved else 'false'
-    if isinstance(resolved, float) and resolved.is_integer():
-        return str(int(resolved))
-    return str(resolved)
+    return bounded_serialize(resolved, max_chars=MAX_OUTPUT_CHARS, abort_on_limit=False)
 
 
 def _truthy(val: Any) -> bool:
@@ -1971,7 +2128,10 @@ def _truthy(val: Any) -> bool:
     if isinstance(val, bool):
         return val
     if isinstance(val, int | float):
-        return math.isfinite(val) and val != 0
+        try:
+            return math.isfinite(val) and val != 0
+        except OverflowError:
+            return False
     if isinstance(val, str | list | tuple | dict):
         return len(val) > 0
     return bool(val)
@@ -2116,6 +2276,21 @@ def _expand_repeat_items(repeat_cfg: dict[str, Any], state: dict[str, Any],
 
 def _block_md(block: dict[str, Any], state: dict[str, Any], *,
               item: Any = None, index: int | None = None) -> list[str]:
+    # Handle block-level repeat before visibleWhen because visibleWhen on a
+    # block-level repeat is validated with allow_item=True and applies per item.
+    if isinstance(block.get('repeat'), dict):
+        repeat_cfg = block['repeat']
+        has_tpl = isinstance(repeat_cfg.get('template'), dict)
+        inner_block = repeat_cfg['template'] if has_tpl else {
+            k: v for k, v in block.items() if k != 'repeat'
+        }
+        parts: list[str] = []
+        for idx, el in enumerate(_expand_repeat_items(repeat_cfg, state, item=item, index=index)):
+            if has_tpl and not _is_visible(block, state, item=el, index=idx):
+                continue
+            parts.extend(_block_md(inner_block, state, item=el, index=idx))
+        return parts
+
     if not _is_visible(block, state, item=item, index=index):
         return []
 
@@ -2126,20 +2301,9 @@ def _block_md(block: dict[str, Any], state: dict[str, Any], *,
         tpl = block.get('template')
         if not isinstance(tpl, dict):
             return []
-        parts: list[str] = []
+        parts = []
         for idx, el in enumerate(_expand_repeat_items(block, state, item=item, index=index)):
             parts.extend(_block_md(tpl, state, item=el, index=idx))
-        return parts
-
-    # Handle block-level repeat
-    if isinstance(block.get('repeat'), dict):
-        repeat_cfg = block['repeat']
-        inner_block = repeat_cfg.get('template') if isinstance(repeat_cfg.get('template'), dict) else {
-            k: v for k, v in block.items() if k != 'repeat'
-        }
-        parts = []
-        for idx, el in enumerate(_expand_repeat_items(repeat_cfg, state, item=item, index=index)):
-            parts.extend(_block_md(inner_block, state, item=el, index=idx))
         return parts
 
     if kind == 'text':

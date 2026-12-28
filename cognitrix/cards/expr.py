@@ -21,6 +21,8 @@ MAX_AST_DEPTH = 16
 MAX_AST_NODES = 128
 MAX_EVAL_STEPS = 2_000
 MAX_OUTPUT_CHARS = 4_000
+MAX_CONTAINER_DEPTH = 32
+MAX_CONTAINER_ELEMENTS = 2_000
 
 BLOCKED_KEYS = frozenset({
     '__proto__',
@@ -88,7 +90,12 @@ def _check_field_path(field: str) -> list[str]:
 
 
 def _is_number(val: Any) -> bool:
-    return isinstance(val, int | float) and not isinstance(val, bool) and math.isfinite(val)
+    if isinstance(val, bool) or not isinstance(val, int | float):
+        return False
+    try:
+        return math.isfinite(val)
+    except OverflowError:
+        return False
 
 
 def _truthy(val: Any) -> bool:
@@ -97,33 +104,180 @@ def _truthy(val: Any) -> bool:
     if isinstance(val, bool):
         return val
     if isinstance(val, int | float):
-        return math.isfinite(val) and val != 0
+        return _is_number(val) and val != 0
     if isinstance(val, str | list | tuple | dict):
         return len(val) > 0
     return bool(val)
 
 
-def _to_str(val: Any) -> str:
+class _SerializeLimitReached(Exception):
+    """Internal control flow for early stop in truncating bounded serialization."""
+
+
+def bounded_serialize(
+    val: Any,
+    max_chars: int = MAX_OUTPUT_CHARS,
+    *,
+    abort_on_limit: bool = True,
+    max_depth: int = MAX_CONTAINER_DEPTH,
+) -> str:
+    """Incrementally serialize ``val`` without exceeding ``max_chars``.
+
+    When ``abort_on_limit`` is True, raises ``ExprError`` as soon as output
+    would exceed ``max_chars`` (or container depth exceeds ``max_depth``).
+    When False, stops immediately and returns the truncated prefix of at most
+    ``max_chars`` characters.
+    """
+    limit = max(0, max_chars)
+
     if val is None:
         return ''
     if isinstance(val, bool):
-        return 'true' if val else 'false'
+        s = 'true' if val else 'false'
+        if len(s) > limit:
+            if abort_on_limit:
+                raise ExprError(f'expression output exceeds maximum length ({limit} chars)')
+            return s[:limit]
+        return s
     if isinstance(val, str):
+        if len(val) > limit:
+            if abort_on_limit:
+                raise ExprError(f'expression output exceeds maximum length ({limit} chars)')
+            return val[:limit]
         return val
     if isinstance(val, int):
-        return str(val)
+        if not _is_number(val):
+            return ''
+        s = str(val)
+        if len(s) > limit:
+            if abort_on_limit:
+                raise ExprError(f'expression output exceeds maximum length ({limit} chars)')
+            return s[:limit]
+        return s
     if isinstance(val, float):
         if not math.isfinite(val):
             return ''
         if val == 0.0:
-            return '0'
-        if val.is_integer():
-            return str(int(val))
-        return str(val)
+            s = '0'
+        elif val.is_integer():
+            s = str(int(val))
+        else:
+            s = str(val)
+        if len(s) > limit:
+            if abort_on_limit:
+                raise ExprError(f'expression output exceeds maximum length ({limit} chars)')
+            return s[:limit]
+        return s
+
+    if not isinstance(val, list | tuple | dict):
+        s = str(val)
+        if len(s) > limit:
+            if abort_on_limit:
+                raise ExprError(f'expression output exceeds maximum length ({limit} chars)')
+            return s[:limit]
+        return s
+
+    parts: list[str] = []
+    total = 0
+    active: set[int] = set()
+
+    def emit(chunk: str) -> None:
+        nonlocal total
+        if not chunk:
+            return
+        if total + len(chunk) > limit:
+            if abort_on_limit:
+                raise ExprError(f'expression output exceeds maximum length ({limit} chars)')
+            rem = limit - total
+            if rem > 0:
+                parts.append(chunk[:rem])
+                total += rem
+            raise _SerializeLimitReached()
+        parts.append(chunk)
+        total += len(chunk)
+
+    def write_json(v: Any, depth: int) -> None:
+        if v is None:
+            emit('null')
+            return
+        if isinstance(v, bool):
+            emit('true' if v else 'false')
+            return
+        if isinstance(v, int):
+            emit(str(v) if _is_number(v) else 'null')
+            return
+        if isinstance(v, float):
+            if not math.isfinite(v):
+                emit('null')
+            elif v == 0.0:
+                emit('0')
+            elif v.is_integer():
+                emit(str(int(v)))
+            else:
+                emit(str(v))
+            return
+        if isinstance(v, str):
+            rem = limit - total
+            if len(v) + 2 > rem:
+                if abort_on_limit:
+                    raise ExprError(f'expression output exceeds maximum length ({limit} chars)')
+                emit(json.dumps(v[:max(0, rem)], ensure_ascii=False))
+                return
+            emit(json.dumps(v, ensure_ascii=False))
+            return
+        if isinstance(v, list | tuple):
+            obj_id = id(v)
+            if depth >= max_depth or obj_id in active:
+                if abort_on_limit:
+                    raise ExprError(f'container exceeds maximum nesting depth ({max_depth})')
+                emit('null')
+                return
+            active.add(obj_id)
+            try:
+                emit('[')
+                for idx, el in enumerate(v):
+                    if idx > 0:
+                        emit(',')
+                    write_json(el, depth + 1)
+                emit(']')
+            finally:
+                active.discard(obj_id)
+            return
+        if isinstance(v, dict):
+            obj_id = id(v)
+            if depth >= max_depth or obj_id in active:
+                if abort_on_limit:
+                    raise ExprError(f'container exceeds maximum nesting depth ({max_depth})')
+                emit('null')
+                return
+            active.add(obj_id)
+            try:
+                emit('{')
+                first = True
+                for k, item_v in v.items():
+                    if not isinstance(k, str) or k in BLOCKED_KEYS or k.startswith('__'):
+                        continue
+                    if not first:
+                        emit(',')
+                    first = False
+                    write_json(k, depth + 1)
+                    emit(':')
+                    write_json(item_v, depth + 1)
+                emit('}')
+            finally:
+                active.discard(obj_id)
+            return
+        emit('null')
+
     try:
-        return json.dumps(val, separators=(',', ':'), ensure_ascii=False)
-    except (TypeError, ValueError):
-        return str(val)
+        write_json(val, 0)
+    except _SerializeLimitReached:
+        pass
+    return ''.join(parts)
+
+
+def _to_str(val: Any, limit: int = MAX_OUTPUT_CHARS) -> str:
+    return bounded_serialize(val, max_chars=limit, abort_on_limit=True)
 
 
 def _check_output_len(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
@@ -169,12 +323,16 @@ _ONE_CHAR_OPS = frozenset({'+', '-', '*', '/', '%', '!', '<', '>', '?', ':'})
 _PUNC_CHARS = frozenset({'(', ')', '[', ']', ',', '.'})
 
 
+def _is_ascii_digit(ch: str) -> bool:
+    return '0' <= ch <= '9'
+
+
 def _is_ident_start(ch: str) -> bool:
-    return ch.isalpha() or ch == '_' or ch == '$'
+    return ('A' <= ch <= 'Z') or ('a' <= ch <= 'z') or ch == '_'
 
 
 def _is_ident_part(ch: str) -> bool:
-    return ch.isalnum() or ch == '_' or ch == '$'
+    return _is_ident_start(ch) or _is_ascii_digit(ch)
 
 
 def _tokenize(src: str) -> list[_Token]:
@@ -195,38 +353,43 @@ def _tokenize(src: str) -> list[_Token]:
             continue
 
         # Number literal: digits or leading dot followed by digit
-        if ch.isdigit() or (ch == '.' and i + 1 < n and src[i + 1].isdigit()):
+        if _is_ascii_digit(ch) or (ch == '.' and i + 1 < n and _is_ascii_digit(src[i + 1])):
             start = i
             has_dot = False
             has_exp = False
             if ch == '.':
                 has_dot = True
                 i += 1
-            while i < n and src[i].isdigit():
+            while i < n and _is_ascii_digit(src[i]):
                 i += 1
             if i < n and src[i] == '.' and not has_dot:
                 has_dot = True
                 i += 1
-                while i < n and src[i].isdigit():
+                frac_start = i
+                while i < n and _is_ascii_digit(src[i]):
                     i += 1
+                if i == frac_start:
+                    raise ExprError(f'malformed number literal at position {start}')
             if i < n and src[i] in 'eE':
                 has_exp = True
                 i += 1
                 if i < n and src[i] in '+-':
                     i += 1
                 exp_start = i
-                while i < n and src[i].isdigit():
+                while i < n and _is_ascii_digit(src[i]):
                     i += 1
                 if i == exp_start:
                     raise ExprError(f'invalid numeric exponent at position {start}')
+            if i < n and src[i] == '.' and has_dot:
+                raise ExprError(f'malformed number literal at position {start}')
             if i < n and _is_ident_start(src[i]):
                 raise ExprError(f'unexpected character "{src[i]}" after number at position {i}')
             raw = src[start:i]
             try:
                 val: int | float = float(raw) if (has_dot or has_exp) else int(raw)
-            except ValueError:
+            except (ValueError, OverflowError):
                 raise ExprError(f'invalid number literal "{raw}" at position {start}')
-            if isinstance(val, float) and not math.isfinite(val):
+            if not _is_number(val):
                 raise ExprError(f'numeric literal "{raw}" is out of range (NaN/Inf not allowed)')
             tokens.append(_Token('NUMBER', val, start))
             continue
@@ -253,6 +416,8 @@ def _tokenize(src: str) -> list[_Token]:
                     closed = True
                     i += 1
                     break
+                elif c in ('\n', '\r'):
+                    raise ExprError(f'unterminated string literal at position {start}')
                 else:
                     chars.append(c)
                     i += 1
@@ -566,8 +731,6 @@ class _Parser:
                         elements.append(self._parse_expr(0))
                         if self._peek().kind == 'PUNC' and self._peek().value == ',':
                             self._advance()
-                            if self._peek().kind == 'PUNC' and self._peek().value == ']':
-                                break
                             continue
                         break
             finally:
@@ -593,8 +756,6 @@ class _Parser:
                             args.append(self._parse_expr(0))
                             if self._peek().kind == 'PUNC' and self._peek().value == ',':
                                 self._advance()
-                                if self._peek().kind == 'PUNC' and self._peek().value == ')':
-                                    break
                                 continue
                             break
                 finally:
@@ -642,7 +803,16 @@ def _ast_depth(node: ExprNode) -> int:
 # ---------------------------------------------------------------------------
 
 class _EvalContext:
-    __slots__ = ('state', 'item', 'index', 'steps', 'max_steps', 'max_output_chars')
+    __slots__ = (
+        'state',
+        'item',
+        'index',
+        'steps',
+        'max_steps',
+        'max_output_chars',
+        'container_elements',
+        'max_container_elements',
+    )
 
     def __init__(
         self,
@@ -652,6 +822,7 @@ class _EvalContext:
         *,
         max_steps: int = MAX_EVAL_STEPS,
         max_output_chars: int = MAX_OUTPUT_CHARS,
+        max_container_elements: int = MAX_CONTAINER_ELEMENTS,
     ) -> None:
         self.state = state
         self.item = item
@@ -659,11 +830,50 @@ class _EvalContext:
         self.steps = 0
         self.max_steps = max_steps
         self.max_output_chars = max_output_chars
+        self.container_elements = 0
+        self.max_container_elements = max_container_elements
 
     def step(self, count: int = 1) -> None:
         self.steps += count
         if self.steps > self.max_steps:
             raise ExprError(f'expression exceeded maximum evaluation steps ({self.max_steps})')
+
+    def account_element(self, count: int = 1) -> None:
+        self.container_elements += count
+        if self.container_elements > self.max_container_elements:
+            raise ExprError(
+                f'expression exceeded maximum container element count ({self.max_container_elements})'
+            )
+
+
+def _sanitize_value(val: Any, ctx: _EvalContext, depth: int = 0) -> Any:
+    if val is None or isinstance(val, bool):
+        return val
+    if isinstance(val, int | float):
+        return _normalize_zero(val) if _is_number(val) else None
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list | tuple):
+        if depth >= MAX_CONTAINER_DEPTH:
+            raise ExprError(f'container exceeds maximum nesting depth ({MAX_CONTAINER_DEPTH})')
+        out_list: list[Any] = []
+        for el in val:
+            ctx.step()
+            ctx.account_element()
+            out_list.append(_sanitize_value(el, ctx, depth + 1))
+        return out_list
+    if isinstance(val, dict):
+        if depth >= MAX_CONTAINER_DEPTH:
+            raise ExprError(f'container exceeds maximum nesting depth ({MAX_CONTAINER_DEPTH})')
+        out_dict: dict[str, Any] = {}
+        for k, v in val.items():
+            if not isinstance(k, str) or k in BLOCKED_KEYS or k.startswith('__'):
+                continue
+            ctx.step()
+            ctx.account_element()
+            out_dict[k] = _sanitize_value(v, ctx, depth + 1)
+        return out_dict
+    return None
 
 
 def _equals(a: Any, b: Any, ctx: _EvalContext, depth: int = 0) -> bool:
@@ -749,38 +959,7 @@ class _BuiltinSpec:
     max_args: int | None  # None = variadic
 
 
-def _fn_sum(args: list[Any], ctx: _EvalContext) -> int | float | None:
-    arr = args[0]
-    if not isinstance(arr, list | tuple):
-        return 0
-    total: int | float = 0
-    for el in arr:
-        ctx.step()
-        if _is_number(el):
-            total += el
-    if isinstance(total, float) and not math.isfinite(total):
-        return None
-    return total
-
-
-def _fn_avg(args: list[Any], ctx: _EvalContext) -> float | None:
-    arr = args[0]
-    if not isinstance(arr, list | tuple):
-        return None
-    total = 0.0
-    count = 0
-    for el in arr:
-        ctx.step()
-        if _is_number(el):
-            total += float(el)
-            count += 1
-    if count == 0:
-        return None
-    res = total / count
-    return res if math.isfinite(res) else None
-
-
-def _collect_minmax(args: list[Any], ctx: _EvalContext) -> list[int | float]:
+def _collect_numbers(args: list[Any], ctx: _EvalContext) -> list[int | float]:
     items = args[0] if (len(args) == 1 and isinstance(args[0], list | tuple)) else args
     nums: list[int | float] = []
     for el in items:
@@ -790,14 +969,44 @@ def _collect_minmax(args: list[Any], ctx: _EvalContext) -> list[int | float]:
     return nums
 
 
+def _fn_sum(args: list[Any], ctx: _EvalContext) -> int | float | None:
+    nums = _collect_numbers(args, ctx)
+    total: int | float = 0
+    for el in nums:
+        try:
+            total += el
+        except OverflowError:
+            return None
+    if not _is_number(total):
+        return None
+    return _normalize_zero(total)
+
+
+def _fn_avg(args: list[Any], ctx: _EvalContext) -> float | None:
+    nums = _collect_numbers(args, ctx)
+    if not nums:
+        return None
+    total = 0.0
+    for el in nums:
+        try:
+            total += float(el)
+        except OverflowError:
+            return None
+    try:
+        res = total / len(nums)
+    except OverflowError:
+        return None
+    return _normalize_zero(res) if _is_number(res) else None
+
+
 def _fn_min(args: list[Any], ctx: _EvalContext) -> int | float | None:
-    nums = _collect_minmax(args, ctx)
-    return min(nums) if nums else None
+    nums = _collect_numbers(args, ctx)
+    return _normalize_zero(min(nums)) if nums else None
 
 
 def _fn_max(args: list[Any], ctx: _EvalContext) -> int | float | None:
-    nums = _collect_minmax(args, ctx)
-    return max(nums) if nums else None
+    nums = _collect_numbers(args, ctx)
+    return _normalize_zero(max(nums)) if nums else None
 
 
 def _fn_round(args: list[Any], ctx: _EvalContext) -> int | float | None:
@@ -809,34 +1018,50 @@ def _fn_round(args: list[Any], ctx: _EvalContext) -> int | float | None:
         if not _is_number(args[1]):
             return None
         digits = max(-12, min(12, int(args[1])))
-    rounded = _decimal_round(float(x), digits)
+    try:
+        rounded = _decimal_round(float(x), digits)
+    except OverflowError:
+        return None
     if rounded is None:
         return None
     if digits <= 0:
-        return int(rounded)
-    res = float(rounded)
-    return res if math.isfinite(res) else None
+        res_int = int(rounded)
+        return res_int if _is_number(res_int) else None
+    try:
+        res = float(rounded)
+    except OverflowError:
+        return None
+    return _normalize_zero(res) if _is_number(res) else None
 
 
 def _fn_floor(args: list[Any], ctx: _EvalContext) -> int | None:
     x = args[0]
     if not _is_number(x):
         return None
-    return math.floor(x)
+    try:
+        res = math.floor(x)
+    except OverflowError:
+        return None
+    return res if _is_number(res) else None
 
 
 def _fn_ceil(args: list[Any], ctx: _EvalContext) -> int | None:
     x = args[0]
     if not _is_number(x):
         return None
-    return math.ceil(x)
+    try:
+        res = math.ceil(x)
+    except OverflowError:
+        return None
+    return res if _is_number(res) else None
 
 
 def _fn_abs(args: list[Any], ctx: _EvalContext) -> int | float | None:
     x = args[0]
     if not _is_number(x):
         return None
-    return abs(x)
+    res = abs(x)
+    return _normalize_zero(res) if _is_number(res) else None
 
 
 def _fn_clamp(args: list[Any], ctx: _EvalContext) -> int | float | None:
@@ -942,7 +1167,7 @@ def _fn_sort_by(args: list[Any], ctx: _EvalContext) -> list[Any]:
         elif isinstance(val, bool):
             non_null.append(((2, int(val)), el))
         else:
-            non_null.append(((3, _to_str(val)), el))
+            non_null.append(((3, _to_str(val, ctx.max_output_chars)), el))
 
     if len(non_null) > 1:
         ctx.step(len(non_null))
@@ -957,15 +1182,15 @@ def _fn_sort_by(args: list[Any], ctx: _EvalContext) -> list[Any]:
 
 
 def _fn_lower(args: list[Any], ctx: _EvalContext) -> str:
-    return _check_output_len(_to_str(args[0]).lower(), ctx.max_output_chars)
+    return _check_output_len(_to_str(args[0], ctx.max_output_chars).lower(), ctx.max_output_chars)
 
 
 def _fn_upper(args: list[Any], ctx: _EvalContext) -> str:
-    return _check_output_len(_to_str(args[0]).upper(), ctx.max_output_chars)
+    return _check_output_len(_to_str(args[0], ctx.max_output_chars).upper(), ctx.max_output_chars)
 
 
 def _fn_trim(args: list[Any], ctx: _EvalContext) -> str:
-    return _check_output_len(_to_str(args[0]).strip(), ctx.max_output_chars)
+    return _check_output_len(_to_str(args[0], ctx.max_output_chars).strip(), ctx.max_output_chars)
 
 
 def _fn_concat(args: list[Any], ctx: _EvalContext) -> str:
@@ -973,11 +1198,20 @@ def _fn_concat(args: list[Any], ctx: _EvalContext) -> str:
     total = 0
     for arg in args:
         ctx.step()
-        s = _to_str(arg)
-        total += len(s)
-        if total > ctx.max_output_chars:
-            raise ExprError(f'expression output exceeds maximum length ({ctx.max_output_chars} chars)')
-        parts.append(s)
+        if isinstance(arg, list | tuple):
+            for el in arg:
+                ctx.step()
+                s = _to_str(el, ctx.max_output_chars - total)
+                total += len(s)
+                if total > ctx.max_output_chars:
+                    raise ExprError(f'expression output exceeds maximum length ({ctx.max_output_chars} chars)')
+                parts.append(s)
+        else:
+            s = _to_str(arg, ctx.max_output_chars - total)
+            total += len(s)
+            if total > ctx.max_output_chars:
+                raise ExprError(f'expression output exceeds maximum length ({ctx.max_output_chars} chars)')
+            parts.append(s)
     return ''.join(parts)
 
 
@@ -985,7 +1219,7 @@ def _contains_impl(a: Any, b: Any, ctx: _EvalContext) -> bool:
     if isinstance(a, str):
         if b is None:
             return False
-        return _to_str(b) in a
+        return _to_str(b, ctx.max_output_chars) in a
     if isinstance(a, list | tuple):
         for el in a:
             ctx.step()
@@ -1018,7 +1252,7 @@ def _fn_fmt_currency(args: list[Any], ctx: _EvalContext) -> str:
         return ''
     currency = 'USD'
     if len(args) >= 2 and args[1] is not None:
-        currency = _to_str(args[1]).strip().upper() or 'USD'
+        currency = _to_str(args[1], ctx.max_output_chars).strip().upper() or 'USD'
     digits = 2
     if len(args) >= 3 and args[2] is not None:
         if not _is_number(args[2]):
@@ -1075,8 +1309,11 @@ def _fn_fmt_number(args: list[Any], ctx: _EvalContext) -> str:
         return '0'
     if n.is_integer():
         return _check_output_len(f'{int(n):,}', ctx.max_output_chars)
-    text = f'{n:,.10f}'.rstrip('0').rstrip('.')
-    if text == '-0':
+    rounded = _decimal_round(float(n), 4)
+    if rounded is None:
+        return ''
+    text = f'{rounded:,.4f}'.rstrip('0').rstrip('.')
+    if text in ('-0', ''):
         text = '0'
     return _check_output_len(text, ctx.max_output_chars)
 
@@ -1095,14 +1332,14 @@ def _fn_fmt_compact(args: list[Any], ctx: _EvalContext) -> str:
         (1e12, 'T'),
         (1e9, 'B'),
         (1e6, 'M'),
-        (1e3, 'k'),
+        (1e3, 'K'),
     )
     for idx, (threshold, suffix) in enumerate(tiers):
         if a >= threshold:
             scaled = _decimal_round(a / threshold, 1)
             if scaled is None:
                 return ''
-            # Promote e.g. 999_950 -> 1000.0k => 1M
+            # Promote e.g. 999_950 -> 1000.0K => 1M
             if scaled >= 1000 and idx > 0:
                 next_threshold, next_suffix = tiers[idx - 1]
                 scaled = _decimal_round(a / next_threshold, 1)
@@ -1116,7 +1353,7 @@ def _fn_fmt_compact(args: list[Any], ctx: _EvalContext) -> str:
     if rounded is None:
         return ''
     if rounded >= 1000:
-        return _check_output_len(f'{sign}1k', ctx.max_output_chars)
+        return _check_output_len(f'{sign}1K', ctx.max_output_chars)
     s = f'{rounded:.1f}'.rstrip('0').rstrip('.')
     if s == '0':
         return '0'
@@ -1133,8 +1370,8 @@ def _fn_coalesce(args: list[Any], ctx: _EvalContext) -> Any:
 
 BUILTIN_FUNCTIONS: dict[str, _BuiltinSpec] = {
     # Math
-    'sum': _BuiltinSpec(_fn_sum, 1, 1),
-    'avg': _BuiltinSpec(_fn_avg, 1, 1),
+    'sum': _BuiltinSpec(_fn_sum, 1, None),
+    'avg': _BuiltinSpec(_fn_avg, 1, None),
     'min': _BuiltinSpec(_fn_min, 1, None),
     'max': _BuiltinSpec(_fn_max, 1, None),
     'round': _BuiltinSpec(_fn_round, 1, 2),
@@ -1178,25 +1415,40 @@ def _eval_node(node: ExprNode, ctx: _EvalContext) -> Any:
     if isinstance(node, IdentNode):
         name = node.name
         if name == 'state':
-            return ctx.state
+            return _sanitize_value(ctx.state, ctx)
         if name == 'item':
-            return ctx.item
+            return _sanitize_value(ctx.item, ctx)
         if name == 'index':
-            return ctx.index
+            return _normalize_zero(ctx.index) if _is_number(ctx.index) else None
         _check_key(name, context='identifier')
-        return ctx.state.get(name)
+        return _sanitize_value(ctx.state.get(name), ctx)
 
     if isinstance(node, ArrayNode):
-        return [_eval_node(el, ctx) for el in node.elements]
+        out_arr: list[Any] = []
+        for el in node.elements:
+            val = _eval_node(el, ctx)
+            ctx.account_element()
+            out_arr.append(val)
+        return out_arr
 
     if isinstance(node, MemberNode):
         _check_key(node.prop, context='property')
+        # Fast path for `state.prop` so we don't sanitize unrelated keys in state
+        if isinstance(node.target, IdentNode) and node.target.name == 'state':
+            return _sanitize_value(ctx.state.get(node.prop), ctx)
         target = _eval_node(node.target, ctx)
         if isinstance(target, dict):
             return target.get(node.prop)
         return None
 
     if isinstance(node, IndexNode):
+        # Fast path for `state[idx]`
+        if isinstance(node.target, IdentNode) and node.target.name == 'state':
+            idx = _eval_node(node.index, ctx)
+            if isinstance(idx, str):
+                _check_key(idx, context='key')
+                return _sanitize_value(ctx.state.get(idx), ctx)
+            return None
         target = _eval_node(node.target, ctx)
         idx = _eval_node(node.index, ctx)
         if isinstance(idx, str):
@@ -1264,48 +1516,75 @@ def _eval_node(node: ExprNode, ctx: _EvalContext) -> Any:
 
         if op == '+':
             if isinstance(lhs, str) or isinstance(rhs, str):
-                sa = _to_str(lhs)
-                sb = _to_str(rhs)
+                sa = _to_str(lhs, ctx.max_output_chars)
+                sb = _to_str(rhs, ctx.max_output_chars - len(sa))
                 if len(sa) + len(sb) > ctx.max_output_chars:
                     raise ExprError(f'expression output exceeds maximum length ({ctx.max_output_chars} chars)')
                 return sa + sb
             if _is_number(lhs) and _is_number(rhs):
-                res = lhs + rhs
-                return _normalize_zero(res) if (not isinstance(res, float) or math.isfinite(res)) else None
+                try:
+                    res = lhs + rhs
+                except OverflowError:
+                    return None
+                return _normalize_zero(res) if _is_number(res) else None
             return None
 
         if op == '-':
             if _is_number(lhs) and _is_number(rhs):
-                res = lhs - rhs
-                return _normalize_zero(res) if (not isinstance(res, float) or math.isfinite(res)) else None
+                try:
+                    res = lhs - rhs
+                except OverflowError:
+                    return None
+                return _normalize_zero(res) if _is_number(res) else None
             return None
 
         if op == '*':
             if _is_number(lhs) and _is_number(rhs):
-                res = lhs * rhs
-                return _normalize_zero(res) if (not isinstance(res, float) or math.isfinite(res)) else None
+                try:
+                    res = lhs * rhs
+                except OverflowError:
+                    return None
+                return _normalize_zero(res) if _is_number(res) else None
             return None
 
         if op == '/':
             if _is_number(lhs) and _is_number(rhs):
                 if rhs == 0:
                     return None
-                res = lhs / rhs
-                return _normalize_zero(res) if math.isfinite(res) else None
+                try:
+                    res = lhs / rhs
+                except OverflowError:
+                    return None
+                return _normalize_zero(res) if _is_number(res) else None
             return None
 
         if op == '%':
             if _is_number(lhs) and _is_number(rhs):
                 if rhs == 0:
                     return None
-                rem = math.fmod(float(lhs), float(rhs))
-                if not math.isfinite(rem):
+                try:
+                    rem = math.fmod(float(lhs), float(rhs))
+                except OverflowError:
+                    return None
+                if not _is_number(rem):
                     return None
                 if rem == 0.0:
                     return 0 if (isinstance(lhs, int) and isinstance(rhs, int)) else 0.0
                 if isinstance(lhs, int) and isinstance(rhs, int):
-                    return int(rem)
+                    try:
+                        return int(rem)
+                    except OverflowError:
+                        return None
                 return rem
+            return None
+
+        if op == '**':
+            if _is_number(lhs) and _is_number(rhs):
+                try:
+                    res = math.pow(float(lhs), float(rhs))
+                except (OverflowError, ValueError):
+                    return None
+                return _normalize_zero(res) if _is_number(res) else None
             return None
 
         raise ExprError(f'unknown binary operator "{op}"')
@@ -1548,8 +1827,12 @@ def evaluate_derived(state: dict[str, Any], derived: dict[str, str]) -> dict[str
         cycle_keys = [k for k in parsed if in_degree[k] > 0]
         raise ExprError(f'cyclic derived expressions detected: {", ".join(cycle_keys)}')
 
+    shared_ctx = _EvalContext(effective, None, None)
     for key in eval_order:
-        effective[key] = evaluate_expr(parsed[key], effective)
+        result = _eval_node(parsed[key], shared_ctx)
+        if isinstance(result, str):
+            _check_output_len(result, shared_ctx.max_output_chars)
+        effective[key] = result
 
     return effective
 
@@ -1561,9 +1844,12 @@ __all__ = [
     'ExprNode',
     'MAX_AST_DEPTH',
     'MAX_AST_NODES',
+    'MAX_CONTAINER_DEPTH',
+    'MAX_CONTAINER_ELEMENTS',
     'MAX_EVAL_STEPS',
     'MAX_EXPR_LENGTH',
     'MAX_OUTPUT_CHARS',
+    'bounded_serialize',
     'evaluate_derived',
     'evaluate_expr',
     'extract_state_refs',

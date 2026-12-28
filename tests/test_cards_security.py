@@ -92,6 +92,8 @@ UNSAFE_LINK_URLS = [
     'file:///etc/passwd',
     'https://evil.tld/x\r\nInjected: 1',
     'https://evil.tld/with space',
+    'https://evil.tld\\@good.tld/x',
+    'http://good.tld/path\\escape',
 ]
 
 UNSAFE_IMAGE_URLS = [
@@ -99,6 +101,8 @@ UNSAFE_IMAGE_URLS = [
     '///evil.tld/pixel.png',
     '/\\evil.tld/pixel.png',
     'http://evil.tld/pixel.png?k=' + CANARY,
+    'https://evil.tld\\@good.tld/pixel.png',
+    'https://good.tld/a\\b.png',
     'javascript:alert(1)',
     'vbscript:msgbox(1)',
     'data:text/html,<script>alert(1)</script>',
@@ -107,6 +111,15 @@ UNSAFE_IMAGE_URLS = [
     'data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+',
     '/api/v1/../secret.png',
     '/api/v1/%2e%2e/secret.png',
+    '/api/v1/%252e%252e/secret.png',
+    '/api/v1/%25252e%25252e/secret.png',
+    '/api/v1/%5csecret.png',
+    '/api/v1/%255csecret.png',
+    '/api/v1/%2f/evil.png',
+    '/api/v1/a%2f%2fb.png',
+    '/api/v1/a%00b.png',
+    '/api/v1/a%0d%0ab.png',
+    '/api/v1/a%7fb.png',
     '/static/arbitrary.png',
     'file:///etc/passwd',
 ]
@@ -176,6 +189,35 @@ class TestExfiltrationAndUrlSmuggling:
         })
         assert safe_card['blocks'][0]['external'] is False
         assert safe_card['blocks'][1]['external'] is False
+
+    @pytest.mark.parametrize('meta_html', [
+        '<meta http-equiv="refresh" content="0;url=https://evil.tld">',
+        "<META HTTP-EQUIV='ReFrEsH' CONTENT='0;url=https://evil.tld'>",
+        '<meta http-equiv=refresh content=0;url=https://evil.tld>',
+        '<meta charset="utf-8" http-equiv = " refresh " content="0;url=https://evil.tld">',
+        '<meta/http-equiv=refresh content="0;url=https://evil.tld">',
+        '<meta http-equiv="&#114;efresh" content="0;url=https://evil.tld">',
+        '<meta name="a>b" http-equiv="refresh" content="0;url=https://evil.tld">',
+    ])
+    def test_embed_rejects_meta_http_equiv_refresh(self, meta_html: str):
+        raw = {
+            'version': 2,
+            'title': 'Redirect Embed',
+            'children': [
+                {
+                    'type': 'Embed',
+                    'title': 'Widget',
+                    'html': f'<div>hi</div>{meta_html}',
+                    'fallback': 'Safe fallback.',
+                },
+            ],
+        }
+        with pytest.raises(CardError) as err:
+            normalize(raw, strict=True)
+        assert any('refresh' in i.lower() for i in err.value.issues)
+
+        lenient = normalize(raw, strict=False)
+        assert not [b for b in lenient['blocks'] if b.get('type') == 'embed']
 
     def test_embed_raw_html_never_leaks_in_to_markdown(self):
         raw_html = (
@@ -698,10 +740,64 @@ class TestResourceExhaustionDoS:
             await routes.patch_card_state(sid, 'card_d', CardStatePatch(state={'a': {'b': {'c': {'d': 1}}}}), ctx)
         assert exc_depth.value.status_code == 422
 
-        # >16KB API cap
+        # >32KB API cap (also exceeds legacy 16KB cap)
         with pytest.raises(HTTPException) as exc_bytes:
-            await routes.patch_card_state(sid, 'card_b', CardStatePatch(state={'blob': 'x' * 16_400}), ctx)
+            await routes.patch_card_state(sid, 'card_b', CardStatePatch(state={'blob': 'x' * (MAX_STATE_BYTES + 100)}), ctx)
         assert exc_bytes.value.status_code == 422
+
+    def test_sec2_derived_10_layer_dag_bomb_fails_fast_without_oom(self):
+        # <1 KB 10-layer 10-wide derived DAG bomb (10^10 logical leaf elements)
+        derived = {'d0': '[1,2,3,4,5,6,7,8,9,10]'}
+        for layer in range(1, 10):
+            prev = f'd{layer - 1}'
+            derived[f'd{layer}'] = '[' + ','.join([prev] * 10) + ']'
+        payload = json.dumps(derived)
+        assert len(payload) < 1024
+
+        t0 = time.perf_counter()
+        with pytest.raises(ExprError):
+            evaluate_derived({}, derived)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        assert elapsed_ms < 50.0, f'DAG bomb evaluation took {elapsed_ms:.1f}ms'
+
+        # Even if a pre-built Python aliased DAG reaches _resolve_str / to_markdown,
+        # the incremental bounded serializer truncates immediately without OOM.
+        node: Any = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        for _ in range(10):
+            node = [node] * 10
+        t1 = time.perf_counter()
+        resolved = card_spec._resolve_str(node, {})
+        elapsed_ser_ms = (time.perf_counter() - t1) * 1000
+        assert len(resolved) <= MAX_OUTPUT_CHARS
+        assert elapsed_ser_ms < 50.0, f'Bounded _resolve_str took {elapsed_ser_ms:.1f}ms'
+
+    def test_sec2_overflow_error_guarded_in_literals_state_and_arithmetic(self):
+        # Overflowing integer literal (10**400) rejected cleanly with ExprError
+        with pytest.raises(ExprError):
+            parse_expr('1' + '0' * 400)
+
+        # State containing 10**400 never raises uncaught OverflowError
+        huge_int = 10 ** 400
+        assert evaluate_expr('a', {'a': huge_int}) is None
+        assert evaluate_expr('a + 1', {'a': huge_int}) is None
+        assert evaluate_expr('a - 1', {'a': huge_int}) is None
+        assert evaluate_expr('a * 2', {'a': huge_int}) is None
+        assert evaluate_expr('a / 2', {'a': huge_int}) is None
+        assert evaluate_expr('a % 2', {'a': huge_int}) is None
+        assert evaluate_expr('!a', {'a': huge_int}) is True
+        assert evaluate_expr('fmtNumber(a)', {'a': huge_int}) == ''
+
+        # Arithmetic overflowing IEEE-754 float range returns None (matching JS Number.isFinite)
+        assert evaluate_expr('a * b', {'a': 10 ** 200, 'b': 10 ** 200}) is None
+        assert evaluate_expr('a + b', {'a': 10 ** 308, 'b': 10 ** 308}) is None
+        assert evaluate_expr('a / b', {'a': 10 ** 308, 'b': 1e-10}) is None
+        assert evaluate_expr('sum([a, b])', {'a': 10 ** 308, 'b': 10 ** 308}) is None
+
+        # Manually constructed '**' BinaryNode also guards OverflowError
+        from cognitrix.cards.expr import BinaryNode, LiteralNode, _EvalContext, _eval_node
+
+        ctx = _EvalContext({}, None, None)
+        assert _eval_node(BinaryNode('**', LiteralNode(10), LiteralNode(400)), ctx) is None
 
     def test_close_partial_json_handles_deep_nesting_and_oversized_input_safely(self):
         # Deeply nested objects & arrays well beyond MAX_PARTIAL_JSON_DEPTH

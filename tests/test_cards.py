@@ -386,14 +386,15 @@ def test_v2_state_and_derived_validation_errors_for_llm_self_repair():
         normalize({'title': 'T', 'state': {'x': float('nan')}, 'children': [{'type': 'Text', 'text': 'hi'}]})
     assert any('non-finite' in i for i in err.value.issues)
 
-    # Derived: forward ref, unknown key, bad syntax, unknown fn, item outside repeat
+    # Derived: state collision, cycle, unknown key, bad syntax, unknown fn, item outside repeat
     with pytest.raises(CardError) as err:
         normalize({
             'title': 'Bad exprs',
             'state': {'a': 1},
             'derived': {
-                'first': 'second + 1',
-                'second': 'a + 1',
+                'a': '2',
+                'cyc1': 'cyc2 + 1',
+                'cyc2': 'cyc1 + 1',
                 'broken': 'a === 1',
                 'unknownFn': 'eval("1+1")',
             },
@@ -403,7 +404,8 @@ def test_v2_state_and_derived_validation_errors_for_llm_self_repair():
             ],
         })
     issues = err.value.issues
-    assert any('derived.first' in i and 'second' in i for i in issues)
+    assert any('derived.a' in i and 'collides with state key' in i for i in issues)
+    assert any('cyclic derived' in i and 'cyc1' in i for i in issues)
     assert any('derived.broken' in i and '===' in i for i in issues)
     assert any('derived.unknownFn' in i and 'unknown function "eval"' in i for i in issues)
     assert any('only allowed inside repeat' in i for i in issues)
@@ -671,3 +673,175 @@ def test_v2_to_markdown_hides_blocks_when_visible_when_is_false():
     md = to_markdown(card)
     assert 'Warning!' not in md
     assert '> All checks passed!' in md
+
+
+def test_be6_derived_forward_refs_accepted_and_collisions_and_cycles_rejected():
+    # Valid topological forward references are accepted and rendered properly.
+    card = normalize({
+        'title': 'Invoice',
+        'state': {'price': 50, 'qty': 4},
+        'derived': {
+            'total': 'subtotal + tax',
+            'subtotal': 'price * qty',
+            'tax': 'subtotal * 0.1',
+        },
+        'children': [
+            {'type': 'Text', 'props': {'text': {'$expr': 'concat("Total: ", fmtCurrency(total))'}}},
+        ],
+    })
+    assert set(card['derived'].keys()) == {'total', 'subtotal', 'tax'}
+    assert 'Total: $220.00' in to_markdown(card)
+
+    # Collision with state key is rejected with CardError.
+    with pytest.raises(CardError) as err_collide:
+        normalize({
+            'title': 'Collide',
+            'state': {'price': 10},
+            'derived': {'price': 'price * 2'},
+            'children': [{'type': 'Text', 'text': 'hi'}],
+        })
+    assert any('collides with state key' in i for i in err_collide.value.issues)
+
+    # Self-cycle and mutual cycle are rejected immediately during normalize().
+    with pytest.raises(CardError) as err_self:
+        normalize({
+            'title': 'Self cycle',
+            'state': {'x': 1},
+            'derived': {'loop': 'loop + x'},
+            'children': [{'type': 'Text', 'text': 'hi'}],
+        })
+    assert any('cyclic derived' in i for i in err_self.value.issues)
+
+    with pytest.raises(CardError) as err_mutual:
+        normalize({
+            'title': 'Mutual cycle',
+            'state': {'x': 1},
+            'derived': {'a': 'b + x', 'b': 'a + x'},
+            'children': [{'type': 'Text', 'text': 'hi'}],
+        })
+    assert any('cyclic derived' in i for i in err_mutual.value.issues)
+
+    # In strict=False streaming mode, cyclic keys are dropped while acyclic keys survive.
+    lenient = normalize(
+        {
+            'title': 'Streaming cycle',
+            'state': {'x': 2},
+            'derived': {'ok': 'x * 3', 'a': 'b + 1', 'b': 'a + 1'},
+            'children': [{'type': 'Text', 'text': 'hi'}],
+        },
+        strict=False,
+    )
+    assert lenient['derived'] == {'ok': 'x * 3'}
+
+
+def test_be5_expr_cross_language_parity():
+    from cognitrix.cards.expr import ExprError, evaluate_expr, parse_expr
+
+    # Lexer/parser parity rejections
+    for bad in (
+        '[1, 2,]',
+        'max(1, 2,)',
+        '$foo',
+        'a$b',
+        'café',
+        '1.',
+        '1. + 2',
+        '"line1\nline2"',
+        "'line1\rline2'",
+    ):
+        with pytest.raises(ExprError):
+            parse_expr(bad)
+
+    # Builtin parity
+    assert evaluate_expr('contains("hello", null)') is False
+    assert evaluate_expr('contains(obj, "k")', {'obj': {'k': 1}}) is True
+    assert evaluate_expr('contains(obj, "missing")', {'obj': {'k': 1}}) is False
+    assert evaluate_expr('concat(["a", "b"])') == 'ab'
+    assert evaluate_expr('concat("x:", [1, 2], ":y")') == 'x:12:y'
+    assert evaluate_expr('sum([1, 2, 3])') == 6
+    assert evaluate_expr('sum(1, 2, 3)') == 6
+    assert evaluate_expr('avg([2, 4, 6])') == 4.0
+    assert evaluate_expr('avg(1, 2, 3)') == 2.0
+    assert evaluate_expr('fmtCompact(1500)') == '1.5K'
+    assert evaluate_expr('fmtCompact(1500000)') == '1.5M'
+    assert evaluate_expr('fmtCompact(2000000000)') == '2B'
+    assert evaluate_expr('fmtCompact(3000000000000)') == '3T'
+    assert evaluate_expr('fmtNumber(1.123456)') == '1.1235'
+    assert evaluate_expr('fmtNumber(1.1000)') == '1.1'
+    assert evaluate_expr('round(2.5)') == 3
+    assert evaluate_expr('round(-2.5)') == -3
+    assert evaluate_expr('round(-0.4)') == 0
+
+
+def test_be9_button_message_omits_oversized_first_key_and_collapses_newlines():
+    # First allowlisted key alone > 1024 chars -> omit state: entirely (never emit '...')
+    card = normalize({
+        'title': 'Huge First',
+        'state': {'huge': 'x' * 2000, 'small': 1},
+        'children': [{'type': 'Button', 'props': {'label': 'Go', 'action': 'go', 'includeState': ['huge', 'small']}}],
+    })
+    btn = buttons_of(card)[0]
+    msg = button_message(card, btn, {'huge': 'x' * 2000, 'small': 1})
+    assert msg == '[Pressed "Go" on card "Huge First" (action: go)]'
+    assert 'state:' not in msg
+    assert '...' not in msg
+
+    # Collapse \r and \n to spaces in title, label, and value
+    raw_card = {'title': 'Line 1\r\nLine 2\nLine 3'}
+    raw_btn = {'label': 'Run\nNow', 'action': 'run', 'value': 'part1\r\npart2'}
+    collapsed = button_message(raw_card, raw_btn)
+    assert '\n' not in collapsed and '\r' not in collapsed
+    assert collapsed == '[Pressed "Run Now" on card "Line 1 Line 2 Line 3" (action: run, value: part1 part2)]'
+
+
+def test_be12_block_level_repeat_visible_when_per_item_and_walk_template_buttons():
+    # BE-12(3): block-level repeat + visibleWhen evaluated per item (not once before loop)
+    card = normalize({
+        'title': 'Active items',
+        'state': {
+            'items': [
+                {'id': '1', 'label': 'Keep me', 'active': True},
+                {'id': '2', 'label': 'Hide me', 'active': False},
+                {'id': '3', 'label': 'Also keep', 'active': True},
+            ],
+        },
+        'children': [
+            {
+                'type': 'Text',
+                'props': {
+                    'repeat': {'items': 'items', 'keyExpr': 'item.id'},
+                    'text': {'$expr': 'item.label'},
+                    'visibleWhen': 'item.active == true',
+                },
+            },
+        ],
+    })
+    md = to_markdown(card)
+    assert 'Keep me' in md
+    assert 'Also keep' in md
+    assert 'Hide me' not in md
+
+    # BE-12(4): _walk descends into block.repeat.template so buttons_of discovers its buttons
+    tpl_card = normalize({
+        'title': 'Repeated Actions',
+        'state': {'rows': [{'id': 'r1'}, {'id': 'r2'}]},
+        'children': [
+            {
+                'type': 'Section',
+                'props': {
+                    'title': 'Row',
+                    'repeat': {
+                        'items': 'rows',
+                        'template': {
+                            'type': 'Actions',
+                            'children': [
+                                {'type': 'Button', 'props': {'label': 'Approve', 'action': 'approve_row'}},
+                            ],
+                        },
+                    },
+                },
+            },
+        ],
+    })
+    discovered = buttons_of(tpl_card)
+    assert [b['action'] for b in discovered] == ['approve_row']
