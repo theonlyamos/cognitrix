@@ -161,6 +161,8 @@ class ChatRun:
     _next_seq: int = field(default=0, repr=False)
     _card_delta_indices: dict[str, int] = field(default_factory=dict, repr=False)
     _singleton_indices: dict[str, int] = field(default_factory=dict, repr=False)
+    _ui_block_patch_indices: dict[str, int] = field(default_factory=dict, repr=False)
+    _ui_hydrate_indices: dict[tuple[str, str], int] = field(default_factory=dict, repr=False)
     finished_at: float | None = None
     # Messages waiting to be read by the running turn (see steer()).
     inbox: list[InboxMessage] = field(default_factory=list)
@@ -203,16 +205,18 @@ class ChatRun:
             del self._event_recorded_at[pos]
         if pos < len(self._event_seqs):
             del self._event_seqs[pos]
-        for other_tid, idx in list(self._card_delta_indices.items()):
-            if idx == pos:
-                del self._card_delta_indices[other_tid]
-            elif idx > pos:
-                self._card_delta_indices[other_tid] = idx - 1
-        for other_kind, idx in list(self._singleton_indices.items()):
-            if idx == pos:
-                del self._singleton_indices[other_kind]
-            elif idx > pos:
-                self._singleton_indices[other_kind] = idx - 1
+        index_maps: tuple[dict[Any, int], ...] = (
+            self._card_delta_indices,
+            self._singleton_indices,
+            self._ui_block_patch_indices,
+            self._ui_hydrate_indices,
+        )
+        for index_map in index_maps:
+            for key, idx in list(index_map.items()):
+                if idx == pos:
+                    del index_map[key]
+                elif idx > pos:
+                    index_map[key] = idx - 1
         return removed
 
     def _remove_card_delta(self, tool_call_id: str) -> None:
@@ -226,6 +230,18 @@ class ChatRun:
         if pos is None:
             return None
         return self._remove_event_at(pos)
+
+    def _remove_ui_block_patch(self, block_id: str) -> None:
+        pos = self._ui_block_patch_indices.pop(block_id, None)
+        if pos is None:
+            return
+        self._remove_event_at(pos)
+
+    def _remove_ui_hydrate(self, key: tuple[str, str]) -> None:
+        pos = self._ui_hydrate_indices.pop(key, None)
+        if pos is None:
+            return
+        self._remove_event_at(pos)
 
     def record(self, event: dict[str, Any]) -> None:
         """Append one event the turn emitted (no-op once the run ended)."""
@@ -278,6 +294,34 @@ class ChatRun:
                     self._card_delta_indices[tid] = len(self.events) - 1
                     self._notify()
                 return
+        if kind == 'ui_block_patch':
+            bid = event.get('block_id')
+            if isinstance(bid, str) and bid:
+                self._remove_ui_block_patch(bid)
+                if len(self.events) < MAX_EVENTS_PER_RUN:
+                    self.events.append(dict(event))
+                    self._event_recorded_at.append(time.monotonic())
+                    self._event_seqs.append(self._alloc_seq())
+                    self._ui_block_patch_indices[bid] = len(self.events) - 1
+                    self._notify()
+                return
+        if kind == 'ui_hydrate':
+            bid = event.get('block_id')
+            nid = event.get('node_id')
+            if isinstance(bid, str) and bid and isinstance(nid, str) and nid:
+                hkey = (bid, nid)
+                self._remove_ui_hydrate(hkey)
+                if len(self.events) < MAX_EVENTS_PER_RUN:
+                    self.events.append(dict(event))
+                    self._event_recorded_at.append(time.monotonic())
+                    self._event_seqs.append(self._alloc_seq())
+                    self._ui_hydrate_indices[hkey] = len(self.events) - 1
+                    self._notify()
+                return
+        if kind == 'ui_block_fallback':
+            bid = event.get('block_id')
+            if isinstance(bid, str) and bid:
+                self._remove_ui_block_patch(bid)
         if kind == 'tool' and event.get('status') in ('completed', 'error'):
             tid = event.get('tool_call_id')
             if isinstance(tid, str) and tid:
@@ -477,7 +521,12 @@ class ChatRun:
                     else:
                         tail_idx += 1
                         continue
-                for pos in (*self._card_delta_indices.values(), *self._singleton_indices.values()):
+                for pos in (
+                    *self._card_delta_indices.values(),
+                    *self._singleton_indices.values(),
+                    *self._ui_block_patch_indices.values(),
+                    *self._ui_hydrate_indices.values(),
+                ):
                     if 0 <= pos < tail_idx and pos < len(self.events):
                         cand_seq = self._seq_at(pos)
                         if cand_seq > last_seq and (best_seq is None or cand_seq < best_seq):

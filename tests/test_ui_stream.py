@@ -1,0 +1,838 @@
+"""Unit and integration tests for Phase 2 streaming ``cognitrix-ui`` backend."""
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
+from fastapi.testclient import TestClient
+
+from cognitrix import app_settings
+from cognitrix.api import main as api_main
+from cognitrix.providers.catalog import supports_streaming_ui
+from cognitrix.sessions import runs as chat_runs
+from cognitrix.ui_stream import (
+    ALLOWED_COMPONENTS,
+    ALLOWED_PRIMITIVES,
+    HYDRATION_COMPONENTS,
+    HydrationRef,
+    UiCircuitBreaker,
+    UiHydrator,
+    UiStreamProcessor,
+    auto_close_jsx,
+    default_circuit_breaker,
+    generate_markdown_fallback,
+    lower_ui_blocks_to_markdown,
+    phase2_ui_enabled,
+    ui_stream_prompt_note,
+    validate_ui_source,
+)
+from cognitrix.utils.llm_response import DISPLAY_ONLY_KEYS, LLMResponse
+
+
+# ---------------------------------------------------------------------------
+# 1. Validator basics & allowlist
+# ---------------------------------------------------------------------------
+
+
+def test_validator_allows_all_16_primitives_hydration_nodes_and_fragment():
+    assert len(ALLOWED_PRIMITIVES) == 16
+    assert HYDRATION_COMPONENTS == frozenset({'ArtifactImage', 'FilePreview'})
+    assert 'Fragment' in ALLOWED_COMPONENTS
+
+    src = """
+    const [rate, setRate] = useState(5);
+    const [ok, setOk] = useState(true);
+    const label = rate < 10 ? "Low" : "High";
+    return (
+      <>
+        <Stack gap="md">
+          <Grid cols={2}>
+            <Metric label="Self-service rate" value={rate} unit="%" delta="+2%" />
+            <Progress label="Goal" value={rate * 10} />
+          </Grid>
+          <Tabs>
+            <Chart title="Revenue" kind="line" source="call_rev_1" />
+            <Table title="Breakdown" />
+            <Diff title="Config diff" />
+            <Code filename="calc.py" language="python">x = 1</Code>
+            <Callout title="Window summary" tone="info">Check document metrics.</Callout>
+          </Tabs>
+          <Slider label="Rate" min={0} max={20} value={rate} onChange={setRate} />
+          <Toggle label="Include tax" checked={ok} onChange={setOk} />
+          <Select label="Region" value="US" />
+          <Input label="Note" value={label} />
+          <ActionBar />
+          <Embed title="Plot" fallback="Static plot summary" />
+          <ArtifactImage id="art_img_1" alt="Chart screenshot" />
+          <FilePreview id="doc_file_1" label="report.csv" />
+        </Stack>
+      </>
+    );
+    """
+    res = validate_ui_source(src)
+    assert res.ok is True, res.errors
+    assert res.errors == []
+    assert res.tag_count >= 19
+    assert res.max_depth <= 12
+    assert [(r.kind, r.node_id, r.ref_id) for r in res.hydration_refs] == [
+        ('tool_data', 'call_rev_1', 'call_rev_1'),
+        ('artifact_image', 'art_img_1', 'art_img_1'),
+        ('file_preview', 'doc_file_1', 'doc_file_1'),
+    ]
+    assert 'components=' in res.summary
+    assert 'hydrations=3' in res.summary
+
+
+# ---------------------------------------------------------------------------
+# 2. auto_close_jsx
+# ---------------------------------------------------------------------------
+
+
+def test_auto_close_jsx_closes_strings_braces_and_tags_and_strips_incomplete_leaves():
+    # Unclosed nested tags + incomplete leaf opening tag
+    partial = '<Stack gap="md"><Metric label="Rev" value="$12k" /><Metric label="Cos'
+    closed = auto_close_jsx(partial)
+    assert closed == '<Stack gap="md"><Metric label="Rev" value="$12k" /></Stack>'
+    assert validate_ui_source(closed).ok is True
+
+    # Unclosed closing tag fragment
+    partial_close = '<Stack><Callout title="Hi">All good</Callout></St'
+    closed_close = auto_close_jsx(partial_close)
+    assert closed_close == '<Stack><Callout title="Hi">All good</Callout></Stack>'
+    assert validate_ui_source(closed_close).ok is True
+
+    # Unclosed JSX text + nested tags
+    text_open = '<Stack><Callout title="Update">Revenue grew 14%'
+    assert auto_close_jsx(text_open) == '<Stack><Callout title="Update">Revenue grew 14%</Callout></Stack>'
+
+    # Unclosed string and parens inside JS expression before JSX
+    js_str = 'const [x, setX] = useState("hel\\'
+    assert auto_close_jsx(js_str) == 'const [x, setX] = useState("hel")'
+
+    # Dangling operator inside JSX expression container
+    expr_dangling = '<Stack><Callout title="Calc">{1 + 2 +'
+    closed_expr = auto_close_jsx(expr_dangling)
+    assert closed_expr == '<Stack><Callout title="Calc">{1 + 2}</Callout></Stack>'
+    assert validate_ui_source(closed_expr).ok is True
+
+    # Empty trailing JSX expression '{' stripped cleanly
+    empty_expr = '<Stack><Callout title="Calc">{   '
+    assert auto_close_jsx(empty_expr) == '<Stack><Callout title="Calc"></Callout></Stack>'
+
+    # Fragment shorthand
+    frag = '<><Metric label="A" value="1" />'
+    assert auto_close_jsx(frag) == '<><Metric label="A" value="1" /></>'
+    assert validate_ui_source(auto_close_jsx(frag)).ok is True
+
+
+# ---------------------------------------------------------------------------
+# 3. Incremental UiStreamProcessor (fences, throttling, hydration, fallback)
+# ---------------------------------------------------------------------------
+
+
+def test_ui_stream_processor_ignores_code_fences_and_think_blocks():
+    now = [0.0]
+    proc = UiStreamProcessor(session_id='sess-1', min_interval_s=0.0, clock=lambda: now[0])
+
+    stream_text = (
+        '<think>\n'
+        'Let me plan this UI:\n'
+        '```cognitrix-ui id="inside-think"\n'
+        '<Stack><Metric label="Secret" value="99" /></Stack>\n'
+        '```\n'
+        '</think>\n'
+        'Here is a code example:\n'
+        '````markdown\n'
+        '```cognitrix-ui id="inside-code"\n'
+        '<Stack><Metric label="Example" value="1" /></Stack>\n'
+        '```\n'
+        '````\n'
+        'And here is the real UI:\n'
+        '```cognitrix-ui id="budget-calc" title="Budget Calculator"\n'
+        '<Stack gap="sm">\n'
+        '  <Metric label="Monthly" value="$4,200" delta="+5%" />\n'
+        '</Stack>\n'
+        '```\n'
+        'Done!\n'
+    )
+
+    events: list[dict[str, Any]] = []
+    # Stream 7 chars at a time to test chunk boundaries across fences and <think>
+    for idx in range(0, len(stream_text), 7):
+        now[0] += 0.1
+        events.extend(proc.feed(stream_text[idx:idx + 7]))
+    events.extend(proc.finish())
+
+    patches = [e for e in events if e['type'] == 'ui_block_patch']
+    assert patches, 'Expected at least one ui_block_patch'
+    assert all(p['block_id'] == 'budget-calc' for p in patches)
+    final = patches[-1]
+    assert final['complete'] is True
+    assert final['title'] == 'Budget Calculator'
+    assert final['session_id'] == 'sess-1'
+    assert final['rev'] == len(patches)
+    assert '### Budget Calculator' in final['markdown_fallback']
+    assert '**Monthly**' in final['markdown_fallback']
+    assert '<Stack' not in final['markdown_fallback']
+
+    assert len(proc.ui_blocks) == 1
+    persisted = proc.ui_blocks[0]
+    assert persisted['block_id'] == 'budget-calc'
+    assert persisted['title'] == 'Budget Calculator'
+    assert persisted['status'] == 'ready'
+    assert persisted['hydrated'] == {}
+    assert 'components=' in persisted['summary']
+    assert proc.unrecoverable_blocks == []
+
+
+def test_ui_stream_processor_throttles_to_15hz_and_always_emits_on_close_and_immediate_hydration():
+    now = [0.0]
+    hydrated_seen: list[tuple[str, str, str]] = []
+    proc = UiStreamProcessor(
+        session_id='sess-throttle',
+        min_interval_s=1.0 / 15.0,
+        clock=lambda: now[0],
+        on_hydration_ref=lambda bid, ref: hydrated_seen.append((bid, ref.kind, ref.node_id)),
+    )
+
+    events: list[dict[str, Any]] = []
+    events.extend(proc.feed('```cognitrix-ui id="dash" title="Live"\n<Stack>\n'))
+    assert len(events) == 1
+    assert events[0]['type'] == 'ui_block_patch'
+    assert events[0]['rev'] == 1
+    assert events[0]['complete'] is False
+
+    # Within 67ms: patch is throttled, BUT complete hydration tag fires callback IMMEDIATELY!
+    now[0] = 0.02
+    ev2 = proc.feed('  <ArtifactImage id="art_42" alt="Plot" />\n')
+    assert ev2 == []
+    assert hydrated_seen == [('dash', 'artifact_image', 'art_42')]
+
+    now[0] = 0.04
+    ev3 = proc.feed('  <Chart source="tc_chart_9" kind="bar" />\n')
+    assert ev3 == []
+    assert hydrated_seen == [
+        ('dash', 'artifact_image', 'art_42'),
+        ('dash', 'tool_data', 'tc_chart_9'),
+    ]
+
+    # Past 67ms (~15 Hz): next patch emits
+    now[0] = 0.08
+    ev4 = proc.feed('  <Metric label="Total" value="100" />\n')
+    assert len(ev4) == 1
+    assert ev4[0]['rev'] == 2
+    assert ev4[0]['complete'] is False
+
+    # Block close within 10ms of previous emit MUST still emit immediately with complete=True
+    now[0] = 0.09
+    ev5 = proc.feed('</Stack>\n```\n')
+    assert len(ev5) == 1
+    assert ev5[0]['rev'] == 3
+    assert ev5[0]['complete'] is True
+    assert proc.finish() == []
+
+
+def test_ui_stream_processor_emits_fallback_on_unrecoverable_block_with_clean_markdown():
+    proc = UiStreamProcessor(session_id='sess-bad', min_interval_s=0.0)
+    events = proc.feed(
+        '```cognitrix-ui id="broken" title="Broken"\n'
+        '<Stack><Grid></Stack>\n'
+        '```\n'
+    )
+    events.extend(proc.finish())
+
+    fallbacks = [e for e in events if e['type'] == 'ui_block_fallback']
+    assert len(fallbacks) == 1
+    fb = fallbacks[0]
+    assert fb['block_id'] == 'broken'
+    assert fb['session_id'] == 'sess-bad'
+    assert fb['reason']
+    assert '<Stack' not in fb['markdown_fallback']
+    assert '<Grid' not in fb['markdown_fallback']
+    assert proc.unrecoverable_blocks == ['broken']
+    assert proc.ui_blocks[0]['status'] == 'fallback'
+    assert proc.ui_blocks[0]['source'] == ''
+
+
+def test_markdown_fallback_embed_never_leaks_html():
+    md = generate_markdown_fallback(
+        '<Stack><Embed title="Canvas" html="<b>raw</b>" fallback="Chart shows upward trend." /></Stack>',
+        title='Demo',
+    )
+    assert 'Chart shows upward trend.' in md
+    assert '<b>raw</b>' not in md
+    assert '<Embed' not in md
+
+
+# ---------------------------------------------------------------------------
+# 4. Bounded async UiHydrator (semaphore=4, resolvers, drain, cancel)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_ui_hydrator_enforces_semaphore_4_and_resolves_all_kinds(tmp_path: Path):
+    in_flight = 0
+    max_in_flight = 0
+    emitted: list[dict[str, Any]] = []
+
+    async def slow_artifact(ref_id: str, owner: str, sid: str, agent_id: str) -> dict[str, Any] | None:
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.02)
+            if owner == 'user-1' and sid == 'sess-1':
+                return {'id': ref_id, 'url': f'/api/v1/artifacts/{ref_id}', 'mime_type': 'image/png'}
+            return None
+        finally:
+            in_flight -= 1
+
+    ws_file = tmp_path / 'notes.md'
+    ws_file.write_text('# Quarterly Notes\nRevenue up 12%', encoding='utf-8')
+
+    hydrator = UiHydrator(
+        session_id='sess-1',
+        owner_user_id='user-1',
+        agent_id='agent-1',
+        workspace_roots=(tmp_path,),
+        tool_results={
+            'tc_sales': {
+                'role': 'tool',
+                'tool_call_id': 'tc_sales',
+                'content': '{"labels": ["Q1", "Q2"], "values": [10, 25]}',
+                'outcome': {'status': 'success', 'text': 'Loaded Q1-Q2 sales'},
+            },
+        },
+        emit=emitted.append,
+        artifact_resolver=slow_artifact,
+    )
+
+    for idx in range(10):
+        hydrator.schedule('blk-1', HydrationRef(node_id=f'art_{idx}', kind='artifact_image', ref_id=f'art_{idx}'))
+    hydrator.schedule('blk-1', HydrationRef(node_id='notes.md', kind='file_preview', ref_id='notes.md'))
+    hydrator.schedule('blk-1', HydrationRef(node_id='tc_sales', kind='tool_data', ref_id='tc_sales'))
+    hydrator.schedule('blk-1', HydrationRef(node_id='tc_missing', kind='tool_data', ref_id='tc_missing'))
+    # Duplicate schedule for same (block_id, node_id) is ignored
+    assert hydrator.schedule('blk-1', HydrationRef(node_id='tc_sales', kind='tool_data', ref_id='tc_sales')) is None
+
+    await hydrator.drain(timeout=5.0)
+
+    assert max_in_flight <= 4
+    assert max_in_flight == 4
+    assert len(emitted) == 13
+
+    by_node = {e['node_id']: e for e in emitted}
+    assert by_node['art_0']['type'] == 'ui_hydrate'
+    assert by_node['art_0']['block_id'] == 'blk-1'
+    assert by_node['art_0']['kind'] == 'artifact_image'
+    assert by_node['art_0']['status'] == 'ready'
+    assert by_node['art_0']['data']['url'] == '/api/v1/artifacts/art_0'
+    assert by_node['art_0']['session_id'] == 'sess-1'
+
+    assert by_node['notes.md']['status'] == 'ready'
+    assert by_node['notes.md']['data']['filename'] == 'notes.md'
+    assert 'Revenue up 12%' in by_node['notes.md']['data']['preview']
+
+    assert by_node['tc_sales']['status'] == 'ready'
+    assert by_node['tc_sales']['data']['data'] == {'labels': ['Q1', 'Q2'], 'values': [10, 25]}
+
+    assert by_node['tc_missing']['status'] == 'error'
+    assert 'error' in by_node['tc_missing']['data']
+
+
+@pytest.mark.asyncio
+async def test_ui_hydrator_cancel_stops_pending_tasks():
+    started = asyncio.Event()
+    cancelled = False
+
+    async def blocking_resolver(ref_id: str, owner: str, sid: str, agent_id: str) -> dict[str, Any] | None:
+        nonlocal cancelled
+        started.set()
+        try:
+            await asyncio.sleep(30)
+            return {'id': ref_id}
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    emitted: list[dict[str, Any]] = []
+    hydrator = UiHydrator(
+        session_id='sess-cancel',
+        owner_user_id='user-1',
+        emit=emitted.append,
+        artifact_resolver=blocking_resolver,
+    )
+    hydrator.schedule('blk-c', HydrationRef(node_id='art_slow', kind='artifact_image', ref_id='art_slow'))
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+
+    await asyncio.wait_for(hydrator.cancel(), timeout=2.0)
+    assert cancelled is True
+    assert emitted == []
+    # Post-cancel schedules are rejected
+    assert hydrator.schedule('blk-c', HydrationRef(node_id='art_after', kind='artifact_image', ref_id='art_after')) is None
+
+
+# ---------------------------------------------------------------------------
+# 5. ChatRun coalescing & DISPLAY_ONLY_KEYS
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_chat_run_coalesces_ui_block_patch_dedupes_ui_hydrate_and_preserves_fallback():
+    chat_runs._RUNS.clear()
+    try:
+        run = chat_runs.start_run('u1', 'a1', 's-ui')
+        run.record({'type': 'generate', 'content': 'Intro ', 'session_id': 's-ui'})
+
+        for rev in range(1, 25):
+            run.record({
+                'type': 'ui_block_patch',
+                'block_id': 'b1',
+                'rev': rev,
+                'source': f'<Stack><Metric label="Step" value="{rev}" /></Stack>',
+                'complete': rev == 24,
+                'markdown_fallback': f'- **Step**: {rev}',
+                'title': 'Counter',
+                'session_id': 's-ui',
+            })
+
+        # Duplicate ui_hydrate for same (block_id, node_id) deduplicated
+        run.record({
+            'type': 'ui_hydrate',
+            'block_id': 'b1',
+            'node_id': 'art_1',
+            'kind': 'artifact_image',
+            'status': 'ready',
+            'data': {'id': 'art_1', 'v': 1},
+            'session_id': 's-ui',
+        })
+        run.record({
+            'type': 'ui_hydrate',
+            'block_id': 'b1',
+            'node_id': 'art_1',
+            'kind': 'artifact_image',
+            'status': 'ready',
+            'data': {'id': 'art_1', 'v': 2},
+            'session_id': 's-ui',
+        })
+        # Different node_id kept separately
+        run.record({
+            'type': 'ui_hydrate',
+            'block_id': 'b1',
+            'node_id': 'doc_2',
+            'kind': 'file_preview',
+            'status': 'ready',
+            'data': {'id': 'doc_2'},
+            'session_id': 's-ui',
+        })
+
+        # Patch then fallback for b2: fallback preserved and supersedes stale patch
+        run.record({
+            'type': 'ui_block_patch',
+            'block_id': 'b2',
+            'rev': 1,
+            'source': '<Stack></Stack>',
+            'complete': False,
+            'markdown_fallback': '*[Interactive view]*',
+            'title': None,
+            'session_id': 's-ui',
+        })
+        run.record({
+            'type': 'ui_block_fallback',
+            'block_id': 'b2',
+            'reason': 'Forbidden HTML tag: <script>',
+            'markdown_fallback': '*[Interactive view unavailable]*',
+            'session_id': 's-ui',
+        })
+        run.finish({'type': 'turn_complete', 'content': '', 'session_id': 's-ui'})
+
+        assert run._event_seqs == sorted(run._event_seqs)
+        assert len(set(run._event_seqs)) == len(run._event_seqs)
+
+        patches = [e for e in run.events if e['type'] == 'ui_block_patch']
+        hydrates = [e for e in run.events if e['type'] == 'ui_hydrate']
+        fallbacks = [e for e in run.events if e['type'] == 'ui_block_fallback']
+
+        assert len(patches) == 1
+        assert patches[0]['block_id'] == 'b1'
+        assert patches[0]['rev'] == 24
+        assert patches[0]['complete'] is True
+
+        assert len(hydrates) == 2
+        by_node = {h['node_id']: h for h in hydrates}
+        assert by_node['art_1']['data']['v'] == 2
+        assert by_node['doc_2']['data']['id'] == 'doc_2'
+
+        assert len(fallbacks) == 1
+        assert fallbacks[0]['block_id'] == 'b2'
+
+        replayed = [ev async for ev in run.follow(idle_timeout=0.05) if ev is not chat_runs.IDLE]
+        assert [e['type'] for e in replayed] == [
+            'generate',
+            'ui_block_patch',
+            'ui_hydrate',
+            'ui_hydrate',
+            'ui_block_fallback',
+            'turn_complete',
+        ]
+    finally:
+        chat_runs._RUNS.clear()
+
+
+def test_display_only_keys_includes_ui_blocks():
+    assert 'ui_blocks' in DISPLAY_ONLY_KEYS
+
+
+# ---------------------------------------------------------------------------
+# 6. Capability gate, circuit breaker, feature flag & non-web lowering
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(('provider', 'model', 'expected'), [
+    ('anthropic', 'claude-sonnet-5-6', True),
+    ('anthropic', 'claude-opus-5-6', True),
+    ('anthropic', 'claude-fable-5-2', True),
+    ('anthropic', 'claude-haiku-5-5', False),
+    ('openai', 'gpt-6.2-sol', True),
+    ('openai', 'gpt-6.2-astra', True),
+    ('openai', 'gpt-5.4', True),
+    ('openai', 'gpt-5.4-mini', False),
+    ('google', 'gemini-4-neon', True),
+    ('google', 'gemini-4-carbon', True),
+    ('google', 'gemini-helium', True),
+    ('google', 'gemini-4-argon', True),
+    ('google', 'gemini-4-hydrogen', True),
+    ('google', 'gemini-3.5-flash-lite', False),
+    ('google', 'gemini-3.8-flash', False),
+    ('vertex', 'google/gemini-4-neon', True),
+    ('vertex', 'google/gemini-4-carbon', True),
+    ('vertex', 'google/gemini-helium', True),
+    ('vertex', 'google/gemini-4-argon', True),
+    ('vertex', 'google/gemini-4-hydrogen', True),
+    ('vertex', 'google/gemini-3.5-flash-lite', False),
+    ('openrouter', 'qwen/qwen4-max', True),
+    ('openrouter', 'x-ai/grok-4.7', True),
+    ('openrouter', 'moonshotai/kimi-k3.1-pro', True),
+    ('openrouter', 'anthropic/claude-sonnet-5.6', True),
+    ('openrouter', 'deepseek/deepseek-v4.1-flash', False),
+    ('ollama', 'llama3.2:3b', False),
+    ('ollama', 'qwen4-max', False),
+    ('groq', 'openai/gpt-oss-20b', False),
+    ('unknown', 'tiny-1b', False),
+    ('anthropic', '', False),
+])
+def test_supports_streaming_ui_capability_gate(provider: str, model: str, expected: bool):
+    assert supports_streaming_ui(provider, model) is expected
+
+
+def test_circuit_breaker_trips_at_2_failures_and_evicts_lru():
+    cb = UiCircuitBreaker(max_sessions=3, failure_threshold=2)
+    assert cb.is_tripped('s1') is False
+    assert cb.record_failure('s1') is False
+    assert cb.is_tripped('s1') is False
+    assert cb.record_failure('s1') is True
+    assert cb.is_tripped('s1') is True
+    assert cb.is_tripped('s2') is False
+
+    # LRU bound: touch s1, add s2, s3, s4 -> s2 evicted, s1 remains
+    cb.record_failure('s2')
+    cb.record_failure('s3')
+    assert cb.is_tripped('s1') is True  # refreshes s1
+    cb.record_failure('s4')
+    assert len(cb) == 3
+    assert cb.is_tripped('s1') is True
+    assert cb.failures('s2') == 0
+
+    cb.reset('s1')
+    assert cb.is_tripped('s1') is False
+
+
+def test_phase2_feature_flag_env_and_app_setting(monkeypatch):
+    monkeypatch.delenv('COGNITRIX_INTELLIGENT_UI_PHASE2', raising=False)
+    app_settings.override('COGNITRIX_INTELLIGENT_UI_PHASE2', None)
+    assert phase2_ui_enabled() is True
+
+    for off in ('0', 'false', 'FALSE', 'off', 'OFF'):
+        monkeypatch.setenv('COGNITRIX_INTELLIGENT_UI_PHASE2', off)
+        assert phase2_ui_enabled() is False
+
+    monkeypatch.setenv('COGNITRIX_INTELLIGENT_UI_PHASE2', '1')
+    assert phase2_ui_enabled() is True
+
+    app_settings.override('COGNITRIX_INTELLIGENT_UI_PHASE2', '0')
+    try:
+        assert phase2_ui_enabled() is False
+    finally:
+        app_settings.override('COGNITRIX_INTELLIGENT_UI_PHASE2', None)
+
+
+def test_lower_ui_blocks_to_markdown_for_non_web_channels():
+    raw = (
+        'Intro text.\n\n'
+        '```cognitrix-ui id="kpi" title="Q4 KPIs"\n'
+        '<Stack>\n'
+        '  <Metric label="ARR" value="$1.2M" delta="+18%" />\n'
+        '  <Embed title="3D" html="<canvas/>" fallback="3D chart summary" />\n'
+        '</Stack>\n'
+        '```\n\n'
+        '```python\n'
+        '# Keep ordinary code blocks intact\n'
+        'example = """```cognitrix-ui id="literal"\n<Stack/>\n```"""\n'
+        '```\n'
+    )
+    lowered = lower_ui_blocks_to_markdown(raw)
+    assert 'Intro text.' in lowered
+    assert '### Q4 KPIs' in lowered
+    assert '**ARR**: $1.2M (+18%)' in lowered
+    assert '3D chart summary' in lowered
+    assert '<canvas/>' not in lowered
+    assert '<Metric' not in lowered
+    assert '```python' in lowered
+    assert 'example = """```cognitrix-ui id="literal"' in lowered
+
+    # Uses persisted ui_blocks fallback when supplied
+    lowered_persisted = lower_ui_blocks_to_markdown(
+        raw,
+        ui_blocks=[{'block_id': 'kpi', 'markdown_fallback': 'Persisted KPI Markdown'}],
+    )
+    assert 'Persisted KPI Markdown' in lowered_persisted
+    assert '<Metric' not in lowered_persisted
+
+
+# ---------------------------------------------------------------------------
+# 7. CSP headers for pages and QuickJS worker JS assets
+# ---------------------------------------------------------------------------
+
+
+def test_csp_allows_wasm_unsafe_eval_and_worker_assets_get_strict_worker_csp(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv('COGNITRIX_CSP', raising=False)
+    monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+    monkeypatch.delenv('COGNITRIX_IMAGE_ALLOWLIST', raising=False)
+
+    assert "script-src 'self' 'wasm-unsafe-eval';" in api_main._DEFAULT_CSP
+    assert "'unsafe-eval'" not in api_main._DEFAULT_CSP
+    assert "script-src 'self' 'wasm-unsafe-eval';" in api_main._DESKTOP_CSP
+    assert "'unsafe-eval'" not in api_main._DESKTOP_CSP
+
+    # Build a minimal FastAPI app mounting /assets with SecurityHeaders middleware
+    assets_dir = tmp_path / 'assets'
+    assets_dir.mkdir()
+    (assets_dir / 'quickjsUiWorker-A1B2C3.js').write_text('self.onmessage = () => {};', encoding='utf-8')
+    (assets_dir / 'sandbox.worker-99aa.js').write_text('self.onmessage = () => {};', encoding='utf-8')
+    (assets_dir / 'index-deadbeef.js').write_text('console.log("app");', encoding='utf-8')
+
+    sub_app = FastAPI()
+    sub_app.add_middleware(api_main.SecurityHeaders)
+    sub_app.mount('/assets', StaticFiles(directory=assets_dir), name='assets')
+
+    client = TestClient(sub_app)
+    expected_worker_csp = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'none'"
+
+    r1 = client.get('/assets/quickjsUiWorker-A1B2C3.js')
+    assert r1.status_code == 200
+    assert r1.headers['content-security-policy'] == expected_worker_csp
+
+    r2 = client.get('/assets/sandbox.worker-99aa.js')
+    assert r2.status_code == 200
+    assert r2.headers['content-security-policy'] == expected_worker_csp
+
+    r3 = client.get('/assets/index-deadbeef.js')
+    assert r3.status_code == 200
+    assert 'content-security-policy' not in r3.headers
+
+
+# ---------------------------------------------------------------------------
+# 8. Session._run_turn Phase 2 integration (gating, streaming, persistence, breaker)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_session_run_turn_injects_hint_streams_ui_and_persists_ui_blocks(monkeypatch):
+    from cognitrix.sessions.base import Session
+
+    default_circuit_breaker.clear()
+    monkeypatch.delenv('COGNITRIX_INTELLIGENT_UI_PHASE2', raising=False)
+    app_settings.override('COGNITRIX_INTELLIGENT_UI_PHASE2', None)
+
+    captured_prompts: list[Any] = []
+    stream_chunks = [
+        'Here is your calculator:\n',
+        '```cognitrix-ui id="calc-1" title="Tip Calculator"\n',
+        '<Stack gap="sm">\n',
+        '  <Metric label="Total" value="$54.00" />\n',
+        '  <Chart source="tc_prev" kind="bar" />\n',
+        '</Stack>\n',
+        '```\n',
+    ]
+
+    class _FakeLLM:
+        id = 'llm-1'
+        provider = 'anthropic'
+        model = 'claude-sonnet-5-6'
+        supports_tool_use = False
+        reasoning_effort = None
+
+        async def __call__(self, prompt, stream=False, tools=None):
+            captured_prompts.append(prompt)
+
+            async def _gen():
+                resp = LLMResponse()
+                for ch in stream_chunks:
+                    resp.add_chunk(ch)
+                    yield resp
+
+            return _gen()
+
+    class _FakeCtxMgr:
+        async def build_prompt(self, agent, session):
+            return [{'role': 'system', 'type': 'text', 'content': 'You are helpful.'}]
+
+    agent = SimpleNamespace(
+        id='agent-1',
+        name='Assistant',
+        tools=[],
+        llm=_FakeLLM(),
+        can_request_folders=False,
+        can_request_access=False,
+        owner_id='user-1',
+        knowledge=[],
+        process_prompt=lambda msg: {'role': 'User', 'type': 'text', 'content': msg},
+        get_context_manager=lambda: _FakeCtxMgr(),
+    )
+
+    session = Session(id='sess-p2-1', user_id='user-1', agent_id='agent-1')
+    session.chat = [
+        {
+            'role': 'tool',
+            'tool_call_id': 'tc_prev',
+            'content': '{"labels": ["A", "B"], "values": [1, 2]}',
+            'outcome': {'status': 'success', 'text': 'Loaded chart data'},
+        }
+    ]
+    async def _noop(*_a, **_kw):
+        return None
+
+    monkeypatch.setattr(Session, 'save', _noop)
+    monkeypatch.setattr(Session, '_checkpoint', _noop)
+
+    emitted: list[dict[str, Any]] = []
+
+    async def _out(ev: dict[str, Any]) -> None:
+        emitted.append(ev)
+
+    await session._run_turn(
+        'Build a tip calculator',
+        agent,
+        interface='web',
+        stream=True,
+        output=_out,
+        wsquery={'type': 'generate', 'action': 'chat'},
+        save_history=True,
+        persist_history=False,
+        compact_history=False,
+    )
+
+    # 1. Prompt hint was injected for capable model on web interface
+    assert captured_prompts
+    sys_texts = [
+        str(m.get('content', ''))
+        for m in captured_prompts[0]
+        if isinstance(m, dict) and str(m.get('role', '')).lower() == 'system'
+    ]
+    assert any(ui_stream_prompt_note() in t for t in sys_texts)
+
+    # 2. SSE events include ui_block_patch (complete=True) and ui_hydrate (ready)
+    patches = [e for e in emitted if isinstance(e, dict) and e.get('type') == 'ui_block_patch']
+    hydrates = [e for e in emitted if isinstance(e, dict) and e.get('type') == 'ui_hydrate']
+    assert patches and patches[-1]['complete'] is True
+    assert patches[-1]['block_id'] == 'calc-1'
+    assert len(hydrates) == 1
+    assert hydrates[0]['node_id'] == 'tc_prev'
+    assert hydrates[0]['status'] == 'ready'
+    assert hydrates[0]['data']['data'] == {'labels': ['A', 'B'], 'values': [1, 2]}
+
+    # 3. Persisted assistant message includes finalized ui_blocks with hydrated data
+    assistant_msgs = [
+        m for m in session.chat
+        if isinstance(m, dict) and m.get('role') == 'assistant' and m.get('type') == 'text'
+    ]
+    assert assistant_msgs
+    ui_blocks = assistant_msgs[-1].get('ui_blocks')
+    assert isinstance(ui_blocks, list) and len(ui_blocks) == 1
+    assert ui_blocks[0]['block_id'] == 'calc-1'
+    assert ui_blocks[0]['status'] == 'ready'
+    assert 'tc_prev' in ui_blocks[0]['hydrated']
+
+    # 4. Non-web interface ('cli') and incapable model ('ollama') do NOT get prompt hint
+    captured_prompts.clear()
+    await session._run_turn(
+        'Plain reply',
+        agent,
+        interface='cli',
+        stream=False,
+        output=lambda *_a, **_kw: None,
+        save_history=False,
+    )
+    cli_sys = [
+        str(m.get('content', ''))
+        for m in captured_prompts[0]
+        if isinstance(m, dict) and str(m.get('role', '')).lower() == 'system'
+    ]
+    assert not any('```cognitrix-ui' in t for t in cli_sys)
+
+    # 5. Circuit breaker trips after 2 unrecoverable blocks and suppresses hint on next turn
+    bad_chunks = [
+        '```cognitrix-ui id="b1"\n<script>alert(1)</script>\n```\n',
+        '```cognitrix-ui id="b2"\n<Stack><Grid></Stack>\n```\n',
+    ]
+
+    class _BadLLM(_FakeLLM):
+        async def __call__(self, prompt, stream=False, tools=None):
+            captured_prompts.append(prompt)
+
+            async def _gen():
+                resp = LLMResponse()
+                for ch in bad_chunks:
+                    resp.add_chunk(ch)
+                    yield resp
+
+            return _gen()
+
+    agent.llm = _BadLLM()
+    emitted.clear()
+    await session._run_turn(
+        'Try again',
+        agent,
+        interface='web',
+        stream=True,
+        output=_out,
+        wsquery={'type': 'generate', 'action': 'chat'},
+        save_history=True,
+        persist_history=False,
+        compact_history=False,
+    )
+    assert default_circuit_breaker.is_tripped('sess-p2-1') is True
+
+    # Subsequent turn on the tripped session must NOT receive the Phase 2 prompt hint
+    captured_prompts.clear()
+    await session._run_turn(
+        'Next turn',
+        agent,
+        interface='web',
+        stream=True,
+        output=_out,
+        wsquery={'type': 'generate', 'action': 'chat'},
+        save_history=False,
+    )
+    tripped_sys = [
+        str(m.get('content', ''))
+        for m in captured_prompts[0]
+        if isinstance(m, dict) and str(m.get('role', '')).lower() == 'system'
+    ]
+    assert not any(ui_stream_prompt_note() in t for t in tripped_sys)
+    default_circuit_breaker.clear()

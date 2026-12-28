@@ -21,7 +21,7 @@ _PROVIDER_FIELDS = frozenset({
 
 # Chat history keys kept for the chat window only: never part of a model
 # request, so never counted toward one either (tasks/accounting.py).
-DISPLAY_ONLY_KEYS = ('reasoning', 'reasoning_ms', 'words_only')
+DISPLAY_ONLY_KEYS = ('reasoning', 'reasoning_ms', 'words_only', 'ui_blocks')
 THINKING_ENTRY = 'thinking'
 """Chat history type of a round that only thought (no words, no tool calls)."""
 

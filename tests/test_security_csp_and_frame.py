@@ -44,7 +44,8 @@ def test_default_csp_blocks_blanket_external_images(monkeypatch):
     assert directives['img-src'] == "'self' data: blob:"
     assert 'https:' not in directives['img-src']
     assert 'http:' not in directives['img-src']
-    assert directives['script-src'] == "'self'"
+    assert directives['script-src'] == "'self' 'wasm-unsafe-eval'"
+    assert "'unsafe-eval'" not in directives['script-src']
     assert directives['object-src'] == "'none'"
     assert directives['frame-ancestors'] == "'none'"
 
@@ -66,7 +67,8 @@ def test_desktop_csp_is_strict_and_reenabled(monkeypatch, tmp_path):
 
     directives = _parse_csp_directives(policy)
     assert directives['default-src'] == "'self'"
-    assert directives['script-src'] == "'self'"
+    assert directives['script-src'] == "'self' 'wasm-unsafe-eval'"
+    assert "'unsafe-eval'" not in directives['script-src']
     assert directives['style-src'] == "'self' 'unsafe-inline'"
     assert directives['img-src'] == "'self' data: blob:"
     assert directives['media-src'] == "'self' data: blob:"
