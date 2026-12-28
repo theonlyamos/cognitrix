@@ -1,0 +1,410 @@
+import { describe, expect, it } from 'vitest';
+import {
+  ALLOWED_UI_PRIMITIVES,
+  EVENT_CPU_MS,
+  FORBIDDEN_PROPS,
+  MAX_DEPTH,
+  MAX_TEXT_BYTES,
+  MAX_VNODES,
+  MOUNT_CPU_MS,
+  RPC_WATCHDOG_MS,
+  UPDATE_CPU_MS,
+  WORKER_MEMORY_LIMIT_BYTES,
+  WORKER_STACK_SIZE_BYTES,
+  applyVdomPatch,
+  diffVNodes,
+  isSafeUiLinkUrl,
+  isSafeUiMediaUrl,
+  validateUiIntents,
+  validateVNodeTree,
+  type VElementNode,
+  type VNode,
+} from './vdomProtocol';
+
+function plainify<T>(val: T): T {
+  return JSON.parse(JSON.stringify(val)) as T;
+}
+
+describe('vdomProtocol constants and allowlist', () => {
+  it('exports the exact canonical primitives and resource limits', () => {
+    expect(ALLOWED_UI_PRIMITIVES).toEqual([
+      'Stack',
+      'Grid',
+      'Tabs',
+      'Metric',
+      'Chart',
+      'Table',
+      'Diff',
+      'Code',
+      'Callout',
+      'Progress',
+      'Slider',
+      'Toggle',
+      'Select',
+      'Input',
+      'ActionBar',
+      'Embed',
+      'ArtifactImage',
+      'FilePreview',
+    ]);
+    expect(MAX_VNODES).toBe(300);
+    expect(MAX_DEPTH).toBe(12);
+    expect(MAX_TEXT_BYTES).toBe(64_000);
+    expect(WORKER_MEMORY_LIMIT_BYTES).toBe(16 * 1024 * 1024);
+    expect(WORKER_STACK_SIZE_BYTES).toBe(512 * 1024);
+    expect(MOUNT_CPU_MS).toBe(150);
+    expect(EVENT_CPU_MS).toBe(50);
+    expect(UPDATE_CPU_MS).toBe(40);
+    expect(RPC_WATCHDOG_MS).toBe(500);
+    for (const prop of [
+      'style',
+      'className',
+      'class',
+      'dangerouslySetInnerHTML',
+      'innerHTML',
+      'outerHTML',
+      'id',
+      'name',
+      'form',
+      'srcDoc',
+      'srcdoc',
+      '__proto__',
+      'constructor',
+      'prototype',
+    ]) {
+      expect(FORBIDDEN_PROPS.has(prop)).toBe(true);
+    }
+  });
+});
+
+describe('validateVNodeTree', () => {
+  it('accepts valid trees with all allowed primitives, fragments, and handlers', () => {
+    const raw = {
+      kind: 'element',
+      tag: 'Stack',
+      key: 'root-stack',
+      props: { gap: 'md', surface: 'subtle' },
+      children: [
+        {
+          kind: 'element',
+          tag: 'Metric',
+          props: { label: 'Revenue', value: '$12,400', delta: '+8%' },
+          children: [],
+        },
+        {
+          kind: 'fragment',
+          key: 'frag-1',
+          children: [
+            { kind: 'text', text: 'Hello world' },
+            {
+              kind: 'element',
+              tag: 'Slider',
+              props: { min: 0, max: 100, value: 42 },
+              handlers: { onChange: 'h_0' },
+              children: [],
+            },
+          ],
+        },
+      ],
+    };
+
+    const res = validateVNodeTree(raw);
+    expect(res.ok).toBe(true);
+    if (!res.ok || !res.tree || res.tree.kind !== 'element') return;
+
+    expect(res.stats.nodeCount).toBe(5);
+    expect(res.stats.maxDepth).toBe(3);
+    expect(Object.getPrototypeOf(res.tree.props)).toBeNull();
+    const frag = res.tree.children[1];
+    expect(frag.kind).toBe('fragment');
+    if (frag.kind === 'fragment') {
+      const slider = frag.children[1] as VElementNode;
+      expect(Object.getPrototypeOf(slider.handlers)).toBeNull();
+      expect(slider.handlers?.onChange).toBe('h_0');
+    }
+  });
+
+  it('rejects disallowed tags including raw HTML tags', () => {
+    for (const badTag of ['div', 'script', 'iframe', 'img', 'svg', 'CustomEvil']) {
+      const res = validateVNodeTree({
+        kind: 'element',
+        tag: badTag,
+        props: {},
+        children: [],
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.code).toBe('DISALLOWED_TAG');
+    }
+  });
+
+  it('strips all forbidden props, data-* attrs, and inline string on* handlers while cloning prototype-free', () => {
+    const poisonedProps = JSON.parse(
+      JSON.stringify({
+        label: 'Safe',
+        style: { color: 'red' },
+        className: 'fixed inset-0 z-[99999]',
+        class: 'evil',
+        dangerouslySetInnerHTML: { __html: '<img src=x onerror=alert(1)>' },
+        innerHTML: '<b>bad</b>',
+        outerHTML: '<b>bad</b>',
+        id: 'document',
+        name: 'location',
+        form: 'hijack',
+        srcDoc: '<script>alert(1)</script>',
+        srcdoc: '<script>alert(1)</script>',
+        'data-testid': 'clobber',
+        'data-secret': 'leak',
+        onClick: 'alert(1)',
+        onMouseOver: 'alert(2)',
+        constructor: 'bad',
+        prototype: 'bad',
+      }),
+    );
+    Object.defineProperty(poisonedProps, '__proto__', {
+      value: { isAdmin: true },
+      enumerable: true,
+    });
+
+    const res = validateVNodeTree({
+      kind: 'element',
+      tag: 'Callout',
+      props: poisonedProps,
+      handlers: {
+        onClick: 'h_0',
+        badName: 'h_1',
+        onHover: 'not-an-id',
+      },
+      children: [],
+    });
+
+    expect(res.ok).toBe(true);
+    if (!res.ok || !res.tree || res.tree.kind !== 'element') return;
+
+    expect(Object.getPrototypeOf(res.tree.props)).toBeNull();
+    expect(Object.keys(res.tree.props)).toEqual(['label']);
+    expect(res.tree.props.label).toBe('Safe');
+    expect(res.tree.handlers).toBeDefined();
+    expect(Object.keys(res.tree.handlers ?? {})).toEqual(['onClick']);
+    expect(res.tree.handlers?.onClick).toBe('h_0');
+  });
+
+  it('enforces URL safety on links and media primitives', () => {
+    expect(isSafeUiLinkUrl('https://example.com/docs')).toBe(true);
+    expect(isSafeUiLinkUrl('/sessions/123')).toBe(true);
+    expect(isSafeUiLinkUrl('//evil.tld/steal')).toBe(false);
+    expect(isSafeUiLinkUrl('/\\evil.tld')).toBe(false);
+    expect(isSafeUiLinkUrl('javascript:alert(1)')).toBe(false);
+    expect(isSafeUiLinkUrl('data:text/html,<script>alert(1)</script>')).toBe(false);
+
+    expect(isSafeUiMediaUrl('data:image/png;base64,iVBORw0KGgo=')).toBe(true);
+    expect(isSafeUiMediaUrl('/api/v1/artifacts/abc/raw')).toBe(true);
+    expect(isSafeUiMediaUrl('/api/v1/files/xyz/content')).toBe(true);
+    expect(isSafeUiMediaUrl('https://evil.tld/pixel.png?k=SECRET')).toBe(false);
+    expect(isSafeUiMediaUrl('/api/v1/files/../../etc/passwd')).toBe(false);
+    expect(isSafeUiMediaUrl('data:image/svg+xml;base64,PHN2Zz4=')).toBe(false);
+
+    const res = validateVNodeTree({
+      kind: 'element',
+      tag: 'Stack',
+      props: {},
+      children: [
+        {
+          kind: 'element',
+          tag: 'ActionBar',
+          props: {
+            actions: [
+              { label: 'Good', url: 'https://cognitrix.app' },
+              { label: 'Bad', url: 'javascript:alert(1)' },
+              { label: 'ProtoRel', url: '//evil.tld' },
+            ],
+          },
+          children: [],
+        },
+        {
+          kind: 'element',
+          tag: 'ArtifactImage',
+          props: {
+            alt: 'Chart',
+            src: 'https://evil.tld/exfil?token=SECRET',
+            url: '/api/v1/artifacts/a1/image',
+          },
+          children: [],
+        },
+      ],
+    });
+
+    expect(res.ok).toBe(true);
+    if (!res.ok || !res.tree || res.tree.kind !== 'element') return;
+    const actionBar = res.tree.children[0] as VElementNode;
+    const actions = actionBar.props.actions as Array<Record<string, unknown>>;
+    expect(actions[0].url).toBe('https://cognitrix.app');
+    expect(actions[1].url).toBeUndefined();
+    expect(actions[2].url).toBeUndefined();
+
+    const img = res.tree.children[1] as VElementNode;
+    expect(img.props.src).toBeUndefined();
+    expect(img.props.url).toBe('/api/v1/artifacts/a1/image');
+  });
+
+  it('enforces MAX_VNODES, MAX_DEPTH, and MAX_TEXT_BYTES caps', () => {
+    // Exceed MAX_VNODES (300)
+    const manyChildren = Array.from({ length: MAX_VNODES }, (_, i) => ({
+      kind: 'element',
+      tag: 'Metric',
+      props: { label: `M${i}`, value: i },
+      children: [],
+    }));
+    const tooMany = validateVNodeTree({
+      kind: 'element',
+      tag: 'Stack',
+      props: {},
+      children: manyChildren,
+    });
+    expect(tooMany.ok).toBe(false);
+    if (!tooMany.ok) expect(tooMany.code).toBe('MAX_VNODES_EXCEEDED');
+
+    // Exceed MAX_DEPTH (12)
+    let deep: Record<string, unknown> = { kind: 'text', text: 'leaf' };
+    for (let i = 0; i < MAX_DEPTH; i += 1) {
+      deep = { kind: 'element', tag: 'Stack', props: {}, children: [deep] };
+    }
+    const tooDeep = validateVNodeTree(deep);
+    expect(tooDeep.ok).toBe(false);
+    if (!tooDeep.ok) expect(tooDeep.code).toBe('MAX_DEPTH_EXCEEDED');
+
+    // Exceed MAX_TEXT_BYTES (64_000)
+    const tooBig = validateVNodeTree({
+      kind: 'element',
+      tag: 'Callout',
+      props: {},
+      children: [{ kind: 'text', text: 'x'.repeat(MAX_TEXT_BYTES + 1) }],
+    });
+    expect(tooBig.ok).toBe(false);
+    if (!tooBig.ok) expect(tooBig.code).toBe('MAX_TEXT_BYTES_EXCEEDED');
+  });
+
+  it('validates UI intents and strips unsafe URLs or unknown kinds', () => {
+    const intents = validateUiIntents([
+      { kind: 'send_action', payload: { action: 'apply', value: 42 } },
+      { kind: 'open_stage', payload: { url: 'javascript:alert(1)', title: 'Stage' } },
+      { kind: 'exec_shell', payload: { cmd: 'rm -rf /' } },
+    ]);
+    expect(intents).toHaveLength(2);
+    expect(intents[0].kind).toBe('send_action');
+    expect(intents[0].payload.value).toBe(42);
+    expect(intents[1].kind).toBe('open_stage');
+    expect(intents[1].payload.url).toBeUndefined();
+    expect(intents[1].payload.title).toBe('Stage');
+  });
+});
+
+describe('diffVNodes and applyVdomPatch', () => {
+  it('computes minimal patches for text, props, handlers, insert, remove, and reorder', () => {
+    const prev: VNode = {
+      kind: 'element',
+      tag: 'Stack',
+      props: { gap: 'sm', surface: 'subtle' },
+      children: [
+        {
+          kind: 'element',
+          tag: 'Metric',
+          key: 'a',
+          props: { label: 'Count', value: 1 },
+          handlers: { onClick: 'h_0' },
+          children: [{ kind: 'text', text: 'One' }],
+        },
+        {
+          kind: 'element',
+          tag: 'Metric',
+          key: 'b',
+          props: { label: 'Total', value: 10 },
+          children: [],
+        },
+      ],
+    };
+
+    const next: VNode = {
+      kind: 'element',
+      tag: 'Stack',
+      props: { gap: 'md' },
+      children: [
+        {
+          kind: 'element',
+          tag: 'Metric',
+          key: 'a',
+          props: { label: 'Count', value: 2 },
+          handlers: { onClick: 'h_1' },
+          children: [{ kind: 'text', text: 'Two' }],
+        },
+        {
+          kind: 'element',
+          tag: 'Metric',
+          key: 'b',
+          props: { label: 'Total', value: 10 },
+          children: [],
+        },
+        {
+          kind: 'element',
+          tag: 'Callout',
+          key: 'c',
+          props: { tone: 'info' },
+          children: [{ kind: 'text', text: 'Added' }],
+        },
+      ],
+    };
+
+    const ops = diffVNodes(prev, next);
+    expect(ops.some((op) => op.op === 'props')).toBe(true);
+    expect(ops.some((op) => op.op === 'text')).toBe(true);
+    expect(ops.some((op) => op.op === 'insert')).toBe(true);
+
+    const patched = applyVdomPatch(prev, ops);
+    expect(plainify(patched)).toEqual(plainify(next));
+    // Verify original prev was not mutated
+    expect((prev.props as Record<string, unknown>).gap).toBe('sm');
+    expect(prev.children).toHaveLength(2);
+  });
+
+  it('handles keyed child reorder, child removals, and null root transitions', () => {
+    const prev: VNode = {
+      kind: 'element',
+      tag: 'Stack',
+      props: {},
+      children: [
+        { kind: 'element', tag: 'Metric', key: 'k1', props: { value: 1 }, children: [] },
+        { kind: 'element', tag: 'Metric', key: 'k2', props: { value: 2 }, children: [] },
+        { kind: 'element', tag: 'Metric', key: 'k3', props: { value: 3 }, children: [] },
+      ],
+    };
+    const reordered: VNode = {
+      kind: 'element',
+      tag: 'Stack',
+      props: {},
+      children: [
+        { kind: 'element', tag: 'Metric', key: 'k3', props: { value: 3 }, children: [] },
+        { kind: 'element', tag: 'Metric', key: 'k1', props: { value: 1 }, children: [] },
+      ],
+    };
+
+    const reorderOps = diffVNodes(prev, reordered);
+    expect(reorderOps.some((o) => o.op === 'children')).toBe(true);
+    expect(plainify(applyVdomPatch(prev, reorderOps))).toEqual(plainify(reordered));
+
+    // Shrink without reorder emits `remove` ops
+    const shrunk: VNode = {
+      kind: 'element',
+      tag: 'Stack',
+      props: {},
+      children: [{ kind: 'element', tag: 'Metric', key: 'k1', props: { value: 1 }, children: [] }],
+    };
+    const shrinkOps = diffVNodes(prev, shrunk);
+    expect(shrinkOps.filter((o) => o.op === 'remove')).toHaveLength(2);
+    expect(plainify(applyVdomPatch(prev, shrinkOps))).toEqual(plainify(shrunk));
+
+    // Root null transitions
+    const toNull = diffVNodes(prev, null);
+    expect(applyVdomPatch(prev, toNull)).toBeNull();
+    const fromNull = diffVNodes(null, prev);
+    expect(plainify(applyVdomPatch(null, fromNull))).toEqual(plainify(prev));
+  });
+});
