@@ -341,6 +341,7 @@ export function toChatMessages(
           ...who(e.name),
           content: '',
           tools: e.tools.map((t) => ({
+            ...(t.id ? { id: t.id } : {}),
             name: t.name,
             status: t.status ?? 'error',
             params: t.args,
