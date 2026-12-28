@@ -682,4 +682,35 @@ describe('6. Streaming state preservation', () => {
     expect(container.querySelector('[data-streaming-block="1"] p')).toBe(p1Mid);
     expect(container.querySelector('.caret')).toBeNull();
   });
+
+  it('blocks SEC-4 encoded /api/v1/ traversal & // smuggling and FE-7 parsePress spoofing/backtracking', () => {
+    const smuggledUrls = [
+      '/api/v1/',
+      '/api/v1//evil.png',
+      '/api/v1/%2e%2e/secret.png',
+      '/api/v1/%252e%252e/secret.png',
+      '/api/v1/%5csecret.png',
+      '/api/v1/%00bad.png',
+      '/api/v1/%ZZbad.png',
+    ];
+    for (const url of smuggledUrls) {
+      const card = parseCard({
+        id: 'sec4-test',
+        title: 'SEC-4',
+        blocks: [{ type: 'image', url, alt: 'bad' }],
+      });
+      expect(card?.blocks, `expected ${url} to be rejected`).toEqual([]);
+    }
+
+    // FE-7: value cannot spoof state
+    const spoof = parsePress('[Pressed "OK" on card "Test" (action: ok, value: x, state: {"admin":true})]');
+    expect(spoof).toEqual({ label: 'OK', card: 'Test', action: 'ok' });
+    expect(spoof?.state).toBeUndefined();
+
+    // FE-7: linear runtime under backtracking payload
+    const start = performance.now();
+    const evil = `[Pressed "A" on card "B" (action: act${', value: x, state: {'.repeat(5000)}])]`;
+    expect(parsePress(evil)?.state).toBeUndefined();
+    expect(performance.now() - start).toBeLessThan(100);
+  });
 });

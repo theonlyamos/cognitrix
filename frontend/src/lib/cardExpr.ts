@@ -438,10 +438,22 @@ function collectNumbers(args: ExprValue[], ev: EvalState): number[] {
 
 function roundNumber(n: number, digits: number): number {
   const d = Math.min(Math.max(Math.trunc(digits), -12), 12);
-  if (d === 0) return normalizeZero(Math.round(n));
-  const factor = 10 ** d;
-  if (!Number.isFinite(factor) || factor === 0) return normalizeZero(n);
-  return normalizeZero(Math.round((n + Number.EPSILON * Math.sign(n)) * factor) / factor);
+  const sign = n < 0 ? -1 : 1;
+  const abs = Math.abs(n);
+  if (d === 0) {
+    return normalizeZero(sign * Math.round(abs));
+  }
+  if (d > 0) {
+    const factor = 10 ** d;
+    if (!Number.isFinite(factor) || factor === 0) return normalizeZero(n);
+    const scaled = abs * factor;
+    if (!Number.isFinite(scaled)) return normalizeZero(n);
+    return normalizeZero((sign * Math.round(scaled + Number.EPSILON * Math.max(1, scaled))) / factor);
+  }
+  const divisor = 10 ** (-d);
+  if (!Number.isFinite(divisor) || divisor === 0) return normalizeZero(n);
+  const scaled = abs / divisor;
+  return normalizeZero(sign * Math.round(scaled + Number.EPSILON * Math.max(1, scaled)) * divisor);
 }
 
 function readFieldPath(target: ExprValue, field: ExprValue, ev: EvalState): ExprValue {
@@ -623,7 +635,9 @@ function createBuiltins(): Record<string, BuiltinFn> {
               }
             }
           } else if (typeof fieldVal === 'string') {
-            matched = fieldVal.includes(valueToString(target));
+            matched = target !== null && target !== undefined && fieldVal.includes(valueToString(target));
+          } else if (isPlainObject(fieldVal) && typeof target === 'string' && !isBlockedKey(target)) {
+            matched = objectHasOwn(fieldVal, target);
           }
           break;
         case 'in':
@@ -751,7 +765,11 @@ function createBuiltins(): Record<string, BuiltinFn> {
       return false;
     }
     if (typeof haystack === 'string') {
+      if (needle === null || needle === undefined) return false;
       return haystack.includes(valueToString(needle));
+    }
+    if (isPlainObject(haystack) && typeof needle === 'string' && !isBlockedKey(needle)) {
+      return objectHasOwn(haystack, needle);
     }
     return false;
   };

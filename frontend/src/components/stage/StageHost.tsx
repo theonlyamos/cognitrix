@@ -322,7 +322,7 @@ export function StageHost({ target: targetOverride }: StageHostProps = {}) {
       }
 
       case 'interactive':
-        return <InteractiveStageView target={target} onClose={handleClose} />;
+        return <InteractiveStageView key={targetKey} target={target} onClose={handleClose} />;
     }
   };
 

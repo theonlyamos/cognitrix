@@ -128,21 +128,32 @@ export function ArtifactFrame({ url, title, pageId, allowed = [], previewOnly = 
 
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
-      if (!ref.current || event.source !== ref.current.contentWindow) return;
-      const message = (event.data || {}) as FrameMessage;
+      const frameWindow = ref.current?.contentWindow;
+      if (!frameWindow || event.source !== frameWindow) return;
+      if (typeof event.data !== 'object' || event.data === null) return;
+      const message = event.data as FrameMessage;
       if (!message.cognitrix) return;
       const now = live.current;
       if (message.type === 'ready') {
         post({ type: 'pins', pins: now.pins || [] });
         post({ type: 'pick', on: now.picking });
         post(themePayload(now.theme));
-      } else if (message.type === 'picked' && message.anchor) {
+      } else if (message.type === 'picked' && typeof message.anchor === 'object' && message.anchor !== null) {
         now.onPicked?.(message.anchor);
-      } else if (message.type === 'pin' && message.id) {
+      } else if (message.type === 'pin' && typeof message.id === 'string' && message.id.length > 0) {
         now.onPin?.(message.id);
-      } else if (message.type === 'call' && message.id && message.kind) {
+      } else if (
+        message.type === 'call'
+        && typeof message.id === 'string'
+        && message.id.length > 0
+        && typeof message.kind === 'string'
+        && message.kind.length > 0
+      ) {
         const { id, kind } = message;
-        const payload = message.payload || {};
+        const payload =
+          typeof message.payload === 'object' && message.payload !== null && !Array.isArray(message.payload)
+            ? message.payload
+            : {};
         const power = kind.split('.')[0] as PagePower;
         const answer = (value: unknown, error?: string) => post({ type: 'result', id, value, error });
         if (!now.allowed.includes(power) || (now.previewOnly && !previewMayCall(kind))) {

@@ -16,7 +16,7 @@ import { SentPageCard } from '@/components/SentPageCard';
 import { ChangeNoticeGroup } from '@/components/ChangeNotice';
 import { WidgetGroup } from '@/components/InlineWidgetCard';
 import { ThemeNotice } from '@/components/ThemeNotice';
-import type { ChatMessage, ToolArtifact } from '@/context/SessionContext';
+import { isShowCardToolName, type ChatMessage, type ToolArtifact } from '@/context/SessionContext';
 import type { StageLink } from '@/lib/uiActions';
 import {
   BlockedEndpointNotice, RefusedNotice, SignInNeededNotice, blockedEndpoint, isRefusal, signInNeeded,
@@ -38,7 +38,6 @@ const StreamingMessage = lazy(loadStreamingMessage);
 void loadStreamingMessage().catch(() => {});
 
 const humanizeTool = (name: string) => name.replace(/_/g, ' ');
-const isShowCard = (name: string) => name.toLowerCase().replace(/_/g, ' ').trim() === 'show card';
 
 const prettyJson = (value: string) => {
   try {
@@ -241,10 +240,10 @@ export const ChatMessageRow = memo(function ChatMessageRow({
               {tool.status === 'done' && !supersededCards?.split(',').includes(tool.id || String(index)) && <ArtifactCard toolName={tool.name} result={tool.result} />}
               {tool.status === 'done' && <AppViewCard result={tool.result} />}
               {tool.status === 'done' && tool.card ? (
-                <InfoCard key={tool.card.id || tool.id || index} card={tool.card} sessionId={sessionId} streaming={false} />
-              ) : tool.status === 'running' && isShowCard(tool.name) ? (
+                <InfoCard key={tool.id || tool.card.id || index} card={tool.card} sessionId={sessionId} streaming={false} />
+              ) : tool.status === 'running' && isShowCardToolName(tool.name) ? (
                 tool.card
-                  ? <InfoCard key={tool.card.id || tool.id || index} card={tool.card} sessionId={sessionId} streaming />
+                  ? <InfoCard key={tool.id || tool.card.id || index} card={tool.card} sessionId={sessionId} streaming />
                   : <InfoCardPending />
               ) : null}
               {tool.status === 'done' && <AppCard toolName={tool.name} result={tool.result} />}

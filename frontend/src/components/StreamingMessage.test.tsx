@@ -26,6 +26,81 @@ describe('partitionMarkdownBlocks', () => {
       'After',
     ]);
   });
+
+  it('tracks blockquote fences and 4-space/tab list continuations + indented fences intact (FE-3)', () => {
+    const blockquoteFence = 'Intro\n\n> ```ts\n> const a = 1;\n>\n> const b = 2;\n> ```\n\nAfter';
+    expect(partitionMarkdownBlocks(blockquoteFence)).toEqual([
+      'Intro',
+      '> ```ts\n> const a = 1;\n>\n> const b = 2;\n> ```',
+      'After',
+    ]);
+
+    const listWithIndentedFence = [
+      '1. First item',
+      '',
+      '    Continuation paragraph.',
+      '',
+      '    ```ts',
+      '    const x = 1;',
+      '',
+      '    const y = 2;',
+      '    ```',
+      '',
+      'Outro paragraph.',
+    ].join('\n');
+    expect(partitionMarkdownBlocks(listWithIndentedFence)).toEqual([
+      [
+        '1. First item',
+        '',
+        '    Continuation paragraph.',
+        '',
+        '    ```ts',
+        '    const x = 1;',
+        '',
+        '    const y = 2;',
+        '    ```',
+      ].join('\n'),
+      'Outro paragraph.',
+    ]);
+
+    const tabContinuation = '- Bullet item\n\n\tTab-indented continuation.\n\nNext block.';
+    expect(partitionMarkdownBlocks(tabContinuation)).toEqual([
+      '- Bullet item\n\n\tTab-indented continuation.',
+      'Next block.',
+    ]);
+  });
+
+  it('keeps documents with reference link or GFM footnote definitions unified, while ignoring definitions inside fences (FE-3)', () => {
+    const refDoc = 'Read [the docs][docs-ref] for details.\n\n[docs-ref]: https://example.com/docs';
+    expect(partitionMarkdownBlocks(refDoc)).toEqual([refDoc]);
+
+    const footnoteDoc = 'A verified statement[^1].\n\n[^1]: Footnote detail.';
+    expect(partitionMarkdownBlocks(footnoteDoc)).toEqual([footnoteDoc]);
+
+    const defInsideFence = 'Before\n\n```md\n[docs-ref]: https://example.com\n```\n\nAfter';
+    expect(partitionMarkdownBlocks(defInsideFence)).toEqual([
+      'Before',
+      '```md\n[docs-ref]: https://example.com\n```',
+      'After',
+    ]);
+  });
+});
+
+describe('StreamingMessage GFM reference & footnote rendering (FE-3)', () => {
+  it('renders reference-style links as real anchors when streaming is false', () => {
+    render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-ref"
+          content={'Visit [Cognitrix Docs][docs].\n\n[docs]: https://example.com/docs'}
+          streaming={false}
+        />,
+      ),
+    );
+
+    const link = screen.getByRole('link', { name: 'Cognitrix Docs' });
+    expect(link).toHaveAttribute('href', 'https://example.com/docs');
+  });
 });
 
 describe('StreamingMessage DOM stability', () => {
@@ -249,5 +324,63 @@ describe('ChatMessageRow InfoCard streaming continuity', () => {
     rerender(wrap(<ChatMessageRow message={completed} isLast streaming={false} />));
     const cardHeadingAfterDone = screen.getByText('Live Metrics');
     expect(cardHeadingAfterDone).toBe(cardHeadingWhileRunning);
+  });
+
+  it('keeps InfoCard mounted across streaming-to-final card.id change via tool.id key and recognizes MCP show_card names (FE-2, FE-4)', () => {
+    const mcpPending: ChatMessage = {
+      id: 'tool-row-mcp',
+      role: 'tool',
+      content: '',
+      tools: [{ id: 'tc-mcp-1', name: 'cognitrix__show_card', status: 'running' }],
+    };
+    const { container, rerender } = render(
+      wrap(<ChatMessageRow message={mcpPending} isLast streaming />),
+    );
+    expect(container.querySelector('.animate-pulse')).not.toBeNull();
+
+    const streamedCard = {
+      id: 'draft-id',
+      title: 'Draft Card',
+      blocks: [{ type: 'text' as const, text: 'Streaming...' }],
+    };
+    rerender(
+      wrap(
+        <ChatMessageRow
+          message={{
+            id: 'tool-row-mcp',
+            role: 'tool',
+            content: '',
+            tools: [{ id: 'tc-mcp-1', name: 'cognitrix__show_card', status: 'running', card: streamedCard }],
+          }}
+          isLast
+          streaming
+        />,
+      ),
+    );
+    const cardRootBefore = container.querySelector('[data-testid="info-card"]');
+    expect(cardRootBefore).not.toBeNull();
+
+    const finalCard = {
+      id: 'final-server-id',
+      title: 'Final Card',
+      blocks: [{ type: 'text' as const, text: 'Done.' }],
+    };
+    rerender(
+      wrap(
+        <ChatMessageRow
+          message={{
+            id: 'tool-row-mcp',
+            role: 'tool',
+            content: '',
+            tools: [{ id: 'tc-mcp-1', name: 'cognitrix__show_card', status: 'done', card: finalCard }],
+          }}
+          isLast
+          streaming={false}
+        />,
+      ),
+    );
+    const cardRootAfter = container.querySelector('[data-testid="info-card"]');
+    expect(cardRootAfter).toBe(cardRootBefore);
+    expect(screen.getByText('Final Card')).toBeInTheDocument();
   });
 });

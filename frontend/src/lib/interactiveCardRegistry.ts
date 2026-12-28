@@ -203,7 +203,7 @@ function renderBlockToMarkdown(block: CardBlock, headingDepth = 2, scope: MdScop
   }
 
   if (block.type === 'repeat') {
-    const items = evalMdExpr(block.items, scope, []);
+    const items = Array.isArray(block.items) ? block.items : evalMdExpr(block.items, scope, []);
     if (!Array.isArray(items) || items.length === 0) return '';
     return items
       .slice(0, MAX_REPEAT_ITEMS)
@@ -215,7 +215,7 @@ function renderBlockToMarkdown(block: CardBlock, headingDepth = 2, scope: MdScop
   }
 
   if (block.repeat) {
-    const items = evalMdExpr(block.repeat.items, scope, []);
+    const items = Array.isArray(block.repeat.items) ? block.repeat.items : evalMdExpr(block.repeat.items, scope, []);
     if (!Array.isArray(items) || items.length === 0) return '';
     const template: CardBlock = block.repeat.template ?? { ...block, repeat: undefined, visibleWhen: undefined };
     return items
@@ -360,13 +360,20 @@ function renderBlockToMarkdown(block: CardBlock, headingDepth = 2, scope: MdScop
 
     case 'progress': {
       const label = block.label !== undefined ? resolveMdString(block.label, scope, 'Progress') : 'Progress';
-      if (block.mode === 'steps' || (block.steps && block.steps.length > 0 && block.value === undefined)) {
-        const lines = (block.steps ?? []).map((s) => {
-          const sLabel = resolveMdString(s.label, scope, '');
-          const status = resolveMdString(s.status, scope, 'pending');
-          const detail = s.detail !== undefined ? resolveMdString(s.detail, scope, '') : '';
-          return `- [${status === 'done' ? 'x' : ' '}] **${sLabel}** (${status})${detail ? ` — ${detail}` : ''}`;
-        });
+      const rawSteps = isExprRef(block.steps) ? evalMdExpr(block.steps.$expr, scope, []) : block.steps;
+      const resolvedSteps = Array.isArray(rawSteps) ? rawSteps : [];
+      if (block.mode === 'steps' || (resolvedSteps.length > 0 && block.value === undefined)) {
+        const lines = resolvedSteps
+          .map((s) => {
+            if (typeof s === 'string') return `- [ ] **${s}** (pending)`;
+            if (!s || typeof s !== 'object') return '';
+            const rec = s as Record<string, unknown>;
+            const sLabel = resolveMdString(rec.label as ExprOr<string> | undefined, scope, '');
+            const status = resolveMdString(rec.status as ExprOr<string> | undefined, scope, 'pending');
+            const detail = rec.detail !== undefined ? resolveMdString(rec.detail as ExprOr<string>, scope, '') : '';
+            return `- [${status === 'done' ? 'x' : ' '}] **${sLabel}** (${status})${detail ? ` — ${detail}` : ''}`;
+          })
+          .filter(Boolean);
         return [`**${label}**`, ...lines].join('\n');
       }
       const val = resolveMdNumber(block.value, scope, 0);

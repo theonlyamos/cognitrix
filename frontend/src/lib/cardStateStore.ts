@@ -14,12 +14,13 @@ export const MAX_STORED_CARDS = 200;
 export const MAX_STORED_BYTES = 256 * 1024;
 export const MAX_CARD_KEYS = 64;
 export const MAX_CARD_DEPTH = 3;
-export const MAX_CARD_BYTES = 16 * 1024;
+export const MAX_CARD_BYTES = 32 * 1024;
 export const SYNC_DEBOUNCE_MS = 400;
 
 interface StoredCardEntry {
   overrides: Record<string, ExprValue>;
   pressed?: string | null;
+  legacy?: true;
   updatedAt: number;
 }
 
@@ -150,10 +151,21 @@ const snapshots = new Map<string, CardSnapshot>();
 const listenersByKey = new Map<string, Set<() => void>>();
 const dirtyKeysByCard = new Map<string, Set<string>>();
 const resetPendingByCard = new Set<string>();
+const mutationVersion = new Map<string, number>();
 const syncTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 let storageLoaded = false;
 let lastTimestamp = 0;
+
+function bumpMutationVersion(key: string): number {
+  const next = (mutationVersion.get(key) ?? 0) + 1;
+  mutationVersion.set(key, next);
+  return next;
+}
+
+function getMutationVersion(key: string): number {
+  return mutationVersion.get(key) ?? 0;
+}
 
 function nextTimestamp(): number {
   const now = Date.now();
@@ -199,14 +211,6 @@ function readLegacyPressedMap(): Record<string, string> {
   }
 }
 
-function readLegacyPressedFor(sessionId: string | null | undefined, cardId: string): string | null {
-  const legacy = readLegacyPressedMap();
-  const key = cardKey(sessionId, cardId);
-  if (objectHasOwn(legacy, key)) return legacy[key];
-  if (objectHasOwn(legacy, cardId)) return legacy[cardId];
-  return null;
-}
-
 function ensureLoaded(): void {
   if (storageLoaded) return;
   storageLoaded = true;
@@ -237,6 +241,7 @@ function ensureLoaded(): void {
           if (Object.keys(overrides).length > 0 || pressed !== undefined) {
             const entry: StoredCardEntry = { overrides, updatedAt };
             if (pressed !== undefined) entry.pressed = pressed;
+            if (item.legacy === true) entry.legacy = true;
             entries.set(key, entry);
             updateSnapshot(key, entry);
           }
@@ -245,6 +250,54 @@ function ensureLoaded(): void {
     } catch {
       // Corrupt persisted blob: start clean in memory.
     }
+  }
+
+  // One-time migration from legacy 'cognitrix:card-pressed' so getCardSnapshot stays 100% pure.
+  const legacyMap = readLegacyPressedMap();
+  let migratedLegacy = false;
+  for (const legacyKey of Object.keys(legacyMap)) {
+    const label = legacyMap[legacyKey];
+    if (!label) continue;
+    if (legacyKey.includes(':')) {
+      const existing = entries.get(legacyKey);
+      if (!existing) {
+        const migrated: StoredCardEntry = {
+          overrides: {},
+          pressed: label,
+          updatedAt: nextTimestamp(),
+        };
+        entries.set(legacyKey, migrated);
+        updateSnapshot(legacyKey, migrated);
+        migratedLegacy = true;
+      } else if (existing.pressed === undefined) {
+        const updated: StoredCardEntry = { ...existing, pressed: label };
+        entries.set(legacyKey, updated);
+        updateSnapshot(legacyKey, updated);
+        migratedLegacy = true;
+      }
+    } else {
+      const localKey = cardKey('local', legacyKey);
+      const existing = entries.get(localKey);
+      if (!existing) {
+        const migrated: StoredCardEntry = {
+          overrides: {},
+          pressed: label,
+          legacy: true,
+          updatedAt: nextTimestamp(),
+        };
+        entries.set(localKey, migrated);
+        updateSnapshot(localKey, migrated);
+        migratedLegacy = true;
+      } else if (existing.pressed === undefined) {
+        const updated: StoredCardEntry = { ...existing, pressed: label, legacy: true };
+        entries.set(localKey, updated);
+        updateSnapshot(localKey, updated);
+        migratedLegacy = true;
+      }
+    }
+  }
+  if (migratedLegacy) {
+    pruneAndPersist();
   }
 }
 
@@ -323,12 +376,15 @@ function scheduleServerSync(sessionId: string | null | undefined, cardId: string
 
   const timer = setTimeout(() => {
     syncTimers.delete(key);
+    const versionAtSend = getMutationVersion(key);
     const entry = entries.get(key);
     const statePayload = entry ? { ...entry.overrides } : {};
     const url = `/sessions/${encodeURIComponent(sessionId)}/cards/${encodeURIComponent(cardId)}/state`;
     void api.patch(url, { state: statePayload }).then(
       () => {
-        resetPendingByCard.delete(key);
+        if (getMutationVersion(key) === versionAtSend) {
+          resetPendingByCard.delete(key);
+        }
       },
       () => {
         // Offline or backend unavailable: local overrides remain persisted in localStorage.
@@ -362,18 +418,13 @@ function getCardSnapshot(sessionId: string | null | undefined, cardId: string): 
   const existing = snapshots.get(key);
   if (existing) return existing;
 
-  // Backwards read migration from legacy 'cognitrix:card-pressed'
-  const legacyPressed = readLegacyPressedFor(sessionId, cardId);
-  if (legacyPressed !== null) {
-    const migrated: StoredCardEntry = {
-      overrides: {},
-      pressed: legacyPressed,
-      updatedAt: nextTimestamp(),
-    };
-    entries.set(key, migrated);
-    updateSnapshot(key, migrated);
-    pruneAndPersist();
-    return snapshots.get(key) ?? EMPTY_SNAPSHOT;
+  // Pure in-memory lookup for bare-cardId legacy pressed entries migrated once in ensureLoaded().
+  if (sessionId && sessionId !== 'local') {
+    const localKey = cardKey('local', cardId);
+    const localEntry = entries.get(localKey);
+    if (localEntry?.legacy && localEntry.pressed) {
+      return snapshots.get(localKey) ?? EMPTY_SNAPSHOT;
+    }
   }
 
   return EMPTY_SNAPSHOT;
@@ -434,6 +485,7 @@ export function setCardStateKey(
   }
   dirty.add(stateKey);
   resetPendingByCard.delete(key);
+  bumpMutationVersion(key);
 
   pruneAndPersist();
   notifyKey(key);
@@ -493,6 +545,7 @@ export function patchCardState(
   }
   for (const field of touched) dirty.add(field);
   resetPendingByCard.delete(key);
+  bumpMutationVersion(key);
 
   pruneAndPersist();
   notifyKey(key);
@@ -522,10 +575,100 @@ export function resetCardState(
 
   dirtyKeysByCard.delete(key);
   resetPendingByCard.add(key);
+  bumpMutationVersion(key);
 
   pruneAndPersist();
   notifyKey(key);
   scheduleServerSync(sessionId, cardId);
+}
+
+/** Migrate overrides, pressed state, and dirty keys from a temporary streaming
+ *  card ID to a final resolved card ID without clobbering existing keys on toCardId. */
+export function migrateCardState(
+  sessionId: string | null | undefined,
+  fromCardId: string,
+  toCardId: string,
+): void {
+  ensureLoaded();
+  if (!fromCardId || !toCardId || fromCardId === toCardId) return;
+
+  const fromKey = cardKey(sessionId, fromCardId);
+  const toKey = cardKey(sessionId, toCardId);
+
+  const pendingTimer = syncTimers.get(fromKey);
+  if (pendingTimer !== undefined) {
+    clearTimeout(pendingTimer);
+    syncTimers.delete(fromKey);
+  }
+
+  const fromEntry = entries.get(fromKey);
+  const fromDirty = dirtyKeysByCard.get(fromKey);
+  const fromResetPending = resetPendingByCard.has(fromKey);
+
+  if (!fromEntry && !fromDirty && !fromResetPending) return;
+
+  const toEntry = entries.get(toKey);
+  const nextOverrides: Record<string, ExprValue> = toEntry ? { ...toEntry.overrides } : {};
+  let movedOverrides = false;
+
+  if (fromEntry) {
+    for (const field of Object.keys(fromEntry.overrides)) {
+      if (isBlockedKey(field) || objectHasOwn(nextOverrides, field)) continue;
+      nextOverrides[field] = fromEntry.overrides[field];
+      if (!fitsCardBounds(nextOverrides)) {
+        delete nextOverrides[field];
+        continue;
+      }
+      movedOverrides = true;
+    }
+  }
+
+  const nextPressed =
+    toEntry?.pressed !== undefined && toEntry.pressed !== null
+      ? toEntry.pressed
+      : fromEntry?.pressed;
+
+  if (Object.keys(nextOverrides).length > 0 || (nextPressed !== undefined && nextPressed !== null)) {
+    const updated: StoredCardEntry = {
+      overrides: nextOverrides,
+      updatedAt: nextTimestamp(),
+      ...(nextPressed !== undefined ? { pressed: nextPressed } : {}),
+    };
+    entries.set(toKey, updated);
+    updateSnapshot(toKey, updated);
+  }
+
+  if (fromDirty && fromDirty.size > 0) {
+    let toDirty = dirtyKeysByCard.get(toKey);
+    if (!toDirty) {
+      toDirty = new Set();
+      dirtyKeysByCard.set(toKey, toDirty);
+    }
+    for (const field of fromDirty) {
+      if (!toEntry || !objectHasOwn(toEntry.overrides, field)) {
+        toDirty.add(field);
+      }
+    }
+  }
+
+  if (fromResetPending && !toEntry && Object.keys(nextOverrides).length === 0) {
+    resetPendingByCard.add(toKey);
+  }
+
+  entries.delete(fromKey);
+  snapshots.delete(fromKey);
+  dirtyKeysByCard.delete(fromKey);
+  resetPendingByCard.delete(fromKey);
+  bumpMutationVersion(fromKey);
+  bumpMutationVersion(toKey);
+
+  pruneAndPersist();
+  notifyKey(fromKey);
+  notifyKey(toKey);
+
+  if (movedOverrides || (fromResetPending && !toEntry)) {
+    scheduleServerSync(sessionId, toCardId);
+  }
 }
 
 export function getPressedButton(
@@ -561,6 +704,24 @@ export function setPressedButton(
 
   // If clearing a pressed state, also remove any legacy entry so it cannot resurrect on read
   if (normalized === null) {
+    if (sessionId && sessionId !== 'local') {
+      const localKey = cardKey('local', cardId);
+      const localEntry = entries.get(localKey);
+      if (localEntry?.legacy) {
+        if (Object.keys(localEntry.overrides).length === 0) {
+          entries.delete(localKey);
+          snapshots.delete(localKey);
+        } else {
+          const clearedLocal: StoredCardEntry = {
+            overrides: localEntry.overrides,
+            updatedAt: nextTimestamp(),
+          };
+          entries.set(localKey, clearedLocal);
+          updateSnapshot(localKey, clearedLocal);
+        }
+        notifyKey(localKey);
+      }
+    }
     const legacy = readLegacyPressedMap();
     let legacyChanged = false;
     if (objectHasOwn(legacy, key)) {
@@ -576,6 +737,7 @@ export function setPressedButton(
     }
   }
 
+  bumpMutationVersion(key);
   pruneAndPersist();
   notifyKey(key);
 }
@@ -628,6 +790,8 @@ export async function hydrateSessionCardStates(sessionId: string): Promise<void>
   ensureLoaded();
   if (!isRemoteSession(sessionId)) return;
 
+  const versionSnapshot = new Map(mutationVersion);
+
   let data: unknown;
   try {
     const response = await api.get(`/sessions/${encodeURIComponent(sessionId)}/cards/state`);
@@ -645,7 +809,9 @@ export async function hydrateSessionCardStates(sessionId: string): Promise<void>
   for (const [cid, rawRemote] of pairs) {
     const key = cardKey(sessionId, cid);
     // Do not clobber a card that was locally reset while reset PATCH is pending
+    // or mutated locally while this GET was in flight.
     if (resetPendingByCard.has(key)) continue;
+    if (getMutationVersion(key) !== (versionSnapshot.get(key) ?? 0)) continue;
 
     const remoteClean = sanitizeStateObject(rawRemote);
     const prev = entries.get(key);
@@ -654,13 +820,18 @@ export async function hydrateSessionCardStates(sessionId: string): Promise<void>
     let changed = false;
 
     for (const field of Object.keys(remoteClean)) {
-      // Never clobber locally present overrides or locally dirty keys
+      // Never clobber locally dirty keys edited in this session,
+      // but allow server values to update non-dirty fields (cross-device sync).
       if (dirty?.has(field)) continue;
-      if (objectHasOwn(merged, field)) continue;
+      const nextVal = remoteClean[field];
+      const hadPrev = objectHasOwn(merged, field);
+      const prevVal = merged[field];
+      if (hadPrev && JSON.stringify(prevVal) === JSON.stringify(nextVal)) continue;
 
-      merged[field] = remoteClean[field];
+      merged[field] = nextVal;
       if (!fitsCardBounds(merged)) {
-        delete merged[field];
+        if (hadPrev) merged[field] = prevVal;
+        else delete merged[field];
         continue;
       }
       changed = true;
@@ -696,6 +867,7 @@ export function clearCardStateStoreForTests(): void {
   listenersByKey.clear();
   dirtyKeysByCard.clear();
   resetPendingByCard.clear();
+  mutationVersion.clear();
   storageLoaded = false;
   lastTimestamp = 0;
 }
