@@ -337,7 +337,10 @@ export function StagePane({ popout = false }: StagePaneProps) {
           </div>
         </header>
 
-        <div className="min-h-0 flex-1 overflow-y-auto">
+        <div
+          className="cui-container min-h-0 flex-1 overflow-y-auto"
+          style={{ containerType: 'inline-size' }}
+        >
           <StageHost />
         </div>
       </aside>

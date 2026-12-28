@@ -27,6 +27,7 @@ module.exports = {
           ink: 'rgb(var(--danger-ink-rgb) / <alpha-value>)',
         },
         ok: 'rgb(var(--ok-rgb) / <alpha-value>)',
+        'ok-ink': 'rgb(var(--ok-ink-rgb) / <alpha-value>)',
         warn: {
           DEFAULT: 'rgb(var(--warn-rgb) / <alpha-value>)',
           foreground: 'rgb(var(--on-warn-rgb) / <alpha-value>)',

@@ -126,7 +126,9 @@ export function TranscriptView({ entries, live }: { entries: TranscriptEntry[]; 
                       {tool.artifacts?.map((artifact) => (
                         <ArtifactPreview key={artifact.id} artifact={artifact} />
                       ))}
-                      {tool.status === 'done' && tool.card && <InfoCard card={tool.card} />}
+                      {tool.status === 'done' && tool.card && (
+                        <InfoCard key={tool.card.id || tool.id || toolIndex} card={tool.card} />
+                      )}
                       {tool.status === 'done' && !!tool.files?.length && <FileCards files={tool.files} caption={tool.files[0].caption} />}
                     </div>
                   ))}

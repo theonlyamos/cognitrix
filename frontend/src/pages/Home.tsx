@@ -451,7 +451,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     isOpen: stage?.isOpen ?? false,
     activeTarget: stage?.activeTarget ?? null,
   };
-  const { messages, addMessage, attachArtifactsToLatestUser: attachArtifactsToLatestUserFromSession, addArtifactsToLastUser, appendToLastMessage, setIsStreaming, addToolCall, resolveToolCall, attachFilesMade, stopRunningTools, failRunningTools, markTurnDuration, markThinkingTime, markReplySaved, clearMessages, setMessages } = useSession();
+  const { messages, addMessage, attachArtifactsToLatestUser: attachArtifactsToLatestUserFromSession, addArtifactsToLastUser, appendToLastMessage, setIsStreaming, addToolCall, resolveToolCall, applyCardDelta, attachFilesMade, stopRunningTools, failRunningTools, markTurnDuration, markThinkingTime, markReplySaved, clearMessages, setMessages } = useSession();
   const attachArtifactsToLatestUser = attachArtifactsToLatestUserFromSession ?? addArtifactsToLastUser;
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
@@ -2468,7 +2468,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // status). A long quiet stretch shows "Still working…" (see below).
   const lastActivityRef = useRef(Date.now());
   const handleSSEEvent = useCallback(
-    (event: { type: string; content?: string; action?: string; request_id?: string; session_id?: string; tool_name?: string; status?: string; tool_call_id?: string; params?: string; result?: string; artifacts?: ToolArtifact[] }) => {
+    (event: { type: string; content?: string; action?: string; request_id?: string; session_id?: string; tool_name?: string; status?: string; tool_call_id?: string; params?: string; result?: string; artifacts?: ToolArtifact[]; card?: unknown; seq?: number }) => {
       const sid = event.session_id;
       lastActivityRef.current = Date.now();
       markTurnAck();
@@ -2620,7 +2620,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               const notices = parseNoticesFromOutcome(outcome);
               const widgets = parseWidgetsFromOutcome(outcome);
               resolveToolCall(event.tool_name, event.status === 'error' ? 'error' : 'done', {
-                id: event.tool_call_id, result: event.result, artifacts: event.artifacts,
+                id: event.tool_call_id, sessionId: sid || activeRef.current || undefined, result: event.result, artifacts: event.artifacts,
                 card: parseCard(outcome?.card) ?? undefined,
                 files: parseFileRefs(outcome?.files),
                 page: parseLookedPage(outcome?.page),
@@ -2706,6 +2706,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           });
           break;
         }
+        case 'card_delta': {
+          applyCardDelta?.({ ...event, session_id: sid || activeRef.current || undefined });
+          break;
+        }
         case 'ui_action': {
           handleUiAction(event);
           break;
@@ -2714,7 +2718,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           break;
       }
     },
-    [appendToLastMessage, attachArtifactsToLatestUser, addMessage, addToolCall, resolveToolCall, attachFilesMade, markThinkingTime, markReplySaved, agentId, finishTurn, refetchConvos, showArtifact, showAppView, takeUnsent, followChatModel, markTurnAck, handleUiAction],
+    [appendToLastMessage, attachArtifactsToLatestUser, addMessage, addToolCall, resolveToolCall, applyCardDelta, attachFilesMade, markThinkingTime, markReplySaved, agentId, finishTurn, refetchConvos, showArtifact, showAppView, takeUnsent, followChatModel, markTurnAck, handleUiAction],
   );
 
   // Open the stream once we know which agent to use (or that there are none),

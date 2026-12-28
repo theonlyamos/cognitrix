@@ -37,6 +37,70 @@ interface FrameMessage {
   anchor?: CommentAnchor;
 }
 
+export const ARTIFACT_THEME_TOKENS = [
+  '--bg',
+  '--panel',
+  '--panel-2',
+  '--line',
+  '--fg',
+  '--fg-dim',
+  '--accent',
+  '--on-accent',
+  '--accent-ink',
+  '--focus',
+  '--danger',
+  '--danger-ink',
+  '--ok',
+  '--ok-ink',
+  '--warn',
+  '--on-warn',
+  '--warn-ink',
+  '--info',
+  '--info-ink',
+  '--violet',
+  '--violet-ink',
+  '--chart-1',
+  '--chart-2',
+  '--chart-3',
+  '--chart-4',
+  '--chart-5',
+  '--font-ui',
+  '--font-code',
+] as const;
+
+function readThemeTokens(): Record<string, string> {
+  const tokens: Record<string, string> = {};
+  if (typeof window === 'undefined' || typeof document === 'undefined') return tokens;
+  const computed = window.getComputedStyle(document.documentElement);
+  for (const name of ARTIFACT_THEME_TOKENS) {
+    let value = computed.getPropertyValue(name).trim();
+    if (!value && name === '--ok-ink') {
+      value = computed.getPropertyValue('--ok').trim();
+    }
+    tokens[name] = value;
+  }
+  return tokens;
+}
+
+function readReduceMotion(): boolean {
+  if (typeof document !== 'undefined' && document.documentElement.classList.contains('reduce-motion')) {
+    return true;
+  }
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+  return false;
+}
+
+function themePayload(theme: 'light' | 'dark'): Record<string, unknown> {
+  return {
+    type: 'theme',
+    theme,
+    tokens: readThemeTokens(),
+    reduceMotion: readReduceMotion(),
+  };
+}
+
 function saveFile(filename: string, content: string, mime: string) {
   const blob = new Blob([content], { type: mime || 'text/plain' });
   const href = URL.createObjectURL(blob);
@@ -71,7 +135,7 @@ export function ArtifactFrame({ url, title, pageId, allowed = [], previewOnly = 
       if (message.type === 'ready') {
         post({ type: 'pins', pins: now.pins || [] });
         post({ type: 'pick', on: now.picking });
-        post({ type: 'theme', theme: now.theme });
+        post(themePayload(now.theme));
       } else if (message.type === 'picked' && message.anchor) {
         now.onPicked?.(message.anchor);
       } else if (message.type === 'pin' && message.id) {
@@ -99,7 +163,31 @@ export function ArtifactFrame({ url, title, pageId, allowed = [], previewOnly = 
 
   useEffect(() => { post({ type: 'pins', pins: pins || [] }); }, [pins]);
   useEffect(() => { post({ type: 'pick', on: picking }); }, [picking]);
-  useEffect(() => { post({ type: 'theme', theme }); }, [theme]);
+  useEffect(() => { post(themePayload(theme)); }, [theme]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const syncTheme = () => {
+      post(themePayload(live.current.theme));
+    };
+    const observer = typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(() => {
+          syncTheme();
+        })
+      : null;
+    observer?.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class', 'style'],
+    });
+    const mq = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)')
+      : null;
+    mq?.addEventListener?.('change', syncTheme);
+    return () => {
+      observer?.disconnect();
+      mq?.removeEventListener?.('change', syncTheme);
+    };
+  }, []);
 
   return (
     <iframe

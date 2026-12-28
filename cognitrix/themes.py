@@ -52,7 +52,7 @@ MAX_DRAWINGS = 40
 TOKENS = (
     'bg', 'panel', 'panel-2', 'line', 'fg', 'fg-dim',
     'accent', 'on-accent', 'accent-ink', 'focus',
-    'danger', 'danger-ink', 'ok',
+    'danger', 'danger-ink', 'ok', 'ok-ink',
     'warn', 'on-warn', 'warn-ink', 'info', 'info-ink', 'violet', 'violet-ink',
     'syn-num', 'syn-alt',
 )
