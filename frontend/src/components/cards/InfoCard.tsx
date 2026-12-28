@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, useInRouterContext } from 'react-router-dom';
 import { BookmarkPlus, Check, Copy, ExternalLink, Image as ImageIcon, Loader2, Maximize2 } from 'lucide-react';
 import { CardChart } from '@/components/cards/CardChart';
@@ -18,7 +18,7 @@ import { CardEmbed } from '@/components/cards/primitives/CardEmbed';
 import { CardProgress } from '@/components/cards/primitives/CardProgress';
 import { useOptionalStage } from '@/context/StageContext';
 import { errorMessage } from '@/lib/api';
-import { isBlockedKey, safeEvaluateExpr, type ExprValue } from '@/lib/cardExpr';
+import { evaluateDerived, isBlockedKey, safeEvaluateExpr, type ExprValue } from '@/lib/cardExpr';
 import { useCardState } from '@/lib/cardStateStore';
 import {
   buttonMessage,
@@ -169,6 +169,176 @@ function resolveTableRows(
   return out;
 }
 
+function normalizeResolvedCardTone(raw: string): CardTone {
+  const s = raw.trim().toLowerCase();
+  switch (s) {
+    case 'good':
+    case 'positive':
+      return 'good';
+    case 'ok':
+    case 'success':
+      return 'ok';
+    case 'warn':
+    case 'warning':
+      return 'warn';
+    case 'bad':
+    case 'negative':
+      return 'bad';
+    case 'danger':
+    case 'error':
+      return 'danger';
+    case 'info':
+      return 'info';
+    default:
+      return 'neutral';
+  }
+}
+
+function normalizeResolvedCalloutTone(raw: string): CardCalloutTone {
+  const s = raw.trim().toLowerCase();
+  switch (s) {
+    case 'good':
+    case 'success':
+    case 'ok':
+      return 'ok';
+    case 'warn':
+    case 'warning':
+      return 'warn';
+    case 'bad':
+    case 'error':
+    case 'danger':
+      return 'danger';
+    case 'info':
+      return 'info';
+    default:
+      return 'neutral';
+  }
+}
+
+function normalizeResolvedProgressTone(raw: string): CardProgressTone {
+  return normalizeResolvedCalloutTone(raw);
+}
+
+function normalizeResolvedStepStatus(raw: string): CardProgressStepStatus {
+  const s = raw.trim().toLowerCase();
+  switch (s) {
+    case 'done':
+    case 'complete':
+    case 'completed':
+    case 'ok':
+      return 'done';
+    case 'active':
+    case 'running':
+    case 'in_progress':
+    case 'current':
+      return 'active';
+    case 'error':
+    case 'failed':
+    case 'danger':
+      return 'error';
+    case 'pending':
+    default:
+      return 'pending';
+  }
+}
+
+function resolveProgressSteps(
+  rawSteps: Extract<CardBlock, { type: 'progress' }>['steps'],
+  scope: RenderScope,
+): Array<{ label: string; status: CardProgressStepStatus; detail?: string }> | undefined {
+  if (rawSteps === undefined) return undefined;
+  if (!isExprRef(rawSteps)) {
+    return rawSteps.map((s) => ({
+      label: resolveString(s.label, scope, ''),
+      status: normalizeResolvedStepStatus(resolveString(s.status, scope, 'pending')),
+      ...(s.detail !== undefined ? { detail: resolveString(s.detail, scope, '') || undefined } : {}),
+    }));
+  }
+  const evaluated = evalExpr(rawSteps.$expr, scope, []);
+  if (!Array.isArray(evaluated)) return [];
+  const out: Array<{ label: string; status: CardProgressStepStatus; detail?: string }> = [];
+  for (const entry of evaluated) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const labelVal = rec.label;
+    const label =
+      labelVal === null || labelVal === undefined
+        ? ''
+        : typeof labelVal === 'string'
+          ? labelVal
+          : String(labelVal);
+    if (!label) continue;
+    const statusRaw = rec.status === null || rec.status === undefined ? 'pending' : String(rec.status);
+    const detailRaw =
+      rec.detail !== undefined && rec.detail !== null ? String(rec.detail) : undefined;
+    out.push({
+      label,
+      status: normalizeResolvedStepStatus(statusRaw),
+      ...(detailRaw ? { detail: detailRaw } : {}),
+    });
+  }
+  return out;
+}
+
+function resolveRepeatItems(items: string | unknown[], scope: RenderScope): unknown[] {
+  if (Array.isArray(items)) return items;
+  const raw = evalExpr(items, scope, []);
+  return Array.isArray(raw) ? raw : [];
+}
+
+function buildRepeatItemKey(
+  keyPath: string,
+  keyExpr: string | undefined,
+  childScope: RenderScope,
+  idx: number,
+  seen: Map<string, number>,
+  used: Set<string>,
+): string {
+  let base: string;
+  if (keyExpr) {
+    const raw = evalExpr(keyExpr, childScope, idx);
+    if (typeof raw === 'string' && raw.length > 0) {
+      base = raw;
+    } else if (typeof raw === 'number' && Number.isFinite(raw)) {
+      base = String(raw);
+    } else {
+      base = String(idx);
+    }
+  } else {
+    base = String(idx);
+  }
+  let n = seen.get(base) ?? 0;
+  let candidate = n === 0 ? base : `${base}#${n}`;
+  while (used.has(candidate)) {
+    n += 1;
+    candidate = `${base}#${n}`;
+  }
+  seen.set(base, n + 1);
+  used.add(candidate);
+  return `${keyPath}:r:${candidate}`;
+}
+
+function fallbackCopyText(text: string): boolean {
+  if (typeof document === 'undefined' || !document.body) return false;
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  textarea.style.pointerEvents = 'none';
+  document.body.appendChild(textarea);
+  textarea.select();
+  let ok = false;
+  try {
+    ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+  } catch {
+    ok = false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
+  return ok;
+}
+
 function toneTextClass(tone: CardTone): string {
   switch (tone) {
     case 'good':
@@ -212,7 +382,7 @@ function Fields({
         const value = resolveString(f.value, scope, '—');
         const unit = f.unit !== undefined ? resolveString(f.unit, scope, '') : '';
         const change = f.change !== undefined ? resolveString(f.change, scope, '') : '';
-        const tone = (resolveString(f.tone, scope, 'neutral') || 'neutral') as CardTone;
+        const tone = normalizeResolvedCardTone(resolveString(f.tone, scope, 'neutral'));
         const sparkline = f.sparkline !== undefined ? resolveNumberArray(f.sparkline, scope) : [];
 
         return (
@@ -243,6 +413,11 @@ function CardExternalImage({ url, alt }: { url: string; alt?: string }) {
   const [failed, setFailed] = useState(false);
   const host = hostnameOf(url);
 
+  useEffect(() => {
+    setLoaded(false);
+    setFailed(false);
+  }, [url]);
+
   if (loaded && !failed) {
     return (
       <img
@@ -263,10 +438,10 @@ function CardExternalImage({ url, alt }: { url: string; alt?: string }) {
     >
       <ImageIcon className="h-4 w-4 flex-none text-fg-dim" aria-hidden="true" />
       <div className="min-w-0 flex-1">
-        <div className="truncate font-medium text-fg">{alt || 'External image'}</div>
+        <div className="truncate font-medium text-fg">{alt || tr('ui.cards.infoCard.externalImage')}</div>
         <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-fg-dim">
           {host && <span>{host}</span>}
-          {failed && <span className="text-warn-ink">· Blocked or unavailable</span>}
+          {failed && <span className="text-warn-ink">{tr('ui.cards.infoCard.blockedOrUnavailable')}</span>}
         </div>
       </div>
       <div className="flex flex-none items-center gap-1.5">
@@ -274,18 +449,18 @@ function CardExternalImage({ url, alt }: { url: string; alt?: string }) {
           <button
             type="button"
             onClick={() => setLoaded(true)}
-            className="inline-flex min-h-9 items-center gap-1 rounded border border-line bg-panel px-2.5 py-1 text-[12px] font-medium text-fg transition-colors hover:border-fg-dim md:min-h-7"
+            className="inline-flex min-h-11 items-center gap-1 rounded border border-line bg-panel px-2.5 py-1 text-[12px] font-medium text-fg transition-colors hover:border-fg-dim md:min-h-8"
           >
-            Load image
+            {tr('ui.cards.infoCard.loadImage')}
           </button>
         )}
         <a
           href={url}
           target="_blank"
           rel="noopener noreferrer nofollow"
-          className="inline-flex min-h-9 items-center gap-1 rounded border border-line bg-panel px-2.5 py-1 text-[12px] text-fg-dim transition-colors hover:border-fg-dim hover:text-fg md:min-h-7"
+          className="inline-flex min-h-11 items-center gap-1 rounded border border-line bg-panel px-2.5 py-1 text-[12px] text-fg-dim transition-colors hover:border-fg-dim hover:text-fg md:min-h-8"
         >
-          <span>Open</span>
+          <span>{tr('ui.cards.infoCard.open')}</span>
           <ExternalLink className="h-3 w-3" aria-hidden="true" />
         </a>
       </div>
@@ -386,7 +561,7 @@ function ActionButtonRow({
             {kind === 'stage' && (
               <Maximize2 className="h-3.5 w-3.5 text-fg-dim" aria-hidden="true" />
             )}
-            <span>{isCopied ? 'Copied' : label}</span>
+            <span>{isCopied ? tr('ui.cards.infoCard.copied') : label}</span>
           </button>
         );
       })}
@@ -394,71 +569,83 @@ function ActionButtonRow({
   );
 }
 
-function renderBlock(
+interface ExpandedNode {
+  key: string;
+  node: ReactNode;
+}
+
+function expandBlockNodes(
+  block: CardBlock,
+  scope: RenderScope,
+  runtime: RenderRuntime,
+  keyPath: string,
+  allowInlineActions: boolean,
+  isRepeated = false,
+): ExpandedNode[] {
+  // Block-level repeat: keep visibleWhen on templateBlock so it evaluates per item against childScope (UI-4)
+  if (block.repeat) {
+    const rep = block.repeat;
+    const rawItems = resolveRepeatItems(rep.items, scope);
+    if (rawItems.length === 0) return [];
+    const capped = rawItems.slice(0, MAX_REPEAT_ITEMS);
+    const templateBlock: CardBlock = rep.template
+      ? block.visibleWhen && !rep.template.visibleWhen
+        ? { ...rep.template, visibleWhen: block.visibleWhen }
+        : rep.template
+      : { ...block, repeat: undefined };
+    const seen = new Map<string, number>();
+    const used = new Set<string>();
+    const out: ExpandedNode[] = [];
+    capped.forEach((entry, idx) => {
+      const childState: Record<string, ExprValue> =
+        rep.as && rep.as !== 'item' && !isBlockedKey(rep.as)
+          ? { ...scope.state, [rep.as]: entry as ExprValue }
+          : scope.state;
+      const childScope: RenderScope = { state: childState, item: entry, index: idx };
+      const itemKey = buildRepeatItemKey(keyPath, rep.keyExpr, childScope, idx, seen, used);
+      out.push(...expandBlockNodes(templateBlock, childScope, runtime, itemKey, true, true));
+    });
+    return out;
+  }
+
+  // visibleWhen guard
+  if (block.visibleWhen) {
+    const visible = evalExpr(block.visibleWhen, scope, false);
+    if (!isTruthyExpr(visible)) return [];
+  }
+
+  // Standalone repeat block
+  if (block.type === 'repeat') {
+    const rawItems = resolveRepeatItems(block.items, scope);
+    if (rawItems.length === 0) return [];
+    const capped = rawItems.slice(0, MAX_REPEAT_ITEMS);
+    const seen = new Map<string, number>();
+    const used = new Set<string>();
+    const out: ExpandedNode[] = [];
+    capped.forEach((entry, idx) => {
+      const childState: Record<string, ExprValue> =
+        block.as && block.as !== 'item' && !isBlockedKey(block.as)
+          ? { ...scope.state, [block.as]: entry as ExprValue }
+          : scope.state;
+      const childScope: RenderScope = { state: childState, item: entry, index: idx };
+      const itemKey = buildRepeatItemKey(keyPath, block.keyExpr, childScope, idx, seen, used);
+      out.push(...expandBlockNodes(block.template, childScope, runtime, itemKey, true, true));
+    });
+    return out;
+  }
+
+  const rendered = renderSingleBlock(block, scope, runtime, keyPath, allowInlineActions);
+  if (rendered === null || rendered === undefined) return [];
+  return [{ key: !isRepeated && block.id ? block.id : keyPath, node: rendered }];
+}
+
+function renderSingleBlock(
   block: CardBlock,
   scope: RenderScope,
   runtime: RenderRuntime,
   keyPath: string,
   allowInlineActions: boolean,
 ): ReactNode {
-  // visibleWhen guard
-  if (block.visibleWhen) {
-    const visible = evalExpr(block.visibleWhen, scope, false);
-    if (!isTruthyExpr(visible)) return null;
-  }
-
-  // Standalone repeat block
-  if (block.type === 'repeat') {
-    const rawItems = evalExpr(block.items, scope, []);
-    if (!Array.isArray(rawItems) || rawItems.length === 0) return null;
-    const capped = rawItems.slice(0, MAX_REPEAT_ITEMS);
-    return (
-      <>
-        {capped.map((entry, idx) => {
-          const childState: Record<string, ExprValue> =
-            block.as && block.as !== 'item' && !isBlockedKey(block.as)
-              ? { ...scope.state, [block.as]: entry as ExprValue }
-              : scope.state;
-          const childScope: RenderScope = { state: childState, item: entry, index: idx };
-          const itemKeyVal = block.keyExpr ? evalExpr(block.keyExpr, childScope, idx) : idx;
-          const itemKey = `${keyPath}:r:${itemKeyVal === null || itemKeyVal === undefined ? idx : String(itemKeyVal)}`;
-          return (
-            <div key={itemKey} className="min-w-0">
-              {renderBlock(block.template, childScope, runtime, itemKey, true)}
-            </div>
-          );
-        })}
-      </>
-    );
-  }
-
-  // Block-level repeat attribute
-  if (block.repeat) {
-    const rep = block.repeat;
-    const rawItems = evalExpr(rep.items, scope, []);
-    if (!Array.isArray(rawItems) || rawItems.length === 0) return null;
-    const capped = rawItems.slice(0, MAX_REPEAT_ITEMS);
-    const templateBlock: CardBlock = rep.template ?? { ...block, repeat: undefined, visibleWhen: undefined };
-    return (
-      <>
-        {capped.map((entry, idx) => {
-          const childState: Record<string, ExprValue> =
-            rep.as && rep.as !== 'item' && !isBlockedKey(rep.as)
-              ? { ...scope.state, [rep.as]: entry as ExprValue }
-              : scope.state;
-          const childScope: RenderScope = { state: childState, item: entry, index: idx };
-          const itemKeyVal = rep.keyExpr ? evalExpr(rep.keyExpr, childScope, idx) : idx;
-          const itemKey = `${keyPath}:r:${itemKeyVal === null || itemKeyVal === undefined ? idx : String(itemKeyVal)}`;
-          return (
-            <div key={itemKey} className="min-w-0">
-              {renderBlock(templateBlock, childScope, runtime, itemKey, true)}
-            </div>
-          );
-        })}
-      </>
-    );
-  }
-
   switch (block.type) {
     case 'text': {
       const text = resolveString(block.text, scope, '');
@@ -565,9 +752,9 @@ function renderBlock(
     case 'image': {
       const classified = classifyCardImageUrl(block.url);
       if (!classified.ok) return null;
-      const isExternal = block.external ?? classified.external;
+      const isExternal = classified.external || Boolean(block.external);
       if (isExternal) {
-        return <CardExternalImage url={classified.url} alt={block.alt} />;
+        return <CardExternalImage key={classified.url} url={classified.url} alt={block.alt} />;
       }
       return (
         <img
@@ -603,22 +790,23 @@ function renderBlock(
       const dir = block.direction ?? 'vertical';
       const gap = GAP_CLASS[block.gap ?? 'md'];
       const surface = SURFACE_CLASS[block.surface ?? 'none'];
+      const items = block.blocks.flatMap((child, idx) =>
+        expandBlockNodes(child, scope, runtime, `${keyPath}:st:${idx}`, true),
+      );
+      if (items.length === 0) return null;
       return (
         <div
           className={cn(
             'flex min-w-0',
-            dir === 'horizontal' ? 'flex-col flex-wrap md:flex-row md:items-start' : 'flex-col',
+            dir === 'horizontal' ? 'cui-stack-row' : 'flex-col',
             gap,
             surface,
-            block.divider && (dir === 'horizontal' ? 'md:divide-x divide-line' : 'divide-y divide-line'),
+            block.divider && (dir === 'horizontal' ? 'cui-stack-row-divide' : 'divide-y divide-line'),
           )}
         >
-          {block.blocks.map((child, idx) => (
-            <div
-              key={child.id || `${keyPath}:st:${idx}`}
-              className={cn('min-w-0', dir === 'horizontal' && 'md:flex-1')}
-            >
-              {renderBlock(child, scope, runtime, `${keyPath}:st:${idx}`, true)}
+          {items.map(({ key, node }) => (
+            <div key={key} className="min-w-0">
+              {node}
             </div>
           ))}
         </div>
@@ -642,12 +830,16 @@ function renderBlock(
         cols === 'auto' && block.minColWidth
           ? ({ '--cui-min-col': `${block.minColWidth}px` } as React.CSSProperties)
           : undefined;
+      const items = block.blocks.flatMap((child, idx) =>
+        expandBlockNodes(child, scope, runtime, `${keyPath}:gr:${idx}`, true),
+      );
+      if (items.length === 0) return null;
 
       return (
         <div className={cn(gridClass, gap)} style={style}>
-          {block.blocks.map((child, idx) => (
-            <div key={child.id || `${keyPath}:gr:${idx}`} className="min-w-0">
-              {renderBlock(child, scope, runtime, `${keyPath}:gr:${idx}`, true)}
+          {items.map(({ key, node }) => (
+            <div key={key} className="min-w-0">
+              {node}
             </div>
           ))}
         </div>
@@ -664,7 +856,7 @@ function renderBlock(
       return (
         <CardTabs
           variant={block.variant ?? 'underline'}
-          value={controlledValue}
+          value={tabKey ? (controlledValue ?? block.defaultTab ?? block.tabs[0]?.id ?? '') : undefined}
           defaultValue={block.defaultTab}
           onValueChange={tabKey ? (nextId) => runtime.setKey(tabKey, nextId) : undefined}
           tabs={block.tabs.map((t, ti) => ({
@@ -727,7 +919,7 @@ function renderBlock(
         <CardCallout
           title={block.title !== undefined ? resolveString(block.title, scope, '') || undefined : undefined}
           text={resolveString(block.text, scope, '')}
-          tone={(resolveString(block.tone, scope, 'neutral') || 'neutral') as CardCalloutTone}
+          tone={normalizeResolvedCalloutTone(resolveString(block.tone, scope, 'neutral'))}
           collapsible={block.collapsible}
           defaultCollapsed={block.defaultCollapsed}
         />
@@ -740,12 +932,8 @@ function renderBlock(
           label={block.label !== undefined ? resolveString(block.label, scope, '') || undefined : undefined}
           value={block.value !== undefined ? resolveNumber(block.value, scope, 0) : undefined}
           max={block.max !== undefined ? resolveNumber(block.max, scope, 100) : undefined}
-          tone={(resolveString(block.tone, scope, 'neutral') || 'neutral') as CardProgressTone}
-          steps={block.steps?.map((s) => ({
-            label: resolveString(s.label, scope, ''),
-            status: (resolveString(s.status, scope, 'pending') || 'pending') as CardProgressStepStatus,
-            ...(s.detail !== undefined ? { detail: resolveString(s.detail, scope, '') || undefined } : {}),
-          }))}
+          tone={normalizeResolvedProgressTone(resolveString(block.tone, scope, 'neutral'))}
+          steps={resolveProgressSteps(block.steps, scope)}
         />
       );
 
@@ -767,6 +955,7 @@ function renderBlock(
           unit={block.unit}
           format={block.format}
           currency={block.currency}
+          disabled={Boolean(block.disabled)}
           description={
             block.description !== undefined
               ? resolveString(block.description, scope, '') || undefined
@@ -783,6 +972,7 @@ function renderBlock(
         <CardToggle
           label={resolveString(block.label, scope, block.stateKey)}
           checked={checked}
+          disabled={Boolean(block.disabled)}
           description={
             block.description !== undefined
               ? resolveString(block.description, scope, '') || undefined
@@ -805,6 +995,7 @@ function renderBlock(
           value={value}
           options={block.options}
           variant={block.variant}
+          disabled={Boolean(block.disabled)}
           description={
             block.description !== undefined
               ? resolveString(block.description, scope, '') || undefined
@@ -831,6 +1022,7 @@ function renderBlock(
           min={block.min}
           max={block.max}
           step={block.step}
+          disabled={Boolean(block.disabled)}
           description={
             block.description !== undefined
               ? resolveString(block.description, scope, '') || undefined
@@ -869,7 +1061,7 @@ function renderBlock(
   }
 }
 
-/** Blocks in order; a chart next to a table share a row on wide screens. */
+/** Blocks in order; a chart next to a table share a row on wide containers. */
 function BlockList({
   blocks,
   scope,
@@ -892,23 +1084,25 @@ function BlockList({
       next &&
       !b.repeat &&
       !next.repeat &&
+      b.type !== 'repeat' &&
+      next.type !== 'repeat' &&
       !b.visibleWhen &&
       !next.visibleWhen &&
       ((b.type === 'chart' && next.type === 'table') || (b.type === 'table' && next.type === 'chart'))
     ) {
       out.push(
-        <div key={b.id || `${keyPrefix}:pair:${i}`} className="grid gap-5 md:grid-cols-2">
-          {renderBlock(b, scope, runtime, `${keyPrefix}:${i}`, allowInlineActions)}
-          {renderBlock(next, scope, runtime, `${keyPrefix}:${i + 1}`, allowInlineActions)}
+        <div key={b.id || `${keyPrefix}:pair:${i}`} className="cui-grid-cols-2 gap-5">
+          {renderSingleBlock(b, scope, runtime, `${keyPrefix}:${i}`, allowInlineActions)}
+          {renderSingleBlock(next, scope, runtime, `${keyPrefix}:${i + 1}`, allowInlineActions)}
         </div>,
       );
       i += 1;
     } else {
-      const rendered = renderBlock(b, scope, runtime, `${keyPrefix}:${i}`, allowInlineActions);
-      if (rendered !== null && rendered !== undefined) {
+      const expanded = expandBlockNodes(b, scope, runtime, `${keyPrefix}:${i}`, allowInlineActions);
+      for (const item of expanded) {
         out.push(
-          <div key={b.id || `${keyPrefix}:${i}`} className="min-w-0">
-            {rendered}
+          <div key={item.key} className="min-w-0">
+            {item.node}
           </div>,
         );
       }
@@ -921,7 +1115,7 @@ function BlockList({
 function collectFooterButtons(blocks: CardBlock[], scope: RenderScope): CardButton[] {
   const out: CardButton[] = [];
   for (const b of blocks) {
-    if (b.repeat) continue;
+    if (b.repeat || b.type === 'repeat') continue;
     if (b.visibleWhen && !isTruthyExpr(evalExpr(b.visibleWhen, scope, false))) continue;
     if (b.type === 'actions') {
       out.push(...b.buttons);
@@ -936,22 +1130,37 @@ function executeLocalOps(
   ops: CardLocalOp[],
   scope: RenderScope,
   runtime: Pick<RenderRuntime, 'state' | 'patch' | 'reset' | 'setKey'>,
+  seed: Record<string, unknown> = {},
+  derived?: Record<string, string>,
 ): void {
-  const updates: Record<string, unknown> = {};
+  let updates: Record<string, unknown> = {};
   let hasUpdates = false;
-  const workingState: Record<string, ExprValue> = { ...scope.state };
+  let workingState: Record<string, ExprValue> = { ...scope.state };
 
   for (const op of ops) {
     if (op.op === 'reset') {
       if (op.keys && op.keys.length > 0) {
         for (const key of op.keys) {
           if (!isBlockedKey(key)) {
-            runtime.setKey(key, undefined);
+            updates[key] = undefined;
+            hasUpdates = true;
+            if (Object.prototype.hasOwnProperty.call(seed, key)) {
+              workingState[key] = seed[key] as ExprValue;
+            } else {
+              delete workingState[key];
+            }
           }
+        }
+        if (derived) {
+          workingState = evaluateDerived(workingState, derived);
         }
       } else {
         runtime.reset();
-        return;
+        updates = {};
+        hasUpdates = false;
+        workingState = derived
+          ? evaluateDerived({ ...seed }, derived)
+          : ({ ...seed } as Record<string, ExprValue>);
       }
       continue;
     }
@@ -1025,6 +1234,15 @@ export function InfoCard({
   const [savingArtifact, setSavingArtifact] = useState(false);
   const [savedArtifact, setSavedArtifact] = useState<boolean>(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout>>();
+  const savedTimerRef = useRef<ReturnType<typeof setTimeout>>();
+
+  useEffect(() => {
+    return () => {
+      clearTimeout(copiedTimerRef.current);
+      clearTimeout(savedTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     registerInteractiveCard(resolvedSessionId, card);
@@ -1038,17 +1256,17 @@ export function InfoCard({
     const kind = button.kind ?? (button.url ? 'link' : button.ops?.length ? 'local' : 'agent_message');
 
     if (kind === 'local' && button.ops) {
-      executeLocalOps(button.ops, scope, { state, patch, reset, setKey });
+      executeLocalOps(button.ops, scope, { state, patch, reset, setKey }, card.state ?? {}, card.derived);
       return;
     }
 
     if (kind === 'stage') {
       if (!stage) {
-        setNote('Stage view is available in the main workspace.');
+        setNote(tr('ui.cards.infoCard.stageViewIsAvailableIn'));
         return;
       }
-      setNote(null);
-      stage.openStage(
+      registerInteractiveCard(resolvedSessionId, card);
+      const opened = stage.openStage(
         button.stageTarget ?? {
           kind: 'interactive',
           cardId: card.id,
@@ -1056,6 +1274,11 @@ export function InfoCard({
           title: card.title,
         },
       );
+      if (opened === null) {
+        setNote(tr('ui.cards.infoCard.couldNotOpenStageView'));
+      } else {
+        setNote(null);
+      }
       return;
     }
 
@@ -1065,16 +1288,27 @@ export function InfoCard({
         scope,
         '',
       );
-      if (textToCopy && navigator.clipboard?.writeText) {
-        void navigator.clipboard.writeText(textToCopy).then(
-          () => {
-            setCopiedKey(btnKey);
-            window.setTimeout(() => setCopiedKey((cur) => (cur === btnKey ? null : cur)), 1500);
-          },
-          () => {
-            setNote('Could not copy to clipboard.');
-          },
+      if (!textToCopy) return;
+      const onCopySuccess = () => {
+        setNote(null);
+        setCopiedKey(btnKey);
+        clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = setTimeout(
+          () => setCopiedKey((cur) => (cur === btnKey ? null : cur)),
+          1500,
         );
+      };
+      const tryFallback = () => {
+        if (fallbackCopyText(textToCopy)) {
+          onCopySuccess();
+        } else {
+          setNote(tr('ui.cards.infoCard.couldNotCopyToClipboard'));
+        }
+      };
+      if (navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(textToCopy).then(onCopySuccess, tryFallback);
+      } else {
+        tryFallback();
       }
       return;
     }
@@ -1118,12 +1352,17 @@ export function InfoCard({
   const handleExpandInStage = () => {
     if (!stage) return;
     registerInteractiveCard(resolvedSessionId, card);
-    stage.openStage({
+    const opened = stage.openStage({
       kind: 'interactive',
       cardId: card.id,
       sessionId: resolvedSessionId,
       title: card.title,
     });
+    if (opened === null) {
+      setNote(tr('ui.cards.infoCard.couldNotOpenStageView'));
+    } else {
+      setNote(null);
+    }
   };
 
   const handleSaveAsArtifact = async () => {
@@ -1134,9 +1373,10 @@ export function InfoCard({
       const created = await saveCardAsArtifact(card, state);
       setSavedArtifact(true);
       stage?.openStage({ kind: 'artifact', id: created.id, label: created.title });
-      window.setTimeout(() => setSavedArtifact(false), 3000);
+      clearTimeout(savedTimerRef.current);
+      savedTimerRef.current = setTimeout(() => setSavedArtifact(false), 3000);
     } catch (err) {
-      setSaveError(errorMessage(err, 'Could not save artifact.'));
+      setSaveError(errorMessage(err, tr('ui.cards.infoCard.couldNotSaveArtifact')));
     } finally {
       setSavingArtifact(false);
     }
@@ -1190,12 +1430,12 @@ export function InfoCard({
                   <button
                     type="button"
                     onClick={handleExpandInStage}
-                    aria-label="Expand in Stage"
-                    title="Expand in Stage"
-                    className="inline-flex min-h-9 items-center gap-1 rounded px-2 py-1 text-[11.5px] text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg motion-reduce:transition-none md:min-h-7"
+                    aria-label={tr('ui.cards.infoCard.expandInStage')}
+                    title={tr('ui.cards.infoCard.expandInStage')}
+                    className="inline-flex min-h-11 items-center gap-1 rounded px-2 py-1 text-[11.5px] text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg motion-reduce:transition-none md:min-h-8"
                   >
                     <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span className="hidden sm:inline">Expand in Stage</span>
+                    <span className="hidden sm:inline">{tr('ui.cards.infoCard.expandInStage')}</span>
                   </button>
                 )}
                 <button
@@ -1204,9 +1444,9 @@ export function InfoCard({
                     void handleSaveAsArtifact();
                   }}
                   disabled={savingArtifact}
-                  aria-label="Save as Artifact"
-                  title="Save as Artifact"
-                  className="inline-flex min-h-9 items-center gap-1 rounded px-2 py-1 text-[11.5px] text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg disabled:opacity-50 motion-reduce:transition-none md:min-h-7"
+                  aria-label={tr('ui.cards.infoCard.saveAsArtifact')}
+                  title={tr('ui.cards.infoCard.saveAsArtifact')}
+                  className="inline-flex min-h-11 items-center gap-1 rounded px-2 py-1 text-[11.5px] text-fg-dim transition-colors hover:bg-panel-2 hover:text-fg disabled:opacity-50 motion-reduce:transition-none md:min-h-8"
                 >
                   {savingArtifact ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />
@@ -1216,7 +1456,7 @@ export function InfoCard({
                     <BookmarkPlus className="h-3.5 w-3.5" aria-hidden="true" />
                   )}
                   <span className="hidden sm:inline">
-                    {savedArtifact ? 'Saved' : 'Save as Artifact'}
+                    {savedArtifact ? tr('ui.cards.infoCard.saved') : tr('ui.cards.infoCard.saveAsArtifact')}
                   </span>
                 </button>
               </div>
@@ -1248,12 +1488,18 @@ export function InfoCard({
             runtime={runtime}
             keyPrefix="footer"
           />
-          {note && <div className="font-mono text-[11px] text-fg-dim">{note}</div>}
+          {note && (
+            <div role="status" aria-live="polite" className="font-mono text-[11px] text-fg-dim">
+              {note}
+            </div>
+          )}
         </div>
       )}
 
       {footerButtons.length === 0 && note && (
-        <div className="font-mono text-[11px] text-fg-dim">{note}</div>
+        <div role="status" aria-live="polite" className="font-mono text-[11px] text-fg-dim">
+          {note}
+        </div>
       )}
     </div>
   );

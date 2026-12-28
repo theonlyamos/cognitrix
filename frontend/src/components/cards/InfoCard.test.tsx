@@ -495,9 +495,9 @@ describe('Show_Card v2 reactive calculator, controls, ops, repeat, visibleWhen &
     expect(screen.queryByTitle('Live topology')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Save as Artifact' })).not.toBeInTheDocument();
 
-    // Sort table ascending by Latency
+    // Sort table ascending by Latency (selectable table uses role="grid" per UI-17)
     await userEvent.click(screen.getByRole('button', { name: 'Latency' }));
-    const tbody = screen.getByRole('table').querySelector('tbody')!;
+    const tbody = screen.getByRole('grid').querySelector('tbody')!;
     const firstRowCells = within(tbody.querySelectorAll('tr')[0]).getAllByRole('cell');
     expect(firstRowCells[0]).toHaveTextContent('search');
 
@@ -603,5 +603,228 @@ describe('Show_Card v2 reactive calculator, controls, ops, repeat, visibleWhen &
     expect(stageCard).toHaveAttribute('data-layout-mode', 'stage');
     expect(stageCard.firstElementChild?.className).not.toContain('border-l-[3px]');
     unmount();
+  });
+
+  it('normalizes dynamic $expr tone/status and resolves $expr Progress.steps (UI-1, BE-4)', () => {
+    const card = parseCard({
+      id: 'card_expr_tones',
+      version: 2,
+      title: 'Dynamic Tones',
+      state: {
+        calloutTone: 'warning',
+        badTone: 'not-a-tone',
+        progTone: 'info',
+        steps: [
+          { label: 'Build', status: 'complete', detail: 'OK' },
+          { label: 'Test', status: 'running' },
+          { label: 'Ship', status: 'mystery' },
+        ],
+      },
+      blocks: [
+        { type: 'callout', title: 'Warn', text: 'Watch out', tone: { $expr: 'state.calloutTone' } },
+        { type: 'callout', title: 'Fallback', text: 'Safe', tone: { $expr: 'state.badTone' } },
+        { type: 'progress', mode: 'bar', label: 'Info bar', value: 40, max: 100, tone: { $expr: 'state.progTone' } },
+        { type: 'progress', mode: 'steps', label: 'Dynamic steps', steps: { $expr: 'state.steps' } },
+      ],
+    })!;
+
+    const { container } = render(<InfoCard card={card} />);
+    expect(container.querySelector('[data-tone="warn"]')).toBeInTheDocument();
+    expect(container.querySelector('[data-tone="neutral"]')).toBeInTheDocument();
+    expect(container.querySelector('[data-progress-mode="bar"][data-tone="info"]')).toBeInTheDocument();
+    expect(screen.getByText('Build')).toBeInTheDocument();
+    expect(screen.getByText('Test').closest('li')).toHaveAttribute('aria-current', 'step');
+    expect(screen.getByText('Ship').closest('li')).toHaveAttribute('data-step-status', 'pending');
+  });
+
+  it('resets CardExternalImage consent on url swap and blocks external:false bypass (UI-3, SEC-4)', async () => {
+    const cardA = parseCard({
+      id: 'card_img_swap',
+      title: 'Swap',
+      blocks: [{ type: 'image', url: 'https://a.example.com/1.png', alt: 'Chart A', external: false }],
+    })!;
+    // Force external:false at runtime to verify SEC-4 defense-in-depth in InfoCard
+    (cardA.blocks[0] as { external?: boolean }).external = false;
+
+    const { rerender } = render(<InfoCard card={cardA} />);
+    expect(screen.queryByAltText('Chart A')).not.toBeInTheDocument();
+    const loadBtn = screen.getByRole('button', { name: 'Load image' });
+    expect(loadBtn.className).toContain('min-h-11');
+    await userEvent.click(loadBtn);
+    expect(screen.getByAltText('Chart A')).toHaveAttribute('src', 'https://a.example.com/1.png');
+
+    // Swapping URL must reset loaded state and NOT auto-fetch the new URL
+    const cardB = parseCard({
+      id: 'card_img_swap',
+      title: 'Swap',
+      blocks: [{ type: 'image', url: 'https://b.example.com/2.png', alt: 'Chart B' }],
+    })!;
+    rerender(<InfoCard card={cardB} />);
+    expect(screen.queryByAltText('Chart B')).not.toBeInTheDocument();
+    expect(screen.getByTestId('card-external-image-placeholder')).toHaveTextContent('b.example.com');
+  });
+
+  it('evaluates block.repeat + visibleWhen per item, supports literal array items, flattens grid/stack cells, and deduplicates keys (UI-4, UI-5, UI-6, BE-4, UI-18)', () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const card = parseCard({
+      id: 'card_repeat_layout',
+      version: 2,
+      title: 'Repeat Layout',
+      blocks: [
+        {
+          type: 'grid',
+          cols: 2,
+          blocks: [
+            {
+              type: 'text',
+              visibleWhen: 'false',
+              text: 'Hidden cell',
+            },
+            {
+              type: 'text',
+              repeat: {
+                items: [
+                  { k: 'dup', name: 'Alpha', show: true },
+                  { k: 'dup', name: 'Beta', show: false },
+                  { k: 'dup', name: 'Gamma', show: true },
+                ],
+                keyExpr: 'item.k',
+              },
+              visibleWhen: 'item.show == true',
+              text: { $expr: 'item.name' },
+            },
+          ],
+        },
+        {
+          type: 'stack',
+          direction: 'horizontal',
+          divider: true,
+          blocks: [
+            { type: 'text', text: 'Left' },
+            { type: 'text', visibleWhen: 'false', text: 'Hidden stack item' },
+            { type: 'text', text: 'Right' },
+          ],
+        },
+      ],
+    })!;
+
+    const { container } = render(<InfoCard card={card} />);
+    expect(screen.getByText('Alpha')).toBeInTheDocument();
+    expect(screen.queryByText('Beta')).not.toBeInTheDocument();
+    expect(screen.getByText('Gamma')).toBeInTheDocument();
+    expect(screen.queryByText('Hidden cell')).not.toBeInTheDocument();
+    expect(screen.queryByText('Hidden stack item')).not.toBeInTheDocument();
+
+    // Grid has exactly 2 direct cell children (Alpha, Gamma) — no hidden empty cell or single wrapper
+    const grid = container.querySelector('.cui-grid-cols-2')!;
+    expect(grid.children).toHaveLength(2);
+
+    // Horizontal stack uses @container cui class (.cui-stack-row) and has exactly 2 visible children
+    const stack = container.querySelector('.cui-stack-row')!;
+    expect(stack).toBeInTheDocument();
+    expect(stack.className).toContain('cui-stack-row-divide');
+    expect(stack.children).toHaveLength(2);
+
+    // No React duplicate-key console errors
+    const dupKeyErrors = errSpy.mock.calls.filter((args) =>
+      args.some((a) => typeof a === 'string' && a.includes('same key')),
+    );
+    expect(dupKeyErrors).toHaveLength(0);
+  });
+
+  it('executes keyed and full reset ops in order, resets unseeded stateKey Tabs, passes disabled controls, and handles copy/stage fallbacks (UI-7, UI-10, BE-12, UI-14, UI-17)', async () => {
+    const execCommand = vi.fn().mockReturnValue(true);
+    Object.defineProperty(document, 'execCommand', { value: execCommand, configurable: true });
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
+
+    const card = parseCard({
+      id: 'card_ops_tabs_disabled',
+      version: 2,
+      title: 'Ops & Controls',
+      state: { a: 10, b: 20 },
+      blocks: [
+        {
+          type: 'fields',
+          items: [
+            { label: 'A', value: { $expr: 'state.a' } },
+            { label: 'B', value: { $expr: 'state.b' } },
+          ],
+        },
+        {
+          type: 'tabs',
+          stateKey: 'activeTab',
+          defaultTab: 'first',
+          tabs: [
+            { id: 'first', label: 'First Tab', blocks: [{ type: 'text', text: 'Tab 1 body' }] },
+            { id: 'second', label: 'Second Tab', blocks: [{ type: 'text', text: 'Tab 2 body' }] },
+          ],
+        },
+        { type: 'slider', label: 'Locked slider', stateKey: 'a', min: 0, max: 50, disabled: true },
+        { type: 'toggle', label: 'Locked toggle', stateKey: 'flag', disabled: true },
+        {
+          type: 'select',
+          label: 'Locked select',
+          stateKey: 'pick',
+          options: [{ value: 'x', label: 'X' }, { value: 'y', label: 'Y' }],
+          disabled: true,
+        },
+        { type: 'input', label: 'Locked input', stateKey: 'note', disabled: true },
+        {
+          type: 'actions',
+          buttons: [
+            { label: 'Bump both', kind: 'local', ops: [{ op: 'set', key: 'a', value: 99 }, { op: 'set', key: 'b', value: 88 }] },
+            { label: 'Reset A then +5', kind: 'local', ops: [{ op: 'reset', keys: ['a'] }, { op: 'inc', key: 'a', delta: 5 }] },
+            { label: 'Full reset then set B', kind: 'local', ops: [{ op: 'reset' }, { op: 'set', key: 'b', value: 77 }] },
+            { label: 'Copy summary', kind: 'copy', copyText: 'hello-copy' },
+            { label: 'Open Stage', kind: 'stage' },
+          ],
+        },
+      ],
+    })!;
+
+    render(<InfoCard card={card} sessionId="sess_ops" />);
+
+    // Disabled controls (BE-12(1))
+    expect(screen.getByLabelText('Locked slider')).toBeDisabled();
+    expect(screen.getByRole('switch', { name: 'Locked toggle' })).toBeDisabled();
+    expect(screen.getByRole('radio', { name: 'X' })).toBeDisabled();
+    expect(screen.getByLabelText('Locked input')).toBeDisabled();
+
+    // Switch unseeded stateKey tab to Second Tab
+    await userEvent.click(screen.getByRole('tab', { name: 'Second Tab' }));
+    expect(screen.getByRole('tab', { name: 'Second Tab' })).toHaveAttribute('aria-selected', 'true');
+
+    const fieldA = screen.getByText('A').parentElement!;
+    const fieldB = screen.getByText('B').parentElement!;
+
+    // Mutate both a & b
+    await userEvent.click(screen.getByRole('button', { name: 'Bump both' }));
+    expect(within(fieldA).getByText('99')).toBeInTheDocument();
+    expect(within(fieldB).getByText('88')).toBeInTheDocument();
+
+    // Keyed reset A (10) then inc +5 -> 15 while B stays 88 (UI-7)
+    await userEvent.click(screen.getByRole('button', { name: 'Reset A then +5' }));
+    expect(within(fieldA).getByText('15')).toBeInTheDocument();
+    expect(within(fieldB).getByText('88')).toBeInTheDocument();
+
+    // Full reset restores A to 10, resets unseeded stateKey Tab back to First Tab (UI-10), AND runs following set B=77 (UI-7)
+    await userEvent.click(screen.getByRole('button', { name: 'Full reset then set B' }));
+    expect(within(fieldA).getByText('10')).toBeInTheDocument();
+    expect(within(fieldB).getByText('77')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'First Tab' })).toHaveAttribute('aria-selected', 'true');
+
+    // Copy fallback via execCommand('copy') (UI-14)
+    await userEvent.click(screen.getByRole('button', { name: 'Copy summary' }));
+    expect(execCommand).toHaveBeenCalledWith('copy');
+    expect(screen.getByRole('button', { name: 'Copied' })).toBeInTheDocument();
+
+    // Stage button without StageProvider announces note in role="status" (UI-14)
+    await userEvent.click(screen.getByRole('button', { name: 'Open Stage' }));
+    const noteEl = screen.getByText('Stage view is available in the main workspace.');
+    expect(noteEl).toHaveAttribute('role', 'status');
+    expect(noteEl).toHaveAttribute('aria-live', 'polite');
+
+    // Inline header button has 44px mobile touch target (UI-17)
+    expect(screen.getByRole('button', { name: 'Save as Artifact' }).className).toContain('min-h-11');
   });
 });

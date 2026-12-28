@@ -53,6 +53,7 @@ type MarkerShape = 'circle' | 'square' | 'diamond' | 'triangle' | 'cross';
 const SERIES_MARKERS: readonly MarkerShape[] = ['circle', 'square', 'diamond', 'triangle', 'cross'];
 
 const fmt = (n: number): string => {
+  if (!Number.isFinite(n)) return '0';
   const abs = Math.abs(n);
   if (abs >= 1_000_000) return `${(n / 1_000_000).toFixed(abs >= 10_000_000 ? 0 : 1)}M`;
   if (abs >= 10_000) return `${(n / 1000).toFixed(abs >= 100_000 ? 0 : 1)}k`;
@@ -207,22 +208,30 @@ function PieChart({
   const [inspectedIndex, setInspectedIndex] = useState<number | null>(null);
   const rawValues = chart.series[0]?.values ?? [];
   const values = chart.labels.map((_, i) => Math.max(0, Number.isFinite(rawValues[i]) ? rawValues[i] : 0));
-  const total = values.reduce((a, b) => a + b, 0) || 1;
+  const rawTotal = values.reduce((a, b) => a + b, 0);
+  const hasPositiveTotal = rawTotal > 0;
+  const total = hasPositiveTotal ? rawTotal : 1;
   const n = chart.labels.length;
-  const activeIndex = inspectedIndex ?? (selectedIndex !== undefined && selectedIndex >= 0 && selectedIndex < n ? selectedIndex : null);
+  const validInspected =
+    inspectedIndex !== null && inspectedIndex >= 0 && inspectedIndex < n ? inspectedIndex : null;
+  const activeIndex =
+    validInspected ?? (selectedIndex !== undefined && selectedIndex >= 0 && selectedIndex < n ? selectedIndex : null);
 
   const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget) return;
     if (!n) return;
     if (e.key === 'ArrowRight') {
       e.preventDefault();
       setInspectedIndex((prev) => {
-        const base = prev ?? activeIndex;
+        const clampedPrev = prev !== null && prev >= 0 && prev < n ? prev : null;
+        const base = clampedPrev ?? activeIndex;
         return base === null ? 0 : (base + 1) % n;
       });
     } else if (e.key === 'ArrowLeft') {
       e.preventDefault();
       setInspectedIndex((prev) => {
-        const base = prev ?? activeIndex;
+        const clampedPrev = prev !== null && prev >= 0 && prev < n ? prev : null;
+        const base = clampedPrev ?? activeIndex;
         return base === null ? n - 1 : (base - 1 + n) % n;
       });
     } else if (e.key === 'Home') {
@@ -240,39 +249,45 @@ function PieChart({
   };
 
   let angle = -Math.PI / 2;
-  const slices = values.map((v, i) => {
-    const start = angle;
-    const sweep = (v / total) * Math.PI * 2;
-    angle += sweep;
-    const large = sweep > Math.PI ? 1 : 0;
-    const isActive = activeIndex === i;
-    const isSelected = selectedIndex === i;
-    const radius = isActive || isSelected ? 54 : 50;
-    const p = (a: number) => `${60 + radius * Math.cos(a)} ${60 + radius * Math.sin(a)}`;
-    const d =
-      values.length === 1 || v === total
-        ? `M 60 ${60 - radius} A ${radius} ${radius} 0 1 1 59.99 ${60 - radius} Z`
-        : `M 60 60 L ${p(start)} A ${radius} ${radius} 0 ${large} 1 ${p(angle)} Z`;
-    return (
-      <path
-        key={i}
-        d={d}
-        fill={seriesColor(i)}
-        stroke={isSelected ? 'var(--fg)' : 'var(--panel)'}
-        strokeWidth={isSelected ? '2.5' : '1.5'}
-        data-point-index={i}
-        data-selected={isSelected ? 'true' : undefined}
-        className={cn('cursor-pointer transition-opacity motion-reduce:transition-none', activeIndex !== null && !isActive && 'opacity-75')}
-        onMouseEnter={() => setInspectedIndex(i)}
-        onClick={() => {
-          setInspectedIndex(i);
-          onSelectPoint?.(i, chart.labels[i]);
-        }}
-      />
-    );
-  });
+  const slices = hasPositiveTotal
+    ? values.map((v, i) => {
+        const start = angle;
+        const sweep = (v / total) * Math.PI * 2;
+        angle += sweep;
+        const large = sweep > Math.PI ? 1 : 0;
+        const isActive = activeIndex === i;
+        const isSelected = selectedIndex === i;
+        const radius = isActive || isSelected ? 54 : 50;
+        const p = (a: number) => `${60 + radius * Math.cos(a)} ${60 + radius * Math.sin(a)}`;
+        const d =
+          values.length === 1 || v === rawTotal
+            ? `M 60 ${60 - radius} A ${radius} ${radius} 0 1 1 59.99 ${60 - radius} Z`
+            : `M 60 60 L ${p(start)} A ${radius} ${radius} 0 ${large} 1 ${p(angle)} Z`;
+        return (
+          <path
+            key={i}
+            d={d}
+            fill={seriesColor(i)}
+            stroke={isSelected ? 'var(--fg)' : 'var(--panel)'}
+            strokeWidth={isSelected ? '2.5' : '1.5'}
+            data-point-index={i}
+            data-selected={isSelected ? 'true' : undefined}
+            className={cn(
+              'cursor-pointer transition-opacity motion-reduce:transition-none',
+              activeIndex !== null && !isActive && 'opacity-75',
+            )}
+            onMouseEnter={() => setInspectedIndex(i)}
+            onClick={() => {
+              setInspectedIndex(i);
+              onSelectPoint?.(i, chart.labels[i]);
+            }}
+          />
+        );
+      })
+    : null;
 
-  const activePct = activeIndex !== null ? Math.round((values[activeIndex] / total) * 100) : 0;
+  const activePct =
+    activeIndex !== null && hasPositiveTotal ? Math.round((values[activeIndex] / rawTotal) * 100) : 0;
 
   return (
     <div
@@ -291,24 +306,39 @@ function PieChart({
           role="img"
           aria-label={chart.title || tr('ui.cards.cardChart.pieChart')}
         >
-          {slices}
+          {hasPositiveTotal ? (
+            slices
+          ) : (
+            <circle
+              cx="60"
+              cy="60"
+              r="50"
+              fill="none"
+              stroke="var(--line)"
+              strokeWidth="2"
+              strokeDasharray="4 4"
+              data-testid="pie-empty-ring"
+            />
+          )}
         </svg>
         <ul className="space-y-1.5 text-[12.5px]">
           {chart.labels.map((label, i) => {
             const isSelected = selectedIndex === i;
             const isActive = activeIndex === i;
+            const pct = hasPositiveTotal ? Math.round((values[i] / rawTotal) * 100) : 0;
             return (
               <li key={i}>
                 <button
                   type="button"
                   onMouseEnter={() => setInspectedIndex(i)}
+                  onFocus={() => setInspectedIndex(i)}
                   onClick={() => {
                     setInspectedIndex(i);
                     onSelectPoint?.(i, label);
                   }}
                   aria-pressed={isSelected}
                   className={cn(
-                    'flex items-center gap-2 rounded px-1.5 py-0.5 text-left transition-colors motion-reduce:transition-none',
+                    'flex min-h-11 items-center gap-2 rounded px-1.5 py-0.5 text-left transition-colors motion-reduce:transition-none md:min-h-6',
                     isActive || isSelected ? 'bg-panel-2 text-fg' : 'text-fg hover:bg-panel-2/60',
                   )}
                 >
@@ -316,7 +346,7 @@ function PieChart({
                   <span className="font-medium">{label}</span>
                   <span className="font-mono text-[11px] tabular-nums text-fg-dim">
                     {fmt(values[i])}
-                    {chart.unit ? ` ${chart.unit}` : ''} · {Math.round((values[i] / total) * 100)}%
+                    {chart.unit ? ` ${chart.unit}` : ''} · {pct}%
                   </span>
                 </button>
               </li>
@@ -372,7 +402,7 @@ export function CardChart({ chart, referenceLine, selectedIndex, onSelectPoint }
         aria-label={chart.title || tr('ui.cards.cardChart.kindChart', { kind: chart.kind })}
         className="flex min-h-[180px] items-center justify-center rounded-md border border-line bg-panel-2/40 text-[12.5px] text-fg-dim"
       >
-        No chart data
+        {tr('ui.cards.cardChart.noChartData')}
       </div>
     );
   }
@@ -395,20 +425,24 @@ export function CardChart({ chart, referenceLine, selectedIndex, onSelectPoint }
   const ticks = [min, min + span / 2, max];
   const every = Math.max(1, Math.ceil(n / 12));
   const multiSeries = chart.series.length > 1;
+  const validInspected =
+    inspectedIndex !== null && inspectedIndex >= 0 && inspectedIndex < n ? inspectedIndex : null;
   const activeIndex =
-    inspectedIndex ?? (selectedIndex !== undefined && selectedIndex >= 0 && selectedIndex < n ? selectedIndex : null);
+    validInspected ?? (selectedIndex !== undefined && selectedIndex >= 0 && selectedIndex < n ? selectedIndex : null);
 
   const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key === 'ArrowRight') {
       e.preventDefault();
       setInspectedIndex((prev) => {
-        const base = prev ?? activeIndex;
+        const clampedPrev = prev !== null && prev >= 0 && prev < n ? prev : null;
+        const base = clampedPrev ?? activeIndex;
         return base === null ? 0 : (base + 1) % n;
       });
     } else if (e.key === 'ArrowLeft') {
       e.preventDefault();
       setInspectedIndex((prev) => {
-        const base = prev ?? activeIndex;
+        const clampedPrev = prev !== null && prev >= 0 && prev < n ? prev : null;
+        const base = clampedPrev ?? activeIndex;
         return base === null ? n - 1 : (base - 1 + n) % n;
       });
     } else if (e.key === 'Home') {

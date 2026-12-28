@@ -297,7 +297,7 @@ function MarkdownImage({ src, alt, title }: { src?: string; alt?: string; title?
               <ImageIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>
                 {alt ? `${alt} — ` : ''}
-                Could not load inline (may be blocked by strict CSP).
+                {tr('ui.markdownMessage.couldNotLoadInlineMay')}
               </span>
               <a
                 href={external.url}
@@ -305,7 +305,7 @@ function MarkdownImage({ src, alt, title }: { src?: string; alt?: string; title?
                 rel="noopener noreferrer nofollow"
                 className="text-accent-ink underline underline-offset-2 hover:brightness-110"
               >
-                Open image
+                {tr('ui.markdownMessage.openImage')}
               </a>
             </span>
           )}
@@ -319,7 +319,7 @@ function MarkdownImage({ src, alt, title }: { src?: string; alt?: string; title?
         className="my-1.5 inline-flex max-w-full flex-wrap items-center gap-2 rounded-lg border border-line bg-panel px-2.5 py-1.5 text-[12px] text-fg-dim align-middle"
       >
         <ImageIcon className="h-3.5 w-3.5 shrink-0 text-fg-dim" aria-hidden="true" />
-        <span className="min-w-0 truncate text-fg">{alt || 'External image'}</span>
+        <span className="min-w-0 truncate text-fg">{alt || tr('ui.markdownMessage.externalImage')}</span>
         <span className="font-mono text-[11px] text-fg-dim">{external.hostname}</span>
         <button
           type="button"
@@ -329,7 +329,7 @@ function MarkdownImage({ src, alt, title }: { src?: string; alt?: string; title?
           }}
           className="cursor-pointer rounded border border-line bg-panel-2 px-2 py-0.5 text-[11px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent-ink"
         >
-          Load inline
+          {tr('ui.markdownMessage.loadInline')}
         </button>
         <a
           href={external.url}
@@ -337,7 +337,7 @@ function MarkdownImage({ src, alt, title }: { src?: string; alt?: string; title?
           rel="noopener noreferrer nofollow"
           className="text-[11px] text-accent-ink underline underline-offset-2 hover:brightness-110"
         >
-          Open image
+          {tr('ui.markdownMessage.openImage')}
         </a>
       </span>
     );

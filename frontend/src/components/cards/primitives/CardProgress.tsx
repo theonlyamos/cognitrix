@@ -5,12 +5,14 @@ import {
   Check,
   CheckCircle2,
   Circle,
+  Info,
   Loader2,
   XCircle,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { tr } from '@/lib/i18n';
 
-export type CardProgressTone = 'neutral' | 'ok' | 'warn' | 'danger';
+export type CardProgressTone = 'neutral' | 'info' | 'ok' | 'warn' | 'danger';
 export type CardProgressStepStatus = 'pending' | 'active' | 'done' | 'error';
 
 export interface CardProgressStep {
@@ -33,12 +35,14 @@ const STEPS_HORIZONTAL_MAX_COUNT = 4;
 
 const BAR_TONE_STYLES: Record<CardProgressTone, { fill: string; text: string; srLabel: string }> = {
   neutral: { fill: 'bg-accent', text: 'text-fg-dim', srLabel: '' },
+  info: { fill: 'bg-info', text: 'text-info-ink', srLabel: 'Information' },
   ok: { fill: 'bg-ok', text: 'text-[var(--ok-ink,var(--ok))]', srLabel: 'Complete' },
   warn: { fill: 'bg-warn', text: 'text-warn-ink', srLabel: 'Warning' },
   danger: { fill: 'bg-danger', text: 'text-danger-ink', srLabel: 'Error' },
 };
 
 function BarToneIcon({ tone }: { tone: CardProgressTone }) {
+  if (tone === 'info') return <Info className="h-3.5 w-3.5 text-info-ink" aria-hidden="true" />;
   if (tone === 'ok') return <CheckCircle2 className="h-3.5 w-3.5 text-[var(--ok-ink,var(--ok))]" aria-hidden="true" />;
   if (tone === 'warn') return <AlertTriangle className="h-3.5 w-3.5 text-warn-ink" aria-hidden="true" />;
   if (tone === 'danger') return <AlertCircle className="h-3.5 w-3.5 text-danger-ink" aria-hidden="true" />;
@@ -51,28 +55,29 @@ function StepIcon({ status }: { status: CardProgressStepStatus }) {
       return (
         <span className="inline-flex h-5 w-5 flex-none items-center justify-center rounded-full border border-[var(--ok-ink,var(--ok))] bg-ok/15 text-[var(--ok-ink,var(--ok))]">
           <Check className="h-3 w-3" aria-hidden="true" />
-          <span className="sr-only">Completed</span>
+          <span className="sr-only">{tr('ui.cards.primitives.cardProgress.completed')}</span>
         </span>
       );
     case 'active':
       return (
         <span className="inline-flex h-5 w-5 flex-none items-center justify-center rounded-full bg-accent text-accent-foreground">
           <Loader2 className="h-3 w-3 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-          <span className="sr-only">In progress</span>
+          <span className="sr-only">{tr('ui.cards.primitives.cardProgress.inProgress')}</span>
         </span>
       );
     case 'error':
       return (
         <span className="inline-flex h-5 w-5 flex-none items-center justify-center rounded-full border border-danger-ink bg-danger/15 text-danger-ink">
           <XCircle className="h-3 w-3" aria-hidden="true" />
-          <span className="sr-only">Error</span>
+          <span className="sr-only">{tr('ui.cards.primitives.cardProgress.error')}</span>
         </span>
       );
     case 'pending':
+    default:
       return (
         <span className="inline-flex h-5 w-5 flex-none items-center justify-center rounded-full border border-line bg-panel-2 text-fg-dim">
           <Circle className="h-2.5 w-2.5" aria-hidden="true" />
-          <span className="sr-only">Pending</span>
+          <span className="sr-only">{tr('ui.cards.primitives.cardProgress.pending')}</span>
         </span>
       );
   }
@@ -170,15 +175,19 @@ export function CardProgress({
   const safeMax = Number.isFinite(max) && max > 0 ? max : 100;
   const clamped = Math.max(0, Math.min(safeMax, Number.isFinite(value) ? value : 0));
   const pct = Math.round((clamped / safeMax) * 100);
-  const style = BAR_TONE_STYLES[tone];
+  const safeTone: CardProgressTone =
+    typeof tone === 'string' && Object.prototype.hasOwnProperty.call(BAR_TONE_STYLES, tone)
+      ? tone
+      : 'neutral';
+  const style = BAR_TONE_STYLES[safeTone] ?? BAR_TONE_STYLES.neutral;
 
   return (
-    <div data-progress-mode="bar" data-tone={tone} className="space-y-1.5">
+    <div data-progress-mode="bar" data-tone={safeTone} className="space-y-1.5">
       <div className="flex items-center justify-between gap-2 text-[12.5px]">
         <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-fg">
-          <BarToneIcon tone={tone} />
+          <BarToneIcon tone={safeTone} />
           {style.srLabel && <span className="sr-only">{style.srLabel}: </span>}
-          <span className="truncate">{label || 'Progress'}</span>
+          <span className="truncate">{label || tr('ui.cards.primitives.cardProgress.progress')}</span>
         </span>
         <span className={cn('flex-none font-mono text-[11.5px] tabular-nums', style.text)}>
           {pct}%
@@ -186,7 +195,7 @@ export function CardProgress({
       </div>
       <div
         role="progressbar"
-        aria-label={label || 'Progress'}
+        aria-label={label || tr('ui.cards.primitives.cardProgress.progress')}
         aria-valuenow={clamped}
         aria-valuemin={0}
         aria-valuemax={safeMax}

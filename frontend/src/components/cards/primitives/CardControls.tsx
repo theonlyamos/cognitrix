@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type R
 import * as TabsPrimitive from '@radix-ui/react-tabs';
 import { ArrowDown, ArrowUp, ArrowUpDown, Search, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { tr } from '@/lib/i18n';
 
 // ---------------------------------------------------------------------------
 // Formatting helpers
@@ -74,7 +75,12 @@ export function CardSlider({
   onChange,
 }: CardSliderProps) {
   const id = useId();
-  const clamped = Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : min;
+  const safeMin = Number.isFinite(min) ? min : 0;
+  const rawMax = Number.isFinite(max) ? max : safeMin + 100;
+  const safeMax = Math.max(safeMin, rawMax);
+  const safeStep = typeof step === 'number' && Number.isFinite(step) && step > 0 ? step : 1;
+  const isDisabled = disabled || safeMax === safeMin;
+  const clamped = Number.isFinite(value) ? Math.min(safeMax, Math.max(safeMin, value)) : safeMin;
   const formatted = formatSliderReadout(clamped, format, unit, currency);
 
   return (
@@ -94,17 +100,17 @@ export function CardSlider({
         <input
           id={id}
           type="range"
-          min={min}
-          max={max}
-          step={step}
+          min={safeMin}
+          max={safeMax}
+          step={safeStep}
           value={clamped}
-          disabled={disabled}
+          disabled={isDisabled}
           aria-valuetext={formatted}
           onChange={(e) => {
             const next = Number(e.target.value);
             if (Number.isFinite(next)) onChange(next);
           }}
-          className="h-2 w-full cursor-pointer appearance-none rounded-full bg-panel-2 accent-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+          className="h-2 w-full cursor-pointer rounded-full bg-panel-2 accent-accent-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
         />
       </div>
       {description && <p className="text-[12px] leading-snug text-fg-dim">{description}</p>}
@@ -155,7 +161,7 @@ export function CardToggle({
         disabled={disabled}
         onClick={() => onChange(!checked)}
         className={cn(
-          'relative inline-flex h-6 w-11 flex-none cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none',
+          'relative inline-flex h-6 w-11 flex-none cursor-pointer items-center rounded-full border transition-colors before:content-[""] before:absolute before:-inset-y-2.5 before:inset-x-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none',
           checked
             ? 'border-[var(--accent)] bg-[var(--accent)]'
             : 'border-line bg-panel-2',
@@ -209,6 +215,7 @@ export function CardSelect({
 }: CardSelectProps) {
   const id = useId();
   const containerRef = useRef<HTMLDivElement>(null);
+  const radioRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [narrow, setNarrow] = useState(false);
 
   useEffect(() => {
@@ -231,15 +238,26 @@ export function CardSelect({
   const useSegmented =
     variant === 'segmented' || (variant === 'auto' && canSegment && !narrow);
 
+  const selectedIdx = options.findIndex((o) => o.value === value);
+  const tabbableIdx = selectedIdx >= 0 ? selectedIdx : 0;
+
   const handleRadioKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (disabled || options.length === 0) return;
-    const curIdx = Math.max(0, options.findIndex((o) => o.value === value));
+    const curIdx = selectedIdx >= 0 ? selectedIdx : 0;
+    let nextIdx: number | null = null;
     if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
-      e.preventDefault();
-      onChange(options[(curIdx + 1) % options.length].value);
+      nextIdx = (curIdx + 1) % options.length;
     } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+      nextIdx = (curIdx - 1 + options.length) % options.length;
+    } else if (e.key === 'Home') {
+      nextIdx = 0;
+    } else if (e.key === 'End') {
+      nextIdx = options.length - 1;
+    }
+    if (nextIdx !== null) {
       e.preventDefault();
-      onChange(options[(curIdx - 1 + options.length) % options.length].value);
+      onChange(options[nextIdx].value);
+      radioRefs.current[nextIdx]?.focus();
     }
   };
 
@@ -256,14 +274,18 @@ export function CardSelect({
           onKeyDown={handleRadioKeyDown}
           className="inline-flex max-w-full flex-wrap gap-1 rounded-md border border-line bg-panel-2 p-1"
         >
-          {options.map((opt) => {
+          {options.map((opt, idx) => {
             const selected = opt.value === value;
             return (
               <button
-                key={opt.value}
+                key={`${opt.value}-${idx}`}
+                ref={(el) => {
+                  radioRefs.current[idx] = el;
+                }}
                 type="button"
                 role="radio"
                 aria-checked={selected}
+                tabIndex={disabled ? -1 : idx === tabbableIdx ? 0 : -1}
                 disabled={disabled}
                 onClick={() => onChange(opt.value)}
                 className={cn(
@@ -286,8 +308,8 @@ export function CardSelect({
           onChange={(e) => onChange(e.target.value)}
           className="min-h-11 w-full rounded-md border border-line bg-panel px-2.5 py-1.5 text-[16px] text-fg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 md:min-h-9 md:text-[13px]"
         >
-          {options.map((opt) => (
-            <option key={opt.value} value={opt.value}>
+          {options.map((opt, idx) => (
+            <option key={`${opt.value}-${idx}`} value={opt.value}>
               {opt.label}
             </option>
           ))}
@@ -326,34 +348,47 @@ export function CardInput({
   unit,
   min,
   max,
-  step,
   error,
   description,
   disabled = false,
   onChange,
 }: CardInputProps) {
   const id = useId();
+  const errorId = `${id}-err`;
+  const descId = `${id}-desc`;
   const [draft, setDraft] = useState<string>(value === undefined || value === null ? '' : String(value));
-  const [focused, setFocused] = useState(false);
+  const focusedRef = useRef(false);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const prevValueRef = useRef<string | number>(value);
 
-  // Sync external updates only when not actively editing a transient number string
+  // Sync external updates without wiping transient numeric drafts or out-of-range error drafts on blur
   useEffect(() => {
     const incoming = value === undefined || value === null ? '' : String(value);
-    if (!focused || inputType !== 'number') {
+    if (inputType !== 'number') {
+      prevValueRef.current = value;
       setDraft(incoming);
+      return;
     }
-  }, [value, focused, inputType]);
+    if (prevValueRef.current !== value) {
+      prevValueRef.current = value;
+      if (!focusedRef.current || Number(draftRef.current) !== Number(value)) {
+        setDraft(incoming);
+      }
+    }
+  }, [value, inputType]);
 
   const numericError = useMemo(() => {
     if (inputType !== 'number' || draft.trim() === '') return undefined;
     const parsed = Number(draft);
-    if (!Number.isFinite(parsed)) return 'Enter a valid number';
-    if (min !== undefined && parsed < min) return `Must be at least ${min}`;
-    if (max !== undefined && parsed > max) return `Must be at most ${max}`;
+    if (!Number.isFinite(parsed)) return tr('ui.cards.primitives.cardControls.enterAValidNumber');
+    if (min !== undefined && parsed < min) return tr('ui.cards.primitives.cardControls.mustBeAtLeastMin', { min });
+    if (max !== undefined && parsed > max) return tr('ui.cards.primitives.cardControls.mustBeAtMostMax', { max });
     return undefined;
   }, [draft, inputType, min, max]);
 
   const activeError = error || numericError;
+  const describedBy = activeError ? errorId : description ? descId : undefined;
 
   const handleChange = (raw: string) => {
     setDraft(raw);
@@ -386,18 +421,19 @@ export function CardInput({
         )}
         <input
           id={id}
-          type={inputType === 'search' ? 'search' : inputType === 'number' ? 'number' : 'text'}
+          type={inputType === 'search' ? 'search' : 'text'}
+          inputMode={inputType === 'number' ? 'decimal' : undefined}
           value={draft}
           placeholder={placeholder}
-          min={inputType === 'number' ? min : undefined}
-          max={inputType === 'number' ? max : undefined}
-          step={inputType === 'number' ? step : undefined}
           disabled={disabled}
           aria-invalid={activeError ? 'true' : undefined}
-          onFocus={() => setFocused(true)}
+          aria-describedby={describedBy}
+          onFocus={() => {
+            focusedRef.current = true;
+          }}
           onBlur={() => {
-            setFocused(false);
-            if (inputType === 'number' && value !== undefined && value !== null) {
+            focusedRef.current = false;
+            if (inputType === 'number' && draft.trim() === '' && value !== undefined && value !== null) {
               setDraft(String(value));
             }
           }}
@@ -407,9 +443,9 @@ export function CardInput({
         {inputType === 'search' && draft.length > 0 && !disabled && (
           <button
             type="button"
-            aria-label="Clear search"
+            aria-label={tr('ui.cards.primitives.cardControls.clearSearch')}
             onClick={() => handleChange('')}
-            className="inline-flex h-6 w-6 flex-none items-center justify-center rounded text-fg-dim hover:bg-panel-2 hover:text-fg"
+            className="inline-flex min-h-11 min-w-11 flex-none items-center justify-center rounded text-fg-dim hover:bg-panel-2 hover:text-fg md:h-6 md:w-6 md:min-h-0 md:min-w-0"
           >
             <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
@@ -419,12 +455,12 @@ export function CardInput({
         )}
       </div>
       {activeError && (
-        <p role="alert" className="text-[11.5px] text-danger-ink">
+        <p id={errorId} role="alert" className="text-[11.5px] text-danger-ink">
           {activeError}
         </p>
       )}
       {!activeError && description && (
-        <p className="text-[12px] leading-snug text-fg-dim">{description}</p>
+        <p id={descId} className="text-[12px] leading-snug text-fg-dim">{description}</p>
       )}
     </div>
   );
@@ -572,11 +608,8 @@ export function CardTable({
           if (na !== nb) return (na - nb) * mult;
           return a.originalIndex - b.originalIndex;
         }
-      }
-      const na = parseSortableNumber(ca);
-      const nb = parseSortableNumber(cb);
-      if (na !== null && nb !== null && na !== nb) {
-        return (na - nb) * mult;
+        if (na !== null) return -1;
+        if (nb !== null) return 1;
       }
       const cmp = ca.localeCompare(cb, undefined, { numeric: true, sensitivity: 'base' });
       return cmp !== 0 ? cmp * mult : a.originalIndex - b.originalIndex;
@@ -611,22 +644,22 @@ export function CardTable({
             </div>
           )}
           {searchable && (
-            <div className="relative flex min-h-9 w-full items-center rounded-md border border-line bg-panel px-2 sm:w-56">
+            <div className="relative flex min-h-11 w-full items-center rounded-md border border-line bg-panel px-2 sm:w-56 md:min-h-8">
               <Search className="mr-1.5 h-3.5 w-3.5 flex-none text-fg-dim" aria-hidden="true" />
               <input
                 type="search"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Filter rows…"
-                aria-label={title ? `Filter ${title}` : 'Filter table'}
+                placeholder={tr('ui.cards.primitives.cardControls.filterRows')}
+                aria-label={title ? tr('ui.cards.primitives.cardControls.filterTitle', { title }) : tr('ui.cards.primitives.cardControls.filterTable')}
                 className="min-w-0 flex-1 bg-transparent py-1 text-[16px] text-fg placeholder:text-fg-dim focus:outline-none md:text-[12.5px]"
               />
               {query && (
                 <button
                   type="button"
-                  aria-label="Clear filter"
+                  aria-label={tr('ui.cards.primitives.cardControls.clearFilter')}
                   onClick={() => setQuery('')}
-                  className="inline-flex h-5 w-5 items-center justify-center rounded text-fg-dim hover:text-fg"
+                  className="inline-flex min-h-11 min-w-11 items-center justify-center rounded text-fg-dim hover:text-fg md:h-6 md:w-6 md:min-h-0 md:min-w-0"
                 >
                   <X className="h-3 w-3" aria-hidden="true" />
                 </button>
@@ -642,7 +675,7 @@ export function CardTable({
           layoutMode === 'stage' && 'max-h-[70vh] overflow-y-auto',
         )}
       >
-        <table className="w-full border-collapse text-[13px]">
+        <table role={onSelectRow ? 'grid' : undefined} className="w-full border-collapse text-[13px]">
           <thead className={cn(layoutMode === 'stage' && 'sticky top-0 z-10 bg-panel')}>
             <tr>
               {columns.map((col, i) => {
@@ -671,7 +704,7 @@ export function CardTable({
                         type="button"
                         onClick={() => toggleSort(i)}
                         className={cn(
-                          'inline-flex items-center gap-1 uppercase tracking-[0.1em] text-fg-dim transition-colors hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                          'inline-flex min-h-11 items-center gap-1 uppercase tracking-[0.1em] text-fg-dim transition-colors hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:min-h-8',
                           isNumeric && 'flex-row-reverse',
                         )}
                       >
@@ -698,7 +731,7 @@ export function CardTable({
             {visibleRows.length === 0 ? (
               <tr>
                 <td colSpan={columns.length} className="px-2 py-3 text-center text-[12.5px] text-fg-dim">
-                  {query ? 'No matching rows' : 'No rows'}
+                  {query ? tr('ui.cards.primitives.cardControls.noMatchingRows') : tr('ui.cards.primitives.cardControls.noRows')}
                 </td>
               </tr>
             ) : (
@@ -752,9 +785,9 @@ export function CardTable({
         <button
           type="button"
           onClick={() => setExpanded((prev) => !prev)}
-          className="font-mono text-[11.5px] text-accent-ink hover:underline"
+          className="inline-flex min-h-11 items-center font-mono text-[11.5px] text-accent-ink hover:underline md:min-h-8"
         >
-          {expanded ? 'Show fewer rows' : `Show all ${sorted.length} rows`}
+          {expanded ? tr('ui.cards.primitives.cardControls.showFewerRows') : tr('ui.cards.primitives.cardControls.showAllLengthRows', { length: sorted.length })}
         </button>
       )}
     </div>
@@ -821,7 +854,7 @@ export function CardMetricSparkline({
       height={H}
       viewBox={`0 0 ${W} ${H}`}
       role="img"
-      aria-label={label ? `${label} trend` : 'Sparkline trend'}
+      aria-label={label ? tr('ui.cards.primitives.cardControls.labelTrend', { label }) : tr('ui.cards.primitives.cardControls.sparklineTrend')}
       className="mt-1 block overflow-visible"
     >
       <polyline
