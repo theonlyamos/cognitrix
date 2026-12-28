@@ -438,21 +438,37 @@ async def pin_offline(page_id: str, body: PinOfflineBody, ctx: AuthContext = Dep
 
 class NewDocument(BaseModel):
     title: str = ''
-    format: Literal['sheet', 'whiteboard']
+    format: Literal['sheet', 'whiteboard', 'markdown']
+    content: str | None = None
 
 
-BLANK = {'sheet': '{"tabs":[{"name":"Sheet1","cells":{}}]}', 'whiteboard': '{"items":[]}'}
+BLANK = {
+    'sheet': '{"tabs":[{"name":"Sheet1","cells":{}}]}',
+    'whiteboard': '{"items":[]}',
+    'markdown': '',
+}
+_DEFAULT_DOC_TITLES = {
+    'sheet': 'Untitled sheet',
+    'whiteboard': 'Untitled whiteboard',
+    'markdown': 'Untitled document',
+}
 
 
 @artifact_pages_api.post('')
 async def new_document(body: NewDocument, ctx: AuthContext = Depends(jwt_only)):
-    """A blank sheet or whiteboard a person starts themselves (agents use Publish Artifact)."""
-    title = body.title.strip() or ('Untitled sheet' if body.format == 'sheet' else 'Untitled whiteboard')
+    """A sheet, whiteboard, or markdown snapshot a person starts themselves (agents use Publish Artifact)."""
+    title = body.title.strip() or _DEFAULT_DOC_TITLES[body.format]
+    if body.format == 'markdown':
+        content = body.content if body.content is not None else BLANK['markdown']
+        if not content.strip():
+            raise HTTPException(status_code=400, detail='Markdown content is required')
+    else:
+        content = BLANK[body.format]
     try:
-        page, _ = await store.publish(user_key=_me(ctx), title=title, content=BLANK[body.format], fmt=body.format)
+        page, _ = await store.publish(user_key=_me(ctx), title=title, content=content, fmt=body.format)
     except store.PageError as exc:
         raise _bad(exc)
-    return {'id': str(page.id)}
+    return {'id': str(page.id), 'title': page.title}
 
 
 class ContentBody(BaseModel):

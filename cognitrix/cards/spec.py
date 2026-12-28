@@ -733,6 +733,20 @@ def _chart(props: dict[str, Any], path: str, c: _Checker, *, allow_item: bool = 
         return None
 
     clean: list[dict[str, Any]] = []
+    if not c.strict and not labels_is_expr and isinstance(labels, list):
+        # In streaming mode (strict=False), align partial series values with streamed labels
+        # rather than dropping the entire chart while trailing points are still arriving.
+        min_len = min(len(labels), MAX_CHART_POINTS)
+        for s in series:
+            raw_vals = s['values']
+            if _is_expr_obj(raw_vals):
+                continue
+            vals_list = raw_vals if isinstance(raw_vals, list) else []
+            valid_prefix = [n for n in (_number(v) for v in vals_list) if n is not None]
+            min_len = min(min_len, len(valid_prefix))
+        if min_len <= 0:
+            return None
+        labels = labels[:min_len]
     for i, s in enumerate(series):
         raw_vals = s['values']
         if _is_expr_obj(raw_vals):
@@ -742,16 +756,19 @@ def _chart(props: dict[str, Any], path: str, c: _Checker, *, allow_item: bool = 
             clean.append({'name': s['name'], 'values': vals_expr})
             continue
         values = raw_vals if isinstance(raw_vals, list) else []
-        if not labels_is_expr and len(values) != len(labels):
-            c.bad(f'{path}.series[{i}]', f'has {len(values)} values but there are {len(labels)} labels')
-            return None
-        if len(values) > MAX_CHART_POINTS:
-            c.bad(f'{path}.series[{i}]', f'at most {MAX_CHART_POINTS} points (got {len(values)})')
-            return None
-        numbers = [_number(v) for v in values]
-        if any(n is None for n in numbers):
-            c.bad(f'{path}.series[{i}]', 'values must all be numbers')
-            return None
+        if not c.strict and not labels_is_expr:
+            numbers = [n for n in (_number(v) for v in values) if n is not None][:len(labels)]
+        else:
+            if not labels_is_expr and len(values) != len(labels):
+                c.bad(f'{path}.series[{i}]', f'has {len(values)} values but there are {len(labels)} labels')
+                return None
+            if len(values) > MAX_CHART_POINTS:
+                c.bad(f'{path}.series[{i}]', f'at most {MAX_CHART_POINTS} points (got {len(values)})')
+                return None
+            numbers = [_number(v) for v in values]
+            if any(n is None for n in numbers):
+                c.bad(f'{path}.series[{i}]', 'values must all be numbers')
+                return None
         if kind == 'pie' and any(n < 0 for n in numbers if n is not None):
             c.bad(f'{path}.series[{i}]', 'pie values cannot be negative')
             return None

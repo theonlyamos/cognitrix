@@ -47,6 +47,7 @@ import { ArtifactViewer } from '@/components/artifacts/ArtifactViewer';
 import { AppViewPanel } from '@/components/appviews/AppViewPanel';
 import { announceAppViewUpdate, appViewFrom, listAppViews, onOpenAppView, type AppViewSummary } from '@/lib/appViews';
 import { onCardAction, parseCard, requestCardAction } from '@/lib/cards';
+import { hydrateSessionCardStates } from '@/lib/cardStateStore';
 import { copyBackMessage, useChatChanges, type ChangeSource } from '@/lib/fileChanges';
 import { ChangesCards } from '@/components/changes/ChangesCard';
 import { ChangesPanel } from '@/components/changes/ChangesPanel';
@@ -1252,6 +1253,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setChatItems(null);
     setNewPageIds(new Set());
     void loadChatItems(activeSessionId);
+    if (activeSessionId) {
+      void hydrateSessionCardStates(activeSessionId);
+    }
   }, [activeSessionId, loadChatItems]);
   useEffect(() => {
     if (!busy) void loadChatItems(activeRef.current);
@@ -5691,6 +5695,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   message={message}
                   isLast={index === messages.length - 1}
                   streaming={streaming && index === messages.length - 1 && message.role === 'assistant'}
+                  sessionId={activeSessionId ?? undefined}
                   onEditSource={selectArtifactEditSource}
                   selectedEditSourceId={editSource?.type === 'artifact' ? editSource.artifact.id : undefined}
                   onEdit={canRework && isUserTurn(message) ? startRework : undefined}

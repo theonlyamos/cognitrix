@@ -1132,7 +1132,7 @@ export function buttonMessage(
     if (hasAny) {
       try {
         const serialized = JSON.stringify(picked);
-        if (serialized && serialized.length <= 4000) {
+        if (serialized && serialized.length <= 1024) {
           parts.push(`state: ${serialized}`);
         }
       } catch {

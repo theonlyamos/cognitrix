@@ -127,12 +127,25 @@ function parseExternalImageSrc(src: string): { url: string; hostname: string } |
   return null;
 }
 
+function isUnsafeHref(url: string): boolean {
+  const clean = url.replace(/[\u0000-\u001f\u007f]+/g, '').trim();
+  if (!clean) return true;
+  if (clean.startsWith('//') || clean.startsWith('/\\') || clean.startsWith('\\')) return true;
+  if (/^(javascript|vbscript|data):/i.test(clean)) return true;
+  return false;
+}
+
 /** Keep a file link's URL for the link component, which shows it as a path
  * (the default empties it, so it opened the chat page itself). Images keep
  * only safe inline sources or external http(s) URLs (which render as
- * click-to-load placeholders); unsafe schemes are stripped. */
+ * click-to-load placeholders); unsafe schemes and protocol-relative links are stripped. */
 const urlTransform: UrlTransform = (url, key, node) => {
-  if (key === 'href' && node.tagName === 'a' && localFilePath(url)) return url;
+  if (key === 'href' && node.tagName === 'a') {
+    if (localFilePath(url)) return url;
+    if (isUnsafeHref(url)) return '';
+    const transformed = defaultUrlTransform(url);
+    return isUnsafeHref(transformed) ? '' : transformed;
+  }
   if (key === 'src' && node.tagName === 'img') {
     const trimmed = url.trim();
     if (isSafeInlineImageSrc(trimmed)) return trimmed;
@@ -229,11 +242,15 @@ function MarkdownLink({ href, children }: { href?: string; children?: ReactNode 
   if (path) return <FilePathLink path={path}>{children}</FilePathLink>;
   const plain = onOpenFile && canOpenFile ? plainPathLink(href) : null;
   if (plain && canOpenFile?.(plain)) return <FilePathLink path={plain}>{children}</FilePathLink>;
-  if (href && href.startsWith('/')) {
-    return <Link to={href} className="text-accent-ink underline underline-offset-2 hover:brightness-110">{children}</Link>;
+  const safeHref = href && !isUnsafeHref(href) ? href.trim() : '';
+  if (!safeHref) {
+    return <span>{children}</span>;
+  }
+  if (safeHref.startsWith('/') && !safeHref.startsWith('//') && !safeHref.startsWith('/\\')) {
+    return <Link to={safeHref} className="text-accent-ink underline underline-offset-2 hover:brightness-110">{children}</Link>;
   }
   return (
-    <a href={href} target="_blank" rel="noreferrer nofollow" className="text-accent-ink underline underline-offset-2 hover:brightness-110">
+    <a href={safeHref} target="_blank" rel="noopener noreferrer nofollow" className="text-accent-ink underline underline-offset-2 hover:brightness-110">
       {children}
     </a>
   );

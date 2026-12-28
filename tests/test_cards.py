@@ -580,6 +580,7 @@ def test_v2_strict_false_streaming_drops_incomplete_nodes_and_keeps_security():
             {'type': 'LinkButton', 'props': {'label': 'Bad', 'url': '//evil.tld/x'}},
             {'type': 'Image', 'props': {'url': 'data:image/svg+xml;base64,PHN2Zz4='}},
             {'type': 'Chart', 'props': {'kind': 'bar', 'labels': ['Mon', 'Tue'], 'series': [{'name': 'x', 'values': [1]}]}},
+            {'type': 'Chart', 'props': {'kind': 'bar', 'labels': ['Mon', 'Tue'], 'series': [{'name': 'empty', 'values': []}]}},
             {'type': 'Emb'},
         ],
     }
@@ -588,9 +589,12 @@ def test_v2_strict_false_streaming_drops_incomplete_nodes_and_keeps_security():
     assert card['version'] == 2
     assert '__proto__' not in card['state']
     assert card['derived'] == {'doubled': 'price * 2'}
-    # Valid text + table (with incomplete trailing row dropped); bad link, svg image, partial chart, unknown Emb dropped
-    assert [b['type'] for b in card['blocks']] == ['text', 'table']
+    # Valid text + table (incomplete trailing row dropped) + partial chart trimmed to streamed prefix;
+    # bad link, svg image, empty chart, and unknown Emb dropped.
+    assert [b['type'] for b in card['blocks']] == ['text', 'table', 'chart']
     assert card['blocks'][1]['rows'] == [['1', '2']]
+    assert card['blocks'][2]['labels'] == ['Mon']
+    assert card['blocks'][2]['series'][0]['values'] == [1.0]
 
 
 def test_v2_button_message_with_allowlisted_include_state_and_1024_cap():

@@ -53,6 +53,7 @@ interface ChatMessageRowProps {
   message: ChatMessage;
   isLast: boolean;
   streaming: boolean;
+  sessionId?: string;
   onEditSource?: (artifact: ToolArtifact) => void;
   selectedEditSourceId?: string;
   /** Reword this message and send it again (the person's own messages). */
@@ -157,6 +158,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   message,
   isLast,
   streaming,
+  sessionId,
   onEditSource,
   selectedEditSourceId,
   onEdit,
@@ -239,10 +241,10 @@ export const ChatMessageRow = memo(function ChatMessageRow({
               {tool.status === 'done' && !supersededCards?.split(',').includes(tool.id || String(index)) && <ArtifactCard toolName={tool.name} result={tool.result} />}
               {tool.status === 'done' && <AppViewCard result={tool.result} />}
               {tool.status === 'done' && tool.card ? (
-                <InfoCard key={tool.card.id || tool.id || index} card={tool.card} />
+                <InfoCard key={tool.card.id || tool.id || index} card={tool.card} sessionId={sessionId} streaming={false} />
               ) : tool.status === 'running' && isShowCard(tool.name) ? (
                 tool.card
-                  ? <InfoCard key={tool.card.id || tool.id || index} card={tool.card} />
+                  ? <InfoCard key={tool.card.id || tool.id || index} card={tool.card} sessionId={sessionId} streaming />
                   : <InfoCardPending />
               ) : null}
               {tool.status === 'done' && <AppCard toolName={tool.name} result={tool.result} />}
