@@ -21,6 +21,8 @@ interface StoredCardEntry {
   overrides: Record<string, ExprValue>;
   pressed?: string | null;
   legacy?: true;
+  dirtyKeys?: string[];
+  resetPending?: true;
   updatedAt: number;
 }
 
@@ -151,7 +153,8 @@ const snapshots = new Map<string, CardSnapshot>();
 const listenersByKey = new Map<string, Set<() => void>>();
 const dirtyKeysByCard = new Map<string, Set<string>>();
 const resetPendingByCard = new Set<string>();
-const mutationVersion = new Map<string, number>();
+const stateMutationVersion = new Map<string, number>();
+const pressedMutationVersion = new Map<string, number>();
 const syncTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const syncInFlight = new Set<string>();
 const syncQueued = new Map<string, { sessionId: string; cardId: string }>();
@@ -161,14 +164,32 @@ let storageLoaded = false;
 let lastTimestamp = 0;
 let storeGeneration = 0;
 
-function bumpMutationVersion(key: string): number {
-  const next = (mutationVersion.get(key) ?? 0) + 1;
-  mutationVersion.set(key, next);
+function bumpStateMutationVersion(key: string): number {
+  const next = (stateMutationVersion.get(key) ?? 0) + 1;
+  stateMutationVersion.set(key, next);
   return next;
 }
 
-function getMutationVersion(key: string): number {
-  return mutationVersion.get(key) ?? 0;
+function getStateMutationVersion(key: string): number {
+  return stateMutationVersion.get(key) ?? 0;
+}
+
+function bumpPressedMutationVersion(key: string): number {
+  const next = (pressedMutationVersion.get(key) ?? 0) + 1;
+  pressedMutationVersion.set(key, next);
+  return next;
+}
+
+function isRemoteKey(key: string): boolean {
+  const sep = key.indexOf(':');
+  return sep > 0 && key.slice(0, sep).trim().length > 0 && !key.startsWith('local:');
+}
+
+function hasPendingRemoteSync(key: string): boolean {
+  return (
+    isRemoteKey(key) &&
+    (resetPendingByCard.has(key) || (dirtyKeysByCard.get(key)?.size ?? 0) > 0)
+  );
 }
 
 function nextTimestamp(): number {
@@ -229,7 +250,22 @@ function ensureLoaded(): void {
           if (isBlockedKey(key)) continue;
           const item = cards[key];
           if (!isPlainObject(item)) continue;
-          const overrides = sanitizeStateObject(item.overrides);
+          const remote = isRemoteKey(key);
+          const resetPending = remote && item.resetPending === true;
+          let dirtyKeys: string[] = [];
+          if (remote && !resetPending && Array.isArray(item.dirtyKeys)) {
+            const seen = new Set<string>();
+            for (const rawKey of item.dirtyKeys) {
+              if (seen.size >= MAX_CARD_KEYS) break;
+              if (typeof rawKey !== 'string' || rawKey.length === 0 || isBlockedKey(rawKey)) {
+                continue;
+              }
+              seen.add(rawKey);
+            }
+            dirtyKeys = Array.from(seen);
+          }
+
+          const overrides = resetPending ? {} : sanitizeStateObject(item.overrides);
           const pressed =
             typeof item.pressed === 'string'
               ? item.pressed
@@ -242,12 +278,18 @@ function ensureLoaded(): void {
               : nextTimestamp();
           if (updatedAt > lastTimestamp) lastTimestamp = updatedAt;
 
-          if (Object.keys(overrides).length > 0 || pressed !== undefined) {
+          const hasPendingMeta = resetPending || dirtyKeys.length > 0;
+          if (Object.keys(overrides).length > 0 || pressed !== undefined || hasPendingMeta) {
             const entry: StoredCardEntry = { overrides, updatedAt };
             if (pressed !== undefined) entry.pressed = pressed;
             if (item.legacy === true) entry.legacy = true;
             entries.set(key, entry);
             updateSnapshot(key, entry);
+            if (resetPending) {
+              resetPendingByCard.add(key);
+            } else if (dirtyKeys.length > 0) {
+              dirtyKeysByCard.set(key, new Set(dirtyKeys));
+            }
           }
         }
       }
@@ -310,8 +352,13 @@ function updateSnapshot(key: string, entry: StoredCardEntry | undefined): void {
     snapshots.delete(key);
     return;
   }
-  const overrides = Object.keys(entry.overrides).length > 0 ? { ...entry.overrides } : EMPTY_OVERRIDES;
+  const hasOverrides = Object.keys(entry.overrides).length > 0;
   const pressed = entry.pressed ?? null;
+  if (!hasOverrides && pressed === null) {
+    snapshots.delete(key);
+    return;
+  }
+  const overrides = hasOverrides ? { ...entry.overrides } : EMPTY_OVERRIDES;
   snapshots.set(key, Object.freeze({ overrides, pressed }));
 }
 
@@ -325,6 +372,8 @@ function notifyKey(key: string): void {
 
 function evictCachedEntry(evictKey: string): void {
   const evicted = entries.get(evictKey);
+  const hasActiveSync =
+    syncTimers.has(evictKey) || syncInFlight.has(evictKey) || syncQueued.has(evictKey);
   if (
     evicted &&
     (syncTimers.has(evictKey) || syncQueued.has(evictKey)) &&
@@ -334,12 +383,20 @@ function evictCachedEntry(evictKey: string): void {
   }
   entries.delete(evictKey);
   snapshots.delete(evictKey);
+  if (!hasActiveSync) {
+    dirtyKeysByCard.delete(evictKey);
+    resetPendingByCard.delete(evictKey);
+  }
 }
 
 function pruneAndPersist(): void {
-  // Drop completely empty entries
+  // Drop completely empty entries unless they carry pending remote sync metadata
   for (const [key, entry] of entries) {
-    if (Object.keys(entry.overrides).length === 0 && (entry.pressed === undefined || entry.pressed === null)) {
+    if (
+      Object.keys(entry.overrides).length === 0 &&
+      (entry.pressed === undefined || entry.pressed === null) &&
+      !hasPendingRemoteSync(key)
+    ) {
       entries.delete(key);
       snapshots.delete(key);
     }
@@ -358,7 +415,23 @@ function pruneAndPersist(): void {
   const sortedAsc = Array.from(entries.entries()).sort((a, b) => a[1].updatedAt - b[1].updatedAt);
   const cardsObj: Record<string, StoredCardEntry> = {};
   for (const [k, v] of sortedAsc) {
-    cardsObj[k] = v;
+    const serializedEntry: StoredCardEntry = {
+      overrides: v.overrides,
+      updatedAt: v.updatedAt,
+    };
+    if (v.pressed !== undefined) serializedEntry.pressed = v.pressed;
+    if (v.legacy === true) serializedEntry.legacy = true;
+    if (isRemoteKey(k)) {
+      if (resetPendingByCard.has(k)) {
+        serializedEntry.resetPending = true;
+      } else {
+        const dirty = dirtyKeysByCard.get(k);
+        if (dirty && dirty.size > 0) {
+          serializedEntry.dirtyKeys = Array.from(dirty);
+        }
+      }
+    }
+    cardsObj[k] = serializedEntry;
   }
 
   const payload: PersistedStoreV1 = { v: 1, cards: cardsObj };
@@ -394,7 +467,7 @@ async function flushServerSync(sessionId: string, cardId: string): Promise<void>
   syncInFlight.add(key);
 
   const generation = storeGeneration;
-  const versionAtSend = getMutationVersion(key);
+  const versionAtSend = getStateMutationVersion(key);
   const entry = entries.get(key);
   const evictedPayload = evictedPendingPayloads.get(key);
   const statePayload = entry
@@ -407,17 +480,19 @@ async function flushServerSync(sessionId: string, cardId: string): Promise<void>
   try {
     await api.patch(url, { state: statePayload });
     if (generation !== storeGeneration) return;
-    if (getMutationVersion(key) === versionAtSend) {
+    if (getStateMutationVersion(key) === versionAtSend) {
       resetPendingByCard.delete(key);
       dirtyKeysByCard.delete(key);
       evictedPendingPayloads.delete(key);
       // Invalidate any hydrateSessionCardStates() snapshot that started before
       // this write settled, so an overlapping stale GET cannot clobber it.
-      bumpMutationVersion(key);
+      bumpStateMutationVersion(key);
+      pruneAndPersist();
     }
   } catch {
-    // Offline or backend unavailable: local overrides remain persisted in localStorage.
-    if (generation === storeGeneration && getMutationVersion(key) === versionAtSend) {
+    // Offline or backend unavailable: local overrides and pending metadata
+    // remain persisted in localStorage.
+    if (generation === storeGeneration && getStateMutationVersion(key) === versionAtSend) {
       evictedPendingPayloads.delete(key);
     }
   } finally {
@@ -542,7 +617,7 @@ export function setCardStateKey(
   dirty.add(stateKey);
   resetPendingByCard.delete(key);
   evictedPendingPayloads.delete(key);
-  bumpMutationVersion(key);
+  bumpStateMutationVersion(key);
 
   pruneAndPersist();
   notifyKey(key);
@@ -603,7 +678,7 @@ export function patchCardState(
   for (const field of touched) dirty.add(field);
   resetPendingByCard.delete(key);
   evictedPendingPayloads.delete(key);
-  bumpMutationVersion(key);
+  bumpStateMutationVersion(key);
 
   pruneAndPersist();
   notifyKey(key);
@@ -617,6 +692,7 @@ export function resetCardState(
   ensureLoaded();
   const key = cardKey(sessionId, cardId);
   const prev = entries.get(key);
+  const remote = isRemoteSession(sessionId);
 
   if (prev?.pressed !== undefined && prev.pressed !== null) {
     const updated: StoredCardEntry = {
@@ -626,6 +702,12 @@ export function resetCardState(
     };
     entries.set(key, updated);
     updateSnapshot(key, updated);
+  } else if (remote) {
+    entries.set(key, {
+      overrides: {},
+      updatedAt: nextTimestamp(),
+    });
+    snapshots.delete(key);
   } else {
     entries.delete(key);
     snapshots.delete(key);
@@ -633,8 +715,12 @@ export function resetCardState(
 
   dirtyKeysByCard.delete(key);
   evictedPendingPayloads.delete(key);
-  resetPendingByCard.add(key);
-  bumpMutationVersion(key);
+  if (remote) {
+    resetPendingByCard.add(key);
+  } else {
+    resetPendingByCard.delete(key);
+  }
+  bumpStateMutationVersion(key);
 
   pruneAndPersist();
   notifyKey(key);
@@ -690,16 +776,8 @@ export function migrateCardState(
       ? toEntry.pressed
       : fromEntry?.pressed;
 
-  if (Object.keys(nextOverrides).length > 0 || (nextPressed !== undefined && nextPressed !== null)) {
-    const updated: StoredCardEntry = {
-      overrides: nextOverrides,
-      updatedAt: nextTimestamp(),
-      ...(nextPressed !== undefined ? { pressed: nextPressed } : {}),
-    };
-    entries.set(toKey, updated);
-    updateSnapshot(toKey, updated);
-  }
-
+  const remote = isRemoteSession(sessionId);
+  let migratedDirty = false;
   if (fromDirty && fromDirty.size > 0) {
     let toDirty = dirtyKeysByCard.get(toKey);
     if (!toDirty) {
@@ -709,12 +787,35 @@ export function migrateCardState(
     for (const field of fromDirty) {
       if (!toEntry || !objectHasOwn(toEntry.overrides, field)) {
         toDirty.add(field);
+        migratedDirty = true;
       }
+    }
+    if (toDirty.size === 0) {
+      dirtyKeysByCard.delete(toKey);
     }
   }
 
-  if (fromResetPending && !toEntry && Object.keys(nextOverrides).length === 0) {
+  const migrateResetPending =
+    fromResetPending && !toEntry && Object.keys(nextOverrides).length === 0;
+
+  if (migrateResetPending && remote) {
     resetPendingByCard.add(toKey);
+  }
+
+  if (Object.keys(nextOverrides).length > 0 || (nextPressed !== undefined && nextPressed !== null)) {
+    const updated: StoredCardEntry = {
+      overrides: nextOverrides,
+      updatedAt: nextTimestamp(),
+      ...(nextPressed !== undefined ? { pressed: nextPressed } : {}),
+    };
+    entries.set(toKey, updated);
+    updateSnapshot(toKey, updated);
+  } else if (remote && (migrateResetPending || migratedDirty)) {
+    entries.set(toKey, {
+      overrides: {},
+      updatedAt: nextTimestamp(),
+    });
+    snapshots.delete(toKey);
   }
 
   entries.delete(fromKey);
@@ -723,14 +824,14 @@ export function migrateCardState(
   resetPendingByCard.delete(fromKey);
   evictedPendingPayloads.delete(fromKey);
   evictedPendingPayloads.delete(toKey);
-  bumpMutationVersion(fromKey);
-  bumpMutationVersion(toKey);
+  bumpStateMutationVersion(fromKey);
+  bumpStateMutationVersion(toKey);
 
   pruneAndPersist();
   notifyKey(fromKey);
   notifyKey(toKey);
 
-  if (movedOverrides || (fromResetPending && !toEntry)) {
+  if (movedOverrides || migratedDirty || (fromResetPending && !toEntry)) {
     scheduleServerSync(sessionId, toCardId);
   }
 }
@@ -759,7 +860,14 @@ export function setPressedButton(
   };
 
   if (Object.keys(updated.overrides).length === 0 && normalized === null) {
-    entries.delete(key);
+    if (hasPendingRemoteSync(key)) {
+      entries.set(key, {
+        overrides: {},
+        updatedAt: nextTimestamp(),
+      });
+    } else {
+      entries.delete(key);
+    }
     snapshots.delete(key);
   } else {
     entries.set(key, updated);
@@ -801,7 +909,7 @@ export function setPressedButton(
     }
   }
 
-  bumpMutationVersion(key);
+  bumpPressedMutationVersion(key);
   pruneAndPersist();
   notifyKey(key);
 }
@@ -862,7 +970,7 @@ export async function hydrateSessionCardStates(sessionId: string): Promise<void>
   if (!isRemoteSession(sessionId)) return;
 
   const generation = storeGeneration;
-  const versionSnapshot = new Map(mutationVersion);
+  const versionSnapshot = new Map(stateMutationVersion);
 
   let data: unknown;
   try {
@@ -892,15 +1000,13 @@ export async function hydrateSessionCardStates(sessionId: string): Promise<void>
     targetKeys.set(cardKey(sessionId, cid), rawRemote);
   }
 
-  if (targetKeys.size === 0) return;
-
   const changedKeys: string[] = [];
 
   for (const [key, rawRemote] of targetKeys) {
     // Do not clobber a card that was locally reset while reset PATCH is pending,
     // has an evicted pending write awaiting sync, or was mutated while GET was in flight.
     if (resetPendingByCard.has(key) || evictedPendingPayloads.has(key)) continue;
-    if (getMutationVersion(key) !== (versionSnapshot.get(key) ?? 0)) continue;
+    if (getStateMutationVersion(key) !== (versionSnapshot.get(key) ?? 0)) continue;
 
     const remoteClean = rawRemote ? sanitizeStateObject(rawRemote) : {};
     const prev = entries.get(key);
@@ -939,7 +1045,8 @@ export async function hydrateSessionCardStates(sessionId: string): Promise<void>
     if (changed) {
       if (
         Object.keys(merged).length === 0 &&
-        (prev?.pressed === undefined || prev.pressed === null)
+        (prev?.pressed === undefined || prev.pressed === null) &&
+        !hasPendingRemoteSync(key)
       ) {
         entries.delete(key);
         snapshots.delete(key);
@@ -962,6 +1069,31 @@ export async function hydrateSessionCardStates(sessionId: string): Promise<void>
       notifyKey(key);
     }
   }
+
+  // Resume syncing any pending edits or resets restored from localStorage (or
+  // left over after an earlier offline failure) that have no active sync.
+  const pendingCardIds: string[] = [];
+  const seenPending = new Set<string>();
+  const collectPending = (key: string) => {
+    if (!key.startsWith(sessionPrefix) || seenPending.has(key)) return;
+    if (syncTimers.has(key) || syncInFlight.has(key) || syncQueued.has(key)) return;
+    const cid = key.slice(sessionPrefix.length);
+    if (!cid) return;
+    seenPending.add(key);
+    pendingCardIds.push(cid);
+  };
+  for (const [key, dirty] of dirtyKeysByCard) {
+    if (dirty.size > 0) {
+      collectPending(key);
+    }
+  }
+  for (const key of resetPendingByCard) {
+    collectPending(key);
+  }
+
+  if (pendingCardIds.length > 0) {
+    await Promise.all(pendingCardIds.map((cid) => flushServerSync(sessionId, cid)));
+  }
 }
 
 export function clearCardStateStoreForTests(): void {
@@ -978,7 +1110,8 @@ export function clearCardStateStoreForTests(): void {
   listenersByKey.clear();
   dirtyKeysByCard.clear();
   resetPendingByCard.clear();
-  mutationVersion.clear();
+  stateMutationVersion.clear();
+  pressedMutationVersion.clear();
   storageLoaded = false;
   lastTimestamp = 0;
 }

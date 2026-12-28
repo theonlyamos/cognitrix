@@ -662,4 +662,278 @@ describe('cardStateStore', () => {
     });
     expect(getCardOverrides('sess-race', 'c-race')).toEqual({ qty: 5 });
   });
+
+  it('persists dirtyKeys across offline PATCH failure + reload, resumes sync on hydration, and clears metadata on ack', async () => {
+    vi.useFakeTimers();
+
+    const patchSpy = vi
+      .spyOn(api, 'patch')
+      .mockRejectedValueOnce(new Error('Network offline'))
+      .mockResolvedValue({ data: { ok: true } } as never);
+
+    // Local edits never persist remote sync metadata
+    setCardStateKey('local', 'local-card', 'qty', 9);
+    // Remote edit saves qty=2 and fails its PATCH while offline
+    setCardStateKey('sess-offline', 'c-1', 'qty', 2);
+    await vi.advanceTimersByTimeAsync(SYNC_DEBOUNCE_MS);
+    expect(patchSpy).toHaveBeenCalledTimes(1);
+
+    const beforeReload = JSON.parse(localStorage.getItem(CARD_STATE_STORAGE_KEY) || '{}') as {
+      v: number;
+      cards: Record<string, { overrides: Record<string, unknown>; dirtyKeys?: string[]; resetPending?: true }>;
+    };
+    expect(beforeReload.v).toBe(1);
+    expect(beforeReload.cards['local:local-card']?.dirtyKeys).toBeUndefined();
+    expect(beforeReload.cards['local:local-card']?.resetPending).toBeUndefined();
+    expect(beforeReload.cards['sess-offline:c-1']).toMatchObject({
+      overrides: { qty: 2 },
+      dirtyKeys: ['qty'],
+    });
+
+    // Simulate page reload (in-memory store cleared, localStorage retained)
+    clearCardStateStoreForTests();
+
+    const getSpy = vi.spyOn(api, 'get').mockResolvedValueOnce({
+      data: { states: { 'c-1': { qty: 1, serverOnly: 'from-server' } } },
+    } as never);
+
+    await hydrateSessionCardStates('sess-offline');
+
+    // Local pending edit preserved, non-dirty server field merged, resumed PATCH sent merged state
+    expect(getCardOverrides('sess-offline', 'c-1')).toEqual({
+      qty: 2,
+      serverOnly: 'from-server',
+    });
+    expect(patchSpy).toHaveBeenCalledTimes(2);
+    expect(patchSpy).toHaveBeenLastCalledWith(
+      '/sessions/sess-offline/cards/c-1/state',
+      { state: { qty: 2, serverOnly: 'from-server' } },
+    );
+
+    // Persisted dirtyKeys cleared on PATCH ack
+    const afterAck = JSON.parse(localStorage.getItem(CARD_STATE_STORAGE_KEY) || '{}') as {
+      cards: Record<string, { overrides: Record<string, unknown>; dirtyKeys?: string[] }>;
+    };
+    expect(afterAck.cards['sess-offline:c-1']?.dirtyKeys).toBeUndefined();
+    expect(afterAck.cards['sess-offline:c-1']?.overrides).toEqual({
+      qty: 2,
+      serverOnly: 'from-server',
+    });
+
+    // Subsequent hydration with newer server value updates cleanly
+    getSpy.mockResolvedValueOnce({
+      data: { states: { 'c-1': { qty: 3, serverOnly: 'from-server' } } },
+    } as never);
+    await hydrateSessionCardStates('sess-offline');
+    expect(getCardOverrides('sess-offline', 'c-1')).toEqual({
+      qty: 3,
+      serverOnly: 'from-server',
+    });
+  });
+
+  it('preserves unsent local edits on reload before debounce fires and resumes syncing on hydration', async () => {
+    vi.useFakeTimers();
+
+    const patchSpy = vi.spyOn(api, 'patch').mockResolvedValue({ data: { ok: true } } as never);
+
+    setCardStateKey('sess-early-reload', 'c-1', 'qty', 2);
+    // Reload BEFORE the 400ms debounce timer fires
+    expect(patchSpy).not.toHaveBeenCalled();
+    clearCardStateStoreForTests();
+
+    vi.spyOn(api, 'get').mockResolvedValueOnce({
+      data: { states: { 'c-1': { qty: 1 } } },
+    } as never);
+
+    await hydrateSessionCardStates('sess-early-reload');
+
+    expect(getCardOverrides('sess-early-reload', 'c-1')).toEqual({ qty: 2 });
+    expect(patchSpy).toHaveBeenCalledTimes(1);
+    expect(patchSpy).toHaveBeenCalledWith(
+      '/sessions/sess-early-reload/cards/c-1/state',
+      { state: { qty: 2 } },
+    );
+
+    const afterAck = JSON.parse(localStorage.getItem(CARD_STATE_STORAGE_KEY) || '{}') as {
+      cards: Record<string, { dirtyKeys?: string[] }>;
+    };
+    expect(afterAck.cards['sess-early-reload:c-1']?.dirtyKeys).toBeUndefined();
+  });
+
+  it('persists resetPending tombstone across offline failure/reload, resumes empty PATCH, and prunes tombstone on ack', async () => {
+    vi.useFakeTimers();
+
+    const patchSpy = vi
+      .spyOn(api, 'patch')
+      .mockResolvedValueOnce({ data: { ok: true } } as never)
+      .mockRejectedValueOnce(new Error('Offline during reset'))
+      .mockResolvedValue({ data: { ok: true } } as never);
+
+    setCardStateKey('sess-reset', 'c-1', 'qty', 1);
+    await vi.advanceTimersByTimeAsync(SYNC_DEBOUNCE_MS);
+    expect(patchSpy).toHaveBeenCalledTimes(1);
+
+    // Reset card while offline -> tombstone persisted with resetPending: true
+    resetCardState('sess-reset', 'c-1');
+    expect(getCardOverrides('sess-reset', 'c-1')).toEqual({});
+    expect(getPressedButton('sess-reset', 'c-1')).toBeNull();
+    await vi.advanceTimersByTimeAsync(SYNC_DEBOUNCE_MS);
+    expect(patchSpy).toHaveBeenCalledTimes(2);
+    expect(patchSpy).toHaveBeenLastCalledWith(
+      '/sessions/sess-reset/cards/c-1/state',
+      { state: {} },
+    );
+
+    const persistedTombstone = JSON.parse(localStorage.getItem(CARD_STATE_STORAGE_KEY) || '{}') as {
+      cards: Record<string, { overrides: Record<string, unknown>; resetPending?: true; dirtyKeys?: string[] }>;
+    };
+    expect(persistedTombstone.cards['sess-reset:c-1']).toMatchObject({
+      overrides: {},
+      resetPending: true,
+    });
+    expect(persistedTombstone.cards['sess-reset:c-1']?.dirtyKeys).toBeUndefined();
+
+    // Reload and hydrate stale server snapshot { qty: 1 } -> must NOT resurrect qty: 1
+    clearCardStateStoreForTests();
+    const getSpy = vi.spyOn(api, 'get').mockResolvedValueOnce({
+      data: { states: { 'c-1': { qty: 1 } } },
+    } as never);
+
+    await hydrateSessionCardStates('sess-reset');
+
+    expect(getCardOverrides('sess-reset', 'c-1')).toEqual({});
+    expect(patchSpy).toHaveBeenCalledTimes(3);
+    expect(patchSpy).toHaveBeenLastCalledWith(
+      '/sessions/sess-reset/cards/c-1/state',
+      { state: {} },
+    );
+
+    // Tombstone pruned from localStorage on ack
+    const afterResetAck = JSON.parse(localStorage.getItem(CARD_STATE_STORAGE_KEY) || '{}') as {
+      cards: Record<string, unknown>;
+    };
+    expect(afterResetAck.cards['sess-reset:c-1']).toBeUndefined();
+
+    // Subsequent server state is accepted cleanly
+    getSpy.mockResolvedValueOnce({
+      data: { states: { 'c-1': { qty: 7 } } },
+    } as never);
+    await hydrateSessionCardStates('sess-reset');
+    expect(getCardOverrides('sess-reset', 'c-1')).toEqual({ qty: 7 });
+  });
+
+  it('keeps dirtyKeys persisted across a second reload when the resumed PATCH also fails offline', async () => {
+    vi.useFakeTimers();
+
+    const patchSpy = vi
+      .spyOn(api, 'patch')
+      .mockRejectedValueOnce(new Error('Offline #1'))
+      .mockRejectedValueOnce(new Error('Offline #2'))
+      .mockResolvedValueOnce({ data: { ok: true } } as never);
+
+    setCardStateKey('sess-retry', 'c-1', 'qty', 2);
+    await vi.advanceTimersByTimeAsync(SYNC_DEBOUNCE_MS);
+    expect(patchSpy).toHaveBeenCalledTimes(1);
+
+    // Reload #1: GET returns stale server qty=1, resumed PATCH fails again
+    clearCardStateStoreForTests();
+    const getSpy = vi.spyOn(api, 'get').mockResolvedValue({
+      data: { states: { 'c-1': { qty: 1 } } },
+    } as never);
+
+    await hydrateSessionCardStates('sess-retry');
+    expect(getCardOverrides('sess-retry', 'c-1')).toEqual({ qty: 2 });
+    expect(patchSpy).toHaveBeenCalledTimes(2);
+
+    const afterFailedResume = JSON.parse(localStorage.getItem(CARD_STATE_STORAGE_KEY) || '{}') as {
+      cards: Record<string, { overrides: Record<string, unknown>; dirtyKeys?: string[] }>;
+    };
+    expect(afterFailedResume.cards['sess-retry:c-1']).toMatchObject({
+      overrides: { qty: 2 },
+      dirtyKeys: ['qty'],
+    });
+
+    // Reload #2: dirtyKeys still protects qty=2 and retries PATCH -> succeeds
+    clearCardStateStoreForTests();
+    await hydrateSessionCardStates('sess-retry');
+    expect(getCardOverrides('sess-retry', 'c-1')).toEqual({ qty: 2 });
+    expect(patchSpy).toHaveBeenCalledTimes(3);
+
+    const afterFinalAck = JSON.parse(localStorage.getItem(CARD_STATE_STORAGE_KEY) || '{}') as {
+      cards: Record<string, { dirtyKeys?: string[] }>;
+    };
+    expect(afterFinalAck.cards['sess-retry:c-1']?.dirtyKeys).toBeUndefined();
+
+    // Server update now applies cleanly
+    getSpy.mockResolvedValueOnce({
+      data: { states: { 'c-1': { qty: 4 } } },
+    } as never);
+    await hydrateSessionCardStates('sess-retry');
+    expect(getCardOverrides('sess-retry', 'c-1')).toEqual({ qty: 4 });
+  });
+
+  it('acknowledges in-flight PATCH and clears dirtyKeys even when setPressedButton runs mid-flight', async () => {
+    vi.useFakeTimers();
+
+    let resolvePatch!: () => void;
+    const patchSpy = vi.spyOn(api, 'patch').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePatch = () => resolve({ data: { ok: true } } as never);
+        }) as never,
+    );
+
+    // 1. Edit qty=2 and let debounced PATCH start
+    setCardStateKey('sess-press', 'c-1', 'qty', 2);
+    await vi.advanceTimersByTimeAsync(SYNC_DEBOUNCE_MS);
+    expect(patchSpy).toHaveBeenCalledTimes(1);
+
+    // 2. User presses an agent-message button while the PATCH is still in flight
+    setPressedButton('sess-press', 'c-1', 'Approved');
+    expect(getPressedButton('sess-press', 'c-1')).toBe('Approved');
+
+    // 3. PATCH resolves -> must acknowledge and clear dirtyKeys without clobbering pressed
+    resolvePatch();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(getPressedButton('sess-press', 'c-1')).toBe('Approved');
+    const persistedAfterAck = JSON.parse(localStorage.getItem(CARD_STATE_STORAGE_KEY) || '{}') as {
+      cards: Record<string, { overrides: Record<string, unknown>; pressed?: string | null; dirtyKeys?: string[] }>;
+    };
+    expect(persistedAfterAck.cards['sess-press:c-1']?.dirtyKeys).toBeUndefined();
+    expect(persistedAfterAck.cards['sess-press:c-1']?.pressed).toBe('Approved');
+
+    // 4. Subsequent hydration with newer server qty=3 updates to 3 and keeps pressed intact
+    vi.spyOn(api, 'get').mockResolvedValueOnce({
+      data: { states: { 'c-1': { qty: 3 } } },
+    } as never);
+    await hydrateSessionCardStates('sess-press');
+
+    expect(getCardOverrides('sess-press', 'c-1')).toEqual({ qty: 3 });
+    expect(getPressedButton('sess-press', 'c-1')).toBe('Approved');
+  });
+
+  it('preserves pressed state set while hydrateSessionCardStates GET is in flight while merging server overrides', async () => {
+    let resolveGet!: (val: unknown) => void;
+    vi.spyOn(api, 'get').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveGet = resolve;
+        }) as never,
+    );
+
+    const hydratePromise = hydrateSessionCardStates('sess-press-get');
+
+    // Button pressed while hydration GET is in flight
+    setPressedButton('sess-press-get', 'c-1', 'Confirmed');
+    expect(getPressedButton('sess-press-get', 'c-1')).toBe('Confirmed');
+
+    // GET resolves with server overrides
+    resolveGet({ data: { states: { 'c-1': { qty: 4, tab: 'details' } } } });
+    await hydratePromise;
+
+    expect(getCardOverrides('sess-press-get', 'c-1')).toEqual({ qty: 4, tab: 'details' });
+    expect(getPressedButton('sess-press-get', 'c-1')).toBe('Confirmed');
+  });
 });
