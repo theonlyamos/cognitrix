@@ -411,6 +411,9 @@ async function flushServerSync(sessionId: string, cardId: string): Promise<void>
       resetPendingByCard.delete(key);
       dirtyKeysByCard.delete(key);
       evictedPendingPayloads.delete(key);
+      // Invalidate any hydrateSessionCardStates() snapshot that started before
+      // this write settled, so an overlapping stale GET cannot clobber it.
+      bumpMutationVersion(key);
     }
   } catch {
     // Offline or backend unavailable: local overrides remain persisted in localStorage.
@@ -858,6 +861,7 @@ export async function hydrateSessionCardStates(sessionId: string): Promise<void>
   ensureLoaded();
   if (!isRemoteSession(sessionId)) return;
 
+  const generation = storeGeneration;
   const versionSnapshot = new Map(mutationVersion);
 
   let data: unknown;
@@ -868,6 +872,8 @@ export async function hydrateSessionCardStates(sessionId: string): Promise<void>
     // Resilient when offline or backend route is unavailable
     return;
   }
+
+  if (generation !== storeGeneration) return;
 
   const remoteByCardId = extractHydratedCardStates(data);
   if (remoteByCardId === null) return;

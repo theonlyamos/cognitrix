@@ -614,4 +614,52 @@ describe('cardStateStore', () => {
     expect(sentByCard.get('ev-5')).toEqual({ blob: `5:${payload10k}` });
     expect(sentByCard.get('ev-39')).toEqual({ blob: `39:${payload10k}` });
   });
+
+  it('rejects stale hydration snapshots that overlapped an in-flight or pending PATCH write', async () => {
+    vi.useFakeTimers();
+
+    let resolvePatch!: () => void;
+    const patchSpy = vi.spyOn(api, 'patch').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolvePatch = () => resolve({ data: { ok: true } } as never);
+        }) as never,
+    );
+
+    let resolveGet!: (val: unknown) => void;
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveGet = resolve;
+        }) as never,
+    );
+
+    // 1. User sets qty=2 and debounced PATCH starts (still in flight)
+    setCardStateKey('sess-race', 'c-race', 'qty', 2);
+    await vi.advanceTimersByTimeAsync(SYNC_DEBOUNCE_MS);
+    expect(patchSpy).toHaveBeenCalledTimes(1);
+
+    // 2. Hydration starts while PATCH is still in flight (reads old server snapshot qty=1)
+    const hydratePromise = hydrateSessionCardStates('sess-race');
+    expect(getSpy).toHaveBeenCalledTimes(1);
+
+    // 3. PATCH settles first (clearing dirtyKeysByCard)
+    resolvePatch();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // 4. Stale GET response arrives after PATCH completed -> MUST NOT overwrite qty=2 with qty=1
+    resolveGet({ data: { states: { 'c-race': { qty: 1 } } } });
+    await act(async () => {
+      await hydratePromise;
+    });
+    expect(getCardOverrides('sess-race', 'c-race')).toEqual({ qty: 2 });
+
+    // 5. A fresh hydration started AFTER PATCH settled reconciles normally
+    getSpy.mockResolvedValueOnce({ data: { states: { 'c-race': { qty: 5 } } } } as never);
+    await act(async () => {
+      await hydrateSessionCardStates('sess-race');
+    });
+    expect(getCardOverrides('sess-race', 'c-race')).toEqual({ qty: 5 });
+  });
 });
