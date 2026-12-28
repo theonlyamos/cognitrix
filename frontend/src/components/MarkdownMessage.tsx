@@ -263,8 +263,11 @@ function MarkdownImage({ src, alt, title }: { src?: string; alt?: string; title?
   const external = safeInline ? null : parseExternalImageSrc(trimmed);
   const externalUrl = external?.url ?? null;
 
-  const [loadPhase, setLoadPhase] = useState<'idle' | 'loading' | 'loaded' | 'failed'>('idle');
-  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [imgState, setImgState] = useState<{
+    url: string;
+    phase: 'loading' | 'loaded' | 'failed';
+    blobUrl: string | null;
+  } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const blobUrlRef = useRef<string | null>(null);
 
@@ -275,8 +278,7 @@ function MarkdownImage({ src, alt, title }: { src?: string; alt?: string; title?
       URL.revokeObjectURL(blobUrlRef.current);
       blobUrlRef.current = null;
     }
-    setBlobUrl(null);
-    setLoadPhase('idle');
+    setImgState(null);
     return () => {
       abortRef.current?.abort();
       abortRef.current = null;
@@ -301,14 +303,19 @@ function MarkdownImage({ src, alt, title }: { src?: string; alt?: string; title?
   }
 
   if (external) {
+    const activeState = imgState && imgState.url === external.url ? imgState : null;
+    const loadPhase = activeState?.phase ?? 'idle';
+    const blobUrl = activeState?.phase === 'loaded' ? activeState.blobUrl : null;
+
     const handleLoad = async () => {
       if (loadPhase === 'loading') return;
+      const targetUrl = external.url;
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
-      setLoadPhase('loading');
+      setImgState({ url: targetUrl, phase: 'loading', blobUrl: null });
       try {
-        const nextUrl = await fetchExternalImageBlobUrl(external.url, controller.signal);
+        const nextUrl = await fetchExternalImageBlobUrl(targetUrl, controller.signal);
         if (controller.signal.aborted) {
           URL.revokeObjectURL(nextUrl);
           return;
@@ -317,16 +324,14 @@ function MarkdownImage({ src, alt, title }: { src?: string; alt?: string; title?
           URL.revokeObjectURL(blobUrlRef.current);
         }
         blobUrlRef.current = nextUrl;
-        setBlobUrl(nextUrl);
-        setLoadPhase('loaded');
+        setImgState({ url: targetUrl, phase: 'loaded', blobUrl: nextUrl });
       } catch {
         if (controller.signal.aborted) return;
         if (blobUrlRef.current) {
           URL.revokeObjectURL(blobUrlRef.current);
           blobUrlRef.current = null;
         }
-        setBlobUrl(null);
-        setLoadPhase('failed');
+        setImgState({ url: targetUrl, phase: 'failed', blobUrl: null });
       }
     };
 
@@ -344,8 +349,7 @@ function MarkdownImage({ src, alt, title }: { src?: string; alt?: string; title?
                 URL.revokeObjectURL(blobUrlRef.current);
                 blobUrlRef.current = null;
               }
-              setBlobUrl(null);
-              setLoadPhase('failed');
+              setImgState({ url: external.url, phase: 'failed', blobUrl: null });
             }}
             className="max-w-full rounded-lg"
           />

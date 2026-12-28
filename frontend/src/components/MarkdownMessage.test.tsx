@@ -481,6 +481,68 @@ describe('MarkdownMessage file links', () => {
     }
   });
 
+  it('aborts in-flight fetch and clears stale blob URL without flashing when external image URL changes', async () => {
+    const pngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' });
+    let resolveSecond!: (value: unknown) => void;
+    let secondSignal: AbortSignal | undefined;
+    const postSpy = vi
+      .spyOn(api, 'post')
+      .mockResolvedValueOnce({ data: pngBlob, headers: { 'content-type': 'image/png' } } as never)
+      .mockImplementationOnce((_path, _body, cfg) => {
+        secondSignal = (cfg as { signal?: AbortSignal })?.signal;
+        return new Promise((resolve) => {
+          resolveSecond = resolve;
+        }) as never;
+      });
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    const createMock = vi
+      .fn()
+      .mockReturnValueOnce('blob:https://app.local/md-url-a')
+      .mockReturnValueOnce('blob:https://app.local/md-url-b');
+    const revokeMock = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: createMock, configurable: true, writable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeMock, configurable: true, writable: true });
+
+    try {
+      const { container, rerender, unmount } = render(
+        <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+          <MarkdownMessage content="![first](https://a.example.com/1.png)" />
+        </MemoryRouter>,
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Load inline' }));
+      await waitFor(() => {
+        expect(container.querySelector('img')?.getAttribute('src')).toBe('blob:https://app.local/md-url-a');
+      });
+
+      // Switch URL: stale blob URL must never remain rendered and must be revoked
+      rerender(
+        <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+          <MarkdownMessage content="![second](https://b.example.com/2.png)" />
+        </MemoryRouter>,
+      );
+      expect(container.querySelectorAll('img')).toHaveLength(0);
+      expect(revokeMock).toHaveBeenCalledWith('blob:https://app.local/md-url-a');
+      expect(screen.getByText('b.example.com')).toBeInTheDocument();
+
+      // Start loading B, then unmount before it resolves: signal must abort and no blob URL leaked
+      fireEvent.click(screen.getByRole('button', { name: 'Load inline' }));
+      expect(secondSignal?.aborted).toBe(false);
+      unmount();
+      expect(secondSignal?.aborted).toBe(true);
+
+      await act(async () => {
+        resolveSecond({ data: pngBlob, headers: { 'content-type': 'image/png' } });
+      });
+      expect(createMock).toHaveBeenCalledTimes(1);
+    } finally {
+      postSpy.mockRestore();
+      Object.defineProperty(URL, 'createObjectURL', { value: origCreate, configurable: true, writable: true });
+      Object.defineProperty(URL, 'revokeObjectURL', { value: origRevoke, configurable: true, writable: true });
+    }
+  });
+
   it('still drops javascript links', () => {
     renderMd('[x](javascript:alert(1))');
     expect(screen.getByText('x').closest('a')?.getAttribute('href') ?? '').toBe('');

@@ -1,7 +1,10 @@
 """Tests for POST /api/v1/media/external-image SSRF-hardened raster image proxy."""
 from __future__ import annotations
 
+import asyncio
+import gzip
 import socket
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -111,6 +114,11 @@ def test_external_image_rejects_get_method_with_405(authed_client):
     'https://cdn.example.com/a.png\x00.jpg',
     'https://cdn.example.com/' + 'a' * 2048,
     'https:///no-host.png',
+    'https://[fe80::1%25eth0]/a.png',
+    'https://[2001:db8::1%eth0]/a.png',
+    'https://[2606:2800:220:1:248:1893:25c8:1946%eth0]/a.png',
+    'https://[2606:2800:220:1:248:1893:25c8:1946%25eth0]/a.png',
+    'https://cdn%2eexample.com/a.png',
 ])
 def test_external_image_blocks_invalid_urls_before_dns(authed_client, monkeypatch, bad_url):
     called = False
@@ -292,7 +300,10 @@ def test_external_image_returns_canonical_mime_security_headers_and_pins_ip_and_
     out_req = captured[0]
     assert str(out_req.url) == 'https://93.184.216.34/chart.img?v=1'
     assert out_req.headers['host'] == 'cdn.example.com'
-    assert out_req.extensions.get('sni_hostname') == b'cdn.example.com'
+    assert out_req.headers['accept-encoding'] == 'identity'
+    assert out_req.headers['connection'] == 'close'
+    assert out_req.extensions.get('sni_hostname') == 'cdn.example.com'
+    assert isinstance(out_req.extensions.get('sni_hostname'), str)
     assert 'cookie' not in out_req.headers
     assert 'authorization' not in out_req.headers
     assert 'image/png' in out_req.headers['accept']
@@ -303,10 +314,15 @@ def test_external_image_follows_valid_public_redirect_and_revalidates_hop(authed
         'short.example.com': ['93.184.216.34'],
         'assets.example.com': ['1.1.1.1'],
     })
-    hops: list[tuple[str, str, bytes | None]] = []
+    hops: list[tuple[str, str, str | None, str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        hops.append((str(request.url), request.headers['host'], request.extensions.get('sni_hostname')))
+        hops.append((
+            str(request.url),
+            request.headers['host'],
+            request.extensions.get('sni_hostname'),
+            request.headers.get('connection', ''),
+        ))
         if request.headers['host'] == 'short.example.com':
             return httpx.Response(301, headers={'Location': 'https://assets.example.com:8443/final.webp'})
         return httpx.Response(200, content=_WEBP_BYTES, headers={'Content-Type': 'image/webp'})
@@ -317,8 +333,8 @@ def test_external_image_follows_valid_public_redirect_and_revalidates_hop(authed
     assert res.headers['content-type'] == 'image/webp'
     assert res.content == _WEBP_BYTES
     assert hops == [
-        ('https://93.184.216.34/go', 'short.example.com', b'short.example.com'),
-        ('https://1.1.1.1:8443/final.webp', 'assets.example.com:8443', b'assets.example.com'),
+        ('https://93.184.216.34/go', 'short.example.com', 'short.example.com', 'close'),
+        ('https://1.1.1.1:8443/final.webp', 'assets.example.com:8443', 'assets.example.com', 'close'),
     ]
 
 
@@ -337,4 +353,228 @@ def test_external_image_pins_public_ipv6_with_brackets_and_sni(authed_client, mo
     assert len(captured) == 1
     assert str(captured[0].url) == 'https://[2606:2800:220:1:248:1893:25c8:1946]/photo.png'
     assert captured[0].headers['host'] == 'v6.example.com'
-    assert captured[0].extensions.get('sni_hostname') == b'v6.example.com'
+    assert captured[0].extensions.get('sni_hostname') == 'v6.example.com'
+    assert isinstance(captured[0].extensions.get('sni_hostname'), str)
+
+
+def test_external_image_http_client_disables_keepalive_and_redirects():
+    client = external_media._new_http_client()
+    try:
+        assert client.follow_redirects is False
+        assert client._trust_env is False
+        assert client._transport._pool._max_keepalive_connections == 0
+    finally:
+        asyncio.run(client.aclose())
+
+
+@pytest.mark.parametrize(('url', 'expected_target', 'expected_host'), [
+    ('https://93.184.216.34/pic.png', 'https://93.184.216.34/pic.png', '93.184.216.34'),
+    (
+        'https://[2606:2800:220:1:248:1893:25c8:1946]/pic.png',
+        'https://[2606:2800:220:1:248:1893:25c8:1946]/pic.png',
+        '[2606:2800:220:1:248:1893:25c8:1946]',
+    ),
+])
+def test_external_image_omits_sni_for_ip_literals(authed_client, monkeypatch, url, expected_target, expected_host):
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, content=_PNG_BYTES, headers={'Content-Type': 'image/png'})
+
+    _patch_transport(monkeypatch, handler)
+    res = authed_client.post(_ENDPOINT, json={'url': url})
+    assert res.status_code == 200
+    assert len(captured) == 1
+    assert str(captured[0].url) == expected_target
+    assert captured[0].headers['host'] == expected_host
+    assert 'sni_hostname' not in captured[0].extensions
+
+
+@pytest.mark.parametrize('exc_cls', [httpx.ConnectError, httpx.ConnectTimeout])
+def test_external_image_dual_stack_falls_back_to_next_validated_ip(authed_client, monkeypatch, exc_cls):
+    _patch_dns(monkeypatch, {
+        'dual.example.com': ['2606:2800:220:1:248:1893:25c8:1946', '93.184.216.34'],
+    })
+    attempts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(str(request.url))
+        if len(attempts) == 1:
+            raise exc_cls('IPv6 unreachable', request=request)
+        return httpx.Response(200, content=_PNG_BYTES, headers={'Content-Type': 'image/png'})
+
+    _patch_transport(monkeypatch, handler)
+    res = authed_client.post(_ENDPOINT, json={'url': 'https://dual.example.com/a.png'})
+    assert res.status_code == 200
+    assert res.content == _PNG_BYTES
+    assert attempts == [
+        'https://[2606:2800:220:1:248:1893:25c8:1946]/a.png',
+        'https://93.184.216.34/a.png',
+    ]
+
+
+def test_external_image_returns_502_when_all_validated_ips_fail_connect(authed_client, monkeypatch):
+    _patch_dns(monkeypatch, {'down.example.com': ['93.184.216.34', '1.1.1.1']})
+    attempts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(str(request.url))
+        raise httpx.ConnectError('connection refused', request=request)
+
+    _patch_transport(monkeypatch, handler)
+    res = authed_client.post(_ENDPOINT, json={'url': 'https://down.example.com/a.png'})
+    assert res.status_code == 502
+    assert attempts == ['https://93.184.216.34/a.png', 'https://1.1.1.1/a.png']
+
+
+@pytest.mark.parametrize('encoding', ['gzip', 'deflate', 'br', 'gzip, br'])
+def test_external_image_rejects_compressed_content_encoding_to_prevent_decompression_bombs(
+    authed_client, monkeypatch, encoding,
+):
+    _patch_dns(monkeypatch, {'cdn.example.com': ['93.184.216.34']})
+    gzipped_png = gzip.compress(_PNG_BYTES)
+    stream_read = False
+
+    class _CompressedStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal stream_read
+            stream_read = True
+            yield gzipped_png
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers['accept-encoding'] == 'identity'
+        return httpx.Response(
+            200,
+            stream=_CompressedStream(),
+            headers={'Content-Type': 'image/png', 'Content-Encoding': encoding},
+        )
+
+    _patch_transport(monkeypatch, handler)
+    res = authed_client.post(_ENDPOINT, json={'url': 'https://cdn.example.com/bomb.png'})
+    assert res.status_code == 415
+    assert stream_read is False
+
+
+def test_external_image_reads_raw_wire_bytes_via_aiter_raw_without_decompressing(authed_client, monkeypatch):
+    _patch_dns(monkeypatch, {'cdn.example.com': ['93.184.216.34']})
+    gzipped_png = gzip.compress(_PNG_BYTES)
+
+    class _RawStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield gzipped_png
+
+    _patch_transport(
+        monkeypatch,
+        lambda _req: httpx.Response(200, stream=_RawStream(), headers={'Content-Type': 'image/png'}),
+    )
+    res = authed_client.post(_ENDPOINT, json={'url': 'https://cdn.example.com/raw-gz.png'})
+    assert res.status_code == 415
+
+
+def test_external_image_accepts_explicit_identity_content_encoding(authed_client, monkeypatch):
+    _patch_dns(monkeypatch, {'cdn.example.com': ['93.184.216.34']})
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=_PNG_BYTES,
+            headers={'Content-Type': 'image/png', 'Content-Encoding': 'identity'},
+        )
+
+    _patch_transport(monkeypatch, handler)
+    res = authed_client.post(_ENDPOINT, json={'url': 'https://cdn.example.com/ok.png'})
+    assert res.status_code == 200
+    assert res.content == _PNG_BYTES
+
+
+def test_external_image_aborts_non_raster_stream_after_first_16_bytes(authed_client, monkeypatch):
+    _patch_dns(monkeypatch, {'cdn.example.com': ['93.184.216.34']})
+    chunks_yielded = 0
+
+    class _LargeHtmlStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal chunks_yielded
+            chunks_yielded += 1
+            yield b'<!DOCTYPE html><html><body>not an image'
+            for _ in range(50):
+                chunks_yielded += 1
+                yield b'A' * 65536
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=_LargeHtmlStream(), headers={'Content-Type': 'image/png'})
+
+    _patch_transport(monkeypatch, handler)
+    res = authed_client.post(_ENDPOINT, json={'url': 'https://cdn.example.com/huge.html'})
+    assert res.status_code == 415
+    assert chunks_yielded == 1
+
+
+def test_external_image_handles_split_chunk_avif_mif1_and_rejects_non_avif_mif1_early(authed_client, monkeypatch):
+    _patch_dns(monkeypatch, {'cdn.example.com': ['93.184.216.34']})
+
+    class _SplitAvifStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _AVIF_MIF1_BYTES[:16]
+            yield _AVIF_MIF1_BYTES[16:]
+
+    _patch_transport(
+        monkeypatch,
+        lambda _req: httpx.Response(200, stream=_SplitAvifStream(), headers={'Content-Type': 'application/octet-stream'}),
+    )
+    ok = authed_client.post(_ENDPOINT, json={'url': 'https://cdn.example.com/split.avif'})
+    assert ok.status_code == 200
+    assert ok.headers['content-type'] == 'image/avif'
+    assert ok.content == _AVIF_MIF1_BYTES
+
+    chunks_yielded = 0
+
+    class _FakeMif1Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal chunks_yielded
+            chunks_yielded += 1
+            yield b'\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00'
+            chunks_yielded += 1
+            yield b'isommp41'
+            for _ in range(20):
+                chunks_yielded += 1
+                yield b'\x00' * 65536
+
+    _patch_transport(
+        monkeypatch,
+        lambda _req: httpx.Response(200, stream=_FakeMif1Stream(), headers={'Content-Type': 'image/avif'}),
+    )
+    bad = authed_client.post(_ENDPOINT, json={'url': 'https://cdn.example.com/fake.mp4'})
+    assert bad.status_code == 415
+    assert chunks_yielded == 2
+
+
+def test_external_image_enforces_dns_timeout(authed_client, monkeypatch):
+    monkeypatch.setattr(external_media, 'EXTERNAL_IMAGE_DNS_TIMEOUT_SECONDS', 0.05)
+
+    def slow_dns(*_args, **_kwargs):
+        time.sleep(0.3)
+        return [_addrinfo('93.184.216.34', 443)]
+
+    monkeypatch.setattr(external_media.socket, 'getaddrinfo', slow_dns)
+    res = authed_client.post(_ENDPOINT, json={'url': 'https://slowdns.example.com/a.png'})
+    assert res.status_code == 504
+
+
+def test_external_image_enforces_total_wall_clock_timeout_on_slow_trickle(authed_client, monkeypatch):
+    monkeypatch.setattr(external_media, 'EXTERNAL_IMAGE_TOTAL_TIMEOUT_SECONDS', 0.1)
+    _patch_dns(monkeypatch, {'trickle.example.com': ['93.184.216.34']})
+
+    class _SlowTrickleStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield _PNG_BYTES
+            for _ in range(20):
+                await asyncio.sleep(0.05)
+                yield b'\x00' * 1024
+
+    _patch_transport(
+        monkeypatch,
+        lambda _req: httpx.Response(200, stream=_SlowTrickleStream(), headers={'Content-Type': 'image/png'}),
+    )
+    res = authed_client.post(_ENDPOINT, json={'url': 'https://trickle.example.com/slow.png'})
+    assert res.status_code == 504

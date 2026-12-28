@@ -1,8 +1,8 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { InfoCard } from '@/components/cards/InfoCard';
+import { CardExternalImage, InfoCard } from '@/components/cards/InfoCard';
 import { PanelButton, PanelCard } from '@/components/cards/PanelCard';
 import { StageProvider, useStage } from '@/context/StageContext';
 import { api } from '@/lib/api';
@@ -234,6 +234,60 @@ describe('Show_Card v2 security & parser hardening', () => {
 
       unmount();
       expect(revokeMock).toHaveBeenCalledWith('blob:https://app.local/card-img-1');
+    } finally {
+      Object.defineProperty(URL, 'createObjectURL', { value: origCreate, configurable: true, writable: true });
+      Object.defineProperty(URL, 'revokeObjectURL', { value: origRevoke, configurable: true, writable: true });
+    }
+  });
+
+  it('clears stale blob URL and aborts in-flight fetch on CardExternalImage URL change and unmount', async () => {
+    const pngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' });
+    let resolveSecond!: (value: unknown) => void;
+    let secondSignal: AbortSignal | undefined;
+    const postSpy = vi
+      .spyOn(api, 'post')
+      .mockResolvedValueOnce({ data: pngBlob, headers: { 'content-type': 'image/png' } } as never)
+      .mockImplementationOnce((_path, _body, cfg) => {
+        secondSignal = (cfg as { signal?: AbortSignal })?.signal;
+        return new Promise((resolve) => {
+          resolveSecond = resolve;
+        }) as never;
+      });
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    const createMock = vi
+      .fn()
+      .mockReturnValueOnce('blob:https://app.local/card-url-a')
+      .mockReturnValueOnce('blob:https://app.local/card-url-b');
+    const revokeMock = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: createMock, configurable: true, writable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeMock, configurable: true, writable: true });
+
+    try {
+      const { container, rerender, unmount } = render(
+        <CardExternalImage url="https://a.example.com/1.png" alt="First" />,
+      );
+
+      await userEvent.click(screen.getByRole('button', { name: 'Load image' }));
+      expect(await screen.findByAltText('First')).toHaveAttribute('src', 'blob:https://app.local/card-url-a');
+
+      // Rapid URL prop change must immediately stop showing URL A's blob and revoke it
+      rerender(<CardExternalImage url="https://b.example.com/2.png" alt="Second" />);
+      expect(container.querySelectorAll('img')).toHaveLength(0);
+      expect(revokeMock).toHaveBeenCalledWith('blob:https://app.local/card-url-a');
+      expect(screen.getByText('b.example.com')).toBeInTheDocument();
+
+      // Start loading B, then change URL / unmount before resolution -> aborts without leaking blob
+      await userEvent.click(screen.getByRole('button', { name: 'Load image' }));
+      expect(secondSignal?.aborted).toBe(false);
+      unmount();
+      expect(secondSignal?.aborted).toBe(true);
+
+      await act(async () => {
+        resolveSecond({ data: pngBlob, headers: { 'content-type': 'image/png' } });
+      });
+      expect(createMock).toHaveBeenCalledTimes(1);
+      expect(postSpy).toHaveBeenCalledTimes(2);
     } finally {
       Object.defineProperty(URL, 'createObjectURL', { value: origCreate, configurable: true, writable: true });
       Object.defineProperty(URL, 'revokeObjectURL', { value: origRevoke, configurable: true, writable: true });

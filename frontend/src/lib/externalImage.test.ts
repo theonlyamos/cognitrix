@@ -76,6 +76,36 @@ describe('fetchExternalImageBlobUrl', () => {
     expect(passedBlob.type).toBe('image/webp');
   });
 
+  it('falls back to response content-type header when blob.type is application/octet-stream', async () => {
+    const blob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], {
+      type: 'application/octet-stream',
+    });
+    vi.spyOn(api, 'post').mockResolvedValueOnce({
+      data: blob,
+      headers: { 'content-type': 'image/png; charset=binary' },
+    } as never);
+    createObjectUrlMock.mockReturnValueOnce('blob:https://app.local/png-fallback');
+
+    const url = await fetchExternalImageBlobUrl('https://cdn.example.com/a.png');
+    expect(url).toBe('blob:https://app.local/png-fallback');
+    expect(createObjectUrlMock).toHaveBeenCalledTimes(1);
+    const passedBlob = createObjectUrlMock.mock.calls[0][0] as Blob;
+    expect(passedBlob.type).toBe('image/png');
+  });
+
+  it('rejects image/svg+xml blob even if content-type header claims image/png', async () => {
+    const blob = new Blob(['<svg/>'], { type: 'image/svg+xml' });
+    vi.spyOn(api, 'post').mockResolvedValueOnce({
+      data: blob,
+      headers: { 'content-type': 'image/png' },
+    } as never);
+
+    await expect(fetchExternalImageBlobUrl('https://cdn.example.com/bad.svg')).rejects.toThrow(
+      /Unsupported external image MIME type/i,
+    );
+    expect(createObjectUrlMock).not.toHaveBeenCalled();
+  });
+
   it.each(['image/svg+xml', 'text/html', 'application/octet-stream', ''])(
     'rejects disallowed MIME type %j without creating an object URL',
     async (badMime) => {
