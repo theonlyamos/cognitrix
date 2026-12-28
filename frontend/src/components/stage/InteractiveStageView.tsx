@@ -3,6 +3,8 @@ import { BookmarkPlus, Check, Layers, Loader2 } from 'lucide-react';
 import { InfoCard } from '@/components/cards/InfoCard';
 import { useOptionalStage } from '@/context/StageContext';
 import { errorMessage } from '@/lib/api';
+import { evaluateDerived } from '@/lib/cardExpr';
+import { getCardOverrides } from '@/lib/cardStateStore';
 import { saveCardAsArtifact, useInteractiveCard } from '@/lib/interactiveCardRegistry';
 import type { StageTarget } from '@/lib/stage';
 
@@ -48,7 +50,12 @@ export function InteractiveStageView({ target, onClose }: InteractiveStageViewPr
     setSaving(true);
     setSaveError(null);
     try {
-      const created = await saveCardAsArtifact(card);
+      const overrides = getCardOverrides(resolvedSessionId, card.id);
+      const snapshotState = evaluateDerived({ ...(card.state ?? {}), ...overrides }, card.derived);
+      const created = await saveCardAsArtifact(
+        card,
+        Object.keys(snapshotState).length > 0 ? snapshotState : undefined,
+      );
       setSaved(created);
       stage?.openStage({ kind: 'artifact', id: created.id, label: created.title });
     } catch (err) {
@@ -135,7 +142,7 @@ export function InteractiveStageView({ target, onClose }: InteractiveStageViewPr
         style={{ containerType: 'inline-size' }}
       >
         <div className="mx-auto w-full max-w-4xl">
-          <InfoCard card={card} />
+          <InfoCard card={card} sessionId={resolvedSessionId} layoutMode="stage" />
         </div>
       </div>
     </div>
