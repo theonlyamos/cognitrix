@@ -46,15 +46,18 @@ async def test_ask_user_emits_and_returns_the_selected_answer():
     clear_tool_cache()
     ask_user = ToolManager.get_by_name('ask_user')
     events = []
+    emitted = asyncio.Event()
 
     async def emit(event):
         events.append(event)
+        emitted.set()
 
     token = question_turn_ctx.set(QuestionTurnContext(
         emit=emit,
         session_id='session-1',
         stream_id='stream-1',
         user_key='user-1',
+        allow_auto_submit=True,
     ))
     try:
         running = asyncio.create_task(ask_user.run(
@@ -65,7 +68,7 @@ async def test_ask_user_emits_and_returns_the_selected_answer():
             ],
             recommended_option_id='a',
         ))
-        await asyncio.sleep(0)
+        await asyncio.wait_for(emitted.wait(), timeout=2)
 
         assert events[0]['type'] == 'question_request'
         assert await resolve_question(
@@ -168,3 +171,273 @@ async def test_session_advertises_ask_user_only_to_direct_web_chat(monkeypatch):
 
     assert 'Ask_User' in advertised[0]
     assert 'Ask_User' not in advertised[1]
+
+
+@pytest.mark.asyncio
+async def test_ask_user_auto_submits_recommended_by_default_and_respects_wait(monkeypatch):
+    import cognitrix.questions.broker as broker
+    from cognitrix.assistant import proactivity
+
+    clear_tool_cache()
+    ask_user = ToolManager.get_by_name('ask_user')
+    monkeypatch.setattr(broker, 'AUTO_SUBMIT_SECONDS', 0.01)
+
+    async def rec_action(_user_key):
+        return 'recommended'
+
+    monkeypatch.setattr(proactivity, 'question_timeout_action_for', rec_action)
+    events = []
+
+    async def emit(event):
+        events.append(event)
+
+    token = question_turn_ctx.set(QuestionTurnContext(
+        emit=emit,
+        session_id='session-1',
+        stream_id='stream-1',
+        user_key='user-1',
+        allow_auto_submit=True,
+    ))
+    try:
+        result = await asyncio.wait_for(
+            ask_user.run(
+                prompt='How should I continue?',
+                options=[
+                    {'id': 'a', 'label': 'Continue'},
+                    {'id': 'b', 'label': 'Stop'},
+                ],
+                recommended_option_id='a',
+            ),
+            timeout=1,
+        )
+    finally:
+        question_turn_ctx.reset(token)
+
+    assert events[0]['auto_submit_at'] is not None
+    assert events[0]['auto_submit_seconds'] == 1
+    assert '"option_id": "a"' in str(result)
+    assert '"auto_submitted": true' in str(result).lower()
+
+    # In 'wait' mode, even auto_submit_recommended=True waits without a countdown.
+    async def wait_action(_user_key):
+        return 'wait'
+
+    monkeypatch.setattr(proactivity, 'question_timeout_action_for', wait_action)
+    events.clear()
+    emitted = asyncio.Event()
+
+    async def emit_wait(event):
+        events.append(event)
+        emitted.set()
+
+    token = question_turn_ctx.set(QuestionTurnContext(
+        emit=emit_wait,
+        session_id='session-1',
+        stream_id='stream-2',
+        user_key='user-1',
+        allow_auto_submit=True,
+    ))
+    try:
+        running = asyncio.create_task(ask_user.run(
+            prompt='Wait for me?',
+            options=[
+                {'id': 'a', 'label': 'Continue'},
+                {'id': 'b', 'label': 'Stop'},
+            ],
+            recommended_option_id='a',
+            auto_submit_recommended=True,
+        ))
+        await asyncio.wait_for(emitted.wait(), timeout=2)
+        assert events[0]['auto_submit_at'] is None
+        assert events[0]['auto_submit_seconds'] is None
+        await asyncio.sleep(0.03)
+        assert not running.done()
+        assert await resolve_question(events[0]['request_id'], 'user-1', 'answer', option_id='b') is True
+        result = await running
+    finally:
+        question_turn_ctx.reset(token)
+
+    assert '"option_id": "b"' in str(result)
+    assert '"auto_submitted": false' in str(result).lower()
+
+
+@pytest.mark.asyncio
+async def test_swarm_confirm_does_not_auto_submit_under_recommended_mode(monkeypatch):
+    import cognitrix.questions.broker as broker
+    from cognitrix.assistant import proactivity
+    from cognitrix.tools.swarm import _confirm
+
+    monkeypatch.setattr(broker, 'AUTO_SUBMIT_SECONDS', 0.01)
+
+    async def rec_action(_user_key):
+        return 'recommended'
+
+    monkeypatch.setattr(proactivity, 'question_timeout_action_for', rec_action)
+    events = []
+    emitted = asyncio.Event()
+
+    async def emit(event):
+        events.append(event)
+        emitted.set()
+
+    token = question_turn_ctx.set(QuestionTurnContext(
+        emit=emit,
+        session_id='session-1',
+        stream_id='stream-swarm',
+        user_key='user-1',
+        allow_auto_submit=True,
+    ))
+    try:
+        running = asyncio.create_task(_confirm(5, {'concurrency': 2, 'token_budget': 10000, 'auto_start': 2}, 'Big job'))
+        await asyncio.wait_for(emitted.wait(), timeout=2)
+        assert events[0]['auto_submit_at'] is None
+        assert events[0]['auto_submit_seconds'] is None
+        await asyncio.sleep(0.03)
+        assert not running.done()
+        assert await resolve_question(events[0]['request_id'], 'user-1', 'answer', option_id='start') is True
+        await running
+    finally:
+        question_turn_ctx.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_ask_user_multi_question_auto_submits_only_when_all_items_recommended(monkeypatch):
+    import cognitrix.questions.broker as broker
+    from cognitrix.assistant import proactivity
+
+    clear_tool_cache()
+    ask_user = ToolManager.get_by_name('ask_user')
+    monkeypatch.setattr(broker, 'AUTO_SUBMIT_SECONDS', 0.01)
+
+    async def rec_action(_user_key):
+        return 'recommended'
+
+    monkeypatch.setattr(proactivity, 'question_timeout_action_for', rec_action)
+
+    # All items have recommended options -> auto-submits.
+    events = []
+    token = question_turn_ctx.set(QuestionTurnContext(
+        emit=lambda ev: asyncio.sleep(0, result=events.append(ev)),
+        session_id='session-1',
+        stream_id='stream-multi-all',
+        user_key='user-1',
+        allow_auto_submit=True,
+    ))
+    try:
+        result = await asyncio.wait_for(
+            ask_user.run(questions=[
+                {
+                    'id': 'db', 'prompt': 'Database?',
+                    'options': [{'id': 'sqlite', 'label': 'SQLite'}, {'id': 'pg', 'label': 'Postgres'}],
+                    'recommended_option_id': 'sqlite',
+                },
+                {
+                    'id': 'auth', 'prompt': 'Auth?', 'multiple': True,
+                    'options': [{'id': 'google', 'label': 'Google'}, {'id': 'github', 'label': 'GitHub'}],
+                    'recommended_option_ids': ['google', 'github'],
+                },
+            ]),
+            timeout=1,
+        )
+    finally:
+        question_turn_ctx.reset(token)
+
+    assert events[0]['auto_submit_at'] is not None
+    assert '"auto_submitted": true' in str(result).lower()
+    assert 'SQLite' in str(result)
+
+    # Partial recommendations -> waits without auto-submit.
+    events.clear()
+    emitted = asyncio.Event()
+
+    async def emit_partial(ev):
+        events.append(ev)
+        emitted.set()
+
+    token = question_turn_ctx.set(QuestionTurnContext(
+        emit=emit_partial,
+        session_id='session-1',
+        stream_id='stream-multi-partial',
+        user_key='user-1',
+        allow_auto_submit=True,
+    ))
+    try:
+        running = asyncio.create_task(ask_user.run(questions=[
+            {
+                'id': 'db', 'prompt': 'Database?',
+                'options': [{'id': 'sqlite', 'label': 'SQLite'}, {'id': 'pg', 'label': 'Postgres'}],
+                'recommended_option_id': 'sqlite',
+            },
+            {
+                'id': 'name', 'prompt': 'Project name?',
+            },
+        ]))
+        await asyncio.wait_for(emitted.wait(), timeout=2)
+        assert events[0]['auto_submit_at'] is None
+        assert events[0]['auto_submit_seconds'] is None
+        await asyncio.sleep(0.03)
+        assert not running.done()
+        assert await resolve_question(
+            events[0]['request_id'], 'user-1', 'answer',
+            answers=[
+                {'question_id': 'db', 'option_ids': ['pg']},
+                {'question_id': 'name', 'text': 'Acme'},
+            ],
+        ) is True
+        result = await running
+    finally:
+        question_turn_ctx.reset(token)
+
+    assert 'Acme' in str(result)
+    assert '"auto_submitted": false' in str(result).lower()
+
+
+@pytest.mark.asyncio
+async def test_ask_user_waits_when_channel_disables_auto_submit(monkeypatch):
+    import cognitrix.questions.broker as broker
+    from cognitrix.assistant import proactivity
+
+    clear_tool_cache()
+    ask_user = ToolManager.get_by_name('ask_user')
+    monkeypatch.setattr(broker, 'AUTO_SUBMIT_SECONDS', 0.01)
+
+    async def rec_action(_user_key):
+        return 'recommended'
+
+    monkeypatch.setattr(proactivity, 'question_timeout_action_for', rec_action)
+    events = []
+    emitted = asyncio.Event()
+
+    async def emit(ev):
+        events.append(ev)
+        emitted.set()
+
+    # Non-web async channels (email, chat apps, CLI, ACP) default allow_auto_submit=False.
+    token = question_turn_ctx.set(QuestionTurnContext(
+        emit=emit,
+        session_id='session-1',
+        stream_id='email-session-1',
+        user_key='user-1',
+        allow_auto_submit=False,
+    ))
+    try:
+        running = asyncio.create_task(ask_user.run(
+            prompt='How should I continue?',
+            options=[
+                {'id': 'a', 'label': 'Continue'},
+                {'id': 'b', 'label': 'Stop'},
+            ],
+            recommended_option_id='a',
+        ))
+        await asyncio.wait_for(emitted.wait(), timeout=2)
+        assert events[0]['auto_submit_at'] is None
+        assert events[0]['auto_submit_seconds'] is None
+        await asyncio.sleep(0.03)
+        assert not running.done()
+        assert await resolve_question(events[0]['request_id'], 'user-1', 'answer', option_id='b') is True
+        result = await running
+    finally:
+        question_turn_ctx.reset(token)
+
+    assert '"option_id": "b"' in str(result)
+    assert '"auto_submitted": false' in str(result).lower()

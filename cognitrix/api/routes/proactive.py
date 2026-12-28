@@ -31,6 +31,7 @@ class ProactivityBody(BaseModel):
     brief_time: str | None = None
     daily_tokens: int | None = None
     muted: list[str] | None = None
+    question_timeout_action: Literal['recommended', 'wait'] | None = None
 
 
 class FeedbackBody(BaseModel):

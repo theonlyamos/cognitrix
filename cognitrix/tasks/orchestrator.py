@@ -604,21 +604,67 @@ async def _set_run_status(run: TaskRun, status: TaskRunStatus, *,
     return status == requested_status
 
 
-async def _set_task_status(task: 'Task', status, *, append_result: str | None = None) -> None:
+async def _set_task_status(
+    task: 'Task',
+    status,
+    *,
+    append_result: str | None = None,
+    completed_at: str | None = None,
+) -> None:
     """Partial task write. The orchestrator holds its Task copy for the whole
     run (minutes) — a full-row save at the end would clobber any edits the
     user made on the edit page mid-run. Results are re-read fresh before
     appending for the same reason."""
+    from cognitrix.devices import homes
+    from cognitrix.tasks.base import TaskStatus
+    from cognitrix.tasks.completion import _synced_outcome_supersedes
+    from cognitrix.tasks.run import format_run_timestamp, utc_now
+
     task_cls = type(task)
-    updates: dict[str, Any] = {'status': status.value}
+    status_val = getattr(status, 'value', status)
+    is_terminal = status_val in (
+        TaskStatus.COMPLETED.value,
+        TaskStatus.FAILED.value,
+        TaskStatus.CANCELLED.value,
+    )
+    fresh = None
+    if append_result is not None or is_terminal:
+        try:
+            fresh = await task_cls.get(task.id)
+        except Exception:
+            fresh = None
+    updates: dict[str, Any] = {'status': status_val}
+    if is_terminal:
+        finished_at = format_run_timestamp(completed_at) or utc_now()
+        target = fresh or task
+        if _synced_outcome_supersedes(target, finished_at):
+            synced_status = str(getattr(target, 'last_run_status', None) or '').strip().lower()
+            if synced_status in (
+                TaskStatus.COMPLETED.value,
+                TaskStatus.FAILED.value,
+                TaskStatus.CANCELLED.value,
+            ):
+                updates['status'] = synced_status
+                try:
+                    status = TaskStatus(synced_status)
+                except ValueError:
+                    pass
+        else:
+            device_id = homes.current_device_id(getattr(task, 'owner_id', None))
+            updates['last_run_status'] = status_val
+            updates['last_run_at'] = finished_at
+            updates['last_run_device'] = device_id
     if append_result is not None:
-        fresh = await task_cls.get(task.id)
         results = list((fresh.results if fresh else task.results) or [])
         results.append(append_result)
         updates['results'] = results
         task.results = results
     await task_cls.update_one({'id': task.id}, updates)
     task.status = status
+    if 'last_run_status' in updates:
+        task.last_run_status = updates['last_run_status']
+        task.last_run_at = updates['last_run_at']
+        task.last_run_device = updates['last_run_device']
 
 
 # ------------------------------------------------------------------- entry
@@ -1902,9 +1948,10 @@ async def run(
                 task,
                 TaskStatus.COMPLETED,
                 append_result=final_result.text,
+                completed_at=run_rec.completed_at,
             )
         elif run_rec.status == TaskRunStatus.CANCELLED:
-            await _set_task_status(task, TaskStatus.CANCELLED)
+            await _set_task_status(task, TaskStatus.CANCELLED, completed_at=run_rec.completed_at)
         else:
             logger.info(
                 "Task %s run %s was finalized externally (%s); not overwriting",
@@ -1934,7 +1981,7 @@ async def run(
             claim=claim,
         )
         if applied or run_rec.status == TaskRunStatus.CANCELLED:
-            await _set_task_status(task, TaskStatus.CANCELLED)
+            await _set_task_status(task, TaskStatus.CANCELLED, completed_at=run_rec.completed_at)
         logger.info("Task %s run %s cancelled", task.id, run_rec.id)
         return run_rec
 
@@ -1965,7 +2012,7 @@ async def run(
         authoritative = await TaskRun.get(run_rec.id)
         if authoritative and authoritative.status == TaskRunStatus.CANCELLED:
             _mirror_run_outcome(run_rec, authoritative)
-            await _set_task_status(task, TaskStatus.CANCELLED)
+            await _set_task_status(task, TaskStatus.CANCELLED, completed_at=run_rec.completed_at)
             return run_rec
 
         applied = await _set_run_status(
@@ -1977,9 +2024,9 @@ async def run(
             claim=claim,
         )
         if applied:
-            await _set_task_status(task, TaskStatus.FAILED)
+            await _set_task_status(task, TaskStatus.FAILED, completed_at=run_rec.completed_at)
         elif run_rec.status == TaskRunStatus.CANCELLED:
-            await _set_task_status(task, TaskStatus.CANCELLED)
+            await _set_task_status(task, TaskStatus.CANCELLED, completed_at=run_rec.completed_at)
         raise
 
     finally:

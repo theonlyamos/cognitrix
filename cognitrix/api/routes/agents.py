@@ -28,7 +28,7 @@ from cognitrix.common.security import (
     redact_secrets,
     require,
 )
-from cognitrix.questions.broker import resolve_question
+from cognitrix.questions.broker import has_pending_question, resolve_question
 from cognitrix.questions.models import QuestionAction
 from cognitrix.safety.permissions import normalize_agent_level, normalize_tool_permissions
 from cognitrix.session_ownership import (
@@ -1312,11 +1312,20 @@ async def approval_endpoint(request: Request, user=Depends(get_current_user), ct
 
 async def _answer_remote(user_key: str, kind: str, request_id: str, args: dict) -> bool:
     from cognitrix.devices import turns
+    from cognitrix.devices.calls import CallError
 
     prompt = turns.pending_remote(user_key, kind, request_id)
     if prompt and prompt.requires_runner(kind, args):
         raise HTTPException(status_code=409, detail=f'Open this chat on {prompt.answer_on_device} to answer.')
-    return await turns.answer(user_key, kind, request_id, args)
+    try:
+        return await turns.answer(user_key, kind, request_id, args)
+    except CallError as exc:
+        if exc.code == 'conflict':
+            raise HTTPException(
+                status_code=409,
+                detail=exc.message or 'Auto-submit rejected because the question is still pending.',
+            ) from None
+        return False
 
 
 @agents_api.get("/approval/rules", dependencies=[Depends(jwt_only)])
@@ -1357,7 +1366,7 @@ async def question_endpoint(request: Request, user=Depends(get_current_user)):
     data = await request.json()
     if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail='Invalid question action')
-    allowed = {'request_id', 'action', 'option_id', 'text', 'answers'}
+    allowed = {'request_id', 'action', 'option_id', 'text', 'answers', 'auto_submitted'}
     if set(data) - allowed:
         raise HTTPException(status_code=400, detail='Invalid question action fields')
 
@@ -1382,30 +1391,82 @@ async def question_endpoint(request: Request, user=Depends(get_current_user)):
     answers = data.get('answers')
     if answers is not None and (not isinstance(answers, list) or len(answers) > 4):
         raise HTTPException(status_code=400, detail='Invalid answers')
+    auto_submitted = data.get('auto_submitted')
+    if auto_submitted is not None and not isinstance(auto_submitted, bool):
+        raise HTTPException(status_code=400, detail='Invalid auto_submitted')
     if action is QuestionAction.ANSWER:
         if sum(v is not None for v in (option_id, text, answers)) != 1:
             raise HTTPException(
                 status_code=400,
                 detail='Answer requires exactly one of option_id, text or answers',
             )
-    elif option_id is not None or text is not None or answers is not None:
+        if text is not None:
+            stripped = text.strip()
+            if not stripped or len(stripped) > 4000:
+                raise HTTPException(
+                    status_code=400,
+                    detail='Answer text must be between 1 and 4000 characters',
+                )
+        if answers is not None:
+            for item in answers:
+                if not isinstance(item, dict):
+                    raise HTTPException(status_code=400, detail='Invalid answers')
+                if item.get('skipped') is True:
+                    continue
+                item_text = item.get('text')
+                if item_text is not None:
+                    if not isinstance(item_text, str):
+                        raise HTTPException(status_code=400, detail='Invalid answer text')
+                    stripped_item_text = item_text.strip()
+                    if len(stripped_item_text) > 4000:
+                        raise HTTPException(
+                            status_code=400,
+                            detail='Answer text must be at most 4000 characters',
+                        )
+                    raw_ids = item.get('option_ids')
+                    has_options = isinstance(raw_ids, list) and len(raw_ids) > 0
+                    if not stripped_item_text and not has_options:
+                        raise HTTPException(
+                            status_code=400,
+                            detail='Answer text must not be blank',
+                        )
+    elif option_id is not None or text is not None or answers is not None or auto_submitted is not None:
         raise HTTPException(
             status_code=400,
             detail=f'{action.value} does not accept an answer',
         )
 
+    user_key = _user_key(user)
+    auto_submitted_flag = bool(auto_submitted)
     resolved = await resolve_question(
         request_id,
-        _user_key(user),
+        user_key,
         action,
         option_id=option_id,
         text=text,
         answers=answers,
+        auto_submitted=auto_submitted_flag,
     )
+    if not resolved and not has_pending_question(request_id, user_key):
+        remote_args: dict[str, Any] = {
+            'action': action.value,
+            'option_id': option_id,
+            'text': text,
+            'answers': answers,
+        }
+        if auto_submitted is not None:
+            remote_args['auto_submitted'] = auto_submitted_flag
+        resolved = await _answer_remote(user_key, 'question', request_id, remote_args)
     if not resolved:
-        resolved = await _answer_remote(_user_key(user), 'question', request_id, {
-            'action': action.value, 'option_id': option_id, 'text': text, 'answers': answers})
-    if not resolved:
+        if (
+            action is QuestionAction.ANSWER
+            and auto_submitted_flag
+            and has_pending_question(request_id, user_key)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail='Auto-submit rejected because the question is still pending.',
+            )
         raise HTTPException(
             status_code=404,
             detail='Question request not found, invalid, or already resolved.',
@@ -1687,11 +1748,12 @@ async def agent_overview(agent_id: str, ctx: AuthContext = Depends(get_auth_cont
     from cognitrix.agents.access import can_view
     from cognitrix.agents.access import is_admin as _is_admin
     from cognitrix.api.routes.sessions import _session_summary, _visible_remote_sessions, is_arena_chat
-    from cognitrix.api.routes.tasks import _run_visible
+    from cognitrix.api.routes.tasks import _allow_synced_run_outcome, _run_visible
+    from cognitrix.devices import homes
     from cognitrix.session_ownership import principal_key
     from cognitrix.tasks import approvals
     from cognitrix.tasks.base import Task
-    from cognitrix.tasks.run import TaskRun, run_acl_allowed
+    from cognitrix.tasks.run import TaskRun, format_run_timestamp, run_acl_allowed, run_utc_timestamp
     from cognitrix.teams.base import Team
 
     agent = await _visible_agent_or_404(agent_id, ctx)
@@ -1728,12 +1790,13 @@ async def agent_overview(agent_id: str, ctx: AuthContext = Depends(get_auth_cont
         task_titles[str(task.id)] = task.title
         # Same run visibility as the task's own run list: on a shared task,
         # people only see the runs they started.
+        all_runs = list(await TaskRun.find({'task_id': task.id}) or [])
         runs = [
-            r for r in await TaskRun.find({'task_id': task.id}) or []
+            r for r in all_runs
             if run_acl_allowed(r, ctx) and await _run_visible(task, r, ctx, admin=admin)
         ]
         stamped = sorted(
-            ((_when(r.json().get('created_at') or r.queued_at), r) for r in runs),
+            ((run_utc_timestamp(r) or '', r) for r in runs),
             key=lambda pair: pair[0], reverse=True,
         )
         for when, run in stamped:
@@ -1742,10 +1805,28 @@ async def agent_overview(agent_id: str, ctx: AuthContext = Depends(get_auth_cont
                 if str(getattr(run.status, 'value', run.status)) == 'failed':
                     failed_week += 1
         last = stamped[0] if stamped else None
+        last_run_at = last[0] if last else None
+        last_run_status = str(getattr(last[1].status, 'value', last[1].status)) if last else None
+        task_status = str(getattr(task.status, 'value', task.status) or 'pending')
+        hidden_local = len(runs) < len(all_runs)
+        allow_synced = await _allow_synced_run_outcome(
+            task, ctx, hidden_local=hidden_local, admin=admin,
+        )
+        synced_status = str(getattr(task, 'last_run_status', None) or '').strip().lower()
+        synced_at = format_run_timestamp(getattr(task, 'last_run_at', None))
+        synced_device = str(getattr(task, 'last_run_device', None) or '').strip()
+        local_device = homes.current_device_id(getattr(task, 'owner_id', None))
+        same_local_device = last is not None and bool(local_device and synced_device == local_device)
+        if allow_synced and not same_local_device and synced_status in ('completed', 'failed', 'cancelled') and synced_at:
+            local_active = last_run_status in ('queued', 'running', 'cancelling')
+            if not local_active and (not last_run_at or synced_at > last_run_at):
+                last_run_at = synced_at
+                last_run_status = synced_status
+                task_status = synced_status
         tasks_out.append({
             'id': task.id,
             'title': task.title,
-            'status': str(getattr(task.status, 'value', task.status) or 'pending'),
+            'status': task_status,
             'schedule_enabled': bool(task.schedule_enabled),
             'schedule_at': task.schedule_at,
             'schedule_interval': task.schedule_interval,
@@ -1754,8 +1835,8 @@ async def agent_overview(agent_id: str, ctx: AuthContext = Depends(get_auth_cont
             'wake_at': task.wake_at if task.wake_pending else None,
             'wake_reason': task.wake_reason if task.wake_pending else None,
             'max_runs_per_day': task.max_runs_per_day,
-            'last_run_at': last[0] if last else None,
-            'last_run_status': str(getattr(last[1].status, 'value', last[1].status)) if last else None,
+            'last_run_at': last_run_at,
+            'last_run_status': last_run_status,
         })
 
     pending: list[dict] = []

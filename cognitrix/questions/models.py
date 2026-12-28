@@ -189,6 +189,8 @@ class QuestionSpec:
     # Every question on the card, in order (the fields above mirror the first
     # one for chat apps, mail and voice, which show one question at a time).
     questions: tuple[QuestionItem, ...] = field(default=())
+    # Whether ask_question honors the person's question_timeout_action setting.
+    respect_timeout_preference: bool = field(default=False)
 
     @property
     def items(self) -> tuple[QuestionItem, ...]:
@@ -199,6 +201,14 @@ class QuestionSpec:
             multiple=False, allow_free_text=self.allow_free_text,
             recommended_option_ids=(self.recommended_option_id,) if self.recommended_option_id else (),
         ),)
+
+    @property
+    def can_auto_submit_recommended(self) -> bool:
+        return (
+            not self.secret
+            and bool(self.items)
+            and all(item.recommended_option_ids for item in self.items)
+        )
 
     @property
     def auto_submit_seconds(self) -> int | None:

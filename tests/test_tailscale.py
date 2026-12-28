@@ -647,7 +647,7 @@ async def test_desktop_pages_get_the_security_policy_over_tailscale(monkeypatch)
     from cognitrix.api import main
 
     monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
-    assert main._content_security_policy() == ''                       # the app's own window
+    assert main._content_security_policy() == main._DESKTOP_CSP         # the app's own window
     assert main._content_security_policy(True) == main._DEFAULT_CSP    # a browser on the tailnet
 
 
