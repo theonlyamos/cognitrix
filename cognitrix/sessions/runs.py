@@ -132,6 +132,9 @@ class ChatRun:
     unsent: list[dict[str, Any]] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     _event_recorded_at: list[float] = field(default_factory=list, repr=False)
+    _event_seqs: list[int] = field(default_factory=list, repr=False)
+    _next_seq: int = field(default=0, repr=False)
+    _card_delta_indices: dict[str, int] = field(default_factory=dict, repr=False)
     finished_at: float | None = None
     # Messages waiting to be read by the running turn (see steer()).
     inbox: list[InboxMessage] = field(default_factory=list)
@@ -156,13 +159,60 @@ class ChatRun:
         self._changed.set()
         self._changed = asyncio.Event()
 
+    def _alloc_seq(self) -> int:
+        seq = self._next_seq
+        self._next_seq += 1
+        return seq
+
+    def _seq_at(self, idx: int) -> int:
+        if idx < len(self._event_seqs):
+            return self._event_seqs[idx]
+        return idx
+
+    def _remove_card_delta(self, tool_call_id: str) -> None:
+        pos = self._card_delta_indices.pop(tool_call_id, None)
+        if pos is None or not (0 <= pos < len(self.events)):
+            return
+        del self.events[pos]
+        if pos < len(self._event_recorded_at):
+            del self._event_recorded_at[pos]
+        if pos < len(self._event_seqs):
+            del self._event_seqs[pos]
+        for other_tid, idx in self._card_delta_indices.items():
+            if idx > pos:
+                self._card_delta_indices[other_tid] = idx - 1
+
     def record(self, event: dict[str, Any]) -> None:
         """Append one event the turn emitted (no-op once the run ended)."""
         if not self.running or not isinstance(event, dict):
             return
-        if event.get('type') in TERMINAL_TYPES:
+        kind = event.get('type')
+        if kind in TERMINAL_TYPES:
             self.finish(event)
             return
+        if kind == 'card_delta':
+            tid = event.get('tool_call_id')
+            if isinstance(tid, str) and tid:
+                existing_idx = self._card_delta_indices.get(tid)
+                if existing_idx is not None and 0 <= existing_idx < len(self.events):
+                    self.events[existing_idx] = dict(event)
+                    if existing_idx < len(self._event_recorded_at):
+                        self._event_recorded_at[existing_idx] = time.monotonic()
+                    if existing_idx < len(self._event_seqs):
+                        self._event_seqs[existing_idx] = self._alloc_seq()
+                    self._notify()
+                    return
+                if len(self.events) < MAX_EVENTS_PER_RUN:
+                    self.events.append(dict(event))
+                    self._event_recorded_at.append(time.monotonic())
+                    self._event_seqs.append(self._alloc_seq())
+                    self._card_delta_indices[tid] = len(self.events) - 1
+                    self._notify()
+                return
+        if kind == 'tool' and event.get('status') in ('completed', 'error'):
+            tid = event.get('tool_call_id')
+            if isinstance(tid, str) and tid:
+                self._remove_card_delta(tid)
         last = self.events[-1] if self.events else None
         if (
             last is not None
@@ -174,6 +224,7 @@ class ChatRun:
         elif len(self.events) < MAX_EVENTS_PER_RUN:
             self.events.append(dict(event))
             self._event_recorded_at.append(time.monotonic())
+            self._event_seqs.append(self._alloc_seq())
         else:
             return
         self._notify()
@@ -293,6 +344,7 @@ class ChatRun:
                 terminal['unsent'] = shown
         self.events.append(terminal)
         self._event_recorded_at.append(time.monotonic())
+        self._event_seqs.append(self._alloc_seq())
         self.status = _status_for(terminal)
         self.finished_at = time.monotonic()
         self.stop = None
@@ -329,40 +381,80 @@ class ChatRun:
         then only what was appended since. Yields ``IDLE`` after
         ``idle_timeout`` seconds without news.
         """
-        index = 0
-        sent = 0  # characters of events[index] already yielded (text events)
-        replay_cutoff = len(self.events)
+        tail_idx = 0
+        last_seq = -1
+        active_text_seq: int | None = None
+        sent = 0  # characters of the active mergeable text event already yielded
+        replay_seq_cutoff = max(self._next_seq, len(self.events))
         while True:
             progressed = False
-            while index < len(self.events):
-                event = self.events[index]
-                is_last = index == len(self.events) - 1
+            while True:
+                if tail_idx > len(self.events):
+                    tail_idx = len(self.events)
+                while tail_idx > 0:
+                    prev_seq = self._seq_at(tail_idx - 1)
+                    if prev_seq > last_seq or (active_text_seq is not None and prev_seq == active_text_seq):
+                        tail_idx -= 1
+                    else:
+                        break
+
+                best_idx: int | None = None
+                best_seq: int | None = None
+                if tail_idx < len(self.events):
+                    cand_seq = self._seq_at(tail_idx)
+                    if cand_seq > last_seq or (active_text_seq is not None and cand_seq == active_text_seq):
+                        best_idx = tail_idx
+                        best_seq = cand_seq
+                    else:
+                        tail_idx += 1
+                        continue
+                for pos in self._card_delta_indices.values():
+                    if 0 <= pos < tail_idx and pos < len(self.events):
+                        cand_seq = self._seq_at(pos)
+                        if cand_seq > last_seq and (best_seq is None or cand_seq < best_seq):
+                            best_idx = pos
+                            best_seq = cand_seq
+
+                if best_idx is None or best_seq is None:
+                    break
+
+                event = self.events[best_idx]
+                is_last = best_idx == len(self.events) - 1
                 if _mergeable(event):
                     content = event['content']
+                    if active_text_seq != best_seq:
+                        active_text_seq = best_seq
+                        sent = 0
                     if len(content) > sent:
                         yield {**event, 'content': content[sent:]}
                         sent = len(content)
                         progressed = True
                     if is_last and self.running:
                         break  # it may still grow
-                    index += 1
+                    last_seq = best_seq
+                    active_text_seq = None
                     sent = 0
+                    if best_idx == tail_idx:
+                        tail_idx += 1
                     continue
-                ev_idx = index
-                index += 1
+
+                last_seq = best_seq
+                active_text_seq = None
                 sent = 0
+                if best_idx == tail_idx:
+                    tail_idx += 1
                 progressed = True
-                rec_at = self._event_recorded_at[ev_idx] if ev_idx < len(self._event_recorded_at) else None
+                rec_at = self._event_recorded_at[best_idx] if best_idx < len(self._event_recorded_at) else None
                 if not _still_relevant(
                     event,
                     self.user_key,
                     running=self.running,
                     recorded_at=rec_at,
-                    is_replay=(ev_idx < replay_cutoff),
+                    is_replay=(best_seq < replay_seq_cutoff),
                 ):
                     continue
                 yield event
-            if not self.running and index >= len(self.events):
+            if not self.running:
                 return
             if progressed:
                 continue
