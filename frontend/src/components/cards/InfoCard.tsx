@@ -1167,11 +1167,13 @@ function executeLocalOps(
 
     if (isBlockedKey(op.key)) continue;
 
+    let mutated = false;
     if (op.op === 'toggle') {
       const next = !workingState[op.key];
       workingState[op.key] = next;
       updates[op.key] = next;
       hasUpdates = true;
+      mutated = true;
     } else if (op.op === 'inc') {
       const cur = typeof workingState[op.key] === 'number' ? (workingState[op.key] as number) : 0;
       let next = cur + (op.delta ?? 1);
@@ -1180,6 +1182,7 @@ function executeLocalOps(
       workingState[op.key] = next;
       updates[op.key] = next;
       hasUpdates = true;
+      mutated = true;
     } else if (op.op === 'set') {
       let nextVal: unknown;
       if (op.expr) {
@@ -1192,6 +1195,11 @@ function executeLocalOps(
       workingState[op.key] = nextVal as ExprValue;
       updates[op.key] = nextVal;
       hasUpdates = true;
+      mutated = true;
+    }
+
+    if (mutated && derived) {
+      workingState = evaluateDerived(workingState, derived);
     }
   }
 

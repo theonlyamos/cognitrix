@@ -153,9 +153,12 @@ const dirtyKeysByCard = new Map<string, Set<string>>();
 const resetPendingByCard = new Set<string>();
 const mutationVersion = new Map<string, number>();
 const syncTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const syncInFlight = new Set<string>();
+const syncQueued = new Map<string, { sessionId: string; cardId: string }>();
 
 let storageLoaded = false;
 let lastTimestamp = 0;
+let storeGeneration = 0;
 
 function bumpMutationVersion(key: string): number {
   const next = (mutationVersion.get(key) ?? 0) + 1;
@@ -366,6 +369,48 @@ function isRemoteSession(sessionId: string | null | undefined): sessionId is str
   return typeof sessionId === 'string' && sessionId.trim().length > 0 && sessionId !== 'local';
 }
 
+async function flushServerSync(sessionId: string, cardId: string): Promise<void> {
+  const key = cardKey(sessionId, cardId);
+
+  // Serialize writes per card so a slow in-flight PATCH cannot finish after a
+  // newer edit or reset and overwrite the latest snapshot on the server.
+  if (syncInFlight.has(key)) {
+    syncQueued.set(key, { sessionId, cardId });
+    return;
+  }
+
+  syncQueued.delete(key);
+  syncInFlight.add(key);
+
+  const generation = storeGeneration;
+  const versionAtSend = getMutationVersion(key);
+  const entry = entries.get(key);
+  const statePayload = entry ? { ...entry.overrides } : {};
+  const url = `/sessions/${encodeURIComponent(sessionId)}/cards/${encodeURIComponent(cardId)}/state`;
+
+  try {
+    await api.patch(url, { state: statePayload });
+    if (generation !== storeGeneration) return;
+    if (getMutationVersion(key) === versionAtSend) {
+      resetPendingByCard.delete(key);
+      dirtyKeysByCard.delete(key);
+    }
+  } catch {
+    // Offline or backend unavailable: local overrides remain persisted in localStorage.
+  } finally {
+    if (generation === storeGeneration) {
+      syncInFlight.delete(key);
+      const queued = syncQueued.get(key);
+      if (queued) {
+        syncQueued.delete(key);
+        if (!syncTimers.has(key)) {
+          void flushServerSync(queued.sessionId, queued.cardId);
+        }
+      }
+    }
+  }
+}
+
 function scheduleServerSync(sessionId: string | null | undefined, cardId: string): void {
   if (!isRemoteSession(sessionId)) return;
   const key = cardKey(sessionId, cardId);
@@ -373,24 +418,11 @@ function scheduleServerSync(sessionId: string | null | undefined, cardId: string
   if (existing !== undefined) {
     clearTimeout(existing);
   }
+  syncQueued.delete(key);
 
   const timer = setTimeout(() => {
     syncTimers.delete(key);
-    const versionAtSend = getMutationVersion(key);
-    const entry = entries.get(key);
-    const statePayload = entry ? { ...entry.overrides } : {};
-    const url = `/sessions/${encodeURIComponent(sessionId)}/cards/${encodeURIComponent(cardId)}/state`;
-    void api.patch(url, { state: statePayload }).then(
-      () => {
-        if (getMutationVersion(key) === versionAtSend) {
-          resetPendingByCard.delete(key);
-          dirtyKeysByCard.delete(key);
-        }
-      },
-      () => {
-        // Offline or backend unavailable: local overrides remain persisted in localStorage.
-      },
-    );
+    void flushServerSync(sessionId, cardId);
   }, SYNC_DEBOUNCE_MS);
 
   syncTimers.set(key, timer);
@@ -601,6 +633,7 @@ export function migrateCardState(
     clearTimeout(pendingTimer);
     syncTimers.delete(fromKey);
   }
+  syncQueued.delete(fromKey);
 
   const fromEntry = entries.get(fromKey);
   const fromDirty = dirtyKeysByCard.get(fromKey);
@@ -903,6 +936,9 @@ export function clearCardStateStoreForTests(): void {
     clearTimeout(timer);
   }
   syncTimers.clear();
+  syncInFlight.clear();
+  syncQueued.clear();
+  storeGeneration += 1;
   entries.clear();
   snapshots.clear();
   listenersByKey.clear();

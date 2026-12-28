@@ -14,7 +14,7 @@ import {
   parseCard,
   parsePress,
 } from '@/lib/cards';
-import { clearCardStateStoreForTests } from '@/lib/cardStateStore';
+import { clearCardStateStoreForTests, getCardOverrides } from '@/lib/cardStateStore';
 import {
   clearInteractiveCardRegistry,
   getInteractiveCard,
@@ -826,5 +826,102 @@ describe('Show_Card v2 reactive calculator, controls, ops, repeat, visibleWhen &
 
     // Inline header button has 44px mobile touch target (UI-17)
     expect(screen.getByRole('button', { name: 'Save as Artifact' }).className).toContain('min-h-11');
+  });
+
+  it('recomputes derived state between sequential local ops (inc, toggle, set)', async () => {
+    const card = parseCard({
+      id: 'card_seq_derived',
+      version: 2,
+      title: 'Sequential Derived Ops',
+      state: { qty: 1, saved: 0, vip: false, note: '' },
+      derived: {
+        total: 'qty * 10',
+        discounted: 'vip ? total * 0.5 : total',
+      },
+      blocks: [
+        {
+          type: 'fields',
+          items: [
+            { label: 'Qty', value: { $expr: 'qty' } },
+            { label: 'Total', value: { $expr: 'total' } },
+            { label: 'Saved', value: { $expr: 'saved' } },
+            { label: 'Note', value: { $expr: 'note' } },
+          ],
+        },
+        {
+          type: 'actions',
+          buttons: [
+            {
+              label: 'Inc and save total',
+              kind: 'local',
+              ops: [
+                { op: 'inc', key: 'qty', delta: 1 },
+                { op: 'set', key: 'saved', value: { $expr: 'total' } },
+              ],
+            },
+            {
+              label: 'Toggle VIP and note',
+              kind: 'local',
+              ops: [
+                { op: 'toggle', key: 'vip' },
+                { op: 'set', key: 'note', expr: 'concat("VIP=", discounted)' },
+              ],
+            },
+            {
+              label: 'Set qty 5 and save discounted',
+              kind: 'local',
+              ops: [
+                { op: 'set', key: 'qty', value: 5 },
+                { op: 'set', key: 'saved', value: { $expr: 'discounted' } },
+              ],
+            },
+          ],
+        },
+      ],
+    })!;
+
+    render(<InfoCard card={card} sessionId="sess_seq_derived" />);
+
+    const qtyField = screen.getByText('Qty').parentElement!;
+    const totalField = screen.getByText('Total').parentElement!;
+    const savedField = screen.getByText('Saved').parentElement!;
+    const noteField = screen.getByText('Note').parentElement!;
+
+    // Initial state: qty=1, total=10, saved=0
+    expect(within(qtyField).getByText('1')).toBeInTheDocument();
+    expect(within(totalField).getByText('10')).toBeInTheDocument();
+    expect(within(savedField).getByText('0')).toBeInTheDocument();
+
+    // 1. inc qty (1 -> 2) must recompute total (10 -> 20) before saving total
+    await userEvent.click(screen.getByRole('button', { name: 'Inc and save total' }));
+    expect(within(qtyField).getByText('2')).toBeInTheDocument();
+    expect(within(totalField).getByText('20')).toBeInTheDocument();
+    expect(within(savedField).getByText('20')).toBeInTheDocument();
+    expect(getCardOverrides('sess_seq_derived', 'card_seq_derived')).toEqual({
+      qty: 2,
+      saved: 20,
+    });
+
+    // 2. toggle vip (false -> true) must recompute chained derived discounted (20 -> 10)
+    await userEvent.click(screen.getByRole('button', { name: 'Toggle VIP and note' }));
+    expect(within(noteField).getByText('VIP=10')).toBeInTheDocument();
+    expect(getCardOverrides('sess_seq_derived', 'card_seq_derived')).toEqual({
+      qty: 2,
+      saved: 20,
+      vip: true,
+      note: 'VIP=10',
+    });
+
+    // 3. set qty (2 -> 5) must recompute total (50) and chained discounted (25) before saving
+    await userEvent.click(screen.getByRole('button', { name: 'Set qty 5 and save discounted' }));
+    expect(within(qtyField).getByText('5')).toBeInTheDocument();
+    expect(within(totalField).getByText('50')).toBeInTheDocument();
+    expect(within(savedField).getByText('25')).toBeInTheDocument();
+    expect(getCardOverrides('sess_seq_derived', 'card_seq_derived')).toEqual({
+      qty: 5,
+      saved: 25,
+      vip: true,
+      note: 'VIP=10',
+    });
   });
 });

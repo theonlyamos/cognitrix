@@ -477,4 +477,110 @@ describe('cardStateStore', () => {
     });
     expect(getCardOverrides('sess-rec', 'c-safe')).toEqual({ x: 42 });
   });
+
+  it('serializes per-card PATCH writes so slow requests cannot overwrite newer edits or resets', async () => {
+    vi.useFakeTimers();
+    const serverState: Record<string, Record<string, unknown>> = {};
+    const pendingByCall: Array<{
+      url: string;
+      state: Record<string, unknown>;
+      resolve: () => void;
+      reject: (err: Error) => void;
+    }> = [];
+
+    const patchSpy = vi.spyOn(api, 'patch').mockImplementation((url, body) => {
+      const state = { ...((body as { state: Record<string, unknown> }).state) };
+      return new Promise((resolve, reject) => {
+        pendingByCall.push({
+          url: String(url),
+          state,
+          resolve: () => {
+            const match = String(url).match(/\/cards\/([^/]+)\/state$/);
+            if (match) {
+              const cid = decodeURIComponent(match[1]);
+              if (Object.keys(state).length === 0) {
+                delete serverState[cid];
+              } else {
+                serverState[cid] = state;
+              }
+            }
+            resolve({ data: { ok: true } } as never);
+          },
+          reject: (err: Error) => reject(err),
+        });
+      });
+    });
+
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async () => ({
+      data: { states: { ...serverState } },
+    }) as never);
+
+    // 1. Edit qty=1 and let debounce start PATCH #1 (remains in flight > 400ms)
+    setCardStateKey('sess-ser', 'c-1', 'qty', 1);
+    await vi.advanceTimersByTimeAsync(SYNC_DEBOUNCE_MS);
+    expect(patchSpy).toHaveBeenCalledTimes(1);
+    expect(pendingByCall[0].state).toEqual({ qty: 1 });
+
+    // 2. While PATCH #1 is still in flight, edit qty=2 and advance past debounce.
+    // A second PATCH for c-1 must NOT start concurrently.
+    setCardStateKey('sess-ser', 'c-1', 'qty', 2);
+    await vi.advanceTimersByTimeAsync(SYNC_DEBOUNCE_MS);
+    expect(patchSpy).toHaveBeenCalledTimes(1);
+
+    // Unrelated card c-2 in the same session CAN still sync concurrently.
+    setCardStateKey('sess-ser', 'c-2', 'flag', true);
+    await vi.advanceTimersByTimeAsync(SYNC_DEBOUNCE_MS);
+    expect(patchSpy).toHaveBeenCalledTimes(2);
+    expect(pendingByCall[1].url).toContain('/cards/c-2/state');
+    pendingByCall[1].resolve();
+    await Promise.resolve();
+
+    // 3. Another edit qty=3 while PATCH #1 is still in flight coalesces into the follow-up.
+    setCardStateKey('sess-ser', 'c-1', 'qty', 3);
+    await vi.advanceTimersByTimeAsync(SYNC_DEBOUNCE_MS);
+    expect(patchSpy).toHaveBeenCalledTimes(2);
+
+    // 4. PATCH #1 finishes -> follow-up PATCH for c-1 starts with latest { qty: 3 }
+    pendingByCall[0].resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(patchSpy).toHaveBeenCalledTimes(3);
+    expect(pendingByCall[2].url).toContain('/cards/c-1/state');
+    expect(pendingByCall[2].state).toEqual({ qty: 3 });
+
+    pendingByCall[2].resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(serverState['c-1']).toEqual({ qty: 3 });
+
+    // Hydrating from server retains qty=3 (not clobbered back to qty=1)
+    await act(async () => {
+      await hydrateSessionCardStates('sess-ser');
+    });
+    expect(getCardOverrides('sess-ser', 'c-1')).toEqual({ qty: 3 });
+
+    // 5. Reset while a PATCH is in flight also serializes so the earlier write cannot undo the reset
+    setCardStateKey('sess-ser', 'c-1', 'qty', 4);
+    await vi.advanceTimersByTimeAsync(SYNC_DEBOUNCE_MS);
+    expect(patchSpy).toHaveBeenCalledTimes(4);
+    expect(pendingByCall[3].state).toEqual({ qty: 4 });
+
+    resetCardState('sess-ser', 'c-1');
+    await vi.advanceTimersByTimeAsync(SYNC_DEBOUNCE_MS);
+    expect(patchSpy).toHaveBeenCalledTimes(4);
+
+    // Even if PATCH #4 rejects (network blip), the queued reset PATCH still runs
+    pendingByCall[3].reject(new Error('timeout'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(patchSpy).toHaveBeenCalledTimes(5);
+    expect(pendingByCall[4].state).toEqual({});
+
+    pendingByCall[4].resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(serverState['c-1']).toBeUndefined();
+
+    await act(async () => {
+      await hydrateSessionCardStates('sess-ser');
+    });
+    expect(getCardOverrides('sess-ser', 'c-1')).toEqual({});
+    expect(getSpy).toHaveBeenCalledTimes(2);
+  });
 });
