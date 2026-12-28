@@ -6,7 +6,7 @@ import logging
 import math
 import re
 import weakref
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Annotated, Any
 
@@ -1749,13 +1749,11 @@ async def patch_card_state(
         return {'ok': True, 'card_id': clean_card_id, 'state': {}}
 
     user_id = principal_key(ctx.user)
-    now_iso = datetime.now(UTC).isoformat().replace('+00:00', 'Z')
 
     existing = await CardState.find_one({'session_id': sid, 'card_id': clean_card_id})
     if existing is not None:
         existing.state = clean_state
         existing.user_id = user_id
-        existing.updated_at = now_iso
         await existing.save()
         saved = dict(existing.state)
     else:
@@ -1770,7 +1768,6 @@ async def patch_card_state(
             card_id=clean_card_id,
             user_id=user_id,
             state=clean_state,
-            updated_at=now_iso,
         )
         try:
             await row.save()
@@ -1782,7 +1779,6 @@ async def patch_card_state(
                 raise
             raced.state = clean_state
             raced.user_id = user_id
-            raced.updated_at = now_iso
             await raced.save()
             saved = dict(raced.state)
 

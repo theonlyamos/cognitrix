@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -1155,7 +1156,9 @@ async def _create_owned_session(user_id: str, agent_id: str = 'agent-1'):
 @pytest.mark.asyncio
 async def test_card_state_endpoints_happy_path_and_ownership_isolation(tmp_path):
     from cognitrix.api.routes import sessions as routes
-    from cognitrix.api.routes.sessions import CardStatePatch
+    from cognitrix.api.routes.sessions import CardState, CardStatePatch
+
+    assert CardState.model_fields['updated_at'].annotation is datetime
 
     await _init_state_db(tmp_path)
     s_alice = await _create_owned_session('alice')
@@ -1179,6 +1182,9 @@ async def test_card_state_endpoints_happy_path_and_ownership_isolation(tmp_path)
         'card_id': 'card_abc-1.2:3',
         'state': {'discountPct': 15, 'region': 'EMEA', 'nested': {'level2': {'level3': True}}},
     }
+    inserted_row = await CardState.find_one({'session_id': str(s_alice.id), 'card_id': 'card_abc-1.2:3'})
+    assert inserted_row is not None
+    assert isinstance(inserted_row.updated_at, datetime)
 
     # Save second card state and update first card state
     await routes.patch_card_state(
@@ -1194,6 +1200,9 @@ async def test_card_state_endpoints_happy_path_and_ownership_isolation(tmp_path)
         alice_ctx,
     )
     assert patch1_updated == {'ok': True, 'card_id': 'card_abc-1.2:3', 'state': {'discountPct': 25}}
+    updated_row = await CardState.find_one({'session_id': str(s_alice.id), 'card_id': 'card_abc-1.2:3'})
+    assert updated_row is not None
+    assert isinstance(updated_row.updated_at, datetime)
 
     # Persists across GET requests
     fetched = await routes.get_card_states(str(s_alice.id), alice_ctx)

@@ -39,9 +39,8 @@ class CardState(Model):
     card_id: str
     user_id: str = ''
     state: dict[str, Any] = Field(default_factory=dict)
-    updated_at: str = ''
 
-    @field_validator('session_id', 'card_id', 'user_id', 'updated_at', mode='before')
+    @field_validator('session_id', 'card_id', 'user_id', mode='before')
     @classmethod
     def _coerce_text(cls, value: Any) -> str:
         return '' if value is None else str(value)
