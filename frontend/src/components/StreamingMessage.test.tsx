@@ -84,6 +84,41 @@ describe('partitionMarkdownBlocks', () => {
       'After',
     ]);
   });
+
+  it('keeps consecutive loose ordered and unordered list items in a single block', () => {
+    const looseOrdered = '1. First\n\n1. Second\n\n1. Third\n\nAfter list.';
+    expect(partitionMarkdownBlocks(looseOrdered)).toEqual([
+      '1. First\n\n1. Second\n\n1. Third',
+      'After list.',
+    ]);
+
+    const looseUnordered = '- Alpha\n\n- Beta\n\n- Gamma\n\nOutro.';
+    expect(partitionMarkdownBlocks(looseUnordered)).toEqual([
+      '- Alpha\n\n- Beta\n\n- Gamma',
+      'Outro.',
+    ]);
+
+    // Switching list marker type or encountering a thematic break still starts a new block
+    const mixedLists = '1. One\n\n- Bullet\n\n- - -';
+    expect(partitionMarkdownBlocks(mixedLists)).toEqual([
+      '1. One',
+      '- Bullet',
+      '- - -',
+    ]);
+
+    const { container } = render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-loose-ol"
+          content={'1. First\n\n1. Second\n\n1. Third'}
+          streaming={false}
+        />,
+      ),
+    );
+    const lists = container.querySelectorAll('ol');
+    expect(lists).toHaveLength(1);
+    expect(lists[0].querySelectorAll('li')).toHaveLength(3);
+  });
 });
 
 describe('StreamingMessage GFM reference & footnote rendering (FE-3)', () => {

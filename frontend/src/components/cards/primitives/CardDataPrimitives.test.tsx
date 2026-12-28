@@ -505,7 +505,7 @@ describe('CardEmbed', () => {
 
     expect(iframe.getAttribute('referrerpolicy')).toBe('no-referrer');
     expect(iframe.getAttribute('srcdoc')).toBeNull();
-    expect(iframe.getAttribute('src')).toMatch(new RegExp(`${CARD_EMBED_FRAME_PATH.replace(/\//g, '\\/')}$`));
+    expect(iframe.getAttribute('src')?.endsWith(CARD_EMBED_FRAME_PATH)).toBe(true);
     expect(CARD_EMBED_CSP).toContain("connect-src 'none'");
     expect(CARD_EMBED_CSP).toContain("script-src 'unsafe-inline'");
 

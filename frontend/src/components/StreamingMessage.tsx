@@ -6,8 +6,20 @@ const CLOSE_FENCE_BODY_RE = /^[ \t]*(`{3,}|~{3,})[ \t]*$/;
 const BLOCKQUOTE_PREFIX_RE = /^[ ]{0,3}>[ \t]?/;
 const BLANK_LINE_RE = /^[ \t]*$/;
 const LIST_ITEM_RE = /^[ ]{0,3}(?:[-*+]|\d{1,9}[.)])[ \t]/;
+const ORDERED_LIST_ITEM_RE = /^[ ]{0,3}\d{1,9}([.)])[ \t]/;
+const UNORDERED_LIST_ITEM_RE = /^[ ]{0,3}([-*+])[ \t]/;
+const THEMATIC_BREAK_RE = /^[ ]{0,3}(?:(-[ \t]*){3,}|(\*[ \t]*){3,}|(_[ \t]*){3,})$/;
 const INDENTED_CONTINUATION_RE = /^(?: {4}|\t)/;
 const REF_OR_FOOTNOTE_DEF_RE = /^[ ]{0,3}\[[^\]]+\]:/;
+
+function listMarkerKind(line: string): string | null {
+  if (THEMATIC_BREAK_RE.test(line)) return null;
+  const ordered = ORDERED_LIST_ITEM_RE.exec(line);
+  if (ordered) return `ol:${ordered[1]}`;
+  const unordered = UNORDERED_LIST_ITEM_RE.exec(line);
+  if (unordered) return `ul:${unordered[1]}`;
+  return null;
+}
 
 function stripBlockquotePrefix(line: string): { depth: number; rest: string } {
   let rest = line;
@@ -77,12 +89,14 @@ export function partitionMarkdownBlocks(content: string): string[] {
   let fenceChar: '`' | '~' | null = null;
   let fenceLen = 0;
   let fenceQuoteDepth = 0;
+  let activeListKind: string | null = null;
 
   const flush = () => {
     if (current.length > 0) {
       blocks.push(current.join('\n'));
       current = [];
     }
+    activeListKind = null;
   };
 
   for (const line of lines) {
@@ -113,16 +127,25 @@ export function partitionMarkdownBlocks(content: string): string[] {
       continue;
     }
 
+    const lineListKind = listMarkerKind(line);
     if (pendingBlanks.length > 0) {
-      const isListBlock = current.some((l) => LIST_ITEM_RE.test(l));
+      const isListBlock = activeListKind !== null || current.some((l) => LIST_ITEM_RE.test(l));
+      const isLooseListItem =
+        activeListKind !== null && lineListKind !== null && lineListKind === activeListKind;
       const isContinuation =
-        INDENTED_CONTINUATION_RE.test(line) || (isListBlock && /^ {2,}/.test(line));
+        INDENTED_CONTINUATION_RE.test(line) ||
+        (isListBlock && /^ {2,}/.test(line)) ||
+        isLooseListItem;
       if (isContinuation) {
         current.push(...pendingBlanks);
       } else {
         flush();
       }
       pendingBlanks = [];
+    }
+
+    if (lineListKind !== null && activeListKind === null && !INDENTED_CONTINUATION_RE.test(line)) {
+      activeListKind = lineListKind;
     }
 
     const open = OPEN_FENCE_BODY_RE.exec(rest);

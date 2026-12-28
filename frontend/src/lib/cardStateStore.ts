@@ -155,6 +155,7 @@ const mutationVersion = new Map<string, number>();
 const syncTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const syncInFlight = new Set<string>();
 const syncQueued = new Map<string, { sessionId: string; cardId: string }>();
+const evictedPendingPayloads = new Map<string, Record<string, ExprValue>>();
 
 let storageLoaded = false;
 let lastTimestamp = 0;
@@ -322,6 +323,19 @@ function notifyKey(key: string): void {
   }
 }
 
+function evictCachedEntry(evictKey: string): void {
+  const evicted = entries.get(evictKey);
+  if (
+    evicted &&
+    (syncTimers.has(evictKey) || syncQueued.has(evictKey)) &&
+    !resetPendingByCard.has(evictKey)
+  ) {
+    evictedPendingPayloads.set(evictKey, { ...evicted.overrides });
+  }
+  entries.delete(evictKey);
+  snapshots.delete(evictKey);
+}
+
 function pruneAndPersist(): void {
   // Drop completely empty entries
   for (const [key, entry] of entries) {
@@ -336,9 +350,7 @@ function pruneAndPersist(): void {
     const sorted = Array.from(entries.entries()).sort((a, b) => a[1].updatedAt - b[1].updatedAt);
     const toRemove = sorted.length - MAX_STORED_CARDS;
     for (let i = 0; i < toRemove; i += 1) {
-      const evictKey = sorted[i][0];
-      entries.delete(evictKey);
-      snapshots.delete(evictKey);
+      evictCachedEntry(sorted[i][0]);
     }
   }
 
@@ -356,8 +368,7 @@ function pruneAndPersist(): void {
   while (utf8ByteLength(serialized) > MAX_STORED_BYTES && idx < sortedAsc.length) {
     const evictKey = sortedAsc[idx][0];
     delete cardsObj[evictKey];
-    entries.delete(evictKey);
-    snapshots.delete(evictKey);
+    evictCachedEntry(evictKey);
     idx += 1;
     serialized = JSON.stringify(payload);
   }
@@ -385,7 +396,12 @@ async function flushServerSync(sessionId: string, cardId: string): Promise<void>
   const generation = storeGeneration;
   const versionAtSend = getMutationVersion(key);
   const entry = entries.get(key);
-  const statePayload = entry ? { ...entry.overrides } : {};
+  const evictedPayload = evictedPendingPayloads.get(key);
+  const statePayload = entry
+    ? { ...entry.overrides }
+    : evictedPayload
+      ? { ...evictedPayload }
+      : {};
   const url = `/sessions/${encodeURIComponent(sessionId)}/cards/${encodeURIComponent(cardId)}/state`;
 
   try {
@@ -394,9 +410,13 @@ async function flushServerSync(sessionId: string, cardId: string): Promise<void>
     if (getMutationVersion(key) === versionAtSend) {
       resetPendingByCard.delete(key);
       dirtyKeysByCard.delete(key);
+      evictedPendingPayloads.delete(key);
     }
   } catch {
     // Offline or backend unavailable: local overrides remain persisted in localStorage.
+    if (generation === storeGeneration && getMutationVersion(key) === versionAtSend) {
+      evictedPendingPayloads.delete(key);
+    }
   } finally {
     if (generation === storeGeneration) {
       syncInFlight.delete(key);
@@ -518,6 +538,7 @@ export function setCardStateKey(
   }
   dirty.add(stateKey);
   resetPendingByCard.delete(key);
+  evictedPendingPayloads.delete(key);
   bumpMutationVersion(key);
 
   pruneAndPersist();
@@ -578,6 +599,7 @@ export function patchCardState(
   }
   for (const field of touched) dirty.add(field);
   resetPendingByCard.delete(key);
+  evictedPendingPayloads.delete(key);
   bumpMutationVersion(key);
 
   pruneAndPersist();
@@ -607,6 +629,7 @@ export function resetCardState(
   }
 
   dirtyKeysByCard.delete(key);
+  evictedPendingPayloads.delete(key);
   resetPendingByCard.add(key);
   bumpMutationVersion(key);
 
@@ -636,19 +659,21 @@ export function migrateCardState(
   syncQueued.delete(fromKey);
 
   const fromEntry = entries.get(fromKey);
+  const fromEvicted = evictedPendingPayloads.get(fromKey);
+  const fromOverrides = fromEntry?.overrides ?? fromEvicted;
   const fromDirty = dirtyKeysByCard.get(fromKey);
   const fromResetPending = resetPendingByCard.has(fromKey);
 
-  if (!fromEntry && !fromDirty && !fromResetPending) return;
+  if (!fromEntry && !fromEvicted && !fromDirty && !fromResetPending) return;
 
   const toEntry = entries.get(toKey);
   const nextOverrides: Record<string, ExprValue> = toEntry ? { ...toEntry.overrides } : {};
   let movedOverrides = false;
 
-  if (fromEntry) {
-    for (const field of Object.keys(fromEntry.overrides)) {
+  if (fromOverrides) {
+    for (const field of Object.keys(fromOverrides)) {
       if (isBlockedKey(field) || objectHasOwn(nextOverrides, field)) continue;
-      nextOverrides[field] = fromEntry.overrides[field];
+      nextOverrides[field] = fromOverrides[field];
       if (!fitsCardBounds(nextOverrides)) {
         delete nextOverrides[field];
         continue;
@@ -693,6 +718,8 @@ export function migrateCardState(
   snapshots.delete(fromKey);
   dirtyKeysByCard.delete(fromKey);
   resetPendingByCard.delete(fromKey);
+  evictedPendingPayloads.delete(fromKey);
+  evictedPendingPayloads.delete(toKey);
   bumpMutationVersion(fromKey);
   bumpMutationVersion(toKey);
 
@@ -864,9 +891,9 @@ export async function hydrateSessionCardStates(sessionId: string): Promise<void>
   const changedKeys: string[] = [];
 
   for (const [key, rawRemote] of targetKeys) {
-    // Do not clobber a card that was locally reset while reset PATCH is pending
-    // or mutated locally while this GET was in flight.
-    if (resetPendingByCard.has(key)) continue;
+    // Do not clobber a card that was locally reset while reset PATCH is pending,
+    // has an evicted pending write awaiting sync, or was mutated while GET was in flight.
+    if (resetPendingByCard.has(key) || evictedPendingPayloads.has(key)) continue;
     if (getMutationVersion(key) !== (versionSnapshot.get(key) ?? 0)) continue;
 
     const remoteClean = rawRemote ? sanitizeStateObject(rawRemote) : {};
@@ -938,6 +965,7 @@ export function clearCardStateStoreForTests(): void {
   syncTimers.clear();
   syncInFlight.clear();
   syncQueued.clear();
+  evictedPendingPayloads.clear();
   storeGeneration += 1;
   entries.clear();
   snapshots.clear();

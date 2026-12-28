@@ -583,4 +583,35 @@ describe('cardStateStore', () => {
     expect(getCardOverrides('sess-ser', 'c-1')).toEqual({});
     expect(getSpy).toHaveBeenCalledTimes(2);
   });
+
+  it('preserves pending PATCH payloads when LRU storage cap evicts earlier edited cards', async () => {
+    vi.useFakeTimers();
+    const sentByCard = new Map<string, Record<string, unknown>>();
+    const patchSpy = vi.spyOn(api, 'patch').mockImplementation((url: string, body: unknown) => {
+      const m = /\/cards\/([^/]+)\/state$/.exec(url);
+      if (m) {
+        sentByCard.set(decodeURIComponent(m[1]), (body as { state: Record<string, unknown> }).state);
+      }
+      return Promise.resolve({ data: { ok: true } }) as never;
+    });
+
+    const payload10k = 'z'.repeat(10_000);
+    for (let i = 0; i < 40; i += 1) {
+      setCardStateKey('sess-evict', `ev-${i}`, 'blob', `${i}:${payload10k}`);
+    }
+
+    // Storage cap evicted earliest cards from localStorage
+    const persisted = JSON.parse(localStorage.getItem(CARD_STATE_STORAGE_KEY) || '{}') as {
+      cards: Record<string, unknown>;
+    };
+    expect(persisted.cards[cardKey('sess-evict', 'ev-0')]).toBeUndefined();
+    expect(persisted.cards[cardKey('sess-evict', 'ev-39')]).toBeDefined();
+
+    // Advancing debounce must still sync the evicted cards' edits rather than sending `{}` (server reset)
+    await vi.advanceTimersByTimeAsync(SYNC_DEBOUNCE_MS);
+    expect(patchSpy).toHaveBeenCalledTimes(40);
+    expect(sentByCard.get('ev-0')).toEqual({ blob: `0:${payload10k}` });
+    expect(sentByCard.get('ev-5')).toEqual({ blob: `5:${payload10k}` });
+    expect(sentByCard.get('ev-39')).toEqual({ blob: `39:${payload10k}` });
+  });
 });
