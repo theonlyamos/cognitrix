@@ -128,8 +128,17 @@ function parseExternalImageSrc(src: string): { url: string; hostname: string } |
   return null;
 }
 
+function stripControlChars(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code > 0x1f && code !== 0x7f) out += value[i];
+  }
+  return out;
+}
+
 function isUnsafeHref(url: string): boolean {
-  const clean = url.replace(/[\u0000-\u001f\u007f]+/g, '').trim();
+  const clean = stripControlChars(url).trim();
   if (!clean) return true;
   if (clean.startsWith('//') || clean.startsWith('/\\') || clean.startsWith('\\')) return true;
   if (/^(javascript|vbscript|data):/i.test(clean)) return true;

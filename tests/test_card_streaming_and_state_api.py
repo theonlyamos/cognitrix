@@ -1358,6 +1358,23 @@ async def test_card_states_cleared_on_session_clear_and_delete(tmp_path, monkeyp
     assert (await CardState.find({'session_id': str(s2.id)}) or []) == []
 
 
+@pytest.mark.sqlite_only
+@pytest.mark.asyncio
+async def test_card_state_schema_creates_unique_sqlite_index(tmp_path):
+    from odbms import DBMS
+
+    from cognitrix.config import _ensure_schema
+
+    db_file = str(tmp_path / 'card-state-idx.db')
+    await DBMS.initialize_async('sqlite', database=db_file)
+    await _ensure_schema()
+
+    idx_rows = await DBMS.Database.query("PRAGMA index_list('card_states')")
+    idx_map = {row['name']: row for row in (idx_rows or [])}
+    assert 'ux_card_states_session_card' in idx_map
+    assert int(idx_map['ux_card_states_session_card']['unique']) == 1
+
+
 @pytest.mark.asyncio
 async def test_card_state_empty_patch_deletes_row_and_schema_and_device_cleanup(tmp_path, monkeypatch):
     # BE-11: empty {} patch deletes row, config._ensure_schema registers table +
@@ -1365,6 +1382,7 @@ async def test_card_state_empty_patch_deletes_row_and_schema_and_device_cleanup(
     # get/patch check bool return, and devices/chats._clean_up_deleted clears CardState.
     from odbms import DBMS
 
+    import cognitrix.config as cfg_mod
     from cognitrix.api.routes import sessions as routes
     from cognitrix.api.routes.sessions import CardState, CardStatePatch
     from cognitrix.config import _ensure_schema
@@ -1374,12 +1392,6 @@ async def test_card_state_empty_patch_deletes_row_and_schema_and_device_cleanup(
     db_file = str(tmp_path / 'card-state-be11.db')
     await DBMS.initialize_async('sqlite', database=db_file)
     await _ensure_schema()
-
-    # Verify table & unique index ux_card_states_session_card exist immediately after _ensure_schema().
-    idx_rows = await DBMS.Database.query("PRAGMA index_list('card_states')")
-    idx_map = {row['name']: row for row in (idx_rows or [])}
-    assert 'ux_card_states_session_card' in idx_map
-    assert int(idx_map['ux_card_states_session_card']['unique']) == 1
 
     s1 = await _create_owned_session('alice')
     ctx = _auth_ctx('alice')
@@ -1405,7 +1417,9 @@ async def test_card_state_empty_patch_deletes_row_and_schema_and_device_cleanup(
     async def fail_index(*_a, **_k):
         raise RuntimeError('index boom')
 
-    monkeypatch.setattr(db, 'create_index', fail_index)
+    if hasattr(db, 'create_index'):
+        monkeypatch.setattr(db, 'create_index', fail_index)
+    monkeypatch.setattr(cfg_mod, '_create_mysql_index', fail_index)
     assert await routes._ensure_card_state_table() is False
     assert db not in routes._CARD_STATE_ENSURED_DBS
 
