@@ -151,7 +151,7 @@ class CardSession:
 async def test_a_card_reaches_a_chat_app_with_buttons_and_a_press_goes_to_the_agent(db):
     from tests.test_chat_channels import _channel, _msg, _service
 
-    channel = await _channel(chat_id='c1', peer_id='p1', link_code='')
+    channel = await _channel(chat_id='c1', peer_id='p1', link_code='', session_id='s1')
     service, transport = await _service(channel)
     session = CardSession()
     service._agent = lambda _c: _async(SimpleNamespace(name='Analyst', id='a1'))

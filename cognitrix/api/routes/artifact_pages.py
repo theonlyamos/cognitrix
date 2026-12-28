@@ -893,7 +893,7 @@ async def _frame_response(page: ArtifactPage, number: int, *, version_id: str = 
     return HTMLResponse(
         frame.render(source, page.format, page.title),
         headers={
-            'Content-Security-Policy': frame.content_security_policy(),
+            'Content-Security-Policy': frame.content_security_policy(page.format),
             'Cache-Control': 'private, max-age=60',
             'X-Content-Type-Options': 'nosniff',
             'Referrer-Policy': 'no-referrer',

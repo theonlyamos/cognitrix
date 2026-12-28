@@ -489,3 +489,24 @@ console.log(JSON.stringify(nodes.map(n => ({
     assert remaining[17] == {'tag': 'div', 'removed': False, 'attrs': {'class': 'note'}}
     assert remaining[18] == {'tag': 'code', 'removed': False, 'attrs': {'class': 'language-mermaid'}}
     assert remaining[19] == {'tag': 'input', 'removed': False, 'attrs': {'type': 'checkbox', 'disabled': '', 'checked': ''}}
+
+
+async def test_artifact_frame_route_applies_format_specific_csp(monkeypatch):
+    from types import SimpleNamespace
+    from cognitrix.api.routes import artifact_pages
+    from cognitrix.artifact_pages import frame
+
+    async def fake_read_source(_page, _number, *, version_id=''):
+        return '# Hello'
+
+    monkeypatch.setattr(artifact_pages.store, 'read_source_async', fake_read_source)
+
+    md_page = SimpleNamespace(format='markdown', title='Notes')
+    md_resp = await artifact_pages._frame_response(md_page, 1)
+    assert md_resp.headers['content-security-policy'] == frame.content_security_policy('markdown')
+    assert "'unsafe-eval'" not in md_resp.headers['content-security-policy']
+    assert 'allow-popups-to-escape-sandbox' not in md_resp.headers['content-security-policy']
+
+    html_page = SimpleNamespace(format='html', title='Widget')
+    html_resp = await artifact_pages._frame_response(html_page, 1)
+    assert html_resp.headers['content-security-policy'] == frame.content_security_policy('html')

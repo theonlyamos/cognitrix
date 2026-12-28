@@ -75,7 +75,7 @@ async def look(page: Any, source: str, owner: str, *, views: list[str], full_pag
     """One result per view (see ``pagecheck.check_views``). Raises PageError."""
     html = frame.render(source, page.format, page.title)
     # Served with the viewer's policy, so the check blocks (and reports) what people's viewer blocks.
-    csp = frame.content_security_policy()
+    csp = frame.content_security_policy(page.format)
     browser = pagecheck.find_browser()
     if browser is not None:
         try:
