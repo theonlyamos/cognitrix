@@ -41,7 +41,7 @@ from cognitrix.session_ownership import (
     resume_lifecycle,
 )
 from cognitrix.sessions.access import visible_sessions
-from cognitrix.sessions.base import Session
+from cognitrix.sessions.base import CardState, Session
 from cognitrix.sessions.groups import (
     MAX_SNOOZE_MINUTES,
     SnoozePreset,
@@ -1554,7 +1554,8 @@ async def clear_side_questions(session_id: str, ctx: AuthContext = Depends(get_a
 _CARD_ID_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,128}$')
 _CARD_STATE_MAX_KEYS = 64
 _CARD_STATE_MAX_DEPTH = 3
-_CARD_STATE_MAX_BYTES = 16_384
+_CARD_STATE_MAX_BYTES = 32_768
+_CARD_STATE_MAX_NODES = 2_000
 _CARD_STATE_MAX_PER_SESSION = 256
 _CARD_STATE_BLOCKED_KEYS = frozenset({'__proto__', 'constructor', 'prototype'})
 _CARD_STATE_INDEX = 'ux_card_states_session_card'
@@ -1564,29 +1565,9 @@ _CARD_STATE_ENSURE_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, a
 )
 
 
-class CardState(Model):
-    """Per-(session, card) interactive state snapshot persisted across reloads/devices."""
-
-    session_id: str
-    card_id: str
-    user_id: str = ''
-    state: dict[str, Any] = Field(default_factory=dict)
-    updated_at: str = ''
-
-    @field_validator('session_id', 'card_id', 'user_id', 'updated_at', mode='before')
-    @classmethod
-    def _coerce_text(cls, value: Any) -> str:
-        return '' if value is None else str(value)
-
-    @field_validator('state', mode='before')
-    @classmethod
-    def _coerce_state(cls, value: Any) -> dict[str, Any]:
-        if isinstance(value, str):
-            try:
-                value = json.loads(value)
-            except ValueError:
-                return {}
-        return value if isinstance(value, dict) else {}
+def _in_transaction(db: Any) -> bool:
+    current_tx = getattr(db, '_current_tx', None)
+    return bool(callable(current_tx) and current_tx() is not None)
 
 
 class CardStatePatch(BaseModel):
@@ -1625,9 +1606,9 @@ async def _ensure_card_state_table() -> bool:
                 return True
         except TypeError:
             pass
-        await CardState.create_table_async()
-        dbms = getattr(database, 'dbms', '')
         try:
+            await CardState.create_table_async()
+            dbms = getattr(database, 'dbms', '')
             if dbms in ('sqlite', 'postgresql', 'mongodb'):
                 await database.create_index(
                     CardState.table_name(),
@@ -1640,11 +1621,13 @@ async def _ensure_card_state_table() -> bool:
 
                 await _create_mysql_index(database, CardState, _CARD_STATE_INDEX, ('session_id', 'card_id'), True)
         except Exception:
-            logger.debug('Could not create card_states unique index', exc_info=True)
-        try:
-            _CARD_STATE_ENSURED_DBS.add(database)
-        except TypeError:
-            pass
+            logger.debug('Could not ensure card_states table/index', exc_info=True)
+            return False
+        if not _in_transaction(database):
+            try:
+                _CARD_STATE_ENSURED_DBS.add(database)
+            except TypeError:
+                pass
         return True
 
 
@@ -1655,15 +1638,28 @@ async def _clear_card_states_for_session(session_id: str) -> None:
 
 
 def _validate_card_id(card_id: str) -> str:
-    if not isinstance(card_id, str) or not _CARD_ID_RE.fullmatch(card_id):
+    if (
+        not isinstance(card_id, str)
+        or not _CARD_ID_RE.fullmatch(card_id)
+        or card_id in _CARD_STATE_BLOCKED_KEYS
+        or card_id.startswith('__')
+    ):
         raise HTTPException(
             status_code=422,
-            detail='card_id must match ^[A-Za-z0-9_.:-]{1,128}$',
+            detail='card_id must match ^[A-Za-z0-9_.:-]{1,128}$ and must not be a reserved key',
         )
     return card_id
 
 
-def _validate_card_state_node(value: Any, depth: int) -> None:
+def _validate_card_state_node(value: Any, depth: int, visited: list[int] | None = None) -> None:
+    if visited is None:
+        visited = [0]
+    visited[0] += 1
+    if visited[0] > _CARD_STATE_MAX_NODES:
+        raise HTTPException(
+            status_code=422,
+            detail=f'Card state exceeds maximum of {_CARD_STATE_MAX_NODES} values',
+        )
     if value is None or isinstance(value, (bool, int, str)):
         return
     if isinstance(value, float):
@@ -1686,7 +1682,7 @@ def _validate_card_state_node(value: Any, depth: int) -> None:
                 raise HTTPException(status_code=422, detail='Card state keys must be non-empty strings')
             if key in _CARD_STATE_BLOCKED_KEYS or key.startswith('__'):
                 raise HTTPException(status_code=422, detail=f'Forbidden card state key: {key}')
-            _validate_card_state_node(item, depth + 1)
+            _validate_card_state_node(item, depth + 1, visited)
         return
     if isinstance(value, list):
         if depth > _CARD_STATE_MAX_DEPTH:
@@ -1695,7 +1691,7 @@ def _validate_card_state_node(value: Any, depth: int) -> None:
                 detail=f'Card state exceeds maximum nesting depth of {_CARD_STATE_MAX_DEPTH}',
             )
         for item in value:
-            _validate_card_state_node(item, depth + 1)
+            _validate_card_state_node(item, depth + 1, visited)
         return
     raise HTTPException(status_code=422, detail='Card state must contain only JSON-compatible values')
 
@@ -1703,7 +1699,7 @@ def _validate_card_state_node(value: Any, depth: int) -> None:
 def _validate_card_state(state: Any) -> dict[str, Any]:
     if not isinstance(state, dict):
         raise HTTPException(status_code=422, detail='state must be a JSON object')
-    _validate_card_state_node(state, 1)
+    _validate_card_state_node(state, 1, [0])
     try:
         serialized = json.dumps(state, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode('utf-8')
     except (TypeError, ValueError) as exc:
@@ -1723,7 +1719,8 @@ async def get_card_states(
 ):
     """Return persisted interactive card state snapshots for an owned session."""
     _, session = await _load_authorized_session(session_id, ctx, hydrate_chat=False)
-    await _ensure_card_state_table()
+    if not await _ensure_card_state_table():
+        raise HTTPException(status_code=503, detail='Card state storage unavailable')
     rows = await CardState.find({'session_id': str(session.id)}) or []
     states: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -1743,9 +1740,14 @@ async def patch_card_state(
     clean_card_id = _validate_card_id(card_id)
     clean_state = _validate_card_state(body.state)
     _, session = await _load_authorized_session(session_id, ctx, hydrate_chat=False)
-    await _ensure_card_state_table()
+    if not await _ensure_card_state_table():
+        raise HTTPException(status_code=503, detail='Card state storage unavailable')
 
     sid = str(session.id)
+    if not clean_state:
+        await CardState.delete_many({'session_id': sid, 'card_id': clean_card_id})
+        return {'ok': True, 'card_id': clean_card_id, 'state': {}}
+
     user_id = principal_key(ctx.user)
     now_iso = datetime.now(UTC).isoformat().replace('+00:00', 'Z')
 

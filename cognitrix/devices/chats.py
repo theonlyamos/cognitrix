@@ -126,6 +126,12 @@ async def _clean_up_deleted(binding) -> None:
         await SideQuestion.delete_many({'session_id': binding.session_id})
     except Exception:  # noqa: BLE001
         logger.debug('Could not delete side questions for %s', binding.session_id, exc_info=True)
+    try:
+        from cognitrix.api.routes.sessions import _clear_card_states_for_session
+
+        await _clear_card_states_for_session(binding.session_id)
+    except Exception:  # noqa: BLE001
+        logger.debug('Could not delete card states for %s', binding.session_id, exc_info=True)
     await finish_delete(token)
     try:
         from cognitrix.sessions import index as chat_index

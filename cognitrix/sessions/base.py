@@ -31,6 +31,31 @@ logger = logging.getLogger('cognitrix.log')
 # (sessions/base.py Session.save keeps a newer stored value over a stale copy).
 CHAT_CHOICES = ('computer', 'run_in_sandbox', 'folders', 'record', 'record_whole_screen')
 
+
+class CardState(Model):
+    """Per-(session, card) interactive state snapshot persisted across reloads/devices."""
+
+    session_id: str
+    card_id: str
+    user_id: str = ''
+    state: dict[str, Any] = Field(default_factory=dict)
+    updated_at: str = ''
+
+    @field_validator('session_id', 'card_id', 'user_id', 'updated_at', mode='before')
+    @classmethod
+    def _coerce_text(cls, value: Any) -> str:
+        return '' if value is None else str(value)
+
+    @field_validator('state', mode='before')
+    @classmethod
+    def _coerce_state(cls, value: Any) -> dict[str, Any]:
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                return {}
+        return value if isinstance(value, dict) else {}
+
 # The chat whose turn is running, so a tool that changes one of its fields
 # (Manage Paired Computers 'use') changes the copy the turn saves at its end too.
 live_session: ContextVar[Any] = ContextVar('live_session', default=None)
@@ -3269,6 +3294,9 @@ class Session(Model):
                                     await output({'type': wsquery.get('type'), 'content': response.llm_response, 'action': wsquery.get('action'), 'complete': False})
 
                         if response.tool_calls and not called_tools:
+                            if card_delta_stream is not None:
+                                await card_delta_stream.drain()
+                                card_delta_stream.clear_buffers()
                             active_tool_calls = response.tool_calls
                             # (interface is threaded into call_tools so approval uses
                             # the right channel — CLI prompts, web/ws deny for now.)
@@ -3622,6 +3650,10 @@ class Session(Model):
                         # 10ms sleep here added ~seconds per streamed answer.
                         await asyncio.sleep(0)
 
+                    if card_delta_stream is not None:
+                        await card_delta_stream.drain()
+                        card_delta_stream.clear_buffers()
+
                     # Capture timing after stream completes (in case finalized on exit).
                     if response is not None:
                         _capture_response_timing(response)
@@ -3937,9 +3969,9 @@ class Session(Model):
                 tool_arg_delta_sink.reset(card_delta_token)
             if card_delta_stream is not None:
                 try:
-                    await card_delta_stream.drain()
-                except Exception:
-                    logger.debug('Could not drain card delta stream', exc_info=True)
+                    await card_delta_stream.cancel()
+                except BaseException:
+                    logger.debug('Could not cancel card delta stream', exc_info=True)
             _set_pinned_backup(None)
             try:
                 if speculative_cache is not None:

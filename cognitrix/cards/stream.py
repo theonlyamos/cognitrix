@@ -166,6 +166,25 @@ def close_partial_json(raw: str) -> dict[str, Any] | None:
             if not closed:
                 if escaped:
                     chars.pop()
+                # Drop any trailing unpaired UTF-16 high surrogate escape
+                # (\uD800..\uDBFF) or literal high surrogate before closing the
+                # string so json.loads never emits lone surrogates that cause
+                # UnicodeEncodeError downstream.
+                while chars:
+                    if (
+                        len(chars) >= 2
+                        and chars[-2] == '\\'
+                        and len(chars[-1]) == 5
+                        and chars[-1][0] == 'u'
+                        and 0xD800 <= int(chars[-1][1:], 16) <= 0xDBFF
+                    ):
+                        chars.pop()
+                        chars.pop()
+                        continue
+                    if len(chars[-1]) == 1 and 0xD800 <= ord(chars[-1]) <= 0xDBFF:
+                        chars.pop()
+                        continue
+                    break
                 chars.append('"')
             tokens.append(('STR', ''.join(chars)))
             i = j
@@ -483,9 +502,67 @@ class CardDeltaStream:
         self._clock = clock
         self._session_id = session_id
         self._buffers: dict[str, _CallBuffer] = {}
-        self._pending_tasks: set[asyncio.Task[Any]] = set()
+        self._pending_events: dict[str, dict[str, Any]] = {}
+        self._worker_task: asyncio.Task[None] | None = None
+        self._cancelled: bool = False
+
+    async def _run_worker(self, first_awaitable: Any = None) -> None:
+        try:
+            if first_awaitable is not None:
+                try:
+                    await first_awaitable
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.debug('card_delta emit failed: %s', exc)
+            while self._pending_events and not self._cancelled:
+                tid = next(iter(self._pending_events))
+                event = self._pending_events.pop(tid)
+                try:
+                    result = self._emit(event)
+                    if inspect.isawaitable(result):
+                        await result
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.debug('card_delta emit failed: %s', exc)
+        finally:
+            if first_awaitable is not None and inspect.iscoroutine(first_awaitable):
+                try:
+                    first_awaitable.close()
+                except Exception:
+                    pass
+
+    def _ensure_worker(self, loop: asyncio.AbstractEventLoop, first_awaitable: Any = None) -> None:
+        if self._worker_task is None or self._worker_task.done():
+            task = loop.create_task(self._run_worker(first_awaitable=first_awaitable))
+            self._worker_task = task
+
+            def _done(done_task: asyncio.Task[None]) -> None:
+                if self._worker_task is done_task:
+                    self._worker_task = None
+                if not done_task.cancelled():
+                    exc = done_task.exception()
+                    if exc is not None:
+                        logger.debug('card_delta worker failed: %s', exc)
+
+            task.add_done_callback(_done)
 
     def _dispatch(self, event: dict[str, Any]) -> None:
+        if self._cancelled:
+            return
+        tid = str(event.get('tool_call_id') or '')
+        worker_active = self._worker_task is not None and not self._worker_task.done()
+        if worker_active or inspect.iscoroutinefunction(self._emit):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            self._pending_events.pop(tid, None)
+            self._pending_events[tid] = event
+            self._ensure_worker(loop)
+            return
+
         result = self._emit(event)
         if inspect.isawaitable(result):
             try:
@@ -494,24 +571,49 @@ class CardDeltaStream:
                 if inspect.iscoroutine(result):
                     result.close()
                 return
-            task = loop.create_task(result)
-            self._pending_tasks.add(task)
+            self._ensure_worker(loop, first_awaitable=result)
 
-            def _done(done_task: asyncio.Task[Any]) -> None:
-                self._pending_tasks.discard(done_task)
-                if not done_task.cancelled():
-                    exc = done_task.exception()
-                    if exc is not None:
-                        logger.debug('card_delta emit failed: %s', exc)
-
-            task.add_done_callback(_done)
+    def clear_buffers(self) -> None:
+        """Reset accumulated partial JSON buffers between LLM rounds."""
+        self._buffers.clear()
 
     async def drain(self) -> None:
-        """Await any scheduled async emit tasks before turn teardown."""
-        if not self._pending_tasks:
-            return
-        pending = list(self._pending_tasks)
-        await asyncio.gather(*pending, return_exceptions=True)
+        """Await any scheduled async emit tasks before tool events or turn teardown."""
+        while True:
+            task = self._worker_task
+            if task is None or task.done():
+                if self._pending_events and not self._cancelled:
+                    try:
+                        loop = asyncio.get_running_loop()
+                    except RuntimeError:
+                        break
+                    self._ensure_worker(loop)
+                    task = self._worker_task
+                else:
+                    break
+            if task is None:
+                break
+            try:
+                await task
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug('card_delta drain failed', exc_info=True)
+                break
+
+    async def cancel(self) -> None:
+        """Cancel pending delta emit tasks and drop unsent snapshots safely."""
+        self._cancelled = True
+        self._pending_events.clear()
+        self._buffers.clear()
+        task = self._worker_task
+        self._worker_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
 
     def feed(self, tool_call_id: str, tool_name: str, delta: str) -> dict[str, Any] | None:
         """Ingest one argument delta fragment and emit ``card_delta`` when due."""
