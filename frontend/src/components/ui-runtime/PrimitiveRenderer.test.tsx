@@ -1,7 +1,19 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { api } from '@/lib/api';
 import { GestureGate, createRafCoalescer } from './gestureGate';
+
+vi.mock('@/lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api')>();
+  return {
+    ...actual,
+    api: {
+      ...actual.api,
+      get: vi.fn(),
+    },
+  };
+});
 import { InputEchoGuard } from './inputEchoGuard';
 import { PrimitiveRenderer } from './PrimitiveRenderer';
 import {
@@ -40,9 +52,41 @@ function simulateTrustedClick(gate: GestureGate, target: Element): void {
   fireEvent.click(target);
 }
 
+const mockedApiGet = vi.mocked(api.get);
+const originalCreateObjectURL = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+const originalRevokeObjectURL = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL');
+let createObjectUrlMock: ReturnType<typeof vi.fn>;
+let revokeObjectUrlMock: ReturnType<typeof vi.fn>;
+
+beforeEach(() => {
+  mockedApiGet.mockReset();
+  createObjectUrlMock = vi.fn(() => 'blob:http://localhost/default-object-url');
+  revokeObjectUrlMock = vi.fn();
+  Object.defineProperty(URL, 'createObjectURL', {
+    configurable: true,
+    writable: true,
+    value: createObjectUrlMock,
+  });
+  Object.defineProperty(URL, 'revokeObjectURL', {
+    configurable: true,
+    writable: true,
+    value: revokeObjectUrlMock,
+  });
+});
+
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  if (originalCreateObjectURL) {
+    Object.defineProperty(URL, 'createObjectURL', originalCreateObjectURL);
+  } else {
+    delete (URL as unknown as Record<string, unknown>).createObjectURL;
+  }
+  if (originalRevokeObjectURL) {
+    Object.defineProperty(URL, 'revokeObjectURL', originalRevokeObjectURL);
+  } else {
+    delete (URL as unknown as Record<string, unknown>).revokeObjectURL;
+  }
 });
 
 describe('vdomTypes constants & allowlist', () => {
@@ -551,19 +595,25 @@ describe('PrimitiveRenderer: all 16 primitives + 2 hydration nodes', () => {
     });
   });
 
-  it('handles ArtifactImage and FilePreview hydration states (pending, ready, error, unsafe URL rejection)', () => {
+  it('handles ArtifactImage and FilePreview hydration states (pending, ready, error, unsafe URL rejection, props.id fallback)', async () => {
     const gate = new GestureGate();
     const onIntent = vi.fn();
+    createObjectUrlMock.mockReturnValue('blob:http://localhost/hydrated-a1');
+
+    mockedApiGet.mockResolvedValueOnce({
+      data: new Blob(['fake-png'], { type: 'image/png' }),
+    });
 
     const tree = el('Stack', {}, [
       el('ArtifactImage', { nodeId: 'img-pending' }),
       el('ArtifactImage', { nodeId: 'img-ready-api', alt: 'Sales chart' }),
       el('ArtifactImage', { nodeId: 'img-ready-data', alt: 'Inline PNG' }),
+      el('ArtifactImage', { id: 'img-ready-blob', alt: 'Direct Blob' }),
       el('ArtifactImage', { nodeId: 'img-error' }),
       el('ArtifactImage', { nodeId: 'img-unsafe-ext', alt: 'Tracker' }),
       el('ArtifactImage', { nodeId: 'img-unsafe-svg', alt: 'Evil SVG' }),
       el('FilePreview', { nodeId: 'file-pending' }),
-      el('FilePreview', { nodeId: 'file-ready' }),
+      el('FilePreview', { id: 'file-ready' }),
       el('FilePreview', { nodeId: 'file-error' }),
       el('FilePreview', { nodeId: 'file-unsafe' }),
       el('FilePreview', { nodeId: 'file-unsafe-ext' }),
@@ -581,6 +631,11 @@ describe('PrimitiveRenderer: all 16 primitives + 2 hydration nodes', () => {
         nodeId: 'img-ready-data',
         status: 'ready',
         data: { url: TINY_PNG },
+      },
+      'img-ready-blob': {
+        nodeId: 'img-ready-blob',
+        status: 'ready',
+        data: { url: 'blob:http://localhost/direct-blob-1' },
       },
       'img-error': {
         nodeId: 'img-error',
@@ -641,7 +696,7 @@ describe('PrimitiveRenderer: all 16 primitives + 2 hydration nodes', () => {
       },
     };
 
-    render(
+    const { unmount } = render(
       <PrimitiveRenderer
         root={tree}
         hydrations={hydrations}
@@ -650,16 +705,33 @@ describe('PrimitiveRenderer: all 16 primitives + 2 hydration nodes', () => {
       />,
     );
 
+    // Authenticated blob fetch resolves for /api/v1/artifacts/a1/raw (only 1 api.get call; direct & unsafe URLs never fetched)
+    await waitFor(() => {
+      expect(screen.getByAltText('Sales chart')).toHaveAttribute(
+        'src',
+        'blob:http://localhost/hydrated-a1',
+      );
+    });
+    expect(mockedApiGet).toHaveBeenCalledTimes(1);
+    expect(mockedApiGet).toHaveBeenCalledWith('/artifacts/a1/raw', {
+      responseType: 'blob',
+      signal: expect.any(AbortSignal),
+    });
+    expect(createObjectUrlMock).toHaveBeenCalledTimes(1);
+
     // Pending skeletons
     expect(screen.getByTestId('artifact-image-pending')).toBeInTheDocument();
     expect(screen.getByTestId('file-preview-pending')).toBeInTheDocument();
 
-    // Ready safe images
+    // Ready safe images (API blob, data URI, and direct blob: via props.id fallback)
     const apiImg = screen.getByAltText('Sales chart');
-    expect(apiImg).toHaveAttribute('src', '/api/v1/artifacts/a1/raw');
     expect(apiImg).toHaveAttribute('referrerpolicy', 'no-referrer');
     expect(screen.getByText('Q4 revenue')).toBeInTheDocument();
     expect(screen.getByAltText('Inline PNG')).toHaveAttribute('src', TINY_PNG);
+    expect(screen.getByAltText('Direct Blob')).toHaveAttribute(
+      'src',
+      'blob:http://localhost/direct-blob-1',
+    );
 
     // Unsafe images rejected (NEVER mounted as <img>)
     expect(screen.queryByAltText('Tracker')).not.toBeInTheDocument();
@@ -667,7 +739,7 @@ describe('PrimitiveRenderer: all 16 primitives + 2 hydration nodes', () => {
     expect(screen.getByText('Artifact not found')).toBeInTheDocument();
     expect(screen.getAllByTestId('artifact-image-error')).toHaveLength(3);
 
-    // FilePreview ready, error, and unsafe URL rejection
+    // FilePreview ready (resolved via props.id fallback), error, and unsafe URL rejection
     const readyFile = screen.getByTestId('file-preview-ready');
     expect(within(readyFile).getByText('report.csv')).toBeInTheDocument();
     expect(within(readyFile).getByText('2.0 KB')).toBeInTheDocument();
@@ -692,6 +764,167 @@ describe('PrimitiveRenderer: all 16 primitives + 2 hydration nodes', () => {
     expect(screen.queryByText('evil.sh')).not.toBeInTheDocument();
     expect(screen.queryByText('remote.csv')).not.toBeInTheDocument();
     expect(screen.queryByText('xss.txt')).not.toBeInTheDocument();
+
+    unmount();
+    expect(revokeObjectUrlMock).toHaveBeenCalledWith('blob:http://localhost/hydrated-a1');
+  });
+
+  it('fetches /api/v1/artifacts/... via api.get blob, revokes object URL on unmount, and shows error alert on fetch failure', async () => {
+    createObjectUrlMock.mockReturnValue('blob:http://localhost/art-1-blob');
+
+    let resolveBlob!: (value: { data: Blob }) => void;
+    mockedApiGet.mockReturnValueOnce(
+      new Promise<{ data: Blob }>((resolve) => {
+        resolveBlob = resolve;
+      }),
+    );
+
+    const tree = el('ArtifactImage', { nodeId: 'art-node-1', alt: 'Generated diagram' });
+    const hydrations: Record<string, HydrationPayload> = {
+      'art-node-1': {
+        nodeId: 'art-node-1',
+        status: 'ready',
+        data: { url: '/api/v1/artifacts/art-1' },
+      },
+    };
+
+    const { unmount } = render(<PrimitiveRenderer root={tree} hydrations={hydrations} />);
+
+    // Loading skeleton shown while authenticated blob request is in-flight
+    expect(screen.getByTestId('artifact-image-pending')).toBeInTheDocument();
+    expect(screen.queryByAltText('Generated diagram')).not.toBeInTheDocument();
+    expect(mockedApiGet).toHaveBeenCalledWith('/artifacts/art-1', {
+      responseType: 'blob',
+      signal: expect.any(AbortSignal),
+    });
+
+    // Resolve blob -> renders object URL
+    const pngBlob = new Blob(['png-data'], { type: 'image/png' });
+    resolveBlob({ data: pngBlob });
+
+    await waitFor(() => {
+      expect(screen.getByAltText('Generated diagram')).toHaveAttribute(
+        'src',
+        'blob:http://localhost/art-1-blob',
+      );
+    });
+    expect(createObjectUrlMock).toHaveBeenCalledWith(pngBlob);
+    expect(screen.queryByTestId('artifact-image-pending')).not.toBeInTheDocument();
+
+    // Unmount revokes the created object URL
+    unmount();
+    expect(revokeObjectUrlMock).toHaveBeenCalledWith('blob:http://localhost/art-1-blob');
+
+    // Task artifact path also works and fetch failure transitions cleanly to error alert
+    mockedApiGet.mockRejectedValueOnce(new Error('401 Unauthorized'));
+    const failTree = el('ArtifactImage', { nodeId: 'art-node-fail', alt: 'Protected image' });
+    const failHydrations: Record<string, HydrationPayload> = {
+      'art-node-fail': {
+        nodeId: 'art-node-fail',
+        status: 'ready',
+        data: { url: '/api/v1/tasks/t-1/runs/r-2/artifacts/art-9' },
+      },
+    };
+
+    render(<PrimitiveRenderer root={failTree} hydrations={failHydrations} />);
+    expect(mockedApiGet).toHaveBeenLastCalledWith('/tasks/t-1/runs/r-2/artifacts/art-9', {
+      responseType: 'blob',
+      signal: expect.any(AbortSignal),
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('artifact-image-error')).toBeInTheDocument();
+    });
+    expect(screen.queryByAltText('Protected image')).not.toBeInTheDocument();
+  });
+
+  it('hydrates Chart from source="tc-1" across pending, ready (flat & nested + explicit prop precedence), and error states', () => {
+    const chartTree = el('Chart', { source: 'tc-1', title: 'Tool Revenue' });
+
+    // 1. Missing hydration while streaming -> pending skeleton
+    const { rerender } = render(
+      <PrimitiveRenderer root={chartTree} streaming={true} hydrations={{}} />,
+    );
+    expect(screen.getByTestId('chart-hydration-pending')).toBeInTheDocument();
+    expect(screen.getByText('Tool Revenue')).toBeInTheDocument();
+
+    // 2. Explicit pending hydration -> pending skeleton
+    rerender(
+      <PrimitiveRenderer
+        root={chartTree}
+        streaming={false}
+        hydrations={{ 'tc-1': { nodeId: 'tc-1', status: 'pending' } }}
+      />,
+    );
+    expect(screen.getByTestId('chart-hydration-pending')).toBeInTheDocument();
+
+    // 3. Ready hydration (flat data) -> renders CardChart with explicit title taking precedence
+    rerender(
+      <PrimitiveRenderer
+        root={chartTree}
+        streaming={false}
+        hydrations={{
+          'tc-1': {
+            nodeId: 'tc-1',
+            status: 'ready',
+            data: {
+              kind: 'bar',
+              title: 'Backend Title',
+              unit: 'USD',
+              labels: ['Q1', 'Q2'],
+              series: [{ name: 'Revenue', values: [120, 195] }],
+            },
+          },
+        }}
+      />,
+    );
+    expect(screen.queryByTestId('chart-hydration-pending')).not.toBeInTheDocument();
+    expect(screen.getByRole('img', { name: 'Tool Revenue' })).toBeInTheDocument();
+    expect(screen.getByText('Tool Revenue · USD')).toBeInTheDocument();
+
+    // 4. Ready hydration (nested data.chart) -> merges cleanly with explicit kind override
+    const nestedChartTree = el('Chart', { source: 'tc-nested', kind: 'line' });
+    rerender(
+      <PrimitiveRenderer
+        root={nestedChartTree}
+        streaming={false}
+        hydrations={{
+          'tc-nested': {
+            nodeId: 'tc-nested',
+            status: 'ready',
+            data: {
+              chart: {
+                kind: 'bar',
+                title: 'Nested Latency',
+                unit: 'ms',
+                labels: ['00:00', '01:00'],
+                series: [{ name: 'p95', values: [42, 38] }],
+              },
+            },
+          },
+        }}
+      />,
+    );
+    expect(screen.getByRole('img', { name: 'Nested Latency' })).toBeInTheDocument();
+    expect(screen.getByText('Nested Latency · ms')).toBeInTheDocument();
+
+    // 5. Error hydration -> compact error alert
+    rerender(
+      <PrimitiveRenderer
+        root={chartTree}
+        streaming={false}
+        hydrations={{
+          'tc-1': {
+            nodeId: 'tc-1',
+            status: 'error',
+            error: 'Tool output had no numeric series',
+          },
+        }}
+      />,
+    );
+    const errEl = screen.getByTestId('chart-hydration-error');
+    expect(errEl).toHaveAttribute('role', 'alert');
+    expect(errEl).toHaveTextContent('Tool output had no numeric series');
   });
 });
 

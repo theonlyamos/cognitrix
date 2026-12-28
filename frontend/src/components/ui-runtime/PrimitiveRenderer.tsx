@@ -35,6 +35,7 @@ import {
 import { CardDiff } from '@/components/cards/primitives/CardDiff';
 import { CardEmbed } from '@/components/cards/primitives/CardEmbed';
 import { CardProgress, type CardProgressStep, type CardProgressStepStatus, type CardProgressTone } from '@/components/cards/primitives/CardProgress';
+import { api } from '@/lib/api';
 import {
   MAX_EMBED_HTML_BYTES,
   classifyCardImageUrl,
@@ -168,6 +169,76 @@ function formatByteSize(bytes: number): string {
   if (bytes < 1024) return `${Math.round(bytes)} B`; // i18n-ignore
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`; // i18n-ignore
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`; // i18n-ignore
+}
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+type ArtifactImageSource =
+  | { kind: 'direct'; url: string }
+  | { kind: 'api_blob'; apiPath: string }
+  | { kind: 'invalid' };
+
+const ARTIFACT_API_PATH_RE =
+  /^\/api\/v1\/(?:artifacts\/[^/?#]+(?:\/[^/?#]+)*|tasks\/[^/?#]+(?:\/[^/?#]+)*\/artifacts\/[^/?#]+(?:\/[^/?#]+)*)$/;
+
+/**
+ * Classifies an ArtifactImage URL:
+ * - Safe raster `data:image/(png|jpeg|gif|webp);base64,...` and `blob:` URLs render directly.
+ * - Same-origin `/api/v1/artifacts/...` and `/api/v1/tasks/.../artifacts/...` paths are
+ *   fetched via the authenticated `api` client (`responseType: 'blob'`) with `/api/v1` stripped.
+ * - External `http://`/`https://` URLs, SVG data URIs, traversals, and other paths are rejected.
+ */
+function classifyArtifactImageSource(raw: string): ArtifactImageSource {
+  const trimmed = raw.trim();
+  if (!trimmed || hasControlChars(trimmed)) return { kind: 'invalid' };
+
+  if (trimmed.toLowerCase().startsWith('blob:')) {
+    if (/\s/.test(trimmed) || trimmed.includes('\\')) return { kind: 'invalid' };
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'blob:') {
+        return { kind: 'direct', url: trimmed };
+      }
+    } catch {
+      return { kind: 'invalid' };
+    }
+    return { kind: 'invalid' };
+  }
+
+  const classified = classifyCardImageUrl(trimmed);
+  if (!classified.ok || classified.external) {
+    return { kind: 'invalid' };
+  }
+
+  if (classified.url.toLowerCase().startsWith('data:')) {
+    return { kind: 'direct', url: classified.url };
+  }
+
+  const pathOnly = classified.url.split(/[?#]/)[0];
+  let decodedPath = pathOnly;
+  try {
+    for (let i = 0; i < 5; i += 1) {
+      const next = decodeURIComponent(decodedPath);
+      if (next === decodedPath) break;
+      decodedPath = next;
+    }
+  } catch {
+    return { kind: 'invalid' };
+  }
+  if (!ARTIFACT_API_PATH_RE.test(decodedPath)) {
+    return { kind: 'invalid' };
+  }
+
+  return {
+    kind: 'api_blob',
+    apiPath: classified.url.slice('/api/v1'.length),
+  };
 }
 
 /**
@@ -824,11 +895,84 @@ function RuntimeArtifactImage({
   const nodeId =
     asOptionalString(props.nodeId) ??
     asOptionalString(props.artifactId) ??
+    asOptionalString(props.fileId) ??
+    asOptionalString(props.id) ??
     (typeof node.key === 'string' && node.key.trim().length > 0 ? node.key.trim() : '');
   const hydration = nodeId ? hydrations?.[nodeId] : undefined;
   const status = hydration?.status ?? 'pending';
 
-  if (status === 'pending') {
+  const data = isRecord(hydration?.data) ? hydration.data : {};
+  const rawUrl = status === 'ready' ? asString(data.url ?? data.src, '').trim() : '';
+  const source: ArtifactImageSource | null =
+    status === 'ready' ? classifyArtifactImageSource(rawUrl) : null;
+  const apiPath = source?.kind === 'api_blob' ? source.apiPath : null;
+
+  const [blobState, setBlobState] = useState<{
+    forPath: string | null;
+    status: 'idle' | 'loading' | 'ready' | 'error';
+    objectUrl: string | null;
+  }>({ forPath: null, status: 'idle', objectUrl: null });
+
+  useEffect(() => {
+    if (!apiPath) {
+      setBlobState({ forPath: null, status: 'idle', objectUrl: null });
+      return;
+    }
+
+    const controller = new AbortController();
+    let active = true;
+    let createdUrl: string | null = null;
+
+    setBlobState({ forPath: apiPath, status: 'loading', objectUrl: null });
+
+    api
+      .get(apiPath, {
+        responseType: 'blob',
+        signal: controller.signal,
+      })
+      .then((response) => {
+        if (!active || controller.signal.aborted) return;
+        const blob = response?.data as Blob | undefined;
+        if (!blob) {
+          setBlobState({ forPath: apiPath, status: 'error', objectUrl: null });
+          return;
+        }
+        const mime = typeof blob.type === 'string' ? blob.type.toLowerCase() : '';
+        if (mime.includes('svg') || mime.includes('html')) {
+          setBlobState({ forPath: apiPath, status: 'error', objectUrl: null });
+          return;
+        }
+        const nextUrl = URL.createObjectURL(blob);
+        createdUrl = nextUrl;
+        if (!active || controller.signal.aborted) {
+          URL.revokeObjectURL(nextUrl);
+          createdUrl = null;
+          return;
+        }
+        setBlobState({ forPath: apiPath, status: 'ready', objectUrl: nextUrl });
+      })
+      .catch((error: unknown) => {
+        if (!active || controller.signal.aborted) return;
+        const errName = (error as { name?: string })?.name;
+        if (errName === 'AbortError' || errName === 'CanceledError') return;
+        setBlobState({ forPath: apiPath, status: 'error', objectUrl: null });
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+      if (createdUrl) {
+        URL.revokeObjectURL(createdUrl);
+        createdUrl = null;
+      }
+    };
+  }, [apiPath]);
+
+  const isLoadingBlob =
+    apiPath !== null &&
+    (blobState.forPath !== apiPath || blobState.status === 'loading' || blobState.status === 'idle');
+
+  if (status === 'pending' || isLoadingBlob) {
     return (
       <div
         role="status"
@@ -859,12 +1003,17 @@ function RuntimeArtifactImage({
     );
   }
 
-  const data = isRecord(hydration?.data) ? hydration.data : {};
-  const rawUrl = asString(data.url ?? data.src, '').trim();
-  const classified = classifyCardImageUrl(rawUrl);
+  const resolvedSrc =
+    source?.kind === 'direct'
+      ? source.url
+      : source?.kind === 'api_blob' &&
+          blobState.forPath === apiPath &&
+          blobState.status === 'ready' &&
+          blobState.objectUrl
+        ? blobState.objectUrl
+        : null;
 
-  // ArtifactImage permits ONLY verified safe raster data URIs or safe same-origin /api/v1/... paths.
-  if (!classified.ok || classified.external) {
+  if (!resolvedSrc) {
     return (
       <div
         role="alert"
@@ -887,7 +1036,7 @@ function RuntimeArtifactImage({
   return (
     <figure data-testid="artifact-image-ready" className="min-w-0 space-y-1.5">
       <img
-        src={classified.url}
+        src={resolvedSrc}
         alt={alt}
         loading="lazy"
         referrerPolicy="no-referrer"
@@ -910,8 +1059,9 @@ function RuntimeFilePreview({
   const props = isRecord(node.props) ? node.props : {};
   const nodeId =
     asOptionalString(props.nodeId) ??
-    asOptionalString(props.fileId) ??
     asOptionalString(props.artifactId) ??
+    asOptionalString(props.fileId) ??
+    asOptionalString(props.id) ??
     (typeof node.key === 'string' && node.key.trim().length > 0 ? node.key.trim() : '');
   const hydration = nodeId ? hydrations?.[nodeId] : undefined;
   const status = hydration?.status ?? 'pending';
@@ -1422,7 +1572,78 @@ function renderVNode(
     }
 
     case 'Chart': {
-      const chartData = parseChartData(props);
+      const inlineChart = parseChartData(props);
+      const source = asOptionalString(props.source);
+      const hasInlineData = inlineChart.labels.length > 0 || inlineChart.series.length > 0;
+      let chartData = inlineChart;
+
+      if (source && !hasInlineData) {
+        const hydration = ctx.hydrations?.[source];
+        const status = hydration?.status;
+
+        if (status === 'pending' || (!hydration && ctx.streaming)) {
+          return (
+            <div
+              key={reactKey}
+              role="status"
+              aria-busy="true"
+              aria-label={tr('ui.artifacts.shareDialog.loading')}
+              data-testid="chart-hydration-pending"
+              className="min-w-0 space-y-2 rounded-md border border-line bg-panel-2/50 p-3.5 text-fg-dim"
+            >
+              {(inlineChart.title || inlineChart.unit) && (
+                <div className="font-mono text-[10px] uppercase tracking-[0.12em] text-fg-dim">
+                  {[inlineChart.title, inlineChart.unit].filter(Boolean).join(' · ')}
+                </div>
+              )}
+              <div className="h-28 w-full animate-pulse rounded bg-panel-2 motion-reduce:animate-none" />
+              <div className="inline-flex items-center gap-1.5 text-[12px]">
+                <Loader2
+                  className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none"
+                  aria-hidden="true"
+                />
+                <span>{tr('ui.artifacts.shareDialog.loading')}</span>
+              </div>
+            </div>
+          );
+        }
+
+        if (status === 'error') {
+          return (
+            <div
+              key={reactKey}
+              role="alert"
+              data-testid="chart-hydration-error"
+              className="flex items-center gap-2 rounded-md border border-line border-l-[3px] border-l-danger-ink bg-danger/10 px-3 py-2 text-[12.5px] text-danger-ink"
+            >
+              <AlertCircle className="h-4 w-4 flex-none" aria-hidden="true" />
+              <span>
+                {asOptionalString(hydration?.error) ??
+                  tr('ui.cards.primitives.cardCallout.error')}
+              </span>
+            </div>
+          );
+        }
+
+        if (status === 'ready') {
+          const rawData = isRecord(hydration?.data) ? hydration.data : {};
+          const nestedChart = isRecord(rawData.chart) ? rawData.chart : null;
+          const hydratedBase: Record<string, unknown> = nestedChart ? { ...nestedChart } : {};
+          for (const [k, v] of Object.entries(rawData)) {
+            if (k === 'chart' || v === undefined || v === null) continue;
+            hydratedBase[k] = v;
+          }
+          const mergedProps: Record<string, unknown> = { ...hydratedBase };
+          for (const [k, v] of Object.entries(props)) {
+            if (v === undefined || v === null) continue;
+            if (typeof v === 'string' && v.trim() === '') continue;
+            if ((k === 'labels' || k === 'series') && Array.isArray(v) && v.length === 0) continue;
+            mergedProps[k] = v;
+          }
+          chartData = parseChartData(mergedProps);
+        }
+      }
+
       const selectHandler = resolveHandlerId(node, ['onSelectPoint', 'onSelect']);
 
       return (
