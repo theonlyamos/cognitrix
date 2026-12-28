@@ -94,13 +94,15 @@ _JSX_PRECEDING_KEYWORDS: frozenset[str] = frozenset({
     'new',
 })
 
-# Case-insensitive dangerous raw HTML tags rejected anywhere (including strings).
-_DANGEROUS_HTML_TAG_RE = re.compile(
-    r'<\s*/?\s*(script|iframe|style|link|object)\b',
-    re.IGNORECASE,
-)
-# Reject lowercase or non-PascalCase <embed> anywhere while allowing PascalCase <Embed>.
-_DANGEROUS_EMBED_TAG_RE = re.compile(r'<\s*/?\s*([eE][mM][bB][eE][dD])\b')
+# Dangerous HTML tag names rejected as JSX elements (case-insensitive);
+# lowercase/non-PascalCase <embed> is also rejected while PascalCase <Embed> is allowed.
+_DANGEROUS_HTML_TAGS: frozenset[str] = frozenset({
+    'script',
+    'iframe',
+    'style',
+    'link',
+    'object',
+})
 _DANGEROUS_DOM_PROP_RE = re.compile(
     r'\b(dangerouslySetInnerHTML|innerHTML|outerHTML)\b',
 )
@@ -243,7 +245,15 @@ def _is_ident_part(ch: str) -> bool:
 
 def _prev_allows_jsx(prev_kind: str, prev_val: str) -> bool:
     """Whether ``<`` after ``(prev_kind, prev_val)`` starts a JSX tag vs ``<`` op."""
-    if prev_kind in ('start', 'jsx_child', 'open_paren', 'open_bracket', 'open_brace', 'punct'):
+    if prev_kind in (
+        'start',
+        'jsx_child',
+        'close_jsx',
+        'open_paren',
+        'open_bracket',
+        'open_brace',
+        'punct',
+    ):
         return True
     if prev_kind == 'ident' and prev_val in _JSX_PRECEDING_KEYWORDS:
         return True
@@ -318,7 +328,11 @@ def _record_hydration_ref(
     seen: set[tuple[str, str]],
 ) -> None:
     if tag_name == 'ArtifactImage':
-        ref_id = attrs.get('id', '').strip()
+        ref_id = (
+            (attrs.get('artifactId') or '').strip()
+            or (attrs.get('nodeId') or '').strip()
+            or (attrs.get('id') or '').strip()
+        )
         if ref_id and ('artifact_image', ref_id) not in seen:
             seen.add(('artifact_image', ref_id))
             refs.append(HydrationRef(
@@ -328,7 +342,12 @@ def _record_hydration_ref(
                 props=dict(attrs),
             ))
     elif tag_name == 'FilePreview':
-        ref_id = attrs.get('id', '').strip()
+        ref_id = (
+            (attrs.get('fileId') or '').strip()
+            or (attrs.get('artifactId') or '').strip()
+            or (attrs.get('nodeId') or '').strip()
+            or (attrs.get('id') or '').strip()
+        )
         if ref_id and ('file_preview', ref_id) not in seen:
             seen.add(('file_preview', ref_id))
             refs.append(HydrationRef(
@@ -338,7 +357,7 @@ def _record_hydration_ref(
                 props=dict(attrs),
             ))
     elif tag_name == 'Chart':
-        source_id = attrs.get('source', '').strip()
+        source_id = (attrs.get('source') or '').strip()
         if source_id and ('tool_data', source_id) not in seen:
             seen.add(('tool_data', source_id))
             refs.append(HydrationRef(
@@ -395,14 +414,10 @@ def validate_ui_source(source: str, *, strict: bool = True) -> ValidationResult:
     components_seen: list[str] = []
     titles_seen: list[str] = []
 
-    # Layer 1: unconditional raw-source security checks (even inside strings/JSX text).
-    for match in _DANGEROUS_HTML_TAG_RE.finditer(source):
-        _add_unique(errors, f'Forbidden HTML tag: <{match.group(1).lower()}>')
-        security_flag[0] = True
-    for match in _DANGEROUS_EMBED_TAG_RE.finditer(source):
-        if match.group(1) != 'Embed':
-            _add_unique(errors, f'Forbidden HTML tag: <{match.group(1)}>')
-            security_flag[0] = True
+    # Layer 1: raw-source security checks for DOM injection props and dangerous URIs.
+    # Dangerous HTML tags (<script>, <iframe>, <style>, <link>, <object>, <embed>)
+    # are enforced in Layer 2's JSX/JS lexical scanner so string/template literal props
+    # on <Embed html="...">, <Code>, and <Diff> remain allowed while raw JSX tags fail.
     for match in _DANGEROUS_DOM_PROP_RE.finditer(source):
         _add_unique(errors, f'Forbidden DOM property: {match.group(1)}')
         security_flag[0] = True
@@ -503,7 +518,12 @@ def validate_ui_source(source: str, *, strict: bool = True) -> ValidationResult:
             elif strict:
                 _add_unique(errors, f'Malformed closing tag </{close_name}>')
             if close_name and close_name not in ALLOWED_COMPONENTS:
-                if close_name[0].islower():
+                lower_close = close_name.lower()
+                if lower_close in _DANGEROUS_HTML_TAGS or (
+                    lower_close == 'embed' and close_name != 'Embed'
+                ):
+                    _add_unique(errors, f'Forbidden HTML tag: </{close_name}>')
+                elif close_name[0].islower():
                     _add_unique(errors, f'Forbidden raw HTML tag: </{close_name}>')
                 else:
                     _add_unique(errors, f'Disallowed component: </{close_name}>')
@@ -556,7 +576,12 @@ def validate_ui_source(source: str, *, strict: bool = True) -> ValidationResult:
             cap_flag[0] = True
 
         if tag_name not in ALLOWED_COMPONENTS:
-            if tag_name[0].islower():
+            lower_tag = tag_name.lower()
+            if lower_tag in _DANGEROUS_HTML_TAGS or (
+                lower_tag == 'embed' and tag_name != 'Embed'
+            ):
+                _add_unique(errors, f'Forbidden HTML tag: <{tag_name}>')
+            elif tag_name[0].islower():
                 _add_unique(errors, f'Forbidden raw HTML tag: <{tag_name}>')
             else:
                 _add_unique(errors, f'Disallowed component: <{tag_name}>')
@@ -826,10 +851,14 @@ def validate_ui_source(source: str, *, strict: bool = True) -> ValidationResult:
 
         # Potential JSX tag start
         if ch == '<':
-            nxt = source[i + 1] if i + 1 < n else ''
-            if (nxt == '>' or nxt == '/' or nxt.isalpha()) and _prev_allows_jsx(prev_kind, prev_val):
-                i = _scan_jsx_tag(i)
-                return
+            if _prev_allows_jsx(prev_kind, prev_val):
+                look = i + 1
+                while look < n and source[look].isspace():
+                    look += 1
+                nxt = source[look] if look < n else ''
+                if nxt == '>' or nxt == '/' or nxt.isalpha():
+                    i = _scan_jsx_tag(i)
+                    return
             prev_kind, prev_val = 'punct', '<'
             i += 1
             return

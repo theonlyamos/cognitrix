@@ -33,13 +33,17 @@ from cognitrix.ui_stream import (
     '<Stack><svg onload="alert(1)"></svg></Stack>',
     '<script>alert(1)</script>',
     '<SCRIPT>alert(1)</SCRIPT>',
+    '<iframe src="https://evil.tld" />',
     '<Stack><iframe src="https://evil.tld"></iframe></Stack>',
+    '<Stack><IFRAME src="https://evil.tld" /></Stack>',
     '<Stack><style>body{background:url(https://evil.tld)}</style></Stack>',
     '<Stack><link rel="stylesheet" href="https://evil.tld/x.css" /></Stack>',
     '<Stack><object data="x"></object></Stack>',
     '<Stack><embed src="x" /></Stack>',
     '<Stack><EMBED src="x" /></Stack>',
-    '<Stack><Embed title="x" html="<script>alert(1)</script>" fallback="ok" /></Stack>',
+    '<Stack /> <script>alert(1)</script>',
+    '<Stack>{<script>alert(1)</script>}</Stack>',
+    'return < script>alert(1)</script>;',
     '<Stack><UnknownCustomComponent /></Stack>',
 ])
 def test_validator_rejects_raw_html_and_dangerous_tags(payload: str):
@@ -47,6 +51,56 @@ def test_validator_rejects_raw_html_and_dangerous_tags(payload: str):
     assert res.ok is False
     assert res.security_violation is True
     assert res.errors
+
+
+@pytest.mark.parametrize('payload', [
+    '<Embed html="<!doctype html><style>body{}</style><script>1+1</script>" />',
+    '<Stack><Embed title="Plot" html="<!doctype html><style>body{color:red}</style><script>console.log(1)</script>" fallback="Plot summary" /></Stack>',
+    '<Stack><Embed title="Plot" html={`<!doctype html><style>body{color:red}</style><script>console.log(1)</script>`} fallback="Plot summary" /></Stack>',
+    '<Code code="<script>x</script>" />',
+    '<Code language="html" code="<!doctype html><iframe src=\'https://example.com\'></iframe><embed src=\'a\' />" />',
+    '<Code language="html">{"<script>x</script>"}</Code>',
+    '<Diff title="HTML diff" before="<div>old</div>" after="<script>new</script>" />',
+])
+def test_validator_allows_html_strings_in_embed_code_and_diff_props(payload: str):
+    res = validate_ui_source(payload)
+    assert res.ok is True, res.errors
+    assert res.security_violation is False
+
+
+def test_embed_html_still_enforces_size_cap_and_streams_cleanly():
+    oversized_embed = (
+        '<Embed html="<!doctype html><script>'
+        + ('a' * (MAX_SOURCE_BYTES + 10))
+        + '</script>" fallback="Too big" />'
+    )
+    res_cap = validate_ui_source(oversized_embed)
+    assert res_cap.ok is False
+    assert res_cap.cap_violation is True
+
+    # Streaming char-by-char an <Embed html="..."> block must succeed and never leak raw HTML in fallback
+    streamed = (
+        '```cognitrix-ui id="emb-1" title="Interactive Plot"\n'
+        '<Stack>\n'
+        '  <Embed title="Plot" html="<!doctype html><style>body{}</style><script>1+1</script>" fallback="Clean plot summary" />\n'
+        '</Stack>\n'
+        '```\n'
+    )
+    now = [0.0]
+    proc = UiStreamProcessor(session_id='sess-embed', min_interval_s=0.0, clock=lambda: now[0])
+    events: list[dict[str, Any]] = []
+    for ch in streamed:
+        now[0] += 0.1
+        events.extend(proc.feed(ch))
+    events.extend(proc.finish())
+
+    fallbacks = [e for e in events if e['type'] == 'ui_block_fallback']
+    patches = [e for e in events if e['type'] == 'ui_block_patch']
+    assert fallbacks == []
+    assert patches and patches[-1]['complete'] is True
+    assert 'Clean plot summary' in patches[-1]['markdown_fallback']
+    assert '<script>' not in patches[-1]['markdown_fallback']
+    assert '<style>' not in patches[-1]['markdown_fallback']
 
 
 @pytest.mark.parametrize('payload', [

@@ -740,7 +740,11 @@ def generate_markdown_fallback(
                 items.append('*[Embedded view]*')
         elif tag == 'ArtifactImage':
             alt = attrs.get('alt') or attrs.get('caption') or 'Image'
-            ref_id = attrs.get('id', '')
+            ref_id = (
+                (attrs.get('artifactId') or '').strip()
+                or (attrs.get('nodeId') or '').strip()
+                or (attrs.get('id') or '').strip()
+            )
             hyd = hydrated.get(ref_id) if ref_id else None
             if isinstance(hyd, dict) and hyd.get('status') == 'ready':
                 url = str((hyd.get('data') or {}).get('url') or '').strip()
@@ -749,7 +753,12 @@ def generate_markdown_fallback(
                     continue
             items.append(f'- **Image**: {alt}')
         elif tag == 'FilePreview':
-            ref_id = attrs.get('id', '')
+            ref_id = (
+                (attrs.get('fileId') or '').strip()
+                or (attrs.get('artifactId') or '').strip()
+                or (attrs.get('nodeId') or '').strip()
+                or (attrs.get('id') or '').strip()
+            )
             label = attrs.get('label') or ''
             hyd = hydrated.get(ref_id) if ref_id else None
             if isinstance(hyd, dict) and hyd.get('status') == 'ready':

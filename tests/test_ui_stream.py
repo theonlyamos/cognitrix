@@ -68,8 +68,8 @@ def test_validator_allows_all_16_primitives_hydration_nodes_and_fragment():
           <Input label="Note" value={label} />
           <ActionBar />
           <Embed title="Plot" fallback="Static plot summary" />
-          <ArtifactImage id="art_img_1" alt="Chart screenshot" />
-          <FilePreview id="doc_file_1" label="report.csv" />
+          <ArtifactImage artifactId="art_img_1" alt="Chart screenshot" />
+          <FilePreview fileId="doc_file_1" label="report.csv" />
         </Stack>
       </>
     );
@@ -86,6 +86,51 @@ def test_validator_allows_all_16_primitives_hydration_nodes_and_fragment():
     ]
     assert 'components=' in res.summary
     assert 'hydrations=3' in res.summary
+
+
+def test_validator_hydration_prop_contract_precedence_and_fallbacks():
+    src = """
+    <Stack>
+      <ArtifactImage artifactId="art_canonical" nodeId="art_node_ignored" id="art_id_ignored" />
+      <ArtifactImage nodeId="art_from_node" id="art_id_ignored_2" />
+      <ArtifactImage id="art_legacy" />
+      <FilePreview fileId="file_canonical" artifactId="f_art_ignored" nodeId="f_node_ignored" id="f_id_ignored" />
+      <FilePreview artifactId="file_from_artifact" nodeId="f_node_ignored_2" />
+      <FilePreview nodeId="file_from_node" id="f_id_ignored_2" />
+      <FilePreview id="file_legacy" />
+      <Chart source="tc_chart_1" />
+    </Stack>
+    """
+    res = validate_ui_source(src)
+    assert res.ok is True, res.errors
+    assert [(r.kind, r.node_id, r.ref_id) for r in res.hydration_refs] == [
+        ('artifact_image', 'art_canonical', 'art_canonical'),
+        ('artifact_image', 'art_from_node', 'art_from_node'),
+        ('artifact_image', 'art_legacy', 'art_legacy'),
+        ('file_preview', 'file_canonical', 'file_canonical'),
+        ('file_preview', 'file_from_artifact', 'file_from_artifact'),
+        ('file_preview', 'file_from_node', 'file_from_node'),
+        ('file_preview', 'file_legacy', 'file_legacy'),
+        ('tool_data', 'tc_chart_1', 'tc_chart_1'),
+    ]
+
+    md = generate_markdown_fallback(
+        '<Stack><ArtifactImage artifactId="art_canonical" alt="Plot" /><FilePreview fileId="file_canonical" /></Stack>',
+        hydrated={
+            'art_canonical': {'status': 'ready', 'data': {'url': '/api/v1/artifacts/art_canonical'}},
+            'file_canonical': {'status': 'ready', 'data': {'filename': 'summary.csv'}},
+        },
+    )
+    assert '![Plot](/api/v1/artifacts/art_canonical)' in md
+    assert '`summary.csv`' in md
+
+
+def test_phase2_ui_prompt_lists_use_hydration_and_canonical_props():
+    prompt = ui_stream_prompt_note()
+    assert 'useState, useMemo, useReducer, dispatch, useHydration' in prompt
+    assert '<ArtifactImage artifactId="..." />' in prompt
+    assert '<FilePreview fileId="..." />' in prompt
+    assert '<Chart source="tool_call_id" />' in prompt
 
 
 # ---------------------------------------------------------------------------
@@ -209,7 +254,7 @@ def test_ui_stream_processor_throttles_to_15hz_and_always_emits_on_close_and_imm
 
     # Within 67ms: patch is throttled, BUT complete hydration tag fires callback IMMEDIATELY!
     now[0] = 0.02
-    ev2 = proc.feed('  <ArtifactImage id="art_42" alt="Plot" />\n')
+    ev2 = proc.feed('  <ArtifactImage artifactId="art_42" alt="Plot" />\n')
     assert ev2 == []
     assert hydrated_seen == [('dash', 'artifact_image', 'art_42')]
 
