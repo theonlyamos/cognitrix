@@ -38,6 +38,7 @@ import {
   type CardTone,
   type ExprOr,
 } from '@/lib/cards';
+import { fetchExternalImageBlobUrl } from '@/lib/externalImage';
 import { tr } from '@/lib/i18n';
 import { registerInteractiveCard, saveCardAsArtifact } from '@/lib/interactiveCardRegistry';
 import { cn } from '@/lib/utils';
@@ -409,27 +410,82 @@ function Fields({
 
 /** Zero-exfiltration click-to-load placeholder for external HTTPS images. */
 function CardExternalImage({ url, alt }: { url: string; alt?: string }) {
-  const [loaded, setLoaded] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [loadPhase, setLoadPhase] = useState<'idle' | 'loading' | 'loaded' | 'failed'>('idle');
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const blobUrlRef = useRef<string | null>(null);
   const host = hostnameOf(url);
 
   useEffect(() => {
-    setLoaded(false);
-    setFailed(false);
+    abortRef.current?.abort();
+    abortRef.current = null;
+    if (blobUrlRef.current) {
+      URL.revokeObjectURL(blobUrlRef.current);
+      blobUrlRef.current = null;
+    }
+    setBlobUrl(null);
+    setLoadPhase('idle');
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = null;
+      }
+    };
   }, [url]);
 
-  if (loaded && !failed) {
+  const handleLoad = async () => {
+    if (loadPhase === 'loading') return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setLoadPhase('loading');
+    try {
+      const nextUrl = await fetchExternalImageBlobUrl(url, controller.signal);
+      if (controller.signal.aborted) {
+        URL.revokeObjectURL(nextUrl);
+        return;
+      }
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+      }
+      blobUrlRef.current = nextUrl;
+      setBlobUrl(nextUrl);
+      setLoadPhase('loaded');
+    } catch {
+      if (controller.signal.aborted) return;
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = null;
+      }
+      setBlobUrl(null);
+      setLoadPhase('failed');
+    }
+  };
+
+  if (loadPhase === 'loaded' && blobUrl) {
     return (
       <img
-        src={url}
+        src={blobUrl}
         alt={alt || ''}
         className="max-h-80 max-w-full rounded border border-line"
         loading="lazy"
         referrerPolicy="no-referrer"
-        onError={() => setFailed(true)}
+        onError={() => {
+          if (blobUrlRef.current) {
+            URL.revokeObjectURL(blobUrlRef.current);
+            blobUrlRef.current = null;
+          }
+          setBlobUrl(null);
+          setLoadPhase('failed');
+        }}
       />
     );
   }
+
+  const failed = loadPhase === 'failed';
+  const loading = loadPhase === 'loading';
 
   return (
     <div
@@ -448,9 +504,11 @@ function CardExternalImage({ url, alt }: { url: string; alt?: string }) {
         {!failed && (
           <button
             type="button"
-            onClick={() => setLoaded(true)}
-            className="inline-flex min-h-11 items-center gap-1 rounded border border-line bg-panel px-2.5 py-1 text-[12px] font-medium text-fg transition-colors hover:border-fg-dim md:min-h-8"
+            disabled={loading}
+            onClick={() => void handleLoad()}
+            className="inline-flex min-h-11 items-center gap-1 rounded border border-line bg-panel px-2.5 py-1 text-[12px] font-medium text-fg transition-colors hover:border-fg-dim disabled:cursor-wait disabled:opacity-60 md:min-h-8"
           >
+            {loading && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
             {tr('ui.cards.infoCard.loadImage')}
           </button>
         )}

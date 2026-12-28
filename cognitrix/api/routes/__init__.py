@@ -28,6 +28,7 @@ from ...api.routes.computer_sandbox import sandbox_api
 from ...api.routes.connected_apps import apps_api
 from ...api.routes.credentials import credentials_api
 from ...api.routes.devices import my_devices_api
+from ...api.routes.external_media import external_media_api
 from ...api.routes.folders import folders_api
 from ...api.routes.github_watches import github_hooks_api, github_watches_api
 from ...api.routes.hosted_apps import app_access_api, hosted_apps_api
@@ -125,6 +126,7 @@ api_router.include_router(swarms_api)
 api_router.include_router(arena_api)
 api_router.include_router(board_api)
 api_router.include_router(uploads_api)
+api_router.include_router(external_media_api)
 api_router.include_router(usage_api)
 api_router.include_router(audit_api)
 api_router.include_router(push_api)

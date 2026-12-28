@@ -58,6 +58,7 @@ async function withFreshMarkdownModules<T>(
 }
 
 import MarkdownMessage from '@/components/MarkdownMessage';
+import { api } from '@/lib/api';
 import { localFilePath } from '@/lib/localFilePath';
 
 const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
@@ -407,18 +408,77 @@ describe('MarkdownMessage file links', () => {
     expect(screen.queryByText('copied')).toBeNull();
   });
 
-  it('keeps the usual filter for images', () => {
-    const { container } = renderMd('![a](file:///example/picture.png) ![b](https://example.com/b.png)');
-    // file:/// is blocked to plain alt text only; external https:// is click-to-load by default
-    expect(container.querySelectorAll('img')).toHaveLength(0);
-    expect(screen.getByText('a')).toBeTruthy();
-    expect(screen.getByText('b')).toBeTruthy();
-    expect(screen.getByText('example.com')).toBeTruthy();
+  it('keeps the usual filter for images and loads external images via POST proxy blob URL', async () => {
+    const pngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' });
+    let resolvePost!: (value: unknown) => void;
+    const postSpy = vi.spyOn(api, 'post').mockImplementationOnce(
+      () => new Promise((resolve) => { resolvePost = resolve; }) as never,
+    );
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    const createMock = vi.fn().mockReturnValueOnce('blob:https://app.local/md-img-1');
+    const revokeMock = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: createMock, configurable: true, writable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeMock, configurable: true, writable: true });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Load inline' }));
-    const imgs = Array.from(container.querySelectorAll('img'));
-    expect(imgs).toHaveLength(1);
-    expect(imgs[0].getAttribute('src')).toBe('https://example.com/b.png');
+    try {
+      const { container, unmount } = renderMd('![a](file:///example/picture.png) ![b](https://example.com/b.png)');
+      // file:/// is blocked to plain alt text only; external https:// is click-to-load with zero proxy call
+      expect(container.querySelectorAll('img')).toHaveLength(0);
+      expect(postSpy).not.toHaveBeenCalled();
+      expect(screen.getByText('a')).toBeTruthy();
+      expect(screen.getByText('b')).toBeTruthy();
+      expect(screen.getByText('example.com')).toBeTruthy();
+
+      const loadButton = screen.getByRole('button', { name: 'Load inline' });
+      fireEvent.click(loadButton);
+      expect(loadButton).toBeDisabled();
+      expect(postSpy).toHaveBeenCalledWith(
+        '/media/external-image',
+        { url: 'https://example.com/b.png' },
+        expect.objectContaining({ responseType: 'blob', signal: expect.any(AbortSignal) }),
+      );
+
+      await act(async () => {
+        resolvePost({ data: pngBlob, headers: { 'content-type': 'image/png' } });
+      });
+
+      const imgs = await waitFor(() => {
+        const list = Array.from(container.querySelectorAll('img'));
+        expect(list).toHaveLength(1);
+        return list;
+      });
+      expect(imgs[0].getAttribute('src')).toBe('blob:https://app.local/md-img-1');
+      expect(imgs[0].getAttribute('src')).not.toBe('https://example.com/b.png');
+      expect(createMock).toHaveBeenCalledTimes(1);
+
+      unmount();
+      expect(revokeMock).toHaveBeenCalledWith('blob:https://app.local/md-img-1');
+    } finally {
+      postSpy.mockRestore();
+      Object.defineProperty(URL, 'createObjectURL', { value: origCreate, configurable: true, writable: true });
+      Object.defineProperty(URL, 'revokeObjectURL', { value: origRevoke, configurable: true, writable: true });
+    }
+  });
+
+  it('shows fallback error and Open image link when external image proxy fails', async () => {
+    const postSpy = vi.spyOn(api, 'post').mockRejectedValueOnce(new Error('415 Unsupported'));
+    try {
+      const { container } = renderMd('![chart](https://example.com/bad.svg)');
+      expect(container.querySelectorAll('img')).toHaveLength(0);
+      expect(postSpy).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Load inline' }));
+
+      expect(await screen.findByText(/Could not load inline/i)).toBeInTheDocument();
+      expect(container.querySelectorAll('img')).toHaveLength(0);
+      expect(screen.getByRole('link', { name: 'Open image' })).toHaveAttribute(
+        'href',
+        'https://example.com/bad.svg',
+      );
+    } finally {
+      postSpy.mockRestore();
+    }
   });
 
   it('still drops javascript links', () => {

@@ -181,35 +181,63 @@ describe('Show_Card v2 security & parser hardening', () => {
     expect(classifyCardImageUrl(`data:image/png;base64,${'A'.repeat(1_000_001)}`).ok).toBe(false);
   });
 
-  it('renders external https:// images as zero-exfiltration click-to-load placeholders', async () => {
+  it('renders external https:// images as zero-exfiltration click-to-load placeholders backed by POST proxy blob URL', async () => {
     const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
-    const card = parseCard({
-      id: 'card_img_sec',
-      title: 'Images',
-      blocks: [
-        { type: 'image', url: 'https://tracker.example.com/pixel.png?k=SECRET', alt: 'Remote chart' },
-        { type: 'image', url: tinyPng, alt: 'Inline png' },
-        { type: 'image', url: 'http://blocked.example.com/x.png', alt: 'Blocked http' },
-        { type: 'image', url: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=', alt: 'Blocked svg' },
-      ],
-    })!;
+    const pngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' });
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValueOnce({
+      data: pngBlob,
+      headers: { 'content-type': 'image/png' },
+    } as never);
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    const createMock = vi.fn().mockReturnValueOnce('blob:https://app.local/card-img-1');
+    const revokeMock = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: createMock, configurable: true, writable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeMock, configurable: true, writable: true });
 
-    expect(card.blocks).toHaveLength(2);
-    render(<InfoCard card={card} />);
+    try {
+      const card = parseCard({
+        id: 'card_img_sec',
+        title: 'Images',
+        blocks: [
+          { type: 'image', url: 'https://tracker.example.com/pixel.png?k=SECRET', alt: 'Remote chart' },
+          { type: 'image', url: tinyPng, alt: 'Inline png' },
+          { type: 'image', url: 'http://blocked.example.com/x.png', alt: 'Blocked http' },
+          { type: 'image', url: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=', alt: 'Blocked svg' },
+        ],
+      })!;
 
-    // Inline data:image/png auto-renders, remote https:// does NOT auto-mount <img>
-    expect(screen.getByAltText('Inline png')).toBeInTheDocument();
-    expect(screen.queryByAltText('Remote chart')).not.toBeInTheDocument();
+      expect(card.blocks).toHaveLength(2);
+      const { unmount } = render(<InfoCard card={card} />);
 
-    const placeholder = screen.getByTestId('card-external-image-placeholder');
-    expect(placeholder).toHaveTextContent('Remote chart');
-    expect(placeholder).toHaveTextContent('tracker.example.com');
+      // Inline data:image/png auto-renders, remote https:// does NOT auto-mount <img> or call proxy
+      expect(screen.getByAltText('Inline png')).toBeInTheDocument();
+      expect(screen.queryByAltText('Remote chart')).not.toBeInTheDocument();
+      expect(postSpy).not.toHaveBeenCalled();
 
-    // Only after explicit click does the <img> mount with no-referrer
-    await userEvent.click(within(placeholder).getByRole('button', { name: 'Load image' }));
-    const loadedImg = screen.getByAltText('Remote chart');
-    expect(loadedImg).toHaveAttribute('src', 'https://tracker.example.com/pixel.png?k=SECRET');
-    expect(loadedImg).toHaveAttribute('referrerpolicy', 'no-referrer');
+      const placeholder = screen.getByTestId('card-external-image-placeholder');
+      expect(placeholder).toHaveTextContent('Remote chart');
+      expect(placeholder).toHaveTextContent('tracker.example.com');
+
+      // Only after explicit click does the proxy POST fire and mount <img src="blob:..."> with no-referrer
+      await userEvent.click(within(placeholder).getByRole('button', { name: 'Load image' }));
+      expect(postSpy).toHaveBeenCalledWith(
+        '/media/external-image',
+        { url: 'https://tracker.example.com/pixel.png?k=SECRET' },
+        expect.objectContaining({ responseType: 'blob', signal: expect.any(AbortSignal) }),
+      );
+      const loadedImg = await screen.findByAltText('Remote chart');
+      expect(loadedImg).toHaveAttribute('src', 'blob:https://app.local/card-img-1');
+      expect(loadedImg.getAttribute('src')).not.toBe('https://tracker.example.com/pixel.png?k=SECRET');
+      expect(loadedImg).toHaveAttribute('referrerpolicy', 'no-referrer');
+      expect(createMock).toHaveBeenCalledTimes(1);
+
+      unmount();
+      expect(revokeMock).toHaveBeenCalledWith('blob:https://app.local/card-img-1');
+    } finally {
+      Object.defineProperty(URL, 'createObjectURL', { value: origCreate, configurable: true, writable: true });
+      Object.defineProperty(URL, 'revokeObjectURL', { value: origRevoke, configurable: true, writable: true });
+    }
   });
 
   it('enforces nesting depth <= 4', () => {
@@ -637,31 +665,60 @@ describe('Show_Card v2 reactive calculator, controls, ops, repeat, visibleWhen &
     expect(screen.getByText('Ship').closest('li')).toHaveAttribute('data-step-status', 'pending');
   });
 
-  it('resets CardExternalImage consent on url swap and blocks external:false bypass (UI-3, SEC-4)', async () => {
-    const cardA = parseCard({
-      id: 'card_img_swap',
-      title: 'Swap',
-      blocks: [{ type: 'image', url: 'https://a.example.com/1.png', alt: 'Chart A', external: false }],
-    })!;
-    // Force external:false at runtime to verify SEC-4 defense-in-depth in InfoCard
-    (cardA.blocks[0] as { external?: boolean }).external = false;
+  it('resets CardExternalImage consent on url swap, revokes blob URL, blocks external:false bypass, and shows fallback on error (UI-3, SEC-4)', async () => {
+    const pngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' });
+    const postSpy = vi
+      .spyOn(api, 'post')
+      .mockResolvedValueOnce({ data: pngBlob, headers: { 'content-type': 'image/png' } } as never)
+      .mockRejectedValueOnce(new Error('502 Upstream error'));
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    const createMock = vi.fn().mockReturnValueOnce('blob:https://app.local/card-swap-a');
+    const revokeMock = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: createMock, configurable: true, writable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeMock, configurable: true, writable: true });
 
-    const { rerender } = render(<InfoCard card={cardA} />);
-    expect(screen.queryByAltText('Chart A')).not.toBeInTheDocument();
-    const loadBtn = screen.getByRole('button', { name: 'Load image' });
-    expect(loadBtn.className).toContain('min-h-11');
-    await userEvent.click(loadBtn);
-    expect(screen.getByAltText('Chart A')).toHaveAttribute('src', 'https://a.example.com/1.png');
+    try {
+      const cardA = parseCard({
+        id: 'card_img_swap',
+        title: 'Swap',
+        blocks: [{ type: 'image', url: 'https://a.example.com/1.png', alt: 'Chart A', external: false }],
+      })!;
+      // Force external:false at runtime to verify SEC-4 defense-in-depth in InfoCard
+      (cardA.blocks[0] as { external?: boolean }).external = false;
 
-    // Swapping URL must reset loaded state and NOT auto-fetch the new URL
-    const cardB = parseCard({
-      id: 'card_img_swap',
-      title: 'Swap',
-      blocks: [{ type: 'image', url: 'https://b.example.com/2.png', alt: 'Chart B' }],
-    })!;
-    rerender(<InfoCard card={cardB} />);
-    expect(screen.queryByAltText('Chart B')).not.toBeInTheDocument();
-    expect(screen.getByTestId('card-external-image-placeholder')).toHaveTextContent('b.example.com');
+      const { rerender } = render(<InfoCard card={cardA} />);
+      expect(screen.queryByAltText('Chart A')).not.toBeInTheDocument();
+      expect(postSpy).not.toHaveBeenCalled();
+      const loadBtn = screen.getByRole('button', { name: 'Load image' });
+      expect(loadBtn.className).toContain('min-h-11');
+      await userEvent.click(loadBtn);
+      expect(await screen.findByAltText('Chart A')).toHaveAttribute('src', 'blob:https://app.local/card-swap-a');
+
+      // Swapping URL must reset loaded state, revoke previous blob URL, and NOT auto-fetch the new URL
+      const cardB = parseCard({
+        id: 'card_img_swap',
+        title: 'Swap',
+        blocks: [{ type: 'image', url: 'https://b.example.com/2.png', alt: 'Chart B' }],
+      })!;
+      rerender(<InfoCard card={cardB} />);
+      expect(revokeMock).toHaveBeenCalledWith('blob:https://app.local/card-swap-a');
+      expect(screen.queryByAltText('Chart B')).not.toBeInTheDocument();
+      expect(postSpy).toHaveBeenCalledTimes(1);
+      const placeholderB = screen.getByTestId('card-external-image-placeholder');
+      expect(placeholderB).toHaveTextContent('b.example.com');
+
+      // Proxy failure on B shows error fallback + external Open link
+      await userEvent.click(within(placeholderB).getByRole('button', { name: 'Load image' }));
+      expect(await screen.findByText(/Blocked or unavailable/i)).toBeInTheDocument();
+      expect(within(placeholderB).getByRole('link', { name: /Open/i })).toHaveAttribute(
+        'href',
+        'https://b.example.com/2.png',
+      );
+    } finally {
+      Object.defineProperty(URL, 'createObjectURL', { value: origCreate, configurable: true, writable: true });
+      Object.defineProperty(URL, 'revokeObjectURL', { value: origRevoke, configurable: true, writable: true });
+    }
   });
 
   it('evaluates block.repeat + visibleWhen per item, supports literal array items, flattens grid/stack cells, and deduplicates keys (UI-4, UI-5, UI-6, BE-4, UI-18)', () => {

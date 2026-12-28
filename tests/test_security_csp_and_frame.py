@@ -742,3 +742,177 @@ console.log(JSON.stringify({
         {'theme': 'dark', 'tokens': {'--accent': '#c6f24e'}, 'reduceMotion': True},
         {'theme': 'light', 'tokens': {'--accent': '#111111'}, 'reduceMotion': False},
     ]
+
+
+def test_card_embed_shell_html_byte_limit_and_non_burning_one_shot_guard():
+    from cognitrix.cards import embed_frame, spec
+
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('node is not installed')
+    node_env = {k: v for k, v in os.environ.items() if k != 'LD_LIBRARY_PATH'}
+
+    harness = r"""
+const shellScript = """ + json.dumps(embed_frame.SHELL_SCRIPT) + r""";
+const MAX_BYTES = """ + str(spec.MAX_EMBED_HTML) + r""";
+
+function runCase({ disableTextEncoder = false, messages }) {
+  const listeners = {};
+  const parseCalls = [];
+  const docEl = {
+    dataset: {},
+    classList: { toggle() {} },
+    style: { colorScheme: '', setProperty() {} },
+  };
+  const makeNode = (tag, text, attrs = {}) => ({
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    textContent: text,
+    attrs: { ...attrs },
+    childNodes: [],
+    parentNode: null,
+    hasAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name); },
+    getAttribute(name) { return this.attrs[name] ?? ''; },
+    setAttribute(name, val) { this.attrs[name] = String(val); },
+    appendChild(child) { child.parentNode = this; this.childNodes.push(child); return child; },
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx >= 0) this.childNodes.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    },
+    replaceChild(next, prev) {
+      const idx = this.childNodes.indexOf(prev);
+      if (idx >= 0) { next.parentNode = this; this.childNodes[idx] = next; prev.parentNode = null; }
+      return prev;
+    },
+    get firstChild() { return this.childNodes[0] || null; },
+    querySelectorAll() { return []; },
+  });
+
+  const head = makeNode('head', '');
+  const body = makeNode('body', '');
+  const parentWin = { postMessage() {} };
+  const fakeWindow = {
+    parent: parentWin,
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    dispatchEvent() {},
+  };
+
+  const origTextEncoder = globalThis.TextEncoder;
+  if (disableTextEncoder) {
+    globalThis.TextEncoder = undefined;
+  }
+  try {
+    globalThis.window = fakeWindow;
+    globalThis.CustomEvent = class { constructor(type, init) { this.type = type; this.detail = init?.detail; } };
+    globalThis.Event = class { constructor(type) { this.type = type; } };
+    globalThis.DOMParser = class {
+      parseFromString(html) {
+        parseCalls.push(Buffer.byteLength(html, 'utf8'));
+        const pHead = makeNode('head', '');
+        const pBody = makeNode('body', '');
+        pBody.appendChild(makeNode('div', html));
+        return { head: pHead, body: pBody };
+      }
+    };
+    globalThis.document = {
+      documentElement: docEl,
+      head,
+      body,
+      createElement(tag) { return makeNode(tag, ''); },
+      importNode(node) { return makeNode(node.tagName.toLowerCase(), node.textContent, node.attrs); },
+      dispatchEvent() {},
+    };
+
+    eval(shellScript);
+
+    for (const msg of messages) {
+      for (const fn of listeners.message || []) {
+        fn({ source: parentWin, data: msg });
+      }
+    }
+  } finally {
+    globalThis.TextEncoder = origTextEncoder;
+  }
+
+  return {
+    parseCalls,
+    mountedBytes: body.childNodes.map(n => Buffer.byteLength(n.textContent, 'utf8')),
+  };
+}
+
+// 70,007-byte ASCII HTML (<p> + 70,000 'a' + </p>)
+const html70007 = '<p>' + 'a'.repeat(70000) + '</p>';
+// Exact 131,072-byte ASCII HTML
+const htmlExact = '<p>' + 'b'.repeat(MAX_BYTES - 7) + '</p>';
+// 131,073-byte ASCII HTML (1 byte over limit)
+const htmlOverAscii = '<p>' + 'c'.repeat(MAX_BYTES - 6) + '</p>';
+// Multi-byte UTF-8 HTML: 45,000 3-byte chars = 45,007 UTF-16 code units (<= 131,072) but 135,007 UTF-8 bytes (> 131,072)
+const htmlOverUtf8 = '<p>' + '€'.repeat(45000) + '</p>';
+// Surrogate pair (4-byte UTF-8) HTML: 33,000 emoji = 66,007 UTF-16 code units (<= 131,072) but 132,007 UTF-8 bytes (> 131,072)
+const htmlOverEmoji = '<p>' + '😀'.repeat(33000) + '</p>';
+
+const out = {
+  bytes: {
+    html70007: Buffer.byteLength(html70007, 'utf8'),
+    htmlExact: Buffer.byteLength(htmlExact, 'utf8'),
+    htmlOverAscii: Buffer.byteLength(htmlOverAscii, 'utf8'),
+    htmlOverUtf8CodeUnits: htmlOverUtf8.length,
+    htmlOverUtf8Bytes: Buffer.byteLength(htmlOverUtf8, 'utf8'),
+    htmlOverEmojiCodeUnits: htmlOverEmoji.length,
+    htmlOverEmojiBytes: Buffer.byteLength(htmlOverEmoji, 'utf8'),
+  },
+  mount70007: runCase({
+    messages: [{ cognitrix: 1, type: 'render', html: html70007 }],
+  }),
+  mountExact: runCase({
+    messages: [{ cognitrix: 1, type: 'render', html: htmlExact }],
+  }),
+  rejectThenMount: runCase({
+    messages: [
+      { cognitrix: 1, type: 'render', html: null },
+      { cognitrix: 1, type: 'render', html: htmlOverAscii },
+      { cognitrix: 1, type: 'render', html: htmlOverUtf8 },
+      { cognitrix: 1, type: 'render', html: htmlOverEmoji },
+      { cognitrix: 1, type: 'render', html: html70007 },
+      { cognitrix: 1, type: 'render', html: '<p>blocked-after-mount</p>' },
+    ],
+  }),
+  rejectThenMountFallbackNoTextEncoder: runCase({
+    disableTextEncoder: true,
+    messages: [
+      { cognitrix: 1, type: 'render', html: htmlOverAscii },
+      { cognitrix: 1, type: 'render', html: htmlOverUtf8 },
+      { cognitrix: 1, type: 'render', html: htmlOverEmoji },
+      { cognitrix: 1, type: 'render', html: htmlExact },
+      { cognitrix: 1, type: 'render', html: '<p>blocked-after-mount</p>' },
+    ],
+  }),
+};
+
+console.log(JSON.stringify(out));
+"""
+    res = subprocess.run([node, '-e', harness], text=True, capture_output=True, timeout=15, env=node_env)
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+
+    assert out['bytes']['html70007'] == 70007
+    assert out['bytes']['htmlExact'] == spec.MAX_EMBED_HTML == 131072
+    assert out['bytes']['htmlOverAscii'] == 131073
+    assert out['bytes']['htmlOverUtf8CodeUnits'] <= spec.MAX_EMBED_HTML
+    assert out['bytes']['htmlOverUtf8Bytes'] > spec.MAX_EMBED_HTML
+    assert out['bytes']['htmlOverEmojiCodeUnits'] <= spec.MAX_EMBED_HTML
+    assert out['bytes']['htmlOverEmojiBytes'] > spec.MAX_EMBED_HTML
+
+    # 70,007-byte and exact 131,072-byte ASCII HTML reach DOMParser and mount
+    assert out['mount70007'] == {'parseCalls': [70007], 'mountedBytes': [70007]}
+    assert out['mountExact'] == {'parseCalls': [131072], 'mountedBytes': [131072]}
+
+    # Oversized/non-string payloads are rejected before DOMParser and do NOT burn one-shot rendered flag;
+    # subsequent valid render mounts, and any render after that is blocked.
+    assert out['rejectThenMount'] == {'parseCalls': [70007], 'mountedBytes': [70007]}
+    assert out['rejectThenMountFallbackNoTextEncoder'] == {'parseCalls': [131072], 'mountedBytes': [131072]}
+
+    assert embed_frame.MAX_EMBED_HTML_BYTES == spec.MAX_EMBED_HTML == 128 * 1024
+    assert f'MAX_HTML_BYTES = {spec.MAX_EMBED_HTML}' in embed_frame.SHELL_SCRIPT

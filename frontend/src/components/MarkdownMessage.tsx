@@ -5,6 +5,7 @@ import ReactMarkdown from 'react-markdown';
 import { defaultUrlTransform, type Components, type UrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
+import { fetchExternalImageBlobUrl } from '@/lib/externalImage';
 import { tr } from '@/lib/i18n';
 import { localFilePath } from '@/lib/localFilePath';
 
@@ -258,10 +259,35 @@ function MarkdownLink({ href, children }: { href?: string; children?: ReactNode 
 
 function MarkdownImage({ src, alt, title }: { src?: string; alt?: string; title?: string }) {
   const trimmed = (src ?? '').trim();
-  const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
-  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const safeInline = isSafeInlineImageSrc(trimmed);
+  const external = safeInline ? null : parseExternalImageSrc(trimmed);
+  const externalUrl = external?.url ?? null;
 
-  if (isSafeInlineImageSrc(trimmed)) {
+  const [loadPhase, setLoadPhase] = useState<'idle' | 'loading' | 'loaded' | 'failed'>('idle');
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const blobUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    if (blobUrlRef.current) {
+      URL.revokeObjectURL(blobUrlRef.current);
+      blobUrlRef.current = null;
+    }
+    setBlobUrl(null);
+    setLoadPhase('idle');
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = null;
+      }
+    };
+  }, [externalUrl]);
+
+  if (safeInline) {
     return (
       <img
         src={trimmed}
@@ -274,41 +300,77 @@ function MarkdownImage({ src, alt, title }: { src?: string; alt?: string; title?
     );
   }
 
-  const external = parseExternalImageSrc(trimmed);
   if (external) {
-    const loaded = loadedUrl === external.url;
-    const failed = failedUrl === external.url;
+    const handleLoad = async () => {
+      if (loadPhase === 'loading') return;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setLoadPhase('loading');
+      try {
+        const nextUrl = await fetchExternalImageBlobUrl(external.url, controller.signal);
+        if (controller.signal.aborted) {
+          URL.revokeObjectURL(nextUrl);
+          return;
+        }
+        if (blobUrlRef.current) {
+          URL.revokeObjectURL(blobUrlRef.current);
+        }
+        blobUrlRef.current = nextUrl;
+        setBlobUrl(nextUrl);
+        setLoadPhase('loaded');
+      } catch {
+        if (controller.signal.aborted) return;
+        if (blobUrlRef.current) {
+          URL.revokeObjectURL(blobUrlRef.current);
+          blobUrlRef.current = null;
+        }
+        setBlobUrl(null);
+        setLoadPhase('failed');
+      }
+    };
 
-    if (loaded) {
+    if (loadPhase === 'loaded' && blobUrl) {
       return (
         <span className="my-1.5 inline-flex max-w-full flex-col gap-1 align-middle">
-          {!failed ? (
-            <img
-              src={external.url}
-              alt={alt ?? ''}
-              title={title}
-              loading="lazy"
-              referrerPolicy="no-referrer"
-              onError={() => setFailedUrl(external.url)}
-              className="max-w-full rounded-lg"
-            />
-          ) : (
-            <span className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-line bg-panel px-2.5 py-1.5 text-[12px] text-fg-dim">
-              <ImageIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>
-                {alt ? `${alt} — ` : ''}
-                {tr('ui.markdownMessage.couldNotLoadInlineMay')}
-              </span>
-              <a
-                href={external.url}
-                target="_blank"
-                rel="noopener noreferrer nofollow"
-                className="text-accent-ink underline underline-offset-2 hover:brightness-110"
-              >
-                {tr('ui.markdownMessage.openImage')}
-              </a>
+          <img
+            src={blobUrl}
+            alt={alt ?? ''}
+            title={title}
+            loading="lazy"
+            referrerPolicy="no-referrer"
+            onError={() => {
+              if (blobUrlRef.current) {
+                URL.revokeObjectURL(blobUrlRef.current);
+                blobUrlRef.current = null;
+              }
+              setBlobUrl(null);
+              setLoadPhase('failed');
+            }}
+            className="max-w-full rounded-lg"
+          />
+        </span>
+      );
+    }
+
+    if (loadPhase === 'failed') {
+      return (
+        <span className="my-1.5 inline-flex max-w-full flex-col gap-1 align-middle">
+          <span className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-line bg-panel px-2.5 py-1.5 text-[12px] text-fg-dim">
+            <ImageIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>
+              {alt ? `${alt} — ` : ''}
+              {tr('ui.markdownMessage.couldNotLoadInlineMay')}
             </span>
-          )}
+            <a
+              href={external.url}
+              target="_blank"
+              rel="noopener noreferrer nofollow"
+              className="text-accent-ink underline underline-offset-2 hover:brightness-110"
+            >
+              {tr('ui.markdownMessage.openImage')}
+            </a>
+          </span>
         </span>
       );
     }
@@ -323,11 +385,9 @@ function MarkdownImage({ src, alt, title }: { src?: string; alt?: string; title?
         <span className="font-mono text-[11px] text-fg-dim">{external.hostname}</span>
         <button
           type="button"
-          onClick={() => {
-            setFailedUrl(null);
-            setLoadedUrl(external.url);
-          }}
-          className="cursor-pointer rounded border border-line bg-panel-2 px-2 py-0.5 text-[11px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent-ink"
+          disabled={loadPhase === 'loading'}
+          onClick={() => void handleLoad()}
+          className="cursor-pointer rounded border border-line bg-panel-2 px-2 py-0.5 text-[11px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent-ink disabled:cursor-wait disabled:opacity-60"
         >
           {tr('ui.markdownMessage.loadInline')}
         </button>

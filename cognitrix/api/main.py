@@ -10,6 +10,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.routing import Match
 
 from ..app_settings import get as app_setting
 from ..computer.paired.relay import relay_listener
@@ -692,7 +693,29 @@ async def share_target(request: Request):
 @app.get("/{path:path}")
 async def index(request: Request, path: str):
     # Unknown API paths are real 404s, not the SPA's index.html with a 200.
+    # Preserve 405 Method Not Allowed when a registered API route matched the
+    # path for another HTTP method (e.g. POST-only endpoints shadowed by this
+    # GET catch-all).
     if path == 'api' or path.startswith(('api/', 'v1/')) or path == 'v1':
+        scope = dict(request.scope)
+        partial_matched = False
+        allowed: list[str] = []
+        for route in request.app.routes:
+            if getattr(route, 'endpoint', None) is index:
+                continue
+            match, _ = route.matches(scope)
+            if match == Match.PARTIAL:
+                partial_matched = True
+                for method in getattr(route, 'methods', None) or ():
+                    if method not in allowed:
+                        allowed.append(method)
+        if partial_matched:
+            headers = {'Allow': ', '.join(sorted(allowed))} if allowed else None
+            raise HTTPException(
+                status_code=405,
+                detail='Method Not Allowed',
+                headers=headers,
+            )
         raise HTTPException(status_code=404, detail='Not Found')
     # Live Vite dev server switch (takes precedence over static dist assets).
     dev_url = frontend_dev_url()

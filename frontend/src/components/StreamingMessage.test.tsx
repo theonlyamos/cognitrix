@@ -1,9 +1,10 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StreamingMessage, partitionMarkdownBlocks } from '@/components/StreamingMessage';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
 import type { ChatMessage } from '@/context/SessionContext';
+import { api } from '@/lib/api';
 
 const wrap = (ui: React.ReactElement) => (
   <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
@@ -231,8 +232,27 @@ describe('StreamingMessage DOM stability', () => {
 });
 
 describe('Markdown image click-to-load & zero-exfiltration policy', () => {
-  it('renders a click-to-load placeholder with zero <img> for external https images until clicked', () => {
-    const { container } = render(
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+
+  afterEach(() => {
+    Object.defineProperty(URL, 'createObjectURL', { value: origCreate, configurable: true, writable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: origRevoke, configurable: true, writable: true });
+    vi.restoreAllMocks();
+  });
+
+  it('renders a click-to-load placeholder with zero <img> and zero proxy calls until clicked, then renders blob: URL', async () => {
+    const pngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' });
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValueOnce({
+      data: pngBlob,
+      headers: { 'content-type': 'image/png' },
+    } as never);
+    const createMock = vi.fn().mockReturnValueOnce('blob:https://app.local/stream-img-1');
+    const revokeMock = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: createMock, configurable: true, writable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeMock, configurable: true, writable: true });
+
+    const { container, unmount } = render(
       wrap(
         <StreamingMessage
           stableId="msg-ext"
@@ -243,6 +263,7 @@ describe('Markdown image click-to-load & zero-exfiltration policy', () => {
     );
 
     expect(container.querySelectorAll('img')).toHaveLength(0);
+    expect(postSpy).not.toHaveBeenCalled();
     expect(screen.getByText('Tracker Pixel')).toBeInTheDocument();
     expect(screen.getByText('evil.tld')).toBeInTheDocument();
 
@@ -254,16 +275,73 @@ describe('Markdown image click-to-load & zero-exfiltration policy', () => {
     const loadButton = screen.getByRole('button', { name: 'Load inline' });
     fireEvent.click(loadButton);
 
-    const img = container.querySelector('img');
-    expect(img).not.toBeNull();
-    expect(img).toHaveAttribute('src', 'https://evil.tld/track.png');
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        '/media/external-image',
+        { url: 'https://evil.tld/track.png' },
+        expect.objectContaining({ responseType: 'blob', signal: expect.any(AbortSignal) }),
+      );
+    });
+
+    const img = await waitFor(() => {
+      const node = container.querySelector('img');
+      expect(node).not.toBeNull();
+      return node!;
+    });
+    expect(img).toHaveAttribute('src', 'blob:https://app.local/stream-img-1');
+    expect(img.getAttribute('src')).not.toBe('https://evil.tld/track.png');
     expect(img).toHaveAttribute('loading', 'lazy');
     expect(img).toHaveAttribute('referrerpolicy', 'no-referrer');
+    expect(createMock).toHaveBeenCalledTimes(1);
 
-    // Fallback note if blocked by strict CSP / load error
-    fireEvent.error(img!);
+    // Fallback note if blob image decode fails
+    fireEvent.error(img);
     expect(screen.getByText(/Could not load inline/i)).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Open image' })).toHaveAttribute('href', 'https://evil.tld/track.png');
+    expect(revokeMock).toHaveBeenCalledWith('blob:https://app.local/stream-img-1');
+
+    unmount();
+  });
+
+  it('revokes blob URL on unmount and shows fallback when proxy rejects', async () => {
+    const pngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' });
+    const postSpy = vi
+      .spyOn(api, 'post')
+      .mockResolvedValueOnce({ data: pngBlob, headers: { 'content-type': 'image/png' } } as never)
+      .mockRejectedValueOnce(new Error('413 Too Large'));
+    const createMock = vi.fn().mockReturnValueOnce('blob:https://app.local/unmount-img');
+    const revokeMock = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: createMock, configurable: true, writable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeMock, configurable: true, writable: true });
+
+    const { container, unmount } = render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-ext-unmount"
+          content="![Good](https://cdn.example.com/ok.png)"
+          streaming={false}
+        />,
+      ),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Load inline' }));
+    await waitFor(() => {
+      expect(container.querySelector('img')).toHaveAttribute('src', 'blob:https://app.local/unmount-img');
+    });
+    unmount();
+    expect(revokeMock).toHaveBeenCalledWith('blob:https://app.local/unmount-img');
+
+    render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-ext-fail"
+          content="![Too Big](https://cdn.example.com/huge.png)"
+          streaming={false}
+        />,
+      ),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Load inline' }));
+    expect(await screen.findByText(/Could not load inline/i)).toBeInTheDocument();
+    expect(postSpy).toHaveBeenCalledTimes(2);
   });
 
   it('auto-renders safe same-origin paths, blob URIs, and raster data URIs with safe attributes', () => {

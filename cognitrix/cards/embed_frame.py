@@ -20,8 +20,10 @@ Security properties enforced by the HTTP response headers:
 from __future__ import annotations
 
 from cognitrix.artifact_pages.frame import _ancestors
+from cognitrix.cards.spec import MAX_EMBED_HTML
 
 CARD_EMBED_FRAME_PATH = '/api/v1/card-embed-frame'
+MAX_EMBED_HTML_BYTES = MAX_EMBED_HTML
 
 CARD_EMBED_META_CSP = (
     "default-src 'none'; "
@@ -45,8 +47,37 @@ def card_embed_csp() -> str:
 SHELL_SCRIPT = r"""(function(){
   var TOKEN_NAME_RE = /^--[a-z0-9-]+$/;
   var UNSAFE_VAL_RE = /[;{}\\\r\n\u0000-\u001f\u007f]|url\s*\(/i;
-  var MAX_HTML_CHARS = 65536;
+  var MAX_HTML_BYTES = __MAX_HTML_BYTES__;
+  var textEncoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
   var rendered = false;
+
+  function utf8ByteLength(str) {
+    if (textEncoder) return textEncoder.encode(str).length;
+    var bytes = 0;
+    for (var i = 0; i < str.length; i++) {
+      var code = str.charCodeAt(i);
+      if (code < 0x80) {
+        bytes += 1;
+      } else if (code < 0x800) {
+        bytes += 2;
+      } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+        var next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i++;
+        } else {
+          bytes += 3;
+        }
+      } else {
+        bytes += 3;
+      }
+    }
+    return bytes;
+  }
+
+  function isValidHtml(rawHtml) {
+    return typeof rawHtml === 'string' && utf8ByteLength(rawHtml) <= MAX_HTML_BYTES;
+  }
 
   function applyTheme(d) {
     if (!d || typeof d !== 'object') return;
@@ -104,7 +135,7 @@ SHELL_SCRIPT = r"""(function(){
   }
 
   function mountHtml(rawHtml) {
-    if (typeof rawHtml !== 'string' || rawHtml.length > MAX_HTML_CHARS) return;
+    if (!isValidHtml(rawHtml)) return false;
     var parser = new DOMParser();
     var parsed = parser.parseFromString(rawHtml, 'text/html');
     var headScripts = [];
@@ -139,6 +170,7 @@ SHELL_SCRIPT = r"""(function(){
     }
     try { document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true })); } catch (_) {}
     try { window.dispatchEvent(new Event('load')); } catch (_) {}
+    return true;
   }
 
   window.addEventListener('message', function(e) {
@@ -149,7 +181,7 @@ SHELL_SCRIPT = r"""(function(){
     if (d.type === 'theme') {
       applyTheme(d);
     } else if (d.type === 'render') {
-      if (rendered) return;
+      if (rendered || !isValidHtml(d.html)) return;
       rendered = true;
       applyTheme(d);
       mountHtml(d.html);
@@ -159,7 +191,7 @@ SHELL_SCRIPT = r"""(function(){
   if (window.parent !== window) {
     try { window.parent.postMessage({ cognitrix: 1, type: 'ready' }, '*'); } catch (_) {}
   }
-})();"""
+})();""".replace('__MAX_HTML_BYTES__', str(MAX_EMBED_HTML_BYTES))
 
 
 def render_shell() -> str:
