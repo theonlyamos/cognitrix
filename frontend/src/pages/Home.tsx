@@ -47,6 +47,8 @@ import { ArtifactViewer } from '@/components/artifacts/ArtifactViewer';
 import { AppViewPanel } from '@/components/appviews/AppViewPanel';
 import { announceAppViewUpdate, appViewFrom, listAppViews, onOpenAppView, type AppViewSummary } from '@/lib/appViews';
 import { onCardAction, parseCard, requestCardAction } from '@/lib/cards';
+import { hydrateSessionCardStates } from '@/lib/cardStateStore';
+import { registerInteractiveCard } from '@/lib/interactiveCardRegistry';
 import { copyBackMessage, useChatChanges, type ChangeSource } from '@/lib/fileChanges';
 import { ChangesCards } from '@/components/changes/ChangesCard';
 import { ChangesPanel } from '@/components/changes/ChangesPanel';
@@ -451,7 +453,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     isOpen: stage?.isOpen ?? false,
     activeTarget: stage?.activeTarget ?? null,
   };
-  const { messages, addMessage, attachArtifactsToLatestUser: attachArtifactsToLatestUserFromSession, addArtifactsToLastUser, appendToLastMessage, setIsStreaming, addToolCall, resolveToolCall, attachFilesMade, stopRunningTools, failRunningTools, markTurnDuration, markThinkingTime, markReplySaved, clearMessages, setMessages } = useSession();
+  const { messages, addMessage, attachArtifactsToLatestUser: attachArtifactsToLatestUserFromSession, addArtifactsToLastUser, appendToLastMessage, setIsStreaming, addToolCall, resolveToolCall, applyCardDelta, attachFilesMade, stopRunningTools, failRunningTools, markTurnDuration, markThinkingTime, markReplySaved, clearMessages, setMessages } = useSession();
   const attachArtifactsToLatestUser = attachArtifactsToLatestUserFromSession ?? addArtifactsToLastUser;
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
@@ -624,6 +626,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const respondApproval = useApprovalResponse(setApprovals);
   useApprovalSeen(approvals);
   const [question, setQuestion] = useState<QuestionRequest | null>(null);
+  const questionRef = useRef<QuestionRequest | null>(question);
+  questionRef.current = question;
   // Auto-approve everything: saved on the account, so the server answers
   // every card itself (browser, desktop app, chat apps, tasks).
   const autoApprove = useAutoApprove();
@@ -678,6 +682,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     action: 'answer' | 'cancel' | 'stop_timer',
     answer?: QuestionAnswer,
   ) => {
+    const isAutoSubmit = action === 'answer'
+      && Boolean(answer && 'auto_submitted' in answer && answer.auto_submitted === true);
     try {
       await api.post('/agents/question', {
         request_id: current.request_id,
@@ -685,18 +691,41 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         ...answer,
       });
       if (action === 'stop_timer') {
+        if (questionRef.current?.request_id === current.request_id) {
+          questionRef.current = { ...questionRef.current, auto_submit_seconds: null, auto_submit_at: null };
+        }
         setQuestion((pending) => pending?.request_id === current.request_id
           ? { ...pending, auto_submit_seconds: null, auto_submit_at: null }
           : pending);
       } else {
-        setQuestion((pending) => pending?.request_id === current.request_id ? null : pending);
-        setWaiting(true);
+        const wasActive = questionRef.current?.request_id === current.request_id;
+        if (wasActive) {
+          questionRef.current = null;
+          setQuestion((pending) => pending?.request_id === current.request_id ? null : pending);
+          if (action !== 'cancel') setWaiting(true);
+        }
       }
     } catch (error) {
       const status = (error as { response?: { status?: number } })?.response?.status;
-      if (status === 404) {
-        setQuestion((pending) => pending?.request_id === current.request_id ? null : pending);
-        setWaiting(true);
+      if (action === 'stop_timer' && (status === 404 || status === 409)) {
+        if (questionRef.current?.request_id === current.request_id) {
+          questionRef.current = { ...questionRef.current, auto_submit_seconds: null, auto_submit_at: null };
+        }
+        setQuestion((pending) => pending?.request_id === current.request_id
+          ? { ...pending, auto_submit_seconds: null, auto_submit_at: null }
+          : pending);
+        return;
+      }
+      if (isAutoSubmit && status === 409) {
+        return;
+      }
+      if (isAutoSubmit && status === 404) {
+        const wasActive = questionRef.current?.request_id === current.request_id;
+        if (wasActive) {
+          questionRef.current = null;
+          setQuestion((pending) => pending?.request_id === current.request_id ? null : pending);
+          setWaiting(true);
+        }
         return;
       }
       throw error;
@@ -954,6 +983,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // The same, for drawing: while a chat loads, show an empty transcript with
   // the box at the bottom instead of flashing the new-chat greeting.
   const [openingChat, setOpeningChatState] = useState<string | null>(linkedAtStart);
+  const [loadingHistory, setLoadingHistory] = useState(false);
   const setOpeningChat = useCallback((id: string | null) => {
     openingChatRef.current = id;
     setOpeningChatState(id);
@@ -1225,6 +1255,9 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setChatItems(null);
     setNewPageIds(new Set());
     void loadChatItems(activeSessionId);
+    if (activeSessionId) {
+      void hydrateSessionCardStates(activeSessionId);
+    }
   }, [activeSessionId, loadChatItems]);
   useEffect(() => {
     if (!busy) void loadChatItems(activeRef.current);
@@ -1843,11 +1876,23 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const shownFrom = tail.start;
   const collapseTail = tail.collapse;
   const tailTopWatch = tail.topRef;
+  const registerHistoryCards = useCallback((sessionId: string | null | undefined, history: ChatMessage[]) => {
+    for (const msg of history) {
+      if (!msg.tools?.length) continue;
+      for (const tool of msg.tools) {
+        if (tool.card) {
+          registerInteractiveCard(sessionId, tool.card);
+        }
+      }
+    }
+  }, []);
+
   const paginatedChat = usePaginatedChat({
     autoLoadEnabled: shownFrom === 0 && !stick.atBottom,
     root: () => transcriptRef.current,
     beforePrepend: captureAnchor,
     onPrepend: ({ messages: nextHistory, prevHistoryCount, mergedRaw, startIndex, total }) => {
+      registerHistoryCards(activeRef.current, nextHistory);
       if (followSidRef.current && activeRunRef.current) {
         const run = activeRunRef.current;
         const globalBoundary = replayBoundary(mergedRaw, run, { startIndex, total });
@@ -1963,6 +2008,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setStopError(null);
     setPlanning(null);
     setApprovals([]);
+    questionRef.current = null;
     setQuestion(null);
     setIsStreaming(false);
     setFollowSid(null);
@@ -2008,6 +2054,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       // ending, a run poll) must not take its place.
       if (openingChatRef.current && openingChatRef.current !== id) return false;
       const seq = ++loadSeqRef.current;
+      setLoadingHistory(true);
       try {
         const [loaded, runs] = await Promise.all([
           loadInitialChat(id),
@@ -2033,6 +2080,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         const run = runs.find((item) => item.session_id === id);
         const committed = commitInitialChat(loaded);
         const { messages: history, rawMessages, startIndex, total } = committed;
+        registerHistoryCards(id, history);
         setMessages(history);
         const historyTiers = extractHistoryServiceTiers(rawMessages, history);
         setServedTiers((prev) => (sameChat ? { ...prev, ...historyTiers } : historyTiers));
@@ -2043,6 +2091,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         setStopError(null);
         setPlanning(null);
         setApprovals([]);
+        questionRef.current = null;
         setQuestion(null);
         if (run) {
           // Still working on the server: show what it has done so far and
@@ -2090,9 +2139,11 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         ) return false;
         if (agentId) localStorage.removeItem(sessionKey(agentId));
         return false;
+      } finally {
+        if (seq === loadSeqRef.current) setLoadingHistory(false);
       }
     },
-    [adoptSession, agentId, clearComposerMedia, commitInitialChat, loadInitialChat, setIsStreaming, setMessages, setOpeningChat],
+    [adoptSession, agentId, clearComposerMedia, commitInitialChat, loadInitialChat, registerHistoryCards, setIsStreaming, setMessages, setOpeningChat],
   );
 
   const finishTurn = useCallback((
@@ -2109,6 +2160,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setIsStreaming(false);
     setPlanning(null);
     setApprovals([]);
+    questionRef.current = null;
     setQuestion(null);
     setFollowSid(null);
     if (reason === 'stopped') stopRunningTools();
@@ -2438,7 +2490,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // status). A long quiet stretch shows "Still working…" (see below).
   const lastActivityRef = useRef(Date.now());
   const handleSSEEvent = useCallback(
-    (event: { type: string; content?: string; action?: string; request_id?: string; session_id?: string; tool_name?: string; status?: string; tool_call_id?: string; params?: string; result?: string; artifacts?: ToolArtifact[] }) => {
+    (event: { type: string; content?: string; action?: string; request_id?: string; session_id?: string; tool_name?: string; status?: string; tool_call_id?: string; params?: string; result?: string; artifacts?: ToolArtifact[]; card?: unknown; seq?: number }) => {
       const sid = event.session_id;
       lastActivityRef.current = Date.now();
       markTurnAck();
@@ -2590,7 +2642,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               const notices = parseNoticesFromOutcome(outcome);
               const widgets = parseWidgetsFromOutcome(outcome);
               resolveToolCall(event.tool_name, event.status === 'error' ? 'error' : 'done', {
-                id: event.tool_call_id, result: event.result, artifacts: event.artifacts,
+                id: event.tool_call_id, sessionId: sid || activeRef.current || undefined, result: event.result, artifacts: event.artifacts,
                 card: parseCard(outcome?.card) ?? undefined,
                 files: parseFileRefs(outcome?.files),
                 page: parseLookedPage(outcome?.page),
@@ -2650,6 +2702,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             && Array.isArray(req.options)
             && typeof req.allow_free_text === 'boolean'
           ) {
+            questionRef.current = req;
             setQuestion(req);
             setWaiting(false);
             setStreaming(false);
@@ -2657,7 +2710,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           break;
         }
         case 'question_resolved': {
-          setQuestion((pending) => pending?.request_id === event.request_id ? null : pending);
+          const rid = event.request_id;
+          if (rid && questionRef.current?.request_id === rid) {
+            questionRef.current = null;
+            setQuestion((pending) => pending?.request_id === rid ? null : pending);
+            setWaiting(true);
+          }
           break;
         }
         case 'recording': {
@@ -2670,6 +2728,10 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           });
           break;
         }
+        case 'card_delta': {
+          applyCardDelta?.({ ...event, session_id: sid || activeRef.current || undefined });
+          break;
+        }
         case 'ui_action': {
           handleUiAction(event);
           break;
@@ -2678,7 +2740,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           break;
       }
     },
-    [appendToLastMessage, attachArtifactsToLatestUser, addMessage, addToolCall, resolveToolCall, attachFilesMade, markThinkingTime, markReplySaved, agentId, finishTurn, refetchConvos, showArtifact, showAppView, takeUnsent, followChatModel, markTurnAck, handleUiAction],
+    [appendToLastMessage, attachArtifactsToLatestUser, addMessage, addToolCall, resolveToolCall, applyCardDelta, attachFilesMade, markThinkingTime, markReplySaved, agentId, finishTurn, refetchConvos, showArtifact, showAppView, takeUnsent, followChatModel, markTurnAck, handleUiAction],
   );
 
   // Open the stream once we know which agent to use (or that there are none),
@@ -4043,6 +4105,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     chatStarted ?? '',
   ].join('\x1d');
 
+  const stageLoadingHistory = Boolean(openingChat) || loadingHistory || (!convosReady && !activeSessionId);
+
   useEffect(() => {
     if (!stageRegisterChatSlots) return;
     if (!stageActive) {
@@ -4051,6 +4115,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     }
     const unregister = stageRegisterChatSlots({
       sessionId: activeSessionId,
+      loadingHistory: stageLoadingHistory,
       agentId,
       agents: stageSlotsRef.current.agents.map((a) => ({ id: String(a.id), name: a.name })),
       onQuoteFromFile: (quote) => stageSlotsRef.current.addQuote(quote),
@@ -4185,6 +4250,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     stageCloseStage,
     stageCloseTab,
     activeSessionId,
+    stageLoadingHistory,
     agentId,
     agentsSlotKey,
     stageRenderKey,
@@ -5651,6 +5717,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   message={message}
                   isLast={index === messages.length - 1}
                   streaming={streaming && index === messages.length - 1 && message.role === 'assistant'}
+                  sessionId={activeSessionId ?? undefined}
                   onEditSource={selectArtifactEditSource}
                   selectedEditSourceId={editSource?.type === 'artifact' ? editSource.artifact.id : undefined}
                   onEdit={canRework && isUserTurn(message) ? startRework : undefined}

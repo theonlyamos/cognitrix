@@ -1,0 +1,943 @@
+// Reactive two-layer external state store for Cognitrix Intelligent UI cards.
+// Implements "User-Dirty Wins" merge over serverSeed + derived evaluation,
+// bounded localStorage LRU persistence, legacy pressed-button migration, and
+// debounced backend sync/hydration.
+
+import { useCallback, useMemo, useSyncExternalStore } from 'react';
+import { api } from '@/lib/api';
+import { evaluateDerived, isBlockedKey, type ExprValue } from '@/lib/cardExpr';
+
+export const CARD_STATE_STORAGE_KEY = 'cognitrix:card-state:v1';
+export const LEGACY_PRESSED_STORAGE_KEY = 'cognitrix:card-pressed';
+
+export const MAX_STORED_CARDS = 200;
+export const MAX_STORED_BYTES = 256 * 1024;
+export const MAX_CARD_KEYS = 64;
+export const MAX_CARD_DEPTH = 3;
+export const MAX_CARD_BYTES = 32 * 1024;
+export const SYNC_DEBOUNCE_MS = 400;
+
+interface StoredCardEntry {
+  overrides: Record<string, ExprValue>;
+  pressed?: string | null;
+  legacy?: true;
+  updatedAt: number;
+}
+
+interface PersistedStoreV1 {
+  v: 1;
+  cards: Record<string, StoredCardEntry>;
+}
+
+interface CardSnapshot {
+  overrides: Record<string, ExprValue>;
+  pressed: string | null;
+}
+
+export interface UseCardStateResult {
+  state: Record<string, ExprValue>;
+  overrides: Record<string, ExprValue>;
+  pressed: string | null;
+  setKey: (key: string, value: unknown) => void;
+  patch: (updates: Record<string, unknown>) => void;
+  reset: () => void;
+  setPressed: (label: string | null) => void;
+}
+
+const EMPTY_OVERRIDES: Record<string, ExprValue> = Object.freeze({});
+const EMPTY_SNAPSHOT: CardSnapshot = Object.freeze({
+  overrides: EMPTY_OVERRIDES,
+  pressed: null,
+});
+
+const maybeObjectHasOwn = (
+  Object as unknown as { hasOwn?: (target: object, key: PropertyKey) => boolean }
+).hasOwn;
+const objectHasOwn: (target: object, key: PropertyKey) => boolean =
+  typeof maybeObjectHasOwn === 'function'
+    ? maybeObjectHasOwn
+    : (target, key) => Object.prototype.hasOwnProperty.call(target, key);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+const textEncoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+function utf8ByteLength(text: string): number {
+  if (textEncoder) return textEncoder.encode(text).length;
+  // Fallback when TextEncoder is unavailable
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
+function sanitizeValue(value: unknown, depth: number): ExprValue | undefined {
+  if (value === null) return null;
+  if (value === undefined) return undefined;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? (Object.is(value, -0) ? 0 : value) : null;
+  if (typeof value === 'string') return value;
+
+  if (depth >= MAX_CARD_DEPTH) return undefined;
+
+  if (Array.isArray(value)) {
+    const out: ExprValue[] = [];
+    for (let i = 0; i < value.length; i += 1) {
+      const cleaned = sanitizeValue(value[i], depth + 1);
+      out.push(cleaned === undefined ? null : cleaned);
+    }
+    return out;
+  }
+
+  if (isPlainObject(value)) {
+    const out: { [key: string]: ExprValue } = {};
+    for (const key of Object.keys(value)) {
+      if (isBlockedKey(key)) continue;
+      const cleaned = sanitizeValue(value[key], depth + 1);
+      if (cleaned !== undefined) {
+        out[key] = cleaned;
+      }
+    }
+    return out;
+  }
+
+  return undefined;
+}
+
+function sanitizeStateObject(input: unknown): Record<string, ExprValue> {
+  if (!isPlainObject(input)) return {};
+  const out: Record<string, ExprValue> = {};
+  let count = 0;
+
+  for (const key of Object.keys(input)) {
+    if (count >= MAX_CARD_KEYS) break;
+    if (isBlockedKey(key)) continue;
+    const cleaned = sanitizeValue(input[key], 1);
+    if (cleaned === undefined) continue;
+    out[key] = cleaned;
+    const size = utf8ByteLength(JSON.stringify(out));
+    if (size > MAX_CARD_BYTES) {
+      delete out[key];
+      continue;
+    }
+    count += 1;
+  }
+
+  return out;
+}
+
+function fitsCardBounds(overrides: Record<string, ExprValue>): boolean {
+  if (Object.keys(overrides).length > MAX_CARD_KEYS) return false;
+  return utf8ByteLength(JSON.stringify(overrides)) <= MAX_CARD_BYTES;
+}
+
+// ---------------------------------------------------------------------------
+// Module-level External Store State
+// ---------------------------------------------------------------------------
+
+const entries = new Map<string, StoredCardEntry>();
+const snapshots = new Map<string, CardSnapshot>();
+const listenersByKey = new Map<string, Set<() => void>>();
+const dirtyKeysByCard = new Map<string, Set<string>>();
+const resetPendingByCard = new Set<string>();
+const mutationVersion = new Map<string, number>();
+const syncTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+let storageLoaded = false;
+let lastTimestamp = 0;
+
+function bumpMutationVersion(key: string): number {
+  const next = (mutationVersion.get(key) ?? 0) + 1;
+  mutationVersion.set(key, next);
+  return next;
+}
+
+function getMutationVersion(key: string): number {
+  return mutationVersion.get(key) ?? 0;
+}
+
+function nextTimestamp(): number {
+  const now = Date.now();
+  lastTimestamp = now > lastTimestamp ? now : lastTimestamp + 1;
+  return lastTimestamp;
+}
+
+function safeStorageGet(key: string): string | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(key: string, value: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(key, value);
+  } catch {
+    // Storage disabled or quota exceeded; in-memory state remains authoritative.
+  }
+}
+
+function readLegacyPressedMap(): Record<string, string> {
+  const raw = safeStorageGet(LEGACY_PRESSED_STORAGE_KEY);
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainObject(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const k of Object.keys(parsed)) {
+      if (isBlockedKey(k)) continue;
+      const v = parsed[k];
+      if (typeof v === 'string' && v.length > 0) {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function ensureLoaded(): void {
+  if (storageLoaded) return;
+  storageLoaded = true;
+
+  const raw = safeStorageGet(CARD_STATE_STORAGE_KEY);
+  if (raw) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (isPlainObject(parsed) && parsed.v === 1 && isPlainObject(parsed.cards)) {
+        const cards = parsed.cards;
+        for (const key of Object.keys(cards)) {
+          if (isBlockedKey(key)) continue;
+          const item = cards[key];
+          if (!isPlainObject(item)) continue;
+          const overrides = sanitizeStateObject(item.overrides);
+          const pressed =
+            typeof item.pressed === 'string'
+              ? item.pressed
+              : item.pressed === null
+                ? null
+                : undefined;
+          const updatedAt =
+            typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt)
+              ? item.updatedAt
+              : nextTimestamp();
+          if (updatedAt > lastTimestamp) lastTimestamp = updatedAt;
+
+          if (Object.keys(overrides).length > 0 || pressed !== undefined) {
+            const entry: StoredCardEntry = { overrides, updatedAt };
+            if (pressed !== undefined) entry.pressed = pressed;
+            if (item.legacy === true) entry.legacy = true;
+            entries.set(key, entry);
+            updateSnapshot(key, entry);
+          }
+        }
+      }
+    } catch {
+      // Corrupt persisted blob: start clean in memory.
+    }
+  }
+
+  // One-time migration from legacy 'cognitrix:card-pressed' so getCardSnapshot stays 100% pure.
+  const legacyMap = readLegacyPressedMap();
+  let migratedLegacy = false;
+  for (const legacyKey of Object.keys(legacyMap)) {
+    const label = legacyMap[legacyKey];
+    if (!label) continue;
+    if (legacyKey.includes(':')) {
+      const existing = entries.get(legacyKey);
+      if (!existing) {
+        const migrated: StoredCardEntry = {
+          overrides: {},
+          pressed: label,
+          updatedAt: nextTimestamp(),
+        };
+        entries.set(legacyKey, migrated);
+        updateSnapshot(legacyKey, migrated);
+        migratedLegacy = true;
+      } else if (existing.pressed === undefined) {
+        const updated: StoredCardEntry = { ...existing, pressed: label };
+        entries.set(legacyKey, updated);
+        updateSnapshot(legacyKey, updated);
+        migratedLegacy = true;
+      }
+    } else {
+      const localKey = cardKey('local', legacyKey);
+      const existing = entries.get(localKey);
+      if (!existing) {
+        const migrated: StoredCardEntry = {
+          overrides: {},
+          pressed: label,
+          legacy: true,
+          updatedAt: nextTimestamp(),
+        };
+        entries.set(localKey, migrated);
+        updateSnapshot(localKey, migrated);
+        migratedLegacy = true;
+      } else if (existing.pressed === undefined) {
+        const updated: StoredCardEntry = { ...existing, pressed: label, legacy: true };
+        entries.set(localKey, updated);
+        updateSnapshot(localKey, updated);
+        migratedLegacy = true;
+      }
+    }
+  }
+  if (migratedLegacy) {
+    pruneAndPersist();
+  }
+}
+
+function updateSnapshot(key: string, entry: StoredCardEntry | undefined): void {
+  if (!entry) {
+    snapshots.delete(key);
+    return;
+  }
+  const overrides = Object.keys(entry.overrides).length > 0 ? { ...entry.overrides } : EMPTY_OVERRIDES;
+  const pressed = entry.pressed ?? null;
+  snapshots.set(key, Object.freeze({ overrides, pressed }));
+}
+
+function notifyKey(key: string): void {
+  const listeners = listenersByKey.get(key);
+  if (!listeners) return;
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+function pruneAndPersist(): void {
+  // Drop completely empty entries
+  for (const [key, entry] of entries) {
+    if (Object.keys(entry.overrides).length === 0 && (entry.pressed === undefined || entry.pressed === null)) {
+      entries.delete(key);
+      snapshots.delete(key);
+    }
+  }
+
+  // Enforce MAX_STORED_CARDS by evicting oldest updatedAt
+  if (entries.size > MAX_STORED_CARDS) {
+    const sorted = Array.from(entries.entries()).sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+    const toRemove = sorted.length - MAX_STORED_CARDS;
+    for (let i = 0; i < toRemove; i += 1) {
+      const evictKey = sorted[i][0];
+      entries.delete(evictKey);
+      snapshots.delete(evictKey);
+    }
+  }
+
+  // Build payload and enforce MAX_STORED_BYTES via oldest updatedAt eviction
+  const sortedAsc = Array.from(entries.entries()).sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+  const cardsObj: Record<string, StoredCardEntry> = {};
+  for (const [k, v] of sortedAsc) {
+    cardsObj[k] = v;
+  }
+
+  const payload: PersistedStoreV1 = { v: 1, cards: cardsObj };
+  let serialized = JSON.stringify(payload);
+  let idx = 0;
+
+  while (utf8ByteLength(serialized) > MAX_STORED_BYTES && idx < sortedAsc.length) {
+    const evictKey = sortedAsc[idx][0];
+    delete cardsObj[evictKey];
+    entries.delete(evictKey);
+    snapshots.delete(evictKey);
+    idx += 1;
+    serialized = JSON.stringify(payload);
+  }
+
+  safeStorageSet(CARD_STATE_STORAGE_KEY, serialized);
+}
+
+function isRemoteSession(sessionId: string | null | undefined): sessionId is string {
+  return typeof sessionId === 'string' && sessionId.trim().length > 0 && sessionId !== 'local';
+}
+
+function scheduleServerSync(sessionId: string | null | undefined, cardId: string): void {
+  if (!isRemoteSession(sessionId)) return;
+  const key = cardKey(sessionId, cardId);
+  const existing = syncTimers.get(key);
+  if (existing !== undefined) {
+    clearTimeout(existing);
+  }
+
+  const timer = setTimeout(() => {
+    syncTimers.delete(key);
+    const versionAtSend = getMutationVersion(key);
+    const entry = entries.get(key);
+    const statePayload = entry ? { ...entry.overrides } : {};
+    const url = `/sessions/${encodeURIComponent(sessionId)}/cards/${encodeURIComponent(cardId)}/state`;
+    void api.patch(url, { state: statePayload }).then(
+      () => {
+        if (getMutationVersion(key) === versionAtSend) {
+          resetPendingByCard.delete(key);
+        }
+      },
+      () => {
+        // Offline or backend unavailable: local overrides remain persisted in localStorage.
+      },
+    );
+  }, SYNC_DEBOUNCE_MS);
+
+  syncTimers.set(key, timer);
+}
+
+function subscribeCard(key: string, listener: () => void): () => void {
+  let set = listenersByKey.get(key);
+  if (!set) {
+    set = new Set();
+    listenersByKey.set(key, set);
+  }
+  set.add(listener);
+  return () => {
+    const current = listenersByKey.get(key);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) {
+      listenersByKey.delete(key);
+    }
+  };
+}
+
+function getCardSnapshot(sessionId: string | null | undefined, cardId: string): CardSnapshot {
+  ensureLoaded();
+  const key = cardKey(sessionId, cardId);
+  const existing = snapshots.get(key);
+  if (existing) return existing;
+
+  // Pure in-memory lookup for bare-cardId legacy pressed entries migrated once in ensureLoaded().
+  if (sessionId && sessionId !== 'local') {
+    const localKey = cardKey('local', cardId);
+    const localEntry = entries.get(localKey);
+    if (localEntry?.legacy && localEntry.pressed) {
+      return snapshots.get(localKey) ?? EMPTY_SNAPSHOT;
+    }
+  }
+
+  return EMPTY_SNAPSHOT;
+}
+
+// ---------------------------------------------------------------------------
+// Public Store API
+// ---------------------------------------------------------------------------
+
+export function cardKey(sessionId: string | null | undefined, cardId: string): string {
+  return `${sessionId || 'local'}:${cardId}`;
+}
+
+export function getCardOverrides(
+  sessionId: string | null | undefined,
+  cardId: string,
+): Record<string, ExprValue> {
+  ensureLoaded();
+  const entry = entries.get(cardKey(sessionId, cardId));
+  return entry ? { ...entry.overrides } : {};
+}
+
+export function setCardStateKey(
+  sessionId: string | null | undefined,
+  cardId: string,
+  stateKey: string,
+  value: unknown,
+): void {
+  ensureLoaded();
+  if (!stateKey || isBlockedKey(stateKey)) return;
+
+  const key = cardKey(sessionId, cardId);
+  const prev = entries.get(key);
+  const nextOverrides: Record<string, ExprValue> = prev ? { ...prev.overrides } : {};
+
+  if (value === undefined) {
+    delete nextOverrides[stateKey];
+  } else {
+    const cleaned = sanitizeValue(value, 1);
+    if (cleaned === undefined) return;
+    nextOverrides[stateKey] = cleaned;
+  }
+
+  if (!fitsCardBounds(nextOverrides)) return;
+
+  const updated: StoredCardEntry = {
+    overrides: nextOverrides,
+    updatedAt: nextTimestamp(),
+    ...(prev?.pressed !== undefined ? { pressed: prev.pressed } : {}),
+  };
+  entries.set(key, updated);
+  updateSnapshot(key, updated);
+
+  let dirty = dirtyKeysByCard.get(key);
+  if (!dirty) {
+    dirty = new Set();
+    dirtyKeysByCard.set(key, dirty);
+  }
+  dirty.add(stateKey);
+  resetPendingByCard.delete(key);
+  bumpMutationVersion(key);
+
+  pruneAndPersist();
+  notifyKey(key);
+  scheduleServerSync(sessionId, cardId);
+}
+
+export function patchCardState(
+  sessionId: string | null | undefined,
+  cardId: string,
+  updates: Record<string, unknown>,
+): void {
+  ensureLoaded();
+  if (!isPlainObject(updates)) return;
+
+  const key = cardKey(sessionId, cardId);
+  const prev = entries.get(key);
+  const nextOverrides: Record<string, ExprValue> = prev ? { ...prev.overrides } : {};
+  const touched: string[] = [];
+
+  for (const field of Object.keys(updates)) {
+    if (!field || isBlockedKey(field)) continue;
+    const rawVal = updates[field];
+    const hadPrev = objectHasOwn(nextOverrides, field);
+    const prevVal = nextOverrides[field];
+
+    if (rawVal === undefined) {
+      delete nextOverrides[field];
+      touched.push(field);
+      continue;
+    }
+
+    const cleaned = sanitizeValue(rawVal, 1);
+    if (cleaned === undefined) continue;
+    nextOverrides[field] = cleaned;
+    if (!fitsCardBounds(nextOverrides)) {
+      if (hadPrev) nextOverrides[field] = prevVal;
+      else delete nextOverrides[field];
+      continue;
+    }
+    touched.push(field);
+  }
+
+  if (touched.length === 0) return;
+
+  const updated: StoredCardEntry = {
+    overrides: nextOverrides,
+    updatedAt: nextTimestamp(),
+    ...(prev?.pressed !== undefined ? { pressed: prev.pressed } : {}),
+  };
+  entries.set(key, updated);
+  updateSnapshot(key, updated);
+
+  let dirty = dirtyKeysByCard.get(key);
+  if (!dirty) {
+    dirty = new Set();
+    dirtyKeysByCard.set(key, dirty);
+  }
+  for (const field of touched) dirty.add(field);
+  resetPendingByCard.delete(key);
+  bumpMutationVersion(key);
+
+  pruneAndPersist();
+  notifyKey(key);
+  scheduleServerSync(sessionId, cardId);
+}
+
+export function resetCardState(
+  sessionId: string | null | undefined,
+  cardId: string,
+): void {
+  ensureLoaded();
+  const key = cardKey(sessionId, cardId);
+  const prev = entries.get(key);
+
+  if (prev?.pressed !== undefined && prev.pressed !== null) {
+    const updated: StoredCardEntry = {
+      overrides: {},
+      pressed: prev.pressed,
+      updatedAt: nextTimestamp(),
+    };
+    entries.set(key, updated);
+    updateSnapshot(key, updated);
+  } else {
+    entries.delete(key);
+    snapshots.delete(key);
+  }
+
+  dirtyKeysByCard.delete(key);
+  resetPendingByCard.add(key);
+  bumpMutationVersion(key);
+
+  pruneAndPersist();
+  notifyKey(key);
+  scheduleServerSync(sessionId, cardId);
+}
+
+/** Migrate overrides, pressed state, and dirty keys from a temporary streaming
+ *  card ID to a final resolved card ID without clobbering existing keys on toCardId. */
+export function migrateCardState(
+  sessionId: string | null | undefined,
+  fromCardId: string,
+  toCardId: string,
+): void {
+  ensureLoaded();
+  if (!fromCardId || !toCardId || fromCardId === toCardId) return;
+
+  const fromKey = cardKey(sessionId, fromCardId);
+  const toKey = cardKey(sessionId, toCardId);
+
+  const pendingTimer = syncTimers.get(fromKey);
+  if (pendingTimer !== undefined) {
+    clearTimeout(pendingTimer);
+    syncTimers.delete(fromKey);
+  }
+
+  const fromEntry = entries.get(fromKey);
+  const fromDirty = dirtyKeysByCard.get(fromKey);
+  const fromResetPending = resetPendingByCard.has(fromKey);
+
+  if (!fromEntry && !fromDirty && !fromResetPending) return;
+
+  const toEntry = entries.get(toKey);
+  const nextOverrides: Record<string, ExprValue> = toEntry ? { ...toEntry.overrides } : {};
+  let movedOverrides = false;
+
+  if (fromEntry) {
+    for (const field of Object.keys(fromEntry.overrides)) {
+      if (isBlockedKey(field) || objectHasOwn(nextOverrides, field)) continue;
+      nextOverrides[field] = fromEntry.overrides[field];
+      if (!fitsCardBounds(nextOverrides)) {
+        delete nextOverrides[field];
+        continue;
+      }
+      movedOverrides = true;
+    }
+  }
+
+  const nextPressed =
+    toEntry?.pressed !== undefined && toEntry.pressed !== null
+      ? toEntry.pressed
+      : fromEntry?.pressed;
+
+  if (Object.keys(nextOverrides).length > 0 || (nextPressed !== undefined && nextPressed !== null)) {
+    const updated: StoredCardEntry = {
+      overrides: nextOverrides,
+      updatedAt: nextTimestamp(),
+      ...(nextPressed !== undefined ? { pressed: nextPressed } : {}),
+    };
+    entries.set(toKey, updated);
+    updateSnapshot(toKey, updated);
+  }
+
+  if (fromDirty && fromDirty.size > 0) {
+    let toDirty = dirtyKeysByCard.get(toKey);
+    if (!toDirty) {
+      toDirty = new Set();
+      dirtyKeysByCard.set(toKey, toDirty);
+    }
+    for (const field of fromDirty) {
+      if (!toEntry || !objectHasOwn(toEntry.overrides, field)) {
+        toDirty.add(field);
+      }
+    }
+  }
+
+  if (fromResetPending && !toEntry && Object.keys(nextOverrides).length === 0) {
+    resetPendingByCard.add(toKey);
+  }
+
+  entries.delete(fromKey);
+  snapshots.delete(fromKey);
+  dirtyKeysByCard.delete(fromKey);
+  resetPendingByCard.delete(fromKey);
+  bumpMutationVersion(fromKey);
+  bumpMutationVersion(toKey);
+
+  pruneAndPersist();
+  notifyKey(fromKey);
+  notifyKey(toKey);
+
+  if (movedOverrides || (fromResetPending && !toEntry)) {
+    scheduleServerSync(sessionId, toCardId);
+  }
+}
+
+export function getPressedButton(
+  sessionId: string | null | undefined,
+  cardId: string,
+): string | null {
+  return getCardSnapshot(sessionId, cardId).pressed;
+}
+
+export function setPressedButton(
+  sessionId: string | null | undefined,
+  cardId: string,
+  label: string | null,
+): void {
+  ensureLoaded();
+  const key = cardKey(sessionId, cardId);
+  const prev = entries.get(key);
+  const normalized = typeof label === 'string' && label.length > 0 ? label : null;
+
+  const updated: StoredCardEntry = {
+    overrides: prev ? { ...prev.overrides } : {},
+    pressed: normalized,
+    updatedAt: nextTimestamp(),
+  };
+
+  if (Object.keys(updated.overrides).length === 0 && normalized === null) {
+    entries.delete(key);
+    snapshots.delete(key);
+  } else {
+    entries.set(key, updated);
+    updateSnapshot(key, updated);
+  }
+
+  // If clearing a pressed state, also remove any legacy entry so it cannot resurrect on read
+  if (normalized === null) {
+    if (sessionId && sessionId !== 'local') {
+      const localKey = cardKey('local', cardId);
+      const localEntry = entries.get(localKey);
+      if (localEntry?.legacy) {
+        if (Object.keys(localEntry.overrides).length === 0) {
+          entries.delete(localKey);
+          snapshots.delete(localKey);
+        } else {
+          const clearedLocal: StoredCardEntry = {
+            overrides: localEntry.overrides,
+            updatedAt: nextTimestamp(),
+          };
+          entries.set(localKey, clearedLocal);
+          updateSnapshot(localKey, clearedLocal);
+        }
+        notifyKey(localKey);
+      }
+    }
+    const legacy = readLegacyPressedMap();
+    let legacyChanged = false;
+    if (objectHasOwn(legacy, key)) {
+      delete legacy[key];
+      legacyChanged = true;
+    }
+    if (objectHasOwn(legacy, cardId)) {
+      delete legacy[cardId];
+      legacyChanged = true;
+    }
+    if (legacyChanged) {
+      safeStorageSet(LEGACY_PRESSED_STORAGE_KEY, JSON.stringify(legacy));
+    }
+  }
+
+  bumpMutationVersion(key);
+  pruneAndPersist();
+  notifyKey(key);
+}
+
+function extractHydratedCardStates(data: unknown): Array<[string, Record<string, unknown>]> {
+  const result: Array<[string, Record<string, unknown>]> = [];
+  if (!isPlainObject(data)) return result;
+
+  // Shape 1: { items: [{ card_id, state }] }
+  if (Array.isArray(data.items)) {
+    for (const item of data.items) {
+      if (!isPlainObject(item)) continue;
+      const cid = typeof item.card_id === 'string' ? item.card_id : typeof item.cardId === 'string' ? item.cardId : '';
+      if (cid && isPlainObject(item.state)) {
+        result.push([cid, item.state]);
+      }
+    }
+    return result;
+  }
+
+  // Shape 2: { states: { [cardId]: stateObj } }, { card_states: ... }, or { cards: ... }
+  const mapSource = isPlainObject(data.states)
+    ? data.states
+    : isPlainObject(data.card_states)
+      ? data.card_states
+      : isPlainObject(data.cards)
+        ? data.cards
+        : data;
+
+  for (const cid of Object.keys(mapSource)) {
+    if (isBlockedKey(cid)) continue;
+    const raw = mapSource[cid];
+    if (!isPlainObject(raw)) continue;
+    // Unwrap `{ state: { ... } }` if backend includes metadata alongside state
+    if (
+      objectHasOwn(raw, 'state') &&
+      isPlainObject(raw.state) &&
+      Object.keys(raw).every((k) => k === 'state' || k === 'updated_at' || k === 'updatedAt' || k === 'card_id' || k === 'cardId')
+    ) {
+      result.push([cid, raw.state]);
+    } else {
+      result.push([cid, raw]);
+    }
+  }
+
+  return result;
+}
+
+export async function hydrateSessionCardStates(sessionId: string): Promise<void> {
+  ensureLoaded();
+  if (!isRemoteSession(sessionId)) return;
+
+  const versionSnapshot = new Map(mutationVersion);
+
+  let data: unknown;
+  try {
+    const response = await api.get(`/sessions/${encodeURIComponent(sessionId)}/cards/state`);
+    data = response.data;
+  } catch {
+    // Resilient when offline or backend route is unavailable
+    return;
+  }
+
+  const pairs = extractHydratedCardStates(data);
+  if (pairs.length === 0) return;
+
+  const changedKeys: string[] = [];
+
+  for (const [cid, rawRemote] of pairs) {
+    const key = cardKey(sessionId, cid);
+    // Do not clobber a card that was locally reset while reset PATCH is pending
+    // or mutated locally while this GET was in flight.
+    if (resetPendingByCard.has(key)) continue;
+    if (getMutationVersion(key) !== (versionSnapshot.get(key) ?? 0)) continue;
+
+    const remoteClean = sanitizeStateObject(rawRemote);
+    const prev = entries.get(key);
+    const dirty = dirtyKeysByCard.get(key);
+    const merged: Record<string, ExprValue> = prev ? { ...prev.overrides } : {};
+    let changed = false;
+
+    for (const field of Object.keys(remoteClean)) {
+      // Never clobber locally dirty keys edited in this session,
+      // but allow server values to update non-dirty fields (cross-device sync).
+      if (dirty?.has(field)) continue;
+      const nextVal = remoteClean[field];
+      const hadPrev = objectHasOwn(merged, field);
+      const prevVal = merged[field];
+      if (hadPrev && JSON.stringify(prevVal) === JSON.stringify(nextVal)) continue;
+
+      merged[field] = nextVal;
+      if (!fitsCardBounds(merged)) {
+        if (hadPrev) merged[field] = prevVal;
+        else delete merged[field];
+        continue;
+      }
+      changed = true;
+    }
+
+    if (changed) {
+      const updated: StoredCardEntry = {
+        overrides: merged,
+        updatedAt: prev?.updatedAt ?? nextTimestamp(),
+        ...(prev?.pressed !== undefined ? { pressed: prev.pressed } : {}),
+      };
+      entries.set(key, updated);
+      updateSnapshot(key, updated);
+      changedKeys.push(key);
+    }
+  }
+
+  if (changedKeys.length > 0) {
+    pruneAndPersist();
+    for (const key of changedKeys) {
+      notifyKey(key);
+    }
+  }
+}
+
+export function clearCardStateStoreForTests(): void {
+  for (const timer of syncTimers.values()) {
+    clearTimeout(timer);
+  }
+  syncTimers.clear();
+  entries.clear();
+  snapshots.clear();
+  listenersByKey.clear();
+  dirtyKeysByCard.clear();
+  resetPendingByCard.clear();
+  mutationVersion.clear();
+  storageLoaded = false;
+  lastTimestamp = 0;
+}
+
+// ---------------------------------------------------------------------------
+// React 18 Hook
+// ---------------------------------------------------------------------------
+
+export function useCardState(
+  sessionId: string | null | undefined,
+  cardId: string,
+  serverSeed?: Record<string, unknown>,
+  derived?: Record<string, string>,
+): UseCardStateResult {
+  const key = cardKey(sessionId, cardId);
+
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => subscribeCard(key, onStoreChange),
+    [key],
+  );
+
+  const getSnapshot = useCallback(
+    () => getCardSnapshot(sessionId, cardId),
+    [sessionId, cardId],
+  );
+
+  const snapshot = useSyncExternalStore(subscribe, getSnapshot, () => EMPTY_SNAPSHOT);
+
+  const sanitizedSeed = useMemo(() => sanitizeStateObject(serverSeed), [serverSeed]);
+  const seedKey = useMemo(() => JSON.stringify(sanitizedSeed), [sanitizedSeed]);
+  const derivedKey = useMemo(() => (derived ? JSON.stringify(derived) : ''), [derived]);
+
+  const state = useMemo(() => {
+    const base: Record<string, ExprValue> = { ...sanitizedSeed, ...snapshot.overrides };
+    return evaluateDerived(base, derived);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [snapshot.overrides, seedKey, derivedKey]);
+
+  const setKey = useCallback(
+    (stateKey: string, value: unknown) => {
+      setCardStateKey(sessionId, cardId, stateKey, value);
+    },
+    [sessionId, cardId],
+  );
+
+  const patch = useCallback(
+    (updates: Record<string, unknown>) => {
+      patchCardState(sessionId, cardId, updates);
+    },
+    [sessionId, cardId],
+  );
+
+  const reset = useCallback(() => {
+    resetCardState(sessionId, cardId);
+  }, [sessionId, cardId]);
+
+  const setPressed = useCallback(
+    (label: string | null) => {
+      setPressedButton(sessionId, cardId, label);
+    },
+    [sessionId, cardId],
+  );
+
+  return {
+    state,
+    overrides: snapshot.overrides,
+    pressed: snapshot.pressed,
+    setKey,
+    patch,
+    reset,
+    setPressed,
+  };
+}

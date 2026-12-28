@@ -42,18 +42,23 @@ def _batch(**extra):
     ], **extra)
 
 
-async def _start(spec):
+async def _start(spec, *, allow_auto_submit=True):
     events = []
+    ready = asyncio.Event()
 
     async def emit(event):
         events.append(event)
+        ready.set()
 
     token = question_turn_ctx.set(QuestionTurnContext(
         emit=emit, session_id='s', stream_id='stream-1', user_key='user-1',
+        allow_auto_submit=allow_auto_submit,
     ))
     task = asyncio.create_task(ask_question(spec))
-    await asyncio.sleep(0)
-    question_turn_ctx.reset(token)
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=2)
+    finally:
+        question_turn_ctx.reset(token)
     return task, events
 
 

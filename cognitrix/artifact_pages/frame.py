@@ -123,9 +123,25 @@ RUNTIME = r"""
       lastPins = m.pins || [];
       drawPins(lastPins);
     } else if (m.type === 'theme') {
+      var appliedTokens = {};
+      if (m.tokens && typeof m.tokens === 'object' && !Array.isArray(m.tokens)) {
+        Object.keys(m.tokens).forEach(function(k){
+          if (!/^--[a-z0-9-]+$/.test(k)) return;
+          var v = m.tokens[k];
+          if (typeof v !== 'string') return;
+          v = v.trim();
+          if (!v || v.length > 256) return;
+          if (/[;{}\\\r\n\u0000-\u001f\u007f]|url\s*\(/i.test(v)) return;
+          document.documentElement.style.setProperty(k, v);
+          appliedTokens[k] = v;
+        });
+      }
+      if (typeof m.reduceMotion === 'boolean') {
+        document.documentElement.dataset.cognitrixReduceMotion = m.reduceMotion ? 'true' : 'false';
+      }
       if (m.theme === 'light' || m.theme === 'dark') {
         document.documentElement.dataset.cognitrixTheme = m.theme;
-        window.dispatchEvent(new CustomEvent('cognitrix:theme', {detail: {theme: m.theme}}));
+        window.dispatchEvent(new CustomEvent('cognitrix:theme', {detail: {theme: m.theme, tokens: appliedTokens, reduceMotion: document.documentElement.dataset.cognitrixReduceMotion === 'true'}}));
       }
     }
   });
@@ -268,6 +284,7 @@ body{font-family:'Space Grotesk',-apple-system,BlinkMacSystemFont,'Segoe UI',sys
 @media (prefers-color-scheme:dark){body{background:#141619;color:#f4f4f2}}
 :root[data-cognitrix-theme="light"] body{background:#fff;color:#16181a}
 :root[data-cognitrix-theme="dark"] body{background:#141619;color:#f4f4f2}
+:root[data-cognitrix-reduce-motion="true"] *,:root[data-cognitrix-reduce-motion="true"] ::before,:root[data-cognitrix-reduce-motion="true"] ::after{animation-duration:.001ms !important;animation-iteration-count:1 !important;transition-duration:.001ms !important}
 """
 
 MARKDOWN_STYLE = """
@@ -324,8 +341,24 @@ def render(source: str, fmt: str, title: str) -> str:
             f'{_runtime_tag()}<script src="{MARKED_URL}" integrity="{MARKED_INTEGRITY}" crossorigin="anonymous"></script>{mermaid_tag}</head>'
             '<body><article class="md" id="md"></article>'
             f'<script>(function(){{var src={payload};var el=document.getElementById("md");'
-            'if(window.marked){el.innerHTML=window.marked.parse(src,{mangle:false,headerIds:false});'
-            'el.querySelectorAll("script").forEach(function(s){s.remove();});'
+            'function sanitizeMarkdown(root){'
+            'root.querySelectorAll("script,iframe,object,embed,form,base,meta,link,style,template").forEach(function(n){n.remove();});'
+            'root.querySelectorAll("*").forEach(function(node){'
+            'Array.prototype.slice.call(node.attributes).forEach(function(attr){'
+            'var name=attr.name.toLowerCase();'
+            'if(name.indexOf("on")===0||name==="srcdoc"){node.removeAttribute(attr.name);return;}'
+            'if(name==="href"||name==="src"||name==="action"||name==="formaction"||name==="xlink:href"){'
+            'var clean=String(attr.value||"").replace(/[\\u0000-\\u001f\\u007f]+/g,"").trim();'
+            'var lower=clean.toLowerCase();'
+            'var bad=/^(javascript:|vbscript:|data:\\s*text\\/html|\\/\\/|\\/\\\\)/i.test(lower);'
+            'if(!bad&&name==="src"&&lower.indexOf("data:")===0&&!/^data:image\\/(png|jpeg|jpg|gif|webp)[;,]/i.test(lower)){bad=true;}'
+            'if(!bad&&name!=="src"&&lower.indexOf("data:")===0){bad=true;}'
+            'if(bad){node.removeAttribute(attr.name);'
+            'if(name==="xlink:href"&&node.removeAttributeNS){try{node.removeAttributeNS("http://www.w3.org/1999/xlink","href");}catch(_){}}}'
+            '}});});}'
+            'if(window.marked){var tpl=document.createElement("template");'
+            'tpl.innerHTML=window.marked.parse(src,{mangle:false,headerIds:false});'
+            'sanitizeMarkdown(tpl.content);el.textContent="";el.appendChild(tpl.content);'
             'var blocks=Array.prototype.filter.call(el.querySelectorAll("pre > code"),function(code){'
             'return Array.prototype.some.call(code.classList,function(c){return /^language-mermaid$/i.test(c);});'
             '});'

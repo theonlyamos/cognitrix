@@ -164,6 +164,8 @@ class ChannelService:
         """(channel id, chat id, message ref) -> text of a message with buttons."""
         self._cards: dict[str, dict[str, Any]] = {}
         """card id -> a card sent with buttons (Show Card), newest last, kept for presses."""
+        self._card_owners: dict[str, str] = {}
+        """card id -> channel id that cached it, to keep cached cards scoped per channel."""
         self._link_failures: dict[str, int] = {}
         self._delivered: dict[str, set[tuple[str, str]]] = {}
         self._delivery_task: asyncio.Task | None = None
@@ -335,6 +337,95 @@ class ChannelService:
     async def send(self, channel: ChatChannel, chat_id: str, text: str) -> str:
         return await self._reply(channel, chat_id, text)
 
+    def _remember_card(self, channel: ChatChannel, card_id: str, card: dict[str, Any]) -> None:
+        if not card_id:
+            return
+        self._cards.pop(card_id, None)
+        self._cards[card_id] = card
+        if getattr(channel, 'id', None):
+            self._card_owners[card_id] = str(channel.id)
+        else:
+            self._card_owners.pop(card_id, None)
+        while len(self._cards) > 200:
+            evicted = next(iter(self._cards))
+            self._cards.pop(evicted, None)
+            self._card_owners.pop(evicted, None)
+
+    async def _find_card(self, channel: ChatChannel, card_id: str) -> dict[str, Any] | None:
+        """Look up a card by id from cache first, then durably from this channel's session."""
+        cid = str(card_id or '').strip()
+        if not cid:
+            return None
+        channel_id = str(getattr(channel, 'id', '') or '')
+        cached = self._cards.get(cid)
+        if cached is not None:
+            owner = self._card_owners.get(cid)
+            if owner is None or owner == channel_id:
+                return cached
+        else:
+            self._card_owners.pop(cid, None)
+
+        session_id = str(getattr(channel, 'session_id', '') or '').strip()
+        if not session_id and channel_id:
+            try:
+                fresh = await ChatChannel.get(channel_id)
+            except Exception:
+                fresh = None
+            if fresh is not None:
+                session_id = str(getattr(fresh, 'session_id', '') or '').strip()
+        if not session_id:
+            return None
+
+        from cognitrix.session_ownership import OwnershipState, SessionOwnership
+        from cognitrix.sessions.base import Session
+        from cognitrix.sessions.messages import SessionMessage, ensure_table
+
+        if not await ensure_table():
+            return None
+
+        channel_user = str(getattr(channel, 'user_id', '') or '')
+        try:
+            binding = await SessionOwnership.find_one({'session_id': session_id})
+        except Exception:
+            binding = None
+        if binding is not None and (
+            str(binding.user_id) != channel_user or binding.state != OwnershipState.ACTIVE
+        ):
+            return None
+
+        try:
+            session_meta = await Session.get_metadata(session_id)
+        except Exception:
+            session_meta = None
+        if session_meta is not None and session_meta.user_id and str(session_meta.user_id) != channel_user:
+            return None
+
+        rows = await SessionMessage.find_many({'session_id': session_id, 'role': 'tool'}, sort='-seq')
+        for row in rows:
+            payload = row.payload if isinstance(row.payload, dict) else None
+            outcome = payload.get('outcome') if isinstance(payload, dict) else None
+            card = outcome.get('card') if isinstance(outcome, dict) else None
+            if isinstance(card, dict) and str(card.get('id') or '') == cid:
+                self._remember_card(channel, cid, card)
+                return card
+
+        if (
+            not rows
+            and session_meta is not None
+            and isinstance(session_meta.chat, list)
+            and await SessionMessage.count({'session_id': session_id}) == 0
+        ):
+            for entry in reversed(session_meta.chat):
+                if not isinstance(entry, dict) or str(entry.get('role') or '').lower() != 'tool':
+                    continue
+                outcome = entry.get('outcome')
+                card = outcome.get('card') if isinstance(outcome, dict) else None
+                if isinstance(card, dict) and str(card.get('id') or '') == cid:
+                    self._remember_card(channel, cid, card)
+                    return card
+
+        return None
+
     async def _send_card(self, channel: ChatChannel, chat_id: str, card: dict[str, Any], *,
                          buttons: bool, thread_id: str = '') -> str:
         """A Show Card card as text, with its action buttons as the app's own buttons."""
@@ -345,9 +436,7 @@ class ChannelService:
                       'primary' if b.get('style') == 'primary' else 'danger' if b.get('style') == 'danger' else '')
                for i, b in enumerate(actions)]
         if row:
-            self._cards[str(card.get('id'))] = card
-            while len(self._cards) > 200:
-                self._cards.pop(next(iter(self._cards)))
+            self._remember_card(channel, str(card.get('id') or ''), card)
         text = to_markdown(card, numbered_buttons=not buttons)
         return await self._reply(channel, chat_id, text, row or None,
                                  **({'thread_id': thread_id} if thread_id else {}))
@@ -356,7 +445,7 @@ class ChannelService:
         """A card button was pressed: tell the agent, like a message."""
         from cognitrix.cards import button_message, buttons_of
 
-        card = self._cards.get(card_id)
+        card = await self._find_card(channel, card_id)
         actions = buttons_of(card)[:8] if card else []
         if not card or not choice.isdigit() or int(choice) >= len(actions):
             return 'This card has expired. Send a message instead.'

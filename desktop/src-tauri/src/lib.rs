@@ -195,7 +195,7 @@ pub(crate) fn allow_navigation(app: &AppHandle, url: &Url) -> bool {
         || (url.scheme() == "https" && url.host_str() == Some("tauri.localhost"));
     let engine = url.scheme() == "http" && url.host_str() == Some("127.0.0.1");
     let dev_ui = frontend_dev_url().is_some_and(|dev| same_origin(&dev, url));
-    if local_app || engine || dev_ui || url.scheme() == "about" || url.scheme() == "blob" || url.scheme() == "data" {
+    if local_app || engine || dev_ui || url.scheme() == "about" || url.scheme() == "blob" {
         return true;
     }
     open_in_browser(app, url);
@@ -1115,6 +1115,8 @@ pub fn run() {
             update::check_for_update,
             update::install_update,
             update::update_progress,
+            update::update_status,
+            update::dismiss_update_error,
         ])
         .build(tauri::generate_context!())
         .expect("error while building the Cognitrix desktop app");

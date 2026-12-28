@@ -65,6 +65,7 @@ from cognitrix.devices.tables import (
     AGENT_REF_LISTS,
     DEVICES_TABLE,
     GROUP_ONLY_TABLES,
+    LAST_RUN,
     ME,
     RULES,
     UNKNOWN_DEVICE,
@@ -80,6 +81,21 @@ NEED = object()
 _SEALED = object()
 SKIP = object()
 CAPTURE_BATCH = 500
+
+
+def _last_run_key(last_run_at: Any, hlc: str) -> tuple[str, str]:
+    from cognitrix.tasks.run import format_run_timestamp
+
+    return (format_run_timestamp(last_run_at) or '', str(hlc or ''))
+
+
+def _entry_last_run_key(body: dict[str, Any], hlc: str) -> tuple[str, str] | None:
+    if not any(c in body and isinstance(body[c], dict) and 'v' in body[c] for c in LAST_RUN):
+        return None
+    at_field = body.get('last_run_at')
+    raw_at = at_field.get('v') if isinstance(at_field, dict) and 'v' in at_field else None
+    return _last_run_key(raw_at, hlc)
+
 
 SCHEMA = (
     'CREATE TABLE IF NOT EXISTS syncmeta (key TEXT PRIMARY KEY, value TEXT)',
@@ -986,18 +1002,25 @@ class Engine:
         table = entry['t']
         rule = RULES.get(table)
         lists = rule.lists if rule else frozenset()
+        is_tasks = table == 'tasks'
+        new_lr_key = _entry_last_run_key(body, entry['h']) if is_tasks else None
+        lr_replaced = (
+            {c for c in LAST_RUN if c in body and isinstance(body[c], dict) and 'v' in body[c]}
+            if new_lr_key is not None
+            else set()
+        )
         # Scalar columns with 'v' replace older scalar values by HLC.
         # List columns replace older values/appends only when 'rs' (replacement
         # stamp) is present and covers the older entry's HLC.
         scalar_replaced = {
             c for c, f in body.items()
-            if c not in lists and isinstance(f, dict) and 'v' in f
+            if c not in lists and not (is_tasks and c in LAST_RUN) and isinstance(f, dict) and 'v' in f
         }
         list_replaced = {
             c: str(f['rs']) for c, f in body.items()
             if c in lists and isinstance(f, dict) and 'v' in f and f.get('rs')
         }
-        if not whole and not scalar_replaced and not list_replaced:
+        if not whole and not scalar_replaced and not list_replaced and not lr_replaced:
             return
         rows = conn.execute('SELECT origin, seq, hlc, body FROM synclog WHERE tbl=? AND row_id=? AND hlc < ?',
                             (table, entry['r'], entry['h'])).fetchall()
@@ -1015,6 +1038,10 @@ class Engine:
                 continue
             old_hlc = str(row[2] or '')
             replaced = set(scalar_replaced) | {c for c, rs in list_replaced.items() if rs >= old_hlc}
+            if lr_replaced:
+                old_lr_key = _entry_last_run_key(old, old_hlc)
+                if old_lr_key is not None and new_lr_key is not None and new_lr_key > old_lr_key:
+                    replaced |= lr_replaced
             if not replaced:
                 continue
             if set(old) <= replaced:
@@ -1112,8 +1139,10 @@ class Engine:
     ) -> tuple[list[tuple[str, int]], list[tuple[str, int, dict[str, Any]]], list[list[Any]]]:
         """Compute Pass 1 superseded-column deletes/updates in memory."""
         lists = rule.lists if rule else frozenset()
+        is_tasks = rule is not None and rule.table == 'tasks'
         del_hlc: str | None = None
         scalar_max: dict[str, str] = {}
+        last_run_max: dict[str, tuple[str, str]] = {}
         list_rs_max: dict[str, tuple[str, str]] = {}
         deletes: list[tuple[str, int]] = []
         updates: list[tuple[str, int, dict[str, Any]]] = []
@@ -1129,6 +1158,11 @@ class Engine:
                 surviving.append([origin, seq, hlc, body])
                 continue
             replaced = {c for c, max_h in scalar_max.items() if max_h > hlc}
+            entry_lr_key = _entry_last_run_key(body, hlc) if is_tasks else None
+            if entry_lr_key is not None:
+                for c, max_key in last_run_max.items():
+                    if max_key[1] > hlc and max_key > entry_lr_key:
+                        replaced.add(c)
             for c, (max_h, max_rs) in list_rs_max.items():
                 if max_h > hlc and max_rs >= hlc:
                     replaced.add(c)
@@ -1150,6 +1184,11 @@ class Engine:
                         prev_pair = list_rs_max.get(c)
                         if prev_pair is None or (hlc, rs) > prev_pair:
                             list_rs_max[c] = (hlc, rs)
+                elif is_tasks and c in LAST_RUN:
+                    if entry_lr_key is not None:
+                        prev_key = last_run_max.get(c)
+                        if prev_key is None or entry_lr_key > prev_key:
+                            last_run_max[c] = entry_lr_key
                 else:
                     prev_h = scalar_max.get(c, '')
                     if hlc > prev_h:
@@ -1873,6 +1912,10 @@ class Engine:
             body = {column: change}
             if table == 'task_triggers' and column in ('source_id', 'cursor') and 'kind' in row.keys():
                 body['kind'] = {'v': row['kind']}
+            elif table == 'tasks' and column in LAST_RUN:
+                for col in LAST_RUN:
+                    if col in row.keys() and col not in body:
+                        body[col] = {'v': self._outgoing(conn, rule, col, row, materialize_chat=True)}
             entry = self._append(conn, table, row_id, stamp, body)
             conn.execute('COMMIT')
             return entry
@@ -2045,6 +2088,20 @@ class Engine:
                 fields = state['fields']
                 row = conn.execute(f'SELECT * FROM {_q(table)} WHERE id=?', (row_id,)).fetchone()
         changes: dict[str, Any] = {}
+        last_run_wins: bool | None = None
+        if table == 'tasks':
+            incoming_lr = _entry_last_run_key(body, stamp)
+            if incoming_lr is not None:
+                existing_lr_at = (
+                    row['last_run_at']
+                    if row is not None and 'last_run_at' in row.keys()
+                    else None
+                )
+                existing_lr_hlc = max(
+                    (str(fields[c][1] or '') for c in LAST_RUN if c in fields and len(fields[c]) > 1),
+                    default='',
+                )
+                last_run_wins = incoming_lr > _last_run_key(existing_lr_at, existing_lr_hlc)
         for column, change in body.items():
             if column not in columns or column in skip or not isinstance(change, dict):
                 continue
@@ -2108,7 +2165,10 @@ class Engine:
                 changes[column] = value
                 continue
             conn.execute('DELETE FROM syncneeds WHERE tbl=? AND row_id=? AND col=?', (table, row_id, column))
-            if prev_stamp >= stamp:
+            if table == 'tasks' and column in LAST_RUN:
+                if not last_run_wins:
+                    continue
+            elif prev_stamp >= stamp:
                 continue
             value = self._incoming(rule, column, change['v'], single, entry['o'])
             if value is SKIP:
@@ -2183,13 +2243,20 @@ class Engine:
                         fields[column] = [vhash(UNKNOWN_DEVICE), '0', '', None, '']
                 if table == 'tasks' and 'status' in columns:
                     # Local lifecycle cache; raw SQLite inserts bypass model defaults.
-                    changes['status'] = 'pending'
+                    synced_status = changes.get('last_run_status')
+                    changes['status'] = (
+                        synced_status if synced_status in ('completed', 'failed', 'cancelled') else 'pending'
+                    )
                 names = ['id', *changes]
                 marks = ', '.join('?' for _ in names)
                 conn.execute(f'INSERT INTO {_q(table)} ({", ".join(_q(n) for n in names)}) VALUES ({marks})',
                              [row_id, *changes.values()])
                 self._dirty_children(conn, table, row_id)
             else:
+                if table == 'tasks' and any(col in changes for col in LAST_RUN) and 'status' in columns:
+                    synced_status = changes.get('last_run_status')
+                    if synced_status in ('completed', 'failed', 'cancelled') and row['status'] != 'in_progress':
+                        changes['status'] = synced_status
                 if rule.refresh and any(c in changes and c in row.keys() and changes[c] != row[c]
                                         for c in rule.refresh[0]):
                     # Made again elsewhere: this device's copy is out of date.
@@ -2200,8 +2267,9 @@ class Engine:
                     for column, reset in rule.refresh[1]:
                         if column in columns:
                             changes[column] = reset
-                sets = ', '.join(f'{_q(c)} = ?' for c in changes)
-                conn.execute(f'UPDATE {_q(table)} SET {sets} WHERE id=?', [*changes.values(), row_id])
+                if changes:
+                    sets = ', '.join(f'{_q(c)} = ?' for c in changes)
+                    conn.execute(f'UPDATE {_q(table)} SET {sets} WHERE id=?', [*changes.values(), row_id])
             if table == 'sessions' and 'chat' in changes:
                 self._sync_session_messages(conn, row_id, parse_list(changes['chat']) or [])
         # Columns this device has that the entry didn't name: remember them as

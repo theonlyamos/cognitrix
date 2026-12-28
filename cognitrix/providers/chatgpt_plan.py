@@ -1214,6 +1214,8 @@ async def stream(llm: Any, params: dict[str, Any], client: Any = None) -> AsyncI
         timer.open()
         response = LLMResponse()
         calls: list[dict[str, Any]] = []
+        pending_calls: dict[str, dict[str, str]] = {}
+        pending_calls_by_index: dict[int, dict[str, str]] = {}
         finish_reason: str | None = None
         completed = False
         failure: str | None = None
@@ -1236,7 +1238,17 @@ async def stream(llm: Any, params: dict[str, Any], client: Any = None) -> AsyncI
                     in_reasoning = False
                     yield response
             elif kind == 'response.output_item.added':
-                if _field(_field(event, 'item'), 'type') == 'function_call':
+                item = _field(event, 'item')
+                if _field(item, 'type') == 'function_call':
+                    item_id = str(_field(item, 'id') or '')
+                    call_id = str(_field(item, 'call_id') or item_id or '')
+                    name = str(_field(item, 'name') or '')
+                    out_idx = _field(event, 'output_index')
+                    meta = {'call_id': call_id, 'name': name}
+                    if item_id:
+                        pending_calls[item_id] = meta
+                    if isinstance(out_idx, int):
+                        pending_calls_by_index[out_idx] = meta
                     # Thinking ends where the first tool call starts: close
                     # the block now, so the chat stops counting.
                     response.end_reasoning()
@@ -1244,9 +1256,32 @@ async def stream(llm: Any, params: dict[str, Any], client: Any = None) -> AsyncI
                         response.current_chunk = '\n</think>\n'
                         in_reasoning = False
                         yield response
+            elif kind == 'response.function_call_arguments.delta':
+                delta = _field(event, 'delta', '') or ''
+                if delta:
+                    try:
+                        from cognitrix.cards.stream import is_streamable_ui_tool, tool_arg_delta_sink
+
+                        sink = tool_arg_delta_sink.get()
+                        if sink is not None:
+                            item_id = str(_field(event, 'item_id') or '')
+                            out_idx = _field(event, 'output_index')
+                            meta = pending_calls.get(item_id) if item_id else None
+                            if meta is None and isinstance(out_idx, int):
+                                meta = pending_calls_by_index.get(out_idx)
+                            if meta and is_streamable_ui_tool(meta.get('name')):
+                                tid = meta.get('call_id') or item_id or (
+                                    f'call_{out_idx}' if isinstance(out_idx, int) else 'call_0'
+                                )
+                                sink(str(tid), str(meta['name']), str(delta))
+                    except Exception:
+                        logger.debug('Card delta sink error ignored', exc_info=True)
             elif kind == 'response.output_item.done':
                 item = _field(event, 'item')
                 if _field(item, 'type') == 'function_call':
+                    item_id = str(_field(item, 'id') or '')
+                    if item_id:
+                        pending_calls.pop(item_id, None)
                     calls.append({
                         'name': str(_field(item, 'name', '') or ''),
                         'arguments': _field(item, 'arguments', '') or '{}',

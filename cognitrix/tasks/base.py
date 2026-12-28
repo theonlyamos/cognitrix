@@ -53,6 +53,17 @@ class Task(Model):
     status: TaskStatus = Field(default=TaskStatus.PENDING)
     """Status of the task"""
 
+    last_run_status: str | None = None
+    """Synced terminal outcome of the latest finished run across devices
+    ('completed', 'failed', 'cancelled'). Server-owned."""
+
+    last_run_at: str | None = None
+    """Synced naive-UTC timestamp ('YYYY-MM-DD HH:MM:SS') when the latest
+    finished run completed across devices. Server-owned."""
+
+    last_run_device: str | None = None
+    """Device id that produced last_run_status/last_run_at (or None when not grouped)."""
+
     deleted_at: str | None = None
     """Server-owned soft-delete timestamp. Durable run history keeps the row."""
 

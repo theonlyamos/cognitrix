@@ -16,6 +16,9 @@ const AppViewPanel = lazy(() =>
 const ComputerPanel = lazy(() =>
   import('@/components/ComputerPanel').then((m) => ({ default: m.ComputerPanel })),
 );
+const InteractiveStageView = lazy(() =>
+  import('@/components/stage/InteractiveStageView').then((m) => ({ default: m.InteractiveStageView })),
+);
 
 const Settings = lazy(() => import('@/pages/Settings'));
 const TaskDetail = lazy(() => import('@/pages/TaskDetail'));
@@ -317,6 +320,9 @@ export function StageHost({ target: targetOverride }: StageHostProps = {}) {
         if (custom != null) return custom;
         return <StageEmptyCard message={NO_INSPECTOR_AVAILABLE_TEXT} />;
       }
+
+      case 'interactive':
+        return <InteractiveStageView key={targetKey} target={target} onClose={handleClose} />;
     }
   };
 

@@ -63,6 +63,7 @@ export interface StageChatAgentRef {
 
 export interface StageChatSlots {
   sessionId?: string | null;
+  loadingHistory?: boolean;
   agentId?: string | null;
   agents?: StageChatAgentRef[];
   onQuoteFromFile?: (quote: string, file?: { id?: string; path?: string; name?: string }) => void;
@@ -225,6 +226,8 @@ function targetEntityId(target: StageTarget): string | undefined {
       return target.fileId ?? target.path;
     case 'usage':
       return target.focus;
+    case 'interactive':
+      return target.cardId;
   }
 }
 

@@ -177,4 +177,43 @@ describe('Inbox', () => {
     expect(screen.queryByText('All 3 folders copied.')).not.toBeInTheDocument();
     expect(screen.queryByText('This item is no longer waiting in your Inbox.')).not.toBeInTheDocument();
   });
+
+  it('shows the auto-answer footer note on a question only when auto_submit_at is set', () => {
+    const timedQuestion = {
+      kind: 'question',
+      id: 'q-timed',
+      session_id: 's1',
+      stream_id: 'st1',
+      question: {
+        request_id: 'q-timed',
+        prompt: 'Timed question?',
+        options: [{ id: 'a', label: 'Option A' }],
+        recommended_option_id: 'a',
+        auto_submit_seconds: 60,
+        auto_submit_at: '2026-12-27T10:00:00Z',
+      },
+      created_at: '2026-12-27T09:59:00Z',
+    };
+    const waitingQuestion = {
+      kind: 'question',
+      id: 'q-wait',
+      session_id: 's1',
+      stream_id: 'st1',
+      question: {
+        request_id: 'q-wait',
+        prompt: 'Waiting question?',
+        options: [{ id: 'a', label: 'Option A' }],
+        recommended_option_id: 'a',
+        auto_submit_seconds: null,
+        auto_submit_at: null,
+      },
+      created_at: '2026-12-27T09:59:00Z',
+    };
+    ctx.inbox = [timedQuestion, waitingQuestion];
+    renderInbox('/inbox?item=q-timed');
+    expect(screen.getByText('Chat questions answer themselves with the recommended option if nobody replies in time.')).toBeVisible();
+
+    fireEvent.click(screen.getByRole('button', { name: /Waiting question\?/ }));
+    expect(screen.queryByText('Chat questions answer themselves with the recommended option if nobody replies in time.')).not.toBeInTheDocument();
+  });
 });
