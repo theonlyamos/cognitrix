@@ -300,3 +300,79 @@ def test_watchdog_retired_when_job_finishes(tmp_path):
     shell.reader.join(timeout=10)
     shell.watchdog.join(timeout=5)
     assert not shell.watchdog.is_alive()
+
+
+# ── Antigravity, OpenCode sandbox rejection, and apply_agent_limits ─────
+
+def test_antigravity_aliases_argv_and_risk():
+    for alias in ('antigravity', 'antigravity-cli', 'agy'):
+        assert ca.normalise_agent(alias) == 'antigravity'
+
+    assert ca.build_argv('agy', 'antigravity', 'read_only', None) == [
+        'agy', '--output-format', 'text', '--mode', 'plan',
+    ]
+    assert ca.build_argv('agy', 'antigravity', 'edit', 'gemini-4-neon') == [
+        'agy', '--output-format', 'text', '--mode', 'accept-edits', '--model', 'gemini-4-neon',
+    ]
+    assert ca.build_argv('agy', 'antigravity', 'full', 'gemini-4-neon') == [
+        'agy', '--output-format', 'text', '--dangerously-skip-permissions', '--model', 'gemini-4-neon',
+    ]
+    assert ca.cli_env('antigravity', 'edit') == {}
+
+    detector = DestructiveOpDetector()
+    edit_res = detector.analyze('Coding Agent', {'task': 'audit routes', 'agent': 'agy', 'mode': 'edit'})
+    assert edit_res.risk_level == RiskLevel.MEDIUM
+    assert 'Antigravity' in edit_res.details
+    full_res = detector.analyze('Coding Agent', {'task': 'deploy', 'agent': 'antigravity', 'mode': 'full'})
+    assert full_res.risk_level == RiskLevel.HIGH
+
+
+@posix_only
+async def test_antigravity_tool_runs_agy_with_stdin(root, fake_bin, local):
+    fake_bin('agy')
+    out = await run(
+        coding_agent,
+        task='check antigravity run',
+        agent='agy',
+        mode='read_only',
+        model='gemini-4-neon',
+        wait_seconds=20,
+        approved=True,
+    )
+    assert 'Antigravity CLI is working in' in out
+    assert 'ARGS --output-format text --mode plan --model gemini-4-neon' in out
+    assert 'TASK check antigravity run' in out
+
+
+def test_opencode_rejected_in_sandbox():
+    from types import SimpleNamespace
+
+    from cognitrix.common import sandbox_work as sw
+    from cognitrix.tools import sandbox_work as sbw
+
+    assert 'opencode' not in sw.SANDBOX_CLIS
+    with pytest.raises(ca.CodingAgentError, match='OpenCode is not in the sandbox'):
+        sw.pick_cli('opencode', user_id='u1')
+
+    fake_ws = SimpleNamespace(user_id='u1')
+    err = sbw.sb_coding_agent(fake_ws, 'opencode', 'edit', None, 'fix bug', None, 0)
+    assert 'Error:' in err and 'OpenCode is not in the sandbox' in err
+
+
+def test_apply_agent_limits_scoped_to_opencode():
+    limits = {'clis': ['opencode'], 'max_mode': 'edit'}
+
+    # Explicit opencode passes; auto narrows to auto:opencode.
+    assert ca.apply_agent_limits('opencode', 'read_only', limits) == 'opencode'
+    assert ca.apply_agent_limits('opencode', 'edit', limits) == 'opencode'
+    assert ca.apply_agent_limits('auto', 'edit', limits) == 'auto:opencode'
+    assert ca.apply_agent_limits('list', 'edit', limits) == 'list'
+
+    # Other CLIs (claude, codex, antigravity) are rejected with OpenCode named.
+    for other in ('claude', 'codex', 'copilot', 'antigravity'):
+        with pytest.raises(ca.CodingAgentError, match='OpenCode'):
+            ca.apply_agent_limits(other, 'edit', limits)
+
+    # Exceeding max_mode is rejected even for opencode.
+    with pytest.raises(ca.CodingAgentError, match="mode 'edit' at most"):
+        ca.apply_agent_limits('opencode', 'full', limits)

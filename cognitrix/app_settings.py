@@ -707,6 +707,26 @@ _WHOLE_NUMBERS = frozenset({
 })
 
 
+def _custom_acp_provider_options() -> tuple[tuple[str, str], ...]:
+    """Enabled custom ``acp:*`` harnesses as ``(provider_key, label)`` select options."""
+    try:
+        from cognitrix.providers import acp_registry
+
+        return tuple(
+            (custom.provider_key, custom.label)
+            for custom in acp_registry.list_custom_harnesses()
+            if custom.enabled
+        )
+    except Exception:
+        return ()
+
+
+def _setting_options(spec: Setting) -> tuple[tuple[str, str], ...]:
+    if spec.name == 'AI_PROVIDER':
+        return spec.options + _custom_acp_provider_options()
+    return spec.options
+
+
 def _clean(spec: Setting | None, name: str, value: Any) -> str:
     text = '' if value is None else str(value)
     if spec is not None and spec.kind == 'toggle' and isinstance(value, bool):
@@ -728,7 +748,8 @@ def _clean(spec: Setting | None, name: str, value: Any) -> str:
             text = str(int(number))
         elif name in _WHOLE_NUMBERS:
             raise ValueError(f'{spec.label} must be a whole number.')
-    if spec is not None and spec.kind == 'select' and spec.options and text not in {v for v, _ in spec.options}:
+    opts = _setting_options(spec) if spec is not None else ()
+    if spec is not None and spec.kind == 'select' and opts and text not in {v for v, _ in opts}:
         raise ValueError(f'{spec.label}: pick one of the choices.')
     if spec is not None and spec.kind == 'list':
         # Stored the way the code always read it: comma separated (folders: os.pathsep).
@@ -790,7 +811,7 @@ def describe(page: str | None = None) -> list[dict[str, Any]]:
         row: dict[str, Any] = {
             'name': spec.name, 'label': spec.label, 'help': spec.help, 'kind': spec.kind,
             'default': spec.default, 'restart': spec.restart,
-            'options': [{'value': v, 'label': lab} for v, lab in spec.options],
+            'options': [{'value': v, 'label': lab} for v, lab in _setting_options(spec)],
             'placeholder': spec.placeholder or (
                 _default_base_url(spec.name[:-len('_BASE_URL')].lower()) if spec.name.endswith('_BASE_URL') else ''),
             'multiline': spec.multiline_secret or spec.kind in ('textarea', 'list'),

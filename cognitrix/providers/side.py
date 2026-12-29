@@ -215,6 +215,17 @@ def _parse_preferred(preferred: tuple[str, str] | str | None) -> tuple[str, str]
     text = str(preferred).strip()
     if not text:
         return '', ''
+    if text.lower().startswith('acp:'):
+        rest = text[4:]
+        slash_idx = rest.find('/')
+        colon_idx = rest.find(':')
+        if slash_idx != -1 and (colon_idx == -1 or slash_idx < colon_idx):
+            slug, _, model = rest.partition('/')
+            return f'acp:{slug.strip().lower()}', model.strip()
+        if colon_idx != -1:
+            slug, _, model = rest.partition(':')
+            return f'acp:{slug.strip().lower()}', model.strip()
+        return f'acp:{rest.strip().lower()}', ''
     from cognitrix.providers import backup
 
     head, sep, tail = text.partition(':')

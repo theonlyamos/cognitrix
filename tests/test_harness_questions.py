@@ -962,3 +962,363 @@ def test_claude_ask_user_preserves_long_labels_and_accepts_question_keys():
         'Optional follow-up?': 'Second reply',
     }
 
+
+# ---------------------------------------------------------------------------
+# Audit regressions: H5 (ReDoS), M4 (URL spoofing), M13c (array items),
+# L5 (partial ItemAnswer IDs), concurrency, auto-submit safety, all-skipped.
+# ---------------------------------------------------------------------------
+
+def test_elicitation_pattern_length_cap_invalid_and_redos_timeout():
+    # Overlong pattern (> 256 chars) rejected at spec build time.
+    with pytest.raises(UnsupportedElicitationError, match='maximum length'):
+        elicitation_to_question_spec({
+            'message': 'Token',
+            'requestedSchema': {
+                'type': 'object',
+                'properties': {'token': {'type': 'string', 'pattern': 'a' * 257}},
+                'required': ['token'],
+            },
+        })
+
+    # Syntactically invalid regex rejected at spec build time.
+    with pytest.raises(UnsupportedElicitationError, match='Invalid pattern'):
+        elicitation_to_question_spec({
+            'message': 'Token',
+            'requestedSchema': {
+                'type': 'object',
+                'properties': {'token': {'type': 'string', 'pattern': '[unclosed'}},
+                'required': ['token'],
+            },
+        })
+
+    # Catastrophic backtracking pattern times out cleanly without freezing.
+    spec, fields = elicitation_to_question_spec({
+        'message': 'Slow pattern',
+        'requestedSchema': {
+            'type': 'object',
+            'properties': {'code': {'type': 'string', 'pattern': r'^(a|aa)+$'}},
+            'required': ['code'],
+        },
+    })
+    assert len(spec.items) == 1
+    with pytest.raises(ElicitationAnswerError, match='timed out'):
+        answer_to_elicitation_content(QuestionAnswer.free_text('a' * 50 + 'b'), fields)
+
+
+@pytest.mark.asyncio
+async def test_handle_codex_elicitation_declines_on_redos_and_overlong_pattern():
+    async def ask_evil(_spec: QuestionSpec) -> QuestionAnswer:
+        return QuestionAnswer.free_text('a' * 50 + 'b')
+
+    res = await handle_codex_elicitation(
+        {
+            'message': 'Check',
+            'requestedSchema': {
+                'type': 'object',
+                'properties': {'code': {'type': 'string', 'pattern': r'^(a|aa)+$'}},
+                'required': ['code'],
+            },
+        },
+        ask=ask_evil,
+    )
+    assert res == {'action': 'decline', 'content': None}
+
+    overlong_res = await handle_codex_elicitation(
+        {
+            'message': 'Check',
+            'requestedSchema': {
+                'type': 'object',
+                'properties': {'code': {'type': 'string', 'pattern': 'x' * 300}},
+            },
+        },
+        ask=ask_evil,
+    )
+    assert overlong_res == {'action': 'decline', 'content': None}
+
+
+@pytest.mark.parametrize('bad_url', [
+    'https://trusted.com@',
+    'https://:8080/x',
+    'https://trusted.com@evil.example/login',
+    'https://user:pass@example.com/auth',
+    'https://@example.com/auth',
+    'https://example.com/ok\r\nHost: trusted.com',
+    'https://example.com/ok\nNext: line',
+    'https://example.com/ok\tfoo',
+    'https://example.com/has space',
+    'https://example.com/\x00null',
+    'https://example.com/\x1fctrl',
+    'https://example.com/\x7fdel',
+    'https:///no-host',
+    'https://example.com:notaport/x',
+    'ftp://example.com/file',
+])
+def test_url_elicitation_rejects_hostile_hostless_userinfo_and_control_urls(bad_url: str):
+    with pytest.raises(UnsupportedElicitationError, match='Unsupported elicitation URL'):
+        elicitation_to_question_spec({
+            'mode': 'url',
+            'message': 'Authorize',
+            'url': bad_url,
+        })
+
+
+@pytest.mark.parametrize('bad_items', [
+    [{'type': 'string'}, {'type': 'integer'}],  # JSON Schema tuple items list
+    {'type': 'array', 'items': {'type': 'string'}},  # nested array
+    {'type': 'object', 'properties': {'a': {'type': 'string'}}},  # nested object
+    {'type': 'null'},
+    {'type': ['null']},
+    {'properties': {'a': {'type': 'string'}}},  # implicit object
+    {'items': {'type': 'string'}},  # implicit nested array
+    False,
+])
+def test_elicitation_rejects_unsupported_array_items(bad_items):
+    with pytest.raises(UnsupportedElicitationError):
+        elicitation_to_question_spec({
+            'message': 'Array test',
+            'requestedSchema': {
+                'type': 'object',
+                'properties': {'vals': {'type': 'array', 'items': bad_items}},
+            },
+        })
+
+
+def test_elicitation_accepts_primitive_array_item_types_and_guards_meta():
+    spec, fields = elicitation_to_question_spec({
+        'message': 'Primitive arrays',
+        'requestedSchema': {
+            'type': 'object',
+            'properties': {
+                's': {'type': 'array', 'items': {'type': 'string'}},
+                'i': {'type': 'array', 'items': {'type': 'integer'}},
+                'n': {'type': 'array', 'items': {'type': 'number'}},
+                'b': {'type': 'array', 'items': {'type': 'boolean'}},
+            },
+        },
+    })
+    ans = QuestionAnswer.of_items((
+        ItemAnswer(spec.items[0], text='a, b'),
+        ItemAnswer(spec.items[1], text='1, 2'),
+        ItemAnswer(spec.items[2], text='1.5, 2.5'),
+        ItemAnswer(spec.items[3], text='yes, no'),
+    ))
+    assert answer_to_elicitation_content(ans, fields) == {
+        's': ['a', 'b'],
+        'i': [1, 2],
+        'n': [1.5, 2.5],
+        'b': [True, False],
+    }
+
+    from cognitrix.providers.harness_questions import FieldMeta
+
+    bad_meta = [FieldMeta(name='nested', question_id='nested', kind='array', item_type='array')]
+    with pytest.raises(ElicitationAnswerError, match='Unsupported array item type'):
+        answer_to_elicitation_content(QuestionAnswer.free_text('a, b'), bad_meta)
+
+
+def test_partial_item_answers_do_not_misattribute_by_position():
+    # Form elicitation: only second field ('second') is present in answer.answers.
+    spec, fields = elicitation_to_question_spec({
+        'message': 'Two fields',
+        'requestedSchema': {
+            'type': 'object',
+            'properties': {
+                'first': {'type': 'string'},
+                'second': {'type': 'string'},
+            },
+        },
+    })
+    partial_form = QuestionAnswer.of_items((
+        ItemAnswer(spec.items[1], text='for-second-only'),
+    ))
+    assert answer_to_elicitation_content(partial_form, fields) == {'second': 'for-second-only'}
+
+    # When NO answer IDs match expected IDs, positional fallback still works.
+    custom_spec = QuestionSpec.from_tool_args(questions=[
+        {'id': 'other_a', 'prompt': 'A', 'allow_free_text': True},
+        {'id': 'other_b', 'prompt': 'B', 'allow_free_text': True},
+    ])
+    positional_form = QuestionAnswer.of_items((
+        ItemAnswer(custom_spec.items[0], text='val-a'),
+        ItemAnswer(custom_spec.items[1], text='val-b'),
+    ))
+    assert answer_to_elicitation_content(positional_form, fields) == {
+        'first': 'val-a',
+        'second': 'val-b',
+    }
+
+    # Claude AskUserQuestion: only q2 present in answer.answers -> q1 stays unanswered.
+    tool_input = {
+        'questions': [
+            {'question': 'First question?', 'options': [{'label': 'A'}, {'label': 'B'}]},
+            {'question': 'Second question?', 'options': [{'label': 'C'}, {'label': 'D'}]},
+        ],
+    }
+    c_spec, _keys = claude_ask_user_to_spec(tool_input)
+    partial_claude = QuestionAnswer.of_items((
+        ItemAnswer(c_spec.items[1], option_ids=('opt_2',)),
+    ))
+    formatted = format_claude_ask_user_answer(partial_claude, tool_input['questions'])
+    assert formatted['answers'] == {'Second question?': 'D'}
+
+    # When NO answer IDs match q1/q2, positional fallback still maps in order.
+    positional_claude = QuestionAnswer.of_items((
+        ItemAnswer(custom_spec.items[0], text='Answer 1'),
+        ItemAnswer(custom_spec.items[1], text='Answer 2'),
+    ))
+    formatted_pos = format_claude_ask_user_answer(positional_claude, tool_input['questions'])
+    assert formatted_pos['answers'] == {
+        'First question?': 'Answer 1',
+        'Second question?': 'Answer 2',
+    }
+
+
+@pytest.mark.asyncio
+async def test_concurrent_elicitation_on_same_stream_declines_without_corrupting_first():
+    params1 = {
+        'message': 'First prompt',
+        'requestedSchema': {
+            'type': 'object',
+            'properties': {'name': {'type': 'string'}},
+            'required': ['name'],
+        },
+    }
+    params2 = {
+        'message': 'Second prompt',
+        'requestedSchema': {
+            'type': 'object',
+            'properties': {'other': {'type': 'string'}},
+            'required': ['other'],
+        },
+    }
+
+    events: list[dict] = []
+
+    async def emit(event: dict) -> None:
+        events.append(event)
+
+    ctx = QuestionTurnContext(
+        emit=emit,
+        session_id='session-conc',
+        stream_id='stream-conc',
+        user_key='user-conc',
+    )
+    token = question_turn_ctx.set(ctx)
+    try:
+        first_task = asyncio.create_task(handle_codex_elicitation(params1))
+        for _ in range(100):
+            if events:
+                break
+            await asyncio.sleep(0)
+        assert len(events) == 1
+        first_req_id = events[0]['request_id']
+        assert ('user-conc', 'stream-conc') in broker._PENDING_BY_STREAM
+
+        # Second elicitation on the same stream hits _PENDING_BY_STREAM and declines cleanly.
+        second_res = await handle_acp_elicitation(params2)
+        assert second_res == {'action': 'decline'}
+        # First elicitation is still intact and pending.
+        assert broker._PENDING_BY_STREAM.get(('user-conc', 'stream-conc')) == first_req_id
+
+        ok = await resolve_question(
+            first_req_id,
+            'user-conc',
+            QuestionAction.ANSWER,
+            answers=[{'question_id': 'name', 'text': 'alice'}],
+        )
+        assert ok is True
+        assert await first_task == {'action': 'accept', 'content': {'name': 'alice'}}
+    finally:
+        question_turn_ctx.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_elicitation_never_auto_submits_even_when_allow_auto_submit_true():
+    params = {
+        'message': 'Confirm with default',
+        'requestedSchema': {
+            'type': 'object',
+            'properties': {
+                'env': {
+                    'type': 'string',
+                    'enum': ['dev', 'prod'],
+                    'default': 'dev',
+                },
+            },
+            'required': ['env'],
+        },
+    }
+    events: list[dict] = []
+
+    async def emit(event: dict) -> None:
+        events.append(event)
+
+    ctx = QuestionTurnContext(
+        emit=emit,
+        session_id='session-auto',
+        stream_id='stream-auto',
+        user_key='user-auto',
+        allow_auto_submit=True,
+    )
+    token = question_turn_ctx.set(ctx)
+    try:
+        task = asyncio.create_task(handle_acp_elicitation(params))
+        for _ in range(100):
+            if events:
+                break
+            await asyncio.sleep(0)
+        assert len(events) == 1
+        req_id = events[0]['request_id']
+        pending = broker._PENDING[req_id]
+        assert pending.spec.auto_submit_recommended is False
+        assert pending.auto_submit_at is None
+        assert events[0].get('auto_submit_at') is None
+
+        ok = await resolve_question(
+            req_id,
+            'user-auto',
+            QuestionAction.ANSWER,
+            answers=[{'question_id': 'env', 'option_ids': ['prod']}],
+        )
+        assert ok is True
+        assert await task == {'action': 'accept', 'content': {'env': 'prod'}}
+    finally:
+        question_turn_ctx.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_claude_ask_user_all_skipped():
+    tool_input = {
+        'questions': [
+            {
+                'question': 'Database?',
+                'header': 'DB',
+                'options': [{'label': 'SQLite'}, {'label': 'Postgres'}],
+            },
+            {
+                'question': 'Cache?',
+                'header': 'Cache',
+                'options': [{'label': 'Redis'}, {'label': 'None'}],
+            },
+        ],
+    }
+    spec, _keys = claude_ask_user_to_spec(tool_input)
+    all_skipped = QuestionAnswer.of_items((
+        ItemAnswer(spec.items[0], skipped=True),
+        ItemAnswer(spec.items[1], skipped=True),
+    ))
+    formatted = format_claude_ask_user_answer(all_skipped, tool_input['questions'])
+    assert formatted['answers'] == {}
+    assert '(skipped)' in formatted['summary']
+
+    # Also verify empty answer with blank text falls back to 'No answer provided.'.
+    empty_formatted = format_claude_ask_user_answer(QuestionAnswer.free_text(''), tool_input['questions'])
+    assert empty_formatted == {'answers': {}, 'summary': 'No answer provided.'}
+
+    async def ask_skip(_spec: QuestionSpec) -> QuestionAnswer:
+        return all_skipped
+
+    ok, payload = await handle_claude_ask_user(tool_input, ask=ask_skip)
+    assert ok is True
+    assert payload == {'updatedInput': {**tool_input, 'answers': {}}}
+

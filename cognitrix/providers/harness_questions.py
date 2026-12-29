@@ -22,6 +22,8 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
+import regex
+
 from cognitrix.questions.broker import (
     QuestionChannelUnavailable,
     QuestionTurnCancelled,
@@ -46,12 +48,15 @@ _MAX_DESC_LEN = 500
 _MAX_PROMPT_LEN = 2000
 _MAX_DETAILS_LEN = 4000
 _MAX_SHORT_LEN = 40
+_MAX_PATTERN_LEN = 256
+_PATTERN_TIMEOUT_S = 0.05
 
 _TRUTHY_TEXT = frozenset({'yes', 'y', 'true', '1', 'on', 'allow', 'accept', 'approve', 'ok'})
 _FALSY_TEXT = frozenset({'no', 'n', 'false', '0', 'off', 'decline', 'deny', 'reject', 'cancel'})
 _BOOL_TRUE_TEXT = frozenset({'yes', 'y', 'true', '1', 'on'})
 _BOOL_FALSE_TEXT = frozenset({'no', 'n', 'false', '0', 'off'})
 _ALLOWED_URL_SCHEMES = frozenset({'http', 'https'})
+_ALLOWED_ARRAY_ITEM_TYPES = frozenset({'string', 'integer', 'number', 'boolean'})
 
 
 class UnsupportedElicitationError(ValueError):
@@ -240,13 +245,20 @@ def _is_url_mode(params: dict[str, Any]) -> bool:
 # --- JSON Schema elicitation translator (Codex + ACP) ------------------------
 
 def _build_url_spec(params: dict[str, Any], *, source_label: str) -> tuple[QuestionSpec, list[FieldMeta]]:
-    raw_url = str(params.get('url') or '').strip()
-    if not raw_url:
+    raw_url = params.get('url')
+    if not isinstance(raw_url, str) or not raw_url:
         raise UnsupportedElicitationError('URL elicitation requires a non-empty url')
-    parsed = urlparse(raw_url)
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in raw_url):
+        raise UnsupportedElicitationError(f'Unsupported elicitation URL: {raw_url!r}')
+    try:
+        parsed = urlparse(raw_url)
+        host = parsed.hostname
+        has_userinfo = parsed.username is not None or parsed.password is not None
+        _ = parsed.port
+    except ValueError as exc:
+        raise UnsupportedElicitationError(f'Unsupported elicitation URL: {raw_url!r}') from exc
     scheme = (parsed.scheme or '').lower()
-    host = parsed.hostname or parsed.netloc
-    if scheme not in _ALLOWED_URL_SCHEMES or not host:
+    if scheme not in _ALLOWED_URL_SCHEMES or not host or has_userinfo or '@' in (parsed.netloc or ''):
         raise UnsupportedElicitationError(f'Unsupported elicitation URL: {raw_url!r}')
 
     prefix = _source_prefix(params, source_label)
@@ -499,7 +511,21 @@ def elicitation_to_question_spec(
         max_len = prop_schema.get('maxLength') if _is_int(prop_schema.get('maxLength')) else None
         min_items = prop_schema.get('minItems') if _is_int(prop_schema.get('minItems')) else None
         max_items = prop_schema.get('maxItems') if _is_int(prop_schema.get('maxItems')) else None
-        pattern = str(prop_schema['pattern']) if isinstance(prop_schema.get('pattern'), str) else None
+        raw_pattern = prop_schema.get('pattern')
+        pattern: str | None = None
+        if isinstance(raw_pattern, str):
+            if len(raw_pattern) > _MAX_PATTERN_LEN:
+                raise UnsupportedElicitationError(
+                    f'Pattern for property {prop_name!r} exceeds maximum length of {_MAX_PATTERN_LEN}',
+                )
+            if raw_pattern:
+                try:
+                    regex.compile(raw_pattern)
+                except regex.error as exc:
+                    raise UnsupportedElicitationError(
+                        f'Invalid pattern for property {prop_name!r}: {exc}',
+                    ) from exc
+                pattern = raw_pattern
 
         if choices:
             choice_labels = tuple((label, val) for val, label, _ in choices)
@@ -594,9 +620,21 @@ def elicitation_to_question_spec(
             ))
 
         elif prop_type == 'array':
-            items_schema = prop_schema.get('items') if isinstance(prop_schema.get('items'), dict) else {}
+            raw_items = prop_schema.get('items')
+            if raw_items is not None and not isinstance(raw_items, dict):
+                raise UnsupportedElicitationError(
+                    f'Unsupported array items schema for property {prop_name!r}',
+                )
+            items_schema = raw_items if isinstance(raw_items, dict) else {}
             item_choices = _extract_choices(items_schema)
-            item_type = _schema_type(items_schema) or 'string'
+            if 'type' in items_schema:
+                item_type = _schema_type(items_schema)
+            elif 'properties' in items_schema:
+                item_type = 'object'
+            elif 'items' in items_schema:
+                item_type = 'array'
+            else:
+                item_type = 'string'
             if item_choices and len(item_choices) <= MAX_OPTIONS:
                 options, option_values = _build_option_dicts(item_choices)
                 choice_labels = tuple((label, val) for val, label, _ in item_choices)
@@ -628,7 +666,7 @@ def elicitation_to_question_spec(
                     option_values=option_values,
                     choice_labels=choice_labels,
                     enum_values=enum_values,
-                    item_type=item_type,
+                    item_type=item_type or 'string',
                     default=default_val,
                     has_default=has_default,
                     min_items=min_items,
@@ -659,7 +697,7 @@ def elicitation_to_question_spec(
                     required=required,
                     choice_labels=choice_labels,
                     enum_values=enum_values,
-                    item_type=item_type,
+                    item_type=item_type or 'string',
                     default=default_val,
                     has_default=has_default,
                     min_items=min_items,
@@ -667,9 +705,9 @@ def elicitation_to_question_spec(
                     title=field_title,
                 ))
             else:
-                if item_type == 'object':
+                if item_type not in _ALLOWED_ARRAY_ITEM_TYPES:
                     raise UnsupportedElicitationError(
-                        f'Array of nested objects in property {prop_name!r} is not supported',
+                        f'Unsupported array item type {item_type!r} for property {prop_name!r}',
                     )
                 details = _detail_hints(prop_schema, kind='array', required=required, header_line=item_header)
                 questions_payload.append({
@@ -757,9 +795,11 @@ def _extract_field_responses(
     out: dict[str, _RawResponse] = {}
     if answer.answers:
         by_id: dict[str, ItemAnswer] = {a.item.id: a for a in answer.answers}
+        expected_ids = {meta.question_id for meta in fields}
+        has_matching_id = any(aid in expected_ids for aid in by_id)
         for idx, meta in enumerate(fields):
             item_ans = by_id.get(meta.question_id)
-            if item_ans is None and idx < len(answer.answers):
+            if item_ans is None and not has_matching_id and idx < len(answer.answers):
                 item_ans = answer.answers[idx]
             if item_ans is not None:
                 out[meta.question_id] = _RawResponse(
@@ -879,10 +919,20 @@ def _check_string_constraints(val: str, meta: FieldMeta) -> None:
             f'Value for {meta.name!r} must be at most {meta.max_length} characters',
         )
     if meta.pattern:
+        if len(meta.pattern) > _MAX_PATTERN_LEN:
+            raise ElicitationAnswerError(
+                f'Pattern for {meta.name!r} exceeds maximum length of {_MAX_PATTERN_LEN}',
+            )
         try:
-            matched = re.search(meta.pattern, val) is not None
-        except re.error:
-            matched = True
+            matched = regex.search(meta.pattern, val, timeout=_PATTERN_TIMEOUT_S) is not None
+        except TimeoutError as exc:
+            raise ElicitationAnswerError(
+                f'Pattern check for {meta.name!r} timed out',
+            ) from exc
+        except regex.error as exc:
+            raise ElicitationAnswerError(
+                f'Invalid pattern for {meta.name!r}: {exc}',
+            ) from exc
         if not matched:
             raise ElicitationAnswerError(
                 f'Value for {meta.name!r} does not match pattern {meta.pattern!r}',
@@ -1003,8 +1053,12 @@ def answer_to_elicitation_content(
                     coerced.append(num)
                 elif meta.item_type == 'boolean':
                     coerced.append(_parse_bool_text(token, meta.name))
-                else:
+                elif meta.item_type == 'string':
                     coerced.append(token)
+                else:
+                    raise ElicitationAnswerError(
+                        f'Unsupported array item type {meta.item_type!r} for {meta.name!r}',
+                    )
             if not coerced and meta.required:
                 raise ElicitationAnswerError(f'Missing required field: {meta.name}')
             _check_array_bounds(coerced, meta)
@@ -1218,9 +1272,11 @@ def format_claude_ask_user_answer(
 
     if answer.answers:
         by_id: dict[str, ItemAnswer] = {a.item.id: a for a in answer.answers}
+        expected_ids = {f'q{idx + 1}' for idx in range(len(normalized))}
+        has_matching_id = any(aid in expected_ids for aid in by_id)
         for idx, (q_text, _header, opts, _multi) in enumerate(normalized):
             item_ans = by_id.get(f'q{idx + 1}')
-            if item_ans is None and idx < len(answer.answers):
+            if item_ans is None and not has_matching_id and idx < len(answer.answers):
                 item_ans = answer.answers[idx]
             if item_ans is None or item_ans.skipped:
                 continue

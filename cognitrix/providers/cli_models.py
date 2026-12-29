@@ -191,6 +191,21 @@ def identity(key: str) -> tuple[str, bool]:
         env = child_env()
         parts += sorted(f'{k}={hashlib.sha256(v.encode()).hexdigest()}' for k, v in env.items()
                         if k.endswith(('_API_KEY', '_TOKEN')))
+    else:
+        from cognitrix.providers import acp_registry
+
+        if acp_registry.is_custom_acp_provider(key):
+            spec = acp_registry.get_custom_harness(key)
+            if spec is not None and spec.enabled:
+                payload = json.dumps(
+                    {
+                        'args': list(spec.args),
+                        'auth_method': spec.auth_method,
+                        'env': sorted(spec.env.items()),
+                    },
+                    sort_keys=True,
+                ).encode('utf-8')
+                parts.append(f'acp_spec:{hashlib.sha256(payload).hexdigest()}')
     return '\n'.join(parts), known
 
 
@@ -358,7 +373,12 @@ def _codex() -> list[tuple[str, str]]:
             for m in result.get('data') or [] if isinstance(m, dict) and not m.get('hidden')]
 
 
-def _acp(argv: list[str], *, env_extra: dict[str, str] | None = None) -> list[tuple[str, str]]:
+def _acp(
+    argv: list[str],
+    *,
+    env_extra: dict[str, str] | None = None,
+    auth_method: str = '',
+) -> list[tuple[str, str]]:
     """The models an ACP agent offers on a new session (closed again at once)."""
     from cognitrix.providers import acp_protocol
 
@@ -370,16 +390,26 @@ def _acp(argv: list[str], *, env_extra: dict[str, str] | None = None) -> list[tu
                 supports_mcp_over_acp=False,
                 supports_elicitation=False,
             ))
+            gen = acp_protocol.detect_acp_generation(init)
         except NotListed:
             init = rpc.request('initialize', acp_protocol.build_initialize_params(
                 protocol_version=acp_protocol.ACP_V1,
                 supports_mcp_over_acp=False,
                 supports_elicitation=False,
             ))
+            gen = acp_protocol.ACP_V1
+        if auth_method:
+            caps = acp_protocol.extract_capabilities(init, generation=gen)
+            method, params = acp_protocol.auth_request(caps, auth_method)
+            rpc.request(method, params)
         opened = rpc.request('session/new', {'cwd': rpc.child.cwd, 'mcpServers': []})
         session = str(opened.get('sessionId') or '')
-        caps = (init.get('agentCapabilities') or {}).get('sessionCapabilities') or {}
-        if session and caps.get('close') is not None:
+        caps_obj = init.get('agentCapabilities') or init.get('capabilities') or {}
+        session_caps = (
+            (caps_obj.get('sessionCapabilities') or caps_obj.get('session') or {})
+            if isinstance(caps_obj, dict) else {}
+        )
+        if session and isinstance(session_caps, dict) and session_caps.get('close') is not None:
             # So the CLI's own session list doesn't fill up with these look-ups.
             try:
                 rpc.request('session/close', {'sessionId': session})
@@ -433,7 +463,7 @@ def fetch(key: str):
             if spec is None or not spec.enabled:
                 raise NotListed(f'{key} is not configured or disabled')
             argv = acp_registry.build_custom_acp_argv(spec, program=program(key))
-            found, complete = _acp(argv, env_extra=spec.env), True
+            found, complete = _acp(argv, env_extra=spec.env, auth_method=spec.auth_method), True
         else:
             raise NotListed(f'{key} has no model list')
     found = [(m.strip(), n) for m, n in found if m and m.strip()]
