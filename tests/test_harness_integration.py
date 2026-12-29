@@ -485,9 +485,17 @@ async def test_custom_acp_harness_end_to_end_and_cli_models(workdir, tmp_path, m
     assert servers[0]['url'] == 'http://127.0.0.1:9999/mcp/tok'
 
     # Verify cli_models.fetch() resolves custom ACP harness via _acp
-    monkeypatch.setattr(cli_models, '_acp', lambda a, env_extra=None: [('goose-1', 'Goose 1')])
+    seen_acp_calls: list[tuple[list[str], Any, str]] = []
+
+    def _fake_acp(a, env_extra=None, auth_method=''):
+        seen_acp_calls.append((list(a), env_extra, auth_method))
+        return [('goose-1', 'Goose 1')]
+
+    monkeypatch.setattr(cli_models, '_acp', _fake_acp)
     listed = cli_models.fetch('acp:goose-local')
     assert list(listed.models) == ['goose-1']
+    assert len(seen_acp_calls) == 1
+    assert seen_acp_calls[0][1] == {'GOOSE_SECRET': 'shh-token'}
 
 
 # ── 4. Native Elicitation: Codex + Claude Code AskUserQuestion ──────────────
