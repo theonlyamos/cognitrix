@@ -1818,3 +1818,389 @@ async def test_m11_v2_async_prompting_flag_and_terminal_card_statuses_and_h2_clo
 
     assert was_prompting_during_wait == [True]
     assert close_all_calls == 1
+
+
+# ── 8. Custom ACP Authentication Handshake & Pool Isolation (Codex P2) ──────
+
+
+@pytest.mark.asyncio
+async def test_custom_acp_v1_and_v2_auth_handshake_and_empty_auth_skip(workdir):
+    """Custom ACP harnesses authenticate before session/new or session/resume:
+    - ACP v1 sends ``initialize`` -> ``authenticate`` (``{methodId}``) -> ``session/new`` -> ``session/prompt``.
+    - ACP v2 sends ``initialize`` -> ``auth/login`` (``{methodId}``) -> ``session/new`` (or ``session/resume``) -> ``session/prompt``.
+    - Empty ``auth_method`` skips authentication completely."""
+    acp_registry.save_custom_harness({
+        'id': 'auth-v1-agent',
+        'label': 'Auth V1 Agent',
+        'command': 'auth-v1-bin',
+        'args': ['acp'],
+        'auth_method': 'api_key',
+    })
+    acp_registry.save_custom_harness({
+        'id': 'auth-v2-agent',
+        'label': 'Auth V2 Agent',
+        'command': 'auth-v2-bin',
+        'args': ['acp'],
+        'auth_method': 'oauth_device',
+    })
+    acp_registry.save_custom_harness({
+        'id': 'no-auth-agent',
+        'label': 'No Auth Agent',
+        'command': 'no-auth-bin',
+        'args': ['acp'],
+        'auth_method': '',
+    })
+
+    async def _run_case(
+        *,
+        key: str,
+        v2: bool,
+        resume: str | None = None,
+        explicit_auth: str | None = None,
+    ) -> tuple[list[tuple[str, Any]], harness_rpc.AcpTurn]:
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue = asyncio.Queue()
+        events: list[Any] = []
+        seen: list[tuple[str, Any]] = []
+
+        def handle(msg, send):
+            method = msg.get('method')
+            rid = msg.get('id')
+            if method:
+                seen.append((method, msg.get('params')))
+            if method == 'initialize':
+                if v2:
+                    send({'jsonrpc': '2.0', 'id': rid, 'result': {
+                        'protocolVersion': 2,
+                        'info': {'name': key, 'version': '2.0.0'},
+                        'capabilities': {'session': {'resume': True}},
+                    }})
+                else:
+                    send({'jsonrpc': '2.0', 'id': rid, 'result': {
+                        'protocolVersion': 1,
+                        'agentInfo': {'name': key, 'version': '1.0.0'},
+                        'agentCapabilities': {},
+                    }})
+            elif method in ('authenticate', 'auth/login'):
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {'authenticated': True}})
+            elif method == 'session/new':
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 'sess-new'}})
+            elif method == 'session/resume':
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': msg['params']['sessionId']}})
+            elif method == 'session/prompt':
+                sid = msg['params']['sessionId']
+                send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
+                    'sessionId': sid,
+                    'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'ok'}},
+                }})
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})
+
+        proc = _FakeWarmRpcProc(loop, q, handle)
+        driver = harness_rpc.AcpTurn(
+            key=key,
+            label=key,
+            emit=events.extend,
+            approve=None,
+            event_type=harness.Event,
+            auth_method=explicit_auth,
+        )
+        peer = harness_rpc.Peer(proc, q, on_request=driver.on_request, on_notification=driver.on_notification)
+        reader = loop.create_task(peer.run())
+        try:
+            await driver.run(
+                peer, cwd='/tmp', extra_dirs=[], model='', resume=resume,
+                text='hello', full_text='hello', mcp_servers=[],
+            )
+        finally:
+            proc.kill()
+            await asyncio.gather(reader, return_exceptions=True)
+        assert any(e.text == 'ok' for e in events)
+        return seen, driver
+
+    # 1. ACP v1 with saved auth_method (resolved automatically when auth_method=None)
+    v1_seen, v1_driver = await _run_case(key='acp:auth-v1-agent', v2=False)
+    assert [m for m, _ in v1_seen] == ['initialize', 'authenticate', 'session/new', 'session/prompt']
+    assert v1_seen[1] == ('authenticate', {'methodId': 'api_key'})
+    assert v1_driver.capabilities is not None and v1_driver.acp_generation == acp_protocol.ACP_V1
+
+    # 2. ACP v2 with saved auth_method -> new session
+    v2_new_seen, v2_new_driver = await _run_case(key='acp:auth-v2-agent', v2=True)
+    assert [m for m, _ in v2_new_seen] == ['initialize', 'auth/login', 'session/new', 'session/prompt']
+    assert v2_new_seen[1] == ('auth/login', {'methodId': 'oauth_device'})
+    assert v2_new_driver.capabilities is not None and v2_new_driver.acp_generation == acp_protocol.ACP_V2
+
+    # 3. ACP v2 with saved auth_method -> resumed session
+    v2_res_seen, _ = await _run_case(key='acp:auth-v2-agent', v2=True, resume='prev-sess-42')
+    assert [m for m, _ in v2_res_seen] == ['initialize', 'auth/login', 'session/resume', 'session/prompt']
+    assert v2_res_seen[1] == ('auth/login', {'methodId': 'oauth_device'})
+    assert v2_res_seen[2][1]['sessionId'] == 'prev-sess-42'
+
+    # 4. Custom harness with empty auth_method skips auth completely
+    no_auth_seen, _ = await _run_case(key='acp:no-auth-agent', v2=False)
+    assert [m for m, _ in no_auth_seen] == ['initialize', 'session/new', 'session/prompt']
+
+    # 5. Explicitly passing auth_method='' overrides saved registry auth_method
+    override_seen, _ = await _run_case(key='acp:auth-v1-agent', v2=False, explicit_auth='')
+    assert [m for m, _ in override_seen] == ['initialize', 'session/new', 'session/prompt']
+
+
+@pytest.mark.parametrize('v2,expected_method', [(False, 'authenticate'), (True, 'auth/login')])
+@pytest.mark.asyncio
+async def test_custom_acp_failed_auth_raises_rpc_error_and_leaves_caps_unset(v2: bool, expected_method: str):
+    """If ACP authentication fails, AcpTurn raises RpcError, never sends
+    session/new, and leaves capabilities / _caps unset so the process is not
+    treated as initialized or reusable."""
+    loop = asyncio.get_running_loop()
+    q: asyncio.Queue = asyncio.Queue()
+    seen_methods: list[str] = []
+
+    def handle(msg, send):
+        method = msg.get('method')
+        rid = msg.get('id')
+        if method:
+            seen_methods.append(method)
+        if method == 'initialize':
+            if v2:
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {
+                    'protocolVersion': 2,
+                    'info': {'name': 'fail-v2', 'version': '2.0.0'},
+                    'capabilities': {},
+                }})
+            else:
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {
+                    'protocolVersion': 1,
+                    'agentCapabilities': {},
+                }})
+        elif method in ('authenticate', 'auth/login'):
+            send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32001, 'message': 'Authentication required'}})
+
+    proc = _FakeWarmRpcProc(loop, q, handle)
+    driver = harness_rpc.AcpTurn(
+        key='acp:failing-auth',
+        label='Failing Auth',
+        emit=lambda _e: None,
+        approve=None,
+        event_type=harness.Event,
+        auth_method='bad-token',
+    )
+    peer = harness_rpc.Peer(proc, q, on_request=driver.on_request, on_notification=driver.on_notification)
+    reader = loop.create_task(peer.run())
+    try:
+        with pytest.raises(harness_rpc.RpcError, match='Authentication required'):
+            await driver.run(
+                peer, cwd='/tmp', extra_dirs=[], model='', resume=None,
+                text='hi', full_text='hi', mcp_servers=[],
+            )
+    finally:
+        proc.kill()
+        await asyncio.gather(reader, return_exceptions=True)
+
+    assert seen_methods == ['initialize', expected_method]
+    assert 'session/new' not in seen_methods
+    assert driver.capabilities is None
+    assert driver._caps is None
+    assert driver._raw_init_result is None
+
+
+@pytest.mark.asyncio
+async def test_custom_acp_warm_reuse_skips_auth_and_auth_method_change_prevents_reuse(
+    workdir, tmp_path, monkeypatch,
+):
+    """Warm-reused AcpTurn skips duplicate initialize and authenticate/auth/login,
+    while changing a custom harness's auth_method produces a distinct PoolKey,
+    evicts idle pooled entries, and spawns a fresh process with the new auth."""
+    # Part 1: Direct AcpTurn with initialized_caps skips initialize and auth/login
+    loop = asyncio.get_running_loop()
+    q_warm: asyncio.Queue = asyncio.Queue()
+    warm_methods: list[str] = []
+
+    def handle_warm(msg, send):
+        method = msg.get('method')
+        rid = msg.get('id')
+        if method:
+            warm_methods.append(method)
+        if method == 'session/resume':
+            send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': msg['params']['sessionId']}})
+        elif method == 'session/prompt':
+            send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
+                'sessionId': msg['params']['sessionId'],
+                'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'warm ok'}},
+            }})
+            send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})
+
+    proc_warm = _FakeWarmRpcProc(loop, q_warm, handle_warm)
+    warm_driver = harness_rpc.AcpTurn(
+        key='acp:warm-auth',
+        label='Warm Auth',
+        emit=lambda _e: None,
+        approve=None,
+        event_type=harness.Event,
+        initialized_caps=acp_protocol.AcpCapabilities(generation=acp_protocol.ACP_V2, can_resume=True),
+        auth_method='oauth_device',
+    )
+    peer_warm = harness_rpc.Peer(
+        proc_warm, q_warm, on_request=warm_driver.on_request, on_notification=warm_driver.on_notification,
+    )
+    reader_warm = loop.create_task(peer_warm.run())
+    try:
+        await warm_driver.run(
+            peer_warm, cwd='/tmp', extra_dirs=[], model='', resume='warm-s1',
+            text='follow up', full_text='follow up', mcp_servers=[],
+        )
+    finally:
+        proc_warm.kill()
+        await asyncio.gather(reader_warm, return_exceptions=True)
+
+    assert warm_methods == ['session/resume', 'session/prompt']
+
+    # Part 2: End-to-end through harness.stream() warm pool + auth_method change
+    proj = tmp_path / 'proj'
+    proj.mkdir()
+    fake_bin = tmp_path / 'custom-auth-cli'
+    fake_bin.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+    fake_bin.chmod(0o755)
+
+    acp_registry.save_custom_harness({
+        'id': 'pooled-auth',
+        'label': 'Pooled Auth',
+        'command': str(fake_bin),
+        'args': ['acp'],
+        'auth_method': 'method-a',
+    })
+
+    spawns: list[_FakeWarmRpcProc] = []
+    init_calls = 0
+    auth_calls: list[tuple[str, Any]] = []
+
+    monkeypatch.setattr(harness, '_stop', lambda proc: proc.kill())
+    monkeypatch.setattr(harness_pool.pool, '_stop_fn', lambda proc: proc.kill())
+
+    def fake_spawn(argv, stdin_text, cwd, env_extra, spawn_loop, spawn_queue, keep_open=False):
+        def handle(msg, send):
+            nonlocal init_calls
+            method = msg.get('method')
+            rid = msg.get('id')
+            if method == 'initialize':
+                init_calls += 1
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {
+                    'protocolVersion': 1,
+                    'agentCapabilities': {'sessionCapabilities': {'resume': {}}},
+                }})
+            elif method in ('authenticate', 'auth/login'):
+                auth_calls.append((method, msg.get('params')))
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {'authenticated': True}})
+            elif method == 'session/new':
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 'p-sess-1'}})
+            elif method == 'session/resume':
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': msg['params']['sessionId']}})
+            elif method == 'session/prompt':
+                send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
+                    'sessionId': msg['params']['sessionId'],
+                    'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'done'}},
+                }})
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})
+
+        p = _FakeWarmRpcProc(spawn_loop, spawn_queue, handle)
+        spawns.append(p)
+        return p
+
+    monkeypatch.setattr(harness, '_spawn', fake_spawn)
+
+    async def allow_all(_name, _params):
+        return True, ''
+
+    llm = SimpleNamespace(provider='acp:pooled-auth', model='', harness_mode='ask')
+    folder = (Folder(str(proj), WRITE, 'proj', True),)
+
+    async def _run_turn(msgs: list[dict[str, Any]]) -> str:
+        tok = harness.turn.set(harness.TurnInfo(
+            session_id='chat-pooled-auth',
+            folders=folder,
+            host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+            approve=allow_all,
+        ))
+        try:
+            chunks = [r async for r in harness.stream(llm, msgs)]
+            return chunks[-1].llm_response
+        finally:
+            harness.turn.reset(tok)
+
+    # Turn 1: cold start with method-a
+    assert 'done' in await _run_turn([{'role': 'user', 'content': 'one'}])
+    assert len(spawns) == 1
+    assert init_calls == 1
+    assert auth_calls == [('authenticate', {'methodId': 'method-a'})]
+    assert harness_pool.pool.idle_count(str(fake_bin), key='acp:pooled-auth') == 1
+    entry_a = next(iter(harness_pool.pool._entries.values()))
+    pool_key_a = entry_a.pool_key
+
+    # Turn 2: warm hit with same auth_method='method-a' -> reuses proc, skips init & auth
+    assert 'done' in await _run_turn([
+        {'role': 'user', 'content': 'one'},
+        {'role': 'assistant', 'content': 'done'},
+        {'role': 'user', 'content': 'two'},
+    ])
+    assert len(spawns) == 1
+    assert init_calls == 1
+    assert auth_calls == [('authenticate', {'methodId': 'method-a'})]
+
+    # Changing auth_method via save_custom_harness evicts the idle process immediately
+    acp_registry.save_custom_harness({
+        'id': 'pooled-auth',
+        'label': 'Pooled Auth',
+        'command': str(fake_bin),
+        'args': ['acp'],
+        'auth_method': 'method-b',
+    })
+    assert harness_pool.pool.idle_count(str(fake_bin), key='acp:pooled-auth') == 0
+    assert spawns[0].poll() is not None
+
+    # Turn 3: spawns a fresh process with distinct PoolKey and authenticates with method-b
+    assert 'done' in await _run_turn([
+        {'role': 'user', 'content': 'one'},
+        {'role': 'assistant', 'content': 'done'},
+        {'role': 'user', 'content': 'two'},
+        {'role': 'assistant', 'content': 'done'},
+        {'role': 'user', 'content': 'three'},
+    ])
+    assert len(spawns) == 2
+    assert init_calls == 2
+    assert auth_calls == [
+        ('authenticate', {'methodId': 'method-a'}),
+        ('authenticate', {'methodId': 'method-b'}),
+    ]
+    entry_b = next(iter(harness_pool.pool._entries.values()))
+    assert entry_b.pool_key != pool_key_a
+    assert entry_b.pool_key.env_hash != pool_key_a.env_hash
+
+    # Even if auth_method changes without going through save_custom_harness eviction,
+    # PoolKey.env_hash differs so the parked method-b process is NOT reused.
+    orig_get = acp_registry.get_custom_harness
+    monkeypatch.setattr(
+        acp_registry,
+        'get_custom_harness',
+        lambda p: acp_registry.CustomAcpHarness(
+            id='pooled-auth',
+            label='Pooled Auth',
+            command=str(fake_bin),
+            args=('acp',),
+            auth_method='method-c',
+        ) if p == 'acp:pooled-auth' else orig_get(p),
+    )
+    assert 'done' in await _run_turn([
+        {'role': 'user', 'content': 'one'},
+        {'role': 'assistant', 'content': 'done'},
+        {'role': 'user', 'content': 'two'},
+        {'role': 'assistant', 'content': 'done'},
+        {'role': 'user', 'content': 'three'},
+        {'role': 'assistant', 'content': 'done'},
+        {'role': 'user', 'content': 'four'},
+    ])
+    assert len(spawns) == 3
+    assert auth_calls[-1] == ('authenticate', {'methodId': 'method-c'})
+    monkeypatch.setattr(acp_registry, 'get_custom_harness', orig_get)
+
+    # Deleting the custom harness also evicts its idle pooled processes
+    assert harness_pool.pool.idle_count(str(fake_bin), key='acp:pooled-auth') >= 1
+    assert acp_registry.delete_custom_harness('pooled-auth') is True
+    assert harness_pool.pool.idle_count(str(fake_bin), key='acp:pooled-auth') == 0

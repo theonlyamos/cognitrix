@@ -975,6 +975,76 @@ async def test_custom_acp_provider_wire_replay(
     assert sessions['chat-custom-acp-1|rpc']['session'] == 'custom-acp-sess-1'
 
 
+@pytest.mark.asyncio
+async def test_custom_acp_provider_with_auth_method_wire_replay(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Controlled wire-replay proving custom ``acp:<id>`` with nonempty
+    ``auth_method`` sends ``initialize`` -> ``authenticate`` (``methodId``) ->
+    ``session/new`` -> ``session/prompt`` through ``harness.stream()``."""
+    acp_registry.save_custom_harness({
+        'id': 'my-auth-acp',
+        'label': 'My Auth ACP',
+        'command': 'my-auth-acp',
+        'args': ['acp', '--stdio'],
+        'auth_method': 'token-auth',
+    })
+
+    steps = [
+        TranscriptStep(
+            'out',
+            {'jsonrpc': '2.0', 'method': 'initialize', 'params': {'protocolVersion': '$any'}},
+            reply={'result': {'protocolVersion': 1, 'agentCapabilities': {'mcpCapabilities': {'http': True}}}},
+        ),
+        TranscriptStep(
+            'out',
+            {'jsonrpc': '2.0', 'method': 'authenticate', 'params': {'methodId': 'token-auth'}},
+            reply={'result': {'authenticated': True}},
+        ),
+        TranscriptStep(
+            'out',
+            {'jsonrpc': '2.0', 'method': 'session/new', 'params': {'cwd': '$any'}},
+            reply={'result': {'sessionId': 'auth-acp-sess-1'}},
+        ),
+        TranscriptStep(
+            'out',
+            {'jsonrpc': '2.0', 'method': 'session/prompt', 'params': {'sessionId': 'auth-acp-sess-1'}},
+        ),
+        TranscriptStep('in', {
+            'jsonrpc': '2.0', 'method': 'session/update',
+            'params': {'sessionId': 'auth-acp-sess-1', 'update': {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': 'Authenticated custom ACP reply!'},
+            }},
+        }),
+        TranscriptStep('in', {
+            'jsonrpc': '2.0', 'id': '$reply:session/prompt',
+            'result': {'stopReason': 'end_turn', 'usage': {'inputTokens': 12, 'outputTokens': 5}},
+        }),
+    ]
+
+    driver = ContractHarness(
+        monkeypatch,
+        workdir=workdir,
+        provider='acp:my-auth-acp',
+        steps=steps,
+        model='',
+        mode='ask',
+        session_id='chat-custom-auth-acp-1',
+        require_jsonrpc=True,
+    )
+
+    result = await driver.run_turn(
+        [{'role': 'user', 'content': 'Say hello.'}],
+        expected_session='auth-acp-sess-1',
+        rpc=True,
+    )
+
+    assert result.final.llm_response == 'Authenticated custom ACP reply!'
+    sent_methods = [frame.get('method') for frame in result.process.recorded_out if frame.get('method')]
+    assert sent_methods == ['initialize', 'authenticate', 'session/new', 'session/prompt']
+
+
 # ---------------------------------------------------------------------------
 # 7. Fixture inventory sanity check
 # ---------------------------------------------------------------------------

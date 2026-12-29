@@ -2311,6 +2311,8 @@ async def _stream_attempt(
         # reaches it only there (``steer`` below). Custom ``acp:*`` harnesses
         # always run over ACP RPC (they have no one-shot CLI dialect).
         custom_acp = acp_registry.is_custom_acp_provider(key)
+        custom_spec = acp_registry.get_custom_harness(key) if custom_acp else None
+        custom_auth_method = (custom_spec.auth_method if custom_spec is not None else '').strip()
         autonomous = mode == 'full' and harness_rpc.is_rpc_key(key)
         rpc = ((can_ask or forwarded) and harness_rpc.is_rpc_key(key)) or autonomous or custom_acp
         known = remembered(chat_id, key, model, cwd, rpc=rpc)
@@ -2383,6 +2385,9 @@ async def _stream_attempt(
                     extra_dirs=extra_dirs_for_key, fast=fast_preview, prompt_file=prompt_file_preview,
                     read_files=[a.path for a in attached],
                 )
+                pool_env = _pool_env_for_hash(env_preview)
+                if custom_auth_method:
+                    pool_env['COGNITRIX_ACP_AUTH_METHOD'] = custom_auth_method
                 pool_key = _make_pool_key(
                     key=key,
                     program=harness_pool.norm_program(program),
@@ -2390,7 +2395,7 @@ async def _stream_attempt(
                     extra_dirs=tuple(extra_dirs_for_key),
                     model=model,
                     effort=effort,
-                    env_hash=harness_pool.env_hash(_pool_env_for_hash(env_preview)),
+                    env_hash=harness_pool.env_hash(pool_env),
                     argv_hash=harness_pool.argv_hash(argv_preview[1:] if argv_preview else ()),
                     mode=mode,
                     mcp_enabled=need_bridge,
@@ -2573,6 +2578,7 @@ async def _stream_attempt(
                 raw_init_result=pooled.metadata.get('raw_init') if pooled_reused and pooled is not None else None,
                 already_initialized=bool(pooled_reused and pooled is not None and pooled.metadata.get('initialized')),
                 enable_mcp_over_acp=mcp_over_acp is not None,
+                auth_method=custom_auth_method,
             )
             turn_ctx = contextvars.copy_context()
             if pooled_reused and peer is not None and reading is not None:

@@ -1147,6 +1147,17 @@ def get_custom_harness(provider_or_id: str) -> CustomAcpHarness | None:
     return None
 
 
+def _evict_pooled_custom_harness(provider_key: str) -> None:
+    """Tear down any idle warm-pooled processes for ``provider_key``."""
+    try:
+        from cognitrix.providers import harness_pool
+
+        with harness_pool.pool.begin_drain(provider_key, ''):
+            pass
+    except Exception:  # noqa: BLE001
+        logger.debug('Could not evict pooled processes for %s', provider_key, exc_info=True)
+
+
 def save_custom_harness(
     data: dict[str, Any],
     *,
@@ -1229,7 +1240,8 @@ def save_custom_harness(
 
         raw_file[SETTINGS_KEY] = [_serialize_harness(item) for item in updated]
         app_settings._write_file(raw_file)
-        return spec
+    _evict_pooled_custom_harness(spec.provider_key)
+    return spec
 
 
 def delete_custom_harness(harness_id: str) -> bool:
@@ -1245,7 +1257,8 @@ def delete_custom_harness(harness_id: str) -> bool:
             return False
         raw_file[SETTINGS_KEY] = [_serialize_harness(item) for item in kept]
         app_settings._write_file(raw_file)
-        return True
+    _evict_pooled_custom_harness(f'{ACP_PREFIX}{target}')
+    return True
 
 
 def public_harness_dict(spec: CustomAcpHarness) -> dict[str, Any]:

@@ -594,6 +594,7 @@ class AcpTurn:
         raw_init_result: dict[str, Any] | None = None,
         protocol_version: int = acp_protocol.ACP_V2,
         enable_mcp_over_acp: bool = False,
+        auth_method: str | None = None,
     ):
         self.key = key
         self.label = label
@@ -610,6 +611,14 @@ class AcpTurn:
         self._raw_init_result: dict[str, Any] | None = dict(raw_init_result) if isinstance(raw_init_result, dict) else None
         self.protocol_version = protocol_version
         self._enable_mcp_over_acp = bool(enable_mcp_over_acp or mcp_bridge is not None)
+        if auth_method is None:
+            if acp_registry.is_custom_acp_provider(key):
+                spec = acp_registry.get_custom_harness(key)
+                self.auth_method = (spec.auth_method if spec is not None else '').strip()
+            else:
+                self.auth_method = ''
+        else:
+            self.auth_method = (auth_method or '').strip()
         self._turn_tracker: acp_protocol.AcpTurnStateTracker | None = None
         self._waiting_idle = False
         self.session_id = ''
@@ -861,9 +870,14 @@ class AcpTurn:
                 acp_protocol.build_initialize_params(protocol_version=acp_protocol.ACP_V1),
                 timeout=120,
             )
-        self._raw_init_result = init if isinstance(init, dict) else {}
-        gen = acp_protocol.detect_acp_generation(self._raw_init_result)
-        self._caps = acp_protocol.extract_capabilities(self._raw_init_result, generation=gen)
+        raw_init = init if isinstance(init, dict) else {}
+        gen = acp_protocol.detect_acp_generation(raw_init)
+        caps = acp_protocol.extract_capabilities(raw_init, generation=gen)
+        if self.auth_method:
+            method, auth_params = acp_protocol.auth_request(caps, self.auth_method)
+            await peer.request(method, auth_params, timeout=120)
+        self._raw_init_result = raw_init
+        self._caps = caps
         if not self.cli_version and self._caps.agent_version:
             self.cli_version = self._caps.agent_version
         return self._caps
@@ -1560,6 +1574,7 @@ def driver_for(
     raw_init_result: dict[str, Any] | None = None,
     already_initialized: bool = False,
     enable_mcp_over_acp: bool = False,
+    auth_method: str | None = None,
 ):
     """The protocol driver for one turn with this CLI."""
     if key == 'codex':
@@ -1586,5 +1601,6 @@ def driver_for(
             initialized_caps=initialized_caps,
             raw_init_result=raw_init_result,
             enable_mcp_over_acp=enable_mcp_over_acp,
+            auth_method=auth_method,
         )
     raise ValueError(f'{key} has no protocol mode')
