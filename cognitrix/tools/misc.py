@@ -2571,8 +2571,8 @@ def coding_agent(
     parent: Any | None = None,
 ) -> str:
     """Hand a coding job to a coding agent installed on this computer (Claude
-    Code, Codex, GitHub Copilot CLI or Antigravity CLI). It works on its own in a folder, in the
-    background, and you read its result later.
+    Code, Codex, GitHub Copilot CLI, OpenCode or Antigravity CLI). It works on
+    its own in a folder, in the background, and you read its result later.
 
     Use it for larger coding work you'd rather delegate than do step by step:
     implementing a feature, fixing failing tests, refactoring, reviewing a
@@ -2588,8 +2588,8 @@ def coding_agent(
     Args:
         task (str): What the coding agent should do, in full.
         agent (str, optional): 'claude' (Claude Code), 'codex',
-            'copilot' (GitHub Copilot CLI), 'antigravity' (Antigravity CLI,
-            agy), or 'auto' (the first one
+            'copilot' (GitHub Copilot CLI), 'opencode' (OpenCode),
+            'antigravity' (Antigravity CLI, agy), or 'auto' (the first one
             installed, in that order). 'list' shows
             what's installed.
         mode (str, optional): 'read_only' (reads and answers, no changes),
@@ -2690,6 +2690,9 @@ def coding_agent(
     except ca.CodingAgentError as e:
         return f'Error: {e}'
     argv = ca.build_argv(program, key, run_mode, model_name)
+    env_extra = ca.cli_env(key, run_mode, model_name)
+    if env_extra:
+        env = {**env, **env_extra}
     cli = ca.CLIS[key]
     label = f'{cli.label} ({run_mode}): {task_text.splitlines()[0][:80]}'
 
