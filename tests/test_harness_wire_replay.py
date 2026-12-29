@@ -470,7 +470,7 @@ async def test_acp_v1_empty_abort_recovery_prompt(
     steps = [
         TranscriptStep(
             'out',
-            {'jsonrpc': '2.0', 'method': 'initialize', 'params': {'protocolVersion': 1}},
+            {'jsonrpc': '2.0', 'method': 'initialize', 'params': {'protocolVersion': '$any'}},
             reply={'result': {'protocolVersion': 1, 'agentCapabilities': {'mcpCapabilities': {'http': True}}}},
         ),
         TranscriptStep(

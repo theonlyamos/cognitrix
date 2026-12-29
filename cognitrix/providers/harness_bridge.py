@@ -266,10 +266,41 @@ class Bridge:
                         content=[types.TextContent(type='text', text=json.dumps(answer))],
                         is_error=True,
                     )
+                asked_name = str(args.get('tool_name') or '')
                 asked_input = args.get('input') if isinstance(args.get('input'), dict) else {}
+                if asked_name == 'AskUserQuestion':
+                    from cognitrix.providers import harness_questions
+                    from cognitrix.questions.broker import question_turn_ctx
+
+                    async def _handle_ask_user() -> tuple[bool, dict[str, Any] | str] | None:
+                        if question_turn_ctx.get() is None:
+                            return None
+                        return await harness_questions.handle_claude_ask_user(asked_input)
+
+                    try:
+                        handled = await bridge._in_turn(
+                            _handle_ask_user(),
+                            context=ctx_vars,
+                            generation=gen,
+                        )
+                    except _StaleTurnError:
+                        answer = {'behavior': 'deny', 'message': 'Bridge is idle (turn ended).'}
+                        return types.CallToolResult(
+                            content=[types.TextContent(type='text', text=json.dumps(answer))],
+                            is_error=True,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    if handled is not None:
+                        ok_q, payload = handled
+                        if ok_q and isinstance(payload, dict) and 'updatedInput' in payload:
+                            answer = {'behavior': 'allow', 'updatedInput': payload['updatedInput']}
+                        else:
+                            answer = {'behavior': 'deny', 'message': str(payload or 'The person declined.')}
+                        return types.CallToolResult(content=[types.TextContent(type='text', text=json.dumps(answer))])
                 try:
                     allowed, why = await bridge._in_turn(
-                        approve_fn(str(args.get('tool_name') or ''), asked_input),
+                        approve_fn(asked_name, asked_input),
                         context=ctx_vars,
                         generation=gen,
                     )

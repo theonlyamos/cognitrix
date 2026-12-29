@@ -113,7 +113,7 @@ async def update_coding_cli(key: str, body: CliUpdateBody | None = None,
 # --- Custom & Registry ACP coding-agent harnesses (providers/acp_registry.py) -----
 
 class CustomAcpHarnessBody(BaseModel):
-    id: str
+    id: str = ''
     label: str = ''
     command: str
     args: list[str] = Field(default_factory=list)
@@ -162,9 +162,17 @@ async def save_custom_acp_harness(body: CustomAcpHarnessBody,
     _local_clis_only()
     payload = body.model_dump(exclude_unset=True)
     # Preserve explicit defaults for required/standard fields while letting
-    # omitted ``env`` keep existing sealed secrets on update.
+    # omitted ``env`` keep existing sealed secrets on update. When ``id`` is
+    # omitted, derive a valid slug from ``label`` or ``command`` (matching the
+    # frontend ``CreateCustomAcpHarnessInput`` contract).
+    raw_id = body.id.strip()
+    if not raw_id:
+        import re as _re
+
+        seed = (body.label or os.path.basename(body.command) or '').strip().lower()
+        raw_id = _re.sub(r'[^a-z0-9_-]+', '-', seed).strip('-_')[:64]
     data: dict[str, Any] = {
-        'id': body.id,
+        'id': raw_id,
         'label': body.label,
         'command': body.command,
         'args': body.args,

@@ -132,7 +132,9 @@ def _harness_options() -> list[dict[str, Any]]:
     from cognitrix.providers import harness
 
     found = harness.installed()
-    return [
+    from cognitrix.providers import acp_registry
+
+    options = [
         {
             'id': key,
             'needs_key': False,
@@ -144,6 +146,20 @@ def _harness_options() -> list[dict[str, Any]]:
         }
         for key, spec in harness.HARNESSES.items()
     ]
+    for custom in acp_registry.list_custom_harnesses():
+        if not custom.enabled:
+            continue
+        options.append({
+            'id': custom.provider_key,
+            'label': custom.label,
+            'needs_key': False,
+            'has_key': False,
+            'default_model': custom.models[0] if custom.models else '',
+            'sign_in': False,
+            'harness': True,
+            'installed': custom.provider_key in found,
+        })
+    return options
 
 
 def _suggested_provider(options: list[dict[str, Any]]) -> str:
@@ -199,7 +215,8 @@ def _build_llm(setup: AssistantSetup) -> LLM:
     if not model:
         raise HTTPException(status_code=400, detail='Choose a model.')
     if harness.is_harness(provider):
-        spec = harness.HARNESSES[provider]
+        spec = harness.get_harness(provider)
+        assert spec is not None
         if not harness.find_program(provider):
             raise HTTPException(
                 status_code=400,

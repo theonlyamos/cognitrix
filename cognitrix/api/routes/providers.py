@@ -370,7 +370,7 @@ def _list_models(provider: str, refresh: bool = False, llm: Any = None) -> dict[
 def _label(provider: str) -> str:
     from cognitrix.providers import harness
 
-    item = harness.HARNESSES.get(provider)
+    item = harness.get_harness(provider)
     return item.label if item else {'openai': 'OpenAI', 'openrouter': 'OpenRouter', 'anthropic': 'Anthropic',
                                     'google': 'Google', 'vertex': 'Google Vertex AI',
                                     'bedrock': 'Amazon Bedrock', 'groq': 'Groq',
