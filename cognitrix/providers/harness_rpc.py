@@ -522,6 +522,8 @@ class AcpTurn:
         self._mcp_bridge = mcp_bridge
         self._ask_question = ask_question
         self._caps: acp_protocol.AcpCapabilities | None = initialized_caps
+        if not self.cli_version and self._caps is not None and self._caps.agent_version:
+            self.cli_version = self._caps.agent_version
         self._raw_init_result: dict[str, Any] | None = dict(raw_init_result) if isinstance(raw_init_result, dict) else None
         self.protocol_version = protocol_version
         self._enable_mcp_over_acp = bool(enable_mcp_over_acp or mcp_bridge is not None)
@@ -745,6 +747,8 @@ class AcpTurn:
 
     async def _initialize(self, peer: Peer) -> acp_protocol.AcpCapabilities:
         if self._caps is not None:
+            if not self.cli_version and self._caps.agent_version:
+                self.cli_version = self._caps.agent_version
             return self._caps
         params = acp_protocol.build_initialize_params(
             protocol_version=self.protocol_version,

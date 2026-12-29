@@ -462,7 +462,7 @@ async def checks_for(user: Any) -> list[Check]:
     installed = guarded('clis', lambda: __import__('cognitrix.providers.harness', fromlist=['x']).installed()) or {}
     for key, program in installed.items():
         label = guarded('cli label', lambda k=key: __import__(
-            'cognitrix.providers.harness', fromlist=['x']).HARNESSES[k].label) or key
+            'cognitrix.providers.harness', fromlist=['x']).harness_label(k)) or key
         add(f'cli:{key}', group, str(label), lambda k=key, p=program: _cli(k, p), what='Runs --version.')
 
     group = 'Voice and search'

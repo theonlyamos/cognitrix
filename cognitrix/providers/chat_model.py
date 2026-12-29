@@ -357,7 +357,7 @@ def resolve(choice: str, agent: Any, now: tuple[str, str]) -> tuple[str, str] | 
     model, or a message saying why it can't be used."""
     from cognitrix.providers import catalog
     from cognitrix.providers.base import CHAT_MODEL_PROVIDERS
-    from cognitrix.providers.harness import HARNESSES
+    from cognitrix.providers.harness import is_harness
 
     text = str(choice or '').strip()
     word = text.lower()
@@ -367,7 +367,7 @@ def resolve(choice: str, agent: Any, now: tuple[str, str]) -> tuple[str, str] | 
         return _by_size(word, agent, now)
     head, _, tail = text.partition('/')
     provider = head.strip().lower()
-    if tail and (provider in CHAT_MODEL_PROVIDERS or provider in HARNESSES):
+    if tail and (provider in CHAT_MODEL_PROVIDERS or is_harness(provider)):
         model = tail.strip()
     else:
         rows = menu(agent)
@@ -386,7 +386,7 @@ def resolve(choice: str, agent: Any, now: tuple[str, str]) -> tuple[str, str] | 
 
 def menu_text(agent: Any, now: tuple[str, str]) -> str:
     from cognitrix.providers import catalog
-    from cognitrix.providers.harness import HARNESSES
+    from cognitrix.providers.harness import all_harnesses
 
     own = _own(agent)
     lines = [f'Now on: {now[0]}/{now[1]}' + (' (your own model)' if now == own else '')]
@@ -401,7 +401,7 @@ def menu_text(agent: Any, now: tuple[str, str]) -> str:
     if extra:
         lines += ['', 'Also:', *extra]
     clis = [f'{key}/<model> ({spec.label}; models: {", ".join(spec.models[:4]) or "its default"})'
-            for key, spec in HARNESSES.items() if not refusal(key, '', agent)]
+            for key, spec in all_harnesses().items() if not refusal(key, '', agent)]
     if clis:
         lines += ['', 'Coding agent CLIs (they take over from the next message):', *clis]
     return '\n'.join(lines)

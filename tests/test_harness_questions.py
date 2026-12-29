@@ -506,8 +506,9 @@ async def test_handle_acp_elicitation_url_mode_names_host_and_never_opens():
     assert res == {'action': 'accept'}
     assert len(captured) == 1
     item = captured[0].items[0]
-    assert 'auth.example.com' in (item.details or '')
-    assert 'https://auth.example.com/oauth/authorize?client=123' in (item.details or '')
+    detail_lines = (item.details or '').splitlines()
+    assert detail_lines[0] == 'Host: auth.example.com'
+    assert detail_lines[1] == 'URL: https://auth.example.com/oauth/authorize?client=123'
     assert 'not open' in (item.details or '').lower()
     assert [o.id for o in item.options] == ['allow', 'decline']
 

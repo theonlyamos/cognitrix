@@ -218,7 +218,9 @@ def _harness_llm(choice: dict[str, str], creator: Any, current: Any = None) -> A
     from cognitrix.providers.base import LLM
 
     key = choice['provider']
-    spec = harness.HARNESSES[key]
+    spec = harness.get_harness(key)
+    if spec is None:
+        return ToolOutcome.failure('unknown_provider', f'{key} is not an enabled coding agent CLI.')
     if not choice.get('model'):
         return ToolOutcome.failure('invalid_model', f'Name a {spec.label} model ("{key}/<model>").')
     from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode

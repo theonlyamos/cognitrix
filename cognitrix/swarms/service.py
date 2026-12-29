@@ -3316,7 +3316,7 @@ async def _ask_cli_review(
     from cognitrix.providers import harness
 
     key = str(getattr(cli_target, 'provider', '') or '').strip().lower()
-    info = harness.HARNESSES.get(key)
+    info = harness.get_harness(key)
     label = info.label if info is not None else (key or 'CLI')
     messages = [
         {'role': 'system', 'content': system},

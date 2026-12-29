@@ -698,3 +698,283 @@ def test_harness_background_summarize_delegates_to_harness_summary():
         assert ok is False
         assert reason
         assert harness.build_background_summary_command(excluded, '/fake/bin', model='', cwd='/tmp') is None
+
+
+# ── 7. PR #388 Review Regression Tests ───────────────────────────────────────
+
+
+def test_custom_acp_provider_consumers_use_dynamic_lookup(workdir, tmp_path, monkeypatch):
+    """Enabled custom ``acp:<id>`` harnesses work across session approver
+    creation, background fallback/CLI target selection, backup/arena labels,
+    and agent admin without raising KeyError on ``HARNESSES[...]``."""
+    from cognitrix.arena import service as arena_service
+    from cognitrix.providers import backup, side
+    from cognitrix.tools import agent_admin
+
+    script = tmp_path / 'my-custom-acp.py'
+    script.write_text('#!/usr/bin/env python3\n', encoding='utf-8')
+    script.chmod(0o755)
+    monkeypatch.setattr(acp_registry, 'resolve_program_command', lambda cmd: str(script))
+
+    acp_registry.save_custom_harness({
+        'id': 'my-custom',
+        'label': 'My Custom Agent',
+        'command': str(script),
+        'args': ['--acp'],
+        'models': ['custom-m1'],
+        'enabled': True,
+    })
+
+    key = 'acp:my-custom'
+    assert harness.is_harness(key) is True
+    assert key not in harness.HARNESSES
+    assert harness.harness_label(key) == 'My Custom Agent'
+    assert key in harness.all_harnesses()
+    assert backup.provider_label(key) == 'My Custom Agent'
+    assert arena_service.model_label(key, 'custom-m1') == ('My Custom Agent · custom-m1', 'Coding agent CLI')
+
+    llm = SimpleNamespace(provider=key, model='custom-m1', backup_provider='none', backup_model='')
+    candidates, why = side.background_candidates(llm, rules={'only': ['__none__']})
+    assert candidates == []
+    assert 'My Custom Agent' in why
+
+    target, cli_why = side.background_cli_target(llm, rules={})
+    assert target is None
+    assert 'My Custom Agent' in cli_why
+
+    # Agent admin helper uses dynamic lookup rather than HARNESSES[key].
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+    monkeypatch.setattr(harness, 'cannot_run_here', lambda _k: '')
+    res = agent_admin._harness_llm({'provider': key, 'model': ''}, creator=None)
+    assert res.status == 'error'
+    assert 'My Custom Agent' in res.text
+
+
+@pytest.mark.asyncio
+async def test_warm_pool_does_not_reuse_codex_across_fast_mode_toggle(workdir, tmp_path, monkeypatch):
+    """Toggling Codex fast mode changes startup argv (``-c service_tier=fast``)
+    and therefore changes ``PoolKey.argv_hash``, preventing reuse of a warm
+    process launched with the opposite tier."""
+    proj = tmp_path / 'proj'
+    proj.mkdir()
+    spawned_argvs: list[list[str]] = []
+
+    monkeypatch.setattr(harness, 'find_program', lambda k: '/fake/codex')
+    monkeypatch.setattr(harness, '_stop', lambda proc: proc.kill())
+    monkeypatch.setattr(harness_pool.pool, '_stop_fn', lambda proc: proc.kill())
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+
+    def fake_spawn(argv, stdin_text, cwd, env_extra, loop, queue, keep_open=False):
+        spawned_argvs.append(list(argv))
+
+        def handle(msg, send):
+            method = msg.get('method')
+            rid = msg.get('id')
+            if method == 'initialize':
+                send({'id': rid, 'result': {}})
+            elif method == 'thread/start':
+                send({'id': rid, 'result': {'thread': {'id': 'codex-t1'}}})
+            elif method == 'thread/resume':
+                send({'id': rid, 'result': {'thread': {'id': 'codex-t1'}}})
+            elif method == 'turn/start':
+                send({'id': rid, 'result': {'turn': {'id': 'turn-1'}}})
+                send({'method': 'item/completed', 'params': {'item': {'id': 'm1', 'type': 'agentMessage', 'text': 'ok'}}})
+                send({'method': 'turn/completed', 'params': {'turn': {'id': 'turn-1', 'status': 'completed'}}})
+
+        return _FakeWarmRpcProc(loop, queue, handle)
+
+    monkeypatch.setattr(harness, '_spawn', fake_spawn)
+
+    async def allow_all(_name, _params):
+        return True, ''
+
+    async def _run_turn(fast: bool) -> str:
+        llm = SimpleNamespace(provider='codex', model='gpt-5.4', harness_mode='ask', fast_mode=fast)
+        tok = harness.turn.set(harness.TurnInfo(
+            session_id='codex-fast-session',
+            folders=(Folder(str(proj), WRITE, 'proj', True),),
+            host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+            approve=allow_all,
+        ))
+        try:
+            chunks = [r async for r in harness.stream(llm, [{'role': 'user', 'content': 'hi'}])]
+        finally:
+            harness.turn.reset(tok)
+        return chunks[-1].llm_response
+
+    assert 'ok' in await _run_turn(fast=False)
+    assert len(spawned_argvs) == 1
+    assert 'service_tier=fast' not in spawned_argvs[0]
+
+    # Toggling fast mode ON must spawn a new process with service_tier=fast.
+    assert 'ok' in await _run_turn(fast=True)
+    assert len(spawned_argvs) == 2
+    assert 'service_tier=fast' in spawned_argvs[1]
+
+    # A second fast=True turn reuses the warm fast process.
+    assert 'ok' in await _run_turn(fast=True)
+    assert len(spawned_argvs) == 2
+
+    # Toggling fast mode back OFF reuses the non-fast process (never the fast one).
+    assert 'ok' in await _run_turn(fast=False)
+    assert len(spawned_argvs) == 2
+
+
+@pytest.mark.asyncio
+async def test_warm_pool_does_not_reuse_custom_acp_when_args_change(workdir, tmp_path, monkeypatch):
+    """Updating a custom ACP harness's ``args`` changes ``PoolKey.argv_hash``
+    so the pool spawns a new process with the updated arguments."""
+    proj = tmp_path / 'proj'
+    proj.mkdir()
+    script = tmp_path / 'custom-arg-acp.py'
+    script.write_text('#!/usr/bin/env python3\n', encoding='utf-8')
+    script.chmod(0o755)
+
+    spawned_argvs: list[list[str]] = []
+    monkeypatch.setattr(acp_registry, 'resolve_program_command', lambda cmd: str(script))
+    monkeypatch.setattr(harness, '_stop', lambda proc: proc.kill())
+    monkeypatch.setattr(harness_pool.pool, '_stop_fn', lambda proc: proc.kill())
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+
+    def fake_spawn(argv, stdin_text, cwd, env_extra, loop, queue, keep_open=False):
+        spawned_argvs.append(list(argv))
+
+        def handle(msg, send):
+            method = msg.get('method')
+            rid = msg.get('id')
+            if method == 'initialize':
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {
+                    'protocolVersion': 1,
+                    'agentCapabilities': {'mcpCapabilities': {'http': True}},
+                }})
+            elif method == 'session/new':
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 's-arg-1'}})
+            elif method == 'session/prompt':
+                send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
+                    'sessionId': 's-arg-1',
+                    'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'done'}},
+                }})
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})
+
+        return _FakeWarmRpcProc(loop, queue, handle)
+
+    monkeypatch.setattr(harness, '_spawn', fake_spawn)
+
+    async def allow_all(_name, _params):
+        return True, ''
+
+    async def _run_turn() -> str:
+        llm = SimpleNamespace(provider='acp:arg-test', model='default', harness_mode='ask')
+        tok = harness.turn.set(harness.TurnInfo(
+            session_id='acp-arg-session',
+            folders=(Folder(str(proj), WRITE, 'proj', True),),
+            host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+            approve=allow_all,
+        ))
+        try:
+            chunks = [r async for r in harness.stream(llm, [{'role': 'user', 'content': 'hi'}])]
+        finally:
+            harness.turn.reset(tok)
+        return chunks[-1].llm_response
+
+    acp_registry.save_custom_harness({
+        'id': 'arg-test',
+        'label': 'Arg Test',
+        'command': str(script),
+        'args': ['--acp', '--mode=a'],
+        'enabled': True,
+    })
+    assert 'done' in await _run_turn()
+    assert len(spawned_argvs) == 1
+    assert '--mode=a' in spawned_argvs[0]
+
+    # Updating args must miss the warm pool and launch with --mode=b.
+    acp_registry.save_custom_harness({
+        'id': 'arg-test',
+        'label': 'Arg Test',
+        'command': str(script),
+        'args': ['--acp', '--mode=b'],
+        'enabled': True,
+    })
+    assert 'done' in await _run_turn()
+    assert len(spawned_argvs) == 2
+    assert '--mode=b' in spawned_argvs[1]
+
+
+@pytest.mark.asyncio
+async def test_warm_antigravity_turn_restores_cli_version_from_cached_caps(workdir, tmp_path, monkeypatch):
+    """On warm Antigravity reuse where ``initialized_caps`` is passed without
+    ``cli_version``, ``AcpTurn`` restores ``cli_version`` from
+    ``initialized_caps.agent_version`` so concurrent steering is preserved."""
+    proj = tmp_path / 'proj'
+    proj.mkdir()
+    drivers_seen: list[harness_rpc.AcpTurn] = []
+    init_calls = 0
+
+    orig_driver_for = harness_rpc.driver_for
+
+    def spy_driver_for(*args, **kwargs):
+        d = orig_driver_for(*args, **kwargs)
+        drivers_seen.append(d)
+        return d
+
+    monkeypatch.setattr(harness_rpc, 'driver_for', spy_driver_for)
+    monkeypatch.setattr(harness, 'find_program', lambda k: '/fake/agy')
+    monkeypatch.setattr(harness, '_stop', lambda proc: proc.kill())
+    monkeypatch.setattr(harness_pool.pool, '_stop_fn', lambda proc: proc.kill())
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+
+    def fake_spawn(argv, stdin_text, cwd, env_extra, loop, queue, keep_open=False):
+        def handle(msg, send):
+            nonlocal init_calls
+            method = msg.get('method')
+            rid = msg.get('id')
+            if method == 'initialize':
+                init_calls += 1
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {
+                    'protocolVersion': 1,
+                    'agentInfo': {'name': 'antigravity', 'version': '1.5.2'},
+                    'agentCapabilities': {
+                        'loadSession': True,
+                        'mcpCapabilities': {'http': True},
+                    },
+                }})
+            elif method in ('session/new', 'session/load'):
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 'agy-warm-1'}})
+            elif method == 'session/prompt':
+                send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
+                    'sessionId': 'agy-warm-1',
+                    'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'hi'}},
+                }})
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})
+
+        return _FakeWarmRpcProc(loop, queue, handle)
+
+    monkeypatch.setattr(harness, '_spawn', fake_spawn)
+
+    async def allow_all(_name, _params):
+        return True, ''
+
+    async def _run_turn() -> str:
+        llm = SimpleNamespace(provider='antigravity-cli', model='', harness_mode='ask')
+        tok = harness.turn.set(harness.TurnInfo(
+            session_id='agy-warm-session',
+            folders=(Folder(str(proj), WRITE, 'proj', True),),
+            host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+            approve=allow_all,
+        ))
+        try:
+            chunks = [r async for r in harness.stream(llm, [{'role': 'user', 'content': 'ping'}])]
+        finally:
+            harness.turn.reset(tok)
+        return chunks[-1].llm_response
+
+    assert 'hi' in await _run_turn()
+    assert 'hi' in await _run_turn()
+    assert init_calls == 1, 'second turn should reuse the warm process without re-initializing'
+    assert len(drivers_seen) == 2
+
+    warm_driver = drivers_seen[1]
+    assert warm_driver.cli_version == '1.5.2'
+    warm_driver._calls['tc-1'] = {'kind': 'execute', 'title': 'ls', 'raw': {}}
+    assert warm_driver._steering_decision().strategy == harness_steering.SteeringStrategy.CONCURRENT_PROMPT

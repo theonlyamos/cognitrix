@@ -240,6 +240,24 @@ def is_harness(provider: str | None) -> bool:
     return get_harness(provider) is not None
 
 
+def harness_label(provider: str | None) -> str:
+    """Display label for a built-in or enabled custom ``acp:<id>`` harness."""
+    spec = get_harness(provider)
+    return spec.label if spec is not None else str(provider or '').strip()
+
+
+def all_harnesses() -> dict[str, Harness]:
+    """Built-in harnesses plus enabled custom ``acp:<id>`` harnesses."""
+    result: dict[str, Harness] = dict(HARNESSES)
+    for custom in acp_registry.list_custom_harnesses():
+        if not custom.enabled:
+            continue
+        spec = get_harness(custom.provider_key)
+        if spec is not None:
+            result[custom.provider_key] = spec
+    return result
+
+
 def _is_ask_harness(key: str) -> bool:
     return key in ASK_HARNESSES or acp_registry.is_custom_acp_provider(key)
 
@@ -2221,7 +2239,7 @@ async def _stream_attempt(
             prompt_file_preview = prompt_file_for(added_preview) if added_preview else None
             fast_preview = fast_mode_for(llm)
             try:
-                _argv_p, env_preview, _srv_p = rpc_command(
+                argv_preview, env_preview, _srv_p = rpc_command(
                     key, program, model=model, effort=effort, cwd=cwd, tools_url=None, mode=mode,
                     extra_dirs=extra_dirs_for_key, fast=fast_preview, prompt_file=prompt_file_preview,
                     read_files=[a.path for a in attached],
@@ -2234,6 +2252,7 @@ async def _stream_attempt(
                     model=model,
                     effort=effort,
                     env_hash=harness_pool.env_hash(env_preview),
+                    argv_hash=harness_pool.argv_hash(argv_preview[1:] if argv_preview else ()),
                     mode=mode,
                     mcp_enabled=need_bridge,
                 )

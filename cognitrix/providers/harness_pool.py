@@ -26,7 +26,7 @@ import os
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -64,6 +64,15 @@ def env_hash(env: Mapping[str, str] | None) -> str:
     if not env:
         return ''
     items = sorted((str(k), str(v)) for k, v in env.items())
+    payload = json.dumps(items, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(payload).hexdigest()
+
+
+def argv_hash(argv: Sequence[str] | None) -> str:
+    """Stable hash of startup arguments for ``PoolKey.argv_hash``."""
+    if not argv:
+        return ''
+    items = [str(arg) for arg in argv]
     payload = json.dumps(items, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
     return hashlib.sha256(payload).hexdigest()
 
@@ -191,6 +200,7 @@ class PoolKey:
     model: str = ''
     effort: str = ''
     env_hash: str = ''
+    argv_hash: str = ''
     mode: str = ''
     mcp_enabled: bool = False
 
