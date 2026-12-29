@@ -9,14 +9,14 @@ import json
 import re
 import threading
 from collections.abc import Awaitable, Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from cognitrix.common.folders import WRITE, Folder
 from cognitrix.common.process_security import HostProcessMode
 from cognitrix.providers import harness as h
-from cognitrix.providers import harness_tools
+from cognitrix.providers import harness_questions, harness_tools
 from cognitrix.providers.base import LLM, STEER_NOTE
 from cognitrix.providers.harness_bridge import SERVER_NAME
 from cognitrix.utils.llm_response import LLMResponse
@@ -115,8 +115,25 @@ def load_steps(name: str) -> list[TranscriptStep]:
     return [TranscriptStep.from_dict(record) for record in load_fixture(name)]
 
 
-def _subset_match(expected: Any, actual: Any, path: str = '$') -> tuple[bool, str]:
-    """Check whether ``actual`` satisfies ``expected`` (partial dict match + matchers)."""
+def _subset_match(
+    expected: Any,
+    actual: Any,
+    path: str = '$',
+    *,
+    variables: dict[str, Any] | None = None,
+    captures: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Check whether ``actual`` satisfies ``expected`` (partial dict match + matchers).
+
+    Supported string matchers:
+    * ``"$any"``: any non-None value.
+    * ``"$contains:<needle>"``: string containing ``<needle>``.
+    * ``"$startswith:<prefix>"``: string starting with ``<prefix>``.
+    * ``"$regex:<pattern>"``: string fully matching regex ``<pattern>``.
+    * ``"$capture:<var>"`` / ``"$capture:<var>:<pattern>"``: captures ``actual``
+      under ``<var>`` (optionally enforcing ``re.fullmatch(pattern, actual)``).
+    * ``"$ref:<var>"``: equals previously captured variable ``<var>``.
+    """
     if expected == '$any':
         return (actual is not None, f'{path}: expected non-None value, got None')
     if isinstance(expected, str):
@@ -128,6 +145,35 @@ def _subset_match(expected: Any, actual: Any, path: str = '$') -> tuple[bool, st
             prefix = expected[len('$startswith:'):]
             ok = isinstance(actual, str) and actual.startswith(prefix)
             return (ok, f'{path}: expected string starting with {prefix!r}, got {actual!r}')
+        if expected.startswith('$regex:'):
+            pattern = expected[len('$regex:'):]
+            ok = isinstance(actual, str) and re.fullmatch(pattern, actual) is not None
+            return (ok, f'{path}: expected string matching /{pattern}/, got {actual!r}')
+        if expected.startswith('$capture:'):
+            rest = expected[len('$capture:'):]
+            if ':' in rest:
+                var_name, pattern = rest.split(':', 1)
+            else:
+                var_name, pattern = rest, None
+            if not var_name:
+                return (False, f'{path}: empty capture variable name in {expected!r}')
+            if pattern is not None:
+                if not isinstance(actual, str) or re.fullmatch(pattern, actual) is None:
+                    return (
+                        False,
+                        f'{path}: expected string matching /{pattern}/ for capture {var_name!r}, got {actual!r}',
+                    )
+            elif actual is None:
+                return (False, f'{path}: expected non-None value for capture {var_name!r}, got None')
+            if captures is not None:
+                captures[var_name] = actual
+            return (True, '')
+        if expected.startswith('$ref:'):
+            var_name = expected[len('$ref:'):]
+            if variables is None or var_name not in variables:
+                return (False, f'{path}: unresolved variable reference {expected!r}')
+            target = variables[var_name]
+            return (actual == target, f'{path}: expected {target!r} (from {expected}), got {actual!r}')
         return (actual == expected, f'{path}: expected {expected!r}, got {actual!r}')
     if isinstance(expected, dict):
         if not isinstance(actual, dict):
@@ -135,7 +181,9 @@ def _subset_match(expected: Any, actual: Any, path: str = '$') -> tuple[bool, st
         for key, exp_val in expected.items():
             if key not in actual:
                 return (False, f'{path}: missing key {key!r} in {actual!r}')
-            ok, reason = _subset_match(exp_val, actual[key], f'{path}.{key}')
+            ok, reason = _subset_match(
+                exp_val, actual[key], f'{path}.{key}', variables=variables, captures=captures,
+            )
             if not ok:
                 return (False, reason)
         return (True, '')
@@ -143,7 +191,9 @@ def _subset_match(expected: Any, actual: Any, path: str = '$') -> tuple[bool, st
         if not isinstance(actual, list) or len(actual) != len(expected):
             return (False, f'{path}: expected list of len {len(expected)}, got {actual!r}')
         for idx, (exp_item, act_item) in enumerate(zip(expected, actual)):
-            ok, reason = _subset_match(exp_item, act_item, f'{path}[{idx}]')
+            ok, reason = _subset_match(
+                exp_item, act_item, f'{path}[{idx}]', variables=variables, captures=captures,
+            )
             if not ok:
                 return (False, reason)
         return (True, '')
@@ -238,6 +288,7 @@ class ReplayProcess:
         self._incoming_stdin: collections.deque[dict[str, Any]] = collections.deque()
         self._recorded_out: list[dict[str, Any]] = []
         self._last_request_id: dict[str, Any] = {}
+        self._vars: dict[str, Any] = {}
         self._reached_gates: set[str] = set()
         self._released_gates: set[str] = set()
         self._gate_waiters: dict[str, asyncio.Event] = {}
@@ -287,6 +338,11 @@ class ReplayProcess:
         with self._lock:
             return list(self._errors)
 
+    @property
+    def captured_vars(self) -> dict[str, Any]:
+        with self._lock:
+            return copy.deepcopy(self._vars)
+
     def _gate_event_locked(self, name: str) -> asyncio.Event:
         ev = self._gate_waiters.get(name)
         if ev is None:
@@ -316,10 +372,12 @@ class ReplayProcess:
             self._advance_locked()
 
     def assert_complete(self) -> None:
-        """Assert zero wire-contract mismatches and every transcript step consumed."""
+        """Assert zero wire-contract mismatches, every transcript step consumed,
+        and no unexpected trailing outgoing frames remaining on stdin."""
         with self._lock:
             errors = list(self._errors)
             remaining = self._steps[self._index:]
+            extra = list(self._incoming_stdin)
         if errors:
             joined = '\n  - '.join(errors)
             raise AssertionError(f'Wire-replay contract mismatch(es):\n  - {joined}')
@@ -329,6 +387,13 @@ class ReplayProcess:
                 for s in remaining
             )
             raise AssertionError(f'{len(remaining)} transcript step(s) were never reached: {summary}')
+        if extra:
+            summary = ', '.join(
+                str(f.get('method') or f.get('id') or f) for f in extra
+            )
+            raise AssertionError(
+                f'{len(extra)} unexpected trailing outgoing frame(s) remained on stdin: {summary}'
+            )
 
     # --- Internal event-driven state machine ---------------------------------
 
@@ -401,8 +466,23 @@ class ReplayProcess:
             if not self._keep_open or self.stdin.closed:
                 self._finish_locked(returncode=self._exit_code)
 
+    def _resolve_value_locked(self, value: Any) -> Any:
+        if isinstance(value, str) and value.startswith('$ref:'):
+            var_name = value[len('$ref:'):]
+            if var_name in self._vars:
+                return copy.deepcopy(self._vars[var_name])
+            self._errors.append(
+                f'Step {self._index}: cannot resolve {value!r}; variable {var_name!r} has not been captured'
+            )
+            return value
+        if isinstance(value, dict):
+            return {k: self._resolve_value_locked(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._resolve_value_locked(item) for item in value]
+        return copy.deepcopy(value)
+
     def _resolve_in_payload_locked(self, payload: dict[str, Any]) -> dict[str, Any]:
-        resolved = copy.deepcopy(payload)
+        resolved = self._resolve_value_locked(payload)
         rid = resolved.get('id')
         if isinstance(rid, str) and rid.startswith('$reply:'):
             method = rid[len('$reply:'):]
@@ -428,9 +508,14 @@ class ReplayProcess:
     def _match_out_locked(self, step: TranscriptStep, frame: dict[str, Any]) -> None:
         tag = f'step {self._index}' + (f' ({step.label})' if step.label else '')
         if isinstance(step.payload, dict):
-            ok, reason = _subset_match(step.payload, frame)
+            captured: dict[str, Any] = {}
+            ok, reason = _subset_match(
+                step.payload, frame, variables=self._vars, captures=captured,
+            )
             if not ok:
                 self._errors.append(f'{tag}: {reason}')
+            elif captured:
+                self._vars.update(captured)
         if step.match is not None and not step.match(frame):
             self._errors.append(f'{tag}: custom match predicate rejected frame {frame!r}')
         if step.echo_replay and isinstance(frame.get('message'), dict):
@@ -441,7 +526,7 @@ class ReplayProcess:
             if isinstance(replies, dict):
                 replies = [replies]
             for item in replies or ():
-                out_obj = copy.deepcopy(item)
+                out_obj = self._resolve_value_locked(item)
                 if 'method' not in out_obj and 'id' in frame and ('id' not in out_obj or out_obj['id'] == '$req_id'):
                     out_obj['id'] = frame['id']
                 if 'jsonrpc' in frame and 'jsonrpc' not in out_obj:
@@ -727,7 +812,8 @@ class ReplayResult:
     asked: list[tuple[str, dict[str, Any]]]
     statuses: list[str]
     steer: StubSteer | None = None
-    extra_events: dict[str, Any] = field(default_factory=dict)
+    called_tools: list[tuple[str, dict[str, Any]]] | None = None
+    questions: list[Any] | None = None
 
 
 class ContractHarness:
@@ -746,7 +832,9 @@ class ContractHarness:
         mode: str = 'ask',
         session_id: str = 'replay-chat-1',
         lent_tools: Sequence[str] = ('Lookup',),
+        tool_results: dict[str, str | tuple[str, bool]] | None = None,
         approve_answers: dict[str, bool | tuple[bool, str]] | None = None,
+        ask_question: Callable[[Any], Awaitable[Any]] | None = None,
         steer: StubSteer | None = None,
         require_jsonrpc: bool | None = None,
         exit_code: int = 0,
@@ -761,7 +849,9 @@ class ContractHarness:
         self.mode = mode
         self.session_id = session_id
         self.lent_tools = tuple(lent_tools)
+        self.tool_results = dict(tool_results or {})
         self.approve_answers = dict(approve_answers or {})
+        self.ask_question = ask_question
         self.steer = steer
         self.require_jsonrpc = require_jsonrpc
         self.exit_code = exit_code
@@ -770,6 +860,8 @@ class ContractHarness:
 
         self.spawned: list[ReplayProcess] = []
         self.asked: list[tuple[str, dict[str, Any]]] = []
+        self.called_tools: list[tuple[str, dict[str, Any]]] = []
+        self.questions: list[Any] = []
         self.statuses: list[str] = []
         self.checker = StreamInvariantChecker(lent_tools=self.lent_tools)
 
@@ -780,10 +872,28 @@ class ContractHarness:
         self.monkeypatch.setattr(settings, 'workdir', self.workdir)
         self.monkeypatch.setattr(h, 'STEER_POLL', 0.01)
         self.monkeypatch.setattr(harness_limits, 'refresh_soon', lambda *a, **kw: None)
-        self.monkeypatch.setattr(
-            h, 'find_program',
-            lambda key: f'/fake/bin/{h.HARNESSES[key].program}' if key in h.HARNESSES else None,
-        )
+
+        def _fake_find_program(key: str) -> str | None:
+            if key in h.HARNESSES:
+                return f'/fake/bin/{h.HARNESSES[key].program}'
+            if key.startswith('acp:'):
+                spec = h.get_harness(key)
+                if spec is not None:
+                    return f'/fake/bin/{spec.program}'
+                slug = key[len('acp:'):].strip()
+                return f'/fake/bin/{slug}' if slug else None
+            return None
+
+        self.monkeypatch.setattr(h, 'find_program', _fake_find_program)
+
+        if self.ask_question is not None:
+            asker = self.ask_question
+
+            async def _fake_ask(spec: Any) -> Any:
+                self.questions.append(spec)
+                return await asker(spec)
+
+            self.monkeypatch.setattr(harness_questions, 'ask_question', _fake_ask)
 
         def fake_spawn(
             argv: list[str],
@@ -836,6 +946,12 @@ class ContractHarness:
             return bool(ans), ('' if ans else f'Denied {name} by contract policy')
 
         async def call_tool(name: str, args: dict[str, Any]) -> tuple[str, bool]:
+            self.called_tools.append((name, dict(args)))
+            configured = self.tool_results.get(name)
+            if isinstance(configured, tuple):
+                return str(configured[0]), bool(configured[1])
+            if configured is not None:
+                return str(configured), True
             return f'lent:{name}:ok', True
 
         async def show_status(text: str) -> None:
@@ -898,6 +1014,7 @@ class ContractHarness:
                 await gate_task
             await h._wait_exited(self.session_id)
         finally:
+            self.on_spawn = orig_on_spawn
             if gate_task is not None and not gate_task.done():
                 gate_task.cancel()
                 try:
@@ -928,4 +1045,6 @@ class ContractHarness:
             asked=list(self.asked),
             statuses=list(self.statuses),
             steer=self.steer,
+            called_tools=list(self.called_tools),
+            questions=list(self.questions),
         )

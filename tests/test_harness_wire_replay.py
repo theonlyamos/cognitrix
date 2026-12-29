@@ -7,15 +7,17 @@ Replays recorded wire fixtures through real ``harness.stream()``, ``harness_rpc.
 from __future__ import annotations
 
 import asyncio
-import copy
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from cognitrix.providers import acp_registry
 from cognitrix.providers import harness as h
 from cognitrix.providers import harness_rpc as rpc
+from cognitrix.questions.models import QuestionAnswer, QuestionSpec
 from cognitrix.utils.llm_response import LLMResponse
 
 try:
@@ -731,14 +733,31 @@ async def test_replay_process_catches_outgoing_wire_mismatch() -> None:
         proc.assert_complete()
 
 
+@pytest.mark.asyncio
+async def test_replay_process_catches_unexpected_trailing_outgoing_frames() -> None:
+    """Prove ReplayProcess.assert_complete() fails when unexpected trailing outgoing
+    frames remain on stdin after all transcript steps are consumed."""
+    loop = asyncio.get_running_loop()
+    q: asyncio.Queue = asyncio.Queue()
+    steps = [
+        TranscriptStep('out', {'jsonrpc': '2.0', 'method': 'initialize'}, reply={'result': {'protocolVersion': 1}}),
+    ]
+    proc = ReplayProcess(steps, loop=loop, stdout_queue=q, require_jsonrpc=True).start()
+    proc.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}}).encode() + b'\n')
+    proc.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': 2, 'method': 'unexpected/trailing', 'params': {}}).encode() + b'\n')
+
+    with pytest.raises(AssertionError, match='unexpected trailing outgoing frame'):
+        proc.assert_complete()
+
+
 # ---------------------------------------------------------------------------
-# 6. ACP v2 fixture structural & wire-transport validation (ready for Wave 2)
+# 6. ACP v2 fixture structural & real end-to-end wire-replay contract
 # ---------------------------------------------------------------------------
 
 
 def test_acp_v2_fixture_structural_contract() -> None:
-    """Validate acp_v2_sample.ndjson structure so Wave 2 can wire ACP v2 directly
-    into AcpTurn without changing the recorded contract."""
+    """Validate acp_v2_sample.ndjson matches production McpOverAcpBridge and ACP v2
+    wire envelopes (no fabricated 'connected' or 'message' keys)."""
     records = load_fixture('acp_v2_sample')
     steps = load_steps('acp_v2_sample')
     assert len(records) == len(steps) >= 10
@@ -757,19 +776,37 @@ def test_acp_v2_fixture_structural_contract() -> None:
     assert init_result['capabilities']['mcp']['overAcp'] is True
     assert init_result['capabilities']['elicitation']['form'] is True
 
-    # 2. MCP-over-ACP lifecycle: mcp/connect -> mcp/message -> mcp/disconnect
-    for method, req_label, resp_label in (
-        ('mcp/connect', 'mcp_connect_req', 'mcp_connect_resp'),
-        ('mcp/message', 'mcp_message_req', 'mcp_message_resp'),
-        ('mcp/disconnect', 'mcp_disconnect_req', 'mcp_disconnect_resp'),
-    ):
-        req = by_label[req_label]
-        resp = by_label[resp_label]
-        assert req.direction == 'in' and resp.direction == 'out'
-        assert isinstance(req.payload, dict) and isinstance(resp.payload, dict)
-        assert req.payload['method'] == method
-        assert req.payload['id'] == resp.payload['id']
-        assert req.payload['params']['connectionId'] == 'conn-1'
+    # 2. MCP-over-ACP lifecycle matches McpOverAcpBridge production wire schemas:
+    #    - mcp/connect returns {"connectionId": "mcp-<16 hex>"} (no "connected")
+    #    - mcp/message takes captured $ref:conn_id and returns {"response": {...}} (not "message")
+    #    - mcp/disconnect takes captured $ref:conn_id and returns {}
+    connect_req = by_label['mcp_connect_req']
+    connect_resp = by_label['mcp_connect_resp']
+    assert connect_req.direction == 'in' and connect_resp.direction == 'out'
+    assert isinstance(connect_req.payload, dict) and isinstance(connect_resp.payload, dict)
+    assert connect_req.payload['method'] == 'mcp/connect'
+    assert connect_req.payload['id'] == connect_resp.payload['id']
+    assert 'connected' not in connect_resp.payload['result']
+    assert str(connect_resp.payload['result']['connectionId']).startswith('$capture:conn_id:')
+
+    msg_req = by_label['mcp_message_req']
+    msg_resp = by_label['mcp_message_resp']
+    assert msg_req.direction == 'in' and msg_resp.direction == 'out'
+    assert isinstance(msg_req.payload, dict) and isinstance(msg_resp.payload, dict)
+    assert msg_req.payload['method'] == 'mcp/message'
+    assert msg_req.payload['id'] == msg_resp.payload['id']
+    assert msg_req.payload['params']['connectionId'] == '$ref:conn_id'
+    assert 'response' in msg_resp.payload['result']
+    assert 'message' not in msg_resp.payload['result']
+
+    disc_req = by_label['mcp_disconnect_req']
+    disc_resp = by_label['mcp_disconnect_resp']
+    assert disc_req.direction == 'in' and disc_resp.direction == 'out'
+    assert isinstance(disc_req.payload, dict) and isinstance(disc_resp.payload, dict)
+    assert disc_req.payload['method'] == 'mcp/disconnect'
+    assert disc_req.payload['id'] == disc_resp.payload['id']
+    assert disc_req.payload['params']['connectionId'] == '$ref:conn_id'
+    assert disc_resp.payload['result'] == {}
 
     # 3. elicitation/create request + accept response matching requestedSchema
     elicit_req = by_label['elicitation_create_req']
@@ -795,58 +832,147 @@ def test_acp_v2_fixture_structural_contract() -> None:
 
 
 @pytest.mark.asyncio
-async def test_acp_v2_fixture_replays_cleanly_over_peer() -> None:
-    """Exercise acp_v2_sample.ndjson end-to-end through harness_rpc.Peer + ReplayProcess
-    to verify the fixture's bidirectional JSON-RPC 2.0 wire exchange is deterministic."""
+async def test_acp_v2_fixture_replays_cleanly_over_peer(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise acp_v2_sample.ndjson end-to-end through ContractHarness / harness.stream()
+    running real AcpTurn, McpOverAcpBridge, AcpTurnStateTracker, handle_acp_elicitation,
+    and StreamInvariantChecker (no mocked protocol handlers)."""
     steps = load_steps('acp_v2_sample')
-    loop = asyncio.get_running_loop()
-    queue: asyncio.Queue = asyncio.Queue()
-    proc = ReplayProcess(steps, loop=loop, stdout_queue=queue, require_jsonrpc=True).start()
 
-    idle_done: asyncio.Future[dict[str, Any]] = loop.create_future()
-    received_text: list[str] = []
-    handled_requests: list[str] = []
+    async def fake_ask(spec: QuestionSpec) -> QuestionAnswer:
+        assert len(spec.questions) == 1
+        q = spec.questions[0]
+        staging_opt = next(opt for opt in q.options if opt.label == 'staging')
+        return QuestionAnswer(
+            status='answered',
+            answer_type='option',
+            option_id=staging_opt.id,
+            text=staging_opt.label,
+        )
 
-    async def on_request(method: str, params: Any) -> Any:
-        handled_requests.append(method)
-        if method == 'mcp/connect':
-            return {'connected': True, 'connectionId': params['connectionId']}
-        if method == 'mcp/message':
-            inner_id = params['message']['id']
-            return {'message': {'jsonrpc': '2.0', 'id': inner_id, 'result': {'content': [{'type': 'text', 'text': 'staging'}]}}}
-        if method == 'mcp/disconnect':
-            return {}
-        if method == 'elicitation/create':
-            return {'action': 'accept', 'content': {'target': 'staging'}}
-        raise rpc.RpcError(f'Unexpected ACP v2 request: {method}', -32601)
+    driver = ContractHarness(
+        monkeypatch,
+        workdir=workdir,
+        provider='copilot-cli',
+        steps=steps,
+        model='',
+        mode='ask',
+        session_id='chat-acp-v2-e2e',
+        lent_tools=('Lookup',),
+        tool_results={'Lookup': 'staging'},
+        ask_question=fake_ask,
+        require_jsonrpc=True,
+    )
 
-    def on_notification(method: str, params: Any) -> None:
-        if method != 'session/update' or not isinstance(params, dict):
-            return
-        upd = params.get('update') or {}
-        if upd.get('sessionUpdate') == 'agent_message_chunk':
-            received_text.append(str((upd.get('content') or {}).get('text') or ''))
-        elif upd.get('sessionUpdate') == 'state_update' and upd.get('state') == 'idle':
-            if not idle_done.done():
-                idle_done.set_result(upd)
+    result = await driver.run_turn(
+        [{'role': 'user', 'content': 'Deploy to the target environment.'}],
+        expected_session='acp2-sess-01',
+        rpc=True,
+    )
 
-    peer = rpc.Peer(proc, queue, jsonrpc=True, on_request=on_request, on_notification=on_notification)
-    reader = asyncio.create_task(peer.run())
-    try:
-        init = await peer.request('initialize', {'protocolVersion': 2})
-        assert init['info']['name'] == 'acp-v2-agent'
-        opened = await peer.request('session/new', {'cwd': '/tmp/work', 'mcpServers': []})
-        sid = opened['sessionId']
-        accepted = await peer.request('session/prompt', {'sessionId': sid, 'prompt': [{'type': 'text', 'text': 'Deploy'}]})
-        assert accepted == {'accepted': True}
-        terminal = await asyncio.wait_for(idle_done, timeout=5.0)
-        assert terminal['stopReason'] == 'end_turn'
-    finally:
-        await asyncio.wait_for(reader, timeout=5.0)
+    # Real McpOverAcpBridge allocated a live mcp-<16 hex> connectionId and executed Lookup
+    conn_id = result.process.captured_vars.get('conn_id')
+    assert isinstance(conn_id, str) and re.fullmatch(r'mcp-[0-9a-f]{16}', conn_id)
+    assert result.called_tools == [('Lookup', {'query': 'deploy'})]
 
-    proc.assert_complete()
-    assert handled_requests == ['mcp/connect', 'mcp/message', 'mcp/disconnect', 'elicitation/create']
-    assert ''.join(received_text) == 'Deployed to staging over ACP v2.'
+    # Verify exact production mcp/connect and mcp/message response envelopes on the wire
+    by_id = {frame.get('id'): frame for frame in result.process.recorded_out if 'id' in frame and 'result' in frame}
+    assert set(by_id[900]['result'].keys()) == {'connectionId'}
+    assert by_id[900]['result']['connectionId'] == conn_id
+    assert 'response' in by_id[901]['result']
+    assert 'message' not in by_id[901]['result']
+    assert by_id[902]['result'] == {}
+
+    # Real handle_acp_elicitation converted requestedSchema -> QuestionSpec -> accept content
+    assert result.questions is not None and len(result.questions) == 1
+    assert by_id[903]['result'] == {'action': 'accept', 'content': {'target': 'staging'}}
+
+    # Real AcpTurnStateTracker completed on state_update: idle with usage and streaming chunks
+    assert 'Connecting to MCP bridge and checking target environment.' in (result.final.thinking or '')
+    assert result.final.llm_response == 'Deployed to staging over ACP v2.'
+    assert result.final.finish_reason == 'stop'
+    assert result.final.usage == {
+        'prompt_tokens': 100,  # 90 input + 10 cachedRead
+        'completion_tokens': 33,  # 25 output + 8 thought
+        'cached_tokens': 10,
+        'cache_write_tokens': 0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_custom_acp_provider_wire_replay(
+    workdir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ContractHarness replays a custom `acp:<id>` provider end-to-end through
+    harness.stream(), preserving custom args/env, session persistence, and invariants."""
+    acp_registry.save_custom_harness({
+        'id': 'my-custom',
+        'label': 'My Custom ACP',
+        'command': 'my-custom-acp',
+        'args': ['acp', '--stdio'],
+        'env': {'MY_CUSTOM_FLAG': '1'},
+        'models': ['custom-fast'],
+    })
+
+    steps = [
+        TranscriptStep(
+            'out',
+            {'jsonrpc': '2.0', 'method': 'initialize', 'params': {'protocolVersion': '$any'}},
+            reply={'result': {'protocolVersion': 1, 'agentCapabilities': {'mcpCapabilities': {'http': True}}}},
+        ),
+        TranscriptStep(
+            'out',
+            {'jsonrpc': '2.0', 'method': 'session/new', 'params': {'cwd': '$any'}},
+            reply={'result': {'sessionId': 'custom-acp-sess-1'}},
+        ),
+        TranscriptStep(
+            'out',
+            {'jsonrpc': '2.0', 'method': 'session/prompt', 'params': {'sessionId': 'custom-acp-sess-1'}},
+        ),
+        TranscriptStep('in', {
+            'jsonrpc': '2.0', 'method': 'session/update',
+            'params': {'sessionId': 'custom-acp-sess-1', 'update': {
+                'sessionUpdate': 'agent_message_chunk',
+                'content': {'type': 'text', 'text': 'Hello from custom ACP!'},
+            }},
+        }),
+        TranscriptStep('in', {
+            'jsonrpc': '2.0', 'id': '$reply:session/prompt',
+            'result': {'stopReason': 'end_turn', 'usage': {'inputTokens': 15, 'outputTokens': 6}},
+        }),
+    ]
+
+    spawn_calls: list[ReplayProcess] = []
+    driver = ContractHarness(
+        monkeypatch,
+        workdir=workdir,
+        provider='acp:my-custom',
+        steps=steps,
+        model='',
+        mode='ask',
+        session_id='chat-custom-acp-1',
+        lent_tools=('Lookup',),
+        require_jsonrpc=True,
+        on_spawn=spawn_calls.append,
+    )
+
+    result = await driver.run_turn(
+        [{'role': 'user', 'content': 'Say hello.'}],
+        expected_session='custom-acp-sess-1',
+        rpc=True,
+    )
+
+    assert result.final.llm_response == 'Hello from custom ACP!'
+    assert result.process.argv[:3] == ['/fake/bin/my-custom-acp', 'acp', '--stdio']
+    assert result.process.env_extra.get('MY_CUSTOM_FLAG') == '1'
+    assert len(spawn_calls) == 1
+    # ContractHarness.run_turn restored original on_spawn callback (no wrapper accumulation)
+    assert driver.on_spawn == spawn_calls.append
+
+    sessions = _read_json(workdir / 'harness_sessions.json')
+    assert sessions['chat-custom-acp-1|rpc']['harness'] == 'acp:my-custom'
+    assert sessions['chat-custom-acp-1|rpc']['session'] == 'custom-acp-sess-1'
 
 
 # ---------------------------------------------------------------------------

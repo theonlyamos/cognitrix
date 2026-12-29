@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { api, errorMessage } from '@/lib/api';
 import { useResource } from '@/hooks/useResource';
 import { useSystemInfo } from '@/hooks/useSystemInfo';
+import { useCustomAcpHarnesses } from '@/hooks/useCustomAcpHarnesses';
 import { Input } from '@/lib/components/ui/input';
 import { Textarea } from '@/lib/components/ui/textarea';
 import { Select } from '@/lib/components/ui/select';
@@ -79,6 +80,7 @@ export default function AgentPage() {
   const { data: toolList } = useResource<Tool[]>('/tools');
   const { data: agentList } = useResource<AgentRow[]>(editing ? null : '/agents');
   const { info: systemInfo } = useSystemInfo();
+  const { enabledHarnesses: customAcpHarnesses } = useCustomAcpHarnesses();
 
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -194,10 +196,11 @@ export default function AgentPage() {
   // Switching provider resets the model and base URL to that provider's
   // defaults — an old model/endpoint won't work against a different provider.
   const changeProvider = (next: string) => {
+    const customDefault = customAcpHarnesses.find((h) => h.provider_key === next)?.models?.[0];
     modelTouched.current = true;
     setModelFrom('');
     setProvider(next);
-    setModel(MODELS[next]?.[0] || '');
+    setModel(MODELS[next]?.[0] || customDefault || '');
     setBaseUrl(BASE_URLS[next] || '');
     if (!supportsServiceTier(next)) setServiceTier('');
   };
@@ -401,6 +404,7 @@ export default function AgentPage() {
               {[
                 ...new Set([
                   ...HARNESS_PROVIDERS,
+                  ...customAcpHarnesses.map((h) => h.provider_key),
                   ...(systemInfo?.harnesses || []).filter(isCustomAcpHarness),
                   ...(isCustomAcpHarness(provider) ? [provider] : []),
                 ]),

@@ -6,6 +6,7 @@ import { api, errorMessage } from '@/lib/api';
 import ModelPicker from '@/components/ModelPicker';
 import ProviderIcon from '@/components/ProviderIcon';
 import { BASE_URLS, HARNESS_PROVIDERS, MODELS, PROVIDERS, ignoresTemperature, isCustomAcpHarness, isHarness, providerLabel } from '@/lib/providers';
+import { useCustomAcpHarnesses } from '@/hooks/useCustomAcpHarnesses';
 import HarnessNote from '@/components/HarnessNote';
 import PlanNote from '@/components/PlanNote';
 import { REASONING_LEVELS } from '@/lib/reasoning';
@@ -20,6 +21,7 @@ const labelClass = 'flex flex-col gap-1.5 text-[13px] font-medium';
 
 export default function GeneralTab({ agent, draft, update, overview, catalog, remove }: TabProps) {
   const navigate = useNavigate();
+  const { enabledHarnesses: customAcpHarnesses } = useCustomAcpHarnesses();
   const ids = { name: useId(), desc: useId(), provider: useId(), model: useId(), reasoning: useId(), speedTier: useId(), temp: useId(), max: useId(), base: useId(), backup: useId(), backupModel: useId(), prompt: useId() };
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -27,9 +29,10 @@ export default function GeneralTab({ agent, draft, update, overview, catalog, re
   const words = draft.systemPrompt.trim() ? draft.systemPrompt.trim().split(/\s+/).length : 0;
 
   const changeProvider = (next: string) => {
+    const customDefault = customAcpHarnesses.find((h) => h.provider_key === next)?.models?.[0];
     update({
       provider: next,
-      model: MODELS[next]?.[0] || '',
+      model: MODELS[next]?.[0] || customDefault || '',
       baseUrl: BASE_URLS[next] || '',
       ...(supportsServiceTier(next) ? {} : { serviceTier: '' }),
     });
@@ -143,7 +146,13 @@ export default function GeneralTab({ agent, draft, update, overview, catalog, re
                 {[...new Set([...PROVIDERS, ...(isHarness(draft.provider) ? [] : [draft.provider])])].map((p) => <option key={p} value={p}>{providerLabel(p)}</option>)}
               </optgroup>
               <optgroup label={tr('ui.agent.generalTab.codingAgentsOnThisComputer')}>
-                {[...new Set([...HARNESS_PROVIDERS, ...(isCustomAcpHarness(draft.provider) ? [draft.provider] : [])])].map((p) => <option key={p} value={p}>{providerLabel(p)}</option>)}
+                {[
+                  ...new Set([
+                    ...HARNESS_PROVIDERS,
+                    ...customAcpHarnesses.map((h) => h.provider_key),
+                    ...(isCustomAcpHarness(draft.provider) ? [draft.provider] : []),
+                  ]),
+                ].map((p) => <option key={p} value={p}>{providerLabel(p)}</option>)}
               </optgroup>
             </select>
             </span>

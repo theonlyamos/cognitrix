@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { api } from '@/lib/api';
-import { isHarness, providerLabel } from '@/lib/providers';
+import { isCustomAcpHarness, isHarness, providerLabel, setCustomAcpLabels } from '@/lib/providers';
+import { useCustomAcpHarnesses, useCustomAcpLabelsVersion } from '@/hooks/useCustomAcpHarnesses';
 import ProviderIcon from '@/components/ProviderIcon';
 import { MODELS_CHANGED_EVENT, currentModels, useProviderModels } from '@/lib/liveModels';
 import { composerBtn, composerPopover } from '@/components/composerStyles';
@@ -16,6 +17,7 @@ export interface ChatModel {
 interface ProviderOption {
   id: string;
   default_model: string;
+  label?: string;
 }
 
 // Which providers the engine can use (has a key or plan). Asked once per page load.
@@ -24,7 +26,14 @@ function fetchChatProviders(): Promise<ProviderOption[]> {
   if (!optionsPending) {
     optionsPending = api
       .get<{ providers: ProviderOption[] }>('/providers/chat-options')
-      .then((r) => (Array.isArray(r.data?.providers) ? r.data.providers : []))
+      .then((r) => {
+        const rows = Array.isArray(r.data?.providers) ? r.data.providers : [];
+        const acpLabeled = rows
+          .filter((p) => isCustomAcpHarness(p.id) && p.label)
+          .map((p) => ({ provider_key: p.id, label: p.label }));
+        if (acpLabeled.length) setCustomAcpLabels(acpLabeled, { merge: true });
+        return rows;
+      })
       .catch(() => {
         optionsPending = null;
         return [];
@@ -36,6 +45,14 @@ function fetchChatProviders(): Promise<ProviderOption[]> {
 /** Test hook. */
 export function clearChatProviderCache() {
   optionsPending = null;
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener(MODELS_CHANGED_EVENT, (e: Event) => {
+    if ((e as CustomEvent<{ key?: string }>).detail?.key === '*') {
+      clearChatProviderCache();
+    }
+  });
 }
 
 /** "anthropic/claude-sonnet-5.5" -> "claude-sonnet-5.5" for the button. */
@@ -91,6 +108,9 @@ export function modelLabels(models: string[], names: Record<string, string> = {}
 export default function ChatModelPicker({ agentLlm, value, onChange, disabled, buttonLabel, agentId }: Props) {
   const agentProvider = (agentLlm?.provider || '').toLowerCase();
   const agentModel = agentLlm?.model || '';
+  useCustomAcpLabelsVersion();
+  // Hydrate custom ACP labels immediately when the chat's active provider is a custom ACP harness.
+  useCustomAcpHarnesses({ enabled: isCustomAcpHarness(agentProvider) || isCustomAcpHarness(value?.provider) });
   const [open, setOpen] = useState(false);
   const [providers, setProviders] = useState<ProviderOption[]>([]);
   const [provider, setProvider] = useState(value?.provider || agentProvider);

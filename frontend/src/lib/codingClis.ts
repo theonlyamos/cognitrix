@@ -195,16 +195,33 @@ function isCustomAcpResponse(data: unknown): data is CustomAcpHarnessesResponse 
   );
 }
 
-/** Load configured custom ACP harnesses. Returns null when the backend does not
- *  expose the route (404/403/501) or returns a non-ACP fallback payload. */
+const MISSING_ACP_ROUTE_STATUSES = new Set([403, 404, 405, 501]);
+
+function errorHttpStatus(err: unknown): number | undefined {
+  if (axios.isAxiosError(err)) return err.response?.status;
+  if (err && typeof err === 'object' && 'response' in err) {
+    const status = (err as { response?: { status?: unknown } }).response?.status;
+    if (typeof status === 'number') return status;
+  }
+  return undefined;
+}
+
+/** Load configured custom ACP harnesses. Returns null ONLY when the backend does not
+ *  expose the route (403/404/405/501) or returns a non-ACP fallback payload.
+ *  Re-throws 5xx and network errors so callers can display an inline retry state. */
 export async function loadCustomAcpHarnesses(): Promise<CustomAcpHarnessesResponse | null> {
   try {
-    const { data } = await api.get<CustomAcpHarnessesResponse>('/system/coding-agents/acp/custom');
+    const res = await api.get<CustomAcpHarnessesResponse>('/system/coding-agents/acp/custom');
+    const data = res?.data;
     if (!isCustomAcpResponse(data)) return null;
     setCustomAcpLabels(data.harnesses);
     return data;
-  } catch {
-    return null;
+  } catch (err) {
+    const status = errorHttpStatus(err);
+    if (status !== undefined && MISSING_ACP_ROUTE_STATUSES.has(status)) {
+      return null;
+    }
+    throw err;
   }
 }
 

@@ -9,7 +9,8 @@ import { Field } from '@/components/form';
 import ModelPicker from '@/components/ModelPicker';
 import HarnessNote from '@/components/HarnessNote';
 import { LimitBar } from '@/components/HarnessLimits';
-import { AGENTS_CHANGED_EVENT, HARNESS_INSTALL, HARNESS_MODES, HARNESS_PROVIDERS, MODELS, isAskHarness, isHarness, providerLabel } from '@/lib/providers';
+import { AGENTS_CHANGED_EVENT, HARNESS_INSTALL, HARNESS_MODES, HARNESS_PROVIDERS, MODELS, isAskHarness, isCustomAcpHarness, isHarness, providerLabel, setCustomAcpLabels } from '@/lib/providers';
+import { useCustomAcpLabelsVersion } from '@/hooks/useCustomAcpHarnesses';
 import { type LimitWindow, resetClock } from '@/lib/harnessLimits';
 import { SignInWaiting, useChatGPTSignIn } from '@/components/settings/ChatGPTPlan';
 import { cn } from '@/lib/utils';
@@ -17,6 +18,7 @@ import { tr } from '@/lib/i18n';
 
 interface ProviderOption {
   id: string;
+  label?: string;
   needs_key: boolean;
   has_key: boolean;
   default_model: string;
@@ -149,6 +151,10 @@ export default function AssistantSetup() {
       .get<OnboardingStatus>('/onboarding')
       .then((r) => {
         if (cancelled) return;
+        const labeled = (r.data?.providers ?? [])
+          .filter((p) => isCustomAcpHarness(p.id) && p.label)
+          .map((p) => ({ provider_key: p.id, label: p.label }));
+        if (labeled.length) setCustomAcpLabels(labeled, { merge: true });
         setStatus(r.data);
         setOpen(Boolean(r.data?.needs_setup));
       })
@@ -167,6 +173,7 @@ type Phase = 'scanning' | 'wizard' | 'legacy';
 
 export function AssistantSetupDialog({ status, onDone }: { status: OnboardingStatus; onDone: () => void }) {
   const navigate = useNavigate();
+  useCustomAcpLabelsVersion();
   const titleId = useId();
   const descId = useId();
   const [phase, setPhase] = useState<Phase>('scanning');
@@ -211,8 +218,19 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
   const loadEngines = useCallback(async (refresh: boolean) => {
     const r = await api.get<EnginesScan>('/onboarding/engines', { params: { refresh: refresh ? 1 : 0 } });
     if (!r.data || !Array.isArray(r.data.engines)) throw new Error('no engines');
+    const labeled = r.data.engines
+      .filter((e) => isCustomAcpHarness(e.id) && e.label)
+      .map((e) => ({ provider_key: e.id, label: e.label }));
+    if (labeled.length) setCustomAcpLabels(labeled, { merge: true });
     return r.data;
   }, []);
+
+  useEffect(() => {
+    const labeled = status.providers
+      .filter((p) => isCustomAcpHarness(p.id) && p.label)
+      .map((p) => ({ provider_key: p.id, label: p.label }));
+    if (labeled.length) setCustomAcpLabels(labeled, { merge: true });
+  }, [status.providers]);
 
   // The first scan; an older engine without it gets today's one-step form.
   useEffect(() => {
@@ -950,7 +968,7 @@ function ManualFields({
               <optgroup label={tr('ui.agent.generalTab.codingAgentsOnThisComputer')}>
                 {status.providers.filter((p) => p.harness).map((p) => (
                   <option key={p.id} value={p.id}>
-                    {providerLabel(p.id)}
+                    {(isCustomAcpHarness(p.id) && p.label) || providerLabel(p.id)}
                     {p.installed ? ' ✓' : ''}
                   </option>
                 ))}

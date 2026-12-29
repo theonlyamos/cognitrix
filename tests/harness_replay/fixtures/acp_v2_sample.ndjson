@@ -2,11 +2,11 @@
 {"direction": "out", "label": "session_new_v2", "payload": {"jsonrpc": "2.0", "method": "session/new", "params": {"cwd": "$any"}}, "reply": {"result": {"sessionId": "acp2-sess-01"}}}
 {"direction": "out", "label": "session_prompt_v2", "payload": {"jsonrpc": "2.0", "method": "session/prompt", "params": {"sessionId": "acp2-sess-01"}}, "reply": {"result": {"accepted": true}}}
 {"direction": "in", "label": "thought_chunk_v2", "payload": {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp2-sess-01", "update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Connecting to MCP bridge and checking target environment."}}}}}
-{"direction": "in", "label": "mcp_connect_req", "payload": {"jsonrpc": "2.0", "id": 900, "method": "mcp/connect", "params": {"sessionId": "acp2-sess-01", "serverName": "cognitrix", "connectionId": "conn-1"}}}
-{"direction": "out", "label": "mcp_connect_resp", "payload": {"jsonrpc": "2.0", "id": 900, "result": {"connected": true, "connectionId": "conn-1"}}}
-{"direction": "in", "label": "mcp_message_req", "payload": {"jsonrpc": "2.0", "id": 901, "method": "mcp/message", "params": {"connectionId": "conn-1", "message": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "Lookup", "arguments": {"query": "deploy"}}}}}}
-{"direction": "out", "label": "mcp_message_resp", "payload": {"jsonrpc": "2.0", "id": 901, "result": {"message": {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "staging"}]}}}}}
-{"direction": "in", "label": "mcp_disconnect_req", "payload": {"jsonrpc": "2.0", "id": 902, "method": "mcp/disconnect", "params": {"connectionId": "conn-1"}}}
+{"direction": "in", "label": "mcp_connect_req", "payload": {"jsonrpc": "2.0", "id": 900, "method": "mcp/connect", "params": {"sessionId": "acp2-sess-01", "serverName": "cognitrix"}}}
+{"direction": "out", "label": "mcp_connect_resp", "payload": {"jsonrpc": "2.0", "id": 900, "result": {"connectionId": "$capture:conn_id:^mcp-[0-9a-f]{16}$"}}}
+{"direction": "in", "label": "mcp_message_req", "payload": {"jsonrpc": "2.0", "id": 901, "method": "mcp/message", "params": {"connectionId": "$ref:conn_id", "message": {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "Lookup", "arguments": {"query": "deploy"}}}}}}
+{"direction": "out", "label": "mcp_message_resp", "payload": {"jsonrpc": "2.0", "id": 901, "result": {"response": {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "staging"}], "isError": false}}}}}
+{"direction": "in", "label": "mcp_disconnect_req", "payload": {"jsonrpc": "2.0", "id": 902, "method": "mcp/disconnect", "params": {"connectionId": "$ref:conn_id"}}}
 {"direction": "out", "label": "mcp_disconnect_resp", "payload": {"jsonrpc": "2.0", "id": 902, "result": {}}}
 {"direction": "in", "label": "elicitation_create_req", "payload": {"jsonrpc": "2.0", "id": 903, "method": "elicitation/create", "params": {"sessionId": "acp2-sess-01", "message": "Select deployment target", "requestedSchema": {"type": "object", "properties": {"target": {"type": "string", "enum": ["staging", "production"]}}, "required": ["target"]}}}}
 {"direction": "out", "label": "elicitation_create_resp", "payload": {"jsonrpc": "2.0", "id": 903, "result": {"action": "accept", "content": {"target": "staging"}}}}

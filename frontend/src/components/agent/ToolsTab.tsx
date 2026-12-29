@@ -1,6 +1,7 @@
 import { useId, useMemo, useState } from 'react';
 import ModelPicker from '@/components/ModelPicker';
 import { HARNESS_PROVIDERS, MODELS, PROVIDERS, isCustomAcpHarness, providerLabel } from '@/lib/providers';
+import { useCustomAcpHarnesses } from '@/hooks/useCustomAcpHarnesses';
 import type { AgentLevel, CodingMode, ReviewerMode, TabProps, ToolInfo, ToolLevel } from '@/lib/agentDraft';
 import { Card, Check, Pill, buttonClass, inputClass } from '@/components/agent/ui';
 import { cn } from '@/lib/utils';
@@ -31,6 +32,7 @@ const MODE_LABELS: Record<string, string> = {
 };
 
 export default function ToolsTab({ draft, update, options, catalog, agent }: TabProps) {
+  const { enabledHarnesses: customAcpHarnesses } = useCustomAcpHarnesses();
   const ids = { mode: useId(), provider: useId(), model: useId(), max: useId(), search: useId(), coding: useId() };
   const [query, setQuery] = useState('');
   const [adding, setAdding] = useState(false);
@@ -156,7 +158,11 @@ export default function ToolsTab({ draft, update, options, catalog, agent }: Tab
               <label htmlFor={ids.provider} className="flex flex-col gap-1.5 text-[13px] font-medium">
                 {tr('ui.agent.toolsTab.checkingModelProvider')}
                 <select id={ids.provider} value={draft.reviewerProvider}
-                  onChange={(e) => update({ reviewerProvider: e.target.value, reviewerModel: MODELS[e.target.value]?.[0] || '' })}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    const customDefault = customAcpHarnesses.find((h) => h.provider_key === next)?.models?.[0];
+                    update({ reviewerProvider: next, reviewerModel: MODELS[next]?.[0] || customDefault || '' });
+                  }}
                   className={inputClass}>
                   <option value="">{tr('ui.agent.toolsTab.appSettingItemValue', { item: providerLabel(app?.provider) || tr('ui.agent.toolsTab.default'), value: app?.model ? ` · ${app.model}` : '' })}</option>
                   <optgroup label={tr('ui.agent.generalTab.modelProviders')}>
@@ -164,7 +170,13 @@ export default function ToolsTab({ draft, update, options, catalog, agent }: Tab
                   </optgroup>
                   {/* A CLI reviewer runs read only (safety/action_reviewer.py). */}
                   <optgroup label={tr('ui.agent.generalTab.codingAgentsOnThisComputer')}>
-                    {[...new Set([...HARNESS_PROVIDERS, ...(isCustomAcpHarness(draft.reviewerProvider) ? [draft.reviewerProvider] : [])])].map((p) => <option key={p} value={p}>{providerLabel(p)}</option>)}
+                    {[
+                      ...new Set([
+                        ...HARNESS_PROVIDERS,
+                        ...customAcpHarnesses.map((h) => h.provider_key),
+                        ...(isCustomAcpHarness(draft.reviewerProvider) ? [draft.reviewerProvider] : []),
+                      ]),
+                    ].map((p) => <option key={p} value={p}>{providerLabel(p)}</option>)}
                   </optgroup>
                 </select>
               </label>

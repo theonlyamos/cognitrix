@@ -6,12 +6,14 @@ import {
   MODELS,
   PROVIDER_LABELS,
   clearCustomAcpLabels,
+  getCustomAcpLabelsVersion,
   ignoresTemperature,
   isAskHarness,
   isCustomAcpHarness,
   isHarness,
   providerLabel,
   setCustomAcpLabels,
+  subscribeCustomAcpLabels,
 } from './providers';
 
 describe('providers', () => {
@@ -163,5 +165,39 @@ describe('providers', () => {
 
     clearCustomAcpLabels();
     expect(providerLabel('acp:kiro')).toBe('Kiro (ACP)');
+  });
+
+  it('notifies reactive subscribers on custom ACP label changes and supports merge mode', () => {
+    let notifications = 0;
+    const unsub = subscribeCustomAcpLabels(() => { notifications += 1; });
+    const v0 = getCustomAcpLabelsVersion();
+
+    // Clearing when already empty is a no-op
+    clearCustomAcpLabels();
+    expect(notifications).toBe(0);
+    expect(getCustomAcpLabelsVersion()).toBe(v0);
+
+    setCustomAcpLabels([{ id: 'kiro', label: 'Kiro CLI' }]);
+    const v1 = getCustomAcpLabelsVersion();
+    expect(v1).toBe(v0 + 1);
+    expect(notifications).toBe(1);
+    expect(providerLabel('acp:kiro')).toBe('Kiro CLI');
+
+    // Setting identical labels does not spuriously notify
+    setCustomAcpLabels([{ provider_key: 'acp:kiro', label: 'Kiro CLI' }]);
+    expect(notifications).toBe(1);
+    expect(getCustomAcpLabelsVersion()).toBe(v1);
+
+    // Merge preserves existing labels and accepts already-prefixed acp:* ids
+    setCustomAcpLabels([{ id: 'acp:goose', label: 'Goose ACP' }], { merge: true });
+    expect(notifications).toBe(2);
+    expect(providerLabel('acp:kiro')).toBe('Kiro CLI');
+    expect(providerLabel('acp:goose')).toBe('Goose ACP');
+
+    unsub();
+    clearCustomAcpLabels();
+    expect(notifications).toBe(2);
+    expect(providerLabel('acp:kiro')).toBe('Kiro (ACP)');
+    expect(providerLabel('acp:goose')).toBe('Goose (ACP)');
   });
 });

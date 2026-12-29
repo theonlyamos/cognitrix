@@ -1,7 +1,10 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { CodingAgents } from './CodingAgents';
+import { CodingAgents, formatCliArgs, parseCliArgs, sanitizeCustomAcpId } from './CodingAgents';
 import { clearCustomAcpLabels, providerLabel } from '@/lib/providers';
+import { MODELS_CHANGED_EVENT } from '@/lib/liveModels';
+import { clearCustomAcpHarnessesCache } from '@/hooks/useCustomAcpHarnesses';
+import type { AcpRegistryResponse } from '@/lib/codingClis';
 
 const { get, post, put, del } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), put: vi.fn(), del: vi.fn() }));
 vi.mock('@/lib/api', async (importOriginal) => ({
@@ -31,6 +34,7 @@ beforeEach(() => {
   put.mockReset();
   del.mockReset();
   clearCustomAcpLabels();
+  clearCustomAcpHarnessesCache();
   serve();
 });
 
@@ -180,7 +184,7 @@ describe('custom and registry ACP harnesses', () => {
 
   function serveWithAcp(
     customHarnesses: unknown[] | '404' = [kiroHarness, missingHarness],
-    registryPayload = {
+    registryPayload: AcpRegistryResponse = {
       agents: [
         {
           id: 'kiro',
@@ -345,5 +349,258 @@ describe('custom and registry ACP harnesses', () => {
     // Refresh passes ?refresh=1
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
     await waitFor(() => expect(get).toHaveBeenCalledWith('/system/coding-agents/acp/registry', { params: { refresh: 1 } }));
+  });
+
+  it('parses and formats shell-style CLI args including embedded quotes and escapes', () => {
+    expect(parseCliArgs('acp --flag="value with spaces" --msg="say \\"hi\\" \\\\ ok"')).toEqual([
+      'acp',
+      '--flag=value with spaces',
+      '--msg=say "hi" \\ ok',
+    ]);
+    expect(parseCliArgs("--single='a b' escaped\\ space \"\"")).toEqual([
+      '--single=a b',
+      'escaped space',
+      '',
+    ]);
+    expect(formatCliArgs(['acp', '--profile', 'fast mode', 'say "hi"'])).toBe(
+      'acp --profile "fast mode" "say \\"hi\\""',
+    );
+    expect(parseCliArgs(formatCliArgs(['--flag=two words', 'plain', 'a\\b']))).toEqual([
+      '--flag=two words',
+      'plain',
+      'a\\b',
+    ]);
+  });
+
+  it('sanitizes dotted and >64-char registry IDs and omits unsanitizable IDs', async () => {
+    expect(sanitizeCustomAcpId('com.acme.agent.v2')).toBe('com-acme-agent-v2');
+    expect(sanitizeCustomAcpId('a'.repeat(80))).toHaveLength(64);
+    expect(sanitizeCustomAcpId('---!!!---')).toBeUndefined();
+
+    const longId = `com.acme.${'x'.repeat(70)}`;
+    const expectedId = sanitizeCustomAcpId(longId)!;
+    serveWithAcp([], {
+      agents: [
+        {
+          id: longId,
+          name: 'Acme Long Agent',
+          command: 'acme-cli',
+          args: ['acp', '--stdio-v2'],
+          homepage: 'javascript:alert(1)',
+        },
+        {
+          id: '!!!',
+          name: 'Bang Agent',
+          command: 'bang-cli',
+          args: ['serve'],
+          homepage: 'https://example.com/bang',
+        },
+      ],
+      cached_at: 1700000000,
+      source: 'remote' as const,
+    });
+    post
+      .mockResolvedValueOnce({
+        data: {
+          harness: {
+            id: expectedId,
+            provider_key: `acp:${expectedId}`,
+            label: 'Acme Long Agent',
+            command: 'acme-cli',
+            args: ['acp', '--stdio-v2'],
+            env_keys: [],
+            models: [],
+            enabled: true,
+            registry_id: longId,
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          harness: {
+            id: 'bang-agent',
+            provider_key: 'acp:bang-agent',
+            label: 'Bang Agent',
+            command: 'bang-cli',
+            args: ['serve'],
+            env_keys: [],
+            models: [],
+            enabled: true,
+            registry_id: '!!!',
+          },
+        },
+      });
+
+    render(<CodingAgents />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Browse ACP Registry' }));
+    expect(await screen.findByText('Acme Long Agent')).toBeInTheDocument();
+
+    // javascript: homepage is blocked; https: homepage is rendered
+    const links = screen.getAllByRole('link', { name: 'Homepage' });
+    expect(links).toHaveLength(1);
+    expect(links[0]).toHaveAttribute('href', 'https://example.com/bang');
+
+    // Registry search matches agent.args and uses responsive wrapping classes
+    const search = screen.getByLabelText('Filter registry agents');
+    expect(search.className).toContain('min-w-[160px]');
+    expect(search.className).toContain('basis-full');
+    expect(search.className).toContain('sm:basis-auto');
+    fireEvent.change(search, { target: { value: '--stdio-v2' } });
+    expect(screen.getByText('Acme Long Agent')).toBeInTheDocument();
+    expect(screen.queryByText('Bang Agent')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add Acme Long Agent from ACP registry' }));
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/system/coding-agents/acp/custom', {
+      id: expectedId,
+      label: 'Acme Long Agent',
+      command: 'acme-cli',
+      args: ['acp', '--stdio-v2'],
+      registry_id: longId,
+    }));
+
+    // Unsanitizable ID omits `id` while preserving `registry_id`
+    fireEvent.change(search, { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add Bang Agent from ACP registry' }));
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/system/coding-agents/acp/custom', {
+      label: 'Bang Agent',
+      command: 'bang-cli',
+      args: ['serve'],
+      registry_id: '!!!',
+    }));
+  });
+
+  it('clears stale fields on prefill, quotes spaced args, shows linked registry pill, and resets link on clear or label edit', async () => {
+    serveWithAcp([], {
+      agents: [
+        {
+          id: 'manual.acp',
+          name: 'Manual ACP',
+          args: ['acp', '--dir', 'my folder'],
+        },
+      ],
+      cached_at: 1700000000,
+      source: 'bundled' as const,
+    });
+    post.mockResolvedValue({
+      data: {
+        harness: {
+          id: 'custom-other',
+          provider_key: 'acp:custom-other',
+          label: 'Different CLI',
+          command: 'other-cli',
+          args: ['acp', '--dir', 'my folder'],
+          env_keys: [],
+          models: [],
+          enabled: true,
+        },
+      },
+    });
+
+    render(<CodingAgents />);
+    expect(await screen.findByText('Custom & Registry ACP Agents')).toBeInTheDocument();
+
+    // Seed stale command and models before prefilling from registry
+    fireEvent.change(screen.getByLabelText('Command'), { target: { value: 'stale-cmd' } });
+    fireEvent.change(screen.getByLabelText('Default models (optional)'), { target: { value: 'stale-model' } });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Browse ACP Registry' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Add Manual ACP from ACP registry' }));
+
+    expect(screen.getByLabelText('Label')).toHaveValue('Manual ACP');
+    expect(screen.getByLabelText('Command')).toHaveValue('');
+    expect(screen.getByLabelText('Default models (optional)')).toHaveValue('');
+    expect(screen.getByLabelText('Args (optional)')).toHaveValue('acp --dir "my folder"');
+    expect(screen.getByText('Linked to registry:')).toBeInTheDocument();
+    expect(screen.getByText('manual.acp')).toBeInTheDocument();
+
+    // Clear button clears the registry link
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    expect(screen.queryByText('Linked to registry:')).not.toBeInTheDocument();
+
+    // Re-prefill, then edit label for a different CLI -> resets registry link so registry_id is not sent
+    fireEvent.click(screen.getByRole('button', { name: 'Add Manual ACP from ACP registry' }));
+    expect(screen.getByText('Linked to registry:')).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Label'), { target: { value: 'Different CLI' } });
+    expect(screen.queryByText('Linked to registry:')).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Command'), { target: { value: 'other-cli' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add ACP CLI' }));
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/system/coding-agents/acp/custom', {
+      label: 'Different CLI',
+      command: 'other-cli',
+      args: ['acp', '--dir', 'my folder'],
+    }));
+  });
+
+  it('shows inline retryable alert on 5xx load failure and omits empty registry message on initial registry fetch error', async () => {
+    let failCustom = true;
+    get.mockImplementation((url: string) => {
+      if (url === '/system/coding-clis') return Promise.resolve({ data: { clis, checked_at: Date.now() / 1000 } });
+      if (url === '/system/coding-clis/sandbox') return Promise.resolve({ data: { enabled: false, running: false, clis: [] } });
+      if (url === '/system/coding-agents/acp/custom') {
+        if (failCustom) {
+          return Promise.reject({ response: { status: 500, data: { detail: 'ACP store down' } }, isAxiosError: true });
+        }
+        return Promise.resolve({ data: { harnesses: [kiroHarness] } });
+      }
+      if (url === '/system/coding-agents/acp/registry') {
+        return Promise.reject({ response: { status: 503, data: { detail: 'Registry unreachable' } }, isAxiosError: true });
+      }
+      return Promise.resolve({ data: { version: '0.7.0', desktop: true, harnesses: ['claude-code'] } });
+    });
+
+    render(<CodingAgents />);
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('ACP store down');
+
+    failCustom = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('Kiro CLI')).toBeInTheDocument();
+
+    // Registry initial fetch failure shows alert without misleading "No registry agents match your filter."
+    fireEvent.click(screen.getByRole('button', { name: 'Browse ACP Registry' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Registry unreachable');
+    expect(screen.queryByText('No registry agents match your filter.')).not.toBeInTheDocument();
+  });
+
+  it('invalidates model cache when adding or removing a custom ACP harness', async () => {
+    serveWithAcp([kiroHarness]);
+    post.mockResolvedValue({
+      data: {
+        harness: {
+          id: 'nova',
+          provider_key: 'acp:nova',
+          label: 'Nova ACP',
+          command: 'nova-cli',
+          args: [],
+          env_keys: [],
+          models: [],
+          enabled: true,
+        },
+      },
+    });
+    del.mockResolvedValue({ data: { deleted: true } });
+
+    const invalidated: string[] = [];
+    const onModelsChanged = (e: Event) => {
+      const key = (e as CustomEvent<{ key?: string }>).detail?.key;
+      if (key) invalidated.push(key);
+    };
+    window.addEventListener(MODELS_CHANGED_EVENT, onModelsChanged);
+
+    try {
+      render(<CodingAgents />);
+      expect(await screen.findByText('Kiro CLI')).toBeInTheDocument();
+
+      fireEvent.change(screen.getByLabelText('Label'), { target: { value: 'Nova ACP' } });
+      fireEvent.change(screen.getByLabelText('Command'), { target: { value: 'nova-cli' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Add ACP CLI' }));
+      await waitFor(() => expect(invalidated).toEqual(['*']));
+
+      fireEvent.click(screen.getByRole('button', { name: 'Remove Kiro CLI' }));
+      await waitFor(() => expect(invalidated).toEqual(['*', '*']));
+    } finally {
+      window.removeEventListener(MODELS_CHANGED_EVENT, onModelsChanged);
+    }
   });
 });

@@ -90,22 +90,82 @@ export const PROVIDER_LABELS: Record<string, string> = {
 };
 
 const customAcpLabels = new Map<string, string>();
+let customAcpLabelsVersion = 0;
+const customAcpLabelListeners = new Set<() => void>();
+
+function notifyCustomAcpLabels(): void {
+  customAcpLabelsVersion += 1;
+  for (const listener of customAcpLabelListeners) listener();
+}
+
+/** Subscribe to changes in registered custom ACP harness labels (for useSyncExternalStore). */
+export function subscribeCustomAcpLabels(listener: () => void): () => void {
+  customAcpLabelListeners.add(listener);
+  return () => {
+    customAcpLabelListeners.delete(listener);
+  };
+}
+
+/** Monotonic version snapshot of registered custom ACP labels (for useSyncExternalStore). */
+export function getCustomAcpLabelsVersion(): number {
+  return customAcpLabelsVersion;
+}
+
+function normalizeCustomAcpKey(h: { id?: string; provider_key?: string }): string {
+  const raw = (h.provider_key || '').trim();
+  if (raw) return raw.toLowerCase();
+  const id = (h.id || '').trim();
+  if (!id) return '';
+  return isCustomAcpHarness(id) ? id.toLowerCase() : `${CUSTOM_ACP_PREFIX}${id.toLowerCase()}`;
+}
 
 /** Register display labels for configured custom/registry ACP harnesses so
- *  `providerLabel('acp:<id>')` shows the saved label instead of a prettified fallback. */
+ *  `providerLabel('acp:<id>')` shows the saved label instead of a prettified fallback.
+ *  Pass `{ merge: true }` when registering a partial subset (e.g. from chat-options)
+ *  so other known labels are preserved. */
 export function setCustomAcpLabels(
   harnesses: Array<{ id?: string; provider_key?: string; label?: string | null }>,
+  options?: { merge?: boolean },
 ): void {
-  customAcpLabels.clear();
-  for (const h of harnesses) {
-    const key = (h.provider_key || (h.id ? `${CUSTOM_ACP_PREFIX}${h.id}` : '')).trim().toLowerCase();
-    const label = (h.label || '').trim();
-    if (key && label) customAcpLabels.set(key, label);
+  if (options?.merge) {
+    let changed = false;
+    for (const h of harnesses) {
+      const key = normalizeCustomAcpKey(h);
+      const label = (h.label || '').trim();
+      if (isCustomAcpHarness(key) && label && customAcpLabels.get(key) !== label) {
+        customAcpLabels.set(key, label);
+        changed = true;
+      }
+    }
+    if (changed) notifyCustomAcpLabels();
+    return;
   }
+
+  const next = new Map<string, string>();
+  for (const h of harnesses) {
+    const key = normalizeCustomAcpKey(h);
+    const label = (h.label || '').trim();
+    if (isCustomAcpHarness(key) && label) next.set(key, label);
+  }
+  let changed = next.size !== customAcpLabels.size;
+  if (!changed) {
+    for (const [k, v] of next) {
+      if (customAcpLabels.get(k) !== v) {
+        changed = true;
+        break;
+      }
+    }
+  }
+  if (!changed) return;
+  customAcpLabels.clear();
+  for (const [k, v] of next) customAcpLabels.set(k, v);
+  notifyCustomAcpLabels();
 }
 
 export function clearCustomAcpLabels(): void {
+  if (customAcpLabels.size === 0) return;
   customAcpLabels.clear();
+  notifyCustomAcpLabels();
 }
 
 /** A provider's name as people know it ("Claude Code", not "claude-code"). */

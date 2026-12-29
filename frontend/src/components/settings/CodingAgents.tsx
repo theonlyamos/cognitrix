@@ -2,6 +2,8 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { HARNESS_INSTALL, HARNESS_PROVIDERS, PROVIDER_LABELS, setCustomAcpLabels } from '@/lib/providers';
 import ProviderIcon from '@/components/ProviderIcon';
 import { useSystemInfo } from '@/hooks/useSystemInfo';
+import { invalidateCustomAcpHarnessesCache } from '@/hooks/useCustomAcpHarnesses';
+import { clearModelCache } from '@/lib/liveModels';
 import {
   cancelPlanLogin, checkPlanLogin, deleteCustomAcpHarness, loadAcpRegistry, loadCodingClis,
   loadCustomAcpHarnesses, loadPlanSignIns, loadSandboxClis, removePlanSignIn,
@@ -486,14 +488,92 @@ function CliStatus({ cli, onUpdate }: { cli: CodingCli; onUpdate: () => void }) 
   return <StatusPill tone="ok">{tr('ui.settings.codingAgents.installed')}</StatusPill>;
 }
 
-/** Split space-separated CLI args while respecting single/double quotes. */
-function parseCliArgs(raw: string): string[] {
+const VALID_CUSTOM_ACP_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+/** Sanitize a registry ID to a valid custom ACP harness slug (`^[a-z0-9][a-z0-9_-]{0,63}$`),
+ *  or return undefined if no valid slug can be derived (letting the backend derive one). */
+export function sanitizeCustomAcpId(raw: string): string | undefined {
+  const slug = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/-+/g, '-')
+    .slice(0, 64)
+    .replace(/[-_]+$/, '');
+  return slug && VALID_CUSTOM_ACP_ID_RE.test(slug) ? slug : undefined;
+}
+
+/** Format CLI args into a shell-style string, quoting args containing spaces, quotes, or backslashes. */
+export function formatCliArgs(args: string[]): string {
+  return args
+    .map((arg) => {
+      if (arg === '') return '""';
+      if (/[\s"'\\]/.test(arg)) {
+        return `"${arg.replace(/([\\"])/g, '\\$1')}"`;
+      }
+      return arg;
+    })
+    .join(' ');
+}
+
+/** Split space-separated CLI args with a shell-style scanner handling embedded quotes
+ *  (e.g. `--flag="value with spaces"`) and `\"` / `\\` escapes. */
+export function parseCliArgs(raw: string): string[] {
   const out: string[] = [];
-  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(raw)) !== null) {
-    out.push(match[1] ?? match[2] ?? match[3]);
+  let current = '';
+  let inToken = false;
+  let quote: '"' | "'" | null = null;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+      } else if (ch === '\\' && i + 1 < raw.length) {
+        const next = raw[i + 1];
+        if (next === '"' || next === '\\') {
+          current += next;
+          i += 1;
+        } else {
+          current += ch;
+        }
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        out.push(current);
+        current = '';
+        inToken = false;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < raw.length) {
+      current += raw[i + 1];
+      inToken = true;
+      i += 1;
+      continue;
+    }
+    current += ch;
+    inToken = true;
   }
+  if (inToken) out.push(current);
   return out;
 }
 
@@ -502,11 +582,15 @@ function parseModelList(raw: string): string[] {
   return raw.split(',').map((s) => s.trim()).filter(Boolean);
 }
 
+// i18n-ignore
+const LINKED_TO_REGISTRY_LABEL = 'Linked to registry:';
+
 const inputFieldClass = 'h-9 w-full min-w-0 rounded-lg border border-line bg-bg px-2.5 text-[12.5px] text-fg outline-none focus:border-accent md:h-8';
 
 /** Settings › Models and keys: user-configured and registry ACP harnesses
  *  (GET/POST/DELETE /system/coding-agents/acp/custom, GET /system/coding-agents/acp/registry).
- *  Hides cleanly when the backend does not expose the ACP routes. */
+ *  Hides cleanly when the backend does not expose the ACP routes (403/404/405/501),
+ *  and shows an inline retryable error on 5xx / network failures. */
 export function CustomAcpSection({ onChanged }: { onChanged?: () => void }) {
   const ids = {
     label: useId(),
@@ -516,11 +600,14 @@ export function CustomAcpSection({ onChanged }: { onChanged?: () => void }) {
     search: useId(),
   };
   const [harnesses, setHarnesses] = useState<CustomAcpHarness[] | null>(null);
+  const [loadError, setLoadError] = useState('');
+  const [retrying, setRetrying] = useState(false);
   const [label, setLabel] = useState('');
   const [command, setCommand] = useState('');
   const [argsText, setArgsText] = useState('');
   const [modelsText, setModelsText] = useState('');
   const [registryId, setRegistryId] = useState('');
+  const [registryLabel, setRegistryLabel] = useState('');
   const [saving, setSaving] = useState(false);
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [formError, setFormError] = useState('');
@@ -532,14 +619,31 @@ export function CustomAcpSection({ onChanged }: { onChanged?: () => void }) {
   const [registryQuery, setRegistryQuery] = useState('');
   const [addingRegistryId, setAddingRegistryId] = useState<string | null>(null);
   const commandInputRef = useRef<HTMLInputElement>(null);
+  const alive = useRef(true);
+
+  const fetchCustom = useCallback(async () => {
+    setRetrying(true);
+    setLoadError('');
+    try {
+      const res = await loadCustomAcpHarnesses();
+      if (!alive.current) return;
+      if (res === null) {
+        setHarnesses(null);
+      } else {
+        setHarnesses(res.harnesses);
+      }
+    } catch (err) {
+      if (alive.current) setLoadError(errorMessage(err));
+    } finally {
+      if (alive.current) setRetrying(false);
+    }
+  }, []);
 
   useEffect(() => {
-    let alive = true;
-    loadCustomAcpHarnesses().then((res) => {
-      if (alive && res) setHarnesses(res.harnesses);
-    });
-    return () => { alive = false; };
-  }, []);
+    alive.current = true;
+    void fetchCustom();
+    return () => { alive.current = false; };
+  }, [fetchCustom]);
 
   const fetchRegistry = useCallback(async (refresh = false) => {
     setRegistryLoading(true);
@@ -570,7 +674,17 @@ export function CustomAcpSection({ onChanged }: { onChanged?: () => void }) {
       setCustomAcpLabels(next);
       return next;
     });
+    clearModelCache();
+    invalidateCustomAcpHarnessesCache();
     onChanged?.();
+  };
+
+  const handleLabelChange = (next: string) => {
+    setLabel(next);
+    if (registryId && next.trim() !== registryLabel.trim()) {
+      setRegistryId('');
+      setRegistryLabel('');
+    }
   };
 
   const submitCustom = async (e: React.FormEvent) => {
@@ -583,8 +697,9 @@ export function CustomAcpSection({ onChanged }: { onChanged?: () => void }) {
     try {
       const args = parseCliArgs(argsText);
       const models = parseModelList(modelsText);
+      const sanitizedId = registryId ? sanitizeCustomAcpId(registryId) : undefined;
       const created = await saveCustomAcpHarness({
-        ...(registryId ? { id: registryId, registry_id: registryId } : {}),
+        ...(registryId ? { ...(sanitizedId ? { id: sanitizedId } : {}), registry_id: registryId } : {}),
         label: cleanLabel,
         command: cleanCommand,
         ...(args.length ? { args } : {}),
@@ -596,6 +711,7 @@ export function CustomAcpSection({ onChanged }: { onChanged?: () => void }) {
       setArgsText('');
       setModelsText('');
       setRegistryId('');
+      setRegistryLabel('');
     } catch (err) {
       setFormError(errorMessage(err));
     } finally {
@@ -613,6 +729,8 @@ export function CustomAcpSection({ onChanged }: { onChanged?: () => void }) {
         setCustomAcpLabels(next);
         return next;
       });
+      clearModelCache();
+      invalidateCustomAcpHarnessesCache();
       onChanged?.();
     } catch (err) {
       setFormError(errorMessage(err));
@@ -625,8 +743,11 @@ export function CustomAcpSection({ onChanged }: { onChanged?: () => void }) {
     const cmd = (agent.command || '').trim();
     if (!cmd) {
       setLabel(agent.name);
+      setRegistryLabel(agent.name);
       setRegistryId(agent.id);
-      setArgsText((agent.args || []).join(' '));
+      setCommand('');
+      setModelsText('');
+      setArgsText(formatCliArgs(agent.args || []));
       setFormError('');
       commandInputRef.current?.focus();
       return;
@@ -634,8 +755,9 @@ export function CustomAcpSection({ onChanged }: { onChanged?: () => void }) {
     setAddingRegistryId(agent.id);
     setRegistryError('');
     try {
+      const sanitizedId = sanitizeCustomAcpId(agent.id);
       const created = await saveCustomAcpHarness({
-        id: agent.id,
+        ...(sanitizedId ? { id: sanitizedId } : {}),
         label: agent.name,
         command: cmd,
         ...(agent.args?.length ? { args: agent.args } : {}),
@@ -666,11 +788,34 @@ export function CustomAcpSection({ onChanged }: { onChanged?: () => void }) {
       a.name.toLowerCase().includes(q)
       || a.id.toLowerCase().includes(q)
       || (a.description || '').toLowerCase().includes(q)
-      || (a.command || '').toLowerCase().includes(q),
+      || (a.command || '').toLowerCase().includes(q)
+      || (a.args || []).join(' ').toLowerCase().includes(q),
     );
   }, [registry, registryQuery]);
 
-  if (harnesses === null) return null;
+  if (harnesses === null && !loadError) return null;
+
+  if (harnesses === null && loadError) {
+    return (
+      <div className="space-y-2 pt-2">
+        <SubHeading className="mb-0 mt-4">{tr('ui.settings.codingAgents.customAcpTitle')}</SubHeading>
+        <p className="text-[12.5px] leading-relaxed text-fg-dim">{tr('ui.settings.codingAgents.customAcpDetail')}</p>
+        <Group>
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-3">
+            <p role="alert" className="text-[12.5px] text-danger-ink">{loadError}</p>
+            <button
+              type="button"
+              disabled={retrying}
+              onClick={() => void fetchCustom()}
+              className={buttonClass}
+            >
+              {tr('ui.artifacts.retry')}
+            </button>
+          </div>
+        </Group>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-2 pt-2">
@@ -688,9 +833,9 @@ export function CustomAcpSection({ onChanged }: { onChanged?: () => void }) {
       <p className="text-[12.5px] leading-relaxed text-fg-dim">{tr('ui.settings.codingAgents.customAcpDetail')}</p>
 
       <Group>
-        {harnesses.length === 0 ? (
+        {harnesses!.length === 0 ? (
           <div className="px-3.5 py-3 text-[12.5px] text-fg-dim">{tr('ui.settings.codingAgents.customAcpEmpty')}</div>
-        ) : harnesses.map((h) => {
+        ) : harnesses!.map((h) => {
           const preview = [h.command, ...(h.args || [])].join(' ');
           return (
             <SettingRow
@@ -727,14 +872,29 @@ export function CustomAcpSection({ onChanged }: { onChanged?: () => void }) {
         })}
 
         <form onSubmit={(e) => void submitCustom(e)} className="space-y-2.5 px-3.5 py-3">
-          <div className="text-[13px] font-medium">{tr('ui.settings.codingAgents.customAcpAddTitle')}</div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-[13px] font-medium">{tr('ui.settings.codingAgents.customAcpAddTitle')}</div>
+            {registryId && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-panel-2 px-2.5 py-0.5 text-[11.5px] text-fg-dim">
+                <span>{LINKED_TO_REGISTRY_LABEL}</span>
+                <code className="font-mono text-[11px] text-fg">{registryId}</code>
+                <button
+                  type="button"
+                  onClick={() => { setRegistryId(''); setRegistryLabel(''); }}
+                  className="ml-0.5 text-accent-ink underline-offset-2 hover:underline"
+                >
+                  {tr('ui.sideQuestions.clear')}
+                </button>
+              </span>
+            )}
+          </div>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <label htmlFor={ids.label} className="flex flex-col gap-1 text-[12px] text-fg-dim">
               {tr('ui.settings.codingAgents.customAcpLabel')}
               <input
                 id={ids.label}
                 value={label}
-                onChange={(e) => setLabel(e.target.value)}
+                onChange={(e) => handleLabelChange(e.target.value)}
                 placeholder={tr('ui.settings.codingAgents.customAcpLabelPlaceholder')}
                 className={inputFieldClass}
               />
@@ -790,7 +950,7 @@ export function CustomAcpSection({ onChanged }: { onChanged?: () => void }) {
               value={registryQuery}
               onChange={(e) => setRegistryQuery(e.target.value)}
               placeholder={tr('ui.settings.codingAgents.customAcpRegistrySearch')}
-              className="h-9 min-w-0 flex-1 rounded-lg border border-line bg-bg px-2.5 text-[12.5px] text-fg outline-none focus:border-accent md:h-8"
+              className="h-9 min-w-[160px] basis-full flex-1 rounded-lg border border-line bg-bg px-2.5 text-[12.5px] text-fg outline-none focus:border-accent sm:basis-auto md:h-8"
             />
             {registry?.source && (
               <span className="font-mono text-[11px] text-fg-dim">
@@ -811,7 +971,7 @@ export function CustomAcpSection({ onChanged }: { onChanged?: () => void }) {
           )}
           {registryLoading && !registry ? (
             <div className="px-3.5 py-3 text-[12.5px] text-fg-dim">{tr('ui.settings.codingAgents.customAcpRegistryLoading')}</div>
-          ) : filteredRegistry.length === 0 ? (
+          ) : !registry && registryError ? null : filteredRegistry.length === 0 ? (
             <div className="px-3.5 py-3 text-[12.5px] text-fg-dim">{tr('ui.settings.codingAgents.customAcpRegistryEmpty')}</div>
           ) : filteredRegistry.map((agent) => {
             const added = configuredIds.has(agent.id);
