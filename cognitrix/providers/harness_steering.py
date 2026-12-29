@@ -46,6 +46,7 @@ __all__ = [
     'classify_leading_slash',
     'has_active_subagent_calls',
     'acp_supports_native_steer',
+    'acp_native_steer_method',
     'resolve_steering_policy',
 ]
 
@@ -367,44 +368,68 @@ def _capability_enabled(value: Any) -> bool:
     return bool(value)
 
 
-def _dict_has_steer_flag(mapping: Any) -> bool:
-    if not isinstance(mapping, dict):
-        return False
-    for key in _STEER_CAPABILITY_KEYS:
-        if key in mapping and _capability_enabled(mapping[key]):
-            return True
-    return False
-
-
-def acp_supports_native_steer(acp_capabilities: dict[str, Any] | None) -> bool:
-    """True when ACP ``agentCapabilities`` (or ``initialize`` result) advertises native steer."""
+def _iter_acp_capability_roots(acp_capabilities: dict[str, Any] | None) -> list[dict[str, Any]]:
     if not isinstance(acp_capabilities, dict) or not acp_capabilities:
-        return False
+        return []
     roots: list[dict[str, Any]] = [acp_capabilities]
-    agent_caps = acp_capabilities.get('agentCapabilities')
-    if isinstance(agent_caps, dict):
-        roots.append(agent_caps)
+    for top_key in ('agentCapabilities', 'capabilities'):
+        top = acp_capabilities.get(top_key)
+        if isinstance(top, dict):
+            roots.append(top)
     for root in list(roots):
-        for sub_key in ('sessionCapabilities', 'experimental'):
+        for sub_key in ('sessionCapabilities', 'session', 'experimental'):
             sub = root.get(sub_key)
             if isinstance(sub, dict):
                 roots.append(sub)
-    for root in roots:
-        if _dict_has_steer_flag(root):
-            return True
+    return roots
+
+
+def _collect_steer_signals(acp_capabilities: dict[str, Any] | None) -> tuple[bool, bool]:
+    """Return ``(has_standard_steer, has_underscore_steer)`` from ACP capabilities."""
+    has_standard = False
+    has_underscore = False
+    for root in _iter_acp_capability_roots(acp_capabilities):
+        containers: list[Any] = [root]
         meta = root.get('_meta')
         if isinstance(meta, dict):
-            if _dict_has_steer_flag(meta):
-                return True
-            for val in meta.values():
-                if _dict_has_steer_flag(val):
-                    return True
+            containers.append(meta)
+            containers.extend(meta.values())
+        for mapping in containers:
+            if not isinstance(mapping, dict):
+                continue
+            if ('steer' in mapping and _capability_enabled(mapping['steer'])) or (
+                'session/steer' in mapping and _capability_enabled(mapping['session/steer'])
+            ):
+                has_standard = True
+            if '_session/steer' in mapping and _capability_enabled(mapping['_session/steer']):
+                has_underscore = True
         for list_key in ('methods', 'extensions'):
             entries = root.get(list_key)
             if isinstance(entries, (list, tuple, set, frozenset)):
-                if any(isinstance(item, str) and item in _STEER_METHOD_NAMES for item in entries):
-                    return True
-    return False
+                for item in entries:
+                    if item == 'session/steer':
+                        has_standard = True
+                    elif item == '_session/steer':
+                        has_underscore = True
+    return has_standard, has_underscore
+
+
+def acp_supports_native_steer(acp_capabilities: dict[str, Any] | None) -> bool:
+    """True when ACP ``agentCapabilities`` / ``capabilities`` (or ``initialize`` result) advertises native steer."""
+    has_standard, has_underscore = _collect_steer_signals(acp_capabilities)
+    return has_standard or has_underscore
+
+
+def acp_native_steer_method(acp_capabilities: dict[str, Any] | None) -> str:
+    """Return the native ACP steer RPC method name advertised by ``acp_capabilities``.
+
+    Returns ``'_session/steer'`` when only ``'_session/steer'`` is advertised,
+    otherwise ``'session/steer'``.
+    """
+    has_standard, has_underscore = _collect_steer_signals(acp_capabilities)
+    if has_underscore and not has_standard:
+        return '_session/steer'
+    return 'session/steer'
 
 
 # --- Main policy resolver ---------------------------------------------------

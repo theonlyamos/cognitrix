@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -1117,7 +1118,7 @@ def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, to
     return argv, env, servers
 
 
-def stdin_message(key: str, text: str, images: list[Any] | tuple[Any, ...] = ()) -> str:
+def stdin_message(key: str, text: str, images: list[Any] | tuple[Any, ...] = (), *, client_composed: bool = False) -> str:
     """What goes on the CLI's stdin for this message.
 
     Claude Code always reads stream-json (build_command's ``stream_input``):
@@ -1125,6 +1126,10 @@ def stdin_message(key: str, text: str, images: list[Any] | tuple[Any, ...] = ())
     while it works (steering, see ``stream``)."""
     inline = [i for i in images if getattr(i, 'inline', False)]
     if key == 'claude-code':
+        if client_composed and text.lstrip().startswith('/'):
+            from cognitrix.providers.base import STEER_NOTE
+
+            text = STEER_NOTE + text
         content: list[dict[str, Any]] = [{'type': 'text', 'text': text}]
         content += [{'type': 'image', 'source': {'type': 'base64', 'media_type': i.mime, 'data': i.data}}
                     for i in inline]
@@ -1919,6 +1924,129 @@ def _is_transient_startup_error(detail: str, *, typed_other: bool = False) -> bo
     return bool(_TRANSIENT_STARTUP_RE.search(text))
 
 
+_PROCESS_SCOPED_MCP_KEYS: frozenset[str] = frozenset({'codex', 'opencode'})
+_POOL_ENV_EXACT_KEYS: frozenset[str] = frozenset({
+    'HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
+    'AWS_PROFILE', 'AWS_DEFAULT_REGION', 'AWS_REGION', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN',
+    'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_PROJECT', 'GCLOUD_PROJECT', 'CLOUDSDK_CONFIG',
+    'GH_TOKEN', 'GITHUB_TOKEN', 'GH_HOST', 'GH_CONFIG_DIR', 'COPILOT_GITHUB_TOKEN',
+    'CODEX_HOME', 'OPENAI_BASE_URL', 'OPENAI_ORG_ID', 'OPENAI_PROJECT',
+    'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CONFIG_DIR',
+    'OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'OPENCODE_CONFIG_CONTENT',
+    'GEMINI_CLI_HOME', 'ANTIGRAVITY_HOME', 'AGY_HOME',
+})
+_POOL_ENV_PREFIXES: tuple[str, ...] = (
+    'OPENAI_', 'ANTHROPIC_', 'CLAUDE_', 'CODEX_', 'COPILOT_', 'OPENCODE_',
+    'GEMINI_', 'GOOGLE_API_', 'GOOGLE_GENAI_', 'ANTIGRAVITY_', 'AGY_',
+    'OPENROUTER_', 'AZURE_OPENAI_', 'VERTEX_',
+)
+_POOL_ENV_SUFFIXES: tuple[str, ...] = (
+    '_API_KEY', '_AUTH_TOKEN', '_ACCESS_TOKEN', '_BASE_URL', '_ENDPOINT',
+)
+
+
+def _pool_env_for_hash(env_extra: dict[str, str] | None) -> dict[str, str]:
+    """Relevant ambient ``child_env()`` credential/config keys merged with ``env_extra``."""
+    merged: dict[str, str] = {}
+    try:
+        from cognitrix.common.shell import child_env
+
+        base = child_env()
+    except Exception:  # noqa: BLE001
+        base = {}
+    for k, v in base.items():
+        up = str(k).upper()
+        if (
+            up in _POOL_ENV_EXACT_KEYS
+            or up.startswith(_POOL_ENV_PREFIXES)
+            or up.endswith(_POOL_ENV_SUFFIXES)
+        ):
+            merged[str(k)] = str(v)
+    if env_extra:
+        for k, v in env_extra.items():
+            merged[str(k)] = str(v)
+    return merged
+
+
+def _pool_caller_id(info: TurnInfo | None, ctx_now: Any, chat_id: str | None) -> str:
+    """Deterministic caller/chat/agent isolation key for warm process pooling."""
+    qctx = None
+    try:
+        from cognitrix.questions.broker import question_turn_ctx
+
+        qctx = question_turn_ctx.get()
+    except Exception:  # noqa: BLE001
+        pass
+    user = str(
+        (getattr(qctx, 'user_key', '') if qctx is not None else '')
+        or (getattr(ctx_now, 'user_id', '') if ctx_now is not None else '')
+        or ''
+    ).strip()
+    chat = str(
+        (info.chat if info is not None else '')
+        or chat_id
+        or (getattr(qctx, 'session_id', '') if qctx is not None else '')
+        or (getattr(ctx_now, 'session_id', '') if ctx_now is not None else '')
+        or ''
+    ).strip()
+    agent = str(
+        (getattr(ctx_now, 'agent_id', '') if ctx_now is not None else '')
+        or (getattr(qctx, 'agent_name', '') if qctx is not None else '')
+        or ''
+    ).strip()
+    parts = [p for p in (f'u:{user}' if user else '', f'a:{agent}' if agent else '', f'c:{chat}' if chat else '') if p]
+    return '|'.join(parts)
+
+
+def _tools_hash(lent: list[dict[str, Any]], *, has_approve: bool) -> str:
+    """Deterministic digest of lent MCP tool names/schemas and approval exposure."""
+    if not lent and not has_approve:
+        return ''
+    items = sorted(
+        (
+            str(t.get('name') or ''),
+            str(t.get('source_name') or ''),
+            str(t.get('description') or ''),
+            t.get('input_schema') if isinstance(t.get('input_schema'), dict) else {},
+        )
+        for t in lent
+    )
+    payload = json.dumps(
+        {'tools': items, 'approve': bool(has_approve)},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(',', ':'),
+    ).encode('utf-8')
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _make_pool_key(**kwargs: Any) -> harness_pool.PoolKey:
+    """Build ``PoolKey``, passing optional fields only when accepted by its signature."""
+    params = inspect.signature(harness_pool.PoolKey).parameters
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    filtered = kwargs if accepts_var_kw else {k: v for k, v in kwargs.items() if k in params}
+    return harness_pool.PoolKey(**filtered)
+
+
+def _rebind_bridge(bridge: Any, **kwargs: Any) -> None:
+    """Call ``bridge.rebind(...)``, passing optional kwargs (e.g. ``rotate_token``) when supported."""
+    rebind = bridge.rebind
+    params = inspect.signature(rebind).parameters
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    filtered = kwargs if accepts_var_kw else {k: v for k, v in kwargs.items() if k in params}
+    rebind(**filtered)
+
+
+def _strip_steer_note(text: str) -> str:
+    """Strip the leading ``STEER_NOTE`` header added by ``_CliSteering.take()``."""
+    from cognitrix.providers.base import STEER_NOTE
+
+    if text.startswith(STEER_NOTE):
+        return text[len(STEER_NOTE):]
+    return text
+
+
 async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> AsyncIterator[LLMResponse]:
     """Run one chat turn on the CLI, yielded like base.py's stream handler."""
     key = str(llm.provider).lower()
@@ -2226,35 +2354,48 @@ async def _stream_attempt(
         bridge_approve = approver if asking else turn_approver if asks_reads else None
         # Compute preliminary pool key for warm RPC process lookup before starting
         # a new loopback MCP Bridge or spawning a fresh CLI subprocess.
+        caller_id = _pool_caller_id(info, ctx_now, chat_id)
         pool_eligible = harness_pool.pool.can_pool(key, rpc=rpc)
+        # Codex passes the loopback bridge URL in startup argv; without a caller
+        # or resumed session identity, never pool a bridge-enabled Codex process
+        # across unrelated chats.
+        if key == 'codex' and need_bridge and not caller_id and not resume:
+            pool_eligible = False
         pool_key: harness_pool.PoolKey | None = None
         if pool_eligible:
-            # Compute deterministic env_extra hash (without tools_url, which is
-            # captured by mcp_enabled on the pooled Bridge) so env-bearing CLIs
-            # (e.g. custom ACP or OpenCode prompt_file/mode) never cross-reuse.
+            # Compute deterministic env hash (relevant ambient child_env() keys +
+            # env_extra without tools_url, which is captured by mcp_enabled on the
+            # pooled Bridge) so credential or CLI config changes never cross-reuse.
             extra_dirs_for_key = list(extra_dirs)
             if attached and key != 'codex':
                 extra_dirs_for_key = [*extra_dirs_for_key, harness_attach.folder_of(attached)]
             added_preview = system_prompt(instructions) if takes_system_prompt(key) else ''
             prompt_file_preview = prompt_file_for(added_preview) if added_preview else None
             fast_preview = fast_mode_for(llm)
+            pool_tools_hash = (
+                _tools_hash(lent, has_approve=bridge_approve is not None)
+                if need_bridge and key in _PROCESS_SCOPED_MCP_KEYS
+                else ''
+            )
             try:
                 argv_preview, env_preview, _srv_p = rpc_command(
                     key, program, model=model, effort=effort, cwd=cwd, tools_url=None, mode=mode,
                     extra_dirs=extra_dirs_for_key, fast=fast_preview, prompt_file=prompt_file_preview,
                     read_files=[a.path for a in attached],
                 )
-                pool_key = harness_pool.PoolKey(
+                pool_key = _make_pool_key(
                     key=key,
                     program=harness_pool.norm_program(program),
                     cwd=cwd,
                     extra_dirs=tuple(extra_dirs_for_key),
                     model=model,
                     effort=effort,
-                    env_hash=harness_pool.env_hash(env_preview),
+                    env_hash=harness_pool.env_hash(_pool_env_for_hash(env_preview)),
                     argv_hash=harness_pool.argv_hash(argv_preview[1:] if argv_preview else ()),
                     mode=mode,
                     mcp_enabled=need_bridge,
+                    caller_id=caller_id,
+                    tools_hash=pool_tools_hash,
                 )
             except Exception:  # noqa: BLE001
                 pool_key = None
@@ -2265,11 +2406,14 @@ async def _stream_attempt(
                 if pooled.bridge is not None:
                     bridge = pooled.bridge
                     if need_bridge:
-                        bridge.rebind(
+                        rotate_bridge_token = harness_rpc.is_acp_key(key) and key not in _PROCESS_SCOPED_MCP_KEYS
+                        _rebind_bridge(
+                            bridge,
                             tools=lent,
                             call_tool=call_lent,
                             approve=bridge_approve,
                             context=contextvars.copy_context(),
+                            rotate_token=rotate_bridge_token,
                         )
                     else:
                         bridge.unbind()
@@ -2283,6 +2427,7 @@ async def _stream_attempt(
             except Exception as exc:  # noqa: BLE001 - the turn still works without them
                 logger.warning('Could not lend tools to %s: %s', harness.label, exc)
                 bridge = None
+                pool_key = None
         if mode == 'ask' and not rpc and not (asking and bridge is not None):
             # Nobody to ask. 'edit' lets the CLI change files in the folder and
             # refuses whatever it would have asked about; with a read-only
@@ -2431,6 +2576,7 @@ async def _stream_attempt(
             )
             turn_ctx = contextvars.copy_context()
             if pooled_reused and peer is not None and reading is not None:
+                driver.peer = peer
                 peer.rebind_handlers(driver.on_request, driver.on_notification, context=turn_ctx)
             else:
                 peer = harness_rpc.Peer(
@@ -2441,6 +2587,7 @@ async def _stream_attempt(
                     on_notification=driver.on_notification,
                     context=turn_ctx,
                 )
+                driver.peer = peer
                 reading = loop.create_task(peer.run())
                 helpers.append(reading)
                 # Only register real subprocesses (or explicitly marked poolable
@@ -2537,26 +2684,40 @@ async def _stream_attempt(
         ended_turns = 0
         streamed = False
         """Text came since the CLI's last finished turn (Claude Code's result)."""
+        steer_deferred = False
 
         def can_steer() -> bool:
+            if steer_deferred:
+                return False
             if driver is not None:
                 return driver.can_steer()
             return stdin_open
 
-        async def send_steer(message: str) -> bool:
+        async def send_steer(message: str, raw_messages: tuple[str, ...] = ()) -> bool:
+            nonlocal steer_deferred
             left = max(0.0, deadline - time.monotonic())
             if driver is not None:
                 return await driver.steer(message, timeout=left)
             if not stdin_open:
                 return False
+            client_composed = False
             if key == 'claude-code':
-                decision = harness_steering.resolve_steering_policy('claude-code', text=message)
-                if decision.strategy == harness_steering.SteeringStrategy.DEFER_TO_NEXT_TURN:
-                    # Slash commands (e.g. /compact, /clear) must wait for their own turn.
+                candidates = raw_messages or (_strip_steer_note(message),)
+                decisions = [
+                    harness_steering.resolve_steering_policy('claude-code', text=raw_text)
+                    for raw_text in candidates
+                ]
+                if any(d.strategy == harness_steering.SteeringStrategy.DEFER_TO_NEXT_TURN for d in decisions):
+                    # Slash commands (e.g. /compact, /clear, /plan, /review) must wait
+                    # for their own turn; pause mid-turn steering to avoid spinning.
+                    steer_deferred = True
                     return False
+                client_composed = any(d.client_composed for d in decisions)
             try:
-                return await asyncio.wait_for(asyncio.to_thread(_write_stdin, proc, stdin_message(key, message)),
-                                              timeout=left)
+                return await asyncio.wait_for(
+                    asyncio.to_thread(_write_stdin, proc, stdin_message(key, message, client_composed=client_composed)),
+                    timeout=left,
+                )
             except TimeoutError:
                 _stop(proc)  # out of time with a full pipe: ending it frees the writer
                 return False
@@ -2598,8 +2759,12 @@ async def _stream_attempt(
                 taking = steer.take()
                 if taking is not None:
                     messages_taken, steer_text = taking
+                    raw_messages = tuple(
+                        str(getattr(m, 'content', m) or '')
+                        for m in (messages_taken or ())
+                    )
                     try:
-                        sent = await send_steer(steer_text)
+                        sent = await send_steer(steer_text, raw_messages=raw_messages)
                     except asyncio.CancelledError:
                         steer.refuse(messages_taken)
                         raise
@@ -2981,64 +3146,90 @@ async def _stream_attempt(
                 _limits().refresh_soon(key)
             except Exception:  # noqa: BLE001
                 pass
+        cancel_exc: BaseException | None = None
         parked = False
-        if pooled is not None:
-            if driver is not None and not turn_succeeded:
-                await driver.cancel()
-            if peer is not None and hasattr(peer, 'unbind_handlers'):
-                peer.unbind_handlers()
-            if turn_succeeded and driver is not None:
-                if getattr(driver, 'capabilities', None) is not None:
-                    pooled.metadata['acp_caps'] = driver.capabilities
-                    pooled.metadata['raw_init'] = getattr(driver, '_raw_init_result', None)
-                    pooled.protocol_version = getattr(driver, 'acp_generation', 1)
-                if getattr(driver, '_already_initialized', False):
-                    pooled.metadata['initialized'] = True
-            can_reuse = (
-                turn_succeeded
-                and not retrying
-                and not errors
-                and peer is not None
-                and not getattr(peer, 'closed', True)
-                and (reading is None or not reading.done())
-                and (bridge is None or pooled.bridge is bridge)
-            )
-            parked = harness_pool.pool.release(
-                pooled,
-                session_id=locals().get('session', '') or '',
-                reusable=can_reuse,
-            )
-        elif driver is not None:
-            await driver.cancel()
-        for task in helpers:
-            if parked and task is reading:
-                continue
-            if not task.done():
-                task.cancel()
-        if retrying and helpers:
-            await asyncio.gather(*helpers, return_exceptions=True)
-        if not parked:
-            if proc is not None and pooled is None:
-                proc.detached = True  # type: ignore[attr-defined]  # this turn reads no more of it
-                if answered and not retrying and not errors and proc.poll() is None:
-                    _exit_later(proc, chat_id)
-                else:
-                    _stop(proc)
-            if bridge is not None and (pooled is None or pooled.bridge is not bridge):
-                await bridge.stop()
-        if not retrying and bridge is not None and lent and key == 'antigravity-cli' and not bridge.listed:
-            # The tools reach agy through a workspace folder; say so if it never looked.
-            logger.warning('%s did not load the lent Cognitrix tools this turn.', harness.label)
-        if held_tools_dir:
-            _release_tools_dir(held_tools_dir)
-        if settings_file and not keep_settings_dir:
-            try:
-                if os.path.isdir(settings_file):
-                    shutil.rmtree(settings_file, ignore_errors=True)
-                else:
-                    os.unlink(settings_file)
-            except OSError:
-                pass
+        try:
+            if pooled is not None:
+                if driver is not None and not turn_succeeded:
+                    try:
+                        await driver.cancel()
+                    except BaseException as exc:  # noqa: BLE001
+                        if not isinstance(exc, Exception):
+                            cancel_exc = exc
+                        else:
+                            logger.debug('driver.cancel() failed during teardown', exc_info=True)
+                if peer is not None and hasattr(peer, 'unbind_handlers'):
+                    peer.unbind_handlers()
+                if turn_succeeded and driver is not None:
+                    if getattr(driver, 'capabilities', None) is not None:
+                        pooled.metadata['acp_caps'] = driver.capabilities
+                        pooled.metadata['raw_init'] = getattr(driver, '_raw_init_result', None)
+                        pooled.protocol_version = getattr(driver, 'acp_generation', 1)
+                    if getattr(driver, '_already_initialized', False):
+                        pooled.metadata['initialized'] = True
+                can_reuse = (
+                    turn_succeeded
+                    and not retrying
+                    and not errors
+                    and cancel_exc is None
+                    and peer is not None
+                    and not getattr(peer, 'closed', True)
+                    and not getattr(peer, '_write_error', '')
+                    and (reading is None or not reading.done())
+                    and (bridge is None or pooled.bridge is bridge)
+                    and (pooled.pool_key.mcp_enabled == (pooled.bridge is not None))
+                )
+                parked = harness_pool.pool.release(
+                    pooled,
+                    session_id=locals().get('session', '') or '',
+                    reusable=can_reuse,
+                )
+            elif driver is not None:
+                try:
+                    await driver.cancel()
+                except BaseException as exc:  # noqa: BLE001
+                    if not isinstance(exc, Exception):
+                        cancel_exc = exc
+                    else:
+                        logger.debug('driver.cancel() failed during teardown', exc_info=True)
+            for task in helpers:
+                if parked and task is reading:
+                    continue
+                if not task.done():
+                    task.cancel()
+            if retrying and helpers:
+                await asyncio.gather(*helpers, return_exceptions=True)
+            if not parked:
+                if proc is not None and pooled is None:
+                    proc.detached = True  # type: ignore[attr-defined]  # this turn reads no more of it
+                    if answered and not retrying and not errors and cancel_exc is None and proc.poll() is None:
+                        _exit_later(proc, chat_id)
+                    else:
+                        _stop(proc)
+                if bridge is not None and (pooled is None or pooled.bridge is not bridge):
+                    try:
+                        await bridge.stop()
+                    except BaseException as exc:  # noqa: BLE001
+                        if not isinstance(exc, Exception) and cancel_exc is None:
+                            cancel_exc = exc
+                        elif isinstance(exc, Exception):
+                            logger.debug('bridge.stop() failed during teardown', exc_info=True)
+        finally:
+            if not retrying and bridge is not None and lent and key == 'antigravity-cli' and not bridge.listed:
+                # The tools reach agy through a workspace folder; say so if it never looked.
+                logger.warning('%s did not load the lent Cognitrix tools this turn.', harness.label)
+            if held_tools_dir:
+                _release_tools_dir(held_tools_dir)
+            if settings_file and not keep_settings_dir:
+                try:
+                    if os.path.isdir(settings_file):
+                        shutil.rmtree(settings_file, ignore_errors=True)
+                    else:
+                        os.unlink(settings_file)
+                except OSError:
+                    pass
+        if cancel_exc is not None:
+            raise cancel_exc
 
 
 def _limits():

@@ -13,6 +13,7 @@ from cognitrix.providers.harness_steering import (
     AGY_CONCURRENT_STEER_MIN_VERSION,
     SteeringDecision,
     SteeringStrategy,
+    acp_native_steer_method,
     acp_supports_native_steer,
     classify_leading_slash,
     clear_version_cache,
@@ -312,10 +313,38 @@ def test_has_active_subagent_calls_detects_subagents_and_ignores_normal_tools():
         ({'_meta': {'steer': True}}, True),
         ({'agentCapabilities': {'extensions': ['_session/steer']}}, True),
         ({'experimental': {'session/steer': True}}, True),
+        # ACP v2 'capabilities' and 'session' nesting (H9b)
+        ({'capabilities': {'steer': True}}, True),
+        ({'capabilities': {'session': {'steer': True}}}, True),
+        ({'capabilities': {'session': {'_session/steer': {}}}}, True),
+        ({'capabilities': {'session': {'steer': False}}}, False),
+        ({'capabilities': {'_meta': {'fx': {'steer': True}}}}, True),
+        ({'capabilities': {'extensions': ['_session/steer']}}, True),
+        ({'session': {'steer': True}}, True),
     ],
 )
 def test_acp_supports_native_steer(caps, expected):
     assert acp_supports_native_steer(caps) is expected
+
+
+@pytest.mark.parametrize(
+    ('caps', 'expected'),
+    [
+        (None, 'session/steer'),
+        ({}, 'session/steer'),
+        ({'capabilities': {'steer': True}}, 'session/steer'),
+        ({'capabilities': {'session': {'steer': True}}}, 'session/steer'),
+        ({'capabilities': {'_session/steer': True}}, '_session/steer'),
+        ({'capabilities': {'session': {'_session/steer': {}}}}, '_session/steer'),
+        ({'agentCapabilities': {'extensions': ['_session/steer']}}, '_session/steer'),
+        ({'capabilities': {'methods': ['_session/steer']}}, '_session/steer'),
+        ({'capabilities': {'session/steer': True, '_session/steer': True}}, 'session/steer'),
+        ({'capabilities': {'steer': True, '_session/steer': True}}, 'session/steer'),
+        ({'_session/steer': {'enabled': False}}, 'session/steer'),
+    ],
+)
+def test_acp_native_steer_method(caps, expected):
+    assert acp_native_steer_method(caps) == expected
 
 
 # --- Main policy resolver ---------------------------------------------------

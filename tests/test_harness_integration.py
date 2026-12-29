@@ -978,3 +978,835 @@ async def test_warm_antigravity_turn_restores_cli_version_from_cached_caps(workd
     assert warm_driver.cli_version == '1.5.2'
     warm_driver._calls['tc-1'] = {'kind': 'execute', 'title': 'ls', 'raw': {}}
     assert warm_driver._steering_decision().strategy == harness_steering.SteeringStrategy.CONCURRENT_PROMPT
+
+
+# ── 8. PR #388 Audit Regression Tests (H2, H3, H7a, H8, H9a/b, H10, H11, M6, M10, M11) ─
+
+
+@pytest.mark.asyncio
+async def test_h7a_acp_v2_failed_state_update_records_error_and_fails_open_tool_cards(
+    workdir, tmp_path, monkeypatch
+):
+    """H7a [Codex P2]: ACP v2 ``state_update: failed`` produces ``stopReason == 'error'``;
+    ``AcpTurn._run()`` raises ``RpcError`` so ``harness.stream()`` reports failure
+    and closes unfinished tool cards as ``error`` rather than ``done``."""
+    proj = tmp_path / 'proj'
+    proj.mkdir()
+    shown_cards: list[dict[str, Any]] = []
+
+    monkeypatch.setattr(harness, 'find_program', lambda k: '/fake/v2-acp')
+    monkeypatch.setattr(harness, '_stop', lambda proc: proc.kill())
+    monkeypatch.setattr(harness_pool.pool, '_stop_fn', lambda proc: proc.kill())
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+
+    def fake_spawn(argv, stdin_text, cwd, env_extra, loop, queue, keep_open=False):
+        def handle(msg, send):
+            method = msg.get('method')
+            rid = msg.get('id')
+            if method == 'initialize':
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {
+                    'protocolVersion': 2,
+                    'info': {'name': 'v2-fail', 'version': '2.0.0'},
+                    'capabilities': {'session': {}},
+                }})
+            elif method == 'session/new':
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 'fail-sess-1'}})
+            elif method == 'session/prompt':
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {'accepted': True, 'turnId': 't-err'}})
+                # Open a tool card and leave it unfinished before failing the turn.
+                send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
+                    'sessionId': 'fail-sess-1',
+                    'update': {
+                        'sessionUpdate': 'tool_call',
+                        'toolCallId': 'tc-open',
+                        'kind': 'execute',
+                        'title': 'pytest',
+                        'status': 'in_progress',
+                        'rawInput': {'command': 'pytest'},
+                    },
+                }})
+                send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
+                    'sessionId': 'fail-sess-1',
+                    'update': {
+                        'sessionUpdate': 'state_update',
+                        'state': 'failed',
+                        'error': {'message': 'Backend model crashed'},
+                    },
+                }})
+
+        return _FakeWarmRpcProc(loop, queue, handle)
+
+    monkeypatch.setattr(harness, '_spawn', fake_spawn)
+
+    async def allow_all(_name, _params):
+        return True, ''
+
+    async def show_tool(card):
+        shown_cards.append(dict(card))
+
+    llm = SimpleNamespace(provider='opencode', model='', harness_mode='ask')
+    tok = harness.turn.set(harness.TurnInfo(
+        session_id='chat-h7a',
+        folders=(Folder(str(proj), WRITE, 'proj', True),),
+        host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+        approve=allow_all,
+        show_tool=show_tool,
+    ))
+    try:
+        chunks = [r async for r in harness.stream(llm, [{'role': 'user', 'content': 'run tests'}])]
+    finally:
+        harness.turn.reset(tok)
+
+    assert chunks[-1].error is not None
+    assert 'Backend model crashed' in chunks[-1].error
+    final_cards = [c for c in shown_cards if c['status'] != 'started']
+    assert final_cards, f'Expected final card update, got: {shown_cards}'
+    assert all(c['status'] == 'error' for c in final_cards)
+
+
+@pytest.mark.asyncio
+async def test_h8_concurrent_prompt_non_blocking_awaits_late_output_and_usage():
+    """H8 [Codex P2 + Reviewer]: CONCURRENT_PROMPT launches a tracked task
+    without blocking ``steer()``, and ``AcpTurn._run()`` awaits it before exiting
+    so late streamed chunks, usage, and stopReason are preserved."""
+    loop = asyncio.get_running_loop()
+    q: asyncio.Queue = asyncio.Queue()
+    events: list[Any] = []
+    main_rid_box: list[Any] = []
+    steer_rid_box: list[Any] = []
+    main_started = asyncio.Event()
+    steer_received = asyncio.Event()
+
+    def handle(msg, send):
+        method = msg.get('method')
+        rid = msg.get('id')
+        if method == 'initialize':
+            send({'jsonrpc': '2.0', 'id': rid, 'result': {
+                'protocolVersion': 1,
+                'agentInfo': {'name': 'antigravity', 'version': '1.5.2'},
+                'agentCapabilities': {},
+            }})
+        elif method == 'session/new':
+            send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 'agy-conc-1'}})
+        elif method == 'session/prompt':
+            prompt_text = msg['params']['prompt'][0]['text']
+            if prompt_text == 'main prompt':
+                main_rid_box.append((rid, send))
+                loop.call_soon_threadsafe(main_started.set)
+            else:
+                steer_rid_box.append((rid, send))
+                loop.call_soon_threadsafe(steer_received.set)
+
+    proc = _FakeWarmRpcProc(loop, q, handle)
+    driver = harness_rpc.AcpTurn(
+        key='antigravity-cli',
+        label='Antigravity CLI',
+        emit=events.extend,
+        approve=None,
+        event_type=harness.Event,
+    )
+    peer = harness_rpc.Peer(proc, q, on_request=driver.on_request, on_notification=driver.on_notification)
+    reader = loop.create_task(peer.run())
+    run_task = loop.create_task(driver.run(
+        peer, cwd='/tmp', extra_dirs=[], model='', resume=None,
+        text='main prompt', full_text='main prompt', mcp_servers=[],
+    ))
+    try:
+        await asyncio.wait_for(main_started.wait(), timeout=2)
+        await asyncio.sleep(0.02)
+        assert driver.can_steer() is True
+
+        # Steer MUST return True quickly even though the steered prompt has not replied yet.
+        ok = await asyncio.wait_for(driver.steer('steered follow-up', timeout=5), timeout=0.5)
+        assert ok is True
+        await asyncio.wait_for(steer_received.wait(), timeout=2)
+        assert any(e.steer_ack == 'steered follow-up' for e in events)
+
+        # Finish the main prompt BEFORE the steered prompt finishes.
+        main_rid, send = main_rid_box[0]
+        send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
+            'sessionId': 'agy-conc-1',
+            'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'main reply. '}},
+        }})
+        send({'jsonrpc': '2.0', 'id': main_rid, 'result': {
+            'stopReason': 'end_turn', 'usage': {'inputTokens': 10, 'outputTokens': 5},
+        }})
+        await asyncio.sleep(0.05)
+        # Turn MUST still be running while the concurrent steered prompt is in flight.
+        assert not run_task.done()
+
+        # Now complete the concurrent steered prompt with late text + usage + max_tokens.
+        steer_rid, s_send = steer_rid_box[0]
+        s_send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
+            'sessionId': 'agy-conc-1',
+            'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'steered reply.'}},
+        }})
+        s_send({'jsonrpc': '2.0', 'id': steer_rid, 'result': {
+            'stopReason': 'max_tokens', 'usage': {'inputTokens': 20, 'outputTokens': 8},
+        }})
+        await asyncio.wait_for(run_task, timeout=2)
+    finally:
+        if not run_task.done():
+            run_task.cancel()
+            await asyncio.gather(run_task, return_exceptions=True)
+        proc.kill()
+        await asyncio.gather(reader, return_exceptions=True)
+
+    full_text = ''.join(e.text for e in events if e.text)
+    assert 'main reply.' in full_text
+    assert 'steered reply.' in full_text
+    assert 'length limit' in full_text
+    usages = [e.usage for e in events if e.usage]
+    assert len(usages) == 2
+    assert sum(u['prompt_tokens'] for u in usages) == 30
+
+
+@pytest.mark.asyncio
+async def test_h8_acp_steer_rpc_error_sets_no_steering_to_prevent_retry_storms():
+    """H8: Immediate RpcError on CONCURRENT_PROMPT or NATIVE_STEER_RPC sets
+    ``_no_steering = True`` so ``can_steer()`` returns False instead of retry-storming."""
+    loop = asyncio.get_running_loop()
+
+    # 1) CONCURRENT_PROMPT rejection
+    q1: asyncio.Queue = asyncio.Queue()
+    calls_1: list[str] = []
+
+    def handle_err(msg, send):
+        calls_1.append(str(msg.get('method') or ''))
+        send({'jsonrpc': '2.0', 'id': msg.get('id'), 'error': {'code': -32601, 'message': 'busy'}})
+
+    proc1 = _FakeWarmRpcProc(loop, q1, handle_err)
+    d1 = harness_rpc.AcpTurn(
+        key='antigravity-cli', label='agy', emit=lambda _e: None, approve=None,
+        event_type=harness.Event, cli_version='1.5.2',
+    )
+    peer1 = harness_rpc.Peer(proc1, q1, on_request=d1.on_request, on_notification=d1.on_notification)
+    r1 = loop.create_task(peer1.run())
+    try:
+        d1.peer = peer1
+        d1.session_id = 's1'
+        d1._prompting = True
+        assert d1.can_steer() is True
+        assert await d1.steer('hi', timeout=2) is False
+        assert d1._no_steering is True
+        assert d1.can_steer() is False
+    finally:
+        proc1.kill()
+        await asyncio.gather(r1, return_exceptions=True)
+
+    # 2) NATIVE_STEER_RPC rejection
+    q2: asyncio.Queue = asyncio.Queue()
+    proc2 = _FakeWarmRpcProc(loop, q2, handle_err)
+    d2 = harness_rpc.AcpTurn(
+        key='opencode', label='OpenCode', emit=lambda _e: None, approve=None,
+        event_type=harness.Event, raw_init_result={'capabilities': {'session': {'steer': True}}},
+    )
+    peer2 = harness_rpc.Peer(proc2, q2, on_request=d2.on_request, on_notification=d2.on_notification)
+    r2 = loop.create_task(peer2.run())
+    try:
+        d2.peer = peer2
+        d2.session_id = 's2'
+        d2._prompting = True
+        assert d2.can_steer() is True
+        assert await d2.steer('hi', timeout=2) is False
+        assert d2._no_steering is True
+        assert d2.can_steer() is False
+    finally:
+        proc2.kill()
+        await asyncio.gather(r2, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_h9b_acp_native_steer_uses_underscore_session_steer_when_advertised():
+    """H9b: ACP v2 agent advertising only ``_session/steer`` under
+    ``capabilities.session`` receives ``_session/steer`` instead of ``session/steer``."""
+    loop = asyncio.get_running_loop()
+    q: asyncio.Queue = asyncio.Queue()
+    sent_methods: list[str] = []
+    events: list[Any] = []
+
+    def handle(msg, send):
+        sent_methods.append(str(msg.get('method') or ''))
+        send({'jsonrpc': '2.0', 'id': msg.get('id'), 'result': {'ok': True}})
+
+    proc = _FakeWarmRpcProc(loop, q, handle)
+    driver = harness_rpc.AcpTurn(
+        key='acp:kiro',
+        label='Kiro',
+        emit=events.extend,
+        approve=None,
+        event_type=harness.Event,
+        raw_init_result={'capabilities': {'session': {'_session/steer': {}}}},
+    )
+    peer = harness_rpc.Peer(proc, q, on_request=driver.on_request, on_notification=driver.on_notification)
+    reader = loop.create_task(peer.run())
+    try:
+        driver.peer = peer
+        driver.session_id = 'kiro-s1'
+        driver._prompting = True
+        assert driver.can_steer() is True
+        assert await driver.steer('nudge', timeout=2) is True
+        assert sent_methods == ['_session/steer']
+        assert any(e.steer_ack == 'nudge' for e in events)
+    finally:
+        proc.kill()
+        await asyncio.gather(reader, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_h9a_claude_slash_command_defers_with_steer_note_without_spinning(
+    workdir, tmp_path, monkeypatch
+):
+    """H9a: Claude Code inspects raw message content / strips STEER_NOTE so
+    ``/compact`` defers to next turn and pauses steering without spin-looping
+    ``take()``/``refuse()`` across subsequent event batches."""
+    from cognitrix.providers.base import STEER_NOTE
+
+    proj = tmp_path / 'proj'
+    proj.mkdir()
+    written_stdin: list[str] = []
+
+    class _FakeClaudeSteer:
+        def __init__(self):
+            self.inbox = [SimpleNamespace(content='/compact')]
+            self.take_count = 0
+            self.refuse_count = 0
+
+        def waiting(self) -> bool:
+            return bool(self.inbox)
+
+        def take(self):
+            if not self.inbox:
+                return None
+            self.take_count += 1
+            msgs = list(self.inbox)
+            self.inbox.clear()
+            return msgs, STEER_NOTE + '\n\n'.join(m.content for m in msgs)
+
+        def refuse(self, msgs):
+            self.refuse_count += 1
+            self.inbox = list(msgs) + self.inbox
+
+        async def confirm(self, _msgs):
+            pass
+
+    class _FakeClaudeProc:
+        def __init__(self):
+            self.detached = False
+            self.stderr_lines: list[str] = []
+            self.exited = threading.Event()
+            self.stdin_lock = threading.Lock()
+            self.stdin = SimpleNamespace(closed=False, close=lambda: None)
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(harness, 'find_program', lambda k: '/fake/claude')
+    monkeypatch.setattr(harness, '_stop', lambda proc: None)
+    monkeypatch.setattr(harness, '_write_stdin', lambda proc, text: (written_stdin.append(text), True)[1])
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+
+    def fake_spawn(argv, stdin_text, cwd, env_extra, loop, queue, keep_open=False):
+        lines = [
+            json.dumps({'type': 'system', 'subtype': 'init', 'session_id': 'cl-1'}),
+            json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'part 1 '}}}),
+            json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'part 2 '}}}),
+            json.dumps({'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'part 3'}}}),
+            json.dumps({'type': 'result', 'subtype': 'success', 'result': 'part 1 part 2 part 3', 'session_id': 'cl-1'}),
+            None,
+        ]
+        for ln in lines:
+            queue.put_nowait(ln)
+        return _FakeClaudeProc()
+
+    monkeypatch.setattr(harness, '_spawn', fake_spawn)
+
+    fake_steer = _FakeClaudeSteer()
+    llm = SimpleNamespace(provider='claude-code', model='', harness_mode='edit')
+    tok = harness.turn.set(harness.TurnInfo(
+        session_id='chat-h9a',
+        folders=(Folder(str(proj), WRITE, 'proj', True),),
+        host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+        steer=fake_steer,
+    ))
+    try:
+        chunks = [r async for r in harness.stream(llm, [{'role': 'user', 'content': 'hello'}])]
+    finally:
+        harness.turn.reset(tok)
+
+    assert 'part 1 part 2 part 3' in chunks[-1].llm_response
+    assert fake_steer.take_count == 1, f'Expected single take() before pause, got {fake_steer.take_count}'
+    assert fake_steer.refuse_count == 1
+    assert len(fake_steer.inbox) == 1 and fake_steer.inbox[0].content == '/compact'
+    assert written_stdin == []
+
+    # Verify client_composed wiring guards raw leading-slash paths in stdin_message
+    msg_json = json.loads(harness.stdin_message('claude-code', '/etc/hosts check it', client_composed=True))
+    sent_text = msg_json['message']['content'][0]['text']
+    assert not sent_text.lstrip().startswith('/')
+    assert '/etc/hosts check it' in sent_text
+    # Already-prefixed STEER_NOTE text is not double-prefixed
+    already_prefixed = json.loads(
+        harness.stdin_message('claude-code', STEER_NOTE + '/etc/hosts', client_composed=True)
+    )['message']['content'][0]['text']
+    assert already_prefixed.count(STEER_NOTE) == 1
+
+
+@pytest.mark.asyncio
+async def test_h10_acp_and_codex_filter_stale_notifications_by_session_thread_and_turn_id():
+    """H10: Warm-pooled AcpTurn filters by sessionId and CodexTurn filters by
+    threadId and turnId so delayed notifications from earlier turns never leak."""
+    # 1) AcpTurn
+    acp_events: list[Any] = []
+    acp_turn = harness_rpc.AcpTurn(
+        key='opencode', label='OpenCode', emit=acp_events.extend, approve=None, event_type=harness.Event,
+    )
+    acp_turn.peer = SimpleNamespace(closed=False)  # type: ignore[assignment]
+    # Before session_id is assigned, all updates are ignored
+    acp_turn.on_notification('session/update', {
+        'sessionId': 'stale-s',
+        'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'stale'}},
+    })
+    assert acp_events == []
+
+    acp_turn.session_id = 'active-s'
+    # Mismatched sessionId is ignored
+    acp_turn.on_notification('session/update', {
+        'sessionId': 'stale-s',
+        'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'wrong'}},
+    })
+    assert acp_events == []
+    # Matching sessionId is accepted
+    acp_turn.on_notification('session/update', {
+        'sessionId': 'active-s',
+        'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'right'}},
+    })
+    assert [e.text for e in acp_events] == ['right']
+
+    # 2) CodexTurn
+    codex_events: list[Any] = []
+    codex_turn = harness_rpc.CodexTurn(
+        label='Codex', emit=codex_events.extend, approve=None, event_type=harness.Event,
+    )
+    codex_turn.peer = SimpleNamespace(closed=False)  # type: ignore[assignment]
+    codex_turn._done = asyncio.get_running_loop().create_future()
+
+    # Before thread_id is set, thread-scoped notifications are ignored
+    codex_turn.on_notification('item/completed', {
+        'threadId': 'old-thread',
+        'item': {'id': 'm0', 'type': 'agentMessage', 'text': 'stale'},
+    })
+    codex_turn.on_notification('turn/completed', {
+        'threadId': 'old-thread',
+        'turn': {'id': 'old-turn', 'status': 'completed'},
+    })
+    assert codex_events == []
+    assert not codex_turn._done.done()
+
+    codex_turn.thread_id = 'new-thread'
+    codex_turn.turn_id = 'new-turn'
+    # Wrong threadId is ignored
+    codex_turn.on_notification('item/completed', {
+        'threadId': 'old-thread',
+        'item': {'id': 'm1', 'type': 'agentMessage', 'text': 'wrong thread'},
+    })
+    # Right threadId, wrong turn.id on turn/completed is ignored
+    codex_turn.on_notification('turn/completed', {
+        'threadId': 'new-thread',
+        'turn': {'id': 'old-turn', 'status': 'completed'},
+    })
+    assert codex_events == []
+    assert not codex_turn._done.done()
+
+    # Matching threadId + turn.id is accepted
+    codex_turn.on_notification('item/completed', {
+        'threadId': 'new-thread',
+        'item': {'id': 'm2', 'type': 'agentMessage', 'text': 'good'},
+    })
+    codex_turn.on_notification('turn/completed', {
+        'threadId': 'new-thread',
+        'turn': {'id': 'new-turn', 'status': 'completed'},
+    })
+    assert any('good' in e.text for e in codex_events)
+    assert codex_turn._done.done() and codex_turn._done.result() == 'completed'
+
+
+@pytest.mark.asyncio
+async def test_h11_bridge_start_failure_does_not_pool_toolless_process(workdir, tmp_path, monkeypatch):
+    """H11: If ``Bridge.start()`` fails when ``need_bridge=True``, the tool-less
+    subprocess must NOT be parked under ``mcp_enabled=True``."""
+    proj = tmp_path / 'proj'
+    proj.mkdir()
+
+    async def boom_start(self):
+        raise OSError('port bind failed')
+
+    monkeypatch.setattr(Bridge, 'start', boom_start)
+    monkeypatch.setattr(harness, 'find_program', lambda k: '/fake/opencode')
+    monkeypatch.setattr(harness, '_stop', lambda proc: proc.kill())
+    monkeypatch.setattr(harness_pool.pool, '_stop_fn', lambda proc: proc.kill())
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+
+    def fake_spawn(argv, stdin_text, cwd, env_extra, loop, queue, keep_open=False):
+        def handle(msg, send):
+            method = msg.get('method')
+            rid = msg.get('id')
+            if method == 'initialize':
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1, 'agentCapabilities': {}}})
+            elif method == 'session/new':
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 's-nobridge'}})
+            elif method == 'session/prompt':
+                send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
+                    'sessionId': 's-nobridge',
+                    'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': 'ok'}},
+                }})
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}})
+
+        return _FakeWarmRpcProc(loop, queue, handle)
+
+    monkeypatch.setattr(harness, '_spawn', fake_spawn)
+
+    async def allow_all(_name, _params):
+        return True, ''
+
+    async def call_tool(name, args):
+        return 'ok', True
+
+    tool_defs = ({'type': 'function', 'function': {'name': 'Lookup', 'description': 'x', 'parameters': {'type': 'object', 'properties': {}}}},)
+    llm = SimpleNamespace(provider='opencode', model='', harness_mode='ask')
+    tok = harness.turn.set(harness.TurnInfo(
+        session_id='chat-h11',
+        folders=(Folder(str(proj), WRITE, 'proj', True),),
+        host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+        tools=tool_defs,
+        call_tool=call_tool,
+        approve=allow_all,
+    ))
+    try:
+        chunks = [r async for r in harness.stream(llm, [{'role': 'user', 'content': 'hi'}])]
+    finally:
+        harness.turn.reset(tok)
+
+    assert 'ok' in chunks[-1].llm_response
+    assert harness_pool.pool.idle_count('/fake/opencode', key='opencode') == 0
+
+
+@pytest.mark.asyncio
+async def test_h3_pool_isolation_env_hash_codex_skip_and_compat_helpers(workdir, tmp_path, monkeypatch):
+    """H3 + M10b: Verify caller_id, ambient child_env credential hashing,
+    tools_hash, Codex anonymous-bridge pool skip, and signature-checking helpers."""
+    proj = tmp_path / 'proj'
+    proj.mkdir()
+
+    # 1) Ambient credential keys in child_env() affect _pool_env_for_hash
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-first')
+    env1 = harness._pool_env_for_hash({'CUSTOM': '1'})
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-second')
+    env2 = harness._pool_env_for_hash({'CUSTOM': '1'})
+    assert harness_pool.env_hash(env1) != harness_pool.env_hash(env2)
+
+    # 2) _tools_hash is deterministic and sensitive to tool schemas and approval flag
+    t_a = [{'name': 'Lookup', 'source_name': 'Lookup', 'description': 'd', 'input_schema': {'type': 'object'}}]
+    t_b = [{'name': 'Search', 'source_name': 'Search', 'description': 'd', 'input_schema': {'type': 'object'}}]
+    assert harness._tools_hash(t_a, has_approve=False) != harness._tools_hash(t_b, has_approve=False)
+    assert harness._tools_hash(t_a, has_approve=False) != harness._tools_hash(t_a, has_approve=True)
+
+    # 3) _rebind_bridge forwards rotate_token when supported and omits it when not
+    seen_with_rot: dict[str, Any] = {}
+
+    class _BridgeWithRotate:
+        def rebind(self, tools=(), call_tool=None, approve=None, *, context=None, rotate_token=False):
+            seen_with_rot['rotate_token'] = rotate_token
+
+    harness._rebind_bridge(_BridgeWithRotate(), tools=[], rotate_token=True)
+    assert seen_with_rot['rotate_token'] is True
+
+    seen_without_rot: dict[str, Any] = {}
+
+    class _BridgeWithoutRotate:
+        def rebind(self, tools=(), call_tool=None, approve=None, *, context=None):
+            seen_without_rot['called'] = True
+
+    harness._rebind_bridge(_BridgeWithoutRotate(), tools=[], rotate_token=True)
+    assert seen_without_rot['called'] is True
+
+    # 4) Codex with need_bridge=True and no caller_id / no resume skips pooling
+    monkeypatch.setattr(harness, 'find_program', lambda k: '/fake/codex')
+    monkeypatch.setattr(harness, '_stop', lambda proc: proc.kill())
+    monkeypatch.setattr(harness_pool.pool, '_stop_fn', lambda proc: proc.kill())
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+
+    def fake_codex_spawn(argv, stdin_text, cwd, env_extra, loop, queue, keep_open=False):
+        def handle(msg, send):
+            method = msg.get('method')
+            rid = msg.get('id')
+            if method == 'initialize':
+                send({'id': rid, 'result': {}})
+            elif method == 'thread/start':
+                send({'id': rid, 'result': {'thread': {'id': 'codex-anon-1'}}})
+            elif method == 'turn/start':
+                send({'id': rid, 'result': {'turn': {'id': 'turn-1'}}})
+                send({'method': 'item/completed', 'params': {'threadId': 'codex-anon-1', 'item': {'id': 'm1', 'type': 'agentMessage', 'text': 'anon ok'}}})
+                send({'method': 'turn/completed', 'params': {'threadId': 'codex-anon-1', 'turn': {'id': 'turn-1', 'status': 'completed'}}})
+
+        return _FakeWarmRpcProc(loop, queue, handle)
+
+    monkeypatch.setattr(harness, '_spawn', fake_codex_spawn)
+
+    async def allow_all(_name, _params):
+        return True, ''
+
+    async def call_tool(name, args):
+        return 'ok', True
+
+    tool_defs = ({'type': 'function', 'function': {'name': 'Lookup', 'description': 'x', 'parameters': {'type': 'object', 'properties': {}}}},)
+    llm = SimpleNamespace(provider='codex', model='', harness_mode='ask')
+    tok = harness.turn.set(harness.TurnInfo(
+        session_id=None,
+        chat='',
+        folders=(Folder(str(proj), WRITE, 'proj', True),),
+        host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+        tools=tool_defs,
+        call_tool=call_tool,
+        approve=allow_all,
+    ))
+    try:
+        chunks = [r async for r in harness.stream(llm, [{'role': 'user', 'content': 'hi'}])]
+    finally:
+        harness.turn.reset(tok)
+
+    assert 'anon ok' in chunks[-1].llm_response
+    assert harness_pool.pool.idle_count('/fake/codex', key='codex') == 0
+
+
+@pytest.mark.asyncio
+async def test_m10a_finally_cleanup_runs_even_if_driver_cancel_is_cancelled(workdir, tmp_path, monkeypatch):
+    """M10a: Even if ``driver.cancel()`` raises ``CancelledError`` during
+    teardown, ``peer.unbind_handlers()`` and ``pool.release()`` still run and
+    cancellation is preserved afterwards."""
+    proj = tmp_path / 'proj'
+    proj.mkdir()
+    unbind_called = False
+    release_called = False
+
+    orig_unbind = harness_rpc.Peer.unbind_handlers
+    orig_release = harness_pool.pool.release
+
+    def spy_unbind(self):
+        nonlocal unbind_called
+        unbind_called = True
+        return orig_unbind(self)
+
+    def spy_release(entry, *, session_id='', reusable=True):
+        nonlocal release_called
+        release_called = True
+        assert reusable is False
+        return orig_release(entry, session_id=session_id, reusable=reusable)
+
+    monkeypatch.setattr(harness_rpc.Peer, 'unbind_handlers', spy_unbind)
+    monkeypatch.setattr(harness_pool.pool, 'release', spy_release)
+    monkeypatch.setattr(harness, 'find_program', lambda k: '/fake/opencode')
+    monkeypatch.setattr(harness, '_stop', lambda proc: proc.kill())
+    monkeypatch.setattr(harness_pool.pool, '_stop_fn', lambda proc: proc.kill())
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+
+    orig_driver_for = harness_rpc.driver_for
+
+    def cancelling_driver_for(*args, **kwargs):
+        d = orig_driver_for(*args, **kwargs)
+
+        async def cancel_raises():
+            raise asyncio.CancelledError('double cancel')
+
+        d.cancel = cancel_raises  # type: ignore[method-assign]
+        return d
+
+    monkeypatch.setattr(harness_rpc, 'driver_for', cancelling_driver_for)
+
+    def fake_spawn(argv, stdin_text, cwd, env_extra, loop, queue, keep_open=False):
+        def handle(msg, send):
+            method = msg.get('method')
+            rid = msg.get('id')
+            if method == 'initialize':
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1, 'agentCapabilities': {}}})
+            elif method == 'session/new':
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 's-m10a'}})
+            elif method == 'session/prompt':
+                send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32000, 'message': 'turn failed'}})
+
+        return _FakeWarmRpcProc(loop, queue, handle)
+
+    monkeypatch.setattr(harness, '_spawn', fake_spawn)
+
+    async def allow_all(_name, _params):
+        return True, ''
+
+    llm = SimpleNamespace(provider='opencode', model='', harness_mode='ask')
+    tok = harness.turn.set(harness.TurnInfo(
+        session_id='chat-m10a',
+        folders=(Folder(str(proj), WRITE, 'proj', True),),
+        host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+        approve=allow_all,
+    ))
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            async for _ in harness.stream(llm, [{'role': 'user', 'content': 'hi'}]):
+                pass
+    finally:
+        harness.turn.reset(tok)
+
+    assert unbind_called is True
+    assert release_called is True
+    assert harness_pool.pool.idle_count('/fake/opencode', key='opencode') == 0
+
+
+@pytest.mark.asyncio
+async def test_m10c_peer_write_error_closes_peer_and_invokes_on_close_once():
+    """M10c + M6: ``Peer._fail_waiting()`` sets ``closed=True`` and calls
+    ``on_close()`` once; ``Peer.close()`` is idempotent; oversized frames are
+    dropped without breaking subsequent frames."""
+    close_calls = 0
+
+    def on_close():
+        nonlocal close_calls
+        close_calls += 1
+
+    class _BrokenStdin:
+        def write(self, _data):
+            raise BrokenPipeError('broken pipe')
+
+        def flush(self):
+            pass
+
+    q: asyncio.Queue = asyncio.Queue()
+    peer = harness_rpc.Peer(SimpleNamespace(stdin=_BrokenStdin()), q, on_close=on_close)
+    reader = asyncio.get_running_loop().create_task(peer.run())
+    with pytest.raises(harness_rpc.Closed):
+        await peer.request('initialize', {}, timeout=2)
+    assert peer.closed is True
+    assert peer._write_error
+    assert close_calls == 1
+
+    # Ending Peer.run() and calling Peer.close() again must NOT fire on_close a second time.
+    q.put_nowait(None)
+    await reader
+    peer.close()
+    assert close_calls == 1
+
+    # M6: Oversized line (> MAX_MCP_MESSAGE_BYTES) is dropped, next valid line still dispatches.
+    got_notifs: list[tuple[str, Any]] = []
+    q2: asyncio.Queue = asyncio.Queue()
+    peer2 = harness_rpc.Peer(
+        SimpleNamespace(stdin=io.BytesIO()),
+        q2,
+        jsonrpc=True,
+        on_notification=lambda m, p: got_notifs.append((m, p)),
+    )
+    q2.put_nowait('{"jsonrpc":"2.0","method":"huge","params":{"blob":"' + ('x' * (acp_protocol.MAX_MCP_MESSAGE_BYTES + 64)) + '"}}')
+    q2.put_nowait('{"jsonrpc":"2.0","method":"ok","params":{"n":1}}')
+    q2.put_nowait(None)
+    await peer2.run()
+    assert got_notifs == [('ok', {'n': 1})]
+
+
+@pytest.mark.asyncio
+async def test_m11_v2_async_prompting_flag_and_terminal_card_statuses_and_h2_close_all():
+    """M11a/b + H2: Fast ACP v2 ACK keeps ``_prompting=True`` during
+    ``wait_idle()``, ``_card()`` stores ``status`` and pops all terminal
+    statuses (including ``cancelled``/``done``/``error``), and sync
+    ``mcp_bridge.close_all()`` is called cleanly without TypeError."""
+    loop = asyncio.get_running_loop()
+    q: asyncio.Queue = asyncio.Queue()
+    events: list[Any] = []
+    prompt_accepted = asyncio.Event()
+    finish_turn = asyncio.Event()
+    was_prompting_during_wait: list[bool] = []
+    close_all_calls = 0
+
+    class _SyncBridge:
+        def close_all(self):
+            nonlocal close_all_calls
+            close_all_calls += 1
+
+    def handle(msg, send):
+        method = msg.get('method')
+        rid = msg.get('id')
+        if method == 'initialize':
+            send({'jsonrpc': '2.0', 'id': rid, 'result': {
+                'protocolVersion': 2,
+                'info': {'name': 'v2-m11', 'version': '2.0.0'},
+                'capabilities': {'session': {'steer': True}},
+            }})
+        elif method == 'session/new':
+            send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 's-m11'}})
+        elif method == 'session/prompt':
+            # Immediate async ACK
+            send({'jsonrpc': '2.0', 'id': rid, 'result': {'accepted': True, 'turnId': 't-m11'}})
+            loop.call_soon_threadsafe(prompt_accepted.set)
+
+            async def _finish():
+                await finish_turn.wait()
+                send({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
+                    'sessionId': 's-m11',
+                    'update': {'sessionUpdate': 'state_update', 'state': 'idle', 'stopReason': 'end_turn'},
+                }})
+
+            loop.call_soon_threadsafe(lambda: loop.create_task(_finish()))
+
+    proc = _FakeWarmRpcProc(loop, q, handle)
+    driver = harness_rpc.AcpTurn(
+        key='opencode',
+        label='OpenCode',
+        emit=events.extend,
+        approve=None,
+        event_type=harness.Event,
+        mcp_bridge=_SyncBridge(),  # type: ignore[arg-type]
+    )
+    peer = harness_rpc.Peer(proc, q, on_request=driver.on_request, on_notification=driver.on_notification)
+    reader = loop.create_task(peer.run())
+    run_task = loop.create_task(driver.run(
+        peer, cwd='/tmp', extra_dirs=[], model='', resume=None,
+        text='hi', full_text='hi', mcp_servers=[],
+    ))
+    try:
+        await asyncio.wait_for(prompt_accepted.wait(), timeout=2)
+        for _ in range(50):
+            if driver._waiting_idle:
+                break
+            await asyncio.sleep(0.01)
+        assert driver._waiting_idle is True
+        was_prompting_during_wait.append(driver._prompting)
+        assert driver._prompting is True
+        assert driver.can_steer() is True
+
+        # M11b: check _card() stores status and pops all terminal statuses
+        driver._card({'sessionUpdate': 'tool_call', 'toolCallId': 't-cancel', 'kind': 'subagent', 'title': 'Sub-agent', 'status': 'in_progress'})
+        assert driver._calls['t-cancel']['status'] == 'in_progress'
+        card_done = driver._card({'sessionUpdate': 'tool_call_update', 'toolCallId': 't-cancel', 'status': 'cancelled'})
+        assert card_done is not None and card_done['status'] == 'error'
+        assert 't-cancel' not in driver._calls
+
+        for term_status, expected_card_status in (('canceled', 'error'), ('error', 'error'), ('done', 'done')):
+            cid = f't-{term_status}'
+            driver._card({'sessionUpdate': 'tool_call', 'toolCallId': cid, 'kind': 'other', 'title': 'Work', 'status': 'pending'})
+            out = driver._card({'sessionUpdate': 'tool_call_update', 'toolCallId': cid, 'status': term_status})
+            assert out is not None and out['status'] == expected_card_status
+            assert cid not in driver._calls
+
+        finish_turn.set()
+        await asyncio.wait_for(run_task, timeout=2)
+    finally:
+        if not run_task.done():
+            run_task.cancel()
+            await asyncio.gather(run_task, return_exceptions=True)
+        proc.kill()
+        await asyncio.gather(reader, return_exceptions=True)
+
+    assert was_prompting_during_wait == [True]
+    assert close_all_calls == 1

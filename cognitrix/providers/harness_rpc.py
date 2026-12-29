@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import inspect
 import json
 import logging
 import queue
@@ -87,11 +88,13 @@ class Peer:
         self._next_id = 0
         self._waiting: dict[Any, asyncio.Future] = {}
         self._on_reply: dict[Any, Callable[[bool], None]] = {}
+        self._on_result: dict[Any, Callable[[Any], None]] = {}
         self._outbox: queue.SimpleQueue = queue.SimpleQueue()
         self._writer: threading.Thread | None = None
         self._write_error = ''
         self._tasks: set[asyncio.Task] = set()
         self.closed = False
+        self._close_notified = False
 
     def rebind_handlers(
         self,
@@ -125,6 +128,8 @@ class Peer:
         so it never happens on the event loop."""
         if self._write_error:
             raise Closed(f'could not write to the CLI: {self._write_error}')
+        if self.closed:
+            raise Closed('the CLI has ended')
         if self.jsonrpc:
             message = {'jsonrpc': '2.0', **message}
         data = (json.dumps(message, ensure_ascii=False) + '\n').encode('utf-8')
@@ -154,15 +159,41 @@ class Peer:
                         pass
                 return
 
+    def _notify_close(self) -> None:
+        if self._close_notified:
+            return
+        self._close_notified = True
+        cb = self.on_close
+        if cb is not None:
+            try:
+                cb()
+            except Exception:  # noqa: BLE001
+                pass
+
     def _fail_waiting(self, why: str) -> None:
+        self.closed = True
         for future in list(self._waiting.values()):
             if not future.done():
                 future.set_exception(Closed(why))
+        self._notify_close()
+
+    def close(self, why: str = 'the CLI ended before answering') -> None:
+        """Close the transport, stop the writer thread, fail waiters, and fire ``on_close`` once."""
+        self.closed = True
+        self._outbox.put(None)
+        for future in list(self._waiting.values()):
+            if not future.done():
+                future.set_exception(Closed(why))
+        for task in list(self._tasks):
+            if not task.done():
+                task.cancel()
+        self._notify_close()
 
     async def request(self, method: str, params: Any = None, timeout: float | None = None,
-                      on_reply: Callable[[bool], None] | None = None) -> Any:
-        """``on_reply(worked?)`` runs as the answer is read, before anything the
-        CLI sent after it is handled."""
+                      on_reply: Callable[[bool], None] | None = None,
+                      on_result: Callable[[Any], None] | None = None) -> Any:
+        """``on_reply(worked?)`` and ``on_result(result)`` run as the answer is read,
+        before anything the CLI sent after it is handled."""
         if self.closed:
             raise Closed('the CLI has ended')
         self._next_id += 1
@@ -171,12 +202,15 @@ class Peer:
         self._waiting[rid] = future
         if on_reply is not None:
             self._on_reply[rid] = on_reply
+        if on_result is not None:
+            self._on_result[rid] = on_result
         try:
             self._send({'id': rid, 'method': method, **({'params': params} if params is not None else {})})
             return await asyncio.wait_for(future, timeout) if timeout else await future
         finally:
             self._waiting.pop(rid, None)
             self._on_reply.pop(rid, None)
+            self._on_result.pop(rid, None)
 
     def notify(self, method: str, params: Any = None) -> None:
         self._send({'method': method, **({'params': params} if params is not None else {})})
@@ -185,33 +219,38 @@ class Peer:
 
     async def run(self) -> None:
         """Read until the CLI's stdout ends. Run as a task."""
+        max_bytes = acp_protocol.MAX_MCP_MESSAGE_BYTES
         try:
             while True:
                 line = await self.lines.get()
                 if line is None:
                     break
-                line = line.strip()
-                if not line.startswith('{'):
-                    continue  # stray log output
-                try:
-                    message = json.loads(line)
-                except ValueError:
+                if isinstance(line, bytes):
+                    raw_len = len(line)
+                elif len(line) > max_bytes // 4:
+                    raw_len = len(line.encode('utf-8', 'replace'))
+                else:
+                    raw_len = len(line)
+                if raw_len > max_bytes:
+                    logger.warning('Dropping oversized RPC frame (%d bytes > %d)', raw_len, max_bytes)
                     continue
+                if self.jsonrpc:
+                    message, _err = acp_protocol.parse_acp_frame(line, strict=False)
+                    if message is None:
+                        continue
+                else:
+                    text_line = line.decode('utf-8', 'replace') if isinstance(line, bytes) else line
+                    text_line = text_line.strip()
+                    if not text_line.startswith('{'):
+                        continue  # stray log output
+                    try:
+                        message = json.loads(text_line)
+                    except ValueError:
+                        continue
                 if isinstance(message, dict):
                     self._dispatch(message)
         finally:
-            self.closed = True
-            self._outbox.put(None)
-            for future in list(self._waiting.values()):
-                if not future.done():
-                    future.set_exception(Closed('the CLI ended before answering'))
-            for task in list(self._tasks):
-                task.cancel()
-            if self.on_close is not None:
-                try:
-                    self.on_close()
-                except Exception:  # noqa: BLE001
-                    pass
+            self.close('the CLI ended before answering')
 
     def _dispatch(self, message: dict[str, Any]) -> None:
         method = message.get('method')
@@ -227,11 +266,19 @@ class Peer:
                     except Exception:  # noqa: BLE001
                         logger.exception('A reply hook failed')
                 if failed:
+                    self._on_result.pop(rid, None)
                     err = message['error'] if isinstance(message['error'], dict) else {'message': str(message['error'])}
                     future.set_exception(RpcError(str(err.get('message') or 'error'), int(err.get('code') or -32603),
                                                   err.get('data')))
                 else:
-                    future.set_result(message.get('result'))
+                    result = message.get('result')
+                    res_hook = self._on_result.pop(rid, None)
+                    if res_hook is not None:
+                        try:
+                            res_hook(result)
+                        except Exception:  # noqa: BLE001
+                            logger.exception('A result hook failed')
+                    future.set_result(result)
             return
         if not isinstance(method, str):
             return
@@ -312,12 +359,48 @@ def _command_text(value: Any) -> str:
     return str(value or '')
 
 
+async def _peer_request(
+    peer: Any,
+    method: str,
+    params: Any = None,
+    *,
+    timeout: float | None = None,
+    on_result: Callable[[Any], None] | None = None,
+) -> Any:
+    """Send an RPC request, passing ``on_result`` when ``peer`` is a real ``Peer``."""
+    if on_result is not None and isinstance(peer, Peer):
+        return await peer.request(method, params, timeout=timeout, on_result=on_result)
+    return await peer.request(method, params, timeout=timeout)
+
+
+def _acp_result_error(result: dict[str, Any], label: str) -> str:
+    """Return an error message if an ACP prompt result indicates failure, else ''."""
+    stop = str(result.get('stopReason') or '').strip().lower()
+    raw_err = result.get('error')
+    has_err = raw_err not in (None, '', {}, [])
+    if stop not in ('error', 'failed') and not has_err:
+        return ''
+    if isinstance(raw_err, dict):
+        msg = str(raw_err.get('message') or raw_err.get('detail') or raw_err.get('error') or '').strip()
+        if msg:
+            return msg
+        return _short(raw_err, 300)
+    if isinstance(raw_err, str) and raw_err.strip():
+        return raw_err.strip()
+    if has_err:
+        return _short(raw_err, 300)
+    return f'{label} failed during the turn.'
+
+
 # --- Agent Client Protocol (Copilot CLI, OpenCode, Antigravity) ---
 
 ACP_PROTOCOL_VERSION = 1
 _ACP_EDIT_KINDS = frozenset({'edit', 'delete', 'move'})
 _ACP_ALLOW = ('allow_once', 'allow_always')
 _ACP_REJECT = ('reject_once', 'reject_always')
+_ACP_SUCCESS_STATUSES = frozenset({'completed', 'done'})
+_ACP_FAILURE_STATUSES = frozenset({'failed', 'error', 'cancelled', 'canceled'})
+_ACP_TERMINAL_STATUSES = _ACP_SUCCESS_STATUSES | _ACP_FAILURE_STATUSES
 
 
 def acp_argv(key: str, program: str, *, model: str, extra_dirs: list[str] | tuple[str, ...],
@@ -540,6 +623,8 @@ class AcpTurn:
         # Messages to send once the cancelled prompt returns, each with the
         # future its steer() waits on (True once the new prompt went out).
         self._follow_ups: list[tuple[str, asyncio.Future]] = []
+        self._concurrent_steers: set[asyncio.Task[Any]] = set()
+        self._no_steering = False
         self._stopped = False
         self._denials: dict[str, str] = {}  # toolCallId -> reason returned by approver
         self._last_denial = ''
@@ -605,6 +690,12 @@ class AcpTurn:
     def on_notification(self, method: str, params: Any) -> None:
         if method != 'session/update' or not isinstance(params, dict) or self.replaying:
             return
+        notif_session = str(params.get('sessionId') or '').strip()
+        if self.session_id:
+            if notif_session and notif_session != self.session_id:
+                return
+        elif self.peer is not None:
+            return
         update = params.get('update')
         if not isinstance(update, dict):
             return
@@ -650,9 +741,11 @@ class AcpTurn:
         output are gathered by its id: an in-progress update may bring the
         input, and the output may come before the final status."""
         cid = str(update.get('toolCallId') or '')
-        status = str(update.get('status') or '')
+        status = str(update.get('status') or '').strip().lower()
         call = self._calls.setdefault(cid, {'kind': '', 'title': '', 'raw': {}, 'content': None, 'output': None,
-                                            'error': None, 'name': '', 'shown': False})
+                                            'error': None, 'name': '', 'shown': False, 'status': ''})
+        if status:
+            call['status'] = status
         if update.get('kind'):
             call['kind'] = str(update['kind'])
         if update.get('title'):
@@ -666,7 +759,7 @@ class AcpTurn:
             call['output'] = update['rawOutput']
         if update.get('error') not in (None, '', [], {}):
             call['error'] = update['error']
-        elif update.get('message') not in (None, '', [], {}) and status == 'failed':
+        elif update.get('message') not in (None, '', [], {}) and status in _ACP_FAILURE_STATUSES:
             call['error'] = update['message']
         kind, title, raw = call['kind'], call['title'], call['raw']
         if update.get('sessionUpdate') == 'tool_call' or not call['name']:
@@ -676,7 +769,7 @@ class AcpTurn:
             if own or harness_tools.is_lent(title.split(' ')[0] if title else '', '', self.lent):
                 self._lent.add(cid)
         if cid in self._lent:
-            if status in ('completed', 'failed'):
+            if status in _ACP_TERMINAL_STATUSES:
                 self._calls.pop(cid, None)
                 self._denials.pop(cid, None)
             return None
@@ -686,10 +779,10 @@ class AcpTurn:
             # failure before that (connection, refused) has none, so show it.
             card = harness_tools.call(cid, str(raw.get('ToolName')), raw.get('Arguments')
                                       if isinstance(raw.get('Arguments'), dict) else {})
-            if status == 'failed':
+            if status in _ACP_FAILURE_STATUSES:
                 self._calls.pop(cid, None)
                 return {**card, 'status': 'error', 'result': self._failure_text(cid, card['name'], call)}
-            if status == 'completed':
+            if status in _ACP_SUCCESS_STATUSES:
                 self._calls.pop(cid, None)
                 self._denials.pop(cid, None)
                 # A card shown before its input named the tool mustn't stay running.
@@ -701,9 +794,9 @@ class AcpTurn:
         known = kind.lower() in harness_tools.KIND_LABELS
         card = harness_tools.call(cid, '' if known else (title or call['name']), params, kind=kind)
         card['raw_name'] = call['name']
-        if status in ('completed', 'failed'):
+        if status in _ACP_TERMINAL_STATUSES:
             self._calls.pop(cid, None)
-            if status == 'failed':
+            if status in _ACP_FAILURE_STATUSES:
                 return {**card, 'status': 'error', 'result': self._failure_text(cid, card['name'], call)}
             self._denials.pop(cid, None)
             return {**card, 'status': 'done', 'result': harness_tools.result_text(call['content'] or call['output'])}
@@ -741,7 +834,9 @@ class AcpTurn:
             self.finished = True
             if self._mcp_bridge is not None:
                 try:
-                    await self._mcp_bridge.close_all()
+                    res = self._mcp_bridge.close_all()
+                    if inspect.isawaitable(res):
+                        await res
                 except Exception:  # noqa: BLE001
                     pass
 
@@ -794,14 +889,19 @@ class AcpTurn:
         if resume:
             method_name, mute_replay = acp_protocol.resume_method(caps)
             base = {'sessionId': resume, 'cwd': cwd, 'mcpServers': servers, **extra}
+
+            def _bind_resumed(res: Any) -> None:
+                if res is not None:
+                    self.session_id = resume
+
             try:
                 if method_name == 'session/resume':
-                    opened = await peer.request('session/resume', base, timeout=120)
+                    opened = await _peer_request(peer, 'session/resume', base, timeout=120, on_result=_bind_resumed)
                 elif method_name == 'session/load':
                     # Load replays the whole chat as updates: already shown, so muted.
                     self.replaying = mute_replay
                     try:
-                        opened = await peer.request('session/load', base, timeout=300)
+                        opened = await _peer_request(peer, 'session/load', base, timeout=300, on_result=_bind_resumed)
                     finally:
                         self.replaying = False
                 if opened is not None:
@@ -810,7 +910,14 @@ class AcpTurn:
                 logger.info('%s could not reopen its session (%s); starting a new one', self.label, exc)
                 opened = None
         if not self.session_id:
-            opened = await peer.request('session/new', {'cwd': cwd, 'mcpServers': servers, **extra}, timeout=120)
+            def _bind_new(res: Any) -> None:
+                sid = str((res or {}).get('sessionId') or '')
+                if sid:
+                    self.session_id = sid
+
+            opened = await _peer_request(
+                peer, 'session/new', {'cwd': cwd, 'mcpServers': servers, **extra}, timeout=120, on_result=_bind_new,
+            )
             self.session_id = str((opened or {}).get('sessionId') or '')
             if not self.session_id:
                 raise RpcError(f'{self.label} did not open a session')
@@ -853,6 +960,7 @@ class AcpTurn:
                     else:
                         if peer.closed and not self._turn_tracker.is_idle:
                             raise Closed('the CLI ended before the turn finished')
+                        self._prompting = True
                         self._waiting_idle = True
                         try:
                             result = await self._turn_tracker.wait_idle()
@@ -865,6 +973,9 @@ class AcpTurn:
                 if usage:
                     # Each prompt's own, added up by the turn (kept if a later one fails).
                     self.emit([self.Event(usage=acp_usage(usage), usage_step=True)])
+                err_msg = _acp_result_error(result, self.label)
+                if err_msg:
+                    raise RpcError(err_msg)
                 if self._follow_ups and not self._stopped:
                     # Steered (see steer): the same session goes on with the person's message.
                     self._close_open_calls()
@@ -875,6 +986,7 @@ class AcpTurn:
                 aborted = (
                     not self._stopped
                     and not self._emitted_text
+                    and not self._concurrent_steers
                     and stop_now not in ('refusal', 'max_tokens')
                     and (stop_now == 'cancelled' or bool(self._last_tool_error) or bool(self._last_denial))
                 )
@@ -898,11 +1010,52 @@ class AcpTurn:
                 else:
                     empty_abort_reason = ''
                 break
+            # Drain all concurrent steered prompts before exiting the turn so
+            # their streamed output, usage, and stopReason are never truncated.
+            if self._concurrent_steers:
+                self._prompting = True
+                try:
+                    while self._concurrent_steers:
+                        steer_task = next(iter(self._concurrent_steers))
+                        self._concurrent_steers.discard(steer_task)
+                        try:
+                            steer_res = await steer_task
+                        except asyncio.CancelledError:
+                            if self._stopped:
+                                continue
+                            raise
+                        except (RpcError, Closed):
+                            self._no_steering = True
+                            raise
+                        except TimeoutError:
+                            self._no_steering = True
+                            continue
+                        if isinstance(steer_res, dict):
+                            s_usage = steer_res.get('usage') if isinstance(steer_res.get('usage'), dict) else None
+                            if s_usage:
+                                self.emit([self.Event(usage=acp_usage(s_usage), usage_step=True)])
+                            s_err = _acp_result_error(steer_res, self.label)
+                            if s_err:
+                                raise RpcError(s_err)
+                            s_stop = str(steer_res.get('stopReason') or 'end_turn')
+                            if s_stop == 'refusal':
+                                self.emit([self.Event(error=f'{self.label} refused to continue.')])
+                            elif s_stop == 'max_tokens':
+                                self.emit([self.Event(text='\n\n(It stopped: the reply hit its length limit.)')])
+                finally:
+                    self._prompting = False
         finally:
             for _t, future in [*announced, *self._follow_ups]:
                 if not future.done():
                     future.set_result(False)  # never sent: it waits again
             self._follow_ups = []
+            if self._concurrent_steers:
+                remaining_steers = list(self._concurrent_steers)
+                self._concurrent_steers.clear()
+                for steer_task in remaining_steers:
+                    if not steer_task.done():
+                        steer_task.cancel()
+                await asyncio.gather(*remaining_steers, return_exceptions=True)
         stop = str(result.get('stopReason') or 'end_turn')
         if stop == 'refusal':
             self.emit([self.Event(error=f'{self.label} refused to continue.')])
@@ -940,7 +1093,7 @@ class AcpTurn:
         the per-CLI policy (concurrent prompt on agy >= 1.5 / native ACP steer,
         or cancel-and-reprompt between tool calls with no active subagents)."""
         if (self.peer is None or self.peer.closed or not self._prompting or self.finished
-                or self._stopped or self._asking):
+                or self._stopped or self._asking or self._no_steering):
             return False
         decision = self._steering_decision()
         if decision.strategy in (
@@ -956,40 +1109,67 @@ class AcpTurn:
         """Get a message the person sent into the running turn.
 
         Uses the per-CLI policy from ``harness_steering.resolve_steering_policy``:
-        - ``CONCURRENT_PROMPT`` (Antigravity ``agy >= 1.5.0``): sends a direct
-          concurrent ``session/prompt`` without cancelling the active turn.
-        - ``NATIVE_STEER_RPC`` (ACP agents advertising native steer): sends
-          ``session/steer`` without cancelling.
+        - ``CONCURRENT_PROMPT`` (Antigravity ``agy >= 1.5.0``): launches a tracked
+          concurrent ``session/prompt`` task without cancelling the active turn or
+          blocking the consumer loop.
+        - ``NATIVE_STEER_RPC`` (ACP agents advertising native steer): sends the
+          advertised steer method (``session/steer`` or ``_session/steer``).
         - ``DEFER_TO_NEXT_TURN`` (e.g. Copilot with active subagents): returns
           ``False`` so the message waits safely for turn end instead of
           destructively cancelling background subagents.
         - ``CANCEL_AND_REPROMPT``: cancels between tool calls and continues the
           same session with the new prompt."""
         if (self.peer is None or self.peer.closed or not self._prompting or self.finished
-                or self._stopped or self._asking):
+                or self._stopped or self._asking or self._no_steering):
             return False
         decision = self._steering_decision(text)
         if decision.strategy == harness_steering.SteeringStrategy.DEFER_TO_NEXT_TURN:
             return False
         if decision.strategy == harness_steering.SteeringStrategy.CONCURRENT_PROMPT:
-            try:
-                await self.peer.request(
+            loop = asyncio.get_running_loop()
+            task: asyncio.Task[Any] = loop.create_task(
+                self.peer.request(
                     'session/prompt',
                     {'sessionId': self.session_id, 'prompt': [{'type': 'text', 'text': text}]},
                     timeout=timeout or None,
                 )
-            except (RpcError, Closed, TimeoutError):
-                return False
+            )
+            self._concurrent_steers.add(task)
+            probe_wait = 0.02 if timeout is None else min(0.02, max(0.0, float(timeout)))
+            if probe_wait > 0:
+                await asyncio.wait({task}, timeout=probe_wait)
+            else:
+                await asyncio.sleep(0)
+            if task.done():
+                if task.cancelled():
+                    self._concurrent_steers.discard(task)
+                    return False
+                exc = task.exception()
+                if exc is not None:
+                    self._concurrent_steers.discard(task)
+                    if isinstance(exc, (RpcError, Closed, TimeoutError)):
+                        self._no_steering = True
+                    return False
+            else:
+                def _on_late_done(done_task: asyncio.Task[Any]) -> None:
+                    if done_task.cancelled():
+                        return
+                    exc = done_task.exception()
+                    if isinstance(exc, (RpcError, Closed, TimeoutError)):
+                        self._no_steering = True
+                task.add_done_callback(_on_late_done)
             self.emit([self.Event(steer_ack=text)])
             return True
         if decision.strategy == harness_steering.SteeringStrategy.NATIVE_STEER_RPC:
+            steer_method = harness_steering.acp_native_steer_method(self._raw_init_result)
             try:
                 await self.peer.request(
-                    'session/steer',
+                    steer_method,
                     {'sessionId': self.session_id, 'prompt': [{'type': 'text', 'text': text}]},
                     timeout=timeout or None,
                 )
             except (RpcError, Closed, TimeoutError):
+                self._no_steering = True
                 return False
             self.emit([self.Event(steer_ack=text)])
             return True
@@ -1016,6 +1196,9 @@ class AcpTurn:
     async def cancel(self) -> None:
         """Stop a turn that is still running (the chat was stopped)."""
         self._stopped = True
+        for steer_task in list(self._concurrent_steers):
+            if not steer_task.done():
+                steer_task.cancel()
         if self.peer is not None and self.session_id and not self.finished and not self.peer.closed:
             try:
                 self.peer.notify('session/cancel', {'sessionId': self.session_id})
@@ -1061,6 +1244,7 @@ class CodexTurn:
         self.Event = event_type
         self.thread_id = ''
         self.turn_id = ''
+        self._turn_started = False
         self.finished = False
         self.peer: Peer | None = None
         self._done: asyncio.Future | None = None
@@ -1113,6 +1297,13 @@ class CodexTurn:
     def on_notification(self, method: str, params: Any) -> None:
         if not isinstance(params, dict):
             return
+        if method in ('item/started', 'item/completed', 'thread/tokenUsage/updated', 'error', 'turn/completed'):
+            notif_thread = str(params.get('threadId') or '').strip()
+            if self.thread_id:
+                if notif_thread and notif_thread != self.thread_id:
+                    return
+            elif self.peer is not None:
+                return
         if method in ('item/started', 'item/completed'):
             item = params.get('item') if isinstance(params.get('item'), dict) else {}
             kind = item.get('type')
@@ -1195,6 +1386,13 @@ class CodexTurn:
                 self.emit([self._error_event(err, err['message'])])
         elif method == 'turn/completed':
             turn = params.get('turn') if isinstance(params.get('turn'), dict) else {}
+            notif_turn_id = str(turn.get('id') or params.get('turnId') or '').strip()
+            if self.turn_id:
+                if notif_turn_id and notif_turn_id != self.turn_id:
+                    return
+            elif self.peer is not None:
+                if not self._turn_started or notif_turn_id:
+                    return
             if turn.get('status') != 'completed':
                 # Stopped or failed: calls still running didn't finish, so
                 # their cards say so instead of closing as done with the turn.
@@ -1245,13 +1443,28 @@ class CodexTurn:
             thread_opts = {'cwd': cwd, 'sandbox': sandbox, **asking,
                            **({'model': model} if model else {})}
             if resume:
+                def _bind_resumed_thread(res: Any) -> None:
+                    tid = str(((res or {}).get('thread') or {}).get('id') or resume)
+                    if tid:
+                        self.thread_id = tid
+
                 try:
-                    opened = await peer.request('thread/resume', {'threadId': resume, **thread_opts}, timeout=120)
+                    opened = await _peer_request(
+                        peer, 'thread/resume', {'threadId': resume, **thread_opts},
+                        timeout=120, on_result=_bind_resumed_thread,
+                    )
                     self.thread_id = str(((opened or {}).get('thread') or {}).get('id') or resume)
                 except RpcError as exc:
                     logger.info('Codex could not resume thread %s (%s); starting a new one', resume, exc)
             if not self.thread_id:
-                opened = await peer.request('thread/start', thread_opts, timeout=120)
+                def _bind_new_thread(res: Any) -> None:
+                    tid = str(((res or {}).get('thread') or {}).get('id') or '')
+                    if tid:
+                        self.thread_id = tid
+
+                opened = await _peer_request(
+                    peer, 'thread/start', thread_opts, timeout=120, on_result=_bind_new_thread,
+                )
                 self.thread_id = str(((opened or {}).get('thread') or {}).get('id') or '')
                 if not self.thread_id:
                     raise RpcError('Codex did not start a thread')
@@ -1265,17 +1478,28 @@ class CodexTurn:
                 **({'effort': codex_effort} if codex_effort else {}),
             }
             pictures = [{'type': 'localImage', 'path': i.path} for i in images if getattr(i, 'inline', False)]
+
+            def _bind_turn(res: Any) -> None:
+                tid = str(((res or {}).get('turn') or {}).get('id') or '')
+                if tid:
+                    self.turn_id = tid
+
+            self._turn_started = True
             try:
-                started = await peer.request('turn/start', {
-                    **turn_opts, 'input': [{'type': 'text', 'text': text}, *pictures]}, timeout=120)
+                started = await _peer_request(
+                    peer, 'turn/start', {**turn_opts, 'input': [{'type': 'text', 'text': text}, *pictures]},
+                    timeout=120, on_result=_bind_turn,
+                )
             except RpcError as exc:
                 if not pictures:
                     raise
                 # An app-server that doesn't take local images: the message
                 # still names their files, which Codex can open itself.
                 logger.info('Codex did not take the attached images (%s); sending their paths only', exc)
-                started = await peer.request('turn/start', {
-                    **turn_opts, 'input': [{'type': 'text', 'text': text}]}, timeout=120)
+                started = await _peer_request(
+                    peer, 'turn/start', {**turn_opts, 'input': [{'type': 'text', 'text': text}]},
+                    timeout=120, on_result=_bind_turn,
+                )
             self.turn_id = str(((started or {}).get('turn') or {}).get('id') or '')
             await self._done
             if self._usage:
