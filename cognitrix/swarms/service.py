@@ -162,6 +162,7 @@ def provider_rules(settings: SwarmSettings) -> dict[str, Any]:
 
 
 def _clean_providers(value: Any) -> list[str]:
+    from cognitrix.providers import harness
     from cognitrix.providers.base import CHAT_MODEL_PROVIDERS
 
     if not isinstance(value, list):
@@ -169,7 +170,10 @@ def _clean_providers(value: Any) -> list[str]:
     out = []
     for item in value:
         word = str(item or '').strip().lower()
-        if word not in CHAT_MODEL_PROVIDERS:
+        canonical = harness.harness_key(word)
+        if canonical:
+            word = canonical
+        elif word not in CHAT_MODEL_PROVIDERS and not harness.is_harness(word):
             raise SwarmError('bad_setting', f'"{word}" is not a model provider')
         if word not in out:
             out.append(word)
@@ -429,9 +433,18 @@ def parse_model(value: str, llm: Any, choices: list[catalog.Choice] | None = Non
 
 def _check_reachable(model: dict[str, str], agent: Any) -> None:
     """Refuse a model on another provider that has no working key (or is down now)."""
+    from cognitrix.providers import harness
+
     provider = str((model or {}).get('provider') or '').lower()
     own = str(getattr(getattr(agent, 'llm', None), 'provider', '') or '').lower()
-    if not provider or provider in (own, 'ollama') or catalog._usable(provider, model.get('model', '')):
+    if not provider or provider in (own, 'ollama'):
+        return
+    if harness.is_harness(provider):
+        why = harness.cannot_run_here(provider)
+        if why:
+            raise ValueError(f'{why}, so no worker can use {provider}/{model.get("model", "")}.')
+        return
+    if catalog._usable(provider, model.get('model', '')):
         return
     raise ValueError(f'{provider} has no working key here (or is down now), so no worker can use '
                      f'{provider}/{model.get("model", "")}.')
@@ -3316,7 +3329,7 @@ async def _ask_cli_review(
     from cognitrix.providers import harness
 
     key = str(getattr(cli_target, 'provider', '') or '').strip().lower()
-    info = harness.HARNESSES.get(key)
+    info = harness.get_harness(key)
     label = info.label if info is not None else (key or 'CLI')
     messages = [
         {'role': 'system', 'content': system},

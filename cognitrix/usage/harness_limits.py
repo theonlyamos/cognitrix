@@ -1147,8 +1147,9 @@ def fallbacks(key: str, model: str, owner_id: str = '') -> dict[str, Any]:
 
     options = {o['id']: o for o in _provider_options()}
     snap = {c['key']: c for c in snapshot()['clis']}
+    all_h = harness.all_harnesses()
     plans = []
-    for other, spec in harness.HARNESSES.items():
+    for other, spec in all_h.items():
         if other == key or not (options.get(other) or {}).get('installed'):
             continue
         row = snap.get(other) or {}
@@ -1164,7 +1165,8 @@ def fallbacks(key: str, model: str, owner_id: str = '') -> dict[str, Any]:
         plans.append({'provider': 'chatgpt', 'model': options['chatgpt'].get('default_model') or '',
                       'label': 'ChatGPT plan', 'plan': '', 'left': None})
     api = []
-    provider, same = api_model_for(key, model or (harness.HARNESSES[key].models[0] if key in harness.HARNESSES else ''))
+    default_model = all_h[key].models[0] if key in all_h and all_h[key].models else ''
+    provider, same = api_model_for(key, model or default_model)
     if provider and same and (options.get(provider) or {}).get('has_key'):
         api.append({'provider': provider, 'model': same})
     elif provider and same and (options.get('openrouter') or {}).get('has_key'):

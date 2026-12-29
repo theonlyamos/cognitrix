@@ -483,11 +483,12 @@ def notice(llm: Any, backup: Any, reason: str) -> str:
 
 
 def provider_label(provider: str) -> str:
-    from cognitrix.providers.harness import HARNESSES
+    from cognitrix.providers.harness import get_harness
 
     key = (provider or '').lower()
-    if key in HARNESSES:
-        return HARNESSES[key].label
+    spec = get_harness(key)
+    if spec is not None:
+        return spec.label
     names = {
         'openai': 'OpenAI', 'chatgpt': 'ChatGPT', 'anthropic': 'Anthropic', 'google': 'Google',
         'vertex': 'Google Vertex AI', 'openrouter': 'OpenRouter', 'bedrock': 'Amazon Bedrock', 'groq': 'Groq', 'cerebras': 'Cerebras', 'ollama': 'Ollama',

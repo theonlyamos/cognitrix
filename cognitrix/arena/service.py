@@ -161,11 +161,12 @@ async def _rules(user_key: str) -> dict[str, Any]:
 
 def model_label(provider: str, model: str) -> tuple[str, str]:
     """(name, detail) of a model as the person reads it."""
-    from cognitrix.providers.harness import HARNESSES
+    from cognitrix.providers.harness import get_harness
 
     provider = str(provider or '').lower()
-    if provider in HARNESSES:
-        cli = HARNESSES[provider].label
+    spec = get_harness(provider)
+    if spec is not None:
+        cli = spec.label
         return (f'{cli} · {model}' if model else cli), 'Coding agent CLI'
     return model or provider, provider
 
@@ -187,7 +188,7 @@ async def options(user_key: str) -> dict[str, Any]:
     """What the contender picker offers: agents, models with a working key, coding CLIs."""
     from cognitrix.agents import access as agent_access
     from cognitrix.providers import catalog
-    from cognitrix.providers.harness import HARNESSES, cannot_run_here, is_harness
+    from cognitrix.providers.harness import all_harnesses, cannot_run_here, is_harness
 
     await _load_pricing()
     main = await _default_agent(user_key)
@@ -206,7 +207,7 @@ async def options(user_key: str) -> dict[str, Any]:
         name, detail = model_label(choice.provider, choice.model)
         models.append({**choice.as_dict(), 'id': choice.name, 'label': name, 'detail': detail})
     clis = []
-    for key, harness in HARNESSES.items():
+    for key, harness in all_harnesses().items():
         why = cannot_run_here(key)
         clis.append({'provider': key, 'label': harness.label, 'models': list(harness.models),
                      'available': not why, 'why': why})

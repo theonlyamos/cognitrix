@@ -9,7 +9,8 @@ import { Field } from '@/components/form';
 import ModelPicker from '@/components/ModelPicker';
 import HarnessNote from '@/components/HarnessNote';
 import { LimitBar } from '@/components/HarnessLimits';
-import { AGENTS_CHANGED_EVENT, ASK_HARNESSES, HARNESS_INSTALL, HARNESS_MODES, HARNESS_PROVIDERS, MODELS, PROVIDER_LABELS, isHarness } from '@/lib/providers';
+import { AGENTS_CHANGED_EVENT, HARNESS_INSTALL, HARNESS_MODES, HARNESS_PROVIDERS, MODELS, isAskHarness, isCustomAcpHarness, isHarness, providerLabel, setCustomAcpLabels } from '@/lib/providers';
+import { useCustomAcpLabelsVersion } from '@/hooks/useCustomAcpHarnesses';
 import { type LimitWindow, resetClock } from '@/lib/harnessLimits';
 import { SignInWaiting, useChatGPTSignIn } from '@/components/settings/ChatGPTPlan';
 import { cn } from '@/lib/utils';
@@ -17,6 +18,7 @@ import { tr } from '@/lib/i18n';
 
 interface ProviderOption {
   id: string;
+  label?: string;
   needs_key: boolean;
   has_key: boolean;
   default_model: string;
@@ -149,6 +151,10 @@ export default function AssistantSetup() {
       .get<OnboardingStatus>('/onboarding')
       .then((r) => {
         if (cancelled) return;
+        const labeled = (r.data?.providers ?? [])
+          .filter((p) => isCustomAcpHarness(p.id) && p.label)
+          .map((p) => ({ provider_key: p.id, label: p.label }));
+        if (labeled.length) setCustomAcpLabels(labeled, { merge: true });
         setStatus(r.data);
         setOpen(Boolean(r.data?.needs_setup));
       })
@@ -167,6 +173,7 @@ type Phase = 'scanning' | 'wizard' | 'legacy';
 
 export function AssistantSetupDialog({ status, onDone }: { status: OnboardingStatus; onDone: () => void }) {
   const navigate = useNavigate();
+  useCustomAcpLabelsVersion();
   const titleId = useId();
   const descId = useId();
   const [phase, setPhase] = useState<Phase>('scanning');
@@ -211,8 +218,19 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
   const loadEngines = useCallback(async (refresh: boolean) => {
     const r = await api.get<EnginesScan>('/onboarding/engines', { params: { refresh: refresh ? 1 : 0 } });
     if (!r.data || !Array.isArray(r.data.engines)) throw new Error('no engines');
+    const labeled = r.data.engines
+      .filter((e) => isCustomAcpHarness(e.id) && e.label)
+      .map((e) => ({ provider_key: e.id, label: e.label }));
+    if (labeled.length) setCustomAcpLabels(labeled, { merge: true });
     return r.data;
   }, []);
+
+  useEffect(() => {
+    const labeled = status.providers
+      .filter((p) => isCustomAcpHarness(p.id) && p.label)
+      .map((p) => ({ provider_key: p.id, label: p.label }));
+    if (labeled.length) setCustomAcpLabels(labeled, { merge: true });
+  }, [status.providers]);
 
   // The first scan; an older engine without it gets today's one-step form.
   useEffect(() => {
@@ -257,7 +275,7 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
   const engines = scan?.engines ?? [];
   const chosenEngine = source === 'engine' ? engines.find((e) => engineProvider(e) === provider) : undefined;
   const option = status.providers.find((p) => p.id === provider);
-  const isHarnessProvider = Boolean(option?.harness || chosenEngine?.kind === 'harness' || HARNESS_PROVIDERS.includes(provider));
+  const isHarnessProvider = Boolean(option?.harness || chosenEngine?.kind === 'harness' || isHarness(provider));
   const needsPlanSignIn = Boolean(option?.sign_in && !option.has_key && !planConnected && !(chosenEngine?.signed_in));
   const needsSettingsKey = Boolean(option?.settings_key && !option.has_key);
   const askForKey = Boolean(option?.needs_key && !option.has_key && !option.sign_in && !option.settings_key);
@@ -311,10 +329,10 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
     if (usedUp) return tr('ui.assistantSetup.modelUsedUp', { model: model.trim(), reason: usedUp });
     if (needsPlanSignIn) return tr('ui.assistantSetup.continueWithChatgptFirstOr');
     if (option?.harness && !option.installed && !chosenEngine?.installed) {
-      return `${tr('ui.harnessNote.labelIsnTInstalledOn', { label: PROVIDER_LABELS[provider] || provider })} ${HARNESS_INSTALL[provider] || ''}`.trim();
+      return `${tr('ui.harnessNote.labelIsnTInstalledOn', { label: providerLabel(provider) })} ${HARNESS_INSTALL[provider] || ''}`.trim();
     }
-    if (needsSettingsKey) return tr('ui.assistantSetup.addTheItemKeyFile', { item: PROVIDER_LABELS[provider] || provider });
-    if (askForKey && !apiKey.trim()) return tr('ui.assistantSetup.pasteYourItemApiKey', { item: PROVIDER_LABELS[provider] || provider });
+    if (needsSettingsKey) return tr('ui.assistantSetup.addTheItemKeyFile', { item: providerLabel(provider) });
+    if (askForKey && !apiKey.trim()) return tr('ui.assistantSetup.pasteYourItemApiKey', { item: providerLabel(provider) });
     return '';
   };
 
@@ -450,7 +468,7 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
               <li key={f.key} className="rounded-xl border border-line px-3.5 py-2.5 text-[12.5px] leading-relaxed">
                 <span className="block text-[13.5px] font-medium text-fg">{f.name}</span>
                 <span className="block text-fg-dim">
-                  {tr('ui.assistantSetup.couldNotRunOnEngine', { engine: `${PROVIDER_LABELS[f.provider] || f.provider} · ${f.model}` })}
+                  {tr('ui.assistantSetup.couldNotRunOnEngine', { engine: `${providerLabel(f.provider)} · ${f.model}` })}
                   {f.reason ? ` ${f.reason}` : ''}
                 </span>
               </li>
@@ -472,7 +490,7 @@ export function AssistantSetupDialog({ status, onDone }: { status: OnboardingSta
       ? tr('ui.assistantSetup.checkingWhichCodingAgents')
       : step === 1
         ? tr('ui.assistantSetup.pickWhatYourAssistantRuns')
-        : tr('ui.assistantSetup.yourAssistantSuggestsAModel', { engine: `${PROVIDER_LABELS[provider] || provider} · ${model}` });
+        : tr('ui.assistantSetup.yourAssistantSuggestsAModel', { engine: `${providerLabel(provider)} · ${model}` });
 
   return (
     <div className="fixed inset-0 z-[75] flex items-start justify-center overflow-y-auto bg-[rgba(5,6,7,.6)] p-4 pt-[max(1rem,env(safe-area-inset-top))] pb-[max(1rem,env(safe-area-inset-bottom))] sm:items-center">
@@ -634,7 +652,7 @@ function ScanningList() {
           <li key={id} className="flex items-center gap-3 px-3.5 py-2.5">
             <ProviderIcon provider={id} size={22} />
             <span className="min-w-0 flex-1">
-              <span className="block truncate text-[13.5px] font-medium">{PROVIDER_LABELS[id] || id}</span>
+              <span className="block truncate text-[13.5px] font-medium">{providerLabel(id)}</span>
               <span className="block text-[12px] text-fg-dim">{tr('ui.assistantSetup.lookingOnThisComputer')}</span>
             </span>
             <span aria-hidden className="h-3.5 w-3.5 flex-none animate-spin rounded-full border-2 border-line border-t-accent" />
@@ -855,7 +873,7 @@ function TeamList({
                   harness_mode: isHarness(e.target.value) ? (a.harness_mode || defaultTeamMode(a.key)) : null,
                 })}
                 className="pl-9">
-                {choices.map((id) => <option key={id} value={id}>{PROVIDER_LABELS[id] || id}</option>)}
+                {choices.map((id) => <option key={id} value={id}>{providerLabel(id)}</option>)}
               </Select>
             </span>
             <ModelPicker provider={a.provider} value={a.model} ariaLabel={tr('ui.assistantSetup.modelForName', { name: a.name })}
@@ -864,7 +882,7 @@ function TeamList({
               <Select aria-label={tr('ui.assistantSetup.whatNameCanDo', { name: a.name })}
                 value={a.harness_mode || defaultTeamMode(a.key)}
                 onChange={(e) => update(i, { harness_mode: e.target.value })}>
-                {HARNESS_MODES.filter((m) => m.value !== 'ask' || ASK_HARNESSES.includes(a.provider)).map((m) => (
+                {HARNESS_MODES.filter((m) => m.value !== 'ask' || isAskHarness(a.provider)).map((m) => (
                   <option key={m.value} value={m.value}>{m.label}</option>
                 ))}
               </Select>
@@ -889,7 +907,7 @@ function SpreadNote({ team, note }: { team: TeamPick[]; note: string }) {
         {[...counts].map(([id, n]) => (
           <li key={id} className="inline-flex items-center gap-1.5 rounded-full border border-line bg-panel px-2 py-0.5 text-[11.5px]">
             <ProviderIcon provider={id} size={12} />
-            {PROVIDER_LABELS[id] || id} · {n}
+            {providerLabel(id)} · {n}
           </li>
         ))}
       </ul>
@@ -941,7 +959,7 @@ function ManualFields({
             <optgroup label={tr('ui.agent.generalTab.modelProviders')}>
               {status.providers.filter((p) => !p.harness).map((p) => (
                 <option key={p.id} value={p.id}>
-                  {PROVIDER_LABELS[p.id] || p.id}
+                  {providerLabel(p.id)}
                   {p.needs_key && (p.has_key || (p.sign_in && planConnected)) ? ' ✓' : ''}
                 </option>
               ))}
@@ -950,7 +968,7 @@ function ManualFields({
               <optgroup label={tr('ui.agent.generalTab.codingAgentsOnThisComputer')}>
                 {status.providers.filter((p) => p.harness).map((p) => (
                   <option key={p.id} value={p.id}>
-                    {PROVIDER_LABELS[p.id] || p.id}
+                    {(isCustomAcpHarness(p.id) && p.label) || providerLabel(p.id)}
                     {p.installed ? ' ✓' : ''}
                   </option>
                 ))}
@@ -972,12 +990,12 @@ function ManualFields({
       )}
       {askForKey && (
         <p className="-mt-2 text-[12px] leading-relaxed text-fg-dim">
-          {tr('ui.assistantSetup.noItemKeyIsSet', { item: PROVIDER_LABELS[provider] || provider })}{' '}{tr('ui.assistantSetup.toTheEngineSEnv')}
+          {tr('ui.assistantSetup.noItemKeyIsSet', { item: providerLabel(provider) })}{' '}{tr('ui.assistantSetup.toTheEngineSEnv')}
         </p>
       )}
       {needsSettingsKey && (
         <p className="-mt-2 text-[12px] leading-relaxed text-fg-dim">
-          {tr('ui.assistantSetup.addTheItemKeyFile', { item: PROVIDER_LABELS[provider] || provider })}
+          {tr('ui.assistantSetup.addTheItemKeyFile', { item: providerLabel(provider) })}
         </p>
       )}
       {option?.sign_in && (

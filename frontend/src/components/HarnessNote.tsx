@@ -1,5 +1,5 @@
 import { useId } from 'react';
-import { ASK_HARNESSES, HARNESS_INSTALL, HARNESS_MODES, NO_TOOL_HARNESSES, PROVIDER_LABELS, hasFastMode, isHarness } from '@/lib/providers';
+import { HARNESS_INSTALL, HARNESS_MODES, NO_TOOL_HARNESSES, hasFastMode, isAskHarness, isHarness, providerLabel } from '@/lib/providers';
 import { useSystemInfo } from '@/hooks/useSystemInfo';
 import { tr } from '@/lib/i18n';
 
@@ -16,10 +16,11 @@ export default function HarnessNote({
   const { info } = useSystemInfo();
   const id = useId();
   if (!isHarness(provider)) return null;
-  const label = PROVIDER_LABELS[provider] || provider;
+  const label = providerLabel(provider);
   const installed = info?.harnesses?.includes(provider);
+  const installHint = HARNESS_INSTALL[provider];
   // Only some CLIs can hand their permission prompts to Cognitrix.
-  const modes = HARNESS_MODES.filter((m) => m.value !== 'ask' || ASK_HARNESSES.includes(provider));
+  const modes = HARNESS_MODES.filter((m) => m.value !== 'ask' || isAskHarness(provider));
   const current = modes.find((m) => m.value === mode) || modes.find((m) => m.value === 'edit')!;
   return (
     <div className="space-y-2 text-[12px] font-normal leading-relaxed text-fg-dim">
@@ -33,10 +34,10 @@ export default function HarnessNote({
       {info && !installed && (
         <p role="status" className="text-danger-ink">
           {tr('ui.harnessNote.labelIsnTInstalledOn', { label })}{' '}
-          <code className="font-mono text-fg">{HARNESS_INSTALL[provider]}</code>
+          {installHint && <code className="font-mono text-fg">{installHint}</code>}
         </p>
       )}
-      {info && installed && <p>{tr('ui.harnessNote.labelIsInstalledIfIt', { label, pop: HARNESS_INSTALL[provider].split(', then ').pop() })}</p>}
+      {info && installed && installHint && <p>{tr('ui.harnessNote.labelIsInstalledIfIt', { label, pop: installHint.split(', then ').pop() })}</p>}
       <label htmlFor={id} className="flex flex-col gap-1 text-[13px] font-medium text-fg">
         {tr('ui.harnessNote.whatItCanDo')}
         <select id={id} value={current.value} onChange={(e) => onModeChange(e.target.value)} className={selectClass}>

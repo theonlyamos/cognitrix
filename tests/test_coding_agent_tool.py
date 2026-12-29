@@ -1,6 +1,7 @@
 """The Coding Agent tool: handing work to Claude Code / Codex / Copilot CLI in
 the background, the approval rule, argv per CLI and mode, and the risk card."""
 
+import json
 import os
 import stat
 import sys
@@ -26,11 +27,13 @@ posix_only = pytest.mark.skipif(os.name == 'nt', reason='uses a POSIX script as 
 # A stand-in for a coding agent CLI: prints its arguments and the task it got
 # on stdin, then writes a file, like an agent making an edit.
 FAKE_CLI = f"""#!{sys.executable}
-import sys, time
+import os, sys, time
 args = sys.argv[1:]
 task = sys.stdin.read()
 print('ARGS', ' '.join(args))
 print('TASK', task)
+if os.environ.get('OPENCODE_CONFIG_CONTENT'):
+    print('OPENCODE_ENV', os.environ['OPENCODE_CONFIG_CONTENT'])
 sys.stdout.flush()
 if 'slow' in task:
     time.sleep(30)
@@ -90,6 +93,20 @@ def test_argv_per_cli_and_mode():
     assert codex[:2] == ['codex', 'exec'] and codex[-1] == '-'
     assert codex[codex.index('--sandbox') + 1] == 'workspace-write'
     assert 'read-only' in ca.build_argv('codex', 'codex', 'read_only', None)
+    assert ca.build_argv('opencode', 'opencode', 'read_only', None) == ['opencode', 'run', '--format', 'default']
+    assert ca.build_argv('opencode', 'opencode', 'edit', 'anthropic/claude-sonnet-5-6') == [
+        'opencode', 'run', '--format', 'default', '-m', 'anthropic/claude-sonnet-5-6',
+    ]
+    assert ca.cli_env('claude', 'edit') == {}
+    ro_env = json.loads(ca.cli_env('opencode', 'read_only')['OPENCODE_CONFIG_CONTENT'])['permission']
+    assert ro_env == {
+        '*': 'deny', 'read': 'allow', 'glob': 'allow', 'grep': 'allow', 'list': 'allow',
+        'edit': 'deny', 'bash': 'deny', 'webfetch': 'deny', 'external_directory': 'deny',
+    }
+    edit_env = json.loads(ca.cli_env('opencode', 'edit')['OPENCODE_CONFIG_CONTENT'])['permission']
+    assert edit_env == {'edit': 'allow', 'bash': 'deny', 'webfetch': 'deny', 'external_directory': 'deny'}
+    full_env = json.loads(ca.cli_env('opencode', 'full')['OPENCODE_CONFIG_CONTENT'])['permission']
+    assert full_env == {'*': 'allow'}
 
 def test_gemini_cli_is_gone():
     assert 'gemini' not in ca.CLIS
@@ -103,6 +120,8 @@ def test_names_modes_and_models():
     assert ca.normalise_agent('Claude Code') == 'claude'
     assert ca.normalise_agent(None) == 'auto'
     assert ca.normalise_agent('codex-cli') == 'codex'
+    for alias in ('opencode', 'open code', 'opencode-cli', 'opencode_cli', 'opencode-ai'):
+        assert ca.normalise_agent(alias) == 'opencode'
     with pytest.raises(ca.CodingAgentError):
         ca.normalise_agent('cursor')
     assert ca.normalise_mode('read-only') == 'read_only'
@@ -134,6 +153,29 @@ async def test_list_shows_installed(root, fake_bin, local):
     out = await run(coding_agent, task='', agent='list')
     assert 'codex (Codex): installed' in out
     assert 'claude (Claude Code): not installed' in out
+    assert 'opencode (OpenCode): not installed' in out
+
+
+@posix_only
+async def test_opencode_forwards_permission_env_and_stdin(root, fake_bin, local):
+    fake_bin('opencode')
+    out = await run(
+        coding_agent,
+        task='inspect files',
+        agent='opencode',
+        mode='read_only',
+        model='anthropic/claude-sonnet-5-6',
+        wait_seconds=20,
+        approved=True,
+    )
+    assert 'OpenCode is working in' in out
+    assert 'ARGS run --format default -m anthropic/claude-sonnet-5-6' in out
+    assert 'TASK inspect files' in out
+    env_line = next(line for line in out.splitlines() if line.startswith('OPENCODE_ENV '))
+    cfg = json.loads(env_line.removeprefix('OPENCODE_ENV '))
+    assert cfg['permission']['*'] == 'deny'
+    assert cfg['permission']['read'] == 'allow'
+    assert cfg['permission']['bash'] == 'deny'
 
 
 async def test_refused_without_person_approval(root, local):
@@ -258,3 +300,79 @@ def test_watchdog_retired_when_job_finishes(tmp_path):
     shell.reader.join(timeout=10)
     shell.watchdog.join(timeout=5)
     assert not shell.watchdog.is_alive()
+
+
+# ── Antigravity, OpenCode sandbox rejection, and apply_agent_limits ─────
+
+def test_antigravity_aliases_argv_and_risk():
+    for alias in ('antigravity', 'antigravity-cli', 'agy'):
+        assert ca.normalise_agent(alias) == 'antigravity'
+
+    assert ca.build_argv('agy', 'antigravity', 'read_only', None) == [
+        'agy', '--output-format', 'text', '--mode', 'plan',
+    ]
+    assert ca.build_argv('agy', 'antigravity', 'edit', 'gemini-4-neon') == [
+        'agy', '--output-format', 'text', '--mode', 'accept-edits', '--model', 'gemini-4-neon',
+    ]
+    assert ca.build_argv('agy', 'antigravity', 'full', 'gemini-4-neon') == [
+        'agy', '--output-format', 'text', '--dangerously-skip-permissions', '--model', 'gemini-4-neon',
+    ]
+    assert ca.cli_env('antigravity', 'edit') == {}
+
+    detector = DestructiveOpDetector()
+    edit_res = detector.analyze('Coding Agent', {'task': 'audit routes', 'agent': 'agy', 'mode': 'edit'})
+    assert edit_res.risk_level == RiskLevel.MEDIUM
+    assert 'Antigravity' in edit_res.details
+    full_res = detector.analyze('Coding Agent', {'task': 'deploy', 'agent': 'antigravity', 'mode': 'full'})
+    assert full_res.risk_level == RiskLevel.HIGH
+
+
+@posix_only
+async def test_antigravity_tool_runs_agy_with_stdin(root, fake_bin, local):
+    fake_bin('agy')
+    out = await run(
+        coding_agent,
+        task='check antigravity run',
+        agent='agy',
+        mode='read_only',
+        model='gemini-4-neon',
+        wait_seconds=20,
+        approved=True,
+    )
+    assert 'Antigravity CLI is working in' in out
+    assert 'ARGS --output-format text --mode plan --model gemini-4-neon' in out
+    assert 'TASK check antigravity run' in out
+
+
+def test_opencode_rejected_in_sandbox():
+    from types import SimpleNamespace
+
+    from cognitrix.common import sandbox_work as sw
+    from cognitrix.tools import sandbox_work as sbw
+
+    assert 'opencode' not in sw.SANDBOX_CLIS
+    with pytest.raises(ca.CodingAgentError, match='OpenCode is not in the sandbox'):
+        sw.pick_cli('opencode', user_id='u1')
+
+    fake_ws = SimpleNamespace(user_id='u1')
+    err = sbw.sb_coding_agent(fake_ws, 'opencode', 'edit', None, 'fix bug', None, 0)
+    assert 'Error:' in err and 'OpenCode is not in the sandbox' in err
+
+
+def test_apply_agent_limits_scoped_to_opencode():
+    limits = {'clis': ['opencode'], 'max_mode': 'edit'}
+
+    # Explicit opencode passes; auto narrows to auto:opencode.
+    assert ca.apply_agent_limits('opencode', 'read_only', limits) == 'opencode'
+    assert ca.apply_agent_limits('opencode', 'edit', limits) == 'opencode'
+    assert ca.apply_agent_limits('auto', 'edit', limits) == 'auto:opencode'
+    assert ca.apply_agent_limits('list', 'edit', limits) == 'list'
+
+    # Other CLIs (claude, codex, antigravity) are rejected with OpenCode named.
+    for other in ('claude', 'codex', 'copilot', 'antigravity'):
+        with pytest.raises(ca.CodingAgentError, match='OpenCode'):
+            ca.apply_agent_limits(other, 'edit', limits)
+
+    # Exceeding max_mode is rejected even for opencode.
+    with pytest.raises(ca.CodingAgentError, match="mode 'edit' at most"):
+        ca.apply_agent_limits('opencode', 'full', limits)

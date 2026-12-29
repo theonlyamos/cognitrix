@@ -1,7 +1,7 @@
 import { useId, useState } from 'react';
 import { Link } from 'react-router-dom';
 import ModelPicker from '@/components/ModelPicker';
-import { PROVIDER_LABELS } from '@/lib/providers';
+import { providerLabel as getProviderLabel } from '@/lib/providers';
 import { handleFor, type TabProps } from '@/lib/agentDraft';
 import { Card, Check, Pill, buttonClass, linkButtonClass } from '@/components/agent/ui';
 import { tr } from '@/lib/i18n';
@@ -9,7 +9,7 @@ import { tr } from '@/lib/i18n';
 export default function TeamsTab({ agent, draft, update, overview }: TabProps) {
   const modelId = useId();
   const teams = overview?.teams || [];
-  const providerLabel = PROVIDER_LABELS[draft.provider] || draft.provider;
+  const providerLabel = getProviderLabel(draft.provider);
   // "A specific model" stays picked while its name is being typed (even when empty).
   const [specificPicked, setSpecificPicked] = useState(false);
   const specific = draft.subAgentModel === '' ? specificPicked : draft.subAgentModel !== 'same';

@@ -57,7 +57,7 @@ SETTINGS_KEY_PROVIDERS = frozenset({'vertex'})
 class TeamChoice(BaseModel):
     """One specialist's engine, as GET /onboarding/team-plan proposes it."""
     key: str = Field(max_length=40)
-    provider: str = Field(max_length=40)
+    provider: str = Field(max_length=80)
     model: str = Field(max_length=200)
     # On a coding agent CLI: read_only, ask, edit or full. Empty: the
     # specialist's default (starter_team.default_harness_mode).
@@ -132,7 +132,9 @@ def _harness_options() -> list[dict[str, Any]]:
     from cognitrix.providers import harness
 
     found = harness.installed()
-    return [
+    from cognitrix.providers import acp_registry
+
+    options = [
         {
             'id': key,
             'needs_key': False,
@@ -144,6 +146,20 @@ def _harness_options() -> list[dict[str, Any]]:
         }
         for key, spec in harness.HARNESSES.items()
     ]
+    for custom in acp_registry.list_custom_harnesses():
+        if not custom.enabled:
+            continue
+        options.append({
+            'id': custom.provider_key,
+            'label': custom.label,
+            'needs_key': False,
+            'has_key': False,
+            'default_model': custom.models[0] if custom.models else '',
+            'sign_in': False,
+            'harness': True,
+            'installed': custom.provider_key in found,
+        })
+    return options
 
 
 def _suggested_provider(options: list[dict[str, Any]]) -> str:
@@ -199,7 +215,8 @@ def _build_llm(setup: AssistantSetup) -> LLM:
     if not model:
         raise HTTPException(status_code=400, detail='Choose a model.')
     if harness.is_harness(provider):
-        spec = harness.HARNESSES[provider]
+        spec = harness.get_harness(provider)
+        assert spec is not None
         if not harness.find_program(provider):
             raise HTTPException(
                 status_code=400,
@@ -361,7 +378,7 @@ async def _engines(user: User, refresh: bool = False, *, probe: bool = True) -> 
     readings = {c['key']: c for c in harness_limits.snapshot(local=not server_mode)['clis']}
     found = {} if server_mode else harness.installed()
     out = []
-    for key, spec in harness.HARNESSES.items():
+    for key, spec in harness.all_harnesses().items():
         blocked = None
         held: dict[str, str] = {}
         if server_mode:
@@ -445,7 +462,7 @@ async def onboarding_engines(refresh: int = Query(0, ge=0, le=1),
 
 
 @onboarding_api.get('/team-plan')
-async def onboarding_team_plan(provider: str = Query('', max_length=40), model: str = Query('', max_length=200),
+async def onboarding_team_plan(provider: str = Query('', max_length=80), model: str = Query('', max_length=200),
                                ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
     """Which engine and model each starter specialist would get, for an
     Assistant on ``provider``/``model`` (default: the suggested engine)."""

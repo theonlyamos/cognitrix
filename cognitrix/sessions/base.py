@@ -3172,7 +3172,7 @@ class Session(Model):
                                 str(turn_device.get('name') or 'your paired computer')
                                 if isinstance(turn_device, dict) and turn_device
                                 else "the agent's sandbox computer" if turn_sandbox else ''),
-                            approve=self._cli_approver(agent, _harness.HARNESSES[_turn_provider].label,
+                            approve=self._cli_approver(agent, _harness.harness_label(_turn_provider),
                                                        interface, turn_folders, inherited_folders,
                                                        live_folders=_live_folders if _initial_folders else None),
                             documents=tuple(_ctx.document_capabilities or ()),

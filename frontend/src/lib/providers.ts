@@ -4,12 +4,21 @@
 // _DEFAULT_BASE_URLS in cognitrix/providers/base.py.
 export const PROVIDERS = ['openrouter', 'openai', 'chatgpt', 'anthropic', 'google', 'vertex', 'bedrock', 'groq', 'cerebras', 'ollama'];
 
+/** Prefix for user-configured or registry ACP CLI harnesses (`acp:<id>`). */
+export const CUSTOM_ACP_PREFIX = 'acp:';
+
+export function isCustomAcpHarness(provider: string | null | undefined): boolean {
+  const p = (provider || '').trim().toLowerCase();
+  return p.startsWith(CUSTOM_ACP_PREFIX) && p.slice(CUSTOM_ACP_PREFIX.length).trim().length > 0;
+}
+
 /** Coding agent CLIs an agent can run on, signed in on this computer with the
  *  person's own plan or key (cognitrix/providers/harness.py HARNESSES). */
 export const HARNESS_PROVIDERS = ['claude-code', 'codex', 'copilot-cli', 'opencode', 'antigravity-cli'];
 
-export function isHarness(provider: string): boolean {
-  return HARNESS_PROVIDERS.includes(provider);
+export function isHarness(provider: string | null | undefined): boolean {
+  if (!provider) return false;
+  return HARNESS_PROVIDERS.includes(provider) || isCustomAcpHarness(provider);
 }
 
 /** How to install and sign in to each CLI (keep in step with HARNESSES). */
@@ -35,6 +44,11 @@ export const HARNESS_MODES = [
 
 /** CLIs that can send their permission prompts to Cognitrix (ASK_HARNESSES in harness.py). */
 export const ASK_HARNESSES = ['claude-code', 'codex', 'copilot-cli', 'opencode', 'antigravity-cli'];
+
+export function isAskHarness(provider: string | null | undefined): boolean {
+  if (!provider) return false;
+  return ASK_HARNESSES.includes(provider) || isCustomAcpHarness(provider);
+}
 
 /** CLIs with a fast mode Cognitrix can turn on (FAST_HARNESSES in harness.py):
  *  Claude Code's fastMode setting and Codex's fast service tier. */
@@ -75,9 +89,103 @@ export const PROVIDER_LABELS: Record<string, string> = {
   'antigravity-cli': 'Antigravity CLI',
 };
 
+const customAcpLabels = new Map<string, string>();
+let customAcpLabelsVersion = 0;
+const customAcpLabelListeners = new Set<() => void>();
+
+function notifyCustomAcpLabels(): void {
+  customAcpLabelsVersion += 1;
+  for (const listener of customAcpLabelListeners) listener();
+}
+
+/** Subscribe to changes in registered custom ACP harness labels (for useSyncExternalStore). */
+export function subscribeCustomAcpLabels(listener: () => void): () => void {
+  customAcpLabelListeners.add(listener);
+  return () => {
+    customAcpLabelListeners.delete(listener);
+  };
+}
+
+/** Monotonic version snapshot of registered custom ACP labels (for useSyncExternalStore). */
+export function getCustomAcpLabelsVersion(): number {
+  return customAcpLabelsVersion;
+}
+
+function normalizeCustomAcpKey(h: { id?: string; provider_key?: string }): string {
+  const raw = (h.provider_key || '').trim();
+  if (raw) return raw.toLowerCase();
+  const id = (h.id || '').trim();
+  if (!id) return '';
+  return isCustomAcpHarness(id) ? id.toLowerCase() : `${CUSTOM_ACP_PREFIX}${id.toLowerCase()}`;
+}
+
+/** Register display labels for configured custom/registry ACP harnesses so
+ *  `providerLabel('acp:<id>')` shows the saved label instead of a prettified fallback.
+ *  Pass `{ merge: true }` when registering a partial subset (e.g. from chat-options)
+ *  so other known labels are preserved. */
+export function setCustomAcpLabels(
+  harnesses: Array<{ id?: string; provider_key?: string; label?: string | null }>,
+  options?: { merge?: boolean },
+): void {
+  if (options?.merge) {
+    let changed = false;
+    for (const h of harnesses) {
+      const key = normalizeCustomAcpKey(h);
+      const label = (h.label || '').trim();
+      if (isCustomAcpHarness(key) && label && customAcpLabels.get(key) !== label) {
+        customAcpLabels.set(key, label);
+        changed = true;
+      }
+    }
+    if (changed) notifyCustomAcpLabels();
+    return;
+  }
+
+  const next = new Map<string, string>();
+  for (const h of harnesses) {
+    const key = normalizeCustomAcpKey(h);
+    const label = (h.label || '').trim();
+    if (isCustomAcpHarness(key) && label) next.set(key, label);
+  }
+  let changed = next.size !== customAcpLabels.size;
+  if (!changed) {
+    for (const [k, v] of next) {
+      if (customAcpLabels.get(k) !== v) {
+        changed = true;
+        break;
+      }
+    }
+  }
+  if (!changed) return;
+  customAcpLabels.clear();
+  for (const [k, v] of next) customAcpLabels.set(k, v);
+  notifyCustomAcpLabels();
+}
+
+export function clearCustomAcpLabels(): void {
+  if (customAcpLabels.size === 0) return;
+  customAcpLabels.clear();
+  notifyCustomAcpLabels();
+}
+
 /** A provider's name as people know it ("Claude Code", not "claude-code"). */
 export function providerLabel(provider: string | null | undefined): string {
-  return PROVIDER_LABELS[provider || ''] || provider || '';
+  const raw = provider || '';
+  if (!raw) return '';
+  if (PROVIDER_LABELS[raw]) return PROVIDER_LABELS[raw];
+  if (isCustomAcpHarness(raw)) {
+    const normalized = raw.trim().toLowerCase();
+    const registered = customAcpLabels.get(normalized);
+    if (registered) return registered;
+    const slug = normalized.slice(CUSTOM_ACP_PREFIX.length).trim();
+    const pretty = slug
+      .split(/[-_\s]+/)
+      .filter(Boolean)
+      .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+      .join(' ');
+    return pretty ? `${pretty} (ACP)` : raw;
+  }
+  return raw;
 }
 
 // Recent models per provider, newest and most useful first. The first one is
@@ -163,7 +271,7 @@ export const BASE_URLS: Record<string, string> = {
 // backend drops it for them (_anthropic_rejects_temperature in base.py).
 export function ignoresTemperature(provider: string, model: string): boolean {
   // The ChatGPT plan route and the coding agent CLIs take no temperature.
-  if (provider === 'chatgpt' || HARNESS_PROVIDERS.includes(provider)) return true;
+  if (provider === 'chatgpt' || isHarness(provider)) return true;
   if (provider !== 'anthropic') return false;
   const m = /^claude-(?:opus|sonnet|haiku|fable|mythos)-(\d+)(?:[-.](\d{1,2}))?(?!\d)/.exec(
     model.trim().toLowerCase().split('/').pop() || '',

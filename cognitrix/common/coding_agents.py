@@ -1,7 +1,7 @@
 """Coding agent CLIs that Cognitrix agents can hand work to.
 
 An agent with the Coding Agent tool can give a coding job to a coding agent
-installed on this computer (Claude Code, Codex, GitHub Copilot CLI,
+installed on this computer (Claude Code, Codex, GitHub Copilot CLI, OpenCode,
 Antigravity CLI). The CLI runs
 headless in a working folder, in the background, through the same registry as
 ``Bash(run_in_background=true)``, so its output is read with Bash Output and
@@ -17,19 +17,22 @@ Modes map to each CLI's own permission settings:
   questions about the code).
 - ``edit``: may edit files in the folder. Claude Code accepts edits but its
   shell commands are refused; Codex runs commands in its workspace sandbox;
+  OpenCode allows edits with shell, web fetch and external paths denied;
   Antigravity CLI accepts edits.
 - ``full``: no limits. The CLI can run any command without asking.
 
 The CLIs sign in with their own login (``claude login``, ``codex login``,
-``copilot login``, ``agy``) or the usual API key variables in the
-environment. That is also how an agent can use a Claude, ChatGPT, Gemini or
-Copilot plan: the plan's own CLI runs unmodified and signs in itself, which
-each provider allows, while handing a plan's sign-in to Cognitrix's own model
-calls is only allowed for ChatGPT (see providers/chatgpt_plan.py).
+``copilot login``, ``opencode auth login``, ``agy``) or the usual API key
+variables in the environment. That is also how an agent can use a Claude,
+ChatGPT, Gemini or Copilot plan: the plan's own CLI runs unmodified and signs
+in itself, which each provider allows, while handing a plan's sign-in to
+Cognitrix's own model calls is only allowed for ChatGPT (see
+providers/chatgpt_plan.py).
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -57,6 +60,7 @@ class CodingAgentCLI:
     install_hint: str
     build: Callable[[str, str | None], list[str]]  # (mode, model) -> args after the program
     mode_notes: dict[str, str]
+    build_env: Callable[[str, str | None], dict[str, str]] | None = None
 
 
 def _claude_args(mode: str, model: str | None) -> list[str]:
@@ -86,6 +90,43 @@ def _copilot_args(mode: str, model: str | None) -> list[str]:
     if model:
         args += ['--model', model]
     return args
+
+
+_OPENCODE_PERMISSIONS: dict[str, dict[str, str]] = {
+    'read_only': {
+        '*': 'deny',
+        'read': 'allow',
+        'glob': 'allow',
+        'grep': 'allow',
+        'list': 'allow',
+        'edit': 'deny',
+        'bash': 'deny',
+        'webfetch': 'deny',
+        'external_directory': 'deny',
+    },
+    'edit': {
+        'edit': 'allow',
+        'bash': 'deny',
+        'webfetch': 'deny',
+        'external_directory': 'deny',
+    },
+    'full': {
+        '*': 'allow',
+    },
+}
+
+
+def _opencode_args(mode: str, model: str | None) -> list[str]:
+    # The task comes in on stdin; permissions are set in OPENCODE_CONFIG_CONTENT.
+    args = ['run', '--format', 'default']
+    if model:
+        args += ['-m', model]
+    return args
+
+
+def _opencode_env(mode: str, model: str | None) -> dict[str, str]:
+    permission = dict(_OPENCODE_PERMISSIONS[mode])
+    return {'OPENCODE_CONFIG_CONTENT': json.dumps({'permission': permission})}
 
 
 def _antigravity_args(mode: str, model: str | None) -> list[str]:
@@ -134,6 +175,17 @@ CLIS: dict[str, CodingAgentCLI] = {
             'full': 'every tool, path and URL allowed',
         },
     ),
+    'opencode': CodingAgentCLI(
+        key='opencode', label='OpenCode', program='opencode',
+        install_hint='npm install -g opencode-ai, then run `opencode auth login`',
+        build=_opencode_args,
+        build_env=_opencode_env,
+        mode_notes={
+            'read_only': 'reads and searches files; edits, commands, web fetch and external paths are denied',
+            'edit': 'edits files; shell commands, web fetch and external paths are denied',
+            'full': 'allows all tools and commands',
+        },
+    ),
     'antigravity': CodingAgentCLI(
         key='antigravity', label='Antigravity CLI', program='agy',
         install_hint=('curl -fsSL https://antigravity.google/cli/install.sh | bash (Windows PowerShell: '
@@ -148,13 +200,15 @@ CLIS: dict[str, CodingAgentCLI] = {
 }
 
 # Order tried when the agent asks for 'auto'.
-PREFERENCE = ('claude', 'codex', 'copilot', 'antigravity')
+PREFERENCE = ('claude', 'codex', 'copilot', 'opencode', 'antigravity')
 
 _ALIASES = {
     'claude': 'claude', 'claude_code': 'claude', 'claude code': 'claude', 'claude-code': 'claude',
     'codex': 'codex', 'openai codex': 'codex', 'codex cli': 'codex', 'codex-cli': 'codex',
     'copilot': 'copilot', 'github copilot': 'copilot', 'copilot cli': 'copilot', 'copilot-cli': 'copilot',
     'github copilot cli': 'copilot', 'gh copilot': 'copilot',
+    'opencode': 'opencode', 'open code': 'opencode', 'opencode-cli': 'opencode',
+    'opencode_cli': 'opencode', 'opencode-ai': 'opencode',
     'antigravity': 'antigravity', 'agy': 'antigravity', 'antigravity cli': 'antigravity',
     'antigravity-cli': 'antigravity', 'antigravity_cli': 'antigravity', 'google antigravity': 'antigravity',
 }
@@ -300,6 +354,12 @@ def pick(agent: str, path: str | None = None) -> tuple[str, str]:
 
 def build_argv(program: str, key: str, mode: str, model: str | None) -> list[str]:
     return [program, *CLIS[key].build(mode, model)]
+
+
+def cli_env(key: str, mode: str, model: str | None = None) -> dict[str, str]:
+    """Extra environment variables for running ``key`` in ``mode``."""
+    builder = CLIS[key].build_env
+    return dict(builder(mode, model)) if builder is not None else {}
 
 
 def describe_installed(path: str | None = None) -> str:

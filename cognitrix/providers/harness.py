@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -54,7 +55,16 @@ from pathlib import Path
 from typing import Any
 
 from cognitrix.errors import ExecutionControlError
-from cognitrix.providers import harness_attach, harness_rpc, harness_tools
+from cognitrix.providers import (
+    acp_protocol,
+    acp_registry,
+    harness_attach,
+    harness_pool,
+    harness_rpc,
+    harness_steering,
+    harness_summary,
+    harness_tools,
+)
 from cognitrix.providers.harness_bridge import Bridge, lendable
 from cognitrix.utils.llm_response import LLMResponse
 
@@ -208,8 +218,53 @@ def removed_message(provider: str | None) -> str:
             "(or for this chat in the chat box's model picker).")
 
 
+def get_harness(provider: str | None) -> Harness | None:
+    """Return the built-in ``Harness`` or an enabled custom ``acp:<id>`` harness."""
+    key = (provider or '').strip().lower()
+    if key in HARNESSES:
+        return HARNESSES[key]
+    if acp_registry.is_custom_acp_provider(key):
+        spec = acp_registry.get_custom_harness(key)
+        if spec is not None and spec.enabled:
+            return Harness(
+                key=spec.provider_key,
+                label=spec.label,
+                program=spec.command,
+                install_hint=f'Install {spec.command} and make sure it is on PATH',
+                models=tuple(spec.models),
+                resumes_with_new_id=False,
+            )
+    return None
+
+
 def is_harness(provider: str | None) -> bool:
-    return (provider or '').strip().lower() in HARNESSES
+    return get_harness(provider) is not None
+
+
+def harness_label(provider: str | None) -> str:
+    """Display label for a built-in or enabled custom ``acp:<id>`` harness."""
+    spec = get_harness(provider)
+    return spec.label if spec is not None else str(provider or '').strip()
+
+
+def all_harnesses() -> dict[str, Harness]:
+    """Built-in harnesses plus enabled custom ``acp:<id>`` harnesses."""
+    result: dict[str, Harness] = dict(HARNESSES)
+    for custom in acp_registry.list_custom_harnesses():
+        if not custom.enabled:
+            continue
+        spec = get_harness(custom.provider_key)
+        if spec is not None:
+            result[custom.provider_key] = spec
+    return result
+
+
+def _is_ask_harness(key: str) -> bool:
+    return key in ASK_HARNESSES or acp_registry.is_custom_acp_provider(key)
+
+
+def _is_forwarded_harness(key: str) -> bool:
+    return key in FORWARDED_HARNESSES or acp_registry.is_custom_acp_provider(key)
 
 
 HARNESS_ALIASES = {'antigravity': 'antigravity-cli', 'agy': 'antigravity-cli', 'copilot': 'copilot-cli'}
@@ -218,10 +273,12 @@ HARNESS_ALIASES = {'antigravity': 'antigravity-cli', 'agy': 'antigravity-cli', '
 
 def harness_key(name: str | None) -> str:
     """The HARNESSES key ``name`` stands for ('codex', 'antigravity' ->
-    'antigravity-cli'), or '' when it names no coding agent CLI."""
+    'antigravity-cli', or an enabled custom 'acp:<id>'), or '' when it names
+    no coding agent CLI."""
     key = (name or '').strip().lower()
     key = HARNESS_ALIASES.get(key, key)
-    return key if key in HARNESSES else ''
+    spec = get_harness(key)
+    return spec.key if spec is not None else ''
 
 
 NO_COMMAND_HARNESSES = frozenset({'claude-code', 'copilot-cli', 'opencode'})
@@ -236,11 +293,12 @@ def cannot_run_here(provider: str | None, *, look_only: bool = False) -> str:
     work nobody started from a chat here (a swarm or team worker): '' when it
     can. CLIs only run on the person's own computer (the desktop app)."""
     key = (provider or '').strip().lower()
-    if key not in HARNESSES:
+    spec = get_harness(key)
+    if spec is None:
         return ''
     from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
 
-    label = HARNESSES[key].label
+    label = spec.label
     if look_only and key not in NO_COMMAND_HARNESSES:
         return f'{label} can still run commands when it only reads, and this part may only look'
     if signed_in_host_process_mode() == HostProcessMode.DENY:
@@ -260,8 +318,11 @@ def find_program(key: str) -> str | None:
 
     from cognitrix.common.shell import child_env
 
-    harness = HARNESSES[key]
-    override = os.environ.get(f"COGNITRIX_{key.upper().replace('-', '_')}_PATH")
+    norm = (key or '').strip().lower()
+    if acp_registry.is_custom_acp_provider(norm):
+        return acp_registry.resolve_custom_acp_program(norm)
+    harness = HARNESSES[norm]
+    override = os.environ.get(f"COGNITRIX_{norm.upper().replace('-', '_')}_PATH")
     if override:
         return override if Path(override).exists() else None
     return shutil.which(harness.program, path=child_env().get('PATH'))
@@ -273,6 +334,12 @@ def installed() -> dict[str, str]:
         program = find_program(key)
         if program:
             found[key] = program
+    for custom in acp_registry.list_custom_harnesses():
+        if not custom.enabled:
+            continue
+        program = acp_registry.resolve_program_command(custom.command)
+        if program:
+            found[custom.provider_key] = program
     return found
 
 
@@ -730,7 +797,7 @@ def remembered(chat_id: str | None, key: str, model: str, cwd: str, *, rpc: bool
         return None
     if (entry.get('harness'), entry.get('model'), entry.get('cwd')) != (key, model, cwd):
         return None
-    if not rpc and key in harness_rpc.RPC_KEYS and entry.get('transport') != 'oneshot':
+    if not rpc and harness_rpc.is_rpc_key(key) and entry.get('transport') != 'oneshot':
         # Saved before sessions said their transport: may be an ACP session id.
         return None
     return entry
@@ -1040,11 +1107,18 @@ def rpc_command(key: str, program: str, *, model: str, effort: str, cwd: str, to
         # session keeps the folder of the turn that made it, deleted by then,
         # and loses the tools (and call_mcp_tool) for good.
         servers.append({'type': 'http', 'name': SERVER_NAME, 'url': tools_url, 'headers': []})
+    elif acp_registry.is_custom_acp_provider(key):
+        spec = acp_registry.get_custom_harness(key)
+        if spec is None or not spec.enabled:
+            raise HarnessError(f'Custom ACP harness {key!r} is not configured or disabled.')
+        env.update(spec.env)
+        if tools_url:
+            servers.append({'type': 'http', 'name': SERVER_NAME, 'url': tools_url, 'headers': []})
     argv = harness_rpc.acp_argv(key, program, model=model, extra_dirs=dirs, effort=effort)
     return argv, env, servers
 
 
-def stdin_message(key: str, text: str, images: list[Any] | tuple[Any, ...] = ()) -> str:
+def stdin_message(key: str, text: str, images: list[Any] | tuple[Any, ...] = (), *, client_composed: bool = False) -> str:
     """What goes on the CLI's stdin for this message.
 
     Claude Code always reads stream-json (build_command's ``stream_input``):
@@ -1052,6 +1126,10 @@ def stdin_message(key: str, text: str, images: list[Any] | tuple[Any, ...] = ())
     while it works (steering, see ``stream``)."""
     inline = [i for i in images if getattr(i, 'inline', False)]
     if key == 'claude-code':
+        if client_composed and text.lstrip().startswith('/'):
+            from cognitrix.providers.base import STEER_NOTE
+
+            text = STEER_NOTE + text
         content: list[dict[str, Any]] = [{'type': 'text', 'text': text}]
         content += [{'type': 'image', 'source': {'type': 'base64', 'media_type': i.mime, 'data': i.data}}
                     for i in inline]
@@ -1846,10 +1924,135 @@ def _is_transient_startup_error(detail: str, *, typed_other: bool = False) -> bo
     return bool(_TRANSIENT_STARTUP_RE.search(text))
 
 
+_PROCESS_SCOPED_MCP_KEYS: frozenset[str] = frozenset({'codex', 'opencode'})
+_POOL_ENV_EXACT_KEYS: frozenset[str] = frozenset({
+    'HOME', 'USERPROFILE', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME',
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
+    'AWS_PROFILE', 'AWS_DEFAULT_REGION', 'AWS_REGION', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN',
+    'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_PROJECT', 'GCLOUD_PROJECT', 'CLOUDSDK_CONFIG',
+    'GH_TOKEN', 'GITHUB_TOKEN', 'GH_HOST', 'GH_CONFIG_DIR', 'COPILOT_GITHUB_TOKEN',
+    'CODEX_HOME', 'OPENAI_BASE_URL', 'OPENAI_ORG_ID', 'OPENAI_PROJECT',
+    'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CONFIG_DIR',
+    'OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'OPENCODE_CONFIG_CONTENT',
+    'GEMINI_CLI_HOME', 'ANTIGRAVITY_HOME', 'AGY_HOME',
+})
+_POOL_ENV_PREFIXES: tuple[str, ...] = (
+    'OPENAI_', 'ANTHROPIC_', 'CLAUDE_', 'CODEX_', 'COPILOT_', 'OPENCODE_',
+    'GEMINI_', 'GOOGLE_API_', 'GOOGLE_GENAI_', 'ANTIGRAVITY_', 'AGY_',
+    'OPENROUTER_', 'AZURE_OPENAI_', 'VERTEX_',
+)
+_POOL_ENV_SUFFIXES: tuple[str, ...] = (
+    '_API_KEY', '_AUTH_TOKEN', '_ACCESS_TOKEN', '_BASE_URL', '_ENDPOINT',
+)
+
+
+def _pool_env_for_hash(env_extra: dict[str, str] | None) -> dict[str, str]:
+    """Relevant ambient ``child_env()`` credential/config keys merged with ``env_extra``."""
+    merged: dict[str, str] = {}
+    try:
+        from cognitrix.common.shell import child_env
+
+        base = child_env()
+    except Exception:  # noqa: BLE001
+        base = {}
+    for k, v in base.items():
+        up = str(k).upper()
+        if (
+            up in _POOL_ENV_EXACT_KEYS
+            or up.startswith(_POOL_ENV_PREFIXES)
+            or up.endswith(_POOL_ENV_SUFFIXES)
+        ):
+            merged[str(k)] = str(v)
+    if env_extra:
+        for k, v in env_extra.items():
+            merged[str(k)] = str(v)
+    return merged
+
+
+def _pool_caller_id(info: TurnInfo | None, ctx_now: Any, chat_id: str | None) -> str:
+    """Deterministic caller/chat/agent isolation key for warm process pooling."""
+    qctx = None
+    try:
+        from cognitrix.questions.broker import question_turn_ctx
+
+        qctx = question_turn_ctx.get()
+    except Exception:  # noqa: BLE001
+        pass
+    user = str(
+        (getattr(qctx, 'user_key', '') if qctx is not None else '')
+        or (getattr(ctx_now, 'user_id', '') if ctx_now is not None else '')
+        or ''
+    ).strip()
+    chat = str(
+        (info.chat if info is not None else '')
+        or chat_id
+        or (getattr(qctx, 'session_id', '') if qctx is not None else '')
+        or (getattr(ctx_now, 'session_id', '') if ctx_now is not None else '')
+        or ''
+    ).strip()
+    agent = str(
+        (getattr(ctx_now, 'agent_id', '') if ctx_now is not None else '')
+        or (getattr(qctx, 'agent_name', '') if qctx is not None else '')
+        or ''
+    ).strip()
+    parts = [p for p in (f'u:{user}' if user else '', f'a:{agent}' if agent else '', f'c:{chat}' if chat else '') if p]
+    return '|'.join(parts)
+
+
+def _tools_hash(lent: list[dict[str, Any]], *, has_approve: bool) -> str:
+    """Deterministic digest of lent MCP tool names/schemas and approval exposure."""
+    if not lent and not has_approve:
+        return ''
+    items = sorted(
+        (
+            str(t.get('name') or ''),
+            str(t.get('source_name') or ''),
+            str(t.get('description') or ''),
+            t.get('input_schema') if isinstance(t.get('input_schema'), dict) else {},
+        )
+        for t in lent
+    )
+    payload = json.dumps(
+        {'tools': items, 'approve': bool(has_approve)},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(',', ':'),
+    ).encode('utf-8')
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _make_pool_key(**kwargs: Any) -> harness_pool.PoolKey:
+    """Build ``PoolKey``, passing optional fields only when accepted by its signature."""
+    params = inspect.signature(harness_pool.PoolKey).parameters
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    filtered = kwargs if accepts_var_kw else {k: v for k, v in kwargs.items() if k in params}
+    return harness_pool.PoolKey(**filtered)
+
+
+def _rebind_bridge(bridge: Any, **kwargs: Any) -> None:
+    """Call ``bridge.rebind(...)``, passing optional kwargs (e.g. ``rotate_token``) when supported."""
+    rebind = bridge.rebind
+    params = inspect.signature(rebind).parameters
+    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    filtered = kwargs if accepts_var_kw else {k: v for k, v in kwargs.items() if k in params}
+    rebind(**filtered)
+
+
+def _strip_steer_note(text: str) -> str:
+    """Strip the leading ``STEER_NOTE`` header added by ``_CliSteering.take()``."""
+    from cognitrix.providers.base import STEER_NOTE
+
+    if text.startswith(STEER_NOTE):
+        return text[len(STEER_NOTE):]
+    return text
+
+
 async def stream(llm: Any, messages: list[dict[str, Any]], effort: str = '') -> AsyncIterator[LLMResponse]:
     """Run one chat turn on the CLI, yielded like base.py's stream handler."""
     key = str(llm.provider).lower()
-    harness = HARNESSES[key]
+    harness = get_harness(key)
+    if harness is None:
+        raise KeyError(key)
     raw_model = str(getattr(llm, 'model', '') or '').strip()
     model = '' if (raw_model in ('default', 'auto') and key != 'copilot-cli') else raw_model
     timer = _CliTimer(key, model)
@@ -1893,12 +2096,19 @@ async def _stream_attempt(
     from cognitrix.providers.base import record_usage
 
     key = str(llm.provider).lower()
-    harness = HARNESSES[key]
+    harness = get_harness(key)
+    if harness is None:
+        raise KeyError(key)
     raw_model = str(getattr(llm, 'model', '') or '').strip()
     model = '' if (raw_model in ('default', 'auto') and key != 'copilot-cli') else raw_model
     response = LLMResponse()
     proc: subprocess.Popen | None = None
     driver: Any = None
+    peer: Any = None
+    reading: asyncio.Task | None = None
+    pooled: harness_pool.PooledProcess | None = None
+    pooled_reused = False
+    turn_succeeded = False
     helpers: list[asyncio.Task] = []
     bridge: Any = None
     settings_file: str | None = None
@@ -2068,7 +2278,7 @@ async def _stream_attempt(
         approver = info.approve if info is not None else None
         if nested and mode in ('edit', 'full'):
             inner, outer = nested[0]
-            if key in ASK_HARNESSES and approver is not None:
+            if _is_ask_harness(key) and approver is not None:
                 approver, mode = checked_approver(approver, mode), 'ask'
                 note = (f"'{inner.label}' is read only inside '{outer.label}', so Cognitrix checks "
                         f"each change {harness.label} makes this turn.\n")
@@ -2077,7 +2287,7 @@ async def _stream_attempt(
                 note = (f"'{inner.label}' is read only inside '{outer.label}', and {harness.label} can't "
                         "keep out of it on its own, so it only reads this turn.\n")
             preflight_notes.append(note)
-        can_ask = mode == 'ask' and key in ASK_HARNESSES and info is not None and approver is not None
+        can_ask = mode == 'ask' and _is_ask_harness(key) and info is not None and approver is not None
         extra_dirs, held = extra_folders(chat_folders, cwd, mode if mode != 'ask' or can_ask else 'edit', key)
         # Lend the CLI this agent's own tools for the turn (harness_bridge.py),
         # and its file reading tools for read-only folders the CLI isn't given.
@@ -2093,15 +2303,18 @@ async def _stream_attempt(
         # the person as Cognitrix cards, as in 'ask' runs. Read-only runs keep
         # each CLI's own read-only mode (READ_ONLY_FORWARDED).
         forwarded = approver is not None and (
-            (mode == 'edit' and key in FORWARDED_HARNESSES)
+            (mode == 'edit' and _is_forwarded_harness(key))
             or (mode == 'read_only' and key in READ_ONLY_FORWARDED))
         asks_reads = forwarded and key in PROMPT_TOOL_HARNESSES
         # The other CLIs ask over their own protocol, for this turn (harness_rpc.py).
         # 'full' runs use it too: a message the person sends while the CLI works
-        # reaches it only there (``steer`` below). Read-only runs keep each CLI's
-        # own read-only mode, so they take such messages at the turn's end.
-        autonomous = mode == 'full' and key in harness_rpc.RPC_KEYS
-        rpc = ((can_ask or forwarded) and key in harness_rpc.RPC_KEYS) or autonomous
+        # reaches it only there (``steer`` below). Custom ``acp:*`` harnesses
+        # always run over ACP RPC (they have no one-shot CLI dialect).
+        custom_acp = acp_registry.is_custom_acp_provider(key)
+        custom_spec = acp_registry.get_custom_harness(key) if custom_acp else None
+        custom_auth_method = (custom_spec.auth_method if custom_spec is not None else '').strip()
+        autonomous = mode == 'full' and harness_rpc.is_rpc_key(key)
+        rpc = ((can_ask or forwarded) and harness_rpc.is_rpc_key(key)) or autonomous or custom_acp
         known = remembered(chat_id, key, model, cwd, rpc=rpc)
         digest = prompt_digest(instructions)
         note_digest = known.get('note', '') if known else ''
@@ -2114,13 +2327,18 @@ async def _stream_attempt(
         else:
             resume, text = None, first_message(instructions, earlier, new_message)
         new_session = str(uuid.uuid4()) if harness.resumes_with_new_id and not resume else None
-        turn_approver = mode_approver(approver, harness.label, mode) if forwarded else approver
+        if custom_acp and mode == 'read_only':
+            turn_approver = mode_approver(approver, harness.label, 'read_only') if approver is not None else None
+        else:
+            turn_approver = mode_approver(approver, harness.label, mode) if forwarded else approver
         loop = asyncio.get_running_loop()
         events: asyncio.Queue = asyncio.Queue()
-        if lent or asking or asks_reads:
+        need_bridge = bool(lent or asking or asks_reads)
+        call_lent = None
+        if need_bridge:
             real_call = info.call_tool
 
-            async def call_lent(name: str, arguments: dict[str, Any]) -> Any:
+            async def _call_lent(name: str, arguments: dict[str, Any]) -> Any:
                 nonlocal lent_called
                 lent_called = True
                 # A lent tool shows its own card (sessions/base.py). Let the
@@ -2134,15 +2352,87 @@ async def _stream_attempt(
                     pass
                 return await real_call(name, arguments)
 
+            call_lent = _call_lent
+        bridge_approve = approver if asking else turn_approver if asks_reads else None
+        # Compute preliminary pool key for warm RPC process lookup before starting
+        # a new loopback MCP Bridge or spawning a fresh CLI subprocess.
+        caller_id = _pool_caller_id(info, ctx_now, chat_id)
+        pool_eligible = harness_pool.pool.can_pool(key, rpc=rpc)
+        # Codex passes the loopback bridge URL in startup argv; without a caller
+        # or resumed session identity, never pool a bridge-enabled Codex process
+        # across unrelated chats.
+        if key == 'codex' and need_bridge and not caller_id and not resume:
+            pool_eligible = False
+        pool_key: harness_pool.PoolKey | None = None
+        if pool_eligible:
+            # Compute deterministic env hash (relevant ambient child_env() keys +
+            # env_extra without tools_url, which is captured by mcp_enabled on the
+            # pooled Bridge) so credential or CLI config changes never cross-reuse.
+            extra_dirs_for_key = list(extra_dirs)
+            if attached and key != 'codex':
+                extra_dirs_for_key = [*extra_dirs_for_key, harness_attach.folder_of(attached)]
+            added_preview = system_prompt(instructions) if takes_system_prompt(key) else ''
+            prompt_file_preview = prompt_file_for(added_preview) if added_preview else None
+            fast_preview = fast_mode_for(llm)
+            pool_tools_hash = (
+                _tools_hash(lent, has_approve=bridge_approve is not None)
+                if need_bridge and key in _PROCESS_SCOPED_MCP_KEYS
+                else ''
+            )
+            try:
+                argv_preview, env_preview, _srv_p = rpc_command(
+                    key, program, model=model, effort=effort, cwd=cwd, tools_url=None, mode=mode,
+                    extra_dirs=extra_dirs_for_key, fast=fast_preview, prompt_file=prompt_file_preview,
+                    read_files=[a.path for a in attached],
+                )
+                pool_env = _pool_env_for_hash(env_preview)
+                if custom_auth_method:
+                    pool_env['COGNITRIX_ACP_AUTH_METHOD'] = custom_auth_method
+                pool_key = _make_pool_key(
+                    key=key,
+                    program=harness_pool.norm_program(program),
+                    cwd=cwd,
+                    extra_dirs=tuple(extra_dirs_for_key),
+                    model=model,
+                    effort=effort,
+                    env_hash=harness_pool.env_hash(pool_env),
+                    argv_hash=harness_pool.argv_hash(argv_preview[1:] if argv_preview else ()),
+                    mode=mode,
+                    mcp_enabled=need_bridge,
+                    caller_id=caller_id,
+                    tools_hash=pool_tools_hash,
+                )
+            except Exception:  # noqa: BLE001
+                pool_key = None
+        if pool_key is not None:
+            pooled = harness_pool.pool.acquire(pool_key, session_id=resume or '', loop=loop)
+            if pooled is not None:
+                pooled_reused = True
+                if pooled.bridge is not None:
+                    bridge = pooled.bridge
+                    if need_bridge:
+                        rotate_bridge_token = harness_rpc.is_acp_key(key) and key not in _PROCESS_SCOPED_MCP_KEYS
+                        _rebind_bridge(
+                            bridge,
+                            tools=lent,
+                            call_tool=call_lent,
+                            approve=bridge_approve,
+                            context=contextvars.copy_context(),
+                            rotate_token=rotate_bridge_token,
+                        )
+                    else:
+                        bridge.unbind()
+        if need_bridge and bridge is None:
             try:
                 bridge = await Bridge(
                     tools=lent, call_tool=call_lent,
-                    approve=approver if asking else turn_approver if asks_reads else None,
+                    approve=bridge_approve,
                     context=contextvars.copy_context(),
                 ).start()
             except Exception as exc:  # noqa: BLE001 - the turn still works without them
                 logger.warning('Could not lend tools to %s: %s', harness.label, exc)
                 bridge = None
+                pool_key = None
         if mode == 'ask' and not rpc and not (asking and bridge is not None):
             # Nobody to ask. 'edit' lets the CLI change files in the folder and
             # refuses whatever it would have asked about; with a read-only
@@ -2250,24 +2540,76 @@ async def _stream_attempt(
         # Claude Code's stdin stays open until it finishes the turn, for messages
         # the person sends meanwhile: it reads them after its current tool call.
         stdin_open = key == 'claude-code' and not rpc
-        # The chat's last CLI may still be closing down after its answer:
-        # let it finish saving its session before this one resumes it.
-        await _wait_exited(chat_id)
-        proc = _spawn(argv, None if rpc else stdin_message(key, text, attached), cwd, env_extra, loop, queue,
-                      keep_open=stdin_open)
+        if pooled_reused and pooled is not None:
+            proc = pooled.proc
+            queue = pooled.queue
+            peer = pooled.peer
+            reading = pooled.peer_task
+        else:
+            # The chat's last CLI may still be closing down after its answer:
+            # let it finish saving its session before this one resumes it.
+            await _wait_exited(chat_id)
+            proc = _spawn(argv, None if rpc else stdin_message(key, text, attached), cwd, env_extra, loop, queue,
+                          keep_open=stdin_open)
         if rpc:
             def _emit_rpc(batch: list[Event]) -> None:
                 if batch:
                     timer.event()
                 events.put_nowait(batch)
 
+            # ACP agents report their version in initialize (agentInfo.version /
+            # info.version), which AcpTurn picks up without spawning an extra
+            # --version subprocess on every turn.
+            mcp_over_acp = (
+                acp_protocol.McpOverAcpBridge(bridge=bridge)
+                if bridge is not None and harness_rpc.is_acp_key(key)
+                else None
+            )
             driver = harness_rpc.driver_for(
-                key, label=harness.label, emit=_emit_rpc, approve=turn_approver,
-                lent=frozenset(t['name'] for t in lent), event_type=Event, mode=mode)
-            peer = harness_rpc.Peer(proc, queue, jsonrpc=key != 'codex', on_request=driver.on_request,
-                                    on_notification=driver.on_notification)
-            reading = loop.create_task(peer.run())
-            helpers.append(reading)
+                key,
+                label=harness.label,
+                emit=_emit_rpc,
+                approve=turn_approver,
+                lent=frozenset(t['name'] for t in lent),
+                event_type=Event,
+                mode=mode,
+                mcp_bridge=mcp_over_acp,
+                initialized_caps=pooled.metadata.get('acp_caps') if pooled_reused and pooled is not None else None,
+                raw_init_result=pooled.metadata.get('raw_init') if pooled_reused and pooled is not None else None,
+                already_initialized=bool(pooled_reused and pooled is not None and pooled.metadata.get('initialized')),
+                enable_mcp_over_acp=mcp_over_acp is not None,
+                auth_method=custom_auth_method,
+            )
+            turn_ctx = contextvars.copy_context()
+            if pooled_reused and peer is not None and reading is not None:
+                driver.peer = peer
+                peer.rebind_handlers(driver.on_request, driver.on_notification, context=turn_ctx)
+            else:
+                peer = harness_rpc.Peer(
+                    proc,
+                    queue,
+                    jsonrpc=key != 'codex',
+                    on_request=driver.on_request,
+                    on_notification=driver.on_notification,
+                    context=turn_ctx,
+                )
+                driver.peer = peer
+                reading = loop.create_task(peer.run())
+                helpers.append(reading)
+                # Only register real subprocesses (or explicitly marked poolable
+                # test doubles) in the warm pool so unit tests using mock procs
+                # keep deterministic per-turn teardown.
+                if pool_key is not None and bool(getattr(proc, '_poolable', isinstance(proc, subprocess.Popen))):
+                    pooled = harness_pool.pool.register_active(harness_pool.PooledProcess(
+                        pool_key=pool_key,
+                        proc=proc,
+                        queue=queue,
+                        peer=peer,
+                        bridge=bridge if (bridge is None or hasattr(bridge, 'rebind')) else None,
+                        session_id=resume or '',
+                        loop=loop,
+                        peer_task=reading,
+                    ))
 
             async def drive() -> None:
                 try:
@@ -2324,7 +2666,7 @@ async def _stream_attempt(
             helpers.append(loop.create_task(pump()))
         timer.open()
         # ACP streams text in pieces even for CLIs whose one-shot output is whole messages.
-        whole = key in WHOLE_MESSAGES and not (rpc and key in harness_rpc.ACP_KEYS)
+        whole = key in WHOLE_MESSAGES and not (rpc and harness_rpc.is_acp_key(key))
         session = resume or new_session or ''
         windows: dict[str, int] = {}
         step_context: dict[str, int] = {}
@@ -2348,21 +2690,40 @@ async def _stream_attempt(
         ended_turns = 0
         streamed = False
         """Text came since the CLI's last finished turn (Claude Code's result)."""
+        steer_deferred = False
 
         def can_steer() -> bool:
+            if steer_deferred:
+                return False
             if driver is not None:
                 return driver.can_steer()
             return stdin_open
 
-        async def send_steer(message: str) -> bool:
+        async def send_steer(message: str, raw_messages: tuple[str, ...] = ()) -> bool:
+            nonlocal steer_deferred
             left = max(0.0, deadline - time.monotonic())
             if driver is not None:
                 return await driver.steer(message, timeout=left)
             if not stdin_open:
                 return False
+            client_composed = False
+            if key == 'claude-code':
+                candidates = raw_messages or (_strip_steer_note(message),)
+                decisions = [
+                    harness_steering.resolve_steering_policy('claude-code', text=raw_text)
+                    for raw_text in candidates
+                ]
+                if any(d.strategy == harness_steering.SteeringStrategy.DEFER_TO_NEXT_TURN for d in decisions):
+                    # Slash commands (e.g. /compact, /clear, /plan, /review) must wait
+                    # for their own turn; pause mid-turn steering to avoid spinning.
+                    steer_deferred = True
+                    return False
+                client_composed = any(d.client_composed for d in decisions)
             try:
-                return await asyncio.wait_for(asyncio.to_thread(_write_stdin, proc, stdin_message(key, message)),
-                                              timeout=left)
+                return await asyncio.wait_for(
+                    asyncio.to_thread(_write_stdin, proc, stdin_message(key, message, client_composed=client_composed)),
+                    timeout=left,
+                )
             except TimeoutError:
                 _stop(proc)  # out of time with a full pipe: ending it frees the writer
                 return False
@@ -2404,8 +2765,12 @@ async def _stream_attempt(
                 taking = steer.take()
                 if taking is not None:
                     messages_taken, steer_text = taking
+                    raw_messages = tuple(
+                        str(getattr(m, 'content', m) or '')
+                        for m in (messages_taken or ())
+                    )
                     try:
-                        sent = await send_steer(steer_text)
+                        sent = await send_steer(steer_text, raw_messages=raw_messages)
                     except asyncio.CancelledError:
                         steer.refuse(messages_taken)
                         raise
@@ -2762,6 +3127,7 @@ async def _stream_attempt(
         if usage:
             response.usage = {k: v for k, v in usage.items() if k != 'context_tokens'}
             record(fields)
+        turn_succeeded = True
         response.current_chunk = closing
         yield response
     except _RetryableStartupError:
@@ -2786,34 +3152,90 @@ async def _stream_attempt(
                 _limits().refresh_soon(key)
             except Exception:  # noqa: BLE001
                 pass
-        if driver is not None:
-            await driver.cancel()
-        for task in helpers:
-            if not task.done():
-                task.cancel()
-        if retrying and helpers:
-            await asyncio.gather(*helpers, return_exceptions=True)
-        if proc is not None:
-            proc.detached = True  # type: ignore[attr-defined]  # this turn reads no more of it
-            if answered and not retrying and not errors and proc.poll() is None:
-                _exit_later(proc, chat_id)
-            else:
-                _stop(proc)
-        if bridge is not None:
-            await bridge.stop()
-        if not retrying and bridge is not None and lent and key == 'antigravity-cli' and not bridge.listed:
-            # The tools reach agy through a workspace folder; say so if it never looked.
-            logger.warning('%s did not load the lent Cognitrix tools this turn.', harness.label)
-        if held_tools_dir:
-            _release_tools_dir(held_tools_dir)
-        if settings_file and not keep_settings_dir:
-            try:
-                if os.path.isdir(settings_file):
-                    shutil.rmtree(settings_file, ignore_errors=True)
-                else:
-                    os.unlink(settings_file)
-            except OSError:
-                pass
+        cancel_exc: BaseException | None = None
+        parked = False
+        try:
+            if pooled is not None:
+                if driver is not None and not turn_succeeded:
+                    try:
+                        await driver.cancel()
+                    except BaseException as exc:  # noqa: BLE001
+                        if not isinstance(exc, Exception):
+                            cancel_exc = exc
+                        else:
+                            logger.debug('driver.cancel() failed during teardown', exc_info=True)
+                if peer is not None and hasattr(peer, 'unbind_handlers'):
+                    peer.unbind_handlers()
+                if turn_succeeded and driver is not None:
+                    if getattr(driver, 'capabilities', None) is not None:
+                        pooled.metadata['acp_caps'] = driver.capabilities
+                        pooled.metadata['raw_init'] = getattr(driver, '_raw_init_result', None)
+                        pooled.protocol_version = getattr(driver, 'acp_generation', 1)
+                    if getattr(driver, '_already_initialized', False):
+                        pooled.metadata['initialized'] = True
+                can_reuse = (
+                    turn_succeeded
+                    and not retrying
+                    and not errors
+                    and cancel_exc is None
+                    and peer is not None
+                    and not getattr(peer, 'closed', True)
+                    and not getattr(peer, '_write_error', '')
+                    and (reading is None or not reading.done())
+                    and (bridge is None or pooled.bridge is bridge)
+                    and (pooled.pool_key.mcp_enabled == (pooled.bridge is not None))
+                )
+                parked = harness_pool.pool.release(
+                    pooled,
+                    session_id=locals().get('session', '') or '',
+                    reusable=can_reuse,
+                )
+            elif driver is not None:
+                try:
+                    await driver.cancel()
+                except BaseException as exc:  # noqa: BLE001
+                    if not isinstance(exc, Exception):
+                        cancel_exc = exc
+                    else:
+                        logger.debug('driver.cancel() failed during teardown', exc_info=True)
+            for task in helpers:
+                if parked and task is reading:
+                    continue
+                if not task.done():
+                    task.cancel()
+            if retrying and helpers:
+                await asyncio.gather(*helpers, return_exceptions=True)
+            if not parked:
+                if proc is not None and pooled is None:
+                    proc.detached = True  # type: ignore[attr-defined]  # this turn reads no more of it
+                    if answered and not retrying and not errors and cancel_exc is None and proc.poll() is None:
+                        _exit_later(proc, chat_id)
+                    else:
+                        _stop(proc)
+                if bridge is not None and (pooled is None or pooled.bridge is not bridge):
+                    try:
+                        await bridge.stop()
+                    except BaseException as exc:  # noqa: BLE001
+                        if not isinstance(exc, Exception) and cancel_exc is None:
+                            cancel_exc = exc
+                        elif isinstance(exc, Exception):
+                            logger.debug('bridge.stop() failed during teardown', exc_info=True)
+        finally:
+            if not retrying and bridge is not None and lent and key == 'antigravity-cli' and not bridge.listed:
+                # The tools reach agy through a workspace folder; say so if it never looked.
+                logger.warning('%s did not load the lent Cognitrix tools this turn.', harness.label)
+            if held_tools_dir:
+                _release_tools_dir(held_tools_dir)
+            if settings_file and not keep_settings_dir:
+                try:
+                    if os.path.isdir(settings_file):
+                        shutil.rmtree(settings_file, ignore_errors=True)
+                    else:
+                        os.unlink(settings_file)
+                except OSError:
+                    pass
+        if cancel_exc is not None:
+            raise cancel_exc
 
 
 def _limits():
@@ -2865,34 +3287,15 @@ async def respond(llm: Any, messages: list[dict[str, Any]], effort: str = '') ->
 
 # --- isolated background summarization (no tools, no workspace) ---------------
 
-# Codex CLI (`codex exec`) has no verified flag disabling built-in tools/shell
-# (`--sandbox read-only` still permits reading host files like ~/.ssh or .env),
-# so Codex is intentionally excluded here and falls back to the API summarizer.
-BACKGROUND_SUMMARY_HARNESSES = frozenset({'claude-code', 'opencode'})
+BACKGROUND_SUMMARY_HARNESSES = harness_summary.BACKGROUND_SUMMARY_HARNESSES
 """CLIs that support a verified strict tool-free headless background summary
-for CLI-only users when no separate API key is configured."""
+for CLI-only users when no separate API key is configured. Delegated to
+``cognitrix.providers.harness_summary``."""
 
 
 def can_background_summarize(provider: str | None) -> tuple[bool, str]:
     """(usable, program_or_reason) for isolated CLI background summarization."""
-    key = (provider or '').strip().lower()
-    if key == 'codex':
-        return (
-            False,
-            'Codex CLI has no verified tool-free mode for untrusted chat compaction; '
-            'falling back to the API summarizer.',
-        )
-    if key not in BACKGROUND_SUMMARY_HARNESSES:
-        return False, f'{key or "This provider"} does not support background CLI summarization.'
-    from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
-
-    label = HARNESSES[key].label
-    if signed_in_host_process_mode() == HostProcessMode.DENY:
-        return False, f'{label} runs only in the desktop app, not on this server.'
-    program = find_program(key)
-    if not program:
-        return False, f'{label} is not installed on this computer.'
-    return True, program
+    return harness_summary.can_background_summarize(provider)
 
 
 def build_background_summary_command(
@@ -2900,47 +3303,8 @@ def build_background_summary_command(
 ) -> tuple[list[str], dict[str, str]] | None:
     """Build a strictly isolated, non-interactive, no-tools CLI command for
     background history compaction, or ``None`` when the harness cannot be made
-    strictly tool-free (e.g. Codex CLI).
-
-    Always reads its prompt from stdin and runs inside an empty throwaway
-    ``cwd`` with no MCP bridge, no user/project settings hooks, and no session
-    persistence.
-    """
-    if key == 'codex':
-        # `codex exec --sandbox read-only -c approval_policy=never` still lets
-        # Codex invoke shell/read tools against host files; return None so
-        # compaction falls back to the API summarizer.
-        return None
-    if key == 'claude-code':
-        argv = [
-            program, '-p',
-            '--output-format', 'stream-json',
-            '--verbose',
-            '--permission-mode', 'plan',
-            '--tools', '',
-            '--strict-mcp-config',
-            '--setting-sources', '',
-            '--no-session-persistence',
-            '--disable-slash-commands',
-        ]
-        if model:
-            argv += ['--model', model]
-        return argv, {}
-    if key == 'opencode':
-        config = {
-            'permission': {
-                '*': 'deny',
-                'edit': 'deny',
-                'bash': 'deny',
-                'webfetch': 'deny',
-                'external_directory': 'deny',
-            },
-        }
-        argv = [program, 'run', '--format', 'json', '--pure', '--dir', cwd]
-        if model:
-            argv += ['-m', model]
-        return argv, {'OPENCODE_CONFIG_CONTENT': json.dumps(config)}
-    raise HarnessError(f'{key!r} does not support isolated background summarization.')
+    strictly tool-free (e.g. Codex CLI, Copilot CLI, Antigravity CLI)."""
+    return harness_summary.build_background_summary_command(key, program, model=model, cwd=cwd)
 
 
 _DEFAULT_BACKGROUND_SUMMARY_GUARD = (

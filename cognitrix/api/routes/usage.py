@@ -63,7 +63,7 @@ def sandbox_person(ctx: AuthContext) -> str:
 
 
 @usage_api.get('/harness-limits/fallbacks')
-async def get_harness_fallbacks(provider: str = Query(..., max_length=40), model: str = Query('', max_length=200),
+async def get_harness_fallbacks(provider: str = Query(..., max_length=80), model: str = Query('', max_length=200),
                                 ctx: AuthContext = Depends(jwt_only)):
     """What a chat on this CLI can use while its limit is out: another plan, or the same model on an API key."""
     import asyncio
@@ -75,7 +75,7 @@ async def get_harness_fallbacks(provider: str = Query(..., max_length=40), model
     from cognitrix.usage import harness_limits
 
     key = provider.strip().lower()
-    if key not in harness.HARNESSES or signed_in_host_process_mode() == HostProcessMode.DENY:
+    if not harness.is_harness(key) or signed_in_host_process_mode() == HostProcessMode.DENY:
         raise HTTPException(status_code=404, detail='Not a coding agent CLI')
     return await asyncio.to_thread(harness_limits.fallbacks, key, model, agent_access.owner_key(ctx.user))
 
@@ -86,7 +86,7 @@ class HoldBody(BaseModel):
     """The failed turn, counted as rewind counts (the person's n-th message)."""
     expected: str = Field(..., min_length=1, max_length=100_000)
     """That message's text as the page shows it: it must still be the chat's last, unanswered turn."""
-    provider: str = Field('', max_length=60)
+    provider: str = Field('', max_length=80)
     """The model the chat runs on now; pinned with the message (the agent's own if empty)."""
     model: str = Field('', max_length=200)
     at: str | None = Field(None, max_length=60)

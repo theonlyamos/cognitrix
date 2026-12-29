@@ -1,11 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { HARNESS_INSTALL, HARNESS_PROVIDERS, PROVIDER_LABELS } from '@/lib/providers';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { HARNESS_INSTALL, HARNESS_PROVIDERS, PROVIDER_LABELS, setCustomAcpLabels } from '@/lib/providers';
 import ProviderIcon from '@/components/ProviderIcon';
 import { useSystemInfo } from '@/hooks/useSystemInfo';
+import { invalidateCustomAcpHarnessesCache } from '@/hooks/useCustomAcpHarnesses';
+import { clearModelCache } from '@/lib/liveModels';
 import {
-  cancelPlanLogin, checkPlanLogin, loadCodingClis, loadPlanSignIns, loadSandboxClis, removePlanSignIn,
-  savePlanSignIn, startPlanLogin, updateCodingCli, updating,
-  type CodingCli, type CodingClis, type PlanSignIn, type PlanSignIns, type SandboxClis,
+  cancelPlanLogin, checkPlanLogin, deleteCustomAcpHarness, loadAcpRegistry, loadCodingClis,
+  loadCustomAcpHarnesses, loadPlanSignIns, loadSandboxClis, removePlanSignIn,
+  saveCustomAcpHarness, savePlanSignIn, startPlanLogin, updateCodingCli, updating,
+  type AcpRegistryAgent, type AcpRegistryResponse, type CodingCli, type CodingClis,
+  type CustomAcpHarness, type PlanSignIn, type PlanSignIns, type SandboxClis,
 } from '@/lib/codingClis';
 import { updateSandbox } from '@/lib/sandbox';
 import { forgetLimits } from '@/lib/harnessLimits';
@@ -402,6 +406,7 @@ export function CodingAgents() {
       <>
         <InstalledOnly harnesses={info?.harnesses} loaded={!!info} reload={reload} />
         <div className="-mt-4 mb-6 empty:hidden"><SandboxPlanSignIn sandboxOn={!!sandbox?.enabled} /></div>
+        <div className="-mt-4 mb-6 empty:hidden"><CustomAcpSection onChanged={reload} /></div>
       </>
     );
   }
@@ -460,6 +465,7 @@ export function CodingAgents() {
       </Group>
       {sandbox && <SandboxSection sandbox={sandbox} onUpdated={() => void load()} />}
       <SandboxPlanSignIn sandboxOn={!!sandbox?.enabled} />
+      <CustomAcpSection onChanged={reload} />
     </div>
   );
 }
@@ -480,6 +486,542 @@ function CliStatus({ cli, onUpdate }: { cli: CodingCli; onUpdate: () => void }) 
   if (cli.update_available) return <StatusPill tone="warn">{tr('ui.settings.codingAgents.updateAvailable')}</StatusPill>;
   if (cli.latest) return <StatusPill tone="ok">{tr('ui.settings.codingAgents.upToDate')}</StatusPill>;
   return <StatusPill tone="ok">{tr('ui.settings.codingAgents.installed')}</StatusPill>;
+}
+
+const VALID_CUSTOM_ACP_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+/** Sanitize a registry ID to a valid custom ACP harness slug (`^[a-z0-9][a-z0-9_-]{0,63}$`),
+ *  or return undefined if no valid slug can be derived (letting the backend derive one). */
+export function sanitizeCustomAcpId(raw: string): string | undefined {
+  const slug = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/-+/g, '-')
+    .slice(0, 64)
+    .replace(/[-_]+$/, '');
+  return slug && VALID_CUSTOM_ACP_ID_RE.test(slug) ? slug : undefined;
+}
+
+/** Format CLI args into a shell-style string, quoting args containing spaces, quotes, or backslashes. */
+export function formatCliArgs(args: string[]): string {
+  return args
+    .map((arg) => {
+      if (arg === '') return '""';
+      if (/[\s"'\\]/.test(arg)) {
+        return `"${arg.replace(/([\\"])/g, '\\$1')}"`;
+      }
+      return arg;
+    })
+    .join(' ');
+}
+
+/** Split space-separated CLI args with a shell-style scanner handling embedded quotes
+ *  (e.g. `--flag="value with spaces"`) and `\"` / `\\` escapes. */
+export function parseCliArgs(raw: string): string[] {
+  const out: string[] = [];
+  let current = '';
+  let inToken = false;
+  let quote: '"' | "'" | null = null;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null;
+      } else if (ch === '\\' && i + 1 < raw.length) {
+        const next = raw[i + 1];
+        if (next === '"' || next === '\\') {
+          current += next;
+          i += 1;
+        } else {
+          current += ch;
+        }
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        out.push(current);
+        current = '';
+        inToken = false;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < raw.length) {
+      current += raw[i + 1];
+      inToken = true;
+      i += 1;
+      continue;
+    }
+    current += ch;
+    inToken = true;
+  }
+  if (inToken) out.push(current);
+  return out;
+}
+
+/** Parse comma-separated default model names. */
+function parseModelList(raw: string): string[] {
+  return raw.split(',').map((s) => s.trim()).filter(Boolean);
+}
+
+// i18n-ignore
+const LINKED_TO_REGISTRY_LABEL = 'Linked to registry:';
+
+const inputFieldClass = 'h-9 w-full min-w-0 rounded-lg border border-line bg-bg px-2.5 text-[12.5px] text-fg outline-none focus:border-accent md:h-8';
+
+/** Settings › Models and keys: user-configured and registry ACP harnesses
+ *  (GET/POST/DELETE /system/coding-agents/acp/custom, GET /system/coding-agents/acp/registry).
+ *  Hides cleanly when the backend does not expose the ACP routes (403/404/405/501),
+ *  and shows an inline retryable error on 5xx / network failures. */
+export function CustomAcpSection({ onChanged }: { onChanged?: () => void }) {
+  const ids = {
+    label: useId(),
+    command: useId(),
+    args: useId(),
+    models: useId(),
+    search: useId(),
+  };
+  const [harnesses, setHarnesses] = useState<CustomAcpHarness[] | null>(null);
+  const [loadError, setLoadError] = useState('');
+  const [retrying, setRetrying] = useState(false);
+  const [label, setLabel] = useState('');
+  const [command, setCommand] = useState('');
+  const [argsText, setArgsText] = useState('');
+  const [modelsText, setModelsText] = useState('');
+  const [registryId, setRegistryId] = useState('');
+  const [registryLabel, setRegistryLabel] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [removingId, setRemovingId] = useState<string | null>(null);
+  const [formError, setFormError] = useState('');
+
+  const [registryOpen, setRegistryOpen] = useState(false);
+  const [registry, setRegistry] = useState<AcpRegistryResponse | null>(null);
+  const [registryLoading, setRegistryLoading] = useState(false);
+  const [registryError, setRegistryError] = useState('');
+  const [registryQuery, setRegistryQuery] = useState('');
+  const [addingRegistryId, setAddingRegistryId] = useState<string | null>(null);
+  const commandInputRef = useRef<HTMLInputElement>(null);
+  const alive = useRef(true);
+
+  const fetchCustom = useCallback(async () => {
+    setRetrying(true);
+    setLoadError('');
+    try {
+      const res = await loadCustomAcpHarnesses();
+      if (!alive.current) return;
+      if (res === null) {
+        setHarnesses(null);
+      } else {
+        setHarnesses(res.harnesses);
+      }
+    } catch (err) {
+      if (alive.current) setLoadError(errorMessage(err));
+    } finally {
+      if (alive.current) setRetrying(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    alive.current = true;
+    void fetchCustom();
+    return () => { alive.current = false; };
+  }, [fetchCustom]);
+
+  const fetchRegistry = useCallback(async (refresh = false) => {
+    setRegistryLoading(true);
+    setRegistryError('');
+    try {
+      const data = await loadAcpRegistry(refresh);
+      setRegistry(data);
+    } catch (err) {
+      setRegistryError(errorMessage(err));
+    } finally {
+      setRegistryLoading(false);
+    }
+  }, []);
+
+  const toggleRegistry = () => {
+    const next = !registryOpen;
+    setRegistryOpen(next);
+    if (next && !registry && !registryLoading) {
+      void fetchRegistry(false);
+    }
+  };
+
+  const upsertHarness = (added: CustomAcpHarness) => {
+    setHarnesses((prev) => {
+      const list = prev ?? [];
+      const exists = list.some((h) => h.id === added.id);
+      const next = exists ? list.map((h) => (h.id === added.id ? added : h)) : [...list, added];
+      setCustomAcpLabels(next);
+      return next;
+    });
+    clearModelCache();
+    invalidateCustomAcpHarnessesCache();
+    onChanged?.();
+  };
+
+  const handleLabelChange = (next: string) => {
+    setLabel(next);
+    if (registryId && next.trim() !== registryLabel.trim()) {
+      setRegistryId('');
+      setRegistryLabel('');
+    }
+  };
+
+  const submitCustom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanLabel = label.trim();
+    const cleanCommand = command.trim();
+    if (!cleanLabel || !cleanCommand) return;
+    setSaving(true);
+    setFormError('');
+    try {
+      const args = parseCliArgs(argsText);
+      const models = parseModelList(modelsText);
+      const sanitizedId = registryId ? sanitizeCustomAcpId(registryId) : undefined;
+      const created = await saveCustomAcpHarness({
+        ...(registryId ? { ...(sanitizedId ? { id: sanitizedId } : {}), registry_id: registryId } : {}),
+        label: cleanLabel,
+        command: cleanCommand,
+        ...(args.length ? { args } : {}),
+        ...(models.length ? { models } : {}),
+      });
+      upsertHarness(created);
+      setLabel('');
+      setCommand('');
+      setArgsText('');
+      setModelsText('');
+      setRegistryId('');
+      setRegistryLabel('');
+    } catch (err) {
+      setFormError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const removeCustom = async (id: string) => {
+    setRemovingId(id);
+    setFormError('');
+    try {
+      await deleteCustomAcpHarness(id);
+      setHarnesses((prev) => {
+        const next = (prev ?? []).filter((h) => h.id !== id);
+        setCustomAcpLabels(next);
+        return next;
+      });
+      clearModelCache();
+      invalidateCustomAcpHarnessesCache();
+      onChanged?.();
+    } catch (err) {
+      setFormError(errorMessage(err));
+    } finally {
+      setRemovingId(null);
+    }
+  };
+
+  const addFromRegistry = async (agent: AcpRegistryAgent) => {
+    const cmd = (agent.command || '').trim();
+    if (!cmd) {
+      setLabel(agent.name);
+      setRegistryLabel(agent.name);
+      setRegistryId(agent.id);
+      setCommand('');
+      setModelsText('');
+      setArgsText(formatCliArgs(agent.args || []));
+      setFormError('');
+      commandInputRef.current?.focus();
+      return;
+    }
+    setAddingRegistryId(agent.id);
+    setRegistryError('');
+    try {
+      const sanitizedId = sanitizeCustomAcpId(agent.id);
+      const created = await saveCustomAcpHarness({
+        ...(sanitizedId ? { id: sanitizedId } : {}),
+        label: agent.name,
+        command: cmd,
+        ...(agent.args?.length ? { args: agent.args } : {}),
+        registry_id: agent.id,
+      });
+      upsertHarness(created);
+    } catch (err) {
+      setRegistryError(errorMessage(err));
+    } finally {
+      setAddingRegistryId(null);
+    }
+  };
+
+  const configuredIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const h of harnesses ?? []) {
+      set.add(h.id);
+      if (h.registry_id) set.add(h.registry_id);
+    }
+    return set;
+  }, [harnesses]);
+
+  const filteredRegistry = useMemo(() => {
+    const list = registry?.agents ?? [];
+    const q = registryQuery.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter((a) =>
+      a.name.toLowerCase().includes(q)
+      || a.id.toLowerCase().includes(q)
+      || (a.description || '').toLowerCase().includes(q)
+      || (a.command || '').toLowerCase().includes(q)
+      || (a.args || []).join(' ').toLowerCase().includes(q),
+    );
+  }, [registry, registryQuery]);
+
+  if (harnesses === null && !loadError) return null;
+
+  if (harnesses === null && loadError) {
+    return (
+      <div className="space-y-2 pt-2">
+        <SubHeading className="mb-0 mt-4">{tr('ui.settings.codingAgents.customAcpTitle')}</SubHeading>
+        <p className="text-[12.5px] leading-relaxed text-fg-dim">{tr('ui.settings.codingAgents.customAcpDetail')}</p>
+        <Group>
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-3">
+            <p role="alert" className="text-[12.5px] text-danger-ink">{loadError}</p>
+            <button
+              type="button"
+              disabled={retrying}
+              onClick={() => void fetchCustom()}
+              className={buttonClass}
+            >
+              {tr('ui.artifacts.retry')}
+            </button>
+          </div>
+        </Group>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-2 pt-2">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <SubHeading className="mb-0 mt-4">{tr('ui.settings.codingAgents.customAcpTitle')}</SubHeading>
+        <button
+          type="button"
+          aria-expanded={registryOpen}
+          onClick={toggleRegistry}
+          className="text-[12.5px] text-accent-ink underline-offset-2 hover:underline"
+        >
+          {registryOpen ? tr('ui.settings.codingAgents.customAcpHideRegistry') : tr('ui.settings.codingAgents.customAcpBrowseRegistry')}
+        </button>
+      </div>
+      <p className="text-[12.5px] leading-relaxed text-fg-dim">{tr('ui.settings.codingAgents.customAcpDetail')}</p>
+
+      <Group>
+        {harnesses!.length === 0 ? (
+          <div className="px-3.5 py-3 text-[12.5px] text-fg-dim">{tr('ui.settings.codingAgents.customAcpEmpty')}</div>
+        ) : harnesses!.map((h) => {
+          const preview = [h.command, ...(h.args || [])].join(' ');
+          return (
+            <SettingRow
+              key={h.id}
+              lead={<span aria-hidden="true" className="grid h-7 w-7 flex-none place-items-center rounded-[7px] bg-panel-2"><ProviderIcon provider={h.provider_key} size={16} /></span>}
+              label={(
+                <span className="inline-flex flex-wrap items-center gap-1.5">
+                  <span>{h.label}</span>
+                  <code className="rounded bg-panel-2 px-1.5 py-0.5 font-mono text-[11px] font-normal text-fg-dim">{h.provider_key}</code>
+                </span>
+              )}
+              detail={(
+                <span className="block space-y-0.5">
+                  <code className="block break-words font-mono text-[11.5px]">{preview}</code>
+                  {h.models?.length > 0 && (
+                    <span className="block">{tr('ui.settings.codingAgents.customAcpModels', { models: h.models.join(', ') })}</span>
+                  )}
+                </span>
+              )}
+            >
+              {h.installed === true && <StatusPill tone="ok">{tr('ui.settings.codingAgents.installed')}</StatusPill>}
+              {h.installed === false && <StatusPill tone="off">{tr('ui.settings.codingAgents.customAcpMissing')}</StatusPill>}
+              <button
+                type="button"
+                disabled={removingId === h.id}
+                onClick={() => void removeCustom(h.id)}
+                aria-label={tr('ui.settings.codingAgents.customAcpRemoveFor', { name: h.label })}
+                className={buttonClass}
+              >
+                {tr('ui.settings.codingAgents.customAcpRemove')}
+              </button>
+            </SettingRow>
+          );
+        })}
+
+        <form onSubmit={(e) => void submitCustom(e)} className="space-y-2.5 px-3.5 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-[13px] font-medium">{tr('ui.settings.codingAgents.customAcpAddTitle')}</div>
+            {registryId && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-panel-2 px-2.5 py-0.5 text-[11.5px] text-fg-dim">
+                <span>{LINKED_TO_REGISTRY_LABEL}</span>
+                <code className="font-mono text-[11px] text-fg">{registryId}</code>
+                <button
+                  type="button"
+                  onClick={() => { setRegistryId(''); setRegistryLabel(''); }}
+                  className="ml-0.5 text-accent-ink underline-offset-2 hover:underline"
+                >
+                  {tr('ui.sideQuestions.clear')}
+                </button>
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <label htmlFor={ids.label} className="flex flex-col gap-1 text-[12px] text-fg-dim">
+              {tr('ui.settings.codingAgents.customAcpLabel')}
+              <input
+                id={ids.label}
+                value={label}
+                onChange={(e) => handleLabelChange(e.target.value)}
+                placeholder={tr('ui.settings.codingAgents.customAcpLabelPlaceholder')}
+                className={inputFieldClass}
+              />
+            </label>
+            <label htmlFor={ids.command} className="flex flex-col gap-1 text-[12px] text-fg-dim">
+              {tr('ui.settings.codingAgents.customAcpCommand')}
+              <input
+                ref={commandInputRef}
+                id={ids.command}
+                value={command}
+                onChange={(e) => setCommand(e.target.value)}
+                placeholder={tr('ui.settings.codingAgents.customAcpCommandPlaceholder')}
+                className={`${inputFieldClass} font-mono`}
+              />
+            </label>
+            <label htmlFor={ids.args} className="flex flex-col gap-1 text-[12px] text-fg-dim">
+              {tr('ui.settings.codingAgents.customAcpArgs')}
+              <input
+                id={ids.args}
+                value={argsText}
+                onChange={(e) => setArgsText(e.target.value)}
+                placeholder={tr('ui.settings.codingAgents.customAcpArgsPlaceholder')}
+                className={`${inputFieldClass} font-mono`}
+              />
+            </label>
+            <label htmlFor={ids.models} className="flex flex-col gap-1 text-[12px] text-fg-dim">
+              {tr('ui.settings.codingAgents.customAcpModelsField')}
+              <input
+                id={ids.models}
+                value={modelsText}
+                onChange={(e) => setModelsText(e.target.value)}
+                placeholder={tr('ui.settings.codingAgents.customAcpModelsPlaceholder')}
+                className={`${inputFieldClass} font-mono`}
+              />
+            </label>
+          </div>
+          {formError && <p role="alert" className="text-[12px] text-danger-ink">{formError}</p>}
+          <div className="flex justify-end">
+            <button type="submit" disabled={saving || !label.trim() || !command.trim()} className={primaryButtonClass}>
+              {saving ? tr('ui.settings.codingAgents.customAcpAdding') : tr('ui.settings.codingAgents.customAcpAddButton')}
+            </button>
+          </div>
+        </form>
+      </Group>
+
+      {registryOpen && (
+        <Group>
+          <div className="flex flex-wrap items-center gap-2 px-3.5 py-2.5">
+            <label htmlFor={ids.search} className="sr-only">{tr('ui.settings.codingAgents.customAcpRegistrySearch')}</label>
+            <input
+              id={ids.search}
+              type="search"
+              value={registryQuery}
+              onChange={(e) => setRegistryQuery(e.target.value)}
+              placeholder={tr('ui.settings.codingAgents.customAcpRegistrySearch')}
+              className="h-9 min-w-[160px] basis-full flex-1 rounded-lg border border-line bg-bg px-2.5 text-[12.5px] text-fg outline-none focus:border-accent sm:basis-auto md:h-8"
+            />
+            {registry?.source && (
+              <span className="font-mono text-[11px] text-fg-dim">
+                {tr('ui.settings.codingAgents.customAcpRegistrySource', { source: registry.source })}
+              </span>
+            )}
+            <button
+              type="button"
+              disabled={registryLoading}
+              onClick={() => void fetchRegistry(true)}
+              className={buttonClass}
+            >
+              {registryLoading ? tr('ui.settings.codingAgents.customAcpRegistryRefreshing') : tr('ui.settings.codingAgents.customAcpRegistryRefresh')}
+            </button>
+          </div>
+          {registryError && (
+            <div role="alert" className="px-3.5 py-2.5 text-[12.5px] text-danger-ink">{registryError}</div>
+          )}
+          {registryLoading && !registry ? (
+            <div className="px-3.5 py-3 text-[12.5px] text-fg-dim">{tr('ui.settings.codingAgents.customAcpRegistryLoading')}</div>
+          ) : !registry && registryError ? null : filteredRegistry.length === 0 ? (
+            <div className="px-3.5 py-3 text-[12.5px] text-fg-dim">{tr('ui.settings.codingAgents.customAcpRegistryEmpty')}</div>
+          ) : filteredRegistry.map((agent) => {
+            const added = configuredIds.has(agent.id);
+            const safeHomepage = agent.homepage && /^https?:\/\//i.test(agent.homepage) ? agent.homepage : '';
+            const preview = agent.command ? [agent.command, ...(agent.args || [])].join(' ') : '';
+            return (
+              <SettingRow
+                key={agent.id}
+                label={(
+                  <span className="inline-flex flex-wrap items-center gap-1.5">
+                    <span>{agent.name}</span>
+                    {agent.version && <span className="font-mono text-[11px] font-normal text-fg-dim">v{agent.version}</span>}
+                  </span>
+                )}
+                detail={(
+                  <span className="block space-y-0.5">
+                    {agent.description && <span className="block">{agent.description}</span>}
+                    {preview && <code className="block break-words font-mono text-[11.5px]">{preview}</code>}
+                    {safeHomepage && (
+                      <a href={safeHomepage} target="_blank" rel="noopener noreferrer"
+                        className="inline-block text-[12px] text-accent-ink underline-offset-2 hover:underline">
+                        {tr('ui.settings.codingAgents.customAcpRegistryHomepage')}
+                      </a>
+                    )}
+                  </span>
+                )}
+              >
+                {agent.installed && <StatusPill tone="ok">{tr('ui.settings.codingAgents.installed')}</StatusPill>}
+                {added ? (
+                  <StatusPill tone="ok">{tr('ui.settings.codingAgents.customAcpRegistryAdded')}</StatusPill>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={addingRegistryId === agent.id}
+                    onClick={() => void addFromRegistry(agent)}
+                    aria-label={tr('ui.settings.codingAgents.customAcpRegistryAddFor', { name: agent.name })}
+                    className={primaryButtonClass}
+                  >
+                    {addingRegistryId === agent.id
+                      ? tr('ui.settings.codingAgents.customAcpAdding')
+                      : tr('ui.settings.codingAgents.customAcpRegistryAdd')}
+                  </button>
+                )}
+              </SettingRow>
+            );
+          })}
+        </Group>
+      )}
+    </div>
+  );
 }
 
 /** A shared server doesn't run CLIs: just which ones /system/info found. */

@@ -4,7 +4,7 @@ import { useResource } from '@/hooks/useResource';
 import { api, errorMessage } from '@/lib/api';
 import { ErrorState, LoadingState } from '@/components/list-ui';
 import { MobileHeaderActions, type MobileHeaderAction } from '@/components/mobile-header-actions';
-import { PROVIDER_LABELS } from '@/lib/providers';
+import { providerLabel } from '@/lib/providers';
 import { cn } from '@/lib/utils';
 import {
   TABS,
@@ -260,7 +260,7 @@ export default function AgentDetail({
               <div className="mt-0.5 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[13px] text-fg-dim">
                 <span className="font-mono text-[12px]">{handleFor(agent.name)}</span>
                 <span>
-                  {PROVIDER_LABELS[agent.llm?.provider || ''] || agent.llm?.provider || '—'} · <span title={agent.llm?.model || undefined}>{agent.llm?.model ? modelName(agent.llm.model) : '—'}</span>
+                  {providerLabel(agent.llm?.provider) || '—'} · <span title={agent.llm?.model || undefined}>{agent.llm?.model ? modelName(agent.llm.model) : '—'}</span>
                 </span>
                 {(() => {
                   const savedTier = normalizeServiceTier(agent.llm?.service_tier);

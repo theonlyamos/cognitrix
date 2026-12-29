@@ -215,6 +215,17 @@ def _parse_preferred(preferred: tuple[str, str] | str | None) -> tuple[str, str]
     text = str(preferred).strip()
     if not text:
         return '', ''
+    if text.lower().startswith('acp:'):
+        rest = text[4:]
+        slash_idx = rest.find('/')
+        colon_idx = rest.find(':')
+        if slash_idx != -1 and (colon_idx == -1 or slash_idx < colon_idx):
+            slug, _, model = rest.partition('/')
+            return f'acp:{slug.strip().lower()}', model.strip()
+        if colon_idx != -1:
+            slug, _, model = rest.partition(':')
+            return f'acp:{slug.strip().lower()}', model.strip()
+        return f'acp:{rest.strip().lower()}', ''
     from cognitrix.providers import backup
 
     head, sep, tail = text.partition(':')
@@ -339,7 +350,7 @@ def background_candidates(
     from cognitrix import app_settings
     from cognitrix.config import settings
     from cognitrix.providers import backup, catalog
-    from cognitrix.providers.harness import HARNESSES, is_harness
+    from cognitrix.providers.harness import harness_label, is_harness
 
     active_rules = backup.worker_rules.get() if rules is None else rules
     pref_api, pref_model = _parse_preferred(preferred)
@@ -471,7 +482,7 @@ def background_candidates(
         return candidates, ''
 
     if cli:
-        label = HARNESSES[provider].label
+        label = harness_label(provider)
         if down_notes and blocked_notes:
             return [], (
                 f'Your main assistant runs on {label}, which only works inside a chat; '
@@ -586,7 +597,7 @@ def background_cli_target(
     reasons: list[str] = []
     for target in targets:
         key = str(getattr(target, 'provider', '') or '').strip().lower()
-        label = harness.HARNESSES[key].label
+        label = harness.harness_label(key)
         if not catalog.allowed(key, active_rules):
             msg = f'{label} is blocked by provider rules'
             if msg not in reasons:

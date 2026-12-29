@@ -103,13 +103,19 @@ async def chat_model_options(ctx: AuthContext = Depends(jwt_only)) -> dict[str, 
     the coding agent CLIs installed here, and Ollama when OLLAMA_BASE_URL is
     set. Feeds the chat window's model picker."""
     from cognitrix.api.routes.onboarding import _provider_options
+    from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
 
+    deny_harnesses = signed_in_host_process_mode() == HostProcessMode.DENY
     options = await asyncio.to_thread(_provider_options)
-    usable = [
-        {'id': o['id'], 'default_model': o['default_model']}
-        for o in options
-        if o['has_key'] or o.get('installed') or (o['id'] == 'ollama' and app_setting('OLLAMA_BASE_URL'))
-    ]
+    usable = []
+    for o in options:
+        if deny_harnesses and o.get('harness'):
+            continue
+        if o['has_key'] or o.get('installed') or (o['id'] == 'ollama' and app_setting('OLLAMA_BASE_URL')):
+            row = {'id': o['id'], 'default_model': o['default_model']}
+            if o.get('label'):
+                row['label'] = o['label']
+            usable.append(row)
     return {'providers': usable}
 
 
@@ -370,7 +376,7 @@ def _list_models(provider: str, refresh: bool = False, llm: Any = None) -> dict[
 def _label(provider: str) -> str:
     from cognitrix.providers import harness
 
-    item = harness.HARNESSES.get(provider)
+    item = harness.get_harness(provider)
     return item.label if item else {'openai': 'OpenAI', 'openrouter': 'OpenRouter', 'anthropic': 'Anthropic',
                                     'google': 'Google', 'vertex': 'Google Vertex AI',
                                     'bedrock': 'Amazon Bedrock', 'groq': 'Groq',

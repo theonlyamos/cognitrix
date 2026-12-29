@@ -44,7 +44,9 @@ def program(key: str) -> str:
 
     found = harness.find_program(key)
     if not found:
-        raise NotListed(f'{harness.HARNESSES[key].label} is not installed here')
+        spec = harness.get_harness(key)
+        label = spec.label if spec is not None else key
+        raise NotListed(f'{label} is not installed here')
     return found
 
 
@@ -189,6 +191,21 @@ def identity(key: str) -> tuple[str, bool]:
         env = child_env()
         parts += sorted(f'{k}={hashlib.sha256(v.encode()).hexdigest()}' for k, v in env.items()
                         if k.endswith(('_API_KEY', '_TOKEN')))
+    else:
+        from cognitrix.providers import acp_registry
+
+        if acp_registry.is_custom_acp_provider(key):
+            spec = acp_registry.get_custom_harness(key)
+            if spec is not None and spec.enabled:
+                payload = json.dumps(
+                    {
+                        'args': list(spec.args),
+                        'auth_method': spec.auth_method,
+                        'env': sorted(spec.env.items()),
+                    },
+                    sort_keys=True,
+                ).encode('utf-8')
+                parts.append(f'acp_spec:{hashlib.sha256(payload).hexdigest()}')
     return '\n'.join(parts), known
 
 
@@ -206,15 +223,18 @@ class _Child:
     thread reading its stdout lines. ``close`` stops it and anything it
     started, and the reader with it."""
 
-    def __init__(self, argv: list[str], *, stdin: bool):
+    def __init__(self, argv: list[str], *, stdin: bool, env_extra: dict[str, str] | None = None):
         from cognitrix.common.shell import _group_kwargs
 
         self._tmp = tempfile.TemporaryDirectory(prefix='cognitrix-models-')
         self.cwd = self._tmp.name
         self.deadline = time.monotonic() + TIMEOUT
         self.lines: queue.Queue = queue.Queue()
+        proc_env = _env()
+        if env_extra:
+            proc_env.update(env_extra)
         self.proc = subprocess.Popen(
-            argv, cwd=self.cwd, env=_env(), stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
+            argv, cwd=self.cwd, env=proc_env, stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, **_group_kwargs())
         self.err: list[bytes] = []
         self._reader = threading.Thread(target=self._read, args=(self.proc.stdout, self.lines), daemon=True)
@@ -307,8 +327,8 @@ class _Rpc:
     """Newline JSON-RPC with a CLI: one request at a time, each answered
     before the next goes out, all within one deadline."""
 
-    def __init__(self, argv: list[str]):
-        self.child = _Child(argv, stdin=True)
+    def __init__(self, argv: list[str], *, env_extra: dict[str, str] | None = None):
+        self.child = _Child(argv, stdin=True, env_extra=env_extra)
         self._id = 0
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
@@ -353,18 +373,43 @@ def _codex() -> list[tuple[str, str]]:
             for m in result.get('data') or [] if isinstance(m, dict) and not m.get('hidden')]
 
 
-def _acp(argv: list[str]) -> list[tuple[str, str]]:
+def _acp(
+    argv: list[str],
+    *,
+    env_extra: dict[str, str] | None = None,
+    auth_method: str = '',
+) -> list[tuple[str, str]]:
     """The models an ACP agent offers on a new session (closed again at once)."""
-    rpc = _Rpc(argv)
+    from cognitrix.providers import acp_protocol
+
+    rpc = _Rpc(argv, env_extra=env_extra)
     try:
-        init = rpc.request('initialize', {
-            'protocolVersion': 1,
-            'clientCapabilities': {'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False},
-            'clientInfo': {'name': 'cognitrix', 'title': 'Cognitrix', 'version': '1'}})
+        try:
+            init = rpc.request('initialize', acp_protocol.build_initialize_params(
+                protocol_version=acp_protocol.ACP_V2,
+                supports_mcp_over_acp=False,
+                supports_elicitation=False,
+            ))
+            gen = acp_protocol.detect_acp_generation(init)
+        except NotListed:
+            init = rpc.request('initialize', acp_protocol.build_initialize_params(
+                protocol_version=acp_protocol.ACP_V1,
+                supports_mcp_over_acp=False,
+                supports_elicitation=False,
+            ))
+            gen = acp_protocol.ACP_V1
+        if auth_method:
+            caps = acp_protocol.extract_capabilities(init, generation=gen)
+            method, params = acp_protocol.auth_request(caps, auth_method)
+            rpc.request(method, params)
         opened = rpc.request('session/new', {'cwd': rpc.child.cwd, 'mcpServers': []})
         session = str(opened.get('sessionId') or '')
-        caps = (init.get('agentCapabilities') or {}).get('sessionCapabilities') or {}
-        if session and caps.get('close') is not None:
+        caps_obj = init.get('agentCapabilities') or init.get('capabilities') or {}
+        session_caps = (
+            (caps_obj.get('sessionCapabilities') or caps_obj.get('session') or {})
+            if isinstance(caps_obj, dict) else {}
+        )
+        if session and isinstance(session_caps, dict) and session_caps.get('close') is not None:
             # So the CLI's own session list doesn't fill up with these look-ups.
             try:
                 rpc.request('session/close', {'sessionId': session})
@@ -372,18 +417,8 @@ def _acp(argv: list[str]) -> list[tuple[str, str]]:
                 pass
     finally:
         rpc.close()
-    out: list[tuple[str, str]] = []
-    models = opened.get('models') if isinstance(opened.get('models'), dict) else {}
-    for m in models.get('availableModels') or []:
-        if isinstance(m, dict):
-            out.append((str(m.get('modelId') or ''), str(m.get('name') or '')))
-    if not out:
-        for option in opened.get('configOptions') or []:
-            if isinstance(option, dict) and (option.get('id') == 'model' or option.get('category') == 'model'):
-                for o in option.get('options') or []:
-                    if isinstance(o, dict):
-                        out.append((str(o.get('value') or ''), str(o.get('name') or '')))
-    return out
+    models, _current = acp_protocol.normalize_session_models(opened)
+    return [(m['id'], m.get('name') or '') for m in models]
 
 
 _SLUG = re.compile(r'^[a-z][a-z0-9._:/-]*[a-z0-9]$', re.IGNORECASE)
@@ -421,7 +456,16 @@ def fetch(key: str):
     elif key == 'copilot-cli':
         found, complete = _acp([program(key), '--acp', '--stdio', '--no-auto-update']), True
     else:
-        raise NotListed(f'{key} has no model list')
+        from cognitrix.providers import acp_registry
+
+        if acp_registry.is_custom_acp_provider(key):
+            spec = acp_registry.get_custom_harness(key)
+            if spec is None or not spec.enabled:
+                raise NotListed(f'{key} is not configured or disabled')
+            argv = acp_registry.build_custom_acp_argv(spec, program=program(key))
+            found, complete = _acp(argv, env_extra=spec.env, auth_method=spec.auth_method), True
+        else:
+            raise NotListed(f'{key} has no model list')
     found = [(m.strip(), n) for m, n in found if m and m.strip()]
     if not found:
         raise NotListed(f'{key} listed no models')

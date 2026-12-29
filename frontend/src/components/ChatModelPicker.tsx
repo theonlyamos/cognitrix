@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { api } from '@/lib/api';
-import { PROVIDER_LABELS, isHarness } from '@/lib/providers';
+import { isCustomAcpHarness, isHarness, providerLabel, setCustomAcpLabels } from '@/lib/providers';
+import { useCustomAcpHarnesses, useCustomAcpLabelsVersion } from '@/hooks/useCustomAcpHarnesses';
 import ProviderIcon from '@/components/ProviderIcon';
 import { MODELS_CHANGED_EVENT, currentModels, useProviderModels } from '@/lib/liveModels';
 import { composerBtn, composerPopover } from '@/components/composerStyles';
@@ -16,6 +17,7 @@ export interface ChatModel {
 interface ProviderOption {
   id: string;
   default_model: string;
+  label?: string;
 }
 
 // Which providers the engine can use (has a key or plan). Asked once per page load.
@@ -24,7 +26,14 @@ function fetchChatProviders(): Promise<ProviderOption[]> {
   if (!optionsPending) {
     optionsPending = api
       .get<{ providers: ProviderOption[] }>('/providers/chat-options')
-      .then((r) => (Array.isArray(r.data?.providers) ? r.data.providers : []))
+      .then((r) => {
+        const rows = Array.isArray(r.data?.providers) ? r.data.providers : [];
+        const acpLabeled = rows
+          .filter((p) => isCustomAcpHarness(p.id) && p.label)
+          .map((p) => ({ provider_key: p.id, label: p.label }));
+        if (acpLabeled.length) setCustomAcpLabels(acpLabeled, { merge: true });
+        return rows;
+      })
       .catch(() => {
         optionsPending = null;
         return [];
@@ -36,6 +45,14 @@ function fetchChatProviders(): Promise<ProviderOption[]> {
 /** Test hook. */
 export function clearChatProviderCache() {
   optionsPending = null;
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener(MODELS_CHANGED_EVENT, (e: Event) => {
+    if ((e as CustomEvent<{ key?: string }>).detail?.key === '*') {
+      clearChatProviderCache();
+    }
+  });
 }
 
 /** "anthropic/claude-sonnet-5.5" -> "claude-sonnet-5.5" for the button. */
@@ -91,6 +108,9 @@ export function modelLabels(models: string[], names: Record<string, string> = {}
 export default function ChatModelPicker({ agentLlm, value, onChange, disabled, buttonLabel, agentId }: Props) {
   const agentProvider = (agentLlm?.provider || '').toLowerCase();
   const agentModel = agentLlm?.model || '';
+  useCustomAcpLabelsVersion();
+  // Hydrate custom ACP labels immediately when the chat's active provider is a custom ACP harness.
+  useCustomAcpHarnesses({ enabled: isCustomAcpHarness(agentProvider) || isCustomAcpHarness(value?.provider) });
   const [open, setOpen] = useState(false);
   const [providers, setProviders] = useState<ProviderOption[]>([]);
   const [provider, setProvider] = useState(value?.provider || agentProvider);
@@ -192,11 +212,11 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={tr('ui.chatModelPicker.modelCurrentValueChange', { current: current || 'agent default', value: value ? '' : ' (agent default)' })}
-        title={value ? tr('ui.chatModelPicker.itemModelThisChatOnly', { item: PROVIDER_LABELS[value.provider] || value.provider, model: value.model }) : tr('ui.chatModelPicker.itemAgentmodelTheAgentS', { item: PROVIDER_LABELS[agentProvider] || agentProvider, agentModel })}
+        title={value ? tr('ui.chatModelPicker.itemModelThisChatOnly', { item: providerLabel(value.provider), model: value.model }) : tr('ui.chatModelPicker.itemAgentmodelTheAgentS', { item: providerLabel(agentProvider), agentModel })}
         className={cn(composerBtn, open && 'bg-panel-2 text-fg', value && 'text-fg')}
       >
         <ProviderIcon provider={value?.provider || agentProvider} size={15} />
-        <span className={cn('max-w-[10rem] truncate', !buttonLabel && 'hidden sm:inline')}>{buttonLabel || shortModel(current) || (isHarness(agentProvider) && PROVIDER_LABELS[agentProvider]) || tr('ui.chatModelPicker.model')}</span>
+        <span className={cn('max-w-[10rem] truncate', !buttonLabel && 'hidden sm:inline')}>{buttonLabel || shortModel(current) || (isHarness(agentProvider) && providerLabel(agentProvider)) || tr('ui.chatModelPicker.model')}</span>
         {value && <span aria-hidden className="h-1.5 w-1.5 flex-none rounded-full bg-accent" />}
         <svg aria-hidden width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="hidden opacity-60 sm:block"><path d="m6 9 6 6 6-6" /></svg>
       </button>
@@ -222,8 +242,8 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
                       role="tab"
                       aria-selected={id === provider}
                       tabIndex={id === provider ? 0 : -1}
-                      aria-label={PROVIDER_LABELS[id] || id}
-                      title={PROVIDER_LABELS[id] || id}
+                      aria-label={providerLabel(id)}
+                      title={providerLabel(id)}
                       onClick={() => setProvider(id)}
                       className={cn(
                         'grid h-11 w-11 flex-none place-items-center rounded-xl border transition-colors',
@@ -234,7 +254,7 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
                       )}
                     >
                       <ProviderIcon provider={id} size={18} />
-                      <span className="hidden min-w-0 flex-1 truncate md:block">{PROVIDER_LABELS[id] || id}</span>                    </button>
+                      <span className="hidden min-w-0 flex-1 truncate md:block">{providerLabel(id)}</span>                    </button>
                   ))}
                 </div>
               ))}
@@ -242,7 +262,7 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
             <div className="min-w-0 md:flex md:min-h-0 md:flex-1 md:flex-col md:p-1.5">
               <div className="flex items-center gap-2 px-2 pb-1.5 pt-1 md:pt-2">
                 <ProviderIcon provider={provider} size={18} />
-                <span className="truncate text-[14px] font-semibold text-fg">{PROVIDER_LABELS[provider] || provider}</span>
+                <span className="truncate text-[14px] font-semibold text-fg">{providerLabel(provider)}</span>
                 <span className="truncate text-[11.5px] text-fg-dim">
                   {tr(isHarness(provider) ? 'ui.chatModelPicker.cliSub' : 'ui.chatModelPicker.apiSub')}
                 </span>
@@ -266,7 +286,7 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
               ) : (refreshFailed || live.reason) ? (
                 <p role="status" className="px-2 pb-1 text-[11.5px] text-fg-dim">{tr('ui.chatModelPicker.builtInListShown', { reason: live.reason || tr('ui.chatModelPicker.couldNotUpdate') })}</p>
               ) : null)}
-              <div role="listbox" aria-label={tr('ui.chatModelPicker.itemModels', { item: PROVIDER_LABELS[provider] || provider })} className="max-h-56 overflow-y-auto md:max-h-none md:min-h-0 md:flex-1">
+              <div role="listbox" aria-label={tr('ui.chatModelPicker.itemModels', { item: providerLabel(provider) })} className="max-h-56 overflow-y-auto md:max-h-none md:min-h-0 md:flex-1">
                 {models.map((m) => (
                   <button
                     key={m}
@@ -294,7 +314,7 @@ export default function ChatModelPicker({ agentLlm, value, onChange, disabled, b
                 <ProviderIcon provider={agentProvider} size={16} />
                 <span className="min-w-0 flex-1">
                   <span className="block text-[13px] font-medium text-fg">{tr('ui.chatModelPicker.agentSModel')}</span>
-                  <span className="block truncate text-[11px] text-fg-dim">{PROVIDER_LABELS[agentProvider] || agentProvider} · {agentModel || tr('ui.chatModelPicker.default')}</span>
+                  <span className="block truncate text-[11px] text-fg-dim">{providerLabel(agentProvider)} · {agentModel || tr('ui.chatModelPicker.default')}</span>
                 </span>
                 {!value && <Check />}
               </button>

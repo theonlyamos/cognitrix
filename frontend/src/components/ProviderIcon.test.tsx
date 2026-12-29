@@ -21,4 +21,9 @@ describe('ProviderIcon', () => {
     const { container } = render(<ProviderIcon provider="mystery" />);
     expect(container.textContent).toBe('m');
   });
+
+  it('uses the slug initial for a custom ACP harness', () => {
+    const { container } = render(<ProviderIcon provider="acp:kiro" />);
+    expect(container.textContent).toBe('k');
+  });
 });

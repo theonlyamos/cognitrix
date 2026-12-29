@@ -45,7 +45,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from cognitrix.providers import harness
+from cognitrix.providers import harness, harness_pool
 
 logger = logging.getLogger('cognitrix.log')
 
@@ -307,10 +307,22 @@ class Job:
 
 
 _jobs: dict[str, Job] = {}
+_job_drains: dict[str, harness_pool.DrainLease] = {}
 _queue: deque[str] = deque()
 _jobs_lock = threading.Lock()
 _worker: threading.Thread | None = None
 _probes: dict[str, tuple[dict[str, Any], float]] = {}
+
+
+def _active_busy_count(program: str | None) -> int:
+    """Active CLI runs for ``program``, excluding warm idle and closing pooled processes."""
+    if not program:
+        return 0
+    total = harness.running_count(program)
+    idle = harness_pool.pool.idle_count(program)
+    closing = harness_pool.pool.closing_count(program)
+    active = harness_pool.pool.active_count(program)
+    return max(active, max(0, total - idle - closing))
 
 
 class UpdateRefused(Exception):
@@ -370,41 +382,43 @@ def _run_job(job: Job) -> None:
     if not program:
         job.status, job.message = 'failed', f'{harness.HARNESSES[job.key].label} is no longer installed.'
         return
-    # It may have started work in a chat while this update waited its turn.
-    busy = harness.running_count(program)
-    if busy and not job.force:
-        job.status = 'failed'
-        job.message = (f'{harness.HARNESSES[job.key].label} started working in a chat while this update waited, '
-                       'so it was left alone. Update again after it finishes, or anyway.')
-        return
-    job.from_version = installed_version(program)
-    install = detect(job.key, program, job.from_version)
-    if not install.command:
-        job.status, job.message = 'failed', 'Cognitrix can’t update this install; run the command shown.'
-        return
-    try:
-        if install.method == 'agy':
-            job.output = _download_agy(program)
+    with harness_pool.pool.begin_drain(job.key, program):
+        # It may have started work in a chat while this update waited its turn.
+        # Idle pooled processes were drained above so only active turns count.
+        busy = _active_busy_count(program)
+        if busy and not job.force:
+            job.status = 'failed'
+            job.message = (f'{harness.HARNESSES[job.key].label} started working in a chat while this update waited, '
+                           'so it was left alone. Update again after it finishes, or anyway.')
+            return
+        job.from_version = installed_version(program)
+        install = detect(job.key, program, job.from_version)
+        if not install.command:
+            job.status, job.message = 'failed', 'Cognitrix can’t update this install; run the command shown.'
+            return
+        try:
+            if install.method == 'agy':
+                job.output = _download_agy(program)
+            else:
+                code, text = _run(install.command, UPDATE_TIMEOUT, install.env)
+                job.output = _tail(text)
+                if code != 0:
+                    job.status, job.message = 'failed', f'The update command stopped with code {code}.'
+                    return
+        except subprocess.TimeoutExpired:
+            job.status, job.message = 'failed', 'The update took longer than 30 minutes and was stopped.'
+            return
+        except Exception as exc:
+            job.status, job.message = 'failed', str(exc) or exc.__class__.__name__
+            return
+        job.to_version = installed_version(harness.find_program(job.key) or program)
+        if job.to_version and job.from_version and version_key(job.to_version) > version_key(job.from_version):
+            job.status = 'updated'
+        elif job.to_version:
+            job.status = 'unchanged'
+            job.message = 'Already on the newest version its installer offers.'
         else:
-            code, text = _run(install.command, UPDATE_TIMEOUT, install.env)
-            job.output = _tail(text)
-            if code != 0:
-                job.status, job.message = 'failed', f'The update command stopped with code {code}.'
-                return
-    except subprocess.TimeoutExpired:
-        job.status, job.message = 'failed', 'The update took longer than 30 minutes and was stopped.'
-        return
-    except Exception as exc:
-        job.status, job.message = 'failed', str(exc) or exc.__class__.__name__
-        return
-    job.to_version = installed_version(harness.find_program(job.key) or program)
-    if job.to_version and job.from_version and version_key(job.to_version) > version_key(job.from_version):
-        job.status = 'updated'
-    elif job.to_version:
-        job.status = 'unchanged'
-        job.message = 'Already on the newest version its installer offers.'
-    else:
-        job.status, job.message = 'failed', 'The update ran, but the CLI no longer starts. See the output.'
+            job.status, job.message = 'failed', 'The update ran, but the CLI no longer starts. See the output.'
 
 
 def _work() -> None:
@@ -414,13 +428,18 @@ def _work() -> None:
             if not _queue:
                 _worker = None
                 return
-            job = _jobs[_queue.popleft()]
+            job_key = _queue.popleft()
+            job = _jobs[job_key]
+            queued_lease = _job_drains.pop(job_key, None)
             job.status, job.started_at = 'running', time.time()
         try:
             _run_job(job)
         except Exception:
             logger.warning('Updating %s failed', job.key, exc_info=True)
             job.status, job.message = 'failed', 'Something went wrong while updating.'
+        finally:
+            if queued_lease is not None:
+                queued_lease.end()
         job.finished_at = time.time()
         _probes.pop(job.key, None)
         if job.status == 'failed':
@@ -435,23 +454,36 @@ def start_update(key: str, *, force: bool = False) -> Job:
     program = harness.find_program(key)
     if not program:
         raise UpdateRefused(f'{label} is not installed on this computer.')
-    busy = harness.running_count(program)
-    if busy and not force:
-        raise UpdateRefused(
-            f'{label} is working in {busy} chat{"s" if busy != 1 else ""} right now. Updating it can stop '
-            'that work (and on Windows the files in use can’t be replaced). Update after it finishes, or anyway.',
-            busy=True)
-    global _worker
-    with _jobs_lock:
-        current = _jobs.get(key)
-        if current and current.status in ('queued', 'running'):
-            return current
-        job = _jobs[key] = Job(key, force=force)
-        _queue.append(key)
-        if _worker is None:
-            _worker = threading.Thread(target=_work, name='cli-updates', daemon=True)
-            _worker.start()
-    return job
+    lease = harness_pool.pool.begin_drain(key, program)
+    handed_off = False
+    try:
+        busy = _active_busy_count(program)
+        if busy and not force:
+            raise UpdateRefused(
+                f'{label} is working in {busy} chat{"s" if busy != 1 else ""} right now. Updating it can stop '
+                'that work (and on Windows the files in use can’t be replaced). Update after it finishes, or anyway.',
+                busy=True)
+        global _worker
+        old_lease: harness_pool.DrainLease | None = None
+        with _jobs_lock:
+            current = _jobs.get(key)
+            if current and current.status in ('queued', 'running'):
+                return current
+            if _worker is None:
+                thread = threading.Thread(target=_work, name='cli-updates', daemon=True)
+                thread.start()
+                _worker = thread
+            job = _jobs[key] = Job(key, force=force)
+            old_lease = _job_drains.pop(key, None)
+            _job_drains[key] = lease
+            _queue.append(key)
+            handed_off = True
+        if old_lease is not None:
+            old_lease.end()
+        return job
+    finally:
+        if not handed_off:
+            lease.end()
 
 
 def get_job(key: str) -> Job | None:
@@ -494,7 +526,7 @@ def status(*, fresh: bool = False) -> dict[str, Any]:
         view['update_available'] = is_behind(view['version'], view['latest'])
         current = _jobs.get(view['key'])
         view['job'] = asdict(current) if current else None
-        view['busy'] = harness.running_count(view['path']) if view['path'] else 0
+        view['busy'] = _active_busy_count(view['path']) if view['path'] else 0
         out.append(view)
     return {'clis': out, 'checked_at': min((_probes[k][1] - PROBE_TTL for k in keys if k in _probes), default=time.time())}
 
