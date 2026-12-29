@@ -1,6 +1,7 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { CodingAgents } from './CodingAgents';
+import { clearCustomAcpLabels, providerLabel } from '@/lib/providers';
 
 const { get, post, put, del } = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), put: vi.fn(), del: vi.fn() }));
 vi.mock('@/lib/api', async (importOriginal) => ({
@@ -27,6 +28,9 @@ function serve(sandbox: object = { enabled: false, running: false, clis: [] }) {
 beforeEach(() => {
   get.mockReset();
   post.mockReset();
+  put.mockReset();
+  del.mockReset();
+  clearCustomAcpLabels();
   serve();
 });
 
@@ -146,4 +150,200 @@ describe('coding agent CLI updates', () => {
 
     expect(screen.queryByRole('button', { name: 'Sign in with Google' })).not.toBeInTheDocument();
   }, 10000);
+});
+
+describe('custom and registry ACP harnesses', () => {
+  const kiroHarness = {
+    id: 'kiro',
+    provider_key: 'acp:kiro',
+    label: 'Kiro CLI',
+    command: 'kiro-cli',
+    args: ['acp', '--stdio'],
+    env_keys: [],
+    models: ['kiro-default'],
+    enabled: true,
+    installed: true,
+    path: '/usr/local/bin/kiro-cli',
+  };
+  const missingHarness = {
+    id: 'fx',
+    provider_key: 'acp:fx',
+    label: 'FX Agent',
+    command: 'fx-agent',
+    args: ['serve'],
+    env_keys: [],
+    models: [],
+    enabled: true,
+    installed: false,
+    path: null,
+  };
+
+  function serveWithAcp(
+    customHarnesses: unknown[] | '404' = [kiroHarness, missingHarness],
+    registryPayload = {
+      agents: [
+        {
+          id: 'kiro',
+          name: 'Kiro CLI',
+          description: 'Kiro ACP agent',
+          version: '1.2.0',
+          homepage: 'https://kiro.dev',
+          command: 'kiro-cli',
+          args: ['acp'],
+          installed: true,
+        },
+        {
+          id: 'goose',
+          name: 'Goose ACP',
+          description: 'Open-source coding agent',
+          version: '0.9.1',
+          homepage: 'https://block.github.io/goose',
+          command: 'goose',
+          args: ['acp'],
+          installed: false,
+        },
+        {
+          id: 'manual-acp',
+          name: 'Manual ACP',
+          description: 'Requires manual command',
+        },
+      ],
+      cached_at: 1700000000,
+      source: 'cache' as const,
+    },
+  ) {
+    get.mockImplementation((url: string) => {
+      if (url === '/system/coding-clis') return Promise.resolve({ data: { clis, checked_at: Date.now() / 1000 } });
+      if (url === '/system/coding-clis/sandbox') return Promise.resolve({ data: { enabled: false, running: false, clis: [] } });
+      if (url === '/system/coding-agents/acp/custom') {
+        if (customHarnesses === '404') return Promise.reject({ response: { status: 404 }, isAxiosError: true });
+        return Promise.resolve({ data: { harnesses: customHarnesses } });
+      }
+      if (url === '/system/coding-agents/acp/registry') {
+        return Promise.resolve({ data: registryPayload });
+      }
+      return Promise.resolve({ data: { version: '0.7.0', desktop: true, harnesses: ['claude-code', 'codex', 'opencode'] } });
+    });
+  }
+
+  it('hides the custom ACP section gracefully when the backend route returns 404', async () => {
+    serveWithAcp('404');
+    render(<CodingAgents />);
+    expect(await screen.findByText(/v2\.1\.300/)).toBeInTheDocument();
+    expect(screen.queryByText('Custom & Registry ACP Agents')).not.toBeInTheDocument();
+  });
+
+  it('lists configured custom ACP harnesses, registers labels, and removes an entry', async () => {
+    serveWithAcp();
+    del.mockResolvedValue({ data: { deleted: true } });
+    render(<CodingAgents />);
+
+    expect(await screen.findByText('Custom & Registry ACP Agents')).toBeInTheDocument();
+    expect(screen.getByText('Kiro CLI')).toBeInTheDocument();
+    expect(screen.getByText('acp:kiro')).toBeInTheDocument();
+    expect(screen.getByText('kiro-cli acp --stdio')).toBeInTheDocument();
+    expect(screen.getByText('Models: kiro-default')).toBeInTheDocument();
+    expect(screen.getByText('INSTALLED')).toBeInTheDocument();
+
+    expect(screen.getByText('FX Agent')).toBeInTheDocument();
+    expect(screen.getByText('acp:fx')).toBeInTheDocument();
+    expect(screen.getByText('MISSING')).toBeInTheDocument();
+    expect(providerLabel('acp:kiro')).toBe('Kiro CLI');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove FX Agent' }));
+    await waitFor(() => expect(del).toHaveBeenCalledWith('/system/coding-agents/acp/custom/fx'));
+    await waitFor(() => expect(screen.queryByText('FX Agent')).not.toBeInTheDocument());
+  });
+
+  it('adds a custom ACP CLI via the form with parsed args and default models', async () => {
+    serveWithAcp([]);
+    post.mockResolvedValue({
+      data: {
+        harness: {
+          id: 'my-agent',
+          provider_key: 'acp:my-agent',
+          label: 'My Agent',
+          command: 'my-agent-cli',
+          args: ['acp', '--profile', 'fast mode'],
+          env_keys: [],
+          models: ['alpha-1', 'beta-2'],
+          enabled: true,
+          installed: true,
+        },
+      },
+    });
+    render(<CodingAgents />);
+
+    expect(await screen.findByText('No custom ACP agents added yet.')).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('Label'), { target: { value: 'My Agent' } });
+    fireEvent.change(screen.getByLabelText('Command'), { target: { value: 'my-agent-cli' } });
+    fireEvent.change(screen.getByLabelText('Args (optional)'), { target: { value: 'acp --profile "fast mode"' } });
+    fireEvent.change(screen.getByLabelText('Default models (optional)'), { target: { value: 'alpha-1, beta-2' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add ACP CLI' }));
+
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/system/coding-agents/acp/custom', {
+      label: 'My Agent',
+      command: 'my-agent-cli',
+      args: ['acp', '--profile', 'fast mode'],
+      models: ['alpha-1', 'beta-2'],
+    }));
+    expect(await screen.findByText('acp:my-agent')).toBeInTheDocument();
+    expect(screen.getByText('my-agent-cli acp --profile fast mode')).toBeInTheDocument();
+    expect(providerLabel('acp:my-agent')).toBe('My Agent');
+  });
+
+  it('lazy-loads the ACP registry, filters, refreshes, adds with one click, and prefills missing commands', async () => {
+    serveWithAcp([kiroHarness]);
+    post.mockResolvedValue({
+      data: {
+        harness: {
+          id: 'goose',
+          provider_key: 'acp:goose',
+          label: 'Goose ACP',
+          command: 'goose',
+          args: ['acp'],
+          env_keys: [],
+          models: [],
+          enabled: true,
+          registry_id: 'goose',
+          installed: false,
+        },
+      },
+    });
+    render(<CodingAgents />);
+
+    expect(await screen.findByText('Custom & Registry ACP Agents')).toBeInTheDocument();
+    expect(get).not.toHaveBeenCalledWith('/system/coding-agents/acp/registry', expect.anything());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Browse ACP Registry' }));
+    await waitFor(() => expect(get).toHaveBeenCalledWith('/system/coding-agents/acp/registry', { params: {} }));
+    expect(await screen.findByText('Goose ACP')).toBeInTheDocument();
+    expect(screen.getByText('Source: cache')).toBeInTheDocument();
+    expect(screen.getByText('ADDED')).toBeInTheDocument();
+
+    // Filter registry list
+    fireEvent.change(screen.getByLabelText('Filter registry agents'), { target: { value: 'goose' } });
+    expect(screen.getByText('Goose ACP')).toBeInTheDocument();
+    expect(screen.queryByText('Manual ACP')).not.toBeInTheDocument();
+
+    // One-click add saves immediately when command is provided
+    fireEvent.click(screen.getByRole('button', { name: 'Add Goose ACP from ACP registry' }));
+    await waitFor(() => expect(post).toHaveBeenCalledWith('/system/coding-agents/acp/custom', {
+      id: 'goose',
+      label: 'Goose ACP',
+      command: 'goose',
+      args: ['acp'],
+      registry_id: 'goose',
+    }));
+    expect(await screen.findByText('acp:goose')).toBeInTheDocument();
+
+    // Clear filter and click Add on entry without command: prefills form instead of posting
+    fireEvent.change(screen.getByLabelText('Filter registry agents'), { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add Manual ACP from ACP registry' }));
+    expect(screen.getByLabelText('Label')).toHaveValue('Manual ACP');
+
+    // Refresh passes ?refresh=1
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => expect(get).toHaveBeenCalledWith('/system/coding-agents/acp/registry', { params: { refresh: 1 } }));
+  });
 });

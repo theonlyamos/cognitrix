@@ -12,7 +12,7 @@ import { Field, PageForm } from '@/components/form';
 import { cn } from '@/lib/utils';
 import { REASONING_LEVELS } from '@/lib/reasoning';
 import { SERVICE_TIERS, normalizeServiceTier, supportsServiceTier, type ServiceTier } from '@/lib/speed';
-import { BASE_URLS, HARNESS_PROVIDERS, MODELS, PROVIDERS, PROVIDER_LABELS, hasFastMode, ignoresTemperature, isHarness } from '@/lib/providers';
+import { BASE_URLS, HARNESS_PROVIDERS, MODELS, PROVIDERS, hasFastMode, ignoresTemperature, isCustomAcpHarness, isHarness, providerLabel } from '@/lib/providers';
 import HarnessNote from '@/components/HarnessNote';
 import PlanNote from '@/components/PlanNote';
 import { listMcpServers, type McpServer } from '@/lib/mcp';
@@ -395,10 +395,16 @@ export default function AgentPage() {
         <Field label={tr('ui.agentPage.provider')}>
           <ProviderSelect provider={provider} value={provider} onChange={(e) => changeProvider(e.target.value)}>
             <optgroup label={tr('ui.agentPage.modelProviders')}>
-              {PROVIDERS.map((p) => <option key={p} value={p}>{PROVIDER_LABELS[p] || p}</option>)}
+              {PROVIDERS.map((p) => <option key={p} value={p}>{providerLabel(p)}</option>)}
             </optgroup>
             <optgroup label={tr('ui.agentPage.codingAgentsOnThisComputer')}>
-              {HARNESS_PROVIDERS.map((p) => <option key={p} value={p}>{PROVIDER_LABELS[p]}</option>)}
+              {[
+                ...new Set([
+                  ...HARNESS_PROVIDERS,
+                  ...(systemInfo?.harnesses || []).filter(isCustomAcpHarness),
+                  ...(isCustomAcpHarness(provider) ? [provider] : []),
+                ]),
+              ].map((p) => <option key={p} value={p}>{providerLabel(p)}</option>)}
             </optgroup>
           </ProviderSelect>
         </Field>
@@ -447,7 +453,7 @@ export default function AgentPage() {
         {noTemperature && (
           <p className="mt-1.5 text-[12px] text-fg-dim">
             {isHarness(provider)
-              ? tr('ui.agentPage.itemPicksItsOwnSettings', { item: PROVIDER_LABELS[provider] })
+              ? tr('ui.agentPage.itemPicksItsOwnSettings', { item: providerLabel(provider) })
               : provider === 'chatgpt'
               ? tr('ui.agentPage.theChatgptPlanDoesnT')
               : tr('ui.agentPage.thisClaudeModelSetsIts')}

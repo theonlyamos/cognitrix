@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { api, errorMessage } from '@/lib/api';
-import { PROVIDER_LABELS } from '@/lib/providers';
+import { providerLabel } from '@/lib/providers';
 import { folderName } from '@/lib/folders';
 import { timeAgo, timeUntil, type TabId, type TabProps } from '@/lib/agentDraft';
 import { Card, Eyebrow, buttonClass, linkButtonClass, primaryButtonClass } from '@/components/agent/ui';
@@ -80,7 +80,7 @@ export default function OverviewTab({ agent, draft, overview, overviewError, ref
   const reviewerText = { off: 'second model off', unattended: 'second model checks task runs', always: 'second model checks every risky action' }[reviewerMode] || '';
   const levelText = { auto: 'Only risky actions ask', ask: 'Every action asks', allow: 'Nothing asks' }[draft.permissionLevel];
   const glance: { label: string; value: string; link: string; tab: TabId }[] = [
-    { label: 'MODEL', value: `${PROVIDER_LABELS[draft.provider] || draft.provider} · ${draft.model || '—'}${draft.reasoning ? ` · ${draft.reasoning} reasoning` : ''}`, link: 'General', tab: 'general' },
+    { label: 'MODEL', value: `${providerLabel(draft.provider)} · ${draft.model || '—'}${draft.reasoning ? ` · ${draft.reasoning} reasoning` : ''}`, link: 'General', tab: 'general' },
     { label: 'APPROVALS', value: `${levelText} · ${reviewerText}`, link: 'Tools', tab: 'tools' },
     {
       label: 'FOLDERS',

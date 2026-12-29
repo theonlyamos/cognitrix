@@ -4,12 +4,21 @@
 // _DEFAULT_BASE_URLS in cognitrix/providers/base.py.
 export const PROVIDERS = ['openrouter', 'openai', 'chatgpt', 'anthropic', 'google', 'vertex', 'bedrock', 'groq', 'cerebras', 'ollama'];
 
+/** Prefix for user-configured or registry ACP CLI harnesses (`acp:<id>`). */
+export const CUSTOM_ACP_PREFIX = 'acp:';
+
+export function isCustomAcpHarness(provider: string | null | undefined): boolean {
+  const p = (provider || '').trim().toLowerCase();
+  return p.startsWith(CUSTOM_ACP_PREFIX) && p.slice(CUSTOM_ACP_PREFIX.length).trim().length > 0;
+}
+
 /** Coding agent CLIs an agent can run on, signed in on this computer with the
  *  person's own plan or key (cognitrix/providers/harness.py HARNESSES). */
 export const HARNESS_PROVIDERS = ['claude-code', 'codex', 'copilot-cli', 'opencode', 'antigravity-cli'];
 
-export function isHarness(provider: string): boolean {
-  return HARNESS_PROVIDERS.includes(provider);
+export function isHarness(provider: string | null | undefined): boolean {
+  if (!provider) return false;
+  return HARNESS_PROVIDERS.includes(provider) || isCustomAcpHarness(provider);
 }
 
 /** How to install and sign in to each CLI (keep in step with HARNESSES). */
@@ -35,6 +44,11 @@ export const HARNESS_MODES = [
 
 /** CLIs that can send their permission prompts to Cognitrix (ASK_HARNESSES in harness.py). */
 export const ASK_HARNESSES = ['claude-code', 'codex', 'copilot-cli', 'opencode', 'antigravity-cli'];
+
+export function isAskHarness(provider: string | null | undefined): boolean {
+  if (!provider) return false;
+  return ASK_HARNESSES.includes(provider) || isCustomAcpHarness(provider);
+}
 
 /** CLIs with a fast mode Cognitrix can turn on (FAST_HARNESSES in harness.py):
  *  Claude Code's fastMode setting and Codex's fast service tier. */
@@ -75,9 +89,43 @@ export const PROVIDER_LABELS: Record<string, string> = {
   'antigravity-cli': 'Antigravity CLI',
 };
 
+const customAcpLabels = new Map<string, string>();
+
+/** Register display labels for configured custom/registry ACP harnesses so
+ *  `providerLabel('acp:<id>')` shows the saved label instead of a prettified fallback. */
+export function setCustomAcpLabels(
+  harnesses: Array<{ id?: string; provider_key?: string; label?: string | null }>,
+): void {
+  customAcpLabels.clear();
+  for (const h of harnesses) {
+    const key = (h.provider_key || (h.id ? `${CUSTOM_ACP_PREFIX}${h.id}` : '')).trim().toLowerCase();
+    const label = (h.label || '').trim();
+    if (key && label) customAcpLabels.set(key, label);
+  }
+}
+
+export function clearCustomAcpLabels(): void {
+  customAcpLabels.clear();
+}
+
 /** A provider's name as people know it ("Claude Code", not "claude-code"). */
 export function providerLabel(provider: string | null | undefined): string {
-  return PROVIDER_LABELS[provider || ''] || provider || '';
+  const raw = provider || '';
+  if (!raw) return '';
+  if (PROVIDER_LABELS[raw]) return PROVIDER_LABELS[raw];
+  if (isCustomAcpHarness(raw)) {
+    const normalized = raw.trim().toLowerCase();
+    const registered = customAcpLabels.get(normalized);
+    if (registered) return registered;
+    const slug = normalized.slice(CUSTOM_ACP_PREFIX.length).trim();
+    const pretty = slug
+      .split(/[-_\s]+/)
+      .filter(Boolean)
+      .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+      .join(' ');
+    return pretty ? `${pretty} (ACP)` : raw;
+  }
+  return raw;
 }
 
 // Recent models per provider, newest and most useful first. The first one is
@@ -163,7 +211,7 @@ export const BASE_URLS: Record<string, string> = {
 // backend drops it for them (_anthropic_rejects_temperature in base.py).
 export function ignoresTemperature(provider: string, model: string): boolean {
   // The ChatGPT plan route and the coding agent CLIs take no temperature.
-  if (provider === 'chatgpt' || HARNESS_PROVIDERS.includes(provider)) return true;
+  if (provider === 'chatgpt' || isHarness(provider)) return true;
   if (provider !== 'anthropic') return false;
   const m = /^claude-(?:opus|sonnet|haiku|fable|mythos)-(\d+)(?:[-.](\d{1,2}))?(?!\d)/.exec(
     model.trim().toLowerCase().split('/').pop() || '',

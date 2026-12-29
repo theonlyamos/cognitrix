@@ -1,4 +1,5 @@
 import { useId, useMemo } from 'react';
+import { CUSTOM_ACP_PREFIX, isCustomAcpHarness } from '@/lib/providers';
 import { cn } from '@/lib/utils';
 import { Select, type SelectProps } from '@/lib/components/ui/select';
 
@@ -37,10 +38,11 @@ export default function ProviderIcon({ provider, size = 16, className }: {
       .replace('<svg ', `<svg width="${size}" height="${size}" aria-hidden="true" focusable="false" `);
   }, [raw, own, size]);
   if (!svg) {
+    const initial = (isCustomAcpHarness(id) ? id.slice(CUSTOM_ACP_PREFIX.length).trim() : id).slice(0, 1);
     return (
       <span aria-hidden className={cn('inline-grid flex-none place-items-center rounded-[4px] bg-panel-2 font-mono text-[9px] uppercase text-fg-dim', className)}
         style={{ width: size, height: size }}>
-        {id.slice(0, 1)}
+        {initial}
       </span>
     );
   }

@@ -1,5 +1,6 @@
 import axios from 'axios';
 import { api, errorMessage } from '@/lib/api';
+import { setCustomAcpLabels } from '@/lib/providers';
 
 /** One coding agent CLI on this computer (GET /system/coding-clis,
  *  cognitrix/providers/harness_updates.py). */
@@ -134,4 +135,90 @@ export async function checkPlanLogin(cli: string): Promise<PlanSignIns> {
 
 export async function cancelPlanLogin(cli: string): Promise<PlanSignIns> {
   return (await api.delete<PlanSignIns>(`/computer/sandbox/plan-signins/${encodeURIComponent(cli)}/login`)).data;
+}
+
+/** One entry from the ACP agent registry (GET /system/coding-agents/acp/registry). */
+export interface AcpRegistryAgent {
+  id: string;
+  name: string;
+  description?: string;
+  version?: string;
+  homepage?: string;
+  command?: string;
+  args?: string[];
+  installed?: boolean;
+}
+
+export interface AcpRegistryResponse {
+  agents: AcpRegistryAgent[];
+  cached_at: number;
+  source: 'remote' | 'cache' | 'bundled';
+}
+
+/** One configured custom/registry ACP harness (GET/POST /system/coding-agents/acp/custom). */
+export interface CustomAcpHarness {
+  id: string;
+  provider_key: string;
+  label: string;
+  command: string;
+  args: string[];
+  env_keys: string[];
+  models: string[];
+  enabled: boolean;
+  registry_id?: string;
+  installed?: boolean;
+  path?: string | null;
+}
+
+export interface CustomAcpHarnessesResponse {
+  harnesses: CustomAcpHarness[];
+}
+
+export interface CreateCustomAcpHarnessInput {
+  id?: string;
+  label: string;
+  command: string;
+  args?: string[];
+  env?: Record<string, string>;
+  models?: string[];
+  registry_id?: string;
+}
+
+function isCustomAcpResponse(data: unknown): data is CustomAcpHarnessesResponse {
+  if (!data || typeof data !== 'object' || 'desktop' in data) return false;
+  const harnesses = (data as { harnesses?: unknown }).harnesses;
+  if (!Array.isArray(harnesses)) return false;
+  return harnesses.every(
+    (h) => h && typeof h === 'object'
+      && typeof (h as { id?: unknown }).id === 'string'
+      && typeof (h as { command?: unknown }).command === 'string',
+  );
+}
+
+/** Load configured custom ACP harnesses. Returns null when the backend does not
+ *  expose the route (404/403/501) or returns a non-ACP fallback payload. */
+export async function loadCustomAcpHarnesses(): Promise<CustomAcpHarnessesResponse | null> {
+  try {
+    const { data } = await api.get<CustomAcpHarnessesResponse>('/system/coding-agents/acp/custom');
+    if (!isCustomAcpResponse(data)) return null;
+    setCustomAcpLabels(data.harnesses);
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveCustomAcpHarness(input: CreateCustomAcpHarnessInput): Promise<CustomAcpHarness> {
+  const { data } = await api.post<{ harness: CustomAcpHarness }>('/system/coding-agents/acp/custom', input);
+  return data.harness;
+}
+
+export async function deleteCustomAcpHarness(id: string): Promise<{ deleted: boolean }> {
+  return (await api.delete<{ deleted: boolean }>(`/system/coding-agents/acp/custom/${encodeURIComponent(id)}`)).data;
+}
+
+export async function loadAcpRegistry(refresh = false): Promise<AcpRegistryResponse> {
+  return (await api.get<AcpRegistryResponse>('/system/coding-agents/acp/registry', {
+    params: refresh ? { refresh: 1 } : {},
+  })).data;
 }
