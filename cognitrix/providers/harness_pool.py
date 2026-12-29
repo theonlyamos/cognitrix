@@ -17,6 +17,7 @@ Modeled on T3 Code's warm session pool and ProviderInstallationGate:
 from __future__ import annotations
 
 import asyncio
+import atexit
 import contextlib
 import hashlib
 import inspect
@@ -26,6 +27,7 @@ import os
 import subprocess
 import threading
 import time
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -287,6 +289,70 @@ class HarnessPool:
         self._entries: dict[int, PooledProcess] = {}
         self._drain_leases: dict[int, DrainLease] = {}
         self._cleanup_tasks: set[asyncio.Task] = set()
+        self._evict_timer: threading.Timer | None = None
+        self._evict_deadline: float | None = None
+
+    def __del__(self) -> None:
+        timer = getattr(self, '_evict_timer', None)
+        if timer is not None:
+            with contextlib.suppress(Exception):
+                timer.cancel()
+
+    def _cancel_evict_timer_locked(self) -> None:
+        timer = self._evict_timer
+        self._evict_timer = None
+        self._evict_deadline = None
+        if timer is not None:
+            timer.cancel()
+
+    def _schedule_eviction_locked(self) -> None:
+        """Arm a single daemon timer for the earliest idle TTL expiration.
+
+        Must be called while holding ``self._lock``. Cancels any existing timer
+        when no idle entries remain.
+        """
+        idle_entries = [e for e in self._entries.values() if not e.in_use]
+        if not idle_entries:
+            self._cancel_evict_timer_locked()
+            return
+
+        ttl = self.idle_ttl
+        earliest_deadline = min(e.last_used_at for e in idle_entries) + ttl
+
+        if (
+            self._evict_timer is not None
+            and self._evict_deadline is not None
+            and abs(self._evict_deadline - earliest_deadline) <= 1e-3
+            and self._evict_timer.is_alive()
+        ):
+            return
+
+        self._cancel_evict_timer_locked()
+        delay = max(0.005, earliest_deadline - self._clock())
+        pool_ref = weakref.ref(self)
+
+        def _fire() -> None:
+            instance = pool_ref()
+            if instance is not None:
+                instance._on_evict_timer()
+
+        timer = threading.Timer(delay, _fire)
+        timer.daemon = True
+        timer.name = 'harness-pool-evict'
+        self._evict_timer = timer
+        self._evict_deadline = earliest_deadline
+        timer.start()
+
+    def _on_evict_timer(self) -> None:
+        cur = threading.current_thread()
+        with self._lock:
+            if self._evict_timer is cur:
+                self._evict_timer = None
+                self._evict_deadline = None
+        try:
+            self.evict_expired()
+        except Exception:  # noqa: BLE001
+            logger.debug('Harness pool idle eviction failed', exc_info=True)
 
     @property
     def idle_ttl(self) -> float:
@@ -302,7 +368,9 @@ class HarnessPool:
 
     @idle_ttl.setter
     def idle_ttl(self, value: float | None) -> None:
-        self._idle_ttl_override = None if value is None else max(0.0, float(value))
+        with self._lock:
+            self._idle_ttl_override = None if value is None else max(0.0, float(value))
+            self._schedule_eviction_locked()
 
     def is_enabled(self) -> bool:
         return self.idle_ttl > 0 and self.max_per_key > 0 and self.max_total > 0
@@ -340,8 +408,14 @@ class HarnessPool:
                 self._cleanup_tasks.add(task)
                 task.add_done_callback(self._cleanup_tasks.discard)
                 return
+            coro = _safe_stop_bridge(bridge)
             try:
-                fut = asyncio.run_coroutine_threadsafe(_safe_stop_bridge(bridge), target_loop)
+                fut = asyncio.run_coroutine_threadsafe(coro, target_loop)
+            except Exception:  # noqa: BLE001
+                coro.close()
+                logger.debug('Failed scheduling bridge stop across threads', exc_info=True)
+                return
+            try:
                 fut.result(timeout=2.0)
                 return
             except Exception:  # noqa: BLE001
@@ -448,6 +522,7 @@ class HarnessPool:
                 chosen.in_use = True
                 chosen.last_used_at = now
                 chosen.turn_count += 1
+            self._schedule_eviction_locked()
 
         for dead in to_close:
             self._close_entry(dead)
@@ -544,6 +619,8 @@ class HarnessPool:
 
                 parked = id(entry) in self._entries
 
+            self._schedule_eviction_locked()
+
         for victim in to_close:
             self._close_entry(victim)
         return parked
@@ -553,6 +630,7 @@ class HarnessPool:
         with self._lock:
             entry.in_use = False
             existed = self._entries.pop(id(entry), None) is not None
+            self._schedule_eviction_locked()
         self._close_entry(entry)
         return existed
 
@@ -571,6 +649,7 @@ class HarnessPool:
                 if expired or dead:
                     self._entries.pop(eid, None)
                     to_close.append(entry)
+            self._schedule_eviction_locked()
 
         for victim in to_close:
             self._close_entry(victim)
@@ -611,6 +690,8 @@ class HarnessPool:
                     to_close.append(entry)
                     continue
                 count += 1
+            if to_close:
+                self._schedule_eviction_locked()
         for dead in to_close:
             self._close_entry(dead)
         return count
@@ -634,6 +715,7 @@ class HarnessPool:
                 if lease.matches(entry.pool_key.key, norm_program(entry.pool_key.program)):
                     self._entries.pop(eid, None)
                     to_close.append(entry)
+            self._schedule_eviction_locked()
 
         for victim in to_close:
             self._close_entry(victim, wait_exit=True)
@@ -656,6 +738,7 @@ class HarnessPool:
                 entry.in_use = False
                 self._entries.pop(eid, None)
                 to_close.append(entry)
+            self._schedule_eviction_locked()
 
         for victim in to_close:
             self._close_entry(victim, wait_exit=True)
@@ -699,3 +782,4 @@ class HarnessPool:
 
 
 pool = HarnessPool()
+atexit.register(pool.shutdown_all)

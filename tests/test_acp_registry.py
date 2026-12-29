@@ -233,12 +233,15 @@ def test_fetch_registry_remote_disk_memory_and_cap(monkeypatch, tmp_path):
 
     by_id = {a['id']: a for a in first['agents']}
     assert by_id['kiro']['command'] == 'kiro-cli'
+    assert by_id['kiro']['args'] == ['acp']
     assert by_id['kiro']['installed'] is True
     assert by_id['kiro']['sha256'] == 'a' * 64
     assert by_id['kiro']['homepage'] == 'https://kiro.dev'
-    assert by_id['claude-acp']['command'] == 'npx -y @zed-industries/claude-code-acp --stdio'
+    assert by_id['claude-acp']['command'] == 'npx'
+    assert by_id['claude-acp']['args'] == ['-y', '@zed-industries/claude-code-acp', '--stdio']
     assert by_id['claude-acp']['installed'] is False
-    assert by_id['mistral-vibe']['command'] == 'uvx mistral-vibe acp'
+    assert by_id['mistral-vibe']['command'] == 'uvx'
+    assert by_id['mistral-vibe']['args'] == ['mistral-vibe', 'acp']
     assert by_id['mistral-vibe']['installed'] is False
 
     # Memory cache hit (no second network call).
@@ -529,3 +532,79 @@ def test_acp_routes_require_authentication(monkeypatch):
     client = _make_client(monkeypatch, desktop=True, authed=False)
     assert client.get('/system/coding-agents/acp/registry').status_code in (401, 403)
     assert client.get('/system/coding-agents/acp/custom').status_code in (401, 403)
+
+
+def test_registry_preserves_args_for_bundled_runners_and_legacy_cache(monkeypatch):
+    """Codex P2 (PR #388): Registry responses must normalize executable + args
+    separately so addFromRegistry preserves binary args (e.g. ['acp']) and
+    package-runner commands (npx/uvx) remain resolvable."""
+    bins = {
+        'kiro-cli': '/usr/local/bin/kiro-cli',
+        'opencode': '/usr/local/bin/opencode',
+        'npx': '/usr/local/bin/npx',
+        'uvx': '/usr/local/bin/uvx',
+    }
+    monkeypatch.setattr(ar, '_which', lambda name: bins.get(name))
+    monkeypatch.setattr(ar, '_fetch_registry_bytes', lambda *_a, **_kw: (_ for _ in ()).throw(OSError('offline')))
+
+    bundled = ar.fetch_registry()
+    assert bundled['source'] == 'bundled'
+    by_id = {a['id']: a for a in bundled['agents']}
+
+    assert by_id['kiro']['command'] == 'kiro-cli'
+    assert by_id['kiro']['args'] == ['acp']
+    assert by_id['opencode-acp']['command'] == 'opencode'
+    assert by_id['opencode-acp']['args'] == ['acp']
+    assert by_id['claude-acp']['command'] == 'npx'
+    assert by_id['claude-acp']['args'] == ['-y', '@zed-industries/claude-code-acp']
+    assert by_id['claude-acp']['installed'] is True
+    assert by_id['mistral-vibe']['command'] == 'vibe-acp'
+    assert by_id['mistral-vibe']['args'] == []
+
+    # Simulate Settings addFromRegistry saving bundled agents and launching them.
+    for agent_id, expected_argv in (
+        ('kiro', ['/usr/local/bin/kiro-cli', 'acp']),
+        ('opencode-acp', ['/usr/local/bin/opencode', 'acp']),
+        ('claude-acp', ['/usr/local/bin/npx', '-y', '@zed-industries/claude-code-acp']),
+    ):
+        entry = by_id[agent_id]
+        saved = ar.save_custom_harness({
+            'id': entry['id'],
+            'label': entry['name'],
+            'command': entry['command'],
+            'args': entry['args'],
+            'registry_id': entry['id'],
+        })
+        program = ar.resolve_custom_acp_program(saved.provider_key)
+        assert program is not None
+        assert ar.build_custom_acp_argv(saved, program=program) == expected_argv
+
+    # Legacy disk cache entries written before args normalization still split cleanly.
+    ar.registry_cache_file().write_text(
+        json.dumps({
+            'cached_at': time.time(),
+            'agents': [
+                {
+                    'id': 'legacy-kiro',
+                    'name': 'Legacy Kiro',
+                    'command': 'kiro-cli',
+                    'distribution': {'binary': {'cmd': 'kiro-cli', 'args': ['acp']}},
+                },
+                {
+                    'id': 'legacy-npx',
+                    'name': 'Legacy NPX',
+                    'command': 'npx -y @zed-industries/claude-code-acp --stdio',
+                    'distribution': {'npx': {'package': '@zed-industries/claude-code-acp', 'args': ['--stdio']}},
+                },
+            ],
+        }),
+        encoding='utf-8',
+    )
+    ar.reset_registry_cache()
+    cached = ar.fetch_registry()
+    assert cached['source'] == 'cache'
+    cached_by_id = {a['id']: a for a in cached['agents']}
+    assert cached_by_id['legacy-kiro']['command'] == 'kiro-cli'
+    assert cached_by_id['legacy-kiro']['args'] == ['acp']
+    assert cached_by_id['legacy-npx']['command'] == 'npx'
+    assert cached_by_id['legacy-npx']['args'] == ['-y', '@zed-industries/claude-code-acp', '--stdio']

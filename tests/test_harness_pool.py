@@ -791,3 +791,98 @@ def test_run_job_releases_drain_gate_on_exception(monkeypatch, _clean_updates_an
     assert 'installer crashed' in job.message
     assert idle_entry.proc.killed is True
     assert not pool.is_draining('copilot-cli', program)
+
+
+async def test_idle_process_auto_evicts_after_ttl_without_further_turns():
+    """Codex P2 (PR #388): Parking an idle process must schedule eviction so
+    abandoned chats stop their CLI subprocess and MCP bridge at idle_ttl even
+    with no subsequent acquire/release/evict_expired calls."""
+    stopped_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    stopped: list[Any] = []
+
+    def _stop(proc: Any) -> None:
+        proc.kill()
+        stopped.append(proc)
+        loop.call_soon_threadsafe(stopped_event.set)
+
+    p = HarnessPool(idle_ttl=0.06, stop_fn=_stop)
+    pk = _make_key()
+    bridge = await Bridge().start()
+    active_bridge = await Bridge().start()
+    idle_entry = _make_entry(pk, session_id='idle-1', bridge=bridge, loop=loop)
+    active_entry = _make_entry(pk, session_id='active-1', bridge=active_bridge, loop=loop)
+    try:
+        p.register_active(idle_entry)
+        p.register_active(active_entry)
+        assert p.release(idle_entry, session_id='idle-1') is True
+
+        # No acquire/release/evict_expired calls: wait for scheduled timer to evict.
+        await asyncio.wait_for(stopped_event.wait(), timeout=1.5)
+        # Allow bridge shutdown future on the event loop to settle.
+        deadline = time.monotonic() + 1.5
+        while bridge.is_running and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+
+        assert idle_entry.proc in stopped
+        assert idle_entry.proc.poll() is not None
+        assert not bridge.is_running
+        assert p.idle_count(pk.program) == 0
+        # Active process & bridge must remain untouched.
+        assert active_entry.proc not in stopped
+        assert active_bridge.is_running
+        assert p.active_count(pk.program) == 1
+        assert p._evict_timer is None
+    finally:
+        await p.ashutdown_all(include_active=True)
+
+
+async def test_staggered_idle_eviction_and_cancel_on_acquire():
+    """Two idle entries parked at different times evict in order; acquiring the
+    only idle entry cancels the scheduled eviction timer."""
+    loop = asyncio.get_running_loop()
+    evicted_procs: list[Any] = []
+    first_evicted = asyncio.Event()
+    second_evicted = asyncio.Event()
+    tracking = False
+
+    def _stop(proc: Any) -> None:
+        proc.kill()
+        if not tracking:
+            return
+        evicted_procs.append(proc)
+        if len(evicted_procs) == 1:
+            loop.call_soon_threadsafe(first_evicted.set)
+        elif len(evicted_procs) == 2:
+            loop.call_soon_threadsafe(second_evicted.set)
+
+    p = HarnessPool(idle_ttl=0.08, max_per_key=4, stop_fn=_stop)
+    pk = _make_key()
+    try:
+        # Acquiring the sole idle entry cancels the armed timer cleanly.
+        e0 = _make_entry(pk, session_id='reused', loop=loop)
+        p.register_active(e0)
+        assert p.release(e0, session_id='reused') is True
+        assert p._evict_timer is not None
+        assert p.acquire(pk, session_id='reused') is e0
+        assert p._evict_timer is None
+        p.discard(e0)
+
+        # Staggered idle entries: e1 expires before e2, timer reschedules for e2.
+        tracking = True
+        e1 = _make_entry(pk, session_id='s1', loop=loop)
+        e2 = _make_entry(pk, session_id='s2', loop=loop)
+        p.register_active(e1)
+        p.register_active(e2)
+        assert p.release(e1, session_id='s1') is True
+        await asyncio.sleep(0.04)
+        assert p.release(e2, session_id='s2') is True
+
+        await asyncio.wait_for(first_evicted.wait(), timeout=1.5)
+        assert evicted_procs[0] is e1.proc
+        await asyncio.wait_for(second_evicted.wait(), timeout=1.5)
+        assert evicted_procs[1] is e2.proc
+        assert p.idle_count(pk.program) == 0
+        assert p._evict_timer is None
+    finally:
+        await p.ashutdown_all(include_active=True)

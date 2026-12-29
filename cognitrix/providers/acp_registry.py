@@ -19,6 +19,7 @@ import os
 import platform
 import posixpath
 import re
+import shlex
 import shutil
 import tempfile
 import threading
@@ -306,6 +307,7 @@ class RegistryAgent:
     homepage: str = ''
     distribution: dict[str, Any] = field(default_factory=dict)
     command: str = ''
+    args: tuple[str, ...] = ()
     sha256: str | None = None
     installed: bool = False
 
@@ -321,6 +323,7 @@ BUNDLED_REGISTRY_AGENTS: tuple[dict[str, Any], ...] = (
         'homepage': 'https://kiro.dev',
         'distribution': {'binary': {'cmd': 'kiro-cli', 'args': ['acp']}},
         'command': 'kiro-cli',
+        'args': ['acp'],
         'sha256': None,
     },
     {
@@ -331,6 +334,7 @@ BUNDLED_REGISTRY_AGENTS: tuple[dict[str, Any], ...] = (
         'homepage': 'https://agentclientprotocol.com',
         'distribution': {'binary': {'cmd': 'fx', 'args': ['acp']}},
         'command': 'fx',
+        'args': ['acp'],
         'sha256': None,
     },
     {
@@ -341,6 +345,7 @@ BUNDLED_REGISTRY_AGENTS: tuple[dict[str, Any], ...] = (
         'homepage': 'https://github.com/mistralai/mistral-vibe',
         'distribution': {'uvx': {'package': 'mistral-vibe', 'args': ['acp']}},
         'command': 'vibe-acp',
+        'args': [],
         'sha256': None,
     },
     {
@@ -351,6 +356,7 @@ BUNDLED_REGISTRY_AGENTS: tuple[dict[str, Any], ...] = (
         'homepage': 'https://devin.ai',
         'distribution': {'binary': {'cmd': 'devin', 'args': ['acp']}},
         'command': 'devin',
+        'args': ['acp'],
         'sha256': None,
     },
     {
@@ -360,7 +366,8 @@ BUNDLED_REGISTRY_AGENTS: tuple[dict[str, Any], ...] = (
         'version': '',
         'homepage': 'https://github.com/zed-industries/claude-code-acp',
         'distribution': {'npx': {'package': '@zed-industries/claude-code-acp'}},
-        'command': 'npx -y @zed-industries/claude-code-acp',
+        'command': 'npx',
+        'args': ['-y', '@zed-industries/claude-code-acp'],
         'sha256': None,
     },
     {
@@ -371,6 +378,7 @@ BUNDLED_REGISTRY_AGENTS: tuple[dict[str, Any], ...] = (
         'homepage': 'https://opencode.ai',
         'distribution': {'binary': {'cmd': 'opencode', 'args': ['acp']}},
         'command': 'opencode',
+        'args': ['acp'],
         'sha256': None,
     },
 )
@@ -449,53 +457,106 @@ def _cmd_basename(raw_cmd: str) -> str:
     return base or stripped
 
 
-def _extract_command_and_sha(raw: dict[str, Any], distribution: dict[str, Any]) -> tuple[str, str | None]:
-    explicit_cmd = str(raw.get('command') or '').strip()
-    explicit_sha = raw.get('sha256')
-    sha256 = str(explicit_sha).strip().lower() if isinstance(explicit_sha, str) and explicit_sha.strip() else None
+def _extract_args_list(value: Any) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)):
+        return ()
+    out: list[str] = []
+    for item in value:
+        if len(out) >= MAX_ARGS_COUNT:
+            break
+        if isinstance(item, str):
+            cleaned = item.strip()
+            if (
+                cleaned
+                and len(cleaned) <= MAX_ARG_LEN
+                and '\x00' not in cleaned
+                and '\r' not in cleaned
+                and '\n' not in cleaned
+            ):
+                out.append(cleaned)
+    return tuple(out)
 
-    if explicit_cmd:
-        return explicit_cmd, sha256
 
+def _extract_from_distribution(distribution: dict[str, Any]) -> tuple[str, tuple[str, ...], str | None]:
     binary = distribution.get('binary')
     if isinstance(binary, dict):
-        # Platform-keyed map: {"linux-x86_64": {"cmd": "./agent", "sha256": ...}}
+        # Direct shape: {"cmd": "kiro-cli", "args": ["acp"], "sha256": ...}
         if isinstance(binary.get('cmd'), str) and binary['cmd'].strip():
             cmd = _cmd_basename(binary['cmd'])
+            args = _extract_args_list(binary.get('args'))
             b_sha = binary.get('sha256')
-            if not sha256 and isinstance(b_sha, str) and b_sha.strip():
-                sha256 = b_sha.strip().lower()
-            return cmd, sha256
+            sha = b_sha.strip().lower() if isinstance(b_sha, str) and b_sha.strip() else None
+            return cmd, args, sha
+        # Platform-keyed map: {"linux-x86_64": {"cmd": "./agent", "args": ["acp"], "sha256": ...}}
         for key in _platform_keys():
             plat = binary.get(key)
             if isinstance(plat, dict) and isinstance(plat.get('cmd'), str) and plat['cmd'].strip():
                 cmd = _cmd_basename(plat['cmd'])
+                args = _extract_args_list(plat.get('args'))
                 p_sha = plat.get('sha256')
-                if not sha256 and isinstance(p_sha, str) and p_sha.strip():
-                    sha256 = p_sha.strip().lower()
-                return cmd, sha256
+                sha = p_sha.strip().lower() if isinstance(p_sha, str) and p_sha.strip() else None
+                return cmd, args, sha
         for plat in binary.values():
             if isinstance(plat, dict) and isinstance(plat.get('cmd'), str) and plat['cmd'].strip():
                 cmd = _cmd_basename(plat['cmd'])
-                return cmd, sha256
+                args = _extract_args_list(plat.get('args'))
+                return cmd, args, None
 
     npx = distribution.get('npx')
     if isinstance(npx, dict) and isinstance(npx.get('package'), str) and npx['package'].strip():
-        parts = ['npx', '-y', npx['package'].strip()]
-        extra = npx.get('args')
-        if isinstance(extra, list):
-            parts.extend(str(a).strip() for a in extra if isinstance(a, str) and a.strip())
-        return ' '.join(parts), sha256
+        args = ('-y', npx['package'].strip(), *_extract_args_list(npx.get('args')))
+        return 'npx', args[:MAX_ARGS_COUNT], None
 
     uvx = distribution.get('uvx')
     if isinstance(uvx, dict) and isinstance(uvx.get('package'), str) and uvx['package'].strip():
-        parts = ['uvx', uvx['package'].strip()]
-        extra = uvx.get('args')
-        if isinstance(extra, list):
-            parts.extend(str(a).strip() for a in extra if isinstance(a, str) and a.strip())
-        return ' '.join(parts), sha256
+        args = (uvx['package'].strip(), *_extract_args_list(uvx.get('args')))
+        return 'uvx', args[:MAX_ARGS_COUNT], None
 
-    return '', sha256
+    return '', (), None
+
+
+def _split_runner_command(explicit_cmd: str) -> tuple[str, tuple[str, ...]] | None:
+    """Split legacy space-joined package-runner commands (``npx ...`` / ``uvx ...``)."""
+    lower = explicit_cmd.lower()
+    if not (lower.startswith('npx ') or lower.startswith('uvx ')):
+        return None
+    try:
+        tokens = shlex.split(explicit_cmd)
+    except ValueError:
+        return None
+    if len(tokens) < 2:
+        return None
+    return tokens[0], _extract_args_list(tokens[1:])
+
+
+def _extract_command_args_and_sha(
+    raw: dict[str, Any],
+    distribution: dict[str, Any],
+) -> tuple[str, tuple[str, ...], str | None]:
+    explicit_cmd = str(raw.get('command') or '').strip()
+    has_explicit_args = 'args' in raw and isinstance(raw.get('args'), (list, tuple))
+    explicit_args = _extract_args_list(raw.get('args')) if has_explicit_args else ()
+    explicit_sha = raw.get('sha256')
+    sha256 = str(explicit_sha).strip().lower() if isinstance(explicit_sha, str) and explicit_sha.strip() else None
+
+    dist_cmd, dist_args, dist_sha = _extract_from_distribution(distribution)
+    if not sha256 and dist_sha:
+        sha256 = dist_sha
+
+    if explicit_cmd:
+        # Normalize legacy cached/bundled space-joined runner commands back into executable + args.
+        if dist_cmd and dist_args and explicit_cmd == ' '.join((dist_cmd, *dist_args)):
+            return dist_cmd, dist_args, sha256
+        split_runner = _split_runner_command(explicit_cmd)
+        if split_runner is not None and not has_explicit_args:
+            return split_runner[0], split_runner[1], sha256
+        # When explicit command matches distribution binary and no explicit args were given,
+        # preserve the distribution's executable arguments (e.g. ["acp"]).
+        if not has_explicit_args and dist_cmd and explicit_cmd == dist_cmd and dist_args:
+            return explicit_cmd, dist_args, sha256
+        return explicit_cmd, explicit_args, sha256
+
+    return dist_cmd, (explicit_args if has_explicit_args else dist_args), sha256
 
 
 def _parse_registry_entry(raw: Any, *, fallback_id: str = '') -> RegistryAgent | None:
@@ -509,7 +570,7 @@ def _parse_registry_entry(raw: Any, *, fallback_id: str = '') -> RegistryAgent |
     version = str(raw.get('version') or '').strip()
     homepage = str(raw.get('homepage') or raw.get('repository') or '').strip()
     distribution = raw.get('distribution') if isinstance(raw.get('distribution'), dict) else {}
-    command, sha256 = _extract_command_and_sha(raw, distribution)
+    command, args, sha256 = _extract_command_args_and_sha(raw, distribution)
     return RegistryAgent(
         id=raw_id,
         name=name,
@@ -518,6 +579,7 @@ def _parse_registry_entry(raw: Any, *, fallback_id: str = '') -> RegistryAgent |
         homepage=homepage,
         distribution=dict(distribution),
         command=command,
+        args=args,
         sha256=sha256,
         installed=_is_plain_binary_installed(command),
     )
@@ -551,6 +613,7 @@ def _refresh_installed(agents: list[RegistryAgent]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for agent in agents:
         row = asdict(agent)
+        row['args'] = list(agent.args)
         row['installed'] = _is_plain_binary_installed(agent.command)
         out.append(row)
     return out
