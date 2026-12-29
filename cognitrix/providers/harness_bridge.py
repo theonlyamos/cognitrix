@@ -17,11 +17,18 @@ import logging
 import re
 import secrets
 import socket
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
 logger = logging.getLogger('cognitrix.log')
+
+_UNSET = object()
+
+
+class _StaleTurnError(RuntimeError):
+    """Raised internally when a bridge is unbound or rebound before a call starts."""
 
 SERVER_NAME = 'cognitrix'
 APPROVE_TOOL = 'approve'
@@ -67,38 +74,150 @@ def lendable(tool_dicts: list[dict[str, Any]], also: frozenset[str] = frozenset(
     return out
 
 
+def _cancel_tasks(tasks: list[asyncio.Task]) -> None:
+    """Cancel running tasks safely from any thread or event loop."""
+    try:
+        running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        running_loop = None
+    for task in tasks:
+        if task.done():
+            continue
+        try:
+            task_loop = task.get_loop()
+        except RuntimeError:
+            continue
+        if task_loop.is_closed():
+            continue
+        if running_loop is task_loop:
+            task.cancel()
+        else:
+            with contextlib.suppress(RuntimeError):
+                task_loop.call_soon_threadsafe(task.cancel)
+
+
 @dataclass
 class Bridge:
-    """The running server for one turn."""
-    tools: list[dict[str, Any]]
-    call_tool: ToolCaller
+    """The running server for one turn, or hot-swapped across warm pooled turns."""
+    tools: list[dict[str, Any]] = field(default_factory=list)
+    call_tool: ToolCaller | None = None
     approve: Approver | None = None
     context: contextvars.Context | None = None
     """The chat turn's context, so tool calls see its user, folders and approval channel."""
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     port: int = 0
+    allow_approve: bool = True
     _server: Any = None
     _task: asyncio.Task | None = None
     _stack: contextlib.AsyncExitStack | None = None
     _running: set[asyncio.Task] = field(default_factory=set)
     listed: bool = False
     """Whether the CLI asked for the tool list (it loaded the server)."""
+    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
+    _bound: bool = field(default=False, init=False, repr=False)
+    _generation: int = field(default=0, init=False, repr=False)
+    _stopped: bool = field(default=False, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.tools = [dict(t) for t in (self.tools or ())]
+        self._bound = (
+            self.call_tool is not None
+            or (self.approve is not None and self.allow_approve)
+            or bool(self.tools)
+        )
 
     @property
     def url(self) -> str:
         return f'http://127.0.0.1:{self.port}/mcp/{self.token}'
 
-    def tool_names(self) -> list[str]:
-        return [t['name'] for t in self.tools]
+    @property
+    def is_bound(self) -> bool:
+        with self._lock:
+            return self._bound
 
-    async def _in_turn(self, coro) -> Any:
-        """Run in the turn's context; stop with the turn."""
-        task = asyncio.get_running_loop().create_task(coro, context=self.context)
-        self._running.add(task)
+    @property
+    def is_running(self) -> bool:
+        return not self._stopped and self._server is not None and self._task is not None and not self._task.done()
+
+    def tool_names(self) -> list[str]:
+        with self._lock:
+            if not self._bound:
+                return []
+            return [t['name'] for t in self.tools]
+
+    def rebind(
+        self,
+        tools: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+        call_tool: ToolCaller | None = None,
+        approve: Approver | None = None,
+        *,
+        allow_approve: bool | None = None,
+        context: contextvars.Context | None = None,
+        reset_listed: bool = False,
+    ) -> None:
+        """Atomically swap handlers, tools, approval policy, and context for a new turn."""
+        with self._lock:
+            stale = list(self._running)
+            self.tools = [dict(t) for t in (tools or ())]
+            self.call_tool = call_tool
+            self.approve = approve
+            self.allow_approve = (approve is not None) if allow_approve is None else bool(allow_approve)
+            self.context = context
+            self._bound = True
+            self._generation += 1
+            if reset_listed:
+                self.listed = False
+        _cancel_tasks(stale)
+
+    def unbind(self) -> None:
+        """Detach all turn handlers so an idle bridge fails closed between turns."""
+        with self._lock:
+            stale = list(self._running)
+            self._bound = False
+            self.tools = []
+            self.call_tool = None
+            self.approve = None
+            self.allow_approve = False
+            self.context = None
+            self._generation += 1
+        _cancel_tasks(stale)
+
+    def _snapshot(
+        self,
+    ) -> tuple[bool, list[dict[str, Any]], ToolCaller | None, Approver | None, bool, contextvars.Context | None, int]:
+        with self._lock:
+            return (
+                self._bound,
+                list(self.tools),
+                self.call_tool,
+                self.approve,
+                self.allow_approve,
+                self.context,
+                self._generation,
+            )
+
+    async def _in_turn(self, coro, *, context: Any = _UNSET, generation: int | None = None) -> Any:
+        """Run in the turn's context; stop with the turn or on unbind/rebind."""
+        with self._lock:
+            if generation is not None and (not self._bound or self._generation != generation):
+                coro.close()
+                raise _StaleTurnError('Bridge was unbound or rebound before tool execution started.')
+            ctx = self.context if context is _UNSET else context
+            task = asyncio.get_running_loop().create_task(coro, context=ctx)
+            self._running.add(task)
         try:
             return await task
+        except asyncio.CancelledError:
+            cur = asyncio.current_task()
+            outer_cancelled = cur is not None and cur.cancelling() > 0
+            with self._lock:
+                stale = generation is not None and (not self._bound or self._generation != generation)
+            if stale and not outer_cancelled:
+                raise _StaleTurnError('Bridge was unbound or rebound while tool execution was running.') from None
+            raise
         finally:
-            self._running.discard(task)
+            with self._lock:
+                self._running.discard(task)
 
     async def start(self) -> Bridge:
         import uvicorn
@@ -110,10 +229,13 @@ class Bridge:
         bridge = self
 
         async def list_tools(_ctx, _params) -> types.ListToolsResult:
+            bound, tools_spec, _call_fn, approve_fn, allow_approve, _ctx_vars, _gen = bridge._snapshot()
+            if not bound:
+                return types.ListToolsResult(tools=[])
             bridge.listed = True
             tools = [types.Tool(name=t['name'], description=t['description'], input_schema=t['input_schema'])
-                     for t in bridge.tools]
-            if bridge.approve is not None:
+                     for t in tools_spec]
+            if allow_approve and approve_fn is not None:
                 tools.append(types.Tool(
                     name=APPROVE_TOOL,
                     description='Used by the app to ask the person before a risky action. Do not call it yourself.',
@@ -124,11 +246,39 @@ class Bridge:
             return types.ListToolsResult(tools=tools)
 
         async def call_tool(_ctx, params) -> types.CallToolResult:
+            bound, tools_spec, call_fn, approve_fn, allow_approve, ctx_vars, gen = bridge._snapshot()
             name, args = params.name, dict(params.arguments or {})
-            if name == APPROVE_TOOL and bridge.approve is not None:
+            if not bound:
+                if name == APPROVE_TOOL:
+                    answer = {'behavior': 'deny', 'message': 'Bridge is idle (not bound to an active turn).'}
+                    return types.CallToolResult(
+                        content=[types.TextContent(type='text', text=json.dumps(answer))],
+                        is_error=True,
+                    )
+                return types.CallToolResult(
+                    content=[types.TextContent(type='text', text='Bridge is idle (not bound to an active turn).')],
+                    is_error=True,
+                )
+            if name == APPROVE_TOOL:
+                if not allow_approve or approve_fn is None:
+                    answer = {'behavior': 'deny', 'message': 'Approval prompts are not enabled for this turn.'}
+                    return types.CallToolResult(
+                        content=[types.TextContent(type='text', text=json.dumps(answer))],
+                        is_error=True,
+                    )
                 asked_input = args.get('input') if isinstance(args.get('input'), dict) else {}
                 try:
-                    allowed, why = await bridge._in_turn(bridge.approve(str(args.get('tool_name') or ''), asked_input))
+                    allowed, why = await bridge._in_turn(
+                        approve_fn(str(args.get('tool_name') or ''), asked_input),
+                        context=ctx_vars,
+                        generation=gen,
+                    )
+                except _StaleTurnError:
+                    answer = {'behavior': 'deny', 'message': 'Bridge is idle (turn ended).'}
+                    return types.CallToolResult(
+                        content=[types.TextContent(type='text', text=json.dumps(answer))],
+                        is_error=True,
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - a failed ask is a no
@@ -137,14 +287,28 @@ class Bridge:
                 answer = ({'behavior': 'allow', 'updatedInput': asked_input} if allowed
                           else {'behavior': 'deny', 'message': why or 'The person said no.'})
                 return types.CallToolResult(content=[types.TextContent(type='text', text=json.dumps(answer))])
-            known = next((t for t in bridge.tools if t['name'] == name), None)
+            known = next((t for t in tools_spec if t['name'] == name), None)
             if known is None:
                 return types.CallToolResult(
                     content=[types.TextContent(type='text', text=f"There is no tool named '{name}'.")], is_error=True)
+            if call_fn is None:
+                return types.CallToolResult(
+                    content=[types.TextContent(type='text', text='Tool execution is unavailable for this turn.')],
+                    is_error=True,
+                )
             images: list[str] = []
             try:
-                text, ok, *rest = await bridge._in_turn(bridge.call_tool(known['source_name'], args))
+                text, ok, *rest = await bridge._in_turn(
+                    call_fn(known['source_name'], args),
+                    context=ctx_vars,
+                    generation=gen,
+                )
                 images = list(rest[0]) if rest and rest[0] else []
+            except _StaleTurnError:
+                return types.CallToolResult(
+                    content=[types.TextContent(type='text', text='Bridge is idle (turn ended).')],
+                    is_error=True,
+                )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - reported to the model
@@ -187,34 +351,76 @@ class Bridge:
             def capture_signals(self):
                 yield
 
-        self._stack = contextlib.AsyncExitStack()
+        self._stopped = False
+        started = asyncio.Event()
+        start_error: list[BaseException] = []
+
+        async def _serve() -> None:
+            try:
+                async with manager.run():
+                    self._server = _Server(uvicorn.Config(app, log_level='critical', access_log=False, lifespan='off'))
+                    serve_task = asyncio.get_running_loop().create_task(self._server.serve(sockets=[sock]))
+                    try:
+                        for _ in range(500):
+                            if self._server.started or serve_task.done():
+                                break
+                            await asyncio.sleep(0.01)
+                        if not self._server.started:
+                            if serve_task.done() and not serve_task.cancelled():
+                                exc = serve_task.exception()
+                                if exc is not None:
+                                    raise exc
+                            raise RuntimeError('the tools server did not start')
+                        started.set()
+                        await serve_task
+                    finally:
+                        if not serve_task.done():
+                            self._server.should_exit = True
+                            try:
+                                await asyncio.wait_for(asyncio.shield(serve_task), timeout=5)
+                            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
+                                serve_task.cancel()
+                                with contextlib.suppress(BaseException):
+                                    await serve_task
+            except BaseException as exc:
+                if not started.is_set():
+                    start_error.append(exc)
+                    started.set()
+                raise
+            finally:
+                with contextlib.suppress(OSError):
+                    sock.close()
+
         try:
-            await self._stack.enter_async_context(manager.run())
-            self._server = _Server(uvicorn.Config(app, log_level='critical', access_log=False, lifespan='off'))
-            self._task = asyncio.get_running_loop().create_task(self._server.serve(sockets=[sock]))
-            for _ in range(500):
-                if self._server.started or self._task.done():
-                    break
-                await asyncio.sleep(0.01)
-            if not self._server.started:
+            self._task = asyncio.get_running_loop().create_task(_serve())
+            await started.wait()
+            if start_error:
+                raise start_error[0]
+            if self._server is None or not self._server.started:
                 raise RuntimeError('the tools server did not start')
         except BaseException:
-            sock.close()
+            with contextlib.suppress(OSError):
+                sock.close()
             await self.stop()
             raise
         return self
 
     async def stop(self) -> None:
-        for task in list(self._running):
-            task.cancel()
+        self._stopped = True
+        self.unbind()
         if self._server is not None:
             self._server.should_exit = True
-        if self._task is not None:
+        task = self._task
+        if task is not None:
             try:
-                await asyncio.wait_for(asyncio.shield(self._task), timeout=5)
+                await asyncio.wait_for(asyncio.shield(task), timeout=5)
             except (asyncio.TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
-                self._task.cancel()
-            self._task = None
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+            if self._task is task:
+                self._task = None
+        self._server = None
         if self._stack is not None:
             with contextlib.suppress(Exception):
                 await self._stack.aclose()

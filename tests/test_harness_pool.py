@@ -1,0 +1,793 @@
+"""Warm harness process pool, installation drain gate, and hot-swappable MCP bridge."""
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import json
+import os
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+
+from cognitrix.providers import harness, harness_pool
+from cognitrix.providers import harness_updates as hu
+from cognitrix.providers.harness_bridge import Bridge, lendable
+from cognitrix.providers.harness_pool import (
+    POOLABLE_HARNESSES,
+    HarnessPool,
+    PooledProcess,
+    PoolKey,
+    env_hash,
+    is_poolable_key,
+)
+
+
+def _tool_dict(name: str, **props: Any) -> dict[str, Any]:
+    return {
+        'type': 'function',
+        'function': {
+            'name': name,
+            'description': f'Tool {name}',
+            'parameters': {'type': 'object', 'properties': props},
+        },
+    }
+
+
+async def _mcp_rpc(url: str, method: str, params: dict[str, Any] | None = None) -> httpx.Response:
+    headers = {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json, text/event-stream',
+        'MCP-Protocol-Version': '2025-06-18',
+    }
+    payload = {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params or {}}
+    async with httpx.AsyncClient(trust_env=False) as client:
+        return await client.post(url, headers=headers, json=payload, timeout=10.0)
+
+
+class _FakeProc:
+    def __init__(self, *, alive: bool = True) -> None:
+        self.returncode: int | None = None if alive else 0
+        self.detached: bool = False
+        self.exited = threading.Event()
+        if not alive:
+            self.exited.set()
+        self.killed = False
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def kill(self) -> None:
+        self.killed = True
+        self.returncode = -9
+        self.exited.set()
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.exited.wait(timeout)
+        return 0 if self.returncode is None else self.returncode
+
+
+class _FakeBridge:
+    def __init__(self, *, bound: bool = True) -> None:
+        self.bound = bound
+        self.unbind_calls = 0
+        self.stop_calls = 0
+
+    @property
+    def is_bound(self) -> bool:
+        return self.bound
+
+    def unbind(self) -> None:
+        self.bound = False
+        self.unbind_calls += 1
+
+    async def stop(self) -> None:
+        self.bound = False
+        self.stop_calls += 1
+
+
+class _FakeClock:
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> float:
+        self.now += seconds
+        return self.now
+
+
+def _make_key(
+    key: str = 'antigravity-cli',
+    program: str = '/usr/local/bin/agy',
+    cwd: str = '/work/repo',
+    **overrides: Any,
+) -> PoolKey:
+    defaults: dict[str, Any] = {
+        'key': key,
+        'program': program,
+        'cwd': cwd,
+        'extra_dirs': ('/work/extra',),
+        'model': 'gemini-3.8-flash-medium',
+        'effort': 'medium',
+        'env_hash': 'abc123',
+        'mode': 'edit',
+        'mcp_enabled': True,
+    }
+    defaults.update(overrides)
+    return PoolKey(**defaults)
+
+
+def _make_entry(
+    pool_key: PoolKey | None = None,
+    *,
+    session_id: str = '',
+    alive: bool = True,
+    peer_closed: bool = False,
+    bridge: Any = None,
+    loop: asyncio.AbstractEventLoop | None = None,
+    in_use: bool = True,
+) -> PooledProcess:
+    proc = _FakeProc(alive=alive)
+    peer = SimpleNamespace(closed=peer_closed)
+    return PooledProcess(
+        pool_key=pool_key or _make_key(),
+        proc=proc,  # type: ignore[arg-type]
+        queue=asyncio.Queue(),
+        peer=peer,
+        bridge=bridge,
+        session_id=session_id,
+        protocol_version=1,
+        in_use=in_use,
+        loop=loop,
+    )
+
+
+# --- Bridge hot-swap & fail-closed tests -----------------------------------------
+
+
+async def test_bridge_starts_unbound_and_fails_closed():
+    bridge = await Bridge().start()
+    try:
+        assert bridge.is_running
+        assert not bridge.is_bound
+        assert bridge.tool_names() == []
+
+        listed = (await _mcp_rpc(bridge.url, 'tools/list')).json()['result']['tools']
+        assert listed == []
+        assert not bridge.listed
+
+        call_res = (await _mcp_rpc(bridge.url, 'tools/call', {'name': 'Lookup', 'arguments': {}})).json()['result']
+        assert call_res['isError'] is True
+        assert 'idle' in call_res['content'][0]['text'].lower()
+
+        approve_res = (await _mcp_rpc(bridge.url, 'tools/call', {
+            'name': 'approve',
+            'arguments': {'tool_name': 'Bash', 'input': {'command': 'ls'}},
+        })).json()['result']
+        assert approve_res['isError'] is True
+        payload = json.loads(approve_res['content'][0]['text'])
+        assert payload['behavior'] == 'deny'
+        assert 'idle' in payload['message'].lower()
+    finally:
+        await bridge.stop()
+    assert not bridge.is_running
+    assert not bridge.is_bound
+
+
+async def test_bridge_rebind_unbind_rebind_isolates_turns_on_one_url():
+    turn_user = contextvars.ContextVar('turn_user', default='nobody')
+    turn1_calls: list[tuple[str, dict[str, Any], str]] = []
+    turn2_calls: list[tuple[str, dict[str, Any], str]] = []
+    turn1_approvals: list[tuple[str, dict[str, Any]]] = []
+
+    async def call_turn1(name: str, args: dict[str, Any]) -> tuple[str, bool]:
+        turn1_calls.append((name, args, turn_user.get()))
+        return f't1:{name}:{turn_user.get()}', True
+
+    async def approve_turn1(name: str, params: dict[str, Any]) -> tuple[bool, str]:
+        turn1_approvals.append((name, params))
+        return True, ''
+
+    async def call_turn2(name: str, args: dict[str, Any]) -> tuple[str, bool]:
+        turn2_calls.append((name, args, turn_user.get()))
+        return f't2:{name}:{turn_user.get()}', True
+
+    turn_user.set('alice')
+    ctx1 = contextvars.copy_context()
+    bridge = await Bridge(
+        tools=lendable([_tool_dict('Search Notes', q={'type': 'string'})]),
+        call_tool=call_turn1,
+        approve=approve_turn1,
+        context=ctx1,
+    ).start()
+    stable_url = bridge.url
+    turn_user.set('outside')
+
+    try:
+        # Turn 1 bound
+        assert bridge.is_bound
+        assert bridge.tool_names() == ['Search_Notes']
+        listed1 = (await _mcp_rpc(stable_url, 'tools/list')).json()['result']['tools']
+        assert [t['name'] for t in listed1] == ['Search_Notes', 'approve']
+        assert bridge.listed is True
+
+        r1 = (await _mcp_rpc(stable_url, 'tools/call', {
+            'name': 'Search_Notes', 'arguments': {'q': 'hello'},
+        })).json()['result']
+        assert r1['isError'] is False
+        assert r1['content'][0]['text'] == 't1:Search Notes:alice'
+
+        a1 = (await _mcp_rpc(stable_url, 'tools/call', {
+            'name': 'approve', 'arguments': {'tool_name': 'Bash', 'input': {'command': 'echo hi'}},
+        })).json()['result']
+        assert json.loads(a1['content'][0]['text'])['behavior'] == 'allow'
+        assert len(turn1_approvals) == 1
+
+        # Unbind between turns -> fail closed, zero leakage
+        bridge.unbind()
+        assert not bridge.is_bound
+        assert bridge.tool_names() == []
+        listed_idle = (await _mcp_rpc(stable_url, 'tools/list')).json()['result']['tools']
+        assert listed_idle == []
+
+        idle_call = (await _mcp_rpc(stable_url, 'tools/call', {
+            'name': 'Search_Notes', 'arguments': {'q': 'leak'},
+        })).json()['result']
+        assert idle_call['isError'] is True
+        assert len(turn1_calls) == 1
+
+        idle_approve = (await _mcp_rpc(stable_url, 'tools/call', {
+            'name': 'approve', 'arguments': {'tool_name': 'Bash', 'input': {'command': 'rm -rf /'}},
+        })).json()['result']
+        assert idle_approve['isError'] is True
+        assert json.loads(idle_approve['content'][0]['text'])['behavior'] == 'deny'
+        assert len(turn1_approvals) == 1
+
+        # Rebind for Turn 2 on the exact same URL (different user, different tools, approve disabled)
+        turn_user.set('bob')
+        ctx2 = contextvars.copy_context()
+        turn_user.set('outside')
+        bridge.rebind(
+            tools=lendable([_tool_dict('Create Task', title={'type': 'string'})]),
+            call_tool=call_turn2,
+            approve=approve_turn1,
+            allow_approve=False,
+            context=ctx2,
+            reset_listed=True,
+        )
+        assert bridge.url == stable_url
+        assert bridge.is_bound
+        assert bridge.listed is False
+        assert bridge.tool_names() == ['Create_Task']
+
+        listed2 = (await _mcp_rpc(stable_url, 'tools/list')).json()['result']['tools']
+        assert [t['name'] for t in listed2] == ['Create_Task']
+        assert bridge.listed is True
+
+        # Turn 1 tool is no longer callable
+        stale = (await _mcp_rpc(stable_url, 'tools/call', {
+            'name': 'Search_Notes', 'arguments': {'q': 'old'},
+        })).json()['result']
+        assert stale['isError'] is True
+        assert len(turn1_calls) == 1
+
+        # Approve disabled on Turn 2
+        no_approve = (await _mcp_rpc(stable_url, 'tools/call', {
+            'name': 'approve', 'arguments': {'tool_name': 'Bash', 'input': {'command': 'ls'}},
+        })).json()['result']
+        assert no_approve['isError'] is True
+        assert json.loads(no_approve['content'][0]['text'])['behavior'] == 'deny'
+        assert len(turn1_approvals) == 1
+
+        # Turn 2 tool runs in Turn 2 context
+        r2 = (await _mcp_rpc(stable_url, 'tools/call', {
+            'name': 'Create_Task', 'arguments': {'title': 'ship it'},
+        })).json()['result']
+        assert r2['isError'] is False
+        assert r2['content'][0]['text'] == 't2:Create Task:bob'
+        assert turn2_calls == [('Create Task', {'title': 'ship it'}, 'bob')]
+    finally:
+        await bridge.stop()
+
+
+async def test_bridge_unbind_cancels_inflight_call_cleanly():
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def slow_tool(_name: str, _args: dict[str, Any]) -> tuple[str, bool]:
+        started.set()
+        try:
+            await asyncio.sleep(30)
+            return 'never', True
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    bridge = await Bridge(
+        tools=lendable([_tool_dict('Slow Tool')]),
+        call_tool=slow_tool,
+    ).start()
+    try:
+        req = asyncio.create_task(_mcp_rpc(bridge.url, 'tools/call', {'name': 'Slow_Tool', 'arguments': {}}))
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        bridge.unbind()
+        await asyncio.wait_for(cancelled.wait(), timeout=5.0)
+        resp = await asyncio.wait_for(req, timeout=5.0)
+        assert resp.status_code == 200
+        result = resp.json()['result']
+        assert result['isError'] is True
+        assert 'idle' in result['content'][0]['text'].lower()
+    finally:
+        await bridge.stop()
+
+
+# --- HarnessPool unit tests ------------------------------------------------------
+
+
+def test_poolable_keys_and_env_hash():
+    assert POOLABLE_HARNESSES == frozenset({'antigravity-cli', 'opencode', 'copilot-cli', 'codex'})
+    for key in ('antigravity-cli', 'opencode', 'copilot-cli', 'codex', 'acp:custom-agent', 'ACP:MyAgent'):
+        assert is_poolable_key(key)
+    for key in ('claude-code', 'openai', '', 'acp'):
+        assert not is_poolable_key(key)
+
+    p = HarnessPool(idle_ttl=60)
+    assert p.can_pool('antigravity-cli', rpc=True)
+    assert p.can_pool('acp:demo', rpc=True)
+    assert not p.can_pool('antigravity-cli', rpc=False)
+    assert not p.can_pool('claude-code', rpc=True)
+
+    assert env_hash(None) == ''
+    assert env_hash({}) == ''
+    assert env_hash({'B': '2', 'A': '1'}) == env_hash({'A': '1', 'B': '2'})
+    assert env_hash({'A': '1'}) != env_hash({'A': '2'})
+
+    k = PoolKey(key='codex', program='/usr/bin/codex', cwd='/repo', extra_dirs=['/a', '/b'])  # type: ignore[arg-type]
+    assert k.extra_dirs == ('/a', '/b')
+    assert hash(k) == hash(PoolKey(key='codex', program='/usr/bin/codex', cwd='/repo', extra_dirs=('/a', '/b')))
+
+
+def test_pool_ttl_env_and_disable(monkeypatch):
+    monkeypatch.delenv('COGNITRIX_HARNESS_POOL_TTL', raising=False)
+    p = HarnessPool()
+    assert p.idle_ttl == 600.0
+    assert p.is_enabled()
+
+    monkeypatch.setenv('COGNITRIX_HARNESS_POOL_TTL', '120')
+    assert p.idle_ttl == 120.0
+    assert p.is_enabled()
+
+    monkeypatch.setenv('COGNITRIX_HARNESS_POOL_TTL', '0')
+    assert p.idle_ttl == 0.0
+    assert not p.is_enabled()
+    assert not p.can_pool('antigravity-cli', rpc=True)
+
+    stopped: list[Any] = []
+    disabled_pool = HarnessPool(idle_ttl=0, stop_fn=stopped.append)
+    entry = _make_entry(bridge=_FakeBridge())
+    disabled_pool.register_active(entry)
+    assert disabled_pool.release(entry, reusable=True) is False
+    assert stopped == [entry.proc]
+    assert entry.bridge.unbind_calls >= 1
+    assert disabled_pool.acquire(entry.pool_key) is None
+
+
+async def test_acquire_prefers_exact_session_and_falls_back_to_mru():
+    clock = _FakeClock(100.0)
+    stopped: list[Any] = []
+    p = HarnessPool(idle_ttl=600, max_per_key=3, max_total=8, stop_fn=stopped.append, clock=clock)
+    loop = asyncio.get_running_loop()
+    pk = _make_key()
+
+    e1 = _make_entry(pk, session_id='sess-1', bridge=_FakeBridge(), loop=loop)
+    e2 = _make_entry(pk, session_id='sess-2', bridge=_FakeBridge(), loop=loop)
+    p.register_active(e1)
+    p.register_active(e2)
+
+    clock.advance(5)
+    assert p.release(e1, session_id='sess-1') is True
+    assert not e1.bridge.is_bound
+    clock.advance(5)
+    assert p.release(e2, session_id='sess-2') is True
+    assert not e2.bridge.is_bound
+
+    # Exact session match wins even though e2 is more recent
+    got = p.acquire(pk, session_id='sess-1')
+    assert got is e1
+    assert got.in_use is True
+    assert got.turn_count == 2
+
+    # Release e1 back (now e1 is most recent)
+    clock.advance(5)
+    assert p.release(e1, session_id='sess-1') is True
+
+    # Unknown session_id falls back to MRU (e1)
+    got2 = p.acquire(pk, session_id='sess-unknown')
+    assert got2 is e1
+
+    # Different PoolKey never matches e2
+    other_key = _make_key(model='different-model')
+    assert p.acquire(other_key) is None
+
+    # Clean up
+    p.release(e1, reusable=False)
+    assert e1.proc in stopped
+    assert p.shutdown_all() == 1
+    assert e2.proc in stopped
+
+
+async def test_acquire_enforces_event_loop_and_health():
+    clock = _FakeClock(100.0)
+    stopped: list[Any] = []
+    p = HarnessPool(idle_ttl=600, stop_fn=stopped.append, clock=clock)
+    loop = asyncio.get_running_loop()
+    pk = _make_key()
+
+    # Entry on a different open loop is skipped
+    other_loop = asyncio.new_event_loop()
+    try:
+        foreign = _make_entry(pk, session_id='s-foreign', loop=other_loop)
+        p.register_active(foreign)
+        p.release(foreign)
+        assert p.acquire(pk, session_id='s-foreign') is None
+        assert p.idle_count(pk.program) == 1
+    finally:
+        other_loop.close()
+
+    # Once other_loop is closed, acquire evicts and closes it
+    assert p.acquire(pk) is None
+    assert foreign.proc in stopped
+    assert p.idle_count(pk.program) == 0
+
+    # Dead proc, closed peer, and stopped real Bridge are rejected & closed
+    dead = _make_entry(pk, alive=False, loop=loop)
+    p.register_active(dead)
+    assert p.release(dead) is False
+    assert dead.proc in stopped
+
+    closed_peer = _make_entry(pk, peer_closed=False, loop=loop)
+    p.register_active(closed_peer)
+    assert p.release(closed_peer) is True
+    closed_peer.peer.closed = True
+    assert p.acquire(pk) is None
+    assert closed_peer.proc in stopped
+
+    real_bridge = await Bridge().start()
+    bridged = _make_entry(pk, bridge=real_bridge, loop=loop)
+    p.register_active(bridged)
+    assert p.release(bridged) is True
+    await real_bridge.stop()
+    assert p.acquire(pk) is None
+    assert bridged.proc in stopped
+
+
+def test_capacity_eviction_max_per_key_and_max_total():
+    clock = _FakeClock(100.0)
+    stopped: list[Any] = []
+    p = HarnessPool(idle_ttl=600, max_per_key=2, max_total=3, stop_fn=stopped.append, clock=clock)
+
+    k1 = _make_key(cwd='/repo/1')
+    k2 = _make_key(cwd='/repo/2')
+
+    e1 = _make_entry(k1, session_id='1')
+    e2 = _make_entry(k1, session_id='2')
+    e3 = _make_entry(k1, session_id='3')
+    for e in (e1, e2, e3):
+        p.register_active(e)
+
+    clock.advance(1)
+    assert p.release(e1) is True
+    clock.advance(1)
+    assert p.release(e2) is True
+    clock.advance(1)
+    # Third release for k1 evicts oldest (e1)
+    assert p.release(e3) is True
+    assert stopped == [e1.proc]
+    assert p.idle_count(k1.program) == 2
+
+    # Now add 2 for k2 -> max_total=3 should evict oldest across keys (e2)
+    e4 = _make_entry(k2, session_id='4')
+    e5 = _make_entry(k2, session_id='5')
+    p.register_active(e4)
+    p.register_active(e5)
+    clock.advance(1)
+    assert p.release(e4) is True  # total idle now 3: e2, e3, e4
+    assert len(stopped) == 1
+    clock.advance(1)
+    assert p.release(e5) is True  # total idle > 3 -> evicts e2
+    assert stopped == [e1.proc, e2.proc]
+    assert p.idle_count(k1.program) == 3
+
+    # discard removes active or idle entry and stops it
+    assert p.discard(e3) is True
+    assert e3.proc in stopped
+    assert p.discard(e3) is False
+    assert p.idle_count(k1.program) == 2
+    assert p.shutdown_all() == 2
+
+
+def test_evict_expired_leaves_active_untouched():
+    clock = _FakeClock(500.0)
+    stopped: list[Any] = []
+    p = HarnessPool(idle_ttl=60.0, stop_fn=stopped.append, clock=clock)
+    pk = _make_key()
+
+    idle_old = _make_entry(pk, session_id='old')
+    idle_fresh = _make_entry(pk, session_id='fresh')
+    active = _make_entry(pk, session_id='active')
+    for e in (idle_old, idle_fresh, active):
+        p.register_active(e)
+
+    p.release(idle_old)  # t=500
+    clock.advance(40)    # t=540
+    p.release(idle_fresh)  # t=540
+    clock.advance(30)    # t=570 -> idle_old age=70 (>=60), idle_fresh age=30 (<60)
+
+    evicted = p.evict_expired()
+    assert evicted == 1
+    assert stopped == [idle_old.proc]
+    assert p.idle_count(pk.program) == 1
+    assert p.active_count(pk.program) == 1
+
+    # Explicit now parameter also works
+    assert p.evict_expired(now=700.0) == 1
+    assert stopped == [idle_old.proc, idle_fresh.proc]
+    assert p.idle_count(pk.program) == 0
+    assert p.active_count(pk.program) == 1
+
+
+async def test_ashutdown_all_stops_real_bridges():
+    stopped: list[Any] = []
+    p = HarnessPool(idle_ttl=600, stop_fn=stopped.append)
+    loop = asyncio.get_running_loop()
+    pk = _make_key()
+
+    b_idle = await Bridge().start()
+    b_active = await Bridge().start()
+    e_idle = _make_entry(pk, bridge=b_idle, loop=loop)
+    e_active = _make_entry(pk, bridge=b_active, loop=loop)
+    p.register_active(e_idle)
+    p.register_active(e_active)
+    p.release(e_idle)
+
+    closed = await p.ashutdown_all(include_active=False)
+    assert closed == 1
+    assert e_idle.proc in stopped
+    assert not b_idle.is_running
+    assert b_active.is_running
+    assert p.active_count(pk.program) == 1
+
+    closed_all = await p.ashutdown_all(include_active=True)
+    assert closed_all == 1
+    assert not b_active.is_running
+    assert p.stats()['active'] == 0 and p.stats()['idle'] == 0
+
+
+async def test_cross_thread_drain_stops_real_bridge_cleanly():
+    stopped: list[Any] = []
+    p = HarnessPool(idle_ttl=600, stop_fn=stopped.append)
+    loop = asyncio.get_running_loop()
+    pk = _make_key()
+
+    bridge = await Bridge().start()
+    entry = _make_entry(pk, bridge=bridge, loop=loop)
+    p.register_active(entry)
+    p.release(entry)
+
+    # Simulate harness_updates calling begin_drain from a worker thread
+    lease = await asyncio.to_thread(p.begin_drain, pk.key, pk.program)
+    try:
+        assert lease.drained_idle == 1
+        assert entry.proc in stopped
+        assert not bridge.is_running
+        assert not bridge.is_bound
+    finally:
+        lease.end()
+
+
+# --- Installation Drain Gate tests -----------------------------------------------
+
+
+def test_drain_gate_closes_idle_blocks_acquire_and_release_and_supports_overlap():
+    stopped: list[Any] = []
+    p = HarnessPool(idle_ttl=600, stop_fn=stopped.append)
+    agy_key = _make_key(key='antigravity-cli', program='/usr/local/bin/agy')
+    codex_key = _make_key(key='codex', program='/usr/local/bin/codex')
+
+    agy_idle = _make_entry(agy_key, bridge=_FakeBridge())
+    agy_active = _make_entry(agy_key, bridge=_FakeBridge())
+    codex_idle = _make_entry(codex_key, bridge=_FakeBridge())
+
+    p.register_active(agy_idle)
+    p.register_active(agy_active)
+    p.register_active(codex_idle)
+    p.release(agy_idle)
+    p.release(codex_idle)
+
+    lease1 = p.begin_drain('antigravity-cli', '/usr/local/bin/agy')
+    assert lease1.drained_idle == 1
+    assert agy_idle.proc in stopped
+    assert agy_idle.bridge.stop_calls == 1
+    assert codex_idle.proc not in stopped
+    assert p.idle_count('/usr/local/bin/agy') == 0
+    assert lease1.active_count() == 1
+    assert p.is_draining('antigravity-cli', '/usr/local/bin/agy')
+    assert not p.is_draining('codex', '/usr/local/bin/codex')
+
+    # Overlapping lease keeps drain active even after lease1 ends
+    lease2 = p.begin_drain('antigravity-cli', '/usr/local/bin/agy')
+    assert lease2.drained_idle == 0
+
+    # Release of active agy turn during drain closes instead of parking
+    assert p.release(agy_active, reusable=True) is False
+    assert agy_active.proc in stopped
+    assert p.idle_count('/usr/local/bin/agy') == 0
+
+    # Codex still acquires normally while agy is draining
+    assert p.acquire(codex_key) is codex_idle
+
+    # Ending lease1 alone does not lift drain while lease2 is open
+    lease1.end()
+    lease1.end()  # idempotent
+    assert p.is_draining('antigravity-cli', '/usr/local/bin/agy')
+
+    # Ending lease2 lifts drain
+    lease2.end()
+    assert not p.is_draining('antigravity-cli', '/usr/local/bin/agy')
+
+    # After drain ends, agy can pool again
+    fresh = _make_entry(agy_key)
+    p.register_active(fresh)
+    assert p.release(fresh, reusable=True) is True
+    assert p.acquire(agy_key) is fresh
+    p.shutdown_all(include_active=True)
+
+
+# --- harness_updates integration tests -------------------------------------------
+
+
+@pytest.fixture
+def _clean_updates_and_pool(monkeypatch):
+    hu._latest.clear()
+    hu._jobs.clear()
+    hu._queue.clear()
+    hu._probes.clear()
+    for lease in list(hu._job_drains.values()):
+        lease.end()
+    hu._job_drains.clear()
+    harness._live.clear()
+    fresh_pool = HarnessPool(idle_ttl=600, stop_fn=lambda proc: proc.kill())
+    monkeypatch.setattr(harness_pool, 'pool', fresh_pool)
+    monkeypatch.setattr(hu, '_which', lambda name: f'/usr/bin/{name}')
+    yield fresh_pool
+    fresh_pool.shutdown_all(include_active=True)
+    for lease in list(hu._job_drains.values()):
+        lease.end()
+    hu._job_drains.clear()
+    harness._live.clear()
+
+
+def _wait_job(key: str) -> hu.Job:
+    for _ in range(200):
+        job = hu.get_job(key)
+        if job and job.status not in ('queued', 'running'):
+            return job
+        time.sleep(0.02)
+    raise AssertionError('update job did not finish')
+
+
+def test_updates_ignore_idle_pooled_processes_and_drain_during_update(monkeypatch, _clean_updates_and_pool):
+    pool = _clean_updates_and_pool
+    program = '/home/a/.bun/bin/copilot'
+    pk = _make_key(key='copilot-cli', program=program)
+
+    idle_proc = _FakeProc(alive=True)
+    idle_bridge = _FakeBridge()
+    idle_entry = PooledProcess(pool_key=pk, proc=idle_proc, queue=asyncio.Queue(), bridge=idle_bridge)  # type: ignore[arg-type]
+    pool.register_active(idle_entry)
+    pool.release(idle_entry)
+
+    # Mirror how harness._spawn registers processes in harness._live
+    norm_prog = os.path.normcase(os.path.realpath(program))
+    harness._live.append((norm_prog, idle_proc))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(harness, 'find_program', lambda key: program if key == 'copilot-cli' else None)
+    monkeypatch.setattr(hu, 'installed_version', lambda _p: '0.70.0')
+    monkeypatch.setattr(hu, 'latest_version', lambda source, package='', fresh=False: '0.72.0' if source else None)
+
+    # status() reports busy == 0 because the only running process is warm idle
+    view = {c['key']: c for c in hu.status()['clis']}
+    assert view['copilot-cli']['busy'] == 0
+
+    observed_draining: list[bool] = []
+    parked_during_update: list[bool] = []
+
+    def fake_run(_argv, _timeout, _env=None):
+        observed_draining.append(pool.is_draining('copilot-cli', program))
+        # Attempting to park a process mid-update must be refused by drain gate
+        mid = _make_entry(pk)
+        pool.register_active(mid)
+        parked_during_update.append(pool.release(mid, reusable=True))
+        return 0, 'updated'
+
+    versions = iter(['0.70.0', '0.72.0'])
+    monkeypatch.setattr(hu, 'installed_version', lambda _p: next(versions))
+    monkeypatch.setattr(hu, '_run', fake_run)
+
+    # start_update succeeds without false-positive busy refusal and drains idle proc
+    hu.start_update('copilot-cli')
+    job = _wait_job('copilot-cli')
+    assert job.status == 'updated'
+    assert idle_proc.killed is True
+    assert idle_bridge.stop_calls == 1
+    assert observed_draining == [True]
+    assert parked_during_update == [False]
+
+    # Drain gate is released once the worker finishes
+    deadline = time.monotonic() + 2.0
+    while pool.is_draining('copilot-cli', program) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not pool.is_draining('copilot-cli', program)
+
+
+def test_updates_still_refuse_when_active_pooled_turn_is_running(monkeypatch, _clean_updates_and_pool):
+    pool = _clean_updates_and_pool
+    program = '/home/a/.bun/bin/copilot'
+    pk = _make_key(key='copilot-cli', program=program)
+
+    active_proc = _FakeProc(alive=True)
+    idle_proc = _FakeProc(alive=True)
+    active_entry = PooledProcess(pool_key=pk, proc=active_proc, queue=asyncio.Queue())  # type: ignore[arg-type]
+    idle_entry = PooledProcess(pool_key=pk, proc=idle_proc, queue=asyncio.Queue())  # type: ignore[arg-type]
+    pool.register_active(active_entry)
+    pool.register_active(idle_entry)
+    pool.release(idle_entry)
+
+    norm_prog = os.path.normcase(os.path.realpath(program))
+    harness._live.extend([(norm_prog, active_proc), (norm_prog, idle_proc)])  # type: ignore[arg-type]
+
+    monkeypatch.setattr(harness, 'find_program', lambda key: program if key == 'copilot-cli' else None)
+    monkeypatch.setattr(hu, 'installed_version', lambda _p: '0.70.0')
+    monkeypatch.setattr(hu, 'latest_version', lambda source, package='', fresh=False: '0.72.0' if source else None)
+
+    view = {c['key']: c for c in hu.status()['clis']}
+    assert view['copilot-cli']['busy'] == 1
+
+    with pytest.raises(hu.UpdateRefused) as refused:
+        hu.start_update('copilot-cli')
+    assert refused.value.busy is True
+    assert '1 chat' in refused.value.message
+    # Idle process was drained, active process stays alive, and drain lease was released on refusal
+    assert idle_proc.killed is True
+    assert active_proc.killed is False
+    assert not pool.is_draining('copilot-cli', program)
+
+
+def test_run_job_releases_drain_gate_on_exception(monkeypatch, _clean_updates_and_pool):
+    pool = _clean_updates_and_pool
+    program = '/home/a/.bun/bin/copilot'
+    pk = _make_key(key='copilot-cli', program=program)
+
+    idle_entry = _make_entry(pk)
+    pool.register_active(idle_entry)
+    pool.release(idle_entry)
+
+    monkeypatch.setattr(harness, 'find_program', lambda _key: program)
+    monkeypatch.setattr(hu, 'installed_version', lambda _p: '0.70.0')
+
+    def boom(_argv, _timeout, _env=None):
+        assert pool.is_draining('copilot-cli', program)
+        raise RuntimeError('installer crashed')
+
+    monkeypatch.setattr(hu, '_run', boom)
+    job = hu.Job('copilot-cli')
+    hu._run_job(job)
+    assert job.status == 'failed'
+    assert 'installer crashed' in job.message
+    assert idle_entry.proc.killed is True
+    assert not pool.is_draining('copilot-cli', program)
