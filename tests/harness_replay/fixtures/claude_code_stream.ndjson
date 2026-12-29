@@ -1,0 +1,15 @@
+{"direction": "out", "label": "initial_user_message", "payload": {"type": "user", "message": {"role": "user"}}, "echo_replay": true}
+{"direction": "in", "label": "system_init", "payload": {"type": "system", "subtype": "init", "session_id": "claude-sess-01", "model": "claude-sonnet-5-6"}}
+{"direction": "in", "label": "rate_limit_event", "payload": {"type": "rate_limit_event", "rate_limit_info": {"rateLimitType": "five_hour", "status": "allowed", "utilization": 0.35, "resetsAt": 1900000000}}}
+{"direction": "in", "label": "message_start", "payload": {"type": "stream_event", "event": {"type": "message_start", "message": {"usage": {"input_tokens": 100, "cache_read_input_tokens": 50, "cache_creation_input_tokens": 10}}}}}
+{"direction": "in", "label": "thinking_delta_1", "payload": {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "Inspecting test suite... "}}}}
+{"direction": "in", "label": "thinking_delta_2", "payload": {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "running pytest."}}}}
+{"direction": "in", "label": "tool_use_bash", "payload": {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu-bash-1", "name": "Bash", "input": {"command": "pytest -q"}}]}}}
+{"direction": "in", "label": "tool_use_lent_hidden", "payload": {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "tu-lent-1", "name": "mcp__cognitrix__Lookup", "input": {"query": "release"}}]}}}
+{"direction": "in", "label": "tool_result_lent_hidden", "payload": {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu-lent-1", "content": "v2.4"}]}}}
+{"direction": "gate", "gate": "mid_turn_steer", "label": "pause_for_mid_turn_steer"}
+{"direction": "out", "label": "steer_user_message", "payload": {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "$contains:Use verbose output."}]}}, "echo_replay": true}
+{"direction": "in", "label": "tool_result_bash", "payload": {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu-bash-1", "content": [{"type": "text", "text": "12 passed in 0.4s"}]}]}}}
+{"direction": "in", "label": "text_delta_1", "payload": {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "All 12 tests passed "}}}}
+{"direction": "in", "label": "text_delta_2", "payload": {"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "with verbose output."}}}}
+{"direction": "in", "label": "final_result", "payload": {"type": "result", "subtype": "success", "session_id": "claude-sess-01", "result": "All 12 tests passed with verbose output.", "usage": {"input_tokens": 120, "cache_read_input_tokens": 80, "cache_creation_input_tokens": 20, "output_tokens": 45}, "modelUsage": {"claude-sonnet-5-6": {"inputTokens": 120, "outputTokens": 45, "cacheReadInputTokens": 80, "cacheCreationInputTokens": 20, "contextWindow": 200000}}}}
