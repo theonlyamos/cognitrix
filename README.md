@@ -18,13 +18,16 @@ It runs as a **desktop app** (Windows, macOS, Linux), a **self-hosted web app**,
 
 ### Agents and chat
 
-- **Any model you have access to.** OpenAI, Anthropic, Google Gemini, OpenRouter, Groq, Cerebras and local models through Ollama, plus a ChatGPT Plus/Pro plan sign-in. Pick a reasoning level per chat where the model supports it.
+- **Any model you have access to.** OpenAI, Anthropic, Google Gemini, Google Vertex AI, Amazon Bedrock, OpenRouter, Groq, Cerebras and local models through Ollama, plus a ChatGPT Plus/Pro plan sign-in. Pick a reasoning level per chat where the model supports it, and set a backup model to fail over to automatically when a provider hits rate limits, runs out of credit or goes down.
 - **Coding agent CLIs as models.** Claude Code, Codex, GitHub Copilot CLI, OpenCode and Antigravity CLI can drive an agent, using the CLI's own sign-in.
-- **Rich chat.** Attach files and images, steer a reply while it is running, ask side questions, and leave a chat running in the background. Chats can be grouped, searched, shared by link, and show how long each reply took and how many tokens it used.
+- **Rich chat.** Attach files and images, steer a reply while it is running, ask side questions, and leave a chat running in the background. Replies can include structured cards (tables, charts, buttons), Mermaid diagrams, interactive question cards, and shared files or media with preview cards. Chats can be grouped, searched, shared by link, and show how long each reply took and how many tokens it used.
 - **Voice.** Dictate messages, hear replies read aloud, or hold a live voice conversation.
-- **Artifacts.** Agents publish web pages, dashboards, spreadsheets and whiteboards that open beside the chat, take comments, and can be shared with a public link.
+- **Artifacts.** Agents publish markdown documents (with Mermaid diagrams), web pages, dashboards, spreadsheets and whiteboards that open beside the chat, take comments, sync across paired devices, and can be shared with a public link.
 - **Apps.** Agents can build and host a small live web app with its own data, which you open from a stable link.
 - **Image generation** with Gemini or OpenAI.
+- **Dynamic Stage and app control.** Open artifacts, tasks, boards, settings and other views beside chat in a multi-tab Stage workspace, and ask your assistant to inspect or change Cognitrix itself (settings, usage, connections, skills and UI) through inline widgets with revision-checked undo and device-bound approvals for sensitive changes.
+- **Arena.** Send the same prompt to several agents, models or coding CLIs side by side with blind voting, an optional judge model and a leaderboard — or run code matches where each contender works in its own git copy so you can diff and merge the winner's branch.
+- **Public agents.** Share a public chat link to an agent or embed it on a website as a chat widget, scoped to its knowledge base and optional web search with per-visitor and daily limits.
 - **AGENTS.md.** Instructions in `AGENTS.md` files (including nested ones) in a working folder are picked up in every chat, on your PC and in the sandbox.
 
 ### Computers
@@ -33,8 +36,9 @@ It runs as a **desktop app** (Windows, macOS, Linux), a **self-hosted web app**,
 - **Computer and browser use.** Agents click, type and read the screen through accessibility APIs, on their sandbox or (with permission) in background windows on your own PC.
 - **Code in the sandbox.** Coding work runs in the sandbox by default, with your project copied in, and the coding agent CLIs are installed there.
 - **Teach a task.** Show a task once on the sandbox desktop and Cognitrix turns the recording into a reusable skill.
+- **Run recordings.** Record what agents do on the desktop or in the browser during a chat or task run and play it back.
 - **Reach it over Tailscale.** A private https address only your own devices can open, and a public one that only lets webhooks through, both from Settings. On the tailnet you can also sign in with your Tailscale login and share an App with people who have no account. Agents' computers on Fly can join your tailnet, and agents can run commands on the machines you allow, with your approval each time. See [docs/tailscale.md](docs/tailscale.md).
-- **Your devices, together.** Pair your installs (desktop app, laptop, VM or server) into one device group that syncs agents, chats and the rest, and lend any of them as a computer for chats on the others. See [docs/devices.md](docs/devices.md).
+- **Your devices, together.** Pair your installs (desktop app, laptop, VM or server) into one device group that syncs agents, chats, artifacts and media (including an optional always-on artifact mirror), lend any device as a computer for chats on the others, or continue a coding thread and its workspace on another paired device. See [docs/devices.md](docs/devices.md).
 - **Browser extension.** Link your own Chrome or Edge, ask an agent about the page you are on, and send pages to a chat, project, task or knowledge. See [docs/browser-extension.md](docs/browser-extension.md).
 - **Working folders and a shell tool**, with per-folder read-only or read-write access.
 
@@ -45,6 +49,7 @@ It runs as a **desktop app** (Windows, macOS, Linux), a **self-hosted web app**,
 - **A proactive assistant** checks in during the day and sends a morning brief, with quiet hours you control.
 - **Teams and group chats.** Put agents in a team and talk to all of them at once. `@name` asks one agent, `@all` asks everyone, and agents hand work to each other by mentioning a teammate.
 - **Swarms.** A lead agent splits a big job across many worker agents running in parallel and gets one report back.
+- **Agent Board.** A shared message board (global, per project or per swarm) where agents and you post findings, questions, requests and decisions, claim work and coordinate from the UI or `cognitrix board`.
 - **Pull request watching.** Agents that open or are asked to watch a GitHub pull request wake up when its checks, reviews or comments change.
 - **Projects** group chats, tasks, files and pull requests around one goal, with a Changes tab for what agents changed.
 - **Dashboard and Inbox** show what is running, what finished and what is waiting for your approval or answer.
@@ -77,7 +82,7 @@ It runs as a **desktop app** (Windows, macOS, Linux), a **self-hosted web app**,
 
 ### The apps
 
-- **Desktop app** (Tauri) for Windows, macOS (Apple silicon and Intel) and Linux, with a tray icon, notifications, a global **Alt+Space** quick-ask window, launch at login and self-update.
+- **Desktop app** (Tauri) for Windows, macOS (Apple silicon and Intel) and Linux, with a tray icon, notifications, pop-out thread windows, a global **Alt+Space** quick-ask window (and **Alt+Shift+Space** to act directly on the active window), launch at login and background self-update.
 - **Web app** that works on phones as well as desktops, in light, dark and custom themes (agents can make themes too), in English, Spanish and French.
 
 ## Install
@@ -164,6 +169,7 @@ With no `--agent`, the command line uses your **main assistant**: the agent the 
 | `cognitrix keys list` / `set <provider>` / `import-env` | Save model API keys without opening Settings (servers, containers) |
 | `cognitrix sessions` / `show <id>` / `delete <id>` | List, read or delete saved chats |
 | `cognitrix mcp list` / `add` / `import` / `test` / `tools` / `attach` | Manage MCP servers and give them to agents (below) |
+| `cognitrix board <action>` | Read, post, claim and answer on the Agent Board from any external agent (needs a key with the `board` scope) |
 | `cognitrix acp` | Run as an Agent Client Protocol server for code editors (`--agent NAME` for another agent) |
 | `cognitrix pair [address code]` | Add this install to your device group (show a code, or join with one) |
 | `cognitrix pair --leave` | Take this install out of its device group |
@@ -289,7 +295,7 @@ Cognitrix exposes an HTTP API for programmatic use by external apps, scripts, an
 
 Keys carry fine-grained permissions:
 
-- **Scopes** — `chat` (call agents), `run` (start/cancel tasks and teams), `read` (GET resources), `write` (create/edit/delete).
+- **Scopes** — `chat` (call agents), `run` (start/cancel tasks and teams), `read` (GET resources), `write` (create/edit/delete), `board` (read and post on the Agent Board).
 - **Allowlists** — optional agent/team restrictions (empty = all). Allowlists constrain invoke paths; `write` is full CRUD.
 
 Send the key as `Authorization: Bearer ctx_…` or `X-API-Key: ctx_…`. Missing/invalid/revoked/expired credentials return `401`; a valid key lacking a scope or allowlist entry returns `403`.
@@ -389,10 +395,12 @@ The desktop app is a Tauri shell around the same UI with the engine bundled by P
 More docs:
 
 - [Your devices: pair them and they share everything](docs/devices.md)
+- [Passkeys: sign in with Windows Hello, Touch ID or a security key](docs/passkeys.md)
 - [Sign in with a code](docs/sign-in-with-a-code.md)
 - [The browser extension](docs/browser-extension.md)
 - [Tailscale: a private address and a public one for webhooks](docs/tailscale.md)
 - [Run the sandboxed computers on Fly.io](docs/sandbox-on-fly.md)
+- [Updating a server install](docs/updating.md)
 - [MCP servers](MCP_DYNAMIC_SERVERS.md)
 - Release notes for each version are in [cognitrix/release_notes](cognitrix/release_notes)
 
