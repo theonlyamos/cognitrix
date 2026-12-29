@@ -159,7 +159,9 @@ def _is_healthy(entry: PooledProcess) -> bool:
         return False
     if getattr(proc, 'detached', False):
         return False
-    if entry.peer is not None and getattr(entry.peer, 'closed', False):
+    if entry.peer is not None and (
+        getattr(entry.peer, 'closed', False) or bool(getattr(entry.peer, '_write_error', ''))
+    ):
         return False
     if entry.peer_task is not None and entry.peer_task.done():
         return False
@@ -192,6 +194,17 @@ async def _safe_stop_bridge(bridge: Any) -> None:
             await result
 
 
+def _force_stop_bridge(bridge: Any) -> None:
+    """Best-effort synchronous shutdown when a bridge cannot be awaited on its loop."""
+    with contextlib.suppress(Exception):
+        bridge._stopped = True
+    server = getattr(bridge, '_server', None)
+    if server is not None:
+        with contextlib.suppress(Exception):
+            server.should_exit = True
+    _cancel_task_threadsafe(getattr(bridge, '_task', None))
+
+
 @dataclass(frozen=True)
 class PoolKey:
     """Identity key for compatible warm harness processes."""
@@ -205,6 +218,8 @@ class PoolKey:
     argv_hash: str = ''
     mode: str = ''
     mcp_enabled: bool = False
+    caller_id: str = ''
+    tools_hash: str = ''
 
     def __post_init__(self) -> None:
         if not isinstance(self.extra_dirs, tuple):
@@ -289,6 +304,7 @@ class HarnessPool:
         self._entries: dict[int, PooledProcess] = {}
         self._drain_leases: dict[int, DrainLease] = {}
         self._cleanup_tasks: set[asyncio.Task] = set()
+        self._closing_procs: list[tuple[str, Any]] = []
         self._evict_timer: threading.Timer | None = None
         self._evict_deadline: float | None = None
 
@@ -339,9 +355,15 @@ class HarnessPool:
         timer = threading.Timer(delay, _fire)
         timer.daemon = True
         timer.name = 'harness-pool-evict'
+        try:
+            timer.start()
+        except RuntimeError:
+            logger.debug('Could not start harness pool eviction timer', exc_info=True)
+            self._evict_timer = None
+            self._evict_deadline = None
+            return
         self._evict_timer = timer
         self._evict_deadline = earliest_deadline
-        timer.start()
 
     def _on_evict_timer(self) -> None:
         cur = threading.current_thread()
@@ -394,19 +416,60 @@ class HarnessPool:
             return True
         return False
 
+    def _discard_cleanup_task(self, task: asyncio.Task) -> None:
+        with self._lock:
+            self._cleanup_tasks.discard(task)
+
+    def _track_closing_locked(self, entry: PooledProcess) -> None:
+        proc = entry.proc
+        if proc is None:
+            return
+        try:
+            if proc.poll() is not None:
+                return
+        except Exception:  # noqa: BLE001
+            return
+        norm_prog = norm_program(entry.pool_key.program)
+        if any(existing is proc for _, existing in self._closing_procs):
+            return
+        self._closing_procs.append((norm_prog, proc))
+
+    def _prune_closing_locked(self) -> None:
+        alive: list[tuple[str, Any]] = []
+        for norm_prog, proc in self._closing_procs:
+            try:
+                if proc.poll() is None:
+                    alive.append((norm_prog, proc))
+            except Exception:  # noqa: BLE001
+                continue
+        self._closing_procs = alive
+
+    def closing_count(self, program: str | None = None) -> int:
+        """Number of drained/evicted pooled processes still exiting."""
+        norm_prog = norm_program(program) if program else ''
+        with self._lock:
+            self._prune_closing_locked()
+            if not norm_prog:
+                return len(self._closing_procs)
+            return sum(1 for prog, _ in self._closing_procs if prog == norm_prog)
+
     def _stop_bridge(self, bridge: Any, loop: asyncio.AbstractEventLoop | None) -> None:
         if bridge is None or not hasattr(bridge, 'stop'):
             return
-        target_loop = loop if (loop is not None and not loop.is_closed()) else None
         running_loop = _current_loop()
-        if target_loop is None and running_loop is not None and not running_loop.is_closed():
-            target_loop = running_loop
+        if loop is None:
+            target_loop = running_loop if (running_loop is not None and not running_loop.is_closed()) else None
+        elif loop.is_closed():
+            target_loop = None
+        else:
+            target_loop = loop
 
         if target_loop is not None and target_loop.is_running():
             if running_loop is target_loop:
                 task = target_loop.create_task(_safe_stop_bridge(bridge))
-                self._cleanup_tasks.add(task)
-                task.add_done_callback(self._cleanup_tasks.discard)
+                with self._lock:
+                    self._cleanup_tasks.add(task)
+                task.add_done_callback(self._discard_cleanup_task)
                 return
             coro = _safe_stop_bridge(bridge)
             try:
@@ -414,35 +477,47 @@ class HarnessPool:
             except Exception:  # noqa: BLE001
                 coro.close()
                 logger.debug('Failed scheduling bridge stop across threads', exc_info=True)
+                _force_stop_bridge(bridge)
+                return
+            if running_loop is not None:
+                # Never block a running event loop waiting on another thread's loop.
                 return
             try:
                 fut.result(timeout=2.0)
                 return
             except Exception:  # noqa: BLE001
+                if not fut.done():
+                    fut.cancel()
                 logger.debug('Timed out or failed stopping bridge across threads', exc_info=True)
+                _force_stop_bridge(bridge)
                 return
 
         # No running event loop owns this bridge: call sync mocks directly, run
         # unbound async mocks in a temporary loop, or signal uvicorn to exit.
         stop_attr = bridge.stop
         if inspect.iscoroutinefunction(stop_attr):
-            if getattr(bridge, '_server', None) is None and getattr(bridge, '_task', None) is None:
+            if (
+                running_loop is None
+                and getattr(bridge, '_server', None) is None
+                and getattr(bridge, '_task', None) is None
+            ):
                 with contextlib.suppress(Exception):
                     asyncio.run(_safe_stop_bridge(bridge))
                 return
-            server = getattr(bridge, '_server', None)
-            if server is not None:
-                with contextlib.suppress(Exception):
-                    server.should_exit = True
-            _cancel_task_threadsafe(getattr(bridge, '_task', None))
+            _force_stop_bridge(bridge)
             return
         with contextlib.suppress(Exception):
             result = stop_attr()
             if inspect.isawaitable(result):
-                if getattr(bridge, '_server', None) is None and getattr(bridge, '_task', None) is None:
+                if (
+                    running_loop is None
+                    and getattr(bridge, '_server', None) is None
+                    and getattr(bridge, '_task', None) is None
+                ):
                     asyncio.run(result)
                 else:
                     result.close()
+                    _force_stop_bridge(bridge)
 
     def _close_entry(self, entry: PooledProcess, *, wait_exit: bool = False) -> None:
         bridge = entry.bridge
@@ -452,8 +527,22 @@ class HarnessPool:
 
         _cancel_task_threadsafe(entry.peer_task)
 
+        peer = entry.peer
+        if peer is not None:
+            close_fn = getattr(peer, 'close', None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    close_fn()
+            else:
+                outbox = getattr(peer, '_outbox', None)
+                if outbox is not None and hasattr(outbox, 'put'):
+                    with contextlib.suppress(Exception):
+                        outbox.put(None)
+
         proc = entry.proc
         if proc is not None:
+            with self._lock:
+                self._track_closing_locked(entry)
             with contextlib.suppress(Exception):
                 setattr(proc, 'detached', True)
             try:
@@ -462,6 +551,8 @@ class HarnessPool:
                 logger.debug('Pool stop_fn failed for %s', entry.pool_key.key, exc_info=True)
             if wait_exit and _current_loop() is None:
                 _wait_stopped(proc)
+            with self._lock:
+                self._prune_closing_locked()
 
         if bridge is not None:
             self._stop_bridge(bridge, entry.loop)
@@ -503,6 +594,7 @@ class HarnessPool:
                 expired = ttl <= 0 or (now - entry.last_used_at) >= ttl
                 if loop_closed or expired or not _is_healthy(entry):
                     self._entries.pop(entry_id, None)
+                    self._track_closing_locked(entry)
                     to_close.append(entry)
                     continue
                 if entry.pool_key != pool_key:
@@ -513,7 +605,7 @@ class HarnessPool:
                 if session_id and entry.session_id == session_id:
                     if exact is None or entry.last_used_at > exact.last_used_at:
                         exact = entry
-                else:
+                elif not pool_key.mcp_enabled or not entry.session_id:
                     if fallback is None or entry.last_used_at > fallback.last_used_at:
                         fallback = entry
 
@@ -547,7 +639,7 @@ class HarnessPool:
         self,
         entry: PooledProcess,
         *,
-        session_id: str = '',
+        session_id: str | None = None,
         reusable: bool = True,
     ) -> bool:
         """Return an active process to idle pooling, or close it if non-reusable.
@@ -564,7 +656,7 @@ class HarnessPool:
         parked = False
 
         with self._lock:
-            if session_id:
+            if session_id is not None:
                 entry.session_id = session_id
             now = self._clock()
             entry.last_used_at = now
@@ -579,6 +671,7 @@ class HarnessPool:
             )
             if not keepable:
                 self._entries.pop(id(entry), None)
+                self._track_closing_locked(entry)
                 to_close.append(entry)
             else:
                 self._entries[id(entry)] = entry
@@ -594,6 +687,7 @@ class HarnessPool:
                         or not _is_healthy(other)
                     ):
                         self._entries.pop(eid, None)
+                        self._track_closing_locked(other)
                         to_close.append(other)
 
                 # Enforce max_per_key on idle entries for this PoolKey (LRU eviction).
@@ -606,6 +700,7 @@ class HarnessPool:
                     overflow = len(same_key_idle) - self.max_per_key
                     for victim in same_key_idle[:overflow]:
                         self._entries.pop(id(victim), None)
+                        self._track_closing_locked(victim)
                         to_close.append(victim)
 
                 # Enforce max_total across all idle entries (LRU eviction).
@@ -615,6 +710,7 @@ class HarnessPool:
                     overflow = len(all_idle) - self.max_total
                     for victim in all_idle[:overflow]:
                         self._entries.pop(id(victim), None)
+                        self._track_closing_locked(victim)
                         to_close.append(victim)
 
                 parked = id(entry) in self._entries
@@ -630,6 +726,7 @@ class HarnessPool:
         with self._lock:
             entry.in_use = False
             existed = self._entries.pop(id(entry), None) is not None
+            self._track_closing_locked(entry)
             self._schedule_eviction_locked()
         self._close_entry(entry)
         return existed
@@ -648,6 +745,7 @@ class HarnessPool:
                 dead = (entry.loop is not None and entry.loop.is_closed()) or not _is_healthy(entry)
                 if expired or dead:
                     self._entries.pop(eid, None)
+                    self._track_closing_locked(entry)
                     to_close.append(entry)
             self._schedule_eviction_locked()
 
@@ -714,6 +812,7 @@ class HarnessPool:
                     continue
                 if lease.matches(entry.pool_key.key, norm_program(entry.pool_key.program)):
                     self._entries.pop(eid, None)
+                    self._track_closing_locked(entry)
                     to_close.append(entry)
             self._schedule_eviction_locked()
 
@@ -737,6 +836,7 @@ class HarnessPool:
                     continue
                 entry.in_use = False
                 self._entries.pop(eid, None)
+                self._track_closing_locked(entry)
                 to_close.append(entry)
             self._schedule_eviction_locked()
 
@@ -747,8 +847,10 @@ class HarnessPool:
     async def aflush(self, timeout: float = 5.0) -> None:
         """Wait for any pending background bridge shutdown tasks on this loop."""
         running = _current_loop()
+        with self._lock:
+            tasks = list(self._cleanup_tasks)
         pending = [
-            t for t in list(self._cleanup_tasks)
+            t for t in tasks
             if not t.done() and (running is None or t.get_loop() is running)
         ]
         if not pending:
@@ -782,4 +884,4 @@ class HarnessPool:
 
 
 pool = HarnessPool()
-atexit.register(pool.shutdown_all)
+atexit.register(pool.shutdown_all, include_active=True)

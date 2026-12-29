@@ -128,7 +128,9 @@ class Bridge:
 
     @property
     def url(self) -> str:
-        return f'http://127.0.0.1:{self.port}/mcp/{self.token}'
+        with self._lock:
+            token = self.token
+        return f'http://127.0.0.1:{self.port}/mcp/{token}'
 
     @property
     def is_bound(self) -> bool:
@@ -154,6 +156,7 @@ class Bridge:
         allow_approve: bool | None = None,
         context: contextvars.Context | None = None,
         reset_listed: bool = False,
+        rotate_token: bool = False,
     ) -> None:
         """Atomically swap handlers, tools, approval policy, and context for a new turn."""
         with self._lock:
@@ -167,6 +170,8 @@ class Bridge:
             self._generation += 1
             if reset_listed:
                 self.listed = False
+            if rotate_token:
+                self.token = secrets.token_urlsafe(32)
         _cancel_tasks(stale)
 
     def unbind(self) -> None:
@@ -203,7 +208,8 @@ class Bridge:
                 coro.close()
                 raise _StaleTurnError('Bridge was unbound or rebound before tool execution started.')
             ctx = self.context if context is _UNSET else context
-            task = asyncio.get_running_loop().create_task(coro, context=ctx)
+            task_ctx = ctx.copy() if ctx is not None else contextvars.Context()
+            task = asyncio.get_running_loop().create_task(coro, context=task_ctx)
             self._running.add(task)
         try:
             return await task
@@ -232,7 +238,9 @@ class Bridge:
             bound, tools_spec, _call_fn, approve_fn, allow_approve, _ctx_vars, _gen = bridge._snapshot()
             if not bound:
                 return types.ListToolsResult(tools=[])
-            bridge.listed = True
+            with bridge._lock:
+                if bridge._generation == _gen:
+                    bridge.listed = True
             tools = [types.Tool(name=t['name'], description=t['description'], input_schema=t['input_schema'])
                      for t in tools_spec]
             if allow_approve and approve_fn is not None:
@@ -355,21 +363,27 @@ class Bridge:
 
         server = Server(SERVER_NAME, version='1', on_list_tools=list_tools, on_call_tool=call_tool)
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.bind(('127.0.0.1', 0))
-        self.port = sock.getsockname()[1]
-        hosts = [f'127.0.0.1:{self.port}', f'localhost:{self.port}']
-        manager = StreamableHTTPSessionManager(
-            server, json_response=True, stateless=True,
-            security_settings=TransportSecuritySettings(
-                enable_dns_rebinding_protection=True, allowed_hosts=hosts,
-                allowed_origins=[f'http://{h}' for h in hosts]),
-        )
-        expected = f'/mcp/{self.token}'
+        try:
+            sock.bind(('127.0.0.1', 0))
+            self.port = sock.getsockname()[1]
+            hosts = [f'127.0.0.1:{self.port}', f'localhost:{self.port}']
+            manager = StreamableHTTPSessionManager(
+                server, json_response=True, stateless=True,
+                security_settings=TransportSecuritySettings(
+                    enable_dns_rebinding_protection=True, allowed_hosts=hosts,
+                    allowed_origins=[f'http://{h}' for h in hosts]),
+            )
+        except BaseException:
+            with contextlib.suppress(OSError):
+                sock.close()
+            raise
 
         async def app(scope, receive, send) -> None:
             if scope['type'] != 'http':
                 return
             path = scope.get('path') or ''
+            with bridge._lock:
+                expected = f'/mcp/{bridge.token}'
             if not hmac.compare_digest(path.rstrip('/').encode(), expected.encode()):
                 await send({'type': 'http.response.start', 'status': 404, 'headers': []})
                 await send({'type': 'http.response.body', 'body': b''})
@@ -389,13 +403,24 @@ class Bridge:
         async def _serve() -> None:
             try:
                 async with manager.run():
+                    if self._stopped:
+                        started.set()
+                        return
                     self._server = _Server(uvicorn.Config(app, log_level='critical', access_log=False, lifespan='off'))
+                    if self._stopped:
+                        self._server.should_exit = True
+                        started.set()
+                        return
                     serve_task = asyncio.get_running_loop().create_task(self._server.serve(sockets=[sock]))
                     try:
                         for _ in range(500):
-                            if self._server.started or serve_task.done():
+                            if self._server.started or serve_task.done() or self._stopped:
                                 break
                             await asyncio.sleep(0.01)
+                        if self._stopped:
+                            self._server.should_exit = True
+                            started.set()
+                            return
                         if not self._server.started:
                             if serve_task.done() and not serve_task.cancelled():
                                 exc = serve_task.exception()
@@ -423,7 +448,7 @@ class Bridge:
                     sock.close()
 
         try:
-            self._task = asyncio.get_running_loop().create_task(_serve())
+            self._task = asyncio.get_running_loop().create_task(_serve(), context=contextvars.Context())
             await started.wait()
             if start_error:
                 raise start_error[0]
@@ -443,6 +468,8 @@ class Bridge:
             self._server.should_exit = True
         task = self._task
         if task is not None:
+            if self._server is None and not task.done():
+                task.cancel()
             try:
                 await asyncio.wait_for(asyncio.shield(task), timeout=5)
             except (asyncio.TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001

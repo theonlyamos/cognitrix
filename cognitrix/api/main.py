@@ -352,6 +352,16 @@ async def lifespan(app: FastAPI):
                 await responses_mod.close_default_pool()
         except BaseException as exc:
             cleanup_errors.append(exc)
+        try:
+            hp = sys.modules.get('cognitrix.providers.harness_pool')
+            if hp is not None and getattr(hp, 'pool', None) is not None:
+                await hp.pool.ashutdown_all(include_active=True)
+        except Exception:
+            import logging
+            logging.getLogger('cognitrix.log').warning(
+                'Failed to shut down warm harness pool during shutdown',
+                exc_info=True,
+            )
         tasks = tuple(task for task in (
             scheduler, recovery, app_sleeper, knowledge_refresher, chat_resumer, held_sender, worker_rest, memory_warmup
         ) if task is not None)

@@ -315,13 +315,14 @@ _probes: dict[str, tuple[dict[str, Any], float]] = {}
 
 
 def _active_busy_count(program: str | None) -> int:
-    """Active CLI runs for ``program``, excluding warm idle pooled processes."""
+    """Active CLI runs for ``program``, excluding warm idle and closing pooled processes."""
     if not program:
         return 0
     total = harness.running_count(program)
     idle = harness_pool.pool.idle_count(program)
+    closing = harness_pool.pool.closing_count(program)
     active = harness_pool.pool.active_count(program)
-    return max(active, max(0, total - idle))
+    return max(active, max(0, total - idle - closing))
 
 
 class UpdateRefused(Exception):
@@ -468,14 +469,15 @@ def start_update(key: str, *, force: bool = False) -> Job:
             current = _jobs.get(key)
             if current and current.status in ('queued', 'running'):
                 return current
+            if _worker is None:
+                thread = threading.Thread(target=_work, name='cli-updates', daemon=True)
+                thread.start()
+                _worker = thread
             job = _jobs[key] = Job(key, force=force)
             old_lease = _job_drains.pop(key, None)
             _job_drains[key] = lease
-            handed_off = True
             _queue.append(key)
-            if _worker is None:
-                _worker = threading.Thread(target=_work, name='cli-updates', daemon=True)
-                _worker.start()
+            handed_off = True
         if old_lease is not None:
             old_lease.end()
         return job

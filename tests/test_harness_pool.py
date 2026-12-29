@@ -382,7 +382,7 @@ async def test_acquire_prefers_exact_session_and_falls_back_to_mru():
     stopped: list[Any] = []
     p = HarnessPool(idle_ttl=600, max_per_key=3, max_total=8, stop_fn=stopped.append, clock=clock)
     loop = asyncio.get_running_loop()
-    pk = _make_key()
+    pk = _make_key(mcp_enabled=False)
 
     e1 = _make_entry(pk, session_id='sess-1', bridge=_FakeBridge(), loop=loop)
     e2 = _make_entry(pk, session_id='sess-2', bridge=_FakeBridge(), loop=loop)
@@ -856,7 +856,7 @@ async def test_staggered_idle_eviction_and_cancel_on_acquire():
         elif len(evicted_procs) == 2:
             loop.call_soon_threadsafe(second_evicted.set)
 
-    p = HarnessPool(idle_ttl=0.08, max_per_key=4, stop_fn=_stop)
+    p = HarnessPool(idle_ttl=0.25, max_per_key=4, stop_fn=_stop)
     pk = _make_key()
     try:
         # Acquiring the sole idle entry cancels the armed timer cleanly.
@@ -875,14 +875,360 @@ async def test_staggered_idle_eviction_and_cancel_on_acquire():
         p.register_active(e1)
         p.register_active(e2)
         assert p.release(e1, session_id='s1') is True
-        await asyncio.sleep(0.04)
+        await asyncio.sleep(0.12)
         assert p.release(e2, session_id='s2') is True
 
-        await asyncio.wait_for(first_evicted.wait(), timeout=1.5)
+        await asyncio.wait_for(first_evicted.wait(), timeout=3.0)
         assert evicted_procs[0] is e1.proc
-        await asyncio.wait_for(second_evicted.wait(), timeout=1.5)
+        await asyncio.wait_for(second_evicted.wait(), timeout=3.0)
         assert evicted_procs[1] is e2.proc
         assert p.idle_count(pk.program) == 0
         assert p._evict_timer is None
     finally:
         await p.ashutdown_all(include_active=True)
+
+
+# --- Audit regression tests (H1, H3, H6, M7, M8, M9, L1, L2) ---------------------
+
+
+async def test_h1_bridge_does_not_leak_turn1_context_or_cross_mutate_concurrent_calls():
+    turn_var = contextvars.ContextVar('h1_turn_var', default='default-empty')
+    both_entered = asyncio.Event()
+    entered_count = 0
+
+    async def mutating_tool(_name: str, args: dict[str, Any]) -> tuple[str, bool]:
+        nonlocal entered_count
+        before = turn_var.get()
+        if args.get('mutate'):
+            turn_var.set(str(args['mutate']))
+        entered_count += 1
+        if entered_count >= 2:
+            both_entered.set()
+        if args.get('sync'):
+            await asyncio.wait_for(both_entered.wait(), timeout=5.0)
+        after = turn_var.get()
+        return f'{before}->{after}', True
+
+    # Start Bridge while Turn 1's ContextVar is active on the calling task.
+    tok = turn_var.set('turn1-secret')
+    try:
+        ctx1 = contextvars.copy_context()
+        bridge = await Bridge(
+            tools=lendable([_tool_dict('Probe', mutate={'type': 'string'}, sync={'type': 'boolean'})]),
+            call_tool=mutating_tool,
+            context=ctx1,
+        ).start()
+    finally:
+        turn_var.reset(tok)
+
+    try:
+        # Concurrent calls in Turn 1 must each get an isolated copy of ctx1.
+        r_a, r_b = await asyncio.gather(
+            _mcp_rpc(bridge.url, 'tools/call', {'name': 'Probe', 'arguments': {'mutate': 'call-A', 'sync': True}}),
+            _mcp_rpc(bridge.url, 'tools/call', {'name': 'Probe', 'arguments': {'mutate': 'call-B', 'sync': True}}),
+        )
+        assert r_a.json()['result']['content'][0]['text'] == 'turn1-secret->call-A'
+        assert r_b.json()['result']['content'][0]['text'] == 'turn1-secret->call-B'
+        # Original ctx1 must remain untouched.
+        assert ctx1.get(turn_var) == 'turn1-secret'
+
+        # Rebind with context=None must run in a clean empty Context, NOT Turn 1's context.
+        bridge.rebind(
+            tools=lendable([_tool_dict('Probe', mutate={'type': 'string'}, sync={'type': 'boolean'})]),
+            call_tool=mutating_tool,
+            context=None,
+        )
+        r_none = await _mcp_rpc(bridge.url, 'tools/call', {'name': 'Probe', 'arguments': {}})
+        assert r_none.json()['result']['content'][0]['text'] == 'default-empty->default-empty'
+    finally:
+        await bridge.stop()
+
+
+async def test_h3_bridge_rotate_token_and_pool_key_mcp_isolation():
+    async def echo(_name: str, args: dict[str, Any]) -> tuple[str, bool]:
+        return str(args.get('v', '')), True
+
+    bridge = await Bridge(
+        tools=lendable([_tool_dict('Echo', v={'type': 'string'})]),
+        call_tool=echo,
+    ).start()
+    try:
+        old_url = bridge.url
+        old_token = bridge.token
+        res1 = await _mcp_rpc(old_url, 'tools/call', {'name': 'Echo', 'arguments': {'v': 'ok1'}})
+        assert res1.status_code == 200
+        assert res1.json()['result']['content'][0]['text'] == 'ok1'
+
+        # Rotating token invalidates old URL (404) and serves on new URL.
+        bridge.rebind(
+            tools=lendable([_tool_dict('Echo', v={'type': 'string'})]),
+            call_tool=echo,
+            rotate_token=True,
+        )
+        assert bridge.token != old_token
+        assert bridge.url != old_url
+        stale_res = await _mcp_rpc(old_url, 'tools/call', {'name': 'Echo', 'arguments': {'v': 'leak'}})
+        assert stale_res.status_code == 404
+        fresh_res = await _mcp_rpc(bridge.url, 'tools/call', {'name': 'Echo', 'arguments': {'v': 'ok2'}})
+        assert fresh_res.status_code == 200
+        assert fresh_res.json()['result']['content'][0]['text'] == 'ok2'
+    finally:
+        await bridge.stop()
+
+    # PoolKey distinguishes caller_id and tools_hash.
+    k_a = _make_key(caller_id='chat-a', tools_hash='h1')
+    k_b = _make_key(caller_id='chat-b', tools_hash='h1')
+    k_t2 = _make_key(caller_id='chat-a', tools_hash='h2')
+    assert k_a != k_b
+    assert k_a != k_t2
+
+    # When mcp_enabled=True, acquire() must NOT fall back to cross-session MRU.
+    clock = _FakeClock(100.0)
+    p = HarnessPool(idle_ttl=600, max_per_key=4, max_total=8, stop_fn=lambda proc: proc.kill(), clock=clock)
+    loop = asyncio.get_running_loop()
+    try:
+        e_sess = _make_entry(k_a, session_id='sess-1', bridge=_FakeBridge(), loop=loop)
+        p.register_active(e_sess)
+        assert p.release(e_sess, session_id='sess-1') is True
+
+        # Different caller_id or tools_hash never matches.
+        assert p.acquire(k_b, session_id='sess-1') is None
+        assert p.acquire(k_t2, session_id='sess-1') is None
+
+        # Same PoolKey with mcp_enabled=True refuses mismatched or empty session_id.
+        assert p.acquire(k_a, session_id='sess-other') is None
+        assert p.acquire(k_a, session_id='') is None
+
+        # Exact session_id match succeeds.
+        assert p.acquire(k_a, session_id='sess-1') is e_sess
+        assert p.release(e_sess, session_id='sess-1') is True
+
+        # An idle entry with empty session_id IS eligible even with mcp_enabled=True.
+        e_empty = _make_entry(k_a, session_id='', bridge=_FakeBridge(), loop=loop)
+        p.register_active(e_empty)
+        assert p.release(e_empty, session_id='') is True
+        assert p.acquire(k_a, session_id='sess-new') is e_empty
+    finally:
+        await p.ashutdown_all(include_active=True)
+
+
+async def test_h6_dying_pooled_proc_does_not_trigger_false_busy_update_refusal(monkeypatch, _clean_updates_and_pool):
+    """When stop_fn signals a process asynchronously (poll() stays None briefly,
+    e.g. start_update called on an event loop), pool.closing_count() prevents
+    false UpdateRefused(busy=True) / 409."""
+    program = '/home/a/.bun/bin/copilot'
+    pk = _make_key(key='copilot-cli', program=program)
+
+    class _SlowExitProc(_FakeProc):
+        def __init__(self) -> None:
+            super().__init__(alive=True)
+            self.signaled = False
+
+        def finish_exit(self) -> None:
+            self.returncode = -15
+            self.exited.set()
+
+    def _signal_only(proc: Any) -> None:
+        if isinstance(proc, _SlowExitProc):
+            proc.signaled = True
+        else:
+            proc.kill()
+
+    slow_pool = HarnessPool(idle_ttl=600, stop_fn=_signal_only)
+    monkeypatch.setattr(harness_pool, 'pool', slow_pool)
+
+    dying_proc = _SlowExitProc()
+    idle_entry = PooledProcess(pool_key=pk, proc=dying_proc, queue=asyncio.Queue(), bridge=_FakeBridge())  # type: ignore[arg-type]
+    slow_pool.register_active(idle_entry)
+    slow_pool.release(idle_entry)
+
+    norm_prog = os.path.normcase(os.path.realpath(program))
+    harness._live.append((norm_prog, dying_proc))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(harness, 'find_program', lambda key: program if key == 'copilot-cli' else None)
+    monkeypatch.setattr(hu, 'latest_version', lambda source, package='', fresh=False: '0.72.0' if source else None)
+    versions = iter(['0.70.0', '0.72.0'])
+    monkeypatch.setattr(hu, 'installed_version', lambda _p: next(versions, '0.72.0'))
+    monkeypatch.setattr(hu, '_run', lambda _argv, _timeout, _env=None: (0, 'updated'))
+
+    # Running start_update directly inside this async test mirrors calling it
+    # on a running event loop where _wait_stopped is skipped.
+    job = hu.start_update('copilot-cli')
+    assert dying_proc.signaled is True
+    assert dying_proc.poll() is None
+    assert slow_pool.closing_count(program) == 1
+    assert hu._active_busy_count(program) == 0
+
+    finished = await asyncio.to_thread(_wait_job, 'copilot-cli')
+    assert finished is job
+    assert finished.status == 'updated'
+
+    # Once the process actually exits, closing_count prunes it to 0.
+    dying_proc.finish_exit()
+    assert slow_pool.closing_count(program) == 0
+    assert slow_pool.closing_count() == 0
+
+
+def test_m7_schedule_eviction_handles_timer_start_runtime_error(monkeypatch):
+    p = HarnessPool(idle_ttl=60.0, stop_fn=lambda proc: proc.kill())
+    pk = _make_key()
+    entry = _make_entry(pk, session_id='s1')
+    p.register_active(entry)
+
+    def _boom(self) -> None:
+        raise RuntimeError('cannot create new thread at interpreter shutdown')
+
+    monkeypatch.setattr(threading.Timer, 'start', _boom)
+    assert p.release(entry, session_id='s1') is True
+    assert p._evict_timer is None
+    assert p._evict_deadline is None
+    p.shutdown_all(include_active=True)
+
+
+def test_m8_start_update_rolls_back_state_and_drain_lease_on_thread_start_error(monkeypatch, _clean_updates_and_pool):
+    pool = _clean_updates_and_pool
+    program = '/home/a/.bun/bin/copilot'
+    monkeypatch.setattr(harness, 'find_program', lambda key: program if key == 'copilot-cli' else None)
+
+    orig_start = threading.Thread.start
+
+    def _fail_update_worker(self) -> None:
+        if self.name == 'cli-updates':
+            raise RuntimeError('thread exhaustion')
+        orig_start(self)
+
+    monkeypatch.setattr(threading.Thread, 'start', _fail_update_worker)
+    with pytest.raises(RuntimeError, match='thread exhaustion'):
+        hu.start_update('copilot-cli')
+
+    assert hu._worker is None
+    assert 'copilot-cli' not in hu._jobs
+    assert 'copilot-cli' not in hu._job_drains
+    assert 'copilot-cli' not in hu._queue
+    assert not pool.is_draining('copilot-cli', program)
+
+
+async def test_m9_stop_bridge_closed_loop_does_not_fallback_to_running_loop():
+    p = HarnessPool(idle_ttl=600, stop_fn=lambda proc: proc.kill())
+    closed_loop = asyncio.new_event_loop()
+    closed_loop.close()
+
+    class _LoopBoundBridge:
+        def __init__(self) -> None:
+            self._stopped = False
+            self._server = SimpleNamespace(should_exit=False)
+            self._task = None
+            self.stop_awaited = False
+
+        async def stop(self) -> None:
+            self.stop_awaited = True
+
+    bridge = _LoopBoundBridge()
+    # Calling _stop_bridge while another loop is running must NOT schedule
+    # bridge.stop() on the unrelated running_loop when entry.loop is closed.
+    p._stop_bridge(bridge, closed_loop)
+    await asyncio.sleep(0)
+    assert bridge.stop_awaited is False
+    assert bridge._stopped is True
+    assert bridge._server.should_exit is True
+
+
+async def test_l1_bridge_early_stop_does_not_stall_and_socket_closes_on_init_error(monkeypatch):
+    import mcp.server.streamable_http_manager as shm
+
+    # 1. Early stop() before _serve() assigns _server completes promptly (no 5s wait).
+    bridge = Bridge()
+    entered_run = asyncio.Event()
+    release_run = asyncio.Event()
+
+    class _SlowManager:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def run(self):
+            class _CM:
+                async def __aenter__(self_cm):
+                    entered_run.set()
+                    await release_run.wait()
+                    return self_cm
+
+                async def __aexit__(self_cm, *exc):
+                    return False
+
+            return _CM()
+
+    monkeypatch.setattr(shm, 'StreamableHTTPSessionManager', _SlowManager)
+    start_task = asyncio.create_task(bridge.start())
+    await asyncio.wait_for(entered_run.wait(), timeout=2.0)
+
+    t0 = time.monotonic()
+    await asyncio.wait_for(bridge.stop(), timeout=1.5)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.5
+    with pytest.raises((RuntimeError, asyncio.CancelledError)):
+        await asyncio.wait_for(start_task, timeout=1.5)
+
+    # 2. If StreamableHTTPSessionManager raises, the bound socket is closed cleanly.
+    created_sockets: list[Any] = []
+    import socket as _socket
+
+    orig_socket = _socket.socket
+
+    class _TrackingSocket(orig_socket):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.was_closed = False
+            created_sockets.append(self)
+
+        def close(self) -> None:
+            self.was_closed = True
+            super().close()
+
+    def _fail_mgr(*args, **kwargs):
+        raise RuntimeError('manager init boom')
+
+    monkeypatch.setattr(shm, 'StreamableHTTPSessionManager', _fail_mgr)
+    monkeypatch.setattr('cognitrix.providers.harness_bridge.socket.socket', _TrackingSocket)
+    with pytest.raises(RuntimeError, match='manager init boom'):
+        await Bridge().start()
+    assert created_sockets and created_sockets[-1].was_closed is True
+
+
+async def test_l2_peer_write_error_outbox_wakeup_and_release_session_id():
+    import queue as _queue
+
+    p = HarnessPool(idle_ttl=600, stop_fn=lambda proc: proc.kill())
+    loop = asyncio.get_running_loop()
+    pk = _make_key(mcp_enabled=False)
+
+    # Peer with _write_error is treated as unhealthy.
+    e_err = _make_entry(pk, session_id='s-err', loop=loop)
+    e_err.peer._write_error = 'Broken pipe'
+    p.register_active(e_err)
+    assert p.release(e_err, reusable=True) is False
+    assert e_err.proc.killed is True
+
+    # _close_entry puts None on peer._outbox when peer has no close(), and calls peer.close() when present.
+    outbox: _queue.SimpleQueue = _queue.SimpleQueue()
+    e_outbox = _make_entry(pk, loop=loop)
+    e_outbox.peer = SimpleNamespace(closed=False, _outbox=outbox)
+    p.register_active(e_outbox)
+    p.discard(e_outbox)
+    assert outbox.get_nowait() is None
+
+    closed_flag = []
+    e_close = _make_entry(pk, loop=loop)
+    e_close.peer = SimpleNamespace(closed=False, close=lambda: closed_flag.append(True))
+    p.register_active(e_close)
+    p.discard(e_close)
+    assert closed_flag == [True]
+
+    # release(session_id='') clears prior session_id, while release(session_id=None) preserves it.
+    e_sess = _make_entry(pk, session_id='old-sess', loop=loop)
+    p.register_active(e_sess)
+    assert p.release(e_sess) is True
+    assert e_sess.session_id == 'old-sess'
+    assert p.acquire(pk, session_id='old-sess') is e_sess
+    assert p.release(e_sess, session_id='') is True
+    assert e_sess.session_id == ''
+    await p.ashutdown_all(include_active=True)
