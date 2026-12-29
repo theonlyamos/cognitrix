@@ -819,3 +819,399 @@ def test_mcp_over_acp_connect_accepts_id_alias():
         bridge.close_all()
 
     asyncio.run(scenario())
+
+
+# ── 6. PR #388 Audit Regression Tests (H2, H7b/H7c, M6, L3) ────────────────
+
+
+def test_h2_mcp_over_acp_bridge_respects_snapshot_bound_and_allow_approve():
+    async def scenario():
+        tool_calls: list[tuple[str, dict]] = []
+        approve_calls: list[tuple[str, dict]] = []
+
+        async def call_tool(name: str, args: dict):
+            tool_calls.append((name, args))
+            return (f'ok:{name}', True)
+
+        async def approve(tool_name: str, payload: dict):
+            approve_calls.append((tool_name, payload))
+            return (True, '')
+
+        raw_bridge = Bridge(
+            tools=[{'name': 'ping_tool', 'source_name': 'PingTool', 'description': 'ping', 'input_schema': {}}],
+            call_tool=call_tool,
+            approve=approve,
+            allow_approve=False,
+        )
+        mcp_bridge = acp.McpOverAcpBridge(raw_bridge)
+        connected = await mcp_bridge.handle_request('mcp/connect', {'serverId': 'cognitrix'})
+        assert list(connected.keys()) == ['connectionId']
+        cid = connected['connectionId']
+
+        # allow_approve=False hides APPROVE_TOOL and fails closed on call.
+        listed = await mcp_bridge.handle_request('mcp/message', {
+            'connectionId': cid,
+            'message': {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'},
+        })
+        assert [t['name'] for t in listed['response']['result']['tools']] == ['ping_tool']
+
+        denied = await mcp_bridge.handle_request('mcp/message', {
+            'connectionId': cid,
+            'message': {
+                'jsonrpc': '2.0',
+                'id': 2,
+                'method': 'tools/call',
+                'params': {'name': acp.APPROVE_TOOL, 'arguments': {'tool_name': 'Bash', 'input': {}}},
+            },
+        })
+        assert denied['response']['result']['isError'] is True
+        assert json.loads(denied['response']['result']['content'][0]['text'])['behavior'] == 'deny'
+        assert approve_calls == []
+
+        # Rebind with allow_approve=True exposes and executes APPROVE_TOOL.
+        raw_bridge.rebind(
+            tools=[{'name': 'ping_tool', 'source_name': 'PingTool', 'description': 'ping', 'input_schema': {}}],
+            call_tool=call_tool,
+            approve=approve,
+            allow_approve=True,
+            reset_listed=True,
+        )
+        listed2 = await mcp_bridge.handle_request('mcp/message', {
+            'connectionId': cid,
+            'message': {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/list'},
+        })
+        assert [t['name'] for t in listed2['response']['result']['tools']] == ['ping_tool', acp.APPROVE_TOOL]
+        allowed = await mcp_bridge.handle_request('mcp/message', {
+            'connectionId': cid,
+            'message': {
+                'jsonrpc': '2.0',
+                'id': 4,
+                'method': 'tools/call',
+                'params': {'name': acp.APPROVE_TOOL, 'arguments': {'tool_name': 'Write', 'input': {'p': 1}}},
+            },
+        })
+        assert allowed['response']['result']['isError'] is False
+        assert json.loads(allowed['response']['result']['content'][0]['text'])['behavior'] == 'allow'
+        assert len(approve_calls) == 1
+
+        # Unbind -> fail closed on tools/list, tools/call, and approve.
+        raw_bridge.listed = False
+        raw_bridge.unbind()
+        listed_unbound = await mcp_bridge.handle_request('mcp/message', {
+            'connectionId': cid,
+            'message': {'jsonrpc': '2.0', 'id': 5, 'method': 'tools/list'},
+        })
+        assert listed_unbound['response']['result']['tools'] == []
+        assert raw_bridge.listed is False
+
+        call_unbound = await mcp_bridge.handle_request('mcp/message', {
+            'connectionId': cid,
+            'message': {
+                'jsonrpc': '2.0',
+                'id': 6,
+                'method': 'tools/call',
+                'params': {'name': 'ping_tool', 'arguments': {}},
+            },
+        })
+        assert call_unbound['response']['result']['isError'] is True
+        assert tool_calls == []
+
+        approve_unbound = await mcp_bridge.handle_request('mcp/message', {
+            'connectionId': cid,
+            'message': {
+                'jsonrpc': '2.0',
+                'id': 7,
+                'method': 'tools/call',
+                'params': {'name': acp.APPROVE_TOOL, 'arguments': {'tool_name': 'Write', 'input': {}}},
+            },
+        })
+        assert approve_unbound['response']['result']['isError'] is True
+        assert json.loads(approve_unbound['response']['result']['content'][0]['text'])['behavior'] == 'deny'
+        assert len(approve_calls) == 1
+
+        assert await mcp_bridge.handle_request('mcp/disconnect', {'connectionId': cid}) == {}
+        mcp_bridge.close_all()
+
+    asyncio.run(scenario())
+
+
+def test_h2_mcp_over_acp_bridge_maps_stale_turn_error_via_bridge_in_turn():
+    async def scenario():
+        tool_started = asyncio.Event()
+        approve_started = asyncio.Event()
+
+        async def slow_tool(name: str, args: dict):
+            tool_started.set()
+            await asyncio.sleep(10)
+            return ('never', True)
+
+        async def slow_approve(name: str, payload: dict):
+            approve_started.set()
+            await asyncio.sleep(10)
+            return (True, '')
+
+        raw_bridge = Bridge(
+            tools=[{'name': 'slow', 'source_name': 'Slow', 'description': 'slow', 'input_schema': {}}],
+            call_tool=slow_tool,
+            approve=slow_approve,
+            allow_approve=True,
+        )
+        mcp_bridge = acp.McpOverAcpBridge(raw_bridge)
+        cid = (await mcp_bridge.connect({'serverId': 'cognitrix'}))['connectionId']
+
+        # In-flight tool call interrupted by Bridge.unbind() -> MCP error (isError=True), no uncaught _StaleTurnError.
+        call_task = asyncio.create_task(mcp_bridge.message({
+            'connectionId': cid,
+            'message': {
+                'jsonrpc': '2.0',
+                'id': 11,
+                'method': 'tools/call',
+                'params': {'name': 'slow', 'arguments': {}},
+            },
+        }))
+        await tool_started.wait()
+        raw_bridge.unbind()
+        res = await call_task
+        assert res['response']['id'] == 11
+        assert res['response']['result']['isError'] is True
+        assert 'turn ended' in res['response']['result']['content'][0]['text']
+        assert len(raw_bridge._running) == 0
+
+        # In-flight approve interrupted by Bridge.rebind() -> MCP deny error (isError=True).
+        raw_bridge.rebind(
+            tools=[],
+            call_tool=slow_tool,
+            approve=slow_approve,
+            allow_approve=True,
+        )
+        approve_task = asyncio.create_task(mcp_bridge.message({
+            'connectionId': cid,
+            'message': {
+                'jsonrpc': '2.0',
+                'id': 12,
+                'method': 'tools/call',
+                'params': {'name': acp.APPROVE_TOOL, 'arguments': {'tool_name': 'Bash', 'input': {}}},
+            },
+        }))
+        await approve_started.wait()
+        raw_bridge.rebind(tools=[], call_tool=slow_tool, approve=slow_approve, allow_approve=True)
+        approve_res = await approve_task
+        assert approve_res['response']['id'] == 12
+        assert approve_res['response']['result']['isError'] is True
+        assert json.loads(approve_res['response']['result']['content'][0]['text'])['behavior'] == 'deny'
+        assert len(raw_bridge._running) == 0
+        mcp_bridge.close_all()
+
+    asyncio.run(scenario())
+
+
+def test_h7_turn_state_tracker_stale_prior_turn_id_mismatch_and_fail_not_swallowed():
+    async def scenario():
+        tracker = acp.AcpTurnStateTracker(generation=acp.ACP_V2)
+
+        # Turn 1 completes with turn-1.
+        tracker.begin_prompt()
+        assert tracker.handle_prompt_result({'accepted': True, 'turnId': 'turn-1'}) is False
+        assert tracker.feed_update({
+            'sessionUpdate': 'state_update',
+            'state': 'idle',
+            'turnId': 'turn-1',
+            'stopReason': 'end_turn',
+        }) is True
+        await tracker.wait_idle(timeout=0.5)
+
+        # Turn 2 starts: self._turn_id is None, but delayed turn-1 update must still be rejected.
+        tracker.begin_prompt()
+        assert tracker.turn_id is None
+        assert tracker.feed_update({
+            'sessionUpdate': 'state_update',
+            'state': 'idle',
+            'turnId': 'turn-1',
+            'stopReason': 'cancelled',
+        }) is False
+        assert not tracker.is_idle
+
+        # Premature idle for an unseen stale turnId ('turn-0') races ahead of prompt reply for 'turn-2'.
+        assert tracker.feed_update({
+            'sessionUpdate': 'state_update',
+            'state': 'idle',
+            'turnId': 'turn-0',
+            'stopReason': 'cancelled',
+        }) is True
+        assert tracker.is_idle
+        # handle_prompt_result sees turnId mismatch ('turn-2' != 'turn-0'), resets idle/result/state, returns False.
+        assert tracker.handle_prompt_result({'accepted': True, 'turnId': 'turn-2'}) is False
+        assert not tracker.is_idle
+        assert tracker.state == 'running'
+        assert tracker.result is None
+
+        # Now real turn-2 completion resolves cleanly.
+        assert tracker.feed_update({
+            'sessionUpdate': 'state_update',
+            'state': 'idle',
+            'turnId': 'turn-2',
+            'stopReason': 'end_turn',
+        }) is True
+        res = await tracker.wait_idle(timeout=0.5)
+        assert res['turnId'] == 'turn-2'
+        assert res['stopReason'] == 'end_turn'
+
+        # H7c: fail() must never be swallowed by handle_prompt_result (async or sync reply).
+        tracker.begin_prompt()
+        tracker.fail(RuntimeError('transport closed'))
+        assert tracker.handle_prompt_result({'accepted': True, 'turnId': 'turn-3'}) is False
+        with pytest.raises(RuntimeError, match='transport closed'):
+            await tracker.wait_idle(timeout=0.5)
+
+        tracker.begin_prompt()
+        tracker.fail(RuntimeError('eof before sync reply'))
+        assert tracker.handle_prompt_result({'stopReason': 'end_turn'}) is False
+        with pytest.raises(RuntimeError, match='eof before sync reply'):
+            await tracker.wait_idle(timeout=0.5)
+
+        # Bounded deque(maxlen=64) history across many turns.
+        for i in range(80):
+            tracker.begin_prompt()
+            tracker.handle_prompt_result({'stopReason': 'end_turn', 'turnId': f'hist-{i}'})
+        tracker.begin_prompt()
+        assert len(tracker._seen_turn_ids) == 64
+        assert tracker.feed_update({'sessionUpdate': 'state_update', 'state': 'idle', 'turnId': 'hist-79'}) is False
+
+    asyncio.run(scenario())
+
+
+def test_m6_parse_acp_frame_size_cap_constants_and_strict_jsonrpc():
+    # max_bytes enforced on bytes (before UTF-8 decode) and str (UTF-8 byte length).
+    frame, err = acp.parse_acp_frame(b'\xff' * 64, max_bytes=32)
+    assert frame is None and err is not None and 'maximum size' in err
+    assert acp.parse_acp_frame(b'\xff' * 64, strict=False, max_bytes=32) == (None, None)
+
+    multibyte = '{"jsonrpc":"2.0","method":"p","params":{"t":"' + ('é' * 30) + '"}}'
+    frame, err = acp.parse_acp_frame(multibyte, max_bytes=len(multibyte))
+    assert frame is None and err is not None and 'maximum size' in err
+
+    # NaN / Infinity rejected via parse_constant.
+    for bad_const in (
+        '{"jsonrpc":"2.0","id":1,"result":{"v":NaN}}',
+        '{"jsonrpc":"2.0","id":1,"result":{"v":Infinity}}',
+        '{"jsonrpc":"2.0","id":1,"result":{"v":-Infinity}}',
+    ):
+        frame, err = acp.parse_acp_frame(bad_const)
+        assert frame is None and err is not None
+        assert acp.parse_acp_frame(bad_const, strict=False) == (None, None)
+
+    # Strict JSON-RPC 2.0 violations.
+    invalid_frames = [
+        '{"jsonrpc":"2.0","id":1,"method":"ping","result":{}}',
+        '{"jsonrpc":"2.0","id":1,"method":"ping","error":null}',
+        '{"jsonrpc":"2.0","method":"notify","result":{}}',
+        '{"jsonrpc":"2.0","id":1,"result":{},"error":null}',
+        '{"jsonrpc":"2.0","id":1,"result":null,"error":{"code":-1,"message":"x"}}',
+        '{"jsonrpc":"2.0","id":null,"method":"ping"}',
+        '{"jsonrpc":"2.0","id":1,"error":{"code":true,"message":"x"}}',
+        '{"jsonrpc":"2.0","id":1,"error":{"code":"-1","message":"x"}}',
+        '{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":123}}',
+        '{"jsonrpc":"2.0","id":1,"error":{"code":-1}}',
+        '{"jsonrpc":"2.0","id":1,"method":"ping","params":"bad"}',
+        '{"jsonrpc":"2.0","id":1,"method":"ping","params":null}',
+        '{"jsonrpc":"2.0","id":null,"result":{}}',
+    ]
+    for raw in invalid_frames:
+        frame, err = acp.parse_acp_frame(raw)
+        assert frame is None and err is not None, f'Expected rejection for {raw}'
+
+    # Valid params as list or dict still accepted.
+    ok_list, err = acp.parse_acp_frame('{"jsonrpc":"2.0","id":1,"method":"ping","params":[1,2]}')
+    assert err is None and ok_list['params'] == [1, 2]
+
+
+def test_l3_non_list_guards_cancel_notification_and_v2_capability_precedence():
+    # Non-list configOptions / options / availableModels do not crash.
+    assert acp.normalize_session_models({'configOptions': 123, 'models': {'availableModels': 'bad'}}) == ([], None)
+    assert acp.normalize_session_models({'configOptions': [{'id': 'model', 'options': 'not-a-list'}]}) == ([], None)
+    caps_v2 = acp.AcpCapabilities(generation=acp.ACP_V2)
+    assert acp.model_select_request(caps_v2, {'configOptions': {'id': 'model'}}, 'S1', 'm1') is None
+
+    # v2 precedence: session/mcp/prompt override v1 sessionCapabilities/mcpCapabilities/promptCapabilities.
+    v2_conflict = {
+        'info': {'name': 'v2-agent', 'version': '2.0'},
+        'capabilities': {
+            'sessionCapabilities': {'resume': True, 'additionalDirectories': True},
+            'session': {'resume': False, 'additionalDirectories': False},
+            'mcpCapabilities': {'http': True},
+            'mcp': {'http': False},
+            'promptCapabilities': {'image': True},
+            'prompt': {'image': False},
+        },
+    }
+    caps = acp.extract_capabilities(v2_conflict)
+    assert caps.generation == acp.ACP_V2
+    assert caps.can_resume is False
+    assert caps.additional_dirs is False
+    assert caps.mcp_http is False
+    assert caps.prompt_image is False
+
+    # v1 precedence: sessionCapabilities overrides session when generation is v1.
+    v1_conflict = {
+        'agentInfo': {'name': 'v1-agent', 'version': '1.0'},
+        'agentCapabilities': {
+            'session': {'resume': False},
+            'sessionCapabilities': {'resume': True},
+        },
+    }
+    caps_v1 = acp.extract_capabilities(v1_conflict)
+    assert caps_v1.generation == acp.ACP_V1
+    assert caps_v1.can_resume is True
+
+    # notifications/cancelled cancels only the matching (conn_id, requestId) task (including id == 0).
+    async def cancel_scenario():
+        started_0 = asyncio.Event()
+        started_1 = asyncio.Event()
+        cancelled_0 = asyncio.Event()
+        release_1 = asyncio.Event()
+
+        async def call_tool(name: str, args: dict):
+            if args.get('slot') == 0:
+                started_0.set()
+                try:
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    cancelled_0.set()
+                    raise
+            started_1.set()
+            await release_1.wait()
+            return ('slot-1-ok', True)
+
+        bridge = acp.McpOverAcpBridge(
+            tools=[{'name': 'work', 'source_name': 'work', 'description': 'w', 'input_schema': {}}],
+            call_tool=call_tool,
+        )
+        cid = (await bridge.connect({'serverId': 'cognitrix'}))['connectionId']
+        t0 = asyncio.create_task(bridge.message({
+            'connectionId': cid,
+            'message': {'jsonrpc': '2.0', 'id': 0, 'method': 'tools/call', 'params': {'name': 'work', 'arguments': {'slot': 0}}},
+        }))
+        t1 = asyncio.create_task(bridge.message({
+            'connectionId': cid,
+            'message': {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'work', 'arguments': {'slot': 1}}},
+        }))
+        await started_0.wait()
+        await started_1.wait()
+
+        # Cancel only requestId == 0.
+        cancel_res = await bridge.message({
+            'connectionId': cid,
+            'message': {'jsonrpc': '2.0', 'method': 'notifications/cancelled', 'params': {'requestId': 0}},
+        })
+        assert cancel_res == {}
+        with pytest.raises(asyncio.CancelledError):
+            await t0
+        assert cancelled_0.is_set()
+
+        # Request 1 is unaffected and finishes cleanly.
+        release_1.set()
+        res1 = await t1
+        assert res1['response']['result']['content'][0]['text'] == 'slot-1-ok'
+        bridge.close_all()
+
+    asyncio.run(cancel_scenario())

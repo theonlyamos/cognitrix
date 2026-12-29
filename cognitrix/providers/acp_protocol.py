@@ -26,6 +26,7 @@ import json
 import logging
 import re
 import secrets
+from collections import deque
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from typing import Any
@@ -240,9 +241,14 @@ def extract_capabilities(
         )
         caps = _merge_dicts(init.get('capabilities'), init.get('agentCapabilities'))
 
-    session_caps = _merge_dicts(caps.get('session'), caps.get('sessionCapabilities'))
-    mcp_caps = _merge_dicts(caps.get('mcp'), caps.get('mcpCapabilities'))
-    prompt_caps = _merge_dicts(caps.get('prompt'), caps.get('promptCapabilities'))
+    if gen >= ACP_V2:
+        session_caps = _merge_dicts(caps.get('sessionCapabilities'), caps.get('session'))
+        mcp_caps = _merge_dicts(caps.get('mcpCapabilities'), caps.get('mcp'))
+        prompt_caps = _merge_dicts(caps.get('promptCapabilities'), caps.get('prompt'))
+    else:
+        session_caps = _merge_dicts(caps.get('session'), caps.get('sessionCapabilities'))
+        mcp_caps = _merge_dicts(caps.get('mcp'), caps.get('mcpCapabilities'))
+        prompt_caps = _merge_dicts(caps.get('prompt'), caps.get('promptCapabilities'))
 
     mcp_http = _cap_enabled(mcp_caps, 'http')
     mcp_over_acp = (
@@ -354,36 +360,40 @@ def normalize_session_models(
         models.append(entry)
 
     # 1. Modern configOptions (v1.x + v2)
-    for option in opened.get('configOptions') or []:
-        if not isinstance(option, dict):
-            continue
-        if option.get('id') != 'model' and option.get('category') != 'model':
-            continue
-        cur = option.get('currentValue') or option.get('value')
-        if isinstance(cur, str) and cur.strip():
-            current = cur.strip()
-        for item in option.get('options') or []:
-            if not isinstance(item, dict):
+    config_options = opened.get('configOptions')
+    if isinstance(config_options, list):
+        for option in config_options:
+            if not isinstance(option, dict):
                 continue
-            # Grouped options: {'group': '...', 'name': '...', 'options': [...]}
-            if isinstance(item.get('options'), list):
-                group_label = item.get('name') or item.get('group')
-                for sub in item['options']:
-                    if isinstance(sub, dict):
+            if option.get('id') != 'model' and option.get('category') != 'model':
+                continue
+            cur = option.get('currentValue') or option.get('value')
+            if isinstance(cur, str) and cur.strip():
+                current = cur.strip()
+            raw_options = option.get('options')
+            if isinstance(raw_options, list):
+                for item in raw_options:
+                    if not isinstance(item, dict):
+                        continue
+                    # Grouped options: {'group': '...', 'name': '...', 'options': [...]}
+                    if isinstance(item.get('options'), list):
+                        group_label = item.get('name') or item.get('group')
+                        for sub in item['options']:
+                            if isinstance(sub, dict):
+                                _add_model(
+                                    sub.get('value') or sub.get('id'),
+                                    sub.get('name'),
+                                    sub.get('description'),
+                                    group=group_label,
+                                )
+                    else:
                         _add_model(
-                            sub.get('value') or sub.get('id'),
-                            sub.get('name'),
-                            sub.get('description'),
-                            group=group_label,
+                            item.get('value') or item.get('id'),
+                            item.get('name'),
+                            item.get('description'),
                         )
-            else:
-                _add_model(
-                    item.get('value') or item.get('id'),
-                    item.get('name'),
-                    item.get('description'),
-                )
-        if models or current:
-            break
+            if models or current:
+                break
 
     # 2. Legacy models dict fallback
     legacy = opened.get('models')
@@ -393,13 +403,15 @@ def normalize_session_models(
             if isinstance(cur, str) and cur.strip():
                 current = cur.strip()
         if not models:
-            for item in legacy.get('availableModels') or []:
-                if isinstance(item, dict):
-                    _add_model(
-                        item.get('modelId') or item.get('id'),
-                        item.get('name') or item.get('displayName'),
-                        item.get('description'),
-                    )
+            available_models = legacy.get('availableModels')
+            if isinstance(available_models, list):
+                for item in available_models:
+                    if isinstance(item, dict):
+                        _add_model(
+                            item.get('modelId') or item.get('id'),
+                            item.get('name') or item.get('displayName'),
+                            item.get('description'),
+                        )
 
     return models, current
 
@@ -418,14 +430,16 @@ def model_select_request(
     """
     if not isinstance(opened, dict) or not session_id or not model:
         return None
-    for option in opened.get('configOptions') or []:
-        if isinstance(option, dict) and (option.get('id') == 'model' or option.get('category') == 'model'):
-            config_id = option.get('id') or 'model'
-            return 'session/set_config_option', {
-                'sessionId': session_id,
-                'configId': config_id,
-                'value': model,
-            }
+    config_options = opened.get('configOptions')
+    if isinstance(config_options, list):
+        for option in config_options:
+            if isinstance(option, dict) and (option.get('id') == 'model' or option.get('category') == 'model'):
+                config_id = option.get('id') or 'model'
+                return 'session/set_config_option', {
+                    'sessionId': session_id,
+                    'configId': config_id,
+                    'value': model,
+                }
     if caps.generation < ACP_V2 and isinstance(opened.get('models'), dict):
         return 'session/set_model', {
             'sessionId': session_id,
@@ -508,6 +522,15 @@ class AcpTurnStateTracker:
         self._turn_id: str | None = None
         self._result: dict[str, Any] | None = None
         self._error: BaseException | None = None
+        self._seen_turn_ids: deque[str] = deque(maxlen=64)
+
+    def _remember_turn_id(self, tid: Any) -> None:
+        if isinstance(tid, str):
+            cleaned = tid.strip()
+            if cleaned:
+                if cleaned in self._seen_turn_ids:
+                    self._seen_turn_ids.remove(cleaned)
+                self._seen_turn_ids.append(cleaned)
 
     @classmethod
     def from_capabilities(cls, caps: AcpCapabilities) -> AcpTurnStateTracker:
@@ -532,6 +555,9 @@ class AcpTurnStateTracker:
 
     def begin_prompt(self) -> None:
         """Reset state before sending a new ``session/prompt`` request."""
+        self._remember_turn_id(self._turn_id)
+        if isinstance(self._result, dict):
+            self._remember_turn_id(self._result.get('turnId'))
         self._idle.clear()
         self._state = 'running'
         self._turn_id = None
@@ -561,8 +587,12 @@ class AcpTurnStateTracker:
 
         Returns ``True`` if the prompt is already complete (either synchronous
         v1/v2 completion or an async ``state_update: idle`` already arrived),
-        or ``False`` if ``wait_idle()`` must wait for a completion notification.
+        or ``False`` if ``wait_idle()`` must wait for a completion notification
+        (or re-raise a recorded ``fail()`` error).
         """
+        if self._error is not None:
+            return False
+
         resp = response if isinstance(response, dict) else {}
         tid = resp.get('turnId') or resp.get('turn_id')
         if isinstance(tid, str) and tid.strip():
@@ -581,8 +611,16 @@ class AcpTurnStateTracker:
 
         # Asynchronous reply (e.g. {'accepted': True} or {'turnId': '...'}).
         # Merge any fields (such as turnId/usage) without clearing an idle
-        # completion that may have raced ahead of the RPC response.
+        # completion that may have raced ahead of the RPC response, unless
+        # that idle completion belonged to a different turnId.
         if self._idle.is_set():
+            result_tid = self._result.get('turnId') if isinstance(self._result, dict) else None
+            if self._turn_id and result_tid and result_tid != self._turn_id:
+                self._remember_turn_id(result_tid)
+                self._idle.clear()
+                self._result = {'usage': resp['usage']} if isinstance(resp.get('usage'), dict) else None
+                self._state = 'running'
+                return False
             if self._result is not None:
                 if self._turn_id and not self._result.get('turnId'):
                     self._result['turnId'] = self._turn_id
@@ -607,10 +645,15 @@ class AcpTurnStateTracker:
         if not isinstance(inner, dict):
             return False
 
-        # Ignore completion signals belonging to a different turnId when tracked.
-        upd_tid = inner.get('turnId') or inner.get('turn_id') or update.get('turnId')
-        if self._turn_id and isinstance(upd_tid, str) and upd_tid.strip() and upd_tid.strip() != self._turn_id:
-            return False
+        # Ignore completion signals belonging to a different or previously seen turnId.
+        upd_tid = inner.get('turnId') or inner.get('turn_id') or update.get('turnId') or update.get('turn_id')
+        clean_upd_tid = upd_tid.strip() if isinstance(upd_tid, str) and upd_tid.strip() else None
+        if clean_upd_tid is not None:
+            if self._turn_id:
+                if clean_upd_tid != self._turn_id:
+                    return False
+            elif clean_upd_tid in self._seen_turn_ids:
+                return False
 
         kind = str(inner.get('sessionUpdate') or inner.get('type') or '')
 
@@ -629,6 +672,7 @@ class AcpTurnStateTracker:
                 payload = self._extract_completion_fields(
                     inner,
                     str(explicit_stop) if explicit_stop else None,
+                    fallback_turn_id=clean_upd_tid,
                 )
                 self._complete(payload, default_stop_reason=default_stop)
                 return True
@@ -648,6 +692,7 @@ class AcpTurnStateTracker:
             payload = self._extract_completion_fields(
                 inner,
                 str(explicit_stop) if explicit_stop else None,
+                fallback_turn_id=clean_upd_tid,
             )
             if 'error' not in payload and turn_obj.get('error') is not None:
                 payload['error'] = turn_obj['error']
@@ -658,13 +703,20 @@ class AcpTurnStateTracker:
         stop_reason = inner.get('stopReason') or inner.get('stop_reason')
         if stop_reason and kind not in ('tool_call', 'tool_call_update'):
             self._state = 'idle'
-            self._complete(self._extract_completion_fields(inner, str(stop_reason)))
+            self._complete(
+                self._extract_completion_fields(inner, str(stop_reason), fallback_turn_id=clean_upd_tid)
+            )
             return True
 
         return False
 
     @staticmethod
-    def _extract_completion_fields(inner: dict[str, Any], stop_reason: str | None) -> dict[str, Any]:
+    def _extract_completion_fields(
+        inner: dict[str, Any],
+        stop_reason: str | None,
+        *,
+        fallback_turn_id: str | None = None,
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {}
         if stop_reason:
             payload['stopReason'] = stop_reason
@@ -677,6 +729,8 @@ class AcpTurnStateTracker:
         tid = inner.get('turnId') or inner.get('turn_id')
         if isinstance(tid, str) and tid.strip():
             payload['turnId'] = tid.strip()
+        elif fallback_turn_id:
+            payload['turnId'] = fallback_turn_id
         return payload
 
     async def wait_idle(self, timeout: float | None = None) -> dict[str, Any]:
@@ -703,26 +757,39 @@ class AcpTurnStateTracker:
 # ── 3. Strict NDJSON Frame Validation ───────────────────────────────────────
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f'non-standard JSON constant not allowed: {token!r}')
+
+
 def parse_acp_frame(
     raw_line: str | bytes,
     *,
     strict: bool = True,
+    max_bytes: int = MAX_MCP_MESSAGE_BYTES,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Parse one NDJSON JSON-RPC 2.0 line from an ACP agent.
 
     Returns ``(frame, error)``:
     - Blank/whitespace-only line -> ``(None, None)``
     - Valid JSON-RPC 2.0 frame -> ``(dict, None)``
-    - Malformed JSON, non-object JSON, or invalid JSON-RPC 2.0 frame:
+    - Oversized, malformed JSON, non-object JSON, or invalid JSON-RPC 2.0 frame:
       - when ``strict=True`` (default) -> ``(None, error_detail)``
       - when ``strict=False`` -> ``(None, None)`` (lenient skip for stray logs)
     """
     if isinstance(raw_line, bytes):
+        if max_bytes > 0 and len(raw_line) > max_bytes:
+            return (
+                (None, f'ACP frame exceeds maximum size ({len(raw_line)} > {max_bytes} bytes)')
+                if strict
+                else (None, None)
+            )
         try:
             text = raw_line.decode('utf-8')
         except UnicodeDecodeError as exc:
             return (None, f'invalid UTF-8 in ACP frame: {exc}') if strict else (None, None)
     elif isinstance(raw_line, str):
+        if max_bytes > 0 and (len(raw_line) > max_bytes or len(raw_line.encode('utf-8')) > max_bytes):
+            return (None, f'ACP frame exceeds maximum size ({max_bytes} bytes)') if strict else (None, None)
         text = raw_line
     else:
         return (None, f'expected str or bytes frame, got {type(raw_line).__name__}') if strict else (None, None)
@@ -732,7 +799,7 @@ def parse_acp_frame(
         return None, None
 
     try:
-        parsed = json.loads(stripped)
+        parsed = json.loads(stripped, parse_constant=_reject_json_constant)
     except ValueError as exc:
         if not strict:
             return None, None
@@ -748,23 +815,37 @@ def parse_acp_frame(
         if parsed.get('jsonrpc') != '2.0':
             return None, f"invalid or missing jsonrpc version: {parsed.get('jsonrpc')!r}"
         has_method = 'method' in parsed
+        has_id = 'id' in parsed
         raw_id = parsed.get('id')
-        valid_non_null_id = 'id' in parsed and isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool)
-        valid_error_id = 'id' in parsed and (raw_id is None or valid_non_null_id)
+        valid_non_null_id = has_id and isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool)
+        valid_error_id = has_id and (raw_id is None or valid_non_null_id)
         has_result = 'result' in parsed
-        has_error = 'error' in parsed and parsed['error'] is not None
+        has_error = 'error' in parsed
         if has_method:
             if not isinstance(parsed['method'], str) or not parsed['method'].strip():
                 return None, "invalid JSON-RPC 'method' field"
-            if 'id' in parsed and not valid_error_id:
+            if has_result or has_error:
+                return None, "JSON-RPC 2.0 request/notification must not contain 'result' or 'error'"
+            if has_id and not valid_non_null_id:
                 return None, "invalid JSON-RPC 'id' field"
+            if 'params' in parsed and not isinstance(parsed['params'], (dict, list)):
+                return None, "invalid JSON-RPC 'params' field"
         elif has_result and has_error:
             return None, "JSON-RPC 2.0 response must not contain both 'result' and 'error'"
-        elif has_result and valid_non_null_id:
-            pass
-        elif has_error and valid_error_id:
-            if not isinstance(parsed['error'], dict):
+        elif has_result:
+            if not valid_non_null_id:
+                return None, "JSON-RPC 2.0 result response requires a non-null string or integer 'id'"
+        elif has_error:
+            if not valid_error_id:
+                return None, "JSON-RPC 2.0 error response requires a string, integer, or null 'id'"
+            err_obj = parsed['error']
+            if not isinstance(err_obj, dict):
                 return None, "invalid JSON-RPC 'error' object"
+            err_code = err_obj.get('code')
+            if not isinstance(err_code, int) or isinstance(err_code, bool):
+                return None, "invalid JSON-RPC 'error.code' field"
+            if not isinstance(err_obj.get('message'), str):
+                return None, "invalid JSON-RPC 'error.message' field"
         else:
             return None, "JSON-RPC 2.0 frame must include 'method' or 'id' with 'result'/'error'"
 
@@ -824,6 +905,7 @@ class McpOverAcpBridge:
             )
         self._connections: dict[str, _McpConnection] = {}
         self._running: set[asyncio.Task[Any]] = set()
+        self._inflight: dict[tuple[str, str | int], asyncio.Task[Any]] = {}
         self._closed = False
         self.listed = False
 
@@ -835,51 +917,116 @@ class McpOverAcpBridge:
     def active_connections(self) -> tuple[str, ...]:
         return tuple(self._connections.keys())
 
-    def _get_tools(self) -> list[dict[str, Any]]:
-        if self._tools is not None:
-            return self._tools
-        if self._bridge is not None:
-            return list(getattr(self._bridge, 'tools', ()) or ())
-        return []
+    @staticmethod
+    def _is_stale_turn_error(exc: BaseException) -> bool:
+        if type(exc).__name__ == '_StaleTurnError':
+            return True
+        try:
+            from cognitrix.providers.harness_bridge import _StaleTurnError
+        except Exception:
+            return False
+        return isinstance(exc, _StaleTurnError)
 
-    def _get_call_tool(self) -> ToolCaller | None:
-        if self._call_tool is not None:
-            return self._call_tool
-        if self._bridge is not None:
-            return getattr(self._bridge, 'call_tool', None)
-        return None
+    def _snapshot_state(
+        self,
+    ) -> tuple[
+        bool,
+        list[dict[str, Any]],
+        ToolCaller | None,
+        Approver | None,
+        bool,
+        contextvars.Context | None,
+        int | None,
+    ]:
+        if self._bridge is not None and callable(getattr(self._bridge, '_snapshot', None)):
+            bound, b_tools, b_call_tool, b_approve, b_allow_approve, b_context, gen = self._bridge._snapshot()
+            tools = self._tools if self._tools is not None else list(b_tools)
+            call_tool = self._call_tool if self._call_tool is not None else b_call_tool
+            approve = self._approve if self._approve is not None else b_approve
+            context = self._context if self._context is not None else b_context
+            return bool(bound), tools, call_tool, approve, bool(b_allow_approve), context, gen
 
-    def _get_approve(self) -> Approver | None:
-        if self._approve is not None:
-            return self._approve
-        if self._bridge is not None:
-            return getattr(self._bridge, 'approve', None)
-        return None
+        bound = bool(getattr(self._bridge, 'is_bound', True)) if self._bridge is not None else True
+        tools = (
+            self._tools
+            if self._tools is not None
+            else list(getattr(self._bridge, 'tools', ()) or ())
+            if self._bridge is not None
+            else []
+        )
+        call_tool = (
+            self._call_tool
+            if self._call_tool is not None
+            else getattr(self._bridge, 'call_tool', None)
+            if self._bridge is not None
+            else None
+        )
+        approve = (
+            self._approve
+            if self._approve is not None
+            else getattr(self._bridge, 'approve', None)
+            if self._bridge is not None
+            else None
+        )
+        allow_approve = bool(getattr(self._bridge, 'allow_approve', True)) if self._bridge is not None else True
+        context = (
+            self._context
+            if self._context is not None
+            else getattr(self._bridge, 'context', None)
+            if self._bridge is not None
+            else None
+        )
+        return bound, tools, call_tool, approve, allow_approve, context, None
 
-    def _get_context(self) -> contextvars.Context | None:
-        if self._context is not None:
-            return self._context
-        if self._bridge is not None:
-            return getattr(self._bridge, 'context', None)
-        return None
-
-    async def _run_in_turn(self, conn: _McpConnection, coro: Awaitable[Any]) -> Any:
-        """Run ``coro`` inside the turn's context, tracked for cancellation."""
-        ctx = self._get_context()
+    async def _run_in_turn(
+        self,
+        conn: _McpConnection,
+        coro_factory: Callable[[], Awaitable[Any]],
+        *,
+        context: contextvars.Context | None = None,
+        generation: int | None = None,
+        msg_id: Any = None,
+    ) -> Any:
+        """Run ``coro_factory()`` inside the turn's context, tracked for cancellation."""
         loop = asyncio.get_running_loop()
-        task: asyncio.Task[Any] = loop.create_task(coro, context=ctx) if ctx is not None else loop.create_task(coro)
+        use_bridge_in_turn = (
+            self._bridge is not None
+            and callable(getattr(self._bridge, '_in_turn', None))
+            and callable(getattr(self._bridge, '_snapshot', None))
+        )
+        if use_bridge_in_turn:
+            async def _run_via_bridge() -> Any:
+                return await self._bridge._in_turn(
+                    coro_factory(),
+                    context=context,
+                    generation=generation,
+                )
+
+            task: asyncio.Task[Any] = loop.create_task(_run_via_bridge())
+        else:
+            coro = coro_factory()
+            task = (
+                loop.create_task(coro, context=context.copy())
+                if context is not None
+                else loop.create_task(coro)
+            )
+
         self._running.add(task)
         conn.tasks.add(task)
-        bridge_running = getattr(self._bridge, '_running', None)
-        if isinstance(bridge_running, set):
-            bridge_running.add(task)
+        task_key: tuple[str, str | int] | None = (
+            (conn.connection_id, msg_id)
+            if isinstance(msg_id, (str, int)) and not isinstance(msg_id, bool)
+            else None
+        )
+        if task_key is not None:
+            self._inflight[task_key] = task
         try:
             return await task
         finally:
             self._running.discard(task)
             conn.tasks.discard(task)
-            if isinstance(bridge_running, set):
-                bridge_running.discard(task)
+            if task_key is not None and self._inflight.get(task_key) is task:
+                self._inflight.pop(task_key, None)
 
     async def handle_request(self, method: str, params: Any) -> dict[str, Any]:
         """Dispatch an inbound ACP ``mcp/*`` request."""
@@ -999,6 +1146,11 @@ class McpOverAcpBridge:
             return self._ok(msg_id, {}) if msg_id is not None else None
 
         if method == 'notifications/cancelled':
+            req_id = params.get('requestId')
+            if isinstance(req_id, (str, int)) and not isinstance(req_id, bool):
+                task = self._inflight.pop((conn.connection_id, req_id), None)
+                if task is not None and not task.done():
+                    task.cancel()
             return None
 
         if method == 'ping':
@@ -1015,11 +1167,23 @@ class McpOverAcpBridge:
         return self._err(msg_id, -32601, f'Method not found: {method}')
 
     def _list_tools(self) -> dict[str, Any]:
+        bound, tools_spec, _caller, approve, allow_approve, _ctx, gen = self._snapshot_state()
+        if not bound:
+            return {'tools': []}
         self.listed = True
         if self._bridge is not None and hasattr(self._bridge, 'listed'):
-            self._bridge.listed = True
+            lock = getattr(self._bridge, '_lock', None)
+            if lock is not None:
+                with lock:
+                    if gen is None or (
+                        getattr(self._bridge, '_bound', True)
+                        and getattr(self._bridge, '_generation', gen) == gen
+                    ):
+                        self._bridge.listed = True
+            else:
+                self._bridge.listed = True
         out: list[dict[str, Any]] = []
-        for t in self._get_tools():
+        for t in tools_spec:
             if not isinstance(t, dict) or not t.get('name'):
                 continue
             schema = t.get('input_schema') or t.get('inputSchema')
@@ -1030,7 +1194,7 @@ class McpOverAcpBridge:
                 'description': str(t.get('description') or ''),
                 'inputSchema': schema,
             })
-        if self._get_approve() is not None:
+        if allow_approve and approve is not None:
             out.append({
                 'name': APPROVE_TOOL,
                 'description': 'Used by the app to ask the person before a risky action. Do not call it yourself.',
@@ -1069,17 +1233,51 @@ class McpOverAcpBridge:
                 else None
             )
 
-        approve = self._get_approve()
-        if name == APPROVE_TOOL and approve is not None:
+        bound, tools_spec, caller, approve, allow_approve, ctx, gen = self._snapshot_state()
+        if not bound:
+            if msg_id is None:
+                return None
+            if name == APPROVE_TOOL:
+                answer = {'behavior': 'deny', 'message': 'Bridge is idle (not bound to an active turn).'}
+                return self._ok(msg_id, {
+                    'content': [{'type': 'text', 'text': json.dumps(answer)}],
+                    'isError': True,
+                })
+            return self._ok(msg_id, {
+                'content': [{'type': 'text', 'text': 'Bridge is idle (not bound to an active turn).'}],
+                'isError': True,
+            })
+
+        if name == APPROVE_TOOL:
+            if not allow_approve or approve is None:
+                if msg_id is None:
+                    return None
+                answer = {'behavior': 'deny', 'message': 'Approval prompts are not enabled for this turn.'}
+                return self._ok(msg_id, {
+                    'content': [{'type': 'text', 'text': json.dumps(answer)}],
+                    'isError': True,
+                })
+            asked_name = str(args.get('tool_name') or '')
             asked_input = args.get('input') if isinstance(args.get('input'), dict) else {}
             try:
                 allowed, why = await self._run_in_turn(
                     conn,
-                    approve(str(args.get('tool_name') or ''), asked_input),
+                    lambda: approve(asked_name, asked_input),
+                    context=ctx,
+                    generation=gen,
+                    msg_id=msg_id,
                 )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - a failed ask is a denial
+                if self._is_stale_turn_error(exc):
+                    if msg_id is None:
+                        return None
+                    answer = {'behavior': 'deny', 'message': 'Bridge is idle (turn ended).'}
+                    return self._ok(msg_id, {
+                        'content': [{'type': 'text', 'text': json.dumps(answer)}],
+                        'isError': True,
+                    })
                 logger.exception('Could not ask about a coding agent action via MCP-over-ACP: %s', exc)
                 allowed, why = False, 'Cognitrix could not ask the person.'
             answer = (
@@ -1092,14 +1290,13 @@ class McpOverAcpBridge:
                 'isError': False,
             }) if msg_id is not None else None
 
-        known = next((t for t in self._get_tools() if isinstance(t, dict) and t.get('name') == name), None)
+        known = next((t for t in tools_spec if isinstance(t, dict) and t.get('name') == name), None)
         if known is None:
             return self._ok(msg_id, {
                 'content': [{'type': 'text', 'text': f"There is no tool named '{name}'."}],
                 'isError': True,
             }) if msg_id is not None else None
 
-        caller = self._get_call_tool()
         if caller is None:
             return self._ok(msg_id, {
                 'content': [{'type': 'text', 'text': f"Tool '{name}' cannot run: no tool runner configured."}],
@@ -1109,12 +1306,25 @@ class McpOverAcpBridge:
         source_name = str(known.get('source_name') or known['name'])
         images: list[str] = []
         try:
-            res = await self._run_in_turn(conn, caller(source_name, args))
+            res = await self._run_in_turn(
+                conn,
+                lambda: caller(source_name, args),
+                context=ctx,
+                generation=gen,
+                msg_id=msg_id,
+            )
             text, ok, *rest = res
             images = list(rest[0]) if rest and rest[0] else []
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - reported to the model
+            if self._is_stale_turn_error(exc):
+                if msg_id is None:
+                    return None
+                return self._ok(msg_id, {
+                    'content': [{'type': 'text', 'text': 'Bridge is idle (turn ended).'}],
+                    'isError': True,
+                })
             logger.exception('Tool %s failed over MCP-over-ACP: %s', name, exc)
             text, ok = f'{name} failed: {exc}', False
 
@@ -1142,6 +1352,8 @@ class McpOverAcpBridge:
         if not isinstance(conn_id, str) or not conn_id.strip():
             raise AcpRpcError('mcp/disconnect missing connectionId', -32602)
         conn = self._connections.pop(conn_id, None)
+        for key in [k for k in self._inflight if k[0] == conn_id]:
+            self._inflight.pop(key, None)
         if conn is not None:
             for task in list(conn.tasks):
                 task.cancel()
@@ -1151,6 +1363,7 @@ class McpOverAcpBridge:
     def close_all(self) -> None:
         """Tear down all active MCP-over-ACP connections and cancel in-flight tasks."""
         self._closed = True
+        self._inflight.clear()
         for conn in list(self._connections.values()):
             for task in list(conn.tasks):
                 task.cancel()

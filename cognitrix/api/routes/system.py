@@ -98,12 +98,13 @@ async def update_coding_cli(key: str, body: CliUpdateBody | None = None,
     from dataclasses import asdict
 
     from fastapi import HTTPException
+    from starlette.concurrency import run_in_threadpool
 
     from cognitrix.providers import harness_updates
 
     _local_clis_only()
     try:
-        job = harness_updates.start_update(key, force=bool(body and body.force))
+        job = await run_in_threadpool(harness_updates.start_update, key, force=bool(body and body.force))
     except harness_updates.UpdateRefused as exc:
         raise HTTPException(status_code=409 if exc.busy else 400,
                             detail={'message': exc.message, 'busy': exc.busy}) from None
@@ -152,25 +153,36 @@ async def list_custom_acp_harnesses(_ctx: AuthContext = Depends(get_auth_context
 
 @system_api.post('/system/coding-agents/acp/custom')
 async def save_custom_acp_harness(body: CustomAcpHarnessBody,
-                                  _ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+                                  ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
     """Validate and save a custom ACP harness."""
     from fastapi import HTTPException
     from starlette.concurrency import run_in_threadpool
 
-    from cognitrix.providers import acp_registry
+    from cognitrix.agents.access import is_admin
+    from cognitrix.providers import acp_registry, live_models
 
     _local_clis_only()
+    if not await is_admin(ctx.user):
+        raise HTTPException(status_code=403, detail='Only an admin can change these settings.')
     payload = body.model_dump(exclude_unset=True)
     # Preserve explicit defaults for required/standard fields while letting
-    # omitted ``env`` keep existing sealed secrets on update. When ``id`` is
-    # omitted, derive a valid slug from ``label`` or ``command`` (matching the
-    # frontend ``CreateCustomAcpHarnessInput`` contract).
+    # omitted ``env`` keep existing sealed secrets on same-command update.
+    # When ``id`` is omitted, derive a valid slug from ``registry_id``,
+    # ``label``, or ``basename(command)`` and reject collisions with HTTP 409.
     raw_id = body.id.strip()
-    if not raw_id:
-        import re as _re
-
-        seed = (body.label or os.path.basename(body.command) or '').strip().lower()
-        raw_id = _re.sub(r'[^a-z0-9_-]+', '-', seed).strip('-_')[:64]
+    auto_derived = not raw_id
+    if auto_derived:
+        for seed in (body.registry_id, body.label, acp_registry._cmd_basename(body.command)):
+            candidate = acp_registry.sanitize_slug(seed)
+            if candidate:
+                raw_id = candidate
+                break
+    elif (
+        body.registry_id.strip()
+        and raw_id == body.registry_id.strip()
+        and acp_registry._REGISTRY_ID_RE.fullmatch(raw_id)
+    ):
+        raw_id = acp_registry.sanitize_slug(raw_id)
     data: dict[str, Any] = {
         'id': raw_id,
         'label': body.label,
@@ -184,26 +196,39 @@ async def save_custom_acp_harness(body: CustomAcpHarnessBody,
     if 'env' in payload:
         data['env'] = body.env
     try:
-        saved = await run_in_threadpool(acp_registry.save_custom_harness, data)
+        saved = await run_in_threadpool(
+            acp_registry.save_custom_harness,
+            data,
+            allow_overwrite=not auto_derived,
+        )
+    except acp_registry.HarnessExistsError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
+    live_models.forget(saved.provider_key)
     summary = await run_in_threadpool(acp_registry.public_harness_dict, saved)
     return {'harness': summary}
 
 
 @system_api.delete('/system/coding-agents/acp/custom/{harness_id}')
 async def delete_custom_acp_harness(harness_id: str,
-                                    _ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+                                    ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
     """Remove a saved custom ACP harness."""
     from fastapi import HTTPException
     from starlette.concurrency import run_in_threadpool
 
-    from cognitrix.providers import acp_registry
+    from cognitrix.agents.access import is_admin
+    from cognitrix.providers import acp_registry, live_models
 
     _local_clis_only()
+    if not await is_admin(ctx.user):
+        raise HTTPException(status_code=403, detail='Only an admin can change these settings.')
     deleted = await run_in_threadpool(acp_registry.delete_custom_harness, harness_id)
     if not deleted:
         raise HTTPException(status_code=404, detail=f'Custom ACP harness {harness_id!r} not found.')
+    normalized = acp_registry._normalize_harness_id(harness_id)
+    if normalized:
+        live_models.forget(f'{acp_registry.ACP_PREFIX}{normalized}')
     return {'deleted': True}
 
 

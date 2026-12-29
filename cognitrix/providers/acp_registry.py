@@ -13,22 +13,27 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
+import math
 import os
 import platform
 import posixpath
 import re
 import shlex
 import shutil
+import socket
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from cognitrix import app_settings
 from cognitrix.common.secret_box import seal, unseal_or_empty
@@ -46,8 +51,12 @@ SETTINGS_KEY = 'custom_acp_harnesses'
 
 MAX_CUSTOM_HARNESSES = 128
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_REGISTRY_REDIRECTS = 3
 MAX_COMMAND_LEN = 512
 MAX_LABEL_LEN = 120
+MAX_DESCRIPTION_LEN = 1000
+MAX_VERSION_LEN = 64
+MAX_HOMEPAGE_LEN = 512
 MAX_ARGS_COUNT = 64
 MAX_ARG_LEN = 1024
 MAX_ENV_COUNT = 64
@@ -63,8 +72,37 @@ _REGISTRY_ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
 _ENV_NAME_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
 _SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 _DRIVE_LETTER_RE = re.compile(r'^[A-Za-z]:')
-# Shell operators, expansion, quoting, redirection, globbing, and line breaks.
-_SHELL_META_RE = re.compile(r'[;&|`$()<>\{\}\*\?\[\]!\'"\r\n\t\x00]')
+# Shell operators, expansion, quoting, redirection, globbing, cmd.exe escapes, and line breaks.
+_SHELL_META_RE = re.compile(r'[;&|`$()<>\{\}\*\?\[\]!%\^\'"\r\n\t\x00]')
+_WINDOWS_CMD_META_RE = re.compile(r'[&|<>%^()!]')
+_NPM_PACKAGE_RE = re.compile(
+    r'^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*(?:@[A-Za-z0-9][A-Za-z0-9._+-]*)?$'
+)
+_PEP508_PACKAGE_RE = re.compile(
+    r'^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?'
+    r'(?:\[[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:,[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)*\])?'
+    r'(?:(?:===|==|!=|~=|>=|<=|>|<)[A-Za-z0-9][A-Za-z0-9._*+-]*'
+    r'(?:,(?:===|==|!=|~=|>=|<=|>|<)[A-Za-z0-9][A-Za-z0-9._*+-]*)*)?$'
+)
+_DENIED_ENV_EXACT = frozenset({
+    'BASH_ENV',
+    'ENV',
+    'IFS',
+    'NODE_OPTIONS',
+    'PYTHONSTARTUP',
+    'PYTHONPATH',
+    'PYTHONHOME',
+    'PERL5OPT',
+    'RUBYOPT',
+    'COMSPEC',
+    'PATHEXT',
+    'PATH',
+})
+_DENIED_ENV_PREFIXES = ('LD_', 'DYLD_', 'COGNITRIX_')
+
+
+class HarnessExistsError(ValueError):
+    """Raised when creating an auto-derived custom ACP harness whose slug already exists."""
 
 
 # --- Validation & ID helpers ------------------------------------------------------
@@ -99,6 +137,54 @@ def _normalize_harness_id(provider_or_id: str | None) -> str:
     return text if _SLUG_RE.fullmatch(text) else ''
 
 
+def sanitize_slug(seed: Any) -> str:
+    """Normalize an arbitrary string (such as a dotted or >64-char registry id,
+    label, or command basename) into a valid custom ACP harness slug, or ``''``."""
+    if not isinstance(seed, str):
+        return ''
+    text = seed.strip().lower()
+    if text.startswith(ACP_PREFIX):
+        text = text[len(ACP_PREFIX):]
+    slug = re.sub(r'[^a-z0-9_-]+', '-', text)
+    slug = re.sub(r'-{2,}', '-', slug)
+    slug = slug.lstrip('-_')[:64].rstrip('-_')
+    return slug if _SLUG_RE.fullmatch(slug) else ''
+
+
+def _is_denied_env_name(name: str) -> bool:
+    upper = name.upper()
+    return upper in _DENIED_ENV_EXACT or upper.startswith(_DENIED_ENV_PREFIXES)
+
+
+def _is_windows_batch_command(command: str | None) -> bool:
+    if not isinstance(command, str) or not command.strip():
+        return False
+    base = _cmd_basename(command).lower()
+    if base.endswith(('.cmd', '.bat')):
+        return True
+    if (os.name == 'nt' or platform.system().lower() == 'windows') and base in ('npx', 'uvx'):
+        return True
+    return False
+
+
+def _is_valid_npx_package(pkg: Any) -> bool:
+    if not isinstance(pkg, str):
+        return False
+    cleaned = pkg.strip()
+    if not cleaned or len(cleaned) > 214 or cleaned.startswith('-') or '..' in cleaned:
+        return False
+    return bool(_NPM_PACKAGE_RE.fullmatch(cleaned))
+
+
+def _is_valid_uvx_package(pkg: Any) -> bool:
+    if not isinstance(pkg, str):
+        return False
+    cleaned = pkg.strip()
+    if not cleaned or len(cleaned) > MAX_ARG_LEN or cleaned.startswith('-') or '..' in cleaned:
+        return False
+    return bool(_PEP508_PACKAGE_RE.fullmatch(cleaned))
+
+
 def validate_command(command: Any) -> str:
     """Validate an executable name or path (rejects shell metacharacters,
     control characters, NUL bytes, empty values, and leading dashes)."""
@@ -130,6 +216,8 @@ def validate_env(env: Any) -> dict[str, str]:
             raise ValueError('Environment variable names must be non-empty strings.')
         if '\x00' in raw_key or len(raw_key) > MAX_ENV_NAME_LEN or not _ENV_NAME_RE.fullmatch(raw_key):
             raise ValueError(f'Invalid environment variable name: {raw_key!r}.')
+        if _is_denied_env_name(raw_key):
+            raise ValueError(f'Environment variable {raw_key!r} is not allowed for custom ACP harnesses.')
         if not isinstance(raw_val, str):
             raise ValueError(f'Environment variable {raw_key!r} value must be a string.')
         if '\x00' in raw_val:
@@ -140,13 +228,14 @@ def validate_env(env: Any) -> dict[str, str]:
     return out
 
 
-def _validate_args(args: Any) -> tuple[str, ...]:
+def _validate_args(args: Any, *, command: str | None = None) -> tuple[str, ...]:
     if args is None:
         return ()
     if not isinstance(args, (list, tuple)):
         raise ValueError('args must be a list of strings.')
     if len(args) > MAX_ARGS_COUNT:
         raise ValueError(f'args may contain at most {MAX_ARGS_COUNT} entries.')
+    check_cmd_meta = _is_windows_batch_command(command)
     cleaned: list[str] = []
     for item in args:
         if not isinstance(item, str):
@@ -155,6 +244,8 @@ def _validate_args(args: Any) -> tuple[str, ...]:
             raise ValueError('args entries must not contain NUL bytes or newlines.')
         if len(item) > MAX_ARG_LEN:
             raise ValueError(f'Each arg must be at most {MAX_ARG_LEN} characters.')
+        if check_cmd_meta and _WINDOWS_CMD_META_RE.search(item):
+            raise ValueError('args entries for .cmd/.bat/Windows runner commands must not contain cmd.exe metacharacters.')
         cleaned.append(item)
     return tuple(cleaned)
 
@@ -243,9 +334,10 @@ def validate_archive_members(
     names: list[str],
     *,
     linknames: dict[str, str] | None = None,
+    hardlinks: dict[str, str] | None = None,
 ) -> None:
     """Validate archive member names (and optional symlink/hardlink targets)
-    against path traversal, absolute paths, drive letters, and symlink escapes.
+    against path traversal, absolute paths, drive letters, and link escapes.
 
     Raises ``ValueError`` if any entry is unsafe.
     """
@@ -258,25 +350,54 @@ def validate_archive_members(
             left, right = name.split(' -> ', 1)
             _validate_single_archive_path(left.strip(), kind='Archive member')
             _validate_link_target(left.strip(), right.strip())
-    if linknames:
+    if linknames is not None:
+        if not isinstance(linknames, dict):
+            raise ValueError('Archive linknames must be a mapping of member names to targets.')
         for member, target in linknames.items():
             _validate_single_archive_path(member, kind='Archive link member')
             _validate_link_target(member, target)
+    if hardlinks is not None:
+        if not isinstance(hardlinks, dict):
+            raise ValueError('Archive hardlinks must be a mapping of member names to targets.')
+        for member, target in hardlinks.items():
+            _validate_single_archive_path(member, kind='Archive hardlink member')
+            _validate_link_target(member, target, relative_to_root=True, kind='Hardlink')
 
 
-def _validate_link_target(member: str, target: Any) -> None:
+def _validate_link_target(
+    member: str,
+    target: Any,
+    *,
+    relative_to_root: bool = False,
+    kind: str = 'Symlink',
+) -> None:
     if not isinstance(target, str) or not target.strip():
-        raise ValueError(f'Symlink target for {member!r} must be a non-empty string.')
+        raise ValueError(f'{kind} target for {member!r} must be a non-empty string.')
     if '\x00' in target or _has_control_chars(target):
-        raise ValueError(f'Symlink target for {member!r} contains control characters.')
+        raise ValueError(f'{kind} target for {member!r} contains control characters.')
     if target.startswith('/') or target.startswith('\\'):
-        raise ValueError(f'Symlink target for {member!r} must not be absolute: {target!r}')
+        raise ValueError(f'{kind} target for {member!r} must not be absolute: {target!r}')
     if _DRIVE_LETTER_RE.match(target) or PureWindowsPath(target).drive or PureWindowsPath(target).is_absolute():
-        raise ValueError(f'Symlink target for {member!r} must not contain a drive letter: {target!r}')
-    member_dir = posixpath.dirname(member.replace('\\', '/'))
-    joined = posixpath.normpath(posixpath.join(member_dir, target.replace('\\', '/')))
+        raise ValueError(f'{kind} target for {member!r} must not contain a drive letter: {target!r}')
+    if PurePosixPath(target).is_absolute():
+        raise ValueError(f'{kind} target for {member!r} must not be absolute: {target!r}')
+    if target == '~' or target.startswith('~/') or target.startswith('~\\'):
+        raise ValueError(f'{kind} target for {member!r} must not start with "~": {target!r}')
+
+    normalized = target.replace('\\', '/')
+    for part in normalized.split('/'):
+        if part == '..':
+            raise ValueError(f'{kind} target for {member!r} must not contain "..": {target!r}')
+        if ':' in part:
+            raise ValueError(f'{kind} target for {member!r} contains disallowed colon segment: {target!r}')
+
+    if relative_to_root:
+        joined = posixpath.normpath(normalized)
+    else:
+        member_dir = posixpath.dirname(member.replace('\\', '/'))
+        joined = posixpath.normpath(posixpath.join(member_dir, normalized))
     if joined.startswith('/') or joined == '..' or joined.startswith('../'):
-        raise ValueError(f'Symlink target for {member!r} escapes archive root: {target!r}')
+        raise ValueError(f'{kind} target for {member!r} escapes archive root: {target!r}')
 
 
 # --- Data models ------------------------------------------------------------------
@@ -386,13 +507,20 @@ BUNDLED_REGISTRY_AGENTS: tuple[dict[str, Any], ...] = (
 
 # --- Binary resolution ------------------------------------------------------------
 
-def _which(name: str) -> str | None:
+def _default_which(name: str) -> str | None:
     from cognitrix.common.shell import child_env
 
     return shutil.which(name, path=child_env().get('PATH'))
 
 
-def resolve_program_command(command: str) -> str | None:
+_which = _default_which
+
+
+def resolve_program_command(
+    command: str,
+    *,
+    _lookup: Callable[[str], str | None] | None = None,
+) -> str | None:
     """Resolve a validated command name or executable path on this machine."""
     try:
         cleaned = validate_command(command)
@@ -404,17 +532,25 @@ def resolve_program_command(command: str) -> str | None:
         if candidate.is_file() and (os.name == 'nt' or os.access(candidate, os.X_OK)):
             return str(candidate if candidate.is_absolute() else candidate.resolve())
         return None
-    return _which(cleaned)
+    lookup = _lookup if _lookup is not None else _which
+    return lookup(cleaned)
 
 
-def _is_plain_binary_installed(command: str) -> bool:
-    """True when ``command`` names a plain binary (no arguments/spaces) found on PATH."""
+def _is_plain_binary_installed(
+    command: str,
+    *,
+    _lookup: Callable[[str], str | None] | None = None,
+) -> bool:
+    """True when ``command`` resolves to an installed executable (allowing spaces in paths)."""
     if not isinstance(command, str):
         return False
     cleaned = command.strip()
-    if not cleaned or any(ch.isspace() for ch in cleaned):
+    if not cleaned:
         return False
-    return bool(resolve_program_command(cleaned))
+    has_sep = '/' in cleaned or '\\' in cleaned or os.sep in cleaned or cleaned.startswith('~')
+    if not has_sep and any(ch.isspace() for ch in cleaned):
+        return False
+    return bool(resolve_program_command(cleaned, _lookup=_lookup))
 
 
 # --- Registry fetcher & cache -----------------------------------------------------
@@ -440,21 +576,32 @@ def reset_registry_cache() -> None:
 def _platform_keys() -> tuple[str, ...]:
     system = platform.system().lower()
     machine = platform.machine().lower()
-    is_arm = machine in ('arm64', 'aarch64')
+    if machine in ('arm64', 'aarch64'):
+        arches: tuple[str, ...] = ('aarch64', 'arm64')
+    elif machine in ('x86_64', 'amd64', 'x64'):
+        arches = ('x86_64', 'amd64', 'x64')
+    else:
+        return ()
     if system == 'darwin':
-        arches = ('aarch64', 'arm64') if is_arm else ('x86_64', 'amd64', 'x64')
         return tuple(f'{os_name}-{arch}' for os_name in ('darwin', 'macos') for arch in arches)
     if system == 'windows':
-        arches = ('aarch64', 'arm64') if is_arm else ('x86_64', 'amd64', 'x64')
         return tuple(f'{os_name}-{arch}' for os_name in ('windows', 'win32') for arch in arches)
-    arches = ('aarch64', 'arm64') if is_arm else ('x86_64', 'amd64', 'x64')
-    return tuple(f'linux-{arch}' for arch in arches) + tuple(f'linux_{arch}' for arch in arches)
+    if system == 'linux':
+        return tuple(f'linux-{arch}' for arch in arches) + tuple(f'linux_{arch}' for arch in arches)
+    return ()
 
 
 def _cmd_basename(raw_cmd: str) -> str:
     stripped = raw_cmd.strip()
     base = stripped.replace('\\', '/').rsplit('/', 1)[-1]
     return base or stripped
+
+
+def _valid_sha256(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower()
+    return cleaned if _SHA256_RE.fullmatch(cleaned) else None
 
 
 def _extract_args_list(value: Any) -> tuple[str, ...]:
@@ -479,38 +626,40 @@ def _extract_args_list(value: Any) -> tuple[str, ...]:
 
 def _extract_from_distribution(distribution: dict[str, Any]) -> tuple[str, tuple[str, ...], str | None]:
     binary = distribution.get('binary')
+    foreign_binary: tuple[str, tuple[str, ...], str | None] | None = None
     if isinstance(binary, dict):
         # Direct shape: {"cmd": "kiro-cli", "args": ["acp"], "sha256": ...}
         if isinstance(binary.get('cmd'), str) and binary['cmd'].strip():
             cmd = _cmd_basename(binary['cmd'])
             args = _extract_args_list(binary.get('args'))
-            b_sha = binary.get('sha256')
-            sha = b_sha.strip().lower() if isinstance(b_sha, str) and b_sha.strip() else None
-            return cmd, args, sha
+            return cmd, args, _valid_sha256(binary.get('sha256'))
         # Platform-keyed map: {"linux-x86_64": {"cmd": "./agent", "args": ["acp"], "sha256": ...}}
         for key in _platform_keys():
             plat = binary.get(key)
             if isinstance(plat, dict) and isinstance(plat.get('cmd'), str) and plat['cmd'].strip():
                 cmd = _cmd_basename(plat['cmd'])
                 args = _extract_args_list(plat.get('args'))
-                p_sha = plat.get('sha256')
-                sha = p_sha.strip().lower() if isinstance(p_sha, str) and p_sha.strip() else None
-                return cmd, args, sha
+                return cmd, args, _valid_sha256(plat.get('sha256'))
         for plat in binary.values():
             if isinstance(plat, dict) and isinstance(plat.get('cmd'), str) and plat['cmd'].strip():
                 cmd = _cmd_basename(plat['cmd'])
                 args = _extract_args_list(plat.get('args'))
-                return cmd, args, None
+                foreign_binary = (cmd, args, None)
+                break
 
+    # Prefer cross-platform npx/uvx runners over a foreign-platform binary entry.
     npx = distribution.get('npx')
-    if isinstance(npx, dict) and isinstance(npx.get('package'), str) and npx['package'].strip():
+    if isinstance(npx, dict) and _is_valid_npx_package(npx.get('package')):
         args = ('-y', npx['package'].strip(), *_extract_args_list(npx.get('args')))
         return 'npx', args[:MAX_ARGS_COUNT], None
 
     uvx = distribution.get('uvx')
-    if isinstance(uvx, dict) and isinstance(uvx.get('package'), str) and uvx['package'].strip():
+    if isinstance(uvx, dict) and _is_valid_uvx_package(uvx.get('package')):
         args = (uvx['package'].strip(), *_extract_args_list(uvx.get('args')))
         return 'uvx', args[:MAX_ARGS_COUNT], None
+
+    if foreign_binary is not None:
+        return foreign_binary
 
     return '', (), None
 
@@ -526,7 +675,20 @@ def _split_runner_command(explicit_cmd: str) -> tuple[str, tuple[str, ...]] | No
         return None
     if len(tokens) < 2:
         return None
-    return tokens[0], _extract_args_list(tokens[1:])
+    runner = tokens[0].lower()
+    rest = _extract_args_list(tokens[1:])
+    if not rest:
+        return None
+    if runner == 'npx':
+        idx = 0
+        while idx < len(rest) and rest[idx] in ('-y', '--yes'):
+            idx += 1
+        if idx >= len(rest) or not _is_valid_npx_package(rest[idx]):
+            return None
+    elif runner == 'uvx':
+        if not _is_valid_uvx_package(rest[0]):
+            return None
+    return tokens[0], rest
 
 
 def _extract_command_args_and_sha(
@@ -536,8 +698,7 @@ def _extract_command_args_and_sha(
     explicit_cmd = str(raw.get('command') or '').strip()
     has_explicit_args = 'args' in raw and isinstance(raw.get('args'), (list, tuple))
     explicit_args = _extract_args_list(raw.get('args')) if has_explicit_args else ()
-    explicit_sha = raw.get('sha256')
-    sha256 = str(explicit_sha).strip().lower() if isinstance(explicit_sha, str) and explicit_sha.strip() else None
+    sha256 = _valid_sha256(raw.get('sha256'))
 
     dist_cmd, dist_args, dist_sha = _extract_from_distribution(distribution)
     if not sha256 and dist_sha:
@@ -548,7 +709,7 @@ def _extract_command_args_and_sha(
         if dist_cmd and dist_args and explicit_cmd == ' '.join((dist_cmd, *dist_args)):
             return dist_cmd, dist_args, sha256
         split_runner = _split_runner_command(explicit_cmd)
-        if split_runner is not None and not has_explicit_args:
+        if split_runner is not None and not explicit_args:
             return split_runner[0], split_runner[1], sha256
         # When explicit command matches distribution binary and no explicit args were given,
         # preserve the distribution's executable arguments (e.g. ["acp"]).
@@ -559,18 +720,51 @@ def _extract_command_args_and_sha(
     return dist_cmd, (explicit_args if has_explicit_args else dist_args), sha256
 
 
+def _clean_metadata(value: Any, max_len: int, *, fallback: str = '') -> str:
+    if not isinstance(value, str):
+        return fallback
+    cleaned = ''.join(ch for ch in value if not (ord(ch) < 0x20 or ord(ch) == 0x7F)).strip()
+    if not cleaned:
+        return fallback
+    return cleaned[:max_len]
+
+
+def _sanitize_homepage(value: Any) -> str:
+    if not isinstance(value, str):
+        return ''
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > MAX_HOMEPAGE_LEN:
+        return ''
+    if _has_control_chars(cleaned) or any(ch.isspace() for ch in cleaned):
+        return ''
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in ('http', 'https') or not parsed.hostname:
+        return ''
+    return cleaned
+
+
 def _parse_registry_entry(raw: Any, *, fallback_id: str = '') -> RegistryAgent | None:
     if not isinstance(raw, dict):
         return None
     raw_id = str(raw.get('id') or fallback_id or '').strip()
-    if not raw_id or len(raw_id) > MAX_REGISTRY_ID_LEN or _has_control_chars(raw_id):
+    if not raw_id or not _REGISTRY_ID_RE.fullmatch(raw_id):
         return None
-    name = str(raw.get('name') or raw_id).strip()
-    description = str(raw.get('description') or '').strip()
-    version = str(raw.get('version') or '').strip()
-    homepage = str(raw.get('homepage') or raw.get('repository') or '').strip()
+    name = _clean_metadata(raw.get('name'), MAX_LABEL_LEN, fallback=raw_id[:MAX_LABEL_LEN])
+    description = _clean_metadata(raw.get('description'), MAX_DESCRIPTION_LEN)
+    version = _clean_metadata(raw.get('version'), MAX_VERSION_LEN)
+    homepage = _sanitize_homepage(raw.get('homepage') or raw.get('repository'))
     distribution = raw.get('distribution') if isinstance(raw.get('distribution'), dict) else {}
     command, args, sha256 = _extract_command_args_and_sha(raw, distribution)
+    if not command:
+        return None
+    low_cmd = command.lower()
+    if low_cmd.startswith('npx ') or low_cmd.startswith('uvx '):
+        return None
+    try:
+        command = validate_command(command)
+        args = _validate_args(args, command=command)
+    except ValueError:
+        return None
     return RegistryAgent(
         id=raw_id,
         name=name,
@@ -581,7 +775,7 @@ def _parse_registry_entry(raw: Any, *, fallback_id: str = '') -> RegistryAgent |
         command=command,
         args=args,
         sha256=sha256,
-        installed=_is_plain_binary_installed(command),
+        installed=False,
     )
 
 
@@ -610,11 +804,27 @@ def _parse_registry_payload(payload: Any) -> list[RegistryAgent]:
 
 
 def _refresh_installed(agents: list[RegistryAgent]) -> list[dict[str, Any]]:
+    cache: dict[str, str | None] = {}
+    if _which is _default_which:
+        from cognitrix.common.shell import child_env
+
+        env_path = child_env().get('PATH')
+
+        def _lookup(name: str) -> str | None:
+            if name not in cache:
+                cache[name] = shutil.which(name, path=env_path)
+            return cache[name]
+    else:
+        def _lookup(name: str) -> str | None:
+            if name not in cache:
+                cache[name] = _which(name)
+            return cache[name]
+
     out: list[dict[str, Any]] = []
     for agent in agents:
         row = asdict(agent)
         row['args'] = list(agent.args)
-        row['installed'] = _is_plain_binary_installed(agent.command)
+        row['installed'] = _is_plain_binary_installed(agent.command, _lookup=_lookup)
         out.append(row)
     return out
 
@@ -631,7 +841,13 @@ def _read_disk_cache() -> tuple[float, list[RegistryAgent]] | None:
     if not isinstance(data, dict):
         return None
     cached_at = data.get('cached_at')
-    if not isinstance(cached_at, (int, float)):
+    if (
+        isinstance(cached_at, bool)
+        or not isinstance(cached_at, (int, float))
+        or not math.isfinite(cached_at)
+        or cached_at < 0
+        or cached_at > time.time() + 300
+    ):
         return None
     agents = _parse_registry_payload(data)
     if not agents:
@@ -662,19 +878,108 @@ def _write_disk_cache(cached_at: float, agents: list[RegistryAgent]) -> None:
         logger.warning("Couldn't write ACP registry cache at %s: %s", path, exc)
 
 
-def _fetch_registry_bytes(url: str, timeout: float) -> bytes:
+def _is_disallowed_ip(raw_ip: str) -> bool:
+    ip = ipaddress.ip_address(raw_ip.split('%', 1)[0])
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
+def _validate_registry_url(url: str) -> None:
+    if not isinstance(url, str) or not url.strip() or _has_control_chars(url) or any(ch.isspace() for ch in url):
+        raise ValueError('Invalid registry URL.')
     parsed = urlsplit(url)
-    if parsed.scheme not in ('https', 'http'):
-        raise ValueError(f'Unsupported registry URL scheme: {parsed.scheme!r}')
+    if parsed.scheme.lower() != 'https':
+        raise ValueError(f'Unsupported registry URL scheme: {parsed.scheme!r} (https required).')
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError('Registry URL must not include userinfo credentials.')
+    hostname = (parsed.hostname or '').strip()
+    if not hostname:
+        raise ValueError('Registry URL missing hostname.')
+    low_host = hostname.lower()
+    if low_host == 'localhost' or low_host.endswith('.localhost'):
+        raise ValueError(f'Registry URL host is disallowed: {hostname!r}')
+
+    host_literal = hostname.strip('[]').split('%', 1)[0]
+    try:
+        ipaddress.ip_address(host_literal)
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(hostname, parsed.port or 443, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValueError(f'Could not resolve registry host {hostname!r}: {exc}') from exc
+        if not infos:
+            raise ValueError(f'Registry host {hostname!r} resolved to no addresses.')
+        for info in infos:
+            sockaddr = info[4]
+            if sockaddr and _is_disallowed_ip(str(sockaddr[0])):
+                raise ValueError(f'Registry URL host {hostname!r} resolved to a disallowed IP address.')
+    else:
+        if _is_disallowed_ip(host_literal):
+            raise ValueError(f'Registry URL IP address is disallowed: {hostname!r}')
+
+
+class _SafeHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler enforcing HTTPS-only targets, SSRF IP checks, and a strict redirect cap."""
+
+    def __init__(self, max_redirects: int = MAX_REGISTRY_REDIRECTS) -> None:
+        self._max_redirects = max_redirects
+        self._redirects = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._redirects += 1
+        if self._redirects > self._max_redirects:
+            raise urllib.error.HTTPError(
+                newurl,
+                code,
+                f'Too many redirects (max {self._max_redirects})',
+                headers,
+                fp,
+            )
+        target = urljoin(req.full_url, newurl)
+        _validate_registry_url(target)
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
+def _fetch_registry_bytes(url: str, timeout: float) -> bytes:
+    _validate_registry_url(url)
+    safe_timeout = max(0.05, float(timeout))
+    deadline = time.monotonic() + safe_timeout
+    opener = urllib.request.build_opener(_SafeHttpsRedirectHandler(MAX_REGISTRY_REDIRECTS))
     request = urllib.request.Request(
         url,
         headers={'User-Agent': 'cognitrix', 'Accept': 'application/json'},
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - validated http(s) URL
-        data = response.read(MAX_RESPONSE_BYTES + 1)
-        if len(data) > MAX_RESPONSE_BYTES:
-            raise ValueError('ACP registry response exceeded maximum size.')
-        return data
+    with opener.open(request, timeout=safe_timeout) as response:  # noqa: S310 - validated HTTPS + IP check
+        chunks: list[bytes] = []
+        total = 0
+        chunk_size = 65536
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('ACP registry fetch exceeded total timeout.')
+            raw_fp = getattr(response, 'fp', None)
+            raw_sock = getattr(getattr(raw_fp, 'raw', None), '_sock', None)
+            if raw_sock is not None and hasattr(raw_sock, 'settimeout'):
+                try:
+                    raw_sock.settimeout(remaining)
+                except OSError:
+                    pass
+            chunk = response.read(min(chunk_size, MAX_RESPONSE_BYTES - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_RESPONSE_BYTES:
+                raise ValueError('ACP registry response exceeded maximum size.')
+            chunks.append(chunk)
+        return b''.join(chunks)
 
 
 def _bundled_agents() -> list[RegistryAgent]:
@@ -771,7 +1076,7 @@ def _deserialize_harness(raw: Any) -> CustomAcpHarness | None:
             return None
         command = validate_command(raw.get('command'))
         label = _validate_text(raw.get('label'), 'label', MAX_LABEL_LEN) or harness_id
-        args = _validate_args(raw.get('args'))
+        args = _validate_args(raw.get('args'), command=command)
         models = _validate_models(raw.get('models'))
         enabled = bool(raw.get('enabled', True))
         registry_id = _validate_text(raw.get('registry_id'), 'registry_id', MAX_REGISTRY_ID_LEN)
@@ -783,7 +1088,12 @@ def _deserialize_harness(raw: Any) -> CustomAcpHarness | None:
         unsealed_env: dict[str, str] = {}
         if isinstance(raw_env, dict):
             for k, v in raw_env.items():
-                if isinstance(k, str) and _ENV_NAME_RE.fullmatch(k) and isinstance(v, str):
+                if (
+                    isinstance(k, str)
+                    and _ENV_NAME_RE.fullmatch(k)
+                    and not _is_denied_env_name(k)
+                    and isinstance(v, str)
+                ):
                     plain = unseal_or_empty(v) if v else ''
                     if '\x00' not in plain:
                         unsealed_env[k] = plain
@@ -803,8 +1113,9 @@ def _deserialize_harness(raw: Any) -> CustomAcpHarness | None:
         return None
 
 
-def _read_custom_entries_unlocked() -> list[CustomAcpHarness]:
-    raw = app_settings._read_file()
+def _read_custom_entries_unlocked(raw: dict[str, Any] | None = None) -> list[CustomAcpHarness]:
+    if raw is None:
+        raw = app_settings._read_file()
     stored = raw.get(SETTINGS_KEY)
     if not isinstance(stored, list):
         return []
@@ -836,12 +1147,18 @@ def get_custom_harness(provider_or_id: str) -> CustomAcpHarness | None:
     return None
 
 
-def save_custom_harness(data: dict[str, Any]) -> CustomAcpHarness:
+def save_custom_harness(
+    data: dict[str, Any],
+    *,
+    allow_overwrite: bool = True,
+) -> CustomAcpHarness:
     """Validate and upsert a custom ACP harness into ``app_settings``.
 
     Environment variable values are encrypted with ``secret_box.seal`` on disk.
-    When updating an existing harness and ``env`` is omitted or ``None``, the
-    existing encrypted environment variables are preserved.
+    When updating an existing harness with the same ``command`` and ``env`` is
+    omitted or ``None``, the existing encrypted environment variables are
+    preserved. Changing ``command`` clears inherited secrets unless ``env`` is
+    explicitly supplied.
     """
     if not isinstance(data, dict):
         raise ValueError('Custom ACP harness payload must be a JSON object.')
@@ -855,7 +1172,7 @@ def save_custom_harness(data: dict[str, Any]) -> CustomAcpHarness:
 
     command = validate_command(data.get('command'))
     label = _validate_text(data.get('label'), 'label', MAX_LABEL_LEN) or cleaned_id
-    args = _validate_args(data.get('args'))
+    args = _validate_args(data.get('args'), command=command)
     models = _validate_models(data.get('models'))
 
     raw_enabled = data.get('enabled', True)
@@ -873,13 +1190,20 @@ def save_custom_harness(data: dict[str, Any]) -> CustomAcpHarness:
 
     with app_settings._lock:
         raw_file = app_settings._read_file()
-        existing_list = _read_custom_entries_unlocked()
+        existing_list = _read_custom_entries_unlocked(raw_file)
         existing_by_id = {item.id: item for item in existing_list}
         prev = existing_by_id.get(cleaned_id)
+        if prev is not None and not allow_overwrite:
+            raise HarnessExistsError(f'Custom ACP harness {cleaned_id!r} already exists.')
         if prev is None and len(existing_list) >= MAX_CUSTOM_HARNESSES:
             raise ValueError(f'At most {MAX_CUSTOM_HARNESSES} custom ACP harnesses may be configured.')
 
-        final_env = validated_env if validated_env is not None else (dict(prev.env) if prev is not None else {})
+        if validated_env is not None:
+            final_env = validated_env
+        elif prev is not None and prev.command == command:
+            final_env = dict(prev.env)
+        else:
+            final_env = {}
         spec = CustomAcpHarness(
             id=cleaned_id,
             label=label,
@@ -915,7 +1239,7 @@ def delete_custom_harness(harness_id: str) -> bool:
         return False
     with app_settings._lock:
         raw_file = app_settings._read_file()
-        existing_list = _read_custom_entries_unlocked()
+        existing_list = _read_custom_entries_unlocked(raw_file)
         kept = [item for item in existing_list if item.id != target]
         if len(kept) == len(existing_list):
             return False
@@ -973,5 +1297,7 @@ def build_custom_acp_argv(
         raise ValueError('program must be a non-empty string.')
     if '\x00' in program or _has_control_chars(program):
         raise ValueError('program must not contain NUL bytes or control characters.')
-    cleaned_args = _validate_args(spec.args)
+    cleaned_args = _validate_args(spec.args, command=program)
+    if _is_windows_batch_command(spec.command):
+        cleaned_args = _validate_args(cleaned_args, command=spec.command)
     return [program, *cleaned_args]
