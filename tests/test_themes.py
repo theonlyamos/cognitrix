@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 PRESETS = Path(__file__).resolve().parents[1] / 'frontend' / 'src' / 'lib' / 'theme' / 'presets.json'
+THEMES_TS = Path(__file__).resolve().parents[1] / 'frontend' / 'src' / 'lib' / 'theme' / 'themes.ts'
 
 
 @pytest.fixture
@@ -66,6 +67,23 @@ def test_built_in_ids_match_the_frontend_presets():
     for preset in presets:
         assert tuple(m for m in ('light', 'dark') if preset.get(m)) == themes.BUILT_IN_THEMES[preset['id']]['modes']
         themes.clean_theme(preset)  # every preset is a valid theme file
+
+
+def test_tokens_match_the_frontend():
+    import re
+
+    from cognitrix import themes
+
+    match = re.search(r'export const TOKENS = \[([^\]]+)\]', THEMES_TS.read_text())
+    assert match is not None
+    frontend_tokens = tuple(re.findall(r"'([a-z0-9-]+)'", match.group(1)))
+    assert frontend_tokens == themes.TOKENS
+    assert 'ok-ink' in themes.TOKENS
+    cleaned = themes.clean_theme({
+        'name': 'Check',
+        'light': {'background': '#ffffff', 'text': '#111111', 'accent': '#0047ff', 'colors': {'ok-ink': '#2f6814'}},
+    })
+    assert cleaned['light']['colors'] == {'ok-ink': '#2f6814'}
 
 
 def test_clean_theme_tidies_and_checks():

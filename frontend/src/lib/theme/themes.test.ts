@@ -3,8 +3,8 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { contrastRatio, isHex, readableOn } from './color';
 import {
-  PRESETS, TOKENS, ThemeFormatError, contrastWarnings, deriveTokens, duplicateTheme, importTheme,
-  parseThemeFile, themeModes, themeVariables, type Appearance,
+  PRESETS, TOKENS, ThemeFormatError, contrastWarnings, deriveTokens, duplicateTheme, getResolvedThemeTokens,
+  importTheme, parseThemeFile, themeModes, themeVariables, type Appearance,
 } from './themes';
 
 const css = readFileSync(resolve(process.cwd(), 'src/app.css'), 'utf8');
@@ -46,6 +46,7 @@ describe('theme presets', () => {
       expect(worst(tokens.fg)).toBeGreaterThanOrEqual(4.5);
       expect(worst(tokens['fg-dim'])).toBeGreaterThanOrEqual(id === 'signal' ? 3 : 4.5);
       expect(worst(tokens['accent-ink'])).toBeGreaterThanOrEqual(4.5);
+      expect(worst(tokens['ok-ink'])).toBeGreaterThanOrEqual(4.5);
       expect(worst(tokens.focus)).toBeGreaterThanOrEqual(3);
       expect(contrastRatio(tokens.accent, tokens['on-accent'])).toBeGreaterThanOrEqual(4.5);
       if (id !== 'signal') expect(contrastWarnings(tokens)).toEqual([]);
@@ -58,7 +59,19 @@ describe('deriving a theme from three colours', () => {
     for (const name of TOKENS) expect(tokens[name], name).toBeTruthy();
     expect(tokens.line).toMatch(/^rgba\(/);
     expect(contrastRatio(tokens['accent-ink'], '#202020')).toBeGreaterThanOrEqual(4.5);
+    expect(contrastRatio(tokens['ok-ink'], '#202020')).toBeGreaterThanOrEqual(4.5);
     expect(tokens.accent).toBe('#3050ff'); // the fill keeps the picked colour
+  });
+
+  it('derives --ok-ink with >=4.5:1 contrast and emits --ok-ink-rgb', () => {
+    const light = parseThemeFile({ name: 'Paper', light: { background: '#e8e8e0', text: '#111111', accent: '#2563eb' } });
+    const vars = themeVariables(light, 'light');
+    expect(vars['--ok-ink']).toBeTruthy();
+    expect(vars['--ok-ink-rgb']).toMatch(/^\d+ \d+ \d+$/);
+    const tokens = deriveTokens(light.light!, 'light');
+    for (const surface of [tokens.bg, tokens.panel, tokens['panel-2']]) {
+      expect(contrastRatio(tokens['ok-ink'], surface)).toBeGreaterThanOrEqual(4.5);
+    }
   });
 
   it('hand-set tokens win', () => {
@@ -157,5 +170,43 @@ describe('theme files', () => {
     const copy = duplicateTheme(PRESETS[1], ['nord-copy']);
     expect(copy.id).toBe('nord-copy-2');
     expect(copy.name).toBe('Nord copy');
+  });
+});
+
+describe('getResolvedThemeTokens', () => {
+  it('reads active theme, chart, font, and radius CSS variables from documentElement', () => {
+    const root = document.documentElement;
+    const setProps: Array<[string, string]> = [
+      ['--bg', ' #f7f7f4 '],
+      ['--ok-ink', '#2f6814'],
+      ['--chart-1', '#3b82f6'],
+      ['--chart-2', '#1f6f8b'],
+      ['--chart-3', '#6b46c1'],
+      ['--chart-4', '#a15c00'],
+      ['--chart-5', '#5a5f5c'],
+      ['--font-ui', "'Space Grotesk', sans-serif"],
+      ['--font-code', "'JetBrains Mono', monospace"],
+      ['--r1', '4px'],
+      ['--r2', '8px'],
+      ['--unrelated-var', 'should-not-appear'],
+    ];
+    for (const [k, v] of setProps) root.style.setProperty(k, v);
+    try {
+      const resolved = getResolvedThemeTokens();
+      expect(resolved['--bg']).toBe('#f7f7f4');
+      expect(resolved['--ok-ink']).toBe('#2f6814');
+      expect(resolved['--chart-1']).toBe('#3b82f6');
+      expect(resolved['--chart-2']).toBe('#1f6f8b');
+      expect(resolved['--chart-3']).toBe('#6b46c1');
+      expect(resolved['--chart-4']).toBe('#a15c00');
+      expect(resolved['--chart-5']).toBe('#5a5f5c');
+      expect(resolved['--font-ui']).toBe("'Space Grotesk', sans-serif");
+      expect(resolved['--font-code']).toBe("'JetBrains Mono', monospace");
+      expect(resolved['--r1']).toBe('4px');
+      expect(resolved['--r2']).toBe('8px');
+      expect(resolved['--unrelated-var']).toBeUndefined();
+    } finally {
+      for (const [k] of setProps) root.style.removeProperty(k);
+    }
   });
 });

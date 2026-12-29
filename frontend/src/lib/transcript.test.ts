@@ -60,6 +60,41 @@ describe('parseChatEntries tool results', () => {
     ]);
   });
 
+  it('preserves tool_call_id on restored tool calls in toChatMessages', () => {
+    const entries = parseChatEntries([
+      {
+        role: 'assistant',
+        type: 'tool_calls',
+        content: '',
+        tool_calls: [
+          { name: 'show_card', arguments: { title: 'Status' }, tool_call_id: 'call-card-42' },
+          { name: 'read_file', arguments: { path: 'a.ts' } },
+        ],
+      },
+      {
+        role: 'tool',
+        tool_call_id: 'call-card-42',
+        content: 'Shown.',
+        outcome: {
+          status: 'success',
+          card: {
+            id: 'card-status',
+            title: 'Status',
+            blocks: [{ type: 'text', text: 'All green' }],
+          },
+        },
+      },
+    ]);
+
+    const messages = toChatMessages(entries);
+    expect(messages).toHaveLength(1);
+    expect(messages[0].role).toBe('tool');
+    expect(messages[0].tools?.[0].id).toBe('call-card-42');
+    expect(messages[0].tools?.[0].card?.id).toBe('card-status');
+    expect(messages[0].tools?.[1].id).toBeUndefined();
+    expect('id' in (messages[0].tools?.[1] ?? {})).toBe(false);
+  });
+
   it('restores a persisted stopped tool as stopped rather than failed', () => {
     const entries = parseChatEntries([
       {

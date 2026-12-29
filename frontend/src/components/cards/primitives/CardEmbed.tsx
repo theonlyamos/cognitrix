@@ -1,0 +1,218 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AppWindow, FileText, Loader2 } from 'lucide-react';
+import { useOptionalTheme } from '@/context/ThemeContext';
+import { useReducedMotion } from '@/hooks/useReducedMotion';
+import { frameSrc } from '@/lib/artifactPages';
+import { PRESETS, themeVariables, type Appearance } from '@/lib/theme/themes';
+import { themeFor } from '@/lib/theme/store';
+import { cn } from '@/lib/utils';
+import { tr } from '@/lib/i18n';
+
+export interface CardEmbedProps {
+  title: string;
+  html: string;
+  fallback: string;
+  height?: number;
+  streaming?: boolean;
+}
+
+const MIN_EMBED_HEIGHT = 120;
+const MAX_EMBED_HEIGHT = 560;
+const DEFAULT_EMBED_HEIGHT = 320;
+
+export const CARD_EMBED_FRAME_PATH = '/api/v1/card-embed-frame';
+
+export const CARD_EMBED_CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; worker-src 'none'; form-action 'none'; base-uri 'none'";
+
+const EXPORTED_CSS_TOKENS = [
+  '--bg', '--bg-rgb', '--panel', '--panel-rgb', '--panel-2', '--panel-2-rgb', '--line',
+  '--fg', '--fg-rgb', '--fg-dim', '--fg-dim-rgb',
+  '--accent', '--accent-rgb', '--on-accent', '--on-accent-rgb', '--accent-ink', '--accent-ink-rgb', '--focus',
+  '--danger', '--danger-rgb', '--danger-ink', '--danger-ink-rgb',
+  '--ok', '--ok-rgb', '--ok-ink', '--ok-ink-rgb',
+  '--warn', '--warn-rgb', '--on-warn', '--on-warn-rgb', '--warn-ink', '--warn-ink-rgb',
+  '--info', '--info-rgb', '--info-ink', '--info-ink-rgb',
+  '--violet', '--violet-rgb', '--violet-ink', '--violet-ink-rgb',
+  '--syn-num', '--syn-alt',
+  '--chart-1', '--chart-2', '--chart-3', '--chart-4', '--chart-5',
+  '--font-ui', '--font-code', '--r1', '--r2',
+] as const;
+
+function clampEmbedHeight(height?: number): number {
+  if (typeof height !== 'number' || !Number.isFinite(height)) return DEFAULT_EMBED_HEIGHT;
+  return Math.min(MAX_EMBED_HEIGHT, Math.max(MIN_EMBED_HEIGHT, Math.round(height)));
+}
+
+function collectResolvedTokens(
+  fallbackVars: Record<string, string>,
+): Record<string, string> {
+  const tokens: Record<string, string> = { ...fallbackVars };
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    const computed = window.getComputedStyle(document.documentElement);
+    for (const name of EXPORTED_CSS_TOKENS) {
+      const value = computed.getPropertyValue(name).trim();
+      if (value) tokens[name] = value;
+    }
+  }
+  return tokens;
+}
+
+export function CardEmbed({
+  title,
+  html,
+  fallback,
+  height,
+  streaming = false,
+}: CardEmbedProps) {
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const renderedRef = useRef(false);
+  const [showFallback, setShowFallback] = useState(false);
+  const themeCtx = useOptionalTheme();
+  const osReducedMotion = useReducedMotion();
+
+  const appearance: Appearance =
+    themeCtx?.preview?.appearance ??
+    themeCtx?.theme ??
+    (typeof document !== 'undefined' && document.documentElement.classList.contains('dark') ? 'dark' : 'light');
+
+  const reduceMotion =
+    osReducedMotion ||
+    (typeof document !== 'undefined' && document.documentElement.classList.contains('reduce-motion'));
+
+  const clampedHeight = clampEmbedHeight(height);
+  const iframeSrc = frameSrc(CARD_EMBED_FRAME_PATH);
+
+  const fallbackVars = useMemo(() => {
+    const activeTheme = themeCtx?.preview
+      ? themeCtx.preview.theme
+      : themeCtx?.selection
+        ? themeFor(themeCtx.selection, appearance)
+        : PRESETS[0];
+    return themeVariables(activeTheme, appearance);
+  }, [themeCtx?.preview, themeCtx?.selection, appearance]);
+
+  const sendTheme = useCallback(() => {
+    const win = iframeRef.current?.contentWindow;
+    if (!win) return;
+    const tokens = collectResolvedTokens(fallbackVars);
+    win.postMessage(
+      {
+        cognitrix: 1,
+        type: 'theme',
+        theme: appearance,
+        tokens,
+        reduceMotion,
+      },
+      '*',
+    );
+  }, [appearance, fallbackVars, reduceMotion]);
+
+  const sendRender = useCallback(() => {
+    const win = iframeRef.current?.contentWindow;
+    if (!win) return;
+    const tokens = collectResolvedTokens(fallbackVars);
+    win.postMessage(
+      {
+        cognitrix: 1,
+        type: 'render',
+        html,
+        theme: appearance,
+        tokens,
+        reduceMotion,
+      },
+      '*',
+    );
+  }, [html, appearance, fallbackVars, reduceMotion]);
+
+  const liveRenderRef = useRef(sendRender);
+  liveRenderRef.current = sendRender;
+
+  useEffect(() => {
+    renderedRef.current = false;
+  }, [html, streaming, showFallback]);
+
+  useEffect(() => {
+    if (streaming || showFallback) return undefined;
+    const onMessage = (event: MessageEvent) => {
+      if (renderedRef.current) return;
+      if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) return;
+      const msg = event.data as { cognitrix?: number; type?: string } | null;
+      if (msg?.cognitrix === 1 && msg.type === 'ready') {
+        renderedRef.current = true;
+        liveRenderRef.current();
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [streaming, showFallback, html]);
+
+  useEffect(() => {
+    if (streaming || showFallback || !renderedRef.current) return;
+    sendTheme();
+  }, [streaming, showFallback, sendTheme]);
+
+  const handleLoad = useCallback(() => {
+    if (renderedRef.current) return;
+    renderedRef.current = true;
+    liveRenderRef.current();
+  }, []);
+
+  return (
+    <div className="overflow-hidden rounded-md border border-line bg-panel text-fg">
+      <div className="flex items-center gap-2 border-b border-line bg-panel-2/60 px-3 py-1.5">
+        <AppWindow className="h-3.5 w-3.5 flex-none text-fg-dim" aria-hidden="true" />
+        <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-fg">{title}</span>
+        <button
+          type="button"
+          onClick={() => setShowFallback((prev) => !prev)}
+          className="inline-flex min-h-11 items-center gap-1.5 rounded border border-line bg-panel px-2 py-1 font-mono text-[11px] text-fg-dim transition-colors hover:border-fg-dim hover:text-fg motion-reduce:transition-none md:min-h-7"
+        >
+          {showFallback ? (
+            <>
+              <AppWindow className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{tr('ui.cards.primitives.cardEmbed.interactive')}</span>
+            </>
+          ) : (
+            <>
+              <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{tr('ui.cards.primitives.cardEmbed.fallback')}</span>
+            </>
+          )}
+        </button>
+      </div>
+
+      {showFallback ? (
+        <div
+          data-testid="embed-fallback"
+          className="overflow-auto bg-panel p-3.5 text-[13px] leading-relaxed text-fg whitespace-pre-wrap"
+        >
+          {fallback}
+        </div>
+      ) : streaming ? (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="embed-streaming"
+          style={{ height: `${clampedHeight}px` }}
+          className="flex flex-col items-center justify-center gap-2 bg-panel-2/40 px-4 text-center text-[12.5px] text-fg-dim"
+        >
+          <Loader2 className="h-4 w-4 animate-spin text-accent-ink motion-reduce:animate-none" aria-hidden="true" />
+          <span>{tr('ui.cards.primitives.cardEmbed.preparingInteractiveView')}</span>
+        </div>
+      ) : (
+        <iframe
+          key={html}
+          ref={iframeRef}
+          sandbox="allow-scripts"
+          src={iframeSrc}
+          title={title}
+          referrerPolicy="no-referrer"
+          onLoad={handleLoad}
+          style={{ height: `${clampedHeight}px` }}
+          className={cn('block w-full border-0 bg-panel')}
+        />
+      )}
+    </div>
+  );
+}

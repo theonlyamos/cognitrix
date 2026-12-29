@@ -18,6 +18,7 @@ from ...api.routes.automations import automations_api, hooks_api
 from ...api.routes.base import api_router
 from ...api.routes.board import board_api
 from ...api.routes.browser import browser_api
+from ...api.routes.card_embed import card_embed_frame_api
 from ...api.routes.channels import channel_hooks_api, channels_api
 from ...api.routes.chat_sharing import chat_sharing_api
 from ...api.routes.computer import computer_api
@@ -27,6 +28,7 @@ from ...api.routes.computer_sandbox import sandbox_api
 from ...api.routes.connected_apps import apps_api
 from ...api.routes.credentials import credentials_api
 from ...api.routes.devices import my_devices_api
+from ...api.routes.external_media import external_media_api
 from ...api.routes.folders import folders_api
 from ...api.routes.github_watches import github_hooks_api, github_watches_api
 from ...api.routes.hosted_apps import app_access_api, hosted_apps_api
@@ -69,6 +71,7 @@ api_router.include_router(public_api)
 api_router.include_router(public_agent_api)
 api_router.include_router(public_links_api)
 api_router.include_router(artifact_frame_api)
+api_router.include_router(card_embed_frame_api)
 api_router.include_router(produced_file_content_api)
 api_router.include_router(app_view_frame_api)
 api_router.include_router(hooks_api)
@@ -123,6 +126,7 @@ api_router.include_router(swarms_api)
 api_router.include_router(arena_api)
 api_router.include_router(board_api)
 api_router.include_router(uploads_api)
+api_router.include_router(external_media_api)
 api_router.include_router(usage_api)
 api_router.include_router(audit_api)
 api_router.include_router(push_api)

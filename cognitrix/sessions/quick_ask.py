@@ -1897,6 +1897,18 @@ def trim_unmatched_trailing_tool_calls(session: Any) -> None:
         chat.pop()
 
 
+def _is_card_tool_event(payload: dict[str, Any]) -> bool:
+    """Return True when a ``type == 'tool'`` event is a Show Card call or carries a card."""
+    if isinstance(payload.get('card'), dict):
+        return True
+    outcome = payload.get('outcome')
+    if isinstance(outcome, dict) and isinstance(outcome.get('card'), dict):
+        return True
+    raw_name = str(payload.get('tool_name') or payload.get('name') or '').strip().lower()
+    normalized = ' '.join(raw_name.replace('_', ' ').replace('-', ' ').split())
+    return normalized == 'show card'
+
+
 async def _run_full_session_turn(
     *,
     session: Any,
@@ -1928,9 +1940,18 @@ async def _run_full_session_turn(
 
     async def output(payload: Any = None, *args: Any, **kwargs: Any) -> None:
         nonlocal served_tier, error_detail
-        if isinstance(payload, dict) and payload.get('type') == 'ui_action':
-            await emit('ui_action', {**payload, 'session_id': sid})
-            return
+        if isinstance(payload, dict):
+            ev_type = payload.get('type')
+            if ev_type == 'ui_action':
+                await emit('ui_action', {**payload, 'session_id': sid})
+                return
+            if ev_type == 'card_delta':
+                await emit('card_delta', {**payload, 'session_id': sid})
+                return
+            if ev_type == 'tool':
+                if _is_card_tool_event(payload):
+                    await emit('tool', {**payload, 'session_id': sid})
+                return
         tier = _extract_service_tier(payload)
         if tier:
             served_tier = tier

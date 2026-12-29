@@ -1,10 +1,11 @@
 import { Children, Component, createContext, isValidElement, lazy, memo, Suspense, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
-import { Check, Copy } from 'lucide-react';
+import { Check, Copy, Image as ImageIcon } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
 import { defaultUrlTransform, type Components, type UrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
+import { fetchExternalImageBlobUrl } from '@/lib/externalImage';
 import { tr } from '@/lib/i18n';
 import { localFilePath } from '@/lib/localFilePath';
 
@@ -95,11 +96,75 @@ function PreBlock({ children }: { children?: ReactNode }) {
   return <CodeBlock>{children}</CodeBlock>;
 }
 
+const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpeg|gif|webp);base64,/i;
+const MAX_DATA_IMAGE_LENGTH = 1_000_000;
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function isSafeInlineImageSrc(src: string): boolean {
+  if (!src || hasControlChars(src)) return false;
+  if (src.startsWith('/') && !src.startsWith('//') && !src.startsWith('/\\')) return true;
+  if (/^blob:/i.test(src) && src.length > 5) return true;
+  if (SAFE_DATA_IMAGE_RE.test(src) && src.length <= MAX_DATA_IMAGE_LENGTH) return true;
+  return false;
+}
+
+function parseExternalImageSrc(src: string): { url: string; hostname: string } | null {
+  if (!src || !/^https?:\/\//i.test(src) || hasControlChars(src)) return null;
+  try {
+    const parsed = new URL(src);
+    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname) {
+      return { url: parsed.href, hostname: parsed.hostname };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function stripControlChars(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code > 0x1f && code !== 0x7f) out += value[i];
+  }
+  return out;
+}
+
+function isUnsafeHref(url: string): boolean {
+  const clean = stripControlChars(url).trim();
+  if (!clean) return true;
+  if (clean.startsWith('//') || clean.startsWith('/\\') || clean.startsWith('\\')) return true;
+  if (/^(javascript|vbscript|data):/i.test(clean)) return true;
+  return false;
+}
+
 /** Keep a file link's URL for the link component, which shows it as a path
- * (the default empties it, so it opened the chat page itself). Every other
- * URL, images' included, goes through react-markdown's usual filter. */
-const urlTransform: UrlTransform = (url, key, node) =>
-  key === 'href' && node.tagName === 'a' && localFilePath(url) ? url : defaultUrlTransform(url);
+ * (the default empties it, so it opened the chat page itself). Images keep
+ * only safe inline sources or external http(s) URLs (which render as
+ * click-to-load placeholders); unsafe schemes and protocol-relative links are stripped. */
+const urlTransform: UrlTransform = (url, key, node) => {
+  if (key === 'href' && node.tagName === 'a') {
+    if (localFilePath(url)) return url;
+    if (isUnsafeHref(url)) return '';
+    const transformed = defaultUrlTransform(url);
+    return isUnsafeHref(transformed) ? '' : transformed;
+  }
+  if (key === 'src' && node.tagName === 'img') {
+    const trimmed = url.trim();
+    if (isSafeInlineImageSrc(trimmed)) return trimmed;
+    const external = parseExternalImageSrc(trimmed);
+    if (external) return external.url;
+    return '';
+  }
+  return defaultUrlTransform(url);
+};
 
 interface FileLinkContextValue {
   canOpenFile?: (path: string) => boolean;
@@ -187,19 +252,179 @@ function MarkdownLink({ href, children }: { href?: string; children?: ReactNode 
   if (path) return <FilePathLink path={path}>{children}</FilePathLink>;
   const plain = onOpenFile && canOpenFile ? plainPathLink(href) : null;
   if (plain && canOpenFile?.(plain)) return <FilePathLink path={plain}>{children}</FilePathLink>;
-  if (href && href.startsWith('/')) {
-    return <Link to={href} className="text-accent-ink underline underline-offset-2 hover:brightness-110">{children}</Link>;
+  const safeHref = href && !isUnsafeHref(href) ? href.trim() : '';
+  if (!safeHref) {
+    return <span>{children}</span>;
+  }
+  if (safeHref.startsWith('/') && !safeHref.startsWith('//') && !safeHref.startsWith('/\\')) {
+    return <Link to={safeHref} className="text-accent-ink underline underline-offset-2 hover:brightness-110">{children}</Link>;
   }
   return (
-    <a href={href} target="_blank" rel="noreferrer nofollow" className="text-accent-ink underline underline-offset-2 hover:brightness-110">
+    <a href={safeHref} target="_blank" rel="noopener noreferrer nofollow" className="text-accent-ink underline underline-offset-2 hover:brightness-110">
       {children}
     </a>
   );
 }
 
+function MarkdownImage({ src, alt, title }: { src?: string; alt?: string; title?: string }) {
+  const trimmed = (src ?? '').trim();
+  const safeInline = isSafeInlineImageSrc(trimmed);
+  const external = safeInline ? null : parseExternalImageSrc(trimmed);
+  const externalUrl = external?.url ?? null;
+
+  const [imgState, setImgState] = useState<{
+    url: string;
+    phase: 'loading' | 'loaded' | 'failed';
+    blobUrl: string | null;
+  } | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const blobUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    if (blobUrlRef.current) {
+      URL.revokeObjectURL(blobUrlRef.current);
+      blobUrlRef.current = null;
+    }
+    setImgState(null);
+    return () => {
+      abortRef.current?.abort();
+      abortRef.current = null;
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = null;
+      }
+    };
+  }, [externalUrl]);
+
+  if (safeInline) {
+    return (
+      <img
+        src={trimmed}
+        alt={alt ?? ''}
+        title={title}
+        loading="lazy"
+        referrerPolicy="no-referrer"
+        className="my-2 max-w-full rounded-lg"
+      />
+    );
+  }
+
+  if (external) {
+    const activeState = imgState && imgState.url === external.url ? imgState : null;
+    const loadPhase = activeState?.phase ?? 'idle';
+    const blobUrl = activeState?.phase === 'loaded' ? activeState.blobUrl : null;
+
+    const handleLoad = async () => {
+      if (loadPhase === 'loading') return;
+      const targetUrl = external.url;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setImgState({ url: targetUrl, phase: 'loading', blobUrl: null });
+      try {
+        const nextUrl = await fetchExternalImageBlobUrl(targetUrl, controller.signal);
+        if (controller.signal.aborted) {
+          URL.revokeObjectURL(nextUrl);
+          return;
+        }
+        if (blobUrlRef.current) {
+          URL.revokeObjectURL(blobUrlRef.current);
+        }
+        blobUrlRef.current = nextUrl;
+        setImgState({ url: targetUrl, phase: 'loaded', blobUrl: nextUrl });
+      } catch {
+        if (controller.signal.aborted) return;
+        if (blobUrlRef.current) {
+          URL.revokeObjectURL(blobUrlRef.current);
+          blobUrlRef.current = null;
+        }
+        setImgState({ url: targetUrl, phase: 'failed', blobUrl: null });
+      }
+    };
+
+    if (loadPhase === 'loaded' && blobUrl) {
+      return (
+        <span className="my-1.5 inline-flex max-w-full flex-col gap-1 align-middle">
+          <img
+            src={blobUrl}
+            alt={alt ?? ''}
+            title={title}
+            loading="lazy"
+            referrerPolicy="no-referrer"
+            onError={() => {
+              if (blobUrlRef.current) {
+                URL.revokeObjectURL(blobUrlRef.current);
+                blobUrlRef.current = null;
+              }
+              setImgState({ url: external.url, phase: 'failed', blobUrl: null });
+            }}
+            className="max-w-full rounded-lg"
+          />
+        </span>
+      );
+    }
+
+    if (loadPhase === 'failed') {
+      return (
+        <span className="my-1.5 inline-flex max-w-full flex-col gap-1 align-middle">
+          <span className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-line bg-panel px-2.5 py-1.5 text-[12px] text-fg-dim">
+            <ImageIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>
+              {alt ? `${alt} — ` : ''}
+              {tr('ui.markdownMessage.couldNotLoadInlineMay')}
+            </span>
+            <a
+              href={external.url}
+              target="_blank"
+              rel="noopener noreferrer nofollow"
+              className="text-accent-ink underline underline-offset-2 hover:brightness-110"
+            >
+              {tr('ui.markdownMessage.openImage')}
+            </a>
+          </span>
+        </span>
+      );
+    }
+
+    return (
+      <span
+        data-external-image=""
+        className="my-1.5 inline-flex max-w-full flex-wrap items-center gap-2 rounded-lg border border-line bg-panel px-2.5 py-1.5 text-[12px] text-fg-dim align-middle"
+      >
+        <ImageIcon className="h-3.5 w-3.5 shrink-0 text-fg-dim" aria-hidden="true" />
+        <span className="min-w-0 truncate text-fg">{alt || tr('ui.markdownMessage.externalImage')}</span>
+        <span className="font-mono text-[11px] text-fg-dim">{external.hostname}</span>
+        <button
+          type="button"
+          disabled={loadPhase === 'loading'}
+          onClick={() => void handleLoad()}
+          className="cursor-pointer rounded border border-line bg-panel-2 px-2 py-0.5 text-[11px] font-medium text-fg transition-colors hover:border-accent/50 hover:text-accent-ink disabled:cursor-wait disabled:opacity-60"
+        >
+          {tr('ui.markdownMessage.loadInline')}
+        </button>
+        <a
+          href={external.url}
+          target="_blank"
+          rel="noopener noreferrer nofollow"
+          className="text-[11px] text-accent-ink underline underline-offset-2 hover:brightness-110"
+        >
+          {tr('ui.markdownMessage.openImage')}
+        </a>
+      </span>
+    );
+  }
+
+  return alt ? <span className="text-fg-dim">{alt}</span> : null;
+}
+
 const mdComponents: Components = {
   a({ href, children }) {
     return <MarkdownLink href={href}>{children}</MarkdownLink>;
+  },
+  img({ src, alt, title }) {
+    return <MarkdownImage src={src} alt={alt} title={title} />;
   },
   pre({ children }) {
     return <PreBlock>{children}</PreBlock>;

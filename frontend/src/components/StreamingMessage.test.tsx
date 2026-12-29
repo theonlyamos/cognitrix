@@ -1,0 +1,499 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { StreamingMessage, partitionMarkdownBlocks } from '@/components/StreamingMessage';
+import { ChatMessageRow } from '@/components/ChatMessageRow';
+import type { ChatMessage } from '@/context/SessionContext';
+import { api } from '@/lib/api';
+
+const wrap = (ui: React.ReactElement) => (
+  <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+    {ui}
+  </MemoryRouter>
+);
+
+describe('partitionMarkdownBlocks', () => {
+  it('keeps fenced code blocks (backticks and tildes) intact across blank lines, even when unclosed', () => {
+    const unclosedBacktick = 'Intro paragraph\n\n```ts\nconst a = 1;\n\nconst b = 2;';
+    expect(partitionMarkdownBlocks(unclosedBacktick)).toEqual([
+      'Intro paragraph',
+      '```ts\nconst a = 1;\n\nconst b = 2;',
+    ]);
+
+    const closedTilde = 'Before\n\n~~~py\ndef f():\n\n    return 1\n~~~\n\nAfter';
+    expect(partitionMarkdownBlocks(closedTilde)).toEqual([
+      'Before',
+      '~~~py\ndef f():\n\n    return 1\n~~~',
+      'After',
+    ]);
+  });
+
+  it('tracks blockquote fences and 4-space/tab list continuations + indented fences intact (FE-3)', () => {
+    const blockquoteFence = 'Intro\n\n> ```ts\n> const a = 1;\n>\n> const b = 2;\n> ```\n\nAfter';
+    expect(partitionMarkdownBlocks(blockquoteFence)).toEqual([
+      'Intro',
+      '> ```ts\n> const a = 1;\n>\n> const b = 2;\n> ```',
+      'After',
+    ]);
+
+    const listWithIndentedFence = [
+      '1. First item',
+      '',
+      '    Continuation paragraph.',
+      '',
+      '    ```ts',
+      '    const x = 1;',
+      '',
+      '    const y = 2;',
+      '    ```',
+      '',
+      'Outro paragraph.',
+    ].join('\n');
+    expect(partitionMarkdownBlocks(listWithIndentedFence)).toEqual([
+      [
+        '1. First item',
+        '',
+        '    Continuation paragraph.',
+        '',
+        '    ```ts',
+        '    const x = 1;',
+        '',
+        '    const y = 2;',
+        '    ```',
+      ].join('\n'),
+      'Outro paragraph.',
+    ]);
+
+    const tabContinuation = '- Bullet item\n\n\tTab-indented continuation.\n\nNext block.';
+    expect(partitionMarkdownBlocks(tabContinuation)).toEqual([
+      '- Bullet item\n\n\tTab-indented continuation.',
+      'Next block.',
+    ]);
+  });
+
+  it('keeps documents with reference link or GFM footnote definitions unified, while ignoring definitions inside fences (FE-3)', () => {
+    const refDoc = 'Read [the docs][docs-ref] for details.\n\n[docs-ref]: https://example.com/docs';
+    expect(partitionMarkdownBlocks(refDoc)).toEqual([refDoc]);
+
+    const footnoteDoc = 'A verified statement[^1].\n\n[^1]: Footnote detail.';
+    expect(partitionMarkdownBlocks(footnoteDoc)).toEqual([footnoteDoc]);
+
+    const defInsideFence = 'Before\n\n```md\n[docs-ref]: https://example.com\n```\n\nAfter';
+    expect(partitionMarkdownBlocks(defInsideFence)).toEqual([
+      'Before',
+      '```md\n[docs-ref]: https://example.com\n```',
+      'After',
+    ]);
+  });
+
+  it('keeps consecutive loose ordered and unordered list items in a single block', () => {
+    const looseOrdered = '1. First\n\n1. Second\n\n1. Third\n\nAfter list.';
+    expect(partitionMarkdownBlocks(looseOrdered)).toEqual([
+      '1. First\n\n1. Second\n\n1. Third',
+      'After list.',
+    ]);
+
+    const looseUnordered = '- Alpha\n\n- Beta\n\n- Gamma\n\nOutro.';
+    expect(partitionMarkdownBlocks(looseUnordered)).toEqual([
+      '- Alpha\n\n- Beta\n\n- Gamma',
+      'Outro.',
+    ]);
+
+    // Switching list marker type or encountering a thematic break still starts a new block
+    const mixedLists = '1. One\n\n- Bullet\n\n- - -';
+    expect(partitionMarkdownBlocks(mixedLists)).toEqual([
+      '1. One',
+      '- Bullet',
+      '- - -',
+    ]);
+
+    const { container } = render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-loose-ol"
+          content={'1. First\n\n1. Second\n\n1. Third'}
+          streaming={false}
+        />,
+      ),
+    );
+    const lists = container.querySelectorAll('ol');
+    expect(lists).toHaveLength(1);
+    expect(lists[0].querySelectorAll('li')).toHaveLength(3);
+  });
+});
+
+describe('StreamingMessage GFM reference & footnote rendering (FE-3)', () => {
+  it('renders reference-style links as real anchors when streaming is false', () => {
+    render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-ref"
+          content={'Visit [Cognitrix Docs][docs].\n\n[docs]: https://example.com/docs'}
+          streaming={false}
+        />,
+      ),
+    );
+
+    const link = screen.getByRole('link', { name: 'Cognitrix Docs' });
+    expect(link).toHaveAttribute('href', 'https://example.com/docs');
+  });
+});
+
+describe('StreamingMessage DOM stability', () => {
+  it('preserves completed block DOM nodes across streaming updates and streaming true -> false', () => {
+    const { container, rerender } = render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-1"
+          content={'First completed paragraph.\n\nSecond streaming'}
+          streaming
+        />,
+      ),
+    );
+
+    const firstBlockSlotBefore = container.querySelector('[data-streaming-block="0"]');
+    const firstParagraphBefore = firstBlockSlotBefore?.querySelector('p');
+    expect(firstParagraphBefore?.textContent).toBe('First completed paragraph.');
+    expect(container.querySelector('.caret')).toBeInTheDocument();
+
+    // Tail block grows and a third block starts streaming
+    rerender(
+      wrap(
+        <StreamingMessage
+          stableId="msg-1"
+          content={'First completed paragraph.\n\nSecond completed paragraph.\n\nThird streaming'}
+          streaming
+        />,
+      ),
+    );
+
+    const firstBlockSlotMid = container.querySelector('[data-streaming-block="0"]');
+    const firstParagraphMid = firstBlockSlotMid?.querySelector('p');
+    const secondBlockSlotMid = container.querySelector('[data-streaming-block="1"]');
+    const secondParagraphMid = secondBlockSlotMid?.querySelector('p');
+
+    expect(firstBlockSlotMid).toBe(firstBlockSlotBefore);
+    expect(firstParagraphMid).toBe(firstParagraphBefore);
+    expect(secondParagraphMid?.textContent).toBe('Second completed paragraph.');
+    expect(container.querySelector('.caret')).toBeInTheDocument();
+
+    // Transition streaming: true -> false
+    rerender(
+      wrap(
+        <StreamingMessage
+          stableId="msg-1"
+          content={'First completed paragraph.\n\nSecond completed paragraph.\n\nThird completed paragraph.'}
+          streaming={false}
+        />,
+      ),
+    );
+
+    const firstBlockSlotAfter = container.querySelector('[data-streaming-block="0"]');
+    const firstParagraphAfter = firstBlockSlotAfter?.querySelector('p');
+    const secondBlockSlotAfter = container.querySelector('[data-streaming-block="1"]');
+    const secondParagraphAfter = secondBlockSlotAfter?.querySelector('p');
+
+    expect(firstBlockSlotAfter).toBe(firstBlockSlotBefore);
+    expect(firstParagraphAfter).toBe(firstParagraphBefore);
+    expect(secondBlockSlotAfter).toBe(secondBlockSlotMid);
+    expect(secondParagraphAfter).toBe(secondParagraphMid);
+    expect(container.querySelector('.caret')).toBeNull();
+  });
+
+  it('keeps an unclosed fenced code block intact in one slot while streaming', () => {
+    const { container, rerender } = render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-code"
+          content={'Summary line\n\n```ts\nconst x = 1;\n\nconst y = 2;'}
+          streaming
+        />,
+      ),
+    );
+
+    const summaryBefore = container.querySelector('[data-streaming-block="0"] p');
+    expect(container.querySelectorAll('[data-streaming-block]')).toHaveLength(2);
+    expect(container.querySelector('pre code')?.textContent).toContain('const y = 2;');
+
+    rerender(
+      wrap(
+        <StreamingMessage
+          stableId="msg-code"
+          content={'Summary line\n\n```ts\nconst x = 1;\n\nconst y = 2;\n```\n\nAll done.'}
+          streaming={false}
+        />,
+      ),
+    );
+
+    expect(container.querySelector('[data-streaming-block="0"] p')).toBe(summaryBefore);
+    expect(container.querySelectorAll('[data-streaming-block]')).toHaveLength(3);
+    expect(container.querySelector('.caret')).toBeNull();
+  });
+});
+
+describe('Markdown image click-to-load & zero-exfiltration policy', () => {
+  const origCreate = URL.createObjectURL;
+  const origRevoke = URL.revokeObjectURL;
+
+  afterEach(() => {
+    Object.defineProperty(URL, 'createObjectURL', { value: origCreate, configurable: true, writable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: origRevoke, configurable: true, writable: true });
+    vi.restoreAllMocks();
+  });
+
+  it('renders a click-to-load placeholder with zero <img> and zero proxy calls until clicked, then renders blob: URL', async () => {
+    const pngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' });
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValueOnce({
+      data: pngBlob,
+      headers: { 'content-type': 'image/png' },
+    } as never);
+    const createMock = vi.fn().mockReturnValueOnce('blob:https://app.local/stream-img-1');
+    const revokeMock = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: createMock, configurable: true, writable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeMock, configurable: true, writable: true });
+
+    const { container, unmount } = render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-ext"
+          content="![Tracker Pixel](https://evil.tld/track.png)"
+          streaming={false}
+        />,
+      ),
+    );
+
+    expect(container.querySelectorAll('img')).toHaveLength(0);
+    expect(postSpy).not.toHaveBeenCalled();
+    expect(screen.getByText('Tracker Pixel')).toBeInTheDocument();
+    expect(screen.getByText('evil.tld')).toBeInTheDocument();
+
+    const openLink = screen.getByRole('link', { name: 'Open image' });
+    expect(openLink).toHaveAttribute('href', 'https://evil.tld/track.png');
+    expect(openLink).toHaveAttribute('target', '_blank');
+    expect(openLink).toHaveAttribute('rel', 'noopener noreferrer nofollow');
+
+    const loadButton = screen.getByRole('button', { name: 'Load inline' });
+    fireEvent.click(loadButton);
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        '/media/external-image',
+        { url: 'https://evil.tld/track.png' },
+        expect.objectContaining({ responseType: 'blob', signal: expect.any(AbortSignal) }),
+      );
+    });
+
+    const img = await waitFor(() => {
+      const node = container.querySelector('img');
+      expect(node).not.toBeNull();
+      return node!;
+    });
+    expect(img).toHaveAttribute('src', 'blob:https://app.local/stream-img-1');
+    expect(img.getAttribute('src')).not.toBe('https://evil.tld/track.png');
+    expect(img).toHaveAttribute('loading', 'lazy');
+    expect(img).toHaveAttribute('referrerpolicy', 'no-referrer');
+    expect(createMock).toHaveBeenCalledTimes(1);
+
+    // Fallback note if blob image decode fails
+    fireEvent.error(img);
+    expect(screen.getByText(/Could not load inline/i)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Open image' })).toHaveAttribute('href', 'https://evil.tld/track.png');
+    expect(revokeMock).toHaveBeenCalledWith('blob:https://app.local/stream-img-1');
+
+    unmount();
+  });
+
+  it('revokes blob URL on unmount and shows fallback when proxy rejects', async () => {
+    const pngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' });
+    const postSpy = vi
+      .spyOn(api, 'post')
+      .mockResolvedValueOnce({ data: pngBlob, headers: { 'content-type': 'image/png' } } as never)
+      .mockRejectedValueOnce(new Error('413 Too Large'));
+    const createMock = vi.fn().mockReturnValueOnce('blob:https://app.local/unmount-img');
+    const revokeMock = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: createMock, configurable: true, writable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeMock, configurable: true, writable: true });
+
+    const { container, unmount } = render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-ext-unmount"
+          content="![Good](https://cdn.example.com/ok.png)"
+          streaming={false}
+        />,
+      ),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Load inline' }));
+    await waitFor(() => {
+      expect(container.querySelector('img')).toHaveAttribute('src', 'blob:https://app.local/unmount-img');
+    });
+    unmount();
+    expect(revokeMock).toHaveBeenCalledWith('blob:https://app.local/unmount-img');
+
+    render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-ext-fail"
+          content="![Too Big](https://cdn.example.com/huge.png)"
+          streaming={false}
+        />,
+      ),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Load inline' }));
+    expect(await screen.findByText(/Could not load inline/i)).toBeInTheDocument();
+    expect(postSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('auto-renders safe same-origin paths, blob URIs, and raster data URIs with safe attributes', () => {
+    const dataPng = 'data:image/png;base64,iVBORw0KGgo=';
+    const blobUrl = 'blob:https://app.local/1234';
+    const { container } = render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-safe"
+          content={`![Local](/api/v1/files/1) ![Raster](${dataPng}) ![Blob](${blobUrl})`}
+          streaming={false}
+        />,
+      ),
+    );
+
+    const imgs = Array.from(container.querySelectorAll('img'));
+    expect(imgs).toHaveLength(3);
+    expect(imgs[0]).toHaveAttribute('src', '/api/v1/files/1');
+    expect(imgs[1]).toHaveAttribute('src', dataPng);
+    expect(imgs[2]).toHaveAttribute('src', blobUrl);
+    for (const img of imgs) {
+      expect(img).toHaveAttribute('loading', 'lazy');
+      expect(img).toHaveAttribute('referrerpolicy', 'no-referrer');
+    }
+  });
+
+  it('never renders <img> or links for unsafe schemes (svg, html, javascript, protocol-relative, oversized data URI)', () => {
+    const hugePng = `data:image/png;base64,${'A'.repeat(1_000_001)}`;
+    const { container } = render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-unsafe"
+          content={[
+            '![svg-alt](data:image/svg+xml;base64,PHN2Zz4=)',
+            '![html-alt](data:text/html,<script>alert(1)</script>)',
+            '![js-alt](javascript:alert(1))',
+            '![proto-alt](//evil.tld/x.png)',
+            `![huge-alt](${hugePng})`,
+          ].join('\n\n')}
+          streaming={false}
+        />,
+      ),
+    );
+
+    expect(container.querySelectorAll('img')).toHaveLength(0);
+    expect(container.querySelectorAll('a')).toHaveLength(0);
+    expect(container.querySelectorAll('button')).toHaveLength(0);
+    expect(screen.getByText('svg-alt')).toBeInTheDocument();
+    expect(screen.getByText('html-alt')).toBeInTheDocument();
+    expect(screen.getByText('js-alt')).toBeInTheDocument();
+    expect(screen.getByText('proto-alt')).toBeInTheDocument();
+    expect(screen.getByText('huge-alt')).toBeInTheDocument();
+  });
+});
+
+describe('ChatMessageRow InfoCard streaming continuity', () => {
+  it('renders streamed InfoCard in place during running show_card and keeps the card mounted on completion', () => {
+    const runningPending: ChatMessage = {
+      id: 'tool-row-1',
+      role: 'tool',
+      content: '',
+      tools: [{ id: 'tc-card-1', name: 'show_card', status: 'running' }],
+    };
+
+    const { container, rerender } = render(
+      wrap(<ChatMessageRow message={runningPending} isLast streaming />),
+    );
+    expect(container.querySelector('.animate-pulse')).not.toBeNull();
+
+    const streamedCard = {
+      id: 'card-live-1',
+      title: 'Live Metrics',
+      blocks: [{ type: 'fields' as const, items: [{ label: 'Latency', value: '12ms' }] }],
+    };
+    const runningWithDelta: ChatMessage = {
+      id: 'tool-row-1',
+      role: 'tool',
+      content: '',
+      tools: [{ id: 'tc-card-1', name: 'show_card', status: 'running', card: streamedCard }],
+    };
+
+    rerender(wrap(<ChatMessageRow message={runningWithDelta} isLast streaming />));
+    const cardHeadingWhileRunning = screen.getByText('Live Metrics');
+    expect(cardHeadingWhileRunning).toBeInTheDocument();
+
+    const completed: ChatMessage = {
+      id: 'tool-row-1',
+      role: 'tool',
+      content: '',
+      tools: [{ id: 'tc-card-1', name: 'show_card', status: 'done', card: streamedCard }],
+    };
+
+    rerender(wrap(<ChatMessageRow message={completed} isLast streaming={false} />));
+    const cardHeadingAfterDone = screen.getByText('Live Metrics');
+    expect(cardHeadingAfterDone).toBe(cardHeadingWhileRunning);
+  });
+
+  it('keeps InfoCard mounted across streaming-to-final card.id change via tool.id key and recognizes MCP show_card names (FE-2, FE-4)', () => {
+    const mcpPending: ChatMessage = {
+      id: 'tool-row-mcp',
+      role: 'tool',
+      content: '',
+      tools: [{ id: 'tc-mcp-1', name: 'cognitrix__show_card', status: 'running' }],
+    };
+    const { container, rerender } = render(
+      wrap(<ChatMessageRow message={mcpPending} isLast streaming />),
+    );
+    expect(container.querySelector('.animate-pulse')).not.toBeNull();
+
+    const streamedCard = {
+      id: 'draft-id',
+      title: 'Draft Card',
+      blocks: [{ type: 'text' as const, text: 'Streaming...' }],
+    };
+    rerender(
+      wrap(
+        <ChatMessageRow
+          message={{
+            id: 'tool-row-mcp',
+            role: 'tool',
+            content: '',
+            tools: [{ id: 'tc-mcp-1', name: 'cognitrix__show_card', status: 'running', card: streamedCard }],
+          }}
+          isLast
+          streaming
+        />,
+      ),
+    );
+    const cardRootBefore = container.querySelector('[data-testid="info-card"]');
+    expect(cardRootBefore).not.toBeNull();
+
+    const finalCard = {
+      id: 'final-server-id',
+      title: 'Final Card',
+      blocks: [{ type: 'text' as const, text: 'Done.' }],
+    };
+    rerender(
+      wrap(
+        <ChatMessageRow
+          message={{
+            id: 'tool-row-mcp',
+            role: 'tool',
+            content: '',
+            tools: [{ id: 'tc-mcp-1', name: 'cognitrix__show_card', status: 'done', card: finalCard }],
+          }}
+          isLast
+          streaming={false}
+        />,
+      ),
+    );
+    const cardRootAfter = container.querySelector('[data-testid="info-card"]');
+    expect(cardRootAfter).toBe(cardRootBefore);
+    expect(screen.getByText('Final Card')).toBeInTheDocument();
+  });
+});

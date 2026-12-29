@@ -31,6 +31,30 @@ logger = logging.getLogger('cognitrix.log')
 # (sessions/base.py Session.save keeps a newer stored value over a stale copy).
 CHAT_CHOICES = ('computer', 'run_in_sandbox', 'folders', 'record', 'record_whole_screen')
 
+
+class CardState(Model):
+    """Per-(session, card) interactive state snapshot persisted across reloads/devices."""
+
+    session_id: str
+    card_id: str
+    user_id: str = ''
+    state: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator('session_id', 'card_id', 'user_id', mode='before')
+    @classmethod
+    def _coerce_text(cls, value: Any) -> str:
+        return '' if value is None else str(value)
+
+    @field_validator('state', mode='before')
+    @classmethod
+    def _coerce_state(cls, value: Any) -> dict[str, Any]:
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                return {}
+        return value if isinstance(value, dict) else {}
+
 # The chat whose turn is running, so a tool that changes one of its fields
 # (Manage Paired Computers 'use') changes the copy the turn saves at its end too.
 live_session: ContextVar[Any] = ContextVar('live_session', default=None)
@@ -2937,6 +2961,16 @@ class Session(Model):
                 _pinned_backup_token = None
             if llm is not None:
                 _pinned_backup_token = _turn_pinned_backup.set((agent.llm.id, llm))
+        from cognitrix.cards.stream import CardDeltaStream, tool_arg_delta_sink
+
+        card_delta_stream: CardDeltaStream | None = None
+        card_delta_token: Any = None
+        if interface in ('web', 'ws') and output is not None:
+            card_delta_stream = CardDeltaStream(
+                emit=output,
+                session_id=str(self.id) if getattr(self, 'id', None) is not None else None,
+            )
+            card_delta_token = tool_arg_delta_sink.set(card_delta_stream)
         try:
             # The chat's last CLI, closing down after its answer, has finished
             # writing before this turn's baseline is taken.
@@ -3259,6 +3293,9 @@ class Session(Model):
                                     await output({'type': wsquery.get('type'), 'content': response.llm_response, 'action': wsquery.get('action'), 'complete': False})
 
                         if response.tool_calls and not called_tools:
+                            if card_delta_stream is not None:
+                                await card_delta_stream.drain()
+                                card_delta_stream.clear_buffers()
                             active_tool_calls = response.tool_calls
                             # (interface is threaded into call_tools so approval uses
                             # the right channel — CLI prompts, web/ws deny for now.)
@@ -3612,6 +3649,10 @@ class Session(Model):
                         # 10ms sleep here added ~seconds per streamed answer.
                         await asyncio.sleep(0)
 
+                    if card_delta_stream is not None:
+                        await card_delta_stream.drain()
+                        card_delta_stream.clear_buffers()
+
                     # Capture timing after stream completes (in case finalized on exit).
                     if response is not None:
                         _capture_response_timing(response)
@@ -3923,6 +3964,13 @@ class Session(Model):
             if not self.last_turn_error:
                 self.__dict__['_last_turn_error'] = f"Error: the turn failed ({type(e).__name__}: {e})"
         finally:
+            if card_delta_token is not None:
+                tool_arg_delta_sink.reset(card_delta_token)
+            if card_delta_stream is not None:
+                try:
+                    await card_delta_stream.cancel()
+                except BaseException:
+                    logger.debug('Could not cancel card delta stream', exc_info=True)
             _set_pinned_backup(None)
             try:
                 if speculative_cache is not None:

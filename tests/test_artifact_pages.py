@@ -1482,3 +1482,34 @@ async def test_frozen_share_lower_head_comments_check_library_legacy_source_and_
     pub_resp = await routes.public_frame(page_after.public_token, 3)
     assert 'Frozen v3' in pub_resp.body.decode('utf-8')
     assert 'Owner new v3' not in pub_resp.body.decode('utf-8')
+
+
+@pytest.mark.asyncio
+async def test_new_document_supports_markdown_snapshot(db):
+    from cognitrix.api.routes import artifact_pages as routes
+    from cognitrix.artifact_pages import store
+
+    amos = await _user('Amos', 'amos-md@example.com')
+    _as(amos)
+
+    with pytest.raises(HTTPException) as exc:
+        await routes.new_document(
+            routes.NewDocument(title='Empty', format='markdown', content='   '),
+            _ctx(amos),
+        )
+    assert exc.value.status_code == 400
+
+    res = await routes.new_document(
+        routes.NewDocument(
+            title='Mortgage Snapshot',
+            format='markdown',
+            content='# Mortgage Snapshot\n\n- Monthly: $2,150\n',
+        ),
+        _ctx(amos),
+    )
+    assert res['id']
+    assert res['title'] == 'Mortgage Snapshot'
+    page = await store.get_page(res['id'])
+    assert page is not None and page.format == 'markdown'
+    assert 'Monthly: $2,150' in store.read_source(page)
+

@@ -37,13 +37,15 @@ def test_pages_get_a_policy_and_files_are_served(client, monkeypatch):
 
 
 def test_policy_can_be_replaced_or_switched_off(client, monkeypatch):
+    from cognitrix.api import main
+
     monkeypatch.setenv('COGNITRIX_CSP', "default-src 'self'")
     assert client.get('/home').headers['content-security-policy'] == "default-src 'self'"
     monkeypatch.setenv('COGNITRIX_CSP', 'off')
     assert 'content-security-policy' not in client.get('/home').headers
     monkeypatch.delenv('COGNITRIX_CSP')
     monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
-    assert 'content-security-policy' not in client.get('/home').headers
+    assert client.get('/home').headers['content-security-policy'] == main._DESKTOP_CSP
 
 
 def test_installed_app_files_get_the_right_type_and_are_always_revalidated(client, tmp_path):

@@ -1,6 +1,8 @@
-import React, { createContext, useCallback, useContext, useState, type SetStateAction } from 'react';
+import React, { createContext, useCallback, useContext, useRef, useState, type SetStateAction } from 'react';
 import { useGroupedText } from '@/hooks/useGroupedText';
-import type { Card } from '@/lib/cards';
+import { parseCard, type Card } from '@/lib/cards';
+import { migrateCardState } from '@/lib/cardStateStore';
+import { registerInteractiveCard, unregisterInteractiveCard } from '@/lib/interactiveCardRegistry';
 import type { SentPage } from '@/lib/pageContent';
 import { withSavedReply, withThinkingTime, type SavedReply } from '@/lib/savedReply';
 import type { ProducedFileRef } from '@/lib/producedFiles';
@@ -72,6 +74,14 @@ export interface ChatMessage {
   closed?: boolean;
 }
 
+export interface CardDeltaEvent {
+  type?: string;
+  tool_call_id?: string;
+  session_id?: string;
+  card?: unknown;
+  seq?: number;
+}
+
 interface SessionContextType {
   messages: ChatMessage[];
   currentAgentId: string | null;
@@ -84,7 +94,9 @@ interface SessionContextType {
   /** A tool started: append a running chip to the current tool row, or open one. */
   addToolCall: (name: string, opts?: { id?: string; params?: string }) => void;
   /** A tool finished: flip its most-recent running chip to done/error + result. */
-  resolveToolCall: (name: string, status: 'done' | 'error', opts?: { id?: string; result?: string; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[]; page?: SentPage; notices?: ChangeNoticePayload[]; widgets?: InlineWidgetPayload[] }) => void;
+  resolveToolCall: (name: string, status: 'done' | 'error', opts?: { id?: string; sessionId?: string; result?: string; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[]; page?: SentPage; notices?: ChangeNoticePayload[]; widgets?: InlineWidgetPayload[] }) => void;
+  /** Live `card_delta` SSE update: patch the running `show_card` tool in-place. */
+  applyCardDelta: (event: CardDeltaEvent) => void;
   /** The files a turn made: shown under its final reply. */
   attachFilesMade: (files: ProducedFileRef[]) => void;
   /** Mark every still-running tool in the active transcript as user-stopped. */
@@ -101,6 +113,11 @@ interface SessionContextType {
   setMessages: (messages: ChatMessage[]) => void;
   setAgentId: (agentId: string | null) => void;
   setIsStreaming: (isStreaming: boolean) => void;
+}
+
+export function isShowCardToolName(name: string): boolean {
+  const normalized = name.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  return normalized === 'show_card' || normalized.endsWith('__show_card');
 }
 
 /** The chat with `content` added to the reply being written (or a new reply started). */
@@ -130,6 +147,24 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   const [messages, setMessagesState] = useState<ChatMessage[]>([]);
   const [currentAgentId, setCurrentAgentId] = useState<string | null>(null);
   const [isStreaming, setIsStreaming] = useState(false);
+  const messagesRef = useRef<ChatMessage[]>(messages);
+  messagesRef.current = messages;
+  const settledToolIdsRef = useRef<Set<string>>(new Set());
+  const runningToolIdsRef = useRef<Set<string>>(new Set());
+  const lastDeltaSeqByToolRef = useRef<Map<string, number>>(new Map());
+  const streamingCardIdByToolRef = useRef<Map<string, string>>(new Map());
+
+  const markSettledToolId = useCallback((id: string) => {
+    const settled = settledToolIdsRef.current;
+    settled.add(id);
+    if (settled.size > 500) {
+      const oldest = settled.values().next().value;
+      if (oldest !== undefined) settled.delete(oldest);
+    }
+    runningToolIdsRef.current.delete(id);
+    lastDeltaSeqByToolRef.current.delete(id);
+    streamingCardIdByToolRef.current.delete(id);
+  }, []);
 
   // Streamed words reach the page in small groups, a few times a second.
   const words = useGroupedText((text) => setMessagesState(prev => withAppendedText(prev, text)));
@@ -173,8 +208,37 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   // A tool started: append a running chip. Merge into the last row if it's
   // already a tool row (consecutive tool rounds with no text between), else
   // open a new row — a text reply in between naturally splits the rows.
+  // If a running chip with the same `opts.id` was already synthesized by a
+  // preceding `card_delta`, update it in-place preserving its streamed card.
   const addToolCall = useCallback((name: string, opts?: { id?: string; params?: string }) => {
+    if (opts?.id) {
+      settledToolIdsRef.current.delete(opts.id);
+      runningToolIdsRef.current.add(opts.id);
+    }
     change(prev => {
+      if (opts?.id) {
+        for (let i = prev.length - 1; i >= 0; i--) {
+          const m = prev[i];
+          if (m.role !== 'tool' || !m.tools) continue;
+          let hit = -1;
+          for (let j = m.tools.length - 1; j >= 0; j--) {
+            const t = m.tools[j];
+            if (t.status === 'running' && t.id === opts.id) {
+              hit = j;
+              break;
+            }
+          }
+          if (hit === -1) continue;
+          const tools = m.tools.map((t, j) => (j === hit ? {
+            ...t,
+            name,
+            ...(opts.params !== undefined ? { params: opts.params } : {}),
+          } : t));
+          const copy = [...prev];
+          copy[i] = { ...m, tools };
+          return copy;
+        }
+      }
       const chip: ToolUse = { id: opts?.id, name, status: 'running', params: opts?.params };
       const last = prev[prev.length - 1];
       if (last && last.role === 'tool') {
@@ -192,7 +256,39 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
 
   // A tool finished: flip the matching running chip to done/error and attach its
   // result. Pair by tool_call_id when present, else by name (most recent running).
-  const resolveToolCall = useCallback((name: string, status: 'done' | 'error', opts?: { id?: string; result?: string; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[]; page?: SentPage; notices?: ChangeNoticePayload[]; widgets?: InlineWidgetPayload[] }) => {
+  const resolveToolCall = useCallback((name: string, status: 'done' | 'error', opts?: { id?: string; sessionId?: string; result?: string; artifacts?: ToolArtifact[]; card?: Card; files?: ProducedFileRef[]; page?: SentPage; notices?: ChangeNoticePayload[]; widgets?: InlineWidgetPayload[] }) => {
+    const seqKey = opts?.id || (isShowCardToolName(name) ? '__anon_show_card__' : '');
+    let prevCardId = seqKey ? streamingCardIdByToolRef.current.get(seqKey) : undefined;
+    if (!prevCardId) {
+      const currentMsgs = messagesRef.current;
+      outer: for (let i = currentMsgs.length - 1; i >= 0; i--) {
+        const m = currentMsgs[i];
+        if (m.role !== 'tool' || !m.tools) continue;
+        for (let j = m.tools.length - 1; j >= 0; j--) {
+          const t = m.tools[j];
+          if (t.status !== 'running') continue;
+          if (opts?.id ? t.id === opts.id : t.name === name) {
+            prevCardId = t.card?.id;
+            break outer;
+          }
+        }
+      }
+    }
+
+    if (opts?.id) {
+      markSettledToolId(opts.id);
+    } else if (seqKey) {
+      lastDeltaSeqByToolRef.current.delete(seqKey);
+      streamingCardIdByToolRef.current.delete(seqKey);
+    }
+
+    if (opts?.card) {
+      if (prevCardId && prevCardId !== opts.card.id) {
+        migrateCardState(opts.sessionId, prevCardId, opts.card.id);
+        unregisterInteractiveCard(opts.sessionId, prevCardId);
+      }
+      registerInteractiveCard(opts.sessionId, opts.card);
+    }
     change(prev => {
       for (let i = prev.length - 1; i >= 0; i--) {
         const m = prev[i];
@@ -254,37 +350,144 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         timestamp: new Date().toISOString(),
       }];
     });
-  }, [change]);
+  }, [change, markSettledToolId]);
+
+  // Streamed interactive card update: patch the matching running `show_card`
+  // tool entry in-place so the message row keeps its ID and avoids remounting.
+  // Streaming providers emit `card_delta` before `tool` (`started`), so if no
+  // running chip exists yet (and tool_call_id isn't settled), synthesize one.
+  const applyCardDelta = useCallback((event: CardDeltaEvent) => {
+    if (event.tool_call_id && settledToolIdsRef.current.has(event.tool_call_id)) return;
+
+    // Verify tool_call_id is not already settled in current messages
+    if (event.tool_call_id) {
+      const currentMsgs = messagesRef.current;
+      for (let i = currentMsgs.length - 1; i >= 0; i--) {
+        const m = currentMsgs[i];
+        if (m.role !== 'tool' || !m.tools) continue;
+        for (let j = m.tools.length - 1; j >= 0; j--) {
+          const t = m.tools[j];
+          if (t.id === event.tool_call_id && t.status !== 'running') {
+            markSettledToolId(event.tool_call_id);
+            return;
+          }
+        }
+      }
+    }
+
+    const seqKey = event.tool_call_id || '__anon_show_card__';
+    if (typeof event.seq === 'number') {
+      const lastSeq = lastDeltaSeqByToolRef.current.get(seqKey);
+      if (lastSeq !== undefined && event.seq <= lastSeq) return;
+    }
+
+    const card = parseCard(event.card);
+    if (!card) return;
+
+    if (typeof event.seq === 'number') {
+      lastDeltaSeqByToolRef.current.set(seqKey, event.seq);
+    }
+    if (event.tool_call_id) {
+      runningToolIdsRef.current.add(event.tool_call_id);
+    }
+    const prevStreamedId = streamingCardIdByToolRef.current.get(seqKey);
+    if (prevStreamedId && prevStreamedId !== card.id) {
+      migrateCardState(event.session_id, prevStreamedId, card.id);
+      unregisterInteractiveCard(event.session_id, prevStreamedId);
+    }
+    streamingCardIdByToolRef.current.set(seqKey, card.id);
+
+    change(prev => {
+      for (let i = prev.length - 1; i >= 0; i--) {
+        const m = prev[i];
+        if (m.role !== 'tool' || !m.tools) continue;
+        let hit = -1;
+        for (let j = m.tools.length - 1; j >= 0; j--) {
+          const t = m.tools[j];
+          if (event.tool_call_id) {
+            if (t.id === event.tool_call_id) {
+              if (t.status !== 'running') return prev;
+              hit = j;
+              break;
+            }
+          } else if (t.status === 'running' && isShowCardToolName(t.name)) {
+            hit = j;
+            break;
+          }
+        }
+        if (hit === -1) continue;
+        const tools = m.tools.map((t, j) => (j === hit ? { ...t, card } : t));
+        const copy = [...prev];
+        copy[i] = { ...m, tools };
+        return copy;
+      }
+
+      // Synthesize a running show_card chip when delta arrives before tool (started).
+      const chip: ToolUse = {
+        id: event.tool_call_id,
+        name: 'show_card',
+        status: 'running',
+        card,
+      };
+      const last = prev[prev.length - 1];
+      if (last && last.role === 'tool') {
+        return [...prev.slice(0, -1), { ...last, tools: [...(last.tools || []), chip] }];
+      }
+      return [...prev, {
+        id: `tool-${Date.now()}-${prev.length}`,
+        role: 'tool',
+        content: '',
+        tools: [chip],
+        timestamp: new Date().toISOString(),
+      }];
+    });
+
+    registerInteractiveCard(event.session_id, card);
+  }, [change, markSettledToolId]);
 
   const stopRunningTools = useCallback(() => {
+    for (const id of Array.from(runningToolIdsRef.current)) {
+      markSettledToolId(id);
+    }
+    lastDeltaSeqByToolRef.current.delete('__anon_show_card__');
+    streamingCardIdByToolRef.current.delete('__anon_show_card__');
     change(prev => prev.map(message => {
       if (!message.tools?.some(tool => tool.status === 'running')) return message;
       return {
         ...message,
-        tools: message.tools.map(tool => (
-          tool.status === 'running'
-            ? { ...tool, status: 'stopped' as const, result: 'Stopped by user.' }
-            : tool
-        )),
+        tools: message.tools.map(tool => {
+          if (tool.status !== 'running') return tool;
+          if (tool.id) markSettledToolId(tool.id);
+          return { ...tool, status: 'stopped' as const, result: 'Stopped by user.' };
+        }),
       };
     }));
-  }, [change]);
+  }, [change, markSettledToolId]);
 
   const failRunningTools = useCallback((result = 'The turn ended before this tool completed.') => {
+    for (const id of Array.from(runningToolIdsRef.current)) {
+      markSettledToolId(id);
+    }
+    lastDeltaSeqByToolRef.current.delete('__anon_show_card__');
+    streamingCardIdByToolRef.current.delete('__anon_show_card__');
     change(prev => prev.map(message => {
       if (!message.tools?.some(tool => tool.status === 'running')) return message;
       return {
         ...message,
-        tools: message.tools.map(tool => (
-          tool.status === 'running'
-            ? { ...tool, status: 'error' as const, result }
-            : tool
-        )),
+        tools: message.tools.map(tool => {
+          if (tool.status !== 'running') return tool;
+          if (tool.id) markSettledToolId(tool.id);
+          return { ...tool, status: 'error' as const, result };
+        }),
       };
     }));
-  }, [change]);
+  }, [change, markSettledToolId]);
 
   const clearMessages = useCallback(() => {
+    settledToolIdsRef.current.clear();
+    runningToolIdsRef.current.clear();
+    lastDeltaSeqByToolRef.current.clear();
+    streamingCardIdByToolRef.current.clear();
     change([]);
   }, [change]);
 
@@ -350,6 +553,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       appendToLastMessage,
       addToolCall,
       resolveToolCall,
+      applyCardDelta,
       attachFilesMade,
       stopRunningTools,
       failRunningTools,

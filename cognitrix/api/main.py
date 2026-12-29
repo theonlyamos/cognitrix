@@ -1,13 +1,16 @@
 import asyncio
 import os
+import re
 import sys
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
 import aiofiles
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.routing import Match
 
 from ..app_settings import get as app_setting
 from ..computer.paired.relay import relay_listener
@@ -393,15 +396,17 @@ app.add_middleware(
 
 
 # What a page served by this engine may load and run. Everything the app needs
-# ships with it, so scripts come only from the engine itself; images may come
-# from anywhere because agents' replies link to them. Settings > Advanced >
-# Content security policy: off drops the header, any other value replaces it. The desktop app is left
-# alone: its window talks to the shell in ways a strict policy can block.
+# ships with it, so scripts come only from the engine itself, and external
+# images are blocked by default (optional trusted https://host origins may be
+# added via COGNITRIX_IMAGE_ALLOWLIST). Settings > Advanced > Content security
+# policy: off drops the header, any other value replaces it. Desktop windows
+# (COGNITRIX_DESKTOP=1) receive _DESKTOP_CSP so the privileged Tauri webview
+# stays protected while allowing local engine loopback and Tauri IPC.
 _DEFAULT_CSP = (
     "default-src 'self'; "
     "script-src 'self'; "
     "style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' data: blob: https: http:; "
+    "img-src 'self' data: blob:; "
     "media-src 'self' data: blob:; "
     "font-src 'self' data:; "
     "connect-src 'self' ws: wss:; "
@@ -412,6 +417,82 @@ _DEFAULT_CSP = (
     "frame-ancestors 'none'"
 )
 
+_DESKTOP_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "media-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* ws: wss: ipc: http://ipc.localhost https://ipc.localhost; "
+    "worker-src 'self' blob:; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+
+_IMAGE_HOST_LABEL_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$', re.IGNORECASE)
+
+
+def _parse_image_allowlist(raw: str) -> list[str]:
+    """Validate comma-separated ``https://host[:port]`` origins for ``img-src``.
+
+    Any entry containing whitespace, newlines, control characters, semicolons,
+    wildcards, credentials, paths, queries, fragments, or a non-https scheme is
+    silently rejected so user/env input can never inject CSP directives.
+    """
+    if not raw:
+        return []
+    origins: list[str] = []
+    for part in raw.split(','):
+        item = part.strip(' \t')
+        if not item:
+            continue
+        if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in item):
+            continue
+        if any(ch in item for ch in (';', '*', "'", '"', '\\', '@', '?', '#')):
+            continue
+        try:
+            parsed = urlsplit(item)
+            port = parsed.port
+        except ValueError:
+            continue
+        if parsed.scheme != 'https':
+            continue
+        if parsed.username is not None or parsed.password is not None:
+            continue
+        if parsed.path or parsed.query or parsed.fragment:
+            continue
+        host = (parsed.hostname or '').lower()
+        if not host or len(host) > 253:
+            continue
+        labels = host.split('.')
+        if not all(_IMAGE_HOST_LABEL_RE.match(label) for label in labels):
+            continue
+        if port is not None and not (1 <= port <= 65535):
+            continue
+        expected_netloc = f'{host}:{port}' if port is not None else host
+        if parsed.netloc.lower() != expected_netloc:
+            continue
+        origins.append(f'https://{expected_netloc}')
+    return list(dict.fromkeys(origins))
+
+
+def _raw_image_allowlist() -> str:
+    configured = app_setting('COGNITRIX_IMAGE_ALLOWLIST', '')
+    if configured.strip():
+        return configured
+    return os.environ.get('COGNITRIX_IMAGE_ALLOWLIST', '')
+
+
+def _apply_image_allowlist(policy: str) -> str:
+    origins = _parse_image_allowlist(_raw_image_allowlist())
+    if not origins:
+        return policy
+    extra = ' '.join(origins)
+    return policy.replace("img-src 'self' data: blob:;", f"img-src 'self' data: blob: {extra};", 1)
+
 
 def _content_security_policy(through_tailscale: bool = False) -> str:
     configured = app_setting('COGNITRIX_CSP', '').strip()
@@ -419,9 +500,12 @@ def _content_security_policy(through_tailscale: bool = False) -> str:
         return ''
     if configured:
         return configured
-    # The desktop app's own window is left alone; an ordinary browser that
-    # opens the app over Tailscale gets the policy like any other.
-    return '' if os.environ.get('COGNITRIX_DESKTOP') == '1' and not through_tailscale else _DEFAULT_CSP
+    base = (
+        _DESKTOP_CSP
+        if os.environ.get('COGNITRIX_DESKTOP') == '1' and not through_tailscale
+        else _DEFAULT_CSP
+    )
+    return _apply_image_allowlist(base)
 
 
 class SecurityHeaders:
@@ -609,7 +693,29 @@ async def share_target(request: Request):
 @app.get("/{path:path}")
 async def index(request: Request, path: str):
     # Unknown API paths are real 404s, not the SPA's index.html with a 200.
+    # Preserve 405 Method Not Allowed when a registered API route matched the
+    # path for another HTTP method (e.g. POST-only endpoints shadowed by this
+    # GET catch-all).
     if path == 'api' or path.startswith(('api/', 'v1/')) or path == 'v1':
+        scope = dict(request.scope)
+        partial_matched = False
+        allowed: list[str] = []
+        for route in request.app.routes:
+            if getattr(route, 'endpoint', None) is index:
+                continue
+            match, _ = route.matches(scope)
+            if match == Match.PARTIAL:
+                partial_matched = True
+                for method in getattr(route, 'methods', None) or ():
+                    if method not in allowed:
+                        allowed.append(method)
+        if partial_matched:
+            headers = {'Allow': ', '.join(sorted(allowed))} if allowed else None
+            raise HTTPException(
+                status_code=405,
+                detail='Method Not Allowed',
+                headers=headers,
+            )
         raise HTTPException(status_code=404, detail='Not Found')
     # Live Vite dev server switch (takes precedence over static dist assets).
     dev_url = frontend_dev_url()

@@ -162,8 +162,8 @@ class ChannelService:
         """Thread keys whose running turn was started by someone other than the linked person."""
         self._button_text: dict[tuple[str, str, str], str] = {}
         """(channel id, chat id, message ref) -> text of a message with buttons."""
-        self._cards: dict[str, dict[str, Any]] = {}
-        """card id -> a card sent with buttons (Show Card), newest last, kept for presses."""
+        self._cards: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+        """(channel id, card id) -> (session id, card) sent with buttons (Show Card), newest last."""
         self._link_failures: dict[str, int] = {}
         self._delivered: dict[str, set[tuple[str, str]]] = {}
         self._delivery_task: asyncio.Task | None = None
@@ -335,8 +335,126 @@ class ChannelService:
     async def send(self, channel: ChatChannel, chat_id: str, text: str) -> str:
         return await self._reply(channel, chat_id, text)
 
+    def _evict_channel_cards(self, channel_id: str) -> None:
+        cid = str(channel_id or '').strip()
+        if not cid:
+            return
+        for key in [k for k in self._cards if k[0] == cid]:
+            self._cards.pop(key, None)
+
+    def _remember_card(
+        self,
+        channel: ChatChannel,
+        card_id: str,
+        card: dict[str, Any],
+        *,
+        session_id: str = '',
+    ) -> None:
+        channel_id = str(getattr(channel, 'id', '') or '').strip()
+        cid = str(card_id or '').strip()
+        sid = str(session_id or getattr(channel, 'session_id', '') or '').strip()
+        if not channel_id or not cid or not sid:
+            return
+        key = (channel_id, cid)
+        self._cards.pop(key, None)
+        self._cards[key] = (sid, card)
+        while len(self._cards) > 200:
+            self._cards.pop(next(iter(self._cards)), None)
+
+    async def _find_card(self, channel: ChatChannel, card_id: str) -> dict[str, Any] | None:
+        """Look up a card by id from cache first, then durably from this channel's session."""
+        cid = str(card_id or '').strip()
+        channel_id = str(getattr(channel, 'id', '') or '').strip()
+        channel_user = str(getattr(channel, 'user_id', '') or '').strip()
+        if not cid or not channel_id or not channel_user:
+            return None
+
+        session_id = str(getattr(channel, 'session_id', '') or '').strip()
+        if not session_id:
+            try:
+                fresh = await ChatChannel.get(channel_id)
+            except Exception:
+                return None
+            if fresh is None or str(getattr(fresh, 'user_id', '') or '').strip() != channel_user:
+                return None
+            session_id = str(getattr(fresh, 'session_id', '') or '').strip()
+        if not session_id:
+            return None
+
+        key = (channel_id, cid)
+        cached = self._cards.get(key)
+        if cached is not None:
+            cached_sid, cached_card = cached
+            if cached_sid == session_id:
+                return cached_card
+            self._cards.pop(key, None)
+
+        from cognitrix.session_ownership import OwnershipState, SessionOwnership
+        from cognitrix.sessions.base import Session
+        from cognitrix.sessions.messages import SessionMessage, ensure_table
+
+        try:
+            if not await ensure_table():
+                return None
+            binding = await SessionOwnership.find_one({'session_id': session_id})
+            session_meta = await Session.get_metadata(session_id)
+        except Exception:
+            return None
+
+        if binding is not None:
+            if (
+                str(getattr(binding, 'user_id', '') or '').strip() != channel_user
+                or binding.state != OwnershipState.ACTIVE
+            ):
+                return None
+            if (
+                session_meta is not None
+                and str(getattr(session_meta, 'user_id', '') or '').strip()
+                and str(session_meta.user_id).strip() != channel_user
+            ):
+                return None
+        else:
+            if (
+                session_meta is None
+                or str(getattr(session_meta, 'user_id', '') or '').strip() != channel_user
+            ):
+                return None
+
+        try:
+            rows = await SessionMessage.find_many({'session_id': session_id, 'role': 'tool'}, sort='-seq')
+        except Exception:
+            return None
+        for row in rows:
+            payload = row.payload if isinstance(row.payload, dict) else None
+            outcome = payload.get('outcome') if isinstance(payload, dict) else None
+            card = outcome.get('card') if isinstance(outcome, dict) else None
+            if isinstance(card, dict) and str(card.get('id') or '') == cid:
+                self._remember_card(channel, cid, card, session_id=session_id)
+                return card
+
+        if (
+            not rows
+            and session_meta is not None
+            and isinstance(session_meta.chat, list)
+        ):
+            try:
+                msg_count = await SessionMessage.count({'session_id': session_id})
+            except Exception:
+                return None
+            if msg_count == 0:
+                for entry in reversed(session_meta.chat):
+                    if not isinstance(entry, dict) or str(entry.get('role') or '').lower() != 'tool':
+                        continue
+                    outcome = entry.get('outcome')
+                    card = outcome.get('card') if isinstance(outcome, dict) else None
+                    if isinstance(card, dict) and str(card.get('id') or '') == cid:
+                        self._remember_card(channel, cid, card, session_id=session_id)
+                        return card
+
+        return None
+
     async def _send_card(self, channel: ChatChannel, chat_id: str, card: dict[str, Any], *,
-                         buttons: bool, thread_id: str = '') -> str:
+                         buttons: bool, thread_id: str = '', session_id: str = '') -> str:
         """A Show Card card as text, with its action buttons as the app's own buttons."""
         from cognitrix.cards import buttons_of, to_markdown
 
@@ -345,23 +463,27 @@ class ChannelService:
                       'primary' if b.get('style') == 'primary' else 'danger' if b.get('style') == 'danger' else '')
                for i, b in enumerate(actions)]
         if row:
-            self._cards[str(card.get('id'))] = card
-            while len(self._cards) > 200:
-                self._cards.pop(next(iter(self._cards)))
+            self._remember_card(channel, str(card.get('id') or ''), card, session_id=session_id)
         text = to_markdown(card, numbered_buttons=not buttons)
         return await self._reply(channel, chat_id, text, row or None,
                                  **({'thread_id': thread_id} if thread_id else {}))
 
     async def _card_press(self, channel: ChatChannel, card_id: str, choice: str) -> str:
         """A card button was pressed: tell the agent, like a message."""
-        from cognitrix.cards import button_message, buttons_of
+        from cognitrix.cards import ExprError, button_message, buttons_of, evaluate_derived
 
-        card = self._cards.get(card_id)
+        card = await self._find_card(channel, card_id)
         actions = buttons_of(card)[:8] if card else []
         if not card or not choice.isdigit() or int(choice) >= len(actions):
             return 'This card has expired. Send a message instead.'
         button = actions[int(choice)]
-        text = button_message(card, button)
+        raw_state = card.get('state') if isinstance(card.get('state'), dict) else {}
+        raw_derived = card.get('derived') if isinstance(card.get('derived'), dict) else {}
+        try:
+            effective_state = evaluate_derived(raw_state, raw_derived) if raw_derived else dict(raw_state)
+        except (ExprError, Exception):
+            effective_state = dict(raw_state)
+        text = button_message(card, button, state=effective_state or None)
         turn = self._turns.get(channel.id)
         if turn is not None and not turn.done():
             if not self._steer(channel.id, text, channel.kind):
@@ -533,6 +655,7 @@ class ChannelService:
             'link_code_expires_at': '',
             'session_id': '',
         })
+        self._evict_channel_cards(channel.id)
         channel = await ChatChannel.get(channel.id)
         await self._skip_existing_items(channel)
         agent = await self._agent(channel)
@@ -548,6 +671,7 @@ class ChannelService:
                               HELP_TEXT.format(agent=getattr(agent, 'name', 'your agent'), p=p))
         elif name == 'new':
             await ChatChannel.update_one({'id': channel.id}, {'session_id': ''})
+            self._evict_channel_cards(channel.id)
             agent = await self._agent(channel)
             await self._reply(channel, channel.chat_id,
                               f'Started a new conversation with {getattr(agent, "name", "your agent")}.')
@@ -580,6 +704,7 @@ class ChannelService:
                 await self._reply(channel, channel.chat_id, f'No agent called "{arg}". Send {p}agents to see the list.')
                 return
             await ChatChannel.update_one({'id': channel.id}, {'agent_id': str(chosen.id), 'session_id': ''})
+            self._evict_channel_cards(channel.id)
             await self._reply(channel, channel.chat_id, f'Now chatting with {chosen.name} in a new conversation.')
         else:
             await self._reply(channel, channel.chat_id, f'Unknown command. Send {p}help for the list.')
@@ -748,7 +873,9 @@ class ChannelService:
                     await flush()
                     # Buttons are the linked person's, in their own chat; in a
                     # shared channel the options are listed to reply with.
-                    await self._send_card(channel, chat_id, card, buttons=not shared, **where)
+                    await self._send_card(
+                        channel, chat_id, card, buttons=not shared, session_id=str(session.id), **where
+                    )
 
         async def emit(event: dict[str, Any]) -> None:
             run.record({**event, 'session_id': str(session.id)})
