@@ -6,7 +6,7 @@ import os
 from typing import Any
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from cognitrix.common.security import AuthContext, get_auth_context, jwt_only
 from cognitrix.session_ownership import principal_key
@@ -108,6 +108,95 @@ async def update_coding_cli(key: str, body: CliUpdateBody | None = None,
         raise HTTPException(status_code=409 if exc.busy else 400,
                             detail={'message': exc.message, 'busy': exc.busy}) from None
     return {'job': asdict(job)}
+
+
+# --- Custom & Registry ACP coding-agent harnesses (providers/acp_registry.py) -----
+
+class CustomAcpHarnessBody(BaseModel):
+    id: str
+    label: str = ''
+    command: str
+    args: list[str] = Field(default_factory=list)
+    env: dict[str, str] | None = None
+    models: list[str] = Field(default_factory=list)
+    enabled: bool = True
+    registry_id: str = ''
+    auth_method: str = ''
+
+
+@system_api.get('/system/coding-agents/acp/registry')
+async def acp_registry_list(refresh: bool = False,
+                            _ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    """Official ACP Registry catalog (cached 1 hour; offline fallback to disk
+    cache or bundled agents)."""
+    from starlette.concurrency import run_in_threadpool
+
+    from cognitrix.providers import acp_registry
+
+    _local_clis_only()
+    return await run_in_threadpool(acp_registry.fetch_registry, fresh=refresh)
+
+
+@system_api.get('/system/coding-agents/acp/custom')
+async def list_custom_acp_harnesses(_ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    """Saved custom ACP harnesses with secret env values omitted (env_keys only)."""
+    from starlette.concurrency import run_in_threadpool
+
+    from cognitrix.providers import acp_registry
+
+    _local_clis_only()
+    harnesses = await run_in_threadpool(acp_registry.list_custom_harnesses)
+    summaries = await run_in_threadpool(lambda: [acp_registry.public_harness_dict(h) for h in harnesses])
+    return {'harnesses': summaries}
+
+
+@system_api.post('/system/coding-agents/acp/custom')
+async def save_custom_acp_harness(body: CustomAcpHarnessBody,
+                                  _ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    """Validate and save a custom ACP harness."""
+    from fastapi import HTTPException
+    from starlette.concurrency import run_in_threadpool
+
+    from cognitrix.providers import acp_registry
+
+    _local_clis_only()
+    payload = body.model_dump(exclude_unset=True)
+    # Preserve explicit defaults for required/standard fields while letting
+    # omitted ``env`` keep existing sealed secrets on update.
+    data: dict[str, Any] = {
+        'id': body.id,
+        'label': body.label,
+        'command': body.command,
+        'args': body.args,
+        'models': body.models,
+        'enabled': body.enabled,
+        'registry_id': body.registry_id,
+        'auth_method': body.auth_method,
+    }
+    if 'env' in payload:
+        data['env'] = body.env
+    try:
+        saved = await run_in_threadpool(acp_registry.save_custom_harness, data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    summary = await run_in_threadpool(acp_registry.public_harness_dict, saved)
+    return {'harness': summary}
+
+
+@system_api.delete('/system/coding-agents/acp/custom/{harness_id}')
+async def delete_custom_acp_harness(harness_id: str,
+                                    _ctx: AuthContext = Depends(get_auth_context)) -> dict[str, Any]:
+    """Remove a saved custom ACP harness."""
+    from fastapi import HTTPException
+    from starlette.concurrency import run_in_threadpool
+
+    from cognitrix.providers import acp_registry
+
+    _local_clis_only()
+    deleted = await run_in_threadpool(acp_registry.delete_custom_harness, harness_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f'Custom ACP harness {harness_id!r} not found.')
+    return {'deleted': True}
 
 
 @system_api.get('/inbox')
