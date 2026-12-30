@@ -83,7 +83,10 @@ def test_background_llm_swaps_a_coding_cli_for_its_api_model(monkeypatch):
 
 
 def test_background_llm_says_why_when_there_is_no_key(monkeypatch):
+    from cognitrix.common.process_security import HostProcessMode
+
     _keys(monkeypatch)
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.DENY)
     usable, why = side.background_llm(_cli())
     assert usable is None
     assert 'Claude Code' in why and 'Settings > Models and keys' in why

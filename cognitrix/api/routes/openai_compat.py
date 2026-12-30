@@ -10,6 +10,7 @@ native generate endpoint.
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 
@@ -86,6 +87,67 @@ async def list_models(ctx: AuthContext = Depends(get_auth_context)):
     return {'object': 'list', 'data': data}
 
 
+_HARNESS_FAILURE_RE = re.compile(
+    r'^(?:Claude Code|Codex|GitHub Copilot CLI|OpenCode|Antigravity CLI|The coding agent)\s+'
+    r'(?:failed:|is out of usage|is out of credit|is not installed|runs (?:on this computer|only in)|'
+    r'can still run commands|sent no reply|is no longer supported)',
+    re.I,
+)
+_UNAVAILABLE_FAILURE_RE = re.compile(
+    r'not installed|out of usage|out of credit|in cooldown|runs on this computer|'
+    r'runs only in|service unavailable|overloaded|rate limit|quota|spending cap|'
+    r'no longer supported|\b503\b|\b429\b|\b529\b',
+    re.I,
+)
+_GENERIC_FAILURE_PREFIXES = (
+    'Streaming error:',
+    '[No answer:',
+    'Error: the turn failed',
+    'Response error:',
+)
+
+
+def detect_provider_failure(
+    session: object,
+    answer: str,
+    *,
+    payload_error: str = '',
+) -> tuple[int, str] | None:
+    """Detect structured harness/provider failures from ``session`` or ``answer``.
+
+    Returns ``(http_status, detail)`` where ``http_status`` is ``503`` for
+    unavailable/quota/cooldown/uninstalled/denied-host conditions and ``502``
+    for upstream provider/CLI execution errors, or ``None`` when the turn
+    succeeded.
+    """
+    raw_error = str(payload_error or '').strip()
+    if not raw_error:
+        raw_error = str(getattr(session, 'last_turn_error', None) or '').strip()
+    if not raw_error:
+        chat = getattr(session, 'chat', None)
+        if isinstance(chat, list):
+            for entry in reversed(chat[-3:]):
+                if isinstance(entry, dict) and entry.get('turn_error'):
+                    raw_error = str(entry.get('content') or 'Provider error during generation').strip()
+                    break
+
+    text = str(answer or '').strip()
+    if not raw_error and text:
+        if 'Streaming error:' in text:
+            raw_error = text
+        elif text.startswith(_GENERIC_FAILURE_PREFIXES) or _HARNESS_FAILURE_RE.match(text):
+            raw_error = text
+        elif re.search(r'\bis out of (?:usage|credit)\b.*\bcooldown\b', text, re.I):
+            raw_error = text
+
+    if not raw_error:
+        return None
+
+    status_code = 503 if _UNAVAILABLE_FAILURE_RE.search(raw_error) else 502
+    detail = raw_error[:300] or 'Provider error during generation'
+    return status_code, detail
+
+
 @openai_api.post('/chat/completions')
 async def chat_completions(body: ChatCompletionRequest, ctx: AuthContext = Depends(get_auth_context)):
     if not body.messages:
@@ -102,12 +164,20 @@ async def chat_completions(body: ChatCompletionRequest, ctx: AuthContext = Depen
         )
 
     captured = ''
+    payload_error = ''
     usage: dict = {'prompt_tokens': 0, 'completion_tokens': 0}
     sink_token = usage_sink.set(usage)
 
     async def capture(payload=None, *args, **kwargs):
-        nonlocal captured
-        content = payload.get('content', '') if isinstance(payload, dict) else (str(payload) if payload else '')
+        nonlocal captured, payload_error
+        if isinstance(payload, dict):
+            if payload.get('error'):
+                payload_error = str(payload.get('error') or '').strip()
+            elif payload.get('type') == 'error' and payload.get('content'):
+                payload_error = str(payload.get('content') or '').strip()
+            content = payload.get('content', '')
+        else:
+            content = str(payload) if payload else ''
         if content:
             captured += content
 
@@ -125,8 +195,10 @@ async def chat_completions(body: ChatCompletionRequest, ctx: AuthContext = Depen
         usage_sink.reset(sink_token)
 
     answer = captured.strip()
-    if 'Streaming error:' in answer:
-        raise HTTPException(status_code=502, detail="Provider error during generation")
+    failure = detect_provider_failure(session, answer, payload_error=payload_error)
+    if failure is not None:
+        status_code, detail = failure
+        raise HTTPException(status_code=status_code, detail=detail)
 
     return {
         'id': completion_id,
@@ -147,6 +219,8 @@ def _stream_completion(session: Session, agent: Agent, completion_id: str,
     queue: asyncio.Queue = asyncio.Queue(maxsize=512)
 
     async def push(payload=None, *args, **kwargs):
+        if isinstance(payload, dict) and (payload.get('error') or payload.get('type') == 'error'):
+            return
         content = payload.get('content', '') if isinstance(payload, dict) else (str(payload) if payload else '')
         if content:
             await queue.put(str(content))
@@ -181,7 +255,7 @@ def _stream_completion(session: Session, agent: Agent, completion_id: str,
                 chunk = await queue.get()
                 if chunk is None:
                     break
-                if 'Streaming error:' in chunk:
+                if detect_provider_failure(None, chunk) is not None:
                     continue
                 yield _chunk({'content': chunk})
             yield _chunk({}, finish_reason='stop')

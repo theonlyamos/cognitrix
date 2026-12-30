@@ -162,6 +162,7 @@ class AuthContext:
         return self.api_key is None or self.api_key.team_allowed(team_id)
 
     def tool_execution_context(self):
+        from cognitrix.common.process_security import HostProcessMode
         from cognitrix.tools.utils import ToolExecutionContext, signed_in_host_process_mode
 
         if self.api_key is None:
@@ -169,12 +170,21 @@ class AuthContext:
                 user_id=str(self.user.id),
                 host_process_mode=signed_in_host_process_mode(),
             )
+        host_mode = (
+            HostProcessMode.TRUSTED_LOCAL
+            if (
+                bool(getattr(self.api_key, 'allow_host_clis', False))
+                and signed_in_host_process_mode() == HostProcessMode.TRUSTED_LOCAL
+            )
+            else HostProcessMode.DENY
+        )
         return ToolExecutionContext(
             user_id=str(self.user.id),
             api_key_id=str(self.api_key.id),
             scopes=frozenset(self.api_key.scopes or []),
             allowed_agents=frozenset(self.api_key.allowed_agents) if self.api_key.allowed_agents else None,
             allowed_teams=frozenset(self.api_key.allowed_teams) if self.api_key.allowed_teams else None,
+            host_process_mode=host_mode,
         )
 
 

@@ -1,7 +1,10 @@
 import contextvars
 import json
 import os
+import sqlite3
 import sys
+import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -112,17 +115,142 @@ def trusted_local_execution_context() -> ToolExecutionContext:
     return ToolExecutionContext(host_process_mode=HostProcessMode.TRUSTED_LOCAL)
 
 
-def signed_in_host_process_mode() -> HostProcessMode:
-    """Shell access for a signed-in person's own chats and task runs.
+_HOST_CLI_FALSE = frozenset({'0', 'false', 'no', 'off'})
+_HOST_CLI_TRUE = frozenset({'1', 'true', 'yes', 'on'})
+_HOST_CLI_POLICY_CACHE_TTL = 5.0
+_host_cli_cache_lock = threading.Lock()
+_host_cli_cache: tuple[float, str, str, HostProcessMode] | None = None
 
-    Only the desktop app's local engine (COGNITRIX_DESKTOP=1, bound to
-    127.0.0.1) grants it: there the person is the machine's owner, and Bash
-    stays confined to the working folder with risky commands still needing
-    approval. A shared web server keeps the categorical denial.
+
+def invalidate_host_cli_policy_cache() -> None:
+    """Clear the short-lived single-user host-CLI policy cache."""
+    global _host_cli_cache
+    with _host_cli_cache_lock:
+        _host_cli_cache = None
+
+
+def _env_or_setting(name: str) -> str:
+    env_val = os.environ.get(name)
+    if env_val is not None:
+        return env_val.strip().lower()
+    try:
+        from cognitrix import app_settings
+
+        return str(app_settings.get(name, '') or '').strip().lower()
+    except Exception:
+        return ''
+
+
+def _is_guest_context() -> bool:
+    try:
+        from cognitrix.safety.permissions import guest_run
+
+        return bool(guest_run.get())
+    except Exception:
+        return False
+
+
+def _active_sqlite_db_path() -> str:
+    try:
+        from odbms import DBMS
+
+        db = getattr(DBMS, 'Database', None)
+        if db is None or getattr(db, 'dbms', '') != 'sqlite':
+            return ''
+        cfg = getattr(db, 'config', None)
+        path = str(cfg.get('database') or '') if isinstance(cfg, dict) else ''
+        if not path or path == ':memory:' or not os.path.isfile(path):
+            return ''
+        return os.path.abspath(path)
+    except Exception:
+        return ''
+
+
+def _count_registered_users_sqlite(db_path: str) -> int | None:
+    if not db_path:
+        return None
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=0.5)
+        row = conn.execute('SELECT COUNT(*) FROM users').fetchone()
+        if row is None:
+            return None
+        return int(row[0])
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def signed_in_host_process_mode() -> HostProcessMode:
+    """Host-process / CLI harness access for a signed-in person's own turns.
+
+    Policy (Decision 2B):
+    - Public share links and guest contexts are always ``DENY``.
+    - Explicit kill-switch ``COGNITRIX_ALLOW_HOST_CLIS`` in
+      ``{"0","false","no","off"}`` always returns ``DENY``.
+    - Desktop (``COGNITRIX_DESKTOP=1``) or explicit opt-in
+      ``COGNITRIX_ALLOW_HOST_CLIS`` in ``{"1","true","yes","on"}`` returns
+      ``TRUSTED_LOCAL``.
+    - Otherwise, auto-allows ``TRUSTED_LOCAL`` ONLY on single-user installs
+      where public signup/registration is disabled AND registered user count
+      ``<= 1`` (fail-closed to ``DENY`` on open signup, ``> 1`` users, or any
+      DB/configuration error).
     """
-    if os.environ.get('COGNITRIX_DESKTOP') == '1':
+    global _host_cli_cache
+
+    if _is_guest_context():
+        return HostProcessMode.DENY
+
+    allow_clis = _env_or_setting('COGNITRIX_ALLOW_HOST_CLIS')
+    if allow_clis in _HOST_CLI_FALSE:
+        return HostProcessMode.DENY
+    if os.environ.get('COGNITRIX_DESKTOP') == '1' or allow_clis in _HOST_CLI_TRUE:
         return HostProcessMode.TRUSTED_LOCAL
-    return HostProcessMode.DENY
+
+    signup_raw = _env_or_setting('COGNITRIX_ALLOW_SIGNUP')
+    if signup_raw in _HOST_CLI_TRUE:
+        return HostProcessMode.DENY
+
+    db_path = _active_sqlite_db_path()
+    if not db_path:
+        return HostProcessMode.DENY
+
+    now = time.monotonic()
+    with _host_cli_cache_lock:
+        if (
+            _host_cli_cache is not None
+            and now - _host_cli_cache[0] < _HOST_CLI_POLICY_CACHE_TTL
+            and _host_cli_cache[1] == db_path
+            and _host_cli_cache[2] == signup_raw
+        ):
+            return _host_cli_cache[3]
+
+    user_count = _count_registered_users_sqlite(db_path)
+    if user_count is None:
+        return HostProcessMode.DENY
+
+    # Cognitrix closes signup automatically once the first account exists
+    # unless COGNITRIX_ALLOW_SIGNUP is truthy; an explicit false value closes
+    # signup even when user_count == 0.
+    registration_disabled = (signup_raw in _HOST_CLI_FALSE) or (signup_raw == '' and user_count >= 1)
+    mode = (
+        HostProcessMode.TRUSTED_LOCAL
+        if (registration_disabled and user_count <= 1)
+        else HostProcessMode.DENY
+    )
+    with _host_cli_cache_lock:
+        _host_cli_cache = (now, db_path, signup_raw, mode)
+    return mode
+
+
+def host_clis_allowed() -> bool:
+    """True when host CLI harnesses are allowed on this engine for signed-in users."""
+    return signed_in_host_process_mode() == HostProcessMode.TRUSTED_LOCAL
 
 
 def delegated_execution_context(

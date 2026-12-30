@@ -174,7 +174,14 @@ async def test_desktop_task_runs_get_the_shell(db, monkeypatch):
                             requested_by=None, acl_agent_ids=[], acl_team_id=None)
 
     monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+    monkeypatch.delenv('COGNITRIX_ALLOW_HOST_CLIS', raising=False)
+    # Single-user closed-signup install auto-allows trusted local host CLIs (Decision 2B).
+    assert (await reconstruct_tool_context(run, task)).host_process_mode is HostProcessMode.TRUSTED_LOCAL
+    # Explicit kill-switch or open signup denies non-desktop host access.
+    monkeypatch.setenv('COGNITRIX_ALLOW_HOST_CLIS', '0')
     assert (await reconstruct_tool_context(run, task)).host_process_mode is HostProcessMode.DENY
+    monkeypatch.delenv('COGNITRIX_ALLOW_HOST_CLIS', raising=False)
     monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
     assert (await reconstruct_tool_context(run, task)).host_process_mode is HostProcessMode.TRUSTED_LOCAL
+    # Unowned scheduler run (no owner_id / requested_by) stays DENY.
     assert (await reconstruct_tool_context(sched, task)).host_process_mode is HostProcessMode.DENY

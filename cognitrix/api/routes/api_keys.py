@@ -31,6 +31,7 @@ def _project(key: APIKey) -> dict:
         'expires_at': key.expires_at,
         'last_used_at': key.last_used_at,
         'revoked': key.revoked,
+        'allow_host_clis': bool(getattr(key, 'allow_host_clis', False)),
         'created_at': str(getattr(key, 'created_at', '') or ''),
     }
 
@@ -42,6 +43,7 @@ class CreateKeyRequest(BaseModel):
     allowed_teams: list[str] = []
     expires_at: str | None = None
     rate_limit: int | None = None
+    allow_host_clis: bool = False
 
 
 @api_keys_api.get('')
@@ -80,6 +82,7 @@ async def create_key(body: CreateKeyRequest, ctx: AuthContext = Depends(jwt_only
         webhook_secret=secrets.token_hex(32),
         rate_limit=body.rate_limit,
         expires_at=expires_at,
+        allow_host_clis=bool(body.allow_host_clis),
     )
     await key.save()
 

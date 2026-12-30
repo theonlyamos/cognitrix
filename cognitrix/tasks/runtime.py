@@ -382,8 +382,31 @@ class LLMRuntimeSnapshot(BaseModel):
     context_window: int = Field(default=0, ge=0)
     supports_tool_use: bool = True
     is_multimodal: bool = True
+    harness_mode: str = ""
+    reasoning_effort: str = ""
+    fast_mode: bool = False
     extra_body: dict[str, Any] = Field(default_factory=dict)
     response_format: dict[str, Any] | None = None
+
+    @field_validator("harness_mode", mode="before")
+    @classmethod
+    def _clean_harness_mode(cls, value):
+        if value is None:
+            return ""
+        text = str(value).strip().lower().replace("-", "_")
+        if text and text not in ("read_only", "ask", "edit", "full"):
+            raise ValueError(f"Invalid harness_mode: {value!r}")
+        return text
+
+    @field_validator("reasoning_effort", mode="before")
+    @classmethod
+    def _clean_reasoning_effort(cls, value):
+        return "" if value is None else str(value).strip().lower()
+
+    @field_validator("fast_mode", mode="before")
+    @classmethod
+    def _clean_fast_mode(cls, value):
+        return bool(value) if value is not None else False
 
     @field_validator("base_url", mode="before")
     @classmethod
@@ -728,6 +751,9 @@ def build_runtime_snapshot(
             context_window=llm.context_window,
             supports_tool_use=llm.supports_tool_use,
             is_multimodal=llm.is_multimodal,
+            harness_mode=str(getattr(llm, "harness_mode", "") or ""),
+            reasoning_effort=str(getattr(llm, "reasoning_effort", "") or ""),
+            fast_mode=bool(getattr(llm, "fast_mode", False)),
             extra_body=copy.deepcopy(llm.extra_body or {}),
             response_format=copy.deepcopy(llm.response_format),
         ),
@@ -790,6 +816,9 @@ def instantiate_runtime(
     llm.context_window = snapshot.llm.context_window
     llm.supports_tool_use = snapshot.llm.supports_tool_use
     llm.is_multimodal = snapshot.llm.is_multimodal
+    llm.harness_mode = snapshot.llm.harness_mode
+    llm.reasoning_effort = snapshot.llm.reasoning_effort
+    llm.fast_mode = snapshot.llm.fast_mode
     llm.extra_body = _thaw_json(snapshot.llm.extra_body)
     llm.response_format = (
         None if snapshot.llm.response_format is None

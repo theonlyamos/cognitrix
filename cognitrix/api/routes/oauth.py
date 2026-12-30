@@ -188,6 +188,9 @@ async def sign_in_with(provider: str, email: str, name: str) -> User:
     # No password: this account signs in with the provider only.
     user = User(name=name, email=email, password='')
     await user.save()
+    from cognitrix.tools.utils import invalidate_host_cli_policy_cache
+
+    invalidate_host_cli_policy_cache()
     return user
 
 

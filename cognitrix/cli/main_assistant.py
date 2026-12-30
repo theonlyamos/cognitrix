@@ -31,7 +31,15 @@ PROFILE_ENV = 'COGNITRIX_MAIN_ASSISTANT'
 LEGACY_NAME = 'Assistant'
 # Fields of the main assistant handed to the sandbox CLI. Keys and connected
 # apps never are: the sandbox gets model keys only as proxy placeholders.
-_PROFILE_LLM_FIELDS = ('provider', 'model', 'temperature', 'max_tokens', 'reasoning_effort')
+_PROFILE_LLM_FIELDS = (
+    'provider',
+    'model',
+    'temperature',
+    'max_tokens',
+    'reasoning_effort',
+    'harness_mode',
+    'fast_mode',
+)
 # Linux caps one environment entry (NAME=value) at 128 KiB; base64 adds a third.
 _ENV_ENTRY_LIMIT = 128 * 1024
 _PROFILE_MAX_BYTES = 90_000
@@ -100,12 +108,18 @@ def profile_of(agent: Any) -> dict[str, Any]:
     """What the sandbox CLI needs to act as ``agent``."""
     llm = getattr(agent, 'llm', None)
     tools = [str(getattr(t, 'name', '') or '') for t in (getattr(agent, 'tools', None) or [])]
+    llm_fields: dict[str, Any] = {}
+    if llm is not None:
+        for f in _PROFILE_LLM_FIELDS:
+            val = getattr(llm, f, None)
+            if isinstance(val, bool) or val:
+                llm_fields[f] = val
     return {
         'id': str(agent.id),
         'name': str(agent.name),
         'description': str(getattr(agent, 'description', '') or ''),
         'system_prompt': str(getattr(agent, 'system_prompt', '') or ''),
-        'llm': {f: getattr(llm, f) for f in _PROFILE_LLM_FIELDS if llm is not None and getattr(llm, f, None)},
+        'llm': llm_fields,
         'tools': [t for t in tools if t],
     }
 

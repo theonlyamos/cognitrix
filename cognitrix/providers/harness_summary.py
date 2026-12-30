@@ -40,15 +40,33 @@ from typing import Any
 
 __all__ = (
     'BACKGROUND_SUMMARY_HARNESSES',
+    'STRICT_TOOL_FREE_HARNESSES',
+    'HEADLESS_HARNESSES',
     'UNSAFE_SUMMARY_REASONS',
     'can_background_summarize',
+    'can_complete_headless',
     'build_background_summary_command',
+    'build_headless_command',
     'summary_surface_matrix',
 )
 
 BACKGROUND_SUMMARY_HARNESSES: frozenset[str] = frozenset({'claude-code', 'opencode'})
 """CLIs that support a verified strict tool-free headless background summary
 for CLI-only users when no separate API key is configured."""
+
+STRICT_TOOL_FREE_HARNESSES: frozenset[str] = BACKGROUND_SUMMARY_HARNESSES
+"""Harnesses with CLI-enforced zero-tool, no-MCP, no-persistence isolation flags
+(``claude-code`` and ``opencode``). Preferred first when ``strict_tool_free=True``
+or when processing untrusted content."""
+
+HEADLESS_HARNESSES: frozenset[str] = frozenset({
+    'claude-code',
+    'codex',
+    'copilot-cli',
+    'opencode',
+    'antigravity-cli',
+})
+"""All built-in CLI harnesses supported by ``harness.complete_headless()``."""
 
 UNSAFE_SUMMARY_REASONS: dict[str, str] = {
     'codex': (
@@ -177,6 +195,152 @@ def build_background_summary_command(
     from cognitrix.providers.harness import HarnessError
 
     raise HarnessError(f'{key!r} does not support isolated background summarization.')
+
+
+def can_complete_headless(
+    provider: str | None,
+    *,
+    strict_tool_free: bool = False,
+) -> tuple[bool, str]:
+    """Return ``(usable, program_or_reason)`` for headless one-shot CLI completion.
+
+    When ``strict_tool_free=True``, only harnesses in
+    ``STRICT_TOOL_FREE_HARNESSES`` (``claude-code``, ``opencode``) are accepted.
+    """
+    key = _normalize_key(provider)
+    if strict_tool_free:
+        return can_background_summarize(key)
+    if key not in HEADLESS_HARNESSES:
+        return False, f'{key or "This provider"} does not support headless CLI completion.'
+
+    from cognitrix.providers import harness
+    from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
+
+    label = harness.HARNESSES[key].label
+    if signed_in_host_process_mode() == HostProcessMode.DENY:
+        return False, f'{label} runs only on trusted local/single-user hosts, not on this server.'
+    program = harness.find_program(key)
+    if not program:
+        return False, f'{label} is not installed on this computer.'
+    return True, program
+
+
+def build_headless_command(
+    key: str,
+    program: str,
+    *,
+    model: str = '',
+    cwd: str = '',
+    image_paths: list[str] | tuple[str, ...] = (),
+    stream_input: bool = False,
+) -> tuple[list[str], dict[str, str]]:
+    """Build an isolated, non-interactive, zero-MCP, tool-restricted CLI command
+    for one-shot headless completion across all 5 built-in harnesses.
+
+    Always targets the empty throwaway ``cwd`` with no MCP bridge and no
+    workspace mount. Harnesses in ``STRICT_TOOL_FREE_HARNESSES`` disable all
+    built-in tools and user configs at the CLI layer; the other 3 use their
+    strongest verified read-only/sandbox/non-interactive flags.
+    """
+    canonical = _normalize_key(key)
+    images = [str(p) for p in (image_paths or ()) if str(p)]
+
+    if canonical == 'claude-code':
+        argv = [
+            program, '-p',
+            '--output-format', 'stream-json',
+            '--verbose',
+            '--permission-mode', 'plan',
+            '--tools', '',
+            '--strict-mcp-config',
+            '--setting-sources', '',
+            '--no-session-persistence',
+            '--disable-slash-commands',
+        ]
+        if stream_input:
+            argv += ['--input-format', 'stream-json']
+        if model:
+            argv += ['--model', model]
+        return argv, {}
+
+    if canonical == 'opencode':
+        config = {
+            'permission': {
+                '*': 'deny',
+                'edit': 'deny',
+                'bash': 'deny',
+                'webfetch': 'deny',
+                'external_directory': 'deny',
+            },
+            'mcp': {},
+        }
+        argv = [program, 'run', '--format', 'json', '--pure']
+        if cwd:
+            argv += ['--dir', cwd]
+        if model:
+            argv += ['-m', model]
+        for img in images:
+            argv += ['-f', img]
+        return argv, {'OPENCODE_CONFIG_CONTENT': json.dumps(config)}
+
+    if canonical == 'codex':
+        argv = [
+            program, 'exec',
+            '--json',
+            '--skip-git-repo-check',
+            '--sandbox', 'read-only',
+            '--ephemeral',
+            '--ignore-user-config',
+            '--ignore-rules',
+            '--color', 'never',
+        ]
+        if cwd:
+            argv += ['-C', cwd]
+        if model:
+            argv += ['-m', model]
+        for img in images:
+            argv += ['-i', img]
+        argv.append('-')
+        return argv, {}
+
+    if canonical == 'copilot-cli':
+        argv = [
+            program,
+            '--output-format', 'json',
+            '--no-color',
+            '--no-ask-user',
+            '--no-auto-update',
+            '--no-custom-instructions',
+            '--disable-builtin-mcps',
+            '--disallow-temp-dir',
+            '--mode', 'plan',
+            '--deny-tool', 'shell',
+            '--deny-tool', 'write',
+        ]
+        if cwd:
+            argv += ['-C', cwd]
+        if model:
+            argv += ['--model', model]
+        for img in images:
+            argv += ['--attachment', img]
+        return argv, {}
+
+    if canonical == 'antigravity-cli':
+        argv = [
+            program,
+            '--input-format', 'stream-json',
+            '--output-format', 'stream-json',
+            '--mode', 'plan',
+            '--disable-slash-commands',
+            '--sandbox',
+        ]
+        if model:
+            argv += ['--model', model]
+        return argv, {}
+
+    from cognitrix.providers.harness import HarnessError
+
+    raise HarnessError(f'{key!r} does not support headless CLI completion.')
 
 
 def summary_surface_matrix() -> dict[str, dict[str, Any]]:
