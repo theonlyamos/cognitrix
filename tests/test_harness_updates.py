@@ -294,6 +294,7 @@ def _client(monkeypatch, desktop: bool = True):
     from cognitrix.api.routes import system
 
     monkeypatch.setenv('COGNITRIX_DESKTOP', '1' if desktop else '0')
+    monkeypatch.setenv('COGNITRIX_ALLOW_HOST_CLIS', '1' if desktop else '0')
     app = FastAPI()
     app.include_router(system.system_api)
     ctx = AuthContext(user=SimpleNamespace(id='u1', name='Amos'))

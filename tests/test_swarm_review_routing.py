@@ -345,7 +345,12 @@ async def test_review_falls_back_to_leads_tool_free_cli_and_bare_cli_preference(
     assert 'summary' not in cli_guards[0].lower()
 
     # Also verify spawn_workers preflight produces no warning when a tool-free CLI preference is set.
+    from dataclasses import replace
+
+    from cognitrix.tools.utils import current_execution_context, set_execution_context
+
     await _lead()
+    set_execution_context(replace(current_execution_context(), host_process_mode=HostProcessMode.TRUSTED_LOCAL))
     outcome = await _call(spawn_workers, title='Bare CLI Pref', review=True, workers=[{'name': 'w2', 'brief': 'check'}])
     assert outcome.status == 'success'
     assert 'Warning: automatic review is enabled' not in outcome.text

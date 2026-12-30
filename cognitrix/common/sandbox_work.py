@@ -282,7 +282,7 @@ def _wrap_command_with_mcp_bridge(canonical: str, argv: list[str], bridge_url: s
             'trap \'rm -f "$__cgx_mcp"\' EXIT && '
             f'(umask 077 && jq -n --arg url "${MCP_BRIDGE_URL_ENV}" --arg auth "Bearer ${MCP_BRIDGE_TOKEN_ENV}" '
             f'\'{{"mcpServers":{{"{SERVER_NAME}":{{"type":"http","url":$url,"tools":["*"],'
-            '"headers":{"Authorization":$auth}}}}}}\' '
+            '"headers":{"Authorization":$auth}}}}\' '
             '> "$__cgx_mcp") && '
             f'{cmd} --additional-mcp-config "@$__cgx_mcp" --allow-tool {SERVER_NAME}'
         )

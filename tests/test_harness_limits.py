@@ -369,7 +369,9 @@ async def test_limits_route_lists_the_clis(db, monkeypatch):
     hl.note('claude-code', [hl.window('five_hour', '5-hour session', 30, None, 300)], plan='Max')
     # A shared server never runs the CLIs for signed-in people: nothing to show.
     monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+    monkeypatch.setenv('COGNITRIX_ALLOW_HOST_CLIS', '0')
     assert (await routes.get_harness_limits(False, False, ctx))['clis'] == []
+    monkeypatch.delenv('COGNITRIX_ALLOW_HOST_CLIS', raising=False)
     monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
     got = await routes.get_harness_limits(False, False, ctx)
     assert {c['key'] for c in got['clis']} == {'claude-code', 'codex'}

@@ -68,12 +68,12 @@ def test_backups_keep_to_the_workers_provider_rules(monkeypatch):
 
     monkeypatch.setattr(base, 'LLM', lambda **kw: SimpleNamespace(response_format=None, **kw))
     monkeypatch.setattr(backup, 'enabled', lambda: True)
-    monkeypatch.setattr(backup, '_usable', lambda provider: provider in {'anthropic', 'google'})
+    monkeypatch.setattr(backup, '_usable', lambda provider, model='': provider in {'anthropic', 'google'})
     monkeypatch.setattr(backup, 'known_down', lambda llm: False)
     monkeypatch.setattr(backup, 'AUTO_ORDER', ['google', 'anthropic'])
     monkeypatch.setattr(app_settings, 'get', lambda key, default='': '')
-    monkeypatch.setattr(settings, 'get_default_model', lambda provider: {'google': 'gemini-3.6-flash',
-                                                                          'anthropic': 'claude-haiku-5-5'}[provider])
+    monkeypatch.setattr(type(settings), 'get_default_model', lambda self, provider: {'google': 'gemini-3.6-flash',
+                                                                                     'anthropic': 'claude-haiku-5-5'}[provider])
     llm = SimpleNamespace(provider='openai', model='gpt-6.2-sol', temperature=0.2, max_tokens=1000,
                           reasoning_effort=None, response_format=None)
     assert backup.backup_for(llm).provider == 'google'

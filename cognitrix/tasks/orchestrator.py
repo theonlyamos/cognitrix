@@ -208,7 +208,9 @@ def _prepare_proactive_run(task: Any, run_rec: Any, roster: Sequence[Agent]) -> 
         for agent in roster:
             llm = getattr(agent, 'llm', None)
             if llm is not None:
-                agent.llm = side_llm(llm)
+                small = side_llm(llm)
+                if not getattr(small, 'is_headless_harness', False):
+                    agent.llm = small
     if kind == 'brief':
         from cognitrix.tools.base import ToolManager
 

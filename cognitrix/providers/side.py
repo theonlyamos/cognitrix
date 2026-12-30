@@ -120,25 +120,52 @@ def _apply_side_tuning(copy_llm: Any, source_effort: Any) -> Any:
     return copy_llm
 
 
-def side_llm(llm: Any) -> Any:
+def side_llm(llm: Any, *, strict_tool_free: bool = False) -> Any:
     """``llm`` for side work: the named small model, else its provider's own.
     Clamps reasoning effort low and sets ``text_verbosity='low'``.
+    When ``COGNITRIX_SIDE_MODEL`` names a coding-agent CLI harness, adapts it
+    to ``HeadlessHarnessLLM`` (respecting ``caller_host_process_mode()`` and
+    ``strict_tool_free``) rather than constructing a raw CLI ``LLM``.
     The same object comes back when there is nothing smaller or lighter to use."""
     if llm is None or not enabled():
         return llm
     from cognitrix import app_settings
-    from cognitrix.providers import backup, base, catalog
+    from cognitrix.providers import backup, base, catalog, harness
     from cognitrix.providers.backup import _usable, parse_choice
     from cognitrix.providers.harness import is_harness
 
     provider = str(getattr(llm, 'provider', '') or '').lower()
-    if is_harness(provider) or getattr(llm, 'side_for', ''):
+    if is_harness(provider) or getattr(llm, 'is_headless_harness', False) or getattr(llm, 'side_for', ''):
         return llm
     source_effort = getattr(llm, 'reasoning_effort', '')
     original = f'{provider}/{llm.model}'
     named_provider, named_model = parse_choice(app_settings.get('COGNITRIX_SIDE_MODEL', ''))
     try:
-        if (named_provider and named_model and _usable(named_provider)
+        if named_provider and is_harness(named_provider):
+            pref_cli_key = harness.harness_key(named_provider)
+            if (
+                pref_cli_key
+                and _usable(pref_cli_key, named_model)
+                and catalog.allowed(pref_cli_key, backup.worker_rules.get())
+            ):
+                wrapped, _cli_why = _resolve_headless_cli_llm(
+                    llm,
+                    rules=backup.worker_rules.get(),
+                    preferred=(pref_cli_key, named_model),
+                    tier='fast',
+                    strict_tool_free=strict_tool_free,
+                )
+                if wrapped is not None and wrapped.provider == pref_cli_key:
+                    temp = getattr(llm, 'temperature', None)
+                    if temp is not None:
+                        wrapped.temperature = float(temp)
+                    max_tok = getattr(llm, 'max_tokens', None)
+                    if max_tok is not None:
+                        wrapped.max_tokens = int(max_tok)
+                    _apply_side_tuning(wrapped, source_effort)
+                    wrapped.side_for = original
+                    return wrapped
+        elif (named_provider and named_model and _usable(named_provider)
                 and catalog.allowed(named_provider, backup.worker_rules.get())):
             if named_provider == provider:
                 if named_model == llm.model:

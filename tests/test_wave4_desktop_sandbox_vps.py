@@ -487,3 +487,63 @@ def test_sandbox_work_run_merges_caller_and_bridge_no_proxy(monkeypatch):
     assert 'host.docker.internal' in np_upper
     assert 'corp.internal' in np_lower
     assert 'host.docker.internal' in np_lower
+
+
+def test_sandbox_mcp_bridge_jq_filters_are_valid_json_expressions(monkeypatch):
+    import shlex
+    import shutil
+
+    monkeypatch.setenv(sw.SANDBOX_MCP_BRIDGE_ENV, '1')
+    bridge = SimpleNamespace(
+        url='http://172.17.0.1:41234/mcp/turn-path-tok',
+        bearer_token='turn-secret-bearer',
+    )
+    auth_header = f'Bearer {bridge.bearer_token}'
+    jq_bin = shutil.which('jq')
+
+    for cli_key, argv in (
+        ('claude', ['claude', '-p']),
+        ('copilot-cli', ['copilot', '-s']),
+        ('antigravity', ['agy', '--output-format', 'text']),
+    ):
+        cmd, _env = sw.inject_sandbox_mcp_bridge(cli_key, argv, {}, bridge=bridge)
+        tokens = shlex.split(cmd)
+        jq_idx = tokens.index('jq')
+        # Locate the <jq filter> argument immediately following `--arg auth ...`.
+        auth_idx = tokens.index('auth', jq_idx)
+        jq_filter = tokens[auth_idx + 2]
+
+        # Brace balance check catches extra/missing braces even when jq is absent.
+        assert jq_filter.count('{') == jq_filter.count('}') == 4, (cli_key, jq_filter)
+        assert jq_filter.startswith('{') and jq_filter.endswith('}'), (cli_key, jq_filter)
+
+        # Structural JSON check by substituting $url and $auth jq variables.
+        expected = sw.sandbox_mcp_config(cli_key, bridge.url, bridge.bearer_token)
+        rendered = (
+            jq_filter
+            .replace('$url', json.dumps(bridge.url))
+            .replace('$auth', json.dumps(auth_header))
+        )
+        assert json.loads(rendered) == expected
+
+        # Validate with real jq when available: both -n mode and against {} / existing JSON.
+        if jq_bin:
+            res_null = subprocess.run(
+                [jq_bin, '-n', '--arg', 'url', bridge.url, '--arg', 'auth', auth_header, jq_filter],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert res_null.returncode == 0, f'{cli_key} jq -n failed: {res_null.stderr}'
+            assert json.loads(res_null.stdout) == expected
+
+            for sample_input in ('{}', '{"existing": true, "mcpServers": {"other": {"url": "http://x"}}}'):
+                res_in = subprocess.run(
+                    [jq_bin, '--arg', 'url', bridge.url, '--arg', 'auth', auth_header, jq_filter],
+                    input=sample_input,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert res_in.returncode == 0, f'{cli_key} jq on {sample_input!r} failed: {res_in.stderr}'
+                assert json.loads(res_in.stdout) == expected

@@ -144,7 +144,10 @@ async def test_create_assistant_on_a_coding_agent_cli(db, monkeypatch):
     from cognitrix.agents import Agent
     from cognitrix.api.routes import onboarding
     from cognitrix.providers import harness
+    from cognitrix.tools.utils import invalidate_host_cli_policy_cache
 
+    monkeypatch.setenv('COGNITRIX_ALLOW_HOST_CLIS', '1')
+    invalidate_host_cli_policy_cache()
     monkeypatch.setattr(harness, 'find_program', lambda key: '/usr/bin/codex' if key == 'codex' else None)
     user = await _user()
     with pytest.raises(HTTPException) as exc:

@@ -1265,3 +1265,128 @@ async def test_openai_compat_streaming_reports_provider_failures(monkeypatch, mo
     assert len(error_frames) == 1
     assert error_frames[0]['error']['code'] == expected_code
     assert error_frames[0]['error']['message']
+
+
+@pytest.mark.asyncio
+async def test_side_llm_and_dream_llm_adapt_named_cli_side_model_to_headless(monkeypatch):
+    from cognitrix.assistant import setup as assistant_setup
+    from cognitrix.config import settings
+    from cognitrix.memory import dream
+    from cognitrix.usage import harness_limits
+
+    monkeypatch.setattr(tool_utils, 'signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+    monkeypatch.setattr(type(settings), 'has_api_key', lambda self, p: p == 'openai')
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: 'sk-openai' if p == 'openai' else '')
+    monkeypatch.setattr(
+        harness,
+        'find_program',
+        lambda key: f'/usr/bin/{key}' if key in ('claude-code', 'codex') else None,
+    )
+    monkeypatch.setattr(
+        harness,
+        'installed',
+        lambda: {'claude-code': '/usr/bin/claude-code', 'codex': '/usr/bin/codex'},
+    )
+    monkeypatch.setattr(harness_limits, 'snapshot', lambda local=True: {'clis': []})
+    monkeypatch.setattr(harness_limits, 'blocking', lambda _k, _m: {'blocked': False, 'denied': False, 'back_at': None})
+    monkeypatch.setattr(side, '_cached_live_models', lambda _p: [])
+
+    async def _forbid_raw(*_a, **_kw):
+        raise AssertionError('Raw harness runner must not be called for detached side/dream work')
+
+    monkeypatch.setattr(harness, 'stream', _forbid_raw)
+    monkeypatch.setattr(harness, 'respond', _forbid_raw)
+
+    headless_calls: list[dict] = []
+
+    async def _fake_headless(provider, model, prompt, **kw):
+        headless_calls.append({'provider': provider, 'model': model, 'prompt': prompt, **kw})
+        return LLMResponse(chunks=['{"ok": true}'], finish_reason='stop')
+
+    monkeypatch.setattr(harness, 'complete_headless', _fake_headless)
+
+    api_llm = LLM(provider='openai', model='gpt-5.4', api_key='sk-openai', reasoning_effort='high')
+    api_agent = SimpleNamespace(id='agent-api', llm=api_llm)
+
+    async def _main(_uid):
+        return api_agent
+
+    monkeypatch.setattr(assistant_setup, 'main_assistant', _main)
+
+    # 1. Named CLI COGNITRIX_SIDE_MODEL adapts to HeadlessHarnessLLM in side_llm() and dream_llm().
+    app_settings.override('COGNITRIX_SIDE_MODEL', 'claude-code:claude-haiku-5-5')
+    try:
+        small = side.side_llm(api_llm)
+        assert isinstance(small, side.HeadlessHarnessLLM)
+        assert small.is_headless_harness is True
+        assert small.supports_tool_use is False
+        assert (small.provider, small.model) == ('claude-code', 'claude-haiku-5-5')
+        assert small.side_for == 'openai/gpt-5.4'
+        assert small.text_verbosity == 'low'
+        r1 = await small([{'role': 'user', 'content': 'ping'}], stream=False)
+        assert r1.error is None and r1.llm_response == '{"ok": true}'
+
+        d_llm, d_aid = await dream.dream_llm('u1')
+        assert d_aid == 'agent-api'
+        assert isinstance(d_llm, side.HeadlessHarnessLLM)
+        assert (d_llm.provider, d_llm.model) == ('claude-code', 'claude-haiku-5-5')
+        r2 = await d_llm([{'role': 'user', 'content': 'tidy'}], stream=False)
+        assert r2.error is None and len(headless_calls) == 2
+
+        # 2. Explicit DENY caller context fails closed to the API provider's small model.
+        denied_ctx = tool_utils.ToolExecutionContext(
+            user_id='u1',
+            api_key_id='key-deny',
+            scopes=frozenset({'chat'}),
+            host_process_mode=HostProcessMode.DENY,
+        )
+        tok = tool_utils.set_execution_context(denied_ctx)
+        try:
+            denied_side = side.side_llm(api_llm)
+            assert not isinstance(denied_side, side.HeadlessHarnessLLM)
+            assert not harness.is_harness(denied_side.provider)
+            assert (denied_side.provider, denied_side.model) == ('openai', side.SMALL_MODELS['openai'])
+
+            denied_dream, _ = await dream.dream_llm('u1')
+            assert not isinstance(denied_dream, side.HeadlessHarnessLLM)
+            assert not harness.is_harness(denied_dream.provider)
+            assert (denied_dream.provider, denied_dream.model) == ('openai', side.SMALL_MODELS['openai'])
+        finally:
+            tool_utils.reset_execution_context(tok)
+
+        # TurnInfo DENY also fails closed to the API small model.
+        turn_tok = harness.turn.set(harness.TurnInfo(
+            session_id='s1', folders=(), host_process_mode=HostProcessMode.DENY,
+        ))
+        try:
+            denied_turn = side.side_llm(api_llm)
+            assert not harness.is_harness(denied_turn.provider)
+            assert (denied_turn.provider, denied_turn.model) == ('openai', side.SMALL_MODELS['openai'])
+        finally:
+            harness.turn.reset(turn_tok)
+
+        # 3. strict_tool_free=True succeeds for strict CLI (claude-code).
+        strict_ok = side.side_llm(api_llm, strict_tool_free=True)
+        assert isinstance(strict_ok, side.HeadlessHarnessLLM)
+        assert strict_ok.provider == 'claude-code' and strict_ok.strict_tool_free is True
+
+        # 4. Bare CLI provider (no :model) resolves fast-tier HeadlessHarnessLLM.
+        app_settings.override('COGNITRIX_SIDE_MODEL', 'claude-code')
+        bare = side.side_llm(api_llm)
+        assert isinstance(bare, side.HeadlessHarnessLLM)
+        assert bare.provider == 'claude-code'
+        assert bare.model == side.HARNESS_FAST_MODELS['claude-code'][0]
+
+        # 5. strict_tool_free=True with non-strict CLI (codex) fails closed to API small model
+        #    without silently swapping to another CLI or returning a raw CLI LLM.
+        app_settings.override('COGNITRIX_SIDE_MODEL', 'codex:gpt-5.4-mini')
+        non_strict_ok = side.side_llm(api_llm, strict_tool_free=False)
+        assert isinstance(non_strict_ok, side.HeadlessHarnessLLM)
+        assert (non_strict_ok.provider, non_strict_ok.model) == ('codex', 'gpt-5.4-mini')
+
+        strict_denied = side.side_llm(api_llm, strict_tool_free=True)
+        assert not isinstance(strict_denied, side.HeadlessHarnessLLM)
+        assert not harness.is_harness(strict_denied.provider)
+        assert (strict_denied.provider, strict_denied.model) == ('openai', side.SMALL_MODELS['openai'])
+    finally:
+        app_settings.override('COGNITRIX_SIDE_MODEL', None)
