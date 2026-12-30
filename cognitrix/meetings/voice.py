@@ -182,11 +182,10 @@ class Voice:
     def __bool__(self) -> bool:
         if not self.provider:
             return False
-        from cognitrix.providers.speech import SPEECH_PROVIDERS
+        from cognitrix.providers.speech import SPEECH_PROVIDERS, speech_provider_ready
 
-        spec = SPEECH_PROVIDERS.get(self.provider)
-        if spec is not None and not spec.needs_key:
-            return True
+        if self.provider in SPEECH_PROVIDERS:
+            return speech_provider_ready(self.provider, self.api_key)
         return bool(self.api_key)
 
 

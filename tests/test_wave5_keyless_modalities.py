@@ -58,7 +58,7 @@ async def test_search_falls_back_to_searxng_when_brave_key_missing(monkeypatch):
                 ]
             }
 
-    def fake_get(url, *, params, headers, timeout):
+    def fake_get(url, *, params, headers, timeout, **_kw):
         captured.update(url=url, params=params, headers=headers, timeout=timeout)
         return _Resp()
 
@@ -105,7 +105,7 @@ async def test_search_falls_back_to_duckduckgo_html_when_keyless(monkeypatch):
         def raise_for_status(self):
             return None
 
-    def fake_get(url, *, params, headers, timeout):
+    def fake_get(url, *, params, headers, timeout, **_kw):
         captured.update(url=url, params=params, headers=headers, timeout=timeout)
         return _Resp()
 
@@ -396,7 +396,7 @@ def _live_voice_client(monkeypatch, *, reader_provider='', talker_provider='', t
     from cognitrix.api.routes import live_voice as routes
     from cognitrix.common.security import AuthContext, get_auth_context, jwt_only
     from cognitrix.meetings import voice
-    from cognitrix.providers import transcription
+    from cognitrix.providers import speech, transcription
 
     async def fake_voices_for(_user_id, _settings):
         reader = voice.Voice(reader_provider, '' if reader_provider == 'local' else 'k', 'default') if reader_provider else voice.Voice()
@@ -406,6 +406,7 @@ def _live_voice_client(monkeypatch, *, reader_provider='', talker_provider='', t
     async def fake_load(_user_key):
         return None
 
+    monkeypatch.setattr(speech, 'local_tts_backend', lambda: 'piper' if reader_provider == 'local' else '')
     monkeypatch.setattr(voice, 'voices_for', fake_voices_for)
     monkeypatch.setattr(audio, '_load', fake_load)
     monkeypatch.setattr(audio, '_effective', lambda _row: (stt_provider, stt_model, ''))
@@ -660,3 +661,153 @@ async def test_quick_ask_direct_show_stages_screenshot_with_headless_harness(mon
     assert shown_args['x'] == 200.0
     assert shown_args['y'] == 100.0
     assert shown_args['window_id'] == 42
+
+
+# ---------------------------------------------------------------------------
+# Audit regression tests: Findings 2, 6, 7
+# ---------------------------------------------------------------------------
+
+
+def test_piper_and_local_voice_reject_path_traversal_and_flags(tmp_path, monkeypatch):
+    from cognitrix.config import settings
+    from cognitrix.providers import speech
+
+    monkeypatch.setattr(settings, 'workdir', tmp_path)
+    monkeypatch.setattr(speech, '_piper_binary', lambda: '/usr/local/bin/piper')
+
+    for bad in ('/tmp/evil.onnx', '../evil.onnx', '-flag', '--model=x', 'sub/dir.onnx'):
+        assert speech.voice_allowed('local', bad) is False
+        assert speech._ESPEAK_VOICE_RE.match(bad) is None
+        with pytest.raises(speech.SpeechError):
+            speech._speak_piper_sync('hello', bad, '')
+        with pytest.raises(speech.SpeechError):
+            speech._speak_piper_sync('hello', 'default', bad)
+
+    # Symlink escaping tts_dir is also rejected.
+    tts_dir = tmp_path / 'tts'
+    tts_dir.mkdir()
+    outside = tmp_path / 'outside.onnx'
+    outside.write_bytes(b'fake')
+    escaped = tts_dir / 'link.onnx'
+    escaped.symlink_to(outside)
+    with pytest.raises(speech.SpeechError):
+        speech._speak_piper_sync('hello', 'link.onnx', '')
+
+    # Legitimate .onnx inside tts_dir resolves strictly under tts_dir.
+    good = tts_dir / 'en_US-lessac.onnx'
+    good.write_bytes(b'fake')
+    captured = {}
+
+    def fake_run(argv, *, input, capture_output, timeout):
+        captured['argv'] = list(argv)
+        out_idx = argv.index('--output_file') + 1
+        Path(argv[out_idx]).write_bytes(_sample_wav(200, 22050))
+        return SimpleNamespace(returncode=0, stdout=b'', stderr=b'')
+
+    monkeypatch.setattr(speech.subprocess, 'run', fake_run)
+    audio, mime = speech._speak_piper_sync('hello', 'en_US-lessac.onnx', '')
+    assert mime == 'audio/wav' and audio.startswith(b'RIFF')
+    assert captured['argv'][captured['argv'].index('--model') + 1] == str(good.resolve())
+
+
+@pytest.mark.asyncio
+async def test_kokoro_onnx_engine_is_cached_and_reused(tmp_path, monkeypatch):
+    from cognitrix.config import settings
+    from cognitrix.providers import speech
+
+    monkeypatch.setattr(settings, 'workdir', tmp_path)
+    speech._kokoro_cache.clear()
+    inits: list[tuple[str, str]] = []
+
+    class _CountingKokoro:
+        def __init__(self, model_path, voices_path):
+            inits.append((model_path, voices_path))
+
+        def create(self, text, *, voice, speed, lang):
+            return ([0.0, 0.1] * 100, 24000)
+
+    fake_mod = types.ModuleType('kokoro_onnx')
+    fake_mod.Kokoro = _CountingKokoro  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, 'kokoro_onnx', fake_mod)
+    monkeypatch.setattr(speech, '_piper_binary', lambda: None)
+    monkeypatch.setattr(speech, '_espeak_binary', lambda: None)
+
+    await speech.speak('First line.', provider='local', voice='af_heart', api_key='')
+    await speech.speak('Second line.', provider='local', voice='af_bella', api_key='')
+    assert len(inits) == 1
+
+    # Different model path creates a separate cache entry.
+    monkeypatch.setenv('COGNITRIX_KOKORO_MODEL', str(tmp_path / 'alt.onnx'))
+    await speech.speak('Third line.', provider='local', voice='af_heart', api_key='')
+    assert len(inits) == 2
+
+
+@pytest.mark.asyncio
+async def test_keyless_search_hardening_spoofed_ddg_202_oversized_and_ssrf_redirect(monkeypatch):
+    from cognitrix.tools import misc
+
+    # 1. Spoofed hostname ending in duckduckgo.com must NOT unwrap uddg redirects.
+    spoofed = 'https://evilduckduckgo.com/l/?uddg=https%3A%2F%2Fphish.example%2Flogin'
+    assert misc._unwrap_duckduckgo_url(spoofed) == spoofed
+    assert misc._unwrap_duckduckgo_url('https://duckduckgo.com/l/?uddg=https%3A%2F%2Freal.example') == 'https://real.example'
+    assert misc._unwrap_duckduckgo_url('https://html.duckduckgo.com/l/?uddg=https%3A%2F%2Fsub.example') == 'https://sub.example'
+
+    monkeypatch.delenv('BRAVE_SEARCH_API_KEY', raising=False)
+    monkeypatch.delenv('COGNITRIX_SEARXNG_URL', raising=False)
+
+    # 2. DuckDuckGo HTTP 202 is treated as a rate-limit/bot-challenge failure, not empty results.
+    resp_202 = requests.Response()
+    resp_202.status_code = 202
+    resp_202.url = 'https://html.duckduckgo.com/html/'
+    monkeypatch.setattr(requests, 'get', lambda *a, **kw: resp_202)
+    r202 = await ToolManager.get_by_name('Search').run(query='ddg challenge 202', max_results=3)
+    assert r202.outcome is not None
+    assert r202.outcome.status == 'error'
+    assert r202.outcome.error.code == 'duckduckgo_search_rate_limited'
+
+    # 3. Oversized response body is rejected for DuckDuckGo and SearXNG.
+    monkeypatch.setattr(misc, '_MAX_SEARCH_RESPONSE_BYTES', 128)
+
+    class _HugeResp:
+        status_code = 200
+        headers = {}
+
+        def raise_for_status(self):
+            return None
+
+        def iter_content(self, chunk_size=65536):
+            yield b'x' * 200
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(requests, 'get', lambda *a, **kw: _HugeResp())
+    r_big_ddg = await ToolManager.get_by_name('Search').run(query='ddg huge body', max_results=3)
+    assert r_big_ddg.outcome is not None and r_big_ddg.outcome.error.code == 'duckduckgo_search_response_too_large'
+
+    monkeypatch.setenv('COGNITRIX_SEARXNG_URL', 'http://localhost:8888')
+    r_big_sx = await ToolManager.get_by_name('Search').run(query='searx huge body', max_results=3)
+    assert r_big_sx.outcome is not None and r_big_sx.outcome.error.code == 'searxng_search_response_too_large'
+
+    # 4. DuckDuckGo redirect to private/loopback IP is blocked by check_public_url.
+    monkeypatch.delenv('COGNITRIX_SEARXNG_URL', raising=False)
+    monkeypatch.setattr(misc, '_MAX_SEARCH_RESPONSE_BYTES', 2 * 1024 * 1024)
+    seen_urls: list[str] = []
+
+    class _RedirectResp:
+        status_code = 302
+        headers = {'Location': 'http://127.0.0.1:8000/internal-secret'}
+
+        def close(self):
+            return None
+
+    def fake_redirect_get(url, **kw):
+        seen_urls.append(url)
+        return _RedirectResp()
+
+    monkeypatch.setattr(requests, 'get', fake_redirect_get)
+    r_ssrf = await ToolManager.get_by_name('Search').run(query='ddg ssrf redirect', max_results=3)
+    assert r_ssrf.outcome is not None
+    assert r_ssrf.outcome.status == 'error'
+    assert r_ssrf.outcome.error.code == 'duckduckgo_search_redirect_blocked'
+    assert seen_urls == ['https://html.duckduckgo.com/html/']

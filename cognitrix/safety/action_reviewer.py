@@ -304,16 +304,18 @@ def _load_reviewer_llm():
                     provider=key,
                     model=model,
                     tier='flagship',
-                    strict_tool_free=(key in harness.STRICT_TOOL_FREE_HARNESSES),
+                    strict_tool_free=True,
                     temperature=0.0,
                     response_format={'type': 'json_object'},
                     timeout=_timeout(),
                 )
+            return None
     return llm
 
 
 async def _ask(llm: Any, prompt: list[dict[str, Any]]) -> Any:
     from cognitrix.providers import harness, side
+    from cognitrix.utils.llm_response import LLMResponse
 
     # A CLI reviewer must not resume the chat's CLI session or borrow its
     # tools, but keeps the chat's folders and its right to start a program on
@@ -321,13 +323,15 @@ async def _ask(llm: Any, prompt: list[dict[str, Any]]) -> Any:
     chat = harness.turn.get()
     target = llm
     provider = str(getattr(llm, 'provider', '') or '').strip().lower()
-    if (
-        chat is None
-        and not getattr(llm, 'is_headless_harness', False)
-        and harness.is_harness(provider)
-    ):
+    if chat is None and harness.is_harness(provider):
         key = harness.harness_key(provider)
-        if key in harness.HEADLESS_HARNESSES:
+        if key not in harness.STRICT_TOOL_FREE_HARNESSES:
+            return LLMResponse(
+                llm_response='',
+                error=f'{harness.harness_label(key)} has no strict tool-free headless mode.',
+                finish_reason='error',
+            )
+        if not getattr(llm, 'is_headless_harness', False):
             model = side.harness_model_for_tier(
                 key, tier='flagship', source_model=str(getattr(llm, 'model', '') or ''),
             )
@@ -335,11 +339,13 @@ async def _ask(llm: Any, prompt: list[dict[str, Any]]) -> Any:
                 provider=key,
                 model=model,
                 tier='flagship',
-                strict_tool_free=(key in harness.STRICT_TOOL_FREE_HARNESSES),
+                strict_tool_free=True,
                 temperature=0.0,
                 response_format={'type': 'json_object'},
                 timeout=_timeout(),
             )
+        elif not getattr(llm, 'strict_tool_free', False):
+            target = llm.model_copy(update={'strict_tool_free': True})
     token = harness.turn.set(None if chat is None else harness.TurnInfo(
         session_id=None, folders=chat.folders, host_process_mode=chat.host_process_mode,
     ))

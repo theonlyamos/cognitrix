@@ -1148,6 +1148,18 @@ def _format_search_results(query: str, results: list[dict[str, str]], max_result
     return '\n'.join(output)
 
 
+_MAX_SEARCH_RESPONSE_BYTES = 2 * 1024 * 1024
+_MAX_SEARCH_REDIRECTS = 5
+
+
+class _SearchBodyTooLargeError(ValueError):
+    """Raised when a search provider response exceeds ``_MAX_SEARCH_RESPONSE_BYTES``."""
+
+
+class _SearchRedirectBlockedError(ValueError):
+    """Raised when a search redirect targets a disallowed/private destination."""
+
+
 def _unwrap_duckduckgo_url(raw_href: str) -> str:
     """Resolve DuckDuckGo redirect URLs (``//duckduckgo.com/l/?uddg=...``) cleanly."""
     from urllib.parse import parse_qs, unquote, urlparse
@@ -1158,19 +1170,119 @@ def _unwrap_duckduckgo_url(raw_href: str) -> str:
     if href.startswith('//'):
         href = f'https:{href}'
     parsed = urlparse(href)
-    host = (parsed.netloc or '').lower()
-    if host.endswith('duckduckgo.com') and parsed.path.startswith('/l/'):
+    host = (parsed.hostname or '').lower()
+    is_ddg = host == 'duckduckgo.com' or host.endswith('.duckduckgo.com')
+    if is_ddg and parsed.path.startswith('/l/'):
         uddg = parse_qs(parsed.query).get('uddg')
         if uddg and uddg[0]:
             target = unquote(uddg[0]).strip()
             if target.startswith(('http://', 'https://')):
                 return target
         return ''
-    if host.endswith('duckduckgo.com') and parsed.path.startswith('/y.js'):
+    if is_ddg and parsed.path.startswith('/y.js'):
         return ''
     if not href.startswith(('http://', 'https://')):
         return ''
     return href
+
+
+def _safe_close_response(response: Any) -> None:
+    close = getattr(response, 'close', None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def _fetch_search_response(
+    url: str,
+    *,
+    params: dict[str, Any] | None,
+    headers: dict[str, str],
+    timeout: float = 15,
+    check_public_redirects: bool = False,
+    max_redirects: int | None = None,
+):
+    from urllib.parse import urljoin
+
+    import requests
+
+    hop_limit = _MAX_SEARCH_REDIRECTS if max_redirects is None else max_redirects
+    current_url = url
+    current_params = params
+    for hop in range(hop_limit + 1):
+        response = requests.get(
+            current_url,
+            params=current_params,
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=False,
+            stream=True,
+        )
+        status_code = getattr(response, 'status_code', None)
+        if status_code in (301, 302, 303, 307, 308):
+            resp_headers = getattr(response, 'headers', None) or {}
+            location = resp_headers.get('Location') or resp_headers.get('location') or ''
+            _safe_close_response(response)
+            if not location:
+                return response
+            if hop >= hop_limit:
+                raise requests.exceptions.TooManyRedirects('Exceeded maximum search redirects.')
+            next_url = urljoin(current_url, str(location).strip())
+            if not next_url.startswith(('http://', 'https://')):
+                raise _SearchRedirectBlockedError('redirect must be http or https')
+            if check_public_redirects:
+                from cognitrix.utils.webhooks import check_public_url
+
+                reason = check_public_url(next_url, label='redirect', allow_private=False)
+                if reason:
+                    raise _SearchRedirectBlockedError(reason)
+            current_url = next_url
+            current_params = None
+            continue
+        return response
+    raise requests.exceptions.TooManyRedirects('Exceeded maximum search redirects.')
+
+
+def _read_bounded_search_body(response: Any, max_bytes: int | None = None) -> bytes | None:
+    limit = _MAX_SEARCH_RESPONSE_BYTES if max_bytes is None else max_bytes
+    resp_headers = getattr(response, 'headers', None) or {}
+    content_length = resp_headers.get('Content-Length') or resp_headers.get('content-length')
+    if content_length is not None:
+        try:
+            if int(str(content_length).strip()) > limit:
+                _safe_close_response(response)
+                raise _SearchBodyTooLargeError('Response Content-Length exceeds maximum allowed size.')
+        except ValueError:
+            pass
+    iter_content = getattr(response, 'iter_content', None)
+    if callable(iter_content):
+        buf = bytearray()
+        try:
+            for chunk in iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                if isinstance(chunk, str):
+                    chunk = chunk.encode('utf-8')
+                buf.extend(chunk)
+                if len(buf) > limit:
+                    raise _SearchBodyTooLargeError('Response body exceeds maximum allowed size.')
+        finally:
+            _safe_close_response(response)
+        return bytes(buf)
+    raw_content = getattr(response, 'content', None)
+    if isinstance(raw_content, (bytes, bytearray)):
+        if len(raw_content) > limit:
+            raise _SearchBodyTooLargeError('Response body exceeds maximum allowed size.')
+        return bytes(raw_content)
+    raw_text = getattr(response, 'text', None)
+    if isinstance(raw_text, str):
+        encoded = raw_text.encode('utf-8')
+        if len(encoded) > limit:
+            raise _SearchBodyTooLargeError('Response body exceeds maximum allowed size.')
+        return encoded
+    return None
 
 
 def _parse_duckduckgo_html(markup: str, max_results: int) -> list[dict[str, str]]:
@@ -1243,14 +1355,27 @@ def _searxng_search(query: str, max_results: int, base_url: str):
         )
     search_url = clean_base if clean_base.endswith('/search') else f'{clean_base}/search'
     try:
-        response = requests.get(
+        response = _fetch_search_response(
             search_url,
             params={'q': query, 'format': 'json'},
             headers={'Accept': 'application/json', 'User-Agent': _SEARCH_USER_AGENT},
             timeout=15,
+            check_public_redirects=False,
         )
         response.raise_for_status()
-        raw_results = response.json().get('results', [])
+        body = _read_bounded_search_body(response)
+        payload = json.loads(body.decode('utf-8', 'replace')) if body is not None else response.json()
+        raw_results = payload.get('results', []) if isinstance(payload, dict) else []
+    except _SearchBodyTooLargeError:
+        return ToolOutcome.failure(
+            'searxng_search_response_too_large',
+            'SearXNG search response exceeded the maximum allowed size.',
+        )
+    except _SearchRedirectBlockedError:
+        return ToolOutcome.failure(
+            'searxng_search_redirect_error',
+            'SearXNG redirected to an unsupported URL scheme.',
+        )
     except requests.exceptions.HTTPError as exc:
         status = getattr(exc.response, 'status_code', None)
         suffix = f' (HTTP {status})' if status is not None else ''
@@ -1296,7 +1421,7 @@ def _duckduckgo_search(query: str, max_results: int):
         return kept + _KEPT_NOTE
 
     try:
-        response = requests.get(
+        response = _fetch_search_response(
             'https://html.duckduckgo.com/html/',
             params={'q': query},
             headers={
@@ -1304,9 +1429,30 @@ def _duckduckgo_search(query: str, max_results: int):
                 'Accept': 'text/html,application/xhtml+xml',
             },
             timeout=15,
+            check_public_redirects=True,
         )
+        if getattr(response, 'status_code', None) == 202:
+            _safe_close_response(response)
+            return ToolOutcome.failure(
+                'duckduckgo_search_rate_limited',
+                'DuckDuckGo rate-limited or challenged the search request (HTTP 202).',
+                retryable=True,
+            )
         response.raise_for_status()
-        parsed = _parse_duckduckgo_html(response.text, result_count)
+        body = _read_bounded_search_body(response)
+        encoding = getattr(response, 'encoding', None) or 'utf-8'
+        markup = body.decode(encoding, 'replace') if body is not None else str(getattr(response, 'text', '') or '')
+        parsed = _parse_duckduckgo_html(markup, result_count)
+    except _SearchRedirectBlockedError as exc:
+        return ToolOutcome.failure(
+            'duckduckgo_search_redirect_blocked',
+            f'DuckDuckGo redirect blocked: {exc}',
+        )
+    except _SearchBodyTooLargeError:
+        return ToolOutcome.failure(
+            'duckduckgo_search_response_too_large',
+            'DuckDuckGo search response exceeded the maximum allowed size.',
+        )
     except requests.exceptions.HTTPError as exc:
         status = getattr(exc.response, 'status_code', None)
         suffix = f' (HTTP {status})' if status is not None else ''

@@ -102,14 +102,29 @@ def _merge_path_entries(
     return sep.join(merged)
 
 
+_NON_POSIX_SHELLS = frozenset({'csh', 'tcsh', 'nu', 'nushell', 'elvish', 'xonsh', 'pwsh'})
+
+
+def _login_shell_probe_cmd(shell: str | None = None) -> list[str]:
+    """Return a login-shell command that prints colon-separated PATH safely."""
+    raw = (os.environ.get('SHELL') if shell is None else shell) or ''
+    chosen = raw.strip() or '/bin/sh'
+    name = Path(chosen).name.lower()
+    if name == 'fish':
+        return [chosen, '-lc', 'string join : -- $PATH']
+    if name in _NON_POSIX_SHELLS:
+        return ['/bin/sh', '-lc', 'printf %s "$PATH"']
+    return [chosen, '-lc', 'printf %s "$PATH"']
+
+
 def _probe_login_shell_path(timeout: float = _LOGIN_SHELL_PATH_TIMEOUT) -> str:
     """Ask the user's login shell for its PATH, with a strict timeout."""
     if sys.platform == 'win32':
         return ''
-    shell = (os.environ.get('SHELL') or '').strip() or '/bin/sh'
+    argv = _login_shell_probe_cmd()
     try:
         proc = subprocess.run(  # noqa: S603
-            [shell, '-lc', 'printf %s "$PATH"'],
+            argv,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -155,6 +170,8 @@ def _enrich_path() -> str:
     """Enrich os.environ['PATH'] so desktop-launched processes and CLI
     harnesses find node, git, claude, codex, copilot, opencode and agy."""
     inherited = os.environ.get('PATH', '')
+    if os.environ.get('COGNITRIX_PATH_ENRICHED', '').strip() == '1':
+        return inherited
     home = Path.home()
     sources: list[str] = []
     if sys.platform == 'win32':

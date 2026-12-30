@@ -143,9 +143,9 @@ def _env_or_setting(name: str) -> str:
 
 def _is_guest_context() -> bool:
     try:
-        from cognitrix.safety.permissions import guest_run
+        from cognitrix.safety.permissions import guest_run, public_tools
 
-        return bool(guest_run.get())
+        return bool(guest_run.get()) or public_tools.get() is not None
     except Exception:
         return False
 

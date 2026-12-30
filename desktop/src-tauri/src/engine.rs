@@ -96,15 +96,32 @@ fn merge_path_entries(sources: Vec<OsString>) -> Option<OsString> {
 }
 
 #[cfg(unix)]
-fn probe_login_shell_path() -> Option<OsString> {
-    let shell = std::env::var("SHELL")
-        .ok()
-        .map(|s| s.trim().to_string())
+fn login_shell_probe_cmd(shell_env: Option<&str>) -> (String, &'static str) {
+    let chosen = shell_env
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/bin/sh".to_string());
+        .unwrap_or("/bin/sh");
+    let name = std::path::Path::new(chosen)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match name.as_str() {
+        "fish" => (chosen.to_string(), "string join : -- $PATH"),
+        "csh" | "tcsh" | "nu" | "nushell" | "elvish" | "xonsh" | "pwsh" => {
+            ("/bin/sh".to_string(), r#"printf %s "$PATH""#)
+        }
+        _ => (chosen.to_string(), r#"printf %s "$PATH""#),
+    }
+}
+
+#[cfg(unix)]
+fn probe_login_shell_path() -> Option<OsString> {
+    let shell_env = std::env::var("SHELL").ok();
+    let (shell, script) = login_shell_probe_cmd(shell_env.as_deref());
 
     let mut child = Command::new(&shell)
-        .args(["-lc", r#"printf %s "$PATH""#])
+        .args(["-lc", script])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -466,6 +483,7 @@ fn start_blocking(app: &AppHandle) {
         .stderr(log_err.map(Stdio::from).unwrap_or_else(Stdio::null));
     if let Some(path) = enriched_path() {
         cmd.env("PATH", path);
+        cmd.env("COGNITRIX_PATH_ENRICHED", "1");
     }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);

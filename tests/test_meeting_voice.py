@@ -918,3 +918,18 @@ def test_a_hush_with_an_id_only_stops_that_stream():
     assert box.hush('old')['ok'] and not stopped
     box.hush('new')
     assert stopped == ['new']
+
+
+def test_voice_bool_delegates_to_speech_provider_readiness(monkeypatch):
+    from cognitrix.meetings.voice import Voice
+    from cognitrix.providers import speech
+
+    assert not Voice()
+    assert not Voice('openai', '')
+    assert bool(Voice('openai', 'sk-test')) is True
+
+    monkeypatch.setattr(speech, 'local_tts_backend', lambda: '')
+    assert bool(Voice('local', '')) is False
+
+    monkeypatch.setattr(speech, 'local_tts_backend', lambda: 'piper')
+    assert bool(Voice('local', '')) is True

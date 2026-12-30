@@ -175,8 +175,8 @@ export default function Meetings({
     }
   };
 
-  // When /meetings reports voice_ready=false, also check whether a keyless
-  // local Whisper provider (needs_key === false) is available offline.
+  // When /meetings reports voice_ready=false, re-check voice settings to see
+  // whether the active speech-to-text configuration is actually ready.
   useEffect(() => {
     if (!data || data.voice_ready) {
       setLocalVoiceReady(false);
@@ -187,11 +187,7 @@ export default function Meetings({
       getVoiceSettings()
         .then((s) => {
           if (gone) return;
-          const usable = Boolean(
-            s?.effective?.ready
-            || s?.providers?.some((p) => p.needs_key === false && p.local?.available),
-          );
-          setLocalVoiceReady(usable);
+          setLocalVoiceReady(Boolean(s?.effective?.ready));
         })
         .catch(() => { if (!gone) setLocalVoiceReady(false); });
     };
@@ -274,7 +270,7 @@ export default function Meetings({
                 <p className="rounded-[10px] border border-line bg-panel px-3 py-2 text-[12.5px] leading-relaxed">
                   Meeting notes use your speech-to-text setting.{' '}
                   <Link to="/settings/voice" className="text-accent-ink hover:underline">
-                    Enable Local (Whisper) or add a voice key under Settings › Voice
+                    Switch to Auto or Local (Whisper), or configure a ready provider under Settings › Voice
                   </Link>{' '}
                   first.
                 </p>

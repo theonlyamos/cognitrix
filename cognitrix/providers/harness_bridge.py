@@ -117,6 +117,35 @@ def _format_host_port(host: str, port: int) -> str:
     return f'{cleaned}:{port}'
 
 
+def _allowed_host_entry(candidate: str, port: int) -> str | None:
+    """Normalize a host allowlist candidate into ``host:port`` or ``[ipv6]:port``."""
+    cleaned = str(candidate or '').strip()
+    if not cleaned or cleaned in ('0.0.0.0', '::', '[::]'):
+        return None
+    if cleaned.startswith('['):
+        end = cleaned.find(']')
+        if end != -1:
+            host = cleaned[1:end].strip()
+            rest = cleaned[end + 1:].strip()
+            if not host or host == '::':
+                return None
+            if not rest:
+                return f'[{host}]:{port}'
+            if rest.startswith(':') and rest[1:].isdigit():
+                return f'[{host}]:{rest[1:]}'
+        return _format_host_port(cleaned, port)
+    try:
+        ipaddress.ip_address(cleaned)
+        return _format_host_port(cleaned, port)
+    except ValueError:
+        pass
+    if cleaned.count(':') == 1:
+        host, maybe_port = cleaned.rsplit(':', 1)
+        if host and maybe_port.isdigit():
+            return f'{host}:{maybe_port}'
+    return _format_host_port(cleaned, port)
+
+
 def _extract_bearer(headers: Any) -> str:
     """Extract the Bearer token from ASGI scope headers, or '' if absent."""
     for raw_name, raw_value in headers or ():
@@ -450,12 +479,8 @@ class Bridge:
             self.port = sock.getsockname()[1]
             hosts: list[str] = [f'127.0.0.1:{self.port}', f'localhost:{self.port}']
             for candidate in (self.bind_host, self.advertise_host, *self.extra_allowed_hosts):
-                cleaned = str(candidate or '').strip()
-                if not cleaned or cleaned in ('0.0.0.0', '::'):
-                    continue
-                entry = cleaned if (':' in cleaned and not cleaned.startswith('[') and cleaned.rsplit(':', 1)[-1].isdigit()) \
-                    else _format_host_port(cleaned, self.port)
-                if entry not in hosts:
+                entry = _allowed_host_entry(str(candidate or ''), self.port)
+                if entry and entry not in hosts:
                     hosts.append(entry)
             manager = StreamableHTTPSessionManager(
                 server, json_response=True, stateless=True,

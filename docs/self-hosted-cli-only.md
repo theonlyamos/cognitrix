@@ -34,8 +34,10 @@ needed (e.g., non-SQLite databases on a private single-owner deployment).
 - **Multi-user and open-signup deployments stay `DENY`** under Decision 2B. Do
   not set `COGNITRIX_ALLOW_HOST_CLIS=1` on a host with untrusted users — host
   CLIs execute as the engine OS user.
-- **API-key requests stay `DENY`**: API keys cannot escalate to host process
-  authority.
+- **`ctx_...` API-key requests default to `DENY`**: API keys cannot escalate to
+  host process authority unless the key is explicitly created with
+  `allow_host_clis` enabled on a trusted host (where host CLIs are otherwise
+  permitted by Decision 2B).
 - **Unowned scheduler runs and read-only helpers stay `DENY`**.
 - **Network exposure**: keep port `8000` behind TLS + authentication or on a
   private Tailscale tailnet (`docs/tailscale.md`); never expose the engine

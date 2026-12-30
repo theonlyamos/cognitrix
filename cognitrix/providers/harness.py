@@ -3416,23 +3416,67 @@ def _sniff_image_mime(data: bytes, fallback: str = 'image/png') -> str:
     return fallback
 
 
-def _decode_headless_image(item: Any, index: int) -> tuple[bytes, str, str] | None:
+def _b64_decode_bounded(encoded: str) -> bytes | None:
+    cleaned = re.sub(r'\s+', '', str(encoded or ''))
+    if not cleaned:
+        return None
+    # Reject obviously oversized payloads before allocating decoded bytes.
+    max_b64_len = ((_MAX_HEADLESS_IMAGE_BYTES + 2) // 3) * 4 + 4
+    if len(cleaned) > max_b64_len:
+        return None
+    try:
+        raw = base64.b64decode(cleaned)
+    except Exception:
+        return None
+    if not raw or len(raw) > _MAX_HEADLESS_IMAGE_BYTES:
+        return None
+    return raw
+
+
+def _read_bounded_image_file(path: Path) -> bytes | None:
+    try:
+        if not path.is_file():
+            return None
+        if path.stat().st_size > _MAX_HEADLESS_IMAGE_BYTES:
+            return None
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if not raw or len(raw) > _MAX_HEADLESS_IMAGE_BYTES:
+        return None
+    return raw
+
+
+def _decode_headless_image(
+    item: Any,
+    index: int,
+    *,
+    allow_paths: bool = False,
+) -> tuple[bytes, str, str] | None:
     """Normalize an image input (path, bytes, data URI, image_url dict, Attached)
-    into ``(raw_bytes, mime_type, filename)``."""
+    into ``(raw_bytes, mime_type, filename)``.
+
+    Filesystem path reads (``Path``, ``file://``, bare path strings, dict
+    ``path``, ``Attached.path``) are disabled unless ``allow_paths=True``;
+    message blocks such as ``image_url`` and dict ``url`` never allow local
+    path reads and only accept ``data:image/...`` URIs.
+    """
     if item is None:
         return None
     if isinstance(item, harness_attach.Attached):
         if item.data:
-            try:
-                raw = base64.b64decode(item.data)
-                mime = item.mime or _sniff_image_mime(raw)
-                return raw, mime, item.name or f'image-{index}{_EXT_BY_MIME.get(mime, ".png")}'
-            except Exception:
-                pass
-        if item.path and Path(item.path).is_file():
-            raw = Path(item.path).read_bytes()
-            mime = item.mime or _MIME_BY_EXT.get(Path(item.path).suffix.lower(), _sniff_image_mime(raw))
-            return raw, mime, item.name or Path(item.path).name
+            raw = _b64_decode_bounded(item.data)
+            if raw is None:
+                return None
+            mime = item.mime or _sniff_image_mime(raw)
+            return raw, mime, item.name or f'image-{index}{_EXT_BY_MIME.get(mime, ".png")}'
+        if allow_paths and item.path:
+            path = Path(item.path)
+            raw = _read_bounded_image_file(path)
+            if raw is None:
+                return None
+            mime = item.mime or _MIME_BY_EXT.get(path.suffix.lower(), _sniff_image_mime(raw))
+            return raw, mime, item.name or path.name
         return None
     if isinstance(item, (bytes, bytearray)):
         raw = bytes(item)
@@ -3444,39 +3488,41 @@ def _decode_headless_image(item: Any, index: int) -> tuple[bytes, str, str] | No
         if item.get('type') == 'image_url':
             url_obj = item.get('image_url')
             url = url_obj.get('url') if isinstance(url_obj, dict) else url_obj
-            return _decode_headless_image(url, index)
+            return _decode_headless_image(url, index, allow_paths=False)
         if item.get('type') == 'image' and isinstance(item.get('source'), dict):
             src = item['source']
             if src.get('type') == 'base64' and src.get('data'):
-                try:
-                    raw = base64.b64decode(str(src['data']))
-                    mime = str(src.get('media_type') or _sniff_image_mime(raw)).lower()
-                    return raw, mime, f'image-{index}{_EXT_BY_MIME.get(mime, ".png")}'
-                except Exception:
+                raw = _b64_decode_bounded(str(src['data']))
+                if raw is None:
                     return None
+                mime = str(src.get('media_type') or _sniff_image_mime(raw)).lower()
+                return raw, mime, f'image-{index}{_EXT_BY_MIME.get(mime, ".png")}'
         if 'url' in item:
-            return _decode_headless_image(item.get('url'), index)
+            return _decode_headless_image(item.get('url'), index, allow_paths=False)
         if 'path' in item:
-            return _decode_headless_image(item.get('path'), index)
+            if not allow_paths:
+                return None
+            return _decode_headless_image(item.get('path'), index, allow_paths=True)
         if 'bytes' in item and isinstance(item.get('bytes'), (bytes, bytearray)):
             raw = bytes(item['bytes'])
+            if not raw or len(raw) > _MAX_HEADLESS_IMAGE_BYTES:
+                return None
             mime = str(item.get('mime_type') or item.get('mime') or _sniff_image_mime(raw)).lower()
             name = str(item.get('name') or f'image-{index}{_EXT_BY_MIME.get(mime, ".png")}')
             return raw, mime, name
         if 'data' in item and isinstance(item.get('data'), str):
-            try:
-                raw = base64.b64decode(item['data'])
-                mime = str(item.get('mime_type') or item.get('mime') or _sniff_image_mime(raw)).lower()
-                name = str(item.get('name') or f'image-{index}{_EXT_BY_MIME.get(mime, ".png")}')
-                return raw, mime, name
-            except Exception:
+            raw = _b64_decode_bounded(item['data'])
+            if raw is None:
                 return None
+            mime = str(item.get('mime_type') or item.get('mime') or _sniff_image_mime(raw)).lower()
+            name = str(item.get('name') or f'image-{index}{_EXT_BY_MIME.get(mime, ".png")}')
+            return raw, mime, name
         return None
     if isinstance(item, Path):
-        if not item.is_file():
+        if not allow_paths:
             return None
-        raw = item.read_bytes()
-        if not raw or len(raw) > _MAX_HEADLESS_IMAGE_BYTES:
+        raw = _read_bounded_image_file(item)
+        if raw is None:
             return None
         mime = _MIME_BY_EXT.get(item.suffix.lower(), _sniff_image_mime(raw))
         return raw, mime, item.name
@@ -3487,32 +3533,38 @@ def _decode_headless_image(item: Any, index: int) -> tuple[bytes, str, str] | No
         match = _DATA_URI_RE.match(text)
         if match:
             mime = match.group(1).lower()
-            try:
-                raw = base64.b64decode(match.group(2))
-            except Exception:
-                return None
-            if not raw or len(raw) > _MAX_HEADLESS_IMAGE_BYTES:
+            raw = _b64_decode_bounded(match.group(2))
+            if raw is None:
                 return None
             return raw, mime, f'image-{index}{_EXT_BY_MIME.get(mime, ".png")}'
+        if not allow_paths:
+            return None
         if text.startswith('file://'):
             text = text[7:]
         path = Path(text)
-        if path.is_file():
-            raw = path.read_bytes()
-            if not raw or len(raw) > _MAX_HEADLESS_IMAGE_BYTES:
-                return None
-            mime = _MIME_BY_EXT.get(path.suffix.lower(), _sniff_image_mime(raw))
-            return raw, mime, path.name
-        return None
+        raw = _read_bounded_image_file(path)
+        if raw is None:
+            return None
+        mime = _MIME_BY_EXT.get(path.suffix.lower(), _sniff_image_mime(raw))
+        return raw, mime, path.name
     return None
 
 
-def _stage_headless_images(images: list[Any], tmp_dir: str) -> list[harness_attach.Attached]:
+def _stage_headless_images(
+    images: list[Any],
+    tmp_dir: str,
+    *,
+    allow_paths: bool = False,
+) -> list[harness_attach.Attached]:
     """Write normalized images inside the headless empty ``tmp_dir`` (0o600)."""
     staged: list[harness_attach.Attached] = []
     root = Path(tmp_dir)
     for idx, item in enumerate(images, 1):
-        decoded = _decode_headless_image(item, idx)
+        decoded = _decode_headless_image(
+            item,
+            idx,
+            allow_paths=(allow_paths or isinstance(item, Path)),
+        )
         if decoded is None:
             continue
         raw, mime, name = decoded

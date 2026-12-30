@@ -475,6 +475,7 @@ def _default_model_for(provider: str) -> str:
 def backup_for(llm: Any) -> Any | None:
     """The LLM to use instead of ``llm``, or None when there is none."""
     from cognitrix import app_settings
+    from cognitrix.providers import harness
     from cognitrix.providers.base import LLM
     from cognitrix.providers.harness import is_harness
     from cognitrix.tools.utils import host_clis_allowed
@@ -492,17 +493,20 @@ def backup_for(llm: Any) -> Any | None:
     if named[0]:
         choices.append(named)
     allow_clis = host_clis_allowed()
+    can_cli_failover = allow_clis and (is_harness(primary) or harness.turn.get() is not None)
     if is_harness(primary):
         # Prefer another signed-in non-exhausted CLI before falling back to APIs.
-        if allow_clis:
+        if can_cli_failover:
             choices.extend((p, '') for p in CLI_AUTO_ORDER)
         choices.extend((p, '') for p in AUTO_ORDER)
     else:
         choices.extend((p, '') for p in AUTO_ORDER)
-        if allow_clis:
+        if can_cli_failover:
             choices.extend((p, '') for p in CLI_AUTO_ORDER)
     rules = worker_rules.get()
     for provider, picked in choices:
+        if is_harness(provider) and not can_cli_failover:
+            continue
         model = picked or _default_model_for(provider)
         if not model or not _usable(provider, model):
             continue

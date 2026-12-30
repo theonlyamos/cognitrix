@@ -471,3 +471,196 @@ async def test_usage_tool_provider_health_and_sandbox_plan_widget(isolated_harne
         assert w_codex.outcome.widget['data']['endpoint'] == '/api/v1/computer/sandbox/plan-signins/codex/login'
         assert w_codex.outcome.widget['data']['method'] == 'POST'
         InlineWidgetPayload.model_validate(w_codex.outcome.widget)
+
+
+# ---------------------------------------------------------------------------
+# Audit Finding 1: CLI failover without TurnInfo & pinned CLI backup TurnInfo
+# ---------------------------------------------------------------------------
+
+def test_backup_for_never_fails_over_detached_api_caller_to_raw_cli(isolated_harness_env, monkeypatch):
+    from cognitrix.common.process_security import HostProcessMode
+    from cognitrix.config import settings
+
+    monkeypatch.setattr(type(settings), 'has_api_key', lambda self, p: False)
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: '')
+    monkeypatch.setattr(harness, 'installed', lambda: {'claude-code': '/usr/bin/claude', 'codex': '/usr/bin/codex'})
+
+    api_llm = LLM(provider='openai', model='gpt-5.4', api_key='sk-test')
+    # Detached API caller (harness.turn.get() is None): must NOT fail over to a raw host CLI.
+    tok = harness.turn.set(None)
+    try:
+        assert backup.backup_for(api_llm) is None
+        app_settings.override('COGNITRIX_BACKUP_MODEL', 'claude-code:claude-sonnet-5-6')
+        assert backup.backup_for(api_llm) is None
+    finally:
+        app_settings.override('COGNITRIX_BACKUP_MODEL', None)
+        harness.turn.reset(tok)
+
+    # With an active TurnInfo, API->CLI failover is permitted on trusted hosts.
+    tok2 = harness.turn.set(harness.TurnInfo(
+        session_id='chat-1:agent-1', folders=(), host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+    ))
+    try:
+        picked = backup.backup_for(api_llm)
+        assert picked is not None and harness.is_harness(picked.provider)
+    finally:
+        harness.turn.reset(tok2)
+
+
+@pytest.mark.asyncio
+async def test_session_sets_turn_info_when_pinned_backup_is_cli(isolated_harness_env, tmp_path, monkeypatch):
+    from cognitrix.common.folders import WRITE, Folder
+    from cognitrix.common.process_security import HostProcessMode
+    from cognitrix.providers.base import LLMManager
+    from cognitrix.sessions.base import Session
+    from cognitrix.sessions.context import SlidingWindowContextManager
+    from cognitrix.tools.utils import ToolExecutionContext
+    from cognitrix.utils.llm_response import LLMResponse
+
+    monkeypatch.setattr(harness, 'installed', lambda: {
+        'claude-code': '/usr/bin/claude',
+        'codex': '/usr/bin/codex',
+    })
+    app_settings.override('COGNITRIX_BACKUP_MODEL', 'codex:gpt-6.2-sol')
+
+    seen_calls: list[tuple[str, bool, str]] = []
+    seen_approver_labels: list[str] = []
+    codex_round = 0
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kwds):
+        nonlocal codex_round
+        t = harness.turn.get()
+        seen_calls.append((llm.provider, t is not None, t.host_process_mode.value if t else ''))
+        if llm.provider == 'claude-code':
+            err = LLMResponse(llm_response='Authentication required', error='Authentication required')
+            err.current_chunk = err.error
+
+            async def _fail():
+                yield err
+
+            return _fail()
+
+        codex_round += 1
+        if codex_round == 1:
+            tc = LLMResponse(
+                llm_response='',
+                tool_calls=[{'name': 'echo_tool', 'arguments': {'text': 'ping'}, 'tool_call_id': 'tc-cli-1'}],
+            )
+            tc.current_chunk = ''
+
+            async def _round1():
+                yield tc
+
+            return _round1()
+
+        final = LLMResponse()
+        final.add_chunk('Pinned CLI reply')
+        final.current_chunk = 'Pinned CLI reply'
+
+        async def _round2():
+            yield final
+
+        return _round2()
+
+    monkeypatch.setattr(LLMManager, 'generate_response', staticmethod(fake_generate))
+
+    class _EchoTool:
+        name = 'echo_tool'
+        supported_interfaces = None
+
+        def to_dict_format(self):
+            return {
+                'type': 'function',
+                'function': {
+                    'name': 'echo_tool',
+                    'description': 'Echo text',
+                    'parameters': {'type': 'object', 'properties': {'text': {'type': 'string'}}},
+                },
+            }
+
+    class _FakeAgent:
+        id = 'agent-cli-pin'
+        name = 'Coder'
+        owner_id = 'u1'
+        tools = [_EchoTool()]
+        knowledge = []
+        sub_agents = []
+        automation = {}
+        llm = LLM(provider='claude-code', model='claude-sonnet-5-6')
+
+        def formatted_system_prompt(self):
+            return 'You are helpful.'
+
+        def get_context_manager(self):
+            return SlidingWindowContextManager(max_messages=20)
+
+        def process_prompt(self, payload):
+            if isinstance(payload, dict) and payload.get('type') == 'tool_calls_result':
+                return [
+                    {'role': 'tool', 'type': 'text', 'tool_call_id': r['tool_call_id'], 'content': r['data']}
+                    for r in payload['result']
+                ]
+            return {'role': 'user', 'type': 'text', 'content': str(payload)}
+
+        async def call_tools(self, tool_calls, interface='web'):
+            return {
+                'type': 'tool_calls_result',
+                'result': [{
+                    'tool_call_id': tc['tool_call_id'],
+                    'data': 'pong',
+                    'success': True,
+                    'outcome': {'status': 'success', 'text': 'pong'},
+                } for tc in tool_calls],
+            }
+
+    sess = Session(agent_id='agent-cli-pin', user_id='u1')
+    sess.chat = []
+    orig_approver = sess._cli_approver
+
+    def _spy_approver(ag, label, *args, **kwargs):
+        seen_approver_labels.append(label)
+        return orig_approver(ag, label, *args, **kwargs)
+
+    async def noop(*_a, **_kw):
+        return None
+
+    async def no_files(*_a, **_kw):
+        return []
+
+    monkeypatch.setattr(sess, '_cli_approver', _spy_approver)
+    monkeypatch.setattr(Session, 'save', noop)
+    monkeypatch.setattr(Session, '_checkpoint', noop)
+    monkeypatch.setattr(Session, '_maybe_compact_turn', noop)
+    monkeypatch.setattr(Session, '_files_made', no_files)
+
+    ctx = ToolExecutionContext(
+        user_id='u1',
+        session_id=str(sess.id),
+        host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+    )
+    try:
+        await sess(
+            {'message': 'Check ping'},
+            _FakeAgent(),
+            interface='web',
+            stream=True,
+            output=noop,
+            wsquery={'type': 'chat', 'action': 'reply'},
+            record_history=True,
+            persist_history=False,
+            tool_context=ctx,
+        )
+    finally:
+        app_settings.override('COGNITRIX_BACKUP_MODEL', None)
+
+    # Round 0: claude-code fails -> codex backup runs with TurnInfo -> codex pinned.
+    # Round 1: pinned codex runs directly with TurnInfo active and Codex approver label.
+    assert seen_calls == [
+        ('claude-code', True, HostProcessMode.TRUSTED_LOCAL.value),
+        ('codex', True, HostProcessMode.TRUSTED_LOCAL.value),
+        ('codex', True, HostProcessMode.TRUSTED_LOCAL.value),
+    ]
+    assert seen_approver_labels == [
+        harness.harness_label('claude-code'),
+        harness.harness_label('codex'),
+    ]

@@ -596,22 +596,23 @@ async def test_action_reviewer_routes_cli_via_flagship_headless_when_no_turn_inf
     from cognitrix.safety import action_reviewer as ar
     from cognitrix.safety.destructive_ops import RiskAssessment, RiskLevel
 
-    _cli_only_env(monkeypatch, 'codex')
+    _cli_only_env(monkeypatch, 'claude-code')
     monkeypatch.setenv('COGNITRIX_REVIEWER', 'unattended')
-    monkeypatch.setenv('COGNITRIX_REVIEWER_PROVIDER', 'codex')
+    monkeypatch.setenv('COGNITRIX_REVIEWER_PROVIDER', 'claude-code')
     monkeypatch.delenv('COGNITRIX_REVIEWER_MODEL', raising=False)
     monkeypatch.setattr(LLM, 'load_llm', staticmethod(lambda provider: LLM(provider=provider, model='')))
 
-    # Unattended task: harness.turn.get() is None -> loads HeadlessHarnessLLM(tier='flagship').
+    # Unattended task: harness.turn.get() is None -> loads strict_tool_free HeadlessHarnessLLM(tier='flagship').
     loaded = ar._load_reviewer_llm()
     assert isinstance(loaded, side.HeadlessHarnessLLM)
-    assert loaded.provider == 'codex'
+    assert loaded.provider == 'claude-code'
     assert loaded.tier == 'flagship'
-    assert loaded.model == side.HARNESS_FLAGSHIP_MODELS['codex'][0]
+    assert loaded.strict_tool_free is True
+    assert loaded.model == side.HARNESS_FLAGSHIP_MODELS['claude-code'][0]
     assert loaded.harness_mode == 'read_only'
     assert loaded.response_format == {'type': 'json_object'}
 
-    # review_action returns real ALLOW verdict (not degraded to ASK under DENY).
+    # review_action returns real ALLOW verdict for strict tool-free harnesses.
     calls = _record_headless(
         monkeypatch,
         lambda _rec: '```json\n{"decision": "allow", "reason": "Matches the stated task goal."}\n```',
@@ -620,27 +621,75 @@ async def test_action_reviewer_routes_cli_via_flagship_headless_when_no_turn_inf
     verdict = await ar.review_action('Write', {'path': 'report.md'}, risk, goal='Update report.md')
     assert verdict.decision == ar.ALLOW
     assert verdict.reason == 'Matches the stated task goal.'
-    assert verdict.model == f"codex/{side.HARNESS_FLAGSHIP_MODELS['codex'][0]}"
+    assert verdict.model == f"claude-code/{side.HARNESS_FLAGSHIP_MODELS['claude-code'][0]}"
     assert len(calls) == 1
     assert calls[0]['json_mode'] is True
-    assert calls[0]['provider'] == 'codex'
+    assert calls[0]['strict_tool_free'] is True
+    assert calls[0]['provider'] == 'claude-code'
 
-    # Direct _ask(raw_cli_llm, prompt) with harness.turn.get() is None also wraps in HeadlessHarnessLLM.
+    # Direct _ask(raw_cli_llm, prompt) with harness.turn.get() is None wraps strict harnesses cleanly.
     calls = _record_headless(
         monkeypatch,
         lambda _rec: '{"decision": "block", "reason": "Unrelated deletion."}',
     )
     raw_resp = await ar._ask(
-        LLM(provider='claude-code', model=''),
+        LLM(provider='opencode', model=''),
         ar.build_review_prompt('Delete', {'path': '/etc/hosts'}, risk, 'Write report'),
     )
     parsed = ar.parse_verdict(raw_resp.llm_response)
     assert parsed.decision == ar.BLOCK
     assert len(calls) == 1
-    assert calls[0]['provider'] == 'claude-code'
+    assert calls[0]['provider'] == 'opencode'
     assert calls[0]['strict_tool_free'] is True
-    assert calls[0]['model'] == side.HARNESS_FLAGSHIP_MODELS['claude-code'][0]
+    assert calls[0]['model'] == side.HARNESS_FLAGSHIP_MODELS['opencode'][0]
     assert calls[0]['json_mode'] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('unsafe_cli', ['codex', 'copilot-cli', 'antigravity-cli'])
+async def test_untrusted_artifact_and_safety_callers_fail_closed_on_non_strict_clis(monkeypatch, unsafe_cli):
+    from cognitrix.agents import access as agent_access
+    from cognitrix.api.routes import artifact_pages as artifact_routes
+    from cognitrix.artifact_pages import comments, store
+    from cognitrix.meetings import notes as meeting_notes
+    from cognitrix.safety import action_reviewer as ar
+    from cognitrix.safety.destructive_ops import RiskAssessment, RiskLevel
+
+    _cli_only_env(monkeypatch, unsafe_cli)
+    calls = _record_headless(monkeypatch, lambda _rec: 'SHOULD NEVER RUN')
+
+    # 1. Safety action reviewer: _load_reviewer_llm enforces strict_tool_free=True, review_action returns ASK, _ask errors.
+    monkeypatch.setenv('COGNITRIX_REVIEWER', 'unattended')
+    monkeypatch.setenv('COGNITRIX_REVIEWER_PROVIDER', unsafe_cli)
+    monkeypatch.delenv('COGNITRIX_REVIEWER_MODEL', raising=False)
+    monkeypatch.setattr(LLM, 'load_llm', staticmethod(lambda provider: LLM(provider=provider, model='')))
+    loaded_unsafe = ar._load_reviewer_llm()
+    assert isinstance(loaded_unsafe, side.HeadlessHarnessLLM)
+    assert loaded_unsafe.strict_tool_free is True
+
+    risk = RiskAssessment(RiskLevel.MEDIUM, ['file_overwrite'], 'Overwrites file')
+    verdict = await ar.review_action('Write', {'path': 'a.txt'}, risk, goal='test')
+    assert verdict.decision == ar.ASK
+    ask_resp = await ar._ask(LLM(provider=unsafe_cli, model=''), ar.build_review_prompt('Write', {}, risk, 'test'))
+    assert ask_resp.error
+    assert calls == []
+
+    # 2. Artifact page comments._answer fails closed without posting or invoking the CLI.
+    cli_agent = SimpleNamespace(id='a1', name='Assistant', llm=LLM(provider=unsafe_cli, model=''))
+    page = SimpleNamespace(id='p1', owner_id='u1', agent_id='a1', title='Shared Page', version=1)
+    comment = SimpleNamespace(id='c1', thread_id='', author_id='viewer1', author_name='Ama', body='@agent hi', anchor={})
+    posted: list[dict] = []
+    monkeypatch.setattr(agent_access, 'find_visible_agent', lambda _u, **_kw: _async_val(cli_agent))
+    monkeypatch.setattr(comments, 'add', lambda _p, **kw: _async_val(posted.append(kw)))
+    await comments._answer(page, comment)
+    assert posted == []
+    assert calls == []
+
+    # 3. Artifact page bridge _ask fails closed with PageError without invoking the CLI.
+    monkeypatch.setattr(meeting_notes, '_agent_llm', lambda _u, _aid: _async_val(cli_agent))
+    with pytest.raises(store.PageError):
+        await artifact_routes._ask(page, 'u1', 'Summarize this page')
+    assert calls == []
 
 
 async def _async_val(val):

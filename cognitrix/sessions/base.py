@@ -3138,8 +3138,10 @@ class Session(Model):
                         else agent.llm
                     )
                     _turn_provider = str(_turn_llm.provider).lower()
+                    _effective_llm = pinned_backup_llm if pinned_backup_llm is not None else _turn_llm
+                    _effective_provider = str(_effective_llm.provider).lower()
                     shown_text = None
-                    if pinned_backup_llm is None and _harness.is_harness(_turn_provider):
+                    if _harness.is_harness(_effective_provider):
                         from cognitrix.projects.context import get as _turn_project_get
                         from cognitrix.tools.utils import ToolExecutionContext as _TEC
                         shown_text = _ShownText() if stream and record_history else None
@@ -3172,7 +3174,7 @@ class Session(Model):
                                 str(turn_device.get('name') or 'your paired computer')
                                 if isinstance(turn_device, dict) and turn_device
                                 else "the agent's sandbox computer" if turn_sandbox else ''),
-                            approve=self._cli_approver(agent, _harness.harness_label(_turn_provider),
+                            approve=self._cli_approver(agent, _harness.harness_label(_effective_provider),
                                                        interface, turn_folders, inherited_folders,
                                                        live_folders=_live_folders if _initial_folders else None),
                             documents=tuple(_ctx.document_capabilities or ()),
@@ -3227,7 +3229,7 @@ class Session(Model):
 
                     if (
                         shown_text is not None
-                        and _harness.is_harness(_turn_provider)
+                        and _harness.is_harness(_effective_provider)
                         and _fallback_llms
                         and not _harness.is_harness(_fallback_llms[-1].provider)
                     ):
@@ -3604,15 +3606,15 @@ class Session(Model):
                                         stop_turn = True
                                         break
 
-                                # Pin a CLI->API fallback before compaction and
-                                # prompt building so Round N+1 fits its window.
+                                # Pin a CLI->API or CLI->CLI fallback before compaction
+                                # and prompt building so Round N+1 stays on the healthy
+                                # backup with its own context window and TurnInfo.
                                 if (
                                     not _round_errored
                                     and not getattr(response, 'error', None)
                                     and not _followed_mid_turn
-                                    and _harness.is_harness(_turn_provider)
+                                    and _harness.is_harness(_effective_provider)
                                     and _fallback_llms
-                                    and not _harness.is_harness(_fallback_llms[-1].provider)
                                 ):
                                     _set_pinned_backup(_fallback_llms[-1])
 
@@ -3670,9 +3672,8 @@ class Session(Model):
                             _set_pinned_backup(None)
                     elif (
                         not _followed_mid_turn
-                        and _harness.is_harness(_turn_provider)
+                        and _harness.is_harness(_effective_provider)
                         and _fallback_llms
-                        and not _harness.is_harness(_fallback_llms[-1].provider)
                     ):
                         _set_pinned_backup(_fallback_llms[-1])
                     _active_trial = self.__dict__.get('_chat_model_trial')

@@ -417,11 +417,73 @@ def test_dockerfiles_docs_and_rust_path_enrichment_present():
 
     doc = (ROOT / 'docs/self-hosted-cli-only.md').read_text(encoding='utf-8')
     for token in ('Decision 2B', 'COGNITRIX_ALLOW_HOST_CLIS', 'Dockerfile.cli',
-                  'claude-code', 'codex', 'copilot-cli', 'opencode', 'antigravity-cli', 'DENY'):
+                  'claude-code', 'codex', 'copilot-cli', 'opencode', 'antigravity-cli', 'DENY',
+                  'allow_host_clis'):
         assert token in doc
 
     engine_rs = (ROOT / 'desktop/src-tauri/src/engine.rs').read_text(encoding='utf-8')
-    for token in ('probe_login_shell_path', 'LOGIN_SHELL_PATH_TIMEOUT', '.antigravity/bin',
+    for token in ('probe_login_shell_path', 'login_shell_probe_cmd', 'string join : -- $PATH',
+                  'COGNITRIX_PATH_ENRICHED', 'LOGIN_SHELL_PATH_TIMEOUT', '.antigravity/bin',
                   '/opt/homebrew/bin', 'HKEY_LOCAL_MACHINE', 'HKEY_CURRENT_USER',
                   'expand_windows_env_vars', 'enriched_path'):
         assert token in engine_rs
+
+
+# ---------------------------------------------------------------------------
+# Audit regression tests: Findings 5, 11, 12
+# ---------------------------------------------------------------------------
+
+def test_bridge_allowed_host_entry_handles_ipv6_ipv4_and_hostnames():
+    from cognitrix.providers.harness_bridge import _allowed_host_entry
+
+    assert _allowed_host_entry('::1', 4321) == '[::1]:4321'
+    assert _allowed_host_entry('[::1]', 4321) == '[::1]:4321'
+    assert _allowed_host_entry('[::1]:8080', 4321) == '[::1]:8080'
+    assert _allowed_host_entry('127.0.0.1', 4321) == '127.0.0.1:4321'
+    assert _allowed_host_entry('127.0.0.1:9000', 4321) == '127.0.0.1:9000'
+    assert _allowed_host_entry('host.docker.internal', 4321) == 'host.docker.internal:4321'
+    assert _allowed_host_entry('host.docker.internal:9000', 4321) == 'host.docker.internal:9000'
+    assert _allowed_host_entry('0.0.0.0', 4321) is None
+    assert _allowed_host_entry('::', 4321) is None
+    assert _allowed_host_entry('[::]', 4321) is None
+
+
+def test_desktop_login_shell_probe_handles_fish_tcsh_and_skips_when_enriched(monkeypatch):
+    assert desktop._login_shell_probe_cmd('/usr/bin/fish') == ['/usr/bin/fish', '-lc', 'string join : -- $PATH']
+    assert desktop._login_shell_probe_cmd('/bin/tcsh') == ['/bin/sh', '-lc', 'printf %s "$PATH"']
+    assert desktop._login_shell_probe_cmd('/bin/csh') == ['/bin/sh', '-lc', 'printf %s "$PATH"']
+    assert desktop._login_shell_probe_cmd('/bin/zsh') == ['/bin/zsh', '-lc', 'printf %s "$PATH"']
+
+    called = []
+    monkeypatch.setattr(desktop, '_probe_login_shell_path', lambda *a, **kw: called.append(1) or '/bad/path')
+    monkeypatch.setenv('PATH', '/already/enriched:/usr/bin')
+    monkeypatch.setenv('COGNITRIX_PATH_ENRICHED', '1')
+    assert desktop._enrich_path() == '/already/enriched:/usr/bin'
+    assert called == []
+
+
+def test_sandbox_work_run_merges_caller_and_bridge_no_proxy(monkeypatch):
+    ws = sw.SandboxWork('u1', 'agent-1', box=object())
+    sent: dict = {}
+    monkeypatch.setattr(ws, '_call', lambda method, path, body=None, **kw: sent.update(body) or {'ok': True})
+    monkeypatch.setattr(ws, 'hide_keys', lambda e: {k: str(v) for k, v in e.items()})
+    monkeypatch.setattr(sw, 'sandbox_env', lambda _uid: {'NO_PROXY': 'saved.local'})
+    monkeypatch.setenv(sw.SANDBOX_MCP_BRIDGE_ENV, '1')
+
+    fake_bridge = SimpleNamespace(
+        url='http://host.docker.internal:43210/mcp/tok',
+        bearer_token='secret-bearer',
+    )
+    ws.run(
+        'echo ok',
+        env={'NO_PROXY': 'corp.internal,localhost', 'no_proxy': 'corp.internal'},
+        mcp_bridge=fake_bridge,
+    )
+    np_upper = sent['env']['NO_PROXY'].split(',')
+    np_lower = sent['env']['no_proxy'].split(',')
+    assert 'saved.local' in np_upper
+    assert 'corp.internal' in np_upper
+    assert 'localhost' in np_upper
+    assert 'host.docker.internal' in np_upper
+    assert 'corp.internal' in np_lower
+    assert 'host.docker.internal' in np_lower

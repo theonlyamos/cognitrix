@@ -886,6 +886,9 @@ class SandboxWork:
                     bridge_env['NO_PROXY'] = b_host
                     bridge_env['no_proxy'] = b_host
         call_env = {**bridge_env, **(env or {})}
+        for np_key in ('NO_PROXY', 'no_proxy'):
+            if bridge_env.get(np_key) and (env or {}).get(np_key):
+                call_env[np_key] = _merge_no_proxy(str((env or {})[np_key]), str(bridge_env[np_key]))
         # A plan sign-in in the call's env (or cognitrix_cli_env): nothing the
         # person saved, nor the computer's own environment, may win over it.
         # A project with GitHub repositories: git and gh are signed in (projects/repos.py).
@@ -894,14 +897,30 @@ class SandboxWork:
             repo = _repo_env(self.user_id)
         except Exception:
             repo = {}
+        saved_env = sandbox_env(self.user_id)
+
+        def _combine_env(*sources: dict[str, Any]) -> dict[str, Any]:
+            combined: dict[str, Any] = {}
+            for src in sources:
+                combined.update(src)
+            for np_key in ('NO_PROXY', 'no_proxy'):
+                merged_np = ''
+                for src in sources:
+                    val = src.get(np_key)
+                    if val:
+                        merged_np = _merge_no_proxy(merged_np, str(val))
+                if merged_np:
+                    combined[np_key] = merged_np
+            return combined
+
         try:
-            merged = self.hide_keys(without_competing({**base, **sandbox_env(self.user_id), **repo, **call_env}))
+            merged = self.hide_keys(without_competing(_combine_env(base, saved_env, repo, call_env)))
         except SandboxWorkError as exc:
             if exc.code != 'key_proxy' or not repo:
                 raise
             # Only the project's GitHub sign-in needed the proxy: run the
             # command without it rather than not at all (or in plain text).
-            merged = self.hide_keys(without_competing({**base, **sandbox_env(self.user_id), **call_env}))
+            merged = self.hide_keys(without_competing(_combine_env(base, saved_env, call_env)))
         plan_source = {**base, **call_env}
         drop = competing_for(plan_source)
         # Codex's sign-in file: there only while the command runs.

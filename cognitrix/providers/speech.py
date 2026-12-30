@@ -32,6 +32,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from array import array
 from collections.abc import AsyncIterator
@@ -97,8 +98,11 @@ class SpeechProvider:
 
 LOCAL_TTS_BACKENDS = ('kokoro', 'piper', 'espeak')
 LOCAL_KOKORO_VOICES = ('default', 'af_heart', 'af_bella', 'am_adam', 'bf_emma')
-_LOCAL_VOICE_SAFE_RE = re.compile(r'^[A-Za-z0-9_./+-]{1,80}$')
-_ESPEAK_VOICE_RE = re.compile(r'^[A-Za-z0-9_+.-]{1,40}$')
+_LOCAL_VOICE_SAFE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.+-]{0,79}$')
+_ESPEAK_VOICE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.+-]{0,39}$')
+
+_kokoro_lock = threading.Lock()
+_kokoro_cache: dict[tuple[str, str], Any] = {}
 
 
 SPEECH_PROVIDERS: dict[str, SpeechProvider] = {
@@ -634,6 +638,16 @@ def _samples_to_pcm16(samples: Any) -> bytes:
     return out.tobytes()
 
 
+def _get_kokoro_engine(kokoro_cls: Any, model_path: str, voices_path: str) -> Any:
+    key = (model_path, voices_path)
+    with _kokoro_lock:
+        engine = _kokoro_cache.get(key)
+        if engine is None or type(engine) is not kokoro_cls:
+            engine = kokoro_cls(model_path, voices_path)
+            _kokoro_cache[key] = engine
+        return engine
+
+
 def _speak_kokoro_sync(text: str, voice: str) -> tuple[bytes, str]:
     from cognitrix.config import settings
 
@@ -650,7 +664,7 @@ def _speak_kokoro_sync(text: str, voice: str) -> tuple[bytes, str]:
         if voice and voice != 'default'
         else (app_setting('COGNITRIX_LOCAL_TTS_VOICE', '').strip() or 'af_heart')
     )
-    engine = kokoro_cls(model_path, voices_path)
+    engine = _get_kokoro_engine(kokoro_cls, model_path, voices_path)
     created = engine.create(text, voice=chosen_voice, speed=1.0, lang='en-us')
     if isinstance(created, tuple) and len(created) >= 2:
         samples, sample_rate = created[0], int(created[1] or 24000)
@@ -664,10 +678,31 @@ def _speak_kokoro_sync(text: str, voice: str) -> tuple[bytes, str]:
     return pcm_to_wav(pcm, sample_rate), 'audio/wav'
 
 
+def _resolve_piper_model(candidate: str, tts_dir: Path) -> str:
+    cleaned = str(candidate or '').strip()
+    if not cleaned:
+        return ''
+    if '..' in cleaned or not _LOCAL_VOICE_SAFE_RE.match(cleaned):
+        raise SpeechError('Invalid Piper TTS model name.', 400)
+    if cleaned.endswith('.onnx'):
+        resolved = (tts_dir / cleaned).resolve()
+        if not resolved.is_relative_to(tts_dir):
+            raise SpeechError('Piper TTS model must live inside the local tts directory.', 400)
+        return str(resolved)
+    return cleaned
+
+
 def _speak_piper_sync(text: str, voice: str, model: str) -> tuple[bytes, str]:
+    from cognitrix.config import settings
+
     piper_bin = _piper_binary()
     if not piper_bin:
         raise SpeechError('Piper TTS binary was not found on PATH.', 400)
+    if voice and voice != 'default' and ('..' in voice or not _LOCAL_VOICE_SAFE_RE.match(voice)):
+        raise SpeechError('Invalid local TTS voice name.', 400)
+    if model and model != 'auto' and ('..' in model or not _LOCAL_VOICE_SAFE_RE.match(model)):
+        raise SpeechError('Invalid local TTS model name.', 400)
+    tts_dir = (Path(settings.workdir) / 'tts').resolve()
     piper_model = ''
     for candidate in (
         voice if voice and voice != 'default' and voice.endswith('.onnx') else '',
@@ -675,7 +710,7 @@ def _speak_piper_sync(text: str, voice: str, model: str) -> tuple[bytes, str]:
         app_setting('COGNITRIX_PIPER_MODEL', '').strip(),
     ):
         if candidate:
-            piper_model = candidate
+            piper_model = _resolve_piper_model(candidate, tts_dir)
             break
     with tempfile.TemporaryDirectory(prefix='cognitrix-piper-') as td:
         out_path = Path(td) / 'speech.wav'

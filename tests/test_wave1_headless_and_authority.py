@@ -932,3 +932,64 @@ async def test_main_assistant_profile_preserves_harness_mode_reasoning_effort_an
     assert hydrated.llm.harness_mode == 'read_only'
     assert hydrated.llm.reasoning_effort == 'high'
     assert hydrated.llm.fast_mode is True
+
+
+# =============================================================================
+# Audit regression tests: image decoding security (Finding 3) & public_tools (Finding 13)
+# =============================================================================
+
+def test_decode_headless_image_blocks_local_paths_by_default_and_enforces_size_cap(tmp_path, monkeypatch):
+    from cognitrix.providers import harness_attach
+
+    secret_img = tmp_path / 'secret.png'
+    secret_img.write_bytes(_PNG_1X1)
+
+    # Default allow_paths=False blocks local paths, file:// URIs, dict path/url, and Path objects.
+    assert harness._decode_headless_image({'type': 'image_url', 'image_url': {'url': str(secret_img)}}, 1) is None
+    assert harness._decode_headless_image({'type': 'image_url', 'image_url': {'url': f'file://{secret_img}'}}, 1) is None
+    assert harness._decode_headless_image({'type': 'image_url', 'image_url': {'url': str(secret_img)}}, 1, allow_paths=True) is None
+    assert harness._decode_headless_image({'url': str(secret_img)}, 1, allow_paths=True) is None
+    assert harness._decode_headless_image({'path': str(secret_img)}, 1) is None
+    assert harness._decode_headless_image(str(secret_img), 1) is None
+    assert harness._decode_headless_image(f'file://{secret_img}', 1) is None
+    assert harness._decode_headless_image(secret_img, 1) is None
+    assert harness._decode_headless_image(harness_attach.Attached(path=str(secret_img), mime='image/png', name='s.png', data=''), 1) is None
+
+    # data:image/... URIs still decode with allow_paths=False; explicit Path works with allow_paths=True.
+    decoded_uri = harness._decode_headless_image({'type': 'image_url', 'image_url': {'url': _PNG_DATA_URI}}, 1)
+    assert decoded_uri is not None and decoded_uri[0] == _PNG_1X1
+    decoded_path = harness._decode_headless_image(secret_img, 1, allow_paths=True)
+    assert decoded_path is not None and decoded_path[0] == _PNG_1X1
+
+    # Byte-size cap enforced consistently across every branch.
+    monkeypatch.setattr(harness, '_MAX_HEADLESS_IMAGE_BYTES', 32)
+    big_raw = b'\x89PNG\r\n\x1a\n' + b'A' * 64
+    big_b64 = base64.b64encode(big_raw).decode('ascii')
+    big_file = tmp_path / 'big.png'
+    big_file.write_bytes(big_raw)
+
+    assert harness._decode_headless_image(big_raw, 1) is None
+    assert harness._decode_headless_image({'bytes': big_raw, 'mime': 'image/png'}, 1) is None
+    assert harness._decode_headless_image({'data': big_b64, 'mime': 'image/png'}, 1) is None
+    assert harness._decode_headless_image({'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': big_b64}}, 1) is None
+    assert harness._decode_headless_image(f'data:image/png;base64,{big_b64}', 1) is None
+    assert harness._decode_headless_image(harness_attach.Attached(path='', mime='image/png', name='big.png', data=big_b64), 1) is None
+    assert harness._decode_headless_image(harness_attach.Attached(path=str(big_file), mime='image/png', name='big.png', data=''), 1, allow_paths=True) is None
+    assert harness._decode_headless_image(big_file, 1, allow_paths=True) is None
+
+
+def test_public_tools_context_forces_deny_for_host_clis(monkeypatch):
+    from cognitrix.safety.permissions import public_tools
+
+    monkeypatch.setenv('COGNITRIX_ALLOW_HOST_CLIS', '1')
+    tool_utils.invalidate_host_cli_policy_cache()
+    assert tool_utils.signed_in_host_process_mode() == HostProcessMode.TRUSTED_LOCAL
+
+    for tools_val in (frozenset({'search'}), frozenset()):
+        tok = public_tools.set(tools_val)
+        try:
+            assert tool_utils._is_guest_context() is True
+            assert tool_utils.signed_in_host_process_mode() == HostProcessMode.DENY
+            assert tool_utils.host_clis_allowed() is False
+        finally:
+            public_tools.reset(tok)

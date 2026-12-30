@@ -282,3 +282,62 @@ it('keeps the back-to-meetings button visible on desktop in embedded Stage mode 
   fireEvent.click(liveBack);
   expect(await screen.findByRole('navigation', { name: 'Meetings' })).toBeInTheDocument();
 });
+
+it('keeps the voice setup banner visible when Whisper is installed but effective voice is not ready', async () => {
+  vi.spyOn(api, 'get').mockImplementation(async (path) => {
+    switch (path) {
+      case '/agents': return { data: [{ id: 'a1', name: 'Ada' }] };
+      case '/meetings': return { data: { meetings: [], voice_ready: false, ffmpeg: true } };
+      case '/meetings/calendar': return { data: { connected: false, calls: [] } };
+      case '/audio/settings':
+        return {
+          data: {
+            provider: 'openai',
+            model: 'gpt-4o-mini-transcribe',
+            effective: { provider: 'openai', model: 'gpt-4o-mini-transcribe', ready: false },
+            providers: [
+              { id: 'openai', label: 'OpenAI', models: ['gpt-4o-mini-transcribe'], configured: false, needs_key: true },
+              { id: 'local', label: 'Local (Whisper)', models: ['base'], configured: false, needs_key: false, local: { available: true } },
+            ],
+          },
+        };
+      default: throw new Error(`Unexpected GET ${path}`);
+    }
+  });
+
+  renderPage('/meetings');
+  expect(
+    await screen.findByText(/Switch to Auto or Local \(Whisper\), or configure a ready provider/i),
+  ).toBeInTheDocument();
+  expect(screen.getAllByRole('button', { name: /Send agent to a call/ })[0]).toBeDisabled();
+});
+
+it('hides the voice setup banner when voice settings report effective.ready=true', async () => {
+  vi.spyOn(api, 'get').mockImplementation(async (path) => {
+    switch (path) {
+      case '/agents': return { data: [{ id: 'a1', name: 'Ada' }] };
+      case '/meetings': return { data: { meetings: [], voice_ready: false, ffmpeg: true } };
+      case '/meetings/calendar': return { data: { connected: false, calls: [] } };
+      case '/audio/settings':
+        return {
+          data: {
+            provider: 'auto',
+            model: '',
+            effective: { provider: 'local', model: 'base', ready: true },
+            providers: [
+              { id: 'local', label: 'Local (Whisper)', models: ['base'], configured: false, needs_key: false, local: { available: true } },
+            ],
+          },
+        };
+      default: throw new Error(`Unexpected GET ${path}`);
+    }
+  });
+
+  renderPage('/meetings');
+  await waitFor(() => {
+    expect(screen.getAllByRole('button', { name: /Send agent to a call/ })[0]).not.toBeDisabled();
+  });
+  expect(
+    screen.queryByText(/Switch to Auto or Local \(Whisper\)/i),
+  ).not.toBeInTheDocument();
+});
