@@ -95,11 +95,15 @@ FROM base
 # has a new release and comes from the build cache otherwise. Settings ›
 # Models and keys compares these with the latest versions.
 ARG CODING_CLIS="@anthropic-ai/claude-code @openai/codex"
+ARG EXTRA_CODING_CLIS="@github/copilot opencode-ai"
 ARG AGY_VERSION=latest
 RUN corepack enable \
-    && npm install -g --no-fund --no-audit ${CODING_CLIS} \
+    && npm install -g --no-fund --no-audit ${CODING_CLIS} ${EXTRA_CODING_CLIS} \
     && rm -rf /usr/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-*/vendor/*/codex-resources/voice \
     && codex --version \
+    && if [ -n "${EXTRA_CODING_CLIS}" ]; then \
+        command -v copilot >/dev/null && command -v opencode >/dev/null; \
+    fi \
     && curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh \
     && echo "Antigravity CLI ${AGY_VERSION}" \
     && curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin \

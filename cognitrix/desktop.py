@@ -42,6 +42,7 @@ import argparse
 import logging
 import multiprocessing
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -66,6 +67,116 @@ def default_working_folder() -> Path:
 
 
 DESKTOP_SESSION_MINUTES = 60 * 24 * 30
+_LOGIN_SHELL_PATH_TIMEOUT = 2.5
+_UNIX_USER_BIN_DIRS = ('.local/bin', '.npm-global/bin', '.bun/bin', '.antigravity/bin')
+_UNIX_SYSTEM_BIN_DIRS = ('/opt/homebrew/bin', '/usr/local/bin')
+_WINDOWS_USER_BIN_DIRS = ('.local/bin', '.bun/bin', '.antigravity/bin')
+
+
+def _merge_path_entries(
+    sources: list[str],
+    *,
+    path_sep: str | None = None,
+    case_insensitive: bool | None = None,
+) -> str:
+    """Merge and deduplicate PATH strings while preserving priority order."""
+    sep = path_sep or os.pathsep
+    fold = (sys.platform == 'win32') if case_insensitive is None else case_insensitive
+    seen: set[str] = set()
+    merged: list[str] = []
+    for source in sources:
+        if not source:
+            continue
+        for raw in source.split(sep):
+            entry = raw.strip()
+            if not entry:
+                continue
+            if fold:
+                key = entry.rstrip('\\/').lower()
+            else:
+                key = '/' if entry == '/' else entry.rstrip('/')
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            merged.append(entry)
+    return sep.join(merged)
+
+
+def _probe_login_shell_path(timeout: float = _LOGIN_SHELL_PATH_TIMEOUT) -> str:
+    """Ask the user's login shell for its PATH, with a strict timeout."""
+    if sys.platform == 'win32':
+        return ''
+    shell = (os.environ.get('SHELL') or '').strip() or '/bin/sh'
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [shell, '-lc', 'printf %s "$PATH"'],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return ''
+    if proc.returncode != 0 or not proc.stdout:
+        return ''
+    for line in reversed(proc.stdout.splitlines()):
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return ''
+
+
+def _read_windows_registry_paths() -> list[str]:
+    """Read HKCU and HKLM PATH entries on Windows, expanding %VAR% tokens."""
+    if sys.platform != 'win32':
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+    sources: list[str] = []
+    targets = (
+        (winreg.HKEY_CURRENT_USER, 'Environment'),
+        (winreg.HKEY_LOCAL_MACHINE, r'SYSTEM\CurrentControlSet\Control\Session Manager\Environment'),
+    )
+    for root, subkey in targets:
+        try:
+            with winreg.OpenKey(root, subkey) as key:
+                value, _kind = winreg.QueryValueEx(key, 'Path')
+                if isinstance(value, str) and value.strip():
+                    sources.append(os.path.expandvars(value))
+        except OSError:
+            continue
+    return sources
+
+
+def _enrich_path() -> str:
+    """Enrich os.environ['PATH'] so desktop-launched processes and CLI
+    harnesses find node, git, claude, codex, copilot, opencode and agy."""
+    inherited = os.environ.get('PATH', '')
+    home = Path.home()
+    sources: list[str] = []
+    if sys.platform == 'win32':
+        sources.append(inherited)
+        sources.extend(_read_windows_registry_paths())
+        for rel in _WINDOWS_USER_BIN_DIRS:
+            sources.append(str(home / rel))
+        appdata = os.environ.get('APPDATA', '').strip()
+        if appdata:
+            sources.append(str(Path(appdata) / 'npm'))
+    else:
+        shell_path = _probe_login_shell_path()
+        if shell_path:
+            sources.append(shell_path)
+        sources.append(inherited)
+        for rel in _UNIX_USER_BIN_DIRS:
+            sources.append(str(home / rel))
+        sources.extend(_UNIX_SYSTEM_BIN_DIRS)
+    merged = _merge_path_entries(sources)
+    if merged:
+        os.environ['PATH'] = merged
+    return merged
 
 
 def desktop_session_minutes() -> int:
@@ -79,6 +190,7 @@ def desktop_session_minutes() -> int:
 
 def _prepare_environment(working_folder: str | None) -> None:
     os.environ['COGNITRIX_DESKTOP'] = '1'
+    _enrich_path()
     # Everything else is set in Settings (app_settings); no .env is read.
     # A desktop app shouldn't sign you out every half hour, so the sign-in
     # length set in Settings can only make sessions longer here. The UI also

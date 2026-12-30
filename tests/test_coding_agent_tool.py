@@ -344,19 +344,23 @@ async def test_antigravity_tool_runs_agy_with_stdin(root, fake_bin, local):
     assert 'TASK check antigravity run' in out
 
 
-def test_opencode_rejected_in_sandbox():
+def test_opencode_supported_in_sandbox(monkeypatch):
     from types import SimpleNamespace
 
     from cognitrix.common import sandbox_work as sw
+    from cognitrix.providers import saved_keys
     from cognitrix.tools import sandbox_work as sbw
 
-    assert 'opencode' not in sw.SANDBOX_CLIS
-    with pytest.raises(ca.CodingAgentError, match='OpenCode is not in the sandbox'):
+    monkeypatch.setattr(saved_keys, 'env_key', lambda provider: '')
+    monkeypatch.setattr(saved_keys, 'get_saved_key', lambda provider: '')
+
+    assert 'opencode' in sw.SANDBOX_CLIS
+    with pytest.raises(ca.CodingAgentError, match='OpenCode in the sandbox needs'):
         sw.pick_cli('opencode', user_id='u1')
 
     fake_ws = SimpleNamespace(user_id='u1')
     err = sbw.sb_coding_agent(fake_ws, 'opencode', 'edit', None, 'fix bug', None, 0)
-    assert 'Error:' in err and 'OpenCode is not in the sandbox' in err
+    assert 'Error:' in err and 'OpenCode in the sandbox needs' in err
 
 
 def test_apply_agent_limits_scoped_to_opencode():

@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import contextvars
 import hmac
+import ipaddress
 import json
 import logging
 import re
@@ -96,6 +97,40 @@ def _cancel_tasks(tasks: list[asyncio.Task]) -> None:
                 task_loop.call_soon_threadsafe(task.cancel)
 
 
+def _is_loopback_host(host: str) -> bool:
+    """True when ``host`` refers strictly to the local loopback interface."""
+    cleaned = str(host or '').strip().lower()
+    if cleaned.startswith('[') and cleaned.endswith(']'):
+        cleaned = cleaned[1:-1]
+    if not cleaned or cleaned == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def _format_host_port(host: str, port: int) -> str:
+    cleaned = str(host or '').strip()
+    if ':' in cleaned and not cleaned.startswith('['):
+        return f'[{cleaned}]:{port}'
+    return f'{cleaned}:{port}'
+
+
+def _extract_bearer(headers: Any) -> str:
+    """Extract the Bearer token from ASGI scope headers, or '' if absent."""
+    for raw_name, raw_value in headers or ():
+        name = raw_name.decode('latin-1').lower() if isinstance(raw_name, bytes) else str(raw_name).lower()
+        if name != 'authorization':
+            continue
+        value = raw_value.decode('latin-1') if isinstance(raw_value, bytes) else str(raw_value)
+        scheme, _, token = value.strip().partition(' ')
+        if scheme.lower() == 'bearer' and token.strip():
+            return token.strip()
+        return ''
+    return ''
+
+
 @dataclass
 class Bridge:
     """The running server for one turn, or hot-swapped across warm pooled turns."""
@@ -107,6 +142,15 @@ class Bridge:
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     port: int = 0
     allow_approve: bool = True
+    bind_host: str = '127.0.0.1'
+    """Interface to bind on. Defaults to 127.0.0.1; non-loopback binds require bearer auth."""
+    advertise_host: str = ''
+    """Host placed in ``url`` and allowed Host headers (e.g. Docker gateway or host.docker.internal)."""
+    bearer_token: str = ''
+    """Per-turn bearer token required in Authorization: Bearer <token> when enabled."""
+    require_bearer: bool | None = None
+    """Enforce bearer auth. Defaults to True when bound/advertised beyond loopback or bearer_token is set."""
+    extra_allowed_hosts: tuple[str, ...] = ()
     _server: Any = None
     _task: asyncio.Task | None = None
     _stack: contextlib.AsyncExitStack | None = None
@@ -117,9 +161,24 @@ class Bridge:
     _bound: bool = field(default=False, init=False, repr=False)
     _generation: int = field(default=0, init=False, repr=False)
     _stopped: bool = field(default=False, init=False, repr=False)
+    _bearer_required: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.tools = [dict(t) for t in (self.tools or ())]
+        self.bind_host = (self.bind_host or '127.0.0.1').strip() or '127.0.0.1'
+        self.advertise_host = (self.advertise_host or '').strip()
+        non_loopback = (
+            not _is_loopback_host(self.bind_host)
+            or (bool(self.advertise_host) and not _is_loopback_host(self.advertise_host))
+        )
+        if non_loopback and self.require_bearer is False:
+            raise ValueError('Non-loopback bridge bind_host/advertise_host requires bearer authentication.')
+        if self.require_bearer is None:
+            self._bearer_required = non_loopback or bool(self.bearer_token)
+        else:
+            self._bearer_required = bool(self.require_bearer)
+        if self._bearer_required and not self.bearer_token:
+            self.bearer_token = secrets.token_urlsafe(32)
         self._bound = (
             self.call_tool is not None
             or (self.approve is not None and self.allow_approve)
@@ -127,10 +186,29 @@ class Bridge:
         )
 
     @property
+    def host(self) -> str:
+        if self.advertise_host:
+            return self.advertise_host
+        if self.bind_host in ('0.0.0.0', '::', ''):
+            return '127.0.0.1'
+        return self.bind_host
+
+    @property
+    def bearer_required(self) -> bool:
+        return self._bearer_required
+
+    @property
+    def auth_headers(self) -> dict[str, str]:
+        with self._lock:
+            if not self._bearer_required or not self.bearer_token:
+                return {}
+            return {'Authorization': f'Bearer {self.bearer_token}'}
+
+    @property
     def url(self) -> str:
         with self._lock:
             token = self.token
-        return f'http://127.0.0.1:{self.port}/mcp/{token}'
+        return f'http://{_format_host_port(self.host, self.port)}/mcp/{token}'
 
     @property
     def is_bound(self) -> bool:
@@ -172,6 +250,8 @@ class Bridge:
                 self.listed = False
             if rotate_token:
                 self.token = secrets.token_urlsafe(32)
+                if self._bearer_required:
+                    self.bearer_token = secrets.token_urlsafe(32)
         _cancel_tasks(stale)
 
     def unbind(self) -> None:
@@ -362,11 +442,21 @@ class Bridge:
             return types.CallToolResult(content=content, is_error=not ok)
 
         server = Server(SERVER_NAME, version='1', on_list_tools=list_tools, on_call_tool=call_tool)
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        bind_addr = self.bind_host.strip('[]')
+        family = socket.AF_INET6 if ':' in bind_addr else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_STREAM)
         try:
-            sock.bind(('127.0.0.1', 0))
+            sock.bind((bind_addr, 0))
             self.port = sock.getsockname()[1]
-            hosts = [f'127.0.0.1:{self.port}', f'localhost:{self.port}']
+            hosts: list[str] = [f'127.0.0.1:{self.port}', f'localhost:{self.port}']
+            for candidate in (self.bind_host, self.advertise_host, *self.extra_allowed_hosts):
+                cleaned = str(candidate or '').strip()
+                if not cleaned or cleaned in ('0.0.0.0', '::'):
+                    continue
+                entry = cleaned if (':' in cleaned and not cleaned.startswith('[') and cleaned.rsplit(':', 1)[-1].isdigit()) \
+                    else _format_host_port(cleaned, self.port)
+                if entry not in hosts:
+                    hosts.append(entry)
             manager = StreamableHTTPSessionManager(
                 server, json_response=True, stateless=True,
                 security_settings=TransportSecuritySettings(
@@ -384,10 +474,24 @@ class Bridge:
             path = scope.get('path') or ''
             with bridge._lock:
                 expected = f'/mcp/{bridge.token}'
+                need_bearer = bridge._bearer_required
+                expected_bearer = bridge.bearer_token
             if not hmac.compare_digest(path.rstrip('/').encode(), expected.encode()):
                 await send({'type': 'http.response.start', 'status': 404, 'headers': []})
                 await send({'type': 'http.response.body', 'body': b''})
                 return
+            if need_bearer:
+                got_bearer = _extract_bearer(scope.get('headers'))
+                if not expected_bearer or not got_bearer or not hmac.compare_digest(
+                    got_bearer.encode(), expected_bearer.encode()
+                ):
+                    await send({
+                        'type': 'http.response.start',
+                        'status': 401,
+                        'headers': [(b'www-authenticate', b'Bearer')],
+                    })
+                    await send({'type': 'http.response.body', 'body': b''})
+                    return
             await manager.handle_request(scope, receive, send)
 
         class _Server(uvicorn.Server):
