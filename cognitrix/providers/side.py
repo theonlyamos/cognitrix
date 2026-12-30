@@ -705,6 +705,20 @@ def _harness_signed_in_state(key: str, model: str = '') -> tuple[bool, bool]:
         return True, False
 
 
+def _accounting_prompt(
+    prompt: list[dict[str, Any]] | str,
+    system: str = '',
+) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
+    if system:
+        messages.append({'role': 'system', 'content': system})
+    if isinstance(prompt, list):
+        messages.extend(prompt)
+    elif prompt is not None:
+        messages.append({'role': 'user', 'content': str(prompt)})
+    return messages
+
+
 class HeadlessHarnessLLM:
     """LLM-compatible wrapper that runs detached/background completions via
     ``harness.complete_headless()`` with zero tools and an empty temp workdir.
@@ -806,6 +820,7 @@ class HeadlessHarnessLLM:
         **kwds: Any,
     ) -> Any:
         from cognitrix.providers import harness
+        from cognitrix.tasks.accounting import wrap_llm_result
         from cognitrix.utils.llm_response import LLMResponse
 
         response_format = kwds.get('response_format', self.response_format)
@@ -824,18 +839,23 @@ class HeadlessHarnessLLM:
             explicit_images=extra_images,
         )
 
-        result = await harness.complete_headless(
-            self.provider,
-            self.model,
-            body_text,
-            system=system_text,
-            json_mode=json_mode,
-            images=all_images or None,
-            timeout=timeout,
-            max_chars=max_chars,
-            strict_tool_free=self.strict_tool_free,
-            guard=self.guard,
-            reject_on_error=self.reject_on_error,
+        result = await wrap_llm_result(
+            self,
+            _accounting_prompt(prompt, system_extra),
+            lambda runtime_llm: harness.complete_headless(
+                runtime_llm.provider,
+                runtime_llm.model,
+                body_text,
+                system=system_text,
+                json_mode=json_mode,
+                images=all_images or None,
+                timeout=timeout,
+                max_chars=max_chars,
+                strict_tool_free=runtime_llm.strict_tool_free,
+                guard=runtime_llm.guard,
+                reject_on_error=runtime_llm.reject_on_error,
+            ),
+            stream=False,
         )
 
         if json_mode and not result.error:
@@ -856,17 +876,22 @@ class HeadlessHarnessLLM:
                     'and no surrounding prose. Output ONLY the repaired JSON.\n\n'
                     f'Previous response:\n{cleaned[:8000]}'
                 )
-                repaired = await harness.complete_headless(
-                    self.provider,
-                    self.model,
-                    repair_prompt,
-                    system=schema_note,
-                    json_mode=True,
-                    timeout=timeout,
-                    max_chars=max_chars,
-                    strict_tool_free=self.strict_tool_free,
-                    guard=self.guard,
-                    reject_on_error=self.reject_on_error,
+                repaired = await wrap_llm_result(
+                    self,
+                    _accounting_prompt(repair_prompt, schema_note),
+                    lambda runtime_llm: harness.complete_headless(
+                        runtime_llm.provider,
+                        runtime_llm.model,
+                        repair_prompt,
+                        system=schema_note,
+                        json_mode=True,
+                        timeout=timeout,
+                        max_chars=max_chars,
+                        strict_tool_free=runtime_llm.strict_tool_free,
+                        guard=runtime_llm.guard,
+                        reject_on_error=runtime_llm.reject_on_error,
+                    ),
+                    stream=False,
                 )
                 if repaired.error:
                     result = LLMResponse(

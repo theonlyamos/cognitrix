@@ -514,3 +514,236 @@ async def test_per_call_response_format_reaches_provider_completion(monkeypatch)
     )
 
     assert captured[0]["response_format"] == {"type": "json_object"}
+
+
+@pytest.mark.asyncio
+async def test_headless_harness_llm_accounts_normal_and_json_repair_calls(monkeypatch):
+    from cognitrix.providers import harness, side
+
+    calls: list[dict] = []
+
+    async def fake_complete(provider, model, prompt, **kw):
+        calls.append({"provider": provider, "model": model, "prompt": prompt, **kw})
+        idx = len(calls)
+        if idx == 1:
+            # Outside task accounting scope.
+            return LLMResponse(
+                chunks=['{"outside": true}'],
+                usage={"prompt_tokens": 5, "completion_tokens": 3},
+                finish_reason="stop",
+            )
+        if idx == 2:
+            # Inside task accounting scope: valid JSON on first attempt.
+            return LLMResponse(
+                chunks=['{"ok": true}'],
+                usage={"prompt_tokens": 12, "completion_tokens": 8},
+                finish_reason="stop",
+            )
+        if idx == 3:
+            # Inside task accounting scope: broken JSON triggers repair attempt.
+            return LLMResponse(
+                chunks=['{"ok": broken'],
+                usage={"prompt_tokens": 15, "completion_tokens": 6},
+                finish_reason="stop",
+            )
+        # Repair attempt returns valid JSON.
+        return LLMResponse(
+            chunks=['{"ok": true, "repaired": true}'],
+            usage={"prompt_tokens": 25, "completion_tokens": 10},
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(harness, "complete_headless", fake_complete)
+
+    headless = side.HeadlessHarnessLLM(
+        "claude-code",
+        "claude-haiku-5-5",
+        tier="fast",
+        strict_tool_free=True,
+        max_tokens=128,
+    )
+
+    # 1. Clean behavior when no task accounting context is active.
+    outside = await headless(
+        [{"role": "user", "content": "outside"}],
+        response_format={"type": "json_object"},
+    )
+    assert outside.error is None
+    assert outside.llm_response == '{"outside": true}'
+
+    # 2. Normal call + JSON repair retry inside active task accounting scope.
+    ledger = BudgetLedger(
+        TaskBudget(max_tokens=500, max_llm_calls=3, max_cost_usd=Decimal("1")),
+        provider="claude-code",
+        model="claude-haiku-5-5",
+        pricing={
+            "anthropic/claude-haiku-5-5": {
+                "prompt_per_million": "10",
+                "completion_per_million": "50",
+            },
+        },
+    )
+    limiter = RecordingLimiter()
+    snapshots: list[dict] = []
+
+    async with task_accounting_scope(
+        ledger,
+        actor_key="jwt:opaque",
+        limiter=limiter,
+        on_usage=lambda value: snapshots.append(dict(value)),
+    ):
+        async with capture_task_usage() as captured:
+            r1 = await headless(
+                [{"role": "user", "content": "return json"}],
+                response_format={"type": "json_object"},
+            )
+            assert r1.error is None and r1.llm_response == '{"ok": true}'
+
+            # String prompt + stream=True + JSON repair retry.
+            stream = await headless(
+                "return repaired json",
+                stream=True,
+                response_format={"type": "json_object"},
+            )
+            items = [item async for item in stream]
+            assert len(items) == 1
+            assert items[0].error is None
+            assert items[0].llm_response == '{"ok": true, "repaired": true}'
+
+    usage = ledger.snapshot()
+    assert usage["llm_calls"] == 3
+    assert usage["prompt_tokens"] == 12 + 15 + 25
+    assert usage["completion_tokens"] == 8 + 6 + 10
+    assert usage["total_tokens"] == 76
+    assert usage["reserved_tokens"] == 0
+    expected_cost = (Decimal(52) * Decimal(10) + Decimal(24) * Decimal(50)) / Decimal(1_000_000)
+    assert Decimal(usage["cost_usd"]) == expected_cost
+    assert captured.llm_calls == 3
+    assert captured.prompt_tokens == 52
+    assert captured.completion_tokens == 24
+    assert captured.cost_usd == expected_cost
+    assert limiter.keys == [("claude-code", "claude-haiku-5-5", "jwt:opaque")] * 3
+    assert limiter.events == ["entered", "released"] * 3
+    assert snapshots[-1]["llm_calls"] == 3
+    assert snapshots[-1]["total_tokens"] == 76
+
+
+@pytest.mark.asyncio
+async def test_headless_harness_llm_enforces_call_token_cost_wall_and_concurrency_limits(
+    monkeypatch,
+):
+    from cognitrix.providers import harness, side
+    from cognitrix.providers.limits import LimitExceeded
+
+    headless = side.HeadlessHarnessLLM(
+        "claude-code",
+        "claude-haiku-5-5",
+        tier="fast",
+        strict_tool_free=True,
+        max_tokens=64,
+    )
+
+    # 1. max_llm_calls blocks the JSON repair retry after the first call spends the budget.
+    provider_calls = 0
+
+    async def broken_json(*_args, **_kwargs):
+        nonlocal provider_calls
+        provider_calls += 1
+        return LLMResponse(
+            chunks=["not valid json"],
+            usage={"prompt_tokens": 10, "completion_tokens": 5},
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(harness, "complete_headless", broken_json)
+    call_ledger = BudgetLedger(TaskBudget(max_tokens=500, max_llm_calls=1))
+    call_limiter = RecordingLimiter()
+    async with task_accounting_scope(
+        call_ledger,
+        actor_key="system",
+        limiter=call_limiter,
+    ):
+        with pytest.raises(BudgetExceeded, match="llm_calls"):
+            await headless(
+                [{"role": "user", "content": "need json"}],
+                response_format={"type": "json_object"},
+            )
+    assert provider_calls == 1
+    assert call_ledger.snapshot()["llm_calls"] == 1
+    assert call_limiter.events == ["entered", "released", "entered", "released"]
+
+    # 2. max_tokens blocks before reaching the provider.
+    provider_calls = 0
+    token_ledger = BudgetLedger(TaskBudget(max_tokens=1, max_llm_calls=5))
+    async with task_accounting_scope(
+        token_ledger,
+        actor_key="system",
+        limiter=RecordingLimiter(),
+    ):
+        with pytest.raises(BudgetExceeded, match="tokens"):
+            await headless([{"role": "user", "content": "a much longer prompt"}])
+    assert provider_calls == 0
+
+    # 3. max_cost_usd blocks before reaching the provider.
+    cost_ledger = BudgetLedger(
+        TaskBudget(max_tokens=500, max_llm_calls=5, max_cost_usd=Decimal("0.000001")),
+        provider="claude-code",
+        model="claude-haiku-5-5",
+        pricing={
+            "anthropic/claude-haiku-5-5": {
+                "prompt_per_million": "100",
+                "completion_per_million": "100",
+            },
+        },
+    )
+    async with task_accounting_scope(
+        cost_ledger,
+        actor_key="system",
+        limiter=RecordingLimiter(),
+    ):
+        with pytest.raises(BudgetExceeded, match="cost_usd"):
+            await headless([{"role": "user", "content": "expensive prompt"}])
+    assert provider_calls == 0
+
+    # 4. Remaining wall time bounds in-flight headless completion and releases the slot.
+    async def slow_complete(*_args, **_kwargs):
+        await asyncio.sleep(5)
+        return LLMResponse(chunks=["late"], finish_reason="stop")
+
+    monkeypatch.setattr(harness, "complete_headless", slow_complete)
+    wall_ledger = BudgetLedger(TaskBudget(max_tokens=500, wall_seconds=0.05))
+    wall_limiter = RecordingLimiter()
+    async with task_accounting_scope(
+        wall_ledger,
+        actor_key="system",
+        limiter=wall_limiter,
+    ):
+        with pytest.raises(BudgetExceeded, match="wall_seconds"):
+            await headless([{"role": "user", "content": "slow"}])
+    assert wall_limiter.events == ["entered", "released"]
+    assert wall_ledger.snapshot()["reserved_tokens"] == 0
+
+    # 5. Concurrency limiter rejection blocks before reaching the provider.
+    class RejectingSlot:
+        async def __aenter__(self):
+            raise LimitExceeded("provider concurrency exhausted")
+
+        async def __aexit__(self, *_args):
+            return False
+
+    class RejectingLimiter:
+        def slot(self, *_args):
+            return RejectingSlot()
+
+    async def should_not_run(*_args, **_kwargs):
+        raise AssertionError("Must not invoke complete_headless when concurrency slot is rejected")
+
+    monkeypatch.setattr(harness, "complete_headless", should_not_run)
+    conc_ledger = BudgetLedger(TaskBudget(max_tokens=500, max_llm_calls=5))
+    async with task_accounting_scope(
+        conc_ledger,
+        actor_key="system",
+        limiter=RejectingLimiter(),
+    ):
+        with pytest.raises(LimitExceeded, match="concurrency"):
+            await headless([{"role": "user", "content": "blocked"}])

@@ -76,6 +76,7 @@ from cognitrix.tasks.runtime import (
     instantiate_runtime,
 )
 from cognitrix.tasks.step import TaskRunStep, TaskRunStepStatus
+from cognitrix.tools.utils import reset_execution_context, set_execution_context
 
 if TYPE_CHECKING:
     from cognitrix.tasks.base import Task
@@ -1713,6 +1714,7 @@ async def run(
     cancel_event = asyncio.Event()
     lease_errors: list[BaseException] = []
     lease_entered = False
+    execution_context_token = None
     lease_failure_watcher: asyncio.Task | None = None
     cancellation_watcher: asyncio.Task | None = None
 
@@ -1762,6 +1764,16 @@ async def run(
         if not roster:
             raise RuntimeError(f"Task {task.id} has no agents assigned")
         _check_roster_ownership(task, run_rec, roster)
+        if (
+            run_rec.acl_version != 1
+            or run_rec.acl_team_id != (str(task.team_id) if task.team_id else None)
+            or set(run_rec.acl_agent_ids) != {str(agent.id) for agent in roster}
+        ):
+            raise TaskAuthorityError(
+                "task resources changed after this run was queued"
+            )
+        tool_context = await reconstruct_tool_context(run_rec, task)
+        execution_context_token = set_execution_context(tool_context)
         from cognitrix.tasks.automation import automation_brief
         try:
             brief = await automation_brief(task, run_rec)
@@ -1811,16 +1823,7 @@ async def run(
         if getattr(task, 'swarm', False) and not getattr(task, 'standing_agent_id', None):
             _add_swarm_tools(roster)
             _swarm_note.set(SWARM_TASK_NOTE)
-        if (
-            run_rec.acl_version != 1
-            or run_rec.acl_team_id != (str(task.team_id) if task.team_id else None)
-            or set(run_rec.acl_agent_ids) != {str(agent.id) for agent in roster}
-        ):
-            raise TaskAuthorityError(
-                "task resources changed after this run was queued"
-            )
         leader = await _resolve_leader(task, roster)
-        tool_context = await reconstruct_tool_context(run_rec, task)
         capabilities = await build_task_capability_registry(
             roster,
             actor_user_id=tool_context.user_id,
@@ -2070,6 +2073,8 @@ async def run(
         raise
 
     finally:
+        if execution_context_token is not None:
+            reset_execution_context(execution_context_token)
         cancel_event.set()
         # The run's screen video, if it had one, stops and is saved (computer/run_video.py).
         from cognitrix.computer import run_video

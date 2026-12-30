@@ -1157,3 +1157,360 @@ async def test_a_retry_of_a_step_that_acted_on_a_screen_is_told_and_judged_by_th
     assert "Do not repeat an action whose result is already there" in prompts[1]
     row = (await _steps(queued.id))[0]
     assert row.status == TaskRunStepStatus.DONE and row.attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_durable_run_binds_denied_host_cli_authority_across_planning_eval_and_synthesis(
+    orchestration_db,
+    monkeypatch,
+):
+    """A durable task queued by an API key with allow_host_clis=False must bind
+    HostProcessMode.DENY across planning, assignment, evaluation, and synthesis
+    even on a desktop / single-user host, and restore the outer context."""
+    from cognitrix.common.process_security import HostProcessMode
+    from cognitrix.models.api_key import APIKey
+    from cognitrix.providers import harness
+    from cognitrix.tools.utils import (
+        caller_host_process_mode,
+        current_execution_context,
+    )
+
+    await APIKey.create_table_async()
+    key = APIKey(
+        name="denied-key",
+        key_hash="hash-denied",
+        prefix="cgx_den",
+        user_id="user-1",
+        scopes=["run"],
+        allow_host_clis=False,
+    )
+    await key.save()
+
+    monkeypatch.setattr(
+        "cognitrix.tools.utils.signed_in_host_process_mode",
+        lambda: HostProcessMode.TRUSTED_LOCAL,
+    )
+    monkeypatch.setattr(
+        harness,
+        "find_program",
+        lambda k: f"/fake/{k}" if k == "claude-code" else None,
+    )
+
+    def _forbid_spawn(*_args, **_kwargs):
+        raise AssertionError("Denied API key run must never spawn a host CLI harness")
+
+    monkeypatch.setattr(harness, "_spawn", _forbid_spawn)
+
+    async def no_notify(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(orchestrator, "deliver_completion_notification", no_notify)
+    monkeypatch.setattr(
+        LLM,
+        "load_llm",
+        staticmethod(
+            lambda provider: LLM(provider=provider, model="claude-sonnet-5-6")
+            if provider == "claude-code"
+            else None
+        ),
+    )
+
+    observed_modes: list[HostProcessMode] = []
+    real_can_complete = harness.can_complete_headless
+
+    def spy_can_complete(provider, *, strict_tool_free=False):
+        observed_modes.append(caller_host_process_mode())
+        return real_can_complete(provider, strict_tool_free=strict_tool_free)
+
+    monkeypatch.setattr(harness, "can_complete_headless", spy_can_complete)
+
+    cli_llm = LLM(provider="claude-code", model="claude-sonnet-5-6")
+    leader = SimpleNamespace(
+        id="agent-1",
+        name="Lead",
+        llm=cli_llm,
+        tools=[],
+        system_prompt="Lead agent",
+    )
+    helper = SimpleNamespace(
+        id="agent-2",
+        name="Helper",
+        llm=cli_llm,
+        tools=[],
+        system_prompt="Helper agent",
+    )
+
+    class Executor:
+        def __init__(self, _snapshot, **_kwargs):
+            self.denied_tools = []
+            self.succeeded_tools = []
+            self.screen_calls = []
+
+        async def execute(self, _prompt, *, tool_context=None, attempt=1):
+            assert tool_context is not None
+            assert tool_context.host_process_mode is HostProcessMode.DENY
+            assert caller_host_process_mode() is HostProcessMode.DENY
+            return StepResult(text="step result")
+
+    monkeypatch.setattr(orchestrator, "TaskStepExecutor", Executor)
+    before_ctx = current_execution_context()
+
+    # 1. Planning (no step_instructions) + assignment (2 agents) + evaluation.
+    from cognitrix.tasks.base import TaskStatus
+
+    task1 = FakeTask(
+        id="task-deny-1",
+        title="Plan and evaluate",
+        description="Complete work",
+        status=TaskStatus.PENDING,
+        step_instructions={},
+        results=[],
+        team_id=None,
+        owner_id="user-1",
+    )
+
+    async def team1():
+        return [leader, helper]
+
+    task1.team = team1
+    queued1 = await _queued(
+        task1.id,
+        actor_key=f"api_key:{key.id}",
+        requested_by="user-1",
+        authority_kind="api_key",
+        authority_id=str(key.id),
+        acl_agent_ids=["agent-1", "agent-2"],
+    )
+
+    result1 = await orchestrator.run(task1, run_record=queued1)
+    assert result1 is not None
+    assert current_execution_context() is before_ctx
+    assert len(observed_modes) >= 3  # planning + assignment + evaluation
+    assert all(mode is HostProcessMode.DENY for mode in observed_modes)
+
+    # 2. Multi-step synthesis must also observe DENY and never spawn a CLI.
+    observed_modes.clear()
+    synthesis_modes: list[HostProcessMode] = []
+    real_synthesize = orchestrator._synthesize_step_results
+
+    async def spy_synthesize(task_arg, results_arg, snapshot_arg):
+        synthesis_modes.append(caller_host_process_mode())
+        return await real_synthesize(task_arg, results_arg, snapshot_arg)
+
+    monkeypatch.setattr(orchestrator, "_synthesize_step_results", spy_synthesize)
+    task2 = FakeTask(
+        id="task-deny-2",
+        title="Multi-step synthesis",
+        description="Synthesize two steps",
+        status=TaskStatus.PENDING,
+        step_instructions={
+            "0": {"step": "First part", "required_tools": []},
+            "1": {"step": "Second part", "required_tools": []},
+        },
+        results=[],
+        team_id=None,
+        owner_id="user-1",
+    )
+    task2.team = team1
+    queued2 = await _queued(
+        task2.id,
+        actor_key=f"api_key:{key.id}",
+        requested_by="user-1",
+        authority_kind="api_key",
+        authority_id=str(key.id),
+        acl_agent_ids=["agent-1", "agent-2"],
+    )
+
+    result2 = await orchestrator.run(task2, run_record=queued2)
+    assert result2 is not None
+    assert current_execution_context() is before_ctx
+    assert synthesis_modes == [HostProcessMode.DENY]
+    # Assignment + 2 step evaluations (2 attempts each) + synthesis all saw DENY.
+    assert len(observed_modes) >= 4
+    assert all(mode is HostProcessMode.DENY for mode in observed_modes)
+
+
+@pytest.mark.asyncio
+async def test_durable_run_allows_trusted_local_authority_and_accounts_cli_helpers(
+    orchestration_db,
+    monkeypatch,
+):
+    """A durable task queued by an API key with allow_host_clis=True binds
+    TRUSTED_LOCAL across planning, assignment, evaluation, and synthesis and
+    persists every headless helper call into the run usage ledger."""
+    import json
+
+    from cognitrix.common.process_security import HostProcessMode
+    from cognitrix.models.api_key import APIKey
+    from cognitrix.providers import harness
+    from cognitrix.tasks.base import TaskStatus
+    from cognitrix.tools.utils import (
+        caller_host_process_mode,
+        current_execution_context,
+    )
+    from cognitrix.utils.llm_response import LLMResponse
+
+    await APIKey.create_table_async()
+    key = APIKey(
+        name="trusted-key",
+        key_hash="hash-trusted",
+        prefix="cgx_tru",
+        user_id="user-1",
+        scopes=["run"],
+        allow_host_clis=True,
+    )
+    await key.save()
+
+    monkeypatch.setattr(
+        "cognitrix.tools.utils.signed_in_host_process_mode",
+        lambda: HostProcessMode.TRUSTED_LOCAL,
+    )
+    monkeypatch.setattr(
+        harness,
+        "find_program",
+        lambda k: f"/fake/{k}" if k == "claude-code" else None,
+    )
+
+    async def no_notify(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(orchestrator, "deliver_completion_notification", no_notify)
+    monkeypatch.setattr(
+        LLM,
+        "load_llm",
+        staticmethod(
+            lambda provider: LLM(provider=provider, model="claude-sonnet-5-6")
+            if provider == "claude-code"
+            else None
+        ),
+    )
+
+    observed_modes: list[HostProcessMode] = []
+    plan_json = json.dumps({
+        "steps": [
+            {
+                "step_number": 1,
+                "title": "Gather",
+                "description": "Collect facts",
+                "expected_output": "Facts",
+                "assigned_agent": "auto",
+                "required_tools": [],
+                "dependencies": [],
+                "verification_criteria": "Facts present",
+            },
+            {
+                "step_number": 2,
+                "title": "Draft",
+                "description": "Write draft",
+                "expected_output": "Draft",
+                "assigned_agent": "auto",
+                "required_tools": [],
+                "dependencies": [1],
+                "verification_criteria": "Draft present",
+            },
+        ],
+    })
+
+    async def fake_complete(provider, model, prompt, **kw):
+        ok, reason = harness.can_complete_headless(
+            provider, strict_tool_free=bool(kw.get("strict_tool_free", False))
+        )
+        assert ok, f"Expected TRUSTED_LOCAL caller to pass can_complete_headless: {reason}"
+        observed_modes.append(caller_host_process_mode())
+        idx = len(observed_modes)
+        if idx == 1:  # planner
+            return LLMResponse(
+                chunks=[plan_json],
+                usage={"prompt_tokens": 20, "completion_tokens": 10},
+                finish_reason="stop",
+            )
+        if idx == 2:  # assign
+            return LLMResponse(
+                chunks=['{"0": "Lead", "1": "Helper"}'],
+                usage={"prompt_tokens": 15, "completion_tokens": 5},
+                finish_reason="stop",
+            )
+        if idx in (3, 4):  # step 1 & step 2 evaluations
+            return LLMResponse(
+                chunks=['{"finalscore": 9, "suggestions": []}'],
+                usage={"prompt_tokens": 12, "completion_tokens": 4},
+                finish_reason="stop",
+            )
+        # synthesis
+        return LLMResponse(
+            chunks=["Final combined report."],
+            usage={"prompt_tokens": 30, "completion_tokens": 14},
+            finish_reason="stop",
+        )
+
+    monkeypatch.setattr(harness, "complete_headless", fake_complete)
+
+    cli_llm = LLM(provider="claude-code", model="claude-sonnet-5-6")
+    leader = SimpleNamespace(
+        id="agent-1",
+        name="Lead",
+        llm=cli_llm,
+        tools=[],
+        system_prompt="Lead agent",
+    )
+    helper = SimpleNamespace(
+        id="agent-2",
+        name="Helper",
+        llm=cli_llm,
+        tools=[],
+        system_prompt="Helper agent",
+    )
+
+    class Executor:
+        def __init__(self, _snapshot, **_kwargs):
+            self.denied_tools = []
+            self.succeeded_tools = []
+            self.screen_calls = []
+
+        async def execute(self, _prompt, *, tool_context=None, attempt=1):
+            assert tool_context is not None
+            assert tool_context.host_process_mode is HostProcessMode.TRUSTED_LOCAL
+            return StepResult(text="step done")
+
+    monkeypatch.setattr(orchestrator, "TaskStepExecutor", Executor)
+
+    task = FakeTask(
+        id="task-trusted-1",
+        title="Trusted CLI task",
+        description="Plan, assign, evaluate, and synthesize",
+        status=TaskStatus.PENDING,
+        step_instructions={},
+        results=[],
+        team_id=None,
+        owner_id="user-1",
+    )
+
+    async def team():
+        return [leader, helper]
+
+    task.team = team
+    queued = await _queued(
+        task.id,
+        actor_key=f"api_key:{key.id}",
+        requested_by="user-1",
+        authority_kind="api_key",
+        authority_id=str(key.id),
+        acl_agent_ids=["agent-1", "agent-2"],
+    )
+
+    before_ctx = current_execution_context()
+    finished = await orchestrator.run(task, run_record=queued)
+    assert current_execution_context() is before_ctx
+    assert finished is not None
+    assert finished.status == TaskRunStatus.COMPLETED
+    assert finished.result == "Final combined report."
+    # Plan + assign + 2 evals + synthesis = 5 headless helper calls.
+    assert len(observed_modes) == 5
+    assert all(mode is HostProcessMode.TRUSTED_LOCAL for mode in observed_modes)
+    stored = await TaskRun.get(queued.id)
+    assert stored is not None
+    assert stored.usage["llm_calls"] == 5
+    assert stored.usage["prompt_tokens"] == 20 + 15 + 12 + 12 + 30
+    assert stored.usage["completion_tokens"] == 10 + 5 + 4 + 4 + 14
+    assert stored.usage["total_tokens"] == 126
+    assert stored.usage["reserved_tokens"] == 0

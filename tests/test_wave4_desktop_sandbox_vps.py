@@ -47,7 +47,7 @@ def test_prepare_environment_enriches_path_and_dedupes(tmp_path, monkeypatch):
     work.mkdir()
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv('PATH', '/usr/bin:/bin:/usr/local/bin')
-    monkeypatch.setattr(desktop, 'Path', type('P', (Path,), {'home': staticmethod(lambda: tmp_path)}))
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(
         desktop,
         '_probe_login_shell_path',
@@ -87,7 +87,7 @@ def test_probe_login_shell_path_falls_back_cleanly_on_timeout(tmp_path, monkeypa
     work.mkdir()
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv('PATH', '/usr/bin:/bin')
-    monkeypatch.setattr(desktop, 'Path', type('P', (Path,), {'home': staticmethod(lambda: tmp_path)}))
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
 
     desktop._prepare_environment(str(work))
     entries = os.environ['PATH'].split(os.pathsep)
