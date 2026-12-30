@@ -82,17 +82,22 @@ def wanted(session: Any) -> bool:
 
 async def write_title(session: Any, agent: Any) -> str:
     """Ask the model for a title and store it. Returns '' when it could not."""
+    from cognitrix.providers.harness import is_harness
+    from cognitrix.providers.side import background_llm, side_llm
     from cognitrix.sessions.side_questions import _load_llm
 
     asked, reply = first_exchange(session.chat or [])
     if not asked or not reply:
         return ''
     llm = _load_llm(agent)
+    if llm is None or (
+        is_harness(getattr(llm, 'provider', '')) and not getattr(llm, 'is_headless_harness', False)
+    ):
+        llm, _why = background_llm(getattr(agent, 'llm', None), tier='fast')
     if llm is None:
         return ''
-    from cognitrix.providers.side import side_llm
-
-    llm = side_llm(llm)
+    if not getattr(llm, 'is_headless_harness', False):
+        llm = side_llm(llm)
     prompt = [
         {'role': 'system', 'content': SYSTEM_PROMPT},
         {'role': 'user', 'content': f'The person wrote:\n{asked[:SNIPPET_CHARS]}\n\nThe reply began:\n{reply[:SNIPPET_CHARS]}'},

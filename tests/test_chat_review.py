@@ -448,7 +448,10 @@ async def test_main_assistant_on_a_coding_cli_reviews_on_an_api_model(db, notes,
     llm, agent_id = await review.review_llm(str(user.id))
     assert (llm.provider, llm.model, agent_id) == ('anthropic', 'claude-sonnet-5-5', 'a1')
 
-    # No provider key at all: the run fails at once and says what to do.
+    # No provider key at all (and host CLIs denied): the run fails at once and says what to do.
+    from cognitrix.common.process_security import HostProcessMode
+
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.DENY)
     _keys(monkeypatch)
     run = await review.run_review(str(user.id), 'manual', now=_later())
     assert run.status == review.FAILED

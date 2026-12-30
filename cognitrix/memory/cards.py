@@ -178,10 +178,29 @@ def _parse(text: str) -> list[dict[str, Any]]:
     return [c for c in cards if isinstance(c, dict)] if isinstance(cards, list) else []
 
 
+async def _cards_llm(user_id: str) -> tuple[Any, str | None] | None:
+    """Resolve a fast background model for refreshing memory cards."""
+    from cognitrix.assistant.setup import main_assistant
+    from cognitrix.providers.side import background_llm, side_llm
+
+    agent = await main_assistant(str(user_id))
+    agent_llm = getattr(agent, 'llm', None) if agent is not None else None
+    agent_id = str(agent.id) if agent is not None and getattr(agent, 'id', None) else None
+    usable, _why = background_llm(agent_llm, tier='fast')
+    if usable is None:
+        return None
+    if getattr(usable, 'is_headless_harness', False):
+        return usable, agent_id
+    small = side_llm(usable)
+    return (usable.model_copy(deep=True) if small is usable else small), agent_id
+
+
 async def refresh(user_id: str, llm: Any = None) -> dict[str, int]:
     """Rewrite the cards from the person's global memories. Locked cards stay as they are;
     a card whose subject no longer has enough memories is removed."""
     from cognitrix import usage
+    from cognitrix.providers.harness import is_harness
+    from cognitrix.providers.side import background_llm
 
     user_id = str(user_id)
     settings = await saved.get_settings(user_id)
@@ -197,16 +216,15 @@ async def refresh(user_id: str, llm: Any = None) -> dict[str, int]:
         return {'cards': len([c for c in existing if c.locked])}
     agent_id = None
     if llm is None:
-        from cognitrix.memory.dream import dream_llm
-        from cognitrix.providers.side import NoModel
-
-        try:
-            found = await dream_llm(user_id)
-        except NoModel:
-            found = None
+        found = await _cards_llm(user_id)
         if found is None:
             return {'cards': len(existing), 'skipped': 1}
         llm, agent_id = found
+    elif is_harness(getattr(llm, 'provider', '')) and not getattr(llm, 'is_headless_harness', False):
+        usable, _why = background_llm(llm, tier='fast')
+        if usable is None:
+            return {'cards': len(existing), 'skipped': 1}
+        llm = usable
     lines, used = [], 0
     for index, row in enumerate(rows):
         line = f'm{index + 1} | {row.kind or "-"} | {row.content}'
@@ -221,7 +239,10 @@ async def refresh(user_id: str, llm: Any = None) -> dict[str, int]:
     token = usage.set_owner(user_id, agent_id)
     try:
         usage.note_model(getattr(llm, 'provider', ''), getattr(llm, 'model', ''), getattr(llm, 'side_for', ''))
-        response = await llm(messages, stream=False)
+        if getattr(llm, 'is_headless_harness', False):
+            response = await llm(messages, stream=False, response_format={'type': 'json_object'})
+        else:
+            response = await llm(messages, stream=False)
     finally:
         usage.reset_owner(token)
     if response is None or getattr(response, 'error', None):

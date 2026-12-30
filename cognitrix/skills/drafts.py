@@ -245,16 +245,64 @@ def parse_draft(text: str) -> tuple[str, str, str]:
     raise DraftError("The model didn't return a usable skill. Try again, or write it by hand.")
 
 
+def resolve_skill_llm(llm: Any) -> Any:
+    """Resolve an LLM safe for detached skill/playbook drafting.
+
+    Returns ``llm`` as-is when it is already a ``HeadlessHarnessLLM`` or a
+    usable API model/callable; when ``llm`` is a raw CLI harness, ``None``, or
+    an API ``LLM`` without credentials, resolves via
+    ``side.background_llm(llm, tier='flagship')`` so CLI-only installs use a
+    tool-free ``HeadlessHarnessLLM`` instead of invoking a raw harness outside
+    ``TurnInfo``.
+    """
+    from cognitrix.providers import backup, catalog, side
+    from cognitrix.providers.base import LLM
+    from cognitrix.providers.harness import is_harness
+
+    source_llm = llm
+    if llm is not None:
+        if getattr(llm, 'is_headless_harness', False):
+            return llm
+        provider = str(getattr(llm, 'provider', '') or '').strip().lower()
+        if not is_harness(provider):
+            if not isinstance(llm, LLM) or (
+                str(getattr(llm, 'api_key', '') or '').strip()
+                or backup._usable(provider)
+                or catalog._signed_in(provider)
+            ):
+                return llm
+            source_llm = None
+    preferred: tuple[str, str] | None = None
+    if source_llm is None:
+        api_prov = next((p for p in backup.AUTO_ORDER if backup._usable(p)), '')
+        if api_prov:
+            preferred = (api_prov, '')
+    resolved, _why = side.background_llm(source_llm, preferred=preferred, tier='flagship')
+    if (
+        resolved is not None
+        and is_harness(getattr(resolved, 'provider', ''))
+        and not getattr(resolved, 'is_headless_harness', False)
+    ):
+        return None
+    return resolved
+
+
 async def draft_from_chat(llm: Any, chat: list[dict[str, Any]] | None) -> tuple[str, str, str]:
     """Ask ``llm`` to write a skill from a chat transcript."""
     transcript = transcript_of(chat)
     if len(transcript) < 200:
         raise DraftError("There isn't enough in this chat to learn a skill from yet")
+    resolved = resolve_skill_llm(llm)
+    if resolved is None:
+        raise DraftError("No model is available to write the skill")
     prompt = [
         {'role': 'system', 'type': 'text', 'content': DRAFT_SYSTEM_PROMPT},
         {'role': 'user', 'type': 'text', 'content': f'<transcript>\n{transcript}\n</transcript>'},
     ]
-    response = await llm(prompt, stream=False)
+    if getattr(resolved, 'is_headless_harness', False):
+        response = await resolved(prompt, stream=False, response_format={'type': 'json_object'})
+    else:
+        response = await resolved(prompt, stream=False)
     if response is None or getattr(response, 'error', None):
         raise DraftError("The model couldn't be reached to write the skill")
     return parse_draft(getattr(response, 'llm_response', '') or '')

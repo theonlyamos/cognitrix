@@ -436,8 +436,9 @@ def parse_reply(text: str) -> dict[str, Any]:
 
 async def review_llm(user_id: str) -> tuple[Any, str] | None:
     """The person's main assistant's model. Not the small one: skills are worth the better writer.
-    An assistant on a coding agent CLI gets an API model (side.background_llm): the CLI can't
-    answer from a background job. Raises NoModel with the reason when there is nothing to use."""
+    Uses ``side.background_llm(..., tier='flagship')`` so CLI-only installs run on
+    a flagship ``HeadlessHarnessLLM``. Raises NoModel with the reason when there
+    is nothing to use."""
     from cognitrix.assistant.setup import main_assistant
     from cognitrix.providers.side import background_llm
 
@@ -445,9 +446,11 @@ async def review_llm(user_id: str) -> tuple[Any, str] | None:
     llm = getattr(agent, 'llm', None) if agent is not None else None
     if llm is None:
         return None
-    usable, why = background_llm(llm)
+    usable, why = background_llm(llm, tier='flagship')
     if usable is None:
         raise NoModel(why)
+    if getattr(usable, 'is_headless_harness', False):
+        return usable, str(agent.id)
     return (usable.model_copy(deep=True) if usable is llm else usable), str(agent.id)
 
 
@@ -764,6 +767,15 @@ async def run_review(user_id: str, trigger: str = 'manual', *, run: ReviewRun | 
                 if found is None:
                     return await finish(SKIPPED, 'No assistant model to review chats with.', counts)
                 llm, agent_id = found
+            else:
+                from cognitrix.providers.harness import is_harness
+                from cognitrix.providers.side import background_llm
+
+                if is_harness(getattr(llm, 'provider', '')) and not getattr(llm, 'is_headless_harness', False):
+                    resolved, why = background_llm(llm, tier='flagship')
+                    if resolved is None:
+                        return await finish(FAILED, 'The chat review could not finish.', counts, error=why)
+                    llm = resolved
             todo = work[:MAX_ITEMS_PER_RUN]
             counts['left'] = len(work) - len(todo)
             counts['total'] = len(todo)
@@ -789,7 +801,11 @@ async def run_review(user_id: str, trigger: str = 'manual', *, run: ReviewRun | 
                 sink = usage.set_sink(proactivity.usage_sink(user_id))
                 try:
                     usage.note_model(getattr(llm, 'provider', ''), getattr(llm, 'model', ''))
-                    response = await llm(build_prompt(item, memories, skills, related), stream=False)
+                    prompt_msgs = build_prompt(item, memories, skills, related)
+                    if getattr(llm, 'is_headless_harness', False):
+                        response = await llm(prompt_msgs, stream=False, response_format={'type': 'json_object'})
+                    else:
+                        response = await llm(prompt_msgs, stream=False)
                     if response is None or getattr(response, 'error', None):
                         raise RuntimeError(model_error(response))
                     plan = parse_reply(getattr(response, 'llm_response', '') or '')

@@ -101,25 +101,39 @@ def test_ask_reports_model_errors(monkeypatch):
     assert row.error == 'No model is available to answer.'
 
 
-def test_harness_agents_fall_back_to_default_provider(monkeypatch):
-    from cognitrix.providers import base
+def test_harness_agents_fall_back_to_background_llm(monkeypatch):
+    from cognitrix.common.process_security import HostProcessMode
+    from cognitrix.config import settings
+    from cognitrix.providers import harness, side
+    from cognitrix.usage import harness_limits
 
-    loaded = []
-    monkeypatch.setattr(base.LLM, 'load_llm', staticmethod(lambda p: loaded.append(p) or 'default-llm'))
-    agent = SimpleNamespace(llm=SimpleNamespace(provider='claude-code'))
-    assert sq._load_llm(agent) == 'default-llm'
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: 'sk-test' if p == 'anthropic' else '')
+    monkeypatch.setattr(harness, 'find_program', lambda k: f'/fake/{k}')
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+    monkeypatch.setattr(harness_limits, 'snapshot', lambda local=True: {'clis': []})
+    monkeypatch.setattr(harness_limits, 'blocking', lambda _k, _m: {'blocked': False, 'denied': False, 'back_at': None})
+
+    agent = SimpleNamespace(llm=SimpleNamespace(provider='claude-code', model='claude-sonnet-5-6'))
+    resolved = sq._load_llm(agent)
+    assert resolved is not None and resolved.provider == 'anthropic'
+
+    # Zero API keys: falls back to HeadlessHarnessLLM (tier='fast') instead of failing on openrouter.
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, _p: '')
+    headless = sq._load_llm(agent)
+    assert isinstance(headless, side.HeadlessHarnessLLM)
+    assert headless.provider == 'claude-code' and headless.tier == 'fast'
+
     normal = SimpleNamespace(provider='anthropic')
     assert sq._load_llm(SimpleNamespace(llm=normal)) is normal
 
 
 def test_cli_default_provider_falls_back_to_an_api_provider(monkeypatch):
     from cognitrix.config import settings
-    from cognitrix.providers import backup, base
+    from cognitrix.providers import backup
 
-    loaded = []
-    monkeypatch.setattr(base.LLM, 'load_llm', staticmethod(lambda p: loaded.append(p) or 'api-llm'))
     monkeypatch.setattr(type(settings), 'ai_provider', property(lambda self: 'codex'))
+    monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: 'sk-google' if p == 'google' else '')
     monkeypatch.setattr(backup, '_usable', lambda p: p == 'google')
-    agent = SimpleNamespace(llm=SimpleNamespace(provider='claude-code'))
-    assert sq._load_llm(agent) == 'api-llm'
-    assert loaded == ['google']
+    agent = SimpleNamespace(llm=SimpleNamespace(provider='claude-code', model='claude-sonnet-5-6'))
+    resolved = sq._load_llm(agent)
+    assert resolved is not None and resolved.provider == 'google'

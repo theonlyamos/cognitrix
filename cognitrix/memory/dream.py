@@ -438,7 +438,9 @@ def parse_reply(text: str) -> dict[str, Any]:
 
 
 async def dream_llm(user_id: str) -> Any | None:
-    """The person's main assistant's model, on the provider's small model when there is one."""
+    """The person's main assistant's model: uses ``side.background_llm(..., tier='flagship')``
+    so CLI-only installs run on a flagship ``HeadlessHarnessLLM`` while API-key
+    installs continue using their provider's small model."""
     from cognitrix.assistant.setup import main_assistant
     from cognitrix.providers.side import background_llm, side_llm
 
@@ -446,10 +448,11 @@ async def dream_llm(user_id: str) -> Any | None:
     llm = getattr(agent, 'llm', None) if agent is not None else None
     if llm is None:
         return None
-    # A coding agent CLI can't answer from a background job: use an API model instead.
-    usable, why = background_llm(llm)
+    usable, why = background_llm(llm, tier='flagship')
     if usable is None:
         raise NoModel(why)
+    if getattr(usable, 'is_headless_harness', False):
+        return usable, str(agent.id)
     small = side_llm(usable)
     return (llm.model_copy(deep=True) if small is llm else small), str(agent.id)
 
@@ -775,11 +778,26 @@ async def _run_dream(user_id: str, trigger: str = 'manual', *, run: DreamRun | N
                     return await finish(DONE, _summary(counts, stored, False) + ' (No assistant model to do more.)',
                                         {**counts, 'proposed': stored}, print_=print_)
                 llm, agent_id = found
+            else:
+                from cognitrix.providers.harness import is_harness
+                from cognitrix.providers.side import background_llm
+
+                if is_harness(getattr(llm, 'provider', '')) and not getattr(llm, 'is_headless_harness', False):
+                    resolved, why = background_llm(llm, tier='flagship')
+                    if resolved is None:
+                        stored = await _store_proposals(user_id, dream_id, proposals)
+                        return await finish(FAILED, 'Dream mode could not finish.', {**counts, 'proposed': stored},
+                                            error=why)
+                    llm = resolved
             token = usage.set_owner(user_id, agent_id)
             sink = usage.set_sink(usage_sink(user_id))
             try:
                 usage.note_model(getattr(llm, 'provider', ''), getattr(llm, 'model', ''))
-                response = await llm(build_prompt(picked, pairs, chats, profile_text), stream=False)
+                prompt_msgs = build_prompt(picked, pairs, chats, profile_text)
+                if getattr(llm, 'is_headless_harness', False):
+                    response = await llm(prompt_msgs, stream=False, response_format={'type': 'json_object'})
+                else:
+                    response = await llm(prompt_msgs, stream=False)
             finally:
                 usage.reset_owner(token)
                 try:

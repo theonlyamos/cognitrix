@@ -117,3 +117,18 @@ def fallback_skill(steps: list[dict], title: str = '', note: str = '') -> tuple[
     if len(listed) > room:
         listed = listed[:room].rsplit('\n', 1)[0] + '\n(more steps were shown than fit here: finish the task the same way)'
     return clean(name, description, '\n'.join(head + [listed] + tail))
+
+
+async def draft_from_steps(llm: Any, steps: Any, title: str = '', note: str = '') -> tuple[str, str, str]:
+    """Draft a browser skill from recorded browser steps, resolving CLI harnesses
+    through a tool-free flagship ``HeadlessHarnessLLM`` via ``skills.teach``."""
+    from cognitrix.skills.teach import draft_from_steps as _draft_from_steps
+
+    return await _draft_from_steps(
+        llm,
+        clean_steps(steps),
+        title,
+        note.strip(),
+        fallback=fallback_skill,
+        system=SYSTEM_PROMPT,
+    )

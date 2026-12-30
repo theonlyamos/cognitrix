@@ -136,15 +136,45 @@ def _parse_list(reply: str) -> list[str]:
     return split_lines(reply)
 
 
+def _resolve_import_llm(llm: Any) -> Any:
+    """Resolve an LLM safe for detached memory extraction (never a raw CLI harness)."""
+    if llm is None:
+        return None
+    if getattr(llm, 'is_headless_harness', False):
+        return llm
+    from cognitrix.providers import backup, catalog, side
+    from cognitrix.providers.base import LLM
+    from cognitrix.providers.harness import is_harness
+
+    provider = str(getattr(llm, 'provider', '') or '').strip().lower()
+    if is_harness(provider):
+        usable, _why = side.background_llm(llm, tier='fast')
+    elif isinstance(llm, LLM) and not (
+        str(getattr(llm, 'api_key', '') or '').strip()
+        or backup._usable(provider)
+        or catalog._signed_in(provider)
+    ):
+        api_prov = next((p for p in backup.AUTO_ORDER if backup._usable(p)), '')
+        preferred = (api_prov, '') if api_prov else None
+        usable, _why = side.background_llm(None, preferred=preferred, tier='fast')
+    else:
+        return side.side_llm(llm)
+    if usable is None:
+        return None
+    if getattr(usable, 'is_headless_harness', False):
+        return usable
+    return side.side_llm(usable)
+
+
 async def _llm(user_id: str):
     from cognitrix.agents import access as agent_access
     from cognitrix.tasks.standing import primary_first
 
     agents = [a for a in await agent_access.visible_agents(user_id) if getattr(a, 'llm', None) is not None]
     agents = primary_first(agents, user_id)
-    from cognitrix.providers.side import side_llm
-
-    return side_llm(agents[0].llm) if agents else None
+    if not agents:
+        return None
+    return _resolve_import_llm(agents[0].llm)
 
 
 def _chunks(text: str, size: int = CHUNK_CHARS) -> list[str]:
@@ -173,12 +203,22 @@ function names, build steps), unless they say what the person works on."""
 
 
 async def extract_facts(llm: Any, text: str, *, note: str = '') -> list[str]:
+    from cognitrix.providers.harness import is_harness
+
+    if llm is not None and is_harness(getattr(llm, 'provider', '')) and not getattr(llm, 'is_headless_harness', False):
+        llm = _resolve_import_llm(llm)
+    if llm is None:
+        raise ImportFailed("The model couldn't be reached to read this. Try again in a moment.")
     facts: list[str] = []
     for part in _chunks(text):
-        response = await llm([
+        messages = [
             {'role': 'system', 'type': 'text', 'content': EXTRACT_PROMPT + note},
             {'role': 'user', 'type': 'text', 'content': f'<material>\n{part}\n</material>'},
-        ], stream=False)
+        ]
+        if getattr(llm, 'is_headless_harness', False):
+            response = await llm(messages, stream=False, json_mode=True)
+        else:
+            response = await llm(messages, stream=False)
         if response is None or getattr(response, 'error', None):
             raise ImportFailed("The model couldn't be reached to read this. Try again in a moment.")
         facts.extend(_parse_list(getattr(response, 'llm_response', '') or ''))
@@ -228,8 +268,6 @@ async def import_text(user_id: str, text: str, *, valid_agents: set[str] | None 
             facts = await extract_facts(llm, text)
             result = await _propose(user_id, [{'content': f} for f in facts], valid_agents=set())
             return {**result, 'read_by': 'model'}
-        except ImportFailed:
-            raise
         except Exception:
             logger.exception('Memory import: model pass failed, splitting lines instead')
     result = await _propose(user_id, [{'content': line} for line in split_lines(text)], valid_agents=set())

@@ -74,7 +74,7 @@ async def from_chat(user_id: str, session: Any, llm: Any, *, name: str = '', aut
     from cognitrix import usage
     from cognitrix.memory import saved
     from cognitrix.skills import personal
-    from cognitrix.skills.drafts import DraftError, clean, slug, transcript_of
+    from cognitrix.skills.drafts import DraftError, clean, resolve_skill_llm, slug, transcript_of
 
     chat = [m for m in getattr(session, 'chat', None) or [] if isinstance(m, dict)]
     transcript = transcript_of(chat)
@@ -83,14 +83,18 @@ async def from_chat(user_id: str, session: Any, llm: Any, *, name: str = '', aut
     if len(transcript) > TRANSCRIPT_MAX_CHARS:
         # The start says what was asked; the end is what worked.
         transcript = transcript[:8_000] + '\n…\n' + transcript[-(TRANSCRIPT_MAX_CHARS - 8_000):]
-    if llm is None:
+    resolved = resolve_skill_llm(llm)
+    if resolved is None:
         raise PlaybookError('No model is available to write the playbook.')
     messages = [
         {'role': 'system', 'type': 'text', 'content': PROMPT},
         {'role': 'user', 'type': 'text', 'content': f'<chat>\n{transcript}\n</chat>'},
     ]
-    usage.note_model(getattr(llm, 'provider', ''), getattr(llm, 'model', ''))
-    response = await llm(messages, stream=False)
+    usage.note_model(getattr(resolved, 'provider', ''), getattr(resolved, 'model', ''))
+    if getattr(resolved, 'is_headless_harness', False):
+        response = await resolved(messages, stream=False, response_format={'type': 'json_object'})
+    else:
+        response = await resolved(messages, stream=False)
     if response is None or getattr(response, 'error', None):
         raise PlaybookError("The model couldn't be reached. Try again in a moment.")
     try:

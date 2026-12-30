@@ -61,15 +61,18 @@ def local_allowed() -> bool:
 # ---------------------------------------------------------------- the model
 
 async def reader_llm(user_id: str) -> Any:
-    """The model that would read the files: the import's own model, or for a
-    coding agent CLI (which only runs inside a chat) the API model background
-    jobs use instead. None when there is none: then only line splitting."""
+    """The model that would read the files: the import's own model, or via
+    ``side.background_llm(..., tier='fast')`` (healthy API model or
+    ``HeadlessHarnessLLM`` on CLI-only installs). None when nothing is
+    available: then only line splitting."""
     from cognitrix.providers.side import background_llm
 
     llm = await importer._llm(user_id)
     if llm is None:
         return None
-    usable, _why = background_llm(llm)
+    if getattr(llm, 'is_headless_harness', False):
+        return llm
+    usable, _why = background_llm(llm, tier='fast')
     return usable
 
 
@@ -93,11 +96,24 @@ def reader_view(llm: Any) -> dict[str, Any] | None:
         return None
     from cognitrix.providers.backup import provider_label
     from cognitrix.providers.base import request_route
-    from cognitrix.providers.harness import is_harness
+    from cognitrix.providers.harness import harness_label, is_harness
 
     provider = str(getattr(llm, 'provider', '') or '').lower()
     if is_harness(provider):
-        return None  # never offered: it can't run here (background_llm swaps it)
+        if not getattr(llm, 'is_headless_harness', False):
+            return None  # raw CLI harness can't run here; reader_llm wraps or swaps it
+        model = str(getattr(llm, 'model', '') or '')
+        label = harness_label(provider)
+        route = [{'name': label, 'host': f'{provider} (headless CLI)', 'on_device': False}]
+        digest = hashlib.sha256('\n'.join([provider, model, 'headless-cli']).encode('utf-8')).hexdigest()[:20]
+        return {
+            'key': f'{provider}/{model}#{digest}',
+            'provider': provider,
+            'provider_label': label,
+            'model': model,
+            'route': route,
+            'on_device': False,
+        }
     model = str(getattr(llm, 'model', '') or '')
     urls = request_route(llm)
     route = [_destination(u) for u in urls]
