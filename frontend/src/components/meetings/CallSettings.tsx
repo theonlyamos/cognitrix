@@ -47,7 +47,7 @@ export function AnswerFields({ name, reply, onReply, engine, onEngine, speaking,
           <EngineChoice name={`${name}-engine`} value={engine} onChange={onEngine} />
           {live && engine === 'realtime' && !realtimeReady && effectiveSpeechReady && (
             <p className="text-[11.5px] text-fg-dim">
-              Talk live needs an OpenAI or Gemini key. Switch to Read aloud to use your local offline voice.
+              {tr('ui.meetings.callSettings.talkLiveNeedsAnOpenai')}
             </p>
           )}
           <MicChoice value={speaking.mic ?? defaults?.mic ?? 'speaking'} onChange={(v) => set('mic', v)} />

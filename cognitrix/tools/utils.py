@@ -93,8 +93,9 @@ class ToolExecutionContext:
         return self.allowed_teams is None or team_id in self.allowed_teams
 
 
+_DEFAULT_EXECUTION_CONTEXT = ToolExecutionContext()
 _execution_context: contextvars.ContextVar[ToolExecutionContext] = contextvars.ContextVar(
-    'tool_execution_context', default=ToolExecutionContext()
+    'tool_execution_context', default=_DEFAULT_EXECUTION_CONTEXT
 )
 
 
@@ -246,6 +247,37 @@ def signed_in_host_process_mode() -> HostProcessMode:
     with _host_cli_cache_lock:
         _host_cli_cache = (now, db_path, signup_raw, mode)
     return mode
+
+
+def caller_host_process_mode() -> HostProcessMode:
+    """Effective host-process / CLI authority for the current caller.
+
+    Enforces both the host-wide Decision 2B policy
+    (``signed_in_host_process_mode()``) and any active caller-bound authority
+    (``harness.turn`` or an explicitly bound ``ToolExecutionContext``).
+    Detached background callers that have not bound a restricted context fall
+    back to the host policy; callers bound with ``HostProcessMode.DENY`` (such
+    as API keys with ``allow_host_clis=False`` or read-only helpers) are always
+    denied even on desktop/single-user hosts.
+    """
+    host_mode = signed_in_host_process_mode()
+    if host_mode == HostProcessMode.DENY:
+        return HostProcessMode.DENY
+
+    try:
+        from cognitrix.providers import harness
+
+        info = harness.turn.get()
+        if info is not None and info.host_process_mode != HostProcessMode.TRUSTED_LOCAL:
+            return HostProcessMode.DENY
+    except Exception:
+        pass
+
+    ctx = current_execution_context()
+    if ctx is not _DEFAULT_EXECUTION_CONTEXT and ctx.host_process_mode != HostProcessMode.TRUSTED_LOCAL:
+        return HostProcessMode.DENY
+
+    return host_mode
 
 
 def host_clis_allowed() -> bool:

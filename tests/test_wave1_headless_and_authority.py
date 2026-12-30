@@ -546,6 +546,7 @@ def test_harness_model_for_tier_flagship_upgrades_fast_source_when_live_empty(mo
 # Wave 1B: Authority policy (Decision 2B), cache invalidation & guest DENY
 # =============================================================================
 
+@pytest.mark.sqlite_only
 @pytest.mark.asyncio
 async def test_signed_in_host_process_mode_decision_2b_edge_cases(tmp_path, monkeypatch):
     from odbms import DBMS
@@ -717,6 +718,7 @@ async def test_task_authority_restores_trusted_local_for_local_owner_and_denies_
 # Wave 1B: API key allow_host_clis migration + AuthContext.tool_execution_context
 # =============================================================================
 
+@pytest.mark.sqlite_only
 @pytest.mark.asyncio
 async def test_api_key_allow_host_clis_sqlite_migration_and_auth_context(tmp_path, monkeypatch):
     from odbms import DBMS
@@ -993,3 +995,273 @@ def test_public_tools_context_forces_deny_for_host_clis(monkeypatch):
             assert tool_utils.host_clis_allowed() is False
         finally:
             public_tools.reset(tok)
+
+
+# =============================================================================
+# PR #389 Codex review & audit regression tests
+# =============================================================================
+
+@pytest.mark.asyncio
+async def test_headless_and_backup_enforce_caller_host_process_mode(monkeypatch):
+    from cognitrix.providers import backup
+    from cognitrix.sessions import quick_ask as qa
+
+    # Host allows CLIs (e.g. desktop or single-user VPS), and claude-code is installed.
+    monkeypatch.setattr(tool_utils, 'signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+    monkeypatch.setattr(harness, 'find_program', lambda key: '/usr/bin/claude' if key == 'claude-code' else None)
+    monkeypatch.setattr(harness, 'installed', lambda: {'claude-code': '/usr/bin/claude', 'codex': '/usr/bin/codex'})
+    monkeypatch.setattr(side, '_harness_signed_in_state', lambda key, model='': (True, True))
+    _no_api_keys(monkeypatch)
+
+    # Detached background caller (unbound default context) is allowed on trusted host.
+    ok_detached, _ = harness_summary.can_complete_headless('claude-code')
+    assert ok_detached is True
+
+    # Caller with explicit DENY ToolExecutionContext (e.g. API key with allow_host_clis=False)
+    # MUST be denied across can_complete_headless, can_background_summarize, complete_headless,
+    # side._resolve_headless_cli_llm, backup_for, and Quick Ask fast resolution.
+    denied_ctx = tool_utils.ToolExecutionContext(
+        user_id='u1',
+        api_key_id='key-no-cli',
+        scopes=frozenset({'chat'}),
+        host_process_mode=HostProcessMode.DENY,
+    )
+    tok = tool_utils.set_execution_context(denied_ctx)
+    try:
+        assert tool_utils.caller_host_process_mode() is HostProcessMode.DENY
+        ok_h, why_h = harness_summary.can_complete_headless('claude-code')
+        assert ok_h is False and 'caller' in why_h.lower()
+        ok_s, why_s = harness_summary.can_background_summarize('claude-code')
+        assert ok_s is False and 'caller' in why_s.lower()
+
+        spawned = False
+
+        def _should_not_spawn(*_a, **_kw):
+            nonlocal spawned
+            spawned = True
+            raise AssertionError('headless CLI should not spawn for denied caller')
+
+        monkeypatch.setattr(harness, '_spawn', _should_not_spawn)
+        resp = await harness.complete_headless('claude-code', 'claude-haiku-5-5', 'hi')
+        assert resp.error and 'caller' in resp.error.lower()
+        assert spawned is False
+
+        resolved, why_r = side._resolve_headless_cli_llm(None, tier='fast')
+        assert resolved is None and 'caller' in why_r.lower()
+
+        cli_agent = SimpleNamespace(llm=LLM(provider='claude-code', model='claude-sonnet-5-6'))
+        qa_llm, used_fast = qa.resolve_quick_ask_llm(cli_agent, mode='fast', is_main=True)
+        assert used_fast is False and qa_llm is cli_agent.llm
+
+        # backup_for refuses CLI failover for denied caller even with an active TurnInfo.
+        api_llm = LLM(provider='openai', model='gpt-5.4', api_key='sk-test')
+        t_tok = harness.turn.set(harness.TurnInfo(
+            session_id='s1', folders=(), host_process_mode=HostProcessMode.DENY,
+        ))
+        try:
+            assert backup.backup_for(api_llm) is None
+        finally:
+            harness.turn.reset(t_tok)
+    finally:
+        tool_utils.reset_execution_context(tok)
+
+    # API key with allow_host_clis=True (TRUSTED_LOCAL) on a trusted host IS allowed.
+    allowed_ctx = tool_utils.ToolExecutionContext(
+        user_id='u1',
+        api_key_id='key-cli-ok',
+        scopes=frozenset({'chat'}),
+        host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+    )
+    tok2 = tool_utils.set_execution_context(allowed_ctx)
+    try:
+        assert tool_utils.caller_host_process_mode() is HostProcessMode.TRUSTED_LOCAL
+        ok_allowed, _ = harness_summary.can_complete_headless('claude-code')
+        assert ok_allowed is True
+    finally:
+        tool_utils.reset_execution_context(tok2)
+
+
+@pytest.mark.asyncio
+async def test_quick_ask_binds_denied_api_key_context_before_resolving_headless(monkeypatch):
+    from cognitrix.sessions import quick_ask as qa
+
+    monkeypatch.setattr(tool_utils, 'signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+    monkeypatch.setattr(harness, 'find_program', lambda key: '/usr/bin/claude' if key == 'claude-code' else None)
+    monkeypatch.setattr(harness, 'installed', lambda: {'claude-code': '/usr/bin/claude'})
+    monkeypatch.setattr(side, '_harness_signed_in_state', lambda key, model='': (True, True))
+    _no_api_keys(monkeypatch)
+
+    seen_fast_calls: list[bool] = []
+    full_turn_called = False
+
+    async def _fake_full_turn(**_kw):
+        nonlocal full_turn_called
+        full_turn_called = True
+        assert tool_utils.current_execution_context().host_process_mode is HostProcessMode.DENY
+        return '', 'Claude Code runs on this computer'
+
+    async def _should_not_run_headless(*_a, **_kw):
+        seen_fast_calls.append(True)
+        raise AssertionError('HeadlessHarnessLLM must not run for API key with allow_host_clis=False')
+
+    monkeypatch.setattr(harness, 'complete_headless', _should_not_run_headless)
+    monkeypatch.setattr(qa, '_run_full_session_turn', _fake_full_turn)
+
+    cli_agent = SimpleNamespace(
+        id='a-cli',
+        name='Assistant',
+        owner_id='u1',
+        tools=[],
+        llm=LLM(provider='claude-code', model='claude-sonnet-5-6'),
+    )
+    sess = SimpleNamespace(id='qa-sess-1', chat=[], caller_limit=None)
+    denied_ctx = tool_utils.ToolExecutionContext(
+        user_id='u1',
+        session_id='qa-sess-1',
+        agent_id='a-cli',
+        api_key_id='k-denied',
+        scopes=frozenset({'chat'}),
+        host_process_mode=HostProcessMode.DENY,
+    )
+    events: list[tuple[str, dict]] = []
+
+    async def emit(ev: str, payload: dict) -> None:
+        events.append((ev, payload))
+
+    outcome = await qa.run_quick_ask_turn(
+        session=sess,
+        agent=cli_agent,
+        message='Hello',
+        user_key='u1',
+        owner_key='u1',
+        tool_context=denied_ctx,
+        emit=emit,
+        mark_detached=lambda: None,
+        mode='fast',
+        is_api_key=True,
+    )
+    assert seen_fast_calls == []
+    assert full_turn_called is True
+    assert outcome.path == 'fast_fallback'
+    assert any(ev == 'error' for ev, _ in events)
+
+
+@pytest.mark.asyncio
+async def test_stateful_generate_retry_ignores_previous_turn_error(monkeypatch):
+    from cognitrix.api.routes import agents as agents_routes
+    from cognitrix.api.routes import openai_compat as shim
+    from cognitrix.common.security import AuthContext
+
+    agent = SimpleNamespace(id='a1', name='bot', owner_id='u1')
+    ctx = AuthContext(user=SimpleNamespace(id='u1'), api_key=None)
+
+    class _RetryingSession:
+        def __init__(self):
+            self.id = 'sess-retry'
+            # Previous turn failed and left a turn_error marker in history.
+            self.chat = [
+                {'role': 'User', 'type': 'text', 'content': 'first attempt'},
+                {'role': 'assistant', 'type': 'text', 'content': 'Claude Code failed: timeout', 'turn_error': True},
+            ]
+            self.last_turn_error = 'Claude Code failed: timeout'
+
+        async def __call__(self, message, *_a, output=None, **_k):
+            # Successful retry clears last_turn_error and appends user + assistant messages.
+            self.last_turn_error = None
+            self.chat.append({'role': 'User', 'type': 'text', 'content': message})
+            self.chat.append({'role': 'assistant', 'type': 'text', 'content': 'Recovered answer'})
+            if output is not None:
+                await output({'content': 'Recovered answer'})
+
+        async def save(self):
+            return None
+
+    async def _vis_agent(_aid, _ctx):
+        return agent
+
+    monkeypatch.setattr(agents_routes, '_visible_agent_or_404', _vis_agent)
+
+    # 1. Blocking /agents/{agent_id}/generate returns 200 with the recovered answer.
+    blocking_sess = _RetryingSession()
+
+    async def _res_blocking(_agent, _sid, _ctx):
+        return SimpleNamespace(user_id='u1', session_id='sess-retry', agent_id='a1'), blocking_sess
+
+    monkeypatch.setattr(agents_routes, '_resolve_generate_session', _res_blocking)
+    res = await agents_routes.generate('a1', agents_routes.GenerateRequest(message='try again'), ctx)
+    assert res['reply'] == 'Recovered answer'
+
+    # Even direct detect_provider_failure without history_start stops at the new user message.
+    assert shim.detect_provider_failure(blocking_sess, 'Recovered answer') is None
+
+    # 2. Streaming /agents/{agent_id}/generate emits chunk + done (no stale error event).
+    streaming_sess = _RetryingSession()
+
+    async def _res_streaming(_agent, _sid, _ctx):
+        return SimpleNamespace(user_id='u1', session_id='sess-retry', agent_id='a1'), streaming_sess
+
+    monkeypatch.setattr(agents_routes, '_resolve_generate_session', _res_streaming)
+    sse_resp = await agents_routes.generate(
+        'a1', agents_routes.GenerateRequest(message='try again', stream=True), ctx,
+    )
+    events = [item async for item in sse_resp.body_iterator]
+    assert any(e.get('event') == 'chunk' and 'Recovered answer' in e.get('data', '') for e in events)
+    assert any(e.get('event') == 'done' for e in events)
+    assert not any(e.get('event') == 'error' for e in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'mode,expected_code',
+    [
+        ('structured_error', '503'),
+        ('chunk_failure', '503'),
+        ('last_turn_error', '502'),
+    ],
+)
+async def test_openai_compat_streaming_reports_provider_failures(monkeypatch, mode, expected_code):
+    from cognitrix.api.routes import openai_compat as shim
+    from cognitrix.common.security import AuthContext
+
+    agent = SimpleNamespace(id='a1', name='bot', owner_id='u1')
+    ctx = AuthContext(user=SimpleNamespace(id='u1'), api_key=None)
+
+    class _FailingStreamSession:
+        def __init__(self, agent_id=None, **_kw):
+            self.agent_id = agent_id
+            self.id = 'sess-stream-fail'
+            self.chat = []
+            self.last_turn_error = None
+
+        async def __call__(self, *_a, output=None, **_k):
+            if mode == 'structured_error':
+                await output({'type': 'error', 'content': 'Codex is out of usage until Thu 12:00.'})
+            elif mode == 'chunk_failure':
+                await output({'content': 'Claude Code is not installed here.'})
+            else:
+                self.last_turn_error = 'Claude Code failed: exit code 1'
+
+    async def _res_agent(_model, _ctx):
+        return agent
+
+    monkeypatch.setattr(shim, '_resolve_agent', _res_agent)
+    monkeypatch.setattr(shim, 'Session', _FailingStreamSession)
+
+    body = shim.ChatCompletionRequest(
+        model='bot',
+        messages=[shim.ChatMessage(role='user', content='hi')],
+        stream=True,
+    )
+    resp = await shim.chat_completions(body, ctx)
+    frames = [chunk async for chunk in resp.body_iterator]
+    joined = ''.join(frames)
+    assert 'data: [DONE]' not in joined
+    assert '"finish_reason": "stop"' not in joined
+    error_frames = [
+        json.loads(f.removeprefix('data: ').strip())
+        for f in frames
+        if f.startswith('data: ') and '"error"' in f
+    ]
+    assert len(error_frames) == 1
+    assert error_frames[0]['error']['code'] == expected_code
+    assert error_frames[0]['error']['message']

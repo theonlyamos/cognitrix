@@ -885,10 +885,16 @@ def _resolve_headless_cli_llm(
     """Select the best installed & signed-in CLI harness wrapped in
     ``HeadlessHarnessLLM``, or ``(None, reason)``."""
     from cognitrix.providers import backup, catalog, harness
-    from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
+    from cognitrix.tools.utils import (
+        HostProcessMode,
+        caller_host_process_mode,
+        signed_in_host_process_mode,
+    )
 
     if signed_in_host_process_mode() == HostProcessMode.DENY:
         return None, 'Host CLI harnesses are not allowed on this server.'
+    if caller_host_process_mode() == HostProcessMode.DENY:
+        return None, 'Host CLI harnesses are not permitted for this caller.'
 
     active_rules = backup.worker_rules.get() if rules is None else rules
     pref_prov, pref_model = _parse_preferred(preferred)

@@ -1499,7 +1499,7 @@ export default function QuickAsk() {
                   type="button"
                   onClick={() => setMode('voice')}
                   aria-label={tr('ui.quickAsk.talkInstead')}
-                  title={voice.needsSetup ? 'Voice input (enable Local Whisper or add a key in Settings › Voice)' : tr('ui.quickAsk.talkInstead')}
+                  title={voice.needsSetup ? tr('ui.quickAsk.voiceInputEnableLocalWhisper') : tr('ui.quickAsk.talkInstead')}
                   className="grid h-[38px] w-[38px] flex-none place-items-center rounded-full bg-accent text-accent-foreground transition hover:brightness-105"
                 >
                   <MicIcon />

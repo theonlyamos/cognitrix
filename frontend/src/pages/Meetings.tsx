@@ -268,11 +268,10 @@ export default function Meetings({
               <MeetingSearch className={cn(!embedded && 'md:hidden')} onOpen={show} />
               {data && !voiceReady && (
                 <p className="rounded-[10px] border border-line bg-panel px-3 py-2 text-[12.5px] leading-relaxed">
-                  Meeting notes use your speech-to-text setting.{' '}
+                  {tr('ui.meetings.meetingNotesUseYourSpeech_a256')}{' '}
                   <Link to="/settings/voice" className="text-accent-ink hover:underline">
-                    Switch to Auto or Local (Whisper), or configure a ready provider under Settings › Voice
-                  </Link>{' '}
-                  first.
+                    {tr('ui.meetings.switchToAutoOrLocal')}
+                  </Link>{' '}{tr('ui.meetings.first')}
                 </p>
               )}
               {data && voiceReady && !data.ffmpeg && (

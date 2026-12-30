@@ -318,7 +318,7 @@ export function MeetingSettingsSheet({ open, onClose, calendar, agents, uploadAg
                   placeholder={pickService(liveServices(services), form.realtime_provider ?? '')?.id === 'google' ? tr('ui.meetingExtras.theDefaultGeminiLiveModel') : tr('ui.meetingExtras.theDefaultOpenaiRealtimeModel')} />
                 {services && services.some((p) => p.ready) && !liveServices(services)?.some((p) => p.ready) && (
                   <p className="text-[11.5px] text-warn-ink">
-                    Talk live requires an OpenAI or Gemini key. Switch to Read aloud to speak using Local (offline) TTS.
+                    {tr('ui.meetingExtras.talkLiveRequiresAnOpenai')}
                   </p>
                 )}
                 <p className="text-[11.5px] text-fg-dim">{tr('ui.meetingExtras.wordsItIsToldTo')}</p>

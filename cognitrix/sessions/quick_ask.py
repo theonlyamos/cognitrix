@@ -2134,6 +2134,7 @@ async def run_quick_ask_turn(
     acquired_active = False
     clean_active_view = sanitize_active_view(active_view)
     active_view_token = turn_active_view.set(clean_active_view)
+    turn_exec_token = set_execution_context(tool_context) if tool_context is not None else None
     detach_unattended_token: contextvars.Token[bool] | None = None
 
     def _detach() -> None:
@@ -2879,6 +2880,8 @@ async def run_quick_ask_turn(
     finally:
         if detach_unattended_token is not None:
             permissions.unattended_turn.reset(detach_unattended_token)
+        if turn_exec_token is not None:
+            reset_execution_context(turn_exec_token)
         turn_active_view.reset(active_view_token)
         if acquired_active:
             _ACTIVE_QUICK_ASK_TURNS.discard(active_key)

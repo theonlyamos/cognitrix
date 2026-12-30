@@ -409,11 +409,12 @@ def _cli_usable(provider: str, model: str = '') -> bool:
     explicitly signed out, and not quota-exhausted for ``model``."""
     try:
         from cognitrix.agents import engines as eng
+        from cognitrix.common.process_security import HostProcessMode
         from cognitrix.providers import harness
-        from cognitrix.tools.utils import host_clis_allowed
+        from cognitrix.tools.utils import caller_host_process_mode
         from cognitrix.usage import harness_limits
 
-        if not host_clis_allowed():
+        if caller_host_process_mode() != HostProcessMode.TRUSTED_LOCAL:
             return False
         key = harness.harness_key(provider)
         if not key or key not in harness.installed():
@@ -475,10 +476,11 @@ def _default_model_for(provider: str) -> str:
 def backup_for(llm: Any) -> Any | None:
     """The LLM to use instead of ``llm``, or None when there is none."""
     from cognitrix import app_settings
+    from cognitrix.common.process_security import HostProcessMode
     from cognitrix.providers import harness
     from cognitrix.providers.base import LLM
     from cognitrix.providers.harness import is_harness
-    from cognitrix.tools.utils import host_clis_allowed
+    from cognitrix.tools.utils import caller_host_process_mode
 
     primary = (llm.provider or '').lower()
     if not enabled():
@@ -492,7 +494,7 @@ def backup_for(llm: Any) -> Any | None:
     named = parse_choice(app_settings.get('COGNITRIX_BACKUP_MODEL', ''))
     if named[0]:
         choices.append(named)
-    allow_clis = host_clis_allowed()
+    allow_clis = caller_host_process_mode() == HostProcessMode.TRUSTED_LOCAL
     can_cli_failover = allow_clis and (is_harness(primary) or harness.turn.get() is not None)
     if is_harness(primary):
         # Prefer another signed-in non-exhausted CLI before falling back to APIs.

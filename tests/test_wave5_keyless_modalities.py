@@ -613,7 +613,8 @@ async def test_quick_ask_direct_show_stages_screenshot_with_headless_harness(mon
     from cognitrix.tools import computer as computer_tools
     from cognitrix.tools import misc as misc_tools
 
-    fake_img_uri = f"data:image/png;base64,{base64.b64encode(b'\\x89PNG\\r\\n\\x1a\\nshow').decode('ascii')}"
+    fake_png_bytes = b'\x89PNG\r\n\x1a\nshow'
+    fake_img_uri = 'data:image/png;base64,' + base64.b64encode(fake_png_bytes).decode('ascii')
 
     async def fake_look_at_window(*, window_id, computer, parent):
         misc_tools.queue_image(fake_img_uri)

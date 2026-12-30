@@ -100,7 +100,7 @@ export function VoicePicker({ label, service, value, onChange }: {
             setTyping(next === OTHER_VOICE);
             if (next !== OTHER_VOICE) onChange(next);
           }}>
-          <option value="">{service ? tr('ui.meetings.speaking.labelDefault', { label: service.label }) : 'No voice ready yet'}</option>
+          <option value="">{service ? tr('ui.meetings.speaking.labelDefault', { label: service.label }) : tr('ui.meetings.speaking.noVoiceReadyYet')}</option>
           {service?.voices.map((v) => <option key={v} value={v}>{voiceLabel(service, v)}</option>)}
           {service?.custom_voices && <option value={OTHER_VOICE}>{tr('ui.meetings.speaking.anotherVoiceId')}</option>}
         </Select>
@@ -121,13 +121,13 @@ export function ServicePicker({ label, providers, value, onChange }: {
     <label className="flex flex-col gap-1 text-[12px] text-fg-dim">
       {label}
       <Select value={value} onChange={(e) => onChange(e.target.value)} className="h-9">
-        <option value="">Automatic (first ready)</option>
+        <option value="">{tr('ui.meetings.speaking.automaticFirstReady')}</option>
         {(providers ?? []).map((p) => (
           <option key={p.id} value={p.id} disabled={!p.ready}>
             {p.ready
               ? p.label
               : isKeylessSpeech(p)
-                ? `${p.label} (not installed)`
+                ? tr('ui.meetings.speaking.labelNotInstalled', { label: p.label })
                 : tr('ui.meetings.speaking.labelNoKey', { label: p.label })}
           </option>
         ))}
@@ -140,8 +140,8 @@ export function NoVoiceKey({ providers }: { providers: SpeechProviderOption[] | 
   if (!providers || providers.some((p) => p.ready)) return null;
   return (
     <p className="text-[12px] text-warn-ink">
-      Speaking out loud needs a local offline TTS engine (kokoro-onnx, piper, or espeak-ng) or an OpenAI, Gemini, or Fish Audio key.{' '}
-      <Link to="/settings/voice" className="text-accent-ink hover:underline">Configure voice under Settings › Voice</Link>
+      {tr('ui.meetings.speaking.speakingOutLoudNeedsA')}{' '}
+      <Link to="/settings/voice" className="text-accent-ink hover:underline">{tr('ui.meetings.speaking.configureVoiceUnderSettingsVoice')}</Link>
     </p>
   );
 }

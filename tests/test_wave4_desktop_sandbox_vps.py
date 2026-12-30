@@ -319,7 +319,7 @@ def test_copilot_cli_and_opencode_in_sandbox(tmp_path, monkeypatch):
     cop_env = sw.cli_env('copilot-cli', 'u1')
     assert 'COPILOT_GITHUB_TOKEN' in cop_env
     assert isinstance(cop_env['COPILOT_GITHUB_TOKEN'], kp.HiddenValue)
-    assert 'api.githubcopilot.com' in cop_env['COPILOT_GITHUB_TOKEN'].hosts
+    assert cop_env['COPILOT_GITHUB_TOKEN'].hosts == sw.PROVIDER_HOSTS['github']
     assert sw.pick_cli('copilot-cli', 'u1') == 'copilot'
     assert sw.pick_cli('auto:copilot-cli', 'u1') == 'copilot'
 

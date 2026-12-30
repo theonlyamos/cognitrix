@@ -1623,7 +1623,9 @@ async def generate(agent_id: str, body: GenerateRequest,
     answer = captured.strip()
     from cognitrix.api.routes.openai_compat import detect_provider_failure
 
-    failure = detect_provider_failure(session, answer, payload_error=payload_error)
+    failure = detect_provider_failure(
+        session, answer, payload_error=payload_error, history_start=history_start,
+    )
     if failure is not None:
         status_code, detail = failure
         raise HTTPException(status_code=status_code, detail=detail)
@@ -1688,7 +1690,7 @@ def _stream_generate(
                 tier = _session_service_tier(session, history_start)
                 if tier:
                     meta['service_tier'] = tier
-            failure = detect_provider_failure(session, '')
+            failure = detect_provider_failure(session, '', history_start=history_start)
             if failure is not None:
                 error.setdefault('detail', failure[1])
         except asyncio.TimeoutError:

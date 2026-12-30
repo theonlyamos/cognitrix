@@ -133,11 +133,17 @@ def can_background_summarize(provider: str | None) -> tuple[bool, str]:
         return False, f'{key or "This provider"} does not support background CLI summarization.'
 
     from cognitrix.providers import harness
-    from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
+    from cognitrix.tools.utils import (
+        HostProcessMode,
+        caller_host_process_mode,
+        signed_in_host_process_mode,
+    )
 
     label = harness.HARNESSES[key].label
     if signed_in_host_process_mode() == HostProcessMode.DENY:
         return False, f'{label} runs only in the desktop app, not on this server.'
+    if caller_host_process_mode() == HostProcessMode.DENY:
+        return False, f'{label} is not permitted for this caller.'
     program = harness.find_program(key)
     if not program:
         return False, f'{label} is not installed on this computer.'
@@ -214,11 +220,17 @@ def can_complete_headless(
         return False, f'{key or "This provider"} does not support headless CLI completion.'
 
     from cognitrix.providers import harness
-    from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
+    from cognitrix.tools.utils import (
+        HostProcessMode,
+        caller_host_process_mode,
+        signed_in_host_process_mode,
+    )
 
     label = harness.HARNESSES[key].label
     if signed_in_host_process_mode() == HostProcessMode.DENY:
         return False, f'{label} runs only on trusted local/single-user hosts, not on this server.'
+    if caller_host_process_mode() == HostProcessMode.DENY:
+        return False, f'{label} is not permitted for this caller.'
     program = harness.find_program(key)
     if not program:
         return False, f'{label} is not installed on this computer.'
