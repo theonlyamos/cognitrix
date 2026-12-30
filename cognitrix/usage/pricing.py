@@ -228,6 +228,28 @@ _PLAN_PREFIX = {'chatgpt': 'openai', 'codex': 'openai', 'claude-code': 'anthropi
                 'antigravity-cli': 'google',
                 'gemini-cli': 'google'}  # no longer run; kept so past usage keeps its estimate
 _FAMILY = re.compile(r'^(opus|sonnet|haiku|fable)$')
+_EFFORT_SUFFIX = re.compile(r'-(?:low|medium|high|xhigh)$')
+
+# Estimated per-token USD fallback rates for CLI harness models when the live
+# OpenRouter price list is unavailable or lacks a CLI-specific slug.
+_FALLBACK_HARNESS_PRICES: dict[str, dict[str, float]] = {
+    'claude-haiku': {'prompt': 1e-6, 'completion': 5e-6},
+    'claude-sonnet': {'prompt': 3e-6, 'completion': 15e-6},
+    'claude-opus': {'prompt': 5e-6, 'completion': 25e-6},
+    'claude-fable': {'prompt': 5e-6, 'completion': 25e-6},
+    'gpt-5.4-mini': {'prompt': 0.75e-6, 'completion': 4.5e-6},
+    'gpt-6.1-terra': {'prompt': 0.75e-6, 'completion': 4.5e-6},
+    'gpt-5.5': {'prompt': 1.5e-6, 'completion': 6e-6},
+    'gpt-6.1-sol': {'prompt': 2.5e-6, 'completion': 10e-6},
+    'gpt-6.2-sol': {'prompt': 2.5e-6, 'completion': 10e-6},
+    'gpt-6.2-astra': {'prompt': 5e-6, 'completion': 20e-6},
+    'gpt-6.3-astra': {'prompt': 5e-6, 'completion': 20e-6},
+    'gemini-3.5-flash-lite': {'prompt': 0.1e-6, 'completion': 0.4e-6},
+    'gemini-3.8-flash': {'prompt': 0.3e-6, 'completion': 2.5e-6},
+    'gemini-4-hydrogen': {'prompt': 0.5e-6, 'completion': 3e-6},
+    'gemini-4-carbon': {'prompt': 4e-6, 'completion': 20e-6},
+    'gemini-3.1-pro': {'prompt': 2e-6, 'completion': 12e-6},
+}
 
 
 def _guess_prefix(model: str) -> str | None:
@@ -264,6 +286,89 @@ def _price_of(prices: dict[str, dict[str, float]], provider: str, model: str) ->
     return entry
 
 
+def _is_harness_provider(provider: str) -> bool:
+    prov = (provider or '').lower()
+    if prov in ('claude-code', 'codex', 'copilot-cli', 'opencode', 'antigravity-cli'):
+        return True
+    try:
+        from cognitrix.providers.harness import is_harness
+
+        return is_harness(prov)
+    except Exception:
+        return False
+
+
+def _lookup_plan_price(prices: dict[str, dict[str, float]], provider: str, model: str) -> dict[str, float] | None:
+    """Resolve a plan or CLI harness model against the API list price table."""
+    provider = (provider or '').lower()
+    clean = re.sub(r'\[1m\]$', '', (model or '').lower()).strip()
+    if not clean:
+        return None
+    entry = _price_of(prices, provider, clean)
+    if entry is not None:
+        return entry
+    if provider not in _PLAN_PREFIX and provider not in ('copilot-cli', 'opencode') and not _is_harness_provider(provider):
+        return None
+    family = _FAMILY.match(clean)
+    if family:
+        return _newest_family(prices, family.group(1))
+    if '/' in clean:
+        entry = _price_of(prices, 'openrouter', clean)
+        if entry is not None:
+            return entry
+        _vendor, _, tail = clean.partition('/')
+        if tail:
+            prefix = _guess_prefix(tail)
+            if prefix:
+                entry = _price_of(prices, prefix, tail)
+                if entry is not None:
+                    return entry
+    prefix = _PLAN_PREFIX.get(provider) or _guess_prefix(clean)
+    if prefix:
+        entry = _price_of(prices, prefix, clean)
+        if entry is not None:
+            return entry
+        stripped = _EFFORT_SUFFIX.sub('', clean)
+        if stripped != clean:
+            entry = _price_of(prices, prefix, stripped)
+            if entry is not None:
+                return entry
+    return None
+
+
+def estimated_price_of(
+    prices: dict[str, dict[str, float]],
+    provider: str,
+    model: str,
+    *,
+    default_zero: bool = False,
+) -> dict[str, float] | None:
+    """Resolve per-token pricing for ``provider``/``model``, mapping CLI harness
+    models to underlying Anthropic/OpenAI/Google list prices with a built-in
+    estimated or zero-cost fallback."""
+    prov = (provider or '').lower()
+    if prov == 'ollama':
+        return {'prompt': 0.0, 'completion': 0.0}
+    entry = _lookup_plan_price(prices, prov, model)
+    if entry is not None:
+        return entry
+    if not _is_harness_provider(prov):
+        return None
+    clean = re.sub(r'\[1m\]$', '', (model or '').lower()).strip()
+    if '/' in clean:
+        clean = clean.rsplit('/', 1)[-1]
+    clean = _EFFORT_SUFFIX.sub('', clean)
+    fam = _FAMILY.match(clean)
+    if fam:
+        clean = f'claude-{fam.group(1)}'
+    for prefix_key, rate in _FALLBACK_HARNESS_PRICES.items():
+        if clean == prefix_key or clean.startswith(prefix_key):
+            return dict(rate)
+    if default_zero:
+        return {'prompt': 0.0, 'completion': 0.0}
+    return None
+
+
 def _dollars(entry: dict[str, float], counts: dict[str, int]) -> float:
     cached = int(counts.get('cached_tokens') or 0)
     written = int(counts.get('cache_write_tokens') or 0)
@@ -281,16 +386,7 @@ def list_cost(prices: dict[str, dict[str, float]], provider: str, model: str, co
     provider, model = (provider or '').lower(), re.sub(r'\[1m\]$', '', (model or '').lower())
     if provider == 'ollama':
         return 0.0
-    entry = _price_of(prices, provider, model)
-    if entry is None and (provider in _PLAN_PREFIX or provider in ('copilot-cli', 'opencode')):
-        family = _FAMILY.match(model)
-        prefix = _PLAN_PREFIX.get(provider) or _guess_prefix(model)
-        if family:
-            entry = _newest_family(prices, family.group(1))
-        elif '/' in model:
-            entry = _price_of(prices, 'openrouter', model)
-        elif prefix:
-            entry = _price_of(prices, prefix, model)
+    entry = _lookup_plan_price(prices, provider, model)
     return None if entry is None else _dollars(entry, counts)
 
 
@@ -301,3 +397,12 @@ def cost(prices: dict[str, dict[str, float]], provider: str, model: str, counts:
         return 0.0
     entry = _price_of(prices, provider, model)
     return None if entry is None else _dollars(entry, counts)
+
+
+def estimated_cost(prices: dict[str, dict[str, float]], provider: str, model: str, counts: dict[str, int]) -> float | None:
+    """Dollars for spending caps and budgets: uses exact API ``cost`` for API
+    providers and estimated underlying API / $0 plan fallback for CLI harnesses."""
+    if _is_harness_provider(provider):
+        entry = estimated_price_of(prices, provider, model, default_zero=True)
+        return 0.0 if entry is None else _dollars(entry, counts)
+    return cost(prices, provider, model, counts)

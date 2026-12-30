@@ -31,6 +31,9 @@ logger = logging.getLogger('cognitrix.log')
 AUTO_ORDER = ('anthropic', 'openai', 'google', 'vertex', 'openrouter', 'bedrock', 'groq', 'cerebras', 'together', 'cohere')
 """Providers tried, in this order, when no backup was named."""
 
+CLI_AUTO_ORDER = ('claude-code', 'codex', 'antigravity-cli', 'copilot-cli', 'opencode')
+"""Signed-in CLI harnesses tried when host CLIs are allowed."""
+
 KEY, CREDIT, RATE, DOWN, PERMISSION = 'key', 'credit', 'rate', 'down', 'permission'
 # Credit/quota exhaustion defaults to a 10-minute per-(provider, key) cooldown
 # (overridable via COGNITRIX_PROVIDER_CREDIT_COOLDOWN_SECONDS).
@@ -401,12 +404,52 @@ def parse_choice(value: str | None) -> tuple[str, str]:
     return provider.strip().lower(), model.strip()
 
 
-def _usable(provider: str) -> bool:
+def _cli_usable(provider: str, model: str = '') -> bool:
+    """True when host CLIs are allowed, ``provider`` is installed, not
+    explicitly signed out, and not quota-exhausted for ``model``."""
+    try:
+        from cognitrix.agents import engines as eng
+        from cognitrix.providers import harness
+        from cognitrix.tools.utils import host_clis_allowed
+        from cognitrix.usage import harness_limits
+
+        if not host_clis_allowed():
+            return False
+        key = harness.harness_key(provider)
+        if not key or key not in harness.installed():
+            return False
+        spec = harness.get_harness(key)
+        if spec is None:
+            return False
+        snap = harness_limits.snapshot(local=True)
+        readings = {c['key']: c for c in (snap.get('clis') or []) if isinstance(c, dict) and c.get('key')}
+        info = eng.cli_engine(
+            key,
+            spec.label,
+            spec.models,
+            installed=True,
+            reading=readings.get(key),
+            reports_limits=key in harness_limits.PROBED,
+        )
+        if info.get('signed_in') is False:
+            return False
+        check_model = model or (spec.models[0] if spec.models else '')
+        if harness_limits.blocking(key, check_model).get('blocked'):
+            return False
+        return True
+    except Exception:
+        logger.debug('Could not check CLI usability for %s', provider, exc_info=True)
+        return False
+
+
+def _usable(provider: str, model: str = '') -> bool:
     from cognitrix.config import settings
     from cognitrix.providers.harness import is_harness
 
-    if not provider or is_harness(provider):
+    if not provider:
         return False
+    if is_harness(provider):
+        return _cli_usable(provider, model)
     if provider == 'ollama':
         return True
     return settings.has_api_key(provider)
@@ -418,11 +461,23 @@ worker_rules: contextvars.ContextVar[dict[str, Any] | None] = contextvars.Contex
 its turn never moves to a backup on a provider they keep it off."""
 
 
+def _default_model_for(provider: str) -> str:
+    from cognitrix.config import settings
+    from cognitrix.providers import harness
+
+    model = settings.get_default_model(provider)
+    if model:
+        return model
+    spec = harness.get_harness(provider)
+    return spec.models[0] if (spec and spec.models) else ''
+
+
 def backup_for(llm: Any) -> Any | None:
     """The LLM to use instead of ``llm``, or None when there is none."""
     from cognitrix import app_settings
-    from cognitrix.config import settings
     from cognitrix.providers.base import LLM
+    from cognitrix.providers.harness import is_harness
+    from cognitrix.tools.utils import host_clis_allowed
 
     primary = (llm.provider or '').lower()
     if not enabled():
@@ -436,11 +491,20 @@ def backup_for(llm: Any) -> Any | None:
     named = parse_choice(app_settings.get('COGNITRIX_BACKUP_MODEL', ''))
     if named[0]:
         choices.append(named)
-    choices.extend((p, '') for p in AUTO_ORDER)
+    allow_clis = host_clis_allowed()
+    if is_harness(primary):
+        # Prefer another signed-in non-exhausted CLI before falling back to APIs.
+        if allow_clis:
+            choices.extend((p, '') for p in CLI_AUTO_ORDER)
+        choices.extend((p, '') for p in AUTO_ORDER)
+    else:
+        choices.extend((p, '') for p in AUTO_ORDER)
+        if allow_clis:
+            choices.extend((p, '') for p in CLI_AUTO_ORDER)
     rules = worker_rules.get()
     for provider, picked in choices:
-        model = picked or settings.get_default_model(provider)
-        if not model or not _usable(provider):
+        model = picked or _default_model_for(provider)
+        if not model or not _usable(provider, model):
             continue
         if rules:
             from cognitrix.providers.catalog import allowed
@@ -450,11 +514,17 @@ def backup_for(llm: Any) -> Any | None:
         # The same provider only helps when someone picked another model on purpose.
         if provider == primary and (not picked or model == llm.model):
             continue
+        kwargs: dict[str, Any] = {
+            'provider': provider,
+            'model': model,
+            'temperature': llm.temperature,
+            'max_tokens': llm.max_tokens,
+            'reasoning_effort': llm.reasoning_effort,
+        }
+        if is_harness(provider) and getattr(llm, 'harness_mode', None):
+            kwargs['harness_mode'] = llm.harness_mode
         try:
-            candidate = LLM(
-                provider=provider, model=model, temperature=llm.temperature,
-                max_tokens=llm.max_tokens, reasoning_effort=llm.reasoning_effort,
-            )
+            candidate = LLM(**kwargs)
         except Exception:
             logger.debug('Backup model %s:%s could not be built', provider, model, exc_info=True)
             continue

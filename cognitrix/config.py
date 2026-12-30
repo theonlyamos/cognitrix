@@ -313,7 +313,18 @@ class CognitrixSettings:
             'deepgram': 'meta-llama/llama-3.3-70b-instruct',
             'helicone': 'meta-llama/llama-3.3-70b-instruct',
         }
-        return model_mapping.get(provider.lower(), '')
+        model = model_mapping.get(provider.lower(), '')
+        if model:
+            return model
+        try:
+            from cognitrix.providers import harness
+
+            spec = harness.get_harness(provider)
+            if spec is not None and spec.models:
+                return spec.models[0]
+        except Exception:
+            pass
+        return ''
 
     def has_api_key(self, provider: str) -> bool:
         """Check if API key is available for a provider"""
@@ -339,10 +350,33 @@ class CognitrixSettings:
         }
 
     def list_available_providers(self) -> list[str]:
-        """List providers that have API keys configured"""
-        providers = ['openai', 'anthropic', 'google', 'groq', 'cohere', 'together',
-                    'huggingface', 'clarifai', 'aimlapi', 'minds', 'github']
-        return [p for p in providers if self.has_api_key(p)]
+        """List providers that have API keys, signed-in plans, local servers, or usable CLI harnesses."""
+        providers = [
+            'openai', 'anthropic', 'google', 'vertex', 'openrouter', 'bedrock',
+            'groq', 'cerebras', 'cohere', 'together', 'huggingface', 'clarifai',
+            'aimlapi', 'minds', 'github',
+        ]
+        available = [p for p in providers if self.has_api_key(p)]
+        try:
+            from cognitrix.providers import chatgpt_plan
+
+            if chatgpt_plan.status().get('signed_in') and 'chatgpt' not in available:
+                available.append('chatgpt')
+        except Exception:
+            pass
+        if app_setting('OLLAMA_BASE_URL', '').strip() and 'ollama' not in available:
+            available.append('ollama')
+        try:
+            from cognitrix.providers import harness
+            from cognitrix.tools.utils import host_clis_allowed
+
+            if host_clis_allowed():
+                for key in harness.installed():
+                    if key not in available:
+                        available.append(key)
+        except Exception:
+            pass
+        return available
 
     def validate_required_settings(self) -> dict[str, bool]:
         """Validate that required settings are configured"""

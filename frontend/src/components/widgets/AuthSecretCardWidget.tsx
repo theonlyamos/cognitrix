@@ -3,6 +3,8 @@ import { Link } from 'react-router-dom';
 import { Check, Copy, ExternalLink, Eye, EyeOff, Lock, ShieldCheck } from 'lucide-react';
 import { SignInWaiting, useChatGPTSignIn } from '@/components/settings/ChatGPTPlan';
 import { api, errorMessage } from '@/lib/api';
+import { clearModelCache } from '@/lib/liveModels';
+import { notifyVoiceSettingsChanged } from '@/lib/voice';
 import {
   isSafeInternalRoute,
   type InlineWidgetField,
@@ -20,6 +22,7 @@ const SECRET_FIELD_NAME_RE = /(secret|password|passwd|token|api_key|apikey|priva
 const ALLOWED_WIDGET_ENDPOINT_PREFIXES = [
   '/providers/keys/',
   '/providers/chatgpt/plan/sign-in',
+  '/computer/sandbox/plan-signins/',
   '/settings/app',
   '/audio/settings',
   '/tailscale',
@@ -324,6 +327,8 @@ export function AuthSecretCardWidget({ widget, onOpenStage }: AuthSecretCardWidg
     setErrorText(null);
     setAuthUrl(null);
     setPhase('saved');
+    clearModelCache();
+    notifyVoiceSettingsChanged();
   });
 
   const chatGPTAuthUrl = useMemo(
@@ -387,6 +392,8 @@ export function AuthSecretCardWidget({ widget, onOpenStage }: AuthSecretCardWidg
     setAuthUrl(nextAuthUrl);
     setPairCode(nextPairCode);
     setPhase('saved');
+    clearModelCache();
+    notifyVoiceSettingsChanged();
     if (nextAuthUrl && typeof window !== 'undefined' && typeof window.open === 'function') {
       window.open(nextAuthUrl, '_blank', 'noopener,noreferrer');
     }

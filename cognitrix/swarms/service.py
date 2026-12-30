@@ -404,12 +404,21 @@ def parse_model(value: str, llm: Any, choices: list[catalog.Choice] | None = Non
         found = catalog.pick(choices, size=size, tags=('cheap', 'fast') if size == 'small' else (),
                              prefer=provider)
         if found is None:
+            from cognitrix.providers import harness, side
+
             if size == 'small':
                 # The agent's own provider's small model, as "fast" always meant.
                 from cognitrix.agents.starter_team import FAST_MODELS
 
                 fast = FAST_MODELS.get(provider)
+                if not fast and harness.is_harness(provider):
+                    fast = side.harness_model_for_tier(provider, 'fast')
                 return {'provider': provider, 'model': fast} if fast else {}
+            if harness.is_harness(provider):
+                tier = 'flagship' if size == 'large' else 'fast'
+                picked = side.harness_model_for_tier(provider, tier)
+                if picked:
+                    return {'provider': provider, 'model': picked}
             raise ValueError(f'No {size} model can be used now: no provider with a working key has one.')
         return {'provider': found.provider, 'model': found.model}
     from cognitrix.providers.base import CHAT_MODEL_PROVIDERS
@@ -440,6 +449,8 @@ def _check_reachable(model: dict[str, str], agent: Any) -> None:
     if not provider or provider in (own, 'ollama'):
         return
     if harness.is_harness(provider):
+        if catalog._usable(provider, model.get('model', '')):
+            return
         why = harness.cannot_run_here(provider)
         if why:
             raise ValueError(f'{why}, so no worker can use {provider}/{model.get("model", "")}.')
@@ -459,16 +470,23 @@ def _allowed_model(spec: Any, agent: Any, lead: Any, choices: list[catalog.Choic
     """A worker that would run on its agent's own model when the person's
     provider rules keep workers off that provider: the best allowed model for
     the job instead (``choices`` is already filtered by the rules)."""
+    from cognitrix.providers import harness
+
     own = _own_provider(agent)
     if not own or catalog.allowed(own, rules):
         return {}, ''
     lead_provider = _own_provider(lead)
-    found = catalog.pick_for_kind(choices, spec.kind, lead_provider=lead_provider) if spec.kind else None
+    pool = choices
+    if not getattr(spec, 'may_edit', False):
+        safe_pool = [c for c in choices if not (harness.is_harness(c.provider) and harness.cannot_run_here(c.provider, look_only=True))]
+        if safe_pool:
+            pool = safe_pool
+    found = catalog.pick_for_kind(pool, spec.kind, lead_provider=lead_provider) if spec.kind else None
     if found is None:
-        found = catalog.pick(choices, size='medium' if spec.may_edit else 'small',
+        found = catalog.pick(pool, size='medium' if spec.may_edit else 'small',
                              tags=() if spec.may_edit else ('long', 'fast'), prefer=lead_provider)
     if found is None:
-        raise ValueError(f'Your settings keep workers off {own}, and no allowed provider has a working key.')
+        raise ValueError(f'Your settings keep workers off {own}, and no allowed provider has a working key or signed-in CLI.')
     return {'provider': found.provider, 'model': found.model}, 'rules'
 
 

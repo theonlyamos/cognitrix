@@ -178,7 +178,7 @@ async def month_used(user_id: str) -> dict[str, Any]:
         tokens = counts['prompt_tokens'] + counts['completion_tokens']
         used['tokens'] += tokens
         used['calls'] += int(row.calls or 0)
-        cost = pricing.cost(prices, row.provider, row.model, counts)
+        cost = pricing.estimated_cost(prices, row.provider, row.model, counts)
         if cost is None:
             used['unpriced_tokens'] += tokens
         else:

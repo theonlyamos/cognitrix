@@ -237,13 +237,27 @@ export function pickFromKey(key: string | undefined): ContenderPick | null {
   return null;
 }
 
-/** Two contenders to start with: the main assistant's model and the first
- *  other model the person can use, as plain models (agent ''), so the
- *  leaderboard ranks the models themselves. */
+/** Two contenders to start with: the main assistant's model (API or available
+ *  CLI) and the first other model or CLI the person can use, as plain models
+ *  (agent ''), so the leaderboard ranks the models themselves. */
 export function defaultContenders(options: ArenaOptions | null): ContenderPick[] {
   const main = options?.agents.find((a) => a.id === options.main_agent_id) ?? options?.agents[0];
-  const own = main?.provider && main.model && !main.cli ? `${main.provider}/${main.model}` : '';
-  const first = options?.models.find((m) => m.id === own)?.id || options?.models[0]?.id || '';
-  const other = options?.models.find((m) => m.id !== first)?.id ?? '';
+  const cliModels = (options?.clis ?? [])
+    .filter((c) => c.available)
+    .flatMap((c) => (c.models?.length ? c.models.map((m) => `${c.provider}/${m}`) : []));
+  const modelIds = (options?.models ?? []).map((m) => m.id);
+  const allIds = Array.from(new Set([...modelIds, ...cliModels]));
+  const own = main?.provider && main.model ? `${main.provider}/${main.model}` : '';
+  const ownCliAvailable = main?.cli
+    ? Boolean(options?.clis?.some((c) => c.provider === main.provider && c.available))
+    : false;
+  const first = (own && (allIds.includes(own) || ownCliAvailable) ? own : '')
+    || allIds[0]
+    || '';
+  const firstProvider = first.split('/')[0] ?? '';
+  const other = modelIds.find((id) => id !== first)
+    ?? cliModels.find((id) => id !== first && id.split('/')[0] !== firstProvider)
+    ?? allIds.find((id) => id !== first)
+    ?? '';
   return [{ agent_id: '', model: first }, { agent_id: '', model: other }];
 }
