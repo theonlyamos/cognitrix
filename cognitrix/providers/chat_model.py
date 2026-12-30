@@ -212,16 +212,21 @@ def end_trial(session: Any, agent: Any, called: tuple[str, str], failed: bool) -
 # ── The menu the Switch Model tool offers ──
 
 
-def _cli_ready(key: str) -> bool:
+def _cli_ready(key: str, model: str = '') -> bool:
     """Installed here, and this server lets CLIs run (the desktop app, the
     command line, a person's own computer)."""
     try:
         from cognitrix.providers import harness
-        from cognitrix.tools.utils import HostProcessMode, signed_in_host_process_mode
+        from cognitrix.tools.utils import host_clis_allowed
+        from cognitrix.usage import harness_limits
 
-        if signed_in_host_process_mode() == HostProcessMode.DENY:
+        if not host_clis_allowed():
             return False
-        return key in harness.installed()
+        if key not in harness.installed():
+            return False
+        if model and harness_limits.blocking(key, model).get('blocked'):
+            return False
+        return True
     except Exception:  # noqa: BLE001 - no CLI here
         return False
 
@@ -238,7 +243,7 @@ def usable(provider: str, model: str = '', agent: Any = None) -> bool:
     caller may use, an installed CLI on a computer that runs them."""
     provider = str(provider or '').strip().lower()
     if _is_cli(provider):
-        return _cli_ready(provider)
+        return _cli_ready(provider, model)
     if agent is not None and provider == _own(agent)[0]:
         return True
     if provider == 'ollama':
@@ -262,6 +267,10 @@ def usable(provider: str, model: str = '', agent: Any = None) -> bool:
 
 def _budget_refusal(provider: str, model: str) -> str:
     """Why a task's cost cap can't run this model ('' when it can)."""
+    if _is_cli(provider):
+        # Plan-included CLI harnesses resolve via estimated pricing or $0 plan
+        # fallback in BudgetLedger.price_for; never spuriously block switching.
+        return ''
     try:
         from cognitrix.tasks.accounting import current_task_accounting
         from cognitrix.tasks.budget import UnknownModelPricing
@@ -330,12 +339,15 @@ def _by_size(word: str, agent: Any, now: tuple[str, str]) -> tuple[str, str] | s
     """A model up or down from ``now``, never the other way."""
     from cognitrix.providers import catalog
 
-    rows = [c for c in menu(agent) if (c.provider, c.model) != now and c.notes]
+    all_rows = menu(agent)
+    rows = [c for c in all_rows if (c.provider, c.model) != now and c.notes]
     note = catalog.note_for(*now)
     if word in MIDDLE:
         found = catalog.pick([c for c in rows if c.size == 'medium'], size='medium', prefer=now[0])
         return (found.provider, found.model) if found else 'No medium model can be used now.'
-    here = next((c for c in catalog.menu(None) if (c.provider, c.model) == now), None)
+    here = next((c for c in all_rows if (c.provider, c.model) == now), None)
+    if here is None:
+        here = next((c for c in catalog.menu(None) if (c.provider, c.model) == now), None)
     rank = _SIZE_RANK.get(note.size, 1) if note else None
     if word in STRONGER:
         pool = [c for c in rows if rank is None or _SIZE_RANK.get(c.size, 1) > rank]
@@ -344,8 +356,8 @@ def _by_size(word: str, agent: Any, now: tuple[str, str]) -> tuple[str, str] | s
             return f'{now[0]}/{now[1]} is already the strongest model you can switch to.'
     else:
         pool = [c for c in rows if rank is None or _SIZE_RANK.get(c.size, 1) < rank]
-        if here is not None and here.price_in is not None:
-            pool = [c for c in pool if _cost(c) < _cost(here)]
+        if here is not None and here.price_in is not None and _cost(here) > 0:
+            pool = [c for c in pool if c.price_in is None or _cost(c) < _cost(here)]
         found = catalog.pick(pool, size='small', prefer=now[0])
         if found is None:
             return f'{now[0]}/{now[1]} is already the cheapest model you can switch to.'

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { api, errorMessage } from '@/lib/api';
 import { Group, SettingRow, primaryButtonClass } from '@/components/settings/ui';
 import { modelId, tokensLabel, useWorkerModels, type SwarmLimits } from '@/lib/swarms';
-import { PROVIDERS } from '@/lib/providers';
+import { HARNESS_PROVIDERS, PROVIDERS } from '@/lib/providers';
 import { tr } from '@/lib/i18n';
 
 const inputClass =
@@ -190,7 +190,7 @@ export function SwarmSettings() {
             : tr('ui.settings.swarms.providersDetail')}
         >
           <div className="flex max-w-[320px] flex-wrap justify-end gap-x-3 gap-y-1">
-            {PROVIDERS.map((provider) => {
+            {[...PROVIDERS, ...HARNESS_PROVIDERS].map((provider) => {
               const blocked = (limits.blocked_providers ?? []).includes(provider);
               return (
                 <label key={provider} className="flex min-h-11 cursor-pointer items-center gap-1.5 text-[12.5px] md:min-h-0">

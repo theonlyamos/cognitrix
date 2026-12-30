@@ -394,6 +394,34 @@ async def _cli(key: str, program: str) -> Result:
     if code != 0:
         return failed(f'{program} --version failed.', 'Reinstall it (Settings, Models and keys shows how).',
                       '/settings/models')
+    try:
+        from cognitrix.agents import engines as eng
+        from cognitrix.providers import harness
+        from cognitrix.usage import harness_limits
+
+        spec = harness.get_harness(key)
+        if spec is not None:
+            snap = harness_limits.snapshot(local=True)
+            readings = {c['key']: c for c in (snap.get('clis') or []) if isinstance(c, dict) and c.get('key')}
+            info = eng.cli_engine(
+                key,
+                spec.label,
+                spec.models,
+                installed=True,
+                reading=readings.get(key),
+                reports_limits=key in harness_limits.PROBED,
+            )
+            if info.get('signed_in') is False:
+                return failed(
+                    f'{spec.label} is installed ({line or program}) but not signed in.',
+                    f'Sign in to {spec.label}: {spec.install_hint}.',
+                    '/settings/models',
+                )
+            plan = str(info.get('plan') or '').strip()
+            if plan:
+                return ok(f'{line or "Installed"} ({plan})')
+    except Exception:
+        logger.debug('Health: could not inspect CLI readiness for %s', key, exc_info=True)
     return ok(line or 'Installed')
 
 
@@ -431,9 +459,20 @@ async def checks_for(user: Any) -> list[Check]:
         if settings.has_api_key(provider):
             add(f'model:{provider}', group, LABELS[provider], lambda p=provider: _model(p),
                 what='Asks the default model for one word.')
+    host_clis_ok = bool(guarded('host_clis', lambda: __import__(
+        'cognitrix.tools.utils', fromlist=['x']).host_clis_allowed()))
+    installed_clis = (
+        guarded('clis', lambda: __import__('cognitrix.providers.harness', fromlist=['x']).installed()) or {}
+        if host_clis_ok else {}
+    )
+    for key, program in installed_clis.items():
+        label = guarded('cli label', lambda k=key: __import__(
+            'cognitrix.providers.harness', fromlist=['x']).harness_label(k)) or key
+        add(f'cli:{key}', group, str(label), lambda k=key, p=program: _cli(k, p),
+            what='Checks version and sign-in readiness.')
     if not found:
         add('model:none', group, 'Model providers',
-            lambda: _async(not_set_up('No provider key is saved yet.', '/settings/models')))
+            lambda: _async(not_set_up('No provider key or coding agent CLI is set up yet.', '/settings/models')))
 
     group = 'This server'
     add('database', group, 'Database', _database, what='Reads one row.')
@@ -459,11 +498,6 @@ async def checks_for(user: Any) -> list[Check]:
     if mode:
         add('sandbox:start', group, 'Start my sandbox computer', lambda: _sandbox_start(user_key), full=True,
             what='Starts your sandbox and runs one command in it.')
-    installed = guarded('clis', lambda: __import__('cognitrix.providers.harness', fromlist=['x']).installed()) or {}
-    for key, program in installed.items():
-        label = guarded('cli label', lambda k=key: __import__(
-            'cognitrix.providers.harness', fromlist=['x']).harness_label(k)) or key
-        add(f'cli:{key}', group, str(label), lambda k=key, p=program: _cli(k, p), what='Runs --version.')
 
     group = 'Voice and search'
     try:

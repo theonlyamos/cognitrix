@@ -154,6 +154,22 @@ _WIDGET_HANDOFFS: dict[str, dict[str, Any]] = {
             },
         ],
     },
+    'sandbox_plan_signin': {
+        'title': 'Connect coding agent CLI plan in sandbox',
+        'endpoint': '/api/v1/computer/sandbox/plan-signins/{provider}',
+        'method': 'PUT',
+        'admin_only': False,
+        'stage_link': _MODELS_STAGE_LINK,
+        'fields': [
+            {
+                'name': 'token',
+                'label': 'Plan sign-in token',
+                'type': 'password',
+                'required': True,
+                'placeholder': 'Paste your CLI setup token',
+            },
+        ],
+    },
 }
 
 
@@ -400,23 +416,31 @@ async def _get_limits_and_budgets(user_id: str, target_user_id: str) -> ToolOutc
 
 
 async def _provider_health(user_id: str, provider: str, probe: bool) -> ToolOutcome:
+    from cognitrix.agents import engines as eng
     from cognitrix.api.routes import providers as providers_route
-    from cognitrix.providers import chatgpt_plan
+    from cognitrix.providers import chatgpt_plan, harness
+    from cognitrix.tools.utils import host_clis_allowed
+    from cognitrix.usage import harness_limits
 
     prov = str(provider or '').strip().lower()
-    if prov and prov not in providers_route.KEY_PROVIDERS and prov != 'chatgpt':
+    cli_key = harness.harness_key(prov) if prov else ''
+    builtin_clis = tuple(harness.HARNESSES.keys())
+    known_names = (*providers_route.KEY_PROVIDERS, 'chatgpt', *builtin_clis)
+    if prov and prov not in providers_route.KEY_PROVIDERS and prov != 'chatgpt' and cli_key not in harness.HARNESSES:
         return ToolOutcome.failure(
             'unknown_provider',
-            f"Unknown provider '{provider}'. Known providers: {', '.join((*providers_route.KEY_PROVIDERS, 'chatgpt'))}.",
+            f"Unknown provider '{provider}'. Known providers: {', '.join(known_names)}.",
         )
 
+    is_single_cli = bool(prov) and cli_key in harness.HARNESSES
     rows: list[dict[str, Any]] = []
-    targets = [prov] if (prov and prov != 'chatgpt') else ([] if prov == 'chatgpt' else list(providers_route.KEY_PROVIDERS))
-    for name in targets:
-        row = providers_route._key_row(name)
-        if probe and row.get('source') in ('saved', 'local'):
-            row['probe'] = await providers_route._async_probe(name)
-        rows.append(row)
+    if not is_single_cli:
+        targets = [prov] if (prov and prov != 'chatgpt') else ([] if prov == 'chatgpt' else list(providers_route.KEY_PROVIDERS))
+        for name in targets:
+            row = providers_route._key_row(name)
+            if probe and row.get('source') in ('saved', 'local'):
+                row['probe'] = await providers_route._async_probe(name)
+            rows.append(row)
 
     chatgpt_info: dict[str, Any] | None = None
     if not prov or prov == 'chatgpt':
@@ -431,9 +455,55 @@ async def _provider_health(user_id: str, provider: str, probe: bool) -> ToolOutc
                 info['probe'] = {'ok': False, 'message': str(exc)[:200] or type(exc).__name__}
         chatgpt_info = info
 
+    harness_rows: list[dict[str, Any]] | None = None
+    if not prov or is_single_cli:
+        cli_targets = [cli_key] if is_single_cli else list(builtin_clis)
+        allowed = host_clis_allowed()
+        installed_map = await asyncio.to_thread(harness.installed) if allowed else {}
+        if probe and allowed:
+            to_probe = [k for k in cli_targets if k in installed_map and k in harness_limits.PROBED]
+            if to_probe:
+                try:
+                    await harness_limits.refresh(to_probe, force=True)
+                except Exception:
+                    logger.debug('Could not probe CLI limits during provider_health', exc_info=True)
+        snap = harness_limits.snapshot(local=allowed)
+        readings = {c['key']: c for c in (snap.get('clis') or []) if isinstance(c, dict) and c.get('key')}
+        harness_rows = []
+        for key in cli_targets:
+            spec = harness.HARNESSES[key]
+            is_installed = key in installed_map
+            reading = readings.get(key)
+            info = eng.cli_engine(
+                key,
+                spec.label,
+                spec.models,
+                installed=is_installed,
+                reading=reading,
+                reports_limits=key in harness_limits.PROBED,
+            )
+            default_model = spec.models[0] if spec.models else ''
+            limit_state = harness_limits.blocking(key, default_model) if (allowed and is_installed) else {'blocked': False}
+            ready = bool(allowed and is_installed and info.get('signed_in') is not False and not limit_state.get('blocked'))
+            harness_rows.append({
+                'id': key,
+                'label': spec.label,
+                'harness': True,
+                'installed': is_installed,
+                'allowed': allowed,
+                'ready': ready,
+                'signed_in': info.get('signed_in'),
+                'plan': info.get('plan') or '',
+                'blocked': bool(limit_state.get('blocked')),
+                'windows': info.get('windows') or [],
+                'error': (reading or {}).get('error') or '',
+            })
+
     payload: dict[str, Any] = {'providers': rows}
     if chatgpt_info is not None:
         payload['chatgpt_plan'] = chatgpt_info
+    if harness_rows is not None:
+        payload['harnesses'] = harness_rows
     return ToolOutcome.success(json.dumps(redact_secrets(payload), indent=2))
 
 
@@ -933,6 +1003,8 @@ async def _summon_provider_key_widget(user_id: str, kind: str, provider: str) ->
             handoff = 'vertex_json'
         elif prov == 'composio':
             handoff = 'composio_key'
+        elif prov in ('claude', 'claude-code', 'codex'):
+            handoff = 'sandbox_plan_signin'
         else:
             handoff = 'provider_key_entry'
 
@@ -941,6 +1013,12 @@ async def _summon_provider_key_widget(user_id: str, kind: str, provider: str) ->
             'unknown_widget_kind',
             f"Unknown widget kind '{kind}'. Choose one of: {', '.join(sorted(_WIDGET_HANDOFFS))}.",
         )
+
+    meta = _WIDGET_HANDOFFS[handoff]
+    title = meta['title']
+    endpoint = meta['endpoint']
+    method = meta['method']
+    fields = [dict(f) for f in meta['fields']]
 
     if handoff == 'provider_key_entry':
         allowed_key_providers = sorted(
@@ -956,6 +1034,36 @@ async def _summon_provider_key_widget(user_id: str, kind: str, provider: str) ->
                 'invalid_provider',
                 f"Provider '{provider}' does not use an API key entry card.",
             )
+        title = meta['title'] + f' ({prov})'
+        endpoint = endpoint.format(provider=prov)
+    elif handoff == 'sandbox_plan_signin':
+        cli_map = {'claude': 'claude', 'claude-code': 'claude', 'codex': 'codex'}
+        cli = cli_map.get(prov, '')
+        if not cli:
+            return ToolOutcome.failure(
+                'invalid_provider',
+                "Specify 'claude-code' (or 'claude') or 'codex' for sandbox CLI plan sign-in.",
+            )
+        if cli == 'claude':
+            prov = 'claude-code'
+            title = 'Connect Claude Code plan in sandbox'
+            endpoint = '/api/v1/computer/sandbox/plan-signins/claude'
+            method = 'PUT'
+            fields = [
+                {
+                    'name': 'token',
+                    'label': 'Claude Code setup token',
+                    'type': 'password',
+                    'required': True,
+                    'placeholder': 'sk-ant-oat01-...',
+                },
+            ]
+        else:
+            prov = 'codex'
+            title = 'Sign in Codex plan in sandbox'
+            endpoint = '/api/v1/computer/sandbox/plan-signins/codex/login'
+            method = 'POST'
+            fields = []
     elif handoff == 'vertex_json':
         prov = 'vertex'
     elif handoff == 'chatgpt_plan_signin':
@@ -963,14 +1071,12 @@ async def _summon_provider_key_widget(user_id: str, kind: str, provider: str) ->
     elif handoff == 'composio_key':
         prov = 'composio'
 
-    meta = _WIDGET_HANDOFFS[handoff]
-    endpoint = meta['endpoint'].format(provider=prov)
     wid = f'w_provider_{uuid.uuid4().hex[:12]}'
     widget = {
         'id': wid,
         'widget_id': wid,
         'kind': 'auth_secret_card',
-        'title': meta['title'] + (f' ({prov})' if prov and handoff == 'provider_key_entry' else ''),
+        'title': title,
         'subtitle': 'Submitted directly from your browser to Cognitrix (never shared with agents).',
         'tier': 3,
         'can_edit': can_edit if meta.get('admin_only', True) else True,
@@ -979,10 +1085,10 @@ async def _summon_provider_key_widget(user_id: str, kind: str, provider: str) ->
             'handoff_kind': handoff,
             'provider': prov,
             'endpoint': endpoint,
-            'method': meta['method'],
+            'method': method,
             'direct_to_server': True,
             'direct_only': True,
-            'fields': [dict(f) for f in meta['fields']],
+            'fields': fields,
         },
         'stage_link': meta['stage_link'],
     }

@@ -21,6 +21,7 @@ import FolderChips from '@/components/FolderChips';
 import ModelPicker from '@/components/ModelPicker';
 import { folderInfo, type WorkFolder } from '@/lib/folders';
 import { ABILITIES, AGENT_TEMPLATES, TASK_TOOLS, TRIGGER_TOOLS, abilityState, toolsFor, type Ability, type AgentTemplate } from '@/lib/abilities';
+import { defaultNewAgentLlm } from '@/lib/agentDraft';
 import { modelName } from '@/lib/plain';
 import { tr } from '@/lib/i18n';
 
@@ -79,6 +80,7 @@ export default function AgentPage() {
   const { data: existing, loading: loadingAgent } = useResource<AgentData>(agentId ? `/agents/${agentId}` : null);
   const { data: toolList } = useResource<Tool[]>('/tools');
   const { data: agentList } = useResource<AgentRow[]>(editing ? null : '/agents');
+  const { data: chatOptions } = useResource<{ providers?: { id: string; default_model?: string }[] }>(editing ? null : '/providers/chat-options');
   const { info: systemInfo } = useSystemInfo();
   const { enabledHarnesses: customAcpHarnesses } = useCustomAcpHarnesses();
 
@@ -150,14 +152,20 @@ export default function AgentPage() {
   }, [existing]);
 
   useEffect(() => {
-    if (editing || modelTouched.current || !agentList?.length) return;
-    const usual = agentList.find((a) => a.automation?.standing?.primary) ?? agentList[0];
-    if (!usual?.llm?.provider || !usual.llm.model) return;
-    setProvider(usual.llm.provider);
-    setModel(usual.llm.model);
-    setBaseUrl(usual.llm.base_url || BASE_URLS[usual.llm.provider] || '');
-    setModelFrom(usual.name);
-  }, [agentList, editing]);
+    if (editing || modelTouched.current) return;
+    if (agentList === null && !chatOptions && !systemInfo) return;
+    const defaults = defaultNewAgentLlm(agentList, {
+      harnesses: systemInfo?.harnesses,
+      chatProviders: chatOptions?.providers,
+    });
+    if (!defaults) return;
+    setProvider(defaults.provider);
+    setModel(defaults.model);
+    setBaseUrl(defaults.baseUrl);
+    setHarnessMode(defaults.harnessMode);
+    setFastMode(defaults.fastMode);
+    setModelFrom(defaults.fromName);
+  }, [agentList, chatOptions, systemInfo, editing]);
 
   const available = useMemo(() => new Set((toolList || []).map((t) => t.name)), [toolList]);
 
@@ -633,19 +641,21 @@ export default function AgentPage() {
         </p>
       </Field>
 
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <Field label={tr('ui.agentPage.replyLengthLimit')} hint={tr('ui.agentPage.blankProviderDefault')}>
-            <Input type="number" value={maxTokens} onChange={(e) => setMaxTokens(e.target.value)} placeholder="8192" />
-          </Field>
-          <Field label={tr('ui.agentPage.customAddress')} hint={tr('ui.agentPage.overrideEndpointEGLocal')}>
-            <Input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://…" />
-            {baseUrl.trim() && (
-              <p className="mt-1.5 text-[12px] leading-relaxed text-fg-dim">
-                {tr('ui.agentPage.yourStoredProviderKeyIs')}
-              </p>
-            )}
-          </Field>
-        </div>
+        {!isHarness(provider) && (
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <Field label={tr('ui.agentPage.replyLengthLimit')} hint={tr('ui.agentPage.blankProviderDefault')}>
+              <Input type="number" value={maxTokens} onChange={(e) => setMaxTokens(e.target.value)} placeholder="8192" />
+            </Field>
+            <Field label={tr('ui.agentPage.customAddress')} hint={tr('ui.agentPage.overrideEndpointEGLocal')}>
+              <Input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://…" />
+              {baseUrl.trim() && (
+                <p className="mt-1.5 text-[12px] leading-relaxed text-fg-dim">
+                  {tr('ui.agentPage.yourStoredProviderKeyIs')}
+                </p>
+              )}
+            </Field>
+          </div>
+        )}
       </>
       )}
     </PageForm>

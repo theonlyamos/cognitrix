@@ -127,8 +127,9 @@ export function useHarnessLimits(enabled = true) {
 
 export function cliFor(data: Snapshot | null, provider: string | null | undefined): CliLimits | undefined {
   const key = (provider || '').toLowerCase();
-  // A chat on a CLI runs it on this computer, never in the sandbox.
-  return data?.clis.find((c) => c.key === key && c.where !== 'sandbox');
+  // Prefer a local CLI reading when present, else include sandbox CLI readings.
+  return data?.clis.find((c) => c.key === key && c.where !== 'sandbox')
+    ?? data?.clis.find((c) => c.key === key);
 }
 
 /** The window with the least left (what the gauge shows). */

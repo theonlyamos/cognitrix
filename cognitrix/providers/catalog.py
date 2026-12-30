@@ -89,6 +89,30 @@ NOTES: tuple[Note, ...] = (
     _n('openrouter', 'x-ai/grok-4.7', 'large', 'reasoning'),
     _n('openrouter', 'moonshotai/kimi-k3.1-pro', 'large', 'coding long'),
     _n('openrouter', 'nvidia/nemotron-3.5-super-vl', 'medium', 'vision', ()),
+    # Signed-in coding agent CLIs
+    _n('claude-code', 'claude-haiku-5-5', 'small', 'fast cheap coding vision'),
+    _n('claude-code', 'claude-sonnet-5-6', 'medium', 'coding writing vision long'),
+    _n('claude-code', 'claude-opus-5-6', 'large', 'reasoning coding writing vision long'),
+    _n('claude-code', 'claude-fable-5-2', 'large', 'reasoning coding writing vision long'),
+    _n('codex', 'gpt-5.4-mini', 'small', 'fast cheap coding vision'),
+    _n('codex', 'gpt-6.1-terra', 'small', 'fast cheap coding'),
+    _n('codex', 'gpt-5.5', 'small', 'fast cheap coding'),
+    _n('codex', 'gpt-6.2-sol', 'medium', 'coding reasoning writing vision long'),
+    _n('codex', 'gpt-6.1-sol', 'medium', 'coding reasoning writing vision long'),
+    _n('codex', 'gpt-6.2-astra', 'large', 'reasoning coding vision long'),
+    _n('copilot-cli', 'auto', 'small', 'fast cheap coding', ()),
+    _n('copilot-cli', 'claude-sonnet-5.6', 'medium', 'coding writing long', ()),
+    _n('copilot-cli', 'gpt-6.2-sol', 'medium', 'coding reasoning writing long', ()),
+    _n('copilot-cli', 'claude-opus-5.6', 'large', 'reasoning coding writing long', ()),
+    _n('opencode', 'anthropic/claude-haiku-5-5', 'small', 'fast cheap coding'),
+    _n('opencode', 'github-copilot/gpt-5.5', 'small', 'fast cheap coding'),
+    _n('opencode', 'openai/gpt-6.2-sol', 'medium', 'coding reasoning writing long'),
+    _n('opencode', 'anthropic/claude-sonnet-5-6', 'medium', 'coding writing long'),
+    _n('opencode', 'anthropic/claude-opus-5-6', 'large', 'reasoning coding writing long'),
+    _n('antigravity-cli', 'gemini-3.8-flash-medium', 'small', 'fast cheap coding long vision', ()),
+    _n('antigravity-cli', 'gemini-4-hydrogen-high', 'medium', 'coding reasoning long vision', ()),
+    _n('antigravity-cli', 'gemini-4-carbon-high', 'large', 'reasoning coding long vision', ()),
+    _n('antigravity-cli', 'gemini-3.1-pro-high', 'large', 'reasoning coding long vision', ()),
 )
 
 # The maker's own provider for OpenRouter's copies of the models above.
@@ -141,8 +165,18 @@ def all_notes() -> list[Note]:
     return out
 
 
+_CLAUDE_CODE_ALIASES = {
+    'haiku': 'claude-haiku-5-5',
+    'sonnet': 'claude-sonnet-5-6',
+    'opus': 'claude-opus-5-6',
+    'fable': 'claude-fable-5-2',
+}
+
+
 def note_for(provider: str, model: str) -> Note | None:
     provider, model = str(provider or '').lower(), str(model or '').strip()
+    if provider == 'claude-code' and model.lower() in _CLAUDE_CODE_ALIASES:
+        model = _CLAUDE_CODE_ALIASES[model.lower()]
     return next((n for n in all_notes() if n.provider == provider and n.model == model), None)
 
 
@@ -171,14 +205,55 @@ class Choice:
                 'notes': self.notes}
 
 
+def _cli_signed_in(provider: str, model: str = '') -> bool:
+    """True when host CLIs are allowed, ``provider`` is installed, not
+    explicitly signed out, and not quota-blocked for ``model``."""
+    try:
+        from cognitrix.agents import engines as eng
+        from cognitrix.providers import harness
+        from cognitrix.tools.utils import host_clis_allowed
+        from cognitrix.usage import harness_limits
+
+        if not host_clis_allowed():
+            return False
+        key = harness.harness_key(provider)
+        if not key or key not in harness.installed():
+            return False
+        spec = harness.get_harness(key)
+        if spec is None:
+            return False
+        snap = harness_limits.snapshot(local=True)
+        readings = {c['key']: c for c in (snap.get('clis') or []) if isinstance(c, dict) and c.get('key')}
+        info = eng.cli_engine(
+            key,
+            spec.label,
+            spec.models,
+            installed=True,
+            reading=readings.get(key),
+            reports_limits=key in harness_limits.PROBED,
+        )
+        if info.get('signed_in') is False:
+            return False
+        check_model = model or (spec.models[0] if spec.models else '')
+        if harness_limits.blocking(key, check_model).get('blocked'):
+            return False
+        return True
+    except Exception:
+        logger.debug('Could not check CLI harness %s', provider, exc_info=True)
+        return False
+
+
 def _usable(provider: str, model: str = '') -> bool:
-    from cognitrix.providers import backup
+    from cognitrix.providers import backup, harness
 
     provider = str(provider or '').lower()
     if provider == 'ollama':
         # Ollama counts as usable whether or not it runs: never picked by size.
         return False
-    if not backup._usable(provider) and not _signed_in(provider):
+    if harness.is_harness(provider):
+        if not _cli_signed_in(provider, model):
+            return False
+    elif not backup._usable(provider) and not _signed_in(provider):
         return False
     if model:
         from cognitrix.providers import live_models
@@ -202,16 +277,21 @@ def _usable(provider: str, model: str = '') -> bool:
 
 
 def _signed_in(provider: str) -> bool:
-    """A provider reached through a signed-in plan rather than a key (ChatGPT)."""
-    if provider != 'chatgpt':
-        return False
-    try:
-        from cognitrix.providers import chatgpt_plan
+    """A provider reached through a signed-in plan rather than a key (ChatGPT or a CLI harness)."""
+    provider = str(provider or '').strip().lower()
+    if provider == 'chatgpt':
+        try:
+            from cognitrix.providers import chatgpt_plan
 
-        return bool(chatgpt_plan.status().get('signed_in'))
-    except Exception:
-        logger.debug('Could not read the ChatGPT plan sign-in', exc_info=True)
-        return False
+            return bool(chatgpt_plan.status().get('signed_in'))
+        except Exception:
+            logger.debug('Could not read the ChatGPT plan sign-in', exc_info=True)
+            return False
+    from cognitrix.providers import harness
+
+    if harness.is_harness(provider):
+        return _cli_signed_in(provider)
+    return False
 
 
 def _prices() -> dict[str, dict[str, float]]:
@@ -227,9 +307,14 @@ def _prices() -> dict[str, dict[str, float]]:
 def price_of(provider: str, model: str, prices: dict[str, dict[str, float]] | None = None) -> dict[str, float] | None:
     """Dollars per token {'prompt', 'completion', 'cache_read'?} or None."""
     try:
+        from cognitrix.providers import harness
         from cognitrix.usage import pricing
 
-        return pricing._price_of(prices if prices is not None else _prices(), provider, model)
+        table = prices if prices is not None else _prices()
+        entry = pricing._price_of(table, provider, model)
+        if entry is None and harness.is_harness(provider):
+            entry = pricing.estimated_price_of(table, provider, model)
+        return entry
     except Exception:
         return None
 
