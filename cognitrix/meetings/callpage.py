@@ -647,15 +647,57 @@ def is_presenting(view: Any, platform: str) -> str:
         return ''
 
 
+def _stageable_slide_image(image: Any) -> Any:
+    """Convert a PIL image (or bytes/path/data URI) into a payload
+    ``harness.complete_headless`` can stage inside its temp dir."""
+    if image is None or isinstance(image, (bytes, bytearray, str, dict)):
+        return image
+    if hasattr(image, 'save') and callable(image.save):
+        import io
+
+        buf = io.BytesIO()
+        image.save(buf, format='PNG')
+        return buf.getvalue()
+    return image
+
+
 async def describe_slide(llm: Any, image: Any, recent: list[str]) -> str:
     """What is shared in ``image`` (the shared content alone, cut out of the
     window: see ``shared_area``), or '' when nothing is (or the model can't say)."""
-    messages = [{'role': 'system', 'type': 'text', 'content': SLIDE_PROMPT},
-                {'role': 'user', 'type': 'image', 'content': image}]
-    if recent:
-        messages.append({'role': 'user', 'type': 'text',
-                         'content': 'What was said just before, to help read it:\n' + '\n'.join(recent[-6:])})
-    reply = await llm(messages, stream=False)
+    target = llm
+    if target is not None and not getattr(target, 'is_headless_harness', False):
+        from cognitrix.providers import harness, side
+
+        provider = str(getattr(target, 'provider', '') or '').strip().lower()
+        if harness.is_harness(provider):
+            key = harness.harness_key(provider)
+            if key in harness.HEADLESS_HARNESSES:
+                model = side.harness_model_for_tier(
+                    key, tier='fast', source_model=str(getattr(target, 'model', '') or ''),
+                )
+                target = side.HeadlessHarnessLLM(
+                    provider=key,
+                    model=model,
+                    tier='fast',
+                    strict_tool_free=(key in harness.STRICT_TOOL_FREE_HARNESSES),
+                )
+
+    if getattr(target, 'is_headless_harness', False):
+        user_text = 'Describe what is shared in the attached screenshot.'
+        if recent:
+            user_text += '\n\nWhat was said just before, to help read it:\n' + '\n'.join(recent[-6:])
+        messages = [
+            {'role': 'system', 'type': 'text', 'content': SLIDE_PROMPT},
+            {'role': 'user', 'type': 'text', 'content': user_text},
+        ]
+        reply = await target(messages, stream=False, images=[_stageable_slide_image(image)])
+    else:
+        messages = [{'role': 'system', 'type': 'text', 'content': SLIDE_PROMPT},
+                    {'role': 'user', 'type': 'image', 'content': image}]
+        if recent:
+            messages.append({'role': 'user', 'type': 'text',
+                             'content': 'What was said just before, to help read it:\n' + '\n'.join(recent[-6:])})
+        reply = await target(messages, stream=False)
     if reply is None or getattr(reply, 'error', None):
         raise RuntimeError(str(getattr(reply, 'error', '') or 'the model gave no answer'))
     from cognitrix.channels.formatting import strip_reasoning

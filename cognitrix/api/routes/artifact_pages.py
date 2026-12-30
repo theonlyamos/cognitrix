@@ -779,6 +779,7 @@ async def bridge(page_id: str, body: BridgeCall, ctx: AuthContext = Depends(jwt_
 async def _ask(page: ArtifactPage, me: str, prompt: str) -> str:
     from cognitrix.channels.formatting import strip_reasoning
     from cognitrix.meetings.notes import MeetingError, _agent_llm
+    from cognitrix.providers import harness, side
 
     prompt = prompt.strip()[:ASK_MAX_PROMPT]
     if not prompt:
@@ -789,9 +790,23 @@ async def _ask(page: ArtifactPage, me: str, prompt: str) -> str:
         agent = await _agent_llm(me, page.agent_id)
     except MeetingError as exc:
         raise store.PageError('no_agent', str(exc))
+    llm = agent.llm
+    provider = str(getattr(llm, 'provider', '') or '').strip().lower()
+    if llm is not None and not getattr(llm, 'is_headless_harness', False) and harness.is_harness(provider):
+        key = harness.harness_key(provider)
+        if key in harness.HEADLESS_HARNESSES:
+            model = side.harness_model_for_tier(
+                key, tier='fast', source_model=str(getattr(llm, 'model', '') or ''),
+            )
+            llm = side.HeadlessHarnessLLM(
+                provider=key,
+                model=model,
+                tier='fast',
+                strict_tool_free=(key in harness.STRICT_TOOL_FREE_HARNESSES),
+            )
     system = (f'You answer questions asked from inside an interactive page titled "{page.title}". '
               'Reply with just the answer, briefly, in plain text unless the question asks for a format.')
-    response = await agent.llm([
+    response = await llm([
         {'role': 'system', 'type': 'text', 'content': system},
         {'role': 'user', 'type': 'text', 'content': prompt},
     ], stream=False)

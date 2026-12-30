@@ -73,6 +73,25 @@ class StructuredPlanner:
             {'role': 'user', 'content': prompt}
         ]
 
+        planner_llm = self.llm
+        if planner_llm is not None and not getattr(planner_llm, 'is_headless_harness', False):
+            from cognitrix.providers import harness, side
+
+            provider = str(getattr(planner_llm, 'provider', '') or '').strip().lower()
+            if harness.is_harness(provider):
+                key = harness.harness_key(provider)
+                if key in harness.HEADLESS_HARNESSES:
+                    model = side.harness_model_for_tier(
+                        key, tier='flagship', source_model=str(getattr(planner_llm, 'model', '') or ''),
+                    )
+                    planner_llm = side.HeadlessHarnessLLM(
+                        provider=key,
+                        model=model,
+                        tier='flagship',
+                        strict_tool_free=(key in harness.STRICT_TOOL_FREE_HARNESSES),
+                        response_format={'type': 'json_object'},
+                    )
+
         # Generate with retry for valid JSON
         for attempt in range(3):
             if attempt:
@@ -83,7 +102,7 @@ class StructuredPlanner:
                     await accounting.consume_retry()
             try:
                 # Generate plan with JSON response format forced
-                response = await self.llm(messages, stream=False, response_format={"type": "json_object"})
+                response = await planner_llm(messages, stream=False, response_format={"type": "json_object"})
 
                 # Extract response text
                 if hasattr(response, 'llm_response'):

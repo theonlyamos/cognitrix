@@ -774,17 +774,26 @@ async def _judge_llm(user_key: str) -> tuple[Any, str]:
     """The judge: the Reviewer agent, else the main assistant, on a model the
     person's rules allow, with no backup standing in."""
     from cognitrix.agents.access import find_visible_agent
-    from cognitrix.providers import catalog
-    from cognitrix.providers.side import background_llm
+    from cognitrix.providers import catalog, side
 
     reviewer = await find_visible_agent(user_key, name='Reviewer')
     agent = reviewer if reviewer is not None and getattr(reviewer, 'llm', None) is not None \
         else await _default_agent(user_key)
-    llm, why = background_llm(getattr(agent, 'llm', None))
+    rules = await _rules(user_key)
+    source_llm = getattr(agent, 'llm', None)
+    if side.background_llm is not side._default_background_llm:
+        llm, why = side.background_llm(source_llm)
+    else:
+        llm, why = side.background_llm(source_llm, rules=rules, tier='flagship', strict_tool_free=True)
+        if llm is None:
+            llm, relaxed_why = side.background_llm(
+                source_llm, rules=rules, tier='flagship', strict_tool_free=False,
+            )
+            if llm is None and relaxed_why:
+                why = relaxed_why
     if llm is None:
         return None, why
     provider = str(getattr(llm, 'provider', '') or '').lower()
-    rules = await _rules(user_key)
     if rules and provider and not catalog.allowed(provider, rules):
         return None, (f'The judge would use {provider}, which your settings keep agents off. '
                       'Give the Reviewer agent (or your main assistant) a model you allow.')

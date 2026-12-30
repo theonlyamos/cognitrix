@@ -267,7 +267,25 @@ async def evaluate_step(
     if failure:
         return StepEvaluation(passed=False, gate="failed", error_code=failure)
 
-    evaluator = llm.model_copy(deep=False)
+    source_llm = llm
+    if source_llm is not None and not getattr(source_llm, 'is_headless_harness', False):
+        from cognitrix.providers import harness, side
+
+        provider = str(getattr(source_llm, 'provider', '') or '').strip().lower()
+        if harness.is_harness(provider):
+            key = harness.harness_key(provider)
+            if key in harness.HEADLESS_HARNESSES:
+                model = side.harness_model_for_tier(
+                    key, tier='flagship', source_model=str(getattr(source_llm, 'model', '') or ''),
+                )
+                source_llm = side.HeadlessHarnessLLM(
+                    provider=key,
+                    model=model,
+                    tier='flagship',
+                    strict_tool_free=(key in harness.STRICT_TOOL_FREE_HARNESSES),
+                    response_format={'type': 'json_object'},
+                )
+    evaluator = source_llm.model_copy(deep=False)
     evaluator.temperature = 0
     evaluator.max_tokens = min(int(getattr(evaluator, "max_tokens", 512) or 512), 512)
     evidence: dict[str, Any] = {
