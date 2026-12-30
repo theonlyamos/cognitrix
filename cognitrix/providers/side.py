@@ -581,10 +581,10 @@ def harness_model_for_tier(
                 if not _FAST_MODEL_HINT_RE.search(model_id):
                     return model_id
             return live[0]
-        if src:
-            return src
         if preferred:
             return preferred[0]
+        if src:
+            return src
         spec = harness.get_harness(key)
         return spec.models[0] if (spec and spec.models) else ''
 

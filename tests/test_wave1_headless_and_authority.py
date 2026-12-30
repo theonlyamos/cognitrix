@@ -528,6 +528,20 @@ def test_background_llm_resolution_order_tiers_and_strict_tool_free(monkeypatch)
     assert target_fast.model == side.HARNESS_FAST_MODELS['codex'][0]
 
 
+def test_harness_model_for_tier_flagship_upgrades_fast_source_when_live_empty(monkeypatch):
+    monkeypatch.setattr(side, '_cached_live_models', lambda _p: [])
+
+    # Fast source model must upgrade to flagship preferred[0], not stay on the fast model.
+    assert side.harness_model_for_tier('claude-code', 'flagship', source_model='claude-haiku-4-5') == (
+        side.HARNESS_FLAGSHIP_MODELS['claude-code'][0]
+    )
+    assert side.harness_model_for_tier('codex', 'flagship', source_model='gpt-5.4-mini') == (
+        side.HARNESS_FLAGSHIP_MODELS['codex'][0]
+    )
+    # Non-fast source model is still preserved for flagship tier.
+    assert side.harness_model_for_tier('claude-code', 'flagship', source_model='claude-opus-5-6') == 'claude-opus-5-6'
+
+
 # =============================================================================
 # Wave 1B: Authority policy (Decision 2B), cache invalidation & guest DENY
 # =============================================================================

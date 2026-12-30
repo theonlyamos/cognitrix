@@ -321,8 +321,14 @@ def test_usable_follows_this_caller(monkeypatch):
 
     monkeypatch.setattr(chatgpt_plan, 'check_owner', not_yours)
     assert 'no working key' in chat_model.resolve('chatgpt/gpt-6.2-sol', agent, ('openai', 'gpt-6.2-sol'))
-    # A server that doesn't run CLIs.
-    monkeypatch.delenv('COGNITRIX_DESKTOP')
+    # Single-user / desktop server allows installed CLIs.
+    assert chat_model.resolve('claude-code/opus', agent, ('openai', 'x')) == ('claude-code', 'opus')
+    # A shared server that doesn't run host CLIs.
+    from cognitrix.tools.utils import invalidate_host_cli_policy_cache
+
+    monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+    monkeypatch.setenv('COGNITRIX_ALLOW_HOST_CLIS', '0')
+    invalidate_host_cli_policy_cache()
     assert 'does not run coding agent CLIs' in chat_model.resolve('claude-code/opus', agent, ('openai', 'x'))
 
     # A task with a cost cap and no price for the model.

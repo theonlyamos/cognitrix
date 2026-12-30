@@ -225,10 +225,14 @@ def test_backup_classifies_harness_auth_usage_and_network_errors():
 
 def test_backup_for_harness_picks_non_harness_and_respects_opt_outs(monkeypatch):
     from cognitrix.config import settings
+    from cognitrix.usage import harness_limits
 
     keys = {'anthropic': 'sk-ant', 'openai': 'sk-oai'}
     monkeypatch.setattr(type(settings), 'has_api_key', lambda self, p: p in keys)
     monkeypatch.setattr(type(settings), 'get_api_key', lambda self, p: keys.get(p, ''))
+    monkeypatch.setattr(harness_limits, 'snapshot', lambda local=True: {'clis': []})
+    monkeypatch.setattr(harness_limits, 'blocking', lambda _k, _m: {'blocked': False, 'denied': False, 'back_at': None})
+    monkeypatch.setenv('COGNITRIX_ALLOW_HOST_CLIS', '1')
 
     primary = LLM(provider='antigravity-cli', model='gemini-3.1-pro-high')
 
@@ -238,14 +242,22 @@ def test_backup_for_harness_picks_non_harness_and_respects_opt_outs(monkeypatch)
     assert picked is not None
     assert (picked.provider, picked.model) == ('openai', 'gpt-6.2-sol')
 
-    # Another harness as COGNITRIX_BACKUP_MODEL is skipped; falls through to usable non-harness AUTO_ORDER.
+    # Wave 3: another installed & usable CLI harness as COGNITRIX_BACKUP_MODEL is chosen for CLI-to-CLI failover.
+    monkeypatch.setattr(h, 'installed', lambda: {'claude-code': '/bin/claude'})
     app_settings.override('COGNITRIX_BACKUP_MODEL', 'claude-code:sonnet')
+    picked_cli = backup.backup_for(primary)
+    assert picked_cli is not None
+    assert (picked_cli.provider, picked_cli.model) == ('claude-code', 'sonnet')
+
+    # When that CLI is not installed, it falls through to usable non-harness AUTO_ORDER.
+    monkeypatch.setattr(h, 'installed', lambda: {})
     picked_auto = backup.backup_for(primary)
     assert picked_auto is not None
     assert not h.is_harness(picked_auto.provider)
     assert picked_auto.provider == 'anthropic'
 
-    # backup_provider='none' disables fallback completely.
+    # backup_provider='none' disables fallback completely (even if another CLI is installed).
+    monkeypatch.setattr(h, 'installed', lambda: {'claude-code': '/bin/claude'})
     opted_out = LLM(provider='antigravity-cli', model='gemini-3.1-pro-high', backup_provider='none')
     assert backup.backup_for(opted_out) is None
 
@@ -254,7 +266,8 @@ def test_backup_for_harness_picks_non_harness_and_respects_opt_outs(monkeypatch)
     assert backup.backup_for(primary) is None
     app_settings.override('COGNITRIX_BACKUP_ON', None)
 
-    # When no non-harness provider has a key, backup_for returns None.
+    # When no other CLI is installed and no non-harness provider has a key, backup_for returns None.
+    monkeypatch.setattr(h, 'installed', lambda: {})
     keys.clear()
     assert backup.backup_for(primary) is None
 

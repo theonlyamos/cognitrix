@@ -387,8 +387,11 @@ async def test_chatgpt_keeps_its_own_models_when_clis_are_installed(db, desktop,
 
 async def test_engines_endpoint_on_a_server_offers_no_cli(db, desktop, monkeypatch):
     from cognitrix.api.routes import onboarding
+    from cognitrix.tools.utils import invalidate_host_cli_policy_cache
 
     monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+    monkeypatch.setenv('COGNITRIX_ALLOW_HOST_CLIS', '0')
+    invalidate_host_cli_policy_cache()
     out = await onboarding.onboarding_engines(refresh=1, ctx=_ctx(await _user()))
     assert out['server_mode'] is True and out['recommended'] is None
     clis = [e for e in out['engines'] if e['kind'] == 'harness']
