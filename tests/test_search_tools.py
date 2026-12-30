@@ -73,13 +73,29 @@ async def test_search_uses_brave_search_api_and_preserves_unicode(monkeypatch):
 @pytest.mark.asyncio
 async def test_search_supports_only_brave_search_api_key(monkeypatch):
     monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
+    monkeypatch.delenv("COGNITRIX_SEARXNG_URL", raising=False)
     monkeypatch.setenv("BRAVE_API_KEY", "legacy-key")
+    seen_urls = []
+
+    class _DdgResp:
+        text = (
+            '<div class="result"><a class="result__a" href="https://example.com/a">'
+            'Fallback Result</a><a class="result__snippet">Keyless snippet.</a></div>'
+        )
+
+        def raise_for_status(self):
+            return None
+
+    def fake_get(url, **kwargs):
+        seen_urls.append(url)
+        return _DdgResp()
+
+    monkeypatch.setattr(requests, "get", fake_get)
 
     result = await ToolManager.get_by_name("Search").run(query="agents")
 
-    assert result.outcome.status == "error"
-    assert result.outcome.error.code == "brave_search_not_configured"
-    assert "Settings" in result.outcome.text
+    assert seen_urls == ["https://html.duckduckgo.com/html/"]
+    assert "Fallback Result" in result.content
 
 
 @pytest.mark.asyncio
@@ -137,13 +153,23 @@ async def test_tavily_search_retains_existing_provider(monkeypatch):
 @pytest.mark.asyncio
 async def test_tavily_search_reports_missing_key_as_failure(monkeypatch):
     monkeypatch.delenv("TAVILY_API_KEY", raising=False)
-    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    monkeypatch.delenv("COGNITRIX_SEARXNG_URL", raising=False)
+
+    class _DdgResp:
+        text = (
+            '<div class="result"><a class="result__a" href="https://example.com/t">'
+            'Keyless Tavily Fallback</a><a class="result__snippet">Works without key.</a></div>'
+        )
+
+        def raise_for_status(self):
+            return None
+
+    monkeypatch.setattr(requests, "get", lambda *a, **kw: _DdgResp())
 
     result = await ToolManager.get_by_name("Tavily Search").run(query="agents")
 
-    assert result.outcome.status == "error"
-    assert result.outcome.error.code == "tavily_search_not_configured"
-    assert "Settings" in result.outcome.text
+    assert result.outcome is None
+    assert "Keyless Tavily Fallback" in result.content
 
 
 def test_brave_skill_is_retired_and_internet_search_uses_tavily_tool():

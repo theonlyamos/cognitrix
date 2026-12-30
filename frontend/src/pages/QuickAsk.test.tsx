@@ -235,12 +235,14 @@ describe('QuickAsk', () => {
     expect(body.retry_full).toBe(false);
   });
 
-  it('keeps the voice pill and offers setup when speech-to-text is not set up', () => {
+  it('defaults to text mode when speech-to-text is not set up and offers setup if user taps mic', () => {
     voice.needsSetup = true;
     render(<QuickAsk />);
-    expect(screen.queryByRole('textbox')).toBeNull();
-    expect(screen.getByRole('button', { name: /set up voice/i })).toBeInTheDocument();
+    expect(screen.getByRole('textbox')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /set up voice/i })).toBeNull();
     expect(voice.start).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: /talk instead/i }));
+    expect(screen.getByRole('button', { name: /set up voice/i })).toBeInTheDocument();
   });
 
   it('starts a new chat when the one it was using is gone', async () => {

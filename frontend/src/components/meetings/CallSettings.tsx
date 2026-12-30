@@ -29,20 +29,27 @@ export function AnswerFields({ name, reply, onReply, engine, onEngine, speaking,
   live?: boolean;
 }) {
   const services = useVoiceServices(live ?? false);
+  const effectiveSpeechReady = speechReady || Boolean(services?.some((p) => p.ready));
+  const realtimeReady = liveServices(services)?.some((p) => p.ready) ?? true;
   const set = <K extends keyof CallSpeaking>(key: K, value: CallSpeaking[K]) => onSpeaking({ ...speaking, [key]: value });
   return (
     <>
       <fieldset className="flex flex-col gap-1">
         <legend className="mb-1 text-[12px] text-fg-dim">{tr('ui.meetings.whenSomeoneSaysItsName')}</legend>
-        <Choice name={`${name}-reply`} value={reply} onChange={onReply} disabled={speechReady ? [] : ['voice']} options={[
+        <Choice name={`${name}-reply`} value={reply} onChange={onReply} disabled={effectiveSpeechReady ? [] : ['voice']} options={[
           { id: 'chat', label: tr('ui.meetings.joinCallDialog.answerInChat') },
-          { id: 'voice', label: speechReady ? tr('ui.meetings.answerOutLoud') : `${tr('ui.meetings.answerOutLoud')}${tr('ui.meetings.needsAVoiceKey')}` },
+          { id: 'voice', label: effectiveSpeechReady ? tr('ui.meetings.answerOutLoud') : `${tr('ui.meetings.answerOutLoud')} (needs local TTS or a voice key)` },
           { id: 'off', label: tr('ui.meetings.joinCallDialog.justTakeNotes') },
         ]} />
       </fieldset>
       {reply === 'voice' && (
         <div className="flex flex-col gap-3 rounded-[10px] border border-line px-3 py-3">
           <EngineChoice name={`${name}-engine`} value={engine} onChange={onEngine} />
+          {live && engine === 'realtime' && !realtimeReady && effectiveSpeechReady && (
+            <p className="text-[11.5px] text-fg-dim">
+              Talk live needs an OpenAI or Gemini key. Switch to Read aloud to use your local offline voice.
+            </p>
+          )}
           <MicChoice value={speaking.mic ?? defaults?.mic ?? 'speaking'} onChange={(v) => set('mic', v)} />
           {live && (
             <div className="grid gap-3 sm:grid-cols-2">

@@ -173,6 +173,15 @@ def _build_outcome(result: VisionLoopResult, secrets: list[str]) -> ToolOutcome:
         return ToolOutcome.failure('vision_loop_blocked', text, denied=True)
     if result.status == 'stopped':
         return ToolOutcome.failure('vision_loop_stopped', text)
+    if (
+        result.escalation_reason
+        and 'look_at_window' not in text
+        and 'no vision model' in result.escalation_reason.lower()
+    ):
+        text = (
+            f'{text}\nNext step: call look_at_window to inspect controls and '
+            'run_action_plan (or click_element / set_text / type_in_window) to act.'
+        )
     return ToolOutcome.failure('vision_loop_escalated', text)
 
 

@@ -5,11 +5,14 @@ import { websocketUrl } from '@/lib/sandbox';
 import { resample } from '@/lib/wav';
 import {
   approvalSpeech,
+  classicFallbackReason,
   getLiveVoicePrefs,
+  isClassicLiveFallback,
   isExitCommand,
   parseApprovalAnswer,
   questionAnswer,
   questionSpeech,
+  type LiveVoiceStartResponse,
 } from '@/lib/liveVoice';
 import type { LivePhase, LiveVoiceOptions } from '@/hooks/useLiveVoice';
 
@@ -30,15 +33,7 @@ export interface RealtimeVoiceOptions extends LiveVoiceOptions {
   onFallback: (reason: string) => void;
 }
 
-interface LiveStart {
-  path: string;
-  provider: string;
-  model: string;
-  voice: string;
-  input_rate: number;
-  output_rate: number;
-  desktop_mode?: boolean;
-}
+type LiveStart = LiveVoiceStartResponse;
 
 type ToolCall = { call_id: string; name: string; args: Record<string, unknown> };
 
@@ -368,6 +363,10 @@ export function useRealtimeVoice(opts: RealtimeVoiceOptions) {
         return;
       }
       if (cancelled) return;
+      if (isClassicLiveFallback(start)) {
+        fallBack(classicFallbackReason(start));
+        return;
+      }
       if (typeof start.desktop_mode === 'boolean') {
         desktopModeRef.current = start.desktop_mode;
         setDesktopMode(start.desktop_mode);
@@ -386,21 +385,22 @@ export function useRealtimeVoice(opts: RealtimeVoiceOptions) {
         || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       micCtx = new Ctx();
       if (micCtx.state === 'suspended') await micCtx.resume().catch(() => undefined);
+      const outputRate = Number(start.output_rate) || 24000;
       let playCtx: AudioContext;
       try {
-        playCtx = new Ctx({ sampleRate: start.output_rate });
+        playCtx = new Ctx({ sampleRate: outputRate });
       } catch {
         playCtx = new Ctx();
       }
       if (playCtx.state === 'suspended') await playCtx.resume().catch(() => undefined);
       playRef.current = { ctx: playCtx, next: 0, sources: new Set() };
-      inputRate.current = start.input_rate;
+      inputRate.current = Number(start.input_rate) || 16000;
 
-      const ws = new WebSocket(websocketUrl(start.path));
+      const ws = new WebSocket(websocketUrl(start.path!));
       ws.binaryType = 'arraybuffer';
       wsRef.current = ws;
       ws.onmessage = (e: MessageEvent) => {
-        if (e.data instanceof ArrayBuffer) playChunk(e.data, start.output_rate);
+        if (e.data instanceof ArrayBuffer) playChunk(e.data, outputRate);
         else {
           try { onEvent(JSON.parse(String(e.data))); } catch { /* not ours */ }
         }

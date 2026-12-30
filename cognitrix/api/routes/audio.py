@@ -35,7 +35,13 @@ from ...providers.speech import (
     fish_forget,
     fish_model,
     fish_voices,
+    local_tts_backend,
+    local_tts_status,
     speak,
+    speech_provider_ready,
+)
+from ...providers.speech import (
+    voices_for as speech_voices_for,
 )
 from ...providers.transcription import (
     LOCAL_WHISPER_DEFAULT_MODEL,
@@ -305,6 +311,9 @@ class SpeechRequest(BaseModel):
 
 
 def _speech_key(row: VoiceSettings | None, provider: str) -> str:
+    spec = SPEECH_PROVIDERS.get(provider)
+    if spec is not None and not spec.needs_key:
+        return 'local' if local_tts_backend() else ''
     return _keys(row).get(provider) or server_key(provider)
 
 
@@ -316,8 +325,17 @@ async def speech_options(ctx: AuthContext = Depends(get_auth_context)) -> dict[s
     providers = []
     for p in SPEECH_PROVIDERS.values():
         key = _speech_key(row, p.id)
-        option: dict[str, Any] = {'id': p.id, 'label': p.label, 'voices': list(p.voices), 'ready': bool(key)}
-        if p.id == 'fish':
+        ready = speech_provider_ready(p.id, key)
+        option: dict[str, Any] = {
+            'id': p.id,
+            'label': p.label,
+            'voices': list(speech_voices_for(p.id)),
+            'ready': ready,
+            'needs_key': p.needs_key,
+        }
+        if p.id == 'local':
+            option['local'] = local_tts_status()
+        elif p.id == 'fish':
             # Fish voices are ids: the person's own first, then popular public ones, with their names.
             found = await fish_voice_list(_user_key(ctx), row) if key else []
             option['voices'] = [v['id'] for v in found if v['state'] == 'trained']
@@ -335,9 +353,15 @@ async def create_speech(body: SpeechRequest, ctx: AuthContext = Depends(get_auth
     row = await _load(user_key)
     provider = body.provider.strip().lower()
     if not provider:
-        provider = next((p for p in SPEECH_PROVIDERS if _speech_key(row, p)), '')
+        provider = next((p for p in SPEECH_PROVIDERS if speech_provider_ready(p, _speech_key(row, p))), '')
     if provider not in SPEECH_PROVIDERS:
-        raise HTTPException(status_code=400, detail='No speech service is set up. Add an OpenAI, Gemini or Fish Audio key under Settings, Voice.')
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                'No speech service is set up. Add an OpenAI, Gemini or Fish Audio key under Settings, Voice, '
+                'or install a local offline TTS engine (kokoro-onnx, piper, or espeak-ng).'
+            ),
+        )
     now = time.monotonic()
     recent = _recent_speech[user_key]
     while recent and now - recent[0] > 60:
@@ -348,8 +372,10 @@ async def create_speech(body: SpeechRequest, ctx: AuthContext = Depends(get_auth
     voice = body.voice
     if provider == 'fish' and not await fish_voice_allowed(user_key, row, voice):
         voice = ''  # someone else's private voice: Fish's own default instead
+    spec = SPEECH_PROVIDERS[provider]
+    api_key = _speech_key(row, provider) if spec.needs_key else ''
     try:
-        audio, mime = await speak(body.text, provider=provider, voice=voice, api_key=_speech_key(row, provider))
+        audio, mime = await speak(body.text, provider=provider, voice=voice, api_key=api_key)
     except SpeechError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     return Response(content=audio, media_type=mime, headers={'Cache-Control': 'no-store'})

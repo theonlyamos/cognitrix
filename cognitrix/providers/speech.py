@@ -22,16 +22,22 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib
+import importlib.util
 import json
 import logging
 import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import time
+from array import array
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -78,6 +84,7 @@ class SpeechProvider:
     model_env: str
     default_model: str
     voices: tuple[str, ...]
+    needs_key: bool = True
 
     @property
     def model(self) -> str:
@@ -86,6 +93,12 @@ class SpeechProvider:
             from cognitrix.providers import google_models
             return google_models.current(model)
         return model
+
+
+LOCAL_TTS_BACKENDS = ('kokoro', 'piper', 'espeak')
+LOCAL_KOKORO_VOICES = ('default', 'af_heart', 'af_bella', 'am_adam', 'bf_emma')
+_LOCAL_VOICE_SAFE_RE = re.compile(r'^[A-Za-z0-9_./+-]{1,80}$')
+_ESPEAK_VOICE_RE = re.compile(r'^[A-Za-z0-9_+.-]{1,40}$')
 
 
 SPEECH_PROVIDERS: dict[str, SpeechProvider] = {
@@ -103,6 +116,11 @@ SPEECH_PROVIDERS: dict[str, SpeechProvider] = {
         ),
         # Voices come from the person's Fish account (fish_voices); '' is Fish's own default.
         SpeechProvider('fish', 'Fish Audio', 'COGNITRIX_FISH_SPEECH_MODEL', 's3-pro', ()),
+        SpeechProvider(
+            'local', 'Local (offline)', 'COGNITRIX_LOCAL_TTS_MODEL', 'auto',
+            ('default',),
+            needs_key=False,
+        ),
     )
 }
 
@@ -510,14 +528,265 @@ async def fish_forget(voice_id: str, *, api_key: str) -> None:
     _forget_voices(api_key)
 
 
+def _kokoro_available() -> bool:
+    if 'kokoro_onnx' in sys.modules:
+        return sys.modules['kokoro_onnx'] is not None
+    try:
+        return importlib.util.find_spec('kokoro_onnx') is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _piper_binary() -> str | None:
+    override = app_setting('COGNITRIX_PIPER_PATH', '').strip()
+    if override:
+        path = Path(override)
+        if path.is_file():
+            return str(path)
+        return shutil.which(override)
+    return shutil.which('piper')
+
+
+def _espeak_binary() -> str | None:
+    override = app_setting('COGNITRIX_ESPEAK_PATH', '').strip()
+    if override:
+        path = Path(override)
+        if path.is_file():
+            return str(path)
+        return shutil.which(override)
+    return shutil.which('espeak-ng') or shutil.which('espeak')
+
+
+def local_tts_backend() -> str:
+    """First installed offline TTS backend ('kokoro', 'piper', 'espeak'), or ''."""
+    preferred = app_setting('COGNITRIX_LOCAL_TTS_BACKEND', '').strip().lower()
+    checks = (
+        ('kokoro', _kokoro_available),
+        ('piper', lambda: bool(_piper_binary())),
+        ('espeak', lambda: bool(_espeak_binary())),
+    )
+    if preferred in LOCAL_TTS_BACKENDS:
+        for name, check in checks:
+            if name == preferred:
+                return name if check() else ''
+    for name, check in checks:
+        if check():
+            return name
+    return ''
+
+
+def local_tts_status() -> dict[str, Any]:
+    backend = local_tts_backend()
+    return {
+        'available': bool(backend),
+        'backend': backend,
+        'kokoro_installed': _kokoro_available(),
+        'piper_found': bool(_piper_binary()),
+        'espeak_found': bool(_espeak_binary()),
+    }
+
+
+def speech_provider_ready(provider: str, api_key: str = '') -> bool:
+    spec = SPEECH_PROVIDERS.get(provider)
+    if spec is None:
+        return False
+    if not spec.needs_key:
+        return bool(local_tts_backend())
+    return bool(api_key)
+
+
+def voices_for(provider: str) -> tuple[str, ...]:
+    """Static voice choices for ``provider`` (including local offline backends)."""
+    spec = SPEECH_PROVIDERS.get(provider)
+    if spec is None:
+        return ()
+    if provider == 'local':
+        if local_tts_backend() == 'kokoro':
+            return LOCAL_KOKORO_VOICES
+        return spec.voices
+    return spec.voices
+
+
 def voice_allowed(provider: str, voice: str) -> bool:
     """A voice this provider can be asked for ('' is its default)."""
     if not voice:
         return True
     if provider == 'fish':
         return bool(FISH_VOICE_ID.match(voice))
+    if provider == 'local':
+        return '..' not in voice and bool(_LOCAL_VOICE_SAFE_RE.match(voice))
     spec = SPEECH_PROVIDERS.get(provider)
     return bool(spec and voice in spec.voices)
+
+
+def _samples_to_pcm16(samples: Any) -> bytes:
+    if isinstance(samples, (bytes, bytearray)):
+        return bytes(samples)
+    if hasattr(samples, 'tolist'):
+        samples = samples.tolist()
+    out = array('h')
+    for val in samples:
+        if isinstance(val, float):
+            clamped = max(-1.0, min(1.0, val))
+            out.append(int(clamped * 32767.0))
+        else:
+            out.append(max(-32768, min(32767, int(val))))
+    return out.tobytes()
+
+
+def _speak_kokoro_sync(text: str, voice: str) -> tuple[bytes, str]:
+    from cognitrix.config import settings
+
+    kokoro_mod = importlib.import_module('kokoro_onnx')
+    kokoro_cls = getattr(kokoro_mod, 'Kokoro', None)
+    if kokoro_cls is None:
+        raise SpeechError('kokoro_onnx does not expose Kokoro.', 500)
+
+    default_dir = Path(settings.workdir) / 'tts'
+    model_path = app_setting('COGNITRIX_KOKORO_MODEL', '').strip() or str(default_dir / 'kokoro-v1.0.onnx')
+    voices_path = app_setting('COGNITRIX_KOKORO_VOICES', '').strip() or str(default_dir / 'voices-v1.0.bin')
+    chosen_voice = (
+        voice
+        if voice and voice != 'default'
+        else (app_setting('COGNITRIX_LOCAL_TTS_VOICE', '').strip() or 'af_heart')
+    )
+    engine = kokoro_cls(model_path, voices_path)
+    created = engine.create(text, voice=chosen_voice, speed=1.0, lang='en-us')
+    if isinstance(created, tuple) and len(created) >= 2:
+        samples, sample_rate = created[0], int(created[1] or 24000)
+    else:
+        samples, sample_rate = created, 24000
+    pcm = _samples_to_pcm16(samples)
+    if not pcm:
+        raise SpeechError("Local Kokoro TTS didn't return any audio.")
+    if pcm.startswith(b'RIFF'):
+        return pcm, 'audio/wav'
+    return pcm_to_wav(pcm, sample_rate), 'audio/wav'
+
+
+def _speak_piper_sync(text: str, voice: str, model: str) -> tuple[bytes, str]:
+    piper_bin = _piper_binary()
+    if not piper_bin:
+        raise SpeechError('Piper TTS binary was not found on PATH.', 400)
+    piper_model = ''
+    for candidate in (
+        voice if voice and voice != 'default' and voice.endswith('.onnx') else '',
+        model if model and model != 'auto' else '',
+        app_setting('COGNITRIX_PIPER_MODEL', '').strip(),
+    ):
+        if candidate:
+            piper_model = candidate
+            break
+    with tempfile.TemporaryDirectory(prefix='cognitrix-piper-') as td:
+        out_path = Path(td) / 'speech.wav'
+        argv = [piper_bin, '--output_file', str(out_path)]
+        if piper_model:
+            argv.extend(['--model', piper_model])
+        done = subprocess.run(  # noqa: S603
+            argv,
+            input=text.encode('utf-8'),
+            capture_output=True,
+            timeout=60,
+        )
+        if done.returncode != 0:
+            detail = (done.stderr or done.stdout or b'').decode('utf-8', 'replace').strip()[:200]
+            raise SpeechError(f'Piper TTS failed: {detail or f"exit code {done.returncode}"}')
+        audio = out_path.read_bytes() if out_path.is_file() else b''
+        if not audio and done.stdout:
+            audio = bytes(done.stdout)
+        if not audio:
+            raise SpeechError("Piper TTS didn't return any audio.")
+        if audio.startswith(b'RIFF'):
+            return audio, 'audio/wav'
+        if audio.startswith((b'ID3', b'\xff\xfb', b'\xff\xf3', b'\xff\xf2')):
+            return audio, 'audio/mpeg'
+        return pcm_to_wav(audio, 22050), 'audio/wav'
+
+
+def _speak_espeak_sync(text: str, voice: str) -> tuple[bytes, str]:
+    espeak_bin = _espeak_binary()
+    if not espeak_bin:
+        raise SpeechError('espeak-ng / espeak binary was not found on PATH.', 400)
+    with tempfile.TemporaryDirectory(prefix='cognitrix-espeak-') as td:
+        out_path = Path(td) / 'speech.wav'
+        argv = [espeak_bin, '-w', str(out_path)]
+        if voice and voice != 'default' and _ESPEAK_VOICE_RE.match(voice):
+            argv.extend(['-v', voice])
+        argv.append('--stdin')
+        done = subprocess.run(  # noqa: S603
+            argv,
+            input=text.encode('utf-8'),
+            capture_output=True,
+            timeout=60,
+        )
+        if done.returncode != 0:
+            detail = (done.stderr or done.stdout or b'').decode('utf-8', 'replace').strip()[:200]
+            raise SpeechError(f'espeak TTS failed: {detail or f"exit code {done.returncode}"}')
+        audio = out_path.read_bytes() if out_path.is_file() else b''
+        if not audio and done.stdout:
+            audio = bytes(done.stdout)
+        if not audio:
+            raise SpeechError("espeak TTS didn't return any audio.")
+        return audio, 'audio/wav'
+
+
+async def _local(text: str, voice: str, model: str) -> tuple[bytes, str]:
+    preferred = app_setting('COGNITRIX_LOCAL_TTS_BACKEND', '').strip().lower()
+    order: list[str]
+    if preferred in LOCAL_TTS_BACKENDS:
+        order = [preferred]
+    else:
+        order = list(LOCAL_TTS_BACKENDS)
+
+    last_error: SpeechError | None = None
+    tried = False
+    for backend in order:
+        if backend == 'kokoro' and _kokoro_available():
+            tried = True
+            try:
+                return await asyncio.to_thread(_speak_kokoro_sync, text, voice)
+            except FileNotFoundError as exc:
+                last_error = SpeechError(
+                    'Kokoro TTS weights were not found. Set COGNITRIX_KOKORO_MODEL and COGNITRIX_KOKORO_VOICES.',
+                    400,
+                )
+                logger.debug('Kokoro TTS weights missing, checking fallback local TTS: %s', exc)
+                continue
+            except SpeechError as exc:
+                last_error = exc
+                continue
+            except Exception as exc:
+                last_error = SpeechError(f'Local Kokoro TTS failed: {exc}')
+                continue
+        if backend == 'piper' and _piper_binary():
+            tried = True
+            try:
+                return await asyncio.to_thread(_speak_piper_sync, text, voice, model)
+            except SpeechError as exc:
+                last_error = exc
+                continue
+            except Exception as exc:
+                last_error = SpeechError(f'Piper TTS failed: {exc}')
+                continue
+        if backend == 'espeak' and _espeak_binary():
+            tried = True
+            try:
+                return await asyncio.to_thread(_speak_espeak_sync, text, voice)
+            except SpeechError as exc:
+                last_error = exc
+                continue
+            except Exception as exc:
+                last_error = SpeechError(f'espeak TTS failed: {exc}')
+                continue
+
+    if last_error is not None:
+        raise last_error
+    if not tried:
+        raise SpeechError(
+            'No local offline TTS engine is installed. Install kokoro-onnx, piper, or espeak-ng.',
+            400,
+        )
+    raise SpeechError("Local TTS couldn't read that aloud. Try again.")
 
 
 async def _gemini(text: str, voice: str, model: str, api_key: str) -> tuple[bytes, str]:
@@ -542,7 +811,7 @@ async def _gemini(text: str, voice: str, model: str, api_key: str) -> tuple[byte
     return pcm_to_wav(pcm, _rate_from_mime(part.get('mimeType', ''))), 'audio/wav'
 
 
-async def speak(text: str, *, provider: str, voice: str = '', api_key: str) -> tuple[bytes, str]:
+async def speak(text: str, *, provider: str, voice: str = '', api_key: str = '') -> tuple[bytes, str]:
     """Read ``text`` aloud with ``provider``. Returns (audio, mime type)."""
     spec = SPEECH_PROVIDERS.get(provider)
     if spec is None:
@@ -552,15 +821,19 @@ async def speak(text: str, *, provider: str, voice: str = '', api_key: str) -> t
         raise SpeechError('There is nothing to read.', 400)
     if len(text) > MAX_SPEECH_CHARS:
         raise SpeechError(f'That is too long to read in one go ({MAX_SPEECH_CHARS} characters at most).', 413)
-    if not api_key:
+    if spec.needs_key and not api_key:
         raise SpeechError(f'No {spec.label} API key. Add one under Settings, Voice.', 400)
     if provider == 'fish':
         voice = voice if voice_allowed('fish', voice) else ''
+    elif provider == 'local':
+        voice = voice if voice_allowed('local', voice) else 'default'
     else:
         voice = voice if voice in spec.voices else spec.voices[0]
     if provider == 'openai' and uses_speech_endpoint(spec.model) and voice not in _SPEECH_ENDPOINT_VOICES:
         voice = 'alloy'
     try:
+        if provider == 'local':
+            return await _local(text, voice, spec.model)
         if provider == 'openai':
             if uses_speech_endpoint(spec.model):
                 return await _openai(text, voice, spec.model, api_key)
@@ -582,6 +855,7 @@ async def speak(text: str, *, provider: str, voice: str = '', api_key: str) -> t
         raise _friendly(provider, None) from exc
 
 
-__all__ = ['FISH_SPEECH_MODELS', 'MAX_SPEECH_CHARS', 'SPEECH_PROVIDERS', 'SpeechError', 'SpeechProvider', 'fish_clone', 'fish_forget',
-           'fish_model', 'fish_stream', 'fish_voices',
-           'pcm_to_wav', 'speak', 'voice_allowed']
+__all__ = ['FISH_SPEECH_MODELS', 'LOCAL_TTS_BACKENDS', 'MAX_SPEECH_CHARS', 'SPEECH_PROVIDERS', 'SpeechError',
+           'SpeechProvider', 'fish_clone', 'fish_forget', 'fish_model', 'fish_stream', 'fish_voices',
+           'local_tts_backend', 'local_tts_status', 'pcm_to_wav', 'speak', 'speech_provider_ready',
+           'voice_allowed', 'voices_for']

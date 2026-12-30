@@ -128,9 +128,17 @@ def _app(monkeypatch, provider='google', key='g-key'):
 
 
 def test_start_needs_a_live_key(monkeypatch):
+    from cognitrix.api.routes import audio
+
+    async def no_row(_user_key):
+        return None
+
+    monkeypatch.setattr(audio, '_load', no_row)
     client = _app(monkeypatch, key='')
     res = client.post('/audio/live', json={})
-    assert res.status_code == 409 and 'Settings, Voice' in res.json()['detail']
+    assert res.status_code == 200
+    body = res.json()
+    assert body['mode'] == 'classic' and body['path'] == '' and body['provider'] == 'classic'
 
 
 def test_socket_relays_audio_both_ways_and_tool_results(monkeypatch):

@@ -224,6 +224,14 @@ export function useLiveVoice(opts: LiveVoiceOptions) {
         const settings = await getVoiceSettings().catch(() => null);
         if (cancelled) return;
         if (settings && !settings.effective.ready) {
+          const localAvailable = settings.providers?.some(
+            (p) => p.needs_key === false && p.local?.available,
+          );
+          if (localAvailable) {
+            setError(
+              'Local (Whisper) is installed on this computer. Switch Voice input to Auto or Local (Whisper) under Settings › Voice to use classic voice mode without an API key.',
+            );
+          }
           setNeedsSetup(true);
           setPhase('error');
           return;
