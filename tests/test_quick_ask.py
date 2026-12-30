@@ -387,8 +387,16 @@ def test_resolve_quick_ask_llm_cli_harness_and_fallback(settings_store, monkeypa
     assert resolved.text_verbosity == 'low'
     assert resolved.side_for == 'claude-code/claude-opus-5-5'
 
-    # Case 2: No API provider usable -> returns (agent.llm, False) for caller fallback.
+    # Case 2: No API provider usable -> uses HeadlessHarnessLLM(tier='fast') when CLI is usable.
     monkeypatch.setattr(provider_backup, '_usable', lambda p: False)
+    headless = provider_side.HeadlessHarnessLLM('claude-code', 'claude-haiku-5-5', tier='fast')
+    monkeypatch.setattr(provider_side, '_resolve_headless_cli_llm', lambda llm, **kw: (headless, ''))
+    cli_fast_llm, cli_used_fast = qa.resolve_quick_ask_llm(agent, mode='auto', is_main=True)
+    assert cli_used_fast is True
+    assert cli_fast_llm is headless
+
+    # Case 3: Neither API nor headless CLI usable -> returns (agent.llm, False) for caller fallback.
+    monkeypatch.setattr(provider_side, '_resolve_headless_cli_llm', lambda llm, **kw: (None, 'unavailable'))
     fallback_llm, fallback_fast = qa.resolve_quick_ask_llm(agent, mode='auto', is_main=True)
     assert fallback_fast is False
     assert fallback_llm is cli_llm

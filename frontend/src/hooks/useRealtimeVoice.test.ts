@@ -151,6 +151,41 @@ describe('realtime voice', () => {
     expect(buildDesktopProgressFrame(null, { desktopMode: true, busy: true })).toBeNull();
   });
 
+  it('falls back to classic mode cleanly when /audio/live returns mode="classic"', async () => {
+    makeFakeAudioEnv();
+    vi.spyOn(api, 'post').mockResolvedValue({
+      data: {
+        mode: 'classic',
+        path: '',
+        provider: 'classic',
+        stt_provider: 'local',
+        stt_ready: true,
+        tts_provider: 'local',
+        reason: 'No realtime voice API key is configured; using classic voice mode.',
+      },
+    } as never);
+
+    const onFallback = vi.fn();
+    renderHook(() => useRealtimeVoice({
+      enabled: true,
+      busy: false,
+      approvals: [],
+      question: null,
+      agentName: 'Ada',
+      lastReply: null,
+      onSend: vi.fn().mockResolvedValue(true),
+      onStop: vi.fn(),
+      onApproval: vi.fn(),
+      onAnswer: vi.fn(),
+      onExit: vi.fn(),
+      onFallback,
+    }));
+
+    await waitFor(() => expect(onFallback).toHaveBeenCalledTimes(1));
+    expect(onFallback.mock.calls[0][0]).toMatch(/classic voice mode/i);
+    expect(FakeWebSocket.instances.length).toBe(0);
+  });
+
   it('passes desktop_mode to /audio/live, handles partial_user_text, and forwards progress frames', async () => {
     makeFakeAudioEnv();
     setLiveVoicePrefs({ desktopMode: true });

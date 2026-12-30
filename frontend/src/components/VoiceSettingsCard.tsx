@@ -273,7 +273,9 @@ export function VoiceSettingsCard() {
         ) : saved ? (
           <span className="text-fg-dim">{saved}</span>
         ) : !isReady && settings.effective.provider === '' ? (
-          <span className="text-fg-dim">{tr('ui.voiceSettingsCard.voiceInputIsOffUntil')}</span>
+          <span className="text-fg-dim">
+            Voice input is off until Local (Whisper) is installed or a cloud speech-to-text key is added. Spoken replies can use local offline TTS (kokoro-onnx, piper, or espeak-ng) or browser voices without a key.
+          </span>
         ) : null}
       </div>
     </div>

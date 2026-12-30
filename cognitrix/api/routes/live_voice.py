@@ -53,12 +53,9 @@ async def start_live_voice(body: LiveStart, ctx: AuthContext = Depends(get_auth_
 
     user_key = agent_access.owner_key(ctx.user)
     _rate(user_key)
-    _, talker = await voice.voices_for(user_key, SimpleNamespace(
+    reader, talker = await voice.voices_for(user_key, SimpleNamespace(
         speech_provider='', speech_voice='', realtime_provider=body.provider.strip(),
         realtime_voice=body.voice.strip(), realtime_model=body.model.strip()))
-    if not talker:
-        raise HTTPException(status_code=409, detail='No live voice service has a key. Add an OpenAI or Gemini '
-                                                    'key under Settings, Voice.')
     agent = None
     history = ''
     if body.session_id:
@@ -69,6 +66,9 @@ async def start_live_voice(body: LiveStart, ctx: AuthContext = Depends(get_auth_
         history = history_text(list(session.chat or []))
     elif body.agent_id:
         agent = await agent_access.find_visible_agent(user_key, agent_id=body.agent_id)
+    if not talker:
+        capabilities = await live_voice.classic_capabilities(user_key, reader=reader)
+        return live_voice.classic_start_payload(capabilities, desktop_mode=body.desktop_mode)
     name = str(getattr(agent, 'name', '') or 'the agent')
     description = str(getattr(agent, 'description', '') or '')[:400]
     resolved_agent_id = str(getattr(agent, 'id', '') or '')
@@ -82,9 +82,16 @@ async def start_live_voice(body: LiveStart, ctx: AuthContext = Depends(get_auth_
         session_id=str(body.session_id or ''),
         agent_id=resolved_agent_id,
         agent_name=resolved_agent_name))
-    return {'path': f'audio/live/socket?ticket={ticket}', 'provider': talker.provider, 'model': talker.model,
-            'voice': talker.voice, 'input_rate': live_voice.INPUT_RATES[talker.provider],
-            'output_rate': live_voice.OUTPUT_RATE, 'desktop_mode': body.desktop_mode}
+    return {
+        'mode': live_voice.REALTIME_MODE,
+        'path': f'audio/live/socket?ticket={ticket}',
+        'provider': talker.provider,
+        'model': talker.model,
+        'voice': talker.voice,
+        'input_rate': live_voice.INPUT_RATES[talker.provider],
+        'output_rate': live_voice.OUTPUT_RATE,
+        'desktop_mode': body.desktop_mode,
+    }
 
 
 @live_voice_api.websocket('/socket')

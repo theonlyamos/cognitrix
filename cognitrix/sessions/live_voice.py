@@ -32,7 +32,10 @@ from typing import Any
 logger = logging.getLogger('cognitrix.log')
 
 OUTPUT_RATE = 24000
+CLASSIC_INPUT_RATE = 16000
 INPUT_RATES = {'openai': 24000, 'google': 16000}
+REALTIME_MODE = 'realtime'
+CLASSIC_MODE = 'classic'
 TICKET_TTL_S = 60
 MAX_RECONNECTS = 30
 HISTORY_CHARS = 12000
@@ -299,6 +302,63 @@ def redeem(token: str) -> Ticket | None:
     if ticket is None or ticket.expires < time.monotonic():
         return None
     return ticket
+
+
+async def classic_capabilities(user_key: str, *, reader: Any = None) -> dict[str, Any]:
+    """Resolve STT + TTS capabilities for classic voice mode (local Whisper /
+    keyed STT + agent/CLI turn + local offline TTS or browser speech)."""
+    from cognitrix.api.routes.audio import _effective, _load
+    from cognitrix.providers.transcription import provider_ready
+
+    row = await _load(user_key)
+    stt_provider, stt_model, stt_key = _effective(row)
+    stt_ready = provider_ready(stt_provider, stt_key)
+    tts_provider = str(getattr(reader, 'provider', '') or '') if reader else ''
+    tts_voice = str(getattr(reader, 'voice', '') or '') if reader else ''
+    return {
+        'stt_provider': stt_provider,
+        'stt_model': stt_model,
+        'stt_ready': stt_ready,
+        'tts_provider': tts_provider or 'browser',
+        'tts_voice': tts_voice,
+    }
+
+
+def classic_start_payload(
+    capabilities: dict[str, Any],
+    *,
+    desktop_mode: bool = False,
+) -> dict[str, Any]:
+    """Response payload for ``POST /audio/live`` when realtime WebSocket API keys
+    are absent and the client should use classic voice mode."""
+    stt_provider = str(capabilities.get('stt_provider') or '')
+    stt_model = str(capabilities.get('stt_model') or '')
+    stt_ready = bool(capabilities.get('stt_ready'))
+    tts_provider = str(capabilities.get('tts_provider') or 'browser')
+    tts_voice = str(capabilities.get('tts_voice') or '')
+    reason = (
+        'No realtime voice API key is configured; using classic voice mode '
+        '(speech-to-text, agent reply, and local/browser speech).'
+        if stt_ready
+        else 'No realtime voice API key is configured; classic voice mode is available '
+        'once Local (Whisper) or a speech-to-text key is set up under Settings, Voice.'
+    )
+    return {
+        'mode': CLASSIC_MODE,
+        'path': '',
+        'provider': CLASSIC_MODE,
+        'model': stt_model,
+        'voice': tts_voice,
+        'stt_provider': stt_provider,
+        'stt_model': stt_model,
+        'stt_ready': stt_ready,
+        'tts_provider': tts_provider,
+        'tts_voice': tts_voice,
+        'input_rate': CLASSIC_INPUT_RATE,
+        'output_rate': OUTPUT_RATE,
+        'desktop_mode': desktop_mode,
+        'reason': reason,
+    }
 
 
 # ------------------------------------------------------------ the relay

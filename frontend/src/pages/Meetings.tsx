@@ -18,13 +18,14 @@ import { PageHeader, LoadingState, ErrorState } from '@/components/list-ui';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 import { LIGHT } from '@/lib/sharedGet';
+import { getVoiceSettings, onVoiceSettingsChanged } from '@/lib/voice';
 import { DockToStageButton } from '@/components/stage/DockToStageButton';
 
 export type { MeetingSummary } from '@/components/meetings/types';
 
 interface MeetingList {
   meetings: MeetingSummary[];
-  /** A speech-to-text provider with a key is set under Settings, Voice input. */
+  /** A speech-to-text provider (including Local Whisper) is ready under Settings, Voice. */
   voice_ready: boolean;
   /** ffmpeg is installed where the engine runs, so video and long files work. */
   ffmpeg: boolean;
@@ -83,6 +84,7 @@ export default function Meetings({
   const [testing, setTesting] = useState(false);
   const [uploadAgent, setUploadAgent] = useState(readUploadAgent);
   const [uploading, setUploading] = useState(false);
+  const [localVoiceReady, setLocalVoiceReady] = useState(false);
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const calendar = useCalendar();
@@ -173,7 +175,32 @@ export default function Meetings({
     }
   };
 
-  const voiceReady = !!data?.voice_ready;
+  // When /meetings reports voice_ready=false, also check whether a keyless
+  // local Whisper provider (needs_key === false) is available offline.
+  useEffect(() => {
+    if (!data || data.voice_ready) {
+      setLocalVoiceReady(false);
+      return;
+    }
+    let gone = false;
+    const check = () => {
+      getVoiceSettings()
+        .then((s) => {
+          if (gone) return;
+          const usable = Boolean(
+            s?.effective?.ready
+            || s?.providers?.some((p) => p.needs_key === false && p.local?.available),
+          );
+          setLocalVoiceReady(usable);
+        })
+        .catch(() => { if (!gone) setLocalVoiceReady(false); });
+    };
+    check();
+    const stop = onVoiceSettingsChanged(check);
+    return () => { gone = true; stop(); };
+  }, [data]);
+
+  const voiceReady = Boolean(data?.voice_ready || localVoiceReady);
   const computer = !!data?.live?.computer;
   const shown = meetings.filter((m) => filter === 'all' || (filter === 'calls' ? m.kind === 'live' : m.kind !== 'live'));
   const groupOf = (m: MeetingSummary): Group => (IN_CALL.includes(m.status) ? 'live' : dayGroup(m.created_at));
@@ -243,13 +270,16 @@ export default function Meetings({
           )}>
             <div className="flex flex-col gap-3 px-3 pb-2 pt-3">
               <MeetingSearch className={cn(!embedded && 'md:hidden')} onOpen={show} />
-              {data && !data.voice_ready && (
+              {data && !voiceReady && (
                 <p className="rounded-[10px] border border-line bg-panel px-3 py-2 text-[12.5px] leading-relaxed">
-                  {tr('ui.meetings.meetingNotesUseYourSpeech')}{' '}
-                  <Link to="/settings/voice" className="text-accent-ink hover:underline">{tr('ui.meetings.addAKeyUnderSettings')}</Link>{' '}{tr('ui.meetings.first')}
+                  Meeting notes use your speech-to-text setting.{' '}
+                  <Link to="/settings/voice" className="text-accent-ink hover:underline">
+                    Enable Local (Whisper) or add a voice key under Settings › Voice
+                  </Link>{' '}
+                  first.
                 </p>
               )}
-              {data && data.voice_ready && !data.ffmpeg && (
+              {data && voiceReady && !data.ffmpeg && (
                 <p className="rounded-[10px] border border-line bg-panel px-3 py-2 text-[12px] leading-relaxed text-fg-dim">{tr('ui.meetings.ffmpegIsnTInstalledWhere')}</p>
               )}
               {notice && (
