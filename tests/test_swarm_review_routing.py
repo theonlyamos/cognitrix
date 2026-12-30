@@ -53,6 +53,7 @@ async def test_review_enforces_blocked_providers_and_fails_fast_without_touching
     must NEVER be called, both allowed providers fail over in one review call,
     and subsequent workers fail fast with 0 calls."""
     _set_keys(monkeypatch, 'google', 'anthropic', 'openai', 'openrouter', 'groq')
+    monkeypatch.setattr(harness, 'find_program', lambda _k: None)
     reviewer = _agent('a-rev', 'Reviewer')
     reviewer.llm = LLM(provider='antigravity-cli', model='gemini-4-carbon-high')
     monkeypatch.setitem(AGENTS, reviewer.id, reviewer)
@@ -355,6 +356,7 @@ async def test_spawn_workers_review_preflight_warns_when_no_usable_reviewer(db, 
     from cognitrix.tools.swarm import spawn_workers
 
     _set_keys(monkeypatch, 'groq')
+    monkeypatch.setattr(harness, 'find_program', lambda _k: None)
     reviewer = _agent('a-rev', 'Reviewer')
     reviewer.llm = LLM(provider='antigravity-cli', model='gemini-4-carbon-high')
     monkeypatch.setitem(AGENTS, reviewer.id, reviewer)

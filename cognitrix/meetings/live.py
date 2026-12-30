@@ -818,6 +818,29 @@ def answer_material(*, agent: str, owner: str, name: str, platform: str, mode: s
     return system, '\n\n'.join(material)
 
 
+def _headless_live_llm(llm: Any) -> Any:
+    """Wrap detached CLI-harness calls in a fast ``HeadlessHarnessLLM``."""
+    if llm is None or getattr(llm, 'is_headless_harness', False):
+        return llm
+    from cognitrix.providers import harness, side
+
+    provider = str(getattr(llm, 'provider', '') or '').strip().lower()
+    if not harness.is_harness(provider):
+        return llm
+    key = harness.harness_key(provider)
+    if key not in harness.HEADLESS_HARNESSES:
+        return llm
+    model = side.harness_model_for_tier(
+        key, tier='fast', source_model=str(getattr(llm, 'model', '') or ''),
+    )
+    return side.HeadlessHarnessLLM(
+        provider=key,
+        model=model,
+        tier='fast',
+        strict_tool_free=(key in harness.STRICT_TOOL_FREE_HARNESSES),
+    )
+
+
 async def compose_answer(llm: Any, *, agent: str, owner: str, name: str, platform: str, mode: str,
                          lines: list[str], context: str = '', guidance: list[str] | None = None,
                          looked_up: str = '', can_ask: bool = False, waiting: bool = False) -> tuple[str, str]:
@@ -825,7 +848,8 @@ async def compose_answer(llm: Any, *, agent: str, owner: str, name: str, platfor
     system, material = answer_material(agent=agent, owner=owner, name=name, platform=platform, mode=mode,
                                        lines=lines, context=context, guidance=guidance, looked_up=looked_up,
                                        can_ask=can_ask, waiting=waiting)
-    text = _clean(await llm([
+    target = _headless_live_llm(llm)
+    text = _clean(await target([
         {'role': 'system', 'type': 'text', 'content': system},
         {'role': 'user', 'type': 'text', 'content': material},
     ], stream=False))
@@ -1633,7 +1657,8 @@ class _Call:
                                      name=self.row.bot_name,
                                      how='out loud' if mode == 'voice' else 'in the call chat')
         try:
-            text = _clean(await self.agent.llm([
+            target = _headless_live_llm(self.agent.llm)
+            text = _clean(await target([
                 {'role': 'system', 'type': 'text', 'content': system},
                 {'role': 'user', 'type': 'text', 'content': f'<instruction>\n{instruction}\n</instruction>'},
             ], stream=False))
@@ -1858,7 +1883,8 @@ class _Call:
             previous = (await MeetingNote.get(self.id)).live_notes
             material = f'<previous_notes>\n{previous}\n</previous_notes>\n\n' if previous else ''
             material += '<transcript>\n' + '\n'.join(lines[-300:]) + '\n</transcript>'
-            text = _clean(await self.agent.llm([
+            target = _headless_live_llm(self.agent.llm)
+            text = _clean(await target([
                 {'role': 'system', 'type': 'text', 'content': LIVE_NOTES_PROMPT},
                 {'role': 'user', 'type': 'text', 'content': material},
             ], stream=False))

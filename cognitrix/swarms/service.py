@@ -3112,12 +3112,33 @@ class _Failure:
 
 async def _ask(llm: Any, system: str, prompt: str, failed: list[str] | None = None) -> str:
     """One plain model call, no tools, no chat. '' when it failed (why goes in ``failed``)."""
+    from cognitrix.providers import harness, side
+
+    target = llm
+    provider = str(getattr(llm, 'provider', '') or '').strip().lower()
+    if (
+        not getattr(llm, 'is_headless_harness', False)
+        and harness.is_harness(provider)
+        and harness.turn.get() is None
+    ):
+        key = harness.harness_key(provider)
+        if key in harness.HEADLESS_HARNESSES:
+            model = side.harness_model_for_tier(
+                key, tier='flagship', source_model=str(getattr(llm, 'model', '') or ''),
+            )
+            target = side.HeadlessHarnessLLM(
+                provider=key,
+                model=model,
+                tier='flagship',
+                strict_tool_free=(key in harness.STRICT_TOOL_FREE_HARNESSES),
+                timeout=180.0,
+            )
     messages = [
         {'role': 'system', 'type': 'text', 'content': system},
         {'role': 'User', 'type': 'text', 'content': prompt},
     ]
     try:
-        response = await asyncio.wait_for(llm(messages, stream=False), timeout=180)
+        response = await asyncio.wait_for(target(messages, stream=False), timeout=180)
     except Exception as exc:
         logger.exception('Swarm helper model call failed')
         if failed is not None:
@@ -3192,7 +3213,13 @@ def _resolve_review_models(
     *,
     fallback_llm: Any = None,
 ) -> tuple[list[Any], str, Any, str]:
-    """Return ``(api_candidates, api_why, cli_target, cli_why)`` for review."""
+    """Return ``(api_candidates, api_why, cli_target, cli_why)`` for review.
+
+    Supports all 5 headless CLIs at flagship tier via ``side.background_cli_target``,
+    preferring strict tool-free harnesses (``claude-code`` / ``opencode``) before
+    falling back to isolated headless mode on ``codex`` / ``copilot-cli`` /
+    ``antigravity-cli``.
+    """
     from cognitrix.providers import side
 
     if side.background_llm is not side._default_background_llm:
@@ -3202,17 +3229,29 @@ def _resolve_review_models(
         api_why = '' if usable is not None else missing
     else:
         api_candidates, api_why = side.background_candidates(raw_llm, rules=rules, preferred=preferred)
+
     cli_target, cli_why = side.background_cli_target(
         raw_llm, rules=rules, preferred=preferred, fallback_llm=fallback_llm,
+        tier='flagship', strict_tool_free=True,
     )
+    if cli_target is None:
+        relaxed_target, relaxed_why = side.background_cli_target(
+            raw_llm, rules=rules, preferred=preferred, fallback_llm=fallback_llm,
+            tier='flagship', strict_tool_free=False,
+        )
+        if relaxed_target is not None:
+            cli_target, cli_why = relaxed_target, ''
+        elif relaxed_why and not cli_why:
+            cli_why = relaxed_why
     return api_candidates, api_why, cli_target, cli_why
 
 
 async def _judge_llm(swarm: SwarmRun, why: list[str] | None = None) -> Any:
     """The model that reviews and judges: the person's Reviewer agent when
-    they have one, else the lead's own. A coding CLI only runs inside a chat
-    turn, so one gets an API model instead (``side.background_llm``); None
-    (and why in ``why``) when there is nothing to use."""
+    they have one, else the lead's own. Resolves API or flagship headless CLI
+    models via ``side.background_llm`` (preferring strict tool-free harnesses
+    first, then falling back to isolated headless CLIs); None (and why in
+    ``why``) when there is nothing to use."""
     from cognitrix.providers import side
 
     settings, rules = await _helper_settings_and_rules(swarm)
@@ -3223,7 +3262,15 @@ async def _judge_llm(swarm: SwarmRun, why: list[str] | None = None) -> Any:
         if side.background_llm is not side._default_background_llm:
             usable, missing = side.background_llm(llm)
         else:
-            usable, missing = side.background_llm(llm, rules=rules, preferred=preferred)
+            usable, missing = side.background_llm(
+                llm, rules=rules, preferred=preferred, tier='flagship', strict_tool_free=True,
+            )
+            if usable is None:
+                usable, relaxed_missing = side.background_llm(
+                    llm, rules=rules, preferred=preferred, tier='flagship', strict_tool_free=False,
+                )
+                if usable is None and relaxed_missing:
+                    missing = relaxed_missing
     if usable is None and why is not None:
         why.append(missing)
     return usable
@@ -3276,7 +3323,7 @@ def _format_review_failure(
 
 async def review_preflight_warning(user_key: str, lead: Any, *, inline: bool = False) -> str:
     """Short non-blocking warning for ``spawn_workers(..., review=True)`` when
-    no usable reviewer (allowed healthy API model or tool-free CLI) is
+    no usable reviewer (allowed healthy API model or isolated headless CLI) is
     available right now, or '' when review can run."""
     try:
         settings = await get_settings(user_key)
@@ -3426,8 +3473,57 @@ async def _review(swarm: SwarmRun, worker: SwarmWorker, reply: str) -> tuple[str
     tried: list[str] = []
     text = ''
 
+    async def _run_cli_review() -> str:
+        from cognitrix.providers import side
+
+        key = harness.harness_key(getattr(cli_target, 'provider', ''))
+        if key in harness.STRICT_TOOL_FREE_HARNESSES:
+            return await _ask_cli_review(swarm, cli_target, system, prompt, rules, tried)
+        info = harness.get_harness(key)
+        label = info.label if info is not None else (key or 'CLI')
+        model = str(getattr(cli_target, 'model', '') or '') or side.harness_model_for_tier(key, tier='flagship')
+        headless_reviewer = side.HeadlessHarnessLLM(
+            provider=key,
+            model=model,
+            tier='flagship',
+            strict_tool_free=False,
+            timeout=180.0,
+            guard=_CLI_REVIEW_GUARD,
+            reject_on_error=True,
+        )
+        messages = [
+            {'role': 'system', 'content': system},
+            {'role': 'user', 'content': prompt},
+        ]
+        try:
+            with _outside_worker(rules):
+                resp = await _with_owner(
+                    swarm,
+                    lambda: asyncio.wait_for(headless_reviewer(messages, stream=False), timeout=180.0),
+                )
+        except TimeoutError:
+            tried.append(f'{label} (timed out)')
+            return ''
+        except Exception as exc:
+            logger.exception('Headless CLI review (%s) failed', label)
+            tried.append(f'{label} ({str(exc)[:120] or type(exc).__name__})')
+            return ''
+        if resp is None or getattr(resp, 'error', None):
+            detail = str(getattr(resp, 'error', '') or 'gave no answer')[:120]
+            tried.append(f'{label} ({detail})')
+            return ''
+        cleaned = _strip_think(getattr(resp, 'llm_response', '') or '').strip()
+        if not cleaned:
+            tried.append(f'{label} (gave no answer)')
+            return ''
+        first_line = cleaned.splitlines()[0].strip().strip('*`').strip().upper()
+        if not _REVIEW_VERDICT_RE.match(first_line):
+            tried.append(f'{label} (incomplete or invalid review output)')
+            return ''
+        return cleaned
+
     if prefer_cli_first and cli_target is not None:
-        text = await _ask_cli_review(swarm, cli_target, system, prompt, rules, tried)
+        text = await _run_cli_review()
 
     if not text.strip() and api_candidates:
         with _outside_worker(rules):
@@ -3453,7 +3549,7 @@ async def _review(swarm: SwarmRun, worker: SwarmWorker, reply: str) -> tuple[str
                         tried.append(f'{prov_label} ({err_msg[:120]})')
 
     if not text.strip() and cli_target is not None and not prefer_cli_first:
-        text = await _ask_cli_review(swarm, cli_target, system, prompt, rules, tried)
+        text = await _run_cli_review()
 
     if not text.strip():
         return 'failed', _format_review_failure(api_why, cli_why, tried, raw_llm)
@@ -3711,20 +3807,23 @@ DIGEST_PROMPT = (
 
 
 async def _digest(swarm: SwarmRun, fresh: list[SwarmWorker]) -> str:
-    """Many summaries merged into one by a small model; '' when that failed
+    """Many summaries merged into one by a small/fast model; '' when that failed
     (the report then lists each summary as usual)."""
     done = [w for w in fresh if w.status == 'done']
     if not done:
         return ''
     try:
-        from cognitrix.providers.side import background_llm, side_llm
+        from cognitrix.providers import side
 
         _settings, rules = await _helper_settings_and_rules(swarm)
         live = _LIVE.get(str(swarm.id))
         lead = (live.lead if live is not None else None) or await _lead_agent(swarm)
         with _outside_worker(rules):
-            llm, _why = background_llm(getattr(lead, 'llm', None))
-            llm = side_llm(llm) if llm is not None else None
+            if side.background_llm is not side._default_background_llm:
+                llm, _why = side.background_llm(getattr(lead, 'llm', None))
+            else:
+                llm, _why = side.background_llm(getattr(lead, 'llm', None), rules=rules, tier='fast')
+            llm = side.side_llm(llm) if llm is not None else None
             if llm is None:
                 return ''
             body = '\n\n'.join(f'## {w.name}\n{w.summary or "(no summary)"}' for w in done)

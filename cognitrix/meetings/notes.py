@@ -368,8 +368,32 @@ def _chunks(text: str, size: int) -> list[str]:
     return parts
 
 
+def _headless_notes_llm(llm: Any) -> Any:
+    """Wrap CLI-harness LLMs in a flagship ``HeadlessHarnessLLM`` for meeting notes."""
+    if llm is None or getattr(llm, 'is_headless_harness', False):
+        return llm
+    from cognitrix.providers import harness, side
+
+    provider = str(getattr(llm, 'provider', '') or '').strip().lower()
+    if not harness.is_harness(provider):
+        return llm
+    key = harness.harness_key(provider)
+    if key not in harness.HEADLESS_HARNESSES:
+        return llm
+    model = side.harness_model_for_tier(
+        key, tier='flagship', source_model=str(getattr(llm, 'model', '') or ''),
+    )
+    return side.HeadlessHarnessLLM(
+        provider=key,
+        model=model,
+        tier='flagship',
+        strict_tool_free=(key in harness.STRICT_TOOL_FREE_HARNESSES),
+    )
+
+
 async def _ask(llm: Any, system: str, user: str) -> str:
-    response = await llm([
+    target = _headless_notes_llm(llm)
+    response = await target([
         {'role': 'system', 'type': 'text', 'content': system},
         {'role': 'user', 'type': 'text', 'content': user},
     ], stream=False)
@@ -391,6 +415,7 @@ async def write_notes(llm: Any, transcript: str, title: str = '', progress: Any 
     transcript = transcript.strip()
     if len(transcript) < 40:
         raise MeetingError('Almost nothing was said in this recording, so there is nothing to write up.')
+    notes_llm = _headless_notes_llm(llm)
     heading = f'Meeting title: {title}\n\n' if title else ''
     if context.strip():
         heading += f'<background>\n{context.strip()[:8000]}\n</background>\n\n'
@@ -405,14 +430,14 @@ async def write_notes(llm: Any, transcript: str, title: str = '', progress: Any 
             if progress is not None:
                 await progress(f'reading part {index} of {len(parts)}')
             digests.append(f'### Part {index} of {len(parts)}\n'
-                           + await _ask(llm, PART_PROMPT, f'<transcript_part>\n{part}\n</transcript_part>'))
+                           + await _ask(notes_llm, PART_PROMPT, f'<transcript_part>\n{part}\n</transcript_part>'))
         material = ('The meeting was long, so these are detailed notes on each part of its transcript, '
                     'in order:\n\n<parts>\n' + '\n\n'.join(digests) + '\n</parts>')
     else:
         material = f'<transcript>\n{transcript}\n</transcript>'
     if progress is not None:
         await progress('writing the notes')
-    return await _ask(llm, NOTES_PROMPT, heading + material)
+    return await _ask(notes_llm, NOTES_PROMPT, heading + material)
 
 
 # -------------------------------------------------------------------- the job
@@ -515,7 +540,7 @@ async def process(meeting_id: str, source: Path | None) -> None:
         async def progress(text: str) -> None:
             await _set(meeting_id, progress=text)
 
-        notes = await write_notes(agent.llm, transcript, row.title, progress, context=row.context,
+        notes = await write_notes(_headless_notes_llm(agent.llm), transcript, row.title, progress, context=row.context,
                                   speakers=row.speaker_transcript)
         await _set(meeting_id, status=DONE, notes=notes, progress='', error='',
                    action_items=json.dumps(action_items(notes)))

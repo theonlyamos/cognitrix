@@ -281,6 +281,7 @@ def parse_verdict(text: str) -> ReviewVerdict:
 
 
 def _load_reviewer_llm():
+    from cognitrix.providers import harness, side
     from cognitrix.providers.base import LLM
 
     cfg = reviewer_config()
@@ -290,26 +291,62 @@ def _load_reviewer_llm():
     if cfg['model']:
         llm.model = cfg['model']
     llm.temperature = 0.0
-    from cognitrix.providers.harness import is_harness
-
-    if is_harness(llm.provider):
+    if harness.is_harness(llm.provider):
         # A coding agent CLI as the reviewer only reads and answers.
         llm.harness_mode = 'read_only'
+        if harness.turn.get() is None:
+            key = harness.harness_key(llm.provider)
+            if key in harness.HEADLESS_HARNESSES:
+                model = cfg['model'] or side.harness_model_for_tier(
+                    key, tier='flagship', source_model=str(getattr(llm, 'model', '') or ''),
+                )
+                return side.HeadlessHarnessLLM(
+                    provider=key,
+                    model=model,
+                    tier='flagship',
+                    strict_tool_free=(key in harness.STRICT_TOOL_FREE_HARNESSES),
+                    temperature=0.0,
+                    response_format={'type': 'json_object'},
+                    timeout=_timeout(),
+                )
     return llm
 
 
 async def _ask(llm: Any, prompt: list[dict[str, Any]]) -> Any:
-    from cognitrix.providers import harness
+    from cognitrix.providers import harness, side
 
     # A CLI reviewer must not resume the chat's CLI session or borrow its
     # tools, but keeps the chat's folders and its right to start a program on
     # this computer. Reset after: wait_for runs this in the caller's own task.
     chat = harness.turn.get()
+    target = llm
+    provider = str(getattr(llm, 'provider', '') or '').strip().lower()
+    if (
+        chat is None
+        and not getattr(llm, 'is_headless_harness', False)
+        and harness.is_harness(provider)
+    ):
+        key = harness.harness_key(provider)
+        if key in harness.HEADLESS_HARNESSES:
+            model = side.harness_model_for_tier(
+                key, tier='flagship', source_model=str(getattr(llm, 'model', '') or ''),
+            )
+            target = side.HeadlessHarnessLLM(
+                provider=key,
+                model=model,
+                tier='flagship',
+                strict_tool_free=(key in harness.STRICT_TOOL_FREE_HARNESSES),
+                temperature=0.0,
+                response_format={'type': 'json_object'},
+                timeout=_timeout(),
+            )
     token = harness.turn.set(None if chat is None else harness.TurnInfo(
         session_id=None, folders=chat.folders, host_process_mode=chat.host_process_mode,
     ))
     try:
-        return await llm(prompt, stream=False)
+        if getattr(target, 'is_headless_harness', False):
+            return await target(prompt, stream=False, response_format={'type': 'json_object'})
+        return await target(prompt, stream=False)
     finally:
         harness.turn.reset(token)
 
