@@ -2,6 +2,8 @@
 //! worker, frozen with PyInstaller as `engine/cognitrix-engine.exe`).
 
 use serde::Serialize;
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -39,6 +41,205 @@ const RESTART_WINDOW: Duration = Duration::from_secs(10 * 60);
 /// never trips it).
 const HEALTH_EVERY: Duration = Duration::from_secs(15);
 const HEALTH_MISSES: u32 = 6;
+
+/// How long we wait for the user's login shell to report its PATH before
+/// falling back to inherited + common user bin directories.
+#[cfg(unix)]
+const LOGIN_SHELL_PATH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Deduplicate and merge PATH values in priority order without ever failing.
+fn merge_path_entries(sources: Vec<OsString>) -> Option<OsString> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut merged: Vec<PathBuf> = Vec::new();
+
+    for source in sources {
+        if source.is_empty() {
+            continue;
+        }
+        for path in std::env::split_paths(&source) {
+            if path.as_os_str().is_empty() {
+                continue;
+            }
+            let raw = path.to_string_lossy();
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            #[cfg(windows)]
+            let key = trimmed.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+            #[cfg(not(windows))]
+            let key = if trimmed == "/" {
+                "/".to_string()
+            } else {
+                trimmed.trim_end_matches('/').to_string()
+            };
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            merged.push(PathBuf::from(trimmed));
+        }
+    }
+
+    if merged.is_empty() {
+        return None;
+    }
+    if let Ok(joined) = std::env::join_paths(&merged) {
+        return Some(joined);
+    }
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let fallback = merged
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(sep);
+    Some(OsString::from(fallback))
+}
+
+#[cfg(unix)]
+fn probe_login_shell_path() -> Option<OsString> {
+    let shell = std::env::var("SHELL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/sh".to_string());
+
+    let mut child = Command::new(&shell)
+        .args(["-lc", r#"printf %s "$PATH""#])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let stdout = child.stdout.take();
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + LOGIN_SHELL_PATH_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let status = status?;
+    if !status.success() {
+        return None;
+    }
+    let bytes = reader.join().ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    // Take the last non-empty line in case login scripts printed extra output.
+    let line = text.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    Some(OsString::from(line))
+}
+
+#[cfg(unix)]
+fn enriched_path() -> Option<OsString> {
+    let mut sources: Vec<OsString> = Vec::new();
+    if let Some(shell_path) = probe_login_shell_path() {
+        sources.push(shell_path);
+    }
+    if let Some(inherited) = std::env::var_os("PATH") {
+        sources.push(inherited);
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        for rel in [".local/bin", ".npm-global/bin", ".bun/bin", ".antigravity/bin"] {
+            sources.push(home.join(rel).into_os_string());
+        }
+    }
+    for sys_dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        sources.push(OsString::from(sys_dir));
+    }
+    merge_path_entries(sources)
+}
+
+#[cfg(windows)]
+fn expand_windows_env_vars(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let name = &after[..end];
+            if !name.is_empty() {
+                if let Ok(val) = std::env::var(name) {
+                    out.push_str(&val);
+                } else {
+                    out.push('%');
+                    out.push_str(name);
+                    out.push('%');
+                }
+            } else {
+                out.push_str("%%");
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(windows)]
+fn read_windows_registry_path(root: winreg::RegKey, subkey: &str) -> Option<OsString> {
+    let key = root.open_subkey(subkey).ok()?;
+    let raw: String = key.get_value("Path").ok()?;
+    let expanded = expand_windows_env_vars(&raw);
+    if expanded.trim().is_empty() {
+        return None;
+    }
+    Some(OsString::from(expanded))
+}
+
+#[cfg(windows)]
+fn enriched_path() -> Option<OsString> {
+    let mut sources: Vec<OsString> = Vec::new();
+    if let Some(inherited) = std::env::var_os("PATH") {
+        sources.push(inherited);
+    }
+    if let Some(user_path) = read_windows_registry_path(
+        winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER),
+        "Environment",
+    ) {
+        sources.push(user_path);
+    }
+    if let Some(machine_path) = read_windows_registry_path(
+        winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE),
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+    ) {
+        sources.push(machine_path);
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        for rel in [r".local\bin", r".bun\bin", r".antigravity\bin"] {
+            sources.push(profile.join(rel).into_os_string());
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+        sources.push(appdata.join("npm").into_os_string());
+    }
+    merge_path_entries(sources)
+}
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -263,6 +464,9 @@ fn start_blocking(app: &AppHandle) {
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(log_err.map(Stdio::from).unwrap_or_else(Stdio::null));
+    if let Some(path) = enriched_path() {
+        cmd.env("PATH", path);
+    }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 

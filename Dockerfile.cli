@@ -1,0 +1,84 @@
+# syntax=docker/dockerfile:1
+#
+# Single-user self-hosted Cognitrix image with Node.js 22 and coding-agent CLI
+# harness install hooks (Claude Code, Codex, GitHub Copilot CLI, OpenCode, and
+# Antigravity CLI). See docs/self-hosted-cli-only.md.
+#
+#   docker build -f Dockerfile.cli -t cognitrix-cli .
+#   docker build -f Dockerfile.cli --build-arg INSTALL_NPM_CLIS="@anthropic-ai/claude-code @openai/codex" -t cognitrix-cli .
+
+# --- Frontend build (Node) ---------------------------------------------------
+FROM node:22-slim AS frontend
+RUN corepack enable && corepack prepare pnpm@latest-10 --activate
+WORKDIR /frontend
+COPY frontend/package.json frontend/pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+COPY frontend/ ./
+COPY pyproject.toml /pyproject.toml
+RUN pnpm run build          # outputs /frontend/dist
+
+# --- Runtime (Python + Node 22 + CLI harnesses) ------------------------------
+FROM python:3.12-slim AS runtime
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    TZ=UTC \
+    DISABLE_AUTOUPDATER=1
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        libgl1 libglib2.0-0 curl ca-certificates gnupg ffmpeg openssh-client \
+        git ripgrep jq supervisor \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && test "$(dpkg-query -W -f='${Version}' nodejs | cut -d. -f1)" -ge 22 \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Coding agent CLI harnesses. Override build args to install only the subset
+# you use (pass empty string / 0 to skip).
+ARG INSTALL_NPM_CLIS="@anthropic-ai/claude-code @openai/codex @github/copilot opencode-ai"
+ARG INSTALL_AGY=1
+ARG AGY_VERSION=latest
+RUN if [ -n "${INSTALL_NPM_CLIS}" ]; then \
+        npm install -g --no-fund --no-audit ${INSTALL_NPM_CLIS} \
+        && rm -rf /usr/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-*/vendor/*/codex-resources/voice; \
+    fi \
+    && if [ "${INSTALL_AGY}" = "1" ]; then \
+        echo "Antigravity CLI ${AGY_VERSION}" \
+        && curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin \
+        && test -x /usr/local/bin/agy; \
+    fi \
+    && npm cache clean --force \
+    && rm -rf /root/.cache /root/.npm /tmp/* /tmp/.[!.]*
+
+# Tailscale, for Settings > Tailscale (started only when enabled there).
+COPY --from=docker.io/tailscale/tailscale:stable /usr/local/bin/tailscaled /usr/local/bin/tailscaled
+COPY --from=docker.io/tailscale/tailscale:stable /usr/local/bin/tailscale /usr/local/bin/tailscale
+
+WORKDIR /app
+COPY . /app
+COPY --from=frontend /frontend/dist /app/frontend/dist
+
+RUN pip install -e .
+
+COPY deploy/supervisord.conf /etc/supervisor/cognitrix.conf
+
+# Run as unprivileged user "cognitrix". Mount a persistent volume at
+# /home/cognitrix so both Cognitrix data (~/.cognitrix) and CLI harness logins
+# (~/.claude, ~/.codex, ~/.copilot, ~/.config/opencode, ~/.gemini) survive
+# container restarts.
+RUN groupadd --system --gid 10001 cognitrix \
+    && useradd --system --uid 10001 --gid cognitrix --create-home --home-dir /home/cognitrix cognitrix \
+    && mkdir -p /home/cognitrix/.cognitrix \
+    && chown -R cognitrix:cognitrix /home/cognitrix \
+    && chmod +x /app/deploy/entrypoint.sh
+
+ENV HOME=/home/cognitrix \
+    NPM_CONFIG_PREFIX=/home/cognitrix/.npm-global \
+    PATH="/home/cognitrix/.local/bin:/home/cognitrix/.npm-global/bin:/home/cognitrix/.bun/bin:/home/cognitrix/.antigravity/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+ENTRYPOINT ["/app/deploy/entrypoint.sh"]
+
+EXPOSE 8000
+
+CMD ["/usr/bin/supervisord", "-c", "/etc/supervisor/cognitrix.conf"]
