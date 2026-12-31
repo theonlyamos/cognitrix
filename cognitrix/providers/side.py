@@ -595,8 +595,14 @@ def harness_model_for_tier(
     if src in ('default', 'auto') and key != 'copilot-cli':
         src = ''
 
+    fast_models = {m.strip().lower() for m in HARNESS_FAST_MODELS.get(key, ())}
+
+    def _is_fast_model(model_id: str) -> bool:
+        cleaned = str(model_id or '').strip()
+        return cleaned.lower() in fast_models or bool(_FAST_MODEL_HINT_RE.search(cleaned))
+
     if norm_tier == 'flagship':
-        if src and not _FAST_MODEL_HINT_RE.search(src):
+        if src and not _is_fast_model(src):
             if not live_set or src in live_set:
                 return src
         preferred = HARNESS_FLAGSHIP_MODELS.get(key, ())
@@ -605,7 +611,7 @@ def harness_model_for_tier(
                 if candidate in live_set:
                     return candidate
             for model_id in live:
-                if not _FAST_MODEL_HINT_RE.search(model_id):
+                if not _is_fast_model(model_id):
                     return model_id
             return live[0]
         if preferred:
@@ -621,7 +627,7 @@ def harness_model_for_tier(
             if candidate in live_set:
                 return candidate
         for model_id in live:
-            if _FAST_MODEL_HINT_RE.search(model_id):
+            if _is_fast_model(model_id):
                 return model_id
         return live[0]
     if preferred:

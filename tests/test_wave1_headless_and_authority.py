@@ -542,6 +542,35 @@ def test_harness_model_for_tier_flagship_upgrades_fast_source_when_live_empty(mo
     assert side.harness_model_for_tier('claude-code', 'flagship', source_model='claude-opus-5-6') == 'claude-opus-5-6'
 
 
+def test_harness_model_for_tier_flagship_upgrades_declared_fast_models(monkeypatch):
+    # Empty live cache: declared codex fast models without hint substrings must upgrade.
+    monkeypatch.setattr(side, '_cached_live_models', lambda _p: [])
+    for fast_src in ('gpt-6.1-terra', 'gpt-5.5', 'GPT-6.1-TERRA', 'GPT-5.5'):
+        assert side.harness_model_for_tier('codex', 'flagship', source_model=fast_src) == (
+            side.HARNESS_FLAGSHIP_MODELS['codex'][0]
+        )
+
+    # Populated live cache containing the fast source model + preferred flagship: picks flagship.
+    monkeypatch.setattr(side, '_cached_live_models', lambda _p: ['gpt-6.1-terra', 'gpt-5.5', 'gpt-6.2-sol'])
+    for fast_src in ('gpt-6.1-terra', 'gpt-5.5', 'GPT-6.1-TERRA'):
+        assert side.harness_model_for_tier('codex', 'flagship', source_model=fast_src) == 'gpt-6.2-sol'
+
+    # Populated live cache with no preferred flagship entry: fallback scan skips declared fast models.
+    monkeypatch.setattr(side, '_cached_live_models', lambda _p: ['gpt-6.1-terra', 'gpt-5.5', 'gpt-6.9-custom'])
+    assert side.harness_model_for_tier('codex', 'flagship', source_model='gpt-6.1-terra') == 'gpt-6.9-custom'
+    assert side.harness_model_for_tier('codex', 'flagship', source_model='gpt-5.5') == 'gpt-6.9-custom'
+
+    # copilot-cli 'auto' upgrades to explicit flagship when available and falls back to 'auto' only if alone.
+    monkeypatch.setattr(side, '_cached_live_models', lambda _p: [])
+    assert side.harness_model_for_tier('copilot-cli', 'flagship', source_model='auto') == (
+        side.HARNESS_FLAGSHIP_MODELS['copilot-cli'][0]
+    )
+    monkeypatch.setattr(side, '_cached_live_models', lambda _p: ['auto', 'gpt-6.2-sol'])
+    assert side.harness_model_for_tier('copilot-cli', 'flagship', source_model='auto') == 'gpt-6.2-sol'
+    monkeypatch.setattr(side, '_cached_live_models', lambda _p: ['auto'])
+    assert side.harness_model_for_tier('copilot-cli', 'flagship', source_model='auto') == 'auto'
+
+
 # =============================================================================
 # Wave 1B: Authority policy (Decision 2B), cache invalidation & guest DENY
 # =============================================================================
@@ -644,7 +673,7 @@ async def test_task_authority_restores_trusted_local_for_local_owner_and_denies_
     disabled = User(name='Off', email='off@example.com', password='hash', disabled=True)
     await disabled.save()
 
-    monkeypatch.setattr('cognitrix.tasks.authority.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
 
     task_owned = SimpleNamespace(id='t1', owner_id=str(owner.id))
     for kind in ('system', 'scheduler'):
@@ -678,7 +707,7 @@ async def test_task_authority_restores_trusted_local_for_local_owner_and_denies_
         assert (await reconstruct_tool_context(unowned_run, SimpleNamespace(id='t1', owner_id=None))).host_process_mode is HostProcessMode.DENY
 
     # On DENY host, even local-owner scheduler run stays DENY.
-    monkeypatch.setattr('cognitrix.tasks.authority.signed_in_host_process_mode', lambda: HostProcessMode.DENY)
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.DENY)
     local_run = SimpleNamespace(
         id='r1', task_id='t1', authority_kind='scheduler', authority_id=None,
         requested_by=str(owner.id), trigger_kind='schedule', trigger_event_id=None,
@@ -709,7 +738,7 @@ async def test_task_authority_restores_trusted_local_for_local_owner_and_denies_
     # Host DENY -> even allow_host_clis=True stays DENY.
     assert (await reconstruct_tool_context(run_key_on, task_owned)).host_process_mode is HostProcessMode.DENY
     # Host TRUSTED_LOCAL -> off stays DENY, on gets TRUSTED_LOCAL.
-    monkeypatch.setattr('cognitrix.tasks.authority.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
     assert (await reconstruct_tool_context(run_key_off, task_owned)).host_process_mode is HostProcessMode.DENY
     assert (await reconstruct_tool_context(run_key_on, task_owned)).host_process_mode is HostProcessMode.TRUSTED_LOCAL
 

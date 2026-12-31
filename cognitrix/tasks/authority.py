@@ -4,7 +4,8 @@ from cognitrix.common.process_security import HostProcessMode
 from cognitrix.errors import ExecutionControlError
 from cognitrix.models import User
 from cognitrix.models.api_key import APIKey
-from cognitrix.tools.utils import ToolExecutionContext, signed_in_host_process_mode
+from cognitrix.tools import utils as tool_utils
+from cognitrix.tools.utils import ToolExecutionContext
 
 _UNTRUSTED_TRIGGER_KINDS = frozenset({'webhook', 'remote', 'external', 'public'})
 
@@ -24,7 +25,7 @@ def _run_allowed(key: APIKey, run) -> bool:
 async def _system_or_scheduler_host_mode(run, task) -> HostProcessMode:
     """Restore ``TRUSTED_LOCAL`` for local-owner ``system``/``scheduler`` runs
     on a ``TRUSTED_LOCAL`` host while keeping untrusted/remote triggers ``DENY``."""
-    if signed_in_host_process_mode() != HostProcessMode.TRUSTED_LOCAL:
+    if tool_utils.signed_in_host_process_mode() != HostProcessMode.TRUSTED_LOCAL:
         return HostProcessMode.DENY
 
     trigger_kind = str(getattr(run, "trigger_kind", None) or "").strip().lower()
@@ -81,7 +82,7 @@ async def reconstruct_tool_context(run, task) -> ToolExecutionContext:
             HostProcessMode.TRUSTED_LOCAL
             if (
                 bool(getattr(key, "allow_host_clis", False))
-                and signed_in_host_process_mode() == HostProcessMode.TRUSTED_LOCAL
+                and tool_utils.signed_in_host_process_mode() == HostProcessMode.TRUSTED_LOCAL
             )
             else HostProcessMode.DENY
         )
@@ -109,7 +110,7 @@ async def reconstruct_tool_context(run, task) -> ToolExecutionContext:
             user_id=user_id,
             task_id=task_id,
             run_id=str(run.id),
-            host_process_mode=signed_in_host_process_mode(),
+            host_process_mode=tool_utils.signed_in_host_process_mode(),
         )
 
     if kind not in {"system", "scheduler"}:
