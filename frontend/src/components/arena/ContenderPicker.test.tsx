@@ -597,4 +597,94 @@ describe('ContenderPicker', () => {
     await waitFor(() => expect(apiGet).toHaveBeenCalledTimes(3));
     expect(within(firstSelect).queryByRole('option', { name: 'Claude Code · claude-live-v2' })).not.toBeInTheDocument();
   });
+
+  it('drops provisional live models when a partial (complete: false) replacement arrives or fails', async () => {
+    vi.useFakeTimers();
+    apiGet
+      .mockResolvedValueOnce({
+        data: {
+          models: ['gemini-prev-acct-only'],
+          names: { 'gemini-prev-acct-only': 'Previous Account Model' },
+          live: true,
+          updating: true,
+          provisional: true,
+          complete: false,
+        },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          models: ['gemini-curr-acct-live'],
+          names: { 'gemini-curr-acct-live': 'Current Account Model' },
+          live: true,
+          updating: false,
+          provisional: false,
+          complete: false,
+        },
+      });
+
+    const options: ArenaOptions = {
+      ...BASE_OPTIONS,
+      clis: [
+        {
+          provider: 'antigravity-cli',
+          label: 'Antigravity CLI',
+          models: ['gemini-3.8-flash-medium'],
+          available: true,
+          why: '',
+        },
+      ],
+    };
+
+    render(
+      <PickerHarness
+        options={options}
+        initial={[
+          { agent_id: '', model: 'antigravity-cli/gemini-3.8-flash-medium' },
+          { agent_id: '', model: 'openai/gpt-6.2-sol' },
+        ]}
+      />,
+    );
+
+    const firstSelect = screen.getByRole('combobox', { name: 'Contender 1 model' });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(within(firstSelect).getByRole('option', { name: 'Antigravity CLI · Previous Account Model' })).toBeInTheDocument();
+
+    // Once the verified partial (complete: false) list arrives, the provisional model is discarded.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(UPDATING_POLL_MS);
+    });
+    expect(within(firstSelect).queryByRole('option', { name: 'Antigravity CLI · Previous Account Model' })).not.toBeInTheDocument();
+    expect(within(firstSelect).getByRole('option', { name: 'Antigravity CLI · Current Account Model' })).toBeInTheDocument();
+    expect(within(firstSelect).getByRole('option', { name: 'Antigravity CLI · gemini-3.8-flash-medium' })).toBeInTheDocument();
+
+    // And if a subsequent provisional refresh fails, the provisional model is also discarded.
+    apiGet
+      .mockResolvedValueOnce({
+        data: {
+          models: ['gemini-other-provisional'],
+          names: { 'gemini-other-provisional': 'Other Provisional' },
+          live: true,
+          updating: true,
+          provisional: true,
+          complete: false,
+        },
+      })
+      .mockRejectedValueOnce(new Error('cli failed'));
+    act(() => {
+      clearModelCache();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(within(firstSelect).getByRole('option', { name: 'Antigravity CLI · Other Provisional' })).toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(UPDATING_POLL_MS);
+    });
+    expect(within(firstSelect).queryByRole('option', { name: 'Antigravity CLI · Other Provisional' })).not.toBeInTheDocument();
+    expect(within(firstSelect).getByRole('option', { name: 'Antigravity CLI · gemini-3.8-flash-medium' })).toBeInTheDocument();
+  });
 });

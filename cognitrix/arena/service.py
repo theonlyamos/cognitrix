@@ -189,9 +189,10 @@ def _harness_models(key: str, harness: Any, *, available: bool,
     """Merged model ids and display names for one coding agent CLI.
 
     Starts from ``harness.models`` and matching ``catalog.NOTES``, merges the
-    cached live list when ``available`` (never blocking or spawning a CLI, and
-    never reading host CLI caches when unavailable), and preserves any models
-    already configured on visible agents.
+    cached live list when ``available`` and verified for the current sign-in
+    (never blocking or spawning a CLI, never reading host CLI caches when
+    unavailable, and never baking provisional disk-only caches into the durable
+    base list), and preserves any models already configured on visible agents.
     """
     from cognitrix.providers import catalog, live_models
 
@@ -210,6 +211,8 @@ def _harness_models(key: str, harness: Any, *, available: bool,
                 builtin.append(m_str)
 
     found = live_models._current(key) if available else None
+    if found is not None and found.provisional:
+        found = None
     merged: list[str] = []
     seen: set[str] = set()
     names: dict[str, str] = {}

@@ -843,7 +843,7 @@ async def test_options_preserves_visible_agent_saved_harness_model(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_options_provisional_cache_never_strips_static_harness_models(monkeypatch):
+async def test_options_ignores_provisional_cache_for_durable_harness_models(monkeypatch):
     from cognitrix.providers import harness, live_models
 
     custom = harness.Harness(
@@ -854,8 +854,8 @@ async def test_options_provisional_cache_never_strips_static_harness_models(monk
     harnesses = {'acp:my-acp': custom}
     cached = {
         'acp:my-acp': live_models.ModelList(
-            models=['acp-live-only'],
-            names={'acp-live-only': 'ACP Live Only'},
+            models=['acp-previous-account-only'],
+            names={'acp-previous-account-only': 'Previous Account Only'},
             retired={'acp-retired-in-old-cache': '2026-10-01'},
             complete=True,
             provisional=True,
@@ -866,5 +866,7 @@ async def test_options_provisional_cache_never_strips_static_harness_models(monk
     opts = await service.options('u1')
     acp = opts['clis'][0]
     assert acp['provider'] == 'acp:my-acp'
-    assert acp['models'] == ['acp-static-default', 'acp-retired-in-old-cache', 'acp-live-only']
-    assert acp['names'] == {'acp-live-only': 'ACP Live Only'}
+    # Provisional disk-only caches neither strip static models nor bake
+    # unverified previous-account models/names into the durable cli.models base.
+    assert acp['models'] == ['acp-static-default', 'acp-retired-in-old-cache']
+    assert acp['names'] == {}
