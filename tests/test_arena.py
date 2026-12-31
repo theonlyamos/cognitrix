@@ -840,3 +840,31 @@ async def test_options_preserves_visible_agent_saved_harness_model(monkeypatch):
     assert clis['codex']['models'] == ['gpt-6.3-astra', 'gpt-saved-custom']
     assert 'gpt-sub-agent-ignored' not in clis['codex']['models']
     assert clis['claude-code']['models'][-1] == 'claude-saved-pinned'
+
+
+@pytest.mark.asyncio
+async def test_options_provisional_cache_never_strips_static_harness_models(monkeypatch):
+    from cognitrix.providers import harness, live_models
+
+    custom = harness.Harness(
+        key='acp:my-acp', label='My ACP', program='my-acp',
+        install_hint='install my-acp', models=('acp-static-default', 'acp-retired-in-old-cache'),
+        resumes_with_new_id=False,
+    )
+    harnesses = {'acp:my-acp': custom}
+    cached = {
+        'acp:my-acp': live_models.ModelList(
+            models=['acp-live-only'],
+            names={'acp-live-only': 'ACP Live Only'},
+            retired={'acp-retired-in-old-cache': '2026-10-01'},
+            complete=True,
+            provisional=True,
+        ),
+    }
+    _setup_options_env(monkeypatch, harnesses=harnesses, cached_lists=cached)
+
+    opts = await service.options('u1')
+    acp = opts['clis'][0]
+    assert acp['provider'] == 'acp:my-acp'
+    assert acp['models'] == ['acp-static-default', 'acp-retired-in-old-cache', 'acp-live-only']
+    assert acp['names'] == {'acp-live-only': 'ACP Live Only'}

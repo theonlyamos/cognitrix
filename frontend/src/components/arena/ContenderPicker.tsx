@@ -1,12 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { Select } from '@/lib/components/ui/select';
 import { MAX_CONTENDERS, type ArenaOptions, type ContenderPick } from '@/lib/arena';
 import {
-  EMPTY_MODELS,
   MODELS_CHANGED_EVENT,
   UPDATING_POLL_MS,
-  currentModels,
   fetchProviderModels,
   listKey,
   type LiveModels,
@@ -21,13 +19,7 @@ function cliModelsFor(
   live: LiveModels | undefined,
   keep: string[],
 ): string[] {
-  const found = live ?? EMPTY_MODELS;
-  const base = Array.from(
-    new Set([
-      ...(cli.models ?? []),
-      ...currentModels(cli.provider, found, keep),
-    ].filter(Boolean)),
-  );
+  const base = Array.from(new Set((cli.models ?? []).filter(Boolean)));
   const retired = !live || live.provisional ? {} : live.retired || {};
   const listed = new Set(live?.models ?? []);
   const checkListed = Boolean(live && live.complete && !live.provisional);
@@ -35,6 +27,27 @@ function cliModelsFor(
     (m) => keep.includes(m) || (!(m in retired) && (!checkListed || listed.has(m))),
   );
   return Array.from(new Set([...filteredBase, ...(live?.models ?? []).filter(Boolean)]));
+}
+
+function cliModelLabels(models: string[], names: Record<string, string>): Record<string, string> {
+  const base = Object.fromEntries(models.map((m) => [m, (names[m] || '').trim() || m]));
+  const count = new Map<string, number>();
+  for (const m of models) count.set(base[m], (count.get(base[m]) || 0) + 1);
+  const out: Record<string, string> = {};
+  for (const m of models) {
+    if ((count.get(base[m]) || 0) < 2) {
+      out[m] = base[m];
+      continue;
+    }
+    const cut = m.lastIndexOf('/');
+    out[m] = cut > 0 ? `${base[m]} (${m.slice(0, cut)})` : `${base[m]} (${m})`;
+  }
+  const again = new Map<string, number>();
+  for (const m of models) again.set(out[m], (again.get(out[m]) || 0) + 1);
+  for (const m of models) {
+    if ((again.get(out[m]) || 0) > 1) out[m] = `${base[m]} (${m})`;
+  }
+  return out;
 }
 
 /** Rows of "agent + model": 2 to 4 contenders for a match or a prompt set run. */
@@ -51,12 +64,37 @@ export default function ContenderPicker({ options, value, onChange }: {
     () => (availableKey ? Array.from(new Set(availableKey.split('\0'))) : []),
     [availableKey],
   );
+  const savedAgentModelsByProvider = useMemo(() => {
+    const byProvider = new Map<string, string[]>();
+    for (const a of options.agents) {
+      if (!a.cli || !a.provider) continue;
+      const model = (a.model || '').trim();
+      if (!model) continue;
+      const list = byProvider.get(a.provider);
+      if (list) {
+        if (!list.includes(model)) list.push(model);
+      } else {
+        byProvider.set(a.provider, [model]);
+      }
+    }
+    return byProvider;
+  }, [options.agents]);
   const [liveByProvider, setLiveByProvider] = useState<Record<string, { gen: number; found: LiveModels }>>({});
+  const resetGenRef = useRef(0);
 
   useEffect(() => {
+    setLiveByProvider((prev) => {
+      const active = new Set(availableProviders);
+      const keys = Object.keys(prev);
+      if (keys.every((k) => active.has(k))) return prev;
+      const next: Record<string, { gen: number; found: LiveModels }> = {};
+      for (const k of keys) {
+        if (active.has(k)) next[k] = prev[k];
+      }
+      return next;
+    });
     if (availableProviders.length === 0) return;
     let alive = true;
-    let resetGen = 0;
     const timers = new Map<string, number>();
     const polls = new Map<string, number>();
     const tickets = new Map<string, number>();
@@ -103,7 +141,7 @@ export default function ContenderPicker({ options, value, onChange }: {
     const load = (provider: string) => {
       stopPoll(provider);
       const ticket = (tickets.get(provider) ?? 0) + 1;
-      const gen = resetGen;
+      const gen = resetGenRef.current;
       tickets.set(provider, ticket);
       void fetchProviderModels(provider).then((res) => {
         if (!alive || tickets.get(provider) !== ticket) return;
@@ -134,7 +172,7 @@ export default function ContenderPicker({ options, value, onChange }: {
       const key = (e as CustomEvent<{ key?: string }>).detail?.key;
       if (!key) return;
       if (key === '*') {
-        resetGen += 1;
+        resetGenRef.current += 1;
         for (const provider of availableProviders) {
           polls.set(provider, 0);
           load(provider);
@@ -173,9 +211,13 @@ export default function ContenderPicker({ options, value, onChange }: {
           .map((cli) => {
             const prefix = `${cli.provider}/`;
             const selectedModel = pick.model.startsWith(prefix) ? pick.model.slice(prefix.length) : '';
-            const keep = selectedModel ? [selectedModel] : [];
+            const savedForCli = savedAgentModelsByProvider.get(cli.provider) ?? [];
+            const keep = selectedModel ? [selectedModel, ...savedForCli] : savedForCli;
             const live = cli.available ? liveByProvider[cli.provider]?.found : undefined;
-            return { cli, models: cliModelsFor(cli, live, keep) };
+            const models = cliModelsFor(cli, live, keep);
+            const mergedNames = { ...(cli.names ?? {}), ...(live?.names ?? {}) };
+            const labels = cliModelLabels(models, mergedNames);
+            return { cli, models, labels };
           })
           .filter((group) => group.models.length > 0);
         const hasSelectedModel = !pick.model
@@ -218,7 +260,7 @@ export default function ContenderPicker({ options, value, onChange }: {
                   ))}
                 </optgroup>
               )}
-              {cliGroups.map(({ cli, models }) => (
+              {cliGroups.map(({ cli, models, labels }) => (
                 <optgroup key={cli.provider} label={cli.label}>
                   {models.map((model) => (
                     <option
@@ -227,7 +269,7 @@ export default function ContenderPicker({ options, value, onChange }: {
                       disabled={!cli.available}
                       title={cli.why || undefined}
                     >
-                      {`${cli.label} · ${model}`}
+                      {`${cli.label} · ${labels[model]}`}
                     </option>
                   ))}
                 </optgroup>

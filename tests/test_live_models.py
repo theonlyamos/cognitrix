@@ -833,6 +833,44 @@ def test_claude_code_cached_preserves_claude_models_and_names(monkeypatch):
     assert live_models.unavailable('claude-code', 'sonnet') is False
 
 
+def test_current_marks_unverified_disk_only_cache_as_provisional(tmp_path, monkeypatch):
+    (tmp_path / 'agy').write_text('x')
+    monkeypatch.setattr(cli_models, 'program', lambda key: str(tmp_path / 'agy'))
+    monkeypatch.setattr(
+        cli_models,
+        'fetch',
+        lambda key: live_models.ModelList(
+            models=['gemini-4-neon-high'],
+            names={'gemini-4-neon-high': 'Gemini 4 Neon (High)'},
+            retired={'gemini-3.8-flash-medium': '2026-12-01'},
+            complete=True,
+        ),
+    )
+
+    live_models.get('antigravity-cli')
+    in_mem = live_models._current('antigravity-cli')
+    assert in_mem is not None
+    assert in_mem.provisional is False
+    assert in_mem.public(live=True)['complete'] is True
+    assert live_models.retired_ids('antigravity-cli') == {'gemini-3.8-flash-medium'}
+    assert live_models.unavailable('antigravity-cli', 'gemini-3.8-flash-medium') is True
+
+    # Simulate an engine restart (memory cleared, disk cache remains) for an
+    # unverified CLI sign-in: _current must mark it provisional so callers
+    # never trust it to hide built-in models or mark models retired.
+    live_models._memory.clear()
+    from_disk = live_models._current('antigravity-cli')
+    assert from_disk is not None
+    assert from_disk.provisional is True
+    assert from_disk.models == ['gemini-4-neon-high']
+    pub = from_disk.public(live=True)
+    assert pub['provisional'] is True
+    assert pub['complete'] is False
+    assert pub['retired'] == {}
+    assert live_models.retired_ids('antigravity-cli') == set()
+    assert live_models.unavailable('antigravity-cli', 'gemini-3.8-flash-medium') is False
+
+
 # ── the route ────────────────────────────────────────────────────────────
 
 

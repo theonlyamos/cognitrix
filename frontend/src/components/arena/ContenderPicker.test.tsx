@@ -7,6 +7,7 @@ import {
   MODELS_CHANGED_EVENT,
   UPDATING_POLL_MS,
   clearModelCache,
+  fetchProviderModels,
   listKey,
   type LiveModels,
 } from '@/lib/liveModels';
@@ -381,5 +382,219 @@ describe('ContenderPicker', () => {
       { agent_id: '', model: 'claude-code/claude-opus-5-6' },
       { agent_id: '', model: 'codex/gpt-6.3-astra' },
     ]);
+  });
+
+  it('does not resurrect backend-filtered retired models before live fetch finishes or on failure', async () => {
+    let resolveFetch: (v: { data: LiveModels }) => void = () => {};
+    apiGet.mockImplementation(() => new Promise((resolve) => { resolveFetch = resolve; }));
+
+    // Backend already stripped retired/unlisted models (e.g. claude-fable-5-2, claude-haiku-5-5)
+    // from cli.models. ContenderPicker must NOT pull them back from static MODELS['claude-code'].
+    const options: ArenaOptions = {
+      ...BASE_OPTIONS,
+      clis: [
+        { provider: 'claude-code', label: 'Claude Code', models: ['claude-opus-5-6'], available: true, why: '' },
+        { provider: 'codex', label: 'Codex', models: ['gpt-6.3-astra'], available: false, why: 'Not signed in' },
+      ],
+    };
+
+    render(
+      <PickerHarness
+        options={options}
+        initial={[
+          { agent_id: '', model: 'claude-code/claude-opus-5-6' },
+          { agent_id: '', model: 'openai/gpt-6.2-sol' },
+        ]}
+      />,
+    );
+
+    const firstSelect = screen.getByRole('combobox', { name: 'Contender 1 model' });
+    expect(within(firstSelect).queryByRole('option', { name: 'Claude Code · claude-fable-5-2' })).not.toBeInTheDocument();
+    expect(within(firstSelect).queryByRole('option', { name: 'Claude Code · claude-haiku-5-5' })).not.toBeInTheDocument();
+    expect(within(firstSelect).queryByRole('option', { name: 'Codex · gpt-5.5' })).not.toBeInTheDocument();
+
+    resolveFetch({ data: { models: [], live: false, failed: true } });
+    await waitFor(() => expect(apiGet).toHaveBeenCalledTimes(1));
+    expect(within(firstSelect).queryByRole('option', { name: 'Claude Code · claude-fable-5-2' })).not.toBeInTheDocument();
+    expect(within(firstSelect).getByRole('option', { name: 'Claude Code · claude-opus-5-6' })).toBeInTheDocument();
+  });
+
+  it('keeps visible agents saved harness models even when live fetch returns complete: true', async () => {
+    apiGet.mockResolvedValue({
+      data: { models: ['gpt-6.3-astra'], complete: true, live: true },
+    });
+
+    const options: ArenaOptions = {
+      ...BASE_OPTIONS,
+      agents: [
+        { id: 'a1', name: 'Coder', provider: 'codex', model: 'gpt-saved-custom', cli: true, main: true },
+      ],
+      clis: [
+        {
+          provider: 'codex',
+          label: 'Codex',
+          models: ['gpt-6.3-astra', 'gpt-unlisted-other', 'gpt-saved-custom'],
+          available: true,
+          why: '',
+        },
+      ],
+    };
+
+    render(
+      <PickerHarness
+        options={options}
+        initial={[
+          { agent_id: '', model: 'openai/gpt-6.2-sol' },
+          { agent_id: '', model: 'codex/gpt-6.3-astra' },
+        ]}
+      />,
+    );
+
+    const firstSelect = screen.getByRole('combobox', { name: 'Contender 1 model' });
+    await waitFor(() => {
+      expect(within(firstSelect).queryByRole('option', { name: 'Codex · gpt-unlisted-other' })).not.toBeInTheDocument();
+    });
+    expect(within(firstSelect).getByRole('option', { name: 'Codex · gpt-saved-custom' })).toBeInTheDocument();
+  });
+
+  it('renders backend cli.names and live.names display names and disambiguates duplicate names', async () => {
+    apiGet.mockImplementation(async (path: string) => {
+      if (path === '/providers/antigravity-cli/models') {
+        return {
+          data: {
+            models: ['gemini-4-neon-high', 'gemini-4-carbon-high'],
+            names: {
+              'gemini-4-neon-high': 'Gemini 4 Neon Live',
+              'gemini-4-carbon-high': 'Gemini 4 Carbon (High)',
+            },
+            live: true,
+          },
+        };
+      }
+      if (path === '/providers/opencode/models') {
+        return {
+          data: {
+            models: ['openai/gpt-5.5', 'github-copilot/gpt-5.5'],
+            names: {
+              'openai/gpt-5.5': 'GPT-5.5',
+              'github-copilot/gpt-5.5': 'GPT-5.5',
+            },
+            live: true,
+          },
+        };
+      }
+      throw new Error(`Unexpected GET ${path}`);
+    });
+
+    const options: ArenaOptions = {
+      ...BASE_OPTIONS,
+      clis: [
+        {
+          provider: 'antigravity-cli',
+          label: 'Antigravity CLI',
+          models: ['gemini-4-neon-high'],
+          names: { 'gemini-4-neon-high': 'Gemini 4 Neon Cached' },
+          available: true,
+          why: '',
+        },
+        {
+          provider: 'opencode',
+          label: 'OpenCode',
+          models: ['openai/gpt-5.5'],
+          available: true,
+          why: '',
+        },
+      ],
+    };
+
+    render(
+      <PickerHarness
+        options={options}
+        initial={[
+          { agent_id: '', model: 'antigravity-cli/gemini-4-neon-high' },
+          { agent_id: '', model: 'opencode/openai/gpt-5.5' },
+        ]}
+      />,
+    );
+
+    const firstSelect = screen.getByRole('combobox', { name: 'Contender 1 model' });
+    await waitFor(() => {
+      expect(within(firstSelect).getByRole('option', { name: 'Antigravity CLI · Gemini 4 Neon Live' })).toBeInTheDocument();
+    });
+    expect(within(firstSelect).getByRole('option', { name: 'Antigravity CLI · Gemini 4 Carbon (High)' })).toBeInTheDocument();
+    expect(within(firstSelect).getByRole('option', { name: 'OpenCode · GPT-5.5 (openai)' })).toHaveValue('opencode/openai/gpt-5.5');
+    expect(within(firstSelect).getByRole('option', { name: 'OpenCode · GPT-5.5 (github-copilot)' })).toHaveValue('opencode/github-copilot/gpt-5.5');
+  });
+
+  it('prunes stale live entries when a harness becomes unavailable and handles single-provider change events', async () => {
+    apiGet
+      .mockResolvedValueOnce({ data: { models: ['claude-opus-5-6', 'claude-live-v1'], live: true } })
+      .mockResolvedValueOnce({ data: { models: ['claude-opus-5-6', 'claude-live-v2'], live: true } })
+      .mockRejectedValueOnce(new Error('offline'));
+
+    const availableOptions: ArenaOptions = {
+      ...BASE_OPTIONS,
+      clis: [
+        { provider: 'claude-code', label: 'Claude Code', models: ['claude-opus-5-6'], available: true, why: '' },
+      ],
+    };
+    const unavailableOptions: ArenaOptions = {
+      ...BASE_OPTIONS,
+      clis: [
+        { provider: 'claude-code', label: 'Claude Code', models: ['claude-opus-5-6'], available: false, why: 'Blocked' },
+      ],
+    };
+
+    const { rerender } = render(
+      <PickerHarness
+        options={availableOptions}
+        initial={[
+          { agent_id: '', model: 'claude-code/claude-opus-5-6' },
+          { agent_id: '', model: 'openai/gpt-6.2-sol' },
+        ]}
+      />,
+    );
+
+    const firstSelect = screen.getByRole('combobox', { name: 'Contender 1 model' });
+    await waitFor(() => {
+      expect(within(firstSelect).getByRole('option', { name: 'Claude Code · claude-live-v1' })).toBeInTheDocument();
+    });
+
+    // Single-provider refresh from another picker fires MODELS_CHANGED_EVENT for that provider.
+    await act(async () => {
+      await fetchProviderModels('claude-code', { refresh: true, origin: 999 });
+    });
+    await waitFor(() => {
+      expect(within(firstSelect).getByRole('option', { name: 'Claude Code · claude-live-v2' })).toBeInTheDocument();
+    });
+    expect(apiGet).toHaveBeenCalledTimes(2);
+
+    // Harness becomes unavailable -> live entry is pruned.
+    rerender(
+      <PickerHarness
+        options={unavailableOptions}
+        initial={[
+          { agent_id: '', model: 'claude-code/claude-opus-5-6' },
+          { agent_id: '', model: 'openai/gpt-6.2-sol' },
+        ]}
+      />,
+    );
+    expect(within(firstSelect).queryByRole('option', { name: 'Claude Code · claude-live-v2' })).not.toBeInTheDocument();
+
+    // Harness becomes available again, cache cleared, fetch fails -> pruned entry does not reappear.
+    act(() => {
+      clearModelCache();
+    });
+    rerender(
+      <PickerHarness
+        options={availableOptions}
+        initial={[
+          { agent_id: '', model: 'claude-code/claude-opus-5-6' },
+          { agent_id: '', model: 'openai/gpt-6.2-sol' },
+        ]}
+      />,
+    );
+    await waitFor(() => expect(apiGet).toHaveBeenCalledTimes(3));
+    expect(within(firstSelect).queryByRole('option', { name: 'Claude Code · claude-live-v2' })).not.toBeInTheDocument();
   });
 });
