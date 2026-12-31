@@ -798,6 +798,41 @@ def test_claude_code_is_the_anthropic_list_as_is(monkeypatch):
     assert live_models.retired_ids('claude-code') == {'claude-old'}
 
 
+def test_claude_code_cached_preserves_claude_models_and_names(monkeypatch):
+    assert live_models._claude_code_cached() is None
+
+    monkeypatch.setattr(live_models, 'fetch', lambda t: live_models.ModelList(
+        models=['claude-opus-5-6', 'other-vendor-1', 'claude-sonnet-5-6'],
+        names={
+            'claude-opus-5-6': 'Claude Opus 5.6',
+            'other-vendor-1': 'Other Vendor',
+            'claude-sonnet-5-6': 'Claude Sonnet 5.6',
+        },
+        retired={'claude-old-3': '2027-01-22', 'other-retired': '2027-02-01'},
+        complete=True,
+    ))
+    anth, _ = live_models.get('anthropic')
+
+    cached = live_models._current('claude-code')
+    assert cached is not None
+    assert cached.provider == 'claude-code'
+    assert cached.models == ['claude-opus-5-6', 'claude-sonnet-5-6']
+    assert cached.names == {
+        'claude-opus-5-6': 'Claude Opus 5.6',
+        'claude-sonnet-5-6': 'Claude Sonnet 5.6',
+    }
+    assert cached.retired == {'claude-old-3': '2027-01-22'}
+    assert cached.complete is False
+    assert cached.fetched_at == anth.fetched_at
+    assert cached.source == anth.source
+
+    # retired_ids and unavailable keep identical semantics (partial list: aliases stay allowed).
+    assert live_models.retired_ids('claude-code') == {'claude-old-3'}
+    assert live_models.unavailable('claude-code', 'claude-old-3') is True
+    assert live_models.unavailable('claude-code', 'other-retired') is False
+    assert live_models.unavailable('claude-code', 'sonnet') is False
+
+
 # ── the route ────────────────────────────────────────────────────────────
 
 

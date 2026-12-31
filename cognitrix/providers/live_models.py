@@ -454,7 +454,15 @@ def _claude_code_cached() -> ModelList | None:
     found = _current('anthropic')
     if found is None:
         return None
-    return ModelList(retired={m: d for m, d in found.retired.items() if m.startswith('claude-')}, source=found.source)
+    return ModelList(
+        models=[m for m in found.models if m.startswith('claude-')],
+        names={m: n for m, n in found.names.items() if m.startswith('claude-')},
+        retired={m: d for m, d in found.retired.items() if m.startswith('claude-')},
+        complete=False,
+        fetched_at=found.fetched_at,
+        source=found.source,
+        provider='claude-code',
+    )
 
 
 def retired_ids(provider: str) -> set[str]:
