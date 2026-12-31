@@ -110,7 +110,10 @@ export default function ContenderPicker({ options, value, onChange }: {
     const apply = (provider: string, gen: number, next: LiveModels) => {
       setLiveByProvider((prev) => {
         const existing = prev[provider];
-        const missing = next.failed || (!next.live && next.models.length === 0 && !next.fetched_at);
+        const terminalProvisional = Boolean(next.provisional && !next.updating);
+        const missing = next.failed
+          || terminalProvisional
+          || (!next.live && next.models.length === 0 && !next.fetched_at);
         if (
           missing
           && existing
@@ -120,6 +123,12 @@ export default function ContenderPicker({ options, value, onChange }: {
         ) {
           if (!existing.found.updating) return prev;
           return { ...prev, [provider]: { gen, found: { ...existing.found, updating: false } } };
+        }
+        if (terminalProvisional) {
+          if (!existing) return prev;
+          const updated = { ...prev };
+          delete updated[provider];
+          return updated;
         }
         return { ...prev, [provider]: { gen, found: next } };
       });

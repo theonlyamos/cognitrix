@@ -687,4 +687,74 @@ describe('ContenderPicker', () => {
     expect(within(firstSelect).queryByRole('option', { name: 'Antigravity CLI · Other Provisional' })).not.toBeInTheDocument();
     expect(within(firstSelect).getByRole('option', { name: 'Antigravity CLI · gemini-3.8-flash-medium' })).toBeInTheDocument();
   });
+
+  it('discards terminal provisional responses (provisional: true without updating) when backend refresh fails', async () => {
+    vi.useFakeTimers();
+    apiGet
+      .mockResolvedValueOnce({
+        data: {
+          models: ['gemini-prev-acct-only'],
+          names: { 'gemini-prev-acct-only': 'Previous Account Model' },
+          live: true,
+          updating: true,
+          provisional: true,
+          complete: false,
+          fetched_at: '2026-12-31T23:00:00Z',
+        },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          models: ['gemini-prev-acct-only'],
+          names: { 'gemini-prev-acct-only': 'Previous Account Model' },
+          live: false,
+          provisional: true,
+          complete: false,
+          fetched_at: '2026-12-31T23:00:00Z',
+        },
+      });
+
+    const options: ArenaOptions = {
+      ...BASE_OPTIONS,
+      clis: [
+        {
+          provider: 'antigravity-cli',
+          label: 'Antigravity CLI',
+          models: ['gemini-3.8-flash-medium'],
+          available: true,
+          why: '',
+        },
+      ],
+    };
+
+    render(
+      <PickerHarness
+        options={options}
+        initial={[
+          { agent_id: '', model: 'antigravity-cli/gemini-3.8-flash-medium' },
+          { agent_id: '', model: 'openai/gpt-6.2-sol' },
+        ]}
+      />,
+    );
+
+    const firstSelect = screen.getByRole('combobox', { name: 'Contender 1 model' });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(within(firstSelect).getByRole('option', { name: 'Antigravity CLI · Previous Account Model' })).toBeInTheDocument();
+
+    // Backend background refresh fails and returns HTTP 200 with provisional: true, live: false, updating: false.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(UPDATING_POLL_MS);
+    });
+    expect(apiGet).toHaveBeenCalledTimes(2);
+    expect(within(firstSelect).queryByRole('option', { name: 'Antigravity CLI · Previous Account Model' })).not.toBeInTheDocument();
+    expect(within(firstSelect).getByRole('option', { name: 'Antigravity CLI · gemini-3.8-flash-medium' })).toBeInTheDocument();
+
+    // Polling stops once the terminal response arrives.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(UPDATING_POLL_MS * 3);
+    });
+    expect(apiGet).toHaveBeenCalledTimes(2);
+  });
 });
