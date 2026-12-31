@@ -306,11 +306,63 @@ async def answer_viewer(page: ArtifactPage, comment: ArtifactComment) -> str:
 async def _answer(page: ArtifactPage, comment: ArtifactComment) -> None:
     from cognitrix import usage
     from cognitrix.agents.access import find_visible_agent
+    from cognitrix.providers import harness, side
     from cognitrix.sessions.side_questions import _load_llm
 
     try:
         agent = await find_visible_agent(page.owner_id, agent_id=page.agent_id)
-        llm = _load_llm(agent) if agent is not None else None
+        raw_llm = getattr(agent, 'llm', None) if agent is not None else None
+        raw_provider = str(getattr(raw_llm, 'provider', '') or '').strip().lower()
+        if (
+            raw_llm is not None
+            and not getattr(raw_llm, 'is_headless_harness', False)
+            and harness.is_harness(raw_provider)
+        ):
+            key = harness.harness_key(raw_provider)
+            if key in harness.STRICT_TOOL_FREE_HARNESSES:
+                model = side.harness_model_for_tier(
+                    key, tier='fast', source_model=str(getattr(raw_llm, 'model', '') or ''),
+                )
+                llm = side.HeadlessHarnessLLM(
+                    provider=key,
+                    model=model,
+                    tier='fast',
+                    strict_tool_free=True,
+                    timeout=ANSWER_TIMEOUT,
+                )
+            else:
+                llm, _why = side.background_llm(raw_llm, tier='fast', strict_tool_free=True)
+                if llm is not None and getattr(llm, 'is_headless_harness', False):
+                    llm.timeout = ANSWER_TIMEOUT
+        else:
+            llm = _load_llm(agent) if agent is not None else None
+            if llm is not None:
+                loaded_provider = str(getattr(llm, 'provider', '') or '').strip().lower()
+                if harness.is_harness(loaded_provider):
+                    key = harness.harness_key(loaded_provider)
+                    if not getattr(llm, 'is_headless_harness', False):
+                        if key in harness.STRICT_TOOL_FREE_HARNESSES:
+                            model = side.harness_model_for_tier(
+                                key, tier='fast', source_model=str(getattr(llm, 'model', '') or ''),
+                            )
+                            llm = side.HeadlessHarnessLLM(
+                                provider=key,
+                                model=model,
+                                tier='fast',
+                                strict_tool_free=True,
+                                timeout=ANSWER_TIMEOUT,
+                            )
+                        else:
+                            llm, _why = side.background_llm(llm, tier='fast', strict_tool_free=True)
+                            if llm is not None and getattr(llm, 'is_headless_harness', False):
+                                llm.timeout = ANSWER_TIMEOUT
+                    elif not getattr(llm, 'strict_tool_free', False):
+                        if key in harness.STRICT_TOOL_FREE_HARNESSES:
+                            llm = llm.model_copy(update={'strict_tool_free': True, 'timeout': ANSWER_TIMEOUT})
+                        else:
+                            llm, _why = side.background_llm(llm, tier='fast', strict_tool_free=True)
+                            if llm is not None and getattr(llm, 'is_headless_harness', False):
+                                llm.timeout = ANSWER_TIMEOUT
         if llm is None:
             return
         # Answer from what this viewer can see: the owner may share an older

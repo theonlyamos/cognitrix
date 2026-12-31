@@ -22,7 +22,11 @@ from cognitrix.tasks.automation import (
 )
 from cognitrix.tasks.base import Task
 from cognitrix.tasks.run import TaskRun, TaskRunStatus
-from cognitrix.tools.utils import ToolExecutionContext, set_execution_context
+from cognitrix.tools.utils import (
+    _DEFAULT_EXECUTION_CONTEXT,
+    ToolExecutionContext,
+    set_execution_context,
+)
 
 NOW = datetime(2030, 6, 1, 12, 0, 0)
 
@@ -87,7 +91,7 @@ def in_run():
             user_id='u1', task_id=str(task.id), run_id=str(run.id))))
 
     yield bind
-    set_execution_context(ToolExecutionContext())
+    set_execution_context(_DEFAULT_EXECUTION_CONTEXT)
 
 
 async def _call(tool, **params):

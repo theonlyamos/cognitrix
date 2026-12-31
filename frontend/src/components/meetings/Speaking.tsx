@@ -7,7 +7,16 @@ import { getSpeechOptions, onSpeechOptionsChanged, voiceLabel, type SpeechProvid
 import type { MicMode, VoiceEngine } from '@/components/meetings/types';
 import { tr } from '@/lib/i18n';
 
-/** The voice services and their voices, and which have a key. */
+/** The voice services and their voices, and which are ready (keyed or local offline TTS). */
+type SpeechProviderMeta = SpeechProviderOption & { needs_key?: boolean };
+
+const isKeylessSpeech = (provider: SpeechProviderOption): boolean =>
+  provider.id === 'local' || (provider as SpeechProviderMeta).needs_key === false;
+
+export function hasReadySpeech(providers: SpeechProviderOption[] | null): boolean {
+  return Boolean(providers?.some((p) => p.ready));
+}
+
 export function useVoiceServices(open = true) {
   const [providers, setProviders] = useState<SpeechProviderOption[] | null>(null);
   useEffect(() => {
@@ -91,7 +100,7 @@ export function VoicePicker({ label, service, value, onChange }: {
             setTyping(next === OTHER_VOICE);
             if (next !== OTHER_VOICE) onChange(next);
           }}>
-          <option value="">{service ? tr('ui.meetings.speaking.labelDefault', { label: service.label }) : tr('ui.meetings.speaking.noVoiceKeyYet')}</option>
+          <option value="">{service ? tr('ui.meetings.speaking.labelDefault', { label: service.label }) : tr('ui.meetings.speaking.noVoiceReadyYet')}</option>
           {service?.voices.map((v) => <option key={v} value={v}>{voiceLabel(service, v)}</option>)}
           {service?.custom_voices && <option value={OTHER_VOICE}>{tr('ui.meetings.speaking.anotherVoiceId')}</option>}
         </Select>
@@ -112,8 +121,16 @@ export function ServicePicker({ label, providers, value, onChange }: {
     <label className="flex flex-col gap-1 text-[12px] text-fg-dim">
       {label}
       <Select value={value} onChange={(e) => onChange(e.target.value)} className="h-9">
-        <option value="">{tr('ui.meetings.speaking.firstWithAKey')}</option>
-        {(providers ?? []).map((p) => <option key={p.id} value={p.id} disabled={!p.ready}>{p.ready ? p.label : tr('ui.meetings.speaking.labelNoKey', { label: p.label })}</option>)}
+        <option value="">{tr('ui.meetings.speaking.automaticFirstReady')}</option>
+        {(providers ?? []).map((p) => (
+          <option key={p.id} value={p.id} disabled={!p.ready}>
+            {p.ready
+              ? p.label
+              : isKeylessSpeech(p)
+                ? tr('ui.meetings.speaking.labelNotInstalled', { label: p.label })
+                : tr('ui.meetings.speaking.labelNoKey', { label: p.label })}
+          </option>
+        ))}
       </Select>
     </label>
   );
@@ -123,8 +140,8 @@ export function NoVoiceKey({ providers }: { providers: SpeechProviderOption[] | 
   if (!providers || providers.some((p) => p.ready)) return null;
   return (
     <p className="text-[12px] text-warn-ink">
-      {tr('ui.meetings.speaking.speakingNeedsAnOpenaiOr')}{' '}
-      <Link to="/settings/voice" className="text-accent-ink hover:underline">{tr('ui.meetings.speaking.addOneUnderSettingsVoice')}</Link>
+      {tr('ui.meetings.speaking.speakingOutLoudNeedsA')}{' '}
+      <Link to="/settings/voice" className="text-accent-ink hover:underline">{tr('ui.meetings.speaking.configureVoiceUnderSettingsVoice')}</Link>
     </p>
   );
 }

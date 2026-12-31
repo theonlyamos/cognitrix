@@ -688,6 +688,13 @@ def override(name: str, value: str | None) -> None:
         _overrides.pop(name, None)
     else:
         _overrides[name] = value
+    if name in ('COGNITRIX_ALLOW_SIGNUP', 'COGNITRIX_ALLOW_HOST_CLIS'):
+        try:
+            from cognitrix.tools.utils import invalidate_host_cli_policy_cache
+
+            invalidate_host_cli_policy_cache()
+        except Exception:
+            pass
 
 
 # Numbers the code reads with int(), so a fraction would not load.
@@ -781,6 +788,13 @@ def set_many(changes: dict[str, Any]) -> None:
                 values.pop(name, None)
         raw[VALUES] = values
         _write_file(raw)
+    if 'COGNITRIX_ALLOW_SIGNUP' in cleaned or 'COGNITRIX_ALLOW_HOST_CLIS' in cleaned:
+        try:
+            from cognitrix.tools.utils import invalidate_host_cli_policy_cache
+
+            invalidate_host_cli_policy_cache()
+        except Exception:
+            pass
 
 
 SETUP_DONE = 'server_setup_done'

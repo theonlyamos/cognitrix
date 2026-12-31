@@ -49,40 +49,334 @@ SKIP_FILES = frozenset({'.DS_Store', 'Thumbs.db'})
 CLI_KEYS = {
     'claude': (('anthropic', 'ANTHROPIC_API_KEY'),),
     'codex': (('openai', 'OPENAI_API_KEY'), ('openai', 'CODEX_API_KEY')),
+    'copilot': (('github', 'COPILOT_GITHUB_TOKEN'), ('github', 'GH_TOKEN'), ('github', 'GITHUB_TOKEN')),
+    'opencode': (
+        ('anthropic', 'ANTHROPIC_API_KEY'),
+        ('openai', 'OPENAI_API_KEY'),
+        ('google', 'GEMINI_API_KEY'),
+        ('google', 'GOOGLE_GENERATIVE_AI_API_KEY'),
+        ('openrouter', 'OPENROUTER_API_KEY'),
+    ),
     # Antigravity signs in with the OS keyring, which the sandbox doesn't
     # have; with modelProvider "gemini" it uses GEMINI_API_KEY instead.
     'antigravity': (('google', 'GEMINI_API_KEY'),),
 }
 SANDBOX_CLIS = tuple(CLI_KEYS)
+_CLI_ALIASES = {
+    'claude-code': 'claude',
+    'claude_code': 'claude',
+    'codex-cli': 'codex',
+    'copilot-cli': 'copilot',
+    'copilot_cli': 'copilot',
+    'opencode-cli': 'opencode',
+    'opencode_cli': 'opencode',
+    'opencode-ai': 'opencode',
+    'antigravity-cli': 'antigravity',
+    'antigravity_cli': 'antigravity',
+    'agy': 'antigravity',
+}
 # The app's own CLI is in the sandbox image too (sandbox/desktop/Dockerfile).
 # A command that runs it gets the person's model keys the same way the coding
 # CLIs do: as placeholders the key proxy fills in for each provider's API host.
-COGNITRIX_CLI_KEYS = (('anthropic', 'ANTHROPIC_API_KEY'), ('openai', 'OPENAI_API_KEY'),
-                      ('google', 'GOOGLE_API_KEY'), ('google', 'GEMINI_API_KEY'))
+COGNITRIX_CLI_KEYS = (
+    ('anthropic', 'ANTHROPIC_API_KEY'),
+    ('openai', 'OPENAI_API_KEY'),
+    ('google', 'GOOGLE_API_KEY'),
+    ('google', 'GEMINI_API_KEY'),
+    ('openrouter', 'OPENROUTER_API_KEY'),
+)
 # `cognitrix` or `cognitrix-python` as a command (at the start, or after ; & | ( $( and
 # any VAR=value before it), not a folder or file that happens to be called that.
 _COGNITRIX_COMMAND = re.compile(r'(?:^|[;&|(\n]|\$\()\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:/usr/local/bin/)?'
                                 r'cognitrix(?:-python)?(?=\s|$|[;&|)])')
 
-# Run before agy in the sandbox: point it at the Gemini API key (merging into
-# any settings already in the home volume). jq is in the sandbox image.
+# Optional host-to-sandbox MCP bridge settings.
+SANDBOX_MCP_BRIDGE_ENV = 'COGNITRIX_SANDBOX_MCP_BRIDGE'
+SANDBOX_MCP_BRIDGE_BIND_ENV = 'COGNITRIX_SANDBOX_MCP_BRIDGE_BIND'
+SANDBOX_MCP_BRIDGE_HOST_ENV = 'COGNITRIX_SANDBOX_MCP_BRIDGE_HOST'
+MCP_BRIDGE_URL_ENV = 'COGNITRIX_MCP_BRIDGE_URL'
+MCP_BRIDGE_TOKEN_ENV = 'COGNITRIX_MCP_BRIDGE_TOKEN'
+_TRUTHY = frozenset({'1', 'true', 'yes', 'on'})
+_FALSY = frozenset({'0', 'false', 'no', 'off'})
+
+# Run before agy in the sandbox: when a Gemini API key is supplied, point agy
+# at the Gemini API provider (merging into any settings already in the home
+# volume) without clobbering a native sign-in when no API key is passed.
 AGY_SANDBOX_SETUP = (
+    'if [ -n "${GEMINI_API_KEY:-}" ]; then '
     'f="$HOME/.gemini/antigravity-cli/settings.json"; mkdir -p "${f%/*}" && '
     'if [ -s "$f" ]; then jq \'.modelProvider = "gemini"\' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; '
-    'else printf \'{"modelProvider": "gemini"}\\n\' > "$f"; fi'
+    'else printf \'{"modelProvider": "gemini"}\\n\' > "$f"; fi; '
+    'fi'
 )
 
 
-def sandbox_cli_command(key: str, argv: list[str]) -> str:
-    """The shell command that runs a coding agent CLI in the sandbox."""
+def _normalize_cli_key(key: str) -> str:
+    raw = str(key or '').strip().lower()
+    return _CLI_ALIASES.get(raw, raw)
+
+
+def sandbox_mcp_bridge_enabled(*, host_reachable: bool = False) -> bool:
+    """True when host-to-sandbox MCP bridge injection is enabled.
+
+    ``COGNITRIX_SANDBOX_MCP_BRIDGE=1`` enables it explicitly; ``0`` always
+    disables it. When unset, ``host_reachable=True`` enables it for callers
+    that confirmed the sandbox container can reach the host gateway.
+    """
+    raw = os.environ.get(SANDBOX_MCP_BRIDGE_ENV)
+    if raw is None:
+        raw = app_setting(SANDBOX_MCP_BRIDGE_ENV, '')
+    cleaned = str(raw or '').strip().lower()
+    if cleaned in _FALSY:
+        return False
+    if cleaned in _TRUTHY:
+        return True
+    return bool(host_reachable)
+
+
+def sandbox_mcp_bridge_addresses() -> tuple[str, str]:
+    """(bind_host, advertise_host) for an authenticated host-to-sandbox bridge.
+
+    Honors ``COGNITRIX_SANDBOX_MCP_BRIDGE_BIND`` / ``_HOST`` first, otherwise
+    reuses the Docker sandbox manager's gateway detection (``127.0.0.1`` +
+    ``host.docker.internal`` on Docker Desktop; the Docker bridge gateway IP
+    on Linux).
+    """
+    bind = os.environ.get(SANDBOX_MCP_BRIDGE_BIND_ENV, '').strip()
+    host = os.environ.get(SANDBOX_MCP_BRIDGE_HOST_ENV, '').strip()
+    if bind and host:
+        return bind, host
+    try:
+        from cognitrix.computer.sandbox.client import get_manager
+        mgr = get_manager()
+        if hasattr(mgr, '_proxy_addresses'):
+            p_bind, p_host = mgr._proxy_addresses()
+            return bind or p_bind, host or p_host
+    except Exception:
+        pass
+    return bind or '127.0.0.1', host or 'host.docker.internal'
+
+
+def create_sandbox_bridge(**kwargs: Any):
+    """Build a ``harness_bridge.Bridge`` reachable from a sandbox container,
+    always enforcing a per-turn bearer token."""
+    from cognitrix.providers.harness_bridge import Bridge
+
+    if 'bind_host' not in kwargs or 'advertise_host' not in kwargs:
+        bind_default, host_default = sandbox_mcp_bridge_addresses()
+        kwargs.setdefault('bind_host', bind_default)
+        kwargs.setdefault('advertise_host', host_default)
+    kwargs['require_bearer'] = True
+    return Bridge(**kwargs)
+
+
+def _extract_url_host(url: str) -> str:
+    from urllib.parse import urlparse
+
+    try:
+        return (urlparse(str(url or '')).hostname or '').strip()
+    except ValueError:
+        return ''
+
+
+def _merge_no_proxy(existing: str, extra_host: str) -> str:
+    parts: list[str] = []
+    seen: set[str] = set()
+    for chunk in (existing or '').split(',') + (extra_host or '').split(','):
+        item = chunk.strip()
+        if not item:
+            continue
+        low = item.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        parts.append(item)
+    return ','.join(parts)
+
+
+def sandbox_mcp_config(key: str, bridge_url: str, bearer_token: str) -> dict[str, Any]:
+    """MCP client configuration payload for a sandboxed CLI with bearer auth."""
+    from cognitrix.providers.harness_bridge import SERVER_NAME
+
+    canonical = _normalize_cli_key(key)
+    url = str(bridge_url or '').strip()
+    token = str(bearer_token or '').strip()
+    if not url:
+        raise ValueError('Sandbox MCP bridge URL is required.')
+    if not token:
+        raise ValueError('Sandbox MCP bridge requires a per-turn bearer token.')
+    auth = {'Authorization': f'Bearer {token}'}
+    if canonical == 'claude':
+        return {'mcpServers': {SERVER_NAME: {'type': 'http', 'url': url, 'headers': auth}}}
+    if canonical == 'copilot':
+        return {'mcpServers': {SERVER_NAME: {'type': 'http', 'url': url, 'tools': ['*'], 'headers': auth}}}
+    if canonical == 'opencode':
+        return {'mcp': {SERVER_NAME: {'type': 'remote', 'url': url, 'enabled': True, 'oauth': False, 'headers': auth}}}
+    if canonical == 'antigravity':
+        return {'mcpServers': {SERVER_NAME: {'serverUrl': url, 'headers': auth}}}
+    if canonical == 'codex':
+        return {'mcp_servers': {SERVER_NAME: {'url': url, 'bearer_token_env_var': MCP_BRIDGE_TOKEN_ENV}}}
+    raise ValueError(f'Unsupported sandbox CLI for MCP bridge: {key!r}')
+
+
+def _bridge_url_and_token(bridge: Any = None, bridge_url: str = '', bearer_token: str = '') -> tuple[str, str]:
+    url = str(bridge_url or (getattr(bridge, 'url', '') if bridge is not None else '') or '').strip()
+    token = str(bearer_token or (getattr(bridge, 'bearer_token', '') if bridge is not None else '') or '').strip()
+    return url, token
+
+
+def _base_sandbox_cli_command(canonical: str, argv: list[str]) -> str:
     import shlex
+
     command = shlex.join(argv)
-    if key == 'antigravity':
+    if canonical == 'antigravity':
         missing = ("echo \"Antigravity CLI isn't in this sandbox yet. Update the sandbox (Settings, Computer) "
                    "and try again.\" >&2; exit 127")
         return f'if ! command -v agy >/dev/null; then {missing}; fi; {{ {AGY_SANDBOX_SETUP}; }} && {command}'
+    if canonical == 'copilot':
+        missing = ("echo \"GitHub Copilot CLI isn't in this sandbox yet. Update the sandbox (Settings, Computer) "
+                   "and try again.\" >&2; exit 127")
+        return f'if ! command -v copilot >/dev/null; then {missing}; fi; {command}'
+    if canonical == 'opencode':
+        missing = ("echo \"OpenCode isn't in this sandbox yet. Update the sandbox (Settings, Computer) "
+                   "and try again.\" >&2; exit 127")
+        return f'if ! command -v opencode >/dev/null; then {missing}; fi; {command}'
     return command
-PROVIDER_LABELS = {'anthropic': 'an Anthropic', 'openai': 'an OpenAI', 'google': 'a Google (Gemini)'}
+
+
+def _wrap_command_with_mcp_bridge(canonical: str, argv: list[str], bridge_url: str) -> str:
+    import shlex
+
+    from cognitrix.providers.harness_bridge import SERVER_NAME
+
+    if canonical == 'codex':
+        flags = [
+            '-c', f'mcp_servers.{SERVER_NAME}.url={bridge_url}',
+            '-c', f'mcp_servers.{SERVER_NAME}.bearer_token_env_var={MCP_BRIDGE_TOKEN_ENV}',
+            '-c', f'mcp_servers.{SERVER_NAME}.default_tools_approval_mode=approve',
+        ]
+        if argv and argv[-1] == '-':
+            updated = [*argv[:-1], *flags, '-']
+        else:
+            updated = [*argv, *flags]
+        return shlex.join(updated)
+    if canonical == 'opencode':
+        return _base_sandbox_cli_command(canonical, argv)
+    if canonical == 'claude':
+        cmd = shlex.join(argv)
+        return (
+            '__cgx_mcp="$(mktemp "${TMPDIR:-/tmp}/cgx-mcp.XXXXXX.json")" && '
+            'trap \'rm -f "$__cgx_mcp"\' EXIT && '
+            f'(umask 077 && jq -n --arg url "${MCP_BRIDGE_URL_ENV}" --arg auth "Bearer ${MCP_BRIDGE_TOKEN_ENV}" '
+            f'\'{{"mcpServers":{{"{SERVER_NAME}":{{"type":"http","url":$url,"headers":{{"Authorization":$auth}}}}}}}}\' '
+            '> "$__cgx_mcp") && '
+            f'{cmd} --mcp-config "$__cgx_mcp" --allowedTools mcp__{SERVER_NAME}'
+        )
+    if canonical == 'copilot':
+        missing = ("echo \"GitHub Copilot CLI isn't in this sandbox yet. Update the sandbox (Settings, Computer) "
+                   "and try again.\" >&2; exit 127")
+        cmd = shlex.join(argv)
+        return (
+            f'if ! command -v copilot >/dev/null; then {missing}; fi; '
+            '__cgx_mcp="$(mktemp "${TMPDIR:-/tmp}/cgx-mcp.XXXXXX.json")" && '
+            'trap \'rm -f "$__cgx_mcp"\' EXIT && '
+            f'(umask 077 && jq -n --arg url "${MCP_BRIDGE_URL_ENV}" --arg auth "Bearer ${MCP_BRIDGE_TOKEN_ENV}" '
+            f'\'{{"mcpServers":{{"{SERVER_NAME}":{{"type":"http","url":$url,"tools":["*"],'
+            '"headers":{"Authorization":$auth}}}}\' '
+            '> "$__cgx_mcp") && '
+            f'{cmd} --additional-mcp-config "@$__cgx_mcp" --allow-tool {SERVER_NAME}'
+        )
+    if canonical == 'antigravity':
+        missing = ("echo \"Antigravity CLI isn't in this sandbox yet. Update the sandbox (Settings, Computer) "
+                   "and try again.\" >&2; exit 127")
+        cmd = shlex.join(argv)
+        return (
+            f'if ! command -v agy >/dev/null; then {missing}; fi; '
+            '__cgx_mcp="$(mktemp -d "${TMPDIR:-/tmp}/cgx-agy-mcp.XXXXXX")" && '
+            'trap \'rm -rf "$__cgx_mcp"\' EXIT && '
+            f'(umask 077 && mkdir -p "$__cgx_mcp/.agents" && '
+            f'jq -n --arg url "${MCP_BRIDGE_URL_ENV}" --arg auth "Bearer ${MCP_BRIDGE_TOKEN_ENV}" '
+            f'\'{{"mcpServers":{{"{SERVER_NAME}":{{"serverUrl":$url,"headers":{{"Authorization":$auth}}}}}}}}\' '
+            '> "$__cgx_mcp/.agents/mcp_config.json") && '
+            f'{{ {AGY_SANDBOX_SETUP}; }} && {cmd} --add-dir "$__cgx_mcp"'
+        )
+    return _base_sandbox_cli_command(canonical, argv)
+
+
+def inject_sandbox_mcp_bridge(
+    key: str,
+    argv: list[str],
+    env: dict[str, Any] | None = None,
+    *,
+    bridge: Any = None,
+    bridge_url: str = '',
+    bearer_token: str = '',
+    host_reachable: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    """Inject authenticated host-to-sandbox MCP bridge config + bearer token
+    into a sandboxed CLI invocation when enabled.
+
+    Returns ``(shell_command, env_dict)``. Bearer tokens stay in environment
+    variables (never on argv). Fails closed if a bridge URL is supplied without
+    a bearer token.
+    """
+    import json
+
+    canonical = _normalize_cli_key(key)
+    out_env: dict[str, Any] = dict(env or {})
+    url, token = _bridge_url_and_token(bridge, bridge_url, bearer_token)
+    if not url or not sandbox_mcp_bridge_enabled(host_reachable=host_reachable):
+        return _base_sandbox_cli_command(canonical, argv), out_env
+    if not token:
+        raise SandboxWorkError('mcp_bridge_auth', 'Sandbox MCP bridge requires a per-turn bearer token.')
+
+    out_env[MCP_BRIDGE_URL_ENV] = url
+    out_env[MCP_BRIDGE_TOKEN_ENV] = token
+    host = _extract_url_host(url)
+    if host:
+        out_env['NO_PROXY'] = _merge_no_proxy(str(out_env.get('NO_PROXY') or ''), host)
+        out_env['no_proxy'] = _merge_no_proxy(str(out_env.get('no_proxy') or ''), host)
+    if canonical == 'opencode':
+        raw_cfg = out_env.get('OPENCODE_CONFIG_CONTENT')
+        try:
+            cfg = json.loads(raw_cfg) if isinstance(raw_cfg, str) and raw_cfg.strip() else {}
+        except ValueError:
+            cfg = {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+        mcp_block = dict(cfg.get('mcp') or {}) if isinstance(cfg.get('mcp'), dict) else {}
+        mcp_block.update(sandbox_mcp_config(canonical, url, token)['mcp'])
+        cfg['mcp'] = mcp_block
+        out_env['OPENCODE_CONFIG_CONTENT'] = json.dumps(cfg)
+    return _wrap_command_with_mcp_bridge(canonical, argv, url), out_env
+
+
+def sandbox_cli_command(
+    key: str,
+    argv: list[str],
+    *,
+    bridge: Any = None,
+    bridge_url: str = '',
+    bearer_token: str = '',
+    host_reachable: bool = False,
+) -> str:
+    """The shell command that runs a coding agent CLI in the sandbox."""
+    canonical = _normalize_cli_key(key)
+    url, token = _bridge_url_and_token(bridge, bridge_url, bearer_token)
+    if url and sandbox_mcp_bridge_enabled(host_reachable=host_reachable):
+        if not token:
+            raise SandboxWorkError('mcp_bridge_auth', 'Sandbox MCP bridge requires a per-turn bearer token.')
+        return _wrap_command_with_mcp_bridge(canonical, argv, url)
+    return _base_sandbox_cli_command(canonical, argv)
+
+
+PROVIDER_LABELS = {
+    'anthropic': 'an Anthropic',
+    'openai': 'an OpenAI',
+    'google': 'a Google (Gemini)',
+    'openrouter': 'an OpenRouter',
+    'github': 'a GitHub Copilot',
+}
 # The only sites each provider's API key goes to from the sandbox: the
 # container gets a placeholder, and the key proxy fills the real key in
 # requests to these hosts (cognitrix/common/key_proxy.py).
@@ -90,6 +384,8 @@ PROVIDER_HOSTS = {
     'anthropic': ('api.anthropic.com',),
     'openai': ('api.openai.com',),
     'google': ('generativelanguage.googleapis.com',),
+    'openrouter': ('openrouter.ai',),
+    'github': ('api.github.com', 'api.githubcopilot.com', '*.githubcopilot.com', 'github.com'),
 }
 # Hosts for a sign-in saved only for the sandbox: the .invalid name never
 # resolves, so Http Request can't send it anywhere. These values reach
@@ -570,31 +866,65 @@ class SandboxWork:
 
     # -- shell ---------------------------------------------------------------
     def run(self, command: str, cwd: str | None = None, timeout: float = 120, background: bool = False,
-            env: dict | None = None, stdin: str | None = None, label: str | None = None) -> dict:
+            env: dict | None = None, stdin: str | None = None, label: str | None = None,
+            mcp_bridge: Any = None) -> dict:
         # The person's saved variables (Settings, Computer), then the call's own.
         import shlex
 
         from cognitrix.common.sandbox_plans import competing_for, files_script, without_competing
-        base = {**cognitrix_cli_env(), **self._main_assistant_env()} if runs_cognitrix(command) else {}
-        # A plan sign-in in the call's env: nothing the person saved, nor the
-        # computer's own environment, may win over it.
+        base = {**_call_cognitrix_cli_env(self.user_id), **self._main_assistant_env()} if runs_cognitrix(command) else {}
+        bridge_env: dict[str, Any] = {}
+        if mcp_bridge is not None and sandbox_mcp_bridge_enabled(host_reachable=True):
+            b_url, b_tok = _bridge_url_and_token(mcp_bridge)
+            if b_url:
+                if not b_tok:
+                    raise SandboxWorkError('mcp_bridge_auth', 'Sandbox MCP bridge requires a per-turn bearer token.')
+                bridge_env[MCP_BRIDGE_URL_ENV] = b_url
+                bridge_env[MCP_BRIDGE_TOKEN_ENV] = b_tok
+                b_host = _extract_url_host(b_url)
+                if b_host:
+                    bridge_env['NO_PROXY'] = b_host
+                    bridge_env['no_proxy'] = b_host
+        call_env = {**bridge_env, **(env or {})}
+        for np_key in ('NO_PROXY', 'no_proxy'):
+            if bridge_env.get(np_key) and (env or {}).get(np_key):
+                call_env[np_key] = _merge_no_proxy(str((env or {})[np_key]), str(bridge_env[np_key]))
+        # A plan sign-in in the call's env (or cognitrix_cli_env): nothing the
+        # person saved, nor the computer's own environment, may win over it.
         # A project with GitHub repositories: git and gh are signed in (projects/repos.py).
         try:
             from cognitrix.projects.repos import sandbox_env as _repo_env
             repo = _repo_env(self.user_id)
         except Exception:
             repo = {}
+        saved_env = sandbox_env(self.user_id)
+
+        def _combine_env(*sources: dict[str, Any]) -> dict[str, Any]:
+            combined: dict[str, Any] = {}
+            for src in sources:
+                combined.update(src)
+            for np_key in ('NO_PROXY', 'no_proxy'):
+                merged_np = ''
+                for src in sources:
+                    val = src.get(np_key)
+                    if val:
+                        merged_np = _merge_no_proxy(merged_np, str(val))
+                if merged_np:
+                    combined[np_key] = merged_np
+            return combined
+
         try:
-            merged = self.hide_keys(without_competing({**base, **sandbox_env(self.user_id), **repo, **(env or {})}))
+            merged = self.hide_keys(without_competing(_combine_env(base, saved_env, repo, call_env)))
         except SandboxWorkError as exc:
             if exc.code != 'key_proxy' or not repo:
                 raise
             # Only the project's GitHub sign-in needed the proxy: run the
             # command without it rather than not at all (or in plain text).
-            merged = self.hide_keys(without_competing({**base, **sandbox_env(self.user_id), **(env or {})}))
-        drop = competing_for(env or {})
+            merged = self.hide_keys(without_competing(_combine_env(base, saved_env, call_env)))
+        plan_source = {**base, **call_env}
+        drop = competing_for(plan_source)
         # Codex's sign-in file: there only while the command runs.
-        before, after = files_script(env or {})
+        before, after = files_script(plan_source)
         if before:
             command = f'{before}trap {shlex.quote(after)} EXIT\ntrap "exit 143" TERM HUP INT\n{command}'
         if drop:
@@ -685,7 +1015,11 @@ class SandboxWork:
                                    'to turn off "Hide keys from the computer" in Settings, Computers.') from None
         proxy, person = get_proxy(), user_key(self.user_id)
         out = {k: (proxy.placeholder(person, k, v) if isinstance(v, HiddenValue) else v) for k, v in env.items()}
-        out.update(extra)
+        for k, v in extra.items():
+            if k in ('NO_PROXY', 'no_proxy') and out.get(k):
+                out[k] = _merge_no_proxy(str(v), str(out[k]))
+            else:
+                out[k] = v
         return out
 
     def read_job(self, job_id: str, filter_re: str | None = None) -> dict:
@@ -1135,23 +1469,56 @@ def describe_changes(files: list[dict], limit: int = 40) -> str:
 # Coding agent CLIs in the sandbox
 # ---------------------------------------------------------------------------
 
+def _call_cognitrix_cli_env(user_id: Any) -> dict[str, str]:
+    """Call ``cognitrix_cli_env`` with ``user_id`` while tolerating zero-arg test stubs."""
+    try:
+        return cognitrix_cli_env(user_id)
+    except TypeError:
+        return cognitrix_cli_env()
+
+
 def cli_env(key: str, user_id: Any = None) -> dict[str, str]:
     """The sign-in for a coding agent CLI run in the sandbox: the person's
     plan sign-in when they saved one (common/sandbox_plans.py), else the API
     key variables. Never both: an API key would win over the plan."""
     from cognitrix.common import sandbox_plans
-    plan = sandbox_plans.env(user_id, key)
+
+    canonical = _normalize_cli_key(key)
+    plan = sandbox_plans.env(user_id, canonical)
     if plan:
         return plan
     from cognitrix.common.key_proxy import HiddenValue
     from cognitrix.providers.saved_keys import env_key, get_saved_key
     env: dict[str, str] = {}
-    for provider, var in CLI_KEYS.get(key, ()):
+    for provider, var in CLI_KEYS.get(canonical, ()):
         value = env_key(provider) or get_saved_key(provider)
+        if not value and provider == 'github':
+            value = env_key('copilot') or get_saved_key('copilot')
         if value:
             # The CLI gets a placeholder; the key proxy fills the real key in
             # only for the provider's own API host.
             env[var] = HiddenValue(value, PROVIDER_HOSTS[provider], var)
+    if not env and canonical == 'copilot':
+        saved = sandbox_env(user_id) if user_id is not None else {}
+        for var in ('COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'):
+            val = saved.get(var)
+            if val:
+                env[var] = val if isinstance(val, HiddenValue) else HiddenValue(str(val), PROVIDER_HOSTS['github'], var)
+                break
+        if not env:
+            direct = os.environ.get('COPILOT_GITHUB_TOKEN', '').strip()
+            if direct:
+                env['COPILOT_GITHUB_TOKEN'] = HiddenValue(direct, PROVIDER_HOSTS['github'], 'COPILOT_GITHUB_TOKEN')
+    if not env and canonical == 'antigravity' and user_id is not None:
+        saved = sandbox_env(user_id)
+        for var in ('GEMINI_API_KEY', 'GOOGLE_API_KEY'):
+            val = saved.get(var)
+            if val:
+                env['GEMINI_API_KEY'] = (
+                    val if isinstance(val, HiddenValue)
+                    else HiddenValue(str(val), PROVIDER_HOSTS['google'], 'GEMINI_API_KEY')
+                )
+                break
     return env
 
 
@@ -1159,7 +1526,7 @@ def plan_in_use(key: str, user_id: Any) -> bool:
     """True when ``key`` runs on the person's plan sign-in in the sandbox
     (a saved one that can't be read counts: it never falls back to a key)."""
     from cognitrix.common import sandbox_plans
-    return sandbox_plans.has(user_id, key)
+    return sandbox_plans.has(user_id, _normalize_cli_key(key))
 
 
 def runs_cognitrix(command: str) -> bool:
@@ -1167,14 +1534,28 @@ def runs_cognitrix(command: str) -> bool:
     return bool(_COGNITRIX_COMMAND.search(command or ''))
 
 
-def cognitrix_cli_env() -> dict[str, str]:
-    """Model keys for the app's CLI run in the sandbox, as hidden values
-    (placeholders there; the key proxy fills the real key in only for that
-    provider's API host). Nothing is baked into the image."""
+def cognitrix_cli_env(user_id: Any = None) -> dict[str, str]:
+    """Model keys and saved plan sign-ins for the app's CLI run in the sandbox,
+    as hidden values (placeholders there; the key proxy fills the real values
+    in only for each provider's approved hosts). Nothing is baked into the image."""
+    from cognitrix.common import sandbox_plans
     from cognitrix.common.key_proxy import HiddenValue
     from cognitrix.providers.saved_keys import env_key, get_saved_key
+
     env: dict[str, str] = {}
+    plan_providers: set[str] = set()
+    if user_id is not None:
+        for cli_key, provider in (('claude', 'anthropic'), ('codex', 'openai')):
+            try:
+                plan = sandbox_plans.env(user_id, cli_key)
+            except sandbox_plans.UnreadableSignIn:
+                plan = {}
+            if plan:
+                env.update(plan)
+                plan_providers.add(provider)
     for provider, var in COGNITRIX_CLI_KEYS:
+        if provider in plan_providers:
+            continue
         try:
             value = env_key(provider) or get_saved_key(provider)
         except Exception:
@@ -1202,24 +1583,40 @@ def pick_cli(which: str, user_id: Any = None) -> str:
 def _pick_cli(which: str, user_id: Any) -> str:
     from cognitrix.common.coding_agents import CLIS, CodingAgentError
     if which == 'auto' or which.startswith('auto:'):
-        allowed = which[5:].split(',') if which.startswith('auto:') else list(SANDBOX_CLIS)
+        allowed = (
+            [_normalize_cli_key(k) for k in which[5:].split(',') if k.strip()]
+            if which.startswith('auto:')
+            else list(SANDBOX_CLIS)
+        )
         for key in SANDBOX_CLIS:
             if key in allowed and cli_env(key, user_id):
                 return key
         names = ', '.join(CLIS[k].label for k in SANDBOX_CLIS if k in allowed)
         raise CodingAgentError(f'No API key or plan sign-in is saved for the coding agents in the sandbox ({names}). '
-                               'Add an Anthropic, OpenAI or Google key, or sign in with your plan, in Settings, '
-                               'Models and keys.')
-    if which not in SANDBOX_CLIS:
-        raise CodingAgentError(f'{CLIS[which].label} is not in the sandbox. Use one of: {", ".join(SANDBOX_CLIS)}.')
-    if not cli_env(which, user_id):
-        provider = PROVIDER_LABELS[CLI_KEYS[which][0][0]]
+                               'Add an Anthropic, OpenAI, Google, OpenRouter or GitHub Copilot credential, or sign in '
+                               'with your plan, in Settings, Models and keys.')
+    canonical = _normalize_cli_key(which)
+    if canonical not in SANDBOX_CLIS:
+        label = CLIS[canonical].label if canonical in CLIS else which
+        raise CodingAgentError(f'{label} is not in the sandbox. Use one of: {", ".join(SANDBOX_CLIS)}.')
+    if not cli_env(canonical, user_id):
+        if canonical == 'opencode':
+            raise CodingAgentError(
+                f'{CLIS[canonical].label} in the sandbox needs an Anthropic, OpenAI, Google or OpenRouter API key. '
+                'Add one in Settings, Models and keys.'
+            )
+        if canonical == 'copilot':
+            raise CodingAgentError(
+                f'{CLIS[canonical].label} in the sandbox needs a GitHub Copilot token (COPILOT_GITHUB_TOKEN). '
+                'Add a GitHub key or sandbox environment variable in Settings.'
+            )
+        provider = PROVIDER_LABELS[CLI_KEYS[canonical][0][0]]
         from cognitrix.common.sandbox_plans import PLAN_SIGNINS
-        plan = (f' or a {PLAN_SIGNINS[which].label} plan sign-in for the sandbox (Settings, Models and keys, Coding '
-                'agent CLIs)' if which in PLAN_SIGNINS else '')
-        raise CodingAgentError(f'{CLIS[which].label} in the sandbox needs {provider} API key{plan}. Add one in '
+        plan = (f' or a {PLAN_SIGNINS[canonical].label} plan sign-in for the sandbox (Settings, Models and keys, Coding '
+                'agent CLIs)' if canonical in PLAN_SIGNINS else '')
+        raise CodingAgentError(f'{CLIS[canonical].label} in the sandbox needs {provider} API key{plan}. Add one in '
                                'Settings, Models and keys.')
-    return which
+    return canonical
 
 
 # ---------------------------------------------------------------------------

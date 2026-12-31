@@ -238,10 +238,52 @@ class BudgetLedger:
         async with self._lock:
             self._raise_if_wall_expired()
 
+    def _resolve_harness_price(self, provider_name: str, model_name: str) -> ModelPrice | None:
+        """Resolve estimated pricing for CLI harness models so max_cost_usd tasks
+        never fail with UnknownModelPricing."""
+        from cognitrix.providers.harness import is_harness
+        from cognitrix.usage import pricing as usage_pricing
+
+        prov = str(provider_name or '').strip().lower()
+        if not is_harness(prov):
+            return None
+        mod = str(model_name or '').strip()
+        # 1. Check explicit configured pricing under the underlying API provider.
+        api_candidates: list[str] = []
+        if '/' in mod:
+            vendor, _, tail = mod.partition('/')
+            api_candidates.append(f'{vendor.lower()}/{tail}')
+            guessed = usage_pricing._guess_prefix(tail)
+            if guessed:
+                api_candidates.append(f'{guessed}/{tail}')
+        else:
+            prefix = usage_pricing._PLAN_PREFIX.get(prov) or usage_pricing._guess_prefix(mod)
+            if prefix:
+                api_candidates.append(f'{prefix}/{mod}')
+                stripped = usage_pricing._EFFORT_SUFFIX.sub('', mod.lower())
+                if stripped != mod.lower():
+                    api_candidates.append(f'{prefix}/{stripped}')
+        for key in api_candidates:
+            if key in self._pricing:
+                return self._pricing[key]
+        # 2. Fall back to cached API list prices, built-in CLI estimates, or $0 plan fallback.
+        cached_prices = usage_pricing._cache.get('prices') or {}
+        entry = usage_pricing.estimated_price_of(cached_prices, prov, mod, default_zero=True)
+        if entry is None:
+            return {'prompt_per_million': '0', 'completion_per_million': '0'}
+        prompt_pm = Decimal(str(entry.get('prompt', 0.0))) * Decimal(1_000_000)
+        completion_pm = Decimal(str(entry.get('completion', 0.0))) * Decimal(1_000_000)
+        return {
+            'prompt_per_million': format(prompt_pm, 'f'),
+            'completion_per_million': format(completion_pm, 'f'),
+        }
+
     def price_for(self, provider: str | None = None, model: str | None = None) -> ModelPrice | None:
         provider_name = self.provider if provider is None else str(provider)
         model_name = self.model if model is None else str(model)
         price = self._pricing.get(f"{provider_name}/{model_name}")
+        if price is None:
+            price = self._resolve_harness_price(provider_name, model_name)
         if self.budget.max_cost_usd is not None and price is None:
             raise UnknownModelPricing(
                 f"No pricing is configured for {provider_name}/{model_name}"

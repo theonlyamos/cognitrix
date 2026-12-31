@@ -154,6 +154,9 @@ async def signup(new_user: User, request: Request):
 
             await Invite.update_one({'id': invite.id}, {'used_at': None, 'used_by': None})
         raise
+    from cognitrix.tools.utils import invalidate_host_cli_policy_cache
+
+    invalidate_host_cli_policy_cache()
     return {"message": "User created successfully"}
 
 
@@ -287,6 +290,9 @@ async def start_here(body: StartHere, request: Request):
         email = email or LOCAL_EMAIL
         await User(name=name, email=email, role='admin',
                    password=Utils.hash_password(body.password or secrets.token_urlsafe(32))).save()
+        from cognitrix.tools.utils import invalidate_host_cli_policy_cache
+
+        invalidate_host_cli_policy_cache()
         user = await User.find_one({'email': email})
     if user is None:
         raise HTTPException(status_code=500, detail='Could not make your account.')

@@ -779,6 +779,7 @@ async def bridge(page_id: str, body: BridgeCall, ctx: AuthContext = Depends(jwt_
 async def _ask(page: ArtifactPage, me: str, prompt: str) -> str:
     from cognitrix.channels.formatting import strip_reasoning
     from cognitrix.meetings.notes import MeetingError, _agent_llm
+    from cognitrix.providers import harness, side
 
     prompt = prompt.strip()[:ASK_MAX_PROMPT]
     if not prompt:
@@ -789,9 +790,43 @@ async def _ask(page: ArtifactPage, me: str, prompt: str) -> str:
         agent = await _agent_llm(me, page.agent_id)
     except MeetingError as exc:
         raise store.PageError('no_agent', str(exc))
+    llm = agent.llm
+    provider = str(getattr(llm, 'provider', '') or '').strip().lower()
+    if llm is not None and harness.is_harness(provider):
+        key = harness.harness_key(provider)
+        if not getattr(llm, 'is_headless_harness', False):
+            if key in harness.STRICT_TOOL_FREE_HARNESSES:
+                model = side.harness_model_for_tier(
+                    key, tier='fast', source_model=str(getattr(llm, 'model', '') or ''),
+                )
+                llm = side.HeadlessHarnessLLM(
+                    provider=key,
+                    model=model,
+                    tier='fast',
+                    strict_tool_free=True,
+                )
+            else:
+                llm, _why = side.background_llm(llm, tier='fast', strict_tool_free=True)
+                if llm is None:
+                    raise store.PageError(
+                        'model_error',
+                        'This page requires an API key or a strict tool-free CLI harness.',
+                        502,
+                    )
+        elif not getattr(llm, 'strict_tool_free', False):
+            if key in harness.STRICT_TOOL_FREE_HARNESSES:
+                llm = llm.model_copy(update={'strict_tool_free': True})
+            else:
+                llm, _why = side.background_llm(llm, tier='fast', strict_tool_free=True)
+                if llm is None:
+                    raise store.PageError(
+                        'model_error',
+                        'This page requires an API key or a strict tool-free CLI harness.',
+                        502,
+                    )
     system = (f'You answer questions asked from inside an interactive page titled "{page.title}". '
               'Reply with just the answer, briefly, in plain text unless the question asks for a format.')
-    response = await agent.llm([
+    response = await llm([
         {'role': 'system', 'type': 'text', 'content': system},
         {'role': 'user', 'type': 'text', 'content': prompt},
     ], stream=False)

@@ -471,12 +471,13 @@ async def test_file_changes_rejects_binary_and_clears_bodies_on_insert_and_updat
 
 
 @pytest.mark.asyncio
-async def test_file_changes_undo_does_not_blank_after_temporary_oversized_or_binary_turn(isolated_db, tmp_path):
+async def test_file_changes_undo_does_not_blank_after_temporary_oversized_or_binary_turn(isolated_db, tmp_path, monkeypatch):
     from cognitrix.file_changes import service as fc_service
     from cognitrix.file_changes import snapshots, turns
     from cognitrix.file_changes.models import LOCAL, FileChange
     from cognitrix.sessions.base import Session
 
+    monkeypatch.setattr(settings, 'tools_root', tmp_path)
     root = tmp_path / 'proj'
     root.mkdir()
     doc = root / 'notes.txt'

@@ -46,7 +46,8 @@ from cognitrix.session_ownership import (
     session_ownerships,
 )
 from cognitrix.tasks.handler import handle_multi_step_task
-from cognitrix.tools.utils import ToolExecutionContext, signed_in_host_process_mode
+from cognitrix.tools import utils as tool_utils
+from cognitrix.tools.utils import ToolExecutionContext
 
 logger = logging.getLogger('cognitrix.log')
 
@@ -1225,7 +1226,7 @@ class SSEManager:
                                 (selected_ref or kept_selected_ref).id
                                 if (selected_ref or kept_selected_ref) is not None else None
                             ),
-                            host_process_mode=signed_in_host_process_mode(),
+                            host_process_mode=tool_utils.signed_in_host_process_mode(),
                         ),
                     )
                     served_tier = _session_service_tier(session, history_start) or last_service_tier

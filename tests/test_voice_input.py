@@ -234,14 +234,18 @@ async def test_rate_limit(db, monkeypatch):
 
 async def test_speech_options_follow_the_keys(db, monkeypatch):
     from cognitrix.api.routes import audio
+    from cognitrix.providers import speech
 
+    monkeypatch.setattr(speech, 'local_tts_backend', lambda: '')
     user = await _user()
     options = await audio.speech_options(_ctx(user))
-    assert [p['ready'] for p in options['providers']] == [False, False, False]
+    assert [p['ready'] for p in options['providers']] == [False, False, False, False]
 
     monkeypatch.setenv('OPENAI_API_KEY', 'sk-test')
     options = await audio.speech_options(_ctx(user))
-    assert {p['id']: p['ready'] for p in options['providers']} == {'openai': True, 'google': False, 'fish': False}
+    assert {p['id']: p['ready'] for p in options['providers']} == {
+        'openai': True, 'google': False, 'fish': False, 'local': False,
+    }
     assert options['providers'][2]['voices'] == [] and options['providers'][2]['custom_voices'] is True
     assert options['providers'][0]['voices'][0] == 'marin'
 

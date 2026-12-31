@@ -133,23 +133,49 @@ def build_prompt(question: str, chat: list[dict[str, Any]], run_events: list[dic
     return messages
 
 
-def _load_llm(agent: Any):
-    """The agent's own model, or the default provider when the agent runs on
-    a coding CLI (those can't answer a single prompt without starting a job)."""
+def _load_llm(agent: Any, *, tier: str = 'fast'):
+    """Resolve a model for detached side work: the agent's own API model when
+    usable, otherwise ``side.background_llm(..., tier=tier)`` (healthy API
+    fallback or ``HeadlessHarnessLLM`` on CLI-only installs). Never returns a
+    raw CLI harness."""
     from cognitrix.config import settings
+    from cognitrix.providers import backup, catalog, side
     from cognitrix.providers.base import LLM
     from cognitrix.providers.harness import is_harness
 
     llm = getattr(agent, 'llm', None)
-    if llm is not None and not is_harness(getattr(llm, 'provider', '')):
-        return llm
-    provider = settings.ai_provider
-    if is_harness(provider):
-        # The default provider can be a CLI too: take the first API provider with a key.
-        from cognitrix.providers.backup import AUTO_ORDER, _usable
-
-        provider = next((p for p in AUTO_ORDER if _usable(p)), provider)
-    return LLM.load_llm(provider)
+    source_llm = llm
+    if llm is not None:
+        if getattr(llm, 'is_headless_harness', False):
+            return llm
+        provider = str(getattr(llm, 'provider', '') or '').strip().lower()
+        if not is_harness(provider):
+            if not isinstance(llm, LLM) or (
+                str(getattr(llm, 'api_key', '') or '').strip()
+                or backup._usable(provider)
+                or catalog._signed_in(provider)
+            ):
+                return llm
+            source_llm = None
+    preferred: tuple[str, str] | None = None
+    if source_llm is None:
+        default_provider = str(getattr(settings, 'ai_provider', '') or '').strip().lower()
+        if default_provider and not is_harness(default_provider) and (
+            backup._usable(default_provider) or catalog._signed_in(default_provider)
+        ):
+            preferred = (default_provider, '')
+        else:
+            api_prov = next((p for p in backup.AUTO_ORDER if backup._usable(p)), '')
+            if api_prov:
+                preferred = (api_prov, '')
+    resolved, _why = side.background_llm(source_llm, preferred=preferred, tier=tier)
+    if (
+        resolved is not None
+        and is_harness(getattr(resolved, 'provider', ''))
+        and not getattr(resolved, 'is_headless_harness', False)
+    ):
+        return None
+    return resolved
 
 
 def as_dict(q: SideQuestion) -> dict[str, Any]:
@@ -191,6 +217,12 @@ async def ask(*, session: Any, agent: Any, user_id: str, question: str,
     except Exception:
         logger.exception('Side question: could not load a model')
         llm = None
+    if llm is not None:
+        from cognitrix.providers import side
+        from cognitrix.providers.harness import is_harness
+
+        if is_harness(getattr(llm, 'provider', '')) and not getattr(llm, 'is_headless_harness', False):
+            llm, _why = side.background_llm(llm, tier='fast')
     if llm is None:
         row.error = 'No model is available to answer.'
     else:

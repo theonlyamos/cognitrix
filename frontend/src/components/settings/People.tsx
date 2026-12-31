@@ -5,7 +5,7 @@ import {
   Group, SettingRow, StatusPill, SubHeading, buttonClass, primaryButtonClass, quietButtonClass,
 } from '@/components/settings/ui';
 import { tr, dateLocale } from '@/lib/i18n';
-import { PROVIDERS } from '@/lib/providers';
+import { HARNESS_PROVIDERS, PROVIDERS } from '@/lib/providers';
 
 interface Person {
   id: string;
@@ -306,7 +306,7 @@ function PersonRow({ person, busy, onChange, onCap, onRemoved }: {
           </label>
           <fieldset className="flex basis-full flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-fg-dim">
             <legend className="mb-1">{tr('ui.settings.people.workerProviders')}</legend>
-            {PROVIDERS.map((provider) => (
+            {[...PROVIDERS, ...HARNESS_PROVIDERS].map((provider) => (
               <label key={provider} className="flex min-h-11 cursor-pointer items-center gap-1.5 text-fg md:min-h-0">
                 <input
                   type="checkbox"

@@ -13,8 +13,11 @@ say what the switch saved.
 from __future__ import annotations
 
 import copy
+import json
 import logging
+import re
 import uuid
+from collections.abc import AsyncIterator
 from typing import Any
 
 logger = logging.getLogger('cognitrix.log')
@@ -26,6 +29,30 @@ SMALL_MODELS = {
     'openrouter': 'google/gemini-3.5-flash-lite',
     'groq': 'openai/gpt-oss-20b',
 }
+
+HARNESS_FAST_MODELS: dict[str, tuple[str, ...]] = {
+    'claude-code': ('claude-haiku-5-5', 'claude-haiku-4-5', 'haiku'),
+    'codex': ('gpt-5.4-mini', 'gpt-6.1-terra', 'gpt-5.5'),
+    'copilot-cli': ('gpt-5.4-mini', 'claude-haiku-5.5', 'auto'),
+    'opencode': ('anthropic/claude-haiku-5-5', 'openai/gpt-5.4-mini', 'google/gemini-3.5-flash-lite'),
+    'antigravity-cli': ('gemini-3.8-flash-medium', 'gemini-3.8-flash-low', 'gemini-3.5-flash-lite'),
+}
+"""Per-harness fast-tier models for lightweight background jobs (titles, cards,
+compaction, side questions)."""
+
+HARNESS_FLAGSHIP_MODELS: dict[str, tuple[str, ...]] = {
+    'claude-code': ('claude-sonnet-5-6', 'claude-opus-5-6', 'sonnet'),
+    'codex': ('gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra'),
+    'copilot-cli': ('claude-sonnet-5.6', 'gpt-6.2-sol', 'claude-opus-5.6', 'auto'),
+    'opencode': ('anthropic/claude-sonnet-5-6', 'openai/gpt-6.2-sol', 'anthropic/claude-opus-5-6'),
+    'antigravity-cli': ('gemini-4-carbon-high', 'gemini-4-hydrogen-high', 'gemini-3.1-pro-high'),
+}
+"""Per-harness flagship-tier models for heavy reasoning background jobs (judges,
+Nightly Dream, evaluator, planner, safety reviewer)."""
+
+_HEADLESS_ORDER: tuple[str, ...] = ('claude-code', 'opencode', 'codex', 'copilot-cli', 'antigravity-cli')
+_FAST_MODEL_HINT_RE = re.compile(r'(?:^|[-/._])(haiku|mini|flash|lite|nano)(?:$|[-/._])', re.I)
+_JSON_FENCE_RE = re.compile(r'^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$', re.S | re.I)
 
 
 def enabled() -> bool:
@@ -93,25 +120,52 @@ def _apply_side_tuning(copy_llm: Any, source_effort: Any) -> Any:
     return copy_llm
 
 
-def side_llm(llm: Any) -> Any:
+def side_llm(llm: Any, *, strict_tool_free: bool = False) -> Any:
     """``llm`` for side work: the named small model, else its provider's own.
     Clamps reasoning effort low and sets ``text_verbosity='low'``.
+    When ``COGNITRIX_SIDE_MODEL`` names a coding-agent CLI harness, adapts it
+    to ``HeadlessHarnessLLM`` (respecting ``caller_host_process_mode()`` and
+    ``strict_tool_free``) rather than constructing a raw CLI ``LLM``.
     The same object comes back when there is nothing smaller or lighter to use."""
     if llm is None or not enabled():
         return llm
     from cognitrix import app_settings
-    from cognitrix.providers import backup, base, catalog
+    from cognitrix.providers import backup, base, catalog, harness
     from cognitrix.providers.backup import _usable, parse_choice
     from cognitrix.providers.harness import is_harness
 
     provider = str(getattr(llm, 'provider', '') or '').lower()
-    if is_harness(provider) or getattr(llm, 'side_for', ''):
+    if is_harness(provider) or getattr(llm, 'is_headless_harness', False) or getattr(llm, 'side_for', ''):
         return llm
     source_effort = getattr(llm, 'reasoning_effort', '')
     original = f'{provider}/{llm.model}'
     named_provider, named_model = parse_choice(app_settings.get('COGNITRIX_SIDE_MODEL', ''))
     try:
-        if (named_provider and named_model and _usable(named_provider)
+        if named_provider and is_harness(named_provider):
+            pref_cli_key = harness.harness_key(named_provider)
+            if (
+                pref_cli_key
+                and _usable(pref_cli_key, named_model)
+                and catalog.allowed(pref_cli_key, backup.worker_rules.get())
+            ):
+                wrapped, _cli_why = _resolve_headless_cli_llm(
+                    llm,
+                    rules=backup.worker_rules.get(),
+                    preferred=(pref_cli_key, named_model),
+                    tier='fast',
+                    strict_tool_free=strict_tool_free,
+                )
+                if wrapped is not None and wrapped.provider == pref_cli_key:
+                    temp = getattr(llm, 'temperature', None)
+                    if temp is not None:
+                        wrapped.temperature = float(temp)
+                    max_tok = getattr(llm, 'max_tokens', None)
+                    if max_tok is not None:
+                        wrapped.max_tokens = int(max_tok)
+                    _apply_side_tuning(wrapped, source_effort)
+                    wrapped.side_for = original
+                    return wrapped
+        elif (named_provider and named_model and _usable(named_provider)
                 and catalog.allowed(named_provider, backup.worker_rules.get())):
             if named_provider == provider:
                 if named_model == llm.model:
@@ -507,25 +561,542 @@ def background_candidates(
     return [], 'No allowed API model is available. Add a key for a model provider in Settings > Models and keys.'
 
 
+def _cached_live_models(provider: str) -> list[str]:
+    """Best-effort, non-blocking read of cached live models for a harness."""
+    try:
+        from cognitrix.providers import live_models
+
+        tgt = live_models.target(provider)
+        found = live_models._cached(tgt)
+        if found is not None and not found.provisional and found.models:
+            return list(found.models)
+    except Exception:
+        pass
+    return []
+
+
+def harness_model_for_tier(
+    provider: str,
+    tier: str = 'fast',
+    *,
+    source_model: str = '',
+) -> str:
+    """Resolve the best model id for ``provider`` at ``tier`` (``'fast'`` or
+    ``'flagship'``), respecting cached live models and configured ``source_model``."""
+    from cognitrix.providers import harness
+
+    key = harness.harness_key(provider)
+    if not key:
+        return str(source_model or '').strip()
+    norm_tier = 'flagship' if str(tier or '').strip().lower() == 'flagship' else 'fast'
+    live = _cached_live_models(key)
+    live_set = set(live)
+    src = str(source_model or '').strip()
+    if src in ('default', 'auto') and key != 'copilot-cli':
+        src = ''
+
+    fast_models = {m.strip().lower() for m in HARNESS_FAST_MODELS.get(key, ())}
+
+    def _is_fast_model(model_id: str) -> bool:
+        cleaned = str(model_id or '').strip()
+        return cleaned.lower() in fast_models or bool(_FAST_MODEL_HINT_RE.search(cleaned))
+
+    if norm_tier == 'flagship':
+        if src and not _is_fast_model(src):
+            if not live_set or src in live_set:
+                return src
+        preferred = HARNESS_FLAGSHIP_MODELS.get(key, ())
+        if live_set:
+            for candidate in preferred:
+                if candidate in live_set:
+                    return candidate
+            for model_id in live:
+                if not _is_fast_model(model_id):
+                    return model_id
+            return live[0]
+        if preferred:
+            return preferred[0]
+        if src:
+            return src
+        spec = harness.get_harness(key)
+        return spec.models[0] if (spec and spec.models) else ''
+
+    preferred = HARNESS_FAST_MODELS.get(key, ())
+    if live_set:
+        for candidate in preferred:
+            if candidate in live_set:
+                return candidate
+        for model_id in live:
+            if _is_fast_model(model_id):
+                return model_id
+        return live[0]
+    if preferred:
+        return preferred[0]
+    if src:
+        return src
+    spec = harness.get_harness(key)
+    return spec.models[0] if (spec and spec.models) else ''
+
+
+def _strip_json_fences(text: str) -> str:
+    """Strip surrounding markdown code fences (```json ... ```) from model output."""
+    cleaned = str(text or '').strip()
+    match = _JSON_FENCE_RE.match(cleaned)
+    if match:
+        return match.group(1).strip()
+    if '```' in cleaned:
+        fenced = re.search(r'```(?:json)?\s*\n?(.*?)\n?\s*```', cleaned, re.S | re.I)
+        if fenced:
+            return fenced.group(1).strip()
+    return cleaned
+
+
+def _json_format_details(response_format: Any) -> tuple[bool, str]:
+    """Return ``(is_json_mode, schema_instruction)`` from an OpenAI-style
+    ``response_format`` dict."""
+    if not isinstance(response_format, dict):
+        return False, ''
+    fmt_type = str(response_format.get('type') or '').strip().lower()
+    if fmt_type == 'json_object':
+        return True, ''
+    if fmt_type == 'json_schema':
+        schema_block = response_format.get('json_schema')
+        schema_obj = schema_block.get('schema') if isinstance(schema_block, dict) else schema_block
+        if isinstance(schema_obj, dict):
+            try:
+                encoded = json.dumps(schema_obj, ensure_ascii=False)
+                return True, f'Your JSON response must strictly conform to this JSON Schema:\n{encoded}'
+            except (TypeError, ValueError):
+                return True, ''
+        return True, ''
+    return False, ''
+
+
+def _harness_signed_in_state(key: str, model: str = '') -> tuple[bool, bool]:
+    """Return ``(eligible, confirmed_signed_in)`` for a locally installed CLI.
+
+    - ``eligible`` is False when the latest limits probe reported an auth/sign-in
+      failure (not a timeout) or when ``harness_limits.blocking(key, model)``
+      says the harness/model is currently quota-blocked.
+    - ``confirmed_signed_in`` is True when the latest probe returned a plan or
+      usage windows.
+    """
+    try:
+        from cognitrix.agents import engines as eng
+        from cognitrix.providers import harness
+        from cognitrix.usage import harness_limits
+
+        spec = harness.HARNESSES.get(key)
+        if spec is None:
+            return False, False
+        snap = harness_limits.snapshot(local=True)
+        readings = {c['key']: c for c in (snap.get('clis') or []) if isinstance(c, dict) and c.get('key')}
+        reading = readings.get(key)
+        info = eng.cli_engine(
+            key,
+            spec.label,
+            spec.models,
+            installed=True,
+            reading=reading,
+            reports_limits=key in harness_limits.PROBED,
+        )
+        if info.get('signed_in') is False:
+            return False, False
+        check_model = model or (spec.models[0] if spec.models else '')
+        state = harness_limits.blocking(key, check_model)
+        if state.get('blocked'):
+            return False, False
+        return True, info.get('signed_in') is True
+    except Exception:
+        return True, False
+
+
+def _accounting_prompt(
+    prompt: list[dict[str, Any]] | str,
+    system: str = '',
+) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
+    if system:
+        messages.append({'role': 'system', 'content': system})
+    if isinstance(prompt, list):
+        messages.extend(prompt)
+    elif prompt is not None:
+        messages.append({'role': 'user', 'content': str(prompt)})
+    return messages
+
+
+class HeadlessHarnessLLM:
+    """LLM-compatible wrapper that runs detached/background completions via
+    ``harness.complete_headless()`` with zero tools and an empty temp workdir.
+
+    Implements the callable & attribute contract callers expect from
+    ``side.background_llm()`` / ``LLMManager`` (``__call__``,
+    ``generate_response``, ``provider``, ``model``, ``is_headless_harness=True``,
+    ``model_copy``, ``format_query``, ``get_context_window``).
+    """
+
+    is_headless_harness: bool = True
+
+    def __init__(
+        self,
+        provider: str,
+        model: str = '',
+        *,
+        tier: str = 'fast',
+        strict_tool_free: bool = False,
+        timeout: float = 120.0,
+        max_chars: int = 200_000,
+        temperature: float = 0.4,
+        max_tokens: int = 8192,
+        context_window: int = 0,
+        response_format: dict[str, Any] | None = None,
+        reasoning_effort: str = '',
+        text_verbosity: str = 'low',
+        side_for: str = '',
+        guard: str | None = None,
+        reject_on_error: bool = True,
+    ) -> None:
+        from cognitrix.providers import harness
+
+        self.id = str(uuid.uuid4())
+        self.provider = harness.harness_key(provider) or str(provider or '').strip().lower()
+        self.tier = 'flagship' if str(tier or '').strip().lower() == 'flagship' else 'fast'
+        self.model = str(model or '').strip() or harness_model_for_tier(self.provider, self.tier)
+        self.strict_tool_free = bool(strict_tool_free)
+        self.timeout = float(timeout)
+        self.max_chars = int(max_chars)
+        self.temperature = float(temperature)
+        self.max_tokens = int(max_tokens)
+        self.context_window = int(context_window or 0)
+        self.supports_tool_use = False
+        self.is_multimodal = True
+        self.response_format = copy.deepcopy(response_format) if isinstance(response_format, dict) else None
+        self.reasoning_effort = str(reasoning_effort or '')
+        self.text_verbosity = str(text_verbosity or 'low')
+        self.side_for = str(side_for or '')
+        self.guard = guard
+        self.reject_on_error = bool(reject_on_error)
+        self.api_key = harness.PLACEHOLDER_KEY
+        self.base_url = ''
+        self.extra_headers: dict[str, str] = {}
+        self.extra_body: dict[str, Any] = {}
+        self.backup_provider = ''
+        self.backup_model = ''
+        self.harness_mode = 'read_only'
+        self.fast_mode = False
+        self.service_tier = ''
+
+    def get_context_window(self) -> int:
+        if self.context_window > 0:
+            return self.context_window
+        from cognitrix.providers.base import _PROVIDER_CONTEXT_WINDOWS
+
+        return _PROVIDER_CONTEXT_WINDOWS.get(self.provider, 128_000)
+
+    def format_query(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return list(messages)
+
+    def model_copy(
+        self,
+        *,
+        update: dict[str, Any] | None = None,
+        deep: bool = False,
+    ) -> 'HeadlessHarnessLLM':
+        cloned = copy.deepcopy(self) if deep else copy.copy(self)
+        cloned.id = str(uuid.uuid4())
+        if update:
+            for k, v in update.items():
+                setattr(cloned, k, v)
+        return cloned
+
+    async def generate_response(
+        self,
+        prompt: list[dict[str, Any]] | str,
+        stream: bool = False,
+        tools: Any = None,
+        **kwds: Any,
+    ) -> Any:
+        return await self.__call__(prompt, stream=stream, tools=tools, **kwds)
+
+    async def __call__(
+        self,
+        prompt: list[dict[str, Any]] | str,
+        stream: bool = False,
+        tools: Any = None,
+        **kwds: Any,
+    ) -> Any:
+        from cognitrix.providers import harness
+        from cognitrix.tasks.accounting import wrap_llm_result
+        from cognitrix.utils.llm_response import LLMResponse
+
+        response_format = kwds.get('response_format', self.response_format)
+        is_json, schema_note = _json_format_details(response_format)
+        json_mode = bool(kwds.get('json_mode', False)) or is_json
+        timeout = float(kwds.get('timeout', self.timeout))
+        max_chars = int(kwds.get('max_chars', self.max_chars))
+        extra_images = kwds.get('images')
+        system_extra = str(kwds.get('system', '') or '').strip()
+        if schema_note:
+            system_extra = f'{system_extra}\n\n{schema_note}'.strip() if system_extra else schema_note
+
+        system_text, body_text, all_images = harness._flatten_headless_prompt(
+            prompt,
+            system=system_extra,
+            explicit_images=extra_images,
+        )
+
+        result = await wrap_llm_result(
+            self,
+            _accounting_prompt(prompt, system_extra),
+            lambda runtime_llm: harness.complete_headless(
+                runtime_llm.provider,
+                runtime_llm.model,
+                body_text,
+                system=system_text,
+                json_mode=json_mode,
+                images=all_images or None,
+                timeout=timeout,
+                max_chars=max_chars,
+                strict_tool_free=runtime_llm.strict_tool_free,
+                guard=runtime_llm.guard,
+                reject_on_error=runtime_llm.reject_on_error,
+            ),
+            stream=False,
+        )
+
+        if json_mode and not result.error:
+            cleaned = _strip_json_fences(result.llm_response)
+            try:
+                json.loads(cleaned)
+                result = LLMResponse(
+                    chunks=[cleaned] if cleaned else [],
+                    error=None,
+                    usage=result.usage,
+                    finish_reason='stop',
+                )
+            except (ValueError, TypeError) as first_err:
+                repair_prompt = (
+                    'Your previous response was not valid JSON.\n'
+                    f'JSON parse error: {first_err}\n\n'
+                    'Fix the response so it is strictly valid JSON with no markdown code fences '
+                    'and no surrounding prose. Output ONLY the repaired JSON.\n\n'
+                    f'Previous response:\n{cleaned[:8000]}'
+                )
+                repaired = await wrap_llm_result(
+                    self,
+                    _accounting_prompt(repair_prompt, schema_note),
+                    lambda runtime_llm: harness.complete_headless(
+                        runtime_llm.provider,
+                        runtime_llm.model,
+                        repair_prompt,
+                        system=schema_note,
+                        json_mode=True,
+                        timeout=timeout,
+                        max_chars=max_chars,
+                        strict_tool_free=runtime_llm.strict_tool_free,
+                        guard=runtime_llm.guard,
+                        reject_on_error=runtime_llm.reject_on_error,
+                    ),
+                    stream=False,
+                )
+                if repaired.error:
+                    result = LLMResponse(
+                        error=f'Invalid JSON response ({first_err}); repair failed: {repaired.error}',
+                        usage=repaired.usage or result.usage,
+                        finish_reason='error',
+                    )
+                else:
+                    repaired_text = _strip_json_fences(repaired.llm_response)
+                    try:
+                        json.loads(repaired_text)
+                        result = LLMResponse(
+                            chunks=[repaired_text] if repaired_text else [],
+                            error=None,
+                            usage=repaired.usage or result.usage,
+                            finish_reason='stop',
+                        )
+                    except (ValueError, TypeError) as second_err:
+                        result = LLMResponse(
+                            chunks=[repaired_text] if repaired_text else [],
+                            error=f'Invalid JSON response after repair retry: {second_err}',
+                            usage=repaired.usage or result.usage,
+                            finish_reason='error',
+                        )
+
+        if stream:
+            async def _single(resp: LLMResponse = result) -> AsyncIterator[LLMResponse]:
+                resp.current_chunk = resp.llm_response
+                yield resp
+
+            return _single()
+        return result
+
+
+def _resolve_headless_cli_llm(
+    llm: Any,
+    *,
+    rules: dict[str, Any] | None = None,
+    preferred: tuple[str, str] | str | None = None,
+    tier: str = 'fast',
+    strict_tool_free: bool = False,
+) -> tuple[HeadlessHarnessLLM | None, str]:
+    """Select the best installed & signed-in CLI harness wrapped in
+    ``HeadlessHarnessLLM``, or ``(None, reason)``."""
+    from cognitrix.providers import backup, catalog, harness
+    from cognitrix.tools.utils import (
+        HostProcessMode,
+        caller_host_process_mode,
+        signed_in_host_process_mode,
+    )
+
+    if signed_in_host_process_mode() == HostProcessMode.DENY:
+        return None, 'Host CLI harnesses are not allowed on this server.'
+    if caller_host_process_mode() == HostProcessMode.DENY:
+        return None, 'Host CLI harnesses are not permitted for this caller.'
+
+    active_rules = backup.worker_rules.get() if rules is None else rules
+    pref_prov, pref_model = _parse_preferred(preferred)
+    pref_key = harness.harness_key(pref_prov) if pref_prov else ''
+
+    llm_prov = str(getattr(llm, 'provider', '') or '').strip().lower() if llm is not None else ''
+    llm_key = harness.harness_key(llm_prov) if llm_prov else ''
+    llm_model = str(getattr(llm, 'model', '') or '').strip() if llm is not None else ''
+
+    ordered: list[tuple[str, str]] = []
+    seen_keys: set[str] = set()
+
+    def _add(k: str, explicit_model: str = '') -> None:
+        if not k or k in seen_keys or k not in harness.HEADLESS_HARNESSES:
+            return
+        if strict_tool_free and k not in harness.STRICT_TOOL_FREE_HARNESSES:
+            return
+        seen_keys.add(k)
+        ordered.append((k, explicit_model))
+
+    if pref_key:
+        _add(pref_key, pref_model)
+    if llm_key:
+        _add(llm_key, '')
+    for k in _HEADLESS_ORDER:
+        _add(k, '')
+
+    reasons: list[str] = []
+    confirmed: list[HeadlessHarnessLLM] = []
+    unconfirmed: list[HeadlessHarnessLLM] = []
+
+    for key, explicit_model in ordered:
+        label = harness.harness_label(key)
+        if not catalog.allowed(key, active_rules):
+            msg = f'{label} is blocked by provider rules'
+            if msg not in reasons:
+                reasons.append(msg)
+            continue
+        ok, program_or_why = harness.can_complete_headless(key, strict_tool_free=strict_tool_free)
+        if not ok:
+            if program_or_why and program_or_why not in reasons:
+                reasons.append(program_or_why)
+            continue
+        source_model = llm_model if key == llm_key else ''
+        chosen_model = explicit_model or harness_model_for_tier(key, tier=tier, source_model=source_model)
+        eligible, is_confirmed = _harness_signed_in_state(key, chosen_model)
+        if not eligible:
+            msg = f'{label} is signed out or quota-blocked'
+            if msg not in reasons:
+                reasons.append(msg)
+            continue
+        side_for = f'{llm_prov}/{llm_model}' if (llm_prov and llm_model) else ''
+        wrapped = HeadlessHarnessLLM(
+            provider=key,
+            model=chosen_model,
+            tier=tier,
+            strict_tool_free=strict_tool_free,
+            side_for=side_for,
+        )
+        # Explicit preferred CLI or source CLI takes precedence immediately when eligible.
+        if key == pref_key:
+            return wrapped, ''
+        if is_confirmed:
+            confirmed.append(wrapped)
+        else:
+            unconfirmed.append(wrapped)
+
+    if confirmed:
+        return confirmed[0], ''
+    if unconfirmed:
+        return unconfirmed[0], ''
+    return None, '; '.join(reasons)
+
+
 def background_llm(
     llm: Any,
     *,
     rules: dict[str, Any] | None = None,
     preferred: tuple[str, str] | str | None = None,
+    tier: str = 'fast',
+    strict_tool_free: bool = False,
 ) -> tuple[Any, str]:
-    """``llm`` for a job with nobody in the chat (chat review, memory tidy).
+    """Resolve an LLM for detached/background work (titles, cards, compaction,
+    Dream, judges, planner, evaluator, safety reviewer).
 
-    A coding agent CLI (Claude Code, Codex...) only runs inside a chat turn on
-    this computer, so a background call to it fails straight away. Such an
-    agent gets an API model instead: the same model on its own provider when
-    there is a key, else the backup model, else the first provider with a key.
-    Respects ``rules`` (defaulting to active ``backup.worker_rules``).
-    Returns ``(llm, '')``, or ``(None, why)`` when there is nothing to use.
+    Resolution order:
+    1. Explicit user-configured background model (``preferred`` argument, or
+       ``COGNITRIX_SIDE_MODEL`` when ``tier == 'fast'``), whether API or CLI.
+    2. Configured healthy & allowed API provider if present.
+    3. Installed & signed-in CLI harness wrapped in ``HeadlessHarnessLLM``,
+       preferring ``STRICT_TOOL_FREE_HARNESSES`` (required when
+       ``strict_tool_free=True``), respecting ``signed_in_host_process_mode()``
+       and selecting ``HARNESS_FAST_MODELS`` or ``HARNESS_FLAGSHIP_MODELS``
+       according to ``tier``.
+
+    Returns ``(llm_or_headless, '')``, or ``(None, why)`` when nothing usable
+    is available.
     """
-    candidates, why = background_candidates(llm, rules=rules, preferred=preferred)
+    from cognitrix import app_settings
+    from cognitrix.providers import backup, harness
+
+    norm_tier = 'flagship' if str(tier or '').strip().lower() == 'flagship' else 'fast'
+    active_rules = backup.worker_rules.get() if rules is None else rules
+
+    # 1. Explicit preference (preferred arg, or COGNITRIX_SIDE_MODEL for fast tier) — API or CLI.
+    explicit_pref = preferred
+    if not explicit_pref and norm_tier == 'fast':
+        configured_side = str(app_settings.get('COGNITRIX_SIDE_MODEL', '') or '').strip()
+        if configured_side:
+            explicit_pref = configured_side
+
+    pref_prov, pref_model = _parse_preferred(explicit_pref)
+    pref_cli_key = harness.harness_key(pref_prov) if pref_prov else ''
+    if pref_cli_key:
+        wrapped, _cli_why = _resolve_headless_cli_llm(
+            llm,
+            rules=active_rules,
+            preferred=(pref_cli_key, pref_model),
+            tier=norm_tier,
+            strict_tool_free=strict_tool_free,
+        )
+        if wrapped is not None and wrapped.provider == pref_cli_key:
+            return wrapped, ''
+
+    # 2. Configured healthy & allowed API provider (including explicit API preferred).
+    api_pref = explicit_pref if (explicit_pref and not pref_cli_key) else None
+    candidates, api_why = background_candidates(llm, rules=active_rules, preferred=api_pref)
     if candidates:
         return candidates[0], ''
-    return None, why
+
+    # 3. Installed & signed-in CLI harness wrapped in HeadlessHarnessLLM.
+    wrapped, cli_why = _resolve_headless_cli_llm(
+        llm,
+        rules=active_rules,
+        preferred=None,
+        tier=norm_tier,
+        strict_tool_free=strict_tool_free,
+    )
+    if wrapped is not None:
+        return wrapped, ''
+
+    if api_why:
+        return None, api_why
+    return None, cli_why or 'No allowed API or CLI model is available.'
 
 
 # Reference used internally to detect when tests monkeypatch ``side.background_llm``.
@@ -538,20 +1109,28 @@ def background_cli_target(
     rules: dict[str, Any] | None = None,
     preferred: tuple[str, str] | str | None = None,
     fallback_llm: Any = None,
+    tier: str | None = None,
+    strict_tool_free: bool = True,
 ) -> tuple[Any, str]:
-    """Return a strictly tool-free headless CLI target for background work, or
-    ``(None, why)`` when none is allowed/available.
+    """Return a headless CLI target for background work, or ``(None, why)``
+    when none is allowed/available.
 
     Checks ``preferred`` (when it names a CLI), then ``llm``, then
     ``fallback_llm`` (e.g. the swarm lead when ``Reviewer`` is on a CLI without
     a tool-free headless mode). When ``llm`` is an API source and automatic
     backups are disabled (``COGNITRIX_BACKUP_ON=0`` or
     ``backup_provider='none'``), automatic fallback to ``fallback_llm`` is
-    skipped while explicit ``preferred`` CLI targets are still honored. Only
-    CLIs in ``harness.NO_COMMAND_HARNESSES`` that also pass
-    ``harness.cannot_run_here(..., look_only=True)``,
+    skipped while explicit ``preferred`` CLI targets are still honored.
+
+    When ``strict_tool_free=True`` (default), only CLIs in
+    ``harness.STRICT_TOOL_FREE_HARNESSES`` (``claude-code``, ``opencode``) that
+    pass ``harness.cannot_run_here(..., look_only=True)``,
     ``harness.can_background_summarize(...)``, and ``catalog.allowed(..., rules)``
-    are accepted.
+    are accepted. When ``strict_tool_free=False``, all 5 ``HEADLESS_HARNESSES``
+    are eligible (preferring ``STRICT_TOOL_FREE_HARNESSES`` first among
+    fallbacks) when allowed by ``signed_in_host_process_mode()`` and ``rules``.
+    When ``tier`` (``'fast'`` or ``'flagship'``) is provided, selects the
+    tier-appropriate model on the resolved target.
     """
     from cognitrix.providers import backup, catalog, harness
     from cognitrix.providers.base import LLM
@@ -594,30 +1173,59 @@ def background_cli_target(
                 targets.append(source)
                 seen.add((source_provider, source_model))
 
+    def _apply_tier(target_obj: Any, key: str) -> Any:
+        if not tier:
+            return target_obj
+        src_mod = str(getattr(target_obj, 'model', '') or '').strip()
+        if key == pref_key and pref_model:
+            return target_obj
+        tiered = harness_model_for_tier(key, tier=tier, source_model=src_mod)
+        if not tiered or tiered == src_mod:
+            return target_obj
+        model_copy = getattr(target_obj, 'model_copy', None)
+        if callable(model_copy):
+            return model_copy(update={'model': tiered})
+        return LLM(provider=key, model=tiered)
+
     reasons: list[str] = []
     for target in targets:
-        key = str(getattr(target, 'provider', '') or '').strip().lower()
+        key = harness.harness_key(getattr(target, 'provider', ''))
+        if not key:
+            continue
         label = harness.harness_label(key)
         if not catalog.allowed(key, active_rules):
             msg = f'{label} is blocked by provider rules'
             if msg not in reasons:
                 reasons.append(msg)
             continue
-        if key not in harness.NO_COMMAND_HARNESSES:
-            msg = f'{label} does not have a verified tool-free headless review mode'
-            if msg not in reasons:
-                reasons.append(msg)
-            continue
-        cannot = harness.cannot_run_here(key, look_only=True)
-        if cannot:
-            if cannot not in reasons:
-                reasons.append(cannot)
-            continue
-        ok, cli_reason = harness.can_background_summarize(key)
-        if ok:
-            return target, ''
-        if cli_reason and cli_reason not in reasons:
-            reasons.append(cli_reason)
+        if strict_tool_free:
+            if key not in harness.NO_COMMAND_HARNESSES:
+                msg = f'{label} does not have a verified tool-free headless review mode'
+                if msg not in reasons:
+                    reasons.append(msg)
+                continue
+            cannot = harness.cannot_run_here(key, look_only=True)
+            if cannot:
+                if cannot not in reasons:
+                    reasons.append(cannot)
+                continue
+            ok, cli_reason = harness.can_background_summarize(key)
+            if ok:
+                return _apply_tier(target, key), ''
+            if cli_reason and cli_reason not in reasons:
+                reasons.append(cli_reason)
+        else:
+            ok, cli_reason = harness.can_complete_headless(key, strict_tool_free=False)
+            if ok:
+                eligible, _ = _harness_signed_in_state(key, str(getattr(target, 'model', '') or ''))
+                if eligible:
+                    return _apply_tier(target, key), ''
+                msg = f'{label} is signed out or quota-blocked'
+                if msg not in reasons:
+                    reasons.append(msg)
+                continue
+            if cli_reason and cli_reason not in reasons:
+                reasons.append(cli_reason)
 
     return None, '; '.join(reasons)
 
@@ -626,17 +1234,22 @@ def background_compaction_target(llm: Any, *, rules: dict[str, Any] | None = Non
     """Resolve how background compaction should summarize for ``llm``.
 
     Keeps the API fallback first whenever a configured provider key is healthy
-    (``background_llm``), and falls back to an isolated, strictly tool-free
-    headless CLI summarizer for ``claude-code`` and ``opencode`` when no API
-    model is available. Codex CLI is intentionally excluded because it has no
-    verified tool-free mode, so Codex sessions use the API summarizer.
+    (``background_candidates``), and falls back to an isolated, strictly
+    tool-free headless CLI summarizer for ``claude-code`` and ``opencode`` when
+    no API model is available. Codex CLI is intentionally excluded because it
+    has no verified tool-free mode, so Codex sessions use the API summarizer.
 
     Returns ``(target_llm, mode, why)`` where ``mode`` is ``'api'``, ``'cli'``,
     or ``'none'``.
     """
-    use, why = background_llm(llm) if rules is None else background_llm(llm, rules=rules)
-    if use is not None:
-        return use, 'api', ''
+    if background_llm is not _default_background_llm:
+        use, why = background_llm(llm) if rules is None else background_llm(llm, rules=rules)
+        if use is not None and not getattr(use, 'is_headless_harness', False):
+            return use, 'api', ''
+    else:
+        cands, why = background_candidates(llm, rules=rules)
+        if cands:
+            return cands[0], 'api', ''
     if llm is None:
         return None, 'none', why
     from cognitrix.providers import backup, catalog, harness

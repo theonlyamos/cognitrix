@@ -1127,9 +1127,368 @@ def _clean_search_text(value: Any) -> str:
     return html.unescape(re.sub(r'<[^>]+>', '', str(value or ''))).strip()
 
 
+_SEARCH_USER_AGENT = (
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
+    '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+)
+
+
+def _format_search_results(query: str, results: list[dict[str, str]], max_results: int) -> str:
+    if not results:
+        return f'No results found for: {query}'
+    output = [f"Search results for '{query}':\n"]
+    for index, result in enumerate(results[:max_results], 1):
+        title = _clean_search_text(result.get('title')) or 'No title'
+        description = _clean_search_text(result.get('description')) or 'No description'
+        url = str(result.get('url') or 'No URL').strip() or 'No URL'
+        output.append(f'{index}. {title}')
+        output.append(f'   {description}')
+        output.append(f'   URL: {url}')
+        output.append('')
+    return '\n'.join(output)
+
+
+_MAX_SEARCH_RESPONSE_BYTES = 2 * 1024 * 1024
+_MAX_SEARCH_REDIRECTS = 5
+
+
+class _SearchBodyTooLargeError(ValueError):
+    """Raised when a search provider response exceeds ``_MAX_SEARCH_RESPONSE_BYTES``."""
+
+
+class _SearchRedirectBlockedError(ValueError):
+    """Raised when a search redirect targets a disallowed/private destination."""
+
+
+def _unwrap_duckduckgo_url(raw_href: str) -> str:
+    """Resolve DuckDuckGo redirect URLs (``//duckduckgo.com/l/?uddg=...``) cleanly."""
+    from urllib.parse import parse_qs, unquote, urlparse
+
+    href = html.unescape(str(raw_href or '').strip())
+    if not href:
+        return ''
+    if href.startswith('//'):
+        href = f'https:{href}'
+    parsed = urlparse(href)
+    host = (parsed.hostname or '').lower()
+    is_ddg = host == 'duckduckgo.com' or host.endswith('.duckduckgo.com')
+    if is_ddg and parsed.path.startswith('/l/'):
+        uddg = parse_qs(parsed.query).get('uddg')
+        if uddg and uddg[0]:
+            target = unquote(uddg[0]).strip()
+            if target.startswith(('http://', 'https://')):
+                return target
+        return ''
+    if is_ddg and parsed.path.startswith('/y.js'):
+        return ''
+    if not href.startswith(('http://', 'https://')):
+        return ''
+    return href
+
+
+def _safe_close_response(response: Any) -> None:
+    close = getattr(response, 'close', None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
+
+
+def _fetch_search_response(
+    url: str,
+    *,
+    params: dict[str, Any] | None,
+    headers: dict[str, str],
+    timeout: float = 15,
+    check_public_redirects: bool = False,
+    max_redirects: int | None = None,
+):
+    from urllib.parse import urljoin
+
+    import requests
+
+    hop_limit = _MAX_SEARCH_REDIRECTS if max_redirects is None else max_redirects
+    current_url = url
+    current_params = params
+    for hop in range(hop_limit + 1):
+        response = requests.get(
+            current_url,
+            params=current_params,
+            headers=headers,
+            timeout=timeout,
+            allow_redirects=False,
+            stream=True,
+        )
+        status_code = getattr(response, 'status_code', None)
+        if status_code in (301, 302, 303, 307, 308):
+            resp_headers = getattr(response, 'headers', None) or {}
+            location = resp_headers.get('Location') or resp_headers.get('location') or ''
+            _safe_close_response(response)
+            if not location:
+                return response
+            if hop >= hop_limit:
+                raise requests.exceptions.TooManyRedirects('Exceeded maximum search redirects.')
+            next_url = urljoin(current_url, str(location).strip())
+            if not next_url.startswith(('http://', 'https://')):
+                raise _SearchRedirectBlockedError('redirect must be http or https')
+            if check_public_redirects:
+                from cognitrix.utils.webhooks import check_public_url
+
+                reason = check_public_url(next_url, label='redirect', allow_private=False)
+                if reason:
+                    raise _SearchRedirectBlockedError(reason)
+            current_url = next_url
+            current_params = None
+            continue
+        return response
+    raise requests.exceptions.TooManyRedirects('Exceeded maximum search redirects.')
+
+
+def _read_bounded_search_body(response: Any, max_bytes: int | None = None) -> bytes | None:
+    limit = _MAX_SEARCH_RESPONSE_BYTES if max_bytes is None else max_bytes
+    resp_headers = getattr(response, 'headers', None) or {}
+    content_length = resp_headers.get('Content-Length') or resp_headers.get('content-length')
+    if content_length is not None:
+        try:
+            if int(str(content_length).strip()) > limit:
+                _safe_close_response(response)
+                raise _SearchBodyTooLargeError('Response Content-Length exceeds maximum allowed size.')
+        except ValueError:
+            pass
+    iter_content = getattr(response, 'iter_content', None)
+    if callable(iter_content):
+        buf = bytearray()
+        try:
+            for chunk in iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                if isinstance(chunk, str):
+                    chunk = chunk.encode('utf-8')
+                buf.extend(chunk)
+                if len(buf) > limit:
+                    raise _SearchBodyTooLargeError('Response body exceeds maximum allowed size.')
+        finally:
+            _safe_close_response(response)
+        return bytes(buf)
+    raw_content = getattr(response, 'content', None)
+    if isinstance(raw_content, (bytes, bytearray)):
+        if len(raw_content) > limit:
+            raise _SearchBodyTooLargeError('Response body exceeds maximum allowed size.')
+        return bytes(raw_content)
+    raw_text = getattr(response, 'text', None)
+    if isinstance(raw_text, str):
+        encoded = raw_text.encode('utf-8')
+        if len(encoded) > limit:
+            raise _SearchBodyTooLargeError('Response body exceeds maximum allowed size.')
+        return encoded
+    return None
+
+
+def _parse_duckduckgo_html(markup: str, max_results: int) -> list[dict[str, str]]:
+    """Extract ``[{title, description, url}]`` from DuckDuckGo HTML/Lite markup."""
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(markup or '', 'html.parser')
+    results: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+
+    # Standard DuckDuckGo HTML blocks (.result / .web-result / .results_links).
+    blocks = soup.select('.result, .web-result, .results_links')
+    for block in blocks:
+        link = block.select_one('a.result__a') or block.select_one('a.result-link')
+        if link is None:
+            continue
+        url = _unwrap_duckduckgo_url(str(link.get('href') or ''))
+        if not url or url in seen_urls:
+            continue
+        title = _clean_search_text(link.get_text(' ', strip=True))
+        if not title:
+            continue
+        snippet_el = block.select_one('.result__snippet') or block.select_one('.result-snippet')
+        snippet = _clean_search_text(snippet_el.get_text(' ', strip=True)) if snippet_el is not None else ''
+        seen_urls.add(url)
+        results.append({'title': title, 'description': snippet or 'No description', 'url': url})
+        if len(results) >= max_results:
+            return results
+
+    # Fallback for DuckDuckGo Lite table markup where links and snippets sit in sibling rows.
+    if not results:
+        links = soup.select('a.result__a, a.result-link')
+        snippets = soup.select('.result__snippet, .result-snippet')
+        for idx, link in enumerate(links):
+            url = _unwrap_duckduckgo_url(str(link.get('href') or ''))
+            if not url or url in seen_urls:
+                continue
+            title = _clean_search_text(link.get_text(' ', strip=True))
+            if not title:
+                continue
+            snippet = (
+                _clean_search_text(snippets[idx].get_text(' ', strip=True))
+                if idx < len(snippets)
+                else ''
+            )
+            seen_urls.add(url)
+            results.append({'title': title, 'description': snippet or 'No description', 'url': url})
+            if len(results) >= max_results:
+                break
+
+    return results
+
+
+def _searxng_search(query: str, max_results: int, base_url: str):
+    import requests
+
+    from cognitrix.swarms import fetch_cache
+
+    result_count = max(1, min(max_results, 20))
+    cache_key = f'searxng|{result_count}|{query}'
+    kept = fetch_cache.get('search', cache_key)
+    if kept is not None:
+        return kept + _KEPT_NOTE
+
+    clean_base = base_url.strip().rstrip('/')
+    if not clean_base.startswith(('http://', 'https://')):
+        return ToolOutcome.failure(
+            'searxng_invalid_url',
+            'COGNITRIX_SEARXNG_URL must start with http:// or https://.',
+        )
+    search_url = clean_base if clean_base.endswith('/search') else f'{clean_base}/search'
+    try:
+        response = _fetch_search_response(
+            search_url,
+            params={'q': query, 'format': 'json'},
+            headers={'Accept': 'application/json', 'User-Agent': _SEARCH_USER_AGENT},
+            timeout=15,
+            check_public_redirects=False,
+        )
+        response.raise_for_status()
+        body = _read_bounded_search_body(response)
+        payload = json.loads(body.decode('utf-8', 'replace')) if body is not None else response.json()
+        raw_results = payload.get('results', []) if isinstance(payload, dict) else []
+    except _SearchBodyTooLargeError:
+        return ToolOutcome.failure(
+            'searxng_search_response_too_large',
+            'SearXNG search response exceeded the maximum allowed size.',
+        )
+    except _SearchRedirectBlockedError:
+        return ToolOutcome.failure(
+            'searxng_search_redirect_error',
+            'SearXNG redirected to an unsupported URL scheme.',
+        )
+    except requests.exceptions.HTTPError as exc:
+        status = getattr(exc.response, 'status_code', None)
+        suffix = f' (HTTP {status})' if status is not None else ''
+        return ToolOutcome.failure(
+            'searxng_search_http_error',
+            f'SearXNG search request failed{suffix}.',
+        )
+    except requests.exceptions.RequestException:
+        return ToolOutcome.failure(
+            'searxng_search_request_error',
+            'SearXNG search request failed due to a network error.',
+        )
+    except (TypeError, ValueError, AttributeError):
+        return ToolOutcome.failure(
+            'searxng_search_response_error',
+            'SearXNG returned an invalid response.',
+        )
+
+    normalized = [
+        {
+            'title': item.get('title'),
+            'description': item.get('content') or item.get('snippet') or item.get('description'),
+            'url': item.get('url'),
+        }
+        for item in (raw_results or [])
+        if isinstance(item, dict)
+    ]
+    text = _format_search_results(query, normalized, result_count)
+    if normalized:
+        fetch_cache.put('search', cache_key, text, title=query)
+    return text
+
+
+def _duckduckgo_search(query: str, max_results: int):
+    import requests
+
+    from cognitrix.swarms import fetch_cache
+
+    result_count = max(1, min(max_results, 20))
+    cache_key = f'ddg|{result_count}|{query}'
+    kept = fetch_cache.get('search', cache_key)
+    if kept is not None:
+        return kept + _KEPT_NOTE
+
+    try:
+        response = _fetch_search_response(
+            'https://html.duckduckgo.com/html/',
+            params={'q': query},
+            headers={
+                'User-Agent': _SEARCH_USER_AGENT,
+                'Accept': 'text/html,application/xhtml+xml',
+            },
+            timeout=15,
+            check_public_redirects=True,
+        )
+        if getattr(response, 'status_code', None) == 202:
+            _safe_close_response(response)
+            return ToolOutcome.failure(
+                'duckduckgo_search_rate_limited',
+                'DuckDuckGo rate-limited or challenged the search request (HTTP 202).',
+                retryable=True,
+            )
+        response.raise_for_status()
+        body = _read_bounded_search_body(response)
+        encoding = getattr(response, 'encoding', None) or 'utf-8'
+        markup = body.decode(encoding, 'replace') if body is not None else str(getattr(response, 'text', '') or '')
+        parsed = _parse_duckduckgo_html(markup, result_count)
+    except _SearchRedirectBlockedError as exc:
+        return ToolOutcome.failure(
+            'duckduckgo_search_redirect_blocked',
+            f'DuckDuckGo redirect blocked: {exc}',
+        )
+    except _SearchBodyTooLargeError:
+        return ToolOutcome.failure(
+            'duckduckgo_search_response_too_large',
+            'DuckDuckGo search response exceeded the maximum allowed size.',
+        )
+    except requests.exceptions.HTTPError as exc:
+        status = getattr(exc.response, 'status_code', None)
+        suffix = f' (HTTP {status})' if status is not None else ''
+        return ToolOutcome.failure(
+            'duckduckgo_search_http_error',
+            f'DuckDuckGo search request failed{suffix}.',
+        )
+    except requests.exceptions.RequestException:
+        return ToolOutcome.failure(
+            'duckduckgo_search_request_error',
+            'DuckDuckGo search request failed due to a network error.',
+        )
+    except Exception:
+        return ToolOutcome.failure(
+            'duckduckgo_search_response_error',
+            'DuckDuckGo returned an unreadable response.',
+        )
+
+    text = _format_search_results(query, parsed, result_count)
+    if parsed:
+        fetch_cache.put('search', cache_key, text, title=query)
+    return text
+
+
+def _keyless_web_search(query: str, max_results: int):
+    """Fallback web search when Brave/Tavily API keys are not configured:
+    self-hosted SearXNG if ``COGNITRIX_SEARXNG_URL`` is set, else DuckDuckGo HTML."""
+    searxng_url = str(app_setting('COGNITRIX_SEARXNG_URL', '') or '').strip()
+    if searxng_url:
+        return _searxng_search(query, max_results, searxng_url)
+    return _duckduckgo_search(query, max_results)
+
+
 @tool(category='web', retryable=False, max_attempts=1)
 def Search(query: str, max_results: int = 10):
-    """Search the web for current information using the Brave Search API.
+    """Search the web for current information using the Brave Search API (or keyless SearXNG / DuckDuckGo fallback).
 
     Args:
         query (str): The search query.
@@ -1142,16 +1501,13 @@ def Search(query: str, max_results: int = 10):
 
     from cognitrix.swarms import fetch_cache
 
+    api_key = settings.brave_search_api_key
+    if not api_key:
+        return _keyless_web_search(query, max_results)
+
     kept = fetch_cache.get('search', f'brave|{max_results}|{query}')
     if kept is not None:
         return kept + _KEPT_NOTE
-
-    api_key = settings.brave_search_api_key
-    if not api_key:
-        return ToolOutcome.failure(
-            'brave_search_not_configured',
-            'Brave Search is not set up. Add a key in Settings, Models and keys.',
-        )
 
     result_count = max(1, min(max_results, 20))
     try:
@@ -1187,15 +1543,7 @@ def Search(query: str, max_results: int = 10):
     if not results:
         return f'No results found for: {query}'
 
-    output = [f"Search results for '{query}':\n"]
-    for index, result in enumerate(results[:result_count], 1):
-        output.append(f"{index}. {_clean_search_text(result.get('title')) or 'No title'}")
-        output.append(
-            f"   {_clean_search_text(result.get('description')) or 'No description'}"
-        )
-        output.append(f"   URL: {result.get('url', 'No URL')}")
-        output.append('')
-    text = '\n'.join(output)
+    text = _format_search_results(query, results, result_count)
     fetch_cache.put('search', f'brave|{max_results}|{query}', text, title=query)
     return text
 
@@ -1206,7 +1554,7 @@ _KEPT_NOTE = '\n\n(Fetched earlier by another worker of this swarm; this is the 
 
 @tool(category='web', retryable=False, max_attempts=1)
 def Tavily_Search(query: str, max_results: int = 10):
-    """Search the web for information using Tavily API.
+    """Search the web for information using Tavily API (or keyless SearXNG / DuckDuckGo fallback).
 
     Args:
         query (str): The search query.
@@ -1215,19 +1563,14 @@ def Tavily_Search(query: str, max_results: int = 10):
     Returns:
         str: Search results with titles, content, and URLs, or error message
     """
+    api_key = settings.tavily_api_key or None
+    if not api_key:
+        return _keyless_web_search(query, max_results)
 
     try:
         # Lazy import: tavily (and its transitive cohere dep) added ~0.7s+ to
         # every startup but is only needed when the Search tool actually runs.
         from tavily import TavilyClient
-
-        api_key = settings.tavily_api_key or None
-
-        if not api_key:
-            return ToolOutcome.failure(
-                'tavily_search_not_configured',
-                'Tavily Search is not set up. Add a key in Settings, Models and keys.',
-            )
 
         from cognitrix.swarms import fetch_cache
 

@@ -40,8 +40,11 @@ def test_engine_environment_defaults(tmp_path, monkeypatch):
     from cognitrix import desktop
 
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('COGNITRIX_TOOLS_ROOT', '')
     monkeypatch.delenv('COGNITRIX_TOOLS_ROOT', raising=False)
+    monkeypatch.setenv('JWT_ACCESS_TOKEN_EXPIRE_MINUTES', '')
     monkeypatch.delenv('JWT_ACCESS_TOKEN_EXPIRE_MINUTES', raising=False)
+    monkeypatch.setenv('COGNITRIX_DESKTOP', '')
     monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
     folder = tmp_path / 'work'
     folder.mkdir()
@@ -174,7 +177,22 @@ async def test_desktop_task_runs_get_the_shell(db, monkeypatch):
                             requested_by=None, acl_agent_ids=[], acl_team_id=None)
 
     monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+    monkeypatch.delenv('COGNITRIX_ALLOW_HOST_CLIS', raising=False)
+    from cognitrix.db import sql
+    from cognitrix.tools.utils import invalidate_host_cli_policy_cache
+
+    invalidate_host_cli_policy_cache()
+    # Single-user closed-signup install auto-allows trusted local host CLIs (Decision 2B)
+    # on SQLite; non-SQLite server DBs fail closed to DENY unless opted in.
+    expected_default = HostProcessMode.TRUSTED_LOCAL if sql.backend() == 'sqlite' else HostProcessMode.DENY
+    assert (await reconstruct_tool_context(run, task)).host_process_mode is expected_default
+    # Explicit kill-switch denies non-desktop host access; explicit opt-in allows it.
+    monkeypatch.setenv('COGNITRIX_ALLOW_HOST_CLIS', '0')
     assert (await reconstruct_tool_context(run, task)).host_process_mode is HostProcessMode.DENY
+    monkeypatch.setenv('COGNITRIX_ALLOW_HOST_CLIS', '1')
+    assert (await reconstruct_tool_context(run, task)).host_process_mode is HostProcessMode.TRUSTED_LOCAL
+    monkeypatch.delenv('COGNITRIX_ALLOW_HOST_CLIS', raising=False)
     monkeypatch.setenv('COGNITRIX_DESKTOP', '1')
     assert (await reconstruct_tool_context(run, task)).host_process_mode is HostProcessMode.TRUSTED_LOCAL
+    # Unowned scheduler run (no owner_id / requested_by) stays DENY.
     assert (await reconstruct_tool_context(sched, task)).host_process_mode is HostProcessMode.DENY

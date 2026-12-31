@@ -1577,15 +1577,23 @@ async def generate(agent_id: str, body: GenerateRequest,
         )
 
     captured = ''
+    payload_error = ''
     served_tier: str | None = None
     history_start = len(getattr(session, 'chat', None) or [])
 
     async def capture(payload=None, *args, **kwargs):
-        nonlocal captured, served_tier
+        nonlocal captured, payload_error, served_tier
         tier = _extract_service_tier(payload)
         if tier:
             served_tier = tier
-        content = payload.get('content', '') if isinstance(payload, dict) else (str(payload) if payload else '')
+        if isinstance(payload, dict):
+            if payload.get('error'):
+                payload_error = str(payload.get('error') or '').strip()
+            elif payload.get('type') == 'error' and payload.get('content'):
+                payload_error = str(payload.get('content') or '').strip()
+            content = payload.get('content', '')
+        else:
+            content = str(payload) if payload else ''
         if content:
             captured += content
 
@@ -1613,8 +1621,14 @@ async def generate(agent_id: str, body: GenerateRequest,
     if not served_tier:
         served_tier = _session_service_tier(session, history_start)
     answer = captured.strip()
-    if 'Streaming error:' in answer:
-        raise HTTPException(status_code=502, detail="Provider error during generation")
+    from cognitrix.api.routes.openai_compat import detect_provider_failure
+
+    failure = detect_provider_failure(
+        session, answer, payload_error=payload_error, history_start=history_start,
+    )
+    if failure is not None:
+        status_code, detail = failure
+        raise HTTPException(status_code=status_code, detail=detail)
     response_body: dict[str, Any] = {'reply': answer, 'session_id': session.id}
     if served_tier:
         response_body['service_tier'] = served_tier
@@ -1635,6 +1649,8 @@ def _stream_generate(
     """SSE bridge: a producer task runs the turn pushing chunks into a bounded
     queue; the generator drains it. Session.__call__ has no end-of-stream
     signal — the sentinel goes in after the awaited turn returns."""
+    from cognitrix.api.routes.openai_compat import detect_provider_failure
+
     queue: asyncio.Queue = asyncio.Queue(maxsize=512)
     error: dict = {}
     meta: dict[str, str] = {}
@@ -1644,7 +1660,16 @@ def _stream_generate(
         tier = _extract_service_tier(payload)
         if tier:
             meta['service_tier'] = tier
-        content = payload.get('content', '') if isinstance(payload, dict) else (str(payload) if payload else '')
+        if isinstance(payload, dict):
+            if payload.get('error'):
+                error.setdefault('detail', str(payload.get('error') or '').strip()[:300])
+                return
+            if payload.get('type') == 'error' and payload.get('content'):
+                error.setdefault('detail', str(payload.get('content') or '').strip()[:300])
+                return
+            content = payload.get('content', '')
+        else:
+            content = str(payload) if payload else ''
         if content:
             await queue.put(str(content))
 
@@ -1665,6 +1690,9 @@ def _stream_generate(
                 tier = _session_service_tier(session, history_start)
                 if tier:
                     meta['service_tier'] = tier
+            failure = detect_provider_failure(session, '', history_start=history_start)
+            if failure is not None:
+                error.setdefault('detail', failure[1])
         except asyncio.TimeoutError:
             error['detail'] = 'Generation timed out'
         except Exception:
@@ -1681,8 +1709,9 @@ def _stream_generate(
                 chunk = await queue.get()
                 if chunk is None:
                     break
-                if 'Streaming error:' in chunk:
-                    error.setdefault('detail', 'Provider error during generation')
+                chunk_failure = detect_provider_failure(None, chunk)
+                if chunk_failure is not None:
+                    error.setdefault('detail', chunk_failure[1])
                     continue
                 yield {'event': 'chunk', 'data': json.dumps({'content': chunk})}
             if error:

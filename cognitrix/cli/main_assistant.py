@@ -31,7 +31,15 @@ PROFILE_ENV = 'COGNITRIX_MAIN_ASSISTANT'
 LEGACY_NAME = 'Assistant'
 # Fields of the main assistant handed to the sandbox CLI. Keys and connected
 # apps never are: the sandbox gets model keys only as proxy placeholders.
-_PROFILE_LLM_FIELDS = ('provider', 'model', 'temperature', 'max_tokens', 'reasoning_effort')
+_PROFILE_LLM_FIELDS = (
+    'provider',
+    'model',
+    'temperature',
+    'max_tokens',
+    'reasoning_effort',
+    'harness_mode',
+    'fast_mode',
+)
 # Linux caps one environment entry (NAME=value) at 128 KiB; base64 adds a third.
 _ENV_ENTRY_LIMIT = 128 * 1024
 _PROFILE_MAX_BYTES = 90_000
@@ -100,12 +108,18 @@ def profile_of(agent: Any) -> dict[str, Any]:
     """What the sandbox CLI needs to act as ``agent``."""
     llm = getattr(agent, 'llm', None)
     tools = [str(getattr(t, 'name', '') or '') for t in (getattr(agent, 'tools', None) or [])]
+    llm_fields: dict[str, Any] = {}
+    if llm is not None:
+        for f in _PROFILE_LLM_FIELDS:
+            val = getattr(llm, f, None)
+            if isinstance(val, bool) or val:
+                llm_fields[f] = val
     return {
         'id': str(agent.id),
         'name': str(agent.name),
         'description': str(getattr(agent, 'description', '') or ''),
         'system_prompt': str(getattr(agent, 'system_prompt', '') or ''),
-        'llm': {f: getattr(llm, f) for f in _PROFILE_LLM_FIELDS if llm is not None and getattr(llm, f, None)},
+        'llm': llm_fields,
         'tools': [t for t in tools if t],
     }
 
@@ -192,10 +206,48 @@ async def _from_profile(profile: dict[str, Any]) -> Any | None:
 
 # --- picking the agent ------------------------------------------------------
 
+_CLI_PROBE_ORDER: tuple[str, ...] = ('claude-code', 'codex', 'antigravity-cli', 'copilot-cli', 'opencode')
+
+
+def _first_usable_cli() -> str:
+    """First installed usable coding agent CLI on this computer, or ''."""
+    if os.environ.get('COGNITRIX_ALLOW_HOST_CLIS', '').strip().lower() in ('0', 'false', 'no', 'off'):
+        return ''
+    try:
+        from cognitrix.providers import harness, side
+
+        found = harness.installed()
+        if not found:
+            return ''
+        ordered = [k for k in _CLI_PROBE_ORDER if k in found]
+        ordered += [k for k in found if k not in ordered]
+        for key in ordered:
+            eligible, _ = side._harness_signed_in_state(key)
+            if eligible:
+                return key
+        return ordered[0]
+    except Exception:
+        return ''
+
+
 def _default_provider() -> str:
     try:
+        from cognitrix.app_settings import get as app_setting
         from cognitrix.config import settings
+        from cognitrix.providers import harness
 
+        explicit = (app_setting('AI_PROVIDER', '') or '').strip().lower()
+        if explicit:
+            if settings.has_api_key(explicit) or explicit == 'ollama' or (
+                harness.is_harness(explicit) and harness.find_program(explicit)
+            ):
+                return explicit
+        for name in ('anthropic', 'openai', 'google', 'openrouter', 'vertex', 'bedrock', 'groq', 'cerebras'):
+            if settings.has_api_key(name):
+                return name
+        cli = _first_usable_cli()
+        if cli:
+            return cli
         return settings.ai_provider or 'google'
     except Exception:
         return 'google'

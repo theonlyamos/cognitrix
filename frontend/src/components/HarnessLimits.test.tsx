@@ -62,9 +62,9 @@ describe('chat box gauge', () => {
     expect(screen.getAllByText('Ahead of pace').length).toBeGreaterThan(0);
   });
 
-  it("reads this computer's CLI, not the same CLI in the sandbox", () => {
+  it("prefers this computer's CLI over sandbox, and falls back to sandbox when local is absent", () => {
     const sandbox = claude({ where: 'sandbox', plan: 'Pro' });
-    expect(cliFor({ clis: [sandbox], now: '' }, 'claude-code')).toBeUndefined();
+    expect(cliFor({ clis: [sandbox], now: '' }, 'claude-code')).toBe(sandbox);
     const local = claude({ where: 'computer' });
     expect(cliFor({ clis: [sandbox, local], now: '' }, 'claude-code')).toBe(local);
     render(<CliLimitsCard cli={sandbox} />);

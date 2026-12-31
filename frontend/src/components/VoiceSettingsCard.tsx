@@ -273,7 +273,9 @@ export function VoiceSettingsCard() {
         ) : saved ? (
           <span className="text-fg-dim">{saved}</span>
         ) : !isReady && settings.effective.provider === '' ? (
-          <span className="text-fg-dim">{tr('ui.voiceSettingsCard.voiceInputIsOffUntil')}</span>
+          <span className="text-fg-dim">
+            {tr('ui.voiceSettingsCard.voiceInputIsOffUntil_cd4a')}
+          </span>
         ) : null}
       </div>
     </div>

@@ -281,13 +281,16 @@ async def test_a_failed_tidy_says_why(db, monkeypatch):  # noqa: F811
     run = await dream.run_dream(str(user.id), 'manual', llm=Refused({}))
     assert run.status == dream.FAILED and run.error == "The model couldn't be reached: Error code: 402"
 
-    # The main assistant runs on Claude Code and there is no provider key: say so.
+    # The main assistant runs on Claude Code and there is no provider key (and host CLIs denied): say so.
+    from cognitrix.common.process_security import HostProcessMode
+
     agent = SimpleNamespace(id='a1', llm=LLM(provider='claude-code', model='claude-sonnet-5-5'))
 
     async def main(_owner):
         return agent
 
     monkeypatch.setattr(setup, 'main_assistant', main)
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.DENY)
     _keys(monkeypatch)
     run = await dream.run_dream(str(user.id), 'manual')
     assert run.status == dream.FAILED and 'Claude Code' in run.error

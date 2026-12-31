@@ -246,6 +246,23 @@ def _no_memory_embeddings(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _reset_execution_context_per_test():
+    """Keep leaked ToolExecutionContext / harness.turn state from poisoning later tests."""
+    from cognitrix.providers import harness
+    from cognitrix.tools import utils as tool_utils
+
+    tool_utils.set_execution_context(tool_utils._DEFAULT_EXECUTION_CONTEXT)
+    harness.turn.set(None)
+    tool_utils.invalidate_host_cli_policy_cache()
+    try:
+        yield
+    finally:
+        harness.turn.set(None)
+        tool_utils.set_execution_context(tool_utils._DEFAULT_EXECUTION_CONTEXT)
+        tool_utils.invalidate_host_cli_policy_cache()
+
+
+@pytest.fixture(autouse=True)
 def _no_worker_model_routes(monkeypatch):
     """Swarm workers pick models from the providers that have keys
     (providers/catalog.py). The keys of whoever runs the tests must not

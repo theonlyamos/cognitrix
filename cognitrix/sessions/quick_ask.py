@@ -277,25 +277,36 @@ def resolve_quick_ask_llm(
     base_is_harness = is_harness(base_provider)
     original_tag = f'{base_provider}/{base_model}' if (base_provider and base_model) else ''
 
-    # 1. Explicit COGNITRIX_QUICK_ASK_MODEL override (provider:model).
+    # 1. Explicit COGNITRIX_QUICK_ASK_MODEL override (provider:model — API or CLI harness).
     raw_override = quick_ask_model_override()
     if raw_override:
         ov_prov, ov_model = backup.parse_choice(raw_override)
-        if ov_prov and not ov_model:
-            ov_model = side.SMALL_MODELS.get(ov_prov, '')
-        if ov_prov and ov_model and _api_provider_usable(ov_prov, base_llm, source_is_harness=base_is_harness):
-            candidate = side._build_background_candidate(
+        if ov_prov and is_harness(ov_prov):
+            headless_ov, _why = side._resolve_headless_cli_llm(
                 base_llm,
-                ov_prov,
-                ov_model,
-                preserve_source=(not base_is_harness and ov_prov == base_provider),
+                preferred=(ov_prov, ov_model),
+                tier='fast',
+                strict_tool_free=False,
             )
-            if candidate is not None and not backup.known_down(candidate):
-                _set_side_metadata(candidate, provider=ov_prov, source_llm=base_llm, original_tag=original_tag)
-                return candidate, True
+            if headless_ov is not None:
+                return headless_ov, True
+        else:
+            if ov_prov and not ov_model:
+                ov_model = side.SMALL_MODELS.get(ov_prov, '')
+            if ov_prov and ov_model and _api_provider_usable(ov_prov, base_llm, source_is_harness=base_is_harness):
+                candidate = side._build_background_candidate(
+                    base_llm,
+                    ov_prov,
+                    ov_model,
+                    preserve_source=(not base_is_harness and ov_prov == base_provider),
+                )
+                if candidate is not None and not backup.known_down(candidate):
+                    _set_side_metadata(candidate, provider=ov_prov, source_llm=base_llm, original_tag=original_tag)
+                    return candidate, True
         logger.debug('Quick Ask model override %r unavailable; falling back', raw_override)
 
-    # 2. Coding-agent CLI harness -> map to closest usable direct-API small model.
+    # 2. Coding-agent CLI harness -> prefer closest usable direct-API small model,
+    # else fall back to HeadlessHarnessLLM(..., tier='fast') for CLI-only setups.
     if base_is_harness:
         choices: list[tuple[str, str]] = []
         guess_prov, _guess_model = side._api_guess(base_provider, base_model)
@@ -324,6 +335,14 @@ def resolve_quick_ask_llm(
                 continue
             _set_side_metadata(candidate, provider=prov, source_llm=base_llm, original_tag=original_tag)
             return candidate, True
+
+        headless_llm, _why = side._resolve_headless_cli_llm(
+            base_llm,
+            tier='fast',
+            strict_tool_free=False,
+        )
+        if headless_llm is not None:
+            return headless_llm, True
         return base_llm, False
 
     # 3. Direct-API agent LLM -> delegate to providers.side.side_llm when side
@@ -1159,16 +1178,35 @@ async def _run_direct_show(
 
     look_text = look_outcome.text or ''
     locator_llm = fast_llm
-    if locator_llm is None:
+    try:
+        from cognitrix.providers.harness import is_harness as _is_harness
+    except Exception:
+        _is_harness = lambda _p: False  # noqa: E731
+
+    def _is_raw_harness(llm_obj: Any) -> bool:
+        if llm_obj is None or getattr(llm_obj, 'is_headless_harness', False):
+            return False
+        return bool(_is_harness(str(getattr(llm_obj, 'provider', '') or '').strip().lower()))
+
+    if locator_llm is None or _is_raw_harness(locator_llm):
+        source_llm = locator_llm if locator_llm is not None else getattr(agent, 'llm', None)
+        resolved_locator = None
         try:
             from cognitrix.computer.vision_loop import resolve_fast_hands_llm
 
-            locator_llm = resolve_fast_hands_llm(getattr(agent, 'llm', None))
+            resolved_locator = resolve_fast_hands_llm(source_llm)
         except Exception:
-            locator_llm = getattr(agent, 'llm', None)
+            resolved_locator = None
+        if resolved_locator is not None:
+            locator_llm = resolved_locator
+        elif not _is_raw_harness(source_llm):
+            locator_llm = source_llm
+        else:
+            locator_llm = None
 
     chosen: dict[str, Any] | None = None
     if locator_llm is not None:
+        is_headless_locator = bool(getattr(locator_llm, 'is_headless_harness', False))
         show_prompt = [
             {
                 'role': 'system',
@@ -1189,11 +1227,22 @@ async def _run_direct_show(
                 'content': f'Goal: {goal}\n\n{look_text[:8000]}',
             },
         ]
-        for img_uri in collected_images[:1]:
-            show_prompt.append({'role': 'user', 'type': 'screenshot', 'content': img_uri})
+        staged_show_images = list(collected_images[:1])
+        if not is_headless_locator:
+            for img_uri in staged_show_images:
+                show_prompt.append({'role': 'user', 'type': 'screenshot', 'content': img_uri})
 
         async def _call_locator() -> Any:
-            raw_res = await locator_llm(show_prompt, stream=False, tools=None)
+            if is_headless_locator:
+                raw_res = await locator_llm(
+                    show_prompt,
+                    stream=False,
+                    tools=None,
+                    images=staged_show_images or None,
+                    json_mode=True,
+                )
+            else:
+                raw_res = await locator_llm(show_prompt, stream=False, tools=None)
             if hasattr(raw_res, '__aiter__'):
                 last = None
                 async for chunk in raw_res:
@@ -2085,6 +2134,7 @@ async def run_quick_ask_turn(
     acquired_active = False
     clean_active_view = sanitize_active_view(active_view)
     active_view_token = turn_active_view.set(clean_active_view)
+    turn_exec_token = set_execution_context(tool_context) if tool_context is not None else None
     detach_unattended_token: contextvars.Token[bool] | None = None
 
     def _detach() -> None:
@@ -2830,6 +2880,8 @@ async def run_quick_ask_turn(
     finally:
         if detach_unattended_token is not None:
             permissions.unattended_turn.reset(detach_unattended_token)
+        if turn_exec_token is not None:
+            reset_execution_context(turn_exec_token)
         turn_active_view.reset(active_view_token)
         if acquired_active:
             _ACTIVE_QUICK_ASK_TURNS.discard(active_key)

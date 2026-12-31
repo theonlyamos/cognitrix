@@ -607,8 +607,9 @@ def test_background_compaction_target_falls_back_to_cli_without_api_key(monkeypa
         ('opencode', 'anthropic/claude-sonnet-5-5'),
     ):
         cli_llm = LLM(provider=provider, model=model)
-        # Existing background_llm contract remains unchanged (returns None without keys).
-        assert side.background_llm(cli_llm)[0] is None
+        # Wave 1: background_llm falls back to HeadlessHarnessLLM on trusted local hosts without API keys.
+        bg, bg_why = side.background_llm(cli_llm)
+        assert bg is not None and getattr(bg, 'is_headless_harness', False) is True and bg_why == ''
         target, mode, why = side.background_compaction_target(cli_llm)
         assert mode == 'cli' and why == '' and target is cli_llm
 

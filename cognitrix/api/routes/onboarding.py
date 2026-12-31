@@ -129,31 +129,44 @@ def _provider_options() -> list[dict[str, Any]]:
 def _harness_options() -> list[dict[str, Any]]:
     """The coding agent CLIs (Claude Code, Codex, Copilot CLI, ...), which run
     on this computer signed in with the person's own plan."""
-    from cognitrix.providers import harness
+    from cognitrix.providers import acp_registry, harness, side
+    from cognitrix.tools.utils import host_clis_allowed
 
+    allowed = host_clis_allowed()
     found = harness.installed()
-    from cognitrix.providers import acp_registry
 
-    options = [
-        {
+    def _is_ready(key: str) -> bool:
+        if not allowed or key not in found:
+            return False
+        try:
+            eligible, _ = side._harness_signed_in_state(key)
+            return eligible
+        except Exception:
+            return True
+
+    options = []
+    for key, spec in harness.HARNESSES.items():
+        is_ready = _is_ready(key)
+        options.append({
             'id': key,
             'needs_key': False,
-            'has_key': False,
+            'has_key': is_ready,
+            'ready': is_ready,
             'default_model': spec.models[0] if spec.models else '',
             'sign_in': False,
             'harness': True,
             'installed': key in found,
-        }
-        for key, spec in harness.HARNESSES.items()
-    ]
+        })
     for custom in acp_registry.list_custom_harnesses():
         if not custom.enabled:
             continue
+        is_ready = _is_ready(custom.provider_key)
         options.append({
             'id': custom.provider_key,
             'label': custom.label,
             'needs_key': False,
-            'has_key': False,
+            'has_key': is_ready,
+            'ready': is_ready,
             'default_model': custom.models[0] if custom.models else '',
             'sign_in': False,
             'harness': True,
@@ -165,12 +178,17 @@ def _harness_options() -> list[dict[str, Any]]:
 def _suggested_provider(options: list[dict[str, Any]]) -> str:
     from cognitrix.config import settings
 
-    with_key = [o['id'] for o in options if o['has_key']]
+    with_key = [o['id'] for o in options if o.get('has_key') and not o.get('harness')]
     preferred = str(getattr(settings, 'ai_provider', '') or '').lower()
     if preferred in with_key:
         return preferred
     if with_key:
         return with_key[0]
+    ready_clis = [o['id'] for o in options if o.get('harness') and (o.get('ready') or o.get('has_key'))]
+    if preferred in ready_clis:
+        return preferred
+    if ready_clis:
+        return ready_clis[0]
     return preferred if preferred in SETUP_PROVIDERS else SETUP_PROVIDERS[0]
 
 
@@ -217,11 +235,14 @@ def _build_llm(setup: AssistantSetup) -> LLM:
     if harness.is_harness(provider):
         spec = harness.get_harness(provider)
         assert spec is not None
-        if not harness.find_program(provider):
-            raise HTTPException(
-                status_code=400,
-                detail=f'{spec.label} is not installed on this computer. Install it with: {spec.install_hint}.',
+        why = harness.cannot_run_here(provider)
+        if why:
+            detail = (
+                f'{spec.label} is not installed on this computer. Install it with: {spec.install_hint}.'
+                if not harness.find_program(provider)
+                else why
             )
+            raise HTTPException(status_code=400, detail=detail)
         try:
             llm = LLM(
                 provider=provider, model=model,
@@ -572,10 +593,17 @@ async def skip_setup(ctx: AuthContext = Depends(get_auth_context)) -> dict[str, 
         try:
             llm = _build_llm(AssistantSetup(provider=provider, model=model))
         except HTTPException:
-            # No provider key yet: point it at a local Ollama, which needs
-            # none, so the user still has an assistant to open and re-point
-            # from the Agents page.
-            llm = _build_llm(AssistantSetup(provider='ollama', model=_default_model('ollama')))
+            # Prefer an installed usable CLI before falling back to local Ollama.
+            llm = None
+            for cli_opt in options:
+                if cli_opt.get('harness') and (cli_opt.get('ready') or cli_opt.get('installed')):
+                    try:
+                        llm = _build_llm(AssistantSetup(provider=cli_opt['id'], model=cli_opt['default_model']))
+                        break
+                    except HTTPException:
+                        continue
+            if llm is None:
+                llm = _build_llm(AssistantSetup(provider='ollama', model=_default_model('ollama')))
         agent = await _create_assistant(user, DEFAULT_ASSISTANT_NAME, llm)
     await _mark_onboarded(user)
     return {'agent': redact_secrets(agent.json()) if agent is not None else None}

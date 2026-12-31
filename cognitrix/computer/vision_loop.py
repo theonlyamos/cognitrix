@@ -560,30 +560,47 @@ def _is_vision_capable(model: str) -> bool:
         return True
 
 
+NO_VISION_MODEL_GUIDANCE = (
+    'No vision model or headless CLI is configured for fast hands execution. '
+    'Fall back to look_at_window with run_action_plan (or click_element, set_text, '
+    'type_in_window) instead.'
+)
+
+
 def resolve_fast_hands_llm(parent_llm: Any, *, model_override: str | None = None) -> Any:
     """Resolve the lightweight vision-capable LLM for fast-hands execution.
 
     Precedence:
     1. Explicit ``model_override`` argument or ``COGNITRIX_FAST_HANDS_MODEL``
        setting (``provider:model`` or bare model name on ``parent_llm``'s
-       provider).
+       provider, including CLI harnesses via ``HeadlessHarnessLLM``).
     2. Fast vision-capable small model matching ``parent_llm``'s provider
        (Gemini Flash for google/vertex, Claude Haiku for anthropic, mini for
        openai/chatgpt, Flash Lite on openrouter). For coding-agent CLI
        harnesses, resolves via ``cognitrix.providers.side.background_llm``
-       first.
-    3. Graceful fallback to ``parent_llm`` when no smaller vision model is
-       configured or cross-provider credentials are unavailable.
+       (API twin when available, else ``HeadlessHarnessLLM(..., tier='fast')``
+       with staged screenshot support).
+    3. Graceful fallback to ``parent_llm`` (for API models) or a standalone
+       fast vision API / headless CLI model when ``parent_llm`` is ``None``.
     """
     parent_provider = str(getattr(parent_llm, 'provider', '') or '').strip().lower() if parent_llm is not None else ''
     parent_model = str(getattr(parent_llm, 'model', '') or '').strip() if parent_llm is not None else ''
     original_tag = f'{parent_provider}/{parent_model}' if (parent_provider and parent_model) else ''
 
+    if parent_llm is not None and getattr(parent_llm, 'is_headless_harness', False):
+        if not (model_override or str(app_setting(FAST_HANDS_MODEL_SETTING, '') or '').strip()):
+            return parent_llm
+
     try:
         from cognitrix.providers import harness as _harness
     except Exception:
         _harness = None
-    is_parent_harness = bool(_harness is not None and parent_provider and _harness.is_harness(parent_provider))
+    is_parent_harness = bool(
+        _harness is not None
+        and parent_provider
+        and _harness.is_harness(parent_provider)
+        and not getattr(parent_llm, 'is_headless_harness', False)
+    )
 
     # 1. Explicit override (argument beats setting).
     raw_override = str(model_override or '').strip()
@@ -592,28 +609,43 @@ def resolve_fast_hands_llm(parent_llm: Any, *, model_override: str | None = None
 
     if raw_override:
         ov_provider, ov_model = _parse_model_override(raw_override, parent_provider)
-        if ov_provider and not ov_model:
-            ov_model = FAST_VISION_MODELS.get(ov_provider, '')
         is_ov_harness = bool(_harness is not None and ov_provider and _harness.is_harness(ov_provider))
-        if ov_provider and ov_model and not is_ov_harness:
-            if parent_llm is not None and ov_provider == parent_provider and not is_parent_harness:
-                return _clone_llm_with_model(
+        if is_ov_harness:
+            try:
+                from cognitrix.providers import side
+
+                headless, _why = side._resolve_headless_cli_llm(
                     parent_llm,
+                    preferred=(ov_provider, ov_model),
+                    tier='fast',
+                    strict_tool_free=False,
+                )
+                if headless is not None:
+                    return headless
+            except Exception:
+                logger.debug('Could not resolve headless CLI override %s:%s', ov_provider, ov_model, exc_info=True)
+        elif ov_provider:
+            if not ov_model:
+                ov_model = FAST_VISION_MODELS.get(ov_provider, '')
+            if ov_model:
+                if parent_llm is not None and ov_provider == parent_provider and not is_parent_harness:
+                    return _clone_llm_with_model(
+                        parent_llm,
+                        ov_provider,
+                        ov_model,
+                        original_tag=original_tag if ov_model != parent_model else '',
+                    )
+                built = _build_cross_provider_llm(parent_llm, ov_provider, ov_model, original_tag=original_tag)
+                if built is not None:
+                    return built
+                logger.debug(
+                    'Fast hands override %s:%s unavailable; falling back to provider default',
                     ov_provider,
                     ov_model,
-                    original_tag=original_tag if ov_model != parent_model else '',
                 )
-            built = _build_cross_provider_llm(parent_llm, ov_provider, ov_model, original_tag=original_tag)
-            if built is not None:
-                return built
-            logger.debug(
-                'Fast hands override %s:%s unavailable; falling back to provider default',
-                ov_provider,
-                ov_model,
-            )
 
     if parent_llm is None:
-        # Try any usable fast vision provider when no parent_llm was supplied.
+        # Try any usable fast vision API provider, then a headless CLI harness.
         try:
             from cognitrix.providers import backup, catalog
 
@@ -627,24 +659,32 @@ def resolve_fast_hands_llm(parent_llm: Any, *, model_override: str | None = None
                 if built is not None:
                     return built
         except Exception:
-            logger.debug('No standalone fast-hands LLM available', exc_info=True)
+            logger.debug('No standalone fast-hands API LLM available', exc_info=True)
+        try:
+            from cognitrix.providers import side
+
+            headless, _why = side._resolve_headless_cli_llm(None, tier='fast', strict_tool_free=False)
+            if headless is not None:
+                return headless
+        except Exception:
+            logger.debug('No standalone headless CLI fast-hands LLM available', exc_info=True)
         return None
 
-    # 2. Coding-agent CLI harnesses cannot run tight API vision loops directly:
-    # resolve an API twin via providers.side.background_llm if available, else None.
+    # 2. Coding-agent CLI harnesses: prefer an API twin via side.background_llm
+    # when configured, else fall back to HeadlessHarnessLLM(..., tier='fast')
+    # which stages screenshots cleanly via complete_headless(images=...).
     if is_parent_harness:
         try:
             from cognitrix.providers import side
 
-            api_llm, _why = side.background_llm(parent_llm)
-            if (
-                api_llm is not None
-                and api_llm is not parent_llm
-                and not _harness.is_harness(str(getattr(api_llm, 'provider', '') or '').strip().lower())
-            ):
-                return resolve_fast_hands_llm(api_llm)
+            resolved_bg, _why = side.background_llm(parent_llm)
+            if resolved_bg is not None and resolved_bg is not parent_llm:
+                if getattr(resolved_bg, 'is_headless_harness', False):
+                    return resolved_bg
+                if not _harness.is_harness(str(getattr(resolved_bg, 'provider', '') or '').strip().lower()):
+                    return resolve_fast_hands_llm(resolved_bg)
         except Exception:
-            logger.debug('Could not resolve API twin for CLI harness %s', parent_provider, exc_info=True)
+            logger.debug('Could not resolve fast-hands LLM for CLI harness %s', parent_provider, exc_info=True)
         return None
 
     # 3. Provider-matched fast vision small model.
@@ -2063,7 +2103,7 @@ class FastHandsRunner:
         if llm is None:
             return {
                 'action': 'escalate',
-                'reason': 'No vision model is configured for fast hands execution.',
+                'reason': NO_VISION_MODEL_GUIDANCE,
             }
 
         coords_norm = bool(observation.get('coords_normalized', _coords_normalized_for_llm(llm)))
@@ -2109,16 +2149,22 @@ class FastHandsRunner:
                 '(0,0 top-left to 1000,1000 bottom-right of the screenshot).'
             )
 
+        is_headless = bool(getattr(llm, 'is_headless_harness', False))
+        staged_images: list[str] = []
         messages: list[dict[str, Any]] = [
             {'role': 'system', 'type': 'text', 'content': system_prompt},
         ]
         if observation.get('image_b64'):
             mime = observation.get('image_mime') or 'image/jpeg'
-            messages.append({
-                'role': 'user',
-                'type': 'image',
-                'content': f"data:{mime};base64,{observation['image_b64']}",
-            })
+            data_uri = f"data:{mime};base64,{observation['image_b64']}"
+            if is_headless:
+                staged_images.append(data_uri)
+            else:
+                messages.append({
+                    'role': 'user',
+                    'type': 'image',
+                    'content': data_uri,
+                })
         messages.append({'role': 'user', 'type': 'text', 'content': '\n\n'.join(user_lines)})
 
         reset_tokens: list[tuple[Any, Any]] = []
@@ -2140,7 +2186,16 @@ class FastHandsRunner:
             step_timeout = self.config.step_timeout_s
 
         try:
-            coro = llm(messages, stream=False, tools=[])
+            if is_headless:
+                coro = llm(
+                    messages,
+                    stream=False,
+                    tools=[],
+                    images=staged_images or None,
+                    json_mode=True,
+                )
+            else:
+                coro = llm(messages, stream=False, tools=[])
             if step_timeout is not None and float(step_timeout) > 0:
                 return await asyncio.wait_for(coro, timeout=float(step_timeout))
             return await coro

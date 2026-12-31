@@ -977,7 +977,11 @@ async def save_playbook(
     if agent is not None:
         from cognitrix.sessions.side_questions import _load_llm
 
-        llm = _load_llm(agent)
+        llm = _load_llm(agent, tier='flagship')
+    else:
+        from cognitrix.providers.side import background_llm
+
+        llm, _why = background_llm(None, tier='flagship')
     token = usage.set_owner(user_id, str(getattr(agent, 'id', '') or ''))
     try:
         row = await playbooks.from_chat(user_id, session, llm, name=body.name,

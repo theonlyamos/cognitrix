@@ -43,6 +43,32 @@ export interface LiveVoicePrefs {
 
 export type LiveVoiceEngine = 'realtime' | 'classic';
 
+export interface LiveVoiceStartResponse {
+  mode?: LiveVoiceEngine;
+  path?: string;
+  provider?: string;
+  model?: string;
+  voice?: string;
+  input_rate?: number;
+  output_rate?: number;
+  desktop_mode?: boolean;
+  stt_provider?: string;
+  stt_model?: string;
+  stt_ready?: boolean;
+  tts_provider?: string;
+  tts_voice?: string;
+  reason?: string;
+}
+
+export function isClassicLiveFallback(start: LiveVoiceStartResponse | null | undefined): boolean {
+  return !start || start.mode === 'classic' || !start.path;
+}
+
+export function classicFallbackReason(start?: LiveVoiceStartResponse | null): string {
+  if (start?.reason && start.reason.trim()) return start.reason.trim();
+  return 'No realtime voice API key is configured; using classic voice mode (speech-to-text + spoken reply).';
+}
+
 export const LIVE_VOICE_DEFAULTS: LiveVoicePrefs = {
   interrupt: true, pauseMs: 1100, engine: 'realtime', liveProvider: '', liveModel: '', desktopMode: false,
 };

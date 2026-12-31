@@ -109,24 +109,45 @@ async def test_unknown_provider_is_refused(db):
 async def test_setup_offers_every_coding_agent_cli(db, monkeypatch):
     from cognitrix.api.routes import onboarding
     from cognitrix.providers import harness
+    from cognitrix.tools.utils import invalidate_host_cli_policy_cache
 
     monkeypatch.setattr(harness, 'installed', lambda: {'codex': '/usr/bin/codex'})
-    status = await onboarding.onboarding_status(_ctx(await _user()))
+    user = await _user()
 
-    clis = {p['id']: p for p in status['providers'] if p.get('harness')}
+    # When host CLIs are disabled, CLIs are still listed but never suggested.
+    monkeypatch.setenv('COGNITRIX_ALLOW_HOST_CLIS', '0')
+    invalidate_host_cli_policy_cache()
+    status_off = await onboarding.onboarding_status(_ctx(user))
+    clis = {p['id']: p for p in status_off['providers'] if p.get('harness')}
     assert set(clis) == set(harness.HARNESSES)
     assert clis['codex']['installed'] is True
     assert clis['antigravity-cli']['installed'] is False
     assert clis['codex']['default_model'] == harness.HARNESSES['codex'].models[0]
-    # A CLI is offered, never suggested ahead of the model providers.
-    assert status['suggested']['provider'] not in clis
+    assert status_off['suggested']['provider'] not in clis
+
+    # Even when host CLIs are allowed, a keyed model provider is suggested ahead of CLIs.
+    monkeypatch.setenv('COGNITRIX_ALLOW_HOST_CLIS', '1')
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-test-key-123456')
+    status_keyed = await onboarding.onboarding_status(_ctx(user))
+    assert status_keyed['suggested']['provider'] == 'openai'
+
+    # With no API keys and host CLIs allowed, the ready installed CLI is suggested.
+    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
+    from cognitrix.providers import side
+
+    monkeypatch.setattr(side, '_harness_signed_in_state', lambda key, model='': (True, True))
+    status_cli = await onboarding.onboarding_status(_ctx(user))
+    assert status_cli['suggested']['provider'] == 'codex'
 
 
 async def test_create_assistant_on_a_coding_agent_cli(db, monkeypatch):
     from cognitrix.agents import Agent
     from cognitrix.api.routes import onboarding
     from cognitrix.providers import harness
+    from cognitrix.tools.utils import invalidate_host_cli_policy_cache
 
+    monkeypatch.setenv('COGNITRIX_ALLOW_HOST_CLIS', '1')
+    invalidate_host_cli_policy_cache()
     monkeypatch.setattr(harness, 'find_program', lambda key: '/usr/bin/codex' if key == 'codex' else None)
     user = await _user()
     with pytest.raises(HTTPException) as exc:
@@ -387,8 +408,11 @@ async def test_chatgpt_keeps_its_own_models_when_clis_are_installed(db, desktop,
 
 async def test_engines_endpoint_on_a_server_offers_no_cli(db, desktop, monkeypatch):
     from cognitrix.api.routes import onboarding
+    from cognitrix.tools.utils import invalidate_host_cli_policy_cache
 
     monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+    monkeypatch.setenv('COGNITRIX_ALLOW_HOST_CLIS', '0')
+    invalidate_host_cli_policy_cache()
     out = await onboarding.onboarding_engines(refresh=1, ctx=_ctx(await _user()))
     assert out['server_mode'] is True and out['recommended'] is None
     clis = [e for e in out['engines'] if e['kind'] == 'harness']

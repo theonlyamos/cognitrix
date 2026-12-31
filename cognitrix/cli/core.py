@@ -92,12 +92,13 @@ async def start(args: Namespace):
         assistant = resolved.agent if resolved else None
 
         if not assistant:
-            provider_input: str | dict[str, Any] = args.provider or cli_agent._default_provider()
+            default_provider = cli_agent._default_provider()
+            provider_input: str | dict[str, Any] = args.provider or default_provider
             # Build provider config for first-time agent creation so CLI flags
             # (--api-key, --api-base, --model, --temperature, --max-tokens)
             # are honored before LLM validation runs.
             if args.provider or args.api_key or args.api_base or args.model:
-                provider_overrides: dict[str, Any] = {'provider': args.provider or cli_agent._default_provider()}
+                provider_overrides: dict[str, Any] = {'provider': args.provider or default_provider}
                 if args.api_key:
                     provider_overrides['api_key'] = args.api_key
                 if args.api_base:
@@ -111,12 +112,13 @@ async def start(args: Namespace):
                 provider_input = provider_overrides
 
             if serves_web_ui(args) and not (args.provider or args.api_key or args.api_base or args.model):
+                from cognitrix.providers import harness
                 from cognitrix.providers.base import provider_key_missing
-                if provider_key_missing(cli_agent._default_provider()):
-                    # A first `cognitrix --ui web` with no provider key: the web
+                if not harness.is_harness(default_provider) and provider_key_missing(default_provider):
+                    # A first `cognitrix --ui web` with no provider key or CLI: the web
                     # app's first sign-in sets up the assistant
                     # (api/routes/onboarding.py), so serve it instead of failing.
-                    logger.info("No provider key yet; serving the web app's setup")
+                    logger.info("No provider key or usable CLI yet; serving the web app's setup")
                     await start_web_ui(None, first_run=True)
                     return
             assistant = await Agent.create_agent(

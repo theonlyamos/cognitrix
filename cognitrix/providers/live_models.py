@@ -419,8 +419,18 @@ def _latest(provider: str, besides: str = '') -> ModelList | None:
 
 def _claude_code(refresh: bool) -> tuple[ModelList, bool]:
     """Claude Code has no list of its own: the Anthropic list, as is (its
-    freshness, date and retirements). Partial: the CLI also takes aliases."""
-    found, live = get('anthropic', refresh=refresh)
+    freshness, date and retirements). Partial: the CLI also takes aliases.
+    Falls back to the static Claude Code model list when no Anthropic API key
+    is saved."""
+    from cognitrix.providers import harness
+    from cognitrix.providers.base import MissingApiKey
+
+    try:
+        found, live = get('anthropic', refresh=refresh)
+    except MissingApiKey:
+        spec = harness.get_harness('claude-code')
+        models = list(spec.models) if spec else []
+        return ModelList(models=models, complete=False, provider='claude-code'), False
     view = ModelList(
         models=[m for m in found.models if m.startswith('claude-')],
         names={m: n for m, n in found.names.items() if m.startswith('claude-')},

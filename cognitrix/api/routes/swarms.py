@@ -108,7 +108,8 @@ async def put_limits(body: Limits, ctx: AuthContext = Depends(jwt_only)):
 @swarms_api.get('/models')
 async def worker_models(ctx: AuthContext = Depends(jwt_only)):
     """The models the person's workers can use now, for the pickers."""
-    from cognitrix.providers import catalog
+    from cognitrix.providers import acp_registry, catalog, harness
+    from cognitrix.tools.utils import host_clis_allowed
     from cognitrix.usage import pricing
 
     try:
@@ -117,7 +118,20 @@ async def worker_models(ctx: AuthContext = Depends(jwt_only)):
         pass
     settings = await service.get_settings(_owner(ctx))
     rules = service.provider_rules(settings)
-    return {'models': [c.as_dict() for c in catalog.menu(None, rules=rules)],
+    choices = catalog.menu(None, rules=rules)
+    seen = {(c.provider, c.model) for c in choices}
+    if host_clis_allowed():
+        found = harness.installed()
+        for custom in acp_registry.list_custom_harnesses():
+            if not custom.enabled or custom.provider_key not in found:
+                continue
+            if not catalog.allowed(custom.provider_key, rules):
+                continue
+            for model in custom.models or ('',):
+                if model and (custom.provider_key, model) not in seen:
+                    choices.append(catalog.Choice(provider=custom.provider_key, model=model, size='medium', notes=False))
+                    seen.add((custom.provider_key, model))
+    return {'models': [c.as_dict() for c in choices],
             'kinds': {k: {'size': size, 'tags': list(tags), 'effort': effort}
                       for k, (size, tags, effort) in catalog.KINDS.items()},
             'efforts': list(service.WORKER_EFFORTS)}

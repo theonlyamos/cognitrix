@@ -207,19 +207,28 @@ async def _remove_skill(manager, name: str):
 
 def _skill_provider(provider: str = '') -> str:
     """--provider, else the app's default provider if it has a key, else the
-    first provider with a saved key."""
+    first provider with a saved key, else an installed usable CLI harness."""
     if provider:
         return provider
+    from cognitrix.cli.main_assistant import _first_usable_cli
     from cognitrix.config import settings
+    from cognitrix.providers import harness
     from cognitrix.providers.saved_keys import saved_providers
 
     default = (settings.ai_provider or '').lower()
     saved = saved_providers()
-    if default and (default in saved or settings.get_api_key(default)):
+    if default and (
+        default in saved
+        or settings.get_api_key(default)
+        or (harness.is_harness(default) and harness.find_program(default))
+    ):
         return default
     for name in ('anthropic', 'openai', 'google', 'openrouter', 'groq'):
-        if name in saved:
+        if name in saved or settings.get_api_key(name):
             return name
+    cli = _first_usable_cli()
+    if cli:
+        return cli
     return default or 'openrouter'
 
 

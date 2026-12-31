@@ -207,37 +207,54 @@ export default function GeneralTab({ agent, draft, update, overview, catalog, re
                 onChange={(e) => update({ temperature: Number(e.target.value) })}
                 className="mt-3 h-2 w-full cursor-pointer appearance-none rounded-full bg-panel-2 accent-[var(--accent)] disabled:cursor-not-allowed disabled:opacity-40" />
             </label>
-            <label htmlFor={ids.max} className={labelClass}>
-              {tr('ui.agent.generalTab.maxTokens')}
-              <input id={ids.max} inputMode="numeric" value={draft.maxTokens} onChange={(e) => update({ maxTokens: e.target.value.replace(/[^\d]/g, '') })}
-                placeholder={tr('ui.agent.generalTab.providerDefault')} className={cn(inputClass, 'font-normal')} />
-            </label>
-            <label htmlFor={ids.base} className={labelClass}>
-              {tr('ui.agent.generalTab.baseUrl')}
-              <input id={ids.base} value={draft.baseUrl} onChange={(e) => update({ baseUrl: e.target.value })}
-                placeholder={BASE_URLS[draft.provider] || 'https://…'} className={cn(inputClass, 'font-mono text-[12px] font-normal')} />
-            </label>
+            {!isHarness(draft.provider) && (
+              <>
+                <label htmlFor={ids.max} className={labelClass}>
+                  {tr('ui.agent.generalTab.maxTokens')}
+                  <input id={ids.max} inputMode="numeric" value={draft.maxTokens} onChange={(e) => update({ maxTokens: e.target.value.replace(/[^\d]/g, '') })}
+                    placeholder={tr('ui.agent.generalTab.providerDefault')} className={cn(inputClass, 'font-normal')} />
+                </label>
+                <label htmlFor={ids.base} className={labelClass}>
+                  {tr('ui.agent.generalTab.baseUrl')}
+                  <input id={ids.base} value={draft.baseUrl} onChange={(e) => update({ baseUrl: e.target.value })}
+                    placeholder={BASE_URLS[draft.provider] || 'https://…'} className={cn(inputClass, 'font-mono text-[12px] font-normal')} />
+                </label>
+              </>
+            )}
           </div>
-          {!isHarness(draft.provider) && (
-            <div className="mt-3.5 grid grid-cols-1 gap-x-[18px] gap-y-3.5 md:grid-cols-3">
-              <label htmlFor={ids.backup} className={labelClass}>
-                {tr('ui.agent.generalTab.backupModel')}
-                <select id={ids.backup} value={draft.backupProvider} className={inputClass}
-                  onChange={(e) => update({ backupProvider: e.target.value, backupModel: MODELS[e.target.value]?.[0] || '' })}>
-                  <option value="">{tr('ui.agent.generalTab.automatic')}</option>
-                  <option value="none">{tr('ui.agent.generalTab.neverSwitch')}</option>
+          <div className="mt-3.5 grid grid-cols-1 gap-x-[18px] gap-y-3.5 md:grid-cols-3">
+            <label htmlFor={ids.backup} className={labelClass}>
+              {tr('ui.agent.generalTab.backupModel')}
+              <select id={ids.backup} value={draft.backupProvider} className={inputClass}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  const customDefault = customAcpHarnesses.find((h) => h.provider_key === next)?.models?.[0];
+                  update({ backupProvider: next, backupModel: MODELS[next]?.[0] || customDefault || '' });
+                }}>
+                <option value="">{tr('ui.agent.generalTab.automatic')}</option>
+                <option value="none">{tr('ui.agent.generalTab.neverSwitch')}</option>
+                <optgroup label={tr('ui.agent.generalTab.modelProviders')}>
                   {PROVIDERS.filter((p) => p !== 'chatgpt').map((p) => <option key={p} value={p}>{providerLabel(p)}</option>)}
-                </select>
-              </label>
-              {draft.backupProvider && draft.backupProvider !== 'none' && (
-                <div className={labelClass}>
-                  <label htmlFor={ids.backupModel}>{tr('ui.agent.generalTab.backupModelName')}</label>
-                  <ModelPicker id={ids.backupModel} provider={draft.backupProvider} value={draft.backupModel} onChange={(backupModel) => update({ backupModel })} className="font-normal" />
-                </div>
-              )}
-              <p className="self-end text-[12px] text-fg-dim md:col-span-1">{tr('ui.agent.generalTab.usedWhenThisAgentS')}</p>
-            </div>
-          )}
+                </optgroup>
+                <optgroup label={tr('ui.agent.generalTab.codingAgentsOnThisComputer')}>
+                  {[
+                    ...new Set([
+                      ...HARNESS_PROVIDERS,
+                      ...customAcpHarnesses.map((h) => h.provider_key),
+                      ...(isCustomAcpHarness(draft.backupProvider) ? [draft.backupProvider] : []),
+                    ]),
+                  ].map((p) => <option key={p} value={p}>{providerLabel(p)}</option>)}
+                </optgroup>
+              </select>
+            </label>
+            {draft.backupProvider && draft.backupProvider !== 'none' && (
+              <div className={labelClass}>
+                <label htmlFor={ids.backupModel}>{tr('ui.agent.generalTab.backupModelName')}</label>
+                <ModelPicker id={ids.backupModel} provider={draft.backupProvider} value={draft.backupModel} onChange={(backupModel) => update({ backupModel })} className="font-normal" />
+              </div>
+            )}
+            <p className="self-end text-[12px] text-fg-dim md:col-span-1">{tr('ui.agent.generalTab.usedWhenThisAgentS')}</p>
+          </div>
         </details>
       </Card>
 

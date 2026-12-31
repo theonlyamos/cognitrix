@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import Any
 
 from cognitrix.computer.sandbox.recorder import SECRET, UNKNOWN_FIELD, steps_as_text
-from cognitrix.skills.drafts import DraftError, clean, parse_draft, slug
+from cognitrix.skills.drafts import DraftError, clean, parse_draft, resolve_skill_llm, slug
 
 MAX_STEPS_TEXT = 12000
 
@@ -113,8 +113,15 @@ async def draft_from_steps(llm: Any, steps: list[dict], title: str = '', note: s
     plain = fallback or fallback_skill
     if llm is None:
         return plain(steps, title, note)
+    resolved = resolve_skill_llm(llm)
+    if resolved is None:
+        return plain(steps, title, note)
     try:
-        response = await llm(prompt_for(steps, title, note, system), stream=False)
+        prompt = prompt_for(steps, title, note, system)
+        if getattr(resolved, 'is_headless_harness', False):
+            response = await resolved(prompt, stream=False, response_format={'type': 'json_object'})
+        else:
+            response = await resolved(prompt, stream=False)
     except Exception:
         return plain(steps, title, note)
     if response is None or getattr(response, 'error', None):

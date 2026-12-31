@@ -159,12 +159,36 @@ def select(spec: str | int | None) -> list[EvalJob]:
     return [job for job in JOBS if job.id in wanted or job.kind in wanted]
 
 
+def _headless_judge(llm: Any) -> Any:
+    """Wrap CLI-harness judges in an isolated flagship ``HeadlessHarnessLLM``."""
+    if llm is None or getattr(llm, 'is_headless_harness', False):
+        return llm
+    from cognitrix.providers import harness, side
+
+    provider = str(getattr(llm, 'provider', '') or '').strip().lower()
+    if not harness.is_harness(provider):
+        return llm
+    key = harness.harness_key(provider)
+    if key not in harness.HEADLESS_HARNESSES:
+        return llm
+    model = side.harness_model_for_tier(
+        key, tier='flagship', source_model=str(getattr(llm, 'model', '') or ''),
+    )
+    return side.HeadlessHarnessLLM(
+        provider=key,
+        model=model,
+        tier='flagship',
+        strict_tool_free=(key in harness.STRICT_TOOL_FREE_HARNESSES),
+    )
+
+
 async def judge(llm: Any, job: EvalJob, answer: str) -> tuple[float, str]:
     """(score 0-10, one line why). -1 when the judge could not be reached."""
     from cognitrix.swarms.service import _ask
 
+    judge_llm = _headless_judge(llm)
     text = await _ask(
-        llm, 'You grade answers strictly against a rubric. Reply exactly as instructed.',
+        judge_llm, 'You grade answers strictly against a rubric. Reply exactly as instructed.',
         f'The request:\n\n{job.prompt}\n\nThe rubric:\n\n{job.rubric}\n\nThe answer to grade:\n\n'
         f'{answer[:20000] or "(no answer)"}\n\n'
         'Reply with "SCORE: <whole number 0-10>" on the first line and one sentence of reasons on the second.')
@@ -260,7 +284,7 @@ async def run_job(user_key: str, agent: Any, job: EvalJob, *, swarm: bool, timeo
 async def run(user_key: str, agent: Any, jobs: list[EvalJob], *, baseline: bool = False,
               judge_llm: Any = None, timeout: float = EVAL_TIMEOUT, log=print) -> dict[str, Any]:
     """Run the jobs one after another and score them. Returns {'rows', 'summary'}."""
-    judge_llm = judge_llm or agent.llm
+    judge_llm = _headless_judge(judge_llm or agent.llm)
     rows: list[dict[str, Any]] = []
     for job in jobs:
         for use_swarm in ((True, False) if baseline else (True,)):

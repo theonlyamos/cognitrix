@@ -704,7 +704,59 @@ def compaction_plan(session: Any, agent: Any) -> tuple[Any, int, list[dict[str, 
 
 
 async def summarize_history(llm: Any, prompt: list[dict[str, Any]]) -> str:
+    from cognitrix.providers import harness, side
     from cognitrix.usage import chat as chat_usage
+
+    if llm is None:
+        return ''
+
+    if harness.is_harness(getattr(llm, 'provider', '')) and not getattr(llm, 'is_headless_harness', False):
+        target, mode, why = side.background_compaction_target(llm)
+        if mode == 'api' and target is not None:
+            with chat_usage.side_call():
+                resp = await target(prompt, stream=False)
+            if resp and not getattr(resp, 'error', None):
+                text = (resp.llm_response or '').strip()
+                if text:
+                    return text
+            ok, _cli_why = harness.can_background_summarize(getattr(llm, 'provider', ''))
+            if ok:
+                headless = side.HeadlessHarnessLLM(
+                    getattr(llm, 'provider', ''),
+                    tier='fast',
+                    strict_tool_free=True,
+                    timeout=COMPACT_TIMEOUT_S,
+                    guard=harness._DEFAULT_BACKGROUND_SUMMARY_GUARD,
+                    reject_on_error=False,
+                )
+                with chat_usage.side_call():
+                    resp = await headless(prompt, stream=False)
+                if resp and not getattr(resp, 'error', None):
+                    return (resp.llm_response or '').strip()
+            return ''
+        if mode == 'cli' and target is not None:
+            headless = side.HeadlessHarnessLLM(
+                getattr(target, 'provider', ''),
+                tier='fast',
+                strict_tool_free=True,
+                timeout=COMPACT_TIMEOUT_S,
+                guard=harness._DEFAULT_BACKGROUND_SUMMARY_GUARD,
+                reject_on_error=False,
+            )
+            with chat_usage.side_call():
+                resp = await headless(prompt, stream=False)
+            if resp and not getattr(resp, 'error', None):
+                return (resp.llm_response or '').strip()
+            return ''
+        fallback, fb_why = side.background_llm(llm, tier='fast', strict_tool_free=True)
+        if fallback is not None:
+            with chat_usage.side_call():
+                resp = await fallback(prompt, stream=False)
+            if resp and not getattr(resp, 'error', None):
+                return (resp.llm_response or '').strip()
+            return ''
+        logger.warning("Compaction skipped: %s", why or fb_why)
+        return ''
 
     with chat_usage.side_call():
         resp = await llm(prompt, stream=False)

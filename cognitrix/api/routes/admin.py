@@ -327,6 +327,9 @@ async def remove_user(user_id: str, body: RemoveBody, ctx: AuthContext = Depends
             raise HTTPException(status_code=400, detail='There has to be at least one admin')
     result = await people_removal.remove(
         user, new_owner=agent_access.owner_key(ctx.user) if body.keep_work else None)
+    from cognitrix.tools.utils import invalidate_host_cli_policy_cache
+
+    invalidate_host_cli_policy_cache()
     moved = sum(result['moved'].values())
     _audit(ctx, 'removed', user.email,
            f'moved {moved} items to {ctx.user.email}' if body.keep_work else 'deleted their work')

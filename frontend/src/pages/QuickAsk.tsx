@@ -232,6 +232,7 @@ export default function QuickAsk() {
   const selectedAgent = agents?.find((a) => a.id === resolvedAgentId);
 
   const [mode, setModeState] = useState<QuickAskMode>(readQuickAskMode);
+  const [explicitVoice, setExplicitVoice] = useState(false);
   const [question, setQuestion] = useState('');
   const [turns, setTurns] = useState<Turn[]>([]);
   const [opened, setOpened] = useState<Set<number>>(new Set());
@@ -317,10 +318,10 @@ export default function QuickAsk() {
   const voiceRef = useRef(voice);
   voiceRef.current = voice;
 
-  // Voice can't be used until a speech-to-text provider is set up: type instead.
-  // Without a speech-to-text provider the pill stays, offering to set one up
-  // (switching to the keyboard on its own looked like voice mode was broken).
-  const effectiveMode: QuickAskMode = mode;
+  // When speech-to-text is not ready, default to text/keyboard mode instead of
+  // blocking the user behind a "Set up voice" gate. Clicking the mic button
+  // still lets the user inspect voice setup intentionally.
+  const effectiveMode: QuickAskMode = voice.needsSetup && !explicitVoice ? 'keyboard' : mode;
   const listening = effectiveMode === 'voice' && voice.status === 'recording' && !stopping;
 
   useEffect(() => {
@@ -362,6 +363,7 @@ export default function QuickAsk() {
 
   const setMode = useCallback((next: QuickAskMode) => {
     setModeState(next);
+    setExplicitVoice(next === 'voice');
     saveQuickAskMode(next);
     setMenuOpen(false);
     setWindowPickerOpen(false);
@@ -600,6 +602,7 @@ export default function QuickAsk() {
       setComputerMode(nextComputerMode);
       setTargetWindow(nextTarget);
       setFastEnabled(defaultFastForAgent(activeAgent, list));
+      setExplicitVoice(false);
       setShownSync(true);
       setPaused(false);
       voiceRef.current.dismiss();
@@ -1496,7 +1499,7 @@ export default function QuickAsk() {
                   type="button"
                   onClick={() => setMode('voice')}
                   aria-label={tr('ui.quickAsk.talkInstead')}
-                  title={tr('ui.quickAsk.talkInstead')}
+                  title={voice.needsSetup ? tr('ui.quickAsk.voiceInputEnableLocalWhisper') : tr('ui.quickAsk.talkInstead')}
                   className="grid h-[38px] w-[38px] flex-none place-items-center rounded-full bg-accent text-accent-foreground transition hover:brightness-105"
                 >
                   <MicIcon />

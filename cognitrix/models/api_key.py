@@ -87,13 +87,50 @@ class APIKey(Model):
     revoked: bool = False
     """Soft-revoked keys are rejected but kept for audit"""
 
+    allow_host_clis: bool = False
+    """Opt-in host CLI authority (requires the host to also allow host CLIs)."""
+
     @validator('scopes', 'allowed_agents', 'allowed_teams', pre=True)
     def _coerce_null_lists(cls, value):
         return [] if value is None else value
 
-    @validator('revoked', pre=True)
+    @validator('revoked', 'allow_host_clis', pre=True)
     def _coerce_revoked(cls, value):
         return bool(value) if value is not None else False
+
+    @classmethod
+    async def create_table_async(cls):
+        await super().create_table_async()
+        await cls._ensure_allow_host_clis_column()
+
+    @classmethod
+    async def _ensure_allow_host_clis_column(cls) -> None:
+        """Backward-compatible migration adding ``allow_host_clis`` to existing api_keys tables."""
+        from cognitrix.db import sql
+
+        dbms = sql.backend()
+        table = cls.table_name()
+        if dbms == 'sqlite':
+            rows = await sql.fetch(f'PRAGMA table_info({table})')
+            cols = {str(r.get('name') or '') for r in rows}
+            if 'allow_host_clis' not in cols:
+                await sql.run(
+                    f'ALTER TABLE {table} ADD COLUMN allow_host_clis INTEGER NOT NULL DEFAULT 0'
+                )
+        elif dbms == 'postgresql':
+            await sql.run(
+                f'ALTER TABLE {table} ADD COLUMN IF NOT EXISTS allow_host_clis BOOLEAN NOT NULL DEFAULT FALSE'
+            )
+        elif dbms == 'mysql':
+            rows = await sql.fetch(
+                'SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS '
+                'WHERE TABLE_NAME = %(table)s AND COLUMN_NAME = %(col)s',
+                {'table': table, 'col': 'allow_host_clis'},
+            )
+            if not rows:
+                await sql.run(
+                    f'ALTER TABLE {table} ADD COLUMN allow_host_clis TINYINT(1) NOT NULL DEFAULT 0'
+                )
 
     def is_expired(self, now: datetime | None = None) -> bool:
         if not self.expires_at:

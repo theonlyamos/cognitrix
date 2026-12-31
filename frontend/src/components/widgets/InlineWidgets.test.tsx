@@ -142,7 +142,13 @@ describe('AuthSecretCardWidget', () => {
 
     expect(input).toHaveValue('');
     expect(screen.getByText('Saved directly to Cognitrix.')).toBeInTheDocument();
-    expect(setItemSpy).not.toHaveBeenCalled();
+    // notifyVoiceSettingsChanged() may write only its non-secret timestamp key; secrets must never touch localStorage.
+    for (const [key, val] of setItemSpy.mock.calls) {
+      expect(key).toBe('cognitrix:voice-settings-updated');
+      expect(String(val)).toMatch(/^\d+$/);
+      expect(String(val)).not.toContain('sk-live-secret-999');
+    }
+    expect(JSON.stringify(Object.entries(localStorage))).not.toContain('sk-live-secret-999');
   });
 
   it('clears secret state and re-masks input in finally block when submit fails', async () => {

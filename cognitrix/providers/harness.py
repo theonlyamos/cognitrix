@@ -36,6 +36,7 @@ Everything the person types goes in on stdin, never on the command line
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextvars
 import hashlib
 import inspect
@@ -509,7 +510,23 @@ def fast_mode_for(llm: Any) -> bool:
 
 # --- what to send ----------------------------------------------------------------
 
-def _text(content: Any) -> str:
+def _extract_message_images(content: Any) -> list[Any]:
+    """Extract multimodal image blocks from OpenAI/Anthropic message content."""
+    if not isinstance(content, list):
+        return []
+    found: list[Any] = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        kind = part.get('type')
+        if kind == 'image_url' and part.get('image_url'):
+            found.append(part)
+        elif kind == 'image' and isinstance(part.get('source'), dict):
+            found.append(part)
+    return found
+
+
+def _text(content: Any, *, staging_images: bool = False) -> str:
     if content is None:
         return ''
     if isinstance(content, str):
@@ -522,7 +539,11 @@ def _text(content: Any) -> str:
             if part.get('type') == 'text':
                 parts.append(str(part.get('text') or ''))
             elif part.get('type') == 'image_url':
-                parts.append('[an image]')
+                if not staging_images:
+                    parts.append('[an image]')
+            elif part.get('type') == 'image':
+                if not staging_images:
+                    parts.append('[an image]')
     return '\n'.join(p for p in parts if p)
 
 
@@ -3285,17 +3306,32 @@ async def respond(llm: Any, messages: list[dict[str, Any]], effort: str = '') ->
     return last
 
 
-# --- isolated background summarization (no tools, no workspace) ---------------
+# --- isolated headless completion & background summarization ------------------
 
 BACKGROUND_SUMMARY_HARNESSES = harness_summary.BACKGROUND_SUMMARY_HARNESSES
 """CLIs that support a verified strict tool-free headless background summary
 for CLI-only users when no separate API key is configured. Delegated to
 ``cognitrix.providers.harness_summary``."""
 
+STRICT_TOOL_FREE_HARNESSES = harness_summary.STRICT_TOOL_FREE_HARNESSES
+"""Harnesses with CLI-enforced zero-tool/no-MCP flags (``claude-code``, ``opencode``)."""
+
+HEADLESS_HARNESSES = harness_summary.HEADLESS_HARNESSES
+"""All 5 built-in harnesses supported by ``complete_headless()``."""
+
 
 def can_background_summarize(provider: str | None) -> tuple[bool, str]:
     """(usable, program_or_reason) for isolated CLI background summarization."""
     return harness_summary.can_background_summarize(provider)
+
+
+def can_complete_headless(
+    provider: str | None,
+    *,
+    strict_tool_free: bool = False,
+) -> tuple[bool, str]:
+    """(usable, program_or_reason) for isolated headless CLI completion."""
+    return harness_summary.can_complete_headless(provider, strict_tool_free=strict_tool_free)
 
 
 def build_background_summary_command(
@@ -3307,77 +3343,356 @@ def build_background_summary_command(
     return harness_summary.build_background_summary_command(key, program, model=model, cwd=cwd)
 
 
+def build_headless_command(
+    key: str,
+    program: str,
+    *,
+    model: str = '',
+    cwd: str = '',
+    image_paths: list[str] | tuple[str, ...] = (),
+    stream_input: bool = False,
+) -> tuple[list[str], dict[str, str]]:
+    """Build an isolated headless CLI command for any of the 5 harnesses."""
+    return harness_summary.build_headless_command(
+        key,
+        program,
+        model=model,
+        cwd=cwd,
+        image_paths=image_paths,
+        stream_input=stream_input,
+    )
+
+
 _DEFAULT_BACKGROUND_SUMMARY_GUARD = (
     'Do not call any tools, read or modify any files, or run any commands. '
     'Rely only on the conversation text provided below and output only the summary.'
 )
 
+_DEFAULT_HEADLESS_GUARD = (
+    'Do not call any tools, modify any files, or run any shell commands. '
+    'Answer directly using only the provided context.'
+)
 
-def _background_summary_stdin(
-    prompt: list[dict[str, Any]],
+_JSON_MODE_INSTRUCTION = (
+    'Respond with valid JSON only. Do not wrap the JSON in markdown code fences '
+    'or include any commentary before or after the JSON value.'
+)
+
+_DATA_URI_RE = re.compile(r'^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$', re.S)
+_MIME_BY_EXT = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.gif': 'image/gif',
+    '.webp': 'image/webp',
+    '.bmp': 'image/bmp',
+    '.svg': 'image/svg+xml',
+    '.heic': 'image/heic',
+}
+_EXT_BY_MIME = {
+    'image/png': '.png',
+    'image/jpeg': '.jpg',
+    'image/jpg': '.jpg',
+    'image/gif': '.gif',
+    'image/webp': '.webp',
+    'image/bmp': '.bmp',
+    'image/svg+xml': '.svg',
+    'image/heic': '.heic',
+}
+_MAX_HEADLESS_IMAGE_BYTES = 20 * 1024 * 1024
+
+
+def _sniff_image_mime(data: bytes, fallback: str = 'image/png') -> str:
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'image/png'
+    if data.startswith(b'\xff\xd8\xff'):
+        return 'image/jpeg'
+    if data.startswith((b'GIF87a', b'GIF89a')):
+        return 'image/gif'
+    if len(data) >= 12 and data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return 'image/webp'
+    if data.startswith(b'BM'):
+        return 'image/bmp'
+    return fallback
+
+
+def _b64_decode_bounded(encoded: str) -> bytes | None:
+    cleaned = re.sub(r'\s+', '', str(encoded or ''))
+    if not cleaned:
+        return None
+    # Reject obviously oversized payloads before allocating decoded bytes.
+    max_b64_len = ((_MAX_HEADLESS_IMAGE_BYTES + 2) // 3) * 4 + 4
+    if len(cleaned) > max_b64_len:
+        return None
+    try:
+        raw = base64.b64decode(cleaned)
+    except Exception:
+        return None
+    if not raw or len(raw) > _MAX_HEADLESS_IMAGE_BYTES:
+        return None
+    return raw
+
+
+def _read_bounded_image_file(path: Path) -> bytes | None:
+    try:
+        if not path.is_file():
+            return None
+        if path.stat().st_size > _MAX_HEADLESS_IMAGE_BYTES:
+            return None
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    if not raw or len(raw) > _MAX_HEADLESS_IMAGE_BYTES:
+        return None
+    return raw
+
+
+def _decode_headless_image(
+    item: Any,
+    index: int,
     *,
-    guard: str | None = None,
-) -> str:
-    system_parts: list[str] = []
-    user_parts: list[str] = []
+    allow_paths: bool = False,
+) -> tuple[bytes, str, str] | None:
+    """Normalize an image input (path, bytes, data URI, image_url dict, Attached)
+    into ``(raw_bytes, mime_type, filename)``.
+
+    Filesystem path reads (``Path``, ``file://``, bare path strings, dict
+    ``path``, ``Attached.path``) are disabled unless ``allow_paths=True``;
+    message blocks such as ``image_url`` and dict ``url`` never allow local
+    path reads and only accept ``data:image/...`` URIs.
+    """
+    if item is None:
+        return None
+    if isinstance(item, harness_attach.Attached):
+        if item.data:
+            raw = _b64_decode_bounded(item.data)
+            if raw is None:
+                return None
+            mime = item.mime or _sniff_image_mime(raw)
+            return raw, mime, item.name or f'image-{index}{_EXT_BY_MIME.get(mime, ".png")}'
+        if allow_paths and item.path:
+            path = Path(item.path)
+            raw = _read_bounded_image_file(path)
+            if raw is None:
+                return None
+            mime = item.mime or _MIME_BY_EXT.get(path.suffix.lower(), _sniff_image_mime(raw))
+            return raw, mime, item.name or path.name
+        return None
+    if isinstance(item, (bytes, bytearray)):
+        raw = bytes(item)
+        if not raw or len(raw) > _MAX_HEADLESS_IMAGE_BYTES:
+            return None
+        mime = _sniff_image_mime(raw)
+        return raw, mime, f'image-{index}{_EXT_BY_MIME.get(mime, ".png")}'
+    if isinstance(item, dict):
+        if item.get('type') == 'image_url':
+            url_obj = item.get('image_url')
+            url = url_obj.get('url') if isinstance(url_obj, dict) else url_obj
+            return _decode_headless_image(url, index, allow_paths=False)
+        if item.get('type') == 'image' and isinstance(item.get('source'), dict):
+            src = item['source']
+            if src.get('type') == 'base64' and src.get('data'):
+                raw = _b64_decode_bounded(str(src['data']))
+                if raw is None:
+                    return None
+                mime = str(src.get('media_type') or _sniff_image_mime(raw)).lower()
+                return raw, mime, f'image-{index}{_EXT_BY_MIME.get(mime, ".png")}'
+        if 'url' in item:
+            return _decode_headless_image(item.get('url'), index, allow_paths=False)
+        if 'path' in item:
+            if not allow_paths:
+                return None
+            return _decode_headless_image(item.get('path'), index, allow_paths=True)
+        if 'bytes' in item and isinstance(item.get('bytes'), (bytes, bytearray)):
+            raw = bytes(item['bytes'])
+            if not raw or len(raw) > _MAX_HEADLESS_IMAGE_BYTES:
+                return None
+            mime = str(item.get('mime_type') or item.get('mime') or _sniff_image_mime(raw)).lower()
+            name = str(item.get('name') or f'image-{index}{_EXT_BY_MIME.get(mime, ".png")}')
+            return raw, mime, name
+        if 'data' in item and isinstance(item.get('data'), str):
+            raw = _b64_decode_bounded(item['data'])
+            if raw is None:
+                return None
+            mime = str(item.get('mime_type') or item.get('mime') or _sniff_image_mime(raw)).lower()
+            name = str(item.get('name') or f'image-{index}{_EXT_BY_MIME.get(mime, ".png")}')
+            return raw, mime, name
+        return None
+    if isinstance(item, Path):
+        if not allow_paths:
+            return None
+        raw = _read_bounded_image_file(item)
+        if raw is None:
+            return None
+        mime = _MIME_BY_EXT.get(item.suffix.lower(), _sniff_image_mime(raw))
+        return raw, mime, item.name
+    if isinstance(item, str):
+        text = item.strip()
+        if not text:
+            return None
+        match = _DATA_URI_RE.match(text)
+        if match:
+            mime = match.group(1).lower()
+            raw = _b64_decode_bounded(match.group(2))
+            if raw is None:
+                return None
+            return raw, mime, f'image-{index}{_EXT_BY_MIME.get(mime, ".png")}'
+        if not allow_paths:
+            return None
+        if text.startswith('file://'):
+            text = text[7:]
+        path = Path(text)
+        raw = _read_bounded_image_file(path)
+        if raw is None:
+            return None
+        mime = _MIME_BY_EXT.get(path.suffix.lower(), _sniff_image_mime(raw))
+        return raw, mime, path.name
+    return None
+
+
+def _stage_headless_images(
+    images: list[Any],
+    tmp_dir: str,
+    *,
+    allow_paths: bool = False,
+) -> list[harness_attach.Attached]:
+    """Write normalized images inside the headless empty ``tmp_dir`` (0o600)."""
+    staged: list[harness_attach.Attached] = []
+    root = Path(tmp_dir)
+    for idx, item in enumerate(images, 1):
+        decoded = _decode_headless_image(
+            item,
+            idx,
+            allow_paths=(allow_paths or isinstance(item, Path)),
+        )
+        if decoded is None:
+            continue
+        raw, mime, name = decoded
+        ext = _EXT_BY_MIME.get(mime, '.png')
+        safe = harness_attach.safe_name(name, f'image-{idx}{ext}')
+        if not Path(safe).suffix:
+            safe += ext
+        path = harness_attach._write(root, safe, raw)
+        b64 = base64.b64encode(raw).decode('ascii') if mime in harness_attach.INLINE_IMAGE_TYPES else ''
+        staged.append(harness_attach.Attached(path=str(path), mime=mime, name=name, data=b64))
+    return staged
+
+
+def _flatten_headless_prompt(
+    prompt: str | list[dict[str, Any]],
+    *,
+    system: str = '',
+    explicit_images: list[Any] | tuple[Any, ...] | None = None,
+) -> tuple[str, str, list[Any]]:
+    """Return ``(system_text, body_text, all_images)`` from a string or message list.
+
+    When multimodal ``image_url`` / ``image`` blocks are present, extracts them
+    for staging instead of collapsing them to literal ``'[an image]'``.
+    """
+    images: list[Any] = list(explicit_images or ())
+    if isinstance(prompt, str):
+        return system.strip(), prompt.strip(), images
+
+    system_parts: list[str] = [system.strip()] if system.strip() else []
+    non_system: list[tuple[str, str]] = []
     for msg in prompt:
-        role = str(msg.get('role') or '').lower()
-        content = _text(msg.get('content')).strip()
-        if not content:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get('role') or 'user').strip().lower()
+        content = msg.get('content')
+        msg_images = _extract_message_images(content)
+        if msg_images:
+            images.extend(msg_images)
+        text = _text(content, staging_images=bool(msg_images or images)).strip()
+        if not text:
             continue
         if role == 'system':
-            system_parts.append(content)
+            system_parts.append(text)
         else:
-            user_parts.append(content)
-    effective_guard = _DEFAULT_BACKGROUND_SUMMARY_GUARD if guard is None else guard.strip()
-    header = '\n\n'.join([*system_parts, *([effective_guard] if effective_guard else [])]).strip()
-    body = '\n\n'.join(user_parts).strip()
+            non_system.append((role, text))
+
+    has_multi_roles = len(non_system) > 1 and any(r != 'user' for r, _ in non_system)
+    if has_multi_roles:
+        labels = {'user': 'User', 'assistant': 'Assistant', 'tool': 'Tool'}
+        body = '\n\n'.join(f'{labels.get(r, r.title())}: {t}' for r, t in non_system)
+    else:
+        body = '\n\n'.join(t for _, t in non_system)
+    return '\n\n'.join(p for p in system_parts if p), body.strip(), images
+
+
+def _compose_headless_stdin_text(
+    system_text: str,
+    body_text: str,
+    *,
+    guard: str | None = None,
+    json_mode: bool = False,
+    referenced_images: list[harness_attach.Attached] = (),  # type: ignore[assignment]
+) -> str:
+    effective_guard = _DEFAULT_HEADLESS_GUARD if guard is None else guard.strip()
+    header_parts: list[str] = []
+    if system_text.strip():
+        header_parts.append(system_text.strip())
+    if effective_guard:
+        header_parts.append(effective_guard)
+    if json_mode:
+        header_parts.append(_JSON_MODE_INSTRUCTION)
+    header = '\n\n'.join(header_parts).strip()
+
+    body = body_text.strip()
+    if referenced_images:
+        lines = [f'- {item.path}' for item in referenced_images]
+        img_note = 'Attached image file(s) staged for this request:\n' + '\n'.join(lines)
+        body = f'{body}\n\n{img_note}'.strip() if body else img_note
+
     if header and body:
         return f'{header}\n\n{body}'
     return body or header
 
 
-async def background_summarize(
-    llm: Any,
-    prompt: list[dict[str, Any]],
+async def complete_headless(
+    provider: str,
+    model: str,
+    prompt: str | list[dict[str, Any]],
     *,
-    timeout: float = 300.0,
+    system: str = '',
+    json_mode: bool = False,
+    images: list[Any] | tuple[Any, ...] | None = None,
+    timeout: float = 120.0,
+    max_chars: int = 200_000,
+    strict_tool_free: bool = False,
     guard: str | None = None,
     reject_on_error: bool = False,
-) -> str | None:
-    """Run a one-shot, isolated, strictly tool-free summarization (or other
-    tool-free background prompt) on supported CLIs (Claude Code, OpenCode).
+    temp_prefix: str | None = None,
+) -> LLMResponse:
+    """Run a one-shot, isolated, tool-restricted headless CLI completion across
+    all 5 harnesses (``claude-code``, ``codex``, ``copilot-cli``, ``opencode``,
+    ``antigravity-cli``).
 
-    Returns ``None`` without spawning when the provider has no verified
-    tool-free mode (such as Codex CLI) or cannot run locally, so compaction
-    cleanly falls back to the API summarizer. Runs in an empty temp directory
-    with no-tools/no-settings flags, no session persistence, no workspace
-    access, and non-blocking process/tempdir cleanup on completion, timeout, or
-    cancellation.
-
-    Pass ``guard`` to replace the default compaction summary guard with a
-    task-specific tool-free instruction for non-summary background calls (such
-    as swarm reviews). Pass ``reject_on_error=True`` to return ``''`` whenever
-    an error event is emitted or the CLI exits with a non-zero status code,
-    even if partial text was collected first (leaving ``False`` preserves
-    partial summaries for background compaction).
+    Always runs inside a fresh empty temporary directory with NO MCP bridge, NO
+    workspace mount, and non-blocking process + tempdir cleanup in ``finally``.
+    When ``strict_tool_free=True``, only harnesses in
+    ``STRICT_TOOL_FREE_HARNESSES`` (``claude-code``, ``opencode``) are allowed.
     """
     from cognitrix import usage as usage_log
     from cognitrix.providers.base import record_usage
     from cognitrix.usage import chat as chat_usage
 
-    key = str(getattr(llm, 'provider', '') or '').strip().lower()
-    ok, program_or_why = can_background_summarize(key)
+    key = harness_key(provider)
+    ok, program_or_why = can_complete_headless(key, strict_tool_free=strict_tool_free)
     if not ok:
-        logger.warning('Background CLI compaction unavailable: %s', program_or_why)
-        return None
+        return LLMResponse(llm_response='', error=program_or_why, finish_reason='error')
     program = program_or_why
     harness = HARNESSES[key]
-    model = str(getattr(llm, 'model', '') or '').strip()
-    if model in ('default', 'auto'):
-        model = ''
+    clean_model = str(model or '').strip()
+    if clean_model in ('default', 'auto') and key != 'copilot-cli':
+        clean_model = ''
 
-    tmp_dir = await asyncio.to_thread(tempfile.mkdtemp, prefix=f'cognitrix-compact-{key}-')
+    system_text, body_text, all_images = _flatten_headless_prompt(
+        prompt, system=system, explicit_images=images,
+    )
+
+    prefix = temp_prefix or f'cognitrix-headless-{key}-'
+    tmp_dir = await asyncio.to_thread(tempfile.mkdtemp, prefix=prefix)
     try:
         os.chmod(tmp_dir, 0o700)
     except OSError:
@@ -3385,18 +3700,63 @@ async def background_summarize(
 
     proc: subprocess.Popen | None = None
     try:
-        built = build_background_summary_command(key, program, model=model, cwd=tmp_dir)
-        if built is None:
-            logger.warning('Background CLI compaction disabled for %s: no tool-free mode', harness.label)
-            return None
-        argv, env_extra = built
-        stdin_text = _background_summary_stdin(prompt, guard=guard)
+        staged: list[harness_attach.Attached] = []
+        if all_images:
+            staged = await asyncio.to_thread(_stage_headless_images, all_images, tmp_dir)
+
+        inline_claude = key == 'claude-code' and any(item.inline for item in staged)
+        if key in ('codex', 'copilot-cli', 'opencode'):
+            cli_image_paths = [item.path for item in staged]
+            referenced_images: list[harness_attach.Attached] = []
+        elif key == 'claude-code':
+            cli_image_paths = []
+            referenced_images = [item for item in staged if not item.inline]
+        else:
+            # antigravity-cli has no --image/--attachment flag: reference staged paths in tmp_dir.
+            cli_image_paths = []
+            referenced_images = list(staged)
+
+        if strict_tool_free and not cli_image_paths and not inline_claude:
+            built = build_background_summary_command(key, program, model=clean_model, cwd=tmp_dir)
+            if built is None:
+                return LLMResponse(
+                    llm_response='',
+                    error=f'{harness.label} has no strict tool-free headless mode.',
+                    finish_reason='error',
+                )
+            argv, env_extra = built
+        else:
+            argv, env_extra = build_headless_command(
+                key,
+                program,
+                model=clean_model,
+                cwd=tmp_dir,
+                image_paths=cli_image_paths,
+                stream_input=inline_claude,
+            )
+
+        composed_text = _compose_headless_stdin_text(
+            system_text,
+            body_text,
+            guard=guard,
+            json_mode=json_mode,
+            referenced_images=referenced_images,
+        )
+        if inline_claude:
+            stdin_payload = stdin_message('claude-code', composed_text, staged)
+        elif key == 'antigravity-cli':
+            stdin_payload = stdin_message('antigravity-cli', composed_text)
+        else:
+            stdin_payload = composed_text
+
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue()
-        proc = _spawn(argv, stdin_text, tmp_dir, env_extra, loop, queue, keep_open=False)
+        proc = _spawn(argv, stdin_payload, tmp_dir, env_extra, loop, queue, keep_open=False)
 
         whole = key in WHOLE_MESSAGES
         streamed_parts: list[str] = []
+        streamed_len = 0
+        cap = max(1, int(max_chars)) if max_chars else 0
         last_whole_text = ''
         final_text = ''
         usage: dict[str, int] | None = None
@@ -3408,7 +3768,7 @@ async def background_summarize(
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError(f'{harness.label} background compaction timed out after {timeout}s')
+                raise TimeoutError(f'{harness.label} headless completion timed out after {timeout}s')
             line = await asyncio.wait_for(queue.get(), timeout=remaining)
             if line is None:
                 break
@@ -3431,7 +3791,9 @@ async def background_summarize(
                         if event.text.strip():
                             last_whole_text = event.text
                     else:
-                        streamed_parts.append(event.text)
+                        if not cap or streamed_len < cap + 4096:
+                            streamed_parts.append(event.text)
+                            streamed_len += len(event.text)
                 if key == 'claude-code' and event.turn_end:
                     ended_on_result = True
             if ended_on_result:
@@ -3449,28 +3811,39 @@ async def background_summarize(
 
         if usage:
             with chat_usage.side_call():
-                usage_log.note_model(key, used_model or model)
+                usage_log.note_model(key, used_model or clean_model)
                 record_usage(usage)
 
-        summary = (last_whole_text.strip() or final_text.strip()) if whole else (
+        output_text = (last_whole_text.strip() or final_text.strip()) if whole else (
             ''.join(streamed_parts).strip() or final_text.strip()
         )
-        if errors and (reject_on_error or not summary):
-            logger.warning('Background CLI compaction (%s) failed: %s', harness.label, errors[-1])
-            return ''
-        if code not in (0, None) and (reject_on_error or not summary):
+        if cap and len(output_text) > cap:
+            output_text = output_text[:cap]
+
+        if errors and (reject_on_error or not output_text):
+            detail = errors[-1]
+            logger.warning('Headless CLI completion (%s) failed: %s', harness.label, detail)
+            return LLMResponse(error=detail, usage=usage, finish_reason='error')
+        if code not in (0, None) and (reject_on_error or not output_text):
             hint = _stderr_hint(proc) or f'exited with code {code}'
-            logger.warning('Background CLI compaction (%s) failed: %s', harness.label, hint)
-            return ''
-        return summary
+            logger.warning('Headless CLI completion (%s) failed: %s', harness.label, hint)
+            return LLMResponse(error=hint, usage=usage, finish_reason='error')
+
+        resp = LLMResponse(
+            chunks=[output_text] if output_text else [],
+            error=None,
+            usage=usage,
+            finish_reason='stop',
+        )
+        return resp
     except asyncio.CancelledError:
         raise
     except TimeoutError:
-        logger.warning('Background CLI compaction (%s) timed out after %ss', harness.label, timeout)
+        logger.warning('Headless CLI completion (%s) timed out after %ss', harness.label, timeout)
         raise
-    except Exception:
-        logger.exception('Background CLI compaction (%s) failed', harness.label)
-        return ''
+    except Exception as exc:
+        logger.exception('Headless CLI completion (%s) failed', harness.label)
+        return LLMResponse(error=str(exc) or type(exc).__name__, finish_reason='error')
     finally:
         try:
             if proc is not None:
@@ -3482,3 +3855,53 @@ async def background_summarize(
                     pass
         finally:
             await asyncio.to_thread(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+
+def _background_summary_stdin(
+    prompt: list[dict[str, Any]],
+    *,
+    guard: str | None = None,
+) -> str:
+    system_text, body_text, _ = _flatten_headless_prompt(prompt)
+    effective_guard = _DEFAULT_BACKGROUND_SUMMARY_GUARD if guard is None else guard.strip()
+    return _compose_headless_stdin_text(system_text, body_text, guard=effective_guard)
+
+
+async def background_summarize(
+    llm: Any,
+    prompt: list[dict[str, Any]],
+    *,
+    timeout: float = 300.0,
+    guard: str | None = None,
+    reject_on_error: bool = False,
+) -> str | None:
+    """Backwards-compatible wrapper around ``complete_headless(..., strict_tool_free=True)``
+    for isolated, strictly tool-free summarization on supported CLIs (Claude Code, OpenCode).
+
+    Returns ``None`` without spawning when the provider has no verified
+    tool-free mode (such as Codex CLI) or cannot run locally, so compaction
+    cleanly falls back to the API summarizer.
+    """
+    key = str(getattr(llm, 'provider', '') or '').strip().lower()
+    ok, program_or_why = can_background_summarize(key)
+    if not ok:
+        logger.warning('Background CLI compaction unavailable: %s', program_or_why)
+        return None
+    model = str(getattr(llm, 'model', '') or '').strip()
+    if model in ('default', 'auto'):
+        model = ''
+
+    effective_guard = _DEFAULT_BACKGROUND_SUMMARY_GUARD if guard is None else guard
+    result = await complete_headless(
+        key,
+        model,
+        prompt,
+        timeout=timeout,
+        strict_tool_free=True,
+        guard=effective_guard,
+        reject_on_error=reject_on_error,
+        temp_prefix=f'cognitrix-compact-{key}-',
+    )
+    if result.error:
+        return ''
+    return result.llm_response

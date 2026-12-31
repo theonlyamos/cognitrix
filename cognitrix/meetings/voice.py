@@ -180,7 +180,13 @@ class Voice:
     model: str = ''
 
     def __bool__(self) -> bool:
-        return bool(self.provider and self.api_key)
+        if not self.provider:
+            return False
+        from cognitrix.providers.speech import SPEECH_PROVIDERS, speech_provider_ready
+
+        if self.provider in SPEECH_PROVIDERS:
+            return speech_provider_ready(self.provider, self.api_key)
+        return bool(self.api_key)
 
 
 def live_model_fits(provider: str, model: str) -> bool:
@@ -192,7 +198,8 @@ def live_model_fits(provider: str, model: str) -> bool:
 
 async def voices_for(user_id: str, settings: Any) -> tuple[Voice, Voice]:
     """(the read-aloud voice, the live voice model) this person can use: the
-    service picked in the settings if it has a key, else the first that does."""
+    service picked in the settings if ready (keyed or local offline TTS),
+    else the first that is."""
     from cognitrix.api.routes.audio import _load, _speech_key, fish_voice_allowed
     from cognitrix.app_settings import get as app_setting
     from cognitrix.providers.speech import SPEECH_PROVIDERS, voice_allowed
@@ -207,7 +214,9 @@ async def voices_for(user_id: str, settings: Any) -> tuple[Voice, Voice]:
 
     speech = pick(str(getattr(settings, 'speech_provider', '') or ''), tuple(SPEECH_PROVIDERS))
     live = pick(str(getattr(settings, 'realtime_provider', '') or ''), LIVE_PROVIDERS)
-    reader = Voice(speech, keys.get(speech, ''), str(getattr(settings, 'speech_voice', '') or ''))
+    speech_spec = SPEECH_PROVIDERS.get(speech)
+    speech_api_key = keys.get(speech, '') if (speech_spec is None or speech_spec.needs_key) else ''
+    reader = Voice(speech, speech_api_key, str(getattr(settings, 'speech_voice', '') or ''))
     if speech and not voice_allowed(speech, reader.voice):
         reader.voice = ''  # the service's own first voice
     if speech == 'fish' and not await fish_voice_allowed(user_id, row, reader.voice):

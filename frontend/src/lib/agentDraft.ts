@@ -1,5 +1,5 @@
 import { folderName, type WorkFolder } from '@/lib/folders';
-import { hasFastMode, isHarness } from '@/lib/providers';
+import { BASE_URLS, MODELS, hasFastMode, isHarness } from '@/lib/providers';
 import { normalizeServiceTier, supportsServiceTier, type ServiceTier } from '@/lib/speed';
 
 import { dateLocale, tr } from '@/lib/i18n';
@@ -122,7 +122,68 @@ export interface AgentDraft {
   toolsOnDemand: boolean;
 }
 
-export function draftFrom(agent: AgentRecord): AgentDraft {
+export interface NewAgentLlmDefaults {
+  provider: string;
+  model: string;
+  baseUrl: string;
+  harnessMode: string;
+  fastMode: boolean;
+  fromName: string;
+}
+
+/** Resolve initial LLM settings for a new agent: inherit provider, model,
+ *  harness_mode and fast_mode from the main assistant (or first agent); when
+ *  no agent exists yet and the environment is CLI-only, default to the first
+ *  available CLI harness. */
+export function defaultNewAgentLlm(
+  agents: { name?: string; llm?: AgentRecord['llm']; automation?: { standing?: { primary?: boolean } } }[] | null | undefined,
+  options?: {
+    harnesses?: string[] | null;
+    chatProviders?: { id: string; default_model?: string }[] | null;
+  },
+): NewAgentLlmDefaults | null {
+  const usual = agents?.find((a) => a.automation?.standing?.primary) ?? agents?.[0];
+  if (usual?.llm?.provider && usual.llm.model) {
+    const prov = usual.llm.provider;
+    return {
+      provider: prov,
+      model: usual.llm.model,
+      baseUrl: isHarness(prov) ? '' : (usual.llm.base_url || BASE_URLS[prov] || ''),
+      harnessMode: usual.llm.harness_mode || 'edit',
+      fastMode: usual.llm.fast_mode === true,
+      fromName: usual.name || '',
+    };
+  }
+  const chatProviders = options?.chatProviders ?? [];
+  const hasApiProvider = chatProviders.some((p) => !isHarness(p.id));
+  if (!hasApiProvider) {
+    const cliFromOptions = chatProviders.find((p) => isHarness(p.id));
+    if (cliFromOptions) {
+      return {
+        provider: cliFromOptions.id,
+        model: cliFromOptions.default_model || MODELS[cliFromOptions.id]?.[0] || '',
+        baseUrl: '',
+        harnessMode: 'edit',
+        fastMode: false,
+        fromName: '',
+      };
+    }
+    const firstHarness = options?.harnesses?.[0];
+    if (firstHarness) {
+      return {
+        provider: firstHarness,
+        model: MODELS[firstHarness]?.[0] || '',
+        baseUrl: '',
+        harnessMode: 'edit',
+        fastMode: false,
+        fromName: '',
+      };
+    }
+  }
+  return null;
+}
+
+export function draftFrom(agent: AgentRecord, fallbackProvider = 'openai'): AgentDraft {
   const reviewer = agent.reviewer || {};
   const coding = agent.coding_agents || {};
   const auto = agent.automation || {};
@@ -131,7 +192,7 @@ export function draftFrom(agent: AgentRecord): AgentDraft {
     description: agent.description || '',
     avatarEmoji: agent.avatar?.emoji || '',
     avatarHue: typeof agent.avatar?.hue === 'number' ? agent.avatar.hue : null,
-    provider: agent.llm?.provider || 'openai',
+    provider: agent.llm?.provider || fallbackProvider,
     model: agent.llm?.model || '',
     reasoning: agent.llm?.reasoning_effort || '',
     harnessMode: agent.llm?.harness_mode || 'edit',

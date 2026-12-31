@@ -76,6 +76,7 @@ from cognitrix.tasks.runtime import (
     instantiate_runtime,
 )
 from cognitrix.tasks.step import TaskRunStep, TaskRunStepStatus
+from cognitrix.tools.utils import reset_execution_context, set_execution_context
 
 if TYPE_CHECKING:
     from cognitrix.tasks.base import Task
@@ -208,7 +209,9 @@ def _prepare_proactive_run(task: Any, run_rec: Any, roster: Sequence[Agent]) -> 
         for agent in roster:
             llm = getattr(agent, 'llm', None)
             if llm is not None:
-                agent.llm = side_llm(llm)
+                small = side_llm(llm)
+                if not getattr(small, 'is_headless_harness', False):
+                    agent.llm = small
     if kind == 'brief':
         from cognitrix.tools.base import ToolManager
 
@@ -353,6 +356,34 @@ def _template_plan(task: 'Task') -> list[dict[str, Any]]:
     return plan
 
 
+def _headless_flagship_llm(llm: Any, *, json_mode: bool = False) -> Any:
+    """Route CLI harnesses through an isolated flagship ``HeadlessHarnessLLM``."""
+    if llm is None:
+        return llm
+    if getattr(llm, 'is_headless_harness', False):
+        if json_mode and getattr(llm, 'response_format', None) is None:
+            return llm.model_copy(update={'response_format': {'type': 'json_object'}})
+        return llm
+    from cognitrix.providers import harness, side
+
+    provider = str(getattr(llm, 'provider', '') or '').strip().lower()
+    if not harness.is_harness(provider):
+        return llm
+    key = harness.harness_key(provider)
+    if key not in harness.HEADLESS_HARNESSES:
+        return llm
+    model = side.harness_model_for_tier(
+        key, tier='flagship', source_model=str(getattr(llm, 'model', '') or ''),
+    )
+    return side.HeadlessHarnessLLM(
+        provider=key,
+        model=model,
+        tier='flagship',
+        strict_tool_free=(key in harness.STRICT_TOOL_FREE_HARNESSES),
+        response_format={'type': 'json_object'} if json_mode else None,
+    )
+
+
 async def _planner_plan(task: 'Task', roster: list[Agent], leader: Agent) -> list[dict[str, Any]]:
     """Generate a plan from the description via StructuredPlanner (never raises)."""
     from cognitrix.planning.structured_planner import StructuredPlanner
@@ -363,7 +394,8 @@ async def _planner_plan(task: 'Task', roster: list[Agent], leader: Agent) -> lis
                   if t.category not in ('automation', 'triggers')}.values())
     always = sorted({t.name for a in roster for t in (a.tools or [])
                      if t.category in ('automation', 'triggers')})
-    plan = await StructuredPlanner(leader.llm).create_plan(
+    planner_llm = _headless_flagship_llm(leader.llm, json_mode=True)
+    plan = await StructuredPlanner(planner_llm).create_plan(
         _with_automation_brief(with_done_when(task.description, task)), roster, tools,
         always_available=always)
     steps = list(plan.steps or [])
@@ -394,13 +426,18 @@ async def _planner_plan(task: 'Task', roster: list[Agent], leader: Agent) -> lis
 
 async def _collect_generation(agent: Agent, prompt: str) -> str:
     """One plain, non-streaming LLM turn (no tools, no session) straight
-    through the agent's LLM. Returns '' on provider error."""
+    through the agent's LLM (wrapped in flagship ``HeadlessHarnessLLM`` with
+    JSON mode for CLI harnesses). Returns '' on provider error."""
     messages = [
         {'role': 'system', 'type': 'text',
          'content': 'You are a precise planning assistant. Reply exactly as instructed.'},
         {'role': 'User', 'type': 'text', 'content': prompt},
     ]
-    response = await agent.llm(messages, stream=False)
+    target_llm = _headless_flagship_llm(agent.llm, json_mode=True)
+    if getattr(target_llm, 'is_headless_harness', False):
+        response = await target_llm(messages, stream=False, response_format={'type': 'json_object'})
+    else:
+        response = await target_llm(messages, stream=False)
     if response is None or getattr(response, 'error', None):
         return ''
     return getattr(response, 'llm_response', '') or ''
@@ -935,7 +972,10 @@ def _durable_step_prompt(
 
 def _evaluation_llm(snapshot: AgentRuntimeSnapshot, *, tool_resolver=None):
     """Create an isolated evaluator LLM from the persisted step runtime."""
-    return instantiate_runtime(snapshot, tool_resolver=tool_resolver).llm
+    return _headless_flagship_llm(
+        instantiate_runtime(snapshot, tool_resolver=tool_resolver).llm,
+        json_mode=True,
+    )
 
 
 def _response_text_and_usage(response: Any) -> tuple[str, dict[str, int]]:
@@ -974,7 +1014,8 @@ async def _synthesize_step_results(
             ),
         },
     ]
-    response = await runtime.llm(messages, stream=False, tools=[])
+    synth_llm = _headless_flagship_llm(runtime.llm)
+    response = await synth_llm(messages, stream=False, tools=[])
     text, synthesis_usage = _response_text_and_usage(response)
     if not text.strip() or getattr(response, 'error', None):
         raise RuntimeError('Synthesis provider returned no usable result')
@@ -1673,6 +1714,7 @@ async def run(
     cancel_event = asyncio.Event()
     lease_errors: list[BaseException] = []
     lease_entered = False
+    execution_context_token = None
     lease_failure_watcher: asyncio.Task | None = None
     cancellation_watcher: asyncio.Task | None = None
 
@@ -1722,6 +1764,16 @@ async def run(
         if not roster:
             raise RuntimeError(f"Task {task.id} has no agents assigned")
         _check_roster_ownership(task, run_rec, roster)
+        if (
+            run_rec.acl_version != 1
+            or run_rec.acl_team_id != (str(task.team_id) if task.team_id else None)
+            or set(run_rec.acl_agent_ids) != {str(agent.id) for agent in roster}
+        ):
+            raise TaskAuthorityError(
+                "task resources changed after this run was queued"
+            )
+        tool_context = await reconstruct_tool_context(run_rec, task)
+        execution_context_token = set_execution_context(tool_context)
         from cognitrix.tasks.automation import automation_brief
         try:
             brief = await automation_brief(task, run_rec)
@@ -1771,16 +1823,7 @@ async def run(
         if getattr(task, 'swarm', False) and not getattr(task, 'standing_agent_id', None):
             _add_swarm_tools(roster)
             _swarm_note.set(SWARM_TASK_NOTE)
-        if (
-            run_rec.acl_version != 1
-            or run_rec.acl_team_id != (str(task.team_id) if task.team_id else None)
-            or set(run_rec.acl_agent_ids) != {str(agent.id) for agent in roster}
-        ):
-            raise TaskAuthorityError(
-                "task resources changed after this run was queued"
-            )
         leader = await _resolve_leader(task, roster)
-        tool_context = await reconstruct_tool_context(run_rec, task)
         capabilities = await build_task_capability_registry(
             roster,
             actor_user_id=tool_context.user_id,
@@ -2030,6 +2073,8 @@ async def run(
         raise
 
     finally:
+        if execution_context_token is not None:
+            reset_execution_context(execution_context_token)
         cancel_event.set()
         # The run's screen video, if it had one, stops and is saved (computer/run_video.py).
         from cognitrix.computer import run_video

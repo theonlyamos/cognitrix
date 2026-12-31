@@ -401,7 +401,10 @@ export function CodingAgents() {
     for (const cli of updatable) await start(cli.key);
   };
 
-  if (unavailable || (!state && info && !info.desktop)) {
+  // Show full CLI management whenever host CLIs are allowed (desktop or single-user
+  // server where /system/coding-clis succeeds); only fall back to InstalledOnly
+  // when the backend refuses /system/coding-clis (multi-user shared server).
+  if (unavailable) {
     return (
       <>
         <InstalledOnly harnesses={info?.harnesses} loaded={!!info} reload={reload} />

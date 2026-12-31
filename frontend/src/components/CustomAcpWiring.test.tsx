@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import GeneralTab from '@/components/agent/GeneralTab';
 import ToolsTab from '@/components/agent/ToolsTab';
@@ -107,11 +107,15 @@ describe('Custom ACP harness wiring across GeneralTab, ToolsTab, AgentPage, Chat
       </MemoryRouter>,
     );
 
-    const kiroOption = await screen.findByRole('option', { name: 'Kiro CLI' });
+    const providerSelect = screen.getByLabelText('Provider');
+    const kiroOption = await within(providerSelect).findByRole('option', { name: 'Kiro CLI' });
     expect(kiroOption).toHaveValue('acp:kiro');
-    expect(screen.queryByRole('option', { name: 'Disabled CLI' })).not.toBeInTheDocument();
+    expect(within(providerSelect).queryByRole('option', { name: 'Disabled CLI' })).not.toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText('Provider'), { target: { value: 'acp:kiro' } });
+    const backupSelect = screen.getByLabelText('Backup model');
+    expect(await within(backupSelect).findByRole('option', { name: 'Kiro CLI' })).toHaveValue('acp:kiro');
+
+    fireEvent.change(providerSelect, { target: { value: 'acp:kiro' } });
     expect(update).toHaveBeenCalledWith(expect.objectContaining({
       provider: 'acp:kiro',
       model: 'kiro-fast',

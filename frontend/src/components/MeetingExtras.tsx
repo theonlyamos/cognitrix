@@ -316,6 +316,11 @@ export function MeetingSettingsSheet({ open, onClose, calendar, agents, uploadAg
                 <ModelInput value={form.realtime_model ?? ''} onChange={(v) => set('realtime_model', v)}
                   models={LIVE_VOICE_MODELS[pickService(liveServices(services), form.realtime_provider ?? '')?.id ?? '']}
                   placeholder={pickService(liveServices(services), form.realtime_provider ?? '')?.id === 'google' ? tr('ui.meetingExtras.theDefaultGeminiLiveModel') : tr('ui.meetingExtras.theDefaultOpenaiRealtimeModel')} />
+                {services && services.some((p) => p.ready) && !liveServices(services)?.some((p) => p.ready) && (
+                  <p className="text-[11.5px] text-warn-ink">
+                    {tr('ui.meetingExtras.talkLiveRequiresAnOpenai')}
+                  </p>
+                )}
                 <p className="text-[11.5px] text-fg-dim">{tr('ui.meetingExtras.wordsItIsToldTo')}</p>
               </>
             )}

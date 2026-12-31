@@ -223,11 +223,14 @@ async def test_a_shared_server_shows_the_persons_sandbox_readings(db, monkeypatc
     from cognitrix.api.routes import usage as routes
     from cognitrix.common.security import AuthContext
     from cognitrix.models import User
+    from cognitrix.tools.utils import invalidate_host_cli_policy_cache
 
     await User(name='A', email='a@example.com', password='x' * 20).save()
     user = await User.find_one({'email': 'a@example.com'})
     ctx = AuthContext(user=user)
     monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+    monkeypatch.setenv('COGNITRIX_ALLOW_HOST_CLIS', '0')
+    invalidate_host_cli_policy_cache()
     hl.note('codex', [hl.window('primary', '5-hour session', 30, None, 300)])  # the server's own: never shown
     assert (await routes.get_harness_limits(False, False, ctx))['clis'] == []
     sp.save(str(user.id), 'claude', TOKEN)
@@ -238,9 +241,16 @@ async def test_a_shared_server_shows_the_persons_sandbox_readings(db, monkeypatc
 
 async def test_the_tool_reads_the_sandbox_on_a_shared_server(monkeypatch):
     from cognitrix.tools.plan_limits import check_plan_limits
-    from cognitrix.tools.utils import ToolExecutionContext, reset_execution_context, set_execution_context
+    from cognitrix.tools.utils import (
+        ToolExecutionContext,
+        invalidate_host_cli_policy_cache,
+        reset_execution_context,
+        set_execution_context,
+    )
 
     monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
+    monkeypatch.setenv('COGNITRIX_ALLOW_HOST_CLIS', '0')
+    invalidate_host_cli_policy_cache()
     sp.save('u1', 'claude', TOKEN)
     hl.note_sandbox_claude(hl.sandbox_owner('u1'), {'init': {}, 'usage': USAGE, 'events': []})
     fn = getattr(check_plan_limits, 'run', None) or getattr(check_plan_limits, 'func', None) or check_plan_limits

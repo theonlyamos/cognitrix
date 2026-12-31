@@ -303,9 +303,9 @@ async def test_a_cli_reader_is_swapped_for_a_model_that_can_run_here(monkeypatch
     async def fake_llm(user_id):
         return cli
     monkeypatch.setattr(importer, '_llm', fake_llm)
-    monkeypatch.setattr(side, 'background_llm', lambda llm: (api, ''))
+    monkeypatch.setattr(side, 'background_llm', lambda llm, **_kw: (api, ''))
     assert await harness_import.reader_llm('u') is api
-    monkeypatch.setattr(side, 'background_llm', lambda llm: (None, 'no key'))
+    monkeypatch.setattr(side, 'background_llm', lambda llm, **_kw: (None, 'no key'))
     assert await harness_import.reader_llm('u') is None
 
 

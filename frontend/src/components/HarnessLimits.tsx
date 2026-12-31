@@ -161,7 +161,7 @@ export function LimitsGauge({ provider }: { provider: string | null | undefined 
             className={cn(composerPopover, 'md:left-auto md:right-0 md:w-[21rem] md:px-3.5 md:py-3')}>
             <div aria-hidden className="mx-auto mb-2 h-1 w-9 rounded-full bg-line md:hidden" />
             <div className="mb-1 flex items-center gap-2 px-1 md:px-0">
-              <span className="min-w-0 flex-1 truncate text-[13.5px] font-semibold">{cli.plan ? `${cli.label} · ${cli.plan}` : cli.label}</span>
+              <span className="min-w-0 flex-1 truncate text-[13.5px] font-semibold">{cli.plan ? `${cliTitle(cli)} · ${cli.plan}` : cliTitle(cli)}</span>
               <button type="button" onClick={() => { setNow(Date.now()); void refresh(true); }} disabled={loading}
                 className="flex-none rounded px-1.5 py-0.5 font-mono text-[10.5px] text-fg-dim hover:text-fg disabled:opacity-60">
                 {loading ? tr('ui.harnessLimits.checking') : cli.checked_at ? tr('ui.harnessLimits.checkedAgo', { ago: timeAgo(cli.checked_at, now) }) : tr('ui.harnessLimits.check')}
