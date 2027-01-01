@@ -1253,6 +1253,8 @@ class AgentManager:
                     results_by_index[i] = _tool_result_entry(
                         tc_id, ToolOutcome.failure('file_busy', f'Error: {busy}', retryable=False))
                     return
+                from cognitrix.tools import misc as _misc
+                image_source_token = _misc.set_image_source(i)
                 try:
                     if server_lock is not None:
                         await server_lock.acquire()
@@ -1312,6 +1314,7 @@ class AgentManager:
                         retryable=False,
                     )
                 finally:
+                    _misc.reset_image_source(image_source_token)
                     if lock_held:
                         path_lock.release()
                     if server_held:

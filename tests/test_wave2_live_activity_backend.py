@@ -1593,3 +1593,170 @@ async def test_m1_chat_run_preview_coalescing_window_id_and_label_preservation()
         assert prev['point'] == {'x': 50, 'y': 60, 'normalized': False}
     finally:
         chat_runs._RUNS.clear()
+
+
+@pytest.mark.asyncio
+async def test_preview_images_attributed_to_producing_tool_call(monkeypatch):
+    """Codex P2: a batch with look_at_window(window_id=3) followed by a successful
+    click_in_window(window_id=9, observe=False) must keep window 3's screenshot
+    on window 3 and never publish it under window 9 with window 9's click point.
+    Likewise, an image queued by a non-preview tool must not leak onto a later
+    observe=False window call, and two image-producing window calls each keep
+    their own image."""
+    img_win3 = _png_data_url(640, 360)
+    img_win9 = _png_data_url(800, 400)
+    img_artifact = _png_data_url(500, 500)
+
+    t_look = Tool(name='look_at_window', description='look', parameters={})
+    t_click = Tool(name='click_in_window', description='click', parameters={})
+    t_check = Tool(name='check_artifact', description='check', parameters={})
+    tool_map = {t.name: t for t in (t_look, t_click, t_check)}
+
+    from cognitrix.agents.base import AgentManager
+    from cognitrix.safety.approval_gate import ApprovalResult
+
+    async def always_approve(tool_call, risk, **kwargs):
+        return ApprovalResult(approved=True, auto=True)
+
+    async def no_save(self):
+        return None
+
+    monkeypatch.setattr(AgentManager.approval_gate, 'check_approval', always_approve)
+    monkeypatch.setattr('cognitrix.agents.base.ToolManager.get_by_name', staticmethod(lambda n: tool_map.get(n)))
+    monkeypatch.setattr(Session, 'save', no_save)
+    monkeypatch.setattr('cognitrix.sessions.titles.schedule', lambda *a, **k: None)
+
+    async def run_batch(tool_calls, fake_run_tool):
+        round_num = [0]
+
+        async def fake_generate(llm, prompt, stream=False, tools=None, **kwargs):
+            round_num[0] += 1
+            cur = round_num[0]
+
+            async def gen():
+                r = LLMResponse()
+                if cur == 1:
+                    r.tool_calls = tool_calls
+                    yield r
+                else:
+                    r.add_chunk('Done.')
+                    yield r
+
+            return gen()
+
+        monkeypatch.setattr('cognitrix.providers.base.LLMManager.generate_response', staticmethod(fake_generate))
+        monkeypatch.setattr('cognitrix.tools.resilient_tool_wrapper.ResilientToolManager.run_tool', fake_run_tool)
+
+        agent = Agent(
+            name='Assistant',
+            llm=LLM(provider='openai', api_key='test', model='gpt-5'),
+            system_prompt='Test',
+            tools=[t_look, t_click, t_check],
+        )
+        session = Session(agent_id=str(agent.id))
+        session.id = 'sess-preview-attr'
+        events: list[dict[str, Any]] = []
+        run = chat_runs.start_run('u1', str(agent.id), session.id)
+
+        async def sink(ev: Any) -> None:
+            if isinstance(ev, dict):
+                events.append(ev)
+                run.record(ev)
+
+        try:
+            await session('Run window batch', agent, 'web', True, sink, {'type': 'generate', 'action': 'chat'}, True)
+            return events, list(run.events)
+        finally:
+            chat_runs._RUNS.clear()
+
+    # Case 1: look_at_window(3) queues screenshot, then click_in_window(9, observe=False) succeeds with no screenshot.
+    async def run_case1(self, tool, params, **kwargs):
+        if tool.name == 'look_at_window':
+            tools_misc.queue_image(img_win3)
+            return ToolResult(success=True, data="Window 3 'Browser'")
+        if tool.name == 'click_in_window':
+            return ToolResult(success=True, data="Clicked Window 9 'Editor'")
+        return ToolResult(success=True, data='ok')
+
+    events1, run_events1 = await run_batch(
+        [
+            {'name': 'look_at_window', 'tool_call_id': 'tc_1', 'arguments': {'window_id': 3}},
+            {
+                'name': 'click_in_window',
+                'tool_call_id': 'tc_2',
+                'arguments': {'window_id': 9, 'x': 120, 'y': 240, 'observe': False},
+            },
+        ],
+        run_case1,
+    )
+    previews1 = [e for e in events1 if e.get('type') == 'run_preview']
+    with_img1 = [p for p in previews1 if 'image' in p]
+    assert len(with_img1) == 1
+    assert with_img1[0]['tool_name'] == 'look_at_window'
+    assert with_img1[0]['window_id'] == 3
+    assert with_img1[0]['window_label'] == 'Browser'
+    assert 'point' not in with_img1[0]
+    assert with_img1[0]['width'] == 640 and with_img1[0]['height'] == 360
+
+    click_previews1 = [p for p in previews1 if p.get('tool_name') == 'click_in_window']
+    assert click_previews1
+    assert all('image' not in p for p in click_previews1)
+    assert any(p.get('window_id') == 9 and p.get('point') == {'x': 120, 'y': 240, 'normalized': False} for p in click_previews1)
+
+    # Coalesced ChatRun preview for Window 9 must NOT retain Window 3's image
+    final_preview1 = next(e for e in run_events1 if e.get('type') == 'run_preview')
+    assert final_preview1['window_id'] == 9
+    assert 'image' not in final_preview1
+
+    # Case 2: non-preview tool (check_artifact) queues image, then click_in_window(9, observe=False) succeeds.
+    async def run_case2(self, tool, params, **kwargs):
+        if tool.name == 'check_artifact':
+            tools_misc.queue_image(img_artifact)
+            return ToolResult(success=True, data='checked')
+        if tool.name == 'click_in_window':
+            return ToolResult(success=True, data="Clicked Window 9 'Editor'")
+        return ToolResult(success=True, data='ok')
+
+    events2, _ = await run_batch(
+        [
+            {'name': 'check_artifact', 'tool_call_id': 'tc_a', 'arguments': {}},
+            {
+                'name': 'click_in_window',
+                'tool_call_id': 'tc_b',
+                'arguments': {'window_id': 9, 'x': 50, 'y': 60, 'observe': False},
+            },
+        ],
+        run_case2,
+    )
+    previews2 = [e for e in events2 if e.get('type') == 'run_preview']
+    assert all('image' not in p for p in previews2)
+
+    # Case 3: both window tools queue their own screenshots -> each preview gets its own image & dimensions.
+    async def run_case3(self, tool, params, **kwargs):
+        if tool.name == 'look_at_window':
+            tools_misc.queue_image(img_win3)
+            return ToolResult(success=True, data="Window 3 'Browser'")
+        if tool.name == 'click_in_window':
+            tools_misc.queue_image(img_win9)
+            return ToolResult(success=True, data="Clicked Window 9 'Editor'")
+        return ToolResult(success=True, data='ok')
+
+    events3, run_events3 = await run_batch(
+        [
+            {'name': 'look_at_window', 'tool_call_id': 'tc_3', 'arguments': {'window_id': 3}},
+            {
+                'name': 'click_in_window',
+                'tool_call_id': 'tc_4',
+                'arguments': {'window_id': 9, 'x': 200, 'y': 100},
+            },
+        ],
+        run_case3,
+    )
+    with_img3 = [e for e in events3 if e.get('type') == 'run_preview' and 'image' in e]
+    assert len(with_img3) == 2
+    assert with_img3[0]['window_id'] == 3 and with_img3[0]['width'] == 640 and with_img3[0]['height'] == 360
+    assert 'point' not in with_img3[0]
+    assert with_img3[1]['window_id'] == 9 and with_img3[1]['width'] == 800 and with_img3[1]['height'] == 400
+    assert with_img3[1]['point'] == {'x': 200, 'y': 100, 'normalized': False}
+    final_preview3 = next(e for e in run_events3 if e.get('type') == 'run_preview')
+    assert final_preview3['window_id'] == 9 and final_preview3['width'] == 800 and final_preview3['height'] == 400

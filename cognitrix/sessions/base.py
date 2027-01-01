@@ -3724,32 +3724,52 @@ class Session(Model):
                                     from cognitrix.sessions import run_preview as _run_preview
 
                                     _preview_default_norm = _coords_normalized_for(_effective_llm)
-                                    last_preview_idx = -1
-                                    last_ok_preview_idx = -1
-                                    for idx, (name, _tcid, _args) in enumerate(tool_meta):
-                                        if name and _run_preview._norm_tool_name(name) in _run_preview.WINDOW_PREVIEW_TOOLS:
-                                            last_preview_idx = idx
-                                            item = result_list[idx] if idx < len(result_list) else {}
-                                            outcome = item.get('outcome')
-                                            succeeded = (
-                                                outcome.get('status') == 'success'
-                                                if isinstance(outcome, dict)
-                                                else item.get('success') is True
-                                            )
-                                            if succeeded:
-                                                last_ok_preview_idx = idx
-                                    target_preview_idx = last_ok_preview_idx if last_ok_preview_idx >= 0 else last_preview_idx
-                                    images_pending = list(round_images) if round_images else None
+                                    images_by_source: dict[Any, list[str]] = (
+                                        getattr(round_images, 'by_source', None) or {}
+                                    )
+                                    unattributed_images: list[str] = list(
+                                        getattr(round_images, 'unattributed', None) or ()
+                                    )
+                                    fallback_preview_idx = -1
+                                    if unattributed_images and not images_by_source:
+                                        last_preview_idx = -1
+                                        last_ok_preview_idx = -1
+                                        for idx, (name, _tcid, _args) in enumerate(tool_meta):
+                                            if name and _run_preview._norm_tool_name(name) in _run_preview.WINDOW_PREVIEW_TOOLS:
+                                                last_preview_idx = idx
+                                                item = result_list[idx] if idx < len(result_list) else {}
+                                                outcome = item.get('outcome')
+                                                succeeded = (
+                                                    outcome.get('status') == 'success'
+                                                    if isinstance(outcome, dict)
+                                                    else item.get('success') is True
+                                                )
+                                                if succeeded:
+                                                    last_ok_preview_idx = idx
+                                        fallback_preview_idx = (
+                                            last_ok_preview_idx if last_ok_preview_idx >= 0 else last_preview_idx
+                                        )
                                     for i, (name, _tcid, args) in enumerate(tool_meta):
                                         if not name:
                                             continue
                                         item = result_list[i] if i < len(result_list) else {}
                                         outcome = item.get('outcome')
+                                        succeeded = (
+                                            outcome.get('status') == 'success'
+                                            if isinstance(outcome, dict)
+                                            else item.get('success') is True
+                                        )
                                         res_text = (
                                             outcome.get('text', item.get('data', ''))
                                             if isinstance(outcome, dict) else item.get('data', '')
                                         )
-                                        imgs = images_pending if (images_pending and i == target_preview_idx) else None
+                                        imgs = images_by_source.get(i) or (
+                                            unattributed_images
+                                            if (unattributed_images and i == fallback_preview_idx)
+                                            else None
+                                        )
+                                        if not succeeded and not imgs:
+                                            continue
                                         if imgs:
                                             preview_ev = await asyncio.to_thread(
                                                 _run_preview.build_preview_event,
@@ -3769,8 +3789,6 @@ class Session(Model):
                                                 default_normalized=_preview_default_norm,
                                             )
                                         if preview_ev is not None:
-                                            if imgs:
-                                                images_pending = None
                                             await output(preview_ev)
 
                             if is_tool_result:
