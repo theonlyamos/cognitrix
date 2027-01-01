@@ -94,6 +94,28 @@ _JSX_PRECEDING_KEYWORDS: frozenset[str] = frozenset({
     'new',
 })
 
+# Strict ECMAScript reserved words (never valid variable names in any mode)
+# that can legally precede a JavaScript regex literal.
+_REGEX_PRECEDING_KEYWORDS: frozenset[str] = frozenset({
+    'return',
+    'case',
+    'else',
+    'do',
+    'throw',
+    'default',
+    'export',
+    'in',
+    'instanceof',
+    'typeof',
+    'void',
+    'delete',
+    'new',
+})
+
+_CONTROL_PAREN_KEYWORDS: frozenset[str] = frozenset({'if', 'while', 'for', 'with'})
+_BLOCK_PRECEDING_KEYWORDS: frozenset[str] = frozenset({'else', 'do', 'try', 'finally'})
+_REGEX_LINE_TERMINATORS: frozenset[str] = frozenset({'\n', '\r', '\u2028', '\u2029'})
+
 # Dangerous HTML tag names rejected as JSX elements (case-insensitive);
 # lowercase/non-PascalCase <embed> is also rejected while PascalCase <Embed> is allowed.
 _DANGEROUS_HTML_TAGS: frozenset[str] = frozenset({
@@ -275,6 +297,62 @@ def _prev_allows_jsx(prev_kind: str, prev_val: str) -> bool:
     if prev_kind == 'ident' and prev_val in _JSX_PRECEDING_KEYWORDS:
         return True
     return False
+
+
+def _prev_allows_regex(prev_kind: str, prev_val: str) -> bool:
+    """Whether ``/`` after ``(prev_kind, prev_val)`` starts a JS regex literal vs division."""
+    if prev_kind in (
+        'start',
+        'open_paren',
+        'open_bracket',
+        'open_brace',
+        'punct',
+        'control_close_paren',
+        'block_close_brace',
+    ):
+        return True
+    if prev_kind == 'ident' and prev_val in _REGEX_PRECEDING_KEYWORDS:
+        return True
+    return False
+
+
+def _scan_regex_literal(source: str, start: int) -> tuple[int, bool, bool]:
+    """Scan a JS regex literal ``/pattern/flags`` starting at ``start``.
+
+    Returns ``(next_index, closed, in_class)``. Unescaped line terminators
+    abort the scan immediately at the line terminator with ``closed=False`` so
+    subsequent lines are never swallowed.
+    """
+    i = start + 1
+    n = len(source)
+    in_class = False
+    while i < n:
+        ch = source[i]
+        if ch in _REGEX_LINE_TERMINATORS:
+            return i, False, in_class
+        if ch == '\\':
+            if i + 1 >= n:
+                return n, False, in_class
+            if source[i + 1] in _REGEX_LINE_TERMINATORS:
+                return i + 1, False, in_class
+            i += 2
+            continue
+        if in_class:
+            if ch == ']':
+                in_class = False
+            i += 1
+            continue
+        if ch == '[':
+            in_class = True
+            i += 1
+            continue
+        if ch == '/':
+            i += 1
+            while i < n and source[i].isascii() and source[i].isalpha():
+                i += 1
+            return i, True, False
+        i += 1
+    return n, False, in_class
 
 
 def _scan_string(source: str, start: int, quote: str) -> tuple[int, str, bool]:
@@ -460,6 +538,8 @@ def validate_ui_source(source: str, *, strict: bool = True) -> ValidationResult:
     prev_kind = 'start'
     prev_val = ''
     bracket_starts: list[int] = []
+    paren_is_control: list[bool] = []
+    brace_is_block: list[bool] = []
 
     def _scan_js_identifier(pos: int) -> tuple[int, str]:
         end = pos
@@ -737,6 +817,8 @@ def validate_ui_source(source: str, *, strict: bool = True) -> ValidationResult:
         nonlocal i, prev_kind, prev_val
         saved_i = i
         saved_prev = (prev_kind, prev_val)
+        saved_paren_len = len(paren_is_control)
+        saved_brace_len = len(brace_is_block)
         i = open_brace_pos + 1
         mode_stack.append(('attr_expr', 0))
         prev_kind, prev_val = 'open_brace', '{'
@@ -744,6 +826,8 @@ def validate_ui_source(source: str, *, strict: bool = True) -> ValidationResult:
         while i < n and len(mode_stack) >= target_depth:
             _step()
         end_pos = i
+        del paren_is_control[saved_paren_len:]
+        del brace_is_block[saved_brace_len:]
         i = saved_i
         prev_kind, prev_val = saved_prev
         return end_pos
@@ -779,6 +863,25 @@ def validate_ui_source(source: str, *, strict: bool = True) -> ValidationResult:
         if ch == '/' and i + 1 < n and source[i + 1] == '*':
             end = source.find('*/', i + 2)
             i = n if end == -1 else end + 2
+            return
+
+        # Regex literals
+        if ch == '/' and _prev_allows_regex(prev_kind, prev_val):
+            end, closed, _in_class = _scan_regex_literal(source, i)
+            if closed:
+                i = end
+                prev_kind, prev_val = 'literal', ''
+                return
+            if end < n:
+                if strict:
+                    _add_unique(errors, 'Unclosed regex literal')
+                i = end
+                prev_kind, prev_val = 'punct', '/'
+                return
+            if strict:
+                _add_unique(errors, 'Unclosed regex literal')
+            i = n
+            prev_kind, prev_val = 'literal', ''
             return
 
         # Strings
@@ -828,13 +931,20 @@ def validate_ui_source(source: str, *, strict: bool = True) -> ValidationResult:
         # Braces
         if ch == '{':
             mode_stack[-1] = (mode, depth + 1)
+            brace_is_block.append(
+                prev_kind in ('start', 'control_close_paren', 'block_close_brace')
+                or (prev_kind == 'punct' and prev_val == ';')
+                or (prev_kind == 'ident' and prev_val in _BLOCK_PRECEDING_KEYWORDS)
+            )
             prev_kind, prev_val = 'open_brace', '{'
             i += 1
             return
         if ch == '}':
             if depth > 0:
                 mode_stack[-1] = (mode, depth - 1)
-                prev_kind, prev_val = 'close_brace', '}'
+                is_block = brace_is_block.pop() if brace_is_block else False
+                prev_kind = 'block_close_brace' if is_block else 'close_brace'
+                prev_val = '}'
                 i += 1
                 return
             if mode in ('jsx_expr', 'attr_expr', 'tpl_expr'):
@@ -861,11 +971,14 @@ def validate_ui_source(source: str, *, strict: bool = True) -> ValidationResult:
             return
 
         if ch == '(':
+            paren_is_control.append(prev_kind == 'ident' and prev_val in _CONTROL_PAREN_KEYWORDS)
             prev_kind, prev_val = 'open_paren', '('
             i += 1
             return
         if ch == ')':
-            prev_kind, prev_val = 'close_paren', ')'
+            is_ctrl = paren_is_control.pop() if paren_is_control else False
+            prev_kind = 'control_close_paren' if is_ctrl else 'close_paren'
+            prev_val = ')'
             i += 1
             return
 
@@ -899,10 +1012,11 @@ def validate_ui_source(source: str, *, strict: bool = True) -> ValidationResult:
         if _is_ident_start(ch):
             end, ident = _scan_js_identifier(i)
             if end > i:
+                after_dot = prev_kind == 'dot'
                 if strict or not _reaches_eof_or_incomplete_unicode_escape(source, end):
-                    _check_ident(ident, after_dot=(prev_kind == 'dot'))
+                    _check_ident(ident, after_dot=after_dot)
                 i = end
-                prev_kind, prev_val = 'ident', ident
+                prev_kind, prev_val = ('prop_ident' if after_dot else 'ident'), ident
                 return
 
         # Numbers

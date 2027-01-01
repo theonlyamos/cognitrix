@@ -1149,3 +1149,77 @@ def test_ui_stream_processor_defers_split_identifier_prefixes_and_still_rejects_
     assert 'window' in e_fallbacks[0]['reason']
     assert proc_bad_eof.unrecoverable_blocks == ['bad-eof']
     assert proc_bad_eof.ui_blocks[0]['status'] == 'fallback'
+
+
+def test_validator_and_stream_processor_allow_valid_js_regex_literals():
+    # Exact Codex repro: regex containing forbidden identifier name `window`
+    repro = 'const ok = /window/i.test("window"); return <Metric value={ok ? 1 : 0} />;'
+    res = validate_ui_source(repro, strict=True)
+    assert res.ok is True, res.errors
+    assert res.security_violation is False
+
+    # Same repro streamed through UiStreamProcessor
+    proc = UiStreamProcessor(session_id='sess-regex-repro', min_interval_s=0.0)
+    evs = proc.feed(f'```cognitrix-ui id="regex-ok"\n{repro}\n```\n')
+    evs.extend(proc.finish())
+    assert not [e for e in evs if e['type'] == 'ui_block_fallback']
+    patches = [e for e in evs if e['type'] == 'ui_block_patch']
+    assert patches and patches[-1]['complete'] is True
+    assert proc.unrecoverable_blocks == []
+    assert proc.ui_blocks[0]['status'] == 'ready'
+
+    # Valid URL regex with character class containing `/`, escaped `\]`, and nested `[`
+    for valid_src in (
+        'const re = /https?:\\/\\/[a-z/]+/i; return <Metric value={re.test("https://a") ? 1 : 0} />;',
+        'const re = /[[]/; const re2 = /[\\]]/; return <Metric value={re.test("[") && re2.test("]") ? 1 : 0} />;',
+        'if (ok) /window/.test(s); return <Metric value={1} />;',
+        'if (ok) { x = 1; } /window/.test(s); return <Metric value={1} />;',
+        'const x = a / /window/.source.length; return <Metric value={x} />;',
+    ):
+        vres = validate_ui_source(valid_src, strict=True)
+        assert vres.ok is True, f'Expected valid regex source to pass: {valid_src!r} -> {vres.errors}'
+
+    # Mid-stream split regex succeeds through UiStreamProcessor
+    proc_split = UiStreamProcessor(session_id='sess-regex-split', min_interval_s=0.0)
+    s1 = proc_split.feed('```cognitrix-ui id="regex-split"\nconst re = /win')
+    s2 = proc_split.feed('dow/i; return <Metric value={1} />;\n```\n')
+    s3 = proc_split.finish()
+    all_split = [*s1, *s2, *s3]
+    assert not [e for e in all_split if e['type'] == 'ui_block_fallback']
+    split_patches = [e for e in all_split if e['type'] == 'ui_block_patch']
+    assert split_patches and split_patches[-1]['complete'] is True
+    assert proc_split.unrecoverable_blocks == []
+    assert proc_split.ui_blocks[0]['status'] == 'ready'
+
+
+def test_auto_close_jsx_handles_regex_literals_without_corrupting_comments_or_delimiters():
+    # URL regex containing `//` must not swallow subsequent JSX as a line comment
+    url_src = 'const re = /https?:\\/\\//; return <Stack><Metric value={1} />'
+    closed_url = auto_close_jsx(url_src)
+    assert closed_url == 'const re = /https?:\\/\\//; return <Stack><Metric value={1} /></Stack>'
+    assert validate_ui_source(closed_url, strict=True).ok is True
+
+    # Regex containing `[(<]` must not emit fake `)` / `]` / closing tags
+    delim_src = 'const re = /[(<]/; return <Stack><Metric value={1} />'
+    closed_delim = auto_close_jsx(delim_src)
+    assert closed_delim == 'const re = /[(<]/; return <Stack><Metric value={1} /></Stack>'
+    assert validate_ui_source(closed_delim, strict=True).ok is True
+
+    # Character class containing `/*` must not open a block comment
+    cls_src = 'const re = /a[/*]b/; return <Stack><Metric value={1} />'
+    closed_cls = auto_close_jsx(cls_src)
+    assert closed_cls == 'const re = /a[/*]b/; return <Stack><Metric value={1} /></Stack>'
+    assert validate_ui_source(closed_cls, strict=True).ok is True
+
+    # URL regex inside a JSX attribute expression `{...}` must not swallow the closing tag
+    attr_src = '<Stack><Metric value={/https?:\\/\\//.test("https://a") ? 1 : 0} />'
+    closed_attr = auto_close_jsx(attr_src)
+    assert closed_attr == '<Stack><Metric value={/https?:\\/\\//.test("https://a") ? 1 : 0} /></Stack>'
+    assert validate_ui_source(closed_attr, strict=True).ok is True
+
+    # Unclosed regex at EOF closes safely without emitting `//`
+    assert auto_close_jsx('const re = /') == 'const re = /(?:)/'
+    assert auto_close_jsx('const re = /\\') == 'const re = /(?:)/'
+    assert auto_close_jsx('const re = /[a-z') == 'const re = /[a-z]/'
+    assert auto_close_jsx('const re = /win') == 'const re = /win/'
+    assert auto_close_jsx('<Stack>{/win') == '<Stack>{/win/}</Stack>'

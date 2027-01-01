@@ -15,9 +15,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from cognitrix.ui_stream.validator import (
+    _BLOCK_PRECEDING_KEYWORDS,
+    _CONTROL_PAREN_KEYWORDS,
     HydrationRef,
     ValidationResult,
     _prev_allows_jsx,
+    _prev_allows_regex,
+    _scan_regex_literal,
     extract_hydration_refs,
     validate_ui_source,
 )
@@ -237,6 +241,9 @@ def auto_close_jsx(source: str) -> str:
     # Track lexical state for safe truncation/closing.
     in_line_comment = False
     in_block_comment = False
+    in_regex = False
+    in_regex_class = False
+    regex_start: int | None = None
     string_quote: str | None = None
     # Single nesting-order stack for both open JS delimiters and open JSX tags:
     # ('delim', kind, pos) or ('jsx', tag_name, pos)
@@ -245,6 +252,8 @@ def auto_close_jsx(source: str) -> str:
     mode_stack: list[tuple[str, int]] = [('js', 0)]
     prev_kind = 'start'
     prev_val = ''
+    paren_is_control: list[bool] = []
+    brace_is_block: list[bool] = []
     incomplete_tag_start: int | None = None
 
     def _scan_ident(pos: int) -> tuple[int, str]:
@@ -339,8 +348,14 @@ def auto_close_jsx(source: str) -> str:
                 # Skip balanced attribute expression; if truncated mid-attribute, treat whole tag as incomplete.
                 depth = 1
                 pos += 1
+                a_prev_kind, a_prev_val = 'open_brace', '{'
+                a_paren_ctrl: list[bool] = []
+                a_brace_block: list[bool] = []
                 while pos < n and depth > 0:
                     ach = source[pos]
+                    if ach.isspace():
+                        pos += 1
+                        continue
                     if ach in ('"', "'", '`'):
                         aq = ach
                         pos += 1
@@ -352,6 +367,7 @@ def auto_close_jsx(source: str) -> str:
                                 pos += 1
                                 break
                             pos += 1
+                        a_prev_kind, a_prev_val = 'literal', ''
                         continue
                     if ach == '/' and pos + 1 < n and source[pos + 1] == '/':
                         nl = source.find('\n', pos + 2)
@@ -361,10 +377,84 @@ def auto_close_jsx(source: str) -> str:
                         end_c = source.find('*/', pos + 2)
                         pos = n if end_c == -1 else end_c + 2
                         continue
+                    if ach == '/' and _prev_allows_regex(a_prev_kind, a_prev_val):
+                        r_end, r_closed, _r_cls = _scan_regex_literal(source, pos)
+                        if r_closed:
+                            pos = r_end
+                            a_prev_kind, a_prev_val = 'literal', ''
+                        elif r_end < n:
+                            pos = r_end
+                            a_prev_kind, a_prev_val = 'punct', '/'
+                        else:
+                            pos = n
+                        continue
                     if ach == '{':
                         depth += 1
-                    elif ach == '}':
+                        a_brace_block.append(
+                            a_prev_kind in ('start', 'control_close_paren', 'block_close_brace')
+                            or (a_prev_kind == 'punct' and a_prev_val == ';')
+                            or (a_prev_kind == 'ident' and a_prev_val in _BLOCK_PRECEDING_KEYWORDS)
+                        )
+                        a_prev_kind, a_prev_val = 'open_brace', '{'
+                        pos += 1
+                        continue
+                    if ach == '}':
                         depth -= 1
+                        if depth > 0:
+                            is_blk = a_brace_block.pop() if a_brace_block else False
+                            a_prev_kind = 'block_close_brace' if is_blk else 'close_brace'
+                        else:
+                            a_prev_kind = 'close_brace'
+                        a_prev_val = '}'
+                        pos += 1
+                        continue
+                    if ach == '(':
+                        a_paren_ctrl.append(
+                            a_prev_kind == 'ident' and a_prev_val in _CONTROL_PAREN_KEYWORDS
+                        )
+                        a_prev_kind, a_prev_val = 'open_paren', '('
+                        pos += 1
+                        continue
+                    if ach == ')':
+                        is_ctrl = a_paren_ctrl.pop() if a_paren_ctrl else False
+                        a_prev_kind = 'control_close_paren' if is_ctrl else 'close_paren'
+                        a_prev_val = ')'
+                        pos += 1
+                        continue
+                    if ach == '[':
+                        a_prev_kind, a_prev_val = 'open_bracket', '['
+                        pos += 1
+                        continue
+                    if ach == ']':
+                        a_prev_kind, a_prev_val = 'close_bracket', ']'
+                        pos += 1
+                        continue
+                    if ach == '=' and pos + 1 < n and source[pos + 1] == '>':
+                        a_prev_kind, a_prev_val = 'punct', '=>'
+                        pos += 2
+                        continue
+                    if ach == '.':
+                        a_prev_kind, a_prev_val = 'dot', '.'
+                        pos += 1
+                        continue
+                    if ach.isalpha() or ach in ('_', '$'):
+                        after_dot = a_prev_kind == 'dot'
+                        a_end, a_ident = _scan_ident(pos)
+                        pos = a_end
+                        a_prev_kind, a_prev_val = ('prop_ident' if after_dot else 'ident'), a_ident
+                        continue
+                    if ach.isdigit():
+                        while pos < n and (source[pos].isalnum() or source[pos] in ('.', '_')):
+                            pos += 1
+                        a_prev_kind, a_prev_val = 'number', ''
+                        continue
+                    if pos + 1 < n and source[pos:pos + 2] in ('&&', '||', '??', '==', '!=', '<=', '>=', '++', '--'):
+                        a_op = source[pos:pos + 2]
+                        a_prev_kind = 'postfix' if a_op in ('++', '--') else 'punct'
+                        a_prev_val = a_op
+                        pos += 2
+                        continue
+                    a_prev_kind, a_prev_val = 'punct', ach
                     pos += 1
                 if depth > 0:
                     incomplete_tag_start = start
@@ -412,6 +502,21 @@ def auto_close_jsx(source: str) -> str:
                 i = n
             else:
                 i = end + 2
+            continue
+        if ch == '/' and _prev_allows_regex(prev_kind, prev_val):
+            end, closed, in_class = _scan_regex_literal(source, i)
+            if closed:
+                i = end
+                prev_kind, prev_val = 'literal', ''
+                continue
+            if end < n:
+                i = end
+                prev_kind, prev_val = 'punct', '/'
+                continue
+            in_regex = True
+            in_regex_class = in_class
+            regex_start = i
+            i = n
             continue
         if ch in ('"', "'"):
             q = ch
@@ -463,6 +568,11 @@ def auto_close_jsx(source: str) -> str:
         if ch == '{':
             mode_stack[-1] = (mode, depth + 1)
             open_stack.append(('delim', '{', i))
+            brace_is_block.append(
+                prev_kind in ('start', 'control_close_paren', 'block_close_brace')
+                or (prev_kind == 'punct' and prev_val == ';')
+                or (prev_kind == 'ident' and prev_val in _BLOCK_PRECEDING_KEYWORDS)
+            )
             prev_kind, prev_val = 'open_brace', '{'
             i += 1
             continue
@@ -471,7 +581,9 @@ def auto_close_jsx(source: str) -> str:
                 mode_stack[-1] = (mode, depth - 1)
                 if open_stack and open_stack[-1][0] == 'delim' and open_stack[-1][1] == '{':
                     open_stack.pop()
-                prev_kind, prev_val = 'close_brace', '}'
+                is_block = brace_is_block.pop() if brace_is_block else False
+                prev_kind = 'block_close_brace' if is_block else 'close_brace'
+                prev_val = '}'
                 i += 1
                 continue
             if mode == 'jsx_expr':
@@ -517,18 +629,29 @@ def auto_close_jsx(source: str) -> str:
             prev_kind, prev_val = 'close_brace', '}'
             i += 1
             continue
-        if ch in ('(', '['):
-            open_stack.append(('delim', ch, i))
-            prev_kind = 'open_paren' if ch == '(' else 'open_bracket'
-            prev_val = ch
+        if ch == '(':
+            open_stack.append(('delim', '(', i))
+            paren_is_control.append(prev_kind == 'ident' and prev_val in _CONTROL_PAREN_KEYWORDS)
+            prev_kind, prev_val = 'open_paren', '('
             i += 1
             continue
-        if ch in (')', ']'):
-            want = '(' if ch == ')' else '['
-            if open_stack and open_stack[-1][0] == 'delim' and open_stack[-1][1] == want:
+        if ch == ')':
+            if open_stack and open_stack[-1][0] == 'delim' and open_stack[-1][1] == '(':
                 open_stack.pop()
-            prev_kind = 'close_paren' if ch == ')' else 'close_bracket'
-            prev_val = ch
+            is_ctrl = paren_is_control.pop() if paren_is_control else False
+            prev_kind = 'control_close_paren' if is_ctrl else 'close_paren'
+            prev_val = ')'
+            i += 1
+            continue
+        if ch == '[':
+            open_stack.append(('delim', '[', i))
+            prev_kind, prev_val = 'open_bracket', '['
+            i += 1
+            continue
+        if ch == ']':
+            if open_stack and open_stack[-1][0] == 'delim' and open_stack[-1][1] == '[':
+                open_stack.pop()
+            prev_kind, prev_val = 'close_bracket', ']'
             i += 1
             continue
         if ch == '<':
@@ -543,10 +666,15 @@ def auto_close_jsx(source: str) -> str:
             prev_kind, prev_val = 'punct', '=>'
             i += 2
             continue
+        if ch == '.':
+            prev_kind, prev_val = 'dot', '.'
+            i += 1
+            continue
         if ch.isalpha() or ch in ('_', '$'):
+            after_dot = prev_kind == 'dot'
             end, ident = _scan_ident(i)
             i = end
-            prev_kind, prev_val = 'ident', ident
+            prev_kind, prev_val = ('prop_ident' if after_dot else 'ident'), ident
             continue
         if ch.isdigit():
             while i < n and (source[i].isalnum() or source[i] in ('.', '_')):
@@ -572,9 +700,29 @@ def auto_close_jsx(source: str) -> str:
             out += '\n'
         elif string_quote is not None:
             out = _strip_dangling_escape(out) + string_quote
+        elif in_regex and regex_start is not None:
+            bs = 0
+            idx = len(out) - 1
+            while idx > regex_start and out[idx] == '\\':
+                bs += 1
+                idx -= 1
+            if bs % 2 == 1:
+                out = out[:-1]
+            if in_regex_class:
+                out += ']'
+            if len(out) == regex_start + 1:
+                out += '(?:)/'
+            else:
+                out += '/'
 
     # If we ended inside a JS expression (not JSX children), strip dangling leaf tokens.
-    if open_stack and open_stack[-1][0] == 'delim' and mode_stack[-1][0] != 'jsx_children':
+    if (
+        open_stack
+        and open_stack[-1][0] == 'delim'
+        and mode_stack[-1][0] != 'jsx_children'
+        and not in_regex
+        and prev_kind != 'literal'
+    ):
         # Check whether the innermost delimiter is a JSX expression '{' with no real content.
         _, top_kind, top_pos = open_stack[-1]
         if top_kind == 'jsx_expr' and top_pos < len(out):

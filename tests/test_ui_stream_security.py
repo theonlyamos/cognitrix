@@ -382,3 +382,57 @@ def test_mid_stream_truncation_fuzzing_never_crashes_or_emits_invalid_patches():
         assert '<Metric' not in patch['markdown_fallback']
     assert patches[-1]['complete'] is True
     assert proc.unrecoverable_blocks == []
+
+
+# ---------------------------------------------------------------------------
+# 6. Regex-literal boundary, comment-hiding, and division-bypass regression tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize('payload', [
+    # URL-matching regex followed by forbidden JSX/JS on the SAME line (must not hide as `//`)
+    'const re = /https?:\\/\\//; return <script>alert(1)</script>;',
+    'const re = /https?:\\/\\//; window.fetch("x"); return <Metric value={1} />;',
+    # Character-class regex containing `/*` or `/` followed by forbidden JSX (must not hide as `/*`)
+    'const re = /a[/*]b/; return <script>alert(1)</script>;',
+    'const re = /a[/]b/; return <script>alert(1)</script>;',
+    # Division bypass attempts: `/` after value/expression must be division, never a regex
+    'const x = a / window.fetch("x") / 2; return <Metric value={x} />;',
+    'const x = (a) / window.fetch("x") / 2; return <Metric value={x} />;',
+    'const x = ({ a: 1 } / window.fetch("x") / 2); return <Metric value={x} />;',
+    'const x = { a: 1 } / window.fetch("x") / 2; return <Metric value={x} />;',
+    'const f = function() { return 1; } / window.fetch("x") / 2; return <Metric value={f} />;',
+    'const x = obj.return / window.fetch("x") / 2; return <Metric value={x} />;',
+    'const x = obj.if(1) / window.fetch("x") / 2; return <Metric value={x} />;',
+    'const of = 1; const x = of / window.fetch("x") / 2; return <Metric value={x} />;',
+    # Unclosed regex at newline must not swallow the next line
+    'const re = /foo\nwindow.fetch("x"); return <Metric value={1} />;',
+    'const re = /foo\\\nwindow.fetch("x"); return <Metric value={1} />;',
+])
+def test_validator_rejects_regex_comment_hiding_division_bypasses_and_multiline_unclosed(payload: str):
+    res = validate_ui_source(payload, strict=True)
+    assert res.ok is False, f'Expected rejection for {payload!r}'
+    assert res.security_violation is True, f'Expected security_violation for {payload!r}, errors={res.errors}'
+
+    # Must also catch the security violation during non-strict incremental scanning
+    inc = validate_ui_source(payload, strict=False)
+    assert inc.ok is False, f'Expected incremental rejection for {payload!r}'
+    assert inc.security_violation is True, f'Expected incremental security_violation for {payload!r}'
+
+
+def test_validator_rejects_unclosed_regex_at_eof_in_strict_mode_only():
+    eof_unclosed = 'const re = /window'
+    strict_res = validate_ui_source(eof_unclosed, strict=True)
+    assert strict_res.ok is False
+    assert 'Unclosed regex literal' in strict_res.errors
+
+    # Incremental non-strict scan defers incomplete streamed regex prefix until boundary/finalization
+    inc_res = validate_ui_source(eof_unclosed, strict=False)
+    assert inc_res.ok is True
+    assert inc_res.security_violation is False
+
+    # Unclosed regex at newline still fails strict validation even without forbidden tokens
+    nl_unclosed = 'const re = /foo\nreturn <Metric value={1} />;'
+    nl_res = validate_ui_source(nl_unclosed, strict=True)
+    assert nl_res.ok is False
+    assert 'Unclosed regex literal' in nl_res.errors
