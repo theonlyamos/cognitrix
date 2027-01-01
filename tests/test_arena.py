@@ -577,3 +577,296 @@ async def test_switch_model_refuses_in_a_fixed_turn():
     finally:
         chat_model.fixed.reset(token)
     assert 'stay on the model' in str(getattr(outcome, 'error', '') or outcome)
+
+
+def _setup_options_env(monkeypatch, *, agents=None, menu_choices=None, harnesses=None, rules=None,
+                       cannot_run=None, cached_lists=None):
+    from cognitrix.agents import access as agent_access
+    from cognitrix.providers import catalog, harness, live_models
+
+    agents = agents or []
+    menu_choices = menu_choices or []
+    rules = rules if rules is not None else {'blocked': [], 'only': []}
+    cannot_run = cannot_run or (lambda key: '')
+    cached_lists = cached_lists or {}
+    cached_calls: list[str] = []
+
+    async def _visible(_u):
+        return list(agents)
+
+    async def _default(_u):
+        return agents[0] if agents else None
+
+    async def _get_rules(_u):
+        return dict(rules)
+
+    def _current(provider):
+        cached_calls.append(provider)
+        return cached_lists.get(provider)
+
+    monkeypatch.setattr(service, '_PRICING', True)
+    monkeypatch.setattr(agent_access, 'visible_agents', _visible)
+    monkeypatch.setattr(service, '_default_agent', _default)
+    monkeypatch.setattr(service, '_rules', _get_rules)
+    monkeypatch.setattr(catalog, 'menu', lambda *_a, **_kw: list(menu_choices))
+    monkeypatch.setattr(harness, 'cannot_run_here', cannot_run)
+    monkeypatch.setattr(live_models, '_current', _current)
+    if harnesses is not None:
+        monkeypatch.setattr(harness, 'all_harnesses', lambda: dict(harnesses))
+        monkeypatch.setattr(harness, 'get_harness', lambda p: harnesses.get(str(p or '').strip().lower()))
+    return cached_calls
+
+
+@pytest.mark.asyncio
+async def test_options_merges_live_models_for_builtin_and_custom_acp(monkeypatch):
+    from cognitrix.providers import harness, live_models
+
+    custom = harness.Harness(
+        key='acp:custom-empty', label='Custom Empty ACP', program='custom-acp',
+        install_hint='install custom-acp', models=(), resumes_with_new_id=False,
+    )
+    harnesses = {
+        'antigravity-cli': harness.HARNESSES['antigravity-cli'],
+        'codex': harness.HARNESSES['codex'],
+        'claude-code': harness.HARNESSES['claude-code'],
+        'acp:custom-empty': custom,
+    }
+    cached = {
+        'antigravity-cli': live_models.ModelList(
+            models=['gemini-4-neon-high', 'gemini-3.8-flash-medium', 'gemini-4-argon-low'],
+            names={
+                'gemini-4-neon-high': 'Gemini 4 Neon (High)',
+                'gemini-3.8-flash-medium': 'Gemini 3.8 Flash (Medium)',
+            },
+            complete=False,
+        ),
+        'codex': live_models.ModelList(
+            models=['gpt-6.3-astra', 'gpt-6.4-preview'],
+            names={'gpt-6.3-astra': 'GPT-6.3 Astra', 'gpt-6.4-preview': 'GPT-6.4 Preview'},
+            complete=False,
+        ),
+        'claude-code': live_models.ModelList(
+            models=['claude-opus-5-6', 'claude-sonnet-5-7'],
+            names={'claude-opus-5-6': 'Claude Opus 5.6', 'claude-sonnet-5-7': 'Claude Sonnet 5.7'},
+            complete=False,
+        ),
+        'acp:custom-empty': live_models.ModelList(
+            models=['custom-live-1', 'custom-live-2'],
+            names={'custom-live-1': 'Custom Live One'},
+            complete=True,
+        ),
+    }
+    _setup_options_env(monkeypatch, harnesses=harnesses, cached_lists=cached)
+
+    opts = await service.options('u1')
+    clis = {c['provider']: c for c in opts['clis']}
+
+    # Built-in + cached live models merged in order without duplicates, with display names.
+    agy = clis['antigravity-cli']
+    assert agy['available'] is True
+    assert 'gemini-3.8-flash-medium' in agy['models']
+    assert 'gemini-4-neon-high' in agy['models']
+    assert 'gemini-4-argon-low' in agy['models']
+    assert len(agy['models']) == len(set(agy['models']))
+    assert agy['names'] == {
+        'gemini-3.8-flash-medium': 'Gemini 3.8 Flash (Medium)',
+        'gemini-4-neon-high': 'Gemini 4 Neon (High)',
+    }
+
+    # Codex merges harness.models + catalog.NOTES (gpt-5.4-mini) + live models.
+    codex = clis['codex']
+    assert 'gpt-5.4-mini' in codex['models']
+    assert 'gpt-6.4-preview' in codex['models']
+    assert codex['names']['gpt-6.4-preview'] == 'GPT-6.4 Preview'
+
+    # Claude Code merges live Anthropic-backed Claude models and names.
+    cc = clis['claude-code']
+    assert 'claude-sonnet-5-7' in cc['models']
+    assert cc['names']['claude-sonnet-5-7'] == 'Claude Sonnet 5.7'
+
+    # Custom ACP with models=[] still gets its cached live models and names.
+    acp = clis['acp:custom-empty']
+    assert acp['models'] == ['custom-live-1', 'custom-live-2']
+    assert acp['names'] == {'custom-live-1': 'Custom Live One'}
+
+
+@pytest.mark.asyncio
+async def test_options_respects_retired_and_complete_live_lists(monkeypatch):
+    from cognitrix.providers import harness, live_models
+
+    harnesses = {
+        'codex': harness.HARNESSES['codex'],
+        'claude-code': harness.HARNESSES['claude-code'],
+    }
+    cached = {
+        # complete=True: built-in models absent from live list are dropped, retired dropped.
+        'codex': live_models.ModelList(
+            models=['gpt-6.3-astra', 'gpt-6.5-live'],
+            names={'gpt-6.5-live': 'GPT-6.5 Live'},
+            retired={'gpt-5.5': '2026-12-01'},
+            complete=True,
+        ),
+        # complete=False: non-retired built-in models stay, retired built-in model is dropped.
+        'claude-code': live_models.ModelList(
+            models=['claude-new-6'],
+            retired={'claude-fable-5-2': '2026-11-01'},
+            complete=False,
+        ),
+    }
+    _setup_options_env(monkeypatch, harnesses=harnesses, cached_lists=cached)
+
+    opts = await service.options('u1')
+    clis = {c['provider']: c for c in opts['clis']}
+
+    assert clis['codex']['models'] == ['gpt-6.3-astra', 'gpt-6.5-live']
+    assert clis['codex']['names'] == {'gpt-6.5-live': 'GPT-6.5 Live'}
+
+    assert 'claude-fable-5-2' not in clis['claude-code']['models']
+    assert 'claude-opus-5-6' in clis['claude-code']['models']
+    assert 'claude-new-6' in clis['claude-code']['models']
+
+
+@pytest.mark.asyncio
+async def test_options_excludes_harnesses_from_models(monkeypatch):
+    from cognitrix.providers import catalog, harness
+
+    choices = [
+        catalog.Choice(provider='openai', model='gpt-6.2-sol', size='medium'),
+        catalog.Choice(provider='codex', model='gpt-6.2-sol', size='medium'),
+        catalog.Choice(provider='claude-code', model='claude-opus-5-6', size='large'),
+        catalog.Choice(provider='anthropic', model='claude-sonnet-5-6', size='medium'),
+    ]
+    _setup_options_env(
+        monkeypatch,
+        menu_choices=choices,
+        harnesses={'codex': harness.HARNESSES['codex'], 'claude-code': harness.HARNESSES['claude-code']},
+    )
+
+    opts = await service.options('u1')
+    model_providers = [m['provider'] for m in opts['models']]
+    assert model_providers == ['openai', 'anthropic']
+    assert {c['provider'] for c in opts['clis']} == {'codex', 'claude-code'}
+
+
+@pytest.mark.asyncio
+async def test_options_respects_rules_and_skips_cache_when_unavailable(monkeypatch):
+    from cognitrix.providers import harness, live_models
+
+    harnesses = {
+        'codex': harness.HARNESSES['codex'],
+        'claude-code': harness.HARNESSES['claude-code'],
+        'opencode': harness.HARNESSES['opencode'],
+    }
+    cached = {
+        'codex': live_models.ModelList(models=['gpt-live-only'], complete=False),
+        'claude-code': live_models.ModelList(models=['claude-live-only'], complete=False),
+        'opencode': live_models.ModelList(models=['opencode/live-only'], complete=False),
+    }
+
+    # Test `blocked` + `cannot_run_here` (e.g. HostProcessMode.DENY / not installed).
+    calls = _setup_options_env(
+        monkeypatch,
+        harnesses=harnesses,
+        rules={'blocked': ['codex'], 'only': []},
+        cannot_run=lambda k: 'Claude Code runs only in the desktop app, not on this server' if k == 'claude-code' else '',
+        cached_lists=cached,
+    )
+    opts = await service.options('u1')
+    clis = {c['provider']: c for c in opts['clis']}
+
+    assert clis['codex']['available'] is False
+    assert clis['codex']['why'] == 'Your settings keep agents off codex'
+    assert 'gpt-live-only' not in clis['codex']['models']
+    assert clis['codex']['names'] == {}
+
+    assert clis['claude-code']['available'] is False
+    assert 'desktop app' in clis['claude-code']['why']
+    assert 'claude-live-only' not in clis['claude-code']['models']
+    assert clis['claude-code']['names'] == {}
+
+    assert clis['opencode']['available'] is True
+    assert 'opencode/live-only' in clis['opencode']['models']
+    assert calls == ['opencode']
+
+    # Test `only` rule restricting to a single CLI.
+    calls_only = _setup_options_env(
+        monkeypatch,
+        harnesses=harnesses,
+        rules={'blocked': [], 'only': ['codex']},
+        cached_lists=cached,
+    )
+    opts_only = await service.options('u1')
+    clis_only = {c['provider']: c for c in opts_only['clis']}
+    assert clis_only['codex']['available'] is True
+    assert 'gpt-live-only' in clis_only['codex']['models']
+    assert clis_only['claude-code']['available'] is False
+    assert clis_only['claude-code']['why'] == 'Your settings keep agents off claude-code'
+    assert clis_only['opencode']['available'] is False
+    assert clis_only['opencode']['why'] == 'Your settings keep agents off opencode'
+    assert calls_only == ['codex']
+
+
+@pytest.mark.asyncio
+async def test_options_preserves_visible_agent_saved_harness_model(monkeypatch):
+    from cognitrix.providers import harness, live_models
+
+    agents = [
+        SimpleNamespace(
+            id='a1', name='Main', is_sub_agent=False,
+            llm=SimpleNamespace(provider='codex', model='gpt-saved-custom'),
+        ),
+        SimpleNamespace(
+            id='a2', name='Helper', is_sub_agent=False,
+            llm=SimpleNamespace(provider='claude-code', model='claude-saved-pinned'),
+        ),
+        SimpleNamespace(
+            id='a3', name='Sub', is_sub_agent=True,
+            llm=SimpleNamespace(provider='codex', model='gpt-sub-agent-ignored'),
+        ),
+    ]
+    harnesses = {
+        'codex': harness.HARNESSES['codex'],
+        'claude-code': harness.HARNESSES['claude-code'],
+    }
+    cached = {
+        # Even with complete=True live list, the visible agent's saved model is preserved.
+        'codex': live_models.ModelList(models=['gpt-6.3-astra'], complete=True),
+        # No cached list for claude-code: saved model is still appended to built-ins.
+    }
+    _setup_options_env(monkeypatch, agents=agents, harnesses=harnesses, cached_lists=cached)
+
+    opts = await service.options('u1')
+    clis = {c['provider']: c for c in opts['clis']}
+    assert clis['codex']['models'] == ['gpt-6.3-astra', 'gpt-saved-custom']
+    assert 'gpt-sub-agent-ignored' not in clis['codex']['models']
+    assert clis['claude-code']['models'][-1] == 'claude-saved-pinned'
+
+
+@pytest.mark.asyncio
+async def test_options_ignores_provisional_cache_for_durable_harness_models(monkeypatch):
+    from cognitrix.providers import harness, live_models
+
+    custom = harness.Harness(
+        key='acp:my-acp', label='My ACP', program='my-acp',
+        install_hint='install my-acp', models=('acp-static-default', 'acp-retired-in-old-cache'),
+        resumes_with_new_id=False,
+    )
+    harnesses = {'acp:my-acp': custom}
+    cached = {
+        'acp:my-acp': live_models.ModelList(
+            models=['acp-previous-account-only'],
+            names={'acp-previous-account-only': 'Previous Account Only'},
+            retired={'acp-retired-in-old-cache': '2026-10-01'},
+            complete=True,
+            provisional=True,
+        ),
+    }
+    _setup_options_env(monkeypatch, harnesses=harnesses, cached_lists=cached)
+
+    opts = await service.options('u1')
+    acp = opts['clis'][0]
+    assert acp['provider'] == 'acp:my-acp'
+    # Provisional disk-only caches neither strip static models nor bake
+    # unverified previous-account models/names into the durable cli.models base.
+    assert acp['models'] == ['acp-static-default', 'acp-retired-in-old-cache']
+    assert acp['names'] == {}

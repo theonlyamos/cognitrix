@@ -1032,7 +1032,6 @@ const uiEn = {
   "ui.arena.common.writing": "Writing",
   "ui.arena.common.writingDots": "Writing…",
   "ui.arena.contenderPicker.addContender": "+ Add contender",
-  "ui.arena.contenderPicker.codingAgentClis": "Coding agent CLIs",
   "ui.arena.contenderPicker.contenderItemAgent": "Contender {item} agent",
   "ui.arena.contenderPicker.contenderItemModel": "Contender {item} model",
   "ui.arena.contenderPicker.itsOwnModel": "Its own model",

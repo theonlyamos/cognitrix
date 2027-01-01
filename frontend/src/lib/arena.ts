@@ -121,7 +121,7 @@ export interface ArenaBoard { rows: ArenaRow[]; votes: number; verdicts: number;
 export interface ArenaOptions {
   agents: { id: string; name: string; provider: string; model: string; cli: boolean; main: boolean }[];
   models: { id: string; label: string; detail: string }[];
-  clis: { provider: string; label: string; models: string[]; available: boolean; why: string }[];
+  clis: { provider: string; label: string; models: string[]; available: boolean; why: string; names?: Record<string, string> }[];
   main_agent_id: string;
   commands: boolean;
   categories: string[];

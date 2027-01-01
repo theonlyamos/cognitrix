@@ -184,6 +184,73 @@ async def _load_pricing() -> None:
         logger.debug('Arena could not load model prices', exc_info=True)
 
 
+def _harness_models(key: str, harness: Any, *, available: bool,
+                    agent_models: list[str] | None = None) -> tuple[list[str], dict[str, str]]:
+    """Merged model ids and display names for one coding agent CLI.
+
+    Starts from ``harness.models`` and matching ``catalog.NOTES``, merges the
+    cached live list when ``available`` and verified for the current sign-in
+    (never blocking or spawning a CLI, never reading host CLI caches when
+    unavailable, and never baking provisional disk-only caches into the durable
+    base list), and preserves any models already configured on visible agents.
+    """
+    from cognitrix.providers import catalog, live_models
+
+    builtin: list[str] = []
+    seen_builtin: set[str] = set()
+    for m in list(getattr(harness, 'models', ()) or ()):
+        m_str = str(m or '').strip()
+        if m_str and m_str not in seen_builtin:
+            seen_builtin.add(m_str)
+            builtin.append(m_str)
+    for note in catalog.NOTES:
+        if note.provider == key:
+            m_str = str(note.model or '').strip()
+            if m_str and m_str not in seen_builtin:
+                seen_builtin.add(m_str)
+                builtin.append(m_str)
+
+    found = live_models._current(key) if available else None
+    if found is not None and found.provisional:
+        found = None
+    merged: list[str] = []
+    seen: set[str] = set()
+    names: dict[str, str] = {}
+    if found is not None:
+        pub = found.public(live=True)
+        retired = set(pub.get('retired') or {})
+        live_list = [str(m).strip() for m in (pub.get('models') or []) if str(m).strip()]
+        live_set = set(live_list)
+        complete = bool(pub.get('complete'))
+        for m in builtin:
+            if m in retired or (complete and m not in live_set):
+                continue
+            if m not in seen:
+                seen.add(m)
+                merged.append(m)
+        for m in live_list:
+            if m not in seen:
+                seen.add(m)
+                merged.append(m)
+        for m in agent_models or ():
+            m_str = str(m or '').strip()
+            if m_str and m_str not in seen:
+                seen.add(m_str)
+                merged.append(m_str)
+        pub_names = pub.get('names') or {}
+        names = {m: pub_names[m] for m in merged if m in pub_names}
+    else:
+        for m in builtin:
+            seen.add(m)
+            merged.append(m)
+        for m in agent_models or ():
+            m_str = str(m or '').strip()
+            if m_str and m_str not in seen:
+                seen.add(m_str)
+                merged.append(m_str)
+    return merged, names
+
+
 async def options(user_key: str) -> dict[str, Any]:
     """What the contender picker offers: agents, models with a working key, coding CLIs."""
     from cognitrix.agents import access as agent_access
@@ -193,24 +260,38 @@ async def options(user_key: str) -> dict[str, Any]:
     await _load_pricing()
     main = await _default_agent(user_key)
     agents = []
+    agent_cli_models: dict[str, list[str]] = {}
     for a in await agent_access.visible_agents(user_key):
         if getattr(a, 'is_sub_agent', False):
             continue
         llm = getattr(a, 'llm', None)
         provider = str(getattr(llm, 'provider', '') or '').lower()
+        model = str(getattr(llm, 'model', '') or '')
+        cli = is_harness(provider)
+        if cli and model.strip():
+            agent_cli_models.setdefault(provider, []).append(model.strip())
         agents.append({'id': str(a.id), 'name': str(a.name), 'provider': provider,
-                       'model': str(getattr(llm, 'model', '') or ''), 'cli': is_harness(provider),
+                       'model': model, 'cli': cli,
                        'main': main is not None and str(a.id) == str(main.id)})
     rules = await _rules(user_key)
     models = []
     for choice in catalog.menu(None, rules=rules):
+        if is_harness(choice.provider):
+            continue
         name, detail = model_label(choice.provider, choice.model)
         models.append({**choice.as_dict(), 'id': choice.name, 'label': name, 'detail': detail})
     clis = []
     for key, harness in all_harnesses().items():
-        why = cannot_run_here(key)
-        clis.append({'provider': key, 'label': harness.label, 'models': list(harness.models),
-                     'available': not why, 'why': why})
+        if rules and not catalog.allowed(key, rules):
+            why = f'Your settings keep agents off {key}'
+        else:
+            why = cannot_run_here(key)
+        available = not why
+        cli_models, cli_names = _harness_models(
+            key, harness, available=available, agent_models=agent_cli_models.get(key),
+        )
+        clis.append({'provider': key, 'label': harness.label, 'models': cli_models, 'names': cli_names,
+                     'available': available, 'why': why})
     return {'agents': agents, 'models': models, 'clis': clis,
             'main_agent_id': str(main.id) if main is not None else '',
             'commands': code_mod.commands_allowed(), 'categories': list(CATEGORIES)}

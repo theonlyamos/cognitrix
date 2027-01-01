@@ -445,7 +445,14 @@ def _current(provider: str) -> ModelList | None:
     try:
         if provider == 'claude-code':
             return _claude_code_cached()
-        return _cached(target(provider))
+        t = target(provider)
+        hit = _memory.get(t.source)
+        if hit:
+            return hit[1]
+        disk = _from_disk(t.provider, t.source)
+        if disk is None:
+            return None
+        return replace(disk, provisional=not t.verified)
     except Exception:
         return None
 
@@ -454,20 +461,29 @@ def _claude_code_cached() -> ModelList | None:
     found = _current('anthropic')
     if found is None:
         return None
-    return ModelList(retired={m: d for m, d in found.retired.items() if m.startswith('claude-')}, source=found.source)
+    return ModelList(
+        models=[m for m in found.models if m.startswith('claude-')],
+        names={m: n for m, n in found.names.items() if m.startswith('claude-')},
+        retired={m: d for m, d in found.retired.items() if m.startswith('claude-')},
+        complete=False,
+        fetched_at=found.fetched_at,
+        source=found.source,
+        provider='claude-code',
+        provisional=found.provisional,
+    )
 
 
 def retired_ids(provider: str) -> set[str]:
     """Models the last list for the current key says are retired or retiring."""
     found = _current(provider)
-    return set(found.retired) if found else set()
+    return set(found.retired) if found and not found.provisional else set()
 
 
 def unavailable(provider: str, model: str) -> bool:
     """True when the last list for the current key rules ``model`` out:
     retired, or missing from a list that holds everything the key can use."""
     found = _current(provider)
-    if found is None:
+    if found is None or found.provisional:
         return False
     if model in found.retired:
         return True

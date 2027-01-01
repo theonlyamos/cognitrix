@@ -798,6 +798,79 @@ def test_claude_code_is_the_anthropic_list_as_is(monkeypatch):
     assert live_models.retired_ids('claude-code') == {'claude-old'}
 
 
+def test_claude_code_cached_preserves_claude_models_and_names(monkeypatch):
+    assert live_models._claude_code_cached() is None
+
+    monkeypatch.setattr(live_models, 'fetch', lambda t: live_models.ModelList(
+        models=['claude-opus-5-6', 'other-vendor-1', 'claude-sonnet-5-6'],
+        names={
+            'claude-opus-5-6': 'Claude Opus 5.6',
+            'other-vendor-1': 'Other Vendor',
+            'claude-sonnet-5-6': 'Claude Sonnet 5.6',
+        },
+        retired={'claude-old-3': '2027-01-22', 'other-retired': '2027-02-01'},
+        complete=True,
+    ))
+    anth, _ = live_models.get('anthropic')
+
+    cached = live_models._current('claude-code')
+    assert cached is not None
+    assert cached.provider == 'claude-code'
+    assert cached.models == ['claude-opus-5-6', 'claude-sonnet-5-6']
+    assert cached.names == {
+        'claude-opus-5-6': 'Claude Opus 5.6',
+        'claude-sonnet-5-6': 'Claude Sonnet 5.6',
+    }
+    assert cached.retired == {'claude-old-3': '2027-01-22'}
+    assert cached.complete is False
+    assert cached.fetched_at == anth.fetched_at
+    assert cached.source == anth.source
+
+    # retired_ids and unavailable keep identical semantics (partial list: aliases stay allowed).
+    assert live_models.retired_ids('claude-code') == {'claude-old-3'}
+    assert live_models.unavailable('claude-code', 'claude-old-3') is True
+    assert live_models.unavailable('claude-code', 'other-retired') is False
+    assert live_models.unavailable('claude-code', 'sonnet') is False
+
+
+def test_current_marks_unverified_disk_only_cache_as_provisional(tmp_path, monkeypatch):
+    (tmp_path / 'agy').write_text('x')
+    monkeypatch.setattr(cli_models, 'program', lambda key: str(tmp_path / 'agy'))
+    monkeypatch.setattr(
+        cli_models,
+        'fetch',
+        lambda key: live_models.ModelList(
+            models=['gemini-4-neon-high'],
+            names={'gemini-4-neon-high': 'Gemini 4 Neon (High)'},
+            retired={'gemini-3.8-flash-medium': '2026-12-01'},
+            complete=True,
+        ),
+    )
+
+    live_models.get('antigravity-cli')
+    in_mem = live_models._current('antigravity-cli')
+    assert in_mem is not None
+    assert in_mem.provisional is False
+    assert in_mem.public(live=True)['complete'] is True
+    assert live_models.retired_ids('antigravity-cli') == {'gemini-3.8-flash-medium'}
+    assert live_models.unavailable('antigravity-cli', 'gemini-3.8-flash-medium') is True
+
+    # Simulate an engine restart (memory cleared, disk cache remains) for an
+    # unverified CLI sign-in: _current must mark it provisional so callers
+    # never trust it to hide built-in models or mark models retired.
+    live_models._memory.clear()
+    from_disk = live_models._current('antigravity-cli')
+    assert from_disk is not None
+    assert from_disk.provisional is True
+    assert from_disk.models == ['gemini-4-neon-high']
+    pub = from_disk.public(live=True)
+    assert pub['provisional'] is True
+    assert pub['complete'] is False
+    assert pub['retired'] == {}
+    assert live_models.retired_ids('antigravity-cli') == set()
+    assert live_models.unavailable('antigravity-cli', 'gemini-3.8-flash-medium') is False
+
+
 # ── the route ────────────────────────────────────────────────────────────
 
 

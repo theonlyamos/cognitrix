@@ -1033,7 +1033,6 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.arena.common.writing": "Redacción",
   "ui.arena.common.writingDots": "Escribiendo…",
   "ui.arena.contenderPicker.addContender": "+ Añadir participante",
-  "ui.arena.contenderPicker.codingAgentClis": "CLI de agentes de programación",
   "ui.arena.contenderPicker.contenderItemAgent": "Agente del participante {item}",
   "ui.arena.contenderPicker.contenderItemModel": "Modelo del participante {item}",
   "ui.arena.contenderPicker.itsOwnModel": "Su propio modelo",
