@@ -119,6 +119,7 @@ _EVENT_HANDLER_ATTR_RE = re.compile(r'^on[A-Za-z0-9_]+$')
 _URL_PROP_NAMES: frozenset[str] = frozenset({'href', 'src', 'url', 'to', 'action'})
 _IDENT_ESCAPE_RE = re.compile(r'\\u\{([0-9a-fA-F]+)\}|\\u([0-9a-fA-F]{4})')
 _DYNAMIC_IMPORT_RE = re.compile(r'(?<![\w$.])import\s*\(')
+_HEX_DIGITS: frozenset[str] = frozenset('0123456789abcdefABCDEF')
 
 HydrationKind = Literal['artifact_image', 'file_preview', 'tool_data']
 
@@ -241,6 +242,22 @@ def _is_ident_start(ch: str) -> bool:
 
 def _is_ident_part(ch: str) -> bool:
     return ch.isalnum() or ch in ('_', '$', '\\')
+
+
+def _reaches_eof_or_incomplete_unicode_escape(source: str, pos: int) -> bool:
+    """Return True when ``pos`` is at EOF or only followed by an incomplete unicode escape."""
+    if pos >= len(source):
+        return True
+    tail = source[pos:]
+    if tail == '\\':
+        return True
+    if tail.startswith('\\u{'):
+        rest = tail[3:]
+        return '}' not in rest and all(ch in _HEX_DIGITS for ch in rest)
+    if tail.startswith('\\u'):
+        rest = tail[2:]
+        return len(rest) < 4 and all(ch in _HEX_DIGITS for ch in rest)
+    return False
 
 
 def _prev_allows_jsx(prev_kind: str, prev_val: str) -> bool:
@@ -419,6 +436,8 @@ def validate_ui_source(source: str, *, strict: bool = True) -> ValidationResult:
     # are enforced in Layer 2's JSX/JS lexical scanner so string/template literal props
     # on <Embed html="...">, <Code>, and <Diff> remain allowed while raw JSX tags fail.
     for match in _DANGEROUS_DOM_PROP_RE.finditer(source):
+        if not strict and _reaches_eof_or_incomplete_unicode_escape(source, match.end()):
+            continue
         _add_unique(errors, f'Forbidden DOM property: {match.group(1)}')
         security_flag[0] = True
     bad_uri = _check_dangerous_uri(source)
@@ -621,12 +640,13 @@ def validate_ui_source(source: str, *, strict: bool = True) -> ValidationResult:
             if not attr_name:
                 pos += 1
                 continue
-            if attr_name in FORBIDDEN_STYLE_PROPS:
-                _add_unique(errors, f'Forbidden styling prop: {attr_name}')
-                security_flag[0] = True
-            elif attr_name in FORBIDDEN_DOM_PROPS:
-                _add_unique(errors, f'Forbidden DOM prop: {attr_name}')
-                security_flag[0] = True
+            if strict or pos < n:
+                if attr_name in FORBIDDEN_STYLE_PROPS:
+                    _add_unique(errors, f'Forbidden styling prop: {attr_name}')
+                    security_flag[0] = True
+                elif attr_name in FORBIDDEN_DOM_PROPS:
+                    _add_unique(errors, f'Forbidden DOM prop: {attr_name}')
+                    security_flag[0] = True
 
             while pos < n and source[pos].isspace():
                 pos += 1
@@ -879,7 +899,8 @@ def validate_ui_source(source: str, *, strict: bool = True) -> ValidationResult:
         if _is_ident_start(ch):
             end, ident = _scan_js_identifier(i)
             if end > i:
-                _check_ident(ident, after_dot=(prev_kind == 'dot'))
+                if strict or not _reaches_eof_or_incomplete_unicode_escape(source, end):
+                    _check_ident(ident, after_dot=(prev_kind == 'dot'))
                 i = end
                 prev_kind, prev_val = 'ident', ident
                 return

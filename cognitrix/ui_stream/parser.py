@@ -986,16 +986,11 @@ class UiStreamProcessor:
             return
 
         checked = validate_ui_source(closed_src, strict=True)
-        if checked.security_violation or checked.cap_violation:
-            reason = '; '.join(checked.errors) or 'UI block rejected by validator'
-            block.rejected = True
-            block.reject_reason = reason
-            fb = generate_markdown_fallback('', title=block.title, rejected=True)
-            events.append(self._make_fallback_event(block, reason, fb))
-            return
-
         if not checked.ok:
-            # Mid-stream incomplete expression/tag before first valid JSX: wait for more tokens.
+            # Mid-stream incomplete expression/tag or a synthetic boundary added by
+            # auto_close_jsx() around an EOF token (e.g. `<Stack>{window` -> `<Stack>{window}</Stack>`
+            # or `m["__proto__` -> `m["__proto__"]`): do not emit and do not permanently
+            # reject; wait for a real lexical boundary in `raw` or finalization.
             return
 
         if checked.hydration_refs:

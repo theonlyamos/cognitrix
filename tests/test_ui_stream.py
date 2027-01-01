@@ -998,3 +998,154 @@ def test_ui_stream_processor_shared_used_block_ids_keeps_ids_unique_across_round
         'metrics-2',
     ]
     assert all(e['complete'] is True for e in recorded_patches)
+
+
+def test_validate_ui_source_defers_unbounded_eof_identifier_prefixes_until_boundary_or_strict():
+    # Non-strict incremental scan defers EOF prefixes without a real lexical boundary
+    eof_ident = validate_ui_source('const window', strict=False)
+    assert eof_ident.ok is True
+    assert eof_ident.security_violation is False
+
+    eof_dom = validate_ui_source('const innerHTML', strict=False)
+    assert eof_dom.ok is True
+    assert eof_dom.security_violation is False
+
+    eof_style = validate_ui_source('<Metric style', strict=False)
+    assert eof_style.ok is True
+    assert eof_style.security_violation is False
+
+    for partial_escape in ('const window\\', 'const window\\u', 'const window\\u00', 'const window\\u{53'):
+        res = validate_ui_source(partial_escape, strict=False)
+        assert res.ok is True, f'Expected deferral for {partial_escape!r}, got {res.errors}'
+        assert res.security_violation is False
+
+    # Real lexical boundaries reject immediately even in strict=False
+    for bounded in ('const window.', 'const window ', 'const innerHTML ', '<Metric style='):
+        res = validate_ui_source(bounded, strict=False)
+        assert res.ok is False, f'Expected rejection for {bounded!r}'
+        assert res.security_violation is True
+
+    # Strict validation rejects EOF forbidden identifiers/props unconditionally
+    for strict_bad in ('const window', 'const innerHTML', '<Metric style'):
+        res = validate_ui_source(strict_bad, strict=True)
+        assert res.ok is False, f'Expected strict rejection for {strict_bad!r}'
+        assert res.security_violation is True
+
+
+def test_ui_stream_processor_defers_split_identifier_prefixes_and_still_rejects_confirmed_violations():
+    # 1. Exact Codex chunked repro: `const window` + `Size = 10; return <Metric value={windowSize} />;`
+    proc = UiStreamProcessor(session_id='sess-codex-repro', min_interval_s=0.0)
+    ev1 = proc.feed('```cognitrix-ui id="win-size"\nconst window')
+    ev2 = proc.feed('Size = 10; return <Metric value={windowSize} />;\n```\n')
+    ev3 = proc.finish()
+    all_ev = [*ev1, *ev2, *ev3]
+    assert not [e for e in all_ev if e['type'] == 'ui_block_fallback']
+    patches = [e for e in all_ev if e['type'] == 'ui_block_patch']
+    assert patches and patches[-1]['complete'] is True
+    assert proc.unrecoverable_blocks == []
+    assert len(proc.ui_blocks) == 1
+    assert proc.ui_blocks[0]['status'] == 'ready'
+    assert 'windowSize' in proc.ui_blocks[0]['source']
+
+    # 2. Mid-stream JSX expression split after an earlier patch must not emit bare `window` or reject
+    proc_mid = UiStreamProcessor(session_id='sess-mid-expr', min_interval_s=0.0)
+    mid_ev1 = proc_mid.feed(
+        '```cognitrix-ui id="mid-expr"\nconst windowSize = 42;\nreturn <Stack><Metric value={1} />'
+    )
+    mid_ev2 = proc_mid.feed('{window')
+    mid_ev3 = proc_mid.feed('Size}</Stack>\n```\n')
+    mid_ev4 = proc_mid.finish()
+    # First chunk emits a valid partial patch; second chunk with bare `{window` emits nothing and no fallback
+    assert any(e['type'] == 'ui_block_patch' for e in mid_ev1)
+    assert mid_ev2 == []
+    mid_all = [*mid_ev1, *mid_ev2, *mid_ev3, *mid_ev4]
+    assert not [e for e in mid_all if e['type'] == 'ui_block_fallback']
+    mid_patches = [e for e in mid_all if e['type'] == 'ui_block_patch']
+    assert all('{window}' not in p['source'] for p in mid_patches)
+    assert mid_patches[-1]['complete'] is True
+    assert '{windowSize}' in mid_patches[-1]['source']
+    assert proc_mid.ui_blocks[0]['status'] == 'ready'
+    assert proc_mid.unrecoverable_blocks == []
+
+    # 3. Split prefixes for innerHTMLSafe, styleVariant, unicode escape window\u0053ize, and m["__proto___x"]
+    split_cases = [
+        (
+            'inner-html-safe',
+            [
+                '```cognitrix-ui id="inner-html-safe"\nconst innerHTML',
+                'Safe = true; return <Metric value={innerHTMLSafe ? 1 : 0} />;\n```\n',
+            ],
+        ),
+        (
+            'style-variant',
+            [
+                '```cognitrix-ui id="style-variant"\n<Metric style',
+                'Variant="compact" value={1} />\n```\n',
+            ],
+        ),
+        (
+            'unicode-escape-ident',
+            [
+                '```cognitrix-ui id="unicode-escape-ident"\nconst window\\u00',
+                '53ize = 10; return <Metric value={windowSize} />;\n```\n',
+            ],
+        ),
+        (
+            'unicode-brace-escape-ident',
+            [
+                '```cognitrix-ui id="unicode-brace-escape-ident"\nconst window\\u{',
+                '53}ize = 10; return <Metric value={windowSize} />;\n```\n',
+            ],
+        ),
+        (
+            'bracket-proto-prefix',
+            [
+                '```cognitrix-ui id="bracket-proto-prefix"\nconst m = { __proto___x: 7 };\nreturn <Stack><Metric value={1} />{m["__proto__',
+                '_x"]}</Stack>\n```\n',
+            ],
+        ),
+    ]
+    for block_id, chunks in split_cases:
+        p = UiStreamProcessor(session_id=f'sess-{block_id}', min_interval_s=0.0)
+        evs: list[dict[str, Any]] = []
+        for ch in chunks:
+            evs.extend(p.feed(ch))
+        evs.extend(p.finish())
+        assert not [e for e in evs if e['type'] == 'ui_block_fallback'], f'Unexpected fallback for {block_id}: {evs}'
+        assert p.unrecoverable_blocks == [], f'Unexpected unrecoverable block for {block_id}'
+        assert len(p.ui_blocks) == 1 and p.ui_blocks[0]['status'] == 'ready', f'Failed ready status for {block_id}'
+
+    # 4a. Confirmed forbidden identifier rejects immediately once a real lexical boundary arrives
+    proc_bad_bound = UiStreamProcessor(session_id='sess-bad-bound', min_interval_s=0.0)
+    b1 = proc_bad_bound.feed('```cognitrix-ui id="bad-bound"\n<Stack>{window')
+    assert b1 == []
+    b2 = proc_bad_bound.feed('.location}</Stack>\n```\n')
+    fallbacks = [e for e in b2 if e['type'] == 'ui_block_fallback']
+    assert len(fallbacks) == 1
+    assert 'window' in fallbacks[0]['reason']
+    proc_bad_bound.finish()
+    assert proc_bad_bound.unrecoverable_blocks == ['bad-bound']
+    assert proc_bad_bound.ui_blocks[0]['status'] == 'fallback'
+
+    # 4b. Closing fence right after `const window` rejects cleanly
+    proc_bad_fence = UiStreamProcessor(session_id='sess-bad-fence', min_interval_s=0.0)
+    f1 = proc_bad_fence.feed('```cognitrix-ui id="bad-fence"\nconst window')
+    assert f1 == []
+    f2 = proc_bad_fence.feed('\n```\n')
+    f_fallbacks = [e for e in f2 if e['type'] == 'ui_block_fallback']
+    assert len(f_fallbacks) == 1
+    assert 'window' in f_fallbacks[0]['reason']
+    proc_bad_fence.finish()
+    assert proc_bad_fence.unrecoverable_blocks == ['bad-fence']
+    assert proc_bad_fence.ui_blocks[0]['status'] == 'fallback'
+
+    # 4c. Truncated EOF after `<Stack>{window` rejects cleanly on finish()
+    proc_bad_eof = UiStreamProcessor(session_id='sess-bad-eof', min_interval_s=0.0)
+    e1 = proc_bad_eof.feed('```cognitrix-ui id="bad-eof"\n<Stack>{window')
+    assert e1 == []
+    e2 = proc_bad_eof.finish()
+    e_fallbacks = [e for e in e2 if e['type'] == 'ui_block_fallback']
+    assert len(e_fallbacks) == 1
+    assert 'window' in e_fallbacks[0]['reason']
+    assert proc_bad_eof.unrecoverable_blocks == ['bad-eof']
+    assert proc_bad_eof.ui_blocks[0]['status'] == 'fallback'
