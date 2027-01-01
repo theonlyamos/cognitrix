@@ -368,7 +368,7 @@ def test_css_sanitizer_linear_redos_and_obfuscation_resistance():
     obfuscated = (
         '@\\69 mport url("https://evil.test/a.css"); '
         'a { background: \\75 rl("https://evil.test/hex.png"); } '
-        'b { background: u/*x*/rl(https://evil.test/comment.png); } '
+        'b { background: url/*x*/(https://evil.test/comment.png); } '
         'c { background: image-set(url("https://evil.test/1x.png") 1x, url("https://evil.test/2x.png") 2x); } '
         'd { background: -webkit-image-set("https://evil.test/1x.png" 1x); } '
         'e { background: url("data:image/svg+xml;base64,PHN2Zz4="); } '
@@ -380,8 +380,103 @@ def test_css_sanitizer_linear_redos_and_obfuscation_resistance():
         assert bad not in cleaned.lower()
     assert f'url("data:image/png;base64,{_PNG_1X1_B64}")' in cleaned
 
+    # Comments replace with a space so split identifiers never fuse into url() or @import.
+    split_url = pdf._sanitize_css('b { background: u/*x*/rl(https://evil.test/comment.png); }')
+    assert 'url(' not in split_url.lower()
+    split_import = pdf._sanitize_css('@im/*x*/port "https://evil.test/a.css";')
+    assert '@import' not in split_import.lower()
+
+
+def test_css_and_style_breakout_hardening():
+    import re
+    from bs4 import BeautifulSoup
+    from cognitrix.artifact_pages import pdf
+
+    # 1. <style> tag breakout attempts (hex escape, comment fusion, @import fusion)
+    for label, payload in (
+        ('BREAKOUT_HEX', '<style>a { content: "\\3c /style\\3e \\3c h1\\3e BREAKOUT_HEX\\3c /h1\\3e \\3c img src=https://evil.test/x.png\\3e "; }</style><p>normal</p>'),
+        ('BREAKOUT_COMMENT', '<style>a{content:"</st/*x*/yle><h1>BREAKOUT_COMMENT</h1><link rel=stylesheet href=https://evil.test/x.css>"}</style><p>normal</p>'),
+        ('BREAKOUT_IMPORT', '<style>a{content:"</st@import;yle><h1>BREAKOUT_IMPORT</h1><img src=https://evil.test/x.png>"}</style><p>normal</p>'),
+    ):
+        cleaned = pdf._sanitize_html(payload)
+        assert cleaned.lower().count('</style>') == 1, f'{label}: {cleaned!r}'
+        soup = BeautifulSoup(cleaned, 'html.parser')
+        assert [t.name for t in soup.find_all(True)] == ['style', 'p'], f'{label}: {cleaned!r}'
+        assert soup.find('h1') is None and soup.find('img') is None and soup.find('link') is None
+        pdf_bytes = pdf._render_pymupdf(payload, 'html')
+        text = _pdf_text(pdf_bytes)
+        assert 'normal' in text
+        assert label not in text
+
+    # Also verify body { content: "\3c /style\3e \3c h1\3e BREAKOUT_HEX\3c /h1\3e "; } never creates an <h1> element.
+    body_hex = '<style>body { content: "\\3c /style\\3e \\3c h1\\3e BREAKOUT_HEX\\3c /h1\\3e "; }</style><p>normal</p>'
+    cleaned_body = pdf._sanitize_html(body_hex)
+    assert cleaned_body.lower().count('</style>') == 1
+    soup_body = BeautifulSoup(cleaned_body, 'html.parser')
+    assert [t.name for t in soup_body.find_all(True)] == ['style', 'p']
+    assert soup_body.find('h1') is None
+
+    # 2. \5c double-escape cannot create live \69/@import or \75/url( escapes, nor break out of quotes.
+    dbl_import = pdf._sanitize_css(r'@\5c 69 mport "https://evil.test/a.css";')
+    assert '@import' not in dbl_import.lower()
+    assert re.search(r'(?<!\\)\\69', dbl_import) is None
+
+    dbl_url = pdf._sanitize_css(r'body { background: \5c 75 rl("https://evil.test/x.png"); }')
+    assert 'url(' not in dbl_url.lower()
+    assert re.search(r'(?<!\\)\\75', dbl_url) is None
+
+    quote_break = pdf._sanitize_css(r'a { content: "\22"; } /* drop */ b { color: red; }')
+    assert r'\"' in quote_break
+    assert 'b { color: red; }' in quote_break
+
+    # 3. Nested @import cannot re-fuse after stripping.
+    nested_import = pdf._sanitize_css(r'@imp@import;ort "https://evil.test/a.css";')
+    assert '@import' not in nested_import.lower()
+
+    # 4. String-aware CSS comment stripping preserves rules after "/*" inside strings.
+    in_string = pdf._sanitize_css('a { content: "/*"; } b { color: red; } /* */ c { color: blue; }')
+    assert 'b { color: red; }' in in_string
+    assert 'c { color: blue; }' in in_string
+    assert '/* */' not in in_string
+
+    escaped_quote = pdf._sanitize_css(r'a { content: "x\"/*\"y"; } /* drop */ b { color: green; }')
+    assert 'b { color: green; }' in escaped_quote
+    assert 'drop' not in escaped_quote
+
+
+async def test_pymupdf_rejects_documents_exceeding_max_pdf_pages(db, monkeypatch):  # noqa: F811
+    from cognitrix.artifact_pages import pdf
+    from cognitrix.artifact_pages.store import PageError
+    from cognitrix.computer.sandbox import client, pagecheck
+
+    monkeypatch.setattr(pagecheck, 'find_browser', lambda: None)
+    monkeypatch.setattr(client, 'sandbox_mode', lambda: None)
+    monkeypatch.setattr(pdf, 'MAX_PDF_PAGES', 2)
+
+    long_html = ''.join(f'<h2>Section {i}</h2><p>' + ('lorem ipsum dolor sit amet ' * 12) + '</p>' for i in range(40))
+    with pytest.raises(PageError) as exc:
+        pdf._render_pymupdf(long_html, 'html')
+    assert exc.value.code == 'pdf_too_large'
+    assert exc.value.status == 413
+    assert '2-page' in exc.value.message
+
+    # A short document within the limit still succeeds.
+    short_pdf = pdf._render_pymupdf('<p>Short page</p>', 'html')
+    assert short_pdf.startswith(b'%PDF-')
+    assert 'Short page' in _pdf_text(short_pdf)
+
+    # HTTP route maps pdf_too_large PageError to HTTP 413.
+    amos = await _user('Amos', 'amos_bigpdf@example.com')
+    _as(amos)
+    pid = _page_id(await _tool('publish_artifact', title='Huge Doc', content=long_html, format='html'))
+    async with _client_for(amos) as http:
+        resp = await http.get(f'/artifact-pages/{pid}/pdf')
+    assert resp.status_code == 413
+    assert '2-page' in resp.json()['detail']
+
 
 def test_html_sanitization_extended_elements_and_attributes():
+    from bs4 import BeautifulSoup
     from cognitrix.artifact_pages import pdf
 
     raw_html = (
@@ -393,15 +488,20 @@ def test_html_sanitization_extended_elements_and_attributes():
         '<svg:image xlink:href="https://evil.test/svg.png"></svg:image>'
         '<use x:href="https://evil.test/sprite.svg#icon"></use></svg>'
         '<a href="javascript:alert(1)">bad-js</a>'
-        '<a href="https://example.com/ok">good-link</a>'
+        '<a id="safe-link" href="https://example.com/ok">good-link</a>'
         f'<img src="data:image/png;base64,{_PNG_1X1_B64}">'
         '</body>'
     )
     cleaned = pdf._sanitize_html(raw_html)
     for forbidden in ('evil.test', 'svg+xml', 'javascript:', 'background=', 'poster='):
         assert forbidden not in cleaned.lower()
-    assert 'https://example.com/ok' in cleaned
-    assert f'data:image/png;base64,{_PNG_1X1_B64}' in cleaned
+    soup = BeautifulSoup(cleaned, 'html.parser')
+    safe_link = soup.find('a', id='safe-link')
+    assert safe_link is not None and safe_link.get('href') == 'https://example.com/ok'
+    bad_link = soup.find('a', string='bad-js')
+    assert bad_link is not None and not bad_link.has_attr('href')
+    img_srcs = [img.get('src') for img in soup.find_all('img') if img.has_attr('src')]
+    assert img_srcs == [f'data:image/png;base64,{_PNG_1X1_B64}']
 
 
 async def test_pdf_concurrency_cap_returns_503_when_saturated(monkeypatch):
@@ -469,15 +569,21 @@ def test_frame_print_css_and_pin_layer_attribute(monkeypatch):
     assert 'background:#fff' not in full_no_head
 
     # _ancestors() rejects CR/LF in configured origins.
+    monkeypatch.delenv('COGNITRIX_DESKTOP', raising=False)
     monkeypatch.setattr(settings, 'cors_origins', [
         'https://good.example',
         'https://bad.example\r\nX-Injected: 1',
         'https://also-bad.example\nfoo',
     ])
     ancestors = frame._ancestors()
-    assert 'https://good.example' in ancestors
-    assert 'bad.example' not in ancestors
+    assert ancestors.split() == ["'self'", 'https://good.example']
     assert '\r' not in ancestors and '\n' not in ancestors
+
+    # Offline raw-markdown fallback sets a namespaced attribute matched by _PDF_READY_JS.
+    from cognitrix.computer.sandbox import pagecheck
+
+    assert 'p.setAttribute("data-cognitrix-raw-markdown","1");' in md_html
+    assert '#md > pre.raw[data-cognitrix-raw-markdown="1"]' in pagecheck._PDF_READY_JS
 
 
 def test_pdf_content_disposition_edge_cases():
@@ -672,3 +778,11 @@ def test_real_browser_print_pdf():
     text = _pdf_text(data)
     assert 'Browser PDF' in text
     assert 'Rendered in Chromium.' in text
+
+    # An HTML artifact containing <div id="md"><pre class="raw"> must NOT false-positive as rawMarkdown.
+    html_with_md_pre = frame.render('<div id="md"><pre class="raw">Unrelated pre block</pre></div>', 'html', 'Pre')
+    pre_pdf = pagecheck.print_pdf_html(
+        html_with_md_pre, frame.content_security_policy('html'), browser=browser, no_sandbox=True,
+    )
+    assert pre_pdf.startswith(b'%PDF-')
+    assert 'Unrelated pre block' in _pdf_text(pre_pdf)

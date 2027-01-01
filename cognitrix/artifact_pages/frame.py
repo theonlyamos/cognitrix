@@ -470,7 +470,7 @@ def render(source: str, fmt: str, title: str) -> str:
             'if(mq){var onScheme=function(){if(initialized&&!document.documentElement.dataset.cognitrixTheme)renderDiagrams(false);};'
             'if(mq.addEventListener)mq.addEventListener("change",onScheme);else if(mq.addListener)mq.addListener(onScheme);}'
             '}}'
-            'else{var p=document.createElement("pre");p.className="raw";p.textContent=src;el.appendChild(p);}'
+            'else{var p=document.createElement("pre");p.className="raw";p.setAttribute("data-cognitrix-raw-markdown","1");p.textContent=src;el.appendChild(p);}'
             '})();</script></body></html>'
         )
     text = source.lstrip()

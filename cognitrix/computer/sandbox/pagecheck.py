@@ -524,7 +524,7 @@ _PDF_READY_JS = """(function(){
     check();
   });
   return Promise.all([fontDone, mermaidDone]).then(function(){
-    return {rawMarkdown: !!document.querySelector('#md > pre.raw')};
+    return {rawMarkdown: !!document.querySelector('#md > pre.raw[data-cognitrix-raw-markdown="1"]')};
   });
 })()"""
 

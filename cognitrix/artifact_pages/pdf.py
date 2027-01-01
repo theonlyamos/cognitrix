@@ -35,6 +35,14 @@ _SAFE_IMG_DATA_RE = re.compile(r'^data:image/(?:png|jpeg|jpg|gif|webp);base64,',
 _SAFE_B64_TAIL_RE = re.compile(r'^[A-Za-z0-9+/=_-]+$')
 _CSS_WS = frozenset(' \t\r\n\f')
 _CSS_HEX = frozenset('0123456789abcdefABCDEF')
+_CSS_HEX_KEEP_ESCAPED = {
+    '<': '\\3c ',
+    '>': '\\3e ',
+    '/': '\\2f ',
+    '\n': '\\a ',
+    '\r': '\\d ',
+    '\f': '\\c ',
+}
 _CSS_FUNC_NAMES = ('-webkit-image-set', 'image-set', 'url')
 
 _MARKDOWN_PRINT_CSS = """
@@ -77,26 +85,62 @@ def _is_css_ident_char(ch: str) -> bool:
 
 
 def _strip_css_comments(css: str) -> str:
-    """Remove ``/* ... */`` comments in O(n) time, dropping unclosed comments."""
+    """Remove ``/* ... */`` comments outside quoted strings in O(n) time,
+    replacing each comment with a single space so adjacent tokens cannot fuse."""
+    if '/*' not in css:
+        return css
     out: list[str] = []
     i = 0
     n = len(css)
+    quote: str | None = None
     while i < n:
-        pos = css.find('/*', i)
-        if pos == -1:
-            out.append(css[i:])
-            break
-        if pos > i:
-            out.append(css[i:pos])
-        end = css.find('*/', pos + 2)
-        if end == -1:
-            break
-        i = end + 2
+        ch = css[i]
+        if quote is not None:
+            if ch == '\\' and i + 1 < n:
+                if css[i + 1] == '\r' and i + 2 < n and css[i + 2] == '\n':
+                    out.append(css[i:i + 3])
+                    i += 3
+                else:
+                    out.append(css[i:i + 2])
+                    i += 2
+                continue
+            out.append(ch)
+            if ch == quote or ch in ('\n', '\r', '\f'):
+                quote = None
+            i += 1
+            continue
+        if ch == '\\' and i + 1 < n:
+            if css[i + 1] == '\r' and i + 2 < n and css[i + 2] == '\n':
+                out.append(css[i:i + 3])
+                i += 3
+            else:
+                out.append(css[i:i + 2])
+                i += 2
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '/' and i + 1 < n and css[i + 1] == '*':
+            out.append(' ')
+            end = css.find('*/', i + 2)
+            if end == -1:
+                break
+            i = end + 2
+            continue
+        out.append(ch)
+        i += 1
     return ''.join(out)
 
 
 def _decode_css_escapes(css: str) -> str:
-    """Decode CSS backslash escapes in O(n) time so obfuscated keywords cannot bypass checks."""
+    """Decode CSS backslash escapes in O(n) time so obfuscated keywords cannot bypass checks.
+
+    Characters that could introduce a new escape, break out of a string, start a comment,
+    or close a ``<style>`` element (``\\``, ``"``, ``'``, ``<``, ``>``, ``/``, newlines)
+    are kept escaped so decoding is idempotent and cannot create dangerous tokens.
+    """
     if '\\' not in css:
         return css
     out: list[str] = []
@@ -132,12 +176,21 @@ def _decode_css_escapes(css: str) -> str:
             if cp == 0 or cp > 0x10FFFF or (0xD800 <= cp <= 0xDFFF):
                 out.append('\ufffd')
             else:
-                out.append(chr(cp))
+                decoded = chr(cp)
+                if decoded in ('"', "'", '\\'):
+                    out.append('\\')
+                    out.append(decoded)
+                elif decoded in _CSS_HEX_KEEP_ESCAPED:
+                    out.append(_CSS_HEX_KEEP_ESCAPED[decoded])
+                else:
+                    out.append(decoded)
             i = j
             continue
         if nxt in ('"', "'", '\\'):
             out.append('\\')
             out.append(nxt)
+        elif nxt in _CSS_HEX_KEEP_ESCAPED:
+            out.append(_CSS_HEX_KEEP_ESCAPED[nxt])
         else:
             out.append(nxt)
         i += 2
@@ -145,7 +198,8 @@ def _decode_css_escapes(css: str) -> str:
 
 
 def _strip_css_imports(css: str) -> str:
-    """Strip ``@import`` at-rules in O(n) time (case-insensitive)."""
+    """Strip ``@import`` at-rules in O(n) time (case-insensitive), replacing each
+    stripped rule with a single space so adjacent tokens cannot fuse."""
     lower = css.lower()
     if '@import' not in lower:
         return css
@@ -173,7 +227,7 @@ def _strip_css_imports(css: str) -> str:
                 if ch == '\\' and j + 1 < n:
                     j += 2
                     continue
-                if ch == quote:
+                if ch == quote or ch in ('\n', '\r', '\f'):
                     quote = None
                 j += 1
                 continue
@@ -197,6 +251,7 @@ def _strip_css_imports(css: str) -> str:
                 if ch in ('}', '\n', '\r'):
                     break
             j += 1
+        out.append(' ')
         i = j
     return ''.join(out)
 
@@ -273,10 +328,16 @@ def _sanitize_css_functions(css: str) -> str:
 
 
 def _sanitize_css(css: str) -> str:
-    cleaned = _strip_css_comments(css or '')
-    cleaned = _decode_css_escapes(cleaned)
-    cleaned = _strip_css_imports(cleaned)
-    return _sanitize_css_functions(cleaned)
+    cleaned = css or ''
+    for _ in range(4):
+        nxt = _strip_css_comments(cleaned)
+        nxt = _decode_css_escapes(nxt)
+        nxt = _strip_css_imports(nxt)
+        nxt = _sanitize_css_functions(nxt)
+        if nxt == cleaned:
+            break
+        cleaned = nxt
+    return cleaned
 
 
 def _is_safe_img_src(value: Any) -> bool:
@@ -301,7 +362,7 @@ def _sanitize_html(raw_html: str) -> str:
         if (style_tag.name or '').rsplit(':', 1)[-1].lower() == 'style':
             css_text = style_tag.get_text()
             style_tag.clear()
-            style_tag.append(_sanitize_css(css_text))
+            style_tag.append(_sanitize_css(css_text).replace('<', '\\3c '))
     for el in soup.find_all(True):
         local = (el.name or '').rsplit(':', 1)[-1].lower()
         for attr in list(el.attrs.keys()):
@@ -368,6 +429,7 @@ def _render_pymupdf(source: str, fmt: str) -> bytes:
             where = mediabox + (36, 36, -36, -36)
             pages = 0
             more = True
+            stalled = False
             while more and pages < MAX_PDF_PAGES:
                 dev = writer.begin_page(mediabox)
                 more, filled = story.place(where)
@@ -376,7 +438,14 @@ def _render_pymupdf(source: str, fmt: str) -> bytes:
                 pages += 1
                 rect = fitz.Rect(filled)
                 if more and (rect.is_empty or rect.height <= 0):
+                    stalled = True
                     break
+            if more and not stalled:
+                raise PageError(
+                    'pdf_too_large',
+                    f'This page exceeds the {MAX_PDF_PAGES}-page PDF export limit.',
+                    413,
+                )
         finally:
             writer.close()
     except PageError:
