@@ -85,4 +85,69 @@ describe('turnRuns', () => {
     expect([...runOfToolRow(runs).keys()]).toEqual(['t1', 't2']);
     expect([...runOfStepRow(runs).keys()]).toEqual(['t1', 't2', 'a2', 'a3']);
   });
+
+  it('computes runningToolSubtitle for live tools and extracts latestSteps from the last checklist call', () => {
+    const withChecklist: ChatMessage[] = [
+      { id: 'u1', role: 'user', content: 'ship it', timestamp: '2026-12-18T10:00:00Z' },
+      {
+        id: 't1',
+        role: 'tool',
+        content: '',
+        tools: [
+          {
+            id: 'c1',
+            name: 'update_steps',
+            status: 'done',
+            params: JSON.stringify({
+              steps: [
+                { title: 'Read code', status: 'in_progress' },
+                { title: 'Run tests', status: 'pending' },
+              ],
+            }),
+          },
+          {
+            id: 'c2',
+            name: 'TodoWrite',
+            status: 'done',
+            params: JSON.stringify({
+              todos: [
+                { content: 'Read code', status: 'completed' },
+                { content: 'Run tests', status: 'active' },
+              ],
+            }),
+          },
+          {
+            id: 'r1',
+            name: 'read_file',
+            status: 'running',
+            params: JSON.stringify({ Path: '/repo/frontend/src/App.tsx', StartLine: 10, EndLine: 40 }),
+          },
+        ],
+      },
+    ];
+
+    const [liveRun] = turnRuns(withChecklist, isUserTurn, true);
+    expect(liveRun.runningTool).toBe('read_file');
+    expect(liveRun.runningToolSubtitle).toBe('src/App.tsx L10-40');
+    expect(liveRun.latestSteps).toEqual([
+      { title: 'Read code', status: 'done' },
+      { title: 'Run tests', status: 'in_progress' },
+    ]);
+
+    const finishedMessages: ChatMessage[] = [
+      ...withChecklist.slice(0, 1),
+      {
+        ...withChecklist[1],
+        tools: withChecklist[1].tools!.map((t) => ({ ...t, status: 'done' as const })),
+      },
+      { id: 'a1', role: 'assistant', content: 'Done.', durationMs: 12_000, timestamp: '2026-12-18T10:00:12Z' },
+    ];
+    const [doneRun] = turnRuns(finishedMessages, isUserTurn, false);
+    expect(doneRun.runningTool).toBeUndefined();
+    expect(doneRun.runningToolSubtitle).toBeUndefined();
+    expect(doneRun.latestSteps).toEqual([
+      { title: 'Read code', status: 'done' },
+      { title: 'Run tests', status: 'in_progress' },
+    ]);
+  });
 });

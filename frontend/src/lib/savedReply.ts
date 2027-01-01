@@ -42,9 +42,11 @@ export const thinkBlocks = (content: string) => findThinkRanges(content).length;
  */
 export function thinkingLive(message: ChatMessage): boolean {
   if (message.plain) return false;
-  if (!hasOpenThinkBlock(message.content)) return false;
-  if (message.thinkingMs === undefined) return true;
-  return thinkBlocks(message.content) > (message.thinkingTimedBlocks ?? 0);
+  if (hasOpenThinkBlock(message.content)) {
+    if (message.thinkingMs === undefined) return true;
+    return thinkBlocks(message.content) > (message.thinkingTimedBlocks ?? 0);
+  }
+  return !message.closed && message.thinkingMs === undefined && !message.content.trim() && !!message.thinking?.trim();
 }
 
 /**

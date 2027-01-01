@@ -2,6 +2,9 @@ import { useCallback, useEffect, useState } from 'react';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 import { fmtThought } from '@/components/ThinkingBlock';
+import { RunChecklist } from '@/components/RunChecklist';
+import { RunLivePreview } from '@/components/RunLivePreview';
+import type { RunPreviewState, RunStep } from '@/lib/toolSummary';
 import { hasRunHeader, type TurnRun } from '@/lib/turnRuns';
 
 /** When each live run started (by turn), so a redraw keeps counting from there. */
@@ -38,10 +41,14 @@ export function useRunClock(live: boolean, key: string, startedAt?: string) {
 
 const humanizeTool = (name: string) => name.replace(/_/g, ' ');
 
-/** "Working…", then "Working · 12m 04s", with the tool running now when there is one. */
-export const workingLabel = (ms: number, tool?: string) => {
+/** "Working…", then "Working · 12m 04s", with a live gist or the running tool + subtitle. */
+export const workingLabel = (ms: number, tool?: string, subtitle?: string, gist?: string) => {
   const head = ms >= 1000 ? tr('ui.chatMessageRow.workingFor', { time: fmtThought(ms) }) : tr('ui.chatMessageRow.working');
-  return tool ? `${head} · ${humanizeTool(tool)}` : head;
+  const cleanGist = gist?.trim();
+  if (cleanGist) return `${head} · ${cleanGist}`;
+  if (tool && subtitle) return `${head} · ${humanizeTool(tool)} · ${subtitle}`;
+  if (tool) return `${head} · ${humanizeTool(tool)}`;
+  return head;
 };
 
 /** "Worked for 3m 05s", with "· failed" or "· stopped" when it didn't finish. */
@@ -68,22 +75,51 @@ export function useRunFolds() {
   return { folded, toggle };
 }
 
+export interface RunHeaderProps {
+  run: TurnRun;
+  folded: boolean;
+  onToggle: (key: string) => void;
+  className?: string;
+  gist?: string;
+  steps?: RunStep[];
+  preview?: RunPreviewState | null;
+  onDismissPreview?: () => void;
+}
+
 /**
  * One quiet line above a turn the agent worked through with tools: a live
  * clock while it runs, then how long it worked. Once finished a press folds
  * the turn's tool steps and thinking away or brings them back.
  */
-export function RunHeader({ run, folded, onToggle, className }: { run: TurnRun; folded: boolean; onToggle: (key: string) => void; className?: string }) {
+export function RunHeader({
+  run,
+  folded,
+  onToggle,
+  className,
+  gist,
+  steps,
+  preview,
+  onDismissPreview,
+}: RunHeaderProps) {
   const counted = useRunClock(run.live, run.key, run.startedAt);
   if (!hasRunHeader(run)) return null;
   const wrap = cn('mx-auto w-full max-w-3xl px-4 pt-1 sm:px-6', className);
+  const displaySteps = steps ?? run.latestSteps;
   if (run.live) {
     return (
       <div className={wrap} data-run-header="live">
-        <div className="inline-flex min-h-11 items-center gap-2 text-[13px] text-fg-dim md:min-h-0">
-          <span aria-hidden className="think-bars"><i /><i /><i /><i /></span>
-          <span className="tabular-nums">{workingLabel(counted, run.runningTool)}</span>
+        <div className="inline-flex min-h-11 max-w-full items-center gap-2 text-[13px] text-fg-dim md:min-h-0">
+          <span aria-hidden className="think-bars shrink-0"><i /><i /><i /><i /></span>
+          <span className="min-w-0 truncate tabular-nums">
+            {workingLabel(counted, run.runningTool, run.runningToolSubtitle, gist)}
+          </span>
         </div>
+        {displaySteps && displaySteps.length > 0 && (
+          <RunChecklist steps={displaySteps} live className="mt-1.5" />
+        )}
+        {preview?.image && (
+          <RunLivePreview preview={preview} live onDismiss={onDismissPreview} className="mt-2" />
+        )}
       </div>
     );
   }
@@ -101,6 +137,9 @@ export function RunHeader({ run, folded, onToggle, className }: { run: TurnRun; 
         <span className="tabular-nums">{workedLabel(run)}</span>
         <svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={cn('transition-transform', open && 'rotate-90')}><path d="m9 18 6-6-6-6" /></svg>
       </button>
+      {open && displaySteps && displaySteps.length > 0 && (
+        <RunChecklist steps={displaySteps} live={false} className="mt-1.5" />
+      )}
     </div>
   );
 }

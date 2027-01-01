@@ -1449,7 +1449,7 @@ async def test_a_cli_reply_with_no_tool_card_keeps_its_thinking_and_time(workdir
     assert reply['reasoning_ms'] >= 1
     times = [i for i, e in enumerate(events) if e.get('type') == 'thinking_time']
     assert [events[i]['ms'] for i in times] == [reply['reasoning_ms']]
-    opened = next(i for i, e in enumerate(events) if '<think>' in str(e.get('content') or ''))
+    opened = next(i for i, e in enumerate(events) if e.get('type') == 'thinking' or '<think>' in str(e.get('content') or ''))
     assert opened < times[0]
 
 

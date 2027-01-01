@@ -217,4 +217,49 @@ describe('useSSE cleanup', () => {
       expect.objectContaining({ type: 'recording', id: 'rec-1', state: 'started', session_id: 'session-1' }),
     ));
   });
+
+  it('forwards thinking, run_steps, run_gist, and run_preview events to the chat consumer', async () => {
+    const encoder = new TextEncoder();
+    const events = [
+      { type: 'thinking', content: 'Inspecting auth routes', session_id: 's1' },
+      { type: 'run_steps', steps: [{ title: 'Inspect code', status: 'in_progress' }], session_id: 's1' },
+      { type: 'run_gist', gist: 'Checking auth middleware', session_id: 's1' },
+      {
+        type: 'run_preview',
+        window_label: 'Chrome',
+        tool_name: 'click_in_window',
+        image: 'data:image/png;base64,AAAA',
+        width: 1280,
+        height: 720,
+        point: { x: 500, y: 300, normalized: true },
+        session_id: 's1',
+      },
+    ];
+    const reader = {
+      cancel: vi.fn().mockResolvedValue(undefined),
+      read: vi.fn()
+        .mockResolvedValueOnce({
+          done: false,
+          value: encoder.encode(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')),
+        })
+        .mockResolvedValueOnce({ done: true, value: undefined }),
+    };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, body: { getReader: () => reader } }));
+    localStorage.setItem('token', 'test-token');
+    const onMessage = vi.fn();
+
+    renderHook(() => useSSE({ onMessage, autoReconnect: false }));
+
+    await waitFor(() => expect(onMessage).toHaveBeenCalledTimes(4));
+    expect(onMessage.mock.calls.map(([e]) => e.type)).toEqual([
+      'thinking',
+      'run_steps',
+      'run_gist',
+      'run_preview',
+    ]);
+    expect(onMessage).toHaveBeenNthCalledWith(1, events[0]);
+    expect(onMessage).toHaveBeenNthCalledWith(2, events[1]);
+    expect(onMessage).toHaveBeenNthCalledWith(3, events[2]);
+    expect(onMessage).toHaveBeenNthCalledWith(4, events[3]);
+  });
 });

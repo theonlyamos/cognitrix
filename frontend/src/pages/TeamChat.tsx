@@ -5,6 +5,7 @@ import { useEventStream } from '@/hooks/useEventStream';
 import { useGroupedText } from '@/hooks/useGroupedText';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
 import { RunHeader, useRunFolds } from '@/components/RunHeader';
+import type { RunPreviewState, RunStep } from '@/lib/toolSummary';
 import { headerRows, runOfStepRow, turnRuns } from '@/lib/turnRuns';
 import { QuestionCard, type QuestionAnswer, type QuestionRequest } from '@/components/QuestionCard';
 import { LoadingState, ErrorState } from '@/components/list-ui';
@@ -18,7 +19,7 @@ import { ACCEPT_ATTR, attachmentLimitsForHost, checkFiles, type Attachment } fro
 import { uploadAttachmentsForChat } from '@/lib/chunkedUpload';
 import type { ChatMessage, ToolArtifact } from '@/context/SessionContext';
 import { parseChatEntries, toChatMessages, type BackendChatEntry } from '@/lib/transcript';
-import { parseSavedReply, withSavedReply, withThinkingTime } from '@/lib/savedReply';
+import { appendThinking, parseSavedReply, withSavedReply, withThinkingTime } from '@/lib/savedReply';
 import { cn } from '@/lib/utils';
 import { getSendKey, isSendKey } from '@/lib/preferences';
 import { SendKeyHint } from '@/components/SendKeyHint';
@@ -60,6 +61,70 @@ const humanizeToolName = (name: string) => name.replace(/_/g, ' ');
 
 const EVERYONE: Member = { id: '*', name: 'Everyone', handle: 'all', lead: false };
 const EMPTY_APPROVAL_IDS: ReadonlySet<string> = new Set();
+
+function parseRunSteps(raw: unknown): RunStep[] | null {
+  if (!Array.isArray(raw)) return null;
+  const steps: RunStep[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const title = typeof rec.title === 'string' ? rec.title.trim() : '';
+    if (!title) continue;
+    const rawStatus = typeof rec.status === 'string' ? rec.status.trim().toLowerCase() : '';
+    const status: RunStep['status'] =
+      rawStatus === 'done' || rawStatus === 'completed'
+        ? 'done'
+        : rawStatus === 'in_progress' || rawStatus === 'running'
+          ? 'in_progress'
+          : rawStatus === 'failed' || rawStatus === 'error'
+            ? 'failed'
+            : rawStatus === 'skipped' || rawStatus === 'cancelled' || rawStatus === 'canceled'
+              ? 'skipped'
+              : 'pending';
+    steps.push({ title, status });
+  }
+  return steps;
+}
+
+function mergeRunPreview(
+  prev: RunPreviewState | null,
+  event: Record<string, unknown>,
+): RunPreviewState {
+  const windowLabel = typeof event.window_label === 'string' && event.window_label.trim()
+    ? event.window_label.trim()
+    : typeof event.window === 'string' && event.window.trim()
+      ? event.window.trim()
+      : undefined;
+  const toolName = typeof event.tool_name === 'string' && event.tool_name.trim()
+    ? event.tool_name.trim()
+    : typeof event.tool === 'string' && event.tool.trim()
+      ? event.tool.trim()
+      : undefined;
+  const image = typeof event.image === 'string' && event.image ? event.image : undefined;
+  const width = typeof event.width === 'number' && Number.isFinite(event.width) ? event.width : undefined;
+  const height = typeof event.height === 'number' && Number.isFinite(event.height) ? event.height : undefined;
+  const point = event.point && typeof event.point === 'object' && !Array.isArray(event.point)
+    ? (event.point as RunPreviewState['point'])
+    : undefined;
+  if (image) {
+    return {
+      image,
+      width,
+      height,
+      window: windowLabel,
+      tool: toolName,
+      point,
+      updatedAt: Date.now(),
+    };
+  }
+  return {
+    ...prev,
+    ...(windowLabel !== undefined ? { window: windowLabel } : {}),
+    ...(toolName !== undefined ? { tool: toolName } : {}),
+    ...(point !== undefined ? { point } : {}),
+    updatedAt: Date.now(),
+  };
+}
 
 let nextId = 0;
 const newId = () => `gc-${Date.now()}-${nextId++}`;
@@ -132,6 +197,16 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
   const [running, setRunning] = useState(false);
   const [speaker, setSpeaker] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
+  const [liveSteps, setLiveSteps] = useState<RunStep[] | null>(null);
+  const [liveGist, setLiveGist] = useState<string>('');
+  const [livePreview, setLivePreview] = useState<RunPreviewState | null>(null);
+  const [previewDismissed, setPreviewDismissed] = useState(false);
+  const resetLiveActivity = useCallback(() => {
+    setLiveSteps(null);
+    setLiveGist('');
+    setLivePreview(null);
+    setPreviewDismissed(false);
+  }, []);
   const [sendError, setSendError] = useState<string | null>(null);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   const activeApprovalIds = useMemo<ReadonlySet<string>>(
@@ -239,6 +314,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     // Words still waiting belong to the chat being left or reloaded: the
     // reload brings back what was saved, and another chat must not get them.
     clearWords();
+    resetLiveActivity();
     setApprovals([]);
     setQuestion(null);
     // A refresh after a turn keeps its last notice (e.g. "Paused after 6 replies").
@@ -269,7 +345,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     } catch (err) {
       setSendError(errorMessage(err, tr('ui.teamChat.couldNotOpenThisChat')));
     }
-  }, [teamId, clearWords]);
+  }, [teamId, clearWords, resetLiveActivity]);
 
   useEffect(() => { void loadChat(chatId); }, [chatId, loadChat]);
 
@@ -282,13 +358,14 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     setSpeaker(null);
     speakerRef.current = null;
     setFollow(null);
+    resetLiveActivity();
     setApprovals([]);
     setQuestion(null);
     refresh();
     // The reload below shows the saved reply; nothing streamed may land after it.
     clearWords();
     if (chatIdRef.current) void loadChat(chatIdRef.current, { keepStatus: true });
-  }, [loadChat, refresh, clearWords]);
+  }, [loadChat, refresh, clearWords, resetLiveActivity]);
 
   // A reply that finishes while you're in another window raises a system
   // notification (and, the first time, the offer to turn them on), as in a
@@ -327,6 +404,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
         const prompt = (event.prompt || '').trim();
         if (prompt) base.push({ id: `run-${event.run_id}`, role: 'user', content: prompt, timestamp: event.started_at });
         setMessages(base);
+        resetLiveActivity();
         setRunning(true);
         break;
       }
@@ -354,6 +432,24 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
           addWords(event.content);
         }
         break;
+      case 'thinking':
+        if (event.content) {
+          setMessages((prev) => appendThinking(prev, event.content!, speakerRef.current || undefined));
+        }
+        break;
+      case 'run_steps': {
+        const parsed = parseRunSteps(event.steps);
+        if (parsed) setLiveSteps(parsed);
+        break;
+      }
+      case 'run_gist': {
+        if (typeof event.gist === 'string') setLiveGist(event.gist);
+        break;
+      }
+      case 'run_preview': {
+        setLivePreview((prev) => mergeRunPreview(prev, event));
+        break;
+      }
       case 'tool':
         replyTextRef.current = '';
         if (!event.tool_name) break;
@@ -434,7 +530,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
       default:
         break;
     }
-  }, [finish, addWords, flushWords]);
+  }, [finish, addWords, flushWords, resetLiveActivity]);
 
   useEventStream<RunEvent>({
     path: follow ? `/agents/runs/${encodeURIComponent(follow.sid)}/events?run=${encodeURIComponent(follow.runId)}` : null,
@@ -453,6 +549,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     setSendError(null);
     setUploadError(null);
     setStatus(null);
+    resetLiveActivity();
     setRunning(true);
     baseRef.current = messages;
     // Keep a record of what was attached in the message on screen.
@@ -495,7 +592,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
       setAttachments(files);
       setSendError(errorMessage(err, tr('ui.teamChat.couldNotSendTheMessage')));
     }
-  }, [attachments, chatId, input, refresh, messages, running, setParams, teamId, clearWords]);
+  }, [attachments, chatId, input, refresh, messages, running, setParams, teamId, clearWords, resetLiveActivity]);
 
   const stop = useCallback(async () => {
     if (!chatId) return;
@@ -846,7 +943,17 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
                 const run = runHeaders.get(index);
                 return (
                   <Fragment key={message.id}>
-                    {run && <RunHeader run={run} folded={runFolds.folded(run)} onToggle={runFolds.toggle} />}
+                    {run && (
+                      <RunHeader
+                        run={run}
+                        folded={runFolds.folded(run)}
+                        onToggle={runFolds.toggle}
+                        gist={run.live ? liveGist : undefined}
+                        steps={run.live ? (liveSteps ?? run.latestSteps) : run.latestSteps}
+                        preview={run.live && !previewDismissed ? livePreview : null}
+                        onDismissPreview={() => setPreviewDismissed(true)}
+                      />
+                    )}
                     <ChatMessageRow
                       message={message}
                       isLast={index === messages.length - 1}

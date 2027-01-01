@@ -19,9 +19,14 @@ const CHAT_EVENT_TYPES = new Set([
   'run_resync',
   // The agent switched the chat's model (Switch Model): the picker follows.
   'chat_model',
-  // A reply step's thinking time and its saved form (sessions/base.py).
+  // A reply step's thinking stream, time, and saved form (sessions/base.py).
+  'thinking',
   'thinking_time',
   'reply_saved',
+  // Live activity gist updates (checklist steps, rolling gist, window preview).
+  'run_steps',
+  'run_gist',
+  'run_preview',
   // A screen recording of this chat started or stopped (cognitrix/recordings).
   'recording',
   // Live app-control UI sync events (cognitrix/app_control/bus.py).

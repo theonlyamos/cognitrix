@@ -4,7 +4,7 @@ import { parseCard, type Card } from '@/lib/cards';
 import { migrateCardState } from '@/lib/cardStateStore';
 import { registerInteractiveCard, unregisterInteractiveCard } from '@/lib/interactiveCardRegistry';
 import type { SentPage } from '@/lib/pageContent';
-import { withSavedReply, withThinkingTime, type SavedReply } from '@/lib/savedReply';
+import { appendThinking, withSavedReply, withThinkingTime, type SavedReply } from '@/lib/savedReply';
 import type { ProducedFileRef } from '@/lib/producedFiles';
 import type { ChangeNoticePayload, InlineWidgetPayload } from '@/lib/uiActions';
 
@@ -91,6 +91,8 @@ interface SessionContextType {
   /** @deprecated Use attachArtifactsToLatestUser. */
   addArtifactsToLastUser: (artifacts: ToolArtifact[]) => void;
   appendToLastMessage: (content: string) => void;
+  /** Append a dedicated `thinking` SSE delta onto the active assistant row. */
+  appendThinkingDelta: (delta: string, speaker?: string) => void;
   /** A tool started: append a running chip to the current tool row, or open one. */
   addToolCall: (name: string, opts?: { id?: string; params?: string }) => void;
   /** A tool finished: flip its most-recent running chip to done/error + result. */
@@ -188,6 +190,11 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   }, [change]);
 
   const appendToLastMessage = words.add;
+
+  const appendThinkingDelta = useCallback((delta: string, speaker?: string) => {
+    if (!delta) return;
+    change(prev => appendThinking(prev, delta, speaker));
+  }, [change]);
 
   const attachArtifactsToLatestUser = useCallback((artifacts: ToolArtifact[]) => {
     if (!artifacts.length) return;
@@ -551,6 +558,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       attachArtifactsToLatestUser,
       addArtifactsToLastUser: attachArtifactsToLatestUser,
       appendToLastMessage,
+      appendThinkingDelta,
       addToolCall,
       resolveToolCall,
       applyCardDelta,
