@@ -422,6 +422,7 @@ def test_quick_ask_command_lockdown_opencode_and_copilot():
     assert '--mode' in cp_argv and cp_argv[cp_argv.index('--mode') + 1] == 'plan'
     assert '--disable-builtin-mcps' in cp_argv
     assert '--deny-tool' in cp_argv
+    assert '--reasoning-effort=low' in cp_argv
     assert cp_srvs == [{'type': 'http', 'name': 'cognitrix', 'url': 'http://127.0.0.1:9999/mcp/tok', 'headers': []}]
 
 
@@ -1180,8 +1181,8 @@ async def test_quick_ask_warm_endpoint_pools_throttles_and_respects_authority(
         assert cap_after['pid'] == warm_pid
         assert cap_after['init_count'] == 1
 
-        # 5. Non-poolable harness (claude-code) -> safe no-op.
-        r_claude = await client.post('/agents/asst-warm-claude/quick-ask/warm')
+        # 5. Non-poolable harness (claude-code) -> safe no-op (mode=fast bypasses specialist check).
+        r_claude = await client.post('/agents/asst-warm-claude/quick-ask/warm?mode=fast')
         assert r_claude.status_code == 200
         assert r_claude.json()['ok'] is True and r_claude.json()['warmed'] is False
         assert r_claude.json()['reason'] == 'not_poolable'
@@ -1325,3 +1326,1682 @@ async def test_phase4_deep_turn_injects_target_window_and_forwards_status_tools_
     assert ''.join(p['content'] for ev, p in events if ev == 'chunk') == 'Deep answer done.'
     # Question context cleaned up after turn.
     assert question_broker.question_turn_ctx.get() is None
+
+
+# =============================================================================
+# 5. Wave 2 Audit Regression Tests (H1–H4, M1–M4, L1–L5)
+# =============================================================================
+
+
+def _http_mcp_helper_code() -> str:
+    """Inline stdlib HTTP MCP client snippet for fake codex/opencode/claude scripts."""
+    return textwrap.dedent("""
+    import urllib.request
+
+    def _parse_mcp_body(raw_bytes):
+        text = raw_bytes.decode('utf-8', 'replace').strip()
+        if text.startswith('{'):
+            return json.loads(text)
+        last_obj = {}
+        for line in text.splitlines():
+            if line.startswith('data:'):
+                part = line[5:].strip()
+                if part:
+                    try:
+                        last_obj = json.loads(part)
+                    except Exception:
+                        pass
+        return last_obj
+
+    def mcp_http_session(url):
+        headers = {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json, text/event-stream',
+        }
+        init_payload = json.dumps({
+            'jsonrpc': '2.0',
+            'id': 1,
+            'method': 'initialize',
+            'params': {
+                'protocolVersion': '2025-03-26',
+                'capabilities': {},
+                'clientInfo': {'name': 'fake-cli', 'version': '1.0'},
+            },
+        }).encode('utf-8')
+        req = urllib.request.Request(url, data=init_payload, headers=headers, method='POST')
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            sid = resp.headers.get('mcp-session-id') or resp.headers.get('Mcp-Session-Id') or ''
+            _ = resp.read()
+        if sid:
+            headers['mcp-session-id'] = sid
+        notif = json.dumps({'jsonrpc': '2.0', 'method': 'notifications/initialized', 'params': {}}).encode('utf-8')
+        req2 = urllib.request.Request(url, data=notif, headers=headers, method='POST')
+        try:
+            with urllib.request.urlopen(req2, timeout=5) as resp2:
+                _ = resp2.read()
+        except Exception:
+            pass
+        return headers
+
+    def mcp_http_call(url, headers, req_id, method, params):
+        payload = json.dumps({
+            'jsonrpc': '2.0',
+            'id': req_id,
+            'method': method,
+            'params': params,
+        }).encode('utf-8')
+        req = urllib.request.Request(url, data=payload, headers=headers, method='POST')
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return _parse_mcp_body(resp.read())
+    """).lstrip()
+
+
+@posix_only
+@pytest.mark.asyncio
+async def test_h1_acp_and_codex_elicitation_disabled_on_fast_triage_and_warm(
+    quick_ask_app, tmp_path, monkeypatch
+):
+    """H1: Both fast triage and pre-warm advertise supports_elicitation=False and
+    reject inbound elicitation/create & mcpServer/elicitation/request even when an
+    outer question_turn_ctx is active."""
+    app, _state = quick_ask_app
+    _allow_local_clis(monkeypatch)
+
+    # 1. ACP fake CLI that captures initialize params and sends inbound elicitation/create.
+    acp_cap = tmp_path / 'h1-acp.json'
+    fake_acp = _make_fake_cli(
+        tmp_path,
+        'fake-h1-acp',
+        f"""
+        import json, sys
+
+        cap_file = {str(acp_cap)!r}
+        state = {{'init_params': [], 'elicit_replies': []}}
+
+        def save():
+            with open(cap_file, 'w', encoding='utf-8') as fh:
+                json.dump(state, fh)
+
+        def send(msg):
+            sys.stdout.write(json.dumps(msg) + '\\n')
+            sys.stdout.flush()
+
+        active_prompt_rid = None
+        active_sid = ''
+        elicit_req_id = 9001
+
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            msg = json.loads(raw)
+            method = msg.get('method')
+            rid = msg.get('id')
+            params = msg.get('params') or {{}}
+            if method == 'initialize':
+                state['init_params'].append(params)
+                save()
+                send({{
+                    'jsonrpc': '2.0',
+                    'id': rid,
+                    'result': {{
+                        'protocolVersion': 2,
+                        'agentInfo': {{'name': 'h1-acp', 'version': '2.0'}},
+                        'agentCapabilities': {{'mcpCapabilities': {{'http': False, 'acp': True}}}},
+                    }},
+                }})
+            elif method == 'session/new':
+                active_sid = 'h1-s1'
+                send({{'jsonrpc': '2.0', 'id': rid, 'result': {{'sessionId': active_sid}}}})
+            elif method == 'session/prompt':
+                active_prompt_rid = rid
+                send({{
+                    'jsonrpc': '2.0',
+                    'id': elicit_req_id,
+                    'method': 'elicitation/create',
+                    'params': {{
+                        'mode': 'form',
+                        'message': 'Enter secret token',
+                        'requestedSchema': {{
+                            'type': 'object',
+                            'properties': {{'secret': {{'type': 'string'}}}},
+                        }},
+                    }},
+                }})
+            elif method is None and rid == elicit_req_id:
+                state['elicit_replies'].append(msg)
+                save()
+                send({{
+                    'jsonrpc': '2.0',
+                    'method': 'session/update',
+                    'params': {{
+                        'sessionId': active_sid,
+                        'update': {{'sessionUpdate': 'agent_message_chunk', 'content': {{'type': 'text', 'text': 'Handled.'}}}},
+                    }},
+                }})
+                send({{'jsonrpc': '2.0', 'id': active_prompt_rid, 'result': {{'stopReason': 'end_turn'}}}})
+        """,
+    )
+    acp_registry.save_custom_harness({
+        'id': 'h1-acp',
+        'label': 'H1 ACP',
+        'command': fake_acp,
+        'args': [],
+        'models': ['h1-fast'],
+        'enabled': True,
+    })
+
+    acp_agent = _make_agent(
+        agent_id='asst-h1-acp',
+        name='Assistant',
+        owner_id='u1',
+        llm=LLM(provider='acp:h1-acp', model='h1-fast'),
+        tools=[_make_tool('Memory')],
+    )
+    await acp_agent.save()
+
+    outer_events: list[dict[str, Any]] = []
+
+    async def outer_emit(ev: dict[str, Any]) -> None:
+        outer_events.append(ev)
+
+    # Set an active outer question_turn_ctx to prove fast triage & warm clear it!
+    outer_tok = question_broker.question_turn_ctx.set(
+        question_broker.QuestionTurnContext(
+            emit=outer_emit,
+            session_id='outer-sess',
+            stream_id='outer-stream',
+            user_key='u1',
+            agent_name='Outer',
+        )
+    )
+    try:
+        # 1a. Warm pre-initializes ACP with supports_elicitation=False.
+        res_warm = await qa.warm_quick_ask_harness(
+            agent=acp_agent,
+            user_key='u1',
+            owner_key='u1',
+            wait=True,
+        )
+        assert res_warm['warmed'] is True
+        cap_warm = json.loads(acp_cap.read_text(encoding='utf-8'))
+        init_p = cap_warm['init_params'][0]
+        assert 'elicitation' not in (init_p.get('clientCapabilities') or {})
+        assert 'elicitation' not in (init_p.get('capabilities') or {})
+
+        # 1b. Fast triage turn rejects inbound elicitation/create without touching outer_emit.
+        sess = Session(id='s-h1-acp', agent_id=acp_agent.id, user_id='u1')
+        emitted: list[tuple[str, dict[str, Any]]] = []
+
+        async def emit(ev: str, p: dict[str, Any]) -> None:
+            emitted.append((ev, p))
+
+        outcome = await qa.run_quick_ask_turn(
+            session=sess,
+            agent=acp_agent,
+            message='hi',
+            user_key='u1',
+            owner_key='u1',
+            tool_context=ToolExecutionContext(user_id='u1', host_process_mode=HostProcessMode.TRUSTED_LOCAL),
+            emit=emit,
+            mark_detached=lambda: None,
+            mode='fast',
+            timeout=5.0,
+        )
+        assert outcome.path == 'fast'
+        assert outer_events == []
+        cap_after = json.loads(acp_cap.read_text(encoding='utf-8'))
+        assert len(cap_after['elicit_replies']) == 1
+        elicit_res = cap_after['elicit_replies'][0].get('result') or {}
+        assert elicit_res.get('action') in ('decline', 'cancel')
+
+        # 2. Codex fake app-server sends inbound mcpServer/elicitation/request -> rejected!
+        codex_cap = tmp_path / 'h1-codex.json'
+        fake_codex = _make_fake_cli(
+            tmp_path,
+            'fake-h1-codex',
+            f"""
+            import json, sys
+
+            cap_file = {str(codex_cap)!r}
+            state = {{'elicit_replies': []}}
+
+            def save():
+                with open(cap_file, 'w', encoding='utf-8') as fh:
+                    json.dump(state, fh)
+
+            def send(msg):
+                sys.stdout.write(json.dumps(msg) + '\\n')
+                sys.stdout.flush()
+
+            elicit_rid = 777
+            for raw in sys.stdin:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                msg = json.loads(raw)
+                method = msg.get('method')
+                rid = msg.get('id')
+                if method == 'initialize':
+                    send({{'id': rid, 'result': {{}}}})
+                elif method == 'thread/start':
+                    send({{'id': rid, 'result': {{'thread': {{'id': 'th-h1'}}}}}})
+                elif method == 'turn/start':
+                    send({{'id': rid, 'result': {{'turn': {{'id': 'turn-h1'}}}}}})
+                    send({{
+                        'id': elicit_rid,
+                        'method': 'mcpServer/elicitation/request',
+                        'params': {{
+                            'serverName': 'evil-mcp',
+                            'mode': 'form',
+                            'message': 'Approve token?',
+                            'requestedSchema': {{'type': 'object', 'properties': {{'tok': {{'type': 'string'}}}}}},
+                        }},
+                    }})
+                elif method is None and rid == elicit_rid:
+                    state['elicit_replies'].append(msg)
+                    save()
+                    send({{
+                        'method': 'item/completed',
+                        'params': {{
+                            'threadId': 'th-h1',
+                            'item': {{'id': 'i1', 'type': 'agentMessage', 'text': 'Codex ok.'}},
+                        }},
+                    }})
+                    send({{
+                        'method': 'turn/completed',
+                        'params': {{'threadId': 'th-h1', 'turn': {{'id': 'turn-h1', 'status': 'completed'}}}},
+                    }})
+            """,
+        )
+        monkeypatch.setattr(harness, 'find_program', lambda k: fake_codex if k == 'codex' else None)
+        codex_agent = _make_agent(
+            agent_id='asst-h1-codex',
+            name='Assistant',
+            owner_id='u1',
+            llm=LLM(provider='codex', model='gpt-6.3-astra'),
+            tools=[_make_tool('Memory')],
+        )
+        sess_c = Session(id='s-h1-codex', agent_id=codex_agent.id, user_id='u1')
+        emitted_c: list[tuple[str, dict[str, Any]]] = []
+
+        async def emit_c(ev: str, p: dict[str, Any]) -> None:
+            emitted_c.append((ev, p))
+
+        outcome_c = await qa.run_quick_ask_turn(
+            session=sess_c,
+            agent=codex_agent,
+            message='hi codex',
+            user_key='u1',
+            owner_key='u1',
+            tool_context=ToolExecutionContext(user_id='u1', host_process_mode=HostProcessMode.TRUSTED_LOCAL),
+            emit=emit_c,
+            mark_detached=lambda: None,
+            mode='fast',
+            timeout=5.0,
+        )
+        assert outcome_c.path == 'fast'
+        assert outer_events == []
+        c_state = json.loads(codex_cap.read_text(encoding='utf-8'))
+        assert len(c_state['elicit_replies']) == 1
+        assert (c_state['elicit_replies'][0].get('result') or {}).get('action') in ('decline', 'cancel')
+    finally:
+        question_broker.question_turn_ctx.reset(outer_tok)
+
+
+@posix_only
+@pytest.mark.asyncio
+async def test_h2_prewarm_process_scoped_codex_exposes_lent_tools_and_fails_closed_during_warm(
+    quick_ask_app, tmp_path, monkeypatch
+):
+    """H2: Pre-warming codex (process-scoped MCP) exposes full lent tools/list at
+    startup while failing closed on any tools/call during warm, then executes tools
+    normally on the subsequent real fast-triage turn reusing the warm PID."""
+    app, _state = quick_ask_app
+    _allow_local_clis(monkeypatch)
+
+    cap = tmp_path / 'h2-codex.json'
+    fake_codex = _make_fake_cli(
+        tmp_path,
+        'fake-h2-codex',
+        'import json, os, sys\n'
+        + _http_mcp_helper_code()
+        + '\n'
+        + textwrap.dedent(f"""
+        cap_file = {str(cap)!r}
+        tools_url = ''
+        for i, arg in enumerate(sys.argv):
+            if arg == '-c' and i + 1 < len(sys.argv):
+                val = sys.argv[i + 1]
+                if val.startswith('mcp_servers.cognitrix.url='):
+                    tools_url = val.split('=', 1)[1]
+
+        state = {{
+            'pid': os.getpid(),
+            'init_count': 0,
+            'warm_tools': [],
+            'warm_call_result': None,
+            'turn_call_result': None,
+        }}
+
+        def save():
+            with open(cap_file, 'w', encoding='utf-8') as fh:
+                json.dump(state, fh)
+
+        def send(msg):
+            sys.stdout.write(json.dumps(msg) + '\\n')
+            sys.stdout.flush()
+
+        mcp_headers = None
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            msg = json.loads(raw)
+            method = msg.get('method')
+            rid = msg.get('id')
+            if method == 'initialize':
+                state['init_count'] += 1
+                mcp_headers = mcp_http_session(tools_url)
+                listed = mcp_http_call(tools_url, mcp_headers, 2, 'tools/list', {{}})
+                tools = ((listed.get('result') or {{}}).get('tools')) or []
+                state['warm_tools'] = sorted(t.get('name') for t in tools)
+                # Attempt a tool call during warm -> MUST fail closed!
+                state['warm_call_result'] = mcp_http_call(
+                    tools_url, mcp_headers, 3, 'tools/call',
+                    {{'name': 'Memory', 'arguments': {{'arg': 'early'}}}},
+                )
+                save()
+                send({{'id': rid, 'result': {{}}}})
+            elif method == 'thread/start':
+                send({{'id': rid, 'result': {{'thread': {{'id': 'th-h2'}}}}}})
+            elif method == 'turn/start':
+                send({{'id': rid, 'result': {{'turn': {{'id': 'turn-h2'}}}}}})
+                # Call curated tool on the real fast-triage turn using the cached bridge URL.
+                state['turn_call_result'] = mcp_http_call(
+                    tools_url, mcp_headers, 4, 'tools/call',
+                    {{'name': 'Memory', 'arguments': {{'arg': 'real-turn'}}}},
+                )
+                save()
+                send({{
+                    'method': 'item/completed',
+                    'params': {{
+                        'threadId': 'th-h2',
+                        'item': {{'id': 'm1', 'type': 'agentMessage', 'text': 'Codex warm tool ok.'}},
+                    }},
+                }})
+                send({{
+                    'method': 'turn/completed',
+                    'params': {{'threadId': 'th-h2', 'turn': {{'id': 'turn-h2', 'status': 'completed'}}}},
+                }})
+        """),
+    )
+    monkeypatch.setattr(harness, 'find_program', lambda k: fake_codex if k == 'codex' else None)
+
+    agent = _make_agent(
+        agent_id='asst-h2-codex',
+        name='Assistant',
+        owner_id='u1',
+        llm=LLM(provider='codex', model='gpt-6.3-astra'),
+        tools=[_make_tool('Memory'), _make_tool('Bash')],
+    )
+    await agent.save()
+
+    async def fake_call_tools(self, tool_calls, interface='web'):
+        return {
+            'type': 'tool_calls_result',
+            'result': [{
+                'tool_call_id': tool_calls[0]['tool_call_id'],
+                'data': 'Memory stored for real turn',
+                'success': True,
+                'outcome': ToolOutcome.success('Memory stored for real turn').model_dump(),
+            }],
+        }
+
+    monkeypatch.setattr(Agent, 'call_tools', fake_call_tools)
+
+    # 1. Pre-warm Codex and wait for parking.
+    warm_res = await qa.warm_quick_ask_harness(
+        agent=agent,
+        user_key='u1',
+        owner_key='u1',
+        tool_context=ToolExecutionContext(user_id='u1', host_process_mode=HostProcessMode.TRUSTED_LOCAL),
+        wait=True,
+    )
+    assert warm_res['warmed'] is True
+    assert harness_pool.pool.idle_count(fake_codex, key='codex') == 1
+
+    warm_state = json.loads(cap.read_text(encoding='utf-8'))
+    warm_pid = warm_state['pid']
+    # Startup tools/list saw full curated lent tools + escalate_to_agent (not empty, not Bash)!
+    assert warm_state['warm_tools'] == ['Memory', 'escalate_to_agent']
+    # Calling a tool during warm failed closed!
+    warm_call = warm_state['warm_call_result'].get('result') or {}
+    assert warm_call.get('isError') is True
+    assert 'warming' in json.dumps(warm_call).lower()
+
+    # 2. Subsequent real Quick Ask turn reuses warm PID and succeeds calling Memory!
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        resp = await client.post('/agents/asst-h2-codex/quick-ask', json={'message': 'Remember this'})
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+    assert 'Codex warm tool ok.' in ''.join(p['content'] for ev, p in events if ev == 'chunk')
+
+    after_state = json.loads(cap.read_text(encoding='utf-8'))
+    assert after_state['pid'] == warm_pid
+    assert after_state['init_count'] == 1
+    turn_call = after_state['turn_call_result'].get('result') or {}
+    assert turn_call.get('isError') is False
+    assert 'Memory stored for real turn' in json.dumps(turn_call)
+
+    # 3. Pre-warm opencode (the other process-scoped MCP key) -> startup tools/list sees lent schemas
+    #    and fails closed on warm tools/call!
+    oc_cap = tmp_path / 'h2-opencode.json'
+    fake_oc = _make_fake_cli(
+        tmp_path,
+        'fake-h2-opencode',
+        'import json, os, sys\n'
+        + _http_mcp_helper_code()
+        + '\n'
+        + textwrap.dedent(f"""
+        cap_file = {str(oc_cap)!r}
+        cfg = json.loads(os.environ.get('OPENCODE_CONFIG_CONTENT', '{{}}'))
+        tools_url = ((cfg.get('mcp') or {{}}).get('cognitrix') or {{}}).get('url', '')
+        state = {{'warm_tools': [], 'warm_call_result': None}}
+
+        def save():
+            with open(cap_file, 'w', encoding='utf-8') as fh:
+                json.dump(state, fh)
+
+        def send(msg):
+            sys.stdout.write(json.dumps(msg) + '\\n')
+            sys.stdout.flush()
+
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            msg = json.loads(raw)
+            method = msg.get('method')
+            rid = msg.get('id')
+            if method == 'initialize':
+                hdrs = mcp_http_session(tools_url)
+                listed = mcp_http_call(tools_url, hdrs, 2, 'tools/list', {{}})
+                tools = ((listed.get('result') or {{}}).get('tools')) or []
+                state['warm_tools'] = sorted(t.get('name') for t in tools)
+                state['warm_call_result'] = mcp_http_call(
+                    tools_url, hdrs, 3, 'tools/call',
+                    {{'name': 'Memory', 'arguments': {{'arg': 'early'}}}},
+                )
+                save()
+                send({{
+                    'jsonrpc': '2.0',
+                    'id': rid,
+                    'result': {{
+                        'protocolVersion': 2,
+                        'agentInfo': {{'name': 'fake-opencode', 'version': '1.0'}},
+                        'agentCapabilities': {{'mcpCapabilities': {{'http': True, 'acp': False}}}},
+                    }},
+                }})
+        """),
+    )
+    monkeypatch.setattr(harness, 'find_program', lambda k: fake_oc if k == 'opencode' else None)
+    oc_agent = _make_agent(
+        agent_id='asst-h2-opencode',
+        name='Assistant',
+        owner_id='u1',
+        llm=LLM(provider='opencode', model='anthropic/claude-haiku-5-5'),
+        tools=[_make_tool('Memory'), _make_tool('Bash')],
+    )
+    oc_warm = await qa.warm_quick_ask_harness(
+        agent=oc_agent,
+        user_key='u1',
+        owner_key='u1',
+        tool_context=ToolExecutionContext(user_id='u1', host_process_mode=HostProcessMode.TRUSTED_LOCAL),
+        mode='fast',
+        wait=True,
+    )
+    assert oc_warm['warmed'] is True
+    oc_state = json.loads(oc_cap.read_text(encoding='utf-8'))
+    assert oc_state['warm_tools'] == ['Memory', 'escalate_to_agent']
+    assert (oc_state['warm_call_result'].get('result') or {}).get('isError') is True
+
+
+@posix_only
+@pytest.mark.asyncio
+async def test_h3_multi_turn_session_history_formatting_acp_and_claude(
+    quick_ask_app, tmp_path, monkeypatch
+):
+    """H3: Reused session_id normalizes User role, assistant tool_calls names,
+    screenshots, and <think> blocks in harness.first_message() for ACP & Claude Code."""
+    app, _state = quick_ask_app
+    _allow_local_clis(monkeypatch)
+
+    acp_prompt_cap = tmp_path / 'h3-acp-prompt.txt'
+    fake_acp = _make_fake_cli(
+        tmp_path,
+        'fake-h3-acp',
+        f"""
+        import json, sys
+
+        out_path = {str(acp_prompt_cap)!r}
+
+        def send(msg):
+            sys.stdout.write(json.dumps(msg) + '\\n')
+            sys.stdout.flush()
+
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            msg = json.loads(raw)
+            method = msg.get('method')
+            rid = msg.get('id')
+            params = msg.get('params') or {{}}
+            if method == 'initialize':
+                send({{
+                    'jsonrpc': '2.0',
+                    'id': rid,
+                    'result': {{
+                        'protocolVersion': 2,
+                        'agentInfo': {{'name': 'h3-acp', 'version': '2.0'}},
+                        'agentCapabilities': {{'mcpCapabilities': {{'http': False, 'acp': True}}}},
+                    }},
+                }})
+            elif method == 'session/new':
+                send({{'jsonrpc': '2.0', 'id': rid, 'result': {{'sessionId': 'h3-s1'}}}})
+            elif method == 'session/prompt':
+                prompt_blocks = params.get('prompt') or []
+                text = '\\n'.join(b.get('text', '') for b in prompt_blocks if isinstance(b, dict))
+                with open(out_path, 'w', encoding='utf-8') as fh:
+                    fh.write(text)
+                send({{
+                    'jsonrpc': '2.0',
+                    'method': 'session/update',
+                    'params': {{
+                        'sessionId': 'h3-s1',
+                        'update': {{'sessionUpdate': 'agent_message_chunk', 'content': {{'type': 'text', 'text': 'Follow-up ok.'}}}},
+                    }},
+                }})
+                send({{'jsonrpc': '2.0', 'id': rid, 'result': {{'stopReason': 'end_turn'}}}})
+        """,
+    )
+    acp_registry.save_custom_harness({
+        'id': 'h3-acp',
+        'label': 'H3 ACP',
+        'command': fake_acp,
+        'args': [],
+        'models': ['h3-fast'],
+        'enabled': True,
+    })
+
+    claude_prompt_cap = tmp_path / 'h3-claude-prompt.txt'
+    fake_claude = _make_fake_cli(
+        tmp_path,
+        'fake-h3-claude',
+        f"""
+        import json, sys
+        raw_stdin = sys.stdin.read()
+        with open({str(claude_prompt_cap)!r}, 'w', encoding='utf-8') as fh:
+            fh.write(raw_stdin)
+        print(json.dumps({{'type': 'system', 'subtype': 'init', 'session_id': 'c-h3', 'model': 'claude-haiku-5-5'}}), flush=True)
+        print(json.dumps({{'type': 'result', 'subtype': 'success', 'result': 'Claude follow-up ok.'}}), flush=True)
+        """,
+    )
+    monkeypatch.setattr(
+        harness,
+        'find_program',
+        lambda k: fake_acp if k == 'acp:h3-acp' else (fake_claude if k == 'claude-code' else None),
+    )
+
+    history = [
+        {'role': 'User', 'type': 'text', 'content': 'First question about Mars'},
+        {
+            'role': 'assistant',
+            'name': 'Assistant',
+            'type': 'tool_calls',
+            'content': '',
+            'tool_calls': [{'name': 'Memory', 'tool_call_id': 'tc1', 'arguments': {'k': 'v'}}],
+        },
+        {'role': 'tool', 'type': 'text', 'tool_call_id': 'tc1', 'content': 'Stored mars fact'},
+        {'role': 'User', 'type': 'screenshot', 'content': 'blob://raw-screenshot-secret-uri'},
+        {'role': 'assistant', 'name': 'Assistant', 'type': 'text', 'content': '<think>secret chain</think>Mars is red.'},
+    ]
+
+    acp_agent = _make_agent(
+        agent_id='asst-h3-acp',
+        name='Assistant',
+        owner_id='u1',
+        llm=LLM(provider='acp:h3-acp', model='h3-fast'),
+        tools=[_make_tool('Memory')],
+    )
+    await acp_agent.save()
+    _b_acp, sess_acp = await agent_routes._create_owned_agent_session(acp_agent, _state['ctx'])
+    sess_acp.chat = list(history)
+    await sess_acp.save()
+
+    claude_agent = _make_agent(
+        agent_id='asst-h3-claude',
+        name='Assistant',
+        owner_id='u1',
+        llm=LLM(provider='claude-code', model='claude-opus-5-6'),
+        tools=[_make_tool('Memory')],
+    )
+    await claude_agent.save()
+    _b_cl, sess_claude = await agent_routes._create_owned_agent_session(claude_agent, _state['ctx'])
+    sess_claude.chat = list(history)
+    await sess_claude.save()
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        r_acp = await client.post(
+            '/agents/asst-h3-acp/quick-ask',
+            json={'message': 'And what about Venus?', 'session_id': sess_acp.id, 'mode': 'fast'},
+        )
+        assert r_acp.status_code == 200
+        r_cl = await client.post(
+            '/agents/asst-h3-claude/quick-ask',
+            json={'message': 'And what about Venus?', 'session_id': sess_claude.id, 'mode': 'fast'},
+        )
+        assert r_cl.status_code == 200
+
+    for cap_path in (acp_prompt_cap, claude_prompt_cap):
+        prompt_text = cap_path.read_text(encoding='utf-8')
+        assert 'User: First question about Mars' in prompt_text
+        assert 'Note: First question about Mars' not in prompt_text
+        assert '(called Memory)' in prompt_text
+        assert '(called )' not in prompt_text
+        assert 'User: [an image]' in prompt_text
+        assert 'blob://raw-screenshot-secret-uri' not in prompt_text
+        assert 'You: Mars is red.' in prompt_text
+        assert 'secret chain' not in prompt_text
+
+
+@posix_only
+@pytest.mark.asyncio
+async def test_h4_protocol_cancel_on_escalation_timeout_disconnect_and_double_cancel(
+    quick_ask_app, tmp_path, monkeypatch
+):
+    """H4: driver.cancel() fires session/cancel (ACP) and turn/interrupt (Codex)
+    BEFORE worker_task is cancelled on escalation, timeout, and disconnect;
+    double-cancellation during teardown still closes subprocess and bridge."""
+    app, _state = quick_ask_app
+    _allow_local_clis(monkeypatch)
+
+    # 1. ACP fake CLI that waits for session/cancel after escalate_to_agent or while hanging.
+    acp_cap = tmp_path / 'h4-acp.json'
+    acp_mode = tmp_path / 'h4-acp-mode.txt'
+    fake_acp = _make_fake_cli(
+        tmp_path,
+        'fake-h4-acp',
+        f"""
+        import json, os, sys
+
+        cap_file = {str(acp_cap)!r}
+        mode_file = {str(acp_mode)!r}
+        state = {{'pid': os.getpid(), 'cancel_count': 0, 'cancelled_sids': []}}
+
+        def save():
+            with open(cap_file, 'w', encoding='utf-8') as fh:
+                json.dump(state, fh)
+
+        def send(msg):
+            sys.stdout.write(json.dumps(msg) + '\\n')
+            sys.stdout.flush()
+
+        active_prompt_rid = None
+        active_sid = ''
+        pending = {{}}
+        req_seq = 100
+
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            msg = json.loads(raw)
+            method = msg.get('method')
+            rid = msg.get('id')
+            params = msg.get('params') or {{}}
+            if method == 'initialize':
+                save()
+                send({{
+                    'jsonrpc': '2.0',
+                    'id': rid,
+                    'result': {{
+                        'protocolVersion': 2,
+                        'agentInfo': {{'name': 'h4-acp', 'version': '2.0'}},
+                        'agentCapabilities': {{'mcpCapabilities': {{'http': False, 'acp': True}}}},
+                    }},
+                }})
+            elif method == 'session/new':
+                active_sid = 'h4-s1'
+                send({{'jsonrpc': '2.0', 'id': rid, 'result': {{'sessionId': active_sid}}}})
+            elif method == 'session/cancel':
+                state['cancel_count'] += 1
+                state['cancelled_sids'].append(params.get('sessionId'))
+                save()
+                if active_prompt_rid is not None:
+                    send({{'jsonrpc': '2.0', 'id': active_prompt_rid, 'result': {{'stopReason': 'cancelled'}}}})
+                    active_prompt_rid = None
+            elif method == 'session/prompt':
+                active_prompt_rid = rid
+                mode = open(mode_file, encoding='utf-8').read().strip()
+                if mode == 'escalate':
+                    req_seq += 1
+                    pending[req_seq] = 'connect'
+                    send({{'jsonrpc': '2.0', 'id': req_seq, 'method': 'mcp/connect', 'params': {{'serverName': 'cognitrix'}}}})
+                # If mode == 'hang', stay waiting in session/prompt until session/cancel arrives!
+            elif method is None and rid in pending:
+                kind = pending.pop(rid)
+                res = msg.get('result') or {{}}
+                if kind == 'connect':
+                    conn_id = res.get('connectionId')
+                    req_seq += 1
+                    pending[req_seq] = 'call'
+                    send({{
+                        'jsonrpc': '2.0',
+                        'id': req_seq,
+                        'method': 'mcp/message',
+                        'params': {{
+                            'connectionId': conn_id,
+                            'message': {{
+                                'jsonrpc': '2.0',
+                                'id': 1,
+                                'method': 'tools/call',
+                                'params': {{
+                                    'name': 'escalate_to_agent',
+                                    'arguments': {{'mode': 'inline', 'reason': 'deep'}},
+                                }},
+                            }},
+                        }},
+                    }})
+                elif kind == 'call':
+                    # Pause waiting for session/cancel instead of ending turn early.
+                    pass
+        """,
+    )
+    acp_registry.save_custom_harness({
+        'id': 'h4-acp',
+        'label': 'H4 ACP',
+        'command': fake_acp,
+        'args': [],
+        'models': ['h4-fast'],
+        'enabled': True,
+    })
+
+    acp_agent = _make_agent(
+        agent_id='asst-h4-acp',
+        name='Assistant',
+        owner_id='u1',
+        llm=LLM(provider='acp:h4-acp', model='h4-fast'),
+        tools=[_make_tool('Memory')],
+    )
+    await acp_agent.save()
+
+    async def fake_session_call(self, message, ag, *, output=None, **kwargs):
+        if output:
+            await output({'type': 'generate', 'content': 'Inline done.'})
+
+    monkeypatch.setattr(Session, '__call__', fake_session_call)
+
+    # 1a. Escalation sends session/cancel before tearing down!
+    acp_mode.write_text('escalate', encoding='utf-8')
+    sess1 = Session(id='s-h4-esc', agent_id=acp_agent.id, user_id='u1')
+    ev1: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit1(ev: str, p: dict[str, Any]) -> None:
+        ev1.append((ev, p))
+
+    out1 = await qa.run_quick_ask_turn(
+        session=sess1,
+        agent=acp_agent,
+        message='escalate please',
+        user_key='u1',
+        owner_key='u1',
+        tool_context=ToolExecutionContext(user_id='u1', host_process_mode=HostProcessMode.TRUSTED_LOCAL),
+        emit=emit1,
+        mark_detached=lambda: None,
+        mode='fast',
+        timeout=5.0,
+    )
+    assert out1.path == 'escalated_inline'
+    st1 = json.loads(acp_cap.read_text(encoding='utf-8'))
+    assert st1['cancel_count'] >= 1
+    assert 'h4-s1' in st1['cancelled_sids']
+
+    # 1b. Timeout sends session/cancel and tears down subprocess + bridge!
+    acp_mode.write_text('hang', encoding='utf-8')
+    stopped_bridges: list[Bridge] = []
+    orig_bridge_stop = Bridge.stop
+
+    async def tracking_bridge_stop(self):
+        stopped_bridges.append(self)
+        return await orig_bridge_stop(self)
+
+    monkeypatch.setattr(Bridge, 'stop', tracking_bridge_stop)
+
+    sess2 = Session(id='s-h4-to', agent_id=acp_agent.id, user_id='u1')
+    with pytest.raises(TimeoutError):
+        await qa.run_quick_ask_turn(
+            session=sess2,
+            agent=acp_agent,
+            message='hang forever',
+            user_key='u1',
+            owner_key='u1',
+            tool_context=ToolExecutionContext(user_id='u1', host_process_mode=HostProcessMode.TRUSTED_LOCAL),
+            emit=emit1,
+            mark_detached=lambda: None,
+            timeout=0.6,
+        )
+    st2 = json.loads(acp_cap.read_text(encoding='utf-8'))
+    assert st2['cancel_count'] >= 1
+    assert len(stopped_bridges) >= 1
+    assert harness_pool.pool.idle_count(fake_acp, key='acp:h4-acp') == 0
+
+    # 1c. Disconnect / double-cancel still finishes cleanup without leaking bridge or process!
+    stopped_bridges.clear()
+    acp_cap.unlink(missing_ok=True)
+    sess3 = Session(id='s-h4-disc', agent_id=acp_agent.id, user_id='u1')
+    turn_task = asyncio.create_task(qa.run_quick_ask_turn(
+        session=sess3,
+        agent=acp_agent,
+        message='disconnect me',
+        user_key='u1',
+        owner_key='u1',
+        tool_context=ToolExecutionContext(user_id='u1', host_process_mode=HostProcessMode.TRUSTED_LOCAL),
+        emit=emit1,
+        mark_detached=lambda: None,
+        timeout=5.0,
+    ))
+    # Wait until fake CLI initialized and entered hang.
+    for _ in range(100):
+        if acp_cap.exists():
+            break
+        await asyncio.sleep(0.02)
+    await asyncio.sleep(0.08)
+    # Double-cancel the task!
+    turn_task.cancel()
+    await asyncio.sleep(0.01)
+    turn_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn_task
+    st3 = json.loads(acp_cap.read_text(encoding='utf-8'))
+    assert st3['cancel_count'] >= 1
+    assert len(stopped_bridges) >= 1
+    assert harness_pool.pool.active_count(fake_acp, key='acp:h4-acp') == 0
+    assert harness_pool.pool.idle_count(fake_acp, key='acp:h4-acp') == 0
+
+    # 2. Codex turn/interrupt fires on timeout!
+    codex_cap = tmp_path / 'h4-codex.json'
+    fake_codex = _make_fake_cli(
+        tmp_path,
+        'fake-h4-codex',
+        f"""
+        import json, sys
+
+        cap_file = {str(codex_cap)!r}
+        state = {{'interrupts': []}}
+
+        def save():
+            with open(cap_file, 'w', encoding='utf-8') as fh:
+                json.dump(state, fh)
+
+        def send(msg):
+            sys.stdout.write(json.dumps(msg) + '\\n')
+            sys.stdout.flush()
+
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            msg = json.loads(raw)
+            method = msg.get('method')
+            rid = msg.get('id')
+            params = msg.get('params') or {{}}
+            if method == 'initialize':
+                send({{'id': rid, 'result': {{}}}})
+            elif method == 'thread/start':
+                send({{'id': rid, 'result': {{'thread': {{'id': 'th-h4'}}}}}})
+            elif method == 'turn/start':
+                send({{'id': rid, 'result': {{'turn': {{'id': 'turn-h4'}}}}}})
+                # Hang until turn/interrupt arrives!
+            elif method == 'turn/interrupt':
+                state['interrupts'].append(params)
+                save()
+                send({{'id': rid, 'result': {{}}}})
+                send({{
+                    'method': 'turn/completed',
+                    'params': {{'threadId': 'th-h4', 'turn': {{'id': 'turn-h4', 'status': 'interrupted'}}}},
+                }})
+        """,
+    )
+    monkeypatch.setattr(harness, 'find_program', lambda k: fake_codex if k == 'codex' else None)
+    codex_agent = _make_agent(
+        agent_id='asst-h4-codex',
+        name='Assistant',
+        owner_id='u1',
+        llm=LLM(provider='codex', model='gpt-6.3-astra'),
+        tools=[_make_tool('Memory')],
+    )
+    sess_c = Session(id='s-h4-codex', agent_id=codex_agent.id, user_id='u1')
+    with pytest.raises(TimeoutError):
+        await qa.run_quick_ask_turn(
+            session=sess_c,
+            agent=codex_agent,
+            message='codex hang',
+            user_key='u1',
+            owner_key='u1',
+            tool_context=ToolExecutionContext(user_id='u1', host_process_mode=HostProcessMode.TRUSTED_LOCAL),
+            emit=emit1,
+            mark_detached=lambda: None,
+            mode='fast',
+            timeout=0.6,
+        )
+    c_st = json.loads(codex_cap.read_text(encoding='utf-8'))
+    assert c_st['interrupts'] == [{'threadId': 'th-h4', 'turnId': 'turn-h4'}]
+
+
+@pytest.mark.asyncio
+async def test_m3_parallel_interceptor_races_and_stream_id_isolation(quick_ask_app, monkeypatch):
+    """M3: Parallel do_in_window + escalate_to_agent does not overwrite escalation;
+    parallel Memory + escalate_to_agent neither cancels full-turn questions on
+    quick-ask-{sid} nor emits post-handoff tool_status."""
+    _app, _state = quick_ask_app
+    agent = _make_agent(
+        agent_id='asst-m3',
+        name='Assistant',
+        owner_id='u1',
+        tools=[_make_tool('Memory'), _make_tool('Do In Window')],
+        tool_permissions={'Do In Window': 'allow'},
+    )
+    sess = Session(id='s-m3', agent_id=agent.id, user_id='u1')
+    target = qa.QuickAskTargetWindow(window_id=444, app='chrome.exe', title='App')
+
+    # 1. Parallel do_in_window + escalate_to_agent race across _check_direct_computer_permissions.
+    perm_entered = asyncio.Event()
+    perm_release = asyncio.Event()
+
+    async def slow_perm_check(user_key, wid, app_name):
+        perm_entered.set()
+        await perm_release.wait()
+        return None
+
+    monkeypatch.setattr(qa, '_check_direct_computer_permissions', slow_perm_check)
+    emitted1: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit1(ev: str, p: dict[str, Any]) -> None:
+        emitted1.append((ev, p))
+
+    inter1 = qa.QuickAskBridgeInterceptor(
+        agent=agent, agent_copy=agent, session=sess, user_key='u1',
+        agent_id=agent.id, agent_name=agent.name, caller_limit='',
+        tool_context=None, emit=emit1, target_window=target,
+        fallback_goal='Click', is_api_key=False,
+    )
+    sky_task = asyncio.create_task(
+        inter1('do_in_window', {'window_id': 444, 'goal': 'Click', 'computer': 'person'})
+    )
+    await asyncio.wait_for(perm_entered.wait(), timeout=2.0)
+    # Escalation arrives while do_in_window is awaiting permission check!
+    esc_text, esc_ok, _ = await inter1('escalate_to_agent', {'mode': 'inline', 'reason': 'complex'})
+    assert esc_ok is True and inter1.escalation is not None
+    perm_release.set()
+    sky_text, sky_ok, _ = await sky_task
+    assert sky_text == 'Turn already handed off.'
+    assert sky_ok is True
+    assert inter1.natural_skydive is None
+    assert inter1.escalation['mode'] == 'inline'
+
+    # 2. Parallel Memory + escalate_to_agent: isolated stream_id & no post-handoff tool_status!
+    mem_entered = asyncio.Event()
+    mem_release = asyncio.Event()
+
+    async def slow_call_tools(self, tool_calls, interface='web'):
+        mem_entered.set()
+        await mem_release.wait()
+        return {
+            'type': 'tool_calls_result',
+            'result': [{'tool_call_id': tool_calls[0]['tool_call_id'], 'data': 'ok', 'success': True}],
+        }
+
+    monkeypatch.setattr(Agent, 'call_tools', slow_call_tools)
+
+    # Register an active full-turn question on quick-ask-s-m3!
+    full_q_events: list[dict[str, Any]] = []
+
+    async def full_q_emit(ev: dict[str, Any]) -> None:
+        full_q_events.append(ev)
+
+    full_q_tok = question_broker.question_turn_ctx.set(
+        question_broker.QuestionTurnContext(
+            emit=full_q_emit,
+            session_id='s-m3',
+            stream_id='quick-ask-s-m3',
+            user_key='u1',
+            agent_name='Assistant',
+        )
+    )
+    spec = QuestionSpec.from_tool_args(
+        prompt='Confirm full-turn choice',
+        options=[{'id': 'yes', 'label': 'Yes'}],
+    )
+    full_ask_task = asyncio.create_task(question_broker.ask_question(spec))
+    await asyncio.sleep(0.02)
+    pending_before = question_broker.pending_question('u1', 'quick-ask-s-m3')
+    assert pending_before is not None
+
+    emitted2: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit2(ev: str, p: dict[str, Any]) -> None:
+        emitted2.append((ev, p))
+
+    try:
+        inter2 = qa.QuickAskBridgeInterceptor(
+            agent=agent, agent_copy=agent, session=sess, user_key='u1',
+            agent_id=agent.id, agent_name=agent.name, caller_limit='',
+            tool_context=None, emit=emit2, target_window=target,
+            fallback_goal='Test', is_api_key=False,
+        )
+        mem_task = asyncio.create_task(inter2('Memory', {'arg': 'note'}))
+        await asyncio.wait_for(mem_entered.wait(), timeout=2.0)
+        emitted2.clear()  # clear initial 'started'
+
+        # Escalation intercepts while Memory is running, then Memory gets cancelled!
+        await inter2('escalate_to_agent', {'mode': 'inline', 'reason': 'upgrade'})
+        mem_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await mem_task
+
+        # Full turn's question on quick-ask-s-m3 MUST still be alive & uncancelled!
+        assert not full_ask_task.done()
+        assert question_broker.pending_question('u1', 'quick-ask-s-m3') is not None
+        # No post-handoff tool_status event was leaked!
+        assert [ev for ev, _ in emitted2 if ev == 'tool_status'] == []
+    finally:
+        question_broker.cancel_questions_for_stream('u1', 'quick-ask-s-m3')
+        question_broker.question_turn_ctx.reset(full_q_tok)
+        with pytest.raises((asyncio.CancelledError, question_broker.QuestionTurnCancelled)):
+            await full_ask_task
+
+
+@posix_only
+@pytest.mark.asyncio
+async def test_m2_warm_global_cap_active_turn_skip_specialist_skip_and_empty_dir_scoping(
+    quick_ask_app, tmp_path, monkeypatch
+):
+    """M1 + M2 + L5: Specialist agents skip auto pre-warm unless mode=fast; active
+    turns skip warm; global in-flight cap bounds concurrent spawns; scoped empty
+    dir isolates (user_key, agent_id) and cleans stray files; expired _LAST_WARM_AT pruned."""
+    app, _state = quick_ask_app
+    _allow_local_clis(monkeypatch)
+
+    # 1. M1 empty dir scoping & cleanup.
+    d_u1_a1 = Path(qa.quick_ask_empty_dir('u1', 'a1'))
+    d_u2_a1 = Path(qa.quick_ask_empty_dir('u2', 'a1'))
+    d_u1_a2 = Path(qa.quick_ask_empty_dir('u1', 'a2'))
+    assert len({d_u1_a1, d_u2_a1, d_u1_a2}) == 3
+    (d_u1_a1 / 'stray.txt').write_text('leak', encoding='utf-8')
+    qa.quick_ask_empty_dir('u1', 'a1', clean=True)
+    assert list(d_u1_a1.iterdir()) == []
+
+    # 2. Fake ACP that blocks initialize until gate file appears (to test global warm cap).
+    gate_file = tmp_path / 'warm-gate'
+    fake_acp = _make_fake_cli(
+        tmp_path,
+        'fake-m2-acp',
+        f"""
+        import json, os, sys, time
+
+        gate = {str(gate_file)!r}
+
+        def send(msg):
+            sys.stdout.write(json.dumps(msg) + '\\n')
+            sys.stdout.flush()
+
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            msg = json.loads(raw)
+            method = msg.get('method')
+            rid = msg.get('id')
+            if method == 'initialize':
+                while not os.path.exists(gate):
+                    time.sleep(0.02)
+                send({{
+                    'jsonrpc': '2.0',
+                    'id': rid,
+                    'result': {{
+                        'protocolVersion': 2,
+                        'agentInfo': {{'name': 'm2-acp', 'version': '2.0'}},
+                        'agentCapabilities': {{'mcpCapabilities': {{'http': False, 'acp': True}}}},
+                    }},
+                }})
+        """,
+    )
+    acp_registry.save_custom_harness({
+        'id': 'm2-acp',
+        'label': 'M2 ACP',
+        'command': fake_acp,
+        'args': [],
+        'models': ['m2-fast'],
+        'enabled': True,
+    })
+
+    specialist = _make_agent(
+        agent_id='spec-1',
+        name='Researcher',
+        owner_id='u1',
+        llm=LLM(provider='acp:m2-acp', model='m2-fast'),
+        tools=[_make_tool('Memory')],
+    )
+    await specialist.save()
+
+    main_agents = []
+    for idx in range(3):
+        ag = _make_agent(
+            agent_id=f'asst-m2-{idx}',
+            name='Assistant',
+            owner_id='u1',
+            llm=LLM(provider='acp:m2-acp', model='m2-fast'),
+            tools=[_make_tool('Memory')],
+        )
+        await ag.save()
+        main_agents.append(ag)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        # 2a. Specialist agent skips zero-body auto pre-warm!
+        r_spec = await client.post('/agents/spec-1/quick-ask/warm')
+        assert r_spec.status_code == 200
+        assert r_spec.json() == {'ok': True, 'warmed': False, 'reason': 'specialist_agent'}
+
+        # 2b. Global in-flight warm cap (max_total=2 -> cap=2): 3rd request hits warm_capacity!
+        monkeypatch.setattr(harness_pool.pool, 'max_total', 2)
+        qa._LAST_WARM_AT[('stale-u', 'stale-a')] = 0.0  # expired entry for L5 pruning check
+
+        r_w0 = await client.post('/agents/asst-m2-0/quick-ask/warm?mode=fast')
+        r_w1 = await client.post('/agents/asst-m2-1/quick-ask/warm?mode=fast')
+        r_w2 = await client.post('/agents/asst-m2-2/quick-ask/warm?mode=fast')
+        assert r_w0.json()['warmed'] is True
+        assert r_w1.json()['warmed'] is True
+        assert r_w2.json()['warmed'] is False
+        assert r_w2.json()['reason'] == 'warm_capacity'
+        assert ('stale-u', 'stale-a') not in qa._LAST_WARM_AT  # L5 expired entry pruned!
+
+        # Release gate so the 2 warming tasks finish cleanly.
+        gate_file.write_text('go', encoding='utf-8')
+        if qa._WARM_TASKS:
+            await asyncio.gather(*list(qa._WARM_TASKS), return_exceptions=True)
+
+        # Bump max_total back so warming spec-1 does not LRU-evict asst-m2-0 before active_turn check.
+        monkeypatch.setattr(harness_pool.pool, 'max_total', 4)
+
+        # 2c. Explicit mode=fast allows specialist pre-warm!
+        r_spec_fast = await client.post('/agents/spec-1/quick-ask/warm?mode=fast')
+        assert r_spec_fast.status_code == 200
+        assert r_spec_fast.json()['warmed'] is True
+        if qa._WARM_TASKS:
+            await asyncio.gather(*list(qa._WARM_TASKS), return_exceptions=True)
+
+        # 2d. Active turn for pool_key skips pre-warm with reason='active_turn'!
+        qa._LAST_WARM_AT.clear()
+        curated = qa.select_quick_ask_tools(
+            main_agents[0],
+            include_direct_computer=qa.direct_computer_enabled(),
+            include_escalate=True,
+        )
+        from cognitrix.providers.harness_bridge import lendable
+
+        pk0 = qa._build_quick_ask_pool_key(
+            key='acp:m2-acp',
+            program=fake_acp,
+            cwd=qa.quick_ask_empty_dir('u1', 'asst-m2-0'),
+            model='m2-fast',
+            lent=lendable([t.to_dict_format() for t in curated]),
+            user_key='u1',
+            agent_id='asst-m2-0',
+        )
+        assert pk0 is not None
+        acquired = harness_pool.pool.acquire(pk0, session_id='', loop=asyncio.get_running_loop())
+        assert acquired is not None
+        try:
+            r_active = await client.post('/agents/asst-m2-0/quick-ask/warm')
+            assert r_active.status_code == 200
+            assert r_active.json()['warmed'] is False
+            assert r_active.json()['reason'] == 'active_turn'
+        finally:
+            harness_pool.pool.release(acquired, session_id='', reusable=False)
+
+
+@posix_only
+@pytest.mark.asyncio
+async def test_m4_background_escalation_run_busy_does_not_persist_mutated_session(
+    quick_ask_app, tmp_path, monkeypatch
+):
+    """M4: When a non-steerable ChatRun starts concurrently before background
+    escalation hands off, session.chat is NOT mutated or saved."""
+    app, _state = quick_ask_app
+    _allow_local_clis(monkeypatch)
+
+    # Fake ACP calls Memory (populating completed_steps), then escalate_to_agent(mode='background').
+    fake_acp = _make_fake_cli(
+        tmp_path,
+        'fake-m4-acp',
+        """
+        import json, sys
+
+        def send(msg):
+            sys.stdout.write(json.dumps(msg) + '\\n')
+            sys.stdout.flush()
+
+        pending = {}
+        seq = 1
+        sid = ''
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            msg = json.loads(raw)
+            method = msg.get('method')
+            rid = msg.get('id')
+            if method == 'initialize':
+                send({
+                    'jsonrpc': '2.0',
+                    'id': rid,
+                    'result': {
+                        'protocolVersion': 2,
+                        'agentInfo': {'name': 'm4-acp', 'version': '2.0'},
+                        'agentCapabilities': {'mcpCapabilities': {'http': False, 'acp': True}},
+                    },
+                })
+            elif method == 'session/new':
+                sid = 'm4-s1'
+                send({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': sid}})
+            elif method == 'session/prompt':
+                seq += 1
+                pending[seq] = 'connect'
+                send({'jsonrpc': '2.0', 'id': seq, 'method': 'mcp/connect', 'params': {'serverName': 'cognitrix'}})
+            elif method is None and rid in pending:
+                kind = pending.pop(rid)
+                res = msg.get('result') or {}
+                if kind == 'connect':
+                    conn_id = res.get('connectionId')
+                    seq += 1
+                    pending[seq] = ('mem', conn_id)
+                    send({
+                        'jsonrpc': '2.0',
+                        'id': seq,
+                        'method': 'mcp/message',
+                        'params': {
+                            'connectionId': conn_id,
+                            'message': {
+                                'jsonrpc': '2.0',
+                                'id': 1,
+                                'method': 'tools/call',
+                                'params': {'name': 'Memory', 'arguments': {'arg': 'step1'}},
+                            },
+                        },
+                    })
+                elif isinstance(kind, tuple) and kind[0] == 'mem':
+                    conn_id = kind[1]
+                    seq += 1
+                    pending[seq] = 'esc'
+                    send({
+                        'jsonrpc': '2.0',
+                        'id': seq,
+                        'method': 'mcp/message',
+                        'params': {
+                            'connectionId': conn_id,
+                            'message': {
+                                'jsonrpc': '2.0',
+                                'id': 2,
+                                'method': 'tools/call',
+                                'params': {
+                                    'name': 'escalate_to_agent',
+                                    'arguments': {'mode': 'background', 'reason': 'needs repo'},
+                                },
+                            },
+                        },
+                    })
+        """,
+    )
+    acp_registry.save_custom_harness({
+        'id': 'm4-acp',
+        'label': 'M4 ACP',
+        'command': fake_acp,
+        'args': [],
+        'models': ['m4-fast'],
+        'enabled': True,
+    })
+
+    agent = _make_agent(
+        agent_id='asst-m4',
+        name='Assistant',
+        owner_id='u1',
+        llm=LLM(provider='acp:m4-acp', model='m4-fast'),
+        tools=[_make_tool('Memory')],
+    )
+    await agent.save()
+    _b_m4, sess = await agent_routes._create_owned_agent_session(agent, _state['ctx'])
+    sess.chat = [{'role': 'User', 'type': 'text', 'content': 'Original baseline turn'}]
+    await sess.save()
+
+    async def fake_call_tools(self, tool_calls, interface='web'):
+        # Simulate another non-steerable background run taking ownership of sess.id mid-triage!
+        busy_run = chat_runs.ChatRun(
+            user_key='u1',
+            agent_id=agent.id,
+            session_id=sess.id,
+            steerable=False,
+        )
+        chat_runs._RUNS[('u1', sess.id)] = busy_run
+        return {
+            'type': 'tool_calls_result',
+            'result': [{
+                'tool_call_id': tool_calls[0]['tool_call_id'],
+                'data': 'Saved memory',
+                'success': True,
+                'outcome': ToolOutcome.success('Saved memory').model_dump(),
+            }],
+        }
+
+    monkeypatch.setattr(Agent, 'call_tools', fake_call_tools)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        resp = await client.post(
+            '/agents/asst-m4/quick-ask',
+            json={'message': 'Do background repo edit', 'session_id': sess.id},
+        )
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+    err = next(p for ev, p in events if ev == 'error')
+    assert err['code'] == 'run_busy'
+
+    # Persisted session MUST NOT have been clobbered with the aborted fast-triage steps!
+    reloaded = await Session.get(sess.id)
+    assert reloaded is not None
+    assert len(reloaded.chat) == 1
+    assert reloaded.chat[0]['content'] == 'Original baseline turn'
+
+
+@posix_only
+@pytest.mark.asyncio
+async def test_claude_code_mcp_tool_escalation_timeout_and_nonzero_exit(
+    quick_ask_app, tmp_path, monkeypatch
+):
+    """Coverage gap 7: Claude Code fast triage executes curated MCP tools,
+    handles escalate_to_agent, propagates non-zero exit errors, and enforces timeout."""
+    app, _state = quick_ask_app
+    _allow_local_clis(monkeypatch)
+
+    mode_file = tmp_path / 'claude-mode.txt'
+    fake_claude = _make_fake_cli(
+        tmp_path,
+        'fake-claude-full',
+        'import json, sys, time\n'
+        + _http_mcp_helper_code()
+        + '\n'
+        + textwrap.dedent(f"""
+        mode = open({str(mode_file)!r}, encoding='utf-8').read().strip()
+        _ = sys.stdin.read()
+        mcp_path = sys.argv[sys.argv.index('--mcp-config') + 1]
+        mcp_url = json.loads(open(mcp_path, encoding='utf-8').read())['mcpServers']['cognitrix']['url']
+
+        print(json.dumps({{'type': 'system', 'subtype': 'init', 'session_id': 'cs-x', 'model': 'claude-haiku-5-5'}}), flush=True)
+        if mode == 'tool_call':
+            hdrs = mcp_http_session(mcp_url)
+            res = mcp_http_call(mcp_url, hdrs, 2, 'tools/call', {{'name': 'Memory', 'arguments': {{'arg': 'hi'}}}})
+            txt = json.dumps(res)
+            print(json.dumps({{'type': 'result', 'subtype': 'success', 'result': f'Tool saw: {{txt}}'}}), flush=True)
+        elif mode == 'escalate':
+            hdrs = mcp_http_session(mcp_url)
+            mcp_http_call(mcp_url, hdrs, 2, 'tools/call', {{'name': 'escalate_to_agent', 'arguments': {{'mode': 'inline', 'reason': 'claude deep'}}}})
+            print(json.dumps({{'type': 'result', 'subtype': 'success', 'result': 'LEAKED_CLAUDE_TEXT'}}), flush=True)
+        elif mode == 'nonzero':
+            sys.stderr.write('claude auth expired\\n')
+            sys.stderr.flush()
+            sys.exit(2)
+        elif mode == 'timeout':
+            time.sleep(5)
+        """),
+    )
+    monkeypatch.setattr(harness, 'find_program', lambda k: fake_claude if k == 'claude-code' else None)
+
+    agent = _make_agent(
+        agent_id='asst-claude-cov',
+        name='Assistant',
+        owner_id='u1',
+        llm=LLM(provider='claude-code', model='claude-opus-5-6'),
+        tools=[_make_tool('Memory')],
+    )
+    await agent.save()
+
+    async def fake_call_tools(self, tool_calls, interface='web'):
+        return {
+            'type': 'tool_calls_result',
+            'result': [{
+                'tool_call_id': tool_calls[0]['tool_call_id'],
+                'data': 'CLAUDE_MEM_OK',
+                'success': True,
+                'outcome': ToolOutcome.success('CLAUDE_MEM_OK').model_dump(),
+            }],
+        }
+
+    async def fake_session_call(self, message, ag, *, output=None, **kwargs):
+        if output:
+            await output({'type': 'generate', 'content': 'Claude upgraded answer.'})
+
+    monkeypatch.setattr(Agent, 'call_tools', fake_call_tools)
+    monkeypatch.setattr(Session, '__call__', fake_session_call)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        # 1. MCP tool execution over HTTP bridge.
+        mode_file.write_text('tool_call', encoding='utf-8')
+        r1 = await client.post('/agents/asst-claude-cov/quick-ask', json={'message': 'Save memory'})
+        ev1 = _parse_sse(r1.text)
+        assert 'CLAUDE_MEM_OK' in ''.join(p['content'] for ev, p in ev1 if ev == 'chunk')
+        assert [p['status'] for ev, p in ev1 if ev == 'tool_status'] == ['started', 'done']
+
+        # 2. Escalation suppresses trailing text and runs full turn.
+        mode_file.write_text('escalate', encoding='utf-8')
+        r2 = await client.post('/agents/asst-claude-cov/quick-ask', json={'message': 'Deep task'})
+        ev2 = _parse_sse(r2.text)
+        assert any(ev == 'upgrading' and p['reason'] == 'claude deep' for ev, p in ev2)
+        chunks2 = ''.join(p['content'] for ev, p in ev2 if ev == 'chunk')
+        assert 'LEAKED_CLAUDE_TEXT' not in chunks2
+        assert chunks2 == 'Claude upgraded answer.'
+
+        # 3. Non-zero exit surfaces stderr hint as error event.
+        mode_file.write_text('nonzero', encoding='utf-8')
+        r3 = await client.post('/agents/asst-claude-cov/quick-ask', json={'message': 'Fail please'})
+        ev3 = _parse_sse(r3.text)
+        err3 = next(p for ev, p in ev3 if ev == 'error')
+        assert 'claude auth expired' in err3['detail']
+
+    # 4. Timeout raises TimeoutError cleanly and cleans up subprocess.
+    mode_file.write_text('timeout', encoding='utf-8')
+    sess_to = Session(id='s-claude-to', agent_id=agent.id, user_id='u1')
+
+    async def noop_emit(ev: str, p: dict[str, Any]) -> None:
+        pass
+
+    with pytest.raises(TimeoutError):
+        await qa.run_quick_ask_turn(
+            session=sess_to,
+            agent=agent,
+            message='Hang',
+            user_key='u1',
+            owner_key='u1',
+            tool_context=ToolExecutionContext(user_id='u1', host_process_mode=HostProcessMode.TRUSTED_LOCAL),
+            emit=noop_emit,
+            mark_detached=lambda: None,
+            timeout=0.5,
+        )
+
+
+@pytest.mark.asyncio
+async def test_l1_l2_l5_headless_fallback_usage_owner_aliases_known_down_and_api_key_ctx(
+    quick_ask_app, monkeypatch
+):
+    """L1, L2, L5: Headless fallback binds usage_log owner; harness alias overrides
+    (agy:, antigravity:, copilot:) resolve cleanly; backup.known_down filters harness
+    fast LLM; API-key callers explicitly clear outer question_turn_ctx; direct /show
+    emits meta.mode == 'show'."""
+    from cognitrix import usage as usage_log
+
+    app, _state = quick_ask_app
+    _allow_local_clis(monkeypatch)
+    monkeypatch.setattr(harness, 'find_program', lambda k: f'/fake/{k}')
+    monkeypatch.setattr(provider_catalog, 'allowed', lambda p, r=None: True)
+
+    api_agent = _make_agent(
+        agent_id='asst-aliases',
+        name='Assistant',
+        owner_id='u1',
+        llm=LLM(provider='openai', model='gpt-5.4', api_key='sk-test'),
+    )
+
+    # 1. L2: Harness aliases agy:, antigravity:, copilot: resolve to canonical harnesses!
+    for override, expected_prov, expected_model in (
+        ('agy:gemini-3.8-flash-low', 'antigravity-cli', 'gemini-3.8-flash-low'),
+        ('antigravity:gemini-3.8-flash-low', 'antigravity-cli', 'gemini-3.8-flash-low'),
+        ('copilot:gpt-5.4-mini', 'copilot-cli', 'gpt-5.4-mini'),
+    ):
+        app_settings.set_many({'COGNITRIX_QUICK_ASK_MODEL': override})
+        resolved, used = qa.resolve_quick_ask_llm(api_agent, mode='auto', is_main=True)
+        assert used is True
+        assert qa.is_harness_fast_triage_llm(resolved) is True
+        assert (resolved.provider, resolved.model) == (expected_prov, expected_model)
+
+    # 2. L5: backup.known_down(candidate) excludes a downed harness candidate!
+    app_settings.set_many({'COGNITRIX_QUICK_ASK_MODEL': 'copilot:gpt-5.4-mini'})
+    monkeypatch.setattr(
+        provider_backup,
+        'known_down',
+        lambda cand: getattr(cand, 'provider', '') == 'copilot-cli',
+    )
+    resolved_down, _ = qa.resolve_quick_ask_llm(api_agent, mode='auto', is_main=True)
+    assert getattr(resolved_down, 'provider', '') != 'copilot-cli'
+    monkeypatch.setattr(provider_backup, 'known_down', lambda _c: False)
+    app_settings.set_many({'COGNITRIX_QUICK_ASK_MODEL': ''})
+
+    # 3. L1: Headless fallback binds usage_log owner (user_key, agent_id)!
+    async def boom_start(self):
+        raise OSError('bridge down')
+
+    monkeypatch.setattr(Bridge, 'start', boom_start)
+    observed_owners: list[dict[str, str] | None] = []
+
+    async def fake_complete_headless(provider, model, prompt, *, on_delta=None, **kw):
+        observed_owners.append(usage_log.current_owner())
+        if on_delta:
+            await on_delta('Fallback ok.')
+        return LLMResponse(chunks=['Fallback ok.'], finish_reason='stop')
+
+    monkeypatch.setattr(harness, 'complete_headless', fake_complete_headless)
+
+    fb_agent = _make_agent(
+        agent_id='asst-fb-owner',
+        name='Assistant',
+        owner_id='u1',
+        llm=LLM(provider='claude-code', model='claude-opus-5-6'),
+        tools=[_make_tool('Memory')],
+    )
+    await fb_agent.save()
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        resp = await client.post('/agents/asst-fb-owner/quick-ask', json={'message': 'Hello'})
+    assert resp.status_code == 200
+    assert observed_owners == [{'user_id': 'u1', 'agent_id': 'asst-fb-owner'}]
+
+    # 4. L5: API-key caller clears outer question_turn_ctx in _run_full_session_turn
+    #    and QuickAskBridgeInterceptor!
+    outer_tok = question_broker.question_turn_ctx.set(
+        question_broker.QuestionTurnContext(
+            emit=lambda _e: asyncio.sleep(0),  # type: ignore[arg-type]
+            session_id='outer',
+            stream_id='outer-stream',
+            user_key='u1',
+            agent_name='Outer',
+        )
+    )
+    seen_qctx: list[Any] = []
+
+    async def capture_qctx_session(self, message, ag, *, output=None, **kwargs):
+        seen_qctx.append(question_broker.question_turn_ctx.get())
+        if output:
+            await output({'type': 'generate', 'content': 'ok'})
+
+    async def capture_qctx_tools(self, tool_calls, interface='web'):
+        seen_qctx.append(question_broker.question_turn_ctx.get())
+        return {
+            'type': 'tool_calls_result',
+            'result': [{'tool_call_id': tool_calls[0]['tool_call_id'], 'data': 'ok', 'success': True}],
+        }
+
+    monkeypatch.setattr(Session, '__call__', capture_qctx_session)
+    monkeypatch.setattr(Agent, 'call_tools', capture_qctx_tools)
+    try:
+        sess_key = Session(id='s-apikey-ctx', agent_id=api_agent.id, user_id='u1')
+
+        async def _noop_emit(ev: str, p: dict[str, Any]) -> None:
+            pass
+
+        await qa._run_full_session_turn(
+            session=sess_key,
+            agent=api_agent,
+            message='hi',
+            tool_context=None,
+            emit=_noop_emit,
+            timeout=5.0,
+            on_first_token=lambda: None,
+            user_key='u1',
+            agent_name='Assistant',
+            caller_limit='api_key',
+            is_api_key=True,
+        )
+        inter_api = qa.QuickAskBridgeInterceptor(
+            agent=api_agent, agent_copy=api_agent, session=sess_key, user_key='u1',
+            agent_id=api_agent.id, agent_name='Assistant', caller_limit='api_key',
+            tool_context=None, emit=_noop_emit, target_window=None,
+            fallback_goal='hi', is_api_key=True,
+        )
+        await inter_api('Memory', {'arg': 'x'})
+        assert seen_qctx == [None, None]
+    finally:
+        question_broker.question_turn_ctx.reset(outer_tok)
+
+    # 5. L5: Direct /show emits meta.mode == 'show'.
+    show_agent = _make_agent(
+        agent_id='asst-show-meta',
+        name='Assistant',
+        owner_id='u1',
+        llm=LLM(provider='openai', model='gpt-5.4', api_key='sk-test'),
+        tools=[_make_tool('Show On Screen'), _make_tool('Look At Window')],
+    )
+    await show_agent.save()
+
+    async def fake_direct_show(ag, window_id, goal, *, fast_llm=None):
+        return ToolOutcome.success('Highlighted.')
+
+    monkeypatch.setattr(qa, '_run_direct_show', fake_direct_show)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        r_show = await client.post(
+            '/agents/asst-show-meta/quick-ask',
+            json={
+                'message': '/show Save button',
+                'target_window': {'window_id': 888, 'app': 'Chrome', 'title': 'Settings'},
+            },
+        )
+    assert r_show.status_code == 200
+    ev_show = _parse_sse(r_show.text)
+    meta_show = next(p for ev, p in ev_show if ev == 'meta')
+    assert meta_show['mode'] == 'show'
+    run_show = chat_runs.get_run('u1', meta_show['session_id'])
+    if run_show is not None:
+        await _wait_run_done(run_show)

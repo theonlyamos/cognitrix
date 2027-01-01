@@ -1232,3 +1232,46 @@ async def test_l2_peer_write_error_outbox_wakeup_and_release_session_id():
     assert p.release(e_sess, session_id='') is True
     assert e_sess.session_id == ''
     await p.ashutdown_all(include_active=True)
+
+
+async def test_has_idle_matches_acquire_mcp_session_id_and_has_active():
+    """L3 + M2: has_idle() enforces acquire()'s mcp_enabled/session_id contract,
+    and has_active() accurately detects live in-use processes for a PoolKey."""
+    p = HarnessPool(idle_ttl=600, max_per_key=4, max_total=8, stop_fn=lambda proc: proc.kill())
+    loop = asyncio.get_running_loop()
+    pk_mcp = _make_key(mcp_enabled=True, caller_id='qa:u:u1|a:a1', tools_hash='th1')
+    pk_nomcp = _make_key(mcp_enabled=False, caller_id='qa:u:u1|a:a1')
+
+    try:
+        # 1. Active entry: has_active=True, has_idle=False.
+        e1 = _make_entry(pk_mcp, session_id='sess-1', bridge=_FakeBridge(), loop=loop)
+        p.register_active(e1)
+        assert p.has_active(pk_mcp, loop=loop) is True
+        assert p.has_active(pk_nomcp, loop=loop) is False
+        assert p.has_idle(pk_mcp, session_id='', loop=loop) is False
+        assert p.has_idle(pk_mcp, session_id='sess-1', loop=loop) is False
+
+        # 2. Released with non-empty session_id on mcp_enabled=True:
+        #    has_idle(session_id='') MUST be False (matching acquire(session_id='') -> None),
+        #    while has_idle(session_id='sess-1') is True!
+        assert p.release(e1, session_id='sess-1', reusable=True) is True
+        assert p.has_active(pk_mcp, loop=loop) is False
+        assert p.has_idle(pk_mcp, session_id='', loop=loop) is False
+        assert p.acquire(pk_mcp, session_id='', loop=loop) is None
+        assert p.has_idle(pk_mcp, session_id='sess-other', loop=loop) is False
+        assert p.has_idle(pk_mcp, session_id='sess-1', loop=loop) is True
+        assert p.acquire(pk_mcp, session_id='sess-1', loop=loop) is e1
+
+        # 3. Released with empty session_id on mcp_enabled=True: eligible for session_id=''.
+        assert p.release(e1, session_id='', reusable=True) is True
+        assert p.has_idle(pk_mcp, session_id='', loop=loop) is True
+        assert p.has_idle(pk_mcp, session_id='any-sess', loop=loop) is True
+
+        # 4. mcp_enabled=False allows cross-session fallback just like acquire().
+        e2 = _make_entry(pk_nomcp, session_id='s-nomcp', loop=loop)
+        p.register_active(e2)
+        assert p.release(e2, session_id='s-nomcp', reusable=True) is True
+        assert p.has_idle(pk_nomcp, session_id='', loop=loop) is True
+        assert p.acquire(pk_nomcp, session_id='', loop=loop) is e2
+    finally:
+        await p.ashutdown_all(include_active=True)

@@ -798,9 +798,13 @@ class HarnessPool:
         self,
         pool_key: PoolKey,
         *,
+        session_id: str = '',
         loop: asyncio.AbstractEventLoop | None = None,
     ) -> bool:
-        """True when a healthy, non-expired idle process already exists for ``pool_key``."""
+        """True when an eligible healthy, non-expired idle process exists for ``pool_key``.
+
+        Matches ``acquire()`` eligibility for ``session_id`` and ``mcp_enabled``.
+        """
         if not self.is_enabled():
             return False
         target_loop = loop if loop is not None else _current_loop()
@@ -817,6 +821,32 @@ class HarnessPool:
                 ):
                     continue
                 if ttl <= 0 or (now - entry.last_used_at) >= ttl:
+                    continue
+                if not _is_healthy(entry):
+                    continue
+                eligible = (
+                    (bool(session_id) and entry.session_id == session_id)
+                    or (not pool_key.mcp_enabled or not entry.session_id)
+                )
+                if eligible:
+                    return True
+            return False
+
+    def has_active(
+        self,
+        pool_key: PoolKey,
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> bool:
+        """True when a live, in-use pooled process is currently active for ``pool_key``."""
+        target_loop = loop if loop is not None else _current_loop()
+        with self._lock:
+            for entry in self._entries.values():
+                if not entry.in_use or entry.pool_key != pool_key:
+                    continue
+                if entry.loop is not None and (
+                    entry.loop.is_closed() or target_loop is None or entry.loop is not target_loop
+                ):
                     continue
                 if _is_healthy(entry):
                     return True

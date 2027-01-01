@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import hashlib
 import inspect
 import json
 import logging
@@ -355,6 +356,8 @@ def _resolve_harness_fast_llm(
     except Exception:
         logger.debug('Could not build harness fast LLM for %s:%s', key, fast_model, exc_info=True)
         return None
+    if backup.known_down(candidate):
+        return None
 
     if original_tag and (key != base_key or fast_model != base_model):
         try:
@@ -435,7 +438,7 @@ def resolve_quick_ask_llm(
     ):
         return base_llm, False
 
-    from cognitrix.providers import backup, side
+    from cognitrix.providers import backup, harness, side
     from cognitrix.providers.harness import is_harness
 
     base_provider = str(getattr(base_llm, 'provider', '') or '').strip().lower()
@@ -447,10 +450,11 @@ def resolve_quick_ask_llm(
     raw_override = quick_ask_model_override()
     if raw_override:
         ov_prov, ov_model = backup.parse_choice(raw_override)
-        if ov_prov and is_harness(ov_prov):
+        ov_harness = harness.harness_key(ov_prov) if ov_prov else ''
+        if ov_harness:
             harness_ov = _resolve_harness_fast_llm(
                 base_llm,
-                provider=ov_prov,
+                provider=ov_harness,
                 explicit_model=ov_model,
                 original_tag=original_tag,
             )
@@ -2316,7 +2320,7 @@ async def _run_full_session_turn(
             agent_name=resolved_agent_name,
         ))
         if not is_api_key
-        else None
+        else question_turn_ctx.set(None)
     )
     clear_token = turn_llm_override.set(None)
     ctx_mgr = speed_context if speed_context is not None else contextlib.nullcontext()
@@ -2346,28 +2350,56 @@ async def _run_full_session_turn(
         return served_tier, 'Generation timed out'
     finally:
         turn_llm_override.reset(clear_token)
-        if question_token is not None:
+        if not is_api_key:
             cancel_questions_for_stream(user_key, stream_id)
-            question_turn_ctx.reset(question_token)
+        question_turn_ctx.reset(question_token)
         web_turn_ctx.reset(approval_token)
 
 
 # ── Warm Curated-MCP Harness Fast Triage & Pre-Warm ──────────────────────────
 
 
-def quick_ask_empty_dir() -> str:
-    """Return a stable, owner-only, empty directory for Quick Ask fast triage harnesses.
+def quick_ask_empty_dir(
+    user_key: str = '',
+    agent_id: str = '',
+    *,
+    clean: bool = False,
+) -> str:
+    """Return an owner-only empty directory scoped per ``(user_key, agent_id)``.
 
-    Never points at any user workspace or repository.
+    Never points at any user workspace or repository. When ``clean=True`` is
+    passed (e.g. before spawning a fresh cold process), any stray files or
+    subdirectories left inside the scoped directory are removed.
     """
     from cognitrix.config import settings
 
-    folder = Path(settings.workdir) / 'quick-ask-empty'
+    base = Path(settings.workdir) / 'quick-ask-empty'
+    base.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(base, 0o700)
+    except OSError:
+        pass
+    uk = str(user_key or '').strip()
+    aid = str(agent_id or '').strip()
+    if uk or aid:
+        digest = hashlib.sha256(f'{uk}\0{aid}'.encode()).hexdigest()[:24]
+        folder = base / f'scope-{digest}'
+    else:
+        folder = base / 'default'
     folder.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(folder, 0o700)
     except OSError:
         pass
+    if clean:
+        for child in list(folder.iterdir()):
+            try:
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    child.unlink(missing_ok=True)
+            except OSError:
+                pass
     return str(folder)
 
 
@@ -2375,6 +2407,63 @@ async def quick_ask_deny_native_approver(name: str, params: dict[str, Any]) -> t
     """Deny all native CLI file/shell tools during Quick Ask fast triage."""
     _ = (name, params)
     return False, QUICK_ASK_NATIVE_TOOL_DENIED
+
+
+async def _reject_quick_ask_elicitation(_spec: Any) -> Any:
+    """Reject any CLI-initiated elicitation prompt during Quick Ask fast triage or pre-warm."""
+    from cognitrix.questions.broker import QuestionChannelUnavailable
+
+    raise QuestionChannelUnavailable('Quick Ask fast triage does not allow CLI elicitation prompts.')
+
+
+def _normalize_harness_history(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normalize Cognitrix ``session.chat`` entries for ``harness.first_message()``.
+
+    Ensures user/assistant/tool/system roles are lowercased, assistant
+    ``tool_calls`` expose ``function.name`` for ``harness._transcript()``,
+    screenshots/images render as ``'[an image]'`` instead of raw blob/base64
+    URIs, and inline ``<think>`` blocks are stripped from assistant text.
+    """
+    from cognitrix.providers.base import STEER_NOTE, LLMManager, strip_thinking
+
+    normalized: list[dict[str, Any]] = []
+    for fm in messages or ():
+        if not isinstance(fm, dict):
+            continue
+        msg_type = str(fm.get('type') or 'text').strip().lower()
+        role = LLMManager._normalize_role(str(fm.get('role') or 'user'))
+        if msg_type in ('screenshot', 'image'):
+            normalized.append({'role': role, 'content': '[an image]'})
+            continue
+        content = fm.get('content', '')
+        tool_calls = fm.get('tool_calls')
+        if tool_calls:
+            norm_calls: list[dict[str, Any]] = []
+            for tc in tool_calls:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get('function') if isinstance(tc.get('function'), dict) else {}
+                raw_name = tc.get('name') or fn.get('name') or ''
+                norm_name = str(raw_name).replace(' ', '_')
+                norm_calls.append({
+                    'function': {
+                        **fn,
+                        'name': norm_name,
+                    },
+                })
+            normalized.append({
+                'role': 'assistant',
+                'content': content if isinstance(content, str) else '',
+                'tool_calls': norm_calls,
+            })
+            continue
+        if msg_type == 'steer':
+            normalized.append({'role': 'user', 'content': STEER_NOTE + str(content or '')})
+            continue
+        if role == 'assistant' and isinstance(content, str) and '<think>' in content:
+            content = strip_thinking(content)
+        normalized.append({'role': role, 'content': content})
+    return normalized
 
 
 def _build_quick_ask_claude_command(
@@ -2420,7 +2509,15 @@ def _build_quick_ask_rpc_command(
     tools_url: str | None,
     timeout: float = 300.0,
 ) -> tuple[list[str], dict[str, str], list[dict[str, Any]]]:
-    """Build a locked-down RPC/ACP command for Quick Ask fast triage with native tools blocked."""
+    """Build a Quick Ask fast-triage RPC/ACP command with strongest verified CLI lockdown.
+
+    ``opencode`` enforces strict CLI-layer tool and MCP denial via
+    ``OPENCODE_CONFIG_CONTENT``. ``codex``, ``copilot-cli``, and
+    ``antigravity-cli`` combine their strongest verified CLI flags with the
+    deny-all ``quick_ask_deny_native_approver`` permission handler; upstream
+    CLI limitations remain where those CLIs do not expose flags to block
+    auto-allowed read-only host access or user-configured MCP servers.
+    """
     from cognitrix.providers import acp_registry, harness, harness_rpc
     from cognitrix.providers.harness_bridge import SERVER_NAME
 
@@ -2476,6 +2573,7 @@ def _build_quick_ask_rpc_command(
             '--mode', 'plan',
             '--deny-tool', 'shell',
             '--deny-tool', 'write',
+            '--reasoning-effort=low',
         ]
         if model:
             argv += [f'--model={model}']
@@ -2691,6 +2789,8 @@ class QuickAskBridgeInterceptor:
             )
             if perm_block is not None:
                 return (perm_block.text or 'Blocked by computer-use policy.', False, [])
+            if self.intercepted:
+                return ('Turn already handed off.', True, [])
 
             self.natural_skydive = natural_sky
             self._trigger_intercept()
@@ -2717,7 +2817,7 @@ class QuickAskBridgeInterceptor:
                 ev_type = str(event.get('type') or 'question_request')
                 await self.emit(ev_type, {**event, 'session_id': self.sid})
 
-        stream_id = f'quick-ask-{self.sid}'
+        stream_id = f'quick-ask-{self.sid}-{tcid}'
         exec_token = set_execution_context(self.tool_context) if self.tool_context is not None else None
         artifact_token = set_session(
             self.sid,
@@ -2743,7 +2843,7 @@ class QuickAskBridgeInterceptor:
                 agent_name=self.agent_name,
             ))
             if not self.is_api_key
-            else None
+            else question_turn_ctx.set(None)
         )
         images_token, round_images = misc_tools.start_image_collection()
         worked = False
@@ -2781,7 +2881,8 @@ class QuickAskBridgeInterceptor:
                     'content': '',
                     'tool_calls': [tool_call],
                 }
-                self.completed_steps.append((assistant_step, processed_list, ext_images))
+                if not self.intercepted:
+                    self.completed_steps.append((assistant_step, processed_list, ext_images))
             else:
                 text = str(tool_result or '')
                 worked = bool(text)
@@ -2795,21 +2896,22 @@ class QuickAskBridgeInterceptor:
             return (text, False, [])
         finally:
             misc_tools.end_image_collection(images_token)
-            if question_token is not None:
+            if not self.is_api_key:
                 cancel_questions_for_stream(self.user_key, stream_id)
-                question_turn_ctx.reset(question_token)
+            question_turn_ctx.reset(question_token)
             web_turn_ctx.reset(approval_token)
             reset_session(artifact_token)
             if exec_token is not None:
                 reset_execution_context(exec_token)
-            with contextlib.suppress(Exception):
-                await self.emit('tool_status', {
-                    'tool_name': name,
-                    'label': label or name,
-                    'status': 'done' if worked else 'error',
-                    'tool_call_id': tcid,
-                    'session_id': self.sid,
-                })
+            if not self.intercepted:
+                with contextlib.suppress(Exception):
+                    await self.emit('tool_status', {
+                        'tool_name': name,
+                        'label': label or name,
+                        'status': 'done' if worked else 'error',
+                        'tool_call_id': tcid,
+                        'session_id': self.sid,
+                    })
 
 
 def _persist_completed_interceptor_steps(
@@ -2853,8 +2955,11 @@ async def _run_headless_fast_fallback(
     start_mono: float,
     deadline: float,
     agent_name: str,
+    user_key: str = '',
+    agent_id: str = '',
 ) -> QuickAskOutcome:
     """Honest tool-free streaming fallback via ``HeadlessHarnessLLM`` when MCP bridge fails."""
+    from cognitrix import usage as usage_log
     from cognitrix.agents import right_now
     from cognitrix.providers import side
 
@@ -2887,24 +2992,29 @@ async def _run_headless_fast_fallback(
     streamed_text = ''
     last_response: Any = None
     provider_error: str | None = None
-    async with asyncio.timeout(remaining):
-        result = await headless_llm(prompt_messages, stream=True, tools=None)
-        if hasattr(result, '__aiter__'):
-            async_iter = result
-        else:
-            async def _one(val: Any = result):
-                yield val
-            async_iter = _one()
-        async for resp in async_iter:
-            last_response = resp
-            if getattr(resp, 'error', None):
-                provider_error = str(resp.error)
-                break
-            chunk = getattr(resp, 'current_chunk', '') or ''
-            if chunk:
-                note_first_token()
-                streamed_text += chunk
-                await emit('chunk', {'content': chunk})
+    usage_token = usage_log.set_owner(user_key, agent_id) if (user_key or agent_id) else None
+    try:
+        async with asyncio.timeout(remaining):
+            result = await headless_llm(prompt_messages, stream=True, tools=None)
+            if hasattr(result, '__aiter__'):
+                async_iter = result
+            else:
+                async def _one(val: Any = result):
+                    yield val
+                async_iter = _one()
+            async for resp in async_iter:
+                last_response = resp
+                if getattr(resp, 'error', None):
+                    provider_error = str(resp.error)
+                    break
+                chunk = getattr(resp, 'current_chunk', '') or ''
+                if chunk:
+                    note_first_token()
+                    streamed_text += chunk
+                    await emit('chunk', {'content': chunk})
+    finally:
+        if usage_token is not None:
+            usage_log.reset_owner(usage_token)
 
     if provider_error:
         await emit('error', {'detail': provider_error})
@@ -2962,12 +3072,15 @@ async def run_harness_fast_triage(
 ) -> QuickAskOutcome:
     """Run Quick Ask Fast Triage on a warm curated-MCP CLI/ACP harness.
 
-    Runs inside an empty throwaway/pool directory with ALL native CLI file &
-    shell tools blocked, lending ONLY curated Quick Ask tools +
-    ``escalate_to_agent`` over the loopback MCP ``Bridge``. Intercepts
-    ``escalate_to_agent`` and Natural Skydive calls immediately and falls back
-    honestly to tool-free streaming ``HeadlessHarnessLLM`` if MCP bridge setup
-    fails.
+    Runs inside an empty per-scope/throwaway directory with the strongest
+    verified CLI lockdown (strict zero-tool/MCP isolation on ``claude-code``
+    and ``opencode``; read-only/plan flags plus deny-all native permission
+    approver on ``codex``, ``copilot-cli``, and ``antigravity-cli``, subject to
+    upstream CLI limits on auto-allowed read-only host access), lending ONLY
+    curated Quick Ask tools + ``escalate_to_agent`` over the loopback MCP
+    ``Bridge``. Intercepts ``escalate_to_agent`` and Natural Skydive calls
+    immediately and falls back honestly to tool-free streaming
+    ``HeadlessHarnessLLM`` if MCP bridge setup fails.
     """
     from cognitrix import usage as usage_log
     from cognitrix.agents import right_now
@@ -2976,6 +3089,7 @@ async def run_harness_fast_triage(
     from cognitrix.providers import acp_protocol, acp_registry, harness, harness_pool, harness_rpc
     from cognitrix.providers.base import record_usage
     from cognitrix.providers.harness_bridge import SERVER_NAME, Bridge, lendable
+    from cognitrix.questions.broker import question_turn_ctx
     from cognitrix.sessions.base import live_session
     from cognitrix.sessions.context import _trim_to_valid_start, shape_history
     from cognitrix.sessions.resume import ContinueTurn
@@ -3056,6 +3170,7 @@ async def run_harness_fast_triage(
             max_past_turns=_FAST_HISTORY_MAX_TURNS,
         )
     )
+    harness_past_messages = _normalize_harness_history(past_messages)
     view_note: str | None = None
     if not is_api_key:
         view_note = await right_now.active_view_note(
@@ -3120,7 +3235,7 @@ async def run_harness_fast_triage(
 
     try:
         if is_rpc:
-            cwd = quick_ask_empty_dir()
+            cwd = await asyncio.to_thread(quick_ask_empty_dir, user_key, agent_id)
             pool_key = _build_quick_ask_pool_key(
                 key=key,
                 program=program,
@@ -3131,7 +3246,12 @@ async def run_harness_fast_triage(
                 agent_id=agent_id,
             )
             if pool_key is not None:
-                pooled = harness_pool.pool.acquire(pool_key, session_id='', loop=loop)
+                pooled = await asyncio.to_thread(
+                    harness_pool.pool.acquire,
+                    pool_key,
+                    session_id='',
+                    loop=loop,
+                )
                 if pooled is not None:
                     pooled_reused = True
                     if pooled.bridge is not None:
@@ -3140,23 +3260,27 @@ async def run_harness_fast_triage(
                             harness_rpc.is_acp_key(key)
                             and key not in harness._PROCESS_SCOPED_MCP_KEYS
                         )
+                        bridge_ctx = contextvars.copy_context()
+                        bridge_ctx.run(question_turn_ctx.set, None)
                         harness._rebind_bridge(
                             bridge,
                             tools=lent,
                             call_tool=interceptor,
                             approve=None,
                             allow_approve=False,
-                            context=contextvars.copy_context(),
+                            context=bridge_ctx,
                             rotate_token=rotate_token,
                         )
             if bridge is None:
                 try:
+                    bridge_ctx = contextvars.copy_context()
+                    bridge_ctx.run(question_turn_ctx.set, None)
                     bridge = await Bridge(
                         tools=lent,
                         call_tool=interceptor,
                         approve=None,
                         allow_approve=False,
-                        context=contextvars.copy_context(),
+                        context=bridge_ctx,
                     ).start()
                 except Exception as exc:
                     logger.warning(
@@ -3167,6 +3291,15 @@ async def run_harness_fast_triage(
                     fallback_to_headless = True
 
             if not fallback_to_headless and bridge is not None:
+                if not pooled_reused and not (
+                    pool_key is not None and harness_pool.pool.has_active(pool_key, loop=loop)
+                ):
+                    cwd = await asyncio.to_thread(
+                        quick_ask_empty_dir,
+                        user_key,
+                        agent_id,
+                        clean=True,
+                    )
                 remaining_setup = max(0.05, deadline - time.monotonic())
                 argv, env_extra, session_servers = _build_quick_ask_rpc_command(
                     key,
@@ -3203,6 +3336,7 @@ async def run_harness_fast_triage(
                     event_type=harness.Event,
                     mode='read_only',
                     mcp_bridge=mcp_over_acp,
+                    ask_question=_reject_quick_ask_elicitation,
                     initialized_caps=pooled.metadata.get('acp_caps') if pooled_reused and pooled is not None else None,
                     raw_init_result=pooled.metadata.get('raw_init') if pooled_reused and pooled is not None else None,
                     already_initialized=bool(
@@ -3210,8 +3344,10 @@ async def run_harness_fast_triage(
                     ),
                     enable_mcp_over_acp=mcp_over_acp is not None,
                     auth_method=custom_auth_method,
+                    supports_elicitation=False,
                 )
                 turn_ctx = contextvars.copy_context()
+                turn_ctx.run(question_turn_ctx.set, None)
                 if pooled_reused and pooled is not None and pooled.peer is not None and pooled.peer_task is not None:
                     proc = pooled.proc
                     queue = pooled.queue
@@ -3246,7 +3382,7 @@ async def run_harness_fast_triage(
 
                 lent_note = _quick_ask_lent_tools_note(key, bridge.tool_names())
                 prompt_text = lent_note + harness.first_message(
-                    system_prompt, past_messages, composed_user_message
+                    system_prompt, harness_past_messages, composed_user_message
                 )
 
                 async def _drive_rpc() -> None:
@@ -3294,17 +3430,17 @@ async def run_harness_fast_triage(
         else:
             # claude-code one-shot curated-MCP fast triage in an empty throwaway directory.
             tmp_dir = await asyncio.to_thread(tempfile.mkdtemp, prefix='cognitrix-qa-claude-')
+            with contextlib.suppress(OSError):
+                await asyncio.to_thread(os.chmod, tmp_dir, 0o700)
             try:
-                os.chmod(tmp_dir, 0o700)
-            except OSError:
-                pass
-            try:
+                bridge_ctx = contextvars.copy_context()
+                bridge_ctx.run(question_turn_ctx.set, None)
                 bridge = await Bridge(
                     tools=lent,
                     call_tool=interceptor,
                     approve=None,
                     allow_approve=False,
-                    context=contextvars.copy_context(),
+                    context=bridge_ctx,
                 ).start()
             except Exception as exc:
                 logger.warning(
@@ -3316,11 +3452,12 @@ async def run_harness_fast_triage(
 
             if not fallback_to_headless and bridge is not None:
                 settings_file = str(Path(tmp_dir) / 'mcp-config.json')
-                Path(settings_file).write_text(
+                await asyncio.to_thread(
+                    Path(settings_file).write_text,
                     json.dumps({'mcpServers': {SERVER_NAME: {'type': 'http', 'url': bridge.url}}}),
                     encoding='utf-8',
                 )
-                prompt_file = harness.prompt_file_for(system_prompt)
+                prompt_file = await asyncio.to_thread(harness.prompt_file_for, system_prompt)
                 remaining_setup = max(0.05, deadline - time.monotonic())
                 argv, env_extra = _build_quick_ask_claude_command(
                     program,
@@ -3331,7 +3468,7 @@ async def run_harness_fast_triage(
                     fast=bool(getattr(fast_llm, 'fast_mode', False)),
                 )
                 lent_note = _quick_ask_lent_tools_note(key, bridge.tool_names())
-                stdin_text = lent_note + harness.first_message('', past_messages, composed_user_message)
+                stdin_text = lent_note + harness.first_message('', harness_past_messages, composed_user_message)
                 queue = asyncio.Queue()
                 events = asyncio.Queue()
                 proc = harness._spawn(argv, stdin_text, tmp_dir, env_extra, loop, queue, keep_open=False)
@@ -3439,18 +3576,47 @@ async def run_harness_fast_triage(
         raise
     finally:
         # Always tear down or cleanly park the fast harness turn BEFORE any handoff.
+        # Shield critical cleanup awaits so double-cancellation never leaks a
+        # subprocess or HTTP bridge, and re-raise cancellation only after all
+        # resources have been released.
+        cancel_exc: BaseException | None = None
+
+        async def _await_cancelled(task_to_wait: asyncio.Task[Any]) -> None:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task_to_wait
+
+        async def _run_cleanup(coro: Awaitable[Any]) -> Any:
+            nonlocal cancel_exc
+            task = asyncio.ensure_future(coro)
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as exc:
+                    if cancel_exc is None:
+                        cancel_exc = exc
+                except Exception:
+                    return None
+            with contextlib.suppress(BaseException):
+                return task.result()
+            return None
+
         try:
+            # 1. Send protocol cancel (session/cancel or turn/interrupt) BEFORE
+            #    cancelling worker_task (which sets driver.finished = True).
+            if driver is not None and (not turn_succeeded or interceptor.intercepted):
+                await _run_cleanup(asyncio.wait_for(driver.cancel(), timeout=2.0))
+                if worker_task is not None and not worker_task.done():
+                    # Brief grace window so the CLI can read session/cancel before teardown.
+                    await _run_cleanup(asyncio.wait({worker_task}, timeout=0.15))
+
             if worker_task is not None and not worker_task.done():
                 worker_task.cancel()
-                with contextlib.suppress(BaseException):
-                    await worker_task
+                await _run_cleanup(_await_cancelled(worker_task))
+
             if pooled is not None:
-                if driver is not None and (not turn_succeeded or interceptor.intercepted):
-                    with contextlib.suppress(Exception):
-                        await driver.cancel()
                 if peer is not None and hasattr(peer, 'unbind_handlers'):
                     peer.unbind_handlers()
-                if turn_succeeded and not interceptor.intercepted and driver is not None:
+                if turn_succeeded and not interceptor.intercepted and cancel_exc is None and driver is not None:
                     if getattr(driver, 'capabilities', None) is not None:
                         pooled.metadata['acp_caps'] = driver.capabilities
                         pooled.metadata['raw_init'] = getattr(driver, '_raw_init_result', None)
@@ -3461,37 +3627,42 @@ async def run_harness_fast_triage(
                     turn_succeeded
                     and not interceptor.intercepted
                     and not errors
+                    and cancel_exc is None
                     and peer is not None
                     and not getattr(peer, 'closed', True)
                     and not getattr(peer, '_write_error', '')
                     and (reading is None or not reading.done())
                     and (bridge is None or pooled.bridge is bridge)
                 )
-                harness_pool.pool.release(pooled, session_id='', reusable=can_reuse)
+                await _run_cleanup(
+                    asyncio.to_thread(
+                        harness_pool.pool.release,
+                        pooled,
+                        session_id='',
+                        reusable=can_reuse,
+                    )
+                )
             else:
-                if driver is not None and (not turn_succeeded or interceptor.intercepted):
-                    with contextlib.suppress(Exception):
-                        await driver.cancel()
                 if reading is not None and not reading.done():
                     reading.cancel()
-                    with contextlib.suppress(BaseException):
-                        await reading
+                    await _run_cleanup(_await_cancelled(reading))
                 if peer is not None and hasattr(peer, 'close'):
                     peer.close('quick ask fast triage finished')
                 if proc is not None:
                     proc.detached = True  # type: ignore[attr-defined]
-                    await asyncio.to_thread(harness._stop, proc)
-                    with contextlib.suppress(Exception):
-                        await asyncio.to_thread(proc.wait, 2)
-                if bridge is not None:
-                    with contextlib.suppress(Exception):
-                        await bridge.stop()
+                    await _run_cleanup(asyncio.to_thread(harness._stop, proc))
+                    await _run_cleanup(asyncio.to_thread(proc.wait, 2))
+
+            if bridge is not None and (pooled is None or pooled.bridge is not bridge):
+                await _run_cleanup(asyncio.wait_for(bridge.stop(), timeout=5.0))
         finally:
             if tmp_dir:
-                await asyncio.to_thread(shutil.rmtree, tmp_dir, ignore_errors=True)
+                await _run_cleanup(asyncio.to_thread(shutil.rmtree, tmp_dir, ignore_errors=True))
             live_session.reset(live_token)
             usage_log.reset_owner(usage_token)
             memory_guard.end_turn(guard_token)
+        if cancel_exc is not None:
+            raise cancel_exc
 
     # ── Post-teardown routing ────────────────────────────────────────────────
 
@@ -3513,6 +3684,8 @@ async def run_harness_fast_triage(
             start_mono=start_mono,
             deadline=deadline,
             agent_name=agent_name,
+            user_key=user_key,
+            agent_id=agent_id,
         )
 
     # 1. Intercepted escalate_to_agent -> inline upgrade or background handoff.
@@ -3520,14 +3693,6 @@ async def run_harness_fast_triage(
         escalation = interceptor.escalation
         esc_mode = escalation['mode']
         esc_reason = escalation['reason'] or None
-        user_saved = False
-        if interceptor.completed_steps:
-            user_saved = _persist_completed_interceptor_steps(
-                session,
-                raw_message=raw_message,
-                steps=interceptor.completed_steps,
-                user_saved=False,
-            )
 
         handoff_agent = agent
         if escalation['brief']:
@@ -3542,6 +3707,14 @@ async def run_harness_fast_triage(
         full_provider, full_model = _llm_info(getattr(agent, 'llm', None))
 
         if esc_mode == 'inline':
+            user_saved = False
+            if interceptor.completed_steps:
+                user_saved = _persist_completed_interceptor_steps(
+                    session,
+                    raw_message=raw_message,
+                    steps=interceptor.completed_steps,
+                    user_saved=False,
+                )
             note_first_token()
             await emit('upgrading', {
                 'reason': escalation['reason'] or 'Switching to full model',
@@ -3602,34 +3775,66 @@ async def run_harness_fast_triage(
             )
 
         # Background handoff on the SAME session_id.
-        if user_saved:
-            await session.save()
-            handoff_msg: Any = ContinueTurn(goal=raw_message)
+        # Verify the session is not already owned by a running background turn
+        # BEFORE mutating session.chat or calling session.save().
+        existing_run = chat_runs.get_run(user_key, sid)
+        if existing_run is not None and existing_run.running:
+            steered_run: chat_runs.ChatRun | None = None
+            if existing_run.can_steer_report(caller_limit):
+                try:
+                    if raw_message and existing_run.steer(raw_message, source='web') is not None:
+                        steered_run = existing_run
+                except Exception:
+                    steered_run = None
+            if steered_run is None:
+                await emit('error', {
+                    'detail': 'This conversation is already running a background turn.',
+                    'code': 'run_busy',
+                })
+                return QuickAskOutcome(
+                    path='escalated_background',
+                    escalated=True,
+                    escalation_mode='background',
+                    escalation_reason=esc_reason,
+                )
+            run, steered = steered_run, True
         else:
-            handoff_msg = raw_message
+            user_saved = False
+            if interceptor.completed_steps:
+                user_saved = _persist_completed_interceptor_steps(
+                    session,
+                    raw_message=raw_message,
+                    steps=interceptor.completed_steps,
+                    user_saved=False,
+                )
+            if user_saved:
+                await session.save()
+                handoff_msg: Any = ContinueTurn(goal=raw_message)
+            else:
+                handoff_msg = raw_message
 
-        try:
-            run, steered = start_background_handoff(
-                user_key=user_key,
-                agent=handoff_agent,
-                session=session,
-                message=handoff_msg,
-                tool_context=tool_context,
-                caller_limit=caller_limit,
-                steer_text=raw_message,
-                target_window=target_window,
-            )
-        except chat_runs.RunBusy:
-            await emit('error', {
-                'detail': 'This conversation is already running a background turn.',
-                'code': 'run_busy',
-            })
-            return QuickAskOutcome(
-                path='escalated_background',
-                escalated=True,
-                escalation_mode='background',
-                escalation_reason=esc_reason,
-            )
+            try:
+                run, steered = start_background_handoff(
+                    user_key=user_key,
+                    agent=handoff_agent,
+                    session=session,
+                    message=handoff_msg,
+                    tool_context=tool_context,
+                    caller_limit=caller_limit,
+                    steer_text=raw_message,
+                    target_window=target_window,
+                )
+            except chat_runs.RunBusy:
+                await emit('error', {
+                    'detail': 'This conversation is already running a background turn.',
+                    'code': 'run_busy',
+                })
+                return QuickAskOutcome(
+                    path='escalated_background',
+                    escalated=True,
+                    escalation_mode='background',
+                    escalation_reason=esc_reason,
+                )
 
         detach()
         launch_ms = (time.monotonic() - start_mono) * 1000.0
@@ -3777,17 +3982,20 @@ async def warm_quick_ask_harness(
     owner_key: str,
     tool_context: Any = None,
     is_api_key: bool = False,
+    mode: QuickAskMode = 'auto',
     wait: bool = False,
 ) -> dict[str, Any]:
     """Pre-warm a poolable RPC/ACP Quick Ask harness process in the background.
 
-    Safe to call repeatedly: enforces host-CLI authority, throttles per
-    ``(user_key, agent_id)`` (15s cooldown), skips non-poolable or already-warm
-    harnesses, and parks the initialized process with an unbound fail-closed
-    MCP bridge.
+    Safe to call repeatedly: enforces host-CLI authority, skips specialist
+    agents unless fast mode is explicitly requested, throttles per
+    ``(user_key, agent_id)`` (15s cooldown), caps global in-flight warm tasks,
+    skips non-poolable, active-turn, or already-warm harnesses, and parks the
+    initialized process with an unbound fail-closed MCP bridge.
     """
     from cognitrix.providers import acp_protocol, acp_registry, harness, harness_pool, harness_rpc
     from cognitrix.providers.harness_bridge import Bridge, lendable
+    from cognitrix.questions.broker import question_turn_ctx
     from cognitrix.tools.utils import (
         HostProcessMode,
         caller_host_process_mode,
@@ -3796,8 +4004,8 @@ async def warm_quick_ask_harness(
         signed_in_host_process_mode,
     )
 
-    _ = owner_key
     agent_id = str(getattr(agent, 'id', '') or '')
+    norm_mode = str(mode or 'auto').strip().lower()
     exec_token = set_execution_context(tool_context) if tool_context is not None else None
     try:
         if (
@@ -3811,11 +4019,18 @@ async def warm_quick_ask_harness(
         ):
             return {'ok': True, 'warmed': False, 'reason': 'host_cli_denied'}
 
+        if norm_mode == 'deep':
+            return {'ok': True, 'warmed': False, 'reason': 'not_fast_mode'}
+
+        is_main = await is_main_assistant_agent(agent, owner_key)
+        if norm_mode == 'auto' and not is_main:
+            return {'ok': True, 'warmed': False, 'reason': 'specialist_agent'}
+
         fast_llm, used_fast = resolve_quick_ask_llm(
             agent,
-            mode='fast',
+            mode='fast' if norm_mode == 'fast' else 'auto',
             retry_full=False,
-            is_main=True,
+            is_main=is_main,
         )
         if not used_fast or not is_harness_fast_triage_llm(fast_llm):
             return {'ok': True, 'warmed': False, 'reason': 'not_harness'}
@@ -3837,6 +4052,11 @@ async def warm_quick_ask_harness(
 
         warm_key = (str(user_key), agent_id)
         now = time.monotonic()
+        # Prune expired cooldown entries so _LAST_WARM_AT stays bounded.
+        cutoff = now - _WARM_COOLDOWN_SECONDS
+        for stale_key in [k for k, ts in _LAST_WARM_AT.items() if ts <= cutoff]:
+            _LAST_WARM_AT.pop(stale_key, None)
+
         last = _LAST_WARM_AT.get(warm_key)
         if warm_key in _WARMING_KEYS or (last is not None and (now - last) < _WARM_COOLDOWN_SECONDS):
             return {
@@ -3853,7 +4073,7 @@ async def warm_quick_ask_harness(
             include_escalate=True,
         )
         lent = lendable([t.to_dict_format() for t in curated_tools])
-        cwd = quick_ask_empty_dir()
+        cwd = await asyncio.to_thread(quick_ask_empty_dir, user_key, agent_id)
         pool_key = _build_quick_ask_pool_key(
             key=key,
             program=program,
@@ -3867,7 +4087,15 @@ async def warm_quick_ask_harness(
             return {'ok': True, 'warmed': False, 'reason': 'not_poolable', 'provider': key}
 
         loop = asyncio.get_running_loop()
-        if harness_pool.pool.has_idle(pool_key, loop=loop):
+        if harness_pool.pool.has_active(pool_key, loop=loop):
+            return {
+                'ok': True,
+                'warmed': False,
+                'reason': 'active_turn',
+                'provider': key,
+                'model': fast_model,
+            }
+        if harness_pool.pool.has_idle(pool_key, session_id='', loop=loop):
             _LAST_WARM_AT[warm_key] = now
             return {
                 'ok': True,
@@ -3877,8 +4105,24 @@ async def warm_quick_ask_harness(
                 'model': fast_model,
             }
 
+        max_inflight = max(1, min(2, harness_pool.pool.max_total))
+        if len(_WARM_TASKS) >= max_inflight:
+            return {
+                'ok': True,
+                'warmed': False,
+                'reason': 'warm_capacity',
+                'provider': key,
+                'model': fast_model,
+            }
+
         _LAST_WARM_AT[warm_key] = now
         _WARMING_KEYS.add(warm_key)
+
+        async def _warm_fail_closed_call_tool(
+            _name: str,
+            _arguments: dict[str, Any],
+        ) -> tuple[str, bool, list[str]]:
+            return ('Bridge is warming; tool calls are disabled.', False, [])
 
         async def _do_warm() -> None:
             bridge: Bridge | None = None
@@ -3887,19 +4131,66 @@ async def warm_quick_ask_harness(
             reading: asyncio.Task[Any] | None = None
             pooled: harness_pool.PooledProcess | None = None
             parked = False
+            cancel_exc: BaseException | None = None
+
+            async def _await_warm_cancelled(task_to_wait: asyncio.Task[Any]) -> None:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task_to_wait
+
+            async def _run_warm_cleanup(coro: Awaitable[Any]) -> Any:
+                nonlocal cancel_exc
+                t = asyncio.ensure_future(coro)
+                while not t.done():
+                    try:
+                        await asyncio.shield(t)
+                    except asyncio.CancelledError as exc:
+                        if cancel_exc is None:
+                            cancel_exc = exc
+                    except Exception:
+                        return None
+                with contextlib.suppress(BaseException):
+                    return t.result()
+                return None
+
             try:
-                bridge = await Bridge(tools=[], call_tool=None, approve=None, allow_approve=False).start()
-                bridge.unbind()
+                warm_cwd = await asyncio.to_thread(
+                    quick_ask_empty_dir,
+                    user_key,
+                    agent_id,
+                    clean=True,
+                )
+                is_process_scoped_mcp = key in harness._PROCESS_SCOPED_MCP_KEYS
+                if is_process_scoped_mcp:
+                    # Process-scoped MCP CLIs (codex, opencode) cache tools/list at startup;
+                    # expose the exact lent schemas while failing closed on any tool call,
+                    # then unbind right before parking idle.
+                    bridge = await Bridge(
+                        tools=lent,
+                        call_tool=_warm_fail_closed_call_tool,
+                        approve=None,
+                        allow_approve=False,
+                    ).start()
+                else:
+                    bridge = await Bridge(
+                        tools=[],
+                        call_tool=None,
+                        approve=None,
+                        allow_approve=False,
+                    ).start()
+                    bridge.unbind()
+
                 argv, env_extra, _servers = _build_quick_ask_rpc_command(
                     key,
                     program,
                     model=fast_model,
-                    cwd=cwd,
+                    cwd=warm_cwd,
                     tools_url=bridge.url,
                 )
+                warm_ctx = contextvars.Context()
+                warm_ctx.run(question_turn_ctx.set, None)
                 queue: asyncio.Queue[Any] = asyncio.Queue()
-                proc = harness._spawn(argv, None, cwd, env_extra, loop, queue, keep_open=False)
-                peer = harness_rpc.Peer(proc, queue, jsonrpc=key != 'codex')
+                proc = harness._spawn(argv, None, warm_cwd, env_extra, loop, queue, keep_open=False)
+                peer = harness_rpc.Peer(proc, queue, jsonrpc=key != 'codex', context=warm_ctx)
                 reading = loop.create_task(peer.run())
                 metadata: dict[str, Any] = {}
                 proto_ver = 0
@@ -3928,9 +4219,13 @@ async def warm_quick_ask_harness(
                         event_type=harness.Event,
                         mode='read_only',
                         mcp_bridge=mcp_over_acp,
+                        ask_question=_reject_quick_ask_elicitation,
                         enable_mcp_over_acp=True,
                         auth_method=custom_auth,
+                        supports_elicitation=False,
                     )
+                    driver.peer = peer
+                    peer.rebind_handlers(driver.on_request, driver.on_notification, context=warm_ctx)
                     caps = await asyncio.wait_for(driver._initialize(peer), timeout=30)
                     metadata['acp_caps'] = caps
                     metadata['raw_init'] = getattr(driver, '_raw_init_result', None)
@@ -3938,6 +4233,8 @@ async def warm_quick_ask_harness(
                     proto_ver = getattr(driver, 'acp_generation', 1)
                 if hasattr(peer, 'unbind_handlers'):
                     peer.unbind_handlers()
+                if is_process_scoped_mcp and bridge is not None:
+                    bridge.unbind()
                 if bool(getattr(proc, '_poolable', isinstance(proc, subprocess.Popen))):
                     pooled = harness_pool.pool.register_active(harness_pool.PooledProcess(
                         pool_key=pool_key,
@@ -3951,27 +4248,34 @@ async def warm_quick_ask_harness(
                         peer_task=reading,
                         metadata=metadata,
                     ))
-                    parked = harness_pool.pool.release(pooled, session_id='', reusable=True)
+                    parked = bool(await asyncio.to_thread(
+                        harness_pool.pool.release,
+                        pooled,
+                        session_id='',
+                        reusable=True,
+                    ))
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 logger.debug('Quick Ask pre-warm failed for %s', key, exc_info=True)
             finally:
                 _WARMING_KEYS.discard(warm_key)
                 if not parked:
                     if pooled is not None:
-                        harness_pool.pool.discard(pooled)
+                        await _run_warm_cleanup(asyncio.to_thread(harness_pool.pool.discard, pooled))
                     else:
                         if reading is not None and not reading.done():
                             reading.cancel()
-                            with contextlib.suppress(BaseException):
-                                await reading
+                            await _run_warm_cleanup(_await_warm_cancelled(reading))
                         if peer is not None and hasattr(peer, 'close'):
                             peer.close('quick ask pre-warm stopped')
                         if proc is not None:
                             proc.detached = True  # type: ignore[attr-defined]
-                            await asyncio.to_thread(harness._stop, proc)
-                        if bridge is not None:
-                            with contextlib.suppress(Exception):
-                                await bridge.stop()
+                            await _run_warm_cleanup(asyncio.to_thread(harness._stop, proc))
+                    if bridge is not None and (pooled is None or pooled.bridge is not bridge):
+                        await _run_warm_cleanup(asyncio.wait_for(bridge.stop(), timeout=5.0))
+                if cancel_exc is not None:
+                    raise cancel_exc
 
         task = loop.create_task(_do_warm(), context=contextvars.Context())
         _WARM_TASKS.add(task)
@@ -4191,7 +4495,7 @@ async def run_quick_ask_turn(
 
                 await emit('meta', {
                     'session_id': sid,
-                    'mode': 'computer',
+                    'mode': 'show' if kind == 'show' else 'computer',
                     'kind': kind,
                     'model': resolved_model,
                     'provider': resolved_provider,

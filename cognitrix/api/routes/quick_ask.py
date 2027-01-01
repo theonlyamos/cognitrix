@@ -230,12 +230,30 @@ async def quick_ask(
 @quick_ask_api.post('/agents/{agent_id}/quick-ask/warm', dependencies=[Depends(require('chat'))])
 async def quick_ask_warm(
     agent_id: str,
+    request: Request,
+    mode: QuickAskMode | None = None,
     ctx: AuthContext = Depends(get_auth_context),
 ) -> dict[str, Any]:
     """Pre-warm a poolable RPC/ACP Quick Ask harness for ``agent_id`` (non-blocking, safe to repeat)."""
     agent = await _visible_agent_or_404(agent_id, ctx)
     if not ctx.agent_allowed(agent.id):
         raise HTTPException(status_code=403, detail='API key not allowed for this agent')
+    requested_mode: QuickAskMode = mode or 'auto'
+    if mode is None:
+        _install_bounded_receive(request, 4096)
+        try:
+            raw_body = await request.body()
+        except _RequestBodyTooLarge as exc:
+            raise _body_limit_error() from exc
+        if raw_body and raw_body.strip():
+            try:
+                parsed = json.loads(raw_body)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                body_mode = str(parsed.get('mode') or '').strip().lower()
+                if body_mode in ('auto', 'fast', 'deep', 'computer', 'show'):
+                    requested_mode = body_mode  # type: ignore[assignment]
     user_key = _user_key(ctx.user)
     owner_key = agent_access.owner_key(ctx.user)
     tool_context = replace(
@@ -249,6 +267,7 @@ async def quick_ask_warm(
         owner_key=owner_key,
         tool_context=tool_context,
         is_api_key=bool(ctx.api_key),
+        mode=requested_mode,
     )
 
 
