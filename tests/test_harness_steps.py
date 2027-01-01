@@ -26,6 +26,12 @@ def test_checklist_tools_constant_and_detection():
     assert harness_tools.is_checklist_tool('', 'todo_list')
     assert harness_tools.is_checklist_tool('mcp__cognitrix__update_steps')
     assert harness_tools.is_checklist_tool('Update steps')
+    assert harness_tools.is_checklist_tool('todo-write')
+    assert harness_tools.is_checklist_tool('todo_write')
+    assert harness_tools.is_checklist_tool('update-to-do-list')
+    assert harness_tools.is_checklist_tool('update_to_do_list')
+    assert harness_tools.is_checklist_tool('update_todo_list')
+    assert harness_tools.is_checklist_tool('update-plan')
 
     assert not harness_tools.is_checklist_tool('todoread')
     assert not harness_tools.is_checklist_tool('Read to-do list', 'todoread')

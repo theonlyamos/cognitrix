@@ -24,14 +24,15 @@ export function turnThought(replies: ChatMessage[], liveRow: ChatMessage | null)
   let key = '';
   for (const m of replies) {
     if (m.role !== 'assistant') continue;
-    const text = m.thinking?.trim() || (m.plain ? '' : thinkingText(m.content));
+    const separated = Boolean(m.plain || m.thinkingStream);
+    const text = m.thinking?.trim() || (separated ? '' : thinkingText(m.content));
     const rowLive = m === liveRow && thinkingLive(m);
     // A block that just opened has no words yet but is already thinking.
     if (!text && !rowLive) continue;
     if (text) parts.push(text);
     if (m.thinkingMs) { ms += m.thinkingMs; timed = true; }
     live = rowLive;
-    key = `${m.id}:${thinkBlocks(m.content)}`;
+    key = `${m.id}:${m.thinkingBlocks ?? thinkBlocks(m.content)}`;
   }
   return parts.length || live ? { text: parts.join('\n\n'), live, ms: timed ? ms : undefined, key } : null;
 }

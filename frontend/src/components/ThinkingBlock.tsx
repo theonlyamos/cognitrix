@@ -11,13 +11,19 @@ interface ThinkRange {
   closed: boolean;
 }
 
+const isOpenThinkAt = (text: string, idx: number) =>
+  text[idx] === '<' && text.slice(idx, idx + 7).toLowerCase() === '<think>';
+
+const isCloseThinkAt = (text: string, idx: number) =>
+  text[idx] === '<' && text.slice(idx, idx + 8).toLowerCase() === '</think>';
+
 /**
  * Find `<think>...</think>` ranges outside Markdown inline code spans and
  * fenced code blocks (both backtick and tilde fences, including unclosed fences
  * while streaming).
  */
 export function findThinkRanges(text: string): ThinkRange[] {
-  if (!text.includes('<think>')) return [];
+  if (!/<think>/i.test(text)) return [];
   const ranges: ThinkRange[] = [];
   const n = text.length;
   let i = 0;
@@ -40,6 +46,43 @@ export function findThinkRanges(text: string): ThinkRange[] {
           const info = text.slice(k + fenceLen, lineEnd);
           // CommonMark: backtick fence info strings cannot contain backticks.
           if (ch === '~' || !info.includes('`')) {
+            if (inThink) {
+              // Inside <think>, only skip a fenced block if a matching closing
+              // fence appears before closing </think> (case-insensitive).
+              let foundClose = false;
+              let pos = lineEnd < n ? lineEnd + 1 : n;
+              if (!/<\/think>/i.test(info)) {
+                while (pos < n) {
+                  let nextNl = text.indexOf('\n', pos);
+                  if (nextNl === -1) nextNl = n;
+                  let c = pos;
+                  while (c < nextNl && (text[c] === ' ' || text[c] === '\t')) c += 1;
+                  let closeLen = 0;
+                  while (c + closeLen < nextNl && text[c + closeLen] === ch) closeLen += 1;
+                  if (closeLen >= fenceLen) {
+                    let tail = c + closeLen;
+                    while (tail < nextNl && (text[tail] === ' ' || text[tail] === '\t' || text[tail] === '\r')) tail += 1;
+                    if (tail === nextNl) {
+                      pos = nextNl < n ? nextNl + 1 : n;
+                      foundClose = true;
+                      break;
+                    }
+                  }
+                  if (/<\/think>/i.test(text.slice(pos, nextNl))) {
+                    break;
+                  }
+                  pos = nextNl < n ? nextNl + 1 : n;
+                }
+              }
+              if (foundClose) {
+                i = pos;
+                continue;
+              }
+              // Unclosed fence or </think> came first: advance past the fence
+              // marker only so </think> is never swallowed.
+              i = k + fenceLen;
+              continue;
+            }
             let pos = lineEnd < n ? lineEnd + 1 : n;
             while (pos < n) {
               let nextNl = text.indexOf('\n', pos);
@@ -71,14 +114,39 @@ export function findThinkRanges(text: string): ThinkRange[] {
       while (i + tickLen < n && text[i + tickLen] === '`') tickLen += 1;
       let j = i + tickLen;
       let closedAt = -1;
+      let sawNewline = false;
       while (j < n) {
         if (text[j] === '\n') {
+          sawNewline = true;
           let blankCheck = j + 1;
           if (blankCheck < n && text[blankCheck] === '\r') blankCheck += 1;
           while (blankCheck < n && (text[blankCheck] === ' ' || text[blankCheck] === '\t')) blankCheck += 1;
           if (blankCheck < n && text[blankCheck] === '\n') break;
           j += 1;
           continue;
+        }
+        if (inThink && isCloseThinkAt(text, j)) {
+          // Only allow an inline code span to contain </think> when it is
+          // tightly quoted on the same line (e.g. `</think>` or `` `</think>` ``);
+          // otherwise abort so a stray backtick cannot swallow a real </think>.
+          if (!sawNewline) {
+            let after = j + 8;
+            while (after < n && (text[after] === ' ' || text[after] === '\t')) after += 1;
+            if (tickLen > 1 && text[after] === '`') {
+              let innerTicks = 0;
+              while (after + innerTicks < n && text[after + innerTicks] === '`') innerTicks += 1;
+              if (innerTicks < tickLen) {
+                after += innerTicks;
+                while (after < n && (text[after] === ' ' || text[after] === '\t')) after += 1;
+              }
+            }
+            let closeLen = 0;
+            while (after + closeLen < n && text[after + closeLen] === '`') closeLen += 1;
+            if (closeLen === tickLen) {
+              closedAt = after + closeLen;
+            }
+          }
+          break;
         }
         if (text[j] === '`') {
           let closeLen = 0;
@@ -98,14 +166,14 @@ export function findThinkRanges(text: string): ThinkRange[] {
 
     // 3. Literal <think> / </think> outside code spans & fences
     if (text[i] === '<') {
-      if (!inThink && text.startsWith('<think>', i)) {
+      if (!inThink && isOpenThinkAt(text, i)) {
         inThink = true;
         thinkStart = i;
         contentStart = i + 7;
         i += 7;
         continue;
       }
-      if (inThink && text.startsWith('</think>', i)) {
+      if (inThink && isCloseThinkAt(text, i)) {
         ranges.push({ start: thinkStart, end: i + 8, contentStart, contentEnd: i, closed: true });
         inThink = false;
         thinkStart = -1;
@@ -202,7 +270,7 @@ export function useThinkingClock(live: boolean, key: string) {
  * keeps its indent. Replies saved as words only come back untouched.
  */
 export const answerWords = (content: string, plain?: boolean) => {
-  if (plain || !content.includes('<think>')) return content;
+  if (plain || !/<think>/i.test(content)) return content;
   return stripInlineThinking(content);
 };
 
@@ -221,7 +289,8 @@ const stripMarkdownInline = (s: string) =>
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/`+([^`]*)`+/g, '$1')
-    .replace(/\*\*|__|~~|\*|_/g, '')
+    .replace(/\*\*|~~|\*/g, '')
+    .replace(/(^|[^\p{L}\p{N}_])(__?)(?=\S)(.*?\S)\2(?=$|[^\p{L}\p{N}_])/gu, '$1$3')
     .replace(/\s+/g, ' ')
     .trim();
 

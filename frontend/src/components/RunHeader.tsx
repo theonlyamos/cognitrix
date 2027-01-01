@@ -106,12 +106,13 @@ export function RunHeader({
   const wrap = cn('mx-auto w-full max-w-3xl px-4 pt-1 sm:px-6', className);
   const displaySteps = steps ?? run.latestSteps;
   if (run.live) {
+    const liveLabel = workingLabel(counted, run.runningTool, run.runningToolSubtitle, gist);
     return (
       <div className={wrap} data-run-header="live">
         <div className="inline-flex min-h-11 max-w-full items-center gap-2 text-[13px] text-fg-dim md:min-h-0">
           <span aria-hidden className="think-bars shrink-0"><i /><i /><i /><i /></span>
-          <span className="min-w-0 truncate tabular-nums">
-            {workingLabel(counted, run.runningTool, run.runningToolSubtitle, gist)}
+          <span className="min-w-0 truncate tabular-nums" title={liveLabel}>
+            {liveLabel}
           </span>
         </div>
         {displaySteps && displaySteps.length > 0 && (

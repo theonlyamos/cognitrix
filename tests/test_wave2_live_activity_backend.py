@@ -519,7 +519,14 @@ async def test_native_api_loop_emits_steps_preview_once_and_wires_gist_tracker(m
         if isinstance(ev, dict):
             events.append(ev)
 
-    await session('Click Chrome and verify', agent, 'web', True, sink, {'type': 'generate', 'action': 'chat'}, True)
+    chat_runs._RUNS.clear()
+    run = chat_runs.start_run('u1', str(agent.id), session.id)
+    run_tok = chat_runs.current_run.set(run)
+    try:
+        await session('Click Chrome and verify', agent, 'web', True, sink, {'type': 'generate', 'action': 'chat'}, True)
+    finally:
+        chat_runs.current_run.reset(run_tok)
+        chat_runs._RUNS.clear()
 
     # Checklist emitted
     assert [e for e in events if e.get('type') == 'run_steps'] == [
@@ -619,6 +626,24 @@ async def test_gist_tracker_gating_and_close_on_exception(monkeypatch):
     await s4('hi', agent, 'cli', True, lambda *a, **k: None, None, False)
     assert created == []
 
+    # Not created for interface='web' when no live chat_runs.current_run is active (REST API / Quick Ask / call_agent)
+    s_no_run = Session(agent_id=str(agent.id))
+    await s_no_run('hi', agent, 'web', True, async_sink, {'type': 'generate', 'action': 'chat'}, False)
+    assert created == []
+
+    # Not created when emit_gists=False even with an active chat_runs.current_run
+    chat_runs._RUNS.clear()
+    s_muted = Session(agent_id=str(agent.id))
+    s_muted.id = 'sess-muted'
+    run_muted = chat_runs.start_run('u1', str(agent.id), s_muted.id)
+    tok_muted = chat_runs.current_run.set(run_muted)
+    try:
+        await s_muted('hi', agent, 'web', True, async_sink, {'type': 'generate', 'action': 'chat'}, False, emit_gists=False)
+    finally:
+        chat_runs.current_run.reset(tok_muted)
+        chat_runs._RUNS.clear()
+    assert created == []
+
     # Created for ws and closed even when provider raises
     async def failing_generate(llm, prompt, stream=False, tools=None, **kwargs):
         raise RuntimeError('boom')
@@ -708,6 +733,7 @@ async def test_cli_harness_wires_gist_tracker_for_reasoning_and_tool_cards(tmp_p
         llm=LLM(provider='claude-code', model='sonnet', api_key='signed-in-cli'),
     )
     session = Session(agent_id=str(agent.id))
+    session.id = 'sess-cli-gist'
     events: list[dict[str, Any]] = []
 
     async def sink(ev: Any) -> None:
@@ -718,7 +744,14 @@ async def test_cli_harness_wires_gist_tracker_for_reasoning_and_tool_cards(tmp_p
         host_process_mode=HostProcessMode.TRUSTED_LOCAL,
         folders=(Folder(str(tmp_path), WRITE, 'work', True),),
     )
-    await session('Check repo', agent, 'web', True, sink, {'type': 'generate', 'action': 'chat'}, True, tool_context=ctx)
+    chat_runs._RUNS.clear()
+    run = chat_runs.start_run('u1', str(agent.id), session.id)
+    run_tok = chat_runs.current_run.set(run)
+    try:
+        await session('Check repo', agent, 'web', True, sink, {'type': 'generate', 'action': 'chat'}, True, tool_context=ctx)
+    finally:
+        chat_runs.current_run.reset(run_tok)
+        chat_runs._RUNS.clear()
 
     assert [e for e in events if e.get('type') == 'run_steps'] == [
         {'type': 'run_steps', 'steps': [{'title': 'Run checks', 'status': 'in_progress'}]}
@@ -1045,3 +1078,518 @@ async def test_agents_generate_and_openai_compat_drop_thinking_and_live_activity
     stream_text = ''.join(stream_lines)
     assert 'Secret reasoning' not in stream_text
     assert 'Clean answer.' in stream_text
+
+
+# ---------------------------------------------------------------------------
+# 6. PR #391 audit regression tests (C1, H1, H2, H3/M3, H5, M1, L1, L2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_c1_saved_reply_event_plain_flag_and_embedded_reasoning_guard(monkeypatch):
+    from cognitrix.sessions.base import _saved_reply_event
+
+    assert _saved_reply_event({'content': 'Hello', 'words_only': True})['plain'] is True
+    assert _saved_reply_event({'content': 'Hello', 'reasoning': 'Thought'})['plain'] is True
+    assert _saved_reply_event({'content': '<think>x</think>Hello'})['plain'] is False
+    ev_tier = _saved_reply_event({'content': '<think>x</think>Hello'}, service_tier='priority')
+    assert ev_tier['plain'] is False
+    assert ev_tier['service_tier'] == 'priority'
+
+    async def no_save(self):
+        return None
+
+    monkeypatch.setattr(Session, 'save', no_save)
+    monkeypatch.setattr('cognitrix.sessions.titles.schedule', lambda *a, **k: None)
+
+    # Embedded-reasoning turn without service_tier must NOT emit reply_saved
+    async def fake_embedded(llm, prompt, stream=False, tools=None, **kwargs):
+        async def gen():
+            r = LLMResponse()
+            r.thinking_embedded = True
+            r.add_chunk('<think>Internal</think>Visible')
+            yield r
+
+        return gen()
+
+    monkeypatch.setattr('cognitrix.providers.base.LLMManager.generate_response', staticmethod(fake_embedded))
+    agent = Agent(
+        name='Pip',
+        system_prompt='Test',
+        tools=[],
+        llm=LLM(provider='openai', api_key='k', model='gpt-5'),
+    )
+    events: list[dict[str, Any]] = []
+
+    async def sink(ev: Any) -> None:
+        if isinstance(ev, dict):
+            events.append(ev)
+
+    s1 = Session(agent_id=str(agent.id))
+    await s1('hi', agent, 'web', True, sink, {'type': 'generate', 'action': 'chat'}, True)
+    assert [e for e in events if e.get('type') == 'reply_saved'] == []
+
+    # Embedded-reasoning turn WITH service_tier emits reply_saved with plain=False
+    async def fake_embedded_tiered(llm, prompt, stream=False, tools=None, **kwargs):
+        async def gen():
+            r = LLMResponse()
+            r.thinking_embedded = True
+            r.timing = {'service_tier': 'priority'}
+            r.add_chunk('<think>Internal</think>Visible')
+            yield r
+
+        return gen()
+
+    monkeypatch.setattr('cognitrix.providers.base.LLMManager.generate_response', staticmethod(fake_embedded_tiered))
+    events.clear()
+    s2 = Session(agent_id=str(agent.id))
+    await s2('hi', agent, 'web', True, sink, {'type': 'generate', 'action': 'chat'}, True)
+    saved = [e for e in events if e.get('type') == 'reply_saved']
+    assert len(saved) == 1
+    assert saved[0]['plain'] is False
+    assert saved[0]['service_tier'] == 'priority'
+
+
+@pytest.mark.asyncio
+async def test_h1_non_answer_collectors_drop_thinking_and_status(monkeypatch):
+    from cognitrix.agents.base import AgentManager
+    from cognitrix.models import Message
+    from cognitrix.swarms import service as swarm_service
+
+    # 1. Quick Ask _run_full_session_turn drops 'status' while preserving 'tool' / 'card_delta'
+    emitted_qa: list[tuple[str, dict[str, Any]]] = []
+
+    async def qa_emit(ev: str, data: dict[str, Any]) -> None:
+        emitted_qa.append((ev, data))
+
+    class FakeQASession:
+        id = 'qa-h1'
+        chat: list[dict[str, Any]] = []
+
+        async def __call__(self, message, agent, *, output, **kwargs):
+            await output({'type': 'status', 'content': 'Running bash...'})
+            await output({'type': 'thinking', 'content': 'Private thoughts'})
+            await output({'type': 'card_delta', 'tool_call_id': 'tc1', 'card': {'title': 'Card'}})
+            await output({'type': 'generate', 'content': 'Clean QA reply.'})
+
+        async def save(self):
+            return None
+
+    _tier, err = await qa._run_full_session_turn(
+        session=FakeQASession(),
+        agent=SimpleNamespace(id='a1', name='Assistant', llm=None),
+        message='hi',
+        tool_context=None,
+        emit=qa_emit,
+        timeout=10.0,
+        on_first_token=lambda: None,
+        user_key='u1',
+        agent_name='Assistant',
+    )
+    assert err is None
+    assert [ev for ev, _ in emitted_qa] == ['card_delta', 'chunk']
+    assert emitted_qa[1][1] == {'content': 'Clean QA reply.'}
+
+    # 2. AgentManager.process_message skips NON_ANSWER_STREAM_TYPES
+    class FakeMsgSession:
+        async def __call__(self, message, agent, interface, stream, output, wsquery):
+            await output({'type': 'thinking', 'content': 'Secret reasoning'})
+            await output({'type': 'status', 'content': 'Working...'})
+            await output({'type': 'run_gist', 'gist': 'Doing work', 'content': 'ignored'})
+            await output({'type': 'start_task', 'content': 'Real reply'})
+
+    fake_llm = LLM(provider='openai', api_key='k', model='gpt-5')
+    monkeypatch.setattr(LLM, 'load_llm', staticmethod(lambda _p: fake_llm))
+    ag = Agent(name='Helper', system_prompt='Test', tools=[], llm=fake_llm)
+    resp = await AgentManager(ag).process_message(
+        Message(sender='Lead', receiver='Helper', content='ping'),
+        FakeMsgSession(),
+    )
+    assert resp.llm_response == 'Real reply'
+
+    # 3. tools/misc.call_agent skips NON_ANSWER_STREAM_TYPES in chunks while still recording to ChatRun
+    class FakeHelperSession:
+        id = 'helper-sess-1'
+
+        def __init__(self, **_kwargs):
+            self.chat = []
+            self.started_by = {}
+
+        async def __call__(self, task, agent, interface, stream, output, wsquery, **kwargs):
+            await output({'type': 'thinking', 'content': 'Helper private thought'})
+            await output({'type': 'status', 'content': 'Helper status'})
+            await output({'type': 'generate', 'content': 'Helper final answer'})
+
+    target_agent = SimpleNamespace(
+        id='target-1',
+        name='Reviewer',
+        owner_id='u1',
+        llm=fake_llm,
+        code_on_my_computer=False,
+    )
+    async def fake_find_visible_agent(_user_id, *, name=None, **_kw):
+        return target_agent if name == 'Reviewer' else None
+
+    monkeypatch.setattr('cognitrix.agents.access.find_visible_agent', fake_find_visible_agent)
+    monkeypatch.setattr('cognitrix.tools.misc.current_execution_context', lambda: ToolExecutionContext(user_id='u1'))
+
+    async def fake_helper_chat(*_a, **_kw):
+        return FakeHelperSession()
+
+    monkeypatch.setattr('cognitrix.tools.misc._helper_chat', fake_helper_chat)
+    chat_runs._RUNS.clear()
+    recorded_events: list[dict[str, Any]] = []
+    orig_start_run = chat_runs.start_run
+
+    def spy_start_run(*a, **kw):
+        r = orig_start_run(*a, **kw)
+        orig_rec = r.record
+
+        def rec(ev):
+            recorded_events.append(ev)
+            orig_rec(ev)
+
+        r.record = rec
+        return r
+
+    monkeypatch.setattr(chat_runs, 'start_run', spy_start_run)
+    try:
+        out_res = await tools_misc.call_agent.run(name='Reviewer', task='Check this')
+    finally:
+        chat_runs._RUNS.clear()
+    out_text = str(getattr(out_res, 'content', out_res))
+    assert 'Helper final answer' in out_text
+    assert 'Helper private thought' not in out_text
+    assert 'Helper status' not in out_text
+    # Live UI run still recorded thinking/status events before capture filtered them
+    assert any(e.get('type') == 'thinking' for e in recorded_events)
+    assert any(e.get('type') == 'status' for e in recorded_events)
+
+    # 4. swarms/service._run_inline skips NON_ANSWER_STREAM_TYPES so thinking-only workers don't pollute chunks
+    ended_calls: list[tuple[str, str, str, str]] = []
+
+    async def fake_worker_turn_ended(swarm_id, worker_name, status, text):
+        ended_calls.append((swarm_id, worker_name, status, text))
+
+    async def fake_refresh_rules(*_a, **_kw):
+        return None
+
+    class FakeInlineSession:
+        def __init__(self, **_kwargs):
+            self.id = 'inline-sess-1'
+            self.chat = [{'role': 'assistant', 'type': 'text', 'content': 'History fallback'}]
+            self.last_turn_error = None
+
+        async def __call__(self, _text, _agent, _iface, _stream, output, _wsquery, **_kw):
+            await output({'type': 'thinking', 'content': 'Inline private thought'})
+            await output({'type': 'status', 'content': 'Inline status'})
+            await output({'type': 'run_gist', 'gist': 'Doing work', 'content': 'ignored'})
+
+    monkeypatch.setattr(swarm_service, '_worker_turn_ended', fake_worker_turn_ended)
+    monkeypatch.setattr(swarm_service, '_counter', lambda *_a, **_kw: (lambda *_x, **_y: None))
+    monkeypatch.setattr(swarm_service, '_refresh_rules', fake_refresh_rules)
+    monkeypatch.setattr(swarm_service, '_launch', lambda _live, _w, a: (a, None, '', None))
+    monkeypatch.setattr(swarm_service, '_set_override', lambda *_a, **_kw: None)
+    monkeypatch.setattr(swarm_service, '_set_worker_limits', lambda *_a, **_kw: None)
+    monkeypatch.setattr(swarm_service, '_time_note', lambda *_a, **_kw: None)
+    monkeypatch.setattr('cognitrix.sessions.base.Session', FakeInlineSession)
+
+    live_obj = SimpleNamespace(
+        lead=ag,
+        ctx=ToolExecutionContext(user_id='u1'),
+        rules={},
+        texts={},
+        inboxes={},
+        worked={},
+        runs={},
+        deadline=0.0,
+        tokens={},
+        on_usage=None,
+    )
+    swarm_obj = SimpleNamespace(id='sw-1', user_id='u1', caller_limit=None, folder='')
+    worker_obj = SimpleNamespace(
+        id='w-1',
+        name='worker-a',
+        role='Analyst',
+        persona='',
+        temporary=False,
+        tools='',
+        kind='',
+        may_edit=False,
+        effort=None,
+        max_tokens=0,
+    )
+    await swarm_service._run_inline(live_obj, swarm_obj, worker_obj, 'do job')
+    assert ended_calls == [('sw-1', 'worker-a', 'complete', '')]
+    assert 'worker-a' in live_obj.worked
+    assert all('Inline private thought' not in str(m) for m in live_obj.worked['worker-a'])
+
+
+@pytest.mark.asyncio
+async def test_h2_and_l2_gemini_normalized_preview_and_last_successful_image_pairing(monkeypatch):
+    img_url = _png_data_url(640, 360)
+    to_thread_calls: list[str] = []
+    real_to_thread = asyncio.to_thread
+
+    async def spy_to_thread(fn, *args, **kwargs):
+        to_thread_calls.append(getattr(fn, '__name__', str(fn)))
+        return await real_to_thread(fn, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, 'to_thread', spy_to_thread)
+
+    t_look = Tool(name='look_at_window', description='look', parameters={})
+    t_click = Tool(name='click_in_window', description='click', parameters={})
+    tool_map = {t.name: t for t in (t_look, t_click)}
+    round_num = [0]
+
+    async def fake_generate(llm, prompt, stream=False, tools=None, **kwargs):
+        round_num[0] += 1
+        cur = round_num[0]
+
+        async def gen():
+            r = LLMResponse()
+            if cur == 1:
+                r.tool_calls = [
+                    {
+                        'name': 'look_at_window',
+                        'tool_call_id': 'tc_look',
+                        'arguments': {'window_id': 3},
+                    },
+                    {
+                        'name': 'click_in_window',
+                        'tool_call_id': 'tc_click',
+                        'arguments': {'window_id': 9, 'x': 500, 'y': 250},
+                    },
+                ]
+                yield r
+            else:
+                r.add_chunk('Done.')
+                yield r
+
+        return gen()
+
+    async def fake_run_tool(self, tool, params, **kwargs):
+        if tool.name == 'look_at_window':
+            tools_misc.queue_image(img_url)
+            return ToolResult(success=True, data="Window 3 'Browser'")
+        # Second preview tool fails without screenshot
+        return ToolResult(success=False, data='Window 9 not found')
+
+    async def no_save(self):
+        return None
+
+    monkeypatch.setattr('cognitrix.providers.base.LLMManager.generate_response', staticmethod(fake_generate))
+    monkeypatch.setattr('cognitrix.agents.base.ToolManager.get_by_name', staticmethod(lambda n: tool_map.get(n)))
+    monkeypatch.setattr('cognitrix.tools.resilient_tool_wrapper.ResilientToolManager.run_tool', fake_run_tool)
+    monkeypatch.setattr(Session, 'save', no_save)
+    monkeypatch.setattr('cognitrix.sessions.titles.schedule', lambda *a, **k: None)
+
+    agent = Agent(
+        name='Gem',
+        llm=LLM(provider='google', api_key='test', model='gemini-2.5-pro'),
+        system_prompt='Test',
+        tools=[t_look, t_click],
+    )
+    session = Session(agent_id=str(agent.id))
+    session.id = 'sess-gem-1'
+    events: list[dict[str, Any]] = []
+
+    async def sink(ev: Any) -> None:
+        if isinstance(ev, dict):
+            events.append(ev)
+
+    await session('Click button', agent, 'web', True, sink, {'type': 'generate', 'action': 'chat'}, True)
+
+    previews = [e for e in events if e.get('type') == 'run_preview']
+    # Start preview for Gemini click_in_window has normalized=True even without 'normalized' param or screenshot
+    start_clicks = [p for p in previews if p.get('tool_name') == 'click_in_window' and 'image' not in p]
+    assert len(start_clicks) >= 1
+    assert all(p['point'] == {'x': 500, 'y': 250, 'normalized': True} for p in start_clicks)
+
+    # L2: round_images attached to the last SUCCESSFUL preview tool (look_at_window on Window 3), NOT failed Window 9
+    with_img = [p for p in previews if 'image' in p]
+    assert len(with_img) == 1
+    assert with_img[0]['tool_name'] == 'look_at_window'
+    assert with_img[0]['window_id'] == 3
+    assert with_img[0]['window_label'] == 'Browser'
+
+    # L1: thumbnailing was offloaded via asyncio.to_thread
+    assert 'build_preview_event' in to_thread_calls
+
+
+@pytest.mark.asyncio
+async def test_h3_group_chat_parallel_hold_disables_gists_and_aclose_awaited(monkeypatch):
+    from cognitrix.teams import group_chat
+
+    created: list[Any] = []
+    aclose_called = [False]
+
+    class SpyAsyncGistTracker:
+        def __init__(self, user_goal: str, agent: Any, emit: Any, **kwargs: Any):
+            created.append(self)
+
+        def record_reasoning(self, text: str) -> None:
+            pass
+
+        def record_tool(self, name: str, params: Any = None, status: str = 'started', result: str = '') -> None:
+            pass
+
+        def maybe_schedule(self) -> bool:
+            return False
+
+        def close(self) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            aclose_called[0] = True
+
+    monkeypatch.setattr(run_gist_mod, 'RunGistTracker', SpyAsyncGistTracker)
+
+    async def no_save(self):
+        return None
+
+    async def ok_generate(llm, prompt, stream=False, tools=None, **kwargs):
+        async def gen():
+            r = LLMResponse()
+            r.add_chunk('hello')
+            yield r
+
+        return gen()
+
+    monkeypatch.setattr(Session, 'save', no_save)
+    monkeypatch.setattr('cognitrix.sessions.titles.schedule', lambda *a, **k: None)
+    monkeypatch.setattr('cognitrix.providers.base.LLMManager.generate_response', staticmethod(ok_generate))
+
+    a1 = Agent(id='a1', name='Alice', system_prompt='A', tools=[], llm=LLM(provider='openai', api_key='k', model='gpt-5'))
+    a2 = Agent(id='a2', name='Bob', system_prompt='B', tools=[], llm=LLM(provider='openai', api_key='k', model='gpt-5'))
+    team = SimpleNamespace(id='t1', name='Team', leader_id='a1', description='')
+    shared = Session(id='team-sess-1', team_id='t1', user_id='u1', chat=[{'role': 'User', 'content': '@all hi'}])
+
+    emitted: list[dict[str, Any]] = []
+
+    async def emit(ev: dict[str, Any]) -> None:
+        emitted.append(ev)
+
+    async def run_agent(agent, scratch, trigger, out):
+        await scratch(
+            trigger,
+            agent,
+            interface='web',
+            stream=True,
+            output=out,
+            wsquery={'type': 'generate', 'action': 'chat_message'},
+            record_history=True,
+            persist_history=False,
+            compact_history=False,
+            emit_gists=not getattr(out, '_buffered', False),
+        )
+
+    chat_runs._RUNS.clear()
+    run = chat_runs.start_run('u1', 'team:t1', shared.id)
+    tok = chat_runs.current_run.set(run)
+    try:
+        # Parallel @all turn uses buffered hold -> NO RunGistTracker created
+        await group_chat.run_group_turn(shared, team, [a1, a2], '@all hi', emit=emit, run_agent=run_agent)
+        assert created == []
+
+        # Direct single-speaker turn (non-buffered) creates tracker and awaits aclose()
+        await shared('Direct hi', a1, 'web', True, emit, {'type': 'generate', 'action': 'chat'}, False)
+        assert len(created) == 1
+        assert aclose_called[0] is True
+    finally:
+        chat_runs.current_run.reset(tok)
+        chat_runs._RUNS.clear()
+
+
+@pytest.mark.asyncio
+async def test_h5_cli_steering_confirm_emits_saved_reply_before_message_delivered():
+    from cognitrix.sessions.base import _CliSteering, _ShownText
+
+    agent = Agent(name='Pip', system_prompt='Test', tools=[], llm=LLM(provider='claude-code', model='sonnet', api_key='k'))
+    session = Session(agent_id=str(agent.id))
+    session.id = 'sess-steer-h5'
+    events: list[dict[str, Any]] = []
+
+    async def sink(ev: Any) -> None:
+        if isinstance(ev, dict):
+            events.append(ev)
+
+    shown = _ShownText()
+    shown.add_reasoning('Weighing option A')
+    shown.add_text('Before steer with `<think>` tag.')
+
+    steer = _CliSteering(session, agent, 'web', sink, {'type': 'generate', 'action': 'chat'}, shown)
+    msg = chat_runs.InboxMessage(content='Actually do B')
+    await steer.confirm([msg])
+
+    kinds = [e.get('type') for e in events]
+    assert 'reply_saved' in kinds
+    assert 'message_delivered' in kinds
+    assert kinds.index('reply_saved') < kinds.index('message_delivered')
+    saved_ev = next(e for e in events if e.get('type') == 'reply_saved')
+    assert saved_ev['plain'] is True
+    assert saved_ev['words'] == 'Before steer with `<think>` tag.'
+    assert saved_ev['thinking'] == 'Weighing option A'
+
+
+@pytest.mark.asyncio
+async def test_m1_chat_run_preview_coalescing_window_id_and_label_preservation():
+    chat_runs._RUNS.clear()
+    try:
+        run = chat_runs.start_run('u1', 'a1', 's-m1')
+        run.record({
+            'type': 'run_preview',
+            'tool_name': 'look_at_window',
+            'window_id': 3,
+            'window_label': 'Chrome - Docs',
+            'image': 'data:image/jpeg;base64,WIN3',
+            'width': 800,
+            'height': 600,
+            'session_id': 's-m1',
+        })
+
+        # Same window with generic 'Window 3' fallback preserves descriptive label + image
+        run.record({
+            'type': 'run_preview',
+            'tool_name': 'click_in_window',
+            'window_id': 3,
+            'window_label': 'Window 3',
+            'point': {'x': 100, 'y': 200, 'normalized': True},
+            'session_id': 's-m1',
+        })
+        prev = next(e for e in run.events if e['type'] == 'run_preview')
+        assert prev['window_id'] == 3
+        assert prev['window_label'] == 'Chrome - Docs'
+        assert prev['image'] == 'data:image/jpeg;base64,WIN3'
+        assert prev['width'] == 800 and prev['height'] == 600
+
+        # Omitted window_id + empty label preserves window_id, descriptive label, and image
+        run.record({
+            'type': 'run_preview',
+            'tool_name': 'click_in_window',
+            'point': {'x': 120, 'y': 220, 'normalized': True},
+            'session_id': 's-m1',
+        })
+        prev = next(e for e in run.events if e['type'] == 'run_preview')
+        assert prev['window_id'] == 3
+        assert prev['window_label'] == 'Chrome - Docs'
+        assert prev['image'] == 'data:image/jpeg;base64,WIN3'
+
+        # Different window_id WITHOUT image clears stale image/dimensions and uses new window's label
+        run.record({
+            'type': 'run_preview',
+            'tool_name': 'click_in_window',
+            'window_id': 9,
+            'window_label': 'Window 9',
+            'point': {'x': 50, 'y': 60, 'normalized': False},
+            'session_id': 's-m1',
+        })
+        prev = next(e for e in run.events if e['type'] == 'run_preview')
+        assert prev['window_id'] == 9
+        assert prev['window_label'] == 'Window 9'
+        assert 'image' not in prev
+        assert 'width' not in prev
+        assert 'height' not in prev
+        assert prev['point'] == {'x': 50, 'y': 60, 'normalized': False}
+    finally:
+        chat_runs._RUNS.clear()

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -36,6 +37,28 @@ TERMINAL_TYPES = frozenset({'turn_complete', 'turn_stopped', 'multistep_result'}
 _MERGEABLE_TYPES = frozenset({'generate', 'thinking'})
 _MERGEABLE_KEYS = frozenset({'type', 'content', 'action', 'complete', 'session_id'})
 _SINGLETON_TYPES = frozenset({'run_steps', 'run_gist', 'run_preview'})
+NON_ANSWER_STREAM_TYPES: frozenset[str] = frozenset({
+    'thinking',
+    'thinking_time',
+    'reply_saved',
+    'run_steps',
+    'run_gist',
+    'run_preview',
+    'status',
+    'tool',
+    'ui_action',
+    'card_delta',
+    'message_delivered',
+    'files_made',
+})
+_GENERIC_WINDOW_LABEL_RE = re.compile(r'^window\s+\d+$', re.I)
+
+
+def _is_generic_window_label(label: Any) -> bool:
+    if not isinstance(label, str):
+        return True
+    stripped = label.strip()
+    return not stripped or bool(_GENERIC_WINDOW_LABEL_RE.match(stripped))
 
 # Messages sent to a chat while its turn runs wait in the run's inbox and are
 # handed to the model after the current tool round ("steering"). Bounded so a
@@ -215,17 +238,28 @@ class ChatRun:
         if kind in _SINGLETON_TYPES:
             prev = self._remove_singleton(kind)
             coalesced = dict(event)
-            if (
-                kind == 'run_preview'
-                and not coalesced.get('image')
-                and isinstance(prev, dict)
-                and prev.get('image')
-            ):
-                coalesced['image'] = prev['image']
-                if 'width' in prev and 'width' not in coalesced:
-                    coalesced['width'] = prev['width']
-                if 'height' in prev and 'height' not in coalesced:
-                    coalesced['height'] = prev['height']
+            if kind == 'run_preview' and isinstance(prev, dict):
+                prev_wid = prev.get('window_id')
+                same_window = coalesced.get('window_id') in (None, prev_wid)
+                if same_window:
+                    if prev_wid is not None and coalesced.get('window_id') is None:
+                        coalesced['window_id'] = prev_wid
+                    prev_label = prev.get('window_label')
+                    if (
+                        not _is_generic_window_label(prev_label)
+                        and _is_generic_window_label(coalesced.get('window_label'))
+                    ):
+                        coalesced['window_label'] = prev_label
+                    if not coalesced.get('image') and prev.get('image'):
+                        coalesced['image'] = prev['image']
+                        if 'width' in prev and 'width' not in coalesced:
+                            coalesced['width'] = prev['width']
+                        if 'height' in prev and 'height' not in coalesced:
+                            coalesced['height'] = prev['height']
+                elif not coalesced.get('image'):
+                    coalesced.pop('image', None)
+                    coalesced.pop('width', None)
+                    coalesced.pop('height', None)
             if len(self.events) < MAX_EVENTS_PER_RUN:
                 self.events.append(coalesced)
                 self._event_recorded_at.append(time.monotonic())

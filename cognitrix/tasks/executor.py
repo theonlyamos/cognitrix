@@ -224,15 +224,9 @@ class TaskStepExecutor:
                     )
                 return
 
-            if payload.get("type") in (
-                "thinking",
-                "thinking_time",
-                "reply_saved",
-                "run_steps",
-                "run_gist",
-                "run_preview",
-                "status",
-            ):
+            from cognitrix.sessions.runs import NON_ANSWER_STREAM_TYPES
+
+            if payload.get("type") in NON_ANSWER_STREAM_TYPES:
                 return
 
             content = payload.get("content")

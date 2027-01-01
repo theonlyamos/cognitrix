@@ -6,7 +6,8 @@ import { useGroupedText } from '@/hooks/useGroupedText';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
 import { RunHeader, useRunFolds } from '@/components/RunHeader';
 import type { RunPreviewState, RunStep } from '@/lib/toolSummary';
-import { headerRows, runOfStepRow, turnRuns } from '@/lib/turnRuns';
+import { mergeRunPreview, parseRunSteps } from '@/lib/liveActivity';
+import { hasRunHeader, headerRows, runOfStepRow, turnRuns } from '@/lib/turnRuns';
 import { QuestionCard, type QuestionAnswer, type QuestionRequest } from '@/components/QuestionCard';
 import { LoadingState, ErrorState } from '@/components/list-ui';
 import { ChatHorizon } from '@/components/ThemeArtwork';
@@ -61,70 +62,6 @@ const humanizeToolName = (name: string) => name.replace(/_/g, ' ');
 
 const EVERYONE: Member = { id: '*', name: 'Everyone', handle: 'all', lead: false };
 const EMPTY_APPROVAL_IDS: ReadonlySet<string> = new Set();
-
-function parseRunSteps(raw: unknown): RunStep[] | null {
-  if (!Array.isArray(raw)) return null;
-  const steps: RunStep[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== 'object') continue;
-    const rec = item as Record<string, unknown>;
-    const title = typeof rec.title === 'string' ? rec.title.trim() : '';
-    if (!title) continue;
-    const rawStatus = typeof rec.status === 'string' ? rec.status.trim().toLowerCase() : '';
-    const status: RunStep['status'] =
-      rawStatus === 'done' || rawStatus === 'completed'
-        ? 'done'
-        : rawStatus === 'in_progress' || rawStatus === 'running'
-          ? 'in_progress'
-          : rawStatus === 'failed' || rawStatus === 'error'
-            ? 'failed'
-            : rawStatus === 'skipped' || rawStatus === 'cancelled' || rawStatus === 'canceled'
-              ? 'skipped'
-              : 'pending';
-    steps.push({ title, status });
-  }
-  return steps;
-}
-
-function mergeRunPreview(
-  prev: RunPreviewState | null,
-  event: Record<string, unknown>,
-): RunPreviewState {
-  const windowLabel = typeof event.window_label === 'string' && event.window_label.trim()
-    ? event.window_label.trim()
-    : typeof event.window === 'string' && event.window.trim()
-      ? event.window.trim()
-      : undefined;
-  const toolName = typeof event.tool_name === 'string' && event.tool_name.trim()
-    ? event.tool_name.trim()
-    : typeof event.tool === 'string' && event.tool.trim()
-      ? event.tool.trim()
-      : undefined;
-  const image = typeof event.image === 'string' && event.image ? event.image : undefined;
-  const width = typeof event.width === 'number' && Number.isFinite(event.width) ? event.width : undefined;
-  const height = typeof event.height === 'number' && Number.isFinite(event.height) ? event.height : undefined;
-  const point = event.point && typeof event.point === 'object' && !Array.isArray(event.point)
-    ? (event.point as RunPreviewState['point'])
-    : undefined;
-  if (image) {
-    return {
-      image,
-      width,
-      height,
-      window: windowLabel,
-      tool: toolName,
-      point,
-      updatedAt: Date.now(),
-    };
-  }
-  return {
-    ...prev,
-    ...(windowLabel !== undefined ? { window: windowLabel } : {}),
-    ...(toolName !== undefined ? { tool: toolName } : {}),
-    ...(point !== undefined ? { point } : {}),
-    updatedAt: Date.now(),
-  };
-}
 
 let nextId = 0;
 const newId = () => `gc-${Date.now()}-${nextId++}`;
@@ -302,7 +239,14 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     setMessages((prev) => {
       const last = prev[prev.length - 1];
       if (last?.role === 'assistant' && !last.closed) {
-        return [...prev.slice(0, -1), { ...last, content: last.content + text }];
+        return [
+          ...prev.slice(0, -1),
+          {
+            ...last,
+            content: last.content + text,
+            ...(text && last.thinkingStream === 'live' ? { thinkingStream: 'done' as const } : {}),
+          },
+        ];
       }
       return [...prev, { id: newId(), role: 'assistant', content: text, speaker: speakerRef.current || undefined }];
     });
@@ -413,6 +357,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
         speakerRef.current = name;
         setSpeaker(name);
         setStatus(null);
+        resetLiveActivity();
         setMessages((prev) => [...prev, { id: newId(), role: 'assistant', content: '', speaker: name }]);
         break;
       }
@@ -422,7 +367,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
         break;
       }
       case 'reply_saved': {
-        const saved = parseSavedReply(event as { words?: unknown; thinking?: unknown; ms?: unknown });
+        const saved = parseSavedReply(event as { words?: unknown; thinking?: unknown; ms?: unknown; plain?: unknown });
         if (saved) setMessages((prev) => withSavedReply(prev, saved, speakerRef.current || undefined));
         break;
       }
@@ -959,6 +904,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
                       isLast={index === messages.length - 1}
                       streaming={running && index === messages.length - 1 && message.role === 'assistant'}
                       foldSteps={runFolds.folded(runOfStep.get(message.id))}
+                      hasRunHeader={(() => { const stepRun = runOfStep.get(message.id); return stepRun ? hasRunHeader(stepRun) : false; })()}
                       activeApprovalIds={activeApprovalIds}
                     />
                   </Fragment>

@@ -1,6 +1,9 @@
 import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RunLivePreview } from '@/components/RunLivePreview';
+import { loadLanguage, setLanguage } from '@/lib/i18n';
+
+afterEach(() => setLanguage(''));
 
 describe('RunLivePreview', () => {
   it('renders null when image is missing', () => {
@@ -76,5 +79,36 @@ describe('RunLivePreview', () => {
     expect(screen.getByText('click in window')).toBeInTheDocument();
     const reticle = screen.getByTestId('preview-reticle');
     expect(reticle).toHaveStyle({ left: '50%', top: '25%' });
+  });
+
+  it('exposes an interactive header expand/shrink button with touch-friendly mobile hit targets and localized fallback title', async () => {
+    await loadLanguage('es');
+    setLanguage('es');
+    const onDismiss = vi.fn();
+    const { container } = render(
+      <RunLivePreview
+        preview={{ image: 'data:image/png;base64,abc' }}
+        live
+        onDismiss={onDismiss}
+      />,
+    );
+
+    expect(screen.getByText('Vista previa de pantalla')).toBeInTheDocument();
+    const card = container.querySelector('[data-run-live-preview]') as HTMLElement;
+    const headerExpandBtn = screen.getByRole('button', { name: 'Ampliar vista previa' });
+    expect(headerExpandBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(headerExpandBtn.className).toContain('h-9 w-9');
+    expect(headerExpandBtn.className).toContain('md:h-5 md:w-5');
+
+    const dismissBtn = screen.getByRole('button', { name: 'Ocultar vista previa' });
+    expect(dismissBtn.className).toContain('h-9 w-9');
+    expect(dismissBtn.className).toContain('md:h-5 md:w-5');
+
+    fireEvent.click(headerExpandBtn);
+    expect(card).toHaveAttribute('data-expanded', 'true');
+    const headerShrinkBtn = screen.getByRole('button', { name: 'Reducir vista previa' });
+    expect(headerShrinkBtn).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.click(headerShrinkBtn);
+    expect(card).toHaveAttribute('data-expanded', 'false');
   });
 });

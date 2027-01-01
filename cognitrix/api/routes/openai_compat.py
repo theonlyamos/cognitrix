@@ -24,6 +24,7 @@ from cognitrix.app_settings import get as app_setting
 from cognitrix.common.security import AuthContext, get_auth_context, require
 from cognitrix.providers.base import usage_sink
 from cognitrix.sessions.base import Session
+from cognitrix.sessions.runs import NON_ANSWER_STREAM_TYPES
 
 logger = logging.getLogger('cognitrix.log')
 
@@ -186,7 +187,7 @@ async def chat_completions(body: ChatCompletionRequest, ctx: AuthContext = Depen
                 payload_error = str(payload.get('error') or '').strip()
             elif payload.get('type') == 'error' and payload.get('content'):
                 payload_error = str(payload.get('content') or '').strip()
-            elif payload.get('type') in ('thinking', 'thinking_time', 'reply_saved', 'run_steps', 'run_gist', 'run_preview', 'status'):
+            elif payload.get('type') in NON_ANSWER_STREAM_TYPES:
                 return
             content = payload.get('content', '')
         else:
@@ -251,7 +252,7 @@ def _stream_completion(session: Session, agent: Agent, completion_id: str,
                 failure = detect_provider_failure(None, '', payload_error=msg)
                 _record_error(*(failure or (502, msg)))
                 return
-            if payload.get('type') in ('thinking', 'thinking_time', 'reply_saved', 'run_steps', 'run_gist', 'run_preview', 'status'):
+            if payload.get('type') in NON_ANSWER_STREAM_TYPES:
                 return
             content = payload.get('content', '')
         else:

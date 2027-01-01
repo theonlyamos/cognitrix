@@ -1,9 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { loadLanguage, setLanguage } from '@/lib/i18n';
 import {
   extractStepsFromTool,
   formatToolSubtitle,
   isChecklistToolName,
 } from '@/lib/toolSummary';
+
+afterEach(() => setLanguage(''));
 
 describe('formatToolSubtitle', () => {
   it('handles empty, malformed, and truncated params safely', () => {
@@ -85,6 +88,14 @@ describe('formatToolSubtitle', () => {
         JSON.stringify({ source: 'src/old/a.ts', destination: 'src/new/b.ts' }),
       ),
     ).toEqual({ subtitle: 'old/a.ts → new/b.ts' });
+
+    expect(
+      formatToolSubtitle('read_files', JSON.stringify({ path: 'frontend/src/App.tsx', start_line: 5 })),
+    ).toEqual({ subtitle: 'src/App.tsx L5' });
+
+    expect(
+      formatToolSubtitle('edit_files', JSON.stringify({ path: 'frontend/src/App.tsx', old_text: 'a', new_text: 'b\nc' })),
+    ).toEqual({ subtitle: 'src/App.tsx', badge: '+2 -1', badgeTone: 'neutral' });
   });
 
   it('formats search and list tools with pattern, path, and count badges', () => {
@@ -197,10 +208,52 @@ describe('isChecklistToolName & extractStepsFromTool', () => {
   it('recognizes all checklist tool names', () => {
     expect(isChecklistToolName('update_steps')).toBe(true);
     expect(isChecklistToolName('todowrite')).toBe(true);
+    expect(isChecklistToolName('todo_list')).toBe(true);
+    expect(isChecklistToolName('todo-list')).toBe(true);
     expect(isChecklistToolName('update_plan')).toBe(true);
     expect(isChecklistToolName('update to-do list')).toBe(true);
     expect(isChecklistToolName('cognitrix__update_steps')).toBe(true);
     expect(isChecklistToolName('read_file')).toBe(false);
+  });
+
+  it('supports task/activeForm title keys, JSON-stringified arrays, and extended status aliases', () => {
+    expect(
+      extractStepsFromTool(
+        'todo-list',
+        JSON.stringify({
+          steps: JSON.stringify([
+            { task: 'Lint code', status: 'success' },
+            { task: 'Run build', status: 'succeeded' },
+            { activeForm: 'Checking types', status: 'started' },
+            { task: 'Optional check', status: 'skip' },
+            { task: 'Smoke test', status: 'fail' },
+            { task: 'Deploy', status: 'errored' },
+          ]),
+        }),
+      ),
+    ).toEqual([
+      { title: 'Lint code', status: 'done' },
+      { title: 'Run build', status: 'done' },
+      { title: 'Checking types', status: 'in_progress' },
+      { title: 'Optional check', status: 'skipped' },
+      { title: 'Smoke test', status: 'failed' },
+      { title: 'Deploy', status: 'failed' },
+    ]);
+
+    expect(
+      extractStepsFromTool('todo_list', JSON.stringify([{ task: 'Top-level array', status: 'done' }])),
+    ).toEqual([{ title: 'Top-level array', status: 'done' }]);
+  });
+
+  it('localizes shell and checklist badges/subtitles in non-English locales', async () => {
+    await loadLanguage('fr');
+    setLanguage('fr');
+    expect(
+      formatToolSubtitle('run_command', JSON.stringify({ command: 'pytest' }), '3 passed'),
+    ).toEqual({ subtitle: 'pytest', badge: '3 réussis', badgeTone: 'ok' });
+    expect(
+      formatToolSubtitle('update_steps', JSON.stringify({ steps: [{ title: 'Test', status: 'done' }] })),
+    ).toEqual({ subtitle: '1/1 terminées' });
   });
 
   it('normalizes steps, todos, items, and plan arrays', () => {

@@ -146,8 +146,32 @@ describe('ChatMessageRow live activity & code-aware thinking', () => {
         },
       ],
     };
-    const { container } = render(<ChatMessageRow message={doneOnly} isLast streaming={false} />);
+    const { container, unmount } = render(<ChatMessageRow message={doneOnly} isLast streaming={false} />);
     expect(container.innerHTML).toBe('');
+    unmount();
+
+    // Suppresses only when hasRunHeader is true AND extractStepsFromTool(tool.name, tool.params) !== null.
+    const noHeader = render(<ChatMessageRow message={doneOnly} isLast streaming={false} hasRunHeader={false} />);
+    expect(screen.getByText('update steps')).toBeInTheDocument();
+    noHeader.unmount();
+
+    const invalidChecklist: ChatMessage = {
+      id: 'tool-checklist-invalid',
+      role: 'tool',
+      content: '',
+      tools: [
+        {
+          id: 'c-bad',
+          name: 'update_steps',
+          status: 'done',
+          params: JSON.stringify({ steps: [] }),
+          result: 'ok',
+        },
+      ],
+    };
+    const invalid = render(<ChatMessageRow message={invalidChecklist} isLast streaming={false} hasRunHeader />);
+    expect(screen.getByText('update steps')).toBeInTheDocument();
+    invalid.unmount();
 
     const runningAndError: ChatMessage = {
       id: 'tool-checklist-active',
@@ -250,5 +274,54 @@ describe('ChatMessageRow live activity & code-aware thinking', () => {
       vi.advanceTimersByTime(STREAM_FLUSH_MS * 2);
     });
     expect(result.current.messages[1].content).toBe('Part 1 Part 2');
+  });
+
+  it('keeps literal <think> tags visible in separated thinkingStream rows and flips thinkingStream to done on answer text', async () => {
+    vi.useFakeTimers();
+    const { result } = renderHook(() => useSession(), { wrapper });
+
+    act(() => {
+      result.current.addMessage('user', 'Explain tags');
+      result.current.appendThinkingDelta('Planning answer');
+    });
+    expect(result.current.messages[1]).toMatchObject({
+      thinking: 'Planning answer',
+      thinkingStream: 'live',
+      thinkingBlocks: 1,
+    });
+
+    act(() => {
+      result.current.appendToLastMessage('Use <think> literally.');
+      vi.advanceTimersByTime(STREAM_FLUSH_MS * 2);
+    });
+    expect(result.current.messages[1]).toMatchObject({
+      content: 'Use <think> literally.',
+      thinkingStream: 'done',
+      thinkingBlocks: 1,
+    });
+
+    vi.useRealTimers();
+    render(<ChatMessageRow message={result.current.messages[1]} isLast streaming />);
+    expect(screen.queryByRole('button', { name: /Thinking/i })).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText('Use <think> literally.')).toBeInTheDocument();
+    });
+  });
+
+  it('folds inline <think> tags when a saved legacy row has plain: false', async () => {
+    const legacySaved: ChatMessage = {
+      id: 'legacy-saved',
+      role: 'assistant',
+      content: '<think>**Check plan**\nInternal hidden detail</think>\nClean visible reply.',
+      plain: false,
+      closed: true,
+    };
+    const { container } = render(<ChatMessageRow message={legacySaved} isLast streaming={false} />);
+    expect(screen.queryByText(/Internal hidden detail/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Thought it through/i })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText('Clean visible reply.')).toBeInTheDocument();
+    });
+    expect(container.querySelector('[data-reply-source]')?.textContent).not.toContain('<think>');
   });
 });

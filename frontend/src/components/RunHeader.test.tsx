@@ -173,6 +173,7 @@ describe('folding a finished run', () => {
     );
 
     expect(screen.getByText(/Clicking Continue in Chrome/)).toBeTruthy();
+    expect(screen.getByText(/Clicking Continue in Chrome/)).toHaveAttribute('title', expect.stringContaining('Clicking Continue in Chrome'));
     expect(screen.getByText('1/2')).toBeTruthy();
     expect(screen.getByText('Apply patch')).toBeTruthy();
     expect(screen.getByRole('img', { name: 'Chrome' })).toBeTruthy();

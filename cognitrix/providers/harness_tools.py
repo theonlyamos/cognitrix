@@ -220,9 +220,12 @@ def line(card: dict[str, Any]) -> str:
 CHECKLIST_TOOLS: frozenset[str] = frozenset({
     'update_steps',
     'todowrite',
+    'todo_write',
     'write_todos',
     'todo_list',
     'update_plan',
+    'update_to_do_list',
+    'update_todo_list',
     'update to-do list',
     'update plan',
 })
@@ -273,7 +276,7 @@ def is_checklist_tool(name: Any, raw_name: Any = '') -> bool:
         norm = _norm_checklist_name(candidate)
         if not norm:
             continue
-        if norm in CHECKLIST_TOOLS or norm.replace(' ', '_') in CHECKLIST_TOOLS:
+        if norm in CHECKLIST_TOOLS or re.sub(r'[\s-]+', '_', norm) in CHECKLIST_TOOLS:
             return True
     return False
 

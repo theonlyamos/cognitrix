@@ -1,4 +1,5 @@
 import type { ToolStatus } from '@/context/SessionContext';
+import { tr, trn } from '@/lib/i18n';
 
 export interface ToolSubtitle {
   subtitle?: string;
@@ -14,6 +15,7 @@ export interface RunStep {
 export interface RunPreviewState {
   image?: string;
   window?: string;
+  windowId?: string | number;
   tool?: string;
   width?: number;
   height?: number;
@@ -39,6 +41,7 @@ const CHECKLIST_TOOL_NAMES = new Set([
   'update_steps',
   'todowrite',
   'todo_write',
+  'todo_list',
   'update_plan',
   'update_to_do_list',
   'update_todo_list',
@@ -149,24 +152,63 @@ export function shortFilePath(rawPath: string): string {
   return parts[0] ?? normalized;
 }
 
-function normalizeStepStatus(raw: unknown): RunStep['status'] {
+export function normalizeStepStatus(raw: unknown): RunStep['status'] {
   if (typeof raw === 'object' && raw !== null) {
     const rec = raw as Record<string, unknown>;
     if (rec.completed === true || rec.done === true) return 'done';
     return normalizeStepStatus(rec.status ?? rec.state);
   }
   const value = String(raw ?? '').trim().toLowerCase().replace(/[\s-]+/g, '_');
-  if (value === 'done' || value === 'completed' || value === 'complete' || value === 'finished') return 'done';
-  if (value === 'in_progress' || value === 'active' || value === 'running' || value === 'working' || value === 'current') return 'in_progress';
-  if (value === 'failed' || value === 'error' || value === 'blocked') return 'failed';
-  if (value === 'skipped' || value === 'cancelled' || value === 'canceled') return 'skipped';
+  if (
+    value === 'done'
+    || value === 'completed'
+    || value === 'complete'
+    || value === 'finished'
+    || value === 'success'
+    || value === 'succeeded'
+  ) return 'done';
+  if (
+    value === 'in_progress'
+    || value === 'active'
+    || value === 'running'
+    || value === 'working'
+    || value === 'current'
+    || value === 'started'
+  ) return 'in_progress';
+  if (
+    value === 'failed'
+    || value === 'fail'
+    || value === 'error'
+    || value === 'errored'
+    || value === 'blocked'
+  ) return 'failed';
+  if (
+    value === 'skipped'
+    || value === 'skip'
+    || value === 'cancelled'
+    || value === 'canceled'
+  ) return 'skipped';
   return 'pending';
 }
 
 export function extractStepsFromTool(name: string, params?: string): RunStep[] | null {
   if (!isChecklistToolName(name)) return null;
   const parsed = safeParseParams(params);
-  const rawList = parsed.steps ?? parsed.todos ?? parsed.items ?? parsed.plan;
+  let rawList: unknown = parsed.steps ?? parsed.todos ?? parsed.items ?? parsed.plan;
+  if (rawList === undefined && typeof params === 'string' && params.trim().startsWith('[')) {
+    try {
+      rawList = JSON.parse(params.trim());
+    } catch {
+      return null;
+    }
+  }
+  if (typeof rawList === 'string') {
+    try {
+      rawList = JSON.parse(rawList);
+    } catch {
+      return null;
+    }
+  }
   if (!Array.isArray(rawList) || rawList.length === 0) return null;
 
   const steps: RunStep[] = [];
@@ -178,7 +220,7 @@ export function extractStepsFromTool(name: string, params?: string): RunStep[] |
     }
     if (item && typeof item === 'object') {
       const rec = item as Record<string, unknown>;
-      const rawTitle = pickString(rec, ['title', 'content', 'label', 'name', 'step', 'text', 'description']);
+      const rawTitle = pickString(rec, ['title', 'content', 'label', 'name', 'step', 'text', 'description', 'task', 'activeForm']);
       if (!rawTitle) continue;
       steps.push({
         title: collapseWhitespace(rawTitle),
@@ -204,7 +246,9 @@ const SHELL_TOOLS = new Set([
 
 const FILE_TOOLS = new Set([
   'read_file',
+  'read_files',
   'edit_file',
+  'edit_files',
   'write_file',
   'delete_file',
   'move_file',
@@ -296,17 +340,17 @@ function extractShellBadge(result?: string): Pick<ToolSubtitle, 'badge' | 'badge
   if (!result) return {};
   const failedMatch = result.match(/\b(\d+)\s+failed\b/i);
   if (failedMatch && Number(failedMatch[1]) > 0) {
-    return { badge: `${failedMatch[1]} failed`, badgeTone: 'err' };
+    return { badge: tr('ui.toolSummary.failedCount', { count: failedMatch[1] }), badgeTone: 'err' };
   }
   const passedMatch = result.match(/\b(\d+)\s+passed\b/i);
   if (passedMatch) {
-    return { badge: `${passedMatch[1]} passed`, badgeTone: 'ok' };
+    return { badge: tr('ui.toolSummary.passedCount', { count: passedMatch[1] }), badgeTone: 'ok' };
   }
   const exitMatch = result.match(/\b(?:exit(?:ed)?(?:\s+with)?\s+code\s*:?\s*|exit\s*:?\s*)(-?\d+)\b/i);
   if (exitMatch) {
     const code = exitMatch[1];
     return {
-      badge: `exit ${code}`,
+      badge: tr('ui.toolSummary.exitCode', { code }),
       badgeTone: code === '0' ? 'ok' : 'err',
     };
   }
@@ -444,7 +488,7 @@ export function extractWindowLabel(params: Record<string, unknown>, result?: str
   const explicit = pickString(params, ['window_title', 'windowTitle', 'title', 'window_name', 'app', 'app_name', 'application']);
   if (explicit) return explicit;
   const windowId = pickNumber(params, ['window_id', 'windowId']);
-  if (windowId !== undefined) return `Window ${windowId}`;
+  if (windowId !== undefined) return tr('ui.toolSummary.windowNumber', { id: windowId });
   return undefined;
 }
 
@@ -509,7 +553,9 @@ export function formatToolSubtitle(
     if (!steps || steps.length === 0) return {};
     const done = steps.filter((s) => s.status === 'done').length;
     const active = steps.find((s) => s.status === 'in_progress');
-    const text = active ? `${done}/${steps.length} done · ${active.title}` : `${done}/${steps.length} done`;
+    const text = active
+      ? tr('ui.toolSummary.stepsDoneActive', { done, total: steps.length, title: active.title })
+      : tr('ui.toolSummary.stepsDone', { done, total: steps.length });
     return { subtitle: truncateText(text) };
   }
 
@@ -555,7 +601,7 @@ export function formatToolSubtitle(
     const shortDir = rawPath ? shortFilePath(rawPath) : undefined;
     let subtitle: string | undefined;
     if (pattern && shortDir) {
-      subtitle = truncateText(`"${pattern}" in ${shortDir}`);
+      subtitle = truncateText(tr('ui.toolSummary.patternInDir', { pattern, dir: shortDir }));
     } else if (pattern) {
       subtitle = truncateText(`"${pattern}"`);
     } else if (shortDir) {
@@ -564,9 +610,21 @@ export function formatToolSubtitle(
 
     let badge: string | undefined;
     if (result) {
-      const countMatch = result.match(/\b(\d+)\s+(match(?:es)?|files?|results?|items?|entries)\b/i);
+      const countMatch = result.match(/\b(\d+)\s+(match(?:es)?|files?|results?|items?|entries|entry)\b/i);
       if (countMatch) {
-        badge = `${countMatch[1]} ${countMatch[2].toLowerCase()}`;
+        const count = Number(countMatch[1]);
+        const unit = countMatch[2].toLowerCase();
+        if (unit.startsWith('match')) {
+          badge = trn(count, 'ui.toolSummary.match_one', 'ui.toolSummary.match_other');
+        } else if (unit.startsWith('file')) {
+          badge = trn(count, 'ui.toolSummary.file_one', 'ui.toolSummary.file_other');
+        } else if (unit.startsWith('result')) {
+          badge = trn(count, 'ui.toolSummary.result_one', 'ui.toolSummary.result_other');
+        } else if (unit.startsWith('item')) {
+          badge = trn(count, 'ui.toolSummary.item_one', 'ui.toolSummary.item_other');
+        } else {
+          badge = trn(count, 'ui.toolSummary.entry_one', 'ui.toolSummary.entry_other');
+        }
       }
     }
     return {
@@ -601,7 +659,7 @@ export function formatToolSubtitle(
     } else if (x !== undefined && y !== undefined) {
       parts.push(`(${x}, ${y})`);
     } else if (controlId !== undefined) {
-      parts.push(`control #${controlId}`);
+      parts.push(tr('ui.toolSummary.controlNumber', { id: controlId }));
     } else if (typedText) {
       parts.push(`"${truncateText(typedText, 36)}"`);
     } else if (waitSec !== undefined) {

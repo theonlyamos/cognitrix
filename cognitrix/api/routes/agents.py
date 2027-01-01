@@ -1591,7 +1591,7 @@ async def generate(agent_id: str, body: GenerateRequest,
                 payload_error = str(payload.get('error') or '').strip()
             elif payload.get('type') == 'error' and payload.get('content'):
                 payload_error = str(payload.get('content') or '').strip()
-            elif payload.get('type') in ('thinking', 'thinking_time', 'reply_saved', 'run_steps', 'run_gist', 'run_preview', 'status'):
+            elif payload.get('type') in chat_runs.NON_ANSWER_STREAM_TYPES:
                 return
             content = payload.get('content', '')
         else:
@@ -1669,7 +1669,7 @@ def _stream_generate(
             if payload.get('type') == 'error' and payload.get('content'):
                 error.setdefault('detail', str(payload.get('content') or '').strip()[:300])
                 return
-            if payload.get('type') in ('thinking', 'thinking_time', 'reply_saved', 'run_steps', 'run_gist', 'run_preview', 'status'):
+            if payload.get('type') in chat_runs.NON_ANSWER_STREAM_TYPES:
                 return
             content = payload.get('content', '')
         else:

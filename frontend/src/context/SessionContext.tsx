@@ -67,6 +67,10 @@ export interface ChatMessage {
   thinkingMs?: number;
   /** How many of the row's <think> blocks thinkingMs covers (live rows only). */
   thinkingTimedBlocks?: number;
+  /** Dedicated `thinking` SSE stream state on a live assistant row. */
+  thinkingStream?: 'live' | 'done';
+  /** Number of separated thinking blocks streamed onto this row. */
+  thinkingBlocks?: number;
   /** The content is only the reply's words, as saved: no inline <think> tags
    *  to take out (a literal tag in it is part of what was said). */
   plain?: boolean;
@@ -136,7 +140,11 @@ function withAppendedText(prev: ChatMessage[], content: string): ChatMessage[] {
     }];
   }
   const updated = [...prev];
-  updated[updated.length - 1] = { ...last, content: last.content + content };
+  updated[updated.length - 1] = {
+    ...last,
+    content: last.content + content,
+    ...(content && last.thinkingStream === 'live' ? { thinkingStream: 'done' as const } : {}),
+  };
   return updated;
 }
 

@@ -19,6 +19,16 @@ describe('speakableText', () => {
     expect(text).toContain('(code omitted)');
     expect(text).toContain('first');
   });
+
+  it('preserves <think> inside inline code spans and strips unclosed reasoning', () => {
+    const withCode = speakableText('<think>hidden</think>\nMention `<think>` safely.');
+    expect(withCode).not.toContain('hidden');
+    expect(withCode).toContain('Mention');
+    expect(withCode).toContain('safely.');
+
+    const withUnclosedFence = speakableText('<think>\n```ts\nbroken\n</think>\nSpeak this.');
+    expect(withUnclosedFence).toBe('Speak this.');
+  });
 });
 
 describe('speechPieces', () => {

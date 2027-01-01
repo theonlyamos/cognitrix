@@ -52,7 +52,7 @@ export function RunLivePreview({ preview, live, onDismiss, className }: RunLiveP
   if (!preview.image) return null;
 
   const headerLabel = preview.window?.trim()
-    || (preview.tool ? preview.tool.replace(/_/g, ' ') : 'Screen preview');
+    || (preview.tool ? preview.tool.replace(/_/g, ' ') : tr('ui.runLivePreview.screenPreview'));
 
   const targetPoint = toPercentPoint(preview.point?.x, preview.point?.y, preview);
   const fromPoint = toPercentPoint(preview.point?.from_x, preview.point?.from_y, preview);
@@ -82,16 +82,23 @@ export function RunLivePreview({ preview, live, onDismiss, className }: RunLiveP
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-0.5">
-          <span aria-hidden="true" className="p-0.5 text-fg-dim">
-            {expanded ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
-          </span>
+          <button
+            type="button"
+            aria-expanded={expanded}
+            aria-label={expanded ? tr('ui.runLivePreview.shrinkPreview') : tr('ui.runLivePreview.expandPreview')}
+            title={expanded ? tr('ui.runLivePreview.shrinkPreview') : tr('ui.runLivePreview.expandPreview')}
+            onClick={() => setExpanded((prev) => !prev)}
+            className="inline-flex h-9 w-9 items-center justify-center rounded text-fg-dim transition-colors hover:bg-panel hover:text-fg md:h-5 md:w-5"
+          >
+            {expanded ? <Minimize2 size={11} aria-hidden="true" /> : <Maximize2 size={11} aria-hidden="true" />}
+          </button>
           {onDismiss && (
             <button
               type="button"
               aria-label={tr('ui.runLivePreview.dismissPreview')}
               title={tr('ui.runLivePreview.dismissPreview')}
               onClick={onDismiss}
-              className="inline-flex h-5 w-5 items-center justify-center rounded text-fg-dim transition-colors hover:bg-panel hover:text-fg"
+              className="inline-flex h-9 w-9 items-center justify-center rounded text-fg-dim transition-colors hover:bg-panel hover:text-fg md:h-5 md:w-5"
             >
               <X size={12} aria-hidden="true" />
             </button>

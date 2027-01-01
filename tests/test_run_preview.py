@@ -225,3 +225,88 @@ def test_extract_window_label_handles_escaped_quotes_and_adversarial_backtrackin
     ):
         assert run_preview.extract_window_label('look_at_window', None, text) == expected
     assert time.monotonic() - t0 < 1.0
+
+
+def test_to_number_rejects_infinity_and_nan():
+    assert run_preview.extract_click_point('click_in_window', {'x': float('inf'), 'y': 10}, '') is None
+    assert run_preview.extract_click_point('click_in_window', {'x': 10, 'y': float('-inf')}, '') is None
+    assert run_preview.extract_click_point('click_in_window', {'x': 'inf', 'y': 10}, '') is None
+    assert run_preview.extract_click_point('click_in_window', {'x': float('nan'), 'y': 10}, '') is None
+
+
+def test_default_normalized_and_tightened_result_phrase_detection():
+    # Gemini default_normalized applies on start & screenshotless completions
+    assert run_preview.extract_click_point(
+        'click_in_window',
+        {'window_id': 1, 'x': 500, 'y': 250},
+        '',
+        default_normalized=True,
+    ) == {'x': 500, 'y': 250, 'normalized': True}
+
+    # Bare 'pixels' or '0-1000' in unrelated window text must NOT override default_normalized
+    assert run_preview.extract_click_point(
+        'click_in_window',
+        {'window_id': 1, 'x': 500, 'y': 250},
+        'Clicked button "100 pixels wide"',
+        default_normalized=True,
+    ) == {'x': 500, 'y': 250, 'normalized': True}
+    assert run_preview.extract_click_point(
+        'click_in_window',
+        {'window_id': 1, 'x': 500, 'y': 250},
+        'Showing rows 0-1000',
+        default_normalized=False,
+    ) == {'x': 500, 'y': 250, 'normalized': False}
+
+    # Structured screenshot notes still override cleanly
+    assert run_preview.extract_click_point(
+        'click_in_window',
+        {'window_id': 1, 'x': 500, 'y': 250},
+        'Screenshot attached: 1280x720 pixels.',
+        default_normalized=True,
+    ) == {'x': 500, 'y': 250, 'normalized': False}
+    assert run_preview.extract_click_point(
+        'click_in_window',
+        {'window_id': 1, 'x': 500, 'y': 250},
+        'Screenshot attached (0-1000 grid).',
+        default_normalized=False,
+    ) == {'x': 500, 'y': 250, 'normalized': True}
+
+    # build_preview_event threads default_normalized through
+    ev = run_preview.build_preview_event(
+        'click_in_window',
+        {'window_id': 2, 'x': 400, 'y': 600},
+        'Clicked',
+        default_normalized=True,
+    )
+    assert ev is not None
+    assert ev['point'] == {'x': 400, 'y': 600, 'normalized': True}
+
+
+def test_single_base64_decode_and_20mb_raw_cap(monkeypatch):
+    img_url = _make_png_data_url(800, 600)
+    decode_calls = 0
+    real_b64decode = base64.b64decode
+
+    def spy_b64decode(*args, **kwargs):
+        nonlocal decode_calls
+        decode_calls += 1
+        return real_b64decode(*args, **kwargs)
+
+    monkeypatch.setattr(run_preview.base64, 'b64decode', spy_b64decode)
+
+    ev = run_preview.build_preview_event(
+        'look_at_window',
+        {'window_id': 3},
+        "Window 3 'Chrome'",
+        images=[img_url],
+    )
+    assert ev is not None
+    assert ev['width'] == 800
+    assert ev['height'] == 600
+    assert decode_calls == 1
+
+    # Oversized payload (> 20 MB raw) is rejected BEFORE calling base64.b64decode
+    decode_calls = 0
+    oversized = 'data:image/png;base64,' + ('A' * (run_preview._MAX_BASE64_CHARS + 4))
+    assert run_preview.make_thumbnail_data_url(oversized) is None
+    assert decode_calls == 0

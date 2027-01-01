@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Check, ChevronRight, Circle, ListChecks, LoaderCircle, Minus, X } from 'lucide-react';
 import type { RunStep } from '@/lib/toolSummary';
+import { tr } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 
 export interface RunChecklistProps {
@@ -37,7 +38,7 @@ export function RunChecklist({ steps, live, className }: RunChecklistProps) {
 
   const summaryDetail = activeStep?.title
     ?? failedStep?.title
-    ?? (doneCount === steps.length ? 'All steps complete' : nextPending?.title);
+    ?? (doneCount === steps.length ? tr('ui.runChecklist.allStepsComplete') : nextPending?.title);
 
   return (
     <div className={cn('w-full max-w-2xl', className)} data-run-checklist="">
@@ -84,7 +85,7 @@ export function RunChecklist({ steps, live, className }: RunChecklistProps) {
               </span>
               <span
                 className={cn(
-                  'min-w-0 flex-1 leading-snug',
+                  'min-w-0 flex-1 break-words leading-snug',
                   step.status === 'in_progress' && 'font-medium text-fg',
                   step.status === 'done' && 'text-fg-dim',
                   step.status === 'failed' && 'text-danger-ink',

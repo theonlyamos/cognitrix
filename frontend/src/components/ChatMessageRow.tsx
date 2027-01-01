@@ -22,7 +22,7 @@ import { publishedFrom } from '@/lib/artifactPages';
 import { publishedAppFrom } from '@/lib/hostedApps';
 import { memoryChange } from '@/lib/memories';
 import { groupToolUses } from '@/lib/toolGroups';
-import { formatToolSubtitle, isChecklistToolName, normalizeToolName } from '@/lib/toolSummary';
+import { extractStepsFromTool, formatToolSubtitle, isChecklistToolName, normalizeToolName } from '@/lib/toolSummary';
 import type { StageLink } from '@/lib/uiActions';
 import {
   BlockedEndpointNotice, RefusedNotice, SignInNeededNotice, blockedEndpoint, isRefusal, signInNeeded,
@@ -89,6 +89,8 @@ interface ChatMessageRowProps {
    *  sees or acts on (reply words, cards, answered questions, notices,
    *  previews, files) stays. */
   foldSteps?: boolean;
+  /** Whether this row's turn displays a RunHeader (hosting the checklist). */
+  hasRunHeader?: boolean;
 }
 
 /** The person's words, with any quoted reply text shown as a quote above them. */
@@ -194,9 +196,17 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   onUiActions,
   activeApprovalIds,
   foldSteps = false,
+  hasRunHeader: showRunHeader = true,
 }: ChatMessageRowProps) {
   if (message.role === 'tool') {
     if (!message.tools?.length) return null;
+    const shouldSuppressChecklistChip = (tool: ToolUse) =>
+      !foldSteps
+      && showRunHeader
+      && isChecklistToolName(tool.name)
+      && tool.status === 'done'
+      && !hasRichToolOutput(tool)
+      && extractStepsFromTool(tool.name, tool.params) !== null;
     const renderToolItem = (tool: ToolUse, index: number) => {
       // An answered question stays in the chat as what was asked and chosen.
       const answered = tool.status === 'done' ? answeredSummary(tool.name, tool.params, tool.result) : null;
@@ -207,11 +217,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
           </div>
         );
       }
-      const suppressChecklistChip = !foldSteps
-        && isChecklistToolName(tool.name)
-        && tool.status === 'done'
-        && !hasRichToolOutput(tool);
-      if (suppressChecklistChip) return null;
+      if (shouldSuppressChecklistChip(tool)) return null;
       const { subtitle, badge, badgeTone } = !foldSteps
         ? formatToolSubtitle(tool.name, tool.params, tool.result, tool.status)
         : {};
@@ -311,13 +317,10 @@ export const ChatMessageRow = memo(function ChatMessageRow({
       );
     };
 
-    const hasRichDoneChecklist = message.tools.some(
-      (t) => isChecklistToolName(t.name) && t.status === 'done' && hasRichToolOutput(t),
-    );
     const items = foldSteps
       ? message.tools.map((tool, index) => ({ kind: 'single' as const, tool, index }))
       : groupToolUses(message.tools, {
-        hideChecklist: !hasRichDoneChecklist,
+        hideChecklist: (tool) => shouldSuppressChecklistChip(tool),
         isInteractive: (tool) => hasRichToolOutput(tool),
       });
     if (items.length === 0) return null;
@@ -373,13 +376,15 @@ export const ChatMessageRow = memo(function ChatMessageRow({
 
   const isUser = message.role === 'user';
   // What the model wrote for the person, without its reasoning.
-  // A reply whose thinking was saved apart holds only its words: shown as they
-  // are, even when they mention a <think> tag.
-  const reply = isUser || message.plain ? message.content : withoutThinking(message.content);
+  // A reply whose thinking is separated (saved apart or streamed via dedicated
+  // `thinking` SSE events) holds only its words: shown as they are, even when
+  // they mention a <think> tag.
+  const separated = Boolean(message.plain || message.thinkingStream);
+  const reply = isUser || separated ? message.content : withoutThinking(message.content);
   const filesMade = !isUser ? message.filesMade ?? [] : [];
   // Saved apart from the words (API replies), or inline in <think> tags
   // (streaming now, coding agent CLIs, older chats).
-  const reasoning = isUser ? '' : message.thinking?.trim() || (message.plain ? '' : thinkingText(message.content));
+  const reasoning = isUser ? '' : message.thinking?.trim() || (separated ? '' : thinkingText(message.content));
   // Folded under the turn's "Worked for …" header: hide reasoning until the
   // person opens the run (live turns are never folded).
   const showReasoning = !foldSteps && !!reasoning;
@@ -388,8 +393,12 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   if (message.role === 'assistant' && !reply.trim() && !showReasoning && !(isLast && streaming) && !filesMade.length) return null;
   // Still inside a <think> block or streaming dedicated thinking deltas: the reasoning is what's streaming now.
   const thinkingNow = isLast && streaming && (
-    hasOpenThinkBlock(message.content)
-    || (!reply.trim() && !!message.thinking?.trim() && message.thinkingMs === undefined)
+    separated
+      ? message.thinkingStream === 'live'
+      : (
+          hasOpenThinkBlock(message.content)
+          || (!reply.trim() && !!message.thinking?.trim() && message.thinkingMs === undefined)
+        )
   );
 
   // A card button press: a small line, not a full message.
@@ -447,7 +456,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
                 text={reasoning}
                 live={isStreamingRow && thinkingNow && thinkingLive(message)}
                 ms={message.thinkingMs}
-                clockKey={isStreamingRow ? `${message.id}:${thinkBlocks(message.content)}` : undefined}
+                clockKey={isStreamingRow ? `${message.id}:${message.thinkingBlocks ?? thinkBlocks(message.content)}` : undefined}
                 className={thoughtOnly && (!isStreamingRow || thinkingNow) ? 'mb-0' : undefined}
               />
             )}

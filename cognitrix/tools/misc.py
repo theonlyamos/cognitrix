@@ -2406,12 +2406,19 @@ async def call_agent(name: str, task: str, mode: str = 'wait', wait_minutes: int
                 mode = 'wait'
                 note += f"(Hand-off isn't possible here: {why}. Waited for the answer instead.)\n\n"
 
+        from cognitrix.sessions.runs import NON_ANSWER_STREAM_TYPES  # noqa: WPS433
+
         chunks: list[str] = []
 
         async def capture(payload=None, *args, **kwargs):
-            content = payload.get('content', '') if isinstance(payload, dict) else (str(payload) if payload else '')
+            if isinstance(payload, dict):
+                if payload.get('type') in NON_ANSWER_STREAM_TYPES:
+                    return
+                content = payload.get('content', '')
+            else:
+                content = str(payload) if payload else ''
             if content:
-                chunks.append(content)
+                chunks.append(str(content))
 
         # Delegation is stateless: a shared saved session would leak prompts
         # across users, API keys, and parent conversations. Authenticated

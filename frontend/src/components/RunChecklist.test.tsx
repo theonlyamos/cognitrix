@@ -1,7 +1,10 @@
-import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, describe, expect, it } from 'vitest';
 import { RunChecklist } from '@/components/RunChecklist';
+import { loadLanguage, setLanguage } from '@/lib/i18n';
 import type { RunStep } from '@/lib/toolSummary';
+
+afterEach(() => setLanguage(''));
 
 const SAMPLE_STEPS: RunStep[] = [
   { title: 'Open app', status: 'done' },
@@ -49,5 +52,17 @@ describe('RunChecklist', () => {
     expect(screen.getByText('Optional step')).toHaveClass('line-through');
     const list = screen.getByRole('list');
     expect(list.querySelector('[data-step-status="failed"]')).toHaveTextContent('Deploy build');
+    expect(within(list).getByText('Deploy build')).toHaveClass('break-words');
+  });
+
+  it('localizes "All steps complete" when all steps are done', async () => {
+    const doneSteps: RunStep[] = [
+      { title: 'Step one', status: 'done' },
+      { title: 'Step two', status: 'done' },
+    ];
+    await loadLanguage('fr');
+    setLanguage('fr');
+    render(<RunChecklist steps={doneSteps} live={false} />);
+    expect(screen.getByRole('button')).toHaveTextContent('Toutes les étapes sont terminées');
   });
 });

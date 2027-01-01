@@ -2001,7 +2001,7 @@ async def _run_full_session_turn(
                 if _is_card_tool_event(payload):
                     await emit('tool', {**payload, 'session_id': sid})
                 return
-            if ev_type in ('thinking', 'thinking_time', 'reply_saved', 'run_steps', 'run_gist', 'run_preview'):
+            if ev_type in chat_runs.NON_ANSWER_STREAM_TYPES:
                 if ev_type == 'reply_saved':
                     tier = _extract_service_tier(payload)
                     if tier:

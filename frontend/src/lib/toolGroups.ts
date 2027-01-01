@@ -1,4 +1,5 @@
 import type { ToolUse } from '@/context/SessionContext';
+import { tr, trn } from '@/lib/i18n';
 import {
   extractWindowLabel,
   formatToolSubtitle,
@@ -31,6 +32,7 @@ export type ToolRenderItem =
 
 const EXPLORE_READ_TOOLS = new Set([
   'read_file',
+  'read_files',
   'read',
   'view_file',
   'open_file',
@@ -59,6 +61,7 @@ const EXPLORE_SEARCH_TOOLS = new Set([
 
 const EDIT_TOOLS = new Set([
   'edit_file',
+  'edit_files',
   'edit',
   'write_file',
   'write',
@@ -180,10 +183,6 @@ function tryParseJson(raw?: string): Record<string, unknown> {
   }
 }
 
-function plural(count: number, singular: string, pluralWord: string): string {
-  return `${count} ${count === 1 ? singular : pluralWord}`;
-}
-
 function buildGroupLabel(
   category: ToolCategory,
   members: { tool: ToolUse; index: number }[],
@@ -199,9 +198,9 @@ function buildGroupLabel(
       else searches += 1;
     }
     const parts: string[] = [];
-    if (reads > 0) parts.push(plural(reads, 'file', 'files'));
-    if (searches > 0) parts.push(plural(searches, 'search', 'searches'));
-    const label = `Explored ${parts.join(', ')}`;
+    if (reads > 0) parts.push(trn(reads, 'ui.toolGroups.file_one', 'ui.toolGroups.file_other'));
+    if (searches > 0) parts.push(trn(searches, 'ui.toolGroups.search_one', 'ui.toolGroups.search_other'));
+    const label = tr('ui.toolGroups.explored', { parts: parts.join(', ') });
     const subtitles = collectDetails(members);
     return { label, ...(subtitles ? { detail: subtitles } : {}) };
   }
@@ -216,15 +215,19 @@ function buildGroupLabel(
       }
     }
     const fileCount = uniqueFiles.size > 0 ? uniqueFiles.size : count;
-    const label = `Edited ${plural(fileCount, 'file', 'files')}`;
+    const label = tr('ui.toolGroups.edited', {
+      files: trn(fileCount, 'ui.toolGroups.file_one', 'ui.toolGroups.file_other'),
+    });
     const detail = uniqueFiles.size > 0
-      ? [...uniqueFiles].slice(0, 4).join(', ') + (uniqueFiles.size > 4 ? ` +${uniqueFiles.size - 4} more` : '')
+      ? [...uniqueFiles].slice(0, 4).join(', ') + (uniqueFiles.size > 4 ? ` ${tr('ui.toolGroups.more', { count: uniqueFiles.size - 4 })}` : '')
       : collectDetails(members);
     return { label, ...(detail ? { detail } : {}) };
   }
 
   if (category === 'command') {
-    const label = `Ran ${plural(count, 'command', 'commands')}`;
+    const label = tr('ui.toolGroups.ran', {
+      commands: trn(count, 'ui.toolGroups.command_one', 'ui.toolGroups.command_other'),
+    });
     const detail = collectDetails(members);
     return { label, ...(detail ? { detail } : {}) };
   }
@@ -233,27 +236,29 @@ function buildGroupLabel(
     let windowTitle: string | undefined;
     for (const { tool } of members) {
       const found = extractWindowLabel(tryParseJson(tool.params), tool.result);
-      if (found && !/^Window\s+\d+$/i.test(found)) {
+      if (found && !/^(?:Window|Ventana|Fenêtre)\s+\d+$/i.test(found)) {
         windowTitle = found;
         break;
       }
       if (found && !windowTitle) windowTitle = found;
     }
-    const actionsText = plural(count, 'action', 'actions');
+    const actionsText = trn(count, 'ui.toolGroups.action_one', 'ui.toolGroups.action_other');
     const label = windowTitle
-      ? `Interacted with ${windowTitle} · ${actionsText}`
-      : `Interacted with desktop · ${actionsText}`;
+      ? tr('ui.toolGroups.interactedWithWindow', { window: windowTitle, actions: actionsText })
+      : tr('ui.toolGroups.interactedWithDesktop', { actions: actionsText });
     const detail = collectDetails(members);
     return { label, ...(detail ? { detail } : {}) };
   }
 
   if (category === 'web') {
-    const label = `Checked ${plural(count, 'web page', 'web pages')}`;
+    const label = tr('ui.toolGroups.checkedWeb', {
+      pages: trn(count, 'ui.toolGroups.webPage_one', 'ui.toolGroups.webPage_other'),
+    });
     const detail = collectDetails(members);
-    return { label, ...(detail ? { detail: detail } : {}) };
+    return { label, ...(detail ? { detail } : {}) };
   }
 
-  return { label: `${count} actions` };
+  return { label: trn(count, 'ui.toolGroups.action_one', 'ui.toolGroups.action_other') };
 }
 
 function collectDetails(members: { tool: ToolUse; index: number }[]): string | undefined {
@@ -275,7 +280,7 @@ export function groupToolUses(
   tools: ToolUse[],
   opts?: {
     minGroupSize?: number;
-    hideChecklist?: boolean;
+    hideChecklist?: boolean | ((tool: ToolUse, index: number) => boolean);
     isInteractive?: (tool: ToolUse, index: number) => boolean;
   },
 ): ToolRenderItem[] {
@@ -293,10 +298,9 @@ export function groupToolUses(
       const members = buffer.map(({ tool, index }) => ({ tool, index }));
       const { label, detail } = buildGroupLabel(category, members);
       const firstIdx = members[0].index;
-      const lastIdx = members[members.length - 1].index;
       result.push({
         kind: 'group',
-        id: `${category}-${firstIdx}-${lastIdx}`,
+        id: `${category}-${firstIdx}`,
         category,
         label,
         ...(detail ? { detail } : {}),
@@ -315,7 +319,10 @@ export function groupToolUses(
     const tool = tools[index];
     const category = classifyTool(tool.name);
 
-    if (hideChecklist && category === 'checklist' && tool.status === 'done') {
+    const shouldHideChecklist = typeof hideChecklist === 'function'
+      ? hideChecklist(tool, index)
+      : (hideChecklist && category === 'checklist' && tool.status === 'done');
+    if (shouldHideChecklist) {
       continue;
     }
 

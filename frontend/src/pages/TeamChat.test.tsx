@@ -406,4 +406,76 @@ describe('TeamChat and the app sidebar', () => {
       });
     });
   });
+
+  it('resets live gist, steps, preview, and previewDismissed across group_speaker handoffs', async () => {
+    renderTeamChat();
+    await screen.findByText('Draft the launch post');
+
+    act(() => {
+      stream.emit({ data: { type: 'run_attached', run_id: 'r1' } });
+      stream.emit({ data: { type: 'group_speaker', name: 'Writer' } });
+      stream.emit({ data: { type: 'tool', tool_name: 'click_in_window', tool_call_id: 't1', status: 'started' } });
+      stream.emit({ data: { type: 'run_gist', gist: 'Writer inspecting Chrome' } });
+      stream.emit({ data: { type: 'run_steps', steps: [{ title: 'Writer step', status: 'in_progress' }] } });
+      stream.emit({
+        data: {
+          type: 'run_preview',
+          window_id: 1,
+          window_label: 'Chrome',
+          image: 'data:image/png;base64,AAAA',
+        },
+      });
+    });
+
+    expect(screen.getByText(/Writer inspecting Chrome/)).toBeInTheDocument();
+    expect(screen.getByText('Writer step')).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: 'Chrome' })).toBeInTheDocument();
+
+    // Dismiss Agent A's preview so we also verify previewDismissed resets on handoff.
+    fireEvent.click(screen.getByRole('button', { name: /Dismiss preview/i }));
+    expect(screen.queryByRole('img', { name: 'Chrome' })).not.toBeInTheDocument();
+
+    // Hand off to Agent B: Agent A's live activity must not bleed over.
+    act(() => {
+      stream.emit({ data: { type: 'tool', tool_name: 'click_in_window', tool_call_id: 't1', status: 'done', result: 'ok' } });
+      stream.emit({ data: { type: 'group_speaker', name: 'Editor' } });
+    });
+
+    expect(screen.queryByText(/Writer inspecting Chrome/)).not.toBeInTheDocument();
+    expect(screen.queryByText('Writer step')).not.toBeInTheDocument();
+
+    // Agent B emits its own preview: it must render (previewDismissed was cleared).
+    act(() => {
+      stream.emit({
+        data: {
+          type: 'run_preview',
+          window_id: 2,
+          window_label: 'Editor App',
+          image: 'data:image/png;base64,BBBB',
+        },
+      });
+    });
+    expect(screen.getByRole('img', { name: 'Editor App' })).toBeInTheDocument();
+  });
+
+  it('passes plain: false through reply_saved so legacy inline reasoning remains folded', async () => {
+    const { container } = renderTeamChat();
+    await screen.findByText('Draft the launch post');
+
+    act(() => {
+      stream.emit({ data: { type: 'group_speaker', name: 'Writer' } });
+      stream.emit({
+        data: {
+          type: 'reply_saved',
+          words: '<think>**Drafting**\nHidden draft reasoning</think>\nPublished copy.',
+          plain: false,
+        },
+      });
+    });
+
+    expect(screen.getByText('Published copy.')).toBeVisible();
+    expect(screen.queryByText(/Hidden draft reasoning/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Thought it through/i })).toBeVisible();
+    expect(container.querySelector('[data-reply-source]')?.textContent).not.toContain('<think>');
+  });
 });

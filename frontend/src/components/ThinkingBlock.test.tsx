@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import {
   answerWords,
+  hasOpenThinkBlock,
   stripInlineThinking,
   ThinkingBlock,
   thinkingHeadline,
@@ -58,6 +59,47 @@ describe('code-aware <think> tag parsing', () => {
     const content = 'Wrap it in <think> tags.';
     expect(answerWords(content, true)).toBe(content);
   });
+
+  it('does not let an unclosed code fence inside <think> swallow </think> (case-insensitive)', () => {
+    const unclosedBacktick = '<think>\nDraft code:\n```ts\nconst x = 1;\n</think>\nFinal visible answer.';
+    expect(hasOpenThinkBlock(unclosedBacktick)).toBe(false);
+    expect(stripInlineThinking(unclosedBacktick)).toBe('Final visible answer.');
+    expect(thinkingText(unclosedBacktick)).toContain('const x = 1;');
+
+    const unclosedUpper = '<think>\n~~~python\ndef f():\n</THINK>\nReply survives.';
+    expect(hasOpenThinkBlock(unclosedUpper)).toBe(false);
+    expect(stripInlineThinking(unclosedUpper)).toBe('Reply survives.');
+
+    const withReplyFence = [
+      '<think>',
+      '```ts',
+      'broken fence inside thought',
+      '</think>',
+      'Answer:',
+      '```xml',
+      '<think>example in answer</think>',
+      '```',
+    ].join('\n');
+    expect(hasOpenThinkBlock(withReplyFence)).toBe(false);
+    expect(stripInlineThinking(withReplyFence)).toBe('Answer:\n```xml\n<think>example in answer</think>\n```');
+  });
+
+  it('skips properly closed fenced blocks inside <think> when closed before </think>', () => {
+    const closedInside = '<think>\n```ts\nconst a = 1;\n```\nReady.\n</think>\nAnswer text.';
+    expect(hasOpenThinkBlock(closedInside)).toBe(false);
+    expect(stripInlineThinking(closedInside)).toBe('Answer text.');
+    expect(thinkingText(closedInside)).toContain('Ready.');
+  });
+
+  it('does not let a stray inline backtick inside <think> swallow </think>', () => {
+    const strayNewline = '<think>Check `foo\n</think>\nUse `bar` in code.';
+    expect(hasOpenThinkBlock(strayNewline)).toBe(false);
+    expect(stripInlineThinking(strayNewline)).toBe('Use `bar` in code.');
+
+    const straySameLine = '<think>Check `foo </think> Use `bar` here.';
+    expect(hasOpenThinkBlock(straySameLine)).toBe(false);
+    expect(stripInlineThinking(straySameLine)).toBe(' Use `bar` here.');
+  });
 });
 
 describe('thinkingHeadline (Option 2A)', () => {
@@ -98,6 +140,15 @@ describe('thinkingHeadline (Option 2A)', () => {
 
   it('returns empty string for empty reasoning', () => {
     expect(thinkingHeadline('   \n  ')).toBe('');
+  });
+
+  it('preserves underscores inside snake_case identifiers while stripping emphasis underscores', () => {
+    expect(thinkingHeadline('**Checking `run_preview_event` and _saved_reply_event:**')).toBe(
+      'Checking run_preview_event and _saved_reply_event',
+    );
+    expect(thinkingHeadline('Inspecting _italic_ and __bold__ in my_snake_case_var.')).toBe(
+      'Inspecting italic and bold in my_snake_case_var.',
+    );
   });
 });
 

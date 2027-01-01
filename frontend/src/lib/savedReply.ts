@@ -6,15 +6,17 @@ export interface SavedReply {
   words: string;
   thinking?: string;
   ms?: number;
+  plain?: boolean;
 }
 
 /** Reads a `reply_saved` stream event (sessions/base.py). */
-export function parseSavedReply(event: { words?: unknown; thinking?: unknown; ms?: unknown }): SavedReply | null {
+export function parseSavedReply(event: { words?: unknown; thinking?: unknown; ms?: unknown; plain?: unknown }): SavedReply | null {
   if (typeof event.words !== 'string') return null;
   return {
     words: event.words,
     ...(typeof event.thinking === 'string' && event.thinking.trim() ? { thinking: event.thinking } : {}),
     ...(typeof event.ms === 'number' && event.ms > 0 ? { ms: event.ms } : {}),
+    ...(typeof event.plain === 'boolean' ? { plain: event.plain } : {}),
   };
 }
 
@@ -28,9 +30,18 @@ export function withThinkingTime(rows: ChatMessage[], ms: number): ChatMessage[]
   if (!Number.isFinite(ms) || ms < 0 || !last || last.role !== 'assistant' || last.closed) return rows;
   // Which of the row's thinking blocks the time covers: one opened after it
   // (a CLI thinking again after some words) is still live.
-  const blocks = thinkBlocks(last.content);
-  if (last.thinkingMs === ms && last.thinkingTimedBlocks === blocks) return rows;
-  return [...rows.slice(0, -1), { ...last, thinkingMs: ms, thinkingTimedBlocks: blocks }];
+  const blocks = last.thinkingBlocks ?? thinkBlocks(last.content);
+  const nextStream = last.thinkingStream ? ('done' as const) : undefined;
+  if (last.thinkingMs === ms && last.thinkingTimedBlocks === blocks && last.thinkingStream === nextStream) return rows;
+  return [
+    ...rows.slice(0, -1),
+    {
+      ...last,
+      thinkingMs: ms,
+      thinkingTimedBlocks: blocks,
+      ...(last.thinkingStream ? { thinkingStream: 'done' as const } : {}),
+    },
+  ];
 }
 
 /** How many <think> blocks a streamed row has opened (outside Markdown code). */
@@ -42,6 +53,7 @@ export const thinkBlocks = (content: string) => findThinkRanges(content).length;
  */
 export function thinkingLive(message: ChatMessage): boolean {
   if (message.plain) return false;
+  if (message.thinkingStream) return !message.closed && message.thinkingStream === 'live';
   if (hasOpenThinkBlock(message.content)) {
     if (message.thinkingMs === undefined) return true;
     return thinkBlocks(message.content) > (message.thinkingTimedBlocks ?? 0);
@@ -58,13 +70,35 @@ export function appendThinking(rows: ChatMessage[], delta: string, speaker?: str
   if (!delta) return rows;
   const last = rows[rows.length - 1];
   if (last && last.role === 'assistant' && !last.closed) {
-    return [...rows.slice(0, -1), { ...last, thinking: (last.thinking ?? '') + delta }];
+    if (last.thinkingStream === 'done') {
+      const existing = last.thinking ?? '';
+      return [
+        ...rows.slice(0, -1),
+        {
+          ...last,
+          thinking: existing ? `${existing}\n\n${delta}` : delta,
+          thinkingStream: 'live',
+          thinkingBlocks: (last.thinkingBlocks ?? 1) + 1,
+        },
+      ];
+    }
+    return [
+      ...rows.slice(0, -1),
+      {
+        ...last,
+        thinking: (last.thinking ?? '') + delta,
+        thinkingStream: 'live',
+        thinkingBlocks: last.thinkingBlocks ?? 1,
+      },
+    ];
   }
   return [...rows, {
     id: `thinking-${Date.now()}-${rows.length}`,
     role: 'assistant',
     content: '',
     thinking: delta,
+    thinkingStream: 'live',
+    thinkingBlocks: 1,
     timestamp: new Date().toISOString(),
     ...(speaker ? { speaker } : {}),
   }];
@@ -78,10 +112,12 @@ export function appendThinking(rows: ChatMessage[], delta: string, speaker?: str
  */
 export function withSavedReply(rows: ChatMessage[], saved: SavedReply, speaker?: string): ChatMessage[] {
   const last = rows[rows.length - 1];
+  const plain = saved.thinking ? true : (saved.plain ?? true);
   const fields = {
     content: saved.words,
-    plain: true,
+    plain,
     closed: true,
+    thinkingStream: undefined,
     ...(saved.thinking ? { thinking: saved.thinking } : {}),
     ...(saved.ms ? { thinkingMs: saved.ms } : {}),
   };

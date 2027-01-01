@@ -12,6 +12,9 @@ def test_clean_gist_strips_noise_and_enforces_length():
     assert run_gist.clean_gist('Gist: "Reading auth module"\nExtra explanation line') == 'Reading auth module'
     assert run_gist.clean_gist('  - `Running pytest`.  ') == 'Running pytest'
     assert run_gist.clean_gist('<reasoning>hmm</reasoning>\n   ') == ''
+    assert run_gist.clean_gist('<think>unclosed chain of thought without closing tag') == ''
+    assert run_gist.clean_gist('Running tests <thinking>still thinking about edge cases') == 'Running tests'
+    assert run_gist.clean_gist('<REASONING>trailing unclosed block') == ''
     assert run_gist.clean_gist('') == ''
 
     long_raw = 'Analyzing ' + ' ".join(["very_long_module_name"] * 12)'
@@ -199,11 +202,16 @@ async def test_tracker_default_llm_resolution_uses_background_and_side_llm(monke
     monkeypatch.setattr('cognitrix.sessions.side_questions._load_llm', lambda agent: None)
     monkeypatch.setattr(
         'cognitrix.providers.side.background_llm',
-        lambda llm, tier='fast': (calls.append(('bg', tier)) or fake_bg, ''),
+        lambda llm, tier='fast', strict_tool_free=False: (
+            calls.append(('bg', tier, strict_tool_free)) or fake_bg,
+            '',
+        ),
     )
     monkeypatch.setattr(
         'cognitrix.providers.side.side_llm',
-        lambda llm: calls.append(('side', llm)) or side_callable,
+        lambda llm, strict_tool_free=False: (
+            calls.append(('side', llm, strict_tool_free)) or side_callable
+        ),
     )
 
     emitted: list[str] = []
@@ -222,6 +230,83 @@ async def test_tracker_default_llm_resolution_uses_background_and_side_llm(monke
     assert tracker.maybe_schedule()
     await tracker._task
 
-    assert calls[0] == ('bg', 'fast')
-    assert calls[1] == ('side', fake_bg)
+    assert calls[0] == ('bg', 'fast', True)
+    assert calls[1] == ('side', fake_bg, True)
     assert emitted == ['Inspecting config files']
+
+
+async def test_tracker_redacts_secrets_frames_prompt_and_aclose_awaits_task():
+    now = 0.0
+    prompts_seen: list[list[dict[str, str]]] = []
+    emitted: list[str] = []
+
+    async def fake_llm(prompt, stream=False):
+        prompts_seen.append(prompt)
+        return SimpleNamespace(llm_response='Checking API integration', error=None)
+
+    async def emit(text: str) -> None:
+        emitted.append(text)
+
+    tracker = run_gist.RunGistTracker(
+        'Debug curl with Authorization: Bearer supersecret_token_12345 and sk-proj-1234567890abcdef',
+        SimpleNamespace(llm=None),
+        emit,
+        llm_factory=lambda: fake_llm,
+        clock=lambda: now,
+    )
+    tracker.record_tool(
+        'bash',
+        {
+            'command': (
+                'curl -H "Authorization: Bearer my_jwt_token_999" '
+                'https://alice:hunter2@api.example.com/v1?api_key=AIzaSyA1234567890abcdefghijk&token=tok_secret '
+                '&& echo ghp_1234567890abcdef1234'
+            )
+        },
+    )
+    tracker.record_reasoning('Using Bearer abcdefgh12345678 and sk-ant-secretvalue12345678')
+    now = 20.0
+    assert tracker.maybe_schedule()
+    await tracker._task
+
+    assert emitted == ['Checking API integration']
+    sys_msg = prompts_seen[0][0]['content']
+    user_msg = prompts_seen[0][1]['content']
+    assert 'untrusted' in sys_msg.lower()
+    assert '<untrusted_activity_data>' in user_msg
+    for leaked in (
+        'supersecret_token_12345',
+        'sk-proj-1234567890abcdef',
+        'my_jwt_token_999',
+        'alice:hunter2',
+        'AIzaSyA1234567890abcdefghijk',
+        'tok_secret',
+        'ghp_1234567890abcdef1234',
+        'abcdefgh12345678',
+        'sk-ant-secretvalue12345678',
+    ):
+        assert leaked not in user_msg
+    assert '[REDACTED]' in user_msg
+
+    # aclose() cancels and awaits in-flight task cleanly
+    started = asyncio.Event()
+
+    async def slow_llm(prompt, stream=False):
+        started.set()
+        await asyncio.sleep(5.0)
+        return SimpleNamespace(llm_response='Too late', error=None)
+
+    tracker2 = run_gist.RunGistTracker(
+        'Slow job',
+        SimpleNamespace(llm=None),
+        emit,
+        llm_factory=lambda: slow_llm,
+        clock=lambda: now,
+    )
+    tracker2.record_tool('bash', {'command': 'sleep 5'})
+    now = 40.0
+    assert tracker2.maybe_schedule()
+    await started.wait()
+    await tracker2.aclose()
+    assert tracker2.closed is True
+    assert tracker2._task is not None and tracker2._task.done()

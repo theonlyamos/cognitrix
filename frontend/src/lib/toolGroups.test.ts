@@ -1,6 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import type { ToolUse } from '@/context/SessionContext';
+import { loadLanguage, setLanguage } from '@/lib/i18n';
 import { classifyTool, groupToolUses } from '@/lib/toolGroups';
+
+afterEach(() => setLanguage(''));
 
 const tool = (name: string, overrides: Partial<ToolUse> = {}): ToolUse => ({
   name,
@@ -11,9 +14,11 @@ const tool = (name: string, overrides: Partial<ToolUse> = {}): ToolUse => ({
 describe('classifyTool', () => {
   it('classifies tools across all categories', () => {
     expect(classifyTool('read_file')).toBe('explore');
+    expect(classifyTool('read_files')).toBe('explore');
     expect(classifyTool('grep')).toBe('explore');
     expect(classifyTool('List folder')).toBe('explore');
     expect(classifyTool('edit_file')).toBe('edit');
+    expect(classifyTool('edit_files')).toBe('edit');
     expect(classifyTool('Write file')).toBe('edit');
     expect(classifyTool('run_command')).toBe('command');
     expect(classifyTool('bash')).toBe('command');
@@ -151,5 +156,36 @@ describe('groupToolUses', () => {
     if (withHide[0].kind === 'group') {
       expect(withHide[0].tools.map((t) => t.index)).toEqual([0, 2, 3]);
     }
+  });
+
+  it('keys phase groups by category and firstIdx only so growing groups keep stable keys', () => {
+    const three = groupToolUses([
+      tool('read_file', { params: '{"Path":"src/a.ts"}' }),
+      tool('read_file', { params: '{"Path":"src/b.ts"}' }),
+      tool('read_file', { params: '{"Path":"src/c.ts"}' }),
+    ]);
+    const four = groupToolUses([
+      tool('read_file', { params: '{"Path":"src/a.ts"}' }),
+      tool('read_file', { params: '{"Path":"src/b.ts"}' }),
+      tool('read_file', { params: '{"Path":"src/c.ts"}' }),
+      tool('read_file', { params: '{"Path":"src/d.ts"}' }),
+    ]);
+    expect(three[0].kind).toBe('group');
+    expect(four[0].kind).toBe('group');
+    if (three[0].kind === 'group' && four[0].kind === 'group') {
+      expect(three[0].id).toBe('explore-0');
+      expect(four[0].id).toBe('explore-0');
+    }
+  });
+
+  it('localizes phase group labels', async () => {
+    await loadLanguage('es');
+    setLanguage('es');
+    const grouped = groupToolUses([
+      tool('run_command', { params: '{"command":"ls"}' }),
+      tool('bash', { params: '{"command":"pwd"}' }),
+      tool('shell', { params: '{"command":"date"}' }),
+    ]);
+    expect(grouped[0]).toMatchObject({ kind: 'group', label: 'Ejecutó 3 comandos' });
   });
 });

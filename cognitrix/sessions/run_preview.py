@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import binascii
 import io
+import math
 import re
 from typing import Any
 
@@ -37,6 +38,13 @@ _WINDOW_TITLE_RE = re.compile(rf'\bWindow\s+\d+\s+{_QUOTED_TITLE}', re.I)
 _SHOT_TITLE_RE = re.compile(rf'\bscreenshot\s+of\s+{_QUOTED_TITLE}', re.I)
 _OPENED_TITLE_RE = re.compile(rf'\bOpened\s+{_QUOTED_TITLE}', re.I)
 _WINDOW_ID_RE = re.compile(r'\bwindow\s+(\d+)\b', re.I)
+_NORMALIZED_NOTE_RE = re.compile(r'\b0-1000\s+grid\b', re.I)
+_PIXEL_NOTE_RE = re.compile(
+    r'screenshot\s+attached\s*:\s*\d+\s*x\s*\d+\s+pixels\b|\bin\s+its\s+pixels\.',
+    re.I,
+)
+MAX_RAW_IMAGE_BYTES = 20 * 1024 * 1024
+_MAX_BASE64_CHARS = ((MAX_RAW_IMAGE_BYTES + 2) // 3) * 4
 
 
 def _norm_tool_name(tool_name: Any) -> str:
@@ -59,9 +67,31 @@ def _to_number(value: Any) -> int | float | None:
         num = float(value)
     except (TypeError, ValueError):
         return None
-    if num != num:  # NaN
+    if not math.isfinite(num):
         return None
     return int(num) if num.is_integer() else num
+
+
+def _decode_image_data_url(image_data_url: str) -> bytes | None:
+    if not isinstance(image_data_url, str):
+        return None
+    match = _DATA_URL_RE.match(image_data_url)
+    if not match:
+        return None
+    payload = match.group(1).strip()
+    if not payload or len(payload) > _MAX_BASE64_CHARS:
+        return None
+    padding = 2 if payload.endswith('==') else (1 if payload.endswith('=') else 0)
+    estimated_bytes = (len(payload) // 4) * 3 - padding
+    if estimated_bytes > MAX_RAW_IMAGE_BYTES:
+        return None
+    try:
+        raw_bytes = base64.b64decode(payload, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if not raw_bytes or len(raw_bytes) > MAX_RAW_IMAGE_BYTES:
+        return None
+    return raw_bytes
 
 
 def make_thumbnail_data_url(
@@ -69,25 +99,25 @@ def make_thumbnail_data_url(
     *,
     max_width: int = 480,
     quality: int = 70,
-) -> tuple[str, int, int] | None:
+    include_source_size: bool = False,
+) -> tuple[str, int, int] | tuple[str, int, int, int, int] | None:
     """Decode a ``data:image/...;base64,...`` URL, resize preserving aspect
-    ratio, encode as JPEG, and return ``(data_url, width, height)`` or ``None``.
+    ratio, encode as JPEG, and return ``(data_url, width, height)`` (or
+    ``(data_url, width, height, orig_width, orig_height)`` when
+    ``include_source_size=True``) or ``None``.
     """
-    if not isinstance(image_data_url, str) or max_width <= 0:
+    if max_width <= 0:
         return None
-    match = _DATA_URL_RE.match(image_data_url)
-    if not match:
-        return None
-    try:
-        raw_bytes = base64.b64decode(match.group(1), validate=True)
-    except (binascii.Error, ValueError):
-        return None
-    if not raw_bytes:
+    raw_bytes = _decode_image_data_url(image_data_url)
+    if raw_bytes is None:
         return None
     try:
         from PIL import Image
 
         with Image.open(io.BytesIO(raw_bytes)) as img:
+            orig_w, orig_h = img.size
+            if orig_w <= 0 or orig_h <= 0:
+                return None
             rgb = img.convert('RGB')
             w, h = rgb.size
             if w <= 0 or h <= 0:
@@ -102,7 +132,10 @@ def make_thumbnail_data_url(
             clamped_q = max(1, min(95, int(quality)))
             rgb.save(buf, format='JPEG', quality=clamped_q, optimize=True)
             encoded = base64.b64encode(buf.getvalue()).decode('ascii')
-            return f'data:image/jpeg;base64,{encoded}', w, h
+            data_url = f'data:image/jpeg;base64,{encoded}'
+            if include_source_size:
+                return data_url, w, h, int(orig_w), int(orig_h)
+            return data_url, w, h
     except Exception:
         return None
 
@@ -110,16 +143,8 @@ def make_thumbnail_data_url(
 def _extract_image_dimensions(image_data_url: str) -> tuple[int, int] | None:
     """Return the original ``(width, height)`` of a base64 image data URL without
     decoding pixel data, or ``None`` if invalid."""
-    if not isinstance(image_data_url, str):
-        return None
-    match = _DATA_URL_RE.match(image_data_url)
-    if not match:
-        return None
-    try:
-        raw_bytes = base64.b64decode(match.group(1), validate=True)
-    except (binascii.Error, ValueError):
-        return None
-    if not raw_bytes:
+    raw_bytes = _decode_image_data_url(image_data_url)
+    if raw_bytes is None:
         return None
     try:
         from PIL import Image
@@ -166,14 +191,21 @@ def extract_window_label(tool_name: str, params: dict[str, Any] | None, result: 
     return ''
 
 
-def _is_normalized(params: dict[str, Any], result: str) -> bool:
-    res_lower = str(result or '').lower()
-    if '0-1000' in res_lower:
+def _is_normalized(
+    params: dict[str, Any],
+    result: str,
+    *,
+    default_normalized: bool | None = None,
+) -> bool:
+    res_text = str(result or '')
+    if _NORMALIZED_NOTE_RE.search(res_text):
         return True
-    if 'pixels' in res_lower:
+    if _PIXEL_NOTE_RE.search(res_text):
         return False
     if isinstance(params.get('normalized'), bool):
         return params['normalized']
+    if default_normalized is not None:
+        return bool(default_normalized)
     try:
         return bool(coords_normalized.get())
     except Exception:
@@ -184,13 +216,15 @@ def extract_click_point(
     tool_name: str,
     params: dict[str, Any] | None,
     result: str = '',
+    *,
+    default_normalized: bool | None = None,
 ) -> dict[str, Any] | None:
     """Extract click or drag coordinates as ``{'x', 'y', 'normalized'}``
     (plus ``'from_x'``, ``'from_y'`` for drags), or ``None``."""
     if not isinstance(params, dict):
         return None
     norm_name = _norm_tool_name(tool_name)
-    normalized = _is_normalized(params, result)
+    normalized = _is_normalized(params, result, default_normalized=default_normalized)
 
     if norm_name == 'drag_in_window':
         fx = _to_number(params.get('from_x'))
@@ -221,6 +255,7 @@ def build_preview_event(
     *,
     images: list[str] | None = None,
     session_id: str | None = None,
+    default_normalized: bool | None = None,
 ) -> dict[str, Any] | None:
     """Build a ``{'type': 'run_preview', ...}`` event when a window tool
     produces a valid thumbnail or click point, else ``None``."""
@@ -231,12 +266,27 @@ def build_preview_event(
     source_size: tuple[int, int] | None = None
     if images:
         for img_url in reversed(images):
-            thumb = make_thumbnail_data_url(img_url)
-            if thumb is not None:
-                source_size = _extract_image_dimensions(img_url)
+            try:
+                thumb_res = make_thumbnail_data_url(img_url, include_source_size=True)
+            except TypeError:
+                thumb_res = make_thumbnail_data_url(img_url)
+            if thumb_res is not None:
+                if len(thumb_res) == 5:
+                    thumb_url, thumb_w, thumb_h, orig_w, orig_h = thumb_res
+                    thumb = (thumb_url, thumb_w, thumb_h)
+                    source_size = (orig_w, orig_h)
+                else:
+                    thumb_url, thumb_w, thumb_h = thumb_res[:3]
+                    thumb = (thumb_url, thumb_w, thumb_h)
+                    source_size = _extract_image_dimensions(img_url)
                 break
 
-    point = extract_click_point(tool_name, params, result)
+    point = extract_click_point(
+        tool_name,
+        params,
+        result,
+        default_normalized=default_normalized,
+    )
     if thumb is None and point is None:
         return None
 
