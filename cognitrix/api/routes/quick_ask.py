@@ -3,6 +3,9 @@
 - ``POST /agents/{agent_id}/quick-ask``: SSE stream for Fast Quick Ask triage,
   0-hop / natural Skydive computer actions, inline model upgrade, and decoupled
   background handoff on the same ``session_id``.
+- ``POST /agents/{agent_id}/quick-ask/warm``: non-blocking pre-warm for
+  poolable RPC/ACP Quick Ask harnesses (throttled per user+agent, safe no-op
+  when host CLIs are denied or non-poolable).
 - ``GET /computer/quick-targets``: fast read-only list of open non-Cognitrix
   windows plus the foreground ``window_id`` for the Quick Ask target chip.
 """
@@ -41,6 +44,7 @@ from cognitrix.sessions.quick_ask import (
     QuickAskTargetWindow,
     run_quick_ask_turn,
     trim_unmatched_trailing_tool_calls,
+    warm_quick_ask_harness,
 )
 
 logger = logging.getLogger('cognitrix.log')
@@ -170,7 +174,7 @@ async def quick_ask(
             )
         except asyncio.CancelledError:
             raise
-        except asyncio.TimeoutError:
+        except TimeoutError:
             await _put_or_drop(('error', {'detail': 'Generation timed out'}))
         except Exception:
             logger.exception('Quick Ask turn failed for agent %s', agent.id)
@@ -221,6 +225,50 @@ async def quick_ask(
                         logger.exception('Could not save session %s after Quick Ask disconnect', session.id)
 
     return EventSourceResponse(event_stream())
+
+
+@quick_ask_api.post('/agents/{agent_id}/quick-ask/warm', dependencies=[Depends(require('chat'))])
+async def quick_ask_warm(
+    agent_id: str,
+    request: Request,
+    mode: QuickAskMode | None = None,
+    ctx: AuthContext = Depends(get_auth_context),
+) -> dict[str, Any]:
+    """Pre-warm a poolable RPC/ACP Quick Ask harness for ``agent_id`` (non-blocking, safe to repeat)."""
+    agent = await _visible_agent_or_404(agent_id, ctx)
+    if not ctx.agent_allowed(agent.id):
+        raise HTTPException(status_code=403, detail='API key not allowed for this agent')
+    requested_mode: QuickAskMode = mode or 'auto'
+    if mode is None:
+        _install_bounded_receive(request, 4096)
+        try:
+            raw_body = await request.body()
+        except _RequestBodyTooLarge as exc:
+            raise _body_limit_error() from exc
+        if raw_body and raw_body.strip():
+            try:
+                parsed = json.loads(raw_body)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                body_mode = str(parsed.get('mode') or '').strip().lower()
+                if body_mode in ('auto', 'fast', 'deep', 'computer', 'show'):
+                    requested_mode = body_mode  # type: ignore[assignment]
+    user_key = _user_key(ctx.user)
+    owner_key = agent_access.owner_key(ctx.user)
+    tool_context = replace(
+        ctx.tool_execution_context(),
+        user_id=user_key,
+        agent_id=str(agent.id),
+    )
+    return await warm_quick_ask_harness(
+        agent=agent,
+        user_key=user_key,
+        owner_key=owner_key,
+        tool_context=tool_context,
+        is_api_key=bool(ctx.api_key),
+        mode=requested_mode,
+    )
 
 
 def _read_quick_targets() -> dict[str, Any]:

@@ -434,7 +434,7 @@ async def test_quick_ask_forwards_card_tool_and_card_delta_events_preserving_ui_
                 'tool_call_id': 'tc_snake',
                 'params': '{}',
             })
-            # Regular non-card tool events MUST remain dropped
+            # Regular non-card tool events emit lightweight tool_status only (never full 'tool')
             await output({
                 'type': 'tool',
                 'status': 'started',
@@ -474,47 +474,57 @@ async def test_quick_ask_forwards_card_tool_and_card_delta_events_preserving_ui_
     assert tier is None
     assert first_token_calls == 1
 
-    event_types = [ev for ev, _ in emitted]
+    non_status = [(ev, data) for ev, data in emitted if ev != 'tool_status']
+    tool_statuses = [data for ev, data in emitted if ev == 'tool_status']
+
+    event_types = [ev for ev, _ in non_status]
     assert event_types == ['ui_action', 'tool', 'card_delta', 'tool', 'tool', 'tool', 'tool', 'chunk']
 
-    ui_ev = emitted[0][1]
+    ui_ev = non_status[0][1]
     assert ui_ev['type'] == 'ui_action'
     assert ui_ev['action'] == 'open_stage'
     assert ui_ev['session_id'] == 'qa-card-session-1'
 
-    started_tool = emitted[1][1]
+    started_tool = non_status[1][1]
     assert started_tool['tool_name'] == 'Show Card'
     assert started_tool['status'] == 'started'
     assert started_tool['session_id'] == 'qa-card-session-1'
 
-    delta_ev = emitted[2][1]
+    delta_ev = non_status[2][1]
     assert delta_ev['type'] == 'card_delta'
     assert delta_ev['card_id'] == card['id']
     assert delta_ev['op'] == 'append_block'
     assert delta_ev['session_id'] == 'qa-card-session-1'
 
-    completed_tool = emitted[3][1]
+    completed_tool = non_status[3][1]
     assert completed_tool['tool_call_id'] == 'tc_show_1'
     assert completed_tool['outcome']['card'] == card
     assert completed_tool['session_id'] == 'qa-card-session-1'
 
-    top_card_tool = emitted[4][1]
+    top_card_tool = non_status[4][1]
     assert top_card_tool['tool_call_id'] == 'tc_top_card'
     assert top_card_tool['card'] == card
     assert top_card_tool['session_id'] == 'qa-card-session-1'
 
-    outcome_card_tool = emitted[5][1]
+    outcome_card_tool = non_status[5][1]
     assert outcome_card_tool['tool_call_id'] == 'tc_outcome_card'
     assert outcome_card_tool['outcome']['card'] == card
     assert outcome_card_tool['session_id'] == 'qa-card-session-1'
 
-    snake_tool = emitted[6][1]
+    snake_tool = non_status[6][1]
     assert snake_tool['tool_call_id'] == 'tc_snake'
     assert snake_tool['tool_name'] == 'show_card'
     assert snake_tool['session_id'] == 'qa-card-session-1'
 
-    # Ensure non-card web_search events were not forwarded
-    assert all(data.get('tool_name') != 'web_search' for _, data in emitted)
+    # Ensure non-card web_search events were NOT forwarded as full 'tool' payloads
+    assert all(data.get('tool_name') != 'web_search' for _, data in non_status)
+    # Lightweight tool_status events are emitted for all tools without leaking params/result/outcome
+    ws_statuses = [d for d in tool_statuses if d.get('tool_name') == 'web_search']
+    assert [(d['status'], d['tool_call_id']) for d in ws_statuses] == [
+        ('started', 'tc_search'),
+        ('done', 'tc_search'),
+    ]
+    assert all('params' not in d and 'result' not in d and 'outcome' not in d for d in tool_statuses)
 
-    chunk_ev = emitted[7][1]
+    chunk_ev = non_status[7][1]
     assert chunk_ev == {'content': 'Here is your summary.'}
