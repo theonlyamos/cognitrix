@@ -209,7 +209,18 @@ def quick_ask_app(tmp_path, clean_runs):
 
 QUICK_ASK_SETTINGS = {
     'COGNITRIX_QUICK_ASK_FAST_MODEL': ('toggle', 'true', '', 'Use a fast small model in Quick Ask'),
-    'COGNITRIX_QUICK_ASK_MODEL': ('text', '', 'anthropic:claude-haiku-5-5', 'Quick Ask model override'),
+    'COGNITRIX_QUICK_ASK_PREFER_HARNESS': (
+        'toggle',
+        'true',
+        '',
+        "Use the agent's CLI harness for Quick Ask and Skydive",
+    ),
+    'COGNITRIX_QUICK_ASK_MODEL': (
+        'text',
+        '',
+        'anthropic:claude-haiku-5-5 or claude-code:claude-haiku-5-5',
+        'Quick Ask model override',
+    ),
     'COGNITRIX_QUICK_ASK_DIRECT_COMPUTER': (
         'toggle',
         'true',
@@ -2450,7 +2461,7 @@ async def test_m2_multi_round_escalate_saves_round0_and_does_not_duplicate_user_
     for esc_mode in ('inline', 'background'):
         round_n = 0
 
-        async def fast_two_rounds(prompt, stream=True, tools=None):
+        async def fast_two_rounds(prompt, stream=True, tools=None, *, _esc_mode=esc_mode):
             nonlocal round_n
             round_n += 1
 
@@ -2465,7 +2476,7 @@ async def test_m2_multi_round_escalate_saves_round0_and_does_not_duplicate_user_
                             'tool_call_id': 'tc-esc',
                             'name': 'escalate_to_agent',
                             'arguments': {
-                                'mode': esc_mode,
+                                'mode': _esc_mode,
                                 'reason': 'Needs deeper analysis',
                                 'brief': 'INTERNAL_BRIEF_NEVER_USER',
                             },
@@ -2484,9 +2495,9 @@ async def test_m2_multi_round_escalate_saves_round0_and_does_not_duplicate_user_
 
         captured_full: list[tuple[Any, str, int]] = []
 
-        async def fake_session_call(self, message, ag, *, output=None, **kwargs):
+        async def fake_session_call(self, message, ag, *, output=None, _captured=captured_full, **kwargs):
             persisted = await Session.get(self.id)
-            captured_full.append((message, ag.system_prompt, len(persisted.chat) if persisted else 0))
+            _captured.append((message, ag.system_prompt, len(persisted.chat) if persisted else 0))
             self.update_history({'role': 'assistant', 'name': ag.name, 'type': 'text', 'content': 'Full done.'})
             await self.save()
             if output:

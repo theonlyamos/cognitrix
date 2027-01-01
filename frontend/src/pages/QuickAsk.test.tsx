@@ -505,15 +505,21 @@ describe('QuickAsk', () => {
   it('sends /do and /show prefixes and calls hideQuickAskAndFocus on computer_started', async () => {
     localStorage.setItem('quickAskMode', 'keyboard');
     setDesktopRuntime(true);
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(sse(
-        ['computer_started', { session_id: 's-do', run_id: 'r1', window_id: 4242, app: 'Chrome', goal: 'Export CSV', kind: 'do' }],
-        ['done', { session_id: 's-do', escalated: false }],
-      ))
-      .mockResolvedValueOnce(sse(
+    let askCall = 0;
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (String(url).endsWith('/quick-ask/warm')) return new Response(null, { status: 204 });
+      askCall += 1;
+      if (askCall === 1) {
+        return sse(
+          ['computer_started', { session_id: 's-do', run_id: 'r1', window_id: 4242, app: 'Chrome', goal: 'Export CSV', kind: 'do' }],
+          ['done', { session_id: 's-do', escalated: false }],
+        );
+      }
+      return sse(
         ['computer_started', { session_id: 's-show', run_id: 'r2', window_id: 5151, app: 'Settings', goal: 'Webhook settings', kind: 'show' }],
         ['done', { session_id: 's-show', escalated: false }],
-      ));
+      );
+    });
     vi.stubGlobal('fetch', fetchMock);
     render(<QuickAsk />);
 
@@ -522,14 +528,16 @@ describe('QuickAsk', () => {
 
     expect(await screen.findByText('Working in Chrome')).toBeInTheDocument();
     expect(screen.getByText('Export CSV')).toBeInTheDocument();
-    expect(JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string).mode).toBe('computer');
+    const askCalls1 = fetchMock.mock.calls.filter(([u]) => String(u).endsWith('/quick-ask'));
+    expect(fetchBody(askCalls1[0]).mode).toBe('computer');
     expect(desktopSpies.hideQuickAskAndFocus).toHaveBeenCalledWith(4242);
 
     fireEvent.change(screen.getByRole('textbox'), { target: { value: '/show Where are webhook settings?' } });
     fireEvent.submit(screen.getByRole('textbox').closest('form')!);
 
     expect(await screen.findByText('Showing in Settings')).toBeInTheDocument();
-    expect(JSON.parse((fetchMock.mock.calls[1][1] as RequestInit).body as string).mode).toBe('show');
+    const askCalls2 = fetchMock.mock.calls.filter(([u]) => String(u).endsWith('/quick-ask'));
+    expect(fetchBody(askCalls2[1]).mode).toBe('show');
     expect(desktopSpies.hideQuickAskAndFocus).toHaveBeenCalledWith(5151);
   });
 
@@ -741,7 +749,8 @@ describe('QuickAsk', () => {
     ];
     let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
     let firstSignal: AbortSignal | undefined;
-    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith('/quick-ask/warm')) return new Response(null, { status: 204 });
       if (!streamController) {
         firstSignal = init?.signal ?? undefined;
         return new Response(new ReadableStream({
@@ -782,7 +791,8 @@ describe('QuickAsk', () => {
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Build it' } });
     fireEvent.submit(screen.getByRole('textbox').closest('form')!);
     expect(await screen.findByText('Coder reply.')).toBeInTheDocument();
-    expect(fetchBody(fetchMock.mock.calls[1]).session_id).toBeNull();
+    const askCalls = fetchMock.mock.calls.filter(([u]) => String(u).endsWith('/quick-ask'));
+    expect(fetchBody(askCalls[1]).session_id).toBeNull();
   });
 
   it('cancels active voice on quick-ask-open and preserves draft, turns, and session on visible computer toggle', async () => {
@@ -926,7 +936,10 @@ describe('QuickAsk', () => {
       { id: 'agent-2', name: 'Coder', is_main_assistant: false },
     ];
     let resolveWindows: (res: Response) => void = () => undefined;
-    const fetchMock = vi.fn(() => new Promise<Response>((resolve) => { resolveWindows = resolve; }));
+    const fetchMock = vi.fn((url: string) => {
+      if (String(url).endsWith('/quick-ask/warm')) return Promise.resolve(new Response(null, { status: 204 }));
+      return new Promise<Response>((resolve) => { resolveWindows = resolve; });
+    });
     vi.stubGlobal('fetch', fetchMock);
     setDesktopRuntime(true);
     render(<QuickAsk />);
@@ -1115,20 +1128,25 @@ describe('QuickAsk', () => {
     sessionStorage.clear();
     setShellMode('stage');
     setDesktopRuntime(true);
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(sse(
-        ['ui_action', {
-          action_id: 'act-open-stage-1',
-          seq: 1,
-          action: 'open_stage',
-          payload: { target: { kind: 'settings', section: 'assistant' } },
-          session_id: 'sess-stage-1',
-          ephemeral: true,
-          emitted_at: '2026-12-26T00:00:00Z',
-        }],
-        ['done', { session_id: 'sess-stage-1' }],
-      ))
-      .mockResolvedValueOnce(sse(
+    let stageAskCall = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).endsWith('/quick-ask/warm')) return new Response(null, { status: 204 });
+      stageAskCall += 1;
+      if (stageAskCall === 1) {
+        return sse(
+          ['ui_action', {
+            action_id: 'act-open-stage-1',
+            seq: 1,
+            action: 'open_stage',
+            payload: { target: { kind: 'settings', section: 'assistant' } },
+            session_id: 'sess-stage-1',
+            ephemeral: true,
+            emitted_at: '2026-12-26T00:00:00Z',
+          }],
+          ['done', { session_id: 'sess-stage-1' }],
+        );
+      }
+      return sse(
         ['ui_action', {
           action_id: 'act-set-shell-1',
           seq: 1,
@@ -1148,7 +1166,8 @@ describe('QuickAsk', () => {
           emitted_at: '2026-12-26T00:00:02Z',
         }],
         ['done', { session_id: 'sess-stage-2' }],
-      ));
+      );
+    });
     vi.stubGlobal('fetch', fetchMock);
     render(<QuickAsk />);
     await waitFor(() => expect(desktopEvents.has('quick-ask-open')).toBe(true));
@@ -1184,11 +1203,14 @@ describe('QuickAsk', () => {
     setDesktopRuntime(true);
 
     let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
-    const fetchMock = vi.fn(async () => new Response(new ReadableStream({
-      start(controller) {
-        streamController = controller;
-      },
-    }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).endsWith('/quick-ask/warm')) return new Response(null, { status: 204 });
+      return new Response(new ReadableStream({
+        start(controller) {
+          streamController = controller;
+        },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     const refreshSpy = vi.fn();
@@ -1313,5 +1335,387 @@ describe('QuickAsk', () => {
       project_id: 'proj-7',
       session_id: 'qa-sess-1',
     });
+  });
+
+  it('shows live status inside the turn card while busy and clears it on chunk or done', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let controller1: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let controller2: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(async () => new Response(new ReadableStream({
+        start(c) { controller1 = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }))
+      .mockImplementationOnce(async () => new Response(new ReadableStream({
+        start(c) { controller2 = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    // First turn: status breaks waiting bubble immediately, then clears when chunk arrives
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'Check build status' } });
+    fireEvent.submit(input.closest('form')!);
+    await waitFor(() => expect(controller1).not.toBeNull());
+
+    await act(async () => {
+      controller1?.enqueue(enc.encode('event: status\ndata: {"content":"Checking memory…","session_id":"s-stat"}\n\n'));
+    });
+    expect(await screen.findByText('Checking memory…')).toBeInTheDocument();
+    expect(screen.getByRole('article')).toBeInTheDocument();
+
+    await act(async () => {
+      controller1?.enqueue(enc.encode('event: chunk\ndata: {"content":"Build is green."}\n\n'));
+    });
+    expect(await screen.findByText('Build is green.')).toBeInTheDocument();
+    expect(screen.queryByText('Checking memory…')).toBeNull();
+
+    await act(async () => {
+      controller1?.enqueue(enc.encode('event: done\ndata: {"session_id":"s-stat"}\n\n'));
+      controller1?.close();
+    });
+
+    // Second turn: status clears on done even when no chunk arrives
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Silent status' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(controller2).not.toBeNull());
+
+    await act(async () => {
+      controller2?.enqueue(enc.encode('event: status\ndata: {"content":"Reading files…"}\n\n'));
+    });
+    expect(await screen.findByText('Reading files…')).toBeInTheDocument();
+
+    await act(async () => {
+      controller2?.enqueue(enc.encode('event: done\ndata: {"session_id":"s-stat"}\n\n'));
+      controller2?.close();
+    });
+    await waitFor(() => expect(screen.queryByText('Reading files…')).toBeNull());
+  });
+
+  it('shows live tool_status inside the turn card and clears on matching done/error or tool events', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const fetchMock = vi.fn(async () => new Response(new ReadableStream({
+      start(c) { controller = c; },
+    }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'Find open issues' } });
+    fireEvent.submit(input.closest('form')!);
+    await waitFor(() => expect(controller).not.toBeNull());
+
+    // tool_status started breaks waiting state and shows label
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: tool_status\ndata: {"tool_name":"search_knowledge","label":"Searching knowledge","status":"started","tool_call_id":"tc-1"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('Searching knowledge')).toBeInTheDocument();
+    expect(screen.getByRole('article')).toBeInTheDocument();
+
+    // Non-matching tool_call_id done must NOT clear tc-1
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: tool_status\ndata: {"tool_name":"other","status":"done","tool_call_id":"tc-other"}\n\n',
+      ));
+    });
+    expect(screen.getByText('Searching knowledge')).toBeInTheDocument();
+
+    // Matching tool_call_id done clears indicator
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: tool_status\ndata: {"tool_name":"search_knowledge","status":"done","tool_call_id":"tc-1"}\n\n',
+      ));
+    });
+    await waitFor(() => expect(screen.queryByText('Searching knowledge')).toBeNull());
+
+    // Also tolerates `event: tool` with tool_name fallback and clears on error
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: tool\ndata: {"tool_name":"look_at_window","status":"started","tool_call_id":"tc-2"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('look_at_window')).toBeInTheDocument();
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: tool\ndata: {"tool_name":"look_at_window","status":"error","tool_call_id":"tc-2"}\n\n' +
+        'event: chunk\ndata: {"content":"Finished checking."}\n\n' +
+        'event: done\ndata: {"session_id":"s-tool"}\n\n',
+      ));
+      controller?.close();
+    });
+    expect(await screen.findByText('Finished checking.')).toBeInTheDocument();
+    expect(screen.queryByText('look_at_window')).toBeNull();
+  });
+
+  it('renders inline approval_request with seen ping, Approve/Deny POSTs, 409 error handling, and Open in main window', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    localStorage.setItem('token', 'tok-abc');
+    setDesktopRuntime(true);
+
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let resolveApprovePost: ((res: Response) => void) | null = null;
+    const enc = new TextEncoder();
+    const approvalCalls: Array<{ url: string; init?: RequestInit }> = [];
+
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const sUrl = String(url);
+      if (sUrl.endsWith('/quick-ask/warm')) return new Response(null, { status: 204 });
+      if (sUrl.endsWith('/agents/approval/seen')) {
+        approvalCalls.push({ url: sUrl, init });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (sUrl.endsWith('/agents/approval')) {
+        approvalCalls.push({ url: sUrl, init });
+        const body = JSON.parse(String(init?.body ?? '{}')) as { request_id?: string; approved?: boolean };
+        if (body.request_id === 'req-approve') {
+          return new Promise<Response>((resolve) => { resolveApprovePost = resolve; });
+        }
+        if (body.request_id === 'req-deny') {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ detail: 'Approve this action on your paired desktop.' }), {
+          status: 409,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(new ReadableStream({
+        start(c) { streamController = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'Run migration' } });
+    fireEvent.submit(input.closest('form')!);
+    await waitFor(() => expect(streamController).not.toBeNull());
+
+    // 1. approval_request breaks waiting bubble, renders summary + reason, and fires /agents/approval/seen
+    await act(async () => {
+      streamController?.enqueue(enc.encode(
+        'event: approval_request\ndata: {"request_id":"req-approve","tool_name":"bash","title":"Run pytest","reason":"Needs shell access","session_id":"s-appr"}\n\n',
+      ));
+    });
+
+    expect(await screen.findByText('Run pytest')).toBeInTheDocument();
+    expect(screen.getByText('Needs shell access')).toBeInTheDocument();
+    await waitFor(() => {
+      const seen = approvalCalls.find((c) => c.url.endsWith('/agents/approval/seen'));
+      expect(seen).toBeTruthy();
+      expect(JSON.parse(String(seen?.init?.body))).toEqual({ request_id: 'req-approve' });
+      expect((seen?.init?.headers as Record<string, string>).Authorization).toBe('Bearer tok-abc');
+    });
+
+    // Clicking Approve disables Approve/Deny while in-flight and clears on 200
+    const approveBtn = screen.getByRole('button', { name: /^approve$/i });
+    const denyBtn = screen.getByRole('button', { name: /^deny$/i });
+    fireEvent.click(approveBtn);
+    expect(approveBtn).toBeDisabled();
+    expect(denyBtn).toBeDisabled();
+
+    await act(async () => {
+      resolveApprovePost?.(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    });
+    await waitFor(() => expect(screen.queryByText('Run pytest')).toBeNull());
+    const approveCall = approvalCalls.find((c) => c.url.endsWith('/agents/approval'));
+    expect(JSON.parse(String(approveCall?.init?.body))).toEqual({ request_id: 'req-approve', approved: true });
+
+    // 2. Second approval_request -> clicking Deny sends approved: false and clears
+    await act(async () => {
+      streamController?.enqueue(enc.encode(
+        'event: approval_request\ndata: {"request_id":"req-deny","command":"rm -rf build","session_id":"s-appr"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('rm -rf build')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^deny$/i }));
+    await waitFor(() => expect(screen.queryByText('rm -rf build')).toBeNull());
+    const denyCall = approvalCalls.filter((c) => c.url.endsWith('/agents/approval'))[1];
+    expect(JSON.parse(String(denyCall?.init?.body))).toEqual({ request_id: 'req-deny', approved: false });
+
+    // 3. Third approval_request -> 409 error shows inline alert and Open in main window works
+    await act(async () => {
+      streamController?.enqueue(enc.encode(
+        'event: approval_request\ndata: {"request_id":"req-409","tool_name":"manage_paired_computers","session_id":"s-appr"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('manage_paired_computers')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^approve$/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Approve this action on your paired desktop.');
+
+    fireEvent.click(screen.getByRole('button', { name: /open in main window/i }));
+    expect(localStorage.getItem('chatSession:agent-1')).toBe('s-appr');
+    expect(desktopSpies.showMain).toHaveBeenCalledWith('/home');
+
+    await act(async () => {
+      streamController?.enqueue(enc.encode('event: done\ndata: {"session_id":"s-appr"}\n\n'));
+      streamController?.close();
+    });
+  });
+
+  it('renders inline question_request and question prompts with Open in main window button', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    setDesktopRuntime(true);
+
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).endsWith('/quick-ask/warm')) return new Response(null, { status: 204 });
+      return new Response(new ReadableStream({
+        start(c) { streamController = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'Deploy app' } });
+    fireEvent.submit(input.closest('form')!);
+    await waitFor(() => expect(streamController).not.toBeNull());
+
+    // question_request with questions[] array breaks waiting bubble
+    await act(async () => {
+      streamController?.enqueue(enc.encode(
+        'event: question_request\ndata: {"request_id":"q-1","questions":[{"question":"Which environment should I deploy to?"}],"session_id":"s-q"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('Which environment should I deploy to?')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /open in main window/i }));
+    expect(localStorage.getItem('chatSession:agent-1')).toBe('s-q');
+    expect(desktopSpies.showMain).toHaveBeenCalledWith('/home');
+
+    // Next chunk clears pendingQuestion
+    await act(async () => {
+      streamController?.enqueue(enc.encode('event: chunk\ndata: {"content":"Deploying to staging."}\n\n'));
+    });
+    expect(await screen.findByText('Deploying to staging.')).toBeInTheDocument();
+    expect(screen.queryByText('Which environment should I deploy to?')).toBeNull();
+
+    // Bare `question` event falls back to localized "Needs your input" and clears on done
+    await act(async () => {
+      streamController?.enqueue(enc.encode('event: question\ndata: {"request_id":"q-2"}\n\n'));
+    });
+    expect(await screen.findByText('Needs your input')).toBeInTheDocument();
+
+    await act(async () => {
+      streamController?.enqueue(enc.encode('event: done\ndata: {"session_id":"s-q"}\n\n'));
+      streamController?.close();
+    });
+    await waitFor(() => expect(screen.queryByText('Needs your input')).toBeNull());
+  });
+
+  it('formats harness provider_label + model badge in fast footer and supports Shift+Enter Deep retry', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(sse(
+        ['meta', { session_id: 's-h', mode: 'fast', provider: 'claude-code', provider_label: 'Claude Code', model: 'claude-haiku-5-5' }],
+        ['chunk', { content: 'Fast harness reply.' }],
+        ['done', { session_id: 's-h', escalated: false }],
+      ))
+      .mockResolvedValueOnce(sse(
+        ['meta', { session_id: 's-h', mode: 'deep', provider: 'claude-code', provider_label: 'Claude Code', model: 'claude-opus-5-6' }],
+        ['chunk', { content: 'Deep harness reply.' }],
+        ['done', { session_id: 's-h', escalated: false }],
+      ))
+      .mockResolvedValueOnce(sse(
+        ['meta', { session_id: 's-h', mode: 'fast', provider: 'codex', model: 'gpt-5.4-mini' }],
+        ['chunk', { content: 'Codex fast reply.' }],
+        ['done', { session_id: 's-h', escalated: false }],
+      ));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    // 1. provider_label + model renders "Claude Code · claude-haiku-5-5"
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Summarize diff' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(await screen.findByText('Fast harness reply.')).toBeInTheDocument();
+    expect(screen.getByText('Claude Code · claude-haiku-5-5')).toBeInTheDocument();
+
+    // Shift+Enter retries in Deep mode
+    fireEvent.keyDown(document, { key: 'Enter', shiftKey: true });
+    expect(await screen.findByText('Deep harness reply.')).toBeInTheDocument();
+    expect(fetchBody(fetchMock.mock.calls[1])).toMatchObject({
+      message: 'Summarize diff',
+      session_id: 's-h',
+      mode: 'deep',
+      retry_full: true,
+    });
+
+    // 2. Harness provider without provider_label formats via providerLabel()
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Quick check' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(await screen.findByText('Codex fast reply.')).toBeInTheDocument();
+    expect(screen.getByText('Codex · gpt-5.4-mini')).toBeInTheDocument();
+  });
+
+  it('pre-warms the active agent on desktop open and agent switch, throttles duplicates, and ignores errors', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    localStorage.setItem('token', 'tok-warm');
+    mockAgents.value = [
+      { id: 'agent-1', name: 'Assistant', is_main_assistant: true },
+      { id: 'agent-2', name: 'Coder', is_main_assistant: false },
+    ];
+
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(100_000);
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(null, { status: 503 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      // Browser mode (non-desktop) does not pre-warm
+      const webView = render(<QuickAsk />);
+      expect(fetchMock).not.toHaveBeenCalled();
+      webView.unmount();
+
+      // Desktop mode: hidden mount does not pre-warm until quick-ask-open fires
+      setDesktopRuntime(true);
+      const desktopView = render(<QuickAsk />);
+      await waitFor(() => expect(desktopEvents.has('quick-ask-open')).toBe(true));
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      await act(async () => desktopEvents.get('quick-ask-open')?.());
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+      const [firstUrl, firstInit] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+      expect(firstUrl).toContain('/agents/agent-1/quick-ask/warm');
+      expect(firstInit.method).toBe('POST');
+      expect((firstInit.headers as Record<string, string>).Authorization).toBe('Bearer tok-warm');
+
+      // Duplicate open & focus within 15s are throttled
+      nowSpy.mockReturnValue(105_000);
+      await act(async () => desktopEvents.get('quick-ask-open')?.());
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Switching to another agent while shown fires pre-warm for agent-2 immediately
+      fireEvent.click(screen.getByRole('button', { name: /change agent/i }));
+      fireEvent.click(screen.getByRole('option', { name: 'Coder' }));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      expect(String(fetchMock.mock.calls[1][0])).toContain('/agents/agent-2/quick-ask/warm');
+
+      // After 15s elapses, re-opening pre-warms agent-2 again and ignores rejected fetch
+      fetchMock.mockRejectedValueOnce(new Error('offline'));
+      nowSpy.mockReturnValue(125_000);
+      await act(async () => desktopEvents.get('quick-ask-open')?.());
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+      expect(String(fetchMock.mock.calls[2][0])).toContain('/agents/agent-2/quick-ask/warm');
+      expect(screen.queryByRole('alert')).toBeNull();
+      desktopView.unmount();
+
+      // Initial desktop show when window already has focus pre-warms immediately on mount
+      const hasFocusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+      try {
+        fetchMock.mockClear();
+        render(<QuickAsk />);
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+        expect(String(fetchMock.mock.calls[0][0])).toContain('/agents/agent-1/quick-ask/warm');
+      } finally {
+        hasFocusSpy.mockRestore();
+      }
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });

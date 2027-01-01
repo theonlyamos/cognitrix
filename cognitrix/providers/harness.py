@@ -50,7 +50,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -3380,6 +3380,7 @@ def build_headless_command(
     cwd: str = '',
     image_paths: list[str] | tuple[str, ...] = (),
     stream_input: bool = False,
+    include_partial: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
     """Build an isolated headless CLI command for any of the 5 harnesses."""
     return harness_summary.build_headless_command(
@@ -3389,6 +3390,7 @@ def build_headless_command(
         cwd=cwd,
         image_paths=image_paths,
         stream_input=stream_input,
+        include_partial=include_partial,
     )
 
 
@@ -3678,6 +3680,350 @@ def _compose_headless_stdin_text(
     return body or header
 
 
+_HEADLESS_TOOL_DENIED = 'Tools are disabled in headless mode.'
+
+
+async def _headless_deny_all_approver(name: str, params: dict[str, Any]) -> tuple[bool, str]:
+    _ = (name, params)
+    return False, _HEADLESS_TOOL_DENIED
+
+
+async def complete_acp_headless(
+    provider: str,
+    model: str,
+    prompt: str | list[dict[str, Any]],
+    *,
+    system: str = '',
+    json_mode: bool = False,
+    images: list[Any] | tuple[Any, ...] | None = None,
+    timeout: float = 120.0,
+    max_chars: int = 200_000,
+    guard: str | None = None,
+    reject_on_error: bool = False,
+    temp_prefix: str | None = None,
+    on_delta: Callable[[str], Awaitable[None]] | None = None,
+) -> LLMResponse:
+    """Run a single-turn, isolated, zero-tool ACP headless completion in a fresh
+    empty temporary directory with NO MCP bridge, NO workspace mount, NO lent
+    tools, and a deny-all permission approver.
+
+    Supports custom ``acp:*`` harnesses (and built-in ACP harnesses), native
+    ACP ``image`` content blocks, incremental ``on_delta`` streaming,
+    ``max_chars`` truncation, usage accounting, and clean ``harness_rpc`` /
+    ``harness_pool`` teardown.
+    """
+    from cognitrix import usage as usage_log
+    from cognitrix.providers.base import record_usage
+    from cognitrix.usage import chat as chat_usage
+
+    key = harness_key(provider)
+    if not key or not harness_rpc.is_acp_key(key):
+        ok_msg = f'{provider or "This provider"} does not support headless ACP completion.'
+        if provider and acp_registry.is_custom_acp_provider(provider):
+            _ok, ok_msg = can_complete_headless(provider, strict_tool_free=False)
+        return LLMResponse(llm_response='', error=ok_msg, finish_reason='error')
+    ok, program_or_why = can_complete_headless(key, strict_tool_free=False)
+    if not ok:
+        return LLMResponse(llm_response='', error=program_or_why, finish_reason='error')
+    program = program_or_why
+    harness = get_harness(key)
+    if harness is None:
+        return LLMResponse(
+            llm_response='',
+            error=f'{provider or key} is not configured or is disabled.',
+            finish_reason='error',
+        )
+    clean_model = str(model or '').strip()
+    if clean_model in ('default', 'auto') and key != 'copilot-cli':
+        clean_model = ''
+
+    system_text, body_text, all_images = _flatten_headless_prompt(
+        prompt, system=system, explicit_images=images,
+    )
+
+    safe_key = key.replace(':', '-')
+    prefix = temp_prefix or f'cognitrix-headless-{safe_key}-'
+    tmp_dir = await asyncio.to_thread(tempfile.mkdtemp, prefix=prefix)
+    try:
+        os.chmod(tmp_dir, 0o700)
+    except OSError:
+        pass
+
+    proc: subprocess.Popen | None = None
+    peer: Any = None
+    driver: Any = None
+    reading: asyncio.Task | None = None
+    drive_task: asyncio.Task | None = None
+    pooled: harness_pool.PooledProcess | None = None
+    succeeded = False
+
+    try:
+        staged: list[harness_attach.Attached] = []
+        if all_images:
+            staged = await asyncio.to_thread(_stage_headless_images, all_images, tmp_dir)
+        inline_images = [item for item in staged if item.inline]
+        referenced_images = [item for item in staged if not item.inline]
+
+        composed_text = _compose_headless_stdin_text(
+            system_text,
+            body_text,
+            guard=guard,
+            json_mode=json_mode,
+            referenced_images=referenced_images,
+        )
+
+        argv, env_extra, _servers = rpc_command(
+            key,
+            program,
+            model=clean_model,
+            effort='',
+            cwd=tmp_dir,
+            tools_url=None,
+            extra_dirs=(),
+            fast=False,
+            prompt_file=None,
+            read_files=(),
+            mode='read_only',
+        )
+        if key == 'opencode':
+            env_extra = {
+                **env_extra,
+                'OPENCODE_CONFIG_CONTENT': json.dumps({
+                    'permission': {
+                        '*': 'deny',
+                        'edit': 'deny',
+                        'bash': 'deny',
+                        'webfetch': 'deny',
+                        'external_directory': 'deny',
+                    },
+                    'mcp': {},
+                }),
+            }
+
+        custom_spec = acp_registry.get_custom_harness(key) if acp_registry.is_custom_acp_provider(key) else None
+        custom_auth_method = (custom_spec.auth_method if custom_spec is not None else '').strip()
+
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+        events: asyncio.Queue = asyncio.Queue()
+
+        def _emit_rpc(batch: list[Event]) -> None:
+            if batch:
+                events.put_nowait(batch)
+
+        driver = harness_rpc.driver_for(
+            key,
+            label=harness.label,
+            emit=_emit_rpc,
+            approve=_headless_deny_all_approver,
+            lent=frozenset(),
+            event_type=Event,
+            mode='read_only',
+            mcp_bridge=None,
+            enable_mcp_over_acp=False,
+            auth_method=custom_auth_method,
+        )
+
+        pool_key: harness_pool.PoolKey | None = None
+        if harness_pool.pool.can_pool(key, rpc=True):
+            try:
+                pool_env = _pool_env_for_hash(env_extra)
+                if custom_auth_method:
+                    pool_env['COGNITRIX_ACP_AUTH_METHOD'] = custom_auth_method
+                pool_key = _make_pool_key(
+                    key=key,
+                    program=harness_pool.norm_program(program),
+                    cwd=tmp_dir,
+                    extra_dirs=(),
+                    model=clean_model,
+                    effort='',
+                    env_hash=harness_pool.env_hash(pool_env),
+                    argv_hash=harness_pool.argv_hash(argv[1:] if argv else ()),
+                    mode='headless',
+                    mcp_enabled=False,
+                    caller_id='',
+                    tools_hash='',
+                )
+            except Exception:  # noqa: BLE001
+                pool_key = None
+
+        proc = _spawn(argv, None, tmp_dir, env_extra, loop, queue, keep_open=False)
+        peer = harness_rpc.Peer(
+            proc,
+            queue,
+            jsonrpc=True,
+            on_request=driver.on_request,
+            on_notification=driver.on_notification,
+        )
+        driver.peer = peer
+        reading = loop.create_task(peer.run())
+
+        if pool_key is not None and bool(getattr(proc, '_poolable', isinstance(proc, subprocess.Popen))):
+            pooled = harness_pool.pool.register_active(harness_pool.PooledProcess(
+                pool_key=pool_key,
+                proc=proc,
+                queue=queue,
+                peer=peer,
+                bridge=None,
+                session_id='',
+                loop=loop,
+                peer_task=reading,
+            ))
+
+        async def _drive() -> None:
+            try:
+                running = loop.create_task(driver.run(
+                    peer,
+                    cwd=tmp_dir,
+                    extra_dirs=[],
+                    model=clean_model,
+                    effort='',
+                    resume=None,
+                    text=composed_text,
+                    full_text=composed_text,
+                    mcp_servers=[],
+                    images=inline_images,
+                ))
+                try:
+                    await asyncio.wait({running, reading}, return_when=asyncio.FIRST_COMPLETED)
+                    if not running.done():
+                        await asyncio.wait({running}, timeout=2)
+                    if not running.done():
+                        raise harness_rpc.Closed('the CLI ended before the turn finished')
+                    await running
+                finally:
+                    if not running.done():
+                        running.cancel()
+                        try:
+                            await running
+                        except BaseException:
+                            pass
+            except (harness_rpc.RpcError, harness_rpc.Closed) as exc:
+                hint = _stderr_hint(proc) if isinstance(exc, harness_rpc.Closed) else ''
+                events.put_nowait([Event(error=_short(hint or str(exc), 400))])
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning('Headless ACP completion (%s) driver failed', harness.label, exc_info=True)
+                hint = _stderr_hint(proc)
+                events.put_nowait([Event(error=_short(hint or f'{type(exc).__name__}: {exc}'.rstrip(': '), 400))])
+            finally:
+                events.put_nowait(None)
+
+        drive_task = loop.create_task(_drive())
+
+        emit_delta = on_delta if (on_delta is not None and not json_mode) else None
+        cap = max(1, int(max_chars)) if max_chars else 0
+        streamed_parts: list[str] = []
+        streamed_len = 0
+        emitted_delta_len = 0
+        usage: dict[str, int] | None = None
+        errors: list[str] = []
+        deadline = time.monotonic() + max(0.05, float(timeout))
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f'{harness.label} headless completion timed out after {timeout}s')
+            batch = await asyncio.wait_for(events.get(), timeout=remaining)
+            if batch is None:
+                break
+            for event in batch:
+                if event.usage:
+                    if event.usage_step and usage is not None:
+                        usage = {k: usage.get(k, 0) + event.usage.get(k, 0) for k in {*usage, *event.usage}}
+                    else:
+                        usage = dict(event.usage)
+                if event.error:
+                    errors.append(event.error)
+                if event.text:
+                    if not cap or streamed_len < cap + 4096:
+                        streamed_parts.append(event.text)
+                        streamed_len += len(event.text)
+                    if emit_delta is not None:
+                        chunk = event.text
+                        if cap:
+                            remaining_cap = cap - emitted_delta_len
+                            if remaining_cap <= 0:
+                                chunk = ''
+                            elif len(chunk) > remaining_cap:
+                                chunk = chunk[:remaining_cap]
+                        if chunk:
+                            emitted_delta_len += len(chunk)
+                            res = emit_delta(chunk)
+                            if inspect.isawaitable(res):
+                                await res
+
+        if usage:
+            with chat_usage.side_call():
+                usage_log.note_model(key, clean_model)
+                record_usage(usage)
+
+        output_text = ''.join(streamed_parts).strip()
+        if cap and len(output_text) > cap:
+            output_text = output_text[:cap]
+
+        if errors and (reject_on_error or not output_text):
+            detail = errors[-1]
+            logger.warning('Headless ACP completion (%s) failed: %s', harness.label, detail)
+            return LLMResponse(error=detail, usage=usage, finish_reason='error')
+
+        succeeded = True
+        return LLMResponse(
+            chunks=[output_text] if output_text else [],
+            error=None,
+            usage=usage,
+            finish_reason='stop',
+        )
+    except asyncio.CancelledError:
+        raise
+    except TimeoutError:
+        logger.warning('Headless ACP completion (%s) timed out after %ss', harness.label, timeout)
+        raise
+    except Exception as exc:
+        logger.exception('Headless ACP completion (%s) failed', harness.label)
+        return LLMResponse(error=str(exc) or type(exc).__name__, finish_reason='error')
+    finally:
+        try:
+            if driver is not None and not succeeded:
+                try:
+                    await driver.cancel()
+                except BaseException:
+                    pass
+            if drive_task is not None and not drive_task.done():
+                drive_task.cancel()
+                try:
+                    await drive_task
+                except BaseException:
+                    pass
+            if peer is not None and hasattr(peer, 'unbind_handlers'):
+                peer.unbind_handlers()
+            if pooled is not None:
+                # Fresh throwaway tmp_dir is deleted right below, so never park
+                # a process whose cwd is about to disappear.
+                harness_pool.pool.release(pooled, session_id='', reusable=False)
+            else:
+                if reading is not None and not reading.done():
+                    reading.cancel()
+                if peer is not None and hasattr(peer, 'close'):
+                    peer.close('headless turn finished')
+                if proc is not None:
+                    proc.detached = True  # type: ignore[attr-defined]
+                    await asyncio.to_thread(_stop, proc)
+            if reading is not None:
+                try:
+                    await reading
+                except BaseException:
+                    pass
+            if proc is not None:
+                try:
+                    await asyncio.to_thread(proc.wait, 2)
+                except Exception:
+                    pass
+        finally:
+            await asyncio.to_thread(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+
 async def complete_headless(
     provider: str,
     model: str,
@@ -3692,22 +4038,41 @@ async def complete_headless(
     guard: str | None = None,
     reject_on_error: bool = False,
     temp_prefix: str | None = None,
+    on_delta: Callable[[str], Awaitable[None]] | None = None,
 ) -> LLMResponse:
     """Run a one-shot, isolated, tool-restricted headless CLI completion across
-    all 5 harnesses (``claude-code``, ``codex``, ``copilot-cli``, ``opencode``,
-    ``antigravity-cli``).
+    all 5 built-in harnesses (``claude-code``, ``codex``, ``copilot-cli``,
+    ``opencode``, ``antigravity-cli``) and registered custom ``acp:*`` harnesses.
 
     Always runs inside a fresh empty temporary directory with NO MCP bridge, NO
     workspace mount, and non-blocking process + tempdir cleanup in ``finally``.
     When ``strict_tool_free=True``, only harnesses in
     ``STRICT_TOOL_FREE_HARNESSES`` (``claude-code``, ``opencode``) are allowed.
+    When ``on_delta`` is provided and ``not json_mode``, invokes
+    ``await on_delta(chunk_text)`` incrementally as text chunks arrive while
+    still returning the complete final ``LLMResponse`` with usage metadata.
     """
     from cognitrix import usage as usage_log
     from cognitrix.providers.base import record_usage
     from cognitrix.usage import chat as chat_usage
 
     key = harness_key(provider)
-    ok, program_or_why = can_complete_headless(key, strict_tool_free=strict_tool_free)
+    if acp_registry.is_custom_acp_provider(key) and not strict_tool_free:
+        return await complete_acp_headless(
+            key,
+            model,
+            prompt,
+            system=system,
+            json_mode=json_mode,
+            images=images,
+            timeout=timeout,
+            max_chars=max_chars,
+            guard=guard,
+            reject_on_error=reject_on_error,
+            temp_prefix=temp_prefix,
+            on_delta=on_delta,
+        )
+    ok, program_or_why = can_complete_headless(key or provider, strict_tool_free=strict_tool_free)
     if not ok:
         return LLMResponse(llm_response='', error=program_or_why, finish_reason='error')
     program = program_or_why
@@ -3733,6 +4098,7 @@ async def complete_headless(
         if all_images:
             staged = await asyncio.to_thread(_stage_headless_images, all_images, tmp_dir)
 
+        emit_delta = on_delta if (on_delta is not None and not json_mode) else None
         inline_claude = key == 'claude-code' and any(item.inline for item in staged)
         if key in ('codex', 'copilot-cli', 'opencode'):
             cli_image_paths = [item.path for item in staged]
@@ -3745,7 +4111,7 @@ async def complete_headless(
             cli_image_paths = []
             referenced_images = list(staged)
 
-        if strict_tool_free and not cli_image_paths and not inline_claude:
+        if strict_tool_free and not cli_image_paths and not inline_claude and emit_delta is None:
             built = build_background_summary_command(key, program, model=clean_model, cwd=tmp_dir)
             if built is None:
                 return LLMResponse(
@@ -3762,6 +4128,7 @@ async def complete_headless(
                 cwd=tmp_dir,
                 image_paths=cli_image_paths,
                 stream_input=inline_claude,
+                include_partial=(key == 'claude-code' and emit_delta is not None),
             )
 
         composed_text = _compose_headless_stdin_text(
@@ -3786,6 +4153,8 @@ async def complete_headless(
         streamed_parts: list[str] = []
         streamed_len = 0
         cap = max(1, int(max_chars)) if max_chars else 0
+        emitted_delta_len = 0
+        emitted_any_delta = False
         last_whole_text = ''
         final_text = ''
         usage: dict[str, int] | None = None
@@ -3793,6 +4162,25 @@ async def complete_headless(
         errors: list[str] = []
         ended_on_result = False
         deadline = time.monotonic() + max(0.05, float(timeout))
+
+        async def _send_delta(text: str) -> None:
+            nonlocal emitted_delta_len, emitted_any_delta
+            if emit_delta is None or not text:
+                return
+            chunk = text
+            if cap:
+                remaining_cap = cap - emitted_delta_len
+                if remaining_cap <= 0:
+                    return
+                if len(chunk) > remaining_cap:
+                    chunk = chunk[:remaining_cap]
+            if not chunk:
+                return
+            emitted_any_delta = True
+            emitted_delta_len += len(chunk)
+            res = emit_delta(chunk)
+            if inspect.isawaitable(res):
+                await res
 
         while True:
             remaining = deadline - time.monotonic()
@@ -3819,10 +4207,18 @@ async def complete_headless(
                     if whole:
                         if event.text.strip():
                             last_whole_text = event.text
+                            if emit_delta is not None:
+                                piece = event.text.strip()
+                                delta = f'\n\n{piece}' if emitted_any_delta else piece
+                                if not cap or streamed_len < cap + 4096:
+                                    streamed_parts.append(delta)
+                                    streamed_len += len(delta)
+                                await _send_delta(delta)
                     else:
                         if not cap or streamed_len < cap + 4096:
                             streamed_parts.append(event.text)
                             streamed_len += len(event.text)
+                        await _send_delta(event.text)
                 if key == 'claude-code' and event.turn_end:
                     ended_on_result = True
             if ended_on_result:
@@ -3843,9 +4239,13 @@ async def complete_headless(
                 usage_log.note_model(key, used_model or clean_model)
                 record_usage(usage)
 
-        output_text = (last_whole_text.strip() or final_text.strip()) if whole else (
-            ''.join(streamed_parts).strip() or final_text.strip()
-        )
+        if whole:
+            if emit_delta is not None and streamed_parts:
+                output_text = ''.join(streamed_parts).strip()
+            else:
+                output_text = last_whole_text.strip() or final_text.strip()
+        else:
+            output_text = ''.join(streamed_parts).strip() or final_text.strip()
         if cap and len(output_text) > cap:
             output_text = output_text[:cap]
 
@@ -3857,6 +4257,9 @@ async def complete_headless(
             hint = _stderr_hint(proc) or f'exited with code {code}'
             logger.warning('Headless CLI completion (%s) failed: %s', harness.label, hint)
             return LLMResponse(error=hint, usage=usage, finish_reason='error')
+
+        if emit_delta is not None and not emitted_any_delta and output_text:
+            await _send_delta(output_text)
 
         resp = LLMResponse(
             chunks=[output_text] if output_text else [],
@@ -3884,6 +4287,103 @@ async def complete_headless(
                     pass
         finally:
             await asyncio.to_thread(shutil.rmtree, tmp_dir, ignore_errors=True)
+
+
+async def stream_headless(
+    provider: str,
+    model: str,
+    prompt: str | list[dict[str, Any]],
+    *,
+    system: str = '',
+    json_mode: bool = False,
+    images: list[Any] | tuple[Any, ...] | None = None,
+    timeout: float = 120.0,
+    max_chars: int = 200_000,
+    strict_tool_free: bool = False,
+    guard: str | None = None,
+    reject_on_error: bool = False,
+    temp_prefix: str | None = None,
+) -> AsyncIterator[LLMResponse]:
+    """Run ``complete_headless(..., on_delta=...)`` in a background task and
+    yield incremental ``LLMResponse`` chunks live as deltas arrive, ending with
+    a final accounting/metadata chunk.
+
+    If the consumer breaks out early or cancels, the background completion task
+    (and its underlying subprocess) is cancelled and cleaned up cleanly.
+    """
+    delta_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+    async def _on_delta(chunk: str) -> None:
+        if chunk:
+            delta_queue.put_nowait(('delta', chunk))
+
+    async def _runner() -> None:
+        try:
+            fn = complete_headless
+            kw: dict[str, Any] = {
+                'system': system,
+                'json_mode': json_mode,
+                'images': images,
+                'timeout': timeout,
+                'max_chars': max_chars,
+                'strict_tool_free': strict_tool_free,
+                'guard': guard,
+                'reject_on_error': reject_on_error,
+                'temp_prefix': temp_prefix,
+            }
+            try:
+                params = inspect.signature(fn).parameters
+                if 'on_delta' in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                    kw['on_delta'] = _on_delta
+            except (TypeError, ValueError):
+                kw['on_delta'] = _on_delta
+            resp = await fn(provider, model, prompt, **kw)
+            delta_queue.put_nowait(('done', resp))
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:  # noqa: BLE001
+            delta_queue.put_nowait(('exc', exc))
+
+    task = asyncio.create_task(_runner())
+    accumulated = LLMResponse()
+    emitted_any = False
+    try:
+        while True:
+            kind, payload = await delta_queue.get()
+            if kind == 'delta':
+                emitted_any = True
+                accumulated.add_chunk(payload)
+                yield LLMResponse(
+                    chunks=list(accumulated.chunks),
+                    current_chunk=payload,
+                    finish_reason=None,
+                )
+            elif kind == 'exc':
+                raise payload
+            elif kind == 'done':
+                final_resp: LLMResponse = payload
+                if not emitted_any:
+                    final_resp.current_chunk = final_resp.llm_response or ''
+                    yield final_resp
+                else:
+                    final_text = final_resp.llm_response or accumulated.llm_response or ''
+                    meta = LLMResponse(
+                        chunks=[final_text] if final_text else list(accumulated.chunks),
+                        error=final_resp.error,
+                        usage=final_resp.usage,
+                        timing=final_resp.timing,
+                        finish_reason=final_resp.finish_reason or ('error' if final_resp.error else 'stop'),
+                    )
+                    meta.current_chunk = ''
+                    yield meta
+                break
+    finally:
+        if not task.done():
+            task.cancel()
+        try:
+            await task
+        except BaseException:
+            pass
 
 
 def _background_summary_stdin(

@@ -12,7 +12,6 @@ from fastapi.testclient import TestClient
 from odbms import DBMS
 
 from cognitrix import app_settings
-from cognitrix.agents import Agent
 from cognitrix.api.routes import agents as agent_routes
 from cognitrix.api.routes import team_chat as team_chat_routes
 from cognitrix.common.security import AuthContext, get_auth_context, get_current_user, jwt_only
@@ -91,6 +90,7 @@ EXPECTED_SETTINGS = {
     'COGNITRIX_SAFETY_COUNTDOWN_S': ('number', '3', ()),
     'COGNITRIX_SCREEN_STREAM_FPS': ('number', '5', ()),
     'COGNITRIX_QUICK_ASK_FAST_MODEL': ('toggle', 'true', ()),
+    'COGNITRIX_QUICK_ASK_PREFER_HARNESS': ('toggle', 'true', ()),
     'COGNITRIX_QUICK_ASK_MODEL': ('text', '', ()),
     'COGNITRIX_QUICK_ASK_DIRECT_COMPUTER': ('toggle', 'true', ()),
     'COGNITRIX_QUICK_ASK_AUTO_ESCALATE_VISION': ('toggle', 'true', ()),
