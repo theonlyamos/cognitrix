@@ -474,39 +474,38 @@ async def render_pdf(page: Any, source: str, owner: str) -> tuple[bytes, str]:
     browser = pagecheck.find_browser()
     use_sandbox = bool(sandbox_mode())
 
-    if browser is not None or use_sandbox:
-        sem = _pdf_semaphore()
-        try:
-            await asyncio.wait_for(sem.acquire(), timeout=float(_PDF_ACQUIRE_TIMEOUT))
-        except TimeoutError:
-            raise PageError('pdf_busy', 'Too many PDF exports in progress. Please try again shortly.', 503) from None
-        try:
-            if browser is not None:
+    sem = _pdf_semaphore()
+    try:
+        await asyncio.wait_for(sem.acquire(), timeout=float(_PDF_ACQUIRE_TIMEOUT))
+    except TimeoutError:
+        raise PageError('pdf_busy', 'Too many PDF exports in progress. Please try again shortly.', 503) from None
+    try:
+        if browser is not None:
+            html_doc = frame.render(source, fmt, title)
+            csp = frame.content_security_policy(fmt)
+            try:
+                pdf_bytes = await asyncio.to_thread(
+                    pagecheck.print_pdf_html,
+                    html_doc,
+                    csp,
+                    browser=browser,
+                    no_sandbox=pagecheck.running_as_root(),
+                )
+                return pdf_bytes, 'chromium'
+            except pagecheck.PageCheckError as exc:
+                logger.info('PDF export with local browser failed, falling back: %s', exc)
+
+        if use_sandbox:
+            if html_doc is None:
                 html_doc = frame.render(source, fmt, title)
                 csp = frame.content_security_policy(fmt)
-                try:
-                    pdf_bytes = await asyncio.to_thread(
-                        pagecheck.print_pdf_html,
-                        html_doc,
-                        csp,
-                        browser=browser,
-                        no_sandbox=pagecheck.running_as_root(),
-                    )
-                    return pdf_bytes, 'chromium'
-                except pagecheck.PageCheckError as exc:
-                    logger.info('PDF export with local browser failed, falling back: %s', exc)
+            try:
+                pdf_bytes = await asyncio.to_thread(_pdf_in_sandbox, owner, html_doc, csp or '')
+                return pdf_bytes, 'sandbox'
+            except PageError as exc:
+                logger.info('PDF export in sandbox failed, falling back: %s', exc)
 
-            if use_sandbox:
-                if html_doc is None:
-                    html_doc = frame.render(source, fmt, title)
-                    csp = frame.content_security_policy(fmt)
-                try:
-                    pdf_bytes = await asyncio.to_thread(_pdf_in_sandbox, owner, html_doc, csp or '')
-                    return pdf_bytes, 'sandbox'
-                except PageError as exc:
-                    logger.info('PDF export in sandbox failed, falling back: %s', exc)
-        finally:
-            sem.release()
-
-    pdf_bytes = await asyncio.to_thread(_render_pymupdf, source, fmt)
-    return pdf_bytes, 'pymupdf'
+        pdf_bytes = await asyncio.to_thread(_render_pymupdf, source, fmt)
+        return pdf_bytes, 'pymupdf'
+    finally:
+        sem.release()

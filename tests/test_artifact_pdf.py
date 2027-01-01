@@ -540,6 +540,72 @@ async def test_pdf_concurrency_cap_returns_503_when_saturated(monkeypatch):
     assert data2 == b'%PDF-1.4\nok' and engine2 == 'chromium'
 
 
+async def test_pdf_concurrency_cap_applies_to_pymupdf_fallback(monkeypatch):
+    from cognitrix.artifact_pages import pdf
+    from cognitrix.artifact_pages.store import PageError
+    from cognitrix.computer.sandbox import client, pagecheck
+
+    started = threading.Event()
+    release = threading.Event()
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+
+    def slow_pymupdf(source, fmt):
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        started.set()
+        try:
+            release.wait(timeout=5)
+            return b'%PDF-1.4\npymupdf'
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(pdf, '_PDF_MAX_CONCURRENT', 1)
+    monkeypatch.setattr(pdf, '_PDF_ACQUIRE_TIMEOUT', 0.05)
+    monkeypatch.setattr(pagecheck, 'find_browser', lambda: None)
+    monkeypatch.setattr(client, 'sandbox_mode', lambda: None)
+    monkeypatch.setattr(pdf, '_render_pymupdf', slow_pymupdf)
+
+    page = SimpleNamespace(format='markdown', title='Fallback Cap')
+    first = asyncio.create_task(pdf.render_pdf(page, '# One', 'u1'))
+    await asyncio.to_thread(started.wait, 2.0)
+
+    with pytest.raises(PageError) as exc:
+        await pdf.render_pdf(page, '# Two', 'u1')
+    assert exc.value.code == 'pdf_busy' and exc.value.status == 503
+    assert max_active == 1
+
+    release.set()
+    data, engine = await first
+    assert data == b'%PDF-1.4\npymupdf' and engine == 'pymupdf'
+
+    # Also verify semaphore stays held when local browser fails into PyMuPDF fallback.
+    started.clear()
+    release.clear()
+    monkeypatch.setattr(pagecheck, 'find_browser', lambda: '/usr/bin/chromium')
+
+    def fail_browser(*args, **kwargs):
+        raise pagecheck.PageCheckError('boom')
+
+    monkeypatch.setattr(pagecheck, 'print_pdf_html', fail_browser)
+
+    fallback_task = asyncio.create_task(pdf.render_pdf(page, '# Three', 'u1'))
+    await asyncio.to_thread(started.wait, 2.0)
+
+    with pytest.raises(PageError) as exc2:
+        await pdf.render_pdf(page, '# Four', 'u1')
+    assert exc2.value.code == 'pdf_busy' and exc2.value.status == 503
+    assert max_active == 1
+
+    release.set()
+    data2, engine2 = await fallback_task
+    assert data2 == b'%PDF-1.4\npymupdf' and engine2 == 'pymupdf'
+
+
 def test_frame_print_css_and_pin_layer_attribute(monkeypatch):
     from cognitrix.artifact_pages import frame
     from cognitrix.config import settings
