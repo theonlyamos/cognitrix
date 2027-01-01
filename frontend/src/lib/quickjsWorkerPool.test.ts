@@ -2097,4 +2097,108 @@ return (
     const postRecoverySnapshot = pool.getStateSnapshot('healthy-draft')?.['root#0'] as Record<string, unknown>;
     expect(postRecoverySnapshot).toEqual({ url: 'report.csv', src: 'draft', href: 'notes' });
   });
+
+  it('materializes single, array, interactive, and local-component JSX inside Tabs tab.content props', async () => {
+    const engine = new QuickJsSandboxEngine();
+    try {
+      const code = `
+        function HelperBadge({ count }) {
+          const [localNote] = useState("helper-ready");
+          return <Metric label="Helper" value={localNote + ":" + count} />;
+        }
+
+        export default function TabbedDashboard() {
+          const [count, setCount] = useState(0);
+          return (
+            <Tabs
+              tabs={[
+                { id: 'one', label: 'One', content: <Metric label="Total" value={42 + count} /> },
+                {
+                  id: 'two',
+                  label: 'Two',
+                  content: (
+                    <ActionBar
+                      actions={[{ label: 'Inc', onClick: () => setCount((c) => c + 1) }]}
+                    />
+                  ),
+                },
+                {
+                  id: 'three',
+                  label: 'Three',
+                  content: [
+                    <Metric key="a" label="First" value={count} />,
+                    <HelperBadge key="b" count={count} />,
+                  ],
+                },
+                { id: 'four', label: 'Four', content: { forged: true } },
+              ]}
+            />
+          );
+        }
+      `;
+
+      const mounted = await engine.handleRequest({
+        type: 'mount',
+        requestId: 'tabs-m1',
+        instanceId: 'tabs-jsx-content',
+        code,
+        rev: 1,
+      });
+      expect(mounted.type).toBe('tree_full');
+      if (mounted.type !== 'tree_full' || !mounted.tree || mounted.tree.kind !== 'element') return;
+
+      let tree: VNode | null = mounted.tree;
+      const tabsProp = mounted.tree.props.tabs as Array<Record<string, unknown>>;
+      expect(tabsProp).toHaveLength(4);
+
+      const tabOneContent = tabsProp[0].content as VElementNode;
+      expect(tabOneContent).toBeDefined();
+      expect(tabOneContent.kind).toBe('element');
+      expect(tabOneContent.tag).toBe('Metric');
+      expect(tabOneContent.props.value).toBe(42);
+
+      const tabTwoContent = tabsProp[1].content as VElementNode;
+      expect(tabTwoContent).toBeDefined();
+      expect(tabTwoContent.kind).toBe('element');
+      expect(tabTwoContent.tag).toBe('ActionBar');
+      const incHandler = tabTwoContent.handlers?.onAction0;
+      expect(incHandler).toMatch(/^h_[0-9]+$/);
+
+      const tabThreeContent = tabsProp[2].content as VElementNode[];
+      expect(Array.isArray(tabThreeContent)).toBe(true);
+      expect(tabThreeContent).toHaveLength(2);
+      expect(tabThreeContent[0].kind).toBe('element');
+      expect(tabThreeContent[0].key).toBe('a');
+      expect(tabThreeContent[0].props.value).toBe(0);
+      expect(tabThreeContent[1].kind).toBe('element');
+      expect(tabThreeContent[1].tag).toBe('Metric');
+      expect(tabThreeContent[1].props.value).toBe('helper-ready:0');
+
+      // Non-__uiEl plain object content is omitted
+      expect(tabsProp[3].content).toBeUndefined();
+
+      // Firing the ActionBar button inside tab.content updates state and re-renders tab content
+      const clicked = await engine.handleRequest({
+        type: 'event',
+        requestId: 'tabs-e1',
+        instanceId: 'tabs-jsx-content',
+        handlerId: incHandler!,
+        payload: { index: 0, label: 'Inc' },
+      });
+      expect(clicked.type).toBe('tree_patch');
+      if (clicked.type !== 'tree_patch') return;
+
+      tree = applyVdomPatch(tree, clicked.ops);
+      expect(tree?.kind).toBe('element');
+      if (tree?.kind !== 'element') return;
+
+      const updatedTabs = tree.props.tabs as Array<Record<string, unknown>>;
+      expect((updatedTabs[0].content as VElementNode).props.value).toBe(43);
+      const updatedArray = updatedTabs[2].content as VElementNode[];
+      expect(updatedArray[0].props.value).toBe(1);
+      expect(updatedArray[1].props.value).toBe('helper-ready:1');
+    } finally {
+      engine.dispose();
+    }
+  });
 });

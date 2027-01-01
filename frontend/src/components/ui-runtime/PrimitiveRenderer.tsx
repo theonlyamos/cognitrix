@@ -1372,18 +1372,15 @@ function renderVNode(
     if (!Array.isArray(node.children) || node.children.length === 0) return null;
     const seenKeys = new Map<string, number>();
     const rendered = node.children
-      .map((child, idx) =>
-        renderVNode(child, ctx, budget, depth + 1, childPath(path, child, `f${idx}`, seenKeys)),
-      )
-      .filter((n) => n !== null && n !== undefined && n !== false);
+      .map((child, idx) => {
+        const nextPath = childPath(path, child, `f${idx}`, seenKeys);
+        const item = renderVNode(child, ctx, budget, depth + 1, nextPath);
+        if (item === null || item === undefined || item === false) return null;
+        return <Fragment key={nextPath}>{item}</Fragment>;
+      })
+      .filter((n): n is JSX.Element => n !== null);
     if (rendered.length === 0) return null;
-    return (
-      <Fragment key={node.key ?? path}>
-        {rendered.map((item, idx) => (
-          <Fragment key={`${path}.fi${idx}`}>{item}</Fragment>
-        ))}
-      </Fragment>
-    );
+    return <Fragment key={node.key ?? path}>{rendered}</Fragment>;
   }
 
   if (node.kind !== 'element' || !isUiPrimitiveTag(node.tag)) {
@@ -1407,12 +1404,8 @@ function renderVNode(
           const nextPath = childPath(path, child, `${idx}`, seenKeys);
           const rendered = renderVNode(child, ctx, budget, depth + 1, nextPath);
           if (rendered === null || rendered === undefined || rendered === false) return null;
-          const childKey =
-            child && typeof child === 'object' && 'key' in child && child.key
-              ? child.key
-              : `${path}.c${idx}`;
           return (
-            <div key={childKey} className="min-w-0">
+            <div key={nextPath} className="min-w-0">
               {rendered}
             </div>
           );
@@ -1467,12 +1460,8 @@ function renderVNode(
           const nextPath = childPath(path, child, `${idx}`, seenKeys);
           const rendered = renderVNode(child, ctx, budget, depth + 1, nextPath);
           if (rendered === null || rendered === undefined || rendered === false) return null;
-          const childKey =
-            child && typeof child === 'object' && 'key' in child && child.key
-              ? child.key
-              : `${path}.g${idx}`;
           return (
-            <div key={childKey} className="min-w-0">
+            <div key={nextPath} className="min-w-0">
               {rendered}
             </div>
           );
@@ -1535,17 +1524,12 @@ function renderVNode(
             const tabSeenKeys = new Map<string, number>();
             content = (
               <div className="space-y-3">
-                {rawTab.content.map((c, ci) => (
-                  <Fragment key={`${tabPath}.c${ci}`}>
-                    {renderVNode(
-                      c as VNode,
-                      ctx,
-                      budget,
-                      depth + 1,
-                      childPath(tabPath, c as VNode, `${ci}`, tabSeenKeys),
-                    )}
-                  </Fragment>
-                ))}
+                {rawTab.content.map((c, ci) => {
+                  const nextPath = childPath(tabPath, c as VNode, `${ci}`, tabSeenKeys);
+                  const rendered = renderVNode(c as VNode, ctx, budget, depth + 1, nextPath);
+                  if (rendered === null || rendered === undefined || rendered === false) return null;
+                  return <Fragment key={nextPath}>{rendered}</Fragment>;
+                })}
               </div>
             );
           } else if (isRecord(rawTab.content) && 'kind' in rawTab.content) {

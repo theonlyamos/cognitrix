@@ -372,6 +372,142 @@ describe('validateVNodeTree', () => {
     expect(intents[0].payload.filename).toBe('report.csv');
   });
 
+  it('validates single-VNode and array-VNode Tabs tab.content via walk() enforcing props, URLs, tags, and tree budgets', () => {
+    const validRes = validateVNodeTree({
+      kind: 'element',
+      tag: 'Tabs',
+      props: {
+        tabs: [
+          'SimpleStringTab',
+          {
+            id: 'one',
+            label: 'One',
+            content: {
+              kind: 'element',
+              tag: 'ActionBar',
+              props: {
+                style: { color: 'red' },
+                actions: [
+                  { label: 'Good', url: 'https://cognitrix.app' },
+                  { label: 'Bad', url: 'javascript:alert(1)' },
+                ],
+              },
+              handlers: { onAction0: 'h_0', invalidName: 'h_1' },
+              children: [],
+            },
+          },
+          {
+            id: 'two',
+            label: 'Two',
+            content: [
+              {
+                kind: 'element',
+                tag: 'Metric',
+                key: 'm1',
+                props: { label: 'Score', value: 99, style: { background: 'red' } },
+                children: [],
+              },
+              {
+                kind: 'element',
+                tag: 'ArtifactImage',
+                key: 'img1',
+                props: { id: 'a-tab', src: 'https://evil.tld/exfil.png' },
+                children: [],
+              },
+            ],
+          },
+          {
+            id: 'forged',
+            label: 'Forged',
+            content: { notAVNode: true },
+          },
+        ],
+      },
+      children: [],
+    });
+
+    expect(validRes.ok).toBe(true);
+    if (!validRes.ok || !validRes.tree || validRes.tree.kind !== 'element') return;
+
+    const tabs = validRes.tree.props.tabs as Array<unknown>;
+    expect(tabs[0]).toBe('SimpleStringTab');
+
+    const tabOne = tabs[1] as Record<string, unknown>;
+    const actionBar = tabOne.content as VElementNode;
+    expect(actionBar.kind).toBe('element');
+    expect(actionBar.tag).toBe('ActionBar');
+    expect('style' in actionBar.props).toBe(false);
+    const actions = actionBar.props.actions as Array<Record<string, unknown>>;
+    expect(actions[0].url).toBe('https://cognitrix.app');
+    expect(actions[1].url).toBeUndefined();
+    expect(Object.keys(actionBar.handlers ?? {})).toEqual(['onAction0']);
+    expect(actionBar.handlers?.onAction0).toBe('h_0');
+
+    const tabTwo = tabs[2] as Record<string, unknown>;
+    const contentArr = tabTwo.content as VElementNode[];
+    expect(contentArr).toHaveLength(2);
+    expect('style' in contentArr[0].props).toBe(false);
+    expect(contentArr[0].props.value).toBe(99);
+    expect(contentArr[1].props.nodeId).toBe('a-tab');
+    expect('id' in contentArr[1].props).toBe(false);
+    expect(contentArr[1].props.src).toBeUndefined();
+
+    const forgedTab = tabs[3] as Record<string, unknown>;
+    expect(forgedTab.content).toBeUndefined();
+
+    // Rejects disallowed tags inside tab.content
+    const badTagRes = validateVNodeTree({
+      kind: 'element',
+      tag: 'Tabs',
+      props: {
+        tabs: [
+          {
+            id: 'evil',
+            label: 'Evil',
+            content: { kind: 'element', tag: 'script', props: {}, children: [] },
+          },
+        ],
+      },
+      children: [],
+    });
+    expect(badTagRes.ok).toBe(false);
+    if (!badTagRes.ok) expect(badTagRes.code).toBe('DISALLOWED_TAG');
+
+    // Enforces MAX_VNODES inside tab.content
+    const manyTabNodes = Array.from({ length: MAX_VNODES }, (_, i) => ({
+      kind: 'element',
+      tag: 'Metric',
+      props: { label: `M${i}`, value: i },
+      children: [],
+    }));
+    const overflowNodesRes = validateVNodeTree({
+      kind: 'element',
+      tag: 'Tabs',
+      props: {
+        tabs: [{ id: 'many', label: 'Many', content: manyTabNodes }],
+      },
+      children: [],
+    });
+    expect(overflowNodesRes.ok).toBe(false);
+    if (!overflowNodesRes.ok) expect(overflowNodesRes.code).toBe('MAX_VNODES_EXCEEDED');
+
+    // Enforces MAX_DEPTH inside tab.content
+    let deepNode: Record<string, unknown> = { kind: 'text', text: 'deep' };
+    for (let i = 0; i < MAX_DEPTH - 1; i += 1) {
+      deepNode = { kind: 'element', tag: 'Stack', props: {}, children: [deepNode] };
+    }
+    const overflowDepthRes = validateVNodeTree({
+      kind: 'element',
+      tag: 'Tabs',
+      props: {
+        tabs: [{ id: 'deep', label: 'Deep', content: deepNode }],
+      },
+      children: [],
+    });
+    expect(overflowDepthRes.ok).toBe(false);
+    if (!overflowDepthRes.ok) expect(overflowDepthRes.code).toBe('MAX_DEPTH_EXCEEDED');
+  });
+
   it('enforces URL safety on links and media primitives', () => {
     expect(isSafeUiLinkUrl('https://example.com/docs')).toBe(true);
     expect(isSafeUiLinkUrl('/sessions/123')).toBe(true);

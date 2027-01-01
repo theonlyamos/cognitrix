@@ -612,6 +612,64 @@ export function validateVNodeTree(raw: unknown): ValidateVNodeTreeResult {
           if (lowerPropKey.length > 2 && lowerPropKey.startsWith('on') && typeof propVal === 'string') {
             continue;
           }
+          if (tag === 'Tabs' && propKey === 'tabs' && Array.isArray(propVal)) {
+            const validatedTabs: unknown[] = [];
+            for (let ti = 0; ti < propVal.length; ti += 1) {
+              const rawTab = propVal[ti];
+              if (typeof rawTab === 'string') {
+                const clonedStr = cloneSafeValue(rawTab, textBudget, 1);
+                if (!clonedStr.ok) return clonedStr;
+                if (!clonedStr.omit) validatedTabs.push(clonedStr.value);
+                continue;
+              }
+              if (!rawTab || typeof rawTab !== 'object' || Array.isArray(rawTab)) continue;
+              const rawTabRec = rawTab as Record<string, unknown>;
+              const cleanTab = createNullProtoRecord();
+              for (const tk of Object.keys(rawTabRec)) {
+                if (isBlockedObjectKey(tk)) continue;
+                const lowerTk = tk.toLowerCase();
+                if (
+                  lowerTk === 'dangerouslysetinnerhtml' ||
+                  lowerTk === 'innerhtml' ||
+                  lowerTk === 'outerhtml' ||
+                  lowerTk === 'srcdoc'
+                ) {
+                  continue;
+                }
+                const tv = rawTabRec[tk];
+                if (tv === undefined) continue;
+                if (tk === 'content') {
+                  if (tv === null || typeof tv === 'boolean') continue;
+                  if (typeof tv === 'string') {
+                    const clonedContentStr = cloneSafeValue(tv, textBudget, 1);
+                    if (!clonedContentStr.ok) return clonedContentStr;
+                    if (!clonedContentStr.omit) cleanTab.content = clonedContentStr.value;
+                  } else if (Array.isArray(tv)) {
+                    const validatedContent: VNode[] = [];
+                    for (let ci = 0; ci < tv.length; ci += 1) {
+                      const walked = walk(tv[ci], depth + 1);
+                      if (!walked.ok) return walked;
+                      validatedContent.push(walked.node);
+                    }
+                    cleanTab.content = validatedContent;
+                  } else if (typeof tv === 'object' && 'kind' in tv) {
+                    const walked = walk(tv, depth + 1);
+                    if (!walked.ok) return walked;
+                    cleanTab.content = walked.node;
+                  }
+                  continue;
+                }
+                const clonedTv = cloneSafeValue(tv, textBudget, 1);
+                if (!clonedTv.ok) return clonedTv;
+                if (!clonedTv.omit) {
+                  cleanTab[tk] = clonedTv.value;
+                }
+              }
+              validatedTabs.push(cleanTab);
+            }
+            props[propKey] = validatedTabs;
+            continue;
+          }
           const cloned = cloneSafeValue(propVal, textBudget, 0);
           if (!cloned.ok) return cloned;
           if (!cloned.omit) {

@@ -1527,4 +1527,131 @@ return (
     expect(screen.getByText('report.csv')).toBeInTheDocument();
     expect(screen.getByText('draft')).toBeInTheDocument();
   });
+
+  it('preserves keyed child state inside Fragment across reorders and sibling removals', () => {
+    const tabsA = el(
+      'Tabs',
+      {
+        defaultTab: 'a1',
+        tabs: [
+          { id: 'a1', label: 'A First' },
+          { id: 'a2', label: 'A Second' },
+        ],
+      },
+      [
+        { kind: 'text', text: 'A First Body' },
+        { kind: 'text', text: 'A Second Body' },
+      ],
+      { key: 'tabs-a' },
+    );
+    const tabsB = el(
+      'Tabs',
+      {
+        defaultTab: 'b1',
+        tabs: [
+          { id: 'b1', label: 'B First' },
+          { id: 'b2', label: 'B Second' },
+        ],
+      },
+      [
+        { kind: 'text', text: 'B First Body' },
+        { kind: 'text', text: 'B Second Body' },
+      ],
+      { key: 'tabs-b' },
+    );
+
+    const makeFragment = (items: VNode[]): VNode => ({
+      kind: 'fragment',
+      children: items,
+    });
+
+    const { rerender } = render(<PrimitiveRenderer root={makeFragment([tabsA, tabsB])} />);
+
+    // Select second tab of tabsA
+    const aSecondTab = screen.getByRole('tab', { name: 'A Second' });
+    fireEvent.mouseDown(aSecondTab, { button: 0, ctrlKey: false });
+    fireEvent.click(aSecondTab);
+    expect(aSecondTab).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByText('A Second Body')).toBeInTheDocument();
+
+    // Reorder [tabsA, tabsB] -> [tabsB, tabsA]: tabsA must NOT remount and must keep A Second active
+    rerender(<PrimitiveRenderer root={makeFragment([tabsB, tabsA])} />);
+    expect(screen.getByRole('tab', { name: 'A Second' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByText('A Second Body')).toBeInTheDocument();
+
+    // Remove earlier sibling tabsB -> [tabsA]: tabsA must still keep A Second active
+    rerender(<PrimitiveRenderer root={makeFragment([tabsA])} />);
+    expect(screen.getByRole('tab', { name: 'A Second' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByText('A Second Body')).toBeInTheDocument();
+  });
+
+  it('renders materialized VNode tab.content (single VNode and reordered keyed VNode array preserving nested state)', () => {
+    const nestedTabsX = el(
+      'Tabs',
+      {
+        defaultTab: 'x1',
+        tabs: [
+          { id: 'x1', label: 'X One' },
+          { id: 'x2', label: 'X Two' },
+        ],
+      },
+      [
+        { kind: 'text', text: 'X One Content' },
+        { kind: 'text', text: 'X Two Content' },
+      ],
+      { key: 'nested-x' },
+    );
+    const nestedMetricY = el('Metric', { label: 'Side Metric', value: '99' }, [], { key: 'nested-y' });
+
+    const makeTree = (arrayContent: VNode[]) =>
+      validateVNodeTree({
+        kind: 'element',
+        tag: 'Tabs',
+        props: {
+          defaultTab: 'multi',
+          tabs: [
+            {
+              id: 'single',
+              label: 'Single',
+              content: el('Metric', { label: 'Headline', value: '42' }),
+            },
+            {
+              id: 'multi',
+              label: 'Multi',
+              content: arrayContent,
+            },
+          ],
+        },
+        children: [],
+      });
+
+    const initial = makeTree([nestedTabsX, nestedMetricY]);
+    expect(initial.ok).toBe(true);
+    if (!initial.ok || !initial.tree) return;
+
+    const { rerender } = render(<PrimitiveRenderer root={initial.tree} />);
+
+    // Activate X Two inside the keyed nested Tabs
+    const xTwoTab = screen.getByRole('tab', { name: 'X Two' });
+    fireEvent.mouseDown(xTwoTab, { button: 0, ctrlKey: false });
+    fireEvent.click(xTwoTab);
+    expect(xTwoTab).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByText('X Two Content')).toBeInTheDocument();
+
+    // Reorder [nestedTabsX, nestedMetricY] -> [nestedMetricY, nestedTabsX]: X Two must stay selected
+    const reordered = makeTree([nestedMetricY, nestedTabsX]);
+    expect(reordered.ok).toBe(true);
+    if (!reordered.ok || !reordered.tree) return;
+
+    rerender(<PrimitiveRenderer root={reordered.tree} />);
+    expect(screen.getByRole('tab', { name: 'X Two' })).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByText('X Two Content')).toBeInTheDocument();
+
+    // Switch to Single tab and verify single VNode content renders
+    const singleTab = screen.getByRole('tab', { name: 'Single' });
+    fireEvent.mouseDown(singleTab, { button: 0, ctrlKey: false });
+    fireEvent.click(singleTab);
+    expect(screen.getByText('Headline')).toBeInTheDocument();
+    expect(screen.getByText('42')).toBeInTheDocument();
+  });
 });

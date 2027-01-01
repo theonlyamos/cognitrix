@@ -405,6 +405,73 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
             }
             continue;
           }
+          if (raw.type === "Tabs" && k === "tabs" && Array.isArray(v)) {
+            const cleanTabs = [];
+            const seenTabIds = Object.create(null);
+            for (let ti = 0; ti < v.length; ti += 1) {
+              const rawTab = v[ti];
+              if (typeof rawTab === "string") {
+                seenTabIds[rawTab] = (seenTabIds[rawTab] || 0) + 1;
+                cleanTabs.push(rawTab);
+                continue;
+              }
+              if (!rawTab || typeof rawTab !== "object" || Array.isArray(rawTab)) continue;
+              const rawId =
+                typeof rawTab.id === "string" && rawTab.id.trim().length > 0
+                  ? rawTab.id.trim()
+                  : typeof rawTab.value === "string" && rawTab.value.trim().length > 0
+                    ? rawTab.value.trim()
+                    : "tab-" + ti;
+              const tabDup = seenTabIds[rawId] || 0;
+              seenTabIds[rawId] = tabDup + 1;
+              const tabSegment =
+                "/tab:" + JSON.stringify(rawId) + (tabDup === 0 ? "" : "~" + tabDup);
+              const tabNodePath = nodePath + tabSegment;
+              const tabHandlerPath = handlerNodePath + tabSegment;
+              const cleanTab = Object.create(null);
+              const tKeys = Object.keys(rawTab);
+              for (let tki = 0; tki < tKeys.length; tki += 1) {
+                const tk = tKeys[tki];
+                if (isBlocked(tk)) continue;
+                const tv = rawTab[tk];
+                if (tv === undefined) continue;
+                if (tk === "content") {
+                  if (tv === null || typeof tv === "boolean") continue;
+                  if (typeof tv === "string") {
+                    cleanTab.content = tv;
+                  } else if (typeof tv === "number") {
+                    if (Number.isFinite(tv)) {
+                      cleanTab.content = String(Object.is(tv, -0) ? 0 : tv);
+                    }
+                  } else if (Array.isArray(tv)) {
+                    cleanTab.content = normalizeChildren(tv, tabNodePath, tabHandlerPath, depth + 1);
+                  } else if (typeof tv === "object" && tv.__uiEl) {
+                    const mat = materialize(
+                      tv,
+                      tabNodePath,
+                      "/0",
+                      tabHandlerPath,
+                      "/0",
+                      depth + 1,
+                      null,
+                    );
+                    if (mat !== null) {
+                      cleanTab.content = mat;
+                    }
+                  }
+                  continue;
+                }
+                if (typeof tv === "function") continue;
+                const clonedTv = cloneSafe(tv, 0);
+                if (clonedTv !== undefined) {
+                  cleanTab[tk] = clonedTv;
+                }
+              }
+              cleanTabs.push(cleanTab);
+            }
+            cleanProps[k] = cleanTabs;
+            continue;
+          }
           const cloned = cloneSafe(v, 0);
           if (cloned !== undefined) {
             cleanProps[k] = cloned;
