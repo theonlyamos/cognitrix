@@ -68,6 +68,8 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
 
   let activeComponent = null;
   let activeHandlers = Object.create(null);
+  let handlerIdByKey = Object.create(null);
+  let nextHandlerSeq = 0;
   let pendingIntents = [];
   let pendingUpdateRollback = null;
 
@@ -225,48 +227,68 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
     return snap;
   }
 
-  function renderTree(componentFn) {
-    const nextHandlers = Object.create(null);
-    let handlerSeq = 0;
+  function renderTree(componentFn, baseHandlerIdByKey) {
+    const baseIds = baseHandlerIdByKey || null;
+    let nextHandlers = Object.create(null);
+    let nextHandlerIdByKey = Object.create(null);
     let nodeCount = 0;
 
-    function registerHandler(fn) {
-      const id = "h_" + handlerSeq;
-      handlerSeq += 1;
+    function registerHandler(slotKey, fn) {
+      let id = baseIds && baseIds[slotKey];
+      if (typeof id !== "string" || nextHandlers[id] !== undefined) {
+        id = "h_" + nextHandlerSeq;
+        nextHandlerSeq += 1;
+      }
       nextHandlers[id] = fn;
+      nextHandlerIdByKey[slotKey] = id;
       return id;
     }
 
-    function normalizeChildren(rawList, parentPath, depth) {
+    function normalizeChildren(rawList, parentNodePath, parentHandlerPath, depth) {
       const out = [];
-      let childPos = 0;
       const seenKeys = Object.create(null);
 
-      function pushItem(item) {
-        if (item === null || item === undefined || typeof item === "boolean") {
-          return;
-        }
-        if (Array.isArray(item)) {
-          for (let j = 0; j < item.length; j += 1) {
-            pushItem(item[j]);
+      function pushList(list, nodePrefix, handlerPrefix) {
+        const len = list.length;
+        for (let i = 0; i < len; i += 1) {
+          const item = list[i];
+          if (item === null || item === undefined || typeof item === "boolean") {
+            continue;
           }
-          return;
-        }
-        const idx = childPos;
-        childPos += 1;
-        const converted = materialize(item, parentPath, "/" + idx, depth, seenKeys);
-        if (converted !== null) {
-          out.push(converted);
+          const nodeSeg = nodePrefix + "/" + i;
+          const handlerSeg = handlerPrefix + "/" + len + ":" + i;
+          if (Array.isArray(item)) {
+            pushList(item, nodeSeg, handlerSeg);
+            continue;
+          }
+          const converted = materialize(
+            item,
+            parentNodePath,
+            nodeSeg,
+            parentHandlerPath,
+            handlerSeg,
+            depth,
+            seenKeys,
+          );
+          if (converted !== null) {
+            out.push(converted);
+          }
         }
       }
 
-      for (let i = 0; i < rawList.length; i += 1) {
-        pushItem(rawList[i]);
-      }
+      pushList(rawList, "", "");
       return out;
     }
 
-    function materialize(raw, parentPath, fallbackSegment, depth, seenKeys) {
+    function materialize(
+      raw,
+      parentNodePath,
+      fallbackNodeSegment,
+      parentHandlerPath,
+      fallbackHandlerSegment,
+      depth,
+      seenKeys,
+    ) {
       if (raw === null || raw === undefined || typeof raw === "boolean") {
         return null;
       }
@@ -283,7 +305,12 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
       }
 
       if (Array.isArray(raw)) {
-        const children = normalizeChildren(raw, parentPath + fallbackSegment, depth + 1);
+        const children = normalizeChildren(
+          raw,
+          parentNodePath + fallbackNodeSegment,
+          parentHandlerPath + fallbackHandlerSegment,
+          depth + 1,
+        );
         return { kind: "fragment", children: children };
       }
 
@@ -297,24 +324,26 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
           ? String(rawProps.key)
           : undefined;
       let nodePath;
+      let handlerNodePath;
       if (explicitKey !== undefined) {
         const keyToken = "/k:" + JSON.stringify(explicitKey);
         if (seenKeys) {
           const dupCount = seenKeys[explicitKey] || 0;
           seenKeys[explicitKey] = dupCount + 1;
-          nodePath =
-            dupCount === 0
-              ? parentPath + keyToken
-              : parentPath + keyToken + "~" + dupCount;
+          const suffix = dupCount === 0 ? keyToken : keyToken + "~" + dupCount;
+          nodePath = parentNodePath + suffix;
+          handlerNodePath = parentHandlerPath + suffix;
         } else {
-          nodePath = parentPath + keyToken;
+          nodePath = parentNodePath + keyToken;
+          handlerNodePath = parentHandlerPath + keyToken;
         }
       } else {
-        nodePath = parentPath + fallbackSegment;
+        nodePath = parentNodePath + fallbackNodeSegment;
+        handlerNodePath = parentHandlerPath + fallbackHandlerSegment;
       }
 
       if (raw.type === Fragment) {
-        const children = normalizeChildren(raw.children || [], nodePath, depth + 1);
+        const children = normalizeChildren(raw.children || [], nodePath, handlerNodePath, depth + 1);
         const frag = { kind: "fragment", children: children };
         if (explicitKey !== undefined) frag.key = explicitKey;
         return frag;
@@ -336,6 +365,7 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
         const compName =
           typeof raw.type.name === "string" && raw.type.name.length > 0 ? raw.type.name : "fn";
         const compPath = nodePath + "/$" + compName;
+        const compHandlerPath = handlerNodePath + "/$" + compName;
         const prevKey = currentCompKey;
         const prevIdx = currentHookIndex;
         currentCompKey = compPath;
@@ -347,7 +377,7 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
           currentCompKey = prevKey;
           currentHookIndex = prevIdx;
         }
-        return materialize(rendered, compPath, "", depth + 1, null);
+        return materialize(rendered, compPath, "", compHandlerPath, "", depth + 1, null);
       }
 
       if (typeof raw.type !== "string" || !ALLOWED_TAGS[raw.type]) {
@@ -367,7 +397,10 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
           if (v === undefined) continue;
           if (typeof v === "function") {
             if (k.length > 2 && k.startsWith("on")) {
-              elementHandlers[k] = registerHandler(v);
+              elementHandlers[k] = registerHandler(
+                handlerNodePath + "@" + raw.type + "#" + k,
+                v,
+              );
               hasHandlers = true;
             }
             continue;
@@ -387,6 +420,7 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
             : null;
         if (listKey !== null) {
           const rawButtons = rawProps[listKey];
+          const seenBtnActions = Object.create(null);
           let validButtons = 0;
           for (let i = 0; i < rawButtons.length && validButtons < 6; i += 1) {
             const btn = rawButtons[i];
@@ -399,6 +433,12 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
                   : "";
             if (!lbl) continue;
             validButtons += 1;
+            const hasActionName = typeof btn.action === "string" && btn.action.length > 0;
+            let btnActionDup = 0;
+            if (hasActionName) {
+              btnActionDup = seenBtnActions[btn.action] || 0;
+              seenBtnActions[btn.action] = btnActionDup + 1;
+            }
             const cb =
               typeof btn.onClick === "function"
                 ? btn.onClick
@@ -408,14 +448,22 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
                     ? btn.onPress
                     : null;
             if (cb !== null) {
-              elementHandlers["onAction" + i] = registerHandler(cb);
+              const btnSlot = hasActionName
+                ? (btnActionDup === 0
+                    ? "onAction:" + JSON.stringify(btn.action)
+                    : "onAction:" + JSON.stringify(btn.action) + "~" + btnActionDup)
+                : "onAction" + i + "[" + rawButtons.length + "]";
+              elementHandlers["onAction" + i] = registerHandler(
+                handlerNodePath + "@ActionBar#" + btnSlot,
+                cb,
+              );
               hasHandlers = true;
             }
           }
         }
       }
 
-      const children = normalizeChildren(raw.children || [], nodePath, depth + 1);
+      const children = normalizeChildren(raw.children || [], nodePath, handlerNodePath, depth + 1);
       const el = {
         kind: "element",
         tag: raw.type,
@@ -436,20 +484,20 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
       }
       stateDirty = false;
       nodeCount = 0;
-      handlerSeq = 0;
-      for (const k of Object.keys(nextHandlers)) delete nextHandlers[k];
+      nextHandlers = Object.create(null);
+      nextHandlerIdByKey = Object.create(null);
       currentCompKey = "root";
       currentHookIndex = 0;
       rendering = true;
       try {
         const rootOutput = componentFn();
-        tree = materialize(rootOutput, "root", "", 1, null);
+        tree = materialize(rootOutput, "root", "", "root", "", 1, null);
       } finally {
         rendering = false;
       }
     } while (stateDirty);
 
-    return { tree: tree, handlers: nextHandlers };
+    return { tree: tree, handlers: nextHandlers, handlerIdByKey: nextHandlerIdByKey };
   }
 
   function invokeFactory(factoryFn) {
@@ -499,6 +547,9 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
       hookStore = Object.create(null);
       memoStore = Object.create(null);
       hydrationStore = Object.create(null);
+      activeHandlers = Object.create(null);
+      handlerIdByKey = Object.create(null);
+      nextHandlerSeq = 0;
       pendingIntents = [];
       pendingUpdateRollback = null;
 
@@ -527,9 +578,10 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
       }
 
       const comp = invokeFactory(factoryFn);
-      const rendered = renderTree(comp);
+      const rendered = renderTree(comp, Object.create(null));
       activeComponent = comp;
       activeHandlers = rendered.handlers;
+      handlerIdByKey = rendered.handlerIdByKey;
       const intents = pendingIntents.slice();
       pendingIntents = [];
       return JSON.stringify({
@@ -540,10 +592,13 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
     },
 
     updateFactory: function (factoryFn) {
-      // Snapshot original component, handlers, hook slot identities/values, and memoStore
-      // so either a render throw or a post-render host validation rejection rolls back cleanly.
+      // Snapshot original component, handlers, handler identity map/counter, hook slot
+      // identities/values, and memoStore so either a render throw or a post-render host
+      // validation rejection rolls back cleanly.
       const prevComponent = activeComponent;
       const prevHandlers = activeHandlers;
+      const prevHandlerIdByKey = handlerIdByKey;
+      const prevNextHandlerSeq = nextHandlerSeq;
       const prevHookSnapshot = snapshotHookStore();
       const prevMemoStore = memoStore;
       pendingUpdateRollback = null;
@@ -553,12 +608,17 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
 
       try {
         const comp = invokeFactory(factoryFn);
-        const rendered = renderTree(comp);
+        // Empty baseHandlerIdByKey forces fresh monotonic handler IDs on every code update so
+        // in-flight events from prior code revisions can never invoke newly replaced callbacks.
+        const rendered = renderTree(comp, Object.create(null));
         activeComponent = comp;
         activeHandlers = rendered.handlers;
+        handlerIdByKey = rendered.handlerIdByKey;
         pendingUpdateRollback = {
           prevComponent: prevComponent,
           prevHandlers: prevHandlers,
+          prevHandlerIdByKey: prevHandlerIdByKey,
+          prevNextHandlerSeq: prevNextHandlerSeq,
           prevHookSnapshot: prevHookSnapshot,
           prevMemoStore: prevMemoStore,
         };
@@ -570,10 +630,12 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
           stateSnapshot: exportStateSnapshot(),
         });
       } catch (err) {
-        // Roll back hookStore, activeComponent, activeHandlers & memoStore cleanly on failed update.
+        // Roll back hookStore, activeComponent, activeHandlers, handler IDs & memoStore cleanly.
         restoreHookStoreSnapshot(prevHookSnapshot);
         activeComponent = prevComponent;
         activeHandlers = prevHandlers;
+        handlerIdByKey = prevHandlerIdByKey;
+        nextHandlerSeq = prevNextHandlerSeq;
         memoStore = prevMemoStore;
         pendingIntents = [];
         stateDirty = false;
@@ -592,6 +654,8 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
         restoreHookStoreSnapshot(pendingUpdateRollback.prevHookSnapshot);
         activeComponent = pendingUpdateRollback.prevComponent;
         activeHandlers = pendingUpdateRollback.prevHandlers;
+        handlerIdByKey = pendingUpdateRollback.prevHandlerIdByKey;
+        nextHandlerSeq = pendingUpdateRollback.prevNextHandlerSeq;
         memoStore = pendingUpdateRollback.prevMemoStore;
         pendingUpdateRollback = null;
       }
@@ -604,9 +668,22 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
       if (!activeComponent) {
         throw new Error("No active component mounted.");
       }
-      const fn = activeHandlers[String(handlerId)];
+      const hid = String(handlerId);
+      const fn = activeHandlers[hid];
       if (typeof fn !== "function") {
-        throw new Error("Unknown event handler: " + String(handlerId));
+        const staleMatch = /^h_([0-9]+)$/.exec(hid);
+        if (staleMatch !== null) {
+          const seq = Number(staleMatch[1]);
+          if (Number.isSafeInteger(seq) && String(seq) === staleMatch[1] && seq < nextHandlerSeq) {
+            return JSON.stringify({
+              stale: true,
+              tree: null,
+              intents: [],
+              stateSnapshot: exportStateSnapshot(),
+            });
+          }
+        }
+        throw new Error("Unknown event handler: " + hid);
       }
       pendingIntents = [];
       stateDirty = false;
@@ -615,8 +692,9 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
           ? JSON.parse(payloadJson)
           : undefined;
       fn(payload);
-      const rendered = renderTree(activeComponent);
+      const rendered = renderTree(activeComponent, handlerIdByKey);
       activeHandlers = rendered.handlers;
+      handlerIdByKey = rendered.handlerIdByKey;
       const intents = pendingIntents.slice();
       pendingIntents = [];
       return JSON.stringify({
@@ -635,8 +713,9 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
         hydrationStore[payload.nodeId] = cloneSafe(payload, 0);
       }
       pendingIntents = [];
-      const rendered = renderTree(activeComponent);
+      const rendered = renderTree(activeComponent, handlerIdByKey);
       activeHandlers = rendered.handlers;
+      handlerIdByKey = rendered.handlerIdByKey;
       const intents = pendingIntents.slice();
       pendingIntents = [];
       return JSON.stringify({

@@ -54,6 +54,7 @@ interface SandboxInstance {
 }
 
 interface RawRenderPayload {
+  stale?: boolean;
   tree: unknown;
   intents: unknown;
   stateSnapshot: unknown;
@@ -745,6 +746,21 @@ export class QuickJsSandboxEngine {
         code: callRes.code,
         message: callRes.message,
         recoverable: !callRes.fatal,
+      };
+    }
+
+    if (callRes.payload.stale === true) {
+      return {
+        type: 'tree_patch',
+        requestId: req.requestId,
+        instanceId: req.instanceId,
+        baseRev: instance.rev,
+        rev: instance.rev,
+        ops: [],
+        intents: [],
+        stateSnapshot: instance.lastStateSnapshot,
+        ...(req.inputSeq !== undefined ? { inputSeq: req.inputSeq } : {}),
+        ...(req.controlId !== undefined ? { controlId: req.controlId } : {}),
       };
     }
 

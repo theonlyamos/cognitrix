@@ -1031,6 +1031,307 @@ describe('QuickJsSandboxEngine (real QuickJS-WASM)', () => {
     if (tree?.kind !== 'element') return;
     expect((tree.children[0] as VElementNode).props.value).toBe(0);
   });
+
+  it('preserves Slider A handler identity when conditional Toggle hides before a queued Slider A event', async () => {
+    const engine = makeEngine();
+    const code = `
+      export default function ConditionalControls() {
+        const [showToggle, setShowToggle] = useState(true);
+        const [a, setA] = useState(10);
+        const [b, setB] = useState(20);
+        return (
+          <Stack>
+            {showToggle ? (
+              <Toggle label="Show" checked={showToggle} onChange={setShowToggle} />
+            ) : null}
+            <Slider label="Slider A" min={0} max={100} value={a} onChange={setA} />
+            <Slider label="Slider B" min={0} max={100} value={b} onChange={setB} />
+          </Stack>
+        );
+      }
+    `;
+
+    const mounted = await engine.handleRequest({
+      type: 'mount',
+      requestId: 'cond-m1',
+      instanceId: 'cond-controls',
+      code,
+      rev: 1,
+    });
+    expect(mounted.type).toBe('tree_full');
+    if (mounted.type !== 'tree_full' || !mounted.tree || mounted.tree.kind !== 'element') return;
+
+    let tree: VNode | null = mounted.tree;
+    const toggleId = (mounted.tree.children[0] as VElementNode).handlers?.onChange;
+    const sliderAId = (mounted.tree.children[1] as VElementNode).handlers?.onChange;
+    const sliderBId = (mounted.tree.children[2] as VElementNode).handlers?.onChange;
+    expect(toggleId).toBe('h_0');
+    expect(sliderAId).toBe('h_1');
+    expect(sliderBId).toBe('h_2');
+
+    // First queued event hides the Toggle
+    const hideToggle = await engine.handleRequest({
+      type: 'event',
+      requestId: 'cond-e1',
+      instanceId: 'cond-controls',
+      handlerId: toggleId!,
+      payload: false,
+    });
+    expect(hideToggle.type).toBe('tree_patch');
+    if (hideToggle.type !== 'tree_patch') return;
+    tree = applyVdomPatch(tree, hideToggle.ops);
+    expect(tree?.kind).toBe('element');
+    if (tree?.kind !== 'element') return;
+    expect((tree.children[0] as VElementNode).handlers?.onChange).toBe('h_1');
+    expect((tree.children[1] as VElementNode).handlers?.onChange).toBe('h_2');
+
+    // Second queued event (emitted from rev 1 for Slider A) MUST still update Slider A and leave Slider B untouched
+    const moveA = await engine.handleRequest({
+      type: 'event',
+      requestId: 'cond-e2',
+      instanceId: 'cond-controls',
+      handlerId: sliderAId!,
+      payload: 75,
+    });
+    expect(moveA.type).toBe('tree_patch');
+    if (moveA.type !== 'tree_patch') return;
+    tree = applyVdomPatch(tree, moveA.ops);
+    expect(tree?.kind).toBe('element');
+    if (tree?.kind !== 'element') return;
+    expect((tree.children[0] as VElementNode).props.value).toBe(75);
+    expect((tree.children[1] as VElementNode).props.value).toBe(20);
+  });
+
+  it('retires handler IDs when a dynamic unkeyed array shrinks so queued events become safe no-ops', async () => {
+    const engine = makeEngine();
+    const code = `
+      export default function DynamicArrayControls() {
+        const [showToggle, setShowToggle] = useState(true);
+        const [a, setA] = useState(10);
+        const [b, setB] = useState(20);
+        const items = [];
+        if (showToggle) {
+          items.push(<Toggle label="Show" checked={showToggle} onChange={setShowToggle} />);
+        }
+        items.push(<Slider label="Slider A" min={0} max={100} value={a} onChange={setA} />);
+        items.push(<Slider label="Slider B" min={0} max={100} value={b} onChange={setB} />);
+        return <Stack>{items}</Stack>;
+      }
+    `;
+
+    const mounted = await engine.handleRequest({
+      type: 'mount',
+      requestId: 'arr-m1',
+      instanceId: 'dynamic-arr',
+      code,
+      rev: 1,
+    });
+    expect(mounted.type).toBe('tree_full');
+    if (mounted.type !== 'tree_full' || !mounted.tree || mounted.tree.kind !== 'element') return;
+
+    let tree: VNode | null = mounted.tree;
+    const toggleId = (mounted.tree.children[0] as VElementNode).handlers?.onChange;
+    const sliderAId = (mounted.tree.children[1] as VElementNode).handlers?.onChange;
+    expect(toggleId).toBe('h_0');
+    expect(sliderAId).toBe('h_1');
+
+    // First event shrinks the unkeyed array from [Toggle, Slider A, Slider B] -> [Slider A, Slider B]
+    const hideToggle = await engine.handleRequest({
+      type: 'event',
+      requestId: 'arr-e1',
+      instanceId: 'dynamic-arr',
+      handlerId: toggleId!,
+      payload: false,
+    });
+    expect(hideToggle.type).toBe('tree_patch');
+    if (hideToggle.type !== 'tree_patch') return;
+    tree = applyVdomPatch(tree, hideToggle.ops);
+    expect(tree?.kind).toBe('element');
+    if (tree?.kind !== 'element') return;
+    const nextRev = hideToggle.rev;
+
+    // Queued event for old Slider A ID (h_1) MUST be a non-faulting no-op and MUST NOT update Slider B
+    const staleA = await engine.handleRequest({
+      type: 'event',
+      requestId: 'arr-e2',
+      instanceId: 'dynamic-arr',
+      handlerId: sliderAId!,
+      payload: 88,
+      inputSeq: 4,
+      controlId: 'slider-a',
+    });
+    expect(staleA.type).toBe('tree_patch');
+    if (staleA.type !== 'tree_patch') return;
+    expect(staleA.ops).toEqual([]);
+    expect(staleA.intents).toEqual([]);
+    expect(staleA.baseRev).toBe(nextRev);
+    expect(staleA.rev).toBe(nextRev);
+    expect(staleA.inputSeq).toBe(4);
+    expect(staleA.controlId).toBe('slider-a');
+    expect(staleA.stateSnapshot['root#1']).toBe(10);
+    expect(staleA.stateSnapshot['root#2']).toBe(20);
+  });
+
+  it('allocates fresh handler IDs on streaming update_code and ignores stale in-flight events', async () => {
+    const engine = makeEngine();
+    const v1 = `
+      export default function Widget() {
+        const [val, setVal] = useState(5);
+        return <Slider label="V1" min={0} max={100} value={val} onChange={setVal} />;
+      }
+    `;
+    const v2 = `
+      export default function Widget() {
+        const [val, setVal] = useState(5);
+        return (
+          <Slider
+            label="V2"
+            min={0}
+            max={100}
+            value={val}
+            onChange={(next) => {
+              setVal(Number(next) + 100);
+              dispatch({ kind: "send_action", payload: { action: "v2-triggered" } });
+            }}
+          />
+        );
+      }
+    `;
+
+    const mounted = await engine.handleRequest({
+      type: 'mount',
+      requestId: 'upd-m1',
+      instanceId: 'stream-handler-id',
+      code: v1,
+      rev: 1,
+    });
+    expect(mounted.type).toBe('tree_full');
+    if (mounted.type !== 'tree_full' || !mounted.tree || mounted.tree.kind !== 'element') return;
+    const oldHandlerId = mounted.tree.handlers?.onChange;
+    expect(oldHandlerId).toBe('h_0');
+
+    const updated = await engine.handleRequest({
+      type: 'update_code',
+      requestId: 'upd-u1',
+      instanceId: 'stream-handler-id',
+      code: v2,
+      rev: 2,
+    });
+    expect(updated.type).toBe('tree_patch');
+    if (updated.type !== 'tree_patch') return;
+    const v2Tree = applyVdomPatch(mounted.tree, updated.ops);
+    expect(v2Tree?.kind).toBe('element');
+    if (v2Tree?.kind !== 'element') return;
+
+    const newHandlerId = v2Tree.handlers?.onChange;
+    expect(newHandlerId).toBeDefined();
+    expect(newHandlerId).not.toBe(oldHandlerId);
+
+    // In-flight event carrying oldHandlerId MUST be a safe no-op (no v2 callback, no intent)
+    const staleEv = await engine.handleRequest({
+      type: 'event',
+      requestId: 'upd-e1',
+      instanceId: 'stream-handler-id',
+      handlerId: oldHandlerId!,
+      payload: 42,
+    });
+    expect(staleEv.type).toBe('tree_patch');
+    if (staleEv.type !== 'tree_patch') return;
+    expect(staleEv.ops).toEqual([]);
+    expect(staleEv.intents).toEqual([]);
+    expect(staleEv.baseRev).toBe(2);
+    expect(staleEv.rev).toBe(2);
+    expect(staleEv.stateSnapshot['root#0']).toBe(5);
+
+    // Dispatching the new handler ID works normally
+    const freshEv = await engine.handleRequest({
+      type: 'event',
+      requestId: 'upd-e2',
+      instanceId: 'stream-handler-id',
+      handlerId: newHandlerId!,
+      payload: 7,
+    });
+    expect(freshEv.type).toBe('tree_patch');
+    if (freshEv.type !== 'tree_patch') return;
+    expect(freshEv.stateSnapshot['root#0']).toBe(107);
+    expect(freshEv.intents).toEqual([
+      { kind: 'send_action', payload: { action: 'v2-triggered' } },
+    ]);
+  });
+
+  it('applies rapid consecutive events on the same slider using its initial handler ID', async () => {
+    const engine = makeEngine();
+    const code = `
+      export default function RapidSlider() {
+        const [val, setVal] = useState(0);
+        return <Slider label="Rapid" min={0} max={100} value={val} onChange={setVal} />;
+      }
+    `;
+
+    const mounted = await engine.handleRequest({
+      type: 'mount',
+      requestId: 'rapid-m1',
+      instanceId: 'rapid-slider',
+      code,
+      rev: 1,
+    });
+    expect(mounted.type).toBe('tree_full');
+    if (mounted.type !== 'tree_full' || !mounted.tree || mounted.tree.kind !== 'element') return;
+    const sliderId = mounted.tree.handlers?.onChange;
+    expect(sliderId).toBe('h_0');
+
+    const e1 = await engine.handleRequest({
+      type: 'event',
+      requestId: 'rapid-e1',
+      instanceId: 'rapid-slider',
+      handlerId: sliderId!,
+      payload: 15,
+    });
+    const e2 = await engine.handleRequest({
+      type: 'event',
+      requestId: 'rapid-e2',
+      instanceId: 'rapid-slider',
+      handlerId: sliderId!,
+      payload: 35,
+    });
+    expect(e1.type).toBe('tree_patch');
+    expect(e2.type).toBe('tree_patch');
+    if (e1.type !== 'tree_patch' || e2.type !== 'tree_patch') return;
+    expect(e1.stateSnapshot['root#0']).toBe(15);
+    expect(e2.stateSnapshot['root#0']).toBe(35);
+  });
+
+  it('still returns RUNTIME_ERROR for truly unknown never-allocated handler IDs', async () => {
+    const engine = makeEngine();
+    const code = `
+      export default function Simple() {
+        const [val, setVal] = useState(0);
+        return <Slider label="S" min={0} max={10} value={val} onChange={setVal} />;
+      }
+    `;
+
+    const mounted = await engine.handleRequest({
+      type: 'mount',
+      requestId: 'unk-m1',
+      instanceId: 'unknown-handler',
+      code,
+      rev: 1,
+    });
+    expect(mounted.type).toBe('tree_full');
+
+    const res = await engine.handleRequest({
+      type: 'event',
+      requestId: 'unk-e1',
+      instanceId: 'unknown-handler',
+      handlerId: 'h_999',
+      payload: 1,
+    });
+    expect(res.type).toBe('error');
+    if (res.type === 'error') {
+      expect(res.code).toBe('RUNTIME_ERROR');
+      expect(res.message).toContain('Unknown event handler');
+    }
+  });
 });
 
 describe('QuickJsWorkerPool (2-Worker pool, watchdog, isolation & WASM fallback)', () => {
