@@ -429,7 +429,6 @@ def _render_pymupdf(source: str, fmt: str) -> bytes:
             where = mediabox + (36, 36, -36, -36)
             pages = 0
             more = True
-            stalled = False
             while more and pages < MAX_PDF_PAGES:
                 dev = writer.begin_page(mediabox)
                 more, filled = story.place(where)
@@ -438,9 +437,12 @@ def _render_pymupdf(source: str, fmt: str) -> bytes:
                 pages += 1
                 rect = fitz.Rect(filled)
                 if more and (rect.is_empty or rect.height <= 0):
-                    stalled = True
-                    break
-            if more and not stalled:
+                    raise PageError(
+                        'pdf_layout_failed',
+                        'This page could not be laid out for PDF export without a browser.',
+                        422,
+                    )
+            if more:
                 raise PageError(
                     'pdf_too_large',
                     f'This page exceeds the {MAX_PDF_PAGES}-page PDF export limit.',

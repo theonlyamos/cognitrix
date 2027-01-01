@@ -475,6 +475,42 @@ async def test_pymupdf_rejects_documents_exceeding_max_pdf_pages(db, monkeypatch
     assert '2-page' in resp.json()['detail']
 
 
+async def test_pymupdf_rejects_stalled_layout(db, monkeypatch):  # noqa: F811
+    from cognitrix.artifact_pages import pdf
+    from cognitrix.artifact_pages.store import PageError
+    from cognitrix.computer.sandbox import client, pagecheck
+
+    class StalledStory:
+        def __init__(self, html, user_css=''):
+            self.calls = 0
+
+        def place(self, where):
+            self.calls += 1
+            if self.calls == 1:
+                return True, fitz.Rect(36, 36, 200, 120)
+            return True, fitz.Rect(0, 0, 0, 0)
+
+        def draw(self, dev, matrix):
+            return None
+
+    monkeypatch.setattr(pagecheck, 'find_browser', lambda: None)
+    monkeypatch.setattr(client, 'sandbox_mode', lambda: None)
+    monkeypatch.setattr(fitz, 'Story', StalledStory)
+
+    with pytest.raises(PageError) as exc:
+        pdf._render_pymupdf('<p>Unplaceable</p>', 'html')
+    assert exc.value.code == 'pdf_layout_failed'
+    assert exc.value.status == 422
+
+    amos = await _user('Amos', 'amos_stalled@example.com')
+    _as(amos)
+    pid = _page_id(await _tool('publish_artifact', title='Stalled Doc', content='<p>Unplaceable</p>', format='html'))
+    async with _client_for(amos) as http:
+        resp = await http.get(f'/artifact-pages/{pid}/pdf')
+    assert resp.status_code == 422
+    assert 'could not be laid out' in resp.json()['detail'].lower()
+
+
 def test_html_sanitization_extended_elements_and_attributes():
     from bs4 import BeautifulSoup
     from cognitrix.artifact_pages import pdf
