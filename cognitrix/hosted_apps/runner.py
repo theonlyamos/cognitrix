@@ -58,10 +58,13 @@ def local_host() -> AppHost:
     global _local_host
     with _local_guard:
         if _local_host is None:
+            from cognitrix.common.encoding import strip_pyinstaller_env
             from cognitrix.config import settings
 
-            env = {k: v for k, v in os.environ.items()
-                   if not k.startswith(('COGNITRIX_', 'JWT_')) and not k.endswith(('_API_KEY', '_TOKEN', '_SECRET'))}
+            env = strip_pyinstaller_env({
+                k: v for k, v in os.environ.items()
+                if not k.startswith(('COGNITRIX_', 'JWT_')) and not k.endswith(('_API_KEY', '_TOKEN', '_SECRET'))
+            })
             _local_host = AppHost(str(Path(settings.workdir) / 'apps-host'), base_env=env)
         return _local_host
 

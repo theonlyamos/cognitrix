@@ -136,6 +136,7 @@ def test_strip_pyinstaller_env_frozen_restores_and_strips(monkeypatch):
 
 
 def test_utf8_child_env_strips_pyinstaller_only_when_inheriting_and_frozen(monkeypatch):
+    monkeypatch.delenv('PYTHONUTF8', raising=False)
     monkeypatch.setenv('LD_LIBRARY_PATH', '/opt/app/_internal')
     monkeypatch.setenv('LD_LIBRARY_PATH_ORIG', '/usr/lib/custom')
     monkeypatch.setenv('DYLD_LIBRARY_PATH', '/opt/app/_internal')
@@ -165,6 +166,10 @@ def test_utf8_child_env_strips_pyinstaller_only_when_inheriting_and_frozen(monke
     assert frozen['SSL_CERT_FILE'] == '/etc/ssl/cert.pem'
     assert frozen['PYTHONIOENCODING'] == 'utf-8'
     assert frozen['PYTHONUTF8'] == '1'
+
+    # Pre-existing PYTHONUTF8 (e.g. PYTHONUTF8=0 in CI) is preserved via setdefault.
+    monkeypatch.setenv('PYTHONUTF8', '0')
+    assert encoding.utf8_child_env()['PYTHONUTF8'] == '0'
 
     # Frozen + explicit env dict: caller's dict values are left untouched.
     explicit = encoding.utf8_child_env({
@@ -202,6 +207,70 @@ def test_shell_child_env_strips_pyinstaller_when_frozen(monkeypatch):
 
     monkeypatch.setenv('LD_LIBRARY_PATH_ORIG', '')
     assert 'LD_LIBRARY_PATH' not in child_env()
+
+
+def test_host_subprocess_helpers_strip_pyinstaller_env_when_frozen(monkeypatch):
+    from cognitrix.computer import screen_video
+    from cognitrix.devices import git_handoff
+    from cognitrix.file_changes import snapshots
+    from cognitrix.swarms import worktrees
+    from cognitrix.tailscale import cli as ts_cli
+
+    monkeypatch.setenv('LD_LIBRARY_PATH', '/opt/cognitrix-engine/_internal')
+    monkeypatch.setenv('LD_LIBRARY_PATH_ORIG', '/usr/lib/host')
+    monkeypatch.setenv('_PYI_LINUX_PROCESS_NAME', 'cognitrix-engine')
+    monkeypatch.setattr(sys, 'frozen', True, raising=False)
+
+    # git_handoff._git_env
+    gh_env = git_handoff._git_env()
+    assert gh_env.get('LD_LIBRARY_PATH') == '/usr/lib/host'
+    assert 'LD_LIBRARY_PATH_ORIG' not in gh_env
+    assert '_PYI_LINUX_PROCESS_NAME' not in gh_env
+
+    # screen_video._host_env
+    sv_env = screen_video._host_env()
+    assert sv_env.get('LD_LIBRARY_PATH') == '/usr/lib/host'
+    assert '_PYI_LINUX_PROCESS_NAME' not in sv_env
+
+    # snapshots._run_git
+    captured: list[dict[str, str]] = []
+    monkeypatch.setattr(snapshots.shutil, 'which', lambda _: '/usr/bin/git')
+    monkeypatch.setattr(
+        snapshots.subprocess,
+        'run',
+        lambda argv, **kw: captured.append(kw.get('env') or {})
+        or subprocess.CompletedProcess(argv, 0, stdout=b'ok', stderr=b''),
+    )
+    assert snapshots._run_git(['status'], '.') == b'ok'
+
+    # worktrees._git
+    monkeypatch.setattr(
+        worktrees.subprocess,
+        'run',
+        lambda argv, **kw: captured.append(kw.get('env') or {})
+        or subprocess.CompletedProcess(argv, 0, stdout='ok', stderr=''),
+    )
+    assert worktrees._git('.', 'status').stdout == 'ok'
+
+    # tailscale.cli._run
+    class _FakeProc:
+        returncode = 0
+
+        def communicate(self, *_a, **_kw):
+            return b'ok', b''
+
+    monkeypatch.setattr(
+        ts_cli.subprocess,
+        'Popen',
+        lambda argv, **kw: captured.append(kw.get('env') or {}) or _FakeProc(),
+    )
+    assert ts_cli._run(['tailscale', 'status'], 5).ok
+
+    assert len(captured) == 3
+    for env in captured:
+        assert env.get('LD_LIBRARY_PATH') == '/usr/lib/host'
+        assert 'LD_LIBRARY_PATH_ORIG' not in env
+        assert '_PYI_LINUX_PROCESS_NAME' not in env
 
 
 def test_run_whitelisted_decodes_bytes_output(monkeypatch):

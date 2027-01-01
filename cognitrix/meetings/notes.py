@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import shutil
 import tempfile
@@ -32,6 +33,7 @@ from typing import Any
 
 from pydantic import validator
 
+from cognitrix.common.encoding import strip_pyinstaller_env
 from cognitrix.db import Model
 from cognitrix.providers.transcription import (
     MAX_AUDIO_BYTES,
@@ -300,6 +302,7 @@ async def _run(*command: str, timeout: float) -> tuple[int, str]:
     process = await asyncio.create_subprocess_exec(
         *command, stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+        env=strip_pyinstaller_env(dict(os.environ)),
     )
     try:
         _, err = await asyncio.wait_for(process.communicate(), timeout)

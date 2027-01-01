@@ -19,6 +19,8 @@ import sys
 from dataclasses import dataclass
 from typing import Any
 
+from cognitrix.common.encoding import strip_pyinstaller_env
+
 # A page Tailscale wants the owner to open: sign in, or turn a feature on.
 _URL = re.compile(r'https://[A-Za-z0-9.-]*tailscale\.com/[^\s"\'<>]+')
 
@@ -76,7 +78,8 @@ def _run(argv: list[str], timeout: float, input: str | None = None) -> Result:
     try:
         proc = subprocess.Popen(
             argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL, **kwargs)
+            stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+            env=strip_pyinstaller_env(dict(os.environ)), **kwargs)
     except OSError as exc:
         return Result(127, '', str(exc))
     timed_out = False

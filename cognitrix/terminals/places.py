@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from cognitrix.common.encoding import strip_pyinstaller_env
 from cognitrix.terminals import SANDBOX, THIS_PC
 from cognitrix.terminals.manager import Terminal, TerminalError, manager
 
@@ -315,7 +316,7 @@ def _prepare_sandbox_folder(docker: str, box: Any, user_id: Any, desktop: str, c
             logger.debug("Couldn't make the agent's folder in the sandbox", exc_info=True)
     try:
         found = subprocess.run([docker, 'exec', '-u', 'agent', box.name, 'test', '-d', cwd],  # noqa: S603
-                               capture_output=True, timeout=20)
+                               capture_output=True, timeout=20, env=strip_pyinstaller_env(dict(os.environ)))
         there = found.returncode == 0
     except (OSError, subprocess.SubprocessError):
         there = True  # can't tell: the shell itself falls back and says so
@@ -360,7 +361,8 @@ class SandboxShell:
         self._cleaned = True
         try:
             subprocess.run([self.docker, 'exec', '-u', 'agent', self.container, 'sh', '-c',  # noqa: S603
-                            sandbox_cleanup_script(self.pidfile)], capture_output=True, timeout=20)
+                            sandbox_cleanup_script(self.pidfile)], capture_output=True, timeout=20,
+                           env=strip_pyinstaller_env(dict(os.environ)))
         except (OSError, subprocess.SubprocessError):
             logger.debug("Couldn't end a sandbox terminal's commands", exc_info=True)
 

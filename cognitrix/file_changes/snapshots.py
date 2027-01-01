@@ -34,6 +34,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from cognitrix.common.encoding import strip_pyinstaller_env
+
 logger = logging.getLogger('cognitrix.log')
 
 # The call a server makes to a paired PC (cognitrix/computer/paired/connector.py).
@@ -121,7 +123,8 @@ def _run_git(args: list[str], cwd: str, timeout: int = 60) -> bytes | None:
     # may run (a file-watcher command, hooks), and these reads never take the
     # repository's locks or rewrite its index.
     safe = ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=', '-c', 'core.untrackedCache=false']
-    env = {**os.environ, 'GIT_OPTIONAL_LOCKS': '0', 'GIT_TERMINAL_PROMPT': '0'}
+    env = strip_pyinstaller_env(dict(os.environ))
+    env.update({'GIT_OPTIONAL_LOCKS': '0', 'GIT_TERMINAL_PROMPT': '0'})
     try:
         got = subprocess.run([git, *safe, '-C', cwd, *args], capture_output=True, timeout=timeout,  # noqa: S603
                              stdin=subprocess.DEVNULL, env=env, **kwargs)

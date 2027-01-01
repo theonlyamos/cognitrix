@@ -40,6 +40,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from cognitrix import tailscale
+from cognitrix.common.encoding import strip_pyinstaller_env
 from cognitrix.tailscale import cli
 
 logger = logging.getLogger('cognitrix.tailscale')
@@ -392,7 +393,10 @@ def _run(argv: list[str], timeout: float, watch_check: bool = False) -> Ran:
     err: list[bytes] = []
     asked = threading.Event()
     try:
-        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        proc = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=strip_pyinstaller_env(dict(os.environ)),
+        )
     except OSError as exc:
         raise DeviceError('no_ssh', f"Couldn't start ssh on this machine: {exc}") from None
     readers = [threading.Thread(target=_drain, args=(proc.stdout, out), daemon=True),

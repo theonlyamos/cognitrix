@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 from cognitrix import tailscale
+from cognitrix.common.encoding import strip_pyinstaller_env
 
 logger = logging.getLogger('cognitrix.tailscale')
 
@@ -159,7 +160,10 @@ def start(wait: float = 12.0) -> bool:
             f'--socks5-server=127.0.0.1:{port}', f'--outbound-http-proxy-listen=127.0.0.1:{port}']
     try:
         log = open(log_file(), 'ab')  # noqa: SIM115 - handed to the child
-        _proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        _proc = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+            env=strip_pyinstaller_env(dict(os.environ)),
+        )
         log.close()
     except OSError as exc:
         logger.warning("Couldn't start the built-in Tailscale: %s", exc)

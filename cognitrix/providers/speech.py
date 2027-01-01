@@ -26,6 +26,7 @@ import importlib
 import importlib.util
 import json
 import logging
+import os
 import re
 import shutil
 import struct
@@ -43,6 +44,7 @@ from typing import Any
 import httpx
 
 from cognitrix.app_settings import get as app_setting
+from cognitrix.common.encoding import strip_pyinstaller_env
 
 from .base import _DEFAULT_BASE_URLS, assert_key_destination_allowed
 
@@ -444,7 +446,8 @@ def audio_seconds(audio: bytes, kind: str) -> float | None:
         fh.flush()
         try:
             done = subprocess.run([probe, '-v', 'error', '-show_entries', 'format=duration',  # noqa: S603
-                                   '-of', 'default=nw=1:nk=1', fh.name], capture_output=True, timeout=30)
+                                   '-of', 'default=nw=1:nk=1', fh.name], capture_output=True, timeout=30,
+                                  env=strip_pyinstaller_env(dict(os.environ)))
             return round(float(done.stdout.decode().strip()), 2) if done.returncode == 0 else None
         except (subprocess.SubprocessError, ValueError):
             return None
@@ -722,6 +725,7 @@ def _speak_piper_sync(text: str, voice: str, model: str) -> tuple[bytes, str]:
             input=text.encode('utf-8'),
             capture_output=True,
             timeout=60,
+            env=strip_pyinstaller_env(dict(os.environ)),
         )
         if done.returncode != 0:
             detail = (done.stderr or done.stdout or b'').decode('utf-8', 'replace').strip()[:200]
@@ -753,6 +757,7 @@ def _speak_espeak_sync(text: str, voice: str) -> tuple[bytes, str]:
             input=text.encode('utf-8'),
             capture_output=True,
             timeout=60,
+            env=strip_pyinstaller_env(dict(os.environ)),
         )
         if done.returncode != 0:
             detail = (done.stderr or done.stdout or b'').decode('utf-8', 'replace').strip()[:200]

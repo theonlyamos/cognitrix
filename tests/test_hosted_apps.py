@@ -597,3 +597,29 @@ def test_publish_app_asks_only_on_this_machine(monkeypatch):
     boxed = DestructiveOpDetector().analyze('Publish App', {'start_command': 'python3 app.py'})
     assert boxed.risk_level.value == 'low'
     assert DestructiveOpDetector().analyze('App Status', {}).risk_level.value == 'low'
+
+
+def test_local_host_strips_pyinstaller_env_when_frozen(tmp_path, monkeypatch):
+    from cognitrix.config import settings
+    from cognitrix.hosted_apps import runner
+
+    monkeypatch.setattr(settings, 'workdir', tmp_path)
+    monkeypatch.setenv('LD_LIBRARY_PATH', '/opt/cognitrix-engine/_internal')
+    monkeypatch.setenv('LD_LIBRARY_PATH_ORIG', '/usr/lib/host')
+    monkeypatch.setenv('_PYI_LINUX_PROCESS_NAME', 'cognitrix-engine')
+    monkeypatch.setenv('COGNITRIX_SECRET_TEST', 'hidden')
+    monkeypatch.setattr(sys, 'frozen', True, raising=False)
+
+    prev = runner._local_host
+    runner._local_host = None
+    try:
+        host = runner.local_host()
+        assert host.base_env is not None
+        assert host.base_env.get('LD_LIBRARY_PATH') == '/usr/lib/host'
+        assert 'LD_LIBRARY_PATH_ORIG' not in host.base_env
+        assert '_PYI_LINUX_PROCESS_NAME' not in host.base_env
+        assert 'COGNITRIX_SECRET_TEST' not in host.base_env
+    finally:
+        if runner._local_host is not None:
+            runner._local_host.shutdown()
+        runner._local_host = prev

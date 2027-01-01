@@ -9,11 +9,14 @@ Everything here is blocking git; call it with ``asyncio.to_thread``.
 """
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
+
+from cognitrix.common.encoding import strip_pyinstaller_env
 
 GIT_TIMEOUT = 60
 BRANCH_PREFIX = 'cognitrix-swarm'
@@ -28,7 +31,7 @@ def _git(cwd: str | Path, *args: str, check: bool = True) -> subprocess.Complete
         done = subprocess.run(
             ['git', '-C', str(cwd), *args],
             capture_output=True, text=True, timeout=GIT_TIMEOUT, encoding='utf-8', errors='replace',
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, env=strip_pyinstaller_env(dict(os.environ)),
         )
     except FileNotFoundError:
         raise WorktreeError('git is not installed') from None
