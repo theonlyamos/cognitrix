@@ -2034,4 +2034,67 @@ return (
     const postRecoverySnapshot = pool.getStateSnapshot('healthy-profile')?.['root#0'] as Record<string, unknown>;
     expect(postRecoverySnapshot).toEqual({ name: 'alice', online: 'yes', onboarding: 'step1' });
   });
+
+  it('preserves ordinary url/src/href string fields in widget state snapshots across sibling-fault worker recovery', async () => {
+    const remountedEvents: Array<{ id: string; response: WorkerResponse }> = [];
+    const factory: WorkerFactory = () =>
+      createRealQuickJsTestWorker({
+        shouldHang: (req) => req.instanceId === 'bad-sibling-url' && req.type === 'event',
+      });
+
+    const pool = new QuickJsWorkerPool({
+      poolSize: 1,
+      watchdogMs: 70,
+      workerFactory: factory,
+      onInstanceRemounted: (id, response) => remountedEvents.push({ id, response }),
+    });
+    pools.push(pool);
+
+    const healthyCode = `
+      export default function DraftCard() {
+        const [draft, setDraft] = useState({ url: 'init.csv', src: 'initial', href: 'init-notes' });
+        return (
+          <Stack>
+            <Metric label="Url" value={draft.url ?? 'missing'} />
+            <Metric label="Src" value={draft.src ?? 'missing'} />
+            <Metric label="Href" value={draft.href ?? 'missing'} />
+            <Slider
+              value={1}
+              onChange={() => setDraft({ url: 'report.csv', src: 'draft', href: 'notes' })}
+            />
+          </Stack>
+        );
+      }
+    `;
+    const badCode = `
+      export default function BadSibling() {
+        const [n, setN] = useState(0);
+        return <Slider value={n} onChange={setN} />;
+      }
+    `;
+
+    expect((await pool.mount('healthy-draft', healthyCode, { rev: 1 })).type).toBe('tree_full');
+    expect((await pool.mount('bad-sibling-url', badCode, { rev: 1 })).type).toBe('tree_full');
+
+    const updated = await pool.dispatchEvent('healthy-draft', 'h_0', 2);
+    expect(updated.type).toBe('tree_patch');
+    const preFaultSnapshot = pool.getStateSnapshot('healthy-draft')?.['root#0'] as Record<string, unknown>;
+    expect(preFaultSnapshot).toEqual({ url: 'report.csv', src: 'draft', href: 'notes' });
+
+    const hangRes = await pool.dispatchEvent('bad-sibling-url', 'h_0', 1);
+    expect(hangRes.type).toBe('error');
+
+    const postRecoveryEvent = await pool.dispatchEvent('healthy-draft', 'h_0', 3);
+    expect(postRecoveryEvent.type).toBe('tree_patch');
+
+    const remount = remountedEvents.find((e) => e.id === 'healthy-draft')?.response;
+    expect(remount?.type).toBe('tree_full');
+    if (remount?.type === 'tree_full' && remount.tree?.kind === 'element') {
+      expect((remount.tree.children[0] as VElementNode).props.value).toBe('report.csv');
+      expect((remount.tree.children[1] as VElementNode).props.value).toBe('draft');
+      expect((remount.tree.children[2] as VElementNode).props.value).toBe('notes');
+    }
+    const postRecoverySnapshot = pool.getStateSnapshot('healthy-draft')?.['root#0'] as Record<string, unknown>;
+    expect(postRecoverySnapshot).toEqual({ url: 'report.csv', src: 'draft', href: 'notes' });
+  });
 });

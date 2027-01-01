@@ -349,11 +349,60 @@ export function isSafeUiMediaUrl(raw: string): boolean {
   return !decoded.includes('//') && !decoded.includes('\\') && !hasControlChars(decoded) && !decoded.split('/').some((seg) => seg === '..');
 }
 
-const LINK_URL_KEYS: ReadonlySet<string> = new Set(['href', 'url', 'actionUrl']);
-const MEDIA_URL_KEYS: ReadonlySet<string> = new Set(['src', 'imageUrl', 'thumbnailUrl', 'poster']);
+const LINK_URL_KEYS_LOWER: ReadonlySet<string> = new Set([
+  'href',
+  'url',
+  'actionurl',
+  'downloadurl',
+]);
+const MEDIA_URL_KEYS_LOWER: ReadonlySet<string> = new Set([
+  'src',
+  'imageurl',
+  'thumbnailurl',
+  'poster',
+  'previewurl',
+]);
 
 function isMediaTag(tag: UiPrimitiveTag): boolean {
   return tag === 'ArtifactImage' || tag === 'FilePreview';
+}
+
+/** Sanitizes URL-bearing props explicitly at the VElementNode boundary without mutating arbitrary nested data records. */
+function sanitizeVElementPropsUrls(tag: UiPrimitiveTag, props: Record<string, unknown>): void {
+  const mediaTag = isMediaTag(tag);
+  for (const key of Object.keys(props)) {
+    const val = props[key];
+    if (typeof val !== 'string') continue;
+    const lower = key.toLowerCase();
+    if (MEDIA_URL_KEYS_LOWER.has(lower) || (mediaTag && (lower === 'url' || lower === 'downloadurl'))) {
+      if (!isSafeUiMediaUrl(val)) {
+        delete props[key];
+      }
+    } else if (LINK_URL_KEYS_LOWER.has(lower)) {
+      if (!isSafeUiLinkUrl(val)) {
+        delete props[key];
+      }
+    }
+  }
+
+  if (tag === 'ActionBar') {
+    for (const listKey of ['actions', 'buttons'] as const) {
+      const list = props[listKey];
+      if (!Array.isArray(list)) continue;
+      for (let i = 0; i < list.length; i += 1) {
+        const entry = list[i];
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const entryRec = entry as Record<string, unknown>;
+        for (const k of Object.keys(entryRec)) {
+          if (typeof entryRec[k] === 'string' && LINK_URL_KEYS_LOWER.has(k.toLowerCase())) {
+            if (!isSafeUiLinkUrl(entryRec[k] as string)) {
+              delete entryRec[k];
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 /** Creates a prototype-free record object (`Object.create(null)`). */
@@ -372,13 +421,11 @@ function addTextBytes(budget: TextBudget, text: string): boolean {
   return budget.bytes <= MAX_TEXT_BYTES;
 }
 
-/** Prototype-free recursive clone for prop values, enforcing URL safety and text byte limits. */
+/** Prototype-free recursive clone for JSON-like values, enforcing depth, text byte, and dangerous key limits. */
 function cloneSafeValue(
   value: unknown,
   budget: TextBudget,
   depth: number,
-  tag?: UiPrimitiveTag,
-  propName?: string,
 ): { ok: true; value: unknown; omit?: boolean } | { ok: false; code: string; message: string } {
   if (depth > MAX_VALUE_DEPTH) {
     return { ok: false, code: 'MAX_PROP_DEPTH_EXCEEDED', message: 'Prop value nesting exceeds limit.' };
@@ -400,18 +447,6 @@ function cloneSafeValue(
         message: `Tree text size exceeded ${MAX_TEXT_BYTES} bytes.`,
       };
     }
-    if (propName) {
-      const lowerProp = propName.toLowerCase();
-      if (MEDIA_URL_KEYS.has(propName) || (tag && isMediaTag(tag) && lowerProp === 'url')) {
-        if (!isSafeUiMediaUrl(value)) {
-          return { ok: true, value: undefined, omit: true };
-        }
-      } else if (LINK_URL_KEYS.has(propName) || lowerProp === 'href' || lowerProp === 'url') {
-        if (!isSafeUiLinkUrl(value)) {
-          return { ok: true, value: undefined, omit: true };
-        }
-      }
-    }
     return { ok: true, value };
   }
   if (typeof value === 'function' || typeof value === 'symbol' || typeof value === 'bigint') {
@@ -420,7 +455,7 @@ function cloneSafeValue(
   if (Array.isArray(value)) {
     const out: unknown[] = [];
     for (let i = 0; i < value.length; i += 1) {
-      const cloned = cloneSafeValue(value[i], budget, depth + 1, tag);
+      const cloned = cloneSafeValue(value[i], budget, depth + 1);
       if (!cloned.ok) return cloned;
       if (!cloned.omit) out.push(cloned.value);
     }
@@ -436,7 +471,7 @@ function cloneSafeValue(
       }
       const rawProp = (value as Record<string, unknown>)[key];
       if (rawProp === undefined) continue;
-      const cloned = cloneSafeValue(rawProp, budget, depth + 1, tag, key);
+      const cloned = cloneSafeValue(rawProp, budget, depth + 1);
       if (!cloned.ok) return cloned;
       if (!cloned.omit) {
         out[key] = cloned.value;
@@ -477,7 +512,7 @@ export function validateUiIntents(raw: unknown): UiIntent[] {
     const payload = clonePrototypeFreeRecord(rec.payload);
     // Validate URL fields inside intent payloads if present
     for (const key of Object.keys(payload)) {
-      if ((key === 'url' || key === 'href') && typeof payload[key] === 'string') {
+      if (LINK_URL_KEYS_LOWER.has(key.toLowerCase()) && typeof payload[key] === 'string') {
         if (!isSafeUiLinkUrl(payload[key] as string)) {
           delete payload[key];
         }
@@ -577,12 +612,14 @@ export function validateVNodeTree(raw: unknown): ValidateVNodeTreeResult {
           if (lowerPropKey.length > 2 && lowerPropKey.startsWith('on') && typeof propVal === 'string') {
             continue;
           }
-          const cloned = cloneSafeValue(propVal, textBudget, 0, tag, propKey);
+          const cloned = cloneSafeValue(propVal, textBudget, 0);
           if (!cloned.ok) return cloned;
           if (!cloned.omit) {
             props[propKey] = cloned.value;
           }
         }
+
+        sanitizeVElementPropsUrls(tag, props);
 
         // For media hydration primitives ONLY (`ArtifactImage` / `FilePreview`), normalize
         // a non-empty string `id` into `props.nodeId` when no explicit hydration ID prop
@@ -593,7 +630,7 @@ export function validateVNodeTree(raw: unknown): ValidateVNodeTreeResult {
             (typeof props.artifactId === 'string' && props.artifactId.trim().length > 0) ||
             (typeof props.fileId === 'string' && props.fileId.trim().length > 0);
           if (!hasHydrationId && typeof rawProps.id === 'string' && rawProps.id.trim().length > 0) {
-            const clonedId = cloneSafeValue(rawProps.id.trim(), textBudget, 0, tag, 'nodeId');
+            const clonedId = cloneSafeValue(rawProps.id.trim(), textBudget, 0);
             if (!clonedId.ok) return clonedId;
             if (!clonedId.omit) {
               props.nodeId = clonedId.value;

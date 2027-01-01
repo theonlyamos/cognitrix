@@ -160,6 +160,91 @@ describe('compileUiJsx core JSX lowering', () => {
     expect(callout?.props?.title).toBe('&lt;tag&gt; &quot;q&quot;');
     expect(callout?.children[0]).toBe('&lt;script&gt; &amp; \u2028\u2029');
   });
+
+  it('selects top-level callable component declarations as default export and ignores nested or non-callable capitalized bindings', () => {
+    // Inner capitalized constant must not hijack root selection
+    const innerConst = compileUiJsx(`
+      function Calculator() {
+        const RATE = 5;
+        return <Metric label="Rate" value={RATE} />;
+      }
+    `);
+    expect(innerConst.ok).toBe(true);
+    if (!innerConst.ok) return;
+    expect(innerConst.code).toContain('const __ui_default__ = Calculator;');
+    expect(innerConst.code).not.toContain('const __ui_default__ = RATE;');
+
+    // Trailing top-level capitalized constant must not override preceding component function
+    const trailingConst = compileUiJsx(`
+      function Calculator() {
+        return <Metric label="Rate" value={RATE} />;
+      }
+      const RATE = 5;
+    `);
+    expect(trailingConst.ok).toBe(true);
+    if (!trailingConst.ok) return;
+    expect(trailingConst.code).toContain('const __ui_default__ = Calculator;');
+    expect(trailingConst.code).not.toContain('const __ui_default__ = RATE;');
+
+    // Nested local component helper compiles as h(Badge, null) while top-level Dashboard stays root
+    const nestedHelper = compileUiJsx(`
+      function Dashboard() {
+        const Badge = () => <Metric label="A" value={1} />;
+        return <Stack><Badge /></Stack>;
+      }
+    `);
+    expect(nestedHelper.ok).toBe(true);
+    if (!nestedHelper.ok) return;
+    expect(nestedHelper.code).toContain('h(Badge, null)');
+    expect(nestedHelper.code).toContain('const __ui_default__ = Dashboard;');
+    expect(nestedHelper.code).not.toContain('const __ui_default__ = Badge;');
+
+    // Top-level arrow and function-expression components still become root
+    const arrowPanel = compileUiJsx(`
+      const Panel = () => <Metric label="P" value={1} />;
+    `);
+    expect(arrowPanel.ok).toBe(true);
+    if (!arrowPanel.ok) return;
+    expect(arrowPanel.code).toContain('const __ui_default__ = Panel;');
+
+    const fnExprPanel = compileUiJsx(`
+      const Panel = function PanelImpl() {
+        return <Metric label="P" value={2} />;
+      };
+    `);
+    expect(fnExprPanel.ok).toBe(true);
+    if (!fnExprPanel.ok) return;
+    expect(fnExprPanel.code).toContain('const __ui_default__ = Panel;');
+    expect(fnExprPanel.code).not.toContain('const __ui_default__ = PanelImpl;');
+
+    // Alias to an already-collected top-level component is recognized
+    const aliasPanel = compileUiJsx(`
+      const Panel = () => <Metric label="P" value={3} />;
+      const Main = Panel;
+    `);
+    expect(aliasPanel.ok).toBe(true);
+    if (!aliasPanel.ok) return;
+    expect(aliasPanel.code).toContain('const __ui_default__ = Main;');
+
+    // App preference across multiple top-level components still holds
+    const preferApp = compileUiJsx(`
+      const Helper = () => <Metric label="H" value={1} />;
+      function App() {
+        return <Stack><Helper /></Stack>;
+      }
+      const Footer = () => <Callout>Done</Callout>;
+    `);
+    expect(preferApp.ok).toBe(true);
+    if (!preferApp.ok) return;
+    expect(preferApp.code).toContain('const __ui_default__ = App;');
+
+    // Mid-stream capitalized constant wraps as statement component body instead of referencing RATE
+    const midStreamConst = compileUiJsx('const RATE = 5;');
+    expect(midStreamConst.ok).toBe(true);
+    if (!midStreamConst.ok) return;
+    expect(midStreamConst.code).toContain('const __ui_default__ = () => {');
+    expect(midStreamConst.code).not.toContain('const __ui_default__ = RATE;');
+  });
 });
 
 describe('compileUiJsx streaming auto-closer', () => {

@@ -1507,4 +1507,24 @@ return (
     expect(screen.getByText('yes')).toBeInTheDocument();
     expect(screen.getByText('complete')).toBeInTheDocument();
   });
+
+  it('renders ordinary url and src string fields in validated Table rows', () => {
+    const validated = validateVNodeTree({
+      kind: 'element',
+      tag: 'Table',
+      props: {
+        columns: ['name', 'url', 'src'],
+        rows: [{ name: 'Report', url: 'report.csv', src: 'draft' }],
+      },
+      children: [],
+    });
+    expect(validated.ok).toBe(true);
+    if (!validated.ok || !validated.tree) return;
+
+    render(<PrimitiveRenderer root={validated.tree} />);
+
+    expect(screen.getByText('Report')).toBeInTheDocument();
+    expect(screen.getByText('report.csv')).toBeInTheDocument();
+    expect(screen.getByText('draft')).toBeInTheDocument();
+  });
 });

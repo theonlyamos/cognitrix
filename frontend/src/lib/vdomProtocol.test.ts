@@ -256,6 +256,122 @@ describe('validateVNodeTree', () => {
     expect('prototype' in clonedNested).toBe(false);
   });
 
+  it('preserves ordinary url/src/href/poster strings in clonePrototypeFreeRecord and Table rows while sanitizing VNode and intent URL boundaries', () => {
+    const nestedState: Record<string, unknown> = {
+      url: 'report.csv',
+      src: 'draft',
+      href: 'local',
+      poster: 'alice',
+      constructor: 'bad',
+      prototype: 'bad',
+    };
+    Object.defineProperty(nestedState, '__proto__', {
+      value: { polluted: true },
+      enumerable: true,
+    });
+
+    const cloned = clonePrototypeFreeRecord({ 'root#0': nestedState });
+    expect(Object.getPrototypeOf(cloned)).toBeNull();
+    const restored = cloned['root#0'] as Record<string, unknown>;
+    expect(Object.getPrototypeOf(restored)).toBeNull();
+    expect(restored.url).toBe('report.csv');
+    expect(restored.src).toBe('draft');
+    expect(restored.href).toBe('local');
+    expect(restored.poster).toBe('alice');
+    expect('__proto__' in restored).toBe(false);
+    expect('constructor' in restored).toBe(false);
+    expect('prototype' in restored).toBe(false);
+
+    const validated = validateVNodeTree({
+      kind: 'element',
+      tag: 'Stack',
+      props: {},
+      children: [
+        {
+          kind: 'element',
+          tag: 'Table',
+          props: {
+            columns: ['name', 'url', 'src', 'href'],
+            rows: [{ name: 'Report', url: 'report.csv', src: 'draft', href: 'local' }],
+          },
+          children: [],
+        },
+        {
+          kind: 'element',
+          tag: 'ActionBar',
+          props: {
+            actions: [
+              { label: 'Good', url: 'https://cognitrix.app', downloadUrl: '/api/v1/files/1/download' },
+              { label: 'Bad', url: 'javascript:alert(1)', actionUrl: '//evil.tld/x', downloadUrl: 'javascript:void(0)' },
+            ],
+            buttons: [
+              { label: 'Docs', href: 'https://docs.cognitrix.app' },
+              { label: 'Evil', href: 'javascript:alert(2)', URL: '//evil.tld/y' },
+            ],
+          },
+          children: [],
+        },
+        {
+          kind: 'element',
+          tag: 'FilePreview',
+          props: {
+            url: '/api/v1/files/f1/content',
+            downloadUrl: 'https://evil.tld/exfil',
+            previewUrl: 'https://evil.tld/thumb.png',
+          },
+          children: [],
+        },
+      ],
+    });
+
+    expect(validated.ok).toBe(true);
+    if (!validated.ok || !validated.tree || validated.tree.kind !== 'element') return;
+
+    const table = validated.tree.children[0] as VElementNode;
+    const rows = table.props.rows as Array<Record<string, unknown>>;
+    expect(Object.getPrototypeOf(rows[0])).toBeNull();
+    expect(rows[0].name).toBe('Report');
+    expect(rows[0].url).toBe('report.csv');
+    expect(rows[0].src).toBe('draft');
+    expect(rows[0].href).toBe('local');
+
+    const actionBar = validated.tree.children[1] as VElementNode;
+    const actions = actionBar.props.actions as Array<Record<string, unknown>>;
+    expect(actions[0].url).toBe('https://cognitrix.app');
+    expect(actions[0].downloadUrl).toBe('/api/v1/files/1/download');
+    expect(actions[1].url).toBeUndefined();
+    expect(actions[1].actionUrl).toBeUndefined();
+    expect(actions[1].downloadUrl).toBeUndefined();
+    const buttons = actionBar.props.buttons as Array<Record<string, unknown>>;
+    expect(buttons[0].href).toBe('https://docs.cognitrix.app');
+    expect(buttons[1].href).toBeUndefined();
+    expect(buttons[1].URL).toBeUndefined();
+
+    const filePreview = validated.tree.children[2] as VElementNode;
+    expect(filePreview.props.url).toBe('/api/v1/files/f1/content');
+    expect(filePreview.props.downloadUrl).toBeUndefined();
+    expect(filePreview.props.previewUrl).toBeUndefined();
+
+    const intents = validateUiIntents([
+      {
+        kind: 'download',
+        payload: {
+          url: '/api/v1/files/f1/download',
+          downloadUrl: 'javascript:alert(1)',
+          ACTIONURL: '//evil.tld/pwn',
+          HREF: 'data:text/html,evil',
+          filename: 'report.csv',
+        },
+      },
+    ]);
+    expect(intents).toHaveLength(1);
+    expect(intents[0].payload.url).toBe('/api/v1/files/f1/download');
+    expect(intents[0].payload.downloadUrl).toBeUndefined();
+    expect(intents[0].payload.ACTIONURL).toBeUndefined();
+    expect(intents[0].payload.HREF).toBeUndefined();
+    expect(intents[0].payload.filename).toBe('report.csv');
+  });
+
   it('enforces URL safety on links and media primitives', () => {
     expect(isSafeUiLinkUrl('https://example.com/docs')).toBe(true);
     expect(isSafeUiLinkUrl('/sessions/123')).toBe(true);

@@ -800,11 +800,259 @@ const STATEMENT_START_KEYWORDS: ReadonlySet<string> = new Set([
 /**
  * Scans top-level JS/JSX tokens (outside nested braces/parens/brackets, strings,
  * template literals, and comments) to detect whether the source is a bare
- * component body (e.g. `const [rate, setRate] = useState(5); return (...);`).
+ * component body (e.g. `const [rate, setRate] = useState(5); return (...);`)
+ * and to collect top-level callable component declarations.
  */
+function skipJsWsAndComments(src: string, start: number): number {
+  const n = src.length;
+  let i = start;
+  while (i < n) {
+    if (isWhitespace(src[i])) {
+      i += 1;
+      continue;
+    }
+    if (src[i] === '/' && src[i + 1] === '/') {
+      i += 2;
+      while (i < n && src[i] !== '\n') i += 1;
+      continue;
+    }
+    if (src[i] === '/' && src[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < n && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
+      i = Math.min(n, i + 2);
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function skipBalancedParens(src: string, openPos: number): number {
+  const n = src.length;
+  if (src[openPos] !== '(') return -1;
+  let i = openPos + 1;
+  let parenDepth = 1;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  const templateBraceDepths: number[] = [];
+  let inTemplateLiteral = false;
+
+  while (i < n && parenDepth > 0) {
+    if (inTemplateLiteral) {
+      const ch = src[i];
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        inTemplateLiteral = false;
+        i += 1;
+        continue;
+      }
+      if (ch === '$' && src[i + 1] === '{') {
+        inTemplateLiteral = false;
+        braceDepth += 1;
+        templateBraceDepths.push(braceDepth);
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+
+    const ch = src[i];
+    if (ch === '/' && src[i + 1] === '/') {
+      while (i < n && src[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < n && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
+      i = Math.min(n, i + 2);
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i += 1;
+      while (i < n) {
+        if (src[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (src[i] === q) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '`') {
+      inTemplateLiteral = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '}') {
+      if (
+        templateBraceDepths.length > 0 &&
+        templateBraceDepths[templateBraceDepths.length - 1] === braceDepth
+      ) {
+        templateBraceDepths.pop();
+        braceDepth = Math.max(0, braceDepth - 1);
+        inTemplateLiteral = true;
+      } else {
+        braceDepth = Math.max(0, braceDepth - 1);
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ']') {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      i += 1;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ')') {
+      parenDepth -= 1;
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+
+  return parenDepth === 0 && braceDepth === 0 && bracketDepth === 0 && !inTemplateLiteral ? i : -1;
+}
+
+function isSimpleAliasTerminator(src: string, pos: number): boolean {
+  const n = src.length;
+  let i = pos;
+  let sawNewline = false;
+  while (i < n) {
+    const ch = src[i];
+    if (ch === '\n' || ch === '\r') {
+      sawNewline = true;
+      i += 1;
+      continue;
+    }
+    if (isWhitespace(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '/') {
+      while (i < n && src[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < n && !(src[i] === '*' && src[i + 1] === '/')) {
+        if (src[i] === '\n' || src[i] === '\r') sawNewline = true;
+        i += 1;
+      }
+      i = Math.min(n, i + 2);
+      continue;
+    }
+    break;
+  }
+  if (i >= n) return true;
+  const next = src[i];
+  if (next === ';' || next === ',' || next === ')') return true;
+  if (!sawNewline) return false;
+  return !(
+    next === '.' ||
+    next === '(' ||
+    next === '[' ||
+    next === '?' ||
+    next === '+' ||
+    next === '-' ||
+    next === '*' ||
+    next === '/' ||
+    next === '&' ||
+    next === '|' ||
+    next === '='
+  );
+}
+
+function isCallableOrComponentAliasRhs(
+  src: string,
+  start: number,
+  knownTopLevelComponents: ReadonlySet<string>,
+  depth = 0,
+): boolean {
+  if (depth > 8) return false;
+  const n = src.length;
+  const p = skipJsWsAndComments(src, start);
+  if (p >= n) return false;
+
+  if (src[p] === '(') {
+    const closeEnd = skipBalancedParens(src, p);
+    if (closeEnd === -1) return false;
+    const afterParen = skipJsWsAndComments(src, closeEnd);
+    if (src[afterParen] === '=' && src[afterParen + 1] === '>') {
+      return true;
+    }
+    if (isSimpleAliasTerminator(src, closeEnd)) {
+      return isCallableOrComponentAliasRhs(src, p + 1, knownTopLevelComponents, depth + 1);
+    }
+    return false;
+  }
+
+  if (isIdentStart(src.charCodeAt(p))) {
+    let end = p + 1;
+    while (end < n && isIdentPart(src.charCodeAt(end))) end += 1;
+    const ident = src.slice(p, end);
+    if (ident === 'function') {
+      return true;
+    }
+    const afterIdent = skipJsWsAndComments(src, end);
+    if (ident === 'async' && afterIdent < n) {
+      if (src[afterIdent] === '(') {
+        const closeEnd = skipBalancedParens(src, afterIdent);
+        if (closeEnd !== -1) {
+          const afterAsyncParen = skipJsWsAndComments(src, closeEnd);
+          if (src[afterAsyncParen] === '=' && src[afterAsyncParen + 1] === '>') {
+            return true;
+          }
+        }
+      } else if (isIdentStart(src.charCodeAt(afterIdent))) {
+        let nextEnd = afterIdent + 1;
+        while (nextEnd < n && isIdentPart(src.charCodeAt(nextEnd))) nextEnd += 1;
+        const nextIdent = src.slice(afterIdent, nextEnd);
+        if (nextIdent === 'function') return true;
+        const afterNextIdent = skipJsWsAndComments(src, nextEnd);
+        if (src[afterNextIdent] === '=' && src[afterNextIdent + 1] === '>') {
+          return true;
+        }
+      }
+    }
+    if (src[afterIdent] === '=' && src[afterIdent + 1] === '>') {
+      return true;
+    }
+    if (knownTopLevelComponents.has(ident) && isSimpleAliasTerminator(src, end)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function analyzeTopLevelBody(src: string): {
   hasTopLevelReturn: boolean;
   startsWithStatement: boolean;
+  topLevelComponents: string[];
 } {
   const n = src.length;
   let i = 0;
@@ -817,6 +1065,9 @@ function analyzeTopLevelBody(src: string): {
   let startsWithStatement = false;
   let hasTopLevelReturn = false;
   let prevWasDot = false;
+  let prevTopLevelChar = '';
+  const topLevelComponents: string[] = [];
+  const topLevelComponentSet = new Set<string>();
 
   while (i < n) {
     if (inTemplateLiteral) {
@@ -827,6 +1078,9 @@ function analyzeTopLevelBody(src: string): {
       }
       if (ch === '`') {
         inTemplateLiteral = false;
+        if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+          prevTopLevelChar = '`';
+        }
         i += 1;
         continue;
       }
@@ -859,6 +1113,9 @@ function analyzeTopLevelBody(src: string): {
     if (ch === '"' || ch === "'") {
       seenFirstToken = true;
       prevWasDot = false;
+      if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+        prevTopLevelChar = ch;
+      }
       const q = ch;
       i += 1;
       while (i < n) {
@@ -900,6 +1157,9 @@ function analyzeTopLevelBody(src: string): {
         inTemplateLiteral = true;
       } else {
         braceDepth = Math.max(0, braceDepth - 1);
+        if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+          prevTopLevelChar = '}';
+        }
       }
       i += 1;
       continue;
@@ -915,6 +1175,9 @@ function analyzeTopLevelBody(src: string): {
       seenFirstToken = true;
       prevWasDot = false;
       parenDepth = Math.max(0, parenDepth - 1);
+      if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+        prevTopLevelChar = ')';
+      }
       i += 1;
       continue;
     }
@@ -929,6 +1192,9 @@ function analyzeTopLevelBody(src: string): {
       seenFirstToken = true;
       prevWasDot = false;
       bracketDepth = Math.max(0, bracketDepth - 1);
+      if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+        prevTopLevelChar = ']';
+      }
       i += 1;
       continue;
     }
@@ -947,16 +1213,69 @@ function analyzeTopLevelBody(src: string): {
       if (atTopLevel && !prevWasDot && word === 'return') {
         hasTopLevelReturn = true;
       }
+      const isExprFunctionPrefix =
+        prevTopLevelChar === '=' ||
+        prevTopLevelChar === ',' ||
+        prevTopLevelChar === ':' ||
+        prevTopLevelChar === '?' ||
+        prevTopLevelChar === '!' ||
+        prevTopLevelChar === '+' ||
+        prevTopLevelChar === '-' ||
+        prevTopLevelChar === '&' ||
+        prevTopLevelChar === '|';
+      if (atTopLevel && !prevWasDot && !isExprFunctionPrefix && word === 'function') {
+        const p = skipJsWsAndComments(src, i);
+        if (p < n && isIdentStart(src.charCodeAt(p))) {
+          let nameEnd = p + 1;
+          while (nameEnd < n && isIdentPart(src.charCodeAt(nameEnd))) nameEnd += 1;
+          const declName = src.slice(p, nameEnd);
+          if (isUpperStart(declName) && !topLevelComponentSet.has(declName)) {
+            topLevelComponentSet.add(declName);
+            topLevelComponents.push(declName);
+          }
+        }
+      } else if (
+        atTopLevel &&
+        !prevWasDot &&
+        (word === 'const' || word === 'let' || word === 'var')
+      ) {
+        const p = skipJsWsAndComments(src, i);
+        if (p < n && isIdentStart(src.charCodeAt(p))) {
+          let nameEnd = p + 1;
+          while (nameEnd < n && isIdentPart(src.charCodeAt(nameEnd))) nameEnd += 1;
+          const declName = src.slice(p, nameEnd);
+          if (isUpperStart(declName)) {
+            const eqPos = skipJsWsAndComments(src, nameEnd);
+            if (
+              eqPos < n &&
+              src[eqPos] === '=' &&
+              src[eqPos + 1] !== '=' &&
+              src[eqPos + 1] !== '>' &&
+              isCallableOrComponentAliasRhs(src, eqPos + 1, topLevelComponentSet) &&
+              !topLevelComponentSet.has(declName)
+            ) {
+              topLevelComponentSet.add(declName);
+              topLevelComponents.push(declName);
+            }
+          }
+        }
+      }
       prevWasDot = false;
+      if (atTopLevel && word !== 'async') {
+        prevTopLevelChar = '';
+      }
       continue;
     }
 
     seenFirstToken = true;
     prevWasDot = ch === '.';
+    if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+      prevTopLevelChar = ch;
+    }
     i += 1;
   }
 
-  return { hasTopLevelReturn, startsWithStatement };
+  return { hasTopLevelReturn, startsWithStatement, topLevelComponents };
 }
 
 class JsxCompiler {
@@ -1014,11 +1333,11 @@ class JsxCompiler {
       return `const __ui_default__ = () => {\n${compiledBody}\n};`;
     }
 
-    // Check if there is a top-level capitalized component function (e.g. `function App() {}`)
-    if (this.localComponents.size > 0) {
-      const candidate = this.localComponents.has('App')
+    // Check if there is a top-level capitalized callable component declaration (e.g. `function App() {}`)
+    if (bodyInfo.topLevelComponents.length > 0) {
+      const candidate = bodyInfo.topLevelComponents.includes('App')
         ? 'App'
-        : Array.from(this.localComponents)[this.localComponents.size - 1];
+        : bodyInfo.topLevelComponents[bodyInfo.topLevelComponents.length - 1];
       return `${compiledBody}\nconst __ui_default__ = ${candidate};`;
     }
 
