@@ -381,8 +381,8 @@ async def test_cli_tool_caller_emits_run_steps_and_run_preview(monkeypatch):
     assert previews[0]['session_id'] == 'sess-cli-preview'
 
     assert previews[1]['image'].startswith('data:image/jpeg;base64,')
-    assert previews[1]['width'] == 480
-    assert previews[1]['height'] == 270
+    assert previews[1]['width'] == 640
+    assert previews[1]['height'] == 360
     assert previews[1]['window_label'] == 'Chrome'
     assert previews[1]['point'] == {'x': 250, 'y': 400, 'normalized': True}
 
@@ -533,8 +533,8 @@ async def test_native_api_loop_emits_steps_preview_once_and_wires_gist_tracker(m
     with_img = [p for p in previews if 'image' in p]
     assert len(with_img) == 1
     assert with_img[0]['window_label'] == 'Docs'
-    assert with_img[0]['width'] == 480
-    assert with_img[0]['height'] == 240
+    assert with_img[0]['width'] == 600
+    assert with_img[0]['height'] == 300
 
     # Gist tracker instantiated, recorded reasoning + tool starts/completions, emitted run_gist, and closed
     assert len(created_trackers) == 1

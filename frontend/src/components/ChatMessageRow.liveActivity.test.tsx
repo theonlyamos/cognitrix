@@ -1,4 +1,4 @@
-import { act, render, renderHook, screen } from '@testing-library/react';
+import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
@@ -9,6 +9,10 @@ import { STREAM_FLUSH_MS } from '@/hooks/useGroupedText';
 import { thinkingLive } from '@/lib/savedReply';
 
 vi.mock('@/components/MarkdownMessage', () => ({
+  default: ({ content }: { content: string }) => <div>{content}</div>,
+}));
+
+vi.mock('@/components/StreamingMessage', () => ({
   default: ({ content }: { content: string }) => <div>{content}</div>,
 }));
 
@@ -70,7 +74,9 @@ describe('ChatMessageRow live activity & code-aware thinking', () => {
     };
     render(<ChatMessageRow message={msg} isLast streaming />);
     expect(screen.queryByRole('button', { name: /Thinking/i })).not.toBeInTheDocument();
-    expect(await screen.findByText('Explain `<think>` tags safely.')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText('Explain `<think>` tags safely.')).toBeInTheDocument();
+    });
   });
 
   it('shows inline tool subtitles and ok/err/neutral badges on collapsed summaries', () => {

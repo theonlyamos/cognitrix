@@ -132,9 +132,14 @@ def test_build_preview_event():
     assert ev1['session_id'] == 'sess-1'
     assert ev1['window_label'] == 'Chrome'
     assert ev1['window_id'] == 3
-    assert ev1['width'] == 480
-    assert ev1['height'] == 360
+    # Published width/height preserve the original screenshot coordinate space
+    # while the embedded JPEG thumbnail is downscaled to <= 480px wide.
+    assert ev1['width'] == 800
+    assert ev1['height'] == 600
     assert ev1['image'].startswith('data:image/jpeg;base64,')
+    raw_thumb = base64.b64decode(ev1['image'].split(',', 1)[1])
+    with Image.open(io.BytesIO(raw_thumb)) as decoded:
+        assert decoded.size == (480, 360)
     assert 'point' not in ev1
 
     # Point only (click_in_window with Title-Cased name)
@@ -159,3 +164,64 @@ def test_build_preview_event():
     assert ev3 is not None
     assert ev3['point'] == {'x': 150, 'y': 160, 'from_x': 50, 'from_y': 60, 'normalized': True}
     assert ev3['image'].startswith('data:image/jpeg;base64,')
+
+
+def test_build_preview_event_preserves_pixel_coordinate_scale_when_thumbnailed():
+    img_url = _make_png_data_url(800, 600)
+
+    ev = run_preview.build_preview_event(
+        'click_in_window',
+        {'window_id': 7, 'x': 400, 'y': 300},
+        'clicked at (400, 300)\nScreenshot attached: 800x600 pixels.',
+        images=[img_url],
+    )
+    assert ev is not None
+    assert ev['width'] == 800
+    assert ev['height'] == 600
+    assert ev['point'] == {'x': 400, 'y': 300, 'normalized': False}
+    # Ratio matches RunLivePreview.toPercentPoint: center of 800x600 -> 50%, 50%
+    assert ev['point']['x'] / ev['width'] == 0.5
+    assert ev['point']['y'] / ev['height'] == 0.5
+    raw_thumb = base64.b64decode(ev['image'].split(',', 1)[1])
+    with Image.open(io.BytesIO(raw_thumb)) as decoded:
+        assert decoded.size == (480, 360)
+
+    drag_ev = run_preview.build_preview_event(
+        'drag_in_window',
+        {'window_id': 7, 'from_x': 200, 'from_y': 150, 'to_x': 600, 'to_y': 450},
+        'Screenshot attached: 800x600 pixels.',
+        images=[img_url],
+    )
+    assert drag_ev is not None
+    assert drag_ev['width'] == 800
+    assert drag_ev['height'] == 600
+    assert drag_ev['point']['from_x'] / drag_ev['width'] == 0.25
+    assert drag_ev['point']['from_y'] / drag_ev['height'] == 0.25
+    assert drag_ev['point']['x'] / drag_ev['width'] == 0.75
+    assert drag_ev['point']['y'] / drag_ev['height'] == 0.75
+
+
+def test_extract_window_label_handles_escaped_quotes_and_adversarial_backtracking():
+    import time
+
+    assert run_preview.extract_window_label(
+        'look_at_window',
+        {'window_id': 3},
+        r"Window 3 'Alice\'s App', snapshot s1.",
+    ) == "Alice's App"
+
+    assert run_preview.extract_window_label(
+        'look_at_window',
+        {'window_id': 4},
+        r'Window 4 "Bob\'s \"Big\" Editor", snapshot s2.',
+    ) == 'Bob\'s "Big" Editor'
+
+    payload = r'\a' * 20000
+    t0 = time.monotonic()
+    for text, expected in (
+        (f"Window 1 '{payload}", 'Window 1'),
+        (f'screenshot of "{payload}', ''),
+        (f"Opened '{payload}", ''),
+    ):
+        assert run_preview.extract_window_label('look_at_window', None, text) == expected
+    assert time.monotonic() - t0 < 1.0

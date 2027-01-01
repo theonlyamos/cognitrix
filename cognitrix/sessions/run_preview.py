@@ -32,9 +32,10 @@ WINDOW_PREVIEW_TOOLS: frozenset[str] = frozenset({
 })
 
 _DATA_URL_RE = re.compile(r'^\s*data:image/[^;]+;base64,(.+)\s*$', re.S | re.I)
-_WINDOW_TITLE_RE = re.compile(r"""\bWindow\s+\d+\s+(['"])((?:\\.|(?!\1).)*)\1""", re.I)
-_SHOT_TITLE_RE = re.compile(r"""\bscreenshot\s+of\s+(['"])((?:\\.|(?!\1).)*)\1""", re.I)
-_OPENED_TITLE_RE = re.compile(r"""\bOpened\s+(['"])((?:\\.|(?!\1).)*)\1""", re.I)
+_QUOTED_TITLE = r"""(?:'((?:\\.|[^'\\\n])*)'|"((?:\\.|[^"\\\n])*)")"""
+_WINDOW_TITLE_RE = re.compile(rf'\bWindow\s+\d+\s+{_QUOTED_TITLE}', re.I)
+_SHOT_TITLE_RE = re.compile(rf'\bscreenshot\s+of\s+{_QUOTED_TITLE}', re.I)
+_OPENED_TITLE_RE = re.compile(rf'\bOpened\s+{_QUOTED_TITLE}', re.I)
 _WINDOW_ID_RE = re.compile(r'\bwindow\s+(\d+)\b', re.I)
 
 
@@ -106,6 +107,32 @@ def make_thumbnail_data_url(
         return None
 
 
+def _extract_image_dimensions(image_data_url: str) -> tuple[int, int] | None:
+    """Return the original ``(width, height)`` of a base64 image data URL without
+    decoding pixel data, or ``None`` if invalid."""
+    if not isinstance(image_data_url, str):
+        return None
+    match = _DATA_URL_RE.match(image_data_url)
+    if not match:
+        return None
+    try:
+        raw_bytes = base64.b64decode(match.group(1), validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if not raw_bytes:
+        return None
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            w, h = img.size
+            if w <= 0 or h <= 0:
+                return None
+            return int(w), int(h)
+    except Exception:
+        return None
+
+
 def _unescape_quoted(text: str) -> str:
     return text.replace("\\'", "'").replace('\\"', '"').strip()
 
@@ -116,7 +143,8 @@ def extract_window_label(tool_name: str, params: dict[str, Any] | None, result: 
     for pattern in (_WINDOW_TITLE_RE, _SHOT_TITLE_RE, _OPENED_TITLE_RE):
         m = pattern.search(res_text)
         if m:
-            title = _unescape_quoted(m.group(2))
+            raw_title = m.group(1) if m.group(1) is not None else (m.group(2) or '')
+            title = _unescape_quoted(raw_title)
             if title:
                 return title
 
@@ -200,10 +228,12 @@ def build_preview_event(
         return None
 
     thumb: tuple[str, int, int] | None = None
+    source_size: tuple[int, int] | None = None
     if images:
         for img_url in reversed(images):
             thumb = make_thumbnail_data_url(img_url)
             if thumb is not None:
+                source_size = _extract_image_dimensions(img_url)
                 break
 
     point = extract_click_point(tool_name, params, result)
@@ -222,10 +252,11 @@ def build_preview_event(
     if isinstance(params, dict) and params.get('window_id') is not None:
         event['window_id'] = params['window_id']
     if thumb is not None:
-        thumb_url, width, height = thumb
+        thumb_url, thumb_width, thumb_height = thumb
         event['image'] = thumb_url
-        event['width'] = width
-        event['height'] = height
+        coord_w, coord_h = source_size if source_size is not None else (thumb_width, thumb_height)
+        event['width'] = coord_w
+        event['height'] = coord_h
     if point is not None:
         event['point'] = point
     return event

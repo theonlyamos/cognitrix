@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Maximize2, Minimize2, X } from 'lucide-react';
 import type { RunPreviewState } from '@/lib/toolSummary';
 import { cn } from '@/lib/utils';
+import { tr } from '@/lib/i18n';
 
 export interface RunLivePreviewProps {
   preview: RunPreviewState;
@@ -87,8 +88,8 @@ export function RunLivePreview({ preview, live, onDismiss, className }: RunLiveP
           {onDismiss && (
             <button
               type="button"
-              aria-label="Dismiss preview"
-              title="Dismiss preview"
+              aria-label={tr('ui.runLivePreview.dismissPreview')}
+              title={tr('ui.runLivePreview.dismissPreview')}
               onClick={onDismiss}
               className="inline-flex h-5 w-5 items-center justify-center rounded text-fg-dim transition-colors hover:bg-panel hover:text-fg"
             >
@@ -101,7 +102,7 @@ export function RunLivePreview({ preview, live, onDismiss, className }: RunLiveP
       <button
         type="button"
         aria-expanded={expanded}
-        aria-label={expanded ? `Shrink ${headerLabel} preview` : `Enlarge ${headerLabel} preview`}
+        aria-label={expanded ? tr('ui.runLivePreview.shrinkHeaderlabelPreview', { headerLabel }) : tr('ui.runLivePreview.enlargeHeaderlabelPreview', { headerLabel })}
         onClick={() => setExpanded((prev) => !prev)}
         className="relative block w-full cursor-pointer overflow-hidden bg-panel-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
       >
