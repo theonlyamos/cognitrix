@@ -8,11 +8,13 @@ import { useUiActionBus } from '@/hooks/useUiActionBus';
 import { LIGHT } from '@/lib/sharedGet';
 import { noteServerChange } from '@/lib/serverChanges';
 import MarkdownMessage from '@/components/MarkdownMessage';
+import { isAppControlApproval } from '@/components/widgets/Tier2ApprovalCard';
 import { desktop, isDesktop, onDesktopEvent, type ForegroundWindow, type QuickAskOpenPayload } from '@/lib/desktop';
 import { Waveform, useVoiceInput } from '@/components/VoiceInput';
 import { VoiceActivityDetector } from '@/lib/vad';
 import { cn } from '@/lib/utils';
 import { getLanguage, LANGUAGES, setLanguage, tr, type LanguageCode } from '@/lib/i18n';
+import { isHarness, providerLabel } from '@/lib/providers';
 import { setSpeechPrefs } from '@/lib/speech';
 import { getShellMode, setShellMode } from '@/lib/uiMode';
 import {
@@ -43,6 +45,31 @@ interface TurnComputerStarted {
   kind: 'do' | 'show';
 }
 
+interface TurnLiveTool {
+  toolName: string;
+  label: string;
+  toolCallId?: string;
+}
+
+interface TurnPendingApproval {
+  requestId: string;
+  toolName?: string;
+  summary: string;
+  reason?: string;
+  params?: Record<string, unknown>;
+  paramsPreview?: string;
+  scriptPreview?: string;
+  riskLevel?: string;
+  requiresMainWindow?: boolean;
+  submitting?: boolean;
+  error?: string | null;
+}
+
+interface TurnPendingQuestion {
+  requestId?: string;
+  prompt: string;
+}
+
 interface Turn {
   id: number;
   question: string;
@@ -51,6 +78,12 @@ interface Turn {
   busy: boolean;
   mode?: QuickAskRequestMode;
   model?: string;
+  provider?: string;
+  providerLabel?: string;
+  liveStatus?: string | null;
+  liveTool?: TurnLiveTool | null;
+  pendingApprovals?: TurnPendingApproval[];
+  pendingQuestion?: TurnPendingQuestion | null;
   upgrading?: boolean;
   upgradingReason?: string | null;
   handoff?: TurnHandoff | null;
@@ -65,6 +98,8 @@ const MODE_KEY = 'quickAskMode';
 const PAUSE_MS = 1000;
 /** Listening this long without hearing anyone stops the mic. */
 const IDLE_MS = 45_000;
+/** Throttle per-agent pre-warm calls on desktop show/focus/agent switch. */
+const PREWARM_THROTTLE_MS = 15_000;
 const DIGITS_RE = /^\d+$/;
 // i18n-ignore
 const DEFAULT_UPGRADING_REASON = 'Switching to full model';
@@ -129,10 +164,44 @@ function isRetryableFastTurn(turn: Turn | undefined): turn is Turn {
     !turn.error &&
     !turn.handoff &&
     !turn.computerStarted &&
+    !(turn.pendingApprovals?.length) &&
+    !turn.pendingQuestion &&
     !turn.escalated &&
     turn.mode === 'fast' &&
     Boolean(turn.answer)
   );
+}
+
+function trimmedString(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function formatFastModelBadge(turn: Turn): string {
+  const model = turn.model?.trim() ?? '';
+  const resolvedProviderLabel =
+    turn.providerLabel?.trim() ||
+    (turn.provider && isHarness(turn.provider) ? providerLabel(turn.provider) : '');
+  if (resolvedProviderLabel && model) {
+    return model.toLowerCase().includes(resolvedProviderLabel.toLowerCase())
+      ? model
+      : `${resolvedProviderLabel} · ${model}`;
+  }
+  return model || resolvedProviderLabel || tr('ui.quickAsk.fastModel');
+}
+
+function extractQuestionPrompt(payload: Record<string, unknown>): string {
+  const direct = trimmedString(payload.prompt) || trimmedString(payload.question);
+  if (direct) return direct;
+  if (Array.isArray(payload.questions)) {
+    for (const item of payload.questions) {
+      if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        const q = trimmedString(rec.question) || trimmedString(rec.label);
+        if (q) return q;
+      }
+    }
+  }
+  return tr('ui.quickAsk.needsYourInput');
 }
 
 function moveOptionFocus(container: HTMLElement | null, delta: 1 | -1) {
@@ -286,8 +355,32 @@ export default function QuickAsk() {
   const fastAgentKeyRef = useRef<string>(
     selectedAgent ? `${selectedAgent.id}:${selectedAgent.is_main_assistant ?? ''}:${agents?.length ?? 0}` : '',
   );
+  const lastWarmedRef = useRef<Map<string, number>>(new Map());
+  const seenApprovalsRef = useRef<Set<string>>(new Set());
+  const inFlightApprovalsRef = useRef<Set<string>>(new Set());
   const stoppingRef = useRef(false);
   const busy = turns.some((t) => t.busy);
+
+  const prewarmAgent = useCallback((targetAgentId: string) => {
+    if (!isDesktop() || !targetAgentId) return;
+    const now = Date.now();
+    const last = lastWarmedRef.current.get(targetAgentId);
+    if (last !== undefined && now - last < PREWARM_THROTTLE_MS) return;
+    lastWarmedRef.current.set(targetAgentId, now);
+    try {
+      void Promise.resolve(
+        fetch(`${API_BASE}/agents/${targetAgentId}/quick-ask/warm`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${localStorage.getItem('token') ?? ''}`,
+            ...(browserTimezone() ? { 'X-Timezone': browserTimezone() } : {}),
+          },
+        }),
+      ).catch(() => {});
+    } catch {
+      /* ignore */
+    }
+  }, []);
 
   const voice = useVoiceInput({
     keys: false,
@@ -336,6 +429,12 @@ export default function QuickAsk() {
     fastAgentKeyRef.current = key;
     setFastEnabled(defaultFastForAgent(selectedAgent, agents ?? undefined));
   }, [selectedAgent, agents]);
+
+  // Pre-warm the selected agent's Quick Ask harness when visible on desktop or switching agents while visible.
+  useEffect(() => {
+    if (!shown || !resolvedAgentId) return;
+    prewarmAgent(resolvedAgentId);
+  }, [shown, resolvedAgentId, prewarmAgent]);
 
   // See-through page so the pill and cards float on the desktop.
   useEffect(() => {
@@ -391,27 +490,6 @@ export default function QuickAsk() {
     }
   }, [setShownSync]);
 
-  const openInChat = useCallback(
-    (path = '/home') => {
-      const targetAgent = agentId || agents?.[0]?.id || '';
-      if (!targetAgent) return;
-      try {
-        localStorage.setItem('selectedAgentId', targetAgent);
-        if (sessionId) localStorage.setItem(`chatSession:${targetAgent}`, sessionId);
-      } catch {
-        /* ignore */
-      }
-      hide();
-      void desktop.showMain(path);
-    },
-    [agentId, agents, sessionId, hide],
-  );
-
-  const openVoiceSettings = () => {
-    hide();
-    void desktop.showMain('/settings/voice');
-  };
-
   const navigateFromQuickAsk = useCallback(
     (path: string, replace = false) => {
       if (!isSafeInternalRoute(path)) return;
@@ -429,6 +507,27 @@ export default function QuickAsk() {
     },
     [hide, navCtx],
   );
+
+  const openInChat = useCallback(
+    (path = '/home') => {
+      const targetAgent = agentId || agents?.[0]?.id || '';
+      if (!targetAgent) return;
+      try {
+        localStorage.setItem('selectedAgentId', targetAgent);
+        if (sessionId) localStorage.setItem(`chatSession:${targetAgent}`, sessionId);
+      } catch {
+        /* ignore */
+      }
+      if (!isDesktop()) hide();
+      navigateFromQuickAsk(path);
+    },
+    [agentId, agents, sessionId, hide, navigateFromQuickAsk],
+  );
+
+  const openVoiceSettings = () => {
+    hide();
+    void desktop.showMain('/settings/voice');
+  };
 
   const { handleEvent: handleUiAction, resetSequence: resetUiActionSeq } = useUiActionBus({
     sessionId,
@@ -576,11 +675,13 @@ export default function QuickAsk() {
 
       if (shownRef.current && nextComputerMode) {
         // Already visible and switching into Computer Mode: preserve draft, turns, and sessionId.
+        const activeId = agentIdRef.current || agentsRef.current?.[0]?.id || '';
         setComputerMode(true);
         if (hasTargetField) setTargetWindow(nextTarget);
         setPaused(false);
         voiceRef.current.dismiss();
         void voiceRef.current.refreshSettings?.();
+        prewarmAgent(activeId);
         if (readQuickAskMode() === 'keyboard') {
           inputRef.current?.focus();
         }
@@ -591,6 +692,8 @@ export default function QuickAsk() {
       // streaming keeps going into its own chat, it just no longer shows here.
       conversation.current += 1;
       resetUiActionSeqRef.current();
+      seenApprovalsRef.current.clear();
+      inFlightApprovalsRef.current.clear();
       abortRef.current = null;
       const list = agentsRef.current;
       const activeId = agentIdRef.current || list?.[0]?.id || '';
@@ -607,6 +710,7 @@ export default function QuickAsk() {
       setPaused(false);
       voiceRef.current.dismiss();
       void voiceRef.current.refreshSettings?.();
+      prewarmAgent(activeId);
       if (readQuickAskMode() === 'keyboard') {
         inputRef.current?.focus();
         inputRef.current?.select();
@@ -641,6 +745,7 @@ export default function QuickAsk() {
     const onFocus = () => {
       setShownSync(true);
       void voiceRef.current.refreshSettings?.();
+      prewarmAgent(agentIdRef.current || agentsRef.current?.[0]?.id || '');
     };
     // The desktop hides quick ask when it loses focus; never keep listening then.
     const onBlur = () => {
@@ -656,7 +761,7 @@ export default function QuickAsk() {
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('blur', onBlur);
     };
-  }, [setShownSync]);
+  }, [setShownSync, prewarmAgent]);
 
   // Dismiss open popovers on outside click.
   useEffect(() => {
@@ -778,8 +883,95 @@ export default function QuickAsk() {
     return () => document.removeEventListener('keydown', onKey);
   }, []);
 
-  const updateTurn = (id: number, patch: (t: Turn) => Partial<Turn>) =>
-    setTurns((all) => all.map((t) => (t.id === id ? { ...t, ...patch(t) } : t)));
+  const updateTurn = useCallback(
+    (id: number, patch: (t: Turn) => Partial<Turn>) =>
+      setTurns((all) => all.map((t) => (t.id === id ? { ...t, ...patch(t) } : t))),
+    [],
+  );
+
+  const markApprovalSeen = useCallback((requestId: string) => {
+    if (!requestId || seenApprovalsRef.current.has(requestId)) return;
+    seenApprovalsRef.current.add(requestId);
+    try {
+      void Promise.resolve(
+        fetch(`${API_BASE}/agents/approval/seen`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${localStorage.getItem('token') ?? ''}`,
+            ...(browserTimezone() ? { 'X-Timezone': browserTimezone() } : {}),
+          },
+          body: JSON.stringify({ request_id: requestId }),
+        }),
+      ).catch(() => {});
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const respondToApproval = useCallback(
+    async (targetTurnId: number, requestId: string, approved: boolean) => {
+      if (!requestId || inFlightApprovalsRef.current.has(requestId)) return;
+      inFlightApprovalsRef.current.add(requestId);
+      updateTurn(targetTurnId, (t) => {
+        const list = t.pendingApprovals ?? [];
+        if (!list.some((a) => a.requestId === requestId)) return {};
+        return {
+          pendingApprovals: list.map((a) =>
+            a.requestId === requestId ? { ...a, submitting: true, error: null } : a,
+          ),
+        };
+      });
+      try {
+        const response = await fetch(`${API_BASE}/agents/approval`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${localStorage.getItem('token') ?? ''}`,
+            ...(browserTimezone() ? { 'X-Timezone': browserTimezone() } : {}),
+          },
+          body: JSON.stringify({ request_id: requestId, approved }),
+        });
+        if (response.ok || response.status === 404) {
+          updateTurn(targetTurnId, (t) => {
+            const list = t.pendingApprovals ?? [];
+            if (!list.some((a) => a.requestId === requestId)) return {};
+            return {
+              pendingApprovals: list.filter((a) => a.requestId !== requestId),
+            };
+          });
+          return;
+        }
+        const body = await response.json().catch(() => ({}));
+        const errMsg =
+          detailText((body as { detail?: unknown } | null)?.detail) ||
+          tr('ui.quickAsk.approvalFailed');
+        updateTurn(targetTurnId, (t) => {
+          const list = t.pendingApprovals ?? [];
+          if (!list.some((a) => a.requestId === requestId)) return {};
+          return {
+            pendingApprovals: list.map((a) =>
+              a.requestId === requestId ? { ...a, submitting: false, error: errMsg } : a,
+            ),
+          };
+        });
+      } catch (err) {
+        const errMsg = (err as Error)?.message || tr('ui.quickAsk.approvalFailed');
+        updateTurn(targetTurnId, (t) => {
+          const list = t.pendingApprovals ?? [];
+          if (!list.some((a) => a.requestId === requestId)) return {};
+          return {
+            pendingApprovals: list.map((a) =>
+              a.requestId === requestId ? { ...a, submitting: false, error: errMsg } : a,
+            ),
+          };
+        });
+      } finally {
+        inFlightApprovalsRef.current.delete(requestId);
+      }
+    },
+    [updateTurn],
+  );
 
   const ask = async (text: string, opts?: { retryFull?: boolean; replaceTurnId?: number }) => {
     const message = text.trim();
@@ -815,6 +1007,12 @@ export default function QuickAsk() {
         busy: true,
         mode: requestMode,
         model: undefined,
+        provider: undefined,
+        providerLabel: undefined,
+        liveStatus: null,
+        liveTool: null,
+        pendingApprovals: [],
+        pendingQuestion: null,
         upgrading: false,
         upgradingReason: null,
         handoff: null,
@@ -831,6 +1029,10 @@ export default function QuickAsk() {
           error: null,
           busy: true,
           mode: requestMode,
+          liveStatus: null,
+          liveTool: null,
+          pendingApprovals: [],
+          pendingQuestion: null,
           upgrading: false,
           upgradingReason: null,
           handoff: null,
@@ -904,17 +1106,153 @@ export default function QuickAsk() {
         }
         if (event === 'meta') {
           const metaMode = isRequestMode(payload.mode) ? payload.mode : undefined;
-          const metaModel = typeof payload.model === 'string' && payload.model.trim() ? payload.model.trim() : undefined;
-          updateTurn(id, (t) => ({
-            mode: metaMode ?? t.mode,
-            model: metaModel ?? t.model,
+          const metaModel = trimmedString(payload.model) || undefined;
+          const metaProvider = trimmedString(payload.provider) || undefined;
+          const metaProviderLabel = trimmedString(payload.provider_label) || undefined;
+          updateTurn(id, (t) => {
+            const providerChanged = Boolean(metaProvider && metaProvider !== t.provider);
+            return {
+              mode: metaMode ?? t.mode,
+              model: metaModel ?? t.model,
+              provider: metaProvider ?? t.provider,
+              providerLabel: providerChanged
+                ? metaProviderLabel
+                : (metaProviderLabel ?? t.providerLabel),
+            };
+          });
+        } else if (event === 'status') {
+          const statusText = trimmedString(payload.content);
+          updateTurn(id, () => ({ liveStatus: statusText || null }));
+        } else if (event === 'tool_status' || event === 'tool') {
+          const toolName = trimmedString(payload.tool_name);
+          const toolLabel = trimmedString(payload.label) || toolName;
+          const toolStatus = trimmedString(payload.status).toLowerCase();
+          const toolCallId = trimmedString(payload.tool_call_id) || undefined;
+          if (toolStatus === 'started' && toolLabel) {
+            updateTurn(id, () => ({
+              liveTool: { toolName: toolName || toolLabel, label: toolLabel, toolCallId },
+            }));
+          } else if (
+            toolStatus === 'done' ||
+            toolStatus === 'completed' ||
+            toolStatus === 'error' ||
+            toolStatus === 'failed'
+          ) {
+            updateTurn(id, (t) => {
+              if (!t.liveTool) return {};
+              if (toolCallId && t.liveTool.toolCallId && t.liveTool.toolCallId !== toolCallId) {
+                return {};
+              }
+              return { liveTool: null };
+            });
+          }
+        } else if (event === 'approval_request') {
+          const requestId = trimmedString(payload.request_id);
+          if (requestId) {
+            const toolName = trimmedString(payload.tool_name) || undefined;
+            const rawParams =
+              payload.params && typeof payload.params === 'object' && !Array.isArray(payload.params)
+                ? (payload.params as Record<string, unknown>)
+                : undefined;
+            const params = rawParams && Object.keys(rawParams).length > 0 ? rawParams : undefined;
+            const categories = Array.isArray(payload.categories)
+              ? payload.categories.filter((c): c is string => typeof c === 'string')
+              : [];
+            const scriptPreview =
+              params &&
+              typeof params.code === 'string' &&
+              (categories.includes('browser_script') || 'window_id' in params)
+                ? params.code.trim() || undefined
+                : undefined;
+            let paramsPreview: string | undefined;
+            if (params) {
+              try {
+                paramsPreview = JSON.stringify(params, null, 2);
+              } catch {
+                paramsPreview = String(params);
+              }
+            }
+            const riskLevel = trimmedString(payload.risk_level) || undefined;
+            const requiresMainWindow = Boolean(
+              payload.answer_on_device ||
+              payload.access ||
+              payload.takeover ||
+              isAppControlApproval(payload),
+            );
+            const summary =
+              trimmedString(payload.title) ||
+              trimmedString(payload.summary) ||
+              trimmedString(payload.command) ||
+              trimmedString(params?.command) ||
+              toolName ||
+              tr('ui.quickAsk.approvalActionFallback');
+            const rawReason = trimmedString(payload.reason) || trimmedString(payload.details);
+            const reason = rawReason && rawReason !== summary ? rawReason : undefined;
+            const nextApproval: TurnPendingApproval = {
+              requestId,
+              toolName,
+              summary,
+              reason,
+              params,
+              paramsPreview,
+              scriptPreview,
+              riskLevel,
+              requiresMainWindow,
+              submitting: false,
+              error: null,
+            };
+            updateTurn(id, (t) => {
+              const list = t.pendingApprovals ?? [];
+              const existingIdx = list.findIndex((a) => a.requestId === requestId);
+              if (existingIdx >= 0) {
+                const next = list.slice();
+                next[existingIdx] = {
+                  ...nextApproval,
+                  submitting: list[existingIdx].submitting,
+                  error: list[existingIdx].error,
+                };
+                return { pendingApprovals: next };
+              }
+              return { pendingApprovals: [...list, nextApproval] };
+            });
+            markApprovalSeen(requestId);
+          }
+        } else if (event === 'approval_resolved') {
+          const requestId = trimmedString(payload.request_id);
+          updateTurn(id, (t) => {
+            const list = t.pendingApprovals ?? [];
+            if (list.length === 0) return {};
+            if (!requestId) return { pendingApprovals: [] };
+            const next = list.filter((a) => a.requestId !== requestId);
+            return next.length === list.length ? {} : { pendingApprovals: next };
+          });
+        } else if (event === 'question_request' || event === 'question') {
+          const requestId = trimmedString(payload.request_id) || undefined;
+          const prompt = extractQuestionPrompt(payload);
+          updateTurn(id, () => ({
+            pendingQuestion: { requestId, prompt },
           }));
+        } else if (event === 'question_resolved') {
+          const requestId = trimmedString(payload.request_id);
+          updateTurn(id, (t) => {
+            if (!t.pendingQuestion) return {};
+            if (!requestId || !t.pendingQuestion.requestId || t.pendingQuestion.requestId === requestId) {
+              return { pendingQuestion: null };
+            }
+            return {};
+          });
         } else if (event === 'chunk' && typeof payload.content === 'string' && payload.content) {
           const content = payload.content;
-          updateTurn(id, (t) => ({ answer: t.answer + content }));
+          updateTurn(id, (t) => ({
+            answer: t.answer + content,
+            liveStatus: null,
+            pendingQuestion: null,
+          }));
         } else if (event === 'upgrading') {
           const rawReason = typeof payload.reason === 'string' ? payload.reason.trim() : '';
           const nextModel = typeof payload.model === 'string' && payload.model.trim() ? payload.model.trim() : undefined;
+          const nextProvider = trimmedString(payload.provider) || undefined;
+          const nextProviderLabel = trimmedString(payload.provider_label) || undefined;
           updateTurn(id, (t) => ({
             answer: '',
             mode: 'deep',
@@ -922,6 +1260,12 @@ export default function QuickAsk() {
             upgrading: true,
             upgradingReason: rawReason || null,
             model: nextModel ?? t.model,
+            provider: nextProvider,
+            providerLabel: nextProviderLabel,
+            liveStatus: null,
+            liveTool: null,
+            pendingApprovals: [],
+            pendingQuestion: null,
           }));
         } else if (event === 'handoff') {
           const runId = typeof payload.run_id === 'string' && payload.run_id ? payload.run_id : undefined;
@@ -935,6 +1279,10 @@ export default function QuickAsk() {
             answer: '',
             escalated: true,
             handoff: { runId, summary, agentName: handoffAgent },
+            liveStatus: null,
+            liveTool: null,
+            pendingApprovals: [],
+            pendingQuestion: null,
           }));
         } else if (event === 'computer_started') {
           const rawWinId = payload.window_id;
@@ -949,6 +1297,10 @@ export default function QuickAsk() {
             answer: '',
             mode: kind === 'show' ? 'show' : 'computer',
             computerStarted: { windowId, app, goal, kind },
+            liveStatus: null,
+            liveTool: null,
+            pendingApprovals: [],
+            pendingQuestion: null,
           }));
           if (isDesktop() && current()) {
             voiceRef.current.cancel();
@@ -963,10 +1315,20 @@ export default function QuickAsk() {
           const escalated = typeof payload.escalated === 'boolean' ? payload.escalated : undefined;
           updateTurn(id, () => ({
             busy: false,
+            liveStatus: null,
+            liveTool: null,
+            pendingApprovals: [],
+            pendingQuestion: null,
             ...(escalated !== undefined ? { escalated } : {}),
           }));
         } else if (event === 'error') {
-          updateTurn(id, () => ({ error: detailText(payload.detail) || tr('ui.quickAsk.somethingWentWrong') }));
+          updateTurn(id, () => ({
+            error: detailText(payload.detail) || tr('ui.quickAsk.somethingWentWrong'),
+            liveStatus: null,
+            liveTool: null,
+            pendingApprovals: [],
+            pendingQuestion: null,
+          }));
         }
         if (typeof payload.session_id === 'string' && payload.session_id && current()) {
           setSessionId(payload.session_id);
@@ -979,7 +1341,15 @@ export default function QuickAsk() {
     } finally {
       noteServerChange(); // and once the turn is over, for reads made while it ran
       if (abortRef.current === controller) abortRef.current = null;
-      if (current()) updateTurn(id, () => ({ busy: false }));
+      if (current()) {
+        updateTurn(id, () => ({
+          busy: false,
+          liveStatus: null,
+          liveTool: null,
+          pendingApprovals: [],
+          pendingQuestion: null,
+        }));
+      }
     }
   };
   askRef.current = (message) => void ask(message);
@@ -1052,7 +1422,11 @@ export default function QuickAsk() {
     !latest.upgrading &&
     !latest.upgradingReason &&
     !latest.handoff &&
-    !latest.computerStarted,
+    !latest.computerStarted &&
+    !latest.liveStatus &&
+    !latest.liveTool &&
+    !(latest.pendingApprovals?.length) &&
+    !latest.pendingQuestion,
   );
   const thinking = waiting || voice.status === 'transcribing' || stopping;
   const noAgents = agents && agents.length === 0;
@@ -1099,6 +1473,8 @@ export default function QuickAsk() {
                   setMenuOpen(false);
                   if (a.id === resolvedAgentId) return;
                   conversation.current += 1;
+                  seenApprovalsRef.current.clear();
+                  inFlightApprovalsRef.current.clear();
                   abortRef.current?.abort();
                   abortRef.current = null;
                   setAgentId(a.id);
@@ -1281,7 +1657,131 @@ export default function QuickAsk() {
                       </div>
                     )}
                     {turn.answer && <MarkdownMessage content={turn.answer} />}
-                    {turn.busy && !turn.answer && !turn.error && !turn.upgrading && !turn.upgradingReason && !turn.handoff && !turn.computerStarted && (
+                    {turn.busy && turn.liveStatus && (
+                      <div
+                        role="status"
+                        className="mt-1.5 flex items-center gap-2 text-[12px] text-fg-dim"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className="h-1.5 w-1.5 flex-none animate-pulse rounded-full bg-accent-ink"
+                        />
+                        <span className="min-w-0 truncate">{turn.liveStatus}</span>
+                      </div>
+                    )}
+                    {turn.busy && turn.liveTool && turn.liveTool.label !== turn.liveStatus && (
+                      <div
+                        role="status"
+                        className="mt-1.5 flex items-center gap-2 font-mono text-[11.5px] text-fg-dim"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className="h-1.5 w-1.5 flex-none animate-pulse rounded-full bg-accent-ink"
+                        />
+                        <span className="min-w-0 truncate">{turn.liveTool.label}</span>
+                      </div>
+                    )}
+                    {(turn.pendingApprovals ?? []).map((approval) => (
+                      <div
+                        key={approval.requestId}
+                        role="region"
+                        aria-label={tr('ui.quickAsk.approvalNeeded')}
+                        className="mt-2 rounded-xl border border-accent/40 bg-bg/70 p-3"
+                      >
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]">
+                          <span className="font-medium uppercase tracking-wide text-accent-ink">
+                            {tr('ui.quickAsk.approvalNeeded')}
+                          </span>
+                          {approval.toolName && approval.toolName !== approval.summary && (
+                            <code className="rounded bg-panel-2 px-1.5 py-0.5 font-mono text-[11px] text-fg-dim">
+                              {approval.toolName}
+                            </code>
+                          )}
+                          {approval.riskLevel && (
+                            <span
+                              className={cn(
+                                'rounded px-1.5 py-0.5 font-mono text-[10.5px] uppercase',
+                                ['high', 'critical'].includes(approval.riskLevel.toLowerCase())
+                                  ? 'bg-danger/15 text-danger-ink'
+                                  : 'bg-panel-2 text-fg-dim',
+                              )}
+                            >
+                              {approval.riskLevel}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 break-words text-[13px] font-medium text-fg">
+                          {approval.summary}
+                        </p>
+                        {approval.reason && (
+                          <p className="mt-0.5 break-words text-[12px] text-fg-dim">
+                            {approval.reason}
+                          </p>
+                        )}
+                        {approval.scriptPreview && (
+                          <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded border border-line bg-panel-2 p-2 font-mono text-[11px] text-fg">
+                            {approval.scriptPreview}
+                          </pre>
+                        )}
+                        {approval.paramsPreview && (
+                          <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded border border-line bg-panel-2 p-2 font-mono text-[11px] text-fg-dim">
+                            {approval.paramsPreview}
+                          </pre>
+                        )}
+                        {approval.error && (
+                          <p role="alert" className="mt-1.5 text-[12px] text-danger-ink">
+                            {approval.error}
+                          </p>
+                        )}
+                        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                          {!approval.requiresMainWindow && (
+                            <button
+                              type="button"
+                              disabled={Boolean(approval.submitting)}
+                              onClick={() => void respondToApproval(turn.id, approval.requestId, true)}
+                              className="inline-flex h-8 items-center rounded-lg bg-accent px-3 text-[12px] font-medium text-accent-foreground transition hover:brightness-105 disabled:opacity-50"
+                            >
+                              {tr('ui.quickAsk.approve')}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={Boolean(approval.submitting)}
+                            onClick={() => void respondToApproval(turn.id, approval.requestId, false)}
+                            className="inline-flex h-8 items-center rounded-lg border border-line bg-panel px-3 text-[12px] text-fg transition hover:bg-panel-2 disabled:opacity-50"
+                          >
+                            {tr('ui.quickAsk.deny')}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openInChat()}
+                            className="inline-flex h-8 items-center rounded-lg border border-line bg-panel px-3 text-[12px] text-fg-dim transition hover:bg-panel-2 hover:text-fg"
+                          >
+                            {tr('ui.quickAsk.openInMainWindow')}
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                    {turn.pendingQuestion && (
+                      <div
+                        role="status"
+                        className="mt-2 rounded-xl border border-accent/40 bg-bg/70 p-3"
+                      >
+                        <p className="break-words text-[13px] font-medium text-fg">
+                          {turn.pendingQuestion.prompt}
+                        </p>
+                        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => openInChat()}
+                            className="inline-flex h-8 items-center rounded-lg bg-accent px-3 text-[12px] font-medium text-accent-foreground transition hover:brightness-105"
+                          >
+                            {tr('ui.quickAsk.openInMainWindow')}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {turn.busy && !turn.answer && !turn.error && !turn.upgrading && !turn.upgradingReason && !turn.handoff && !turn.computerStarted && !turn.liveStatus && !turn.liveTool && !(turn.pendingApprovals?.length) && !turn.pendingQuestion && (
                       <p className="text-fg-dim">{tr('ui.quickAsk.thinking')}</p>
                     )}
                     {turn.error && <p role="alert" className="text-danger-ink">{turn.error}</p>}
@@ -1289,7 +1789,7 @@ export default function QuickAsk() {
                       <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-line/60 pt-2 text-[11.5px]">
                         <span className="inline-flex min-w-0 items-center gap-1 font-mono text-fg-dim">
                           <span aria-hidden="true" className="flex-none">⚡</span>
-                          <span className="min-w-0 truncate">{turn.model || tr('ui.quickAsk.fastModel')}</span>
+                          <span className="min-w-0 truncate">{formatFastModelBadge(turn)}</span>
                         </span>
                         <button
                           type="button"

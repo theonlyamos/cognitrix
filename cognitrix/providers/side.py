@@ -269,19 +269,10 @@ def _parse_preferred(preferred: tuple[str, str] | str | None) -> tuple[str, str]
     text = str(preferred).strip()
     if not text:
         return '', ''
-    if text.lower().startswith('acp:'):
-        rest = text[4:]
-        slash_idx = rest.find('/')
-        colon_idx = rest.find(':')
-        if slash_idx != -1 and (colon_idx == -1 or slash_idx < colon_idx):
-            slug, _, model = rest.partition('/')
-            return f'acp:{slug.strip().lower()}', model.strip()
-        if colon_idx != -1:
-            slug, _, model = rest.partition(':')
-            return f'acp:{slug.strip().lower()}', model.strip()
-        return f'acp:{rest.strip().lower()}', ''
     from cognitrix.providers import backup
 
+    if text.lower().startswith('acp:'):
+        return backup.parse_choice(text)
     head, sep, tail = text.partition(':')
     if sep and '/' not in head:
         return backup.parse_choice(text)
@@ -686,7 +677,7 @@ def _harness_signed_in_state(key: str, model: str = '') -> tuple[bool, bool]:
         from cognitrix.providers import harness
         from cognitrix.usage import harness_limits
 
-        spec = harness.HARNESSES.get(key)
+        spec = harness.get_harness(key)
         if spec is None:
             return False, False
         snap = harness_limits.snapshot(local=True)
@@ -801,7 +792,7 @@ class HeadlessHarnessLLM:
         *,
         update: dict[str, Any] | None = None,
         deep: bool = False,
-    ) -> 'HeadlessHarnessLLM':
+    ) -> HeadlessHarnessLLM:
         cloned = copy.deepcopy(self) if deep else copy.copy(self)
         cloned.id = str(uuid.uuid4())
         if update:
@@ -844,6 +835,29 @@ class HeadlessHarnessLLM:
             system=system_extra,
             explicit_images=extra_images,
         )
+
+        if stream and not json_mode:
+            async def _start_stream(runtime_llm: Any) -> AsyncIterator[LLMResponse]:
+                return harness.stream_headless(
+                    runtime_llm.provider,
+                    runtime_llm.model,
+                    body_text,
+                    system=system_text,
+                    json_mode=False,
+                    images=all_images or None,
+                    timeout=timeout,
+                    max_chars=max_chars,
+                    strict_tool_free=runtime_llm.strict_tool_free,
+                    guard=runtime_llm.guard,
+                    reject_on_error=runtime_llm.reject_on_error,
+                )
+
+            return await wrap_llm_result(
+                self,
+                _accounting_prompt(prompt, system_extra),
+                _start_stream,
+                stream=True,
+            )
 
         result = await wrap_llm_result(
             self,
@@ -942,7 +956,7 @@ def _resolve_headless_cli_llm(
 ) -> tuple[HeadlessHarnessLLM | None, str]:
     """Select the best installed & signed-in CLI harness wrapped in
     ``HeadlessHarnessLLM``, or ``(None, reason)``."""
-    from cognitrix.providers import backup, catalog, harness
+    from cognitrix.providers import acp_registry, backup, catalog, harness
     from cognitrix.tools.utils import (
         HostProcessMode,
         caller_host_process_mode,
@@ -965,10 +979,18 @@ def _resolve_headless_cli_llm(
     ordered: list[tuple[str, str]] = []
     seen_keys: set[str] = set()
 
+    def _is_eligible_headless_key(k: str) -> bool:
+        if strict_tool_free:
+            return k in harness.STRICT_TOOL_FREE_HARNESSES
+        if k in harness.HEADLESS_HARNESSES:
+            return True
+        if acp_registry.is_custom_acp_provider(k):
+            spec = acp_registry.get_custom_harness(k)
+            return spec is not None and spec.enabled
+        return False
+
     def _add(k: str, explicit_model: str = '') -> None:
-        if not k or k in seen_keys or k not in harness.HEADLESS_HARNESSES:
-            return
-        if strict_tool_free and k not in harness.STRICT_TOOL_FREE_HARNESSES:
+        if not k or k in seen_keys or not _is_eligible_headless_key(k):
             return
         seen_keys.add(k)
         ordered.append((k, explicit_model))
@@ -979,6 +1001,10 @@ def _resolve_headless_cli_llm(
         _add(llm_key, '')
     for k in _HEADLESS_ORDER:
         _add(k, '')
+    if not strict_tool_free:
+        for custom in acp_registry.list_custom_harnesses():
+            if custom.enabled:
+                _add(custom.provider_key, '')
 
     reasons: list[str] = []
     confirmed: list[HeadlessHarnessLLM] = []
@@ -1013,7 +1039,7 @@ def _resolve_headless_cli_llm(
             side_for=side_for,
         )
         # Explicit preferred CLI or source CLI takes precedence immediately when eligible.
-        if key == pref_key:
+        if key == pref_key or key == llm_key:
             return wrapped, ''
         if is_confirmed:
             confirmed.append(wrapped)

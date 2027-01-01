@@ -212,21 +212,30 @@ def can_complete_headless(
 
     When ``strict_tool_free=True``, only harnesses in
     ``STRICT_TOOL_FREE_HARNESSES`` (``claude-code``, ``opencode``) are accepted.
+    When ``strict_tool_free=False``, built-in ``HEADLESS_HARNESSES`` and enabled,
+    installed custom ``acp:*`` harnesses are accepted.
     """
     key = _normalize_key(provider)
     if strict_tool_free:
         return can_background_summarize(key)
-    if key not in HEADLESS_HARNESSES:
-        return False, f'{key or "This provider"} does not support headless CLI completion.'
 
-    from cognitrix.providers import harness
+    from cognitrix.providers import acp_registry, harness
     from cognitrix.tools.utils import (
         HostProcessMode,
         caller_host_process_mode,
         signed_in_host_process_mode,
     )
 
-    label = harness.HARNESSES[key].label
+    if key in HEADLESS_HARNESSES:
+        label = harness.HARNESSES[key].label
+    elif acp_registry.is_custom_acp_provider(key):
+        spec = acp_registry.get_custom_harness(key)
+        if spec is None or not spec.enabled:
+            return False, f'{key} is not registered or is disabled.'
+        label = spec.label
+    else:
+        return False, f'{key or "This provider"} does not support headless CLI completion.'
+
     if signed_in_host_process_mode() == HostProcessMode.DENY:
         return False, f'{label} runs only on trusted local/single-user hosts, not on this server.'
     if caller_host_process_mode() == HostProcessMode.DENY:
@@ -245,6 +254,7 @@ def build_headless_command(
     cwd: str = '',
     image_paths: list[str] | tuple[str, ...] = (),
     stream_input: bool = False,
+    include_partial: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
     """Build an isolated, non-interactive, zero-MCP, tool-restricted CLI command
     for one-shot headless completion across all 5 built-in harnesses.
@@ -269,6 +279,8 @@ def build_headless_command(
             '--no-session-persistence',
             '--disable-slash-commands',
         ]
+        if include_partial:
+            argv += ['--include-partial-messages']
         if stream_input:
             argv += ['--input-format', 'stream-json']
         if model:

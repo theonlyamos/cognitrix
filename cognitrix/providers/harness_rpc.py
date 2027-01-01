@@ -595,6 +595,7 @@ class AcpTurn:
         protocol_version: int = acp_protocol.ACP_V2,
         enable_mcp_over_acp: bool = False,
         auth_method: str | None = None,
+        supports_elicitation: bool = True,
     ):
         self.key = key
         self.label = label
@@ -605,6 +606,7 @@ class AcpTurn:
         self.cli_version = cli_version
         self._mcp_bridge = mcp_bridge
         self._ask_question = ask_question
+        self._supports_elicitation = bool(supports_elicitation)
         self._caps: acp_protocol.AcpCapabilities | None = initialized_caps
         if not self.cli_version and self._caps is not None and self._caps.agent_version:
             self.cli_version = self._caps.agent_version
@@ -857,7 +859,7 @@ class AcpTurn:
         params = acp_protocol.build_initialize_params(
             protocol_version=self.protocol_version,
             supports_mcp_over_acp=self._enable_mcp_over_acp,
-            supports_elicitation=True,
+            supports_elicitation=self._supports_elicitation,
         )
         try:
             init = await peer.request('initialize', params, timeout=120)
@@ -867,7 +869,11 @@ class AcpTurn:
             # Strict v1 agent rejected v2 initialize: fall back to clean v1 handshake.
             init = await peer.request(
                 'initialize',
-                acp_protocol.build_initialize_params(protocol_version=acp_protocol.ACP_V1),
+                acp_protocol.build_initialize_params(
+                    protocol_version=acp_protocol.ACP_V1,
+                    supports_mcp_over_acp=False,
+                    supports_elicitation=self._supports_elicitation,
+                ),
                 timeout=120,
             )
         raw_init = init if isinstance(init, dict) else {}
@@ -1575,6 +1581,7 @@ def driver_for(
     already_initialized: bool = False,
     enable_mcp_over_acp: bool = False,
     auth_method: str | None = None,
+    supports_elicitation: bool = True,
 ):
     """The protocol driver for one turn with this CLI."""
     if key == 'codex':
@@ -1602,5 +1609,6 @@ def driver_for(
             raw_init_result=raw_init_result,
             enable_mcp_over_acp=enable_mcp_over_acp,
             auth_method=auth_method,
+            supports_elicitation=supports_elicitation,
         )
     raise ValueError(f'{key} has no protocol mode')

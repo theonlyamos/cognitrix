@@ -391,8 +391,10 @@ def _registry() -> list[Setting]:
                 'and handles escalations.',
                 kind=ON_OFF, default='true'))
     add(Setting('COGNITRIX_FAST_HANDS_MODEL', 'advanced', g, 'Fast hands model override',
-                'Written as provider:model. Leave empty to pick a fast model from your configured providers.',
-                default='', placeholder='anthropic:claude-haiku-5-5'))
+                'Written as provider:model — accepts direct API models (e.g. anthropic:claude-haiku-5-5) '
+                'and CLI harnesses (e.g. claude-code:claude-haiku-5-5, codex:gpt-5.4-mini, or acp:my-agent:model). '
+                'Leave empty to pick a fast model automatically.',
+                default='', placeholder='anthropic:claude-haiku-5-5 or claude-code:claude-haiku-5-5'))
     add(Setting('COGNITRIX_OPENAI_RESPONSES_WS', 'advanced', g, 'Use OpenAI Responses WebSocket mode',
                 'Keep a persistent WebSocket open with previous_response_id on OpenAI API-key tool loops.',
                 kind=ON_OFF, default='true'))
@@ -414,12 +416,20 @@ def _registry() -> list[Setting]:
                 'Target frames per second for local change detection and screen streaming during computer use.',
                 kind='number', default='5', placeholder='5'))
     add(Setting('COGNITRIX_QUICK_ASK_FAST_MODEL', 'advanced', g, 'Use a fast small model in Quick Ask',
-                'Answer Quick Ask turns with a fast direct-API small model and lean tool belt, '
-                'escalating complex questions or heavy work to the full agent.',
+                "Answer Quick Ask turns with a fast small model or the agent's CLI harness fast-tier model "
+                'and lean tool belt, escalating complex questions or heavy work to the full agent.',
+                kind=ON_OFF, default='true'))
+    add(Setting('COGNITRIX_QUICK_ASK_PREFER_HARNESS', 'advanced', g,
+                "Use the agent's CLI harness for Quick Ask and Skydive",
+                'When an agent runs on a signed-in CLI harness, run Quick Ask fast triage and Instant Skydive '
+                "on that harness's fast-tier model instead of switching to a separate API key. Turn off to "
+                'prefer a direct-API small model whenever one is configured.',
                 kind=ON_OFF, default='true'))
     add(Setting('COGNITRIX_QUICK_ASK_MODEL', 'advanced', g, 'Quick Ask model override',
-                'Written as provider:model. Leave empty to pick a fast small model from your configured providers.',
-                default='', placeholder='anthropic:claude-haiku-5-5'))
+                'Written as provider:model — accepts direct API models (e.g. anthropic:claude-haiku-5-5) '
+                'and CLI harnesses (e.g. claude-code:claude-haiku-5-5, codex:gpt-5.4-mini, or acp:my-agent:model). '
+                'Leave empty to pick a fast model automatically.',
+                default='', placeholder='anthropic:claude-haiku-5-5 or claude-code:claude-haiku-5-5'))
     add(Setting('COGNITRIX_QUICK_ASK_DIRECT_COMPUTER', 'advanced', g,
                 'Allow direct Skydive computer actions from Quick Ask',
                 'Allow direct computer actions (/do, /show, or Computer Mode) from Quick Ask targeting the '

@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mockAgents = vi.hoisted(() => ({
@@ -505,15 +506,21 @@ describe('QuickAsk', () => {
   it('sends /do and /show prefixes and calls hideQuickAskAndFocus on computer_started', async () => {
     localStorage.setItem('quickAskMode', 'keyboard');
     setDesktopRuntime(true);
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(sse(
-        ['computer_started', { session_id: 's-do', run_id: 'r1', window_id: 4242, app: 'Chrome', goal: 'Export CSV', kind: 'do' }],
-        ['done', { session_id: 's-do', escalated: false }],
-      ))
-      .mockResolvedValueOnce(sse(
+    let askCall = 0;
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (String(url).endsWith('/quick-ask/warm')) return new Response(null, { status: 204 });
+      askCall += 1;
+      if (askCall === 1) {
+        return sse(
+          ['computer_started', { session_id: 's-do', run_id: 'r1', window_id: 4242, app: 'Chrome', goal: 'Export CSV', kind: 'do' }],
+          ['done', { session_id: 's-do', escalated: false }],
+        );
+      }
+      return sse(
         ['computer_started', { session_id: 's-show', run_id: 'r2', window_id: 5151, app: 'Settings', goal: 'Webhook settings', kind: 'show' }],
         ['done', { session_id: 's-show', escalated: false }],
-      ));
+      );
+    });
     vi.stubGlobal('fetch', fetchMock);
     render(<QuickAsk />);
 
@@ -522,14 +529,16 @@ describe('QuickAsk', () => {
 
     expect(await screen.findByText('Working in Chrome')).toBeInTheDocument();
     expect(screen.getByText('Export CSV')).toBeInTheDocument();
-    expect(JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string).mode).toBe('computer');
+    const askCalls1 = fetchMock.mock.calls.filter(([u]) => String(u).endsWith('/quick-ask'));
+    expect(fetchBody(askCalls1[0]).mode).toBe('computer');
     expect(desktopSpies.hideQuickAskAndFocus).toHaveBeenCalledWith(4242);
 
     fireEvent.change(screen.getByRole('textbox'), { target: { value: '/show Where are webhook settings?' } });
     fireEvent.submit(screen.getByRole('textbox').closest('form')!);
 
     expect(await screen.findByText('Showing in Settings')).toBeInTheDocument();
-    expect(JSON.parse((fetchMock.mock.calls[1][1] as RequestInit).body as string).mode).toBe('show');
+    const askCalls2 = fetchMock.mock.calls.filter(([u]) => String(u).endsWith('/quick-ask'));
+    expect(fetchBody(askCalls2[1]).mode).toBe('show');
     expect(desktopSpies.hideQuickAskAndFocus).toHaveBeenCalledWith(5151);
   });
 
@@ -741,7 +750,8 @@ describe('QuickAsk', () => {
     ];
     let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
     let firstSignal: AbortSignal | undefined;
-    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith('/quick-ask/warm')) return new Response(null, { status: 204 });
       if (!streamController) {
         firstSignal = init?.signal ?? undefined;
         return new Response(new ReadableStream({
@@ -782,7 +792,8 @@ describe('QuickAsk', () => {
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Build it' } });
     fireEvent.submit(screen.getByRole('textbox').closest('form')!);
     expect(await screen.findByText('Coder reply.')).toBeInTheDocument();
-    expect(fetchBody(fetchMock.mock.calls[1]).session_id).toBeNull();
+    const askCalls = fetchMock.mock.calls.filter(([u]) => String(u).endsWith('/quick-ask'));
+    expect(fetchBody(askCalls[1]).session_id).toBeNull();
   });
 
   it('cancels active voice on quick-ask-open and preserves draft, turns, and session on visible computer toggle', async () => {
@@ -926,7 +937,10 @@ describe('QuickAsk', () => {
       { id: 'agent-2', name: 'Coder', is_main_assistant: false },
     ];
     let resolveWindows: (res: Response) => void = () => undefined;
-    const fetchMock = vi.fn(() => new Promise<Response>((resolve) => { resolveWindows = resolve; }));
+    const fetchMock = vi.fn((url: string) => {
+      if (String(url).endsWith('/quick-ask/warm')) return Promise.resolve(new Response(null, { status: 204 }));
+      return new Promise<Response>((resolve) => { resolveWindows = resolve; });
+    });
     vi.stubGlobal('fetch', fetchMock);
     setDesktopRuntime(true);
     render(<QuickAsk />);
@@ -1115,20 +1129,25 @@ describe('QuickAsk', () => {
     sessionStorage.clear();
     setShellMode('stage');
     setDesktopRuntime(true);
-    const fetchMock = vi.fn()
-      .mockResolvedValueOnce(sse(
-        ['ui_action', {
-          action_id: 'act-open-stage-1',
-          seq: 1,
-          action: 'open_stage',
-          payload: { target: { kind: 'settings', section: 'assistant' } },
-          session_id: 'sess-stage-1',
-          ephemeral: true,
-          emitted_at: '2026-12-26T00:00:00Z',
-        }],
-        ['done', { session_id: 'sess-stage-1' }],
-      ))
-      .mockResolvedValueOnce(sse(
+    let stageAskCall = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).endsWith('/quick-ask/warm')) return new Response(null, { status: 204 });
+      stageAskCall += 1;
+      if (stageAskCall === 1) {
+        return sse(
+          ['ui_action', {
+            action_id: 'act-open-stage-1',
+            seq: 1,
+            action: 'open_stage',
+            payload: { target: { kind: 'settings', section: 'assistant' } },
+            session_id: 'sess-stage-1',
+            ephemeral: true,
+            emitted_at: '2026-12-26T00:00:00Z',
+          }],
+          ['done', { session_id: 'sess-stage-1' }],
+        );
+      }
+      return sse(
         ['ui_action', {
           action_id: 'act-set-shell-1',
           seq: 1,
@@ -1148,7 +1167,8 @@ describe('QuickAsk', () => {
           emitted_at: '2026-12-26T00:00:02Z',
         }],
         ['done', { session_id: 'sess-stage-2' }],
-      ));
+      );
+    });
     vi.stubGlobal('fetch', fetchMock);
     render(<QuickAsk />);
     await waitFor(() => expect(desktopEvents.has('quick-ask-open')).toBe(true));
@@ -1184,11 +1204,14 @@ describe('QuickAsk', () => {
     setDesktopRuntime(true);
 
     let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
-    const fetchMock = vi.fn(async () => new Response(new ReadableStream({
-      start(controller) {
-        streamController = controller;
-      },
-    }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).endsWith('/quick-ask/warm')) return new Response(null, { status: 204 });
+      return new Response(new ReadableStream({
+        start(controller) {
+          streamController = controller;
+        },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
     vi.stubGlobal('fetch', fetchMock);
 
     const refreshSpy = vi.fn();
@@ -1313,5 +1336,1031 @@ describe('QuickAsk', () => {
       project_id: 'proj-7',
       session_id: 'qa-sess-1',
     });
+  });
+
+  it('shows live status inside the turn card while busy and clears it on chunk or done', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let controller1: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let controller2: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(async () => new Response(new ReadableStream({
+        start(c) { controller1 = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }))
+      .mockImplementationOnce(async () => new Response(new ReadableStream({
+        start(c) { controller2 = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    // First turn: status breaks waiting bubble immediately, then clears when chunk arrives
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'Check build status' } });
+    fireEvent.submit(input.closest('form')!);
+    await waitFor(() => expect(controller1).not.toBeNull());
+
+    await act(async () => {
+      controller1?.enqueue(enc.encode('event: status\ndata: {"content":"Checking memory…","session_id":"s-stat"}\n\n'));
+    });
+    expect(await screen.findByText('Checking memory…')).toBeInTheDocument();
+    expect(screen.getByRole('article')).toBeInTheDocument();
+
+    await act(async () => {
+      controller1?.enqueue(enc.encode('event: chunk\ndata: {"content":"Build is green."}\n\n'));
+    });
+    expect(await screen.findByText('Build is green.')).toBeInTheDocument();
+    expect(screen.queryByText('Checking memory…')).toBeNull();
+
+    await act(async () => {
+      controller1?.enqueue(enc.encode('event: done\ndata: {"session_id":"s-stat"}\n\n'));
+      controller1?.close();
+    });
+
+    // Second turn: status clears on done even when no chunk arrives
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Silent status' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(controller2).not.toBeNull());
+
+    await act(async () => {
+      controller2?.enqueue(enc.encode('event: status\ndata: {"content":"Reading files…"}\n\n'));
+    });
+    expect(await screen.findByText('Reading files…')).toBeInTheDocument();
+
+    await act(async () => {
+      controller2?.enqueue(enc.encode('event: done\ndata: {"session_id":"s-stat"}\n\n'));
+      controller2?.close();
+    });
+    await waitFor(() => expect(screen.queryByText('Reading files…')).toBeNull());
+  });
+
+  it('shows live tool_status inside the turn card and clears on matching done/error or tool events', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const fetchMock = vi.fn(async () => new Response(new ReadableStream({
+      start(c) { controller = c; },
+    }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'Find open issues' } });
+    fireEvent.submit(input.closest('form')!);
+    await waitFor(() => expect(controller).not.toBeNull());
+
+    // tool_status started breaks waiting state and shows label
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: tool_status\ndata: {"tool_name":"search_knowledge","label":"Searching knowledge","status":"started","tool_call_id":"tc-1"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('Searching knowledge')).toBeInTheDocument();
+    expect(screen.getByRole('article')).toBeInTheDocument();
+
+    // Non-matching tool_call_id done must NOT clear tc-1
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: tool_status\ndata: {"tool_name":"other","status":"done","tool_call_id":"tc-other"}\n\n',
+      ));
+    });
+    expect(screen.getByText('Searching knowledge')).toBeInTheDocument();
+
+    // Matching tool_call_id done clears indicator
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: tool_status\ndata: {"tool_name":"search_knowledge","status":"done","tool_call_id":"tc-1"}\n\n',
+      ));
+    });
+    await waitFor(() => expect(screen.queryByText('Searching knowledge')).toBeNull());
+
+    // Also tolerates `event: tool` with tool_name fallback and clears on error
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: tool\ndata: {"tool_name":"look_at_window","status":"started","tool_call_id":"tc-2"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('look_at_window')).toBeInTheDocument();
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: tool\ndata: {"tool_name":"look_at_window","status":"error","tool_call_id":"tc-2"}\n\n' +
+        'event: chunk\ndata: {"content":"Finished checking."}\n\n' +
+        'event: done\ndata: {"session_id":"s-tool"}\n\n',
+      ));
+      controller?.close();
+    });
+    expect(await screen.findByText('Finished checking.')).toBeInTheDocument();
+    expect(screen.queryByText('look_at_window')).toBeNull();
+  });
+
+  it('renders inline approval_request with seen ping, Approve/Deny POSTs, 409 error handling, and Open in main window', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    localStorage.setItem('token', 'tok-abc');
+    setDesktopRuntime(true);
+
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    let resolveApprovePost: ((res: Response) => void) | null = null;
+    const enc = new TextEncoder();
+    const approvalCalls: Array<{ url: string; init?: RequestInit }> = [];
+
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const sUrl = String(url);
+      if (sUrl.endsWith('/quick-ask/warm')) return new Response(null, { status: 204 });
+      if (sUrl.endsWith('/agents/approval/seen')) {
+        approvalCalls.push({ url: sUrl, init });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (sUrl.endsWith('/agents/approval')) {
+        approvalCalls.push({ url: sUrl, init });
+        const body = JSON.parse(String(init?.body ?? '{}')) as { request_id?: string; approved?: boolean };
+        if (body.request_id === 'req-approve') {
+          return new Promise<Response>((resolve) => { resolveApprovePost = resolve; });
+        }
+        if (body.request_id === 'req-deny') {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ detail: 'Approve this action on your paired desktop.' }), {
+          status: 409,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(new ReadableStream({
+        start(c) { streamController = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'Run migration' } });
+    fireEvent.submit(input.closest('form')!);
+    await waitFor(() => expect(streamController).not.toBeNull());
+
+    // 1. approval_request breaks waiting bubble, renders summary + reason, and fires /agents/approval/seen
+    await act(async () => {
+      streamController?.enqueue(enc.encode(
+        'event: approval_request\ndata: {"request_id":"req-approve","tool_name":"bash","title":"Run pytest","reason":"Needs shell access","session_id":"s-appr"}\n\n',
+      ));
+    });
+
+    expect(await screen.findByText('Run pytest')).toBeInTheDocument();
+    expect(screen.getByText('Needs shell access')).toBeInTheDocument();
+    await waitFor(() => {
+      const seen = approvalCalls.find((c) => c.url.endsWith('/agents/approval/seen'));
+      expect(seen).toBeTruthy();
+      expect(JSON.parse(String(seen?.init?.body))).toEqual({ request_id: 'req-approve' });
+      expect((seen?.init?.headers as Record<string, string>).Authorization).toBe('Bearer tok-abc');
+    });
+
+    // Clicking Approve disables Approve/Deny while in-flight and clears on 200
+    const approveBtn = screen.getByRole('button', { name: /^approve$/i });
+    const denyBtn = screen.getByRole('button', { name: /^deny$/i });
+    fireEvent.click(approveBtn);
+    expect(approveBtn).toBeDisabled();
+    expect(denyBtn).toBeDisabled();
+
+    await act(async () => {
+      resolveApprovePost?.(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    });
+    await waitFor(() => expect(screen.queryByText('Run pytest')).toBeNull());
+    const approveCall = approvalCalls.find((c) => c.url.endsWith('/agents/approval'));
+    expect(JSON.parse(String(approveCall?.init?.body))).toEqual({ request_id: 'req-approve', approved: true });
+
+    // 2. Second approval_request -> clicking Deny sends approved: false and clears
+    await act(async () => {
+      streamController?.enqueue(enc.encode(
+        'event: approval_request\ndata: {"request_id":"req-deny","command":"rm -rf build","session_id":"s-appr"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('rm -rf build')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^deny$/i }));
+    await waitFor(() => expect(screen.queryByText('rm -rf build')).toBeNull());
+    const denyCall = approvalCalls.filter((c) => c.url.endsWith('/agents/approval'))[1];
+    expect(JSON.parse(String(denyCall?.init?.body))).toEqual({ request_id: 'req-deny', approved: false });
+
+    // 3. Third approval_request -> 409 error shows inline alert and Open in main window works
+    await act(async () => {
+      streamController?.enqueue(enc.encode(
+        'event: approval_request\ndata: {"request_id":"req-409","tool_name":"manage_paired_computers","session_id":"s-appr"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('manage_paired_computers')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^approve$/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Approve this action on your paired desktop.');
+
+    fireEvent.click(screen.getByRole('button', { name: /open in main window/i }));
+    expect(localStorage.getItem('chatSession:agent-1')).toBe('s-appr');
+    expect(desktopSpies.showMain).toHaveBeenCalledWith('/home');
+
+    await act(async () => {
+      streamController?.enqueue(enc.encode('event: done\ndata: {"session_id":"s-appr"}\n\n'));
+      streamController?.close();
+    });
+  });
+
+  it('renders inline question_request and question prompts with Open in main window button', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    setDesktopRuntime(true);
+
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).endsWith('/quick-ask/warm')) return new Response(null, { status: 204 });
+      return new Response(new ReadableStream({
+        start(c) { streamController = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'Deploy app' } });
+    fireEvent.submit(input.closest('form')!);
+    await waitFor(() => expect(streamController).not.toBeNull());
+
+    // question_request with questions[] array breaks waiting bubble
+    await act(async () => {
+      streamController?.enqueue(enc.encode(
+        'event: question_request\ndata: {"request_id":"q-1","questions":[{"question":"Which environment should I deploy to?"}],"session_id":"s-q"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('Which environment should I deploy to?')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /open in main window/i }));
+    expect(localStorage.getItem('chatSession:agent-1')).toBe('s-q');
+    expect(desktopSpies.showMain).toHaveBeenCalledWith('/home');
+
+    // Next chunk clears pendingQuestion
+    await act(async () => {
+      streamController?.enqueue(enc.encode('event: chunk\ndata: {"content":"Deploying to staging."}\n\n'));
+    });
+    expect(await screen.findByText('Deploying to staging.')).toBeInTheDocument();
+    expect(screen.queryByText('Which environment should I deploy to?')).toBeNull();
+
+    // Bare `question` event falls back to localized "Needs your input" and clears on done
+    await act(async () => {
+      streamController?.enqueue(enc.encode('event: question\ndata: {"request_id":"q-2"}\n\n'));
+    });
+    expect(await screen.findByText('Needs your input')).toBeInTheDocument();
+
+    await act(async () => {
+      streamController?.enqueue(enc.encode('event: done\ndata: {"session_id":"s-q"}\n\n'));
+      streamController?.close();
+    });
+    await waitFor(() => expect(screen.queryByText('Needs your input')).toBeNull());
+  });
+
+  it('formats harness provider_label + model badge in fast footer and supports Shift+Enter Deep retry', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(sse(
+        ['meta', { session_id: 's-h', mode: 'fast', provider: 'claude-code', provider_label: 'Claude Code', model: 'claude-haiku-5-5' }],
+        ['chunk', { content: 'Fast harness reply.' }],
+        ['done', { session_id: 's-h', escalated: false }],
+      ))
+      .mockResolvedValueOnce(sse(
+        ['meta', { session_id: 's-h', mode: 'deep', provider: 'claude-code', provider_label: 'Claude Code', model: 'claude-opus-5-6' }],
+        ['chunk', { content: 'Deep harness reply.' }],
+        ['done', { session_id: 's-h', escalated: false }],
+      ))
+      .mockResolvedValueOnce(sse(
+        ['meta', { session_id: 's-h', mode: 'fast', provider: 'codex', model: 'gpt-5.4-mini' }],
+        ['chunk', { content: 'Codex fast reply.' }],
+        ['done', { session_id: 's-h', escalated: false }],
+      ));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    // 1. provider_label + model renders "Claude Code · claude-haiku-5-5"
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Summarize diff' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(await screen.findByText('Fast harness reply.')).toBeInTheDocument();
+    expect(screen.getByText('Claude Code · claude-haiku-5-5')).toBeInTheDocument();
+
+    // Shift+Enter retries in Deep mode
+    fireEvent.keyDown(document, { key: 'Enter', shiftKey: true });
+    expect(await screen.findByText('Deep harness reply.')).toBeInTheDocument();
+    expect(fetchBody(fetchMock.mock.calls[1])).toMatchObject({
+      message: 'Summarize diff',
+      session_id: 's-h',
+      mode: 'deep',
+      retry_full: true,
+    });
+
+    // 2. Harness provider without provider_label formats via providerLabel()
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Quick check' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(await screen.findByText('Codex fast reply.')).toBeInTheDocument();
+    expect(screen.getByText('Codex · gpt-5.4-mini')).toBeInTheDocument();
+  });
+
+  it('pre-warms the active agent on desktop open and agent switch, throttles duplicates, and ignores errors', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    localStorage.setItem('token', 'tok-warm');
+    mockAgents.value = [
+      { id: 'agent-1', name: 'Assistant', is_main_assistant: true },
+      { id: 'agent-2', name: 'Coder', is_main_assistant: false },
+    ];
+
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(100_000);
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => new Response(null, { status: 503 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      // Browser mode (non-desktop) does not pre-warm
+      const webView = render(<QuickAsk />);
+      expect(fetchMock).not.toHaveBeenCalled();
+      webView.unmount();
+
+      // Desktop mode: hidden mount does not pre-warm until quick-ask-open fires
+      setDesktopRuntime(true);
+      const desktopView = render(<QuickAsk />);
+      await waitFor(() => expect(desktopEvents.has('quick-ask-open')).toBe(true));
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      await act(async () => desktopEvents.get('quick-ask-open')?.());
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+      const [firstUrl, firstInit] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+      expect(firstUrl).toContain('/agents/agent-1/quick-ask/warm');
+      expect(firstInit.method).toBe('POST');
+      expect((firstInit.headers as Record<string, string>).Authorization).toBe('Bearer tok-warm');
+
+      // Duplicate open & focus within 15s are throttled
+      nowSpy.mockReturnValue(105_000);
+      await act(async () => desktopEvents.get('quick-ask-open')?.());
+      act(() => { window.dispatchEvent(new Event('focus')); });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Switching to another agent while shown fires pre-warm for agent-2 immediately
+      fireEvent.click(screen.getByRole('button', { name: /change agent/i }));
+      fireEvent.click(screen.getByRole('option', { name: 'Coder' }));
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+      expect(String(fetchMock.mock.calls[1][0])).toContain('/agents/agent-2/quick-ask/warm');
+
+      // After 15s elapses, re-opening pre-warms agent-2 again and ignores rejected fetch
+      fetchMock.mockRejectedValueOnce(new Error('offline'));
+      nowSpy.mockReturnValue(125_000);
+      await act(async () => desktopEvents.get('quick-ask-open')?.());
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+      expect(String(fetchMock.mock.calls[2][0])).toContain('/agents/agent-2/quick-ask/warm');
+      expect(screen.queryByRole('alert')).toBeNull();
+      desktopView.unmount();
+
+      // Initial desktop show when window already has focus pre-warms immediately on mount
+      const hasFocusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+      try {
+        fetchMock.mockClear();
+        render(<QuickAsk />);
+        await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+        expect(String(fetchMock.mock.calls[0][0])).toContain('/agents/agent-1/quick-ask/warm');
+      } finally {
+        hasFocusSpy.mockRestore();
+      }
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('clears liveTool on completed and failed statuses for tool and tool_status events', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const fetchMock = vi.fn(async () => new Response(new ReadableStream({
+      start(c) { controller = c; },
+    }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Run checks' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(controller).not.toBeNull());
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: tool\ndata: {"tool_name":"bash","label":"Running tests","status":"started","tool_call_id":"tc-a"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('Running tests')).toBeInTheDocument();
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: tool\ndata: {"tool_name":"bash","status":"completed","tool_call_id":"tc-a"}\n\n',
+      ));
+    });
+    await waitFor(() => expect(screen.queryByText('Running tests')).toBeNull());
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: tool_status\ndata: {"tool_name":"read_file","label":"Reading config","status":"started","tool_call_id":"tc-b"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('Reading config')).toBeInTheDocument();
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: tool_status\ndata: {"tool_name":"read_file","status":"failed","tool_call_id":"tc-b"}\n\n' +
+        'event: done\ndata: {"session_id":"s-tools-2"}\n\n',
+      ));
+      controller?.close();
+    });
+    await waitFor(() => expect(screen.queryByText('Reading config')).toBeNull());
+  });
+
+  it('clears matching pendingApprovals on approval_resolved, preserves them across chunk until done, and clears pendingQuestion on question_resolved', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).endsWith('/agents/approval/seen')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(new ReadableStream({
+        start(c) { controller = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Interactive turn' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(controller).not.toBeNull());
+
+    // 1. approval_resolved ignores non-matching request_id, clears matching request_id
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_request\ndata: {"request_id":"appr-1","title":"Run deploy"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('Run deploy')).toBeInTheDocument();
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_resolved\ndata: {"request_id":"appr-other"}\n\n',
+      ));
+    });
+    expect(screen.getByText('Run deploy')).toBeInTheDocument();
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_resolved\ndata: {"request_id":"appr-1"}\n\n',
+      ));
+    });
+    await waitFor(() => expect(screen.queryByText('Run deploy')).toBeNull());
+
+    // 2. question_resolved ignores non-matching request_id, clears matching request_id
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: question_request\ndata: {"request_id":"q-10","prompt":"Confirm branch?"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('Confirm branch?')).toBeInTheDocument();
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: question_resolved\ndata: {"request_id":"q-other"}\n\n',
+      ));
+    });
+    expect(screen.getByText('Confirm branch?')).toBeInTheDocument();
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: question_resolved\ndata: {"request_id":"q-10"}\n\n',
+      ));
+    });
+    await waitFor(() => expect(screen.queryByText('Confirm branch?')).toBeNull());
+
+    // 3. chunk preserves still-pending approvals, while done clears remaining approvals
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_request\ndata: {"request_id":"appr-2","title":"Edit file"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('Edit file')).toBeInTheDocument();
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: chunk\ndata: {"content":"Proceeding now."}\n\n',
+      ));
+    });
+    expect(await screen.findByText('Proceeding now.')).toBeInTheDocument();
+    expect(screen.getByText('Edit file')).toBeInTheDocument();
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: done\ndata: {"session_id":"s-res"}\n\n',
+      ));
+      controller?.close();
+    });
+    await waitFor(() => expect(screen.queryByText('Edit file')).toBeNull());
+  });
+
+  it('clears pendingApproval and pendingQuestion on abrupt SSE EOF without done', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).endsWith('/agents/approval/seen')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(new ReadableStream({
+        start(c) { controller = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Abrupt stream' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(controller).not.toBeNull());
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_request\ndata: {"request_id":"appr-eof","title":"Stale approval"}\n\n' +
+        'event: question_request\ndata: {"request_id":"q-eof","prompt":"Stale question"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('Stale approval')).toBeInTheDocument();
+    expect(screen.getByText('Stale question')).toBeInTheDocument();
+
+    // Close stream abruptly with NO done event
+    await act(async () => {
+      controller?.close();
+    });
+    await waitFor(() => {
+      expect(screen.queryByText('Stale approval')).toBeNull();
+      expect(screen.queryByText('Stale question')).toBeNull();
+    });
+  });
+
+  it('clears stale providerLabel on meta provider switches and upgrading events', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    const fetchMock = vi.fn()
+      // 1. meta switches provider from claude-code (with label) to openai (without provider_label)
+      .mockResolvedValueOnce(sse(
+        ['meta', { session_id: 's-prov', mode: 'fast', provider: 'claude-code', provider_label: 'Claude Code', model: 'claude-haiku-5-5' }],
+        ['meta', { session_id: 's-prov', mode: 'fast', provider: 'openai', model: 'gpt-5.4-mini' }],
+        ['chunk', { content: 'Fallback API reply.' }],
+        ['done', { session_id: 's-prov', escalated: false }],
+      ))
+      // 2. upgrading resets stale provider/providerLabel before subsequent meta
+      .mockResolvedValueOnce(sse(
+        ['meta', { session_id: 's-prov', mode: 'fast', provider: 'claude-code', provider_label: 'Claude Code', model: 'claude-haiku-5-5' }],
+        ['upgrading', { reason: 'Needs deeper analysis', model: 'gpt-5.4' }],
+        ['meta', { session_id: 's-prov', mode: 'fast', model: 'gpt-5.4' }],
+        ['chunk', { content: 'Upgraded reply.' }],
+        ['done', { session_id: 's-prov', escalated: false }],
+      ));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Provider switch test' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(await screen.findByText('Fallback API reply.')).toBeInTheDocument();
+    expect(screen.getByText('gpt-5.4-mini')).toBeInTheDocument();
+    expect(screen.queryByText(/Claude Code/)).toBeNull();
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Upgrading reset test' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(await screen.findByText('Upgraded reply.')).toBeInTheDocument();
+    expect(screen.getByText('gpt-5.4')).toBeInTheDocument();
+    expect(screen.queryByText(/Claude Code/)).toBeNull();
+  });
+
+  it('navigates via router on openInChat in browser mode and resets seenApprovalsRef on fresh open', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    setDesktopRuntime(false);
+
+    const seenIds: string[] = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith('/agents/approval/seen')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { request_id?: string };
+        if (body.request_id) seenIds.push(body.request_id);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return sse(
+        ['approval_request', { request_id: 'req-repeat', title: 'Run check', session_id: 's-web' }],
+        ['chunk', { content: 'Web answer.', session_id: 's-web' }],
+        ['done', { session_id: 's-web' }],
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <MemoryRouter initialEntries={['/quick']}>
+        <Routes>
+          <Route path="/quick" element={<QuickAsk />} />
+          <Route path="/home" element={<div data-testid="home-page">Main Chat</div>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    // First conversation emits req-repeat -> /agents/approval/seen called once
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'First ask' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(await screen.findByText('Web answer.')).toBeInTheDocument();
+    expect(seenIds).toEqual(['req-repeat']);
+
+    // Fresh quick-ask-open resets seenApprovalsRef so req-repeat can be reported again
+    await act(async () => desktopEvents.get('quick-ask-open')?.(null));
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Second ask' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(await screen.findByText('Web answer.')).toBeInTheDocument();
+    expect(seenIds).toEqual(['req-repeat', 'req-repeat']);
+
+    // Clicking "Ctrl Enter · open in full" navigates to /home via React Router in browser mode
+    fireEvent.click(screen.getByRole('button', { name: /open in full/i }));
+    expect(await screen.findByTestId('home-page')).toBeInTheDocument();
+    expect(localStorage.getItem('chatSession:agent-1')).toBe('s-web');
+    expect(desktopSpies.showMain).not.toHaveBeenCalled();
+  });
+
+  it('displays tool name, risk level, and full JSON params before inline Approve for non-shell, shell, and browser script approvals', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).endsWith('/agents/approval/seen')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(new ReadableStream({
+        start(c) { controller = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Send email' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(controller).not.toBeNull());
+
+    // 1. Non-shell destructive/external-send approval shows tool name, risk level, and full JSON params above Approve
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_request\ndata: ' +
+        JSON.stringify({
+          request_id: 'req-email',
+          tool_name: 'send_email',
+          details: 'Sends or publishes something outside the app',
+          risk_level: 'high',
+          params: {
+            to: 'alice@example.com',
+            subject: 'Wire transfer',
+            body: 'Transfer $500',
+          },
+          session_id: 's-args',
+        }) + '\n\n',
+      ));
+    });
+
+    const region = await screen.findByRole('region', { name: /approval needed/i });
+    expect(within(region).getByText('send_email')).toBeInTheDocument();
+    expect(within(region).getByText('high')).toBeInTheDocument();
+    expect(within(region).getByText('Sends or publishes something outside the app')).toBeInTheDocument();
+    const pre = region.querySelector('pre');
+    expect(pre).not.toBeNull();
+    expect(pre?.textContent).toContain('alice@example.com');
+    expect(pre?.textContent).toContain('Wire transfer');
+    expect(pre?.textContent).toContain('Transfer $500');
+    const approveBtn = within(region).getByRole('button', { name: /^approve$/i });
+    expect(Boolean(pre && (pre.compareDocumentPosition(approveBtn) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
+
+    // 2. Shell approval with extra params (e.g. cwd) shows full JSON params including cwd
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_resolved\ndata: {"request_id":"req-email"}\n\n' +
+        'event: approval_request\ndata: ' +
+        JSON.stringify({
+          request_id: 'req-shell',
+          tool_name: 'bash',
+          risk_level: 'high',
+          params: {
+            command: 'rm -rf build',
+            cwd: '/srv/app',
+          },
+          session_id: 's-args',
+        }) + '\n\n',
+      ));
+    });
+
+    const shellRegion = await screen.findByRole('region', { name: /approval needed/i });
+    expect(within(shellRegion).getByText('bash')).toBeInTheDocument();
+    const shellPre = shellRegion.querySelector('pre');
+    expect(shellPre?.textContent).toContain('rm -rf build');
+    expect(shellPre?.textContent).toContain('/srv/app');
+    expect(within(shellRegion).getByRole('button', { name: /^approve$/i })).toBeInTheDocument();
+
+    // 3. Browser script approval shows script preview and full JSON params
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_resolved\ndata: {"request_id":"req-shell"}\n\n' +
+        'event: approval_request\ndata: ' +
+        JSON.stringify({
+          request_id: 'req-script',
+          tool_name: 'run_page_script',
+          categories: ['browser_script'],
+          params: {
+            code: 'return document.title;',
+            tab_id: 7,
+          },
+          session_id: 's-args',
+        }) + '\n\n',
+      ));
+    });
+
+    const scriptRegion = await screen.findByRole('region', { name: /approval needed/i });
+    const pres = scriptRegion.querySelectorAll('pre');
+    expect(pres.length).toBe(2);
+    expect(pres[0].textContent).toBe('return document.title;');
+    expect(pres[1].textContent).toContain('"tab_id": 7');
+
+    await act(async () => {
+      controller?.enqueue(enc.encode('event: done\ndata: {"session_id":"s-args"}\n\n'));
+      controller?.close();
+    });
+  });
+
+  it('hides inline Approve for specialized main-window approvals while keeping Deny and Open in main window', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).endsWith('/agents/approval/seen')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(new ReadableStream({
+        start(c) { controller = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Change settings' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(controller).not.toBeNull());
+
+    const specializedPayloads = [
+      {
+        request_id: 'req-tier2-tool',
+        tool_name: 'manage_settings',
+        params: { key: 'theme', after: 'dark' },
+        session_id: 's-spec',
+      },
+      {
+        request_id: 'req-tier2-cat',
+        tool_name: 'custom_control',
+        categories: ['app_control'],
+        params: { scope: 'app' },
+        session_id: 's-spec',
+      },
+      {
+        request_id: 'req-access',
+        tool_name: 'request_access',
+        access: { kind: 'connection', id: 'github', label: 'GitHub' },
+        session_id: 's-spec',
+      },
+      {
+        request_id: 'req-takeover',
+        tool_name: 'ask_to_take_over',
+        takeover: { desktop: 'main', reason: 'Complete sign-in' },
+        session_id: 's-spec',
+      },
+      {
+        request_id: 'req-device',
+        tool_name: 'bash',
+        answer_on_device: 'laptop-1',
+        params: { command: 'whoami' },
+        session_id: 's-spec',
+      },
+    ];
+
+    for (const payload of specializedPayloads) {
+      await act(async () => {
+        controller?.enqueue(enc.encode(`event: approval_request\ndata: ${JSON.stringify(payload)}\n\n`));
+      });
+      const region = await screen.findByRole('region', { name: /approval needed/i });
+      expect(within(region).queryByRole('button', { name: /^approve$/i })).toBeNull();
+      expect(within(region).getByRole('button', { name: /^deny$/i })).toBeInTheDocument();
+      expect(within(region).getByRole('button', { name: /open in main window/i })).toBeInTheDocument();
+      await act(async () => {
+        controller?.enqueue(enc.encode(`event: approval_resolved\ndata: ${JSON.stringify({ request_id: payload.request_id })}\n\n`));
+      });
+      await waitFor(() => expect(screen.queryByRole('region', { name: /approval needed/i })).toBeNull());
+    }
+
+    await act(async () => {
+      controller?.enqueue(enc.encode('event: done\ndata: {"session_id":"s-spec"}\n\n'));
+      controller?.close();
+    });
+  });
+
+  it('retains concurrent approval_request cards, removes only resolved/answered ones, keeps them across chunks, and clears on done', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const approvalPosts: Array<{ request_id?: string; approved?: boolean }> = [];
+
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const sUrl = String(url);
+      if (sUrl.endsWith('/agents/approval/seen')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (sUrl.endsWith('/agents/approval')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { request_id?: string; approved?: boolean };
+        approvalPosts.push(body);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(new ReadableStream({
+        start(c) { controller = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Run parallel tools' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(controller).not.toBeNull());
+
+    // Two concurrent approval_request events render simultaneously in arrival order
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_request\ndata: {"request_id":"req-a","tool_name":"bash","title":"Run migration","session_id":"s-conc"}\n\n' +
+        'event: approval_request\ndata: {"request_id":"req-b","tool_name":"bash","title":"Push branch","session_id":"s-conc"}\n\n',
+      ));
+    });
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('region', { name: /approval needed/i })).toHaveLength(2);
+    });
+    const regions = screen.getAllByRole('region', { name: /approval needed/i });
+    expect(within(regions[0]).getByText('Run migration')).toBeInTheDocument();
+    expect(within(regions[1]).getByText('Push branch')).toBeInTheDocument();
+
+    // A chunk arriving while approvals are pending does NOT wipe pending approvals
+    await act(async () => {
+      controller?.enqueue(enc.encode('event: chunk\ndata: {"content":"Working on step 1."}\n\n'));
+    });
+    expect(await screen.findByText('Working on step 1.')).toBeInTheDocument();
+    expect(screen.getAllByRole('region', { name: /approval needed/i })).toHaveLength(2);
+    expect(screen.getByText('Run migration')).toBeInTheDocument();
+    expect(screen.getByText('Push branch')).toBeInTheDocument();
+
+    // approval_resolved for req-b removes only req-b; req-a remains actionable
+    await act(async () => {
+      controller?.enqueue(enc.encode('event: approval_resolved\ndata: {"request_id":"req-b"}\n\n'));
+    });
+    await waitFor(() => expect(screen.queryByText('Push branch')).toBeNull());
+    const remainingRegion = screen.getByRole('region', { name: /approval needed/i });
+    expect(within(remainingRegion).getByText('Run migration')).toBeInTheDocument();
+
+    // Approving req-a removes req-a
+    fireEvent.click(within(remainingRegion).getByRole('button', { name: /^approve$/i }));
+    await waitFor(() => expect(screen.queryByText('Run migration')).toBeNull());
+    expect(approvalPosts).toEqual([{ request_id: 'req-a', approved: true }]);
+
+    // Another concurrent pair: denying req-d removes only req-d, chunk keeps req-c, done clears req-c
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_request\ndata: {"request_id":"req-c","title":"Inspect logs","session_id":"s-conc"}\n\n' +
+        'event: approval_request\ndata: {"request_id":"req-d","title":"Delete temp files","session_id":"s-conc"}\n\n',
+      ));
+    });
+    await waitFor(() => {
+      expect(screen.getAllByRole('region', { name: /approval needed/i })).toHaveLength(2);
+    });
+    const pairRegions = screen.getAllByRole('region', { name: /approval needed/i });
+    fireEvent.click(within(pairRegions[1]).getByRole('button', { name: /^deny$/i }));
+    await waitFor(() => expect(screen.queryByText('Delete temp files')).toBeNull());
+    expect(screen.getByText('Inspect logs')).toBeInTheDocument();
+    expect(approvalPosts).toEqual([
+      { request_id: 'req-a', approved: true },
+      { request_id: 'req-d', approved: false },
+    ]);
+
+    await act(async () => {
+      controller?.enqueue(enc.encode('event: chunk\ndata: {"content":" Still checking."}\n\n'));
+    });
+    expect(screen.getByText('Inspect logs')).toBeInTheDocument();
+
+    await act(async () => {
+      controller?.enqueue(enc.encode('event: done\ndata: {"session_id":"s-conc"}\n\n'));
+      controller?.close();
+    });
+    await waitFor(() => expect(screen.queryByText('Inspect logs')).toBeNull());
+  });
+
+  it('scopes a failed approval POST error to only that concurrent approval card', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const approvalPosts: Array<{ request_id?: string; approved?: boolean }> = [];
+
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const sUrl = String(url);
+      if (sUrl.endsWith('/agents/approval/seen')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (sUrl.endsWith('/agents/approval')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { request_id?: string; approved?: boolean };
+        approvalPosts.push(body);
+        if (body.request_id === 'req-err') {
+          return new Response(JSON.stringify({ detail: 'Approve this action on your paired desktop.' }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(new ReadableStream({
+        start(c) { controller = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Two approvals' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(controller).not.toBeNull());
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_request\ndata: {"request_id":"req-err","title":"Desktop action","session_id":"s-err"}\n\n' +
+        'event: approval_request\ndata: {"request_id":"req-ok","title":"Local check","session_id":"s-err"}\n\n',
+      ));
+    });
+    await waitFor(() => {
+      expect(screen.getAllByRole('region', { name: /approval needed/i })).toHaveLength(2);
+    });
+
+    const [errRegion, okRegion] = screen.getAllByRole('region', { name: /approval needed/i });
+    fireEvent.click(within(errRegion).getByRole('button', { name: /^approve$/i }));
+
+    // Error appears only on req-err; req-ok stays unaffected and actionable
+    expect(await within(errRegion).findByRole('alert')).toHaveTextContent(
+      'Approve this action on your paired desktop.',
+    );
+    expect(within(okRegion).queryByRole('alert')).toBeNull();
+    expect(within(okRegion).getByRole('button', { name: /^approve$/i })).not.toBeDisabled();
+    expect(within(okRegion).getByRole('button', { name: /^deny$/i })).not.toBeDisabled();
+
+    fireEvent.click(within(okRegion).getByRole('button', { name: /^approve$/i }));
+    await waitFor(() => expect(screen.queryByText('Local check')).toBeNull());
+    expect(screen.getByText('Desktop action')).toBeInTheDocument();
+    expect(approvalPosts).toEqual([
+      { request_id: 'req-err', approved: true },
+      { request_id: 'req-ok', approved: true },
+    ]);
+
+    await act(async () => {
+      controller?.enqueue(enc.encode('event: done\ndata: {"session_id":"s-err"}\n\n'));
+      controller?.close();
+    });
+    await waitFor(() => expect(screen.queryByText('Desktop action')).toBeNull());
+  });
+
+  it('upserts duplicate approval_request events by request_id without creating duplicate cards', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const seenIds: string[] = [];
+
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const sUrl = String(url);
+      if (sUrl.endsWith('/agents/approval/seen')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { request_id?: string };
+        if (body.request_id) seenIds.push(body.request_id);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(new ReadableStream({
+        start(c) { controller = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Duplicate request' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(controller).not.toBeNull());
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_request\ndata: {"request_id":"req-dup","title":"Initial title","session_id":"s-dup"}\n\n' +
+        'event: approval_request\ndata: {"request_id":"req-second","title":"Second card","session_id":"s-dup"}\n\n' +
+        'event: approval_request\ndata: {"request_id":"req-dup","title":"Updated title","session_id":"s-dup"}\n\n',
+      ));
+    });
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('region', { name: /approval needed/i })).toHaveLength(2);
+    });
+    const regions = screen.getAllByRole('region', { name: /approval needed/i });
+    expect(within(regions[0]).getByText('Updated title')).toBeInTheDocument();
+    expect(screen.queryByText('Initial title')).toBeNull();
+    expect(within(regions[1]).getByText('Second card')).toBeInTheDocument();
+    expect(seenIds).toEqual(['req-dup', 'req-second']);
+
+    await act(async () => {
+      controller?.enqueue(enc.encode('event: done\ndata: {"session_id":"s-dup"}\n\n'));
+      controller?.close();
+    });
+    await waitFor(() => expect(screen.queryAllByRole('region', { name: /approval needed/i })).toHaveLength(0));
   });
 });

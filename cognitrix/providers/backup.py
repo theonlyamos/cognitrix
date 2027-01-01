@@ -396,10 +396,24 @@ def reset() -> None:
 
 
 def parse_choice(value: str | None) -> tuple[str, str]:
-    """'provider:model' (or just 'provider') -> (provider, model)."""
+    """'provider:model' (or 'acp:<slug>[:model|/model]', or just 'provider') -> (provider, model)."""
     text = str(value or '').strip()
     if not text:
         return '', ''
+    if text.lower().startswith('acp:'):
+        rest = text[4:]
+        slash_idx = rest.find('/')
+        colon_idx = rest.find(':')
+        if slash_idx != -1 and (colon_idx == -1 or slash_idx < colon_idx):
+            slug, _, model = rest.partition('/')
+        elif colon_idx != -1:
+            slug, _, model = rest.partition(':')
+        else:
+            slug, model = rest, ''
+        clean_slug = slug.strip().lower()
+        if not clean_slug:
+            return '', ''
+        return f'acp:{clean_slug}', model.strip()
     provider, _, model = text.partition(':')
     return provider.strip().lower(), model.strip()
 
