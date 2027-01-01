@@ -15,7 +15,8 @@ logger = logging.getLogger('cognitrix.log')
 # Set by the provider adapters only; a JSON answer never overwrites them.
 _PROVIDER_FIELDS = frozenset({
     'thinking', 'thinking_started', 'thinking_ms', 'thinking_embedded', 'reasoning_done', 'reasoning_done_ms',
-    'chunks', 'reasoning_chunks', 'current_chunk', 'llm_response', 'timing',
+    'chunks', 'reasoning_chunks', 'current_chunk', 'current_chunk_is_reasoning', 'current_reasoning', 'current_text',
+    'llm_response', 'timing',
 })
 
 # Chat history keys kept for the chat window only: never part of a model
@@ -39,6 +40,12 @@ class LLMResponse(Model):
     """Reasoning/thinking chunks (streamed separately)"""
     current_chunk: str = ''
     """Current chunk (content or wrapped reasoning for display)"""
+    current_chunk_is_reasoning: bool = False
+    """Whether the current yielded chunk represents reasoning rather than reply text."""
+    current_reasoning: str = ''
+    """Current incremental reasoning delta (without <think> wrappers)."""
+    current_text: str = ''
+    """Current incremental reply text delta (never treated as reasoning)."""
 
     result: str | None = None
     error: str | None = None
@@ -103,6 +110,9 @@ class LLMResponse(Model):
         if chunk:
             self.end_reasoning()
         self.current_chunk = chunk
+        self.current_chunk_is_reasoning = False
+        self.current_text = chunk
+        self.current_reasoning = ''
         self.chunks.append(chunk)
         # Append incrementally instead of re-joining the whole chunk list on
         # every streamed chunk (that was O(n^2) over a stream).
@@ -113,6 +123,9 @@ class LLMResponse(Model):
         """Accumulate reasoning; caller sets current_chunk to incremental display."""
         if self.thinking_started is None:
             self.thinking_started = time.monotonic()
+        self.current_chunk_is_reasoning = True
+        self.current_reasoning = chunk
+        self.current_text = ''
         self.reasoning_chunks.append(chunk)
         self.reasoning = (self.reasoning or '') + chunk
         self.thinking = (self.thinking or '') + chunk

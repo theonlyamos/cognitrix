@@ -1,4 +1,5 @@
 import type { ChatMessage } from '@/context/SessionContext';
+import { findThinkRanges, hasOpenThinkBlock } from '@/components/ThinkingBlock';
 
 /** A reply step the server just saved: its words and its thinking, apart. */
 export interface SavedReply {
@@ -32,17 +33,39 @@ export function withThinkingTime(rows: ChatMessage[], ms: number): ChatMessage[]
   return [...rows.slice(0, -1), { ...last, thinkingMs: ms, thinkingTimedBlocks: blocks }];
 }
 
-/** How many <think> blocks a streamed row has opened. */
-export const thinkBlocks = (content: string) => content.split('<think>').length - 1;
+/** How many <think> blocks a streamed row has opened (outside Markdown code). */
+export const thinkBlocks = (content: string) => findThinkRanges(content).length;
 
 /**
  * The row is inside a thinking block the server hasn't timed yet: still
  * thinking, so the line counts up instead of saying "Thought for".
  */
 export function thinkingLive(message: ChatMessage): boolean {
-  if (!/<think>(?![\s\S]*<\/think>)/.test(message.content)) return false;
+  if (message.plain) return false;
+  if (!hasOpenThinkBlock(message.content)) return false;
   if (message.thinkingMs === undefined) return true;
   return thinkBlocks(message.content) > (message.thinkingTimedBlocks ?? 0);
+}
+
+/**
+ * Append a dedicated `thinking` SSE delta onto the active assistant row's
+ * `thinking` field without touching `content`. Starts a new assistant row
+ * when there isn't an open one.
+ */
+export function appendThinking(rows: ChatMessage[], delta: string, speaker?: string): ChatMessage[] {
+  if (!delta) return rows;
+  const last = rows[rows.length - 1];
+  if (last && last.role === 'assistant' && !last.closed) {
+    return [...rows.slice(0, -1), { ...last, thinking: (last.thinking ?? '') + delta }];
+  }
+  return [...rows, {
+    id: `thinking-${Date.now()}-${rows.length}`,
+    role: 'assistant',
+    content: '',
+    thinking: delta,
+    timestamp: new Date().toISOString(),
+    ...(speaker ? { speaker } : {}),
+  }];
 }
 
 /**

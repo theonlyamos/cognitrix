@@ -243,12 +243,15 @@ class _CliSteering:
     async def confirm(self, messages: list[Any]) -> None:
         if self.run is not None:
             self.run.confirm(messages)
-        if self.shown_text is not None and self.shown_text.parts:
+        if self.shown_text is not None and self.shown_text.has_content():
             # The words shown before the message go in before it, as shown.
             before = self.shown_text.take_entry()
             if before['content'].strip():
                 self.session.update_history({'role': 'assistant', 'name': self.agent.name,
                                              'type': 'text', **before})
+            elif before.get('reasoning'):
+                self.session.update_history({'role': 'assistant', 'name': self.agent.name,
+                                             'type': THINKING_ENTRY, **before})
         await self.session._record_steering(messages, self.interface, self.output, self.wsquery,
                                             saved=self.checkpoint)
 
@@ -265,6 +268,9 @@ class _ShownText:
 
     def __init__(self) -> None:
         self.parts: list[str] = []
+        self._text_parts: list[str] = []
+        self._reasoning_blocks: list[list[str]] = []
+        self._separated = False
         self.taken = False
         # How long the CLI thought, timed here as its reasoning streams in
         # (it reports no time of its own): the open block's start (None when
@@ -276,6 +282,60 @@ class _ShownText:
         self._ms = 0
         self._timed = False
         self._closed = False
+
+    def has_content(self) -> bool:
+        return bool(self.parts or self._text_parts or any(self._reasoning_blocks))
+
+    def add_reasoning(self, chunk: str | None, done: bool = False, done_ms: int | None = None) -> None:
+        """Record reasoning separately from answer text (never scans for <think>)."""
+        self._separated = True
+        if self._depth == 0:
+            self._started = None if done else time.monotonic()
+            self._known = max(1, int(done_ms)) if done and done_ms is not None else None
+            self._depth = 1
+            self._reasoning_blocks.append([])
+        if not chunk:
+            return
+        if not self._reasoning_blocks:
+            self._reasoning_blocks.append([])
+        self._reasoning_blocks[-1].append(chunk)
+        self.parts.append(chunk)
+
+    def close_reasoning(self) -> None:
+        """Close any open reasoning block in separated mode."""
+        if not self._separated:
+            return
+        if self._depth:
+            self._depth = 0
+            if self._started is not None:
+                self._ms += self._elapsed(self._started)
+            elif self._known is not None:
+                self._ms += self._known
+            else:
+                return
+            self._started = self._known = None
+            self._timed = self._closed = True
+
+    def add_text(self, chunk: str | None) -> None:
+        """Record answer text separately from reasoning (literal <think> stays text)."""
+        self._separated = True
+        self.close_reasoning()
+        if not chunk:
+            return
+        self._text_parts.append(chunk)
+        self.parts.append(chunk)
+
+    def _take_separated_parts(self) -> tuple[str, str, int | None]:
+        ms = self._take_ms()
+        raw_text = ''.join(self._text_parts)
+        self._text_parts = []
+        self.parts = []
+        self.taken = True
+        blocks = [''.join(b).strip() for b in self._reasoning_blocks]
+        self._reasoning_blocks = [[]] if self._depth else []
+        thought = '\n\n'.join(b for b in blocks if b)
+        words = re.sub(r'^(?:[ \t]*\r?\n)+', '', raw_text).rstrip() if raw_text.strip() else ''
+        return words, thought, ms
 
     def add(self, chunk: str | None, done: bool = False, done_ms: int | None = None) -> None:
         """``done``: the chunk opening a block is a summary of reasoning that
@@ -320,6 +380,11 @@ class _ShownText:
 
     def take(self) -> str:
         """The text shown since the last take, with its reasoning tags balanced."""
+        if self._separated:
+            words, thought, _ms = self._take_separated_parts()
+            if thought:
+                return (f'<think>{thought}\n</think>\n' + words).strip()
+            return words
         text, self.parts, self.taken = ''.join(self.parts), [], True
         return self.balanced(text)
 
@@ -338,8 +403,16 @@ class _ShownText:
         return ms if timed else None
 
     def take_entry(self) -> dict[str, Any]:
-        """take() as a saved entry's fields: the words with their reasoning
-        inline, and how long the CLI thought in them."""
+        """take() as a saved entry's fields: separated words + reasoning when
+        recorded via add_reasoning/add_text, else inline <think> for legacy add()."""
+        if self._separated:
+            words, thought, ms = self._take_separated_parts()
+            entry: dict[str, Any] = {'content': words, 'words_only': True}
+            if thought:
+                entry['reasoning'] = thought
+                if ms:
+                    entry['reasoning_ms'] = ms
+            return entry
         ms = self._take_ms()
         content = self.take()
         return {'content': content, **({'reasoning_ms': ms} if ms and '<think>' in content else {})}
@@ -348,6 +421,14 @@ class _ShownText:
         """The reasoning shown since the last take, as display-only fields
         for a reply whose words are saved as the CLI gave them (a reply with
         no tool card before it): what a reload shows, never sent back."""
+        if self._separated:
+            _words, thought, ms = self._take_separated_parts()
+            out: dict[str, Any] = {'words_only': True}
+            if thought:
+                out['reasoning'] = thought
+                if ms:
+                    out['reasoning_ms'] = ms
+            return out
         ms = self._take_ms()
         text = self.take()
         thought = '\n\n'.join(p.strip() for p in re.findall(r'<think>(.*?)</think>', text, re.S) if p.strip())
@@ -3264,8 +3345,21 @@ class Session(Model):
                             # A coding agent CLI: one clock per chat row, timed
                             # here as its reasoning streams in (the reused
                             # response's own clock spans the whole turn).
-                            shown_text.add(response.current_chunk, done=bool(getattr(response, 'reasoning_done', False)),
-                                           done_ms=getattr(response, 'reasoning_done_ms', None))
+                            done = bool(getattr(response, 'reasoning_done', False))
+                            done_ms = getattr(response, 'reasoning_done_ms', None)
+                            cur_reasoning = getattr(response, 'current_reasoning', '')
+                            cur_text = getattr(response, 'current_text', '')
+                            is_reasoning = bool(getattr(response, 'current_chunk_is_reasoning', False))
+                            if cur_reasoning or cur_text or is_reasoning:
+                                if is_reasoning:
+                                    if cur_reasoning:
+                                        shown_text.add_reasoning(cur_reasoning, done=done, done_ms=done_ms)
+                                    else:
+                                        shown_text.close_reasoning()
+                                if cur_text:
+                                    shown_text.add_text(cur_text)
+                            elif response.current_chunk:
+                                shown_text.add(response.current_chunk, done=done, done_ms=done_ms)
                             thought_ms = shown_text.closed_ms()
                         elif id(response) not in timed_thinking:
                             # The server's own time, so a page that joined mid-reply
@@ -3771,7 +3865,7 @@ class Session(Model):
                             # them, its thinking saved beside them for a reload.
                             response_dict.update(shown_text.take_reasoning())
                         self.update_history(response_dict)
-                        if live_api_steps:
+                        if stream and interface != 'cli':
                             await output(_saved_reply_event(response_dict, service_tier=turn_service_tier_served))
 
                     if (
@@ -4162,6 +4256,9 @@ class Session(Model):
             cid = card['id']
             if card['status'] == 'started':
                 started[cid] = card
+                preamble = shown_text.take_entry() if shown_text is not None and record_history else {'content': ''}
+                if preamble.get('content', '').strip() or preamble.get('reasoning'):
+                    await output(_saved_reply_event(preamble))
                 await output({'type': 'tool', 'status': 'started', 'tool_name': card['name'],
                               'tool_call_id': cid, 'params': _tool_preview(card.get('params') or {})})
                 if record_history:
@@ -4169,7 +4266,7 @@ class Session(Model):
                     # until it finishes: a turn stopped mid-call keeps its card.
                     call_entry = {
                         'role': 'assistant', 'name': agent.name, 'type': 'tool_calls',
-                        **(shown_text.take_entry() if shown_text is not None else {'content': ''}),
+                        **preamble,
                         'tool_calls': [{'name': card['name'], 'tool_call_id': cid,
                                         'arguments': card.get('params') or {}}],
                     }
@@ -4185,20 +4282,27 @@ class Session(Model):
             result = card.get('result') or ''
             if failed and not str(result).strip():
                 result = f'{card.get("name") or "Tool"} failed (no error message returned).'
+            if record_history and cid not in saved:
+                preamble = shown_text.take_entry() if shown_text is not None else {'content': ''}
+                if preamble.get('content', '').strip() or preamble.get('reasoning'):
+                    await output(_saved_reply_event(preamble))
+                await output({'type': 'tool', 'status': 'error' if failed else 'completed', 'tool_name': card['name'],
+                              'tool_call_id': cid, 'result': _tool_preview(result)})
+                # Never shown starting: the call and its result go in together.
+                self.update_history([
+                    {'role': 'assistant', 'name': agent.name, 'type': 'tool_calls',
+                     **preamble,
+                     'tool_calls': [{'name': card['name'], 'tool_call_id': cid,
+                                     'arguments': card.get('params') or first.get('params') or {}}]},
+                    {'role': 'tool', 'tool_call_id': cid, 'content': result,
+                     'outcome': {'status': 'error' if failed else 'success', 'text': result}},
+                ])
+                return
             await output({'type': 'tool', 'status': 'error' if failed else 'completed', 'tool_name': card['name'],
                           'tool_call_id': cid, 'result': _tool_preview(result)})
             if record_history:
                 entries = saved.pop(cid, None)
                 if entries is None:
-                    # Never shown starting: the call and its result go in together.
-                    self.update_history([
-                        {'role': 'assistant', 'name': agent.name, 'type': 'tool_calls',
-                         **(shown_text.take_entry() if shown_text is not None else {'content': ''}),
-                         'tool_calls': [{'name': card['name'], 'tool_call_id': cid,
-                                         'arguments': card.get('params') or first.get('params') or {}}]},
-                        {'role': 'tool', 'tool_call_id': cid, 'content': result,
-                         'outcome': {'status': 'error' if failed else 'success', 'text': result}},
-                    ])
                     return
                 # Updated in place by its id, so parallel calls keep their order.
                 call_entry, result_entry = entries
@@ -4245,6 +4349,8 @@ class Session(Model):
             # The words the chat showed before this call go above its card.
             preamble = shown_text.take_entry() if shown_text is not None and record_history else {'content': ''}
             if shows_cards:
+                if preamble.get('content', '').strip() or preamble.get('reasoning'):
+                    await output(_saved_reply_event(preamble))
                 await output({'type': 'tool', 'status': 'started', 'tool_name': name,
                               'tool_call_id': tcid, 'params': _tool_preview(arguments)})
             bound = tool_context or ToolExecutionContext()

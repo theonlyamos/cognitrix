@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ChatMessage } from '@/context/SessionContext';
 import { chatToMarkdown } from '@/lib/chatExport';
-import { thinkingLive, withSavedReply, withThinkingTime } from '@/lib/savedReply';
+import { appendThinking, thinkingLive, withSavedReply, withThinkingTime } from '@/lib/savedReply';
 import { speakableText } from '@/lib/speech';
 
 const user: ChatMessage = { id: 'u', role: 'user', content: 'Is it true?' };
@@ -42,5 +42,33 @@ describe('timing each thinking block', () => {
     rows = withThinkingTime(rows, 5000);
     expect(rows[1]).toMatchObject({ thinkingMs: 5000, thinkingTimedBlocks: 2 });
     expect(thinkingLive(rows[1])).toBe(false);
+  });
+
+  it('ignores <think> inside backticks, fenced code blocks, and plain replies', () => {
+    expect(thinkingLive({ id: 'a1', role: 'assistant', content: 'Use `<think>` in Markdown.' })).toBe(false);
+    expect(thinkingLive({ id: 'a2', role: 'assistant', content: '```xml\n<think>code\n```' })).toBe(false);
+    expect(thinkingLive({ id: 'a3', role: 'assistant', content: 'Bare <think> tag.', plain: true })).toBe(false);
+  });
+});
+
+describe('appendThinking', () => {
+  it('appends dedicated thinking deltas onto an open assistant row without touching content', () => {
+    let rows: ChatMessage[] = [user];
+    rows = appendThinking(rows, 'Checking ', 'Coder');
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toMatchObject({ role: 'assistant', content: '', thinking: 'Checking ', speaker: 'Coder' });
+
+    rows = appendThinking(rows, 'files.');
+    expect(rows).toHaveLength(2);
+    expect(rows[1].thinking).toBe('Checking files.');
+    expect(rows[1].content).toBe('');
+  });
+
+  it('starts a new assistant row when the previous row is closed or a tool row', () => {
+    const closedRow: ChatMessage = { id: 'a1', role: 'assistant', content: 'Step 1', closed: true, plain: true };
+    const rows = appendThinking([user, closedRow], 'Next thought', 'Planner');
+    expect(rows).toHaveLength(3);
+    expect(rows[2]).toMatchObject({ role: 'assistant', content: '', thinking: 'Next thought', speaker: 'Planner' });
+    expect(appendThinking(rows, '')).toBe(rows);
   });
 });
