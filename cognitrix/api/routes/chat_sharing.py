@@ -300,6 +300,29 @@ async def follow_shared(session_id: str, request: Request, ctx: AuthContext = De
                     kind = item.get('type') if isinstance(item, dict) else None
                     if kind == 'generate' and isinstance(item.get('content'), str):
                         yield {'event': 'message', 'data': json.dumps({'type': 'text', 'content': item['content']})}
+                    elif kind == 'ui_block_patch':
+                        payload = {
+                            k: item[k]
+                            for k in ('type', 'block_id', 'title', 'source', 'rev', 'complete', 'markdown_fallback', 'turn_id')
+                            if k in item
+                        }
+                        yield {'event': 'message', 'data': json.dumps(payload)}
+                    elif kind == 'ui_block_fallback':
+                        payload = {
+                            k: item[k]
+                            for k in ('type', 'block_id', 'title', 'reason', 'markdown_fallback', 'turn_id')
+                            if k in item
+                        }
+                        yield {'event': 'message', 'data': json.dumps(payload)}
+                    elif kind == 'ui_hydrate':
+                        payload = {
+                            k: item[k]
+                            for k in ('type', 'block_id', 'node_id', 'kind', 'status', 'data', 'error', 'turn_id')
+                            if k in item
+                        }
+                        yield {'event': 'message', 'data': json.dumps(payload)}
+                    elif kind == 'reply_saved':
+                        yield {'event': 'message', 'data': json.dumps({'type': 'reply_saved'})}
                     elif kind == 'tool' and item.get('status') == 'started':
                         yield {'event': 'message', 'data': json.dumps({'type': 'tool', 'name': item.get('tool_name') or ''})}
                     elif kind == 'approval_request':

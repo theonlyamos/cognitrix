@@ -1135,7 +1135,10 @@ export function serializeStageToQuery(target: StageTarget): SerializedStageQuery
 
     case 'interactive':
       return target.uiBlockId
-        ? { stage: 'interactive:ui', stage_sub: target.uiBlockId }
+        ? {
+            stage: target.uiBlockScope ? `interactive:ui:${target.uiBlockScope}` : 'interactive:ui',
+            stage_sub: target.uiBlockId,
+          }
         : { stage: 'interactive', stage_sub: target.cardId };
   }
 }
@@ -1173,7 +1176,8 @@ export function parseStageFromSearch(search: string): ParsedStageSearch {
   if (colonIdx !== -1 && !rawId) {
     return { target: null, hasParam: true, malformed: true };
   }
-  if (rawId !== undefined && !sanitizeId(rawId)) {
+  const isScopedInteractiveUi = rawKind === 'interactive' && rawId !== undefined && rawId.startsWith('ui:');
+  if (rawId !== undefined && !isScopedInteractiveUi && !sanitizeId(rawId)) {
     return { target: null, hasParam: true, malformed: true };
   }
 
@@ -1304,11 +1308,19 @@ export function parseStageFromSearch(search: string): ParsedStageSearch {
       };
       break;
     case 'interactive': {
-      if (rawId === 'ui') {
+      if (rawId === 'ui' || rawId?.startsWith('ui:')) {
         if (!rawSub || !sanitizeId(rawSub)) {
           return { target: null, hasParam: true, malformed: true };
         }
-        candidate = { kind, uiBlockId: rawSub };
+        if (rawId === 'ui') {
+          candidate = { kind, uiBlockId: rawSub };
+          break;
+        }
+        const uiBlockScope = rawId.slice(3);
+        if (!uiBlockScope || !sanitizeId(uiBlockScope)) {
+          return { target: null, hasParam: true, malformed: true };
+        }
+        candidate = { kind, uiBlockId: rawSub, uiBlockScope };
         break;
       }
       if (rawId && rawSub) {

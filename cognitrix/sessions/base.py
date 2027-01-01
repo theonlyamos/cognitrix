@@ -3451,16 +3451,34 @@ class Session(Model):
                             )
 
                             if _ui_p2_enabled():
+                                from cognitrix.safety.permissions import guest_run as _ui_guest_run
+
                                 _ui_sid = str(getattr(self, 'id', '') or '')
-                                _ui_roots = tuple(inherited_folders or turn_folders or ())
-                                ui_hydrator = UiHydrator(
-                                    session_id=_ui_sid,
-                                    owner_user_id=str(owner or ''),
-                                    agent_id=str(getattr(agent, 'id', '') or ''),
-                                    workspace_roots=_ui_roots,
-                                    tool_results=_collect_session_tool_results(),
-                                    emit=output,
-                                )
+                                _is_guest_ui = bool(_ui_guest_run.get())
+                                if _is_guest_ui:
+                                    async def _deny_guest_hydration(*_args: Any, **_kwargs: Any) -> None:
+                                        return None
+
+                                    ui_hydrator = UiHydrator(
+                                        session_id=_ui_sid,
+                                        owner_user_id='',
+                                        agent_id=str(getattr(agent, 'id', '') or ''),
+                                        workspace_roots=(),
+                                        tool_results={},
+                                        emit=output,
+                                        artifact_resolver=_deny_guest_hydration,
+                                        file_resolver=_deny_guest_hydration,
+                                    )
+                                else:
+                                    _ui_roots = tuple(inherited_folders or turn_folders or ())
+                                    ui_hydrator = UiHydrator(
+                                        session_id=_ui_sid,
+                                        owner_user_id=str(owner or ''),
+                                        agent_id=str(getattr(agent, 'id', '') or ''),
+                                        workspace_roots=_ui_roots,
+                                        tool_results=_collect_session_tool_results(),
+                                        emit=output,
+                                    )
                                 ui_processor = UiStreamProcessor(
                                     session_id=_ui_sid,
                                     on_hydration_ref=ui_hydrator.schedule,

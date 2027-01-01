@@ -18,10 +18,12 @@ export interface SharedChatRow {
 }
 
 export interface SharedMessage {
+  id?: string;
   role: 'user' | 'assistant' | 'activity';
   content: string;
   author?: string;
   guest?: boolean;
+  ui_blocks?: unknown;
 }
 
 export interface SharedChat {

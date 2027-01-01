@@ -3,14 +3,37 @@ import { Link, useParams } from 'react-router-dom';
 import { ArrowLeft, Users } from 'lucide-react';
 import { api, errorMessage } from '@/lib/api';
 import { useEventStream } from '@/hooks/useEventStream';
-import MarkdownMessage from '@/components/MarkdownMessage';
+import { StreamingMessage } from '@/components/StreamingMessage';
 import { stripInlineThinking } from '@/components/ThinkingBlock';
 import { AgentBadge } from '@/components/StartChat';
+import { useOptionalStage } from '@/context/StageContext';
 import { ROLE_LABEL, type SharedChat as SharedChatData } from '@/lib/sharedChats';
+import {
+  normalizeHydrationPayload,
+  parsePersistedUiBlocks,
+  sanitizeUiBlockId,
+  type UiBlockState,
+} from '@/lib/uiBlockParser';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 
-interface LiveEvent { type: string; content?: string; name?: string }
+interface LiveEvent {
+  type: string;
+  content?: string;
+  name?: string;
+  block_id?: string;
+  title?: string;
+  source?: string;
+  rev?: number;
+  complete?: boolean;
+  markdown_fallback?: string;
+  reason?: string;
+  turn_id?: string;
+  node_id?: string;
+  status?: string;
+  data?: Record<string, unknown>;
+  error?: string;
+}
 
 const stripThinking = (text: string) => stripInlineThinking(text).trim();
 
@@ -18,9 +41,11 @@ const stripThinking = (text: string) => stripInlineThinking(text).trim();
  *  arrive; with "Can write" I can ask the agent things here too. */
 export default function SharedChat() {
   const { chatId = '' } = useParams();
+  const stage = useOptionalStage();
   const [chat, setChat] = useState<SharedChatData | null>(null);
   const [error, setError] = useState('');
   const [live, setLive] = useState<string | null>(null);
+  const [liveUiBlocks, setLiveUiBlocks] = useState<Record<string, UiBlockState>>({});
   const [activity, setActivity] = useState('');
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
@@ -36,6 +61,7 @@ export default function SharedChat() {
       document.title = `${data.title} · Cognitrix`;
       if (!data.running) {
         setLive(null);
+        setLiveUiBlocks({});
         setActivity('');
       }
     } catch (e) {
@@ -49,17 +75,117 @@ export default function SharedChat() {
   const onEvent = useCallback((event: LiveEvent) => {
     if (event.type === 'run_started') {
       setLive('');
+      setLiveUiBlocks({});
       setActivity('');
       void load();
     } else if (event.type === 'text' && typeof event.content === 'string') {
       setLive((cur) => (cur ?? '') + event.content);
       setActivity('');
+    } else if (event.type === 'ui_block_patch') {
+      const blockId = sanitizeUiBlockId(event.block_id);
+      if (!blockId) return;
+      const rev = typeof event.rev === 'number' && Number.isFinite(event.rev) ? Math.trunc(event.rev) : 1;
+      const source = typeof event.source === 'string' ? event.source : '';
+      const complete = Boolean(event.complete);
+      const title = typeof event.title === 'string' && event.title.trim() ? event.title.trim() : undefined;
+      const fallbackMarkdown = typeof event.markdown_fallback === 'string' ? event.markdown_fallback : undefined;
+      const turnId = sanitizeUiBlockId(event.turn_id) ?? undefined;
+      setLive((cur) => cur ?? '');
+      setLiveUiBlocks((prev) => {
+        const existing = prev[blockId];
+        if (existing && rev < existing.rev) return prev;
+        const blockTurnId = turnId ?? existing?.turnId;
+        return {
+          ...prev,
+          [blockId]: {
+            blockId,
+            ...(title !== undefined ? { title } : existing?.title !== undefined ? { title: existing.title } : {}),
+            source,
+            rev: Math.max(rev, existing?.rev ?? 0),
+            complete,
+            ...(fallbackMarkdown !== undefined
+              ? { fallbackMarkdown }
+              : existing?.fallbackMarkdown !== undefined
+                ? { fallbackMarkdown: existing.fallbackMarkdown }
+                : {}),
+            hydrations: existing?.hydrations ?? {},
+            ...(blockTurnId ? { turnId: blockTurnId } : {}),
+          },
+        };
+      });
+      setActivity('');
+    } else if (event.type === 'ui_block_fallback') {
+      const blockId = sanitizeUiBlockId(event.block_id);
+      if (!blockId) return;
+      const reason =
+        typeof event.reason === 'string' && event.reason.trim()
+          ? event.reason.trim()
+          : 'Interactive view unavailable.';
+      const fallbackMarkdown = typeof event.markdown_fallback === 'string' ? event.markdown_fallback : undefined;
+      const title = typeof event.title === 'string' && event.title.trim() ? event.title.trim() : undefined;
+      const turnId = sanitizeUiBlockId(event.turn_id) ?? undefined;
+      setLive((cur) => cur ?? '');
+      setLiveUiBlocks((prev) => {
+        const existing = prev[blockId];
+        const blockTurnId = turnId ?? existing?.turnId;
+        return {
+          ...prev,
+          [blockId]: {
+            blockId,
+            ...(title !== undefined ? { title } : existing?.title !== undefined ? { title: existing.title } : {}),
+            source: existing?.source ?? '',
+            rev: existing?.rev ?? 1,
+            complete: true,
+            ...(fallbackMarkdown !== undefined
+              ? { fallbackMarkdown }
+              : existing?.fallbackMarkdown !== undefined
+                ? { fallbackMarkdown: existing.fallbackMarkdown }
+                : {}),
+            fallbackReason: reason,
+            hydrations: existing?.hydrations ?? {},
+            ...(blockTurnId ? { turnId: blockTurnId } : {}),
+          },
+        };
+      });
+      setActivity('');
+    } else if (event.type === 'ui_hydrate') {
+      const blockId = sanitizeUiBlockId(event.block_id);
+      if (!blockId) return;
+      const payload = normalizeHydrationPayload(event);
+      if (!payload) return;
+      const turnId = sanitizeUiBlockId(event.turn_id) ?? undefined;
+      setLiveUiBlocks((prev) => {
+        const existing = prev[blockId];
+        const blockTurnId = turnId ?? existing?.turnId;
+        return {
+          ...prev,
+          [blockId]: {
+            blockId,
+            ...(existing?.title !== undefined ? { title: existing.title } : {}),
+            source: existing?.source ?? '',
+            rev: existing?.rev ?? 0,
+            complete: existing?.complete ?? false,
+            ...(existing?.fallbackMarkdown !== undefined ? { fallbackMarkdown: existing.fallbackMarkdown } : {}),
+            ...(existing?.fallbackReason !== undefined ? { fallbackReason: existing.fallbackReason } : {}),
+            hydrations: {
+              ...(existing?.hydrations ?? {}),
+              [payload.nodeId]: payload,
+            },
+            ...(blockTurnId ? { turnId: blockTurnId } : {}),
+          },
+        };
+      });
+    } else if (event.type === 'reply_saved') {
+      setLive('');
+      setLiveUiBlocks({});
+      void load();
     } else if (event.type === 'tool') {
       setActivity(event.name ? tr('ui.sharedChat.usingName', { name: event.name }) : tr('ui.sharedChat.working'));
     } else if (event.type === 'waiting') {
       setActivity(tr('ui.sharedChat.waitingForNameToApprove', { name: chat?.owner.name ?? tr('ui.sharedChat.theOwner') }));
     } else if (event.type === 'changed') {
       setLive(null);
+      setLiveUiBlocks({});
       setActivity('');
       void load();
     } else if (event.type === 'gone') {
@@ -75,27 +201,52 @@ export default function SharedChat() {
   });
 
   const count = chat?.messages.length ?? 0;
+  const liveUiBlockCount = Object.keys(liveUiBlocks).length;
   useEffect(() => {
     const el = scroller.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [count, live]);
+  }, [count, live, liveUiBlockCount]);
 
-  const send = async () => {
-    const text = draft.trim();
+  const sendMessage = useCallback(async (rawText: string, clearDraft: boolean) => {
+    const text = rawText.trim();
     if (!text || sending) return;
     setSending(true);
     setSendError('');
     try {
       await api.post(`${path}/messages`, { message: text });
-      setDraft('');
+      if (clearDraft) setDraft('');
       setLive('');
+      setLiveUiBlocks({});
       void load();
     } catch (e) {
       setSendError(errorMessage(e, tr('ui.sharedChat.couldNotSendThat')));
     } finally {
       setSending(false);
     }
-  };
+  }, [load, path, sending]);
+
+  const send = () => sendMessage(draft, true);
+
+  const busy = Boolean(chat?.running) || live !== null;
+  const canWrite = chat?.role === 'chat';
+  // Keep non-owner widget state local so guests don't call owner-only session card-state endpoints.
+  const uiSessionId = chat?.role === 'owner' ? chat.id : undefined;
+
+  const handleSendUiAction = useCallback((message: string) => {
+    if (!canWrite || busy || sending) return;
+    void sendMessage(message, false);
+  }, [busy, canWrite, sendMessage, sending]);
+
+  const handleOpenUiStage = useCallback((blockId: string, title?: string, scope?: string) => {
+    if (!stage || !chat) return;
+    stage.openStage({
+      kind: 'interactive',
+      uiBlockId: blockId,
+      ...(scope ? { uiBlockScope: scope } : {}),
+      ...(chat.role === 'owner' ? { sessionId: chat.id } : {}),
+      ...(title ? { title, label: title } : {}),
+    });
+  }, [chat, stage]);
 
   if (error) {
     return (
@@ -110,8 +261,10 @@ export default function SharedChat() {
     return <div role="status" className="flex h-full items-center justify-center font-mono text-[12px] text-fg-dim">{tr('ui.sharedChat.loading')}</div>;
   }
 
-  const busy = chat.running || live !== null;
-  const canWrite = chat.role === 'chat';
+  const liveContent = live ? stripThinking(live) : '';
+  const hasLiveUiBlocks = liveUiBlockCount > 0;
+  const onSendAction = canWrite ? handleSendUiAction : undefined;
+  const onOpenStage = stage ? handleOpenUiStage : undefined;
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg text-fg">
@@ -147,17 +300,37 @@ export default function SharedChat() {
                 </div>
               </div>
             ) : (
-              <div key={i} className="flex flex-col gap-1">
+              <div key={m.id ?? i} className="flex flex-col gap-1">
                 <span className="font-mono text-[11px] text-fg-dim">{chat.agent.name}</span>
-                <div className="min-w-0 text-[14px] leading-relaxed"><MarkdownMessage content={m.content} /></div>
+                <div className="min-w-0 text-[14px] leading-relaxed">
+                  <StreamingMessage
+                    stableId={`shared-${chat.id}-${m.id ?? i}`}
+                    content={m.content}
+                    streaming={false}
+                    sessionId={uiSessionId}
+                    uiBlocks={parsePersistedUiBlocks(m.ui_blocks)}
+                    onSendAction={onSendAction}
+                    onOpenStage={onOpenStage}
+                  />
+                </div>
               </div>
             )
           ))}
           {busy && (
             <div className="flex flex-col gap-1">
               <span className="font-mono text-[11px] text-fg-dim">{chat.agent.name}</span>
-              {live && stripThinking(live) ? (
-                <div className="min-w-0 text-[14px] leading-relaxed"><MarkdownMessage content={stripThinking(live)} /></div>
+              {liveContent || hasLiveUiBlocks ? (
+                <div className="min-w-0 text-[14px] leading-relaxed">
+                  <StreamingMessage
+                    stableId={`shared-${chat.id}-live-${chat.run_id ?? 'active'}`}
+                    content={liveContent}
+                    streaming={true}
+                    sessionId={uiSessionId}
+                    uiBlocks={hasLiveUiBlocks ? liveUiBlocks : undefined}
+                    onSendAction={onSendAction}
+                    onOpenStage={onOpenStage}
+                  />
+                </div>
               ) : null}
               <span role="status" className="inline-flex items-center gap-2 text-[12.5px] text-fg-dim">
                 <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" /> {activity || tr('ui.sharedChat.answering')}

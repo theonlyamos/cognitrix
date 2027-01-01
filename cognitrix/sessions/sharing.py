@@ -94,7 +94,7 @@ def transcript(session: Any, owner_name: str) -> list[dict[str, Any]]:
     from cognitrix.channels.formatting import strip_reasoning
 
     out: list[dict[str, Any]] = []
-    for entry in getattr(session, 'chat', None) or []:
+    for idx, entry in enumerate(getattr(session, 'chat', None) or []):
         if not isinstance(entry, dict):
             continue
         role = str(entry.get('role', '')).lower()
@@ -112,8 +112,14 @@ def transcript(session: Any, owner_name: str) -> list[dict[str, Any]]:
         elif role == 'assistant':
             names = [str(tc.get('name') or '') for tc in entry.get('tool_calls') or [] if isinstance(tc, dict)]
             text = strip_reasoning(content) if isinstance(content, str) else ''
-            if text:
-                out.append({'role': 'assistant', 'content': text})
+            raw_ui_blocks = entry.get('ui_blocks')
+            ui_blocks = [b for b in raw_ui_blocks if isinstance(b, dict)] if isinstance(raw_ui_blocks, list) else []
+            if text or ui_blocks:
+                msg_id = str(entry.get('id') or '').strip() or f'shared-{idx}'
+                msg: dict[str, Any] = {'id': msg_id, 'role': 'assistant', 'content': text}
+                if ui_blocks:
+                    msg['ui_blocks'] = ui_blocks
+                out.append(msg)
             if names:
                 out.append({'role': 'activity', 'content': ', '.join(n for n in names if n)})
     return out
@@ -169,7 +175,7 @@ async def _guest_turn(owner_key: str, agent: Any, session: Any, text: str, run: 
     terminal: dict[str, Any] = {'type': 'turn_complete', 'content': '', 'session_id': sid}
     try:
         await asyncio.wait_for(
-            session(text, agent, interface='web', stream=True, output=output,
+            session(text, agent, interface='web', stream=True, ui_stream=True, output=output,
                     wsquery={'type': 'generate', 'action': 'chat_message'},
                     tool_context=ToolExecutionContext(
                         session_id=sid, user_id=owner_key, agent_id=str(agent.id),

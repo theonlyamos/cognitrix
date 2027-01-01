@@ -41,6 +41,7 @@ import {
   registerUiBlock,
   resetUiBlockRegistryForTest,
   setSharedQuickJsWorkerPoolForTest,
+  uiBlockCardStateId,
 } from '@/lib/uiBlockRegistry';
 import type { WorkerRequest } from '@/lib/vdomProtocol';
 import { QuickJsSandboxEngine } from '@/workers/quickjsSandboxEngine';
@@ -855,6 +856,29 @@ describe('Phase 2 turn-scoped uiBlock Stage targets (H2)', () => {
     expect(
       normalizeStageTarget({ kind: 'interactive', uiBlockId: 'ui-block-1', uiBlockScope: '../escape' }),
     ).toBeNull();
+
+    // URL serialization & parsing preserve uiBlockScope across reloads and reject malformed scopes.
+    const serializedScoped = serializeStageToQuery(turnA!);
+    expect(serializedScoped).toEqual({ stage: 'interactive:ui:tturna', stage_sub: 'ui-block-1' });
+    const scopedQs = new URLSearchParams({
+      stage: serializedScoped.stage,
+      stage_sub: serializedScoped.stage_sub!,
+    });
+    expect(parseStageFromSearch(`?${scopedQs.toString()}`)).toEqual({
+      target: { kind: 'interactive', uiBlockId: 'ui-block-1', uiBlockScope: 'tturna' },
+      hasParam: true,
+      malformed: false,
+    });
+    expect(parseStageFromSearch('?stage=interactive:ui:&stage_sub=ui-block-1')).toEqual({
+      target: null,
+      hasParam: true,
+      malformed: true,
+    });
+    expect(parseStageFromSearch('?stage=interactive:ui:../bad&stage_sub=ui-block-1')).toEqual({
+      target: null,
+      hasParam: true,
+      malformed: true,
+    });
   });
 
   it('renders the Stage record of the originating turn when two turns both emitted ui-block-1', async () => {
@@ -899,8 +923,8 @@ describe('Phase 2 turn-scoped uiBlock Stage targets (H2)', () => {
       await waitFor(() => {
         expect(screen.getByRole('slider', { name: /Rate/i })).toHaveValue('20');
       });
-      expect(getCardOverrides('sess-turns', 'ui:tturna/ui-block-1')).toEqual({ 'root#0': 65 });
-      expect(getCardOverrides('sess-turns', 'ui:tturnb/ui-block-1')).toEqual({ 'root#0': 20 });
+      expect(getCardOverrides('sess-turns', uiBlockCardStateId('ui-block-1', 'tturna'))).toEqual({ 'root#0': 65 });
+      expect(getCardOverrides('sess-turns', uiBlockCardStateId('ui-block-1', 'tturnb'))).toEqual({ 'root#0': 20 });
     } finally {
       pool.dispose();
     }

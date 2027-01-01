@@ -548,6 +548,9 @@ export function VdomHost({
     [blockId, handleWorkerIntents, hostId, scope, sessionId],
   );
 
+  const applyWorkerResponseRef = useRef(applyWorkerResponse);
+  applyWorkerResponseRef.current = applyWorkerResponse;
+
   // Lifecycle effect: allocates per-mount worker instanceId + 30 Hz rAF coalescer
   useEffect(() => {
     setWasmBlockedByPool(false);
@@ -570,6 +573,16 @@ export function VdomHost({
     effectCounterRef.current += 1;
     const instanceId = `${uiBlockKey(sessionId, blockId, scope)}:${layoutMode}:${reactId}:${effectCounterRef.current}`;
     const pool = poolProp ?? getSharedQuickJsWorkerPool();
+
+    const unsubscribeRemount = pool.subscribeInstanceRemounted?.(instanceId, (res) => {
+      if (activeInstanceIdRef.current !== instanceId) return;
+      if (res.type === 'tree_full' || res.type === 'tree_patch') {
+        hasMountedWorkerRef.current = true;
+        faultedRef.current = false;
+        setFault(null);
+      }
+      applyWorkerResponseRef.current(instanceId, res);
+    });
 
     activePoolRef.current = pool;
     activeInstanceIdRef.current = instanceId;
@@ -597,6 +610,7 @@ export function VdomHost({
     }
 
     return () => {
+      unsubscribeRemount?.();
       coalescer.cancel();
       if (coalescerRef.current === coalescer) {
         coalescerRef.current = null;

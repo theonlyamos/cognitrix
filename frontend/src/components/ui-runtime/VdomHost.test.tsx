@@ -776,12 +776,26 @@ describe('VdomHost turn-scoped keys & live peer sync (H2, L1)', () => {
     }
   `;
 
-  it('scopes registry and persisted card state keys by turn so repeated ui-block-1 ids never collide', async () => {
+  it('scopes registry and persisted card state keys by turn with backend-compatible single-segment IDs', async () => {
+    const backendCardIdRe = /^[A-Za-z0-9_.:-]{1,128}$/;
     expect(uiBlockKey('sess-s', 'ui-block-1', 'tA')).toBe('sess-s:tA/ui-block-1');
     expect(uiBlockKey('sess-s', 'ui-block-1', 'tB')).not.toBe(uiBlockKey('sess-s', 'ui-block-1', 'tA'));
     expect(uiBlockKey('sess-s', 'ui-block-1')).toBe('sess-s:ui-block-1');
-    expect(uiBlockCardStateId('ui-block-1', 'tA')).toBe('ui:tA/ui-block-1');
-    expect(uiBlockCardStateId('ui-block-1')).toBe('ui:ui-block-1');
+    const scopedA = uiBlockCardStateId('ui-block-1', 'tA');
+    const scopedB = uiBlockCardStateId('ui-block-1', 'tB');
+    const unscoped = uiBlockCardStateId('ui-block-1');
+    expect(scopedA).toMatch(backendCardIdRe);
+    expect(scopedA).not.toContain('/');
+    expect(scopedA).not.toBe(scopedB);
+    expect(scopedA).not.toBe(unscoped);
+    expect(unscoped).toBe('ui:ui-block-1');
+    // Unambiguous when colons appear in scope or blockId, and bounded to <= 128 chars
+    expect(uiBlockCardStateId('b:c', 'a')).not.toBe(uiBlockCardStateId('c', 'a:b'));
+    expect(uiBlockCardStateId('b:c', 'a')).toMatch(backendCardIdRe);
+    const veryLong = uiBlockCardStateId('b'.repeat(90), 's'.repeat(90));
+    expect(veryLong).toMatch(backendCardIdRe);
+    expect(veryLong.length).toBeLessThanOrEqual(128);
+    expect(uiBlockCardStateId('blk/with space', 'turn/1')).toMatch(backendCardIdRe);
 
     const pool = makePool({ workerFactory: () => createRealQuickJsTestWorker() });
     const hostFor = (scope: string) => (
@@ -892,5 +906,129 @@ describe('VdomHost turn-scoped keys & live peer sync (H2, L1)', () => {
     } finally {
       unsubscribe();
     }
+  });
+
+  it('routes worker recovery remounts to surviving mounted VdomHosts so handlers stay responsive', async () => {
+    const healthySource = `
+      export default function Counter() {
+        const [rate, setRate] = useState(10);
+        return (
+          <Stack gap="sm">
+            <Metric label="Healthy Rate" value={rate} />
+            <Slider label="Healthy Slider" min={0} max={100} value={rate} onChange={setRate} />
+          </Stack>
+        );
+      }
+    `;
+    const crashSource = `
+      export default function Crasher() {
+        const [val, setVal] = useState(5);
+        return <Slider label="Crash Slider" min={0} max={100} value={val} onChange={setVal} />;
+      }
+    `;
+
+    // Custom worker factory where the first worker simulates a worker crash on the crasher's event,
+    // causing recoverSlot() to respawn the slot with a fresh generation and remount the healthy host.
+    let workerSpawnCount = 0;
+    const pool = makePool({
+      poolSize: 1,
+      workerFactory: () => {
+        workerSpawnCount += 1;
+        const inner = createRealQuickJsTestWorker();
+        const isFirstWorker = workerSpawnCount === 1;
+        const wrapper: typeof inner = {
+          get onmessage() {
+            return inner.onmessage;
+          },
+          set onmessage(fn) {
+            inner.onmessage = fn;
+          },
+          get onerror() {
+            return inner.onerror;
+          },
+          set onerror(fn) {
+            inner.onerror = fn;
+          },
+          postMessage(msg) {
+            if (isFirstWorker && msg.type === 'event' && msg.instanceId.includes('crasher')) {
+              setTimeout(() => {
+                inner.onerror?.({ message: 'Simulated sibling worker crash' });
+              }, 0);
+              return;
+            }
+            inner.postMessage(msg);
+          },
+          terminate() {
+            inner.terminate();
+          },
+        };
+        return wrapper;
+      },
+    });
+
+    render(
+      <>
+        <div data-testid="healthy-wrap">
+          <VdomHost
+            sessionId="sess-rec"
+            blockId="healthy"
+            scope="tRec"
+            source={healthySource}
+            rev={1}
+            complete
+            layoutMode="inline"
+            pool={pool}
+          />
+        </div>
+        <div data-testid="crasher-wrap">
+          <VdomHost
+            sessionId="sess-rec"
+            blockId="crasher"
+            scope="tRec"
+            source={crashSource}
+            rev={1}
+            complete
+            layoutMode="inline"
+            pool={pool}
+          />
+        </div>
+      </>,
+    );
+
+    const healthyWrap = screen.getByTestId('healthy-wrap');
+    const crasherWrap = screen.getByTestId('crasher-wrap');
+
+    await waitFor(() => {
+      expect(within(healthyWrap).getByRole('slider', { name: /Healthy Slider/i })).toHaveValue('10');
+      expect(within(crasherWrap).getByRole('slider', { name: /Crash Slider/i })).toHaveValue('5');
+    });
+
+    // Interact before recovery to establish persisted state (rate = 35)
+    fireEvent.change(within(healthyWrap).getByRole('slider', { name: /Healthy Slider/i }), {
+      target: { value: '35' },
+    });
+    await waitFor(() => {
+      expect(within(healthyWrap).getByRole('slider', { name: /Healthy Slider/i })).toHaveValue('35');
+      expect(getUiBlock('sess-rec', 'healthy', 'tRec')?.stateSnapshot).toEqual({ 'root#0': 35 });
+    });
+
+    // Trigger sibling crash -> worker slot respawns and remounts healthy host with generation 1 handlers
+    fireEvent.change(within(crasherWrap).getByRole('slider', { name: /Crash Slider/i }), {
+      target: { value: '50' },
+    });
+    await waitFor(() => {
+      expect(workerSpawnCount).toBeGreaterThanOrEqual(2);
+    });
+    // Wait briefly for rAF coalescer to commit the remounted tree with new handler generation IDs
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    // Subsequent interaction on the healthy widget must succeed (not be dropped as a stale handler ID)
+    fireEvent.change(within(healthyWrap).getByRole('slider', { name: /Healthy Slider/i }), {
+      target: { value: '80' },
+    });
+    await waitFor(() => {
+      expect(getUiBlock('sess-rec', 'healthy', 'tRec')?.stateSnapshot).toEqual({ 'root#0': 80 });
+      expect(within(healthyWrap).getAllByText('80').length).toBeGreaterThanOrEqual(1);
+    });
   });
 });

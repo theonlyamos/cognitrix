@@ -181,11 +181,60 @@ export function uiBlockKey(
   return turn ? `${session}:${turn}/${blockId}` : `${session}:${blockId}`;
 }
 
-/** Namespaced `cardStateStore` ID for persisting live Phase 2 block state across Stage pop-out & reloads. */
+const BACKEND_CARD_ID_SAFE_RE = /^[A-Za-z0-9_.:-]+$/;
+const MAX_BACKEND_CARD_ID_LEN = 128;
+
+function fnv1aPairHex(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x050c5d1f;
+  for (let i = 0; i < input.length; i += 1) {
+    const c = input.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= c ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x01000193) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
+
+function sanitizeCardIdFragment(raw: string): string {
+  return raw.replace(/[^A-Za-z0-9_.:-]+/g, '_');
+}
+
+/**
+ * Namespaced `cardStateStore` ID for persisting live Phase 2 block state across
+ * Stage pop-out & reloads.
+ *
+ * Always produces a single URL path segment matching backend `_validate_card_id`
+ * (`^[A-Za-z0-9_.:-]{1,128}$`) without `/` so `/sessions/{id}/cards/{card_id}/state`
+ * accepts scoped UI state writes. Scoped IDs use a length-prefixed `ui.s:` format
+ * so scopes or block IDs containing `:` never collide with each other or with
+ * unscoped `ui:<blockId>` IDs.
+ */
 export function uiBlockCardStateId(blockId: string, scope?: string | null): string {
   const cleanId = blockId.trim() || 'ui-block';
   const turn = cleanScope(scope);
-  return turn ? `ui:${turn}/${cleanId}` : `ui:${cleanId}`;
+  if (!turn) {
+    if (BACKEND_CARD_ID_SAFE_RE.test(cleanId) && 3 + cleanId.length <= MAX_BACKEND_CARD_ID_LEN) {
+      return `ui:${cleanId}`;
+    }
+    const digest = fnv1aPairHex(`\u0000${cleanId}`);
+    const prefix = sanitizeCardIdFragment(cleanId).slice(0, MAX_BACKEND_CARD_ID_LEN - 6 - digest.length);
+    return `ui.h:${prefix}:${digest}`;
+  }
+
+  if (BACKEND_CARD_ID_SAFE_RE.test(turn) && BACKEND_CARD_ID_SAFE_RE.test(cleanId)) {
+    const candidate = `ui.s:${turn.length}.${turn}:${cleanId}`;
+    if (candidate.length <= MAX_BACKEND_CARD_ID_LEN) {
+      return candidate;
+    }
+  }
+
+  const digest = fnv1aPairHex(`${turn}\u0000${cleanId}`);
+  const safeTurn = sanitizeCardIdFragment(turn).slice(0, 48);
+  const safeId = sanitizeCardIdFragment(cleanId).slice(0, 48);
+  const prefix = `${safeTurn}.${safeId}`.slice(0, MAX_BACKEND_CARD_ID_LEN - 6 - digest.length);
+  return `ui.h:${prefix}:${digest}`;
 }
 
 /** Read persisted user state overrides for a Phase 2 UI block from `cardStateStore`. */
