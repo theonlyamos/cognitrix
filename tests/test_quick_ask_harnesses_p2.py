@@ -69,6 +69,7 @@ from cognitrix.sessions import quick_ask as qa
 from cognitrix.sessions import runs as chat_runs
 from cognitrix.sessions.base import Session
 from cognitrix.tools.utils import (
+    EntityRef,
     ToolExecutionContext,
     ToolOutcome,
     reset_execution_context,
@@ -3005,3 +3006,362 @@ async def test_l1_l2_l5_headless_fallback_usage_owner_aliases_known_down_and_api
     run_show = chat_runs.get_run('u1', meta_show['session_id'])
     if run_show is not None:
         await _wait_run_done(run_show)
+
+
+@pytest.mark.asyncio
+async def test_bridge_interceptor_returns_complete_model_content_with_entities_and_warnings(
+    isolated_env, monkeypatch
+):
+    """Codex P2: QuickAskBridgeInterceptor must return item['data'] (complete
+    ToolOutcome.model_content() including entity refs and warnings) rather than
+    stripping down to outcome['text']."""
+    agent = _make_agent(
+        agent_id='asst-model-content',
+        name='Assistant',
+        owner_id='u1',
+        tools=[_make_tool('Create Task')],
+    )
+    sess = Session(id='s-model-content', agent_id=agent.id, user_id='u1')
+    emitted: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(ev: str, payload: dict[str, Any]) -> None:
+        emitted.append((ev, payload))
+
+    outcome = ToolOutcome.success(
+        'Task "Weekly Sync" created.',
+        entities=[EntityRef(type='task', id='task-42', name='Weekly Sync')],
+        warnings=['Task was saved, but could not be queued to start.'],
+    )
+    full_model_content = outcome.model_content()
+    assert 'Entity: task task-42 Weekly Sync' in full_model_content
+    assert 'Warning: Task was saved, but could not be queued to start.' in full_model_content
+
+    async def fake_call_tools(self, tool_calls, interface='web'):
+        tcid = tool_calls[0]['tool_call_id']
+        return {
+            'type': 'tool_calls_result',
+            'result': [{
+                'tool_call_id': tcid,
+                'name': tool_calls[0]['name'],
+                'data': full_model_content,
+                'success': True,
+                'outcome': outcome.model_dump(),
+            }],
+        }
+
+    monkeypatch.setattr(Agent, 'call_tools', fake_call_tools)
+
+    inter = qa.QuickAskBridgeInterceptor(
+        agent=agent,
+        agent_copy=agent,
+        session=sess,
+        user_key='u1',
+        agent_id=agent.id,
+        agent_name=agent.name,
+        caller_limit='',
+        tool_context=None,
+        emit=emit,
+        target_window=None,
+        fallback_goal='Create task',
+        is_api_key=False,
+    )
+    text, worked, images = await inter('Create_Task', {'title': 'Weekly Sync'})
+    assert worked is True
+    assert images == []
+    assert 'Task "Weekly Sync" created.' in text
+    assert 'Entity: task task-42 Weekly Sync' in text
+    assert 'Warning: Task was saved, but could not be queued to start.' in text
+
+    # Fallback when data is empty but outcome['text'] is populated.
+    async def fake_call_tools_empty_data(self, tool_calls, interface='web'):
+        tcid = tool_calls[0]['tool_call_id']
+        return {
+            'type': 'tool_calls_result',
+            'result': [{
+                'tool_call_id': tcid,
+                'name': tool_calls[0]['name'],
+                'data': '',
+                'success': True,
+                'outcome': {'status': 'success', 'text': 'Fallback text only'},
+            }],
+        }
+
+    monkeypatch.setattr(Agent, 'call_tools', fake_call_tools_empty_data)
+    fallback_text, fallback_ok, _ = await inter('Create_Task', {'title': 'Fallback'})
+    assert fallback_ok is True
+    assert fallback_text == 'Fallback text only'
+
+
+@posix_only
+@pytest.mark.asyncio
+async def test_harness_fast_triage_persists_completed_tool_steps_on_error_timeout_and_cancel(
+    quick_ask_app, tmp_path, monkeypatch
+):
+    """Codex P2: Completed curated tool steps must be persisted (user message +
+    assistant tool_calls + tool result) when the fast harness subsequently
+    errors, times out, or is cancelled."""
+    app, _state = quick_ask_app
+    _allow_local_clis(monkeypatch)
+
+    tool_done_events: dict[str, asyncio.Event] = {}
+
+    def _make_tool_then_fail_cli(script_name: str, mode: str) -> str:
+        # Runs Create_Task over MCP-over-ACP, then either returns an RPC error
+        # or hangs forever (for timeout / cancel).
+        return _make_fake_cli(
+            tmp_path,
+            script_name,
+            f"""
+            import json, sys, time
+
+            def send(msg):
+                sys.stdout.write(json.dumps(msg) + '\\n')
+                sys.stdout.flush()
+
+            pending = {{}}
+            seq = 1
+            sid = ''
+            prompt_id = None
+            for raw in sys.stdin:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                msg = json.loads(raw)
+                method = msg.get('method')
+                rid = msg.get('id')
+                if method == 'initialize':
+                    send({{
+                        'jsonrpc': '2.0',
+                        'id': rid,
+                        'result': {{
+                            'protocolVersion': 2,
+                            'agentInfo': {{'name': 'fail-acp', 'version': '2.0'}},
+                            'agentCapabilities': {{'mcpCapabilities': {{'http': False, 'acp': True}}}},
+                        }},
+                    }})
+                elif method == 'session/new':
+                    sid = 'fail-s1'
+                    send({{'jsonrpc': '2.0', 'id': rid, 'result': {{'sessionId': sid}}}})
+                elif method in ('session/set_model', 'session/set_mode', 'session/set_config_option'):
+                    send({{'jsonrpc': '2.0', 'id': rid, 'result': {{}}}})
+                elif method == 'session/prompt':
+                    prompt_id = rid
+                    seq += 1
+                    pending[seq] = 'connect'
+                    send({{'jsonrpc': '2.0', 'id': seq, 'method': 'mcp/connect', 'params': {{'serverName': 'cognitrix'}}}})
+                elif method is None and rid in pending:
+                    kind = pending.pop(rid)
+                    if kind == 'connect':
+                        conn_id = msg['result']['connectionId']
+                        seq += 1
+                        pending[seq] = 'call_tool'
+                        send({{
+                            'jsonrpc': '2.0',
+                            'id': seq,
+                            'method': 'mcp/message',
+                            'params': {{
+                                'connectionId': conn_id,
+                                'message': {{
+                                    'jsonrpc': '2.0',
+                                    'id': 1,
+                                    'method': 'tools/call',
+                                    'params': {{'name': 'Create_Task', 'arguments': {{'arg': {mode!r}}}}},
+                                }},
+                            }},
+                        }})
+                    elif kind == 'call_tool':
+                        if {mode!r} == 'error':
+                            send({{
+                                'jsonrpc': '2.0',
+                                'id': prompt_id,
+                                'error': {{'code': -32000, 'message': 'Upstream provider failed after tool call'}},
+                            }})
+                        else:
+                            # Hang until timed out or cancelled.
+                            while True:
+                                time.sleep(0.2)
+            """,
+        )
+
+    called_args: list[str] = []
+
+    async def fake_call_tools(self, tool_calls, interface='web'):
+        tcid = tool_calls[0]['tool_call_id']
+        arg = str((tool_calls[0].get('arguments') or {}).get('arg', ''))
+        called_args.append(arg)
+        outcome = ToolOutcome.success(
+            f'Task "{arg}" created.',
+            entities=[EntityRef(type='task', id=f'task-{arg}', name=arg)],
+        )
+        ev = tool_done_events.get(arg)
+        if ev is not None:
+            ev.set()
+        return {
+            'type': 'tool_calls_result',
+            'result': [{
+                'tool_call_id': tcid,
+                'name': tool_calls[0]['name'],
+                'data': outcome.model_content(),
+                'success': True,
+                'outcome': outcome.model_dump(),
+            }],
+        }
+
+    monkeypatch.setattr(Agent, 'call_tools', fake_call_tools)
+
+    err_cli = _make_tool_then_fail_cli('fake-acp-err', 'error')
+    acp_registry.save_custom_harness({
+        'id': 'persist-err',
+        'label': 'Persist Err ACP',
+        'command': err_cli,
+        'args': [],
+        'enabled': True,
+    })
+    agent = _make_agent(
+        agent_id='asst-persist-fail',
+        name='Assistant',
+        owner_id='u1',
+        llm=LLM(provider='acp:persist-err', model=''),
+        tools=[_make_tool('Create Task')],
+    )
+    await agent.save()
+
+    def _assert_persisted(chat: list[dict[str, Any]], expected_user: str, expected_task_id: str) -> None:
+        assert any(
+            m.get('role') == 'User' and m.get('content') == expected_user
+            for m in chat
+        ), f'User message missing from chat: {chat}'
+        assert any(
+            m.get('type') == 'tool_calls'
+            and any(tc.get('name') == 'Create_Task' for tc in (m.get('tool_calls') or []))
+            for m in chat
+        ), f'Assistant tool_calls missing from chat: {chat}'
+        assert any(
+            m.get('role') == 'tool' and expected_task_id in str(m.get('content') or '')
+            for m in chat
+        ), f'Tool result missing from chat: {chat}'
+
+    import time as _time
+
+    # 1. Error after curated tool succeeded.
+    sess_err = Session(id='s-persist-err', agent_id=agent.id, user_id='u1')
+    await sess_err.save()
+    ev_err: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit_err(ev: str, p: dict[str, Any]) -> None:
+        ev_err.append((ev, p))
+
+    await qa.run_harness_fast_triage(
+        session=sess_err,
+        agent=agent,
+        fast_llm=LLM(provider='acp:persist-err', model=''),
+        raw_message='Create an error task',
+        clean_message='Create an error task',
+        user_key='u1',
+        agent_id=agent.id,
+        agent_name=agent.name,
+        caller_limit='',
+        tool_context=ToolExecutionContext(
+            user_id='u1',
+            agent_id=agent.id,
+            host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+        ),
+        emit=emit_err,
+        detach=lambda: None,
+        note_first_token=lambda: None,
+        start_mono=_time.monotonic(),
+        deadline=_time.monotonic() + 10.0,
+    )
+    assert 'error' in called_args, f'Tool was not invoked; events={ev_err}'
+    assert any(ev == 'error' for ev, _ in ev_err)
+    reloaded_err = await Session.get('s-persist-err')
+    assert reloaded_err is not None
+    _assert_persisted(reloaded_err.chat, 'Create an error task', 'task-error')
+
+    # 2. Timeout after curated tool succeeded.
+    harness_pool.pool.shutdown_all(include_active=True)
+    timeout_cli = _make_tool_then_fail_cli('fake-acp-timeout', 'timeout')
+    acp_registry.save_custom_harness({
+        'id': 'persist-timeout',
+        'label': 'Persist Timeout ACP',
+        'command': timeout_cli,
+        'args': [],
+        'enabled': True,
+    })
+    sess_to = Session(id='s-persist-timeout', agent_id=agent.id, user_id='u1')
+    await sess_to.save()
+    with pytest.raises(TimeoutError):
+        await qa.run_harness_fast_triage(
+            session=sess_to,
+            agent=agent,
+            fast_llm=LLM(provider='acp:persist-timeout', model=''),
+            raw_message='Create a timeout task',
+            clean_message='Create a timeout task',
+            user_key='u1',
+            agent_id=agent.id,
+            agent_name=agent.name,
+            caller_limit='',
+            tool_context=ToolExecutionContext(
+                user_id='u1',
+                agent_id=agent.id,
+                host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+            ),
+            emit=emit_err,
+            detach=lambda: None,
+            note_first_token=lambda: None,
+            start_mono=_time.monotonic(),
+            deadline=_time.monotonic() + 1.5,
+        )
+    assert 'timeout' in called_args
+    reloaded_to = await Session.get('s-persist-timeout')
+    assert reloaded_to is not None
+    _assert_persisted(reloaded_to.chat, 'Create a timeout task', 'task-timeout')
+
+    # 3. Cancellation after curated tool succeeded.
+    harness_pool.pool.shutdown_all(include_active=True)
+    cancel_cli = _make_tool_then_fail_cli('fake-acp-cancel', 'cancel')
+    acp_registry.save_custom_harness({
+        'id': 'persist-cancel',
+        'label': 'Persist Cancel ACP',
+        'command': cancel_cli,
+        'args': [],
+        'enabled': True,
+    })
+    tool_done_events['cancel'] = asyncio.Event()
+    sess_cancel = Session(id='s-persist-cancel', agent_id=agent.id, user_id='u1')
+    await sess_cancel.save()
+
+    triage_task = asyncio.create_task(
+        qa.run_harness_fast_triage(
+            session=sess_cancel,
+            agent=agent,
+            fast_llm=LLM(provider='acp:persist-cancel', model=''),
+            raw_message='Create a cancel task',
+            clean_message='Create a cancel task',
+            user_key='u1',
+            agent_id=agent.id,
+            agent_name=agent.name,
+            caller_limit='',
+            tool_context=ToolExecutionContext(
+                user_id='u1',
+                agent_id=agent.id,
+                host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+            ),
+            emit=emit_err,
+            detach=lambda: None,
+            note_first_token=lambda: None,
+            start_mono=_time.monotonic(),
+            deadline=_time.monotonic() + 15.0,
+        )
+    )
+    await asyncio.wait_for(tool_done_events['cancel'].wait(), timeout=5.0)
+    # Give the interceptor a brief tick to finish recording completed_steps.
+    await asyncio.sleep(0.15)
+    triage_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await triage_task
+    assert 'cancel' in called_args
+    reloaded_cancel = await Session.get('s-persist-cancel')
+    assert reloaded_cancel is not None
+    _assert_persisted(reloaded_cancel.chat, 'Create a cancel task', 'task-cancel')
+

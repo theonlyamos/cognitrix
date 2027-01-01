@@ -2864,10 +2864,15 @@ class QuickAskBridgeInterceptor:
                     if isinstance(outcome, dict)
                     else item.get('success') is True
                 )
+                raw_data = item.get('data')
                 text = (
-                    str(outcome.get('text') or item.get('data') or '')
-                    if isinstance(outcome, dict)
-                    else str(item.get('data') or '')
+                    str(raw_data)
+                    if raw_data is not None and str(raw_data)
+                    else (
+                        str(outcome.get('text') or '')
+                        if isinstance(outcome, dict)
+                        else ''
+                    )
                 )
                 processed = self.agent_copy.process_prompt(tool_result)
                 processed_list = processed if isinstance(processed, list) else [processed]
@@ -3232,6 +3237,33 @@ async def run_harness_fast_triage(
     streamed_text = ''
     final_text = ''
     fallback_to_headless = False
+    aborted_in_try = False
+    steps_persisted = False
+
+    async def _persist_completed_steps_if_any() -> bool:
+        nonlocal steps_persisted
+        if steps_persisted or not interceptor.completed_steps:
+            return False
+        existing_bg = chat_runs.get_run(user_key, sid)
+        if existing_bg is not None and existing_bg.running:
+            return False
+        steps_persisted = True
+        try:
+            _persist_completed_interceptor_steps(
+                session,
+                raw_message=raw_message,
+                steps=interceptor.completed_steps,
+                user_saved=False,
+            )
+            trim_unmatched_trailing_tool_calls(session)
+            await session.save()
+            return True
+        except Exception:
+            logger.exception(
+                'Could not persist completed Quick Ask tool steps for session %s',
+                session.id,
+            )
+            return False
 
     try:
         if is_rpc:
@@ -3572,7 +3604,11 @@ async def run_harness_fast_triage(
                     usage_log.note_model(key, used_model or fast_model)
                     record_usage(usage_counts)
     except asyncio.CancelledError:
+        aborted_in_try = True
         trim_unmatched_trailing_tool_calls(session)
+        raise
+    except BaseException:
+        aborted_in_try = True
         raise
     finally:
         # Always tear down or cleanly park the fast harness turn BEFORE any handoff.
@@ -3658,6 +3694,8 @@ async def run_harness_fast_triage(
         finally:
             if tmp_dir:
                 await _run_cleanup(asyncio.to_thread(shutil.rmtree, tmp_dir, ignore_errors=True))
+            if (aborted_in_try or cancel_exc is not None) and interceptor.completed_steps:
+                await _run_cleanup(_persist_completed_steps_if_any())
             live_session.reset(live_token)
             usage_log.reset_owner(usage_token)
             memory_guard.end_turn(guard_token)
@@ -3943,6 +3981,7 @@ async def run_harness_fast_triage(
 
     # 3. Error without interception.
     if errors:
+        await _persist_completed_steps_if_any()
         await emit('error', {'detail': errors[-1]})
         return QuickAskOutcome(path='fast')
 
