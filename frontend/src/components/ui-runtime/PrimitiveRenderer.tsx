@@ -666,6 +666,8 @@ interface ParsedActionButton {
   disabled?: boolean;
 }
 
+const SAFE_HANDLER_ID_RE = /^h_[0-9]+$/;
+
 function parseActionButtons(node: VElementNode): ParsedActionButton[] {
   const props = isRecord(node.props) ? node.props : {};
   const rawList = Array.isArray(props.buttons)
@@ -687,9 +689,16 @@ function parseActionButtons(node: VElementNode): ParsedActionButton[] {
 
     const rawUrl = asString(entry.url ?? entry.href, '').trim();
     const rawKind = asString(entry.kind ?? entry.intent, '').trim().toLowerCase();
+    const explicitHandlerRaw = asOptionalString(entry.handlerId);
+    const explicitHandlerId =
+      explicitHandlerRaw && SAFE_HANDLER_ID_RE.test(explicitHandlerRaw)
+        ? explicitHandlerRaw
+        : undefined;
+    const perButtonHandlerId =
+      explicitHandlerId ?? resolveHandlerId(node, [`onAction${i}`, `onClick${i}`]);
     const handlerId =
-      asOptionalString(entry.handlerId) ??
-      resolveHandlerId(node, [`action:${i}`, `onClick:${i}`]);
+      perButtonHandlerId ??
+      (rawKind === 'event' ? resolveHandlerId(node, ['onAction', 'onClick']) : undefined);
 
     if (rawKind === 'link' || (rawUrl && !INTENT_KINDS.has(rawKind))) {
       if (!isSafeCardLinkUrl(rawUrl)) continue;
@@ -708,7 +717,7 @@ function parseActionButtons(node: VElementNode): ParsedActionButton[] {
       kind = rawKind as UiIntentKind;
     } else if (rawKind === 'stage') {
       kind = 'open_stage';
-    } else if (rawKind === 'event' || (handlerId && !entry.action)) {
+    } else if (rawKind === 'event' || (perButtonHandlerId && !rawKind) || (handlerId && !entry.action)) {
       kind = 'event';
     } else {
       kind = 'send_action';
@@ -894,10 +903,10 @@ function RuntimeArtifactImage({
 }) {
   const props = isRecord(node.props) ? node.props : {};
   const nodeId =
-    asOptionalString(props.nodeId) ??
     asOptionalString(props.artifactId) ??
-    asOptionalString(props.fileId) ??
+    asOptionalString(props.nodeId) ??
     asOptionalString(props.id) ??
+    asOptionalString(props.fileId) ??
     (typeof node.key === 'string' && node.key.trim().length > 0 ? node.key.trim() : '');
   const hydration = nodeId ? hydrations?.[nodeId] : undefined;
   const status = hydration?.status ?? 'pending';
@@ -1059,9 +1068,9 @@ function RuntimeFilePreview({
 }) {
   const props = isRecord(node.props) ? node.props : {};
   const nodeId =
-    asOptionalString(props.nodeId) ??
-    asOptionalString(props.artifactId) ??
     asOptionalString(props.fileId) ??
+    asOptionalString(props.artifactId) ??
+    asOptionalString(props.nodeId) ??
     asOptionalString(props.id) ??
     (typeof node.key === 'string' && node.key.trim().length > 0 ? node.key.trim() : '');
   const hydration = nodeId ? hydrations?.[nodeId] : undefined;

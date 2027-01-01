@@ -96,6 +96,11 @@ interface PendingRpc {
   internal?: boolean;
 }
 
+interface QueuedRpc {
+  request: WorkerRequest;
+  resolve: (response: WorkerResponse) => void;
+}
+
 interface WorkerSlot {
   index: number;
   worker: WorkerLike | null;
@@ -103,6 +108,8 @@ interface WorkerSlot {
   generation: number;
   instances: Map<string, TrackedInstance>;
   pending: Map<string, PendingRpc>;
+  queue: QueuedRpc[];
+  draining: boolean;
   recovering: Promise<void> | null;
 }
 
@@ -153,6 +160,8 @@ export class QuickJsWorkerPool {
         generation: 0,
         instances: new Map(),
         pending: new Map(),
+        queue: [],
+        draining: false,
         recovering: null,
       });
     }
@@ -360,7 +369,7 @@ export class QuickJsWorkerPool {
     });
   }
 
-  private async sendToSlot(
+  private async dispatchNowToSlot(
     slot: WorkerSlot,
     request: WorkerRequest,
     options?: { internal?: boolean },
@@ -413,6 +422,111 @@ export class QuickJsWorkerPool {
     return this.postRawToSlot(slot, request, options);
   }
 
+  private async drainSlotQueue(slot: WorkerSlot): Promise<void> {
+    if (slot.draining) return;
+    slot.draining = true;
+    try {
+      while (!this.disposed && slot.queue.length > 0) {
+        if (slot.recovering) {
+          await slot.recovering;
+          continue;
+        }
+        const entry = slot.queue.shift();
+        if (!entry) break;
+        const { request, resolve } = entry;
+        const rev = 'rev' in request && typeof request.rev === 'number' ? request.rev : 0;
+
+        if (this.disposed) {
+          resolve({
+            type: 'error',
+            requestId: request.requestId,
+            instanceId: request.instanceId,
+            rev,
+            code: 'POOL_DISPOSED',
+            message: 'Worker pool has been disposed.',
+            recoverable: false,
+          });
+          continue;
+        }
+
+        if (request.type === 'unmount') {
+          if (!slot.worker) {
+            resolve({
+              type: 'tree_full',
+              requestId: request.requestId,
+              instanceId: request.instanceId,
+              rev: 0,
+              tree: null,
+              intents: [],
+              stateSnapshot: {},
+            });
+            continue;
+          }
+        } else {
+          if (request.type !== 'mount' && this.faultedInstances.has(request.instanceId)) {
+            resolve({
+              type: 'error',
+              requestId: request.requestId,
+              instanceId: request.instanceId,
+              rev,
+              code: 'INSTANCE_FAULTED',
+              message: `Widget instance "${request.instanceId}" is isolated after a prior fault.`,
+              recoverable: false,
+            });
+            continue;
+          }
+          if (!slot.instances.has(request.instanceId)) {
+            resolve({
+              type: 'error',
+              requestId: request.requestId,
+              instanceId: request.instanceId,
+              rev,
+              code: 'INSTANCE_NOT_FOUND',
+              message: `Widget instance "${request.instanceId}" is not mounted.`,
+              recoverable: false,
+            });
+            continue;
+          }
+        }
+
+        const res = await this.dispatchNowToSlot(slot, request);
+        resolve(res);
+      }
+    } finally {
+      slot.draining = false;
+      if (!this.disposed && slot.queue.length > 0 && !slot.recovering) {
+        void this.drainSlotQueue(slot);
+      }
+    }
+  }
+
+  private sendToSlot(
+    slot: WorkerSlot,
+    request: WorkerRequest,
+    options?: { internal?: boolean },
+  ): Promise<WorkerResponse> {
+    if (this.disposed) {
+      return Promise.resolve({
+        type: 'error',
+        requestId: request.requestId,
+        instanceId: request.instanceId,
+        rev: 'rev' in request && typeof request.rev === 'number' ? request.rev : 0,
+        code: 'POOL_DISPOSED',
+        message: 'Worker pool has been disposed.',
+        recoverable: false,
+      });
+    }
+
+    if (options?.internal) {
+      return this.dispatchNowToSlot(slot, request, options);
+    }
+
+    return new Promise<WorkerResponse>((resolve) => {
+      slot.queue.push({ request, resolve });
+      void this.drainSlotQueue(slot);
+    });
+  }
+
   private async recoverSlot(
     slot: WorkerSlot,
     offendingInstanceId: string | null,
@@ -451,6 +565,30 @@ export class QuickJsWorkerPool {
       }
       this.faultedInstances.add(offendingInstanceId);
       this.onInstanceFaulted?.(offendingInstanceId, errorCode, errorMessage);
+
+      // Immediately resolve any queued (not-yet-sent) RPCs for the offending instance.
+      if (slot.queue.length > 0) {
+        const retainedQueue: QueuedRpc[] = [];
+        for (const queued of slot.queue) {
+          if (queued.request.instanceId === offendingInstanceId) {
+            queued.resolve({
+              type: 'error',
+              requestId: queued.request.requestId,
+              instanceId: offendingInstanceId,
+              rev:
+                'rev' in queued.request && typeof queued.request.rev === 'number'
+                  ? queued.request.rev
+                  : 0,
+              code: errorCode,
+              message: errorMessage,
+              recoverable: false,
+            });
+          } else {
+            retainedQueue.push(queued);
+          }
+        }
+        slot.queue = retainedQueue;
+      }
     }
 
     // Resolve all pending RPCs for the offending instance immediately with error.
@@ -525,7 +663,7 @@ export class QuickJsWorkerPool {
         if (this.disposed) return;
         const id = entry.request.instanceId;
         if (entry.request.type === 'mount' || remountedOk.has(id)) {
-          const replayRes = await this.sendToSlot(slot, entry.request);
+          const replayRes = await this.dispatchNowToSlot(slot, entry.request);
           entry.resolve(replayRes);
         } else {
           entry.resolve({
@@ -547,6 +685,9 @@ export class QuickJsWorkerPool {
     } finally {
       if (slot.recovering === recoveryTask) {
         slot.recovering = null;
+      }
+      if (!this.disposed && slot.queue.length > 0) {
+        void this.drainSlotQueue(slot);
       }
     }
   }
@@ -812,6 +953,21 @@ export class QuickJsWorkerPool {
         });
       }
       slot.pending.clear();
+      for (const queued of slot.queue) {
+        queued.resolve({
+          type: 'error',
+          requestId: queued.request.requestId,
+          instanceId: queued.request.instanceId,
+          rev:
+            'rev' in queued.request && typeof queued.request.rev === 'number'
+              ? queued.request.rev
+              : 0,
+          code: 'POOL_DISPOSED',
+          message: 'Worker pool disposed.',
+          recoverable: false,
+        });
+      }
+      slot.queue.length = 0;
       slot.instances.clear();
       slot.initPromise = null;
       if (slot.worker) {

@@ -965,6 +965,72 @@ describe('QuickJsSandboxEngine (real QuickJS-WASM)', () => {
     expect((tree.children[1] as VElementNode).props.label).toBe('a');
     expect((tree.children[1] as VElementNode).props.value).toBe('edited-a');
   });
+
+  it('registers ActionBar per-button onClick callbacks under protocol-valid handler names and executes them', async () => {
+    const engine = makeEngine();
+    const code = `
+      export default function ActionCounter() {
+        const [count, setCount] = useState(5);
+        return (
+          <Stack>
+            <Metric label="Count" value={count} />
+            <ActionBar
+              buttons={[
+                { label: "Reset", kind: "event", onClick: () => setCount(0) },
+                { label: "Bump", onClick: () => setCount((c) => c + 1) },
+              ]}
+            />
+          </Stack>
+        );
+      }
+    `;
+
+    const mounted = await engine.handleRequest({
+      type: 'mount',
+      requestId: 'ab-m1',
+      instanceId: 'action-bar-cb',
+      code,
+      rev: 1,
+    });
+    expect(mounted.type).toBe('tree_full');
+    if (mounted.type !== 'tree_full' || !mounted.tree || mounted.tree.kind !== 'element') return;
+
+    let tree: VNode | null = mounted.tree;
+    const actionBar = mounted.tree.children[1] as VElementNode;
+    expect(actionBar.tag).toBe('ActionBar');
+    expect(actionBar.handlers?.onAction0).toMatch(/^h_[0-9]+$/);
+    expect(actionBar.handlers?.onAction1).toMatch(/^h_[0-9]+$/);
+
+    // Invoke Bump (button 1, no explicit kind)
+    const bump = await engine.handleRequest({
+      type: 'event',
+      requestId: 'ab-e1',
+      instanceId: 'action-bar-cb',
+      handlerId: actionBar.handlers!.onAction1,
+      payload: { index: 1, label: 'Bump' },
+    });
+    expect(bump.type).toBe('tree_patch');
+    if (bump.type !== 'tree_patch') return;
+    tree = applyVdomPatch(tree, bump.ops);
+    expect(tree?.kind).toBe('element');
+    if (tree?.kind !== 'element') return;
+    expect((tree.children[0] as VElementNode).props.value).toBe(6);
+
+    // Invoke Reset (button 0, kind: 'event')
+    const reset = await engine.handleRequest({
+      type: 'event',
+      requestId: 'ab-e2',
+      instanceId: 'action-bar-cb',
+      handlerId: (tree.children[1] as VElementNode).handlers!.onAction0,
+      payload: { index: 0, label: 'Reset' },
+    });
+    expect(reset.type).toBe('tree_patch');
+    if (reset.type !== 'tree_patch') return;
+    tree = applyVdomPatch(tree, reset.ops);
+    expect(tree?.kind).toBe('element');
+    if (tree?.kind !== 'element') return;
+    expect((tree.children[0] as VElementNode).props.value).toBe(0);
+  });
 });
 
 describe('QuickJsWorkerPool (2-Worker pool, watchdog, isolation & WASM fallback)', () => {
@@ -1316,5 +1382,139 @@ return (
     } finally {
       engine.dispose();
     }
+  });
+
+  it('excludes queued RPC wait time from the per-request execution watchdog on a serial worker slot', async () => {
+    const terminatedSlots: number[] = [];
+    const faultedEvents: Array<{ id: string; code: string }> = [];
+
+    const factory: WorkerFactory = (slotIndex) => {
+      const engine = new QuickJsSandboxEngine();
+      let terminated = false;
+      let queue: Promise<void> = Promise.resolve();
+      const worker: WorkerLike = {
+        onmessage: null,
+        onerror: null,
+        postMessage(req: WorkerRequest) {
+          if (terminated) return;
+          queue = queue.then(async () => {
+            if (terminated) return;
+            if (req.type === 'event') {
+              await new Promise((r) => setTimeout(r, 55));
+            }
+            if (terminated) return;
+            const res = await engine.handleRequest(req);
+            if (!terminated) worker.onmessage?.({ data: res });
+          });
+        },
+        terminate() {
+          terminated = true;
+          terminatedSlots.push(slotIndex);
+          engine.dispose();
+        },
+      };
+      return worker;
+    };
+
+    const pool = new QuickJsWorkerPool({
+      poolSize: 1,
+      watchdogMs: 90,
+      workerFactory: factory,
+      onInstanceFaulted: (id, code) => faultedEvents.push({ id, code }),
+    });
+    pools.push(pool);
+
+    const code = `
+      export default function Counter() {
+        const [n, setN] = useState(0);
+        return <Slider value={n} onChange={setN} />;
+      }
+    `;
+    expect((await pool.mount('w1', code, { rev: 1 })).type).toBe('tree_full');
+    expect((await pool.mount('w2', code, { rev: 1 })).type).toBe('tree_full');
+
+    // Two concurrent 55ms requests on the same serial worker slot with a 90ms watchdog:
+    // total wall time is ~110ms > 90ms, so each request MUST only be charged its own execution time.
+    const [r1, r2] = await Promise.all([
+      pool.dispatchEvent('w1', 'h_0', 11),
+      pool.dispatchEvent('w2', 'h_0', 22),
+    ]);
+
+    expect(r1.type).toBe('tree_patch');
+    expect(r2.type).toBe('tree_patch');
+    expect(terminatedSlots).toEqual([]);
+    expect(faultedEvents).toEqual([]);
+    expect(pool.isFaulted('w1')).toBe(false);
+    expect(pool.isFaulted('w2')).toBe(false);
+    expect(pool.getStateSnapshot('w1')?.['root#0']).toBe(11);
+    expect(pool.getStateSnapshot('w2')?.['root#0']).toBe(22);
+  });
+
+  it('still trips watchdog on a single hung request, recovers queued healthy sibling work, and resolves queued RPCs on dispose', async () => {
+    const terminatedSlots: number[] = [];
+    const faultedEvents: Array<{ id: string; code: string }> = [];
+
+    const factory: WorkerFactory = (slotIndex) =>
+      createRealQuickJsTestWorker({
+        shouldHang: (req) => req.instanceId === 'slow-widget' && req.type === 'event',
+        onTerminate: () => {
+          terminatedSlots.push(slotIndex);
+        },
+      });
+
+    const pool = new QuickJsWorkerPool({
+      poolSize: 1,
+      watchdogMs: 70,
+      workerFactory: factory,
+      onInstanceFaulted: (id, code) => faultedEvents.push({ id, code }),
+    });
+    pools.push(pool);
+
+    const code = `
+      export default function Counter() {
+        const [n, setN] = useState(1);
+        return <Slider value={n} onChange={setN} />;
+      }
+    `;
+    expect((await pool.mount('slow-widget', code, { rev: 1 })).type).toBe('tree_full');
+    expect((await pool.mount('healthy-queued', code, { rev: 1 })).type).toBe('tree_full');
+
+    // Dispatch hung event on slow-widget AND queue a healthy sibling event behind it
+    const [slowRes, healthyRes] = await Promise.all([
+      pool.dispatchEvent('slow-widget', 'h_0', 99),
+      pool.dispatchEvent('healthy-queued', 'h_0', 42),
+    ]);
+
+    expect(slowRes.type).toBe('error');
+    if (slowRes.type === 'error') {
+      expect(slowRes.code).toBe('WATCHDOG_TIMEOUT');
+    }
+    expect(healthyRes.type).toBe('tree_patch');
+    expect(terminatedSlots).toEqual([0]);
+    expect(faultedEvents).toEqual([{ id: 'slow-widget', code: 'WATCHDOG_TIMEOUT' }]);
+    expect(pool.isFaulted('slow-widget')).toBe(true);
+    expect(pool.isFaulted('healthy-queued')).toBe(false);
+    expect(pool.getStateSnapshot('healthy-queued')?.['root#0']).toBe(42);
+
+    // dispose() must immediately resolve queued (not-yet-sent) RPCs with POOL_DISPOSED
+    const holdPool = new QuickJsWorkerPool({
+      poolSize: 1,
+      watchdogMs: 5_000,
+      workerFactory: () =>
+        createRealQuickJsTestWorker({
+          shouldHang: (req) => req.type === 'event',
+        }),
+    });
+    pools.push(holdPool);
+    expect((await holdPool.mount('w-dispose', code, { rev: 1 })).type).toBe('tree_full');
+    const inFlight = holdPool.dispatchEvent('w-dispose', 'h_0', 1);
+    const queued = holdPool.dispatchEvent('w-dispose', 'h_0', 2);
+    holdPool.dispose();
+
+    const [rInFlight, rQueued] = await Promise.all([inFlight, queued]);
+    expect(rInFlight.type).toBe('error');
+    expect(rQueued.type).toBe('error');
+    if (rInFlight.type === 'error') expect(rInFlight.code).toBe('POOL_DISPOSED');
+    if (rQueued.type === 'error') expect(rQueued.code).toBe('POOL_DISPOSED');
   });
 });

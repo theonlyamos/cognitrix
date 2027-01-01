@@ -1213,4 +1213,141 @@ return (
       engine.dispose();
     }
   });
+
+  it('end-to-end: QuickJS ActionBar per-button onClick callbacks and top-level onAction fallback execute on click', async () => {
+    const { QuickJsSandboxEngine } = await import('@/workers/quickjsSandboxEngine');
+    const { applyVdomPatch } = await import('@/lib/vdomProtocol');
+    const engine = new QuickJsSandboxEngine();
+    try {
+      const code = `
+        export default function CounterActions() {
+          const [count, setCount] = useState(5);
+          return (
+            <Stack gap="sm">
+              <Metric label="Count" value={count} />
+              <ActionBar
+                onAction={(ev) => {
+                  if (ev && ev.action === "double") setCount((c) => c * 2);
+                }}
+                buttons={[
+                  { label: "Reset", kind: "event", onClick: () => setCount(0) },
+                  { label: "Add Ten", onClick: () => setCount((c) => c + 10) },
+                  { label: "Double", kind: "event", action: "double" },
+                ]}
+              />
+            </Stack>
+          );
+        }
+      `;
+      const mounted = await engine.handleRequest({
+        type: 'mount',
+        requestId: 'ab-e2e-m1',
+        instanceId: 'ab-e2e',
+        code,
+        rev: 1,
+      });
+      expect(mounted.type).toBe('tree_full');
+      if (mounted.type !== 'tree_full' || !mounted.tree) return;
+
+      let currentTree: VNode | null = mounted.tree;
+      let pendingEvent: Promise<void> | null = null;
+      const handleEvent: PrimitiveRendererProps['onEvent'] = (handlerId, payload) => {
+        pendingEvent = (async () => {
+          const res = await engine.handleRequest({
+            type: 'event',
+            requestId: 'ab-e2e-ev',
+            instanceId: 'ab-e2e',
+            handlerId,
+            payload,
+          });
+          expect(res.type).toBe('tree_patch');
+          if (res.type === 'tree_patch') {
+            currentTree = applyVdomPatch(currentTree, res.ops);
+          }
+        })();
+      };
+
+      const { rerender } = render(
+        <PrimitiveRenderer root={currentTree} onEvent={handleEvent} />,
+      );
+      expect(screen.getByText('5')).toBeInTheDocument();
+
+      // Click button with per-button onClick and no explicit kind -> 5 + 10 = 15
+      fireEvent.click(screen.getByRole('button', { name: 'Add Ten' }));
+      expect(pendingEvent).not.toBeNull();
+      await pendingEvent;
+      pendingEvent = null;
+      rerender(<PrimitiveRenderer root={currentTree} onEvent={handleEvent} />);
+      expect(screen.getByText('15')).toBeInTheDocument();
+
+      // Click button with kind: 'event' falling back to top-level onAction -> 15 * 2 = 30
+      fireEvent.click(screen.getByRole('button', { name: 'Double' }));
+      expect(pendingEvent).not.toBeNull();
+      await pendingEvent;
+      pendingEvent = null;
+      rerender(<PrimitiveRenderer root={currentTree} onEvent={handleEvent} />);
+      expect(screen.getByText('30')).toBeInTheDocument();
+
+      // Click button with kind: 'event' + per-button onClick -> 0
+      fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
+      expect(pendingEvent).not.toBeNull();
+      await pendingEvent;
+      rerender(<PrimitiveRenderer root={currentTree} onEvent={handleEvent} />);
+      expect(screen.getByText('0')).toBeInTheDocument();
+    } finally {
+      engine.dispose();
+    }
+  });
+
+  it('matches backend hydration identifier precedence for ArtifactImage (artifactId > nodeId > id) and FilePreview (fileId > artifactId > nodeId > id)', () => {
+    const tree = el('Stack', {}, [
+      el('ArtifactImage', {
+        artifactId: 'canonical-img',
+        nodeId: 'other-img',
+        id: 'third-img',
+        alt: 'Canonical Image',
+      }),
+      el('FilePreview', {
+        fileId: 'canonical-file',
+        artifactId: 'other-file',
+        nodeId: 'third-file',
+        id: 'fourth-file',
+      }),
+    ]);
+
+    const hydrations: Record<string, HydrationPayload> = {
+      'canonical-img': {
+        nodeId: 'canonical-img',
+        status: 'ready',
+        data: { url: TINY_PNG, alt: 'Canonical Image' },
+      },
+      'other-img': {
+        nodeId: 'other-img',
+        status: 'pending',
+      },
+      'canonical-file': {
+        nodeId: 'canonical-file',
+        status: 'ready',
+        data: {
+          filename: 'canonical-report.pdf',
+          sizeBytes: 4096,
+          url: '/api/v1/artifacts/f-canon/download',
+        },
+      },
+      'other-file': {
+        nodeId: 'other-file',
+        status: 'pending',
+      },
+    };
+
+    render(<PrimitiveRenderer root={tree} hydrations={hydrations} />);
+
+    expect(screen.getByTestId('artifact-image-ready')).toBeInTheDocument();
+    expect(screen.getByAltText('Canonical Image')).toHaveAttribute('src', TINY_PNG);
+    expect(screen.queryByTestId('artifact-image-pending')).not.toBeInTheDocument();
+
+    const fileEl = screen.getByTestId('file-preview-ready');
+    expect(within(fileEl).getByText('canonical-report.pdf')).toBeInTheDocument();
+    expect(screen.queryByTestId('file-preview-pending')).not.toBeInTheDocument();
+  });
 });

@@ -379,6 +379,42 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
         }
       }
 
+      if (raw.type === "ActionBar" && rawProps) {
+        const listKey = Array.isArray(rawProps.buttons)
+          ? "buttons"
+          : Array.isArray(rawProps.actions)
+            ? "actions"
+            : null;
+        if (listKey !== null) {
+          const rawButtons = rawProps[listKey];
+          let validButtons = 0;
+          for (let i = 0; i < rawButtons.length && validButtons < 6; i += 1) {
+            const btn = rawButtons[i];
+            if (!btn || typeof btn !== "object" || Array.isArray(btn)) continue;
+            const lbl =
+              typeof btn.label === "string"
+                ? btn.label.trim()
+                : typeof btn.label === "number" && Number.isFinite(btn.label)
+                  ? String(btn.label)
+                  : "";
+            if (!lbl) continue;
+            validButtons += 1;
+            const cb =
+              typeof btn.onClick === "function"
+                ? btn.onClick
+                : typeof btn.onAction === "function"
+                  ? btn.onAction
+                  : typeof btn.onPress === "function"
+                    ? btn.onPress
+                    : null;
+            if (cb !== null) {
+              elementHandlers["onAction" + i] = registerHandler(cb);
+              hasHandlers = true;
+            }
+          }
+        }
+      }
+
       const children = normalizeChildren(raw.children || [], nodePath, depth + 1);
       const el = {
         kind: "element",
