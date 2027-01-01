@@ -1,0 +1,161 @@
+"""Tests for live computer-use preview thumbnails and coordinates."""
+from __future__ import annotations
+
+import base64
+import io
+
+from PIL import Image
+
+from cognitrix.sessions import run_preview
+from cognitrix.tools.misc import coords_normalized
+
+
+def _make_png_data_url(width: int, height: int, mode: str = 'RGBA') -> str:
+    img = Image.new(mode, (width, height), (20, 120, 220, 255) if mode == 'RGBA' else (20, 120, 220))
+    buf = io.BytesIO()
+    img.save(buf, format='PNG')
+    return 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode('ascii')
+
+
+def test_make_thumbnail_data_url_resizes_and_preserves_aspect_ratio():
+    data_url = _make_png_data_url(960, 540, mode='RGBA')
+    out = run_preview.make_thumbnail_data_url(data_url, max_width=480, quality=70)
+    assert out is not None
+    thumb_url, w, h = out
+    assert thumb_url.startswith('data:image/jpeg;base64,')
+    assert (w, h) == (480, 270)
+
+    # Verify JPEG bytes decode cleanly as RGB
+    raw = base64.b64decode(thumb_url.split(',', 1)[1])
+    with Image.open(io.BytesIO(raw)) as decoded:
+        assert decoded.format == 'JPEG'
+        assert decoded.size == (480, 270)
+
+    # Smaller image is not upscaled
+    small_url = _make_png_data_url(200, 100, mode='RGB')
+    small_out = run_preview.make_thumbnail_data_url(small_url, max_width=480)
+    assert small_out is not None
+    assert small_out[1:] == (200, 100)
+
+
+def test_make_thumbnail_data_url_handles_invalid_inputs():
+    assert run_preview.make_thumbnail_data_url('') is None
+    assert run_preview.make_thumbnail_data_url('https://example.com/a.png') is None
+    assert run_preview.make_thumbnail_data_url('data:image/png;base64,!!!not-base64!!!') is None
+    assert run_preview.make_thumbnail_data_url('data:image/png;base64,' + base64.b64encode(b'notanimage').decode()) is None
+    assert run_preview.make_thumbnail_data_url(_make_png_data_url(100, 100), max_width=0) is None
+
+
+def test_extract_window_label():
+    assert run_preview.extract_window_label(
+        'look_at_window',
+        {'window_id': 3},
+        "Window 3 'Chrome', snapshot snap_1.\nControls (1 of 1):",
+    ) == 'Chrome'
+
+    assert run_preview.extract_window_label(
+        'look_at_window',
+        {'window_id': 4},
+        'Window 4 "Bob\'s Editor", snapshot snap_2.',
+    ) == "Bob's Editor"
+
+    assert run_preview.extract_window_label(
+        'open_app',
+        {'target': 'Notepad'},
+        "Opened 'Notepad', but no new window appeared.",
+    ) == 'Notepad'
+
+    assert run_preview.extract_window_label(
+        'show_screenshot',
+        {'window_id': 9},
+        "Showed the person a screenshot of 'Settings' (800x600).",
+    ) == 'Settings'
+
+    assert run_preview.extract_window_label('click_in_window', {'window_id': 5}, '') == 'Window 5'
+    assert run_preview.extract_window_label('open_app', {'app': 'Firefox'}, '') == 'Firefox'
+    assert run_preview.extract_window_label('take_screenshot', {}, '') == 'Screen'
+
+
+def test_extract_click_point_and_drag():
+    assert run_preview.extract_click_point(
+        'click_in_window',
+        {'window_id': 1, 'x': 320, 'y': 240},
+        'clicked: left at (320, 240)\nScreenshot attached (0-1000 grid).',
+    ) == {'x': 320, 'y': 240, 'normalized': True}
+
+    assert run_preview.extract_click_point(
+        'type_in_window',
+        {'window_id': 1, 'text': 'hello', 'x': 100, 'y': 50},
+        'typed\nScreenshot attached: 1280x720 pixels.',
+    ) == {'x': 100, 'y': 50, 'normalized': False}
+
+    assert run_preview.extract_click_point(
+        'drag_in_window',
+        {'window_id': 1, 'from_x': 10, 'from_y': 20, 'to_x': 300, 'to_y': 400},
+        '',
+    ) == {'x': 300, 'y': 400, 'from_x': 10, 'from_y': 20, 'normalized': False}
+
+    # ContextVar fallback when result text is silent
+    token = coords_normalized.set(True)
+    try:
+        assert run_preview.extract_click_point('move_mouse_in_window', {'x': 500, 'y': 500}, '') == {
+            'x': 500,
+            'y': 500,
+            'normalized': True,
+        }
+    finally:
+        coords_normalized.reset(token)
+
+    assert run_preview.extract_click_point('click_element', {'window_id': 1, 'element': 2}, '') is None
+    assert run_preview.extract_click_point('click_in_window', {'x': True, 'y': 10}, '') is None
+
+
+def test_build_preview_event():
+    img_url = _make_png_data_url(800, 600)
+
+    # Non-preview tool returns None
+    assert run_preview.build_preview_event('read_file', {'path': 'a.py'}, '', images=[img_url]) is None
+
+    # Preview tool with neither image nor point returns None
+    assert run_preview.build_preview_event('wait_in_window', {'window_id': 2, 'ms': 500}, 'Waited 500ms.') is None
+
+    # Image only (look_at_window)
+    ev1 = run_preview.build_preview_event(
+        'look_at_window',
+        {'window_id': 3},
+        "Window 3 'Chrome', snapshot s1.",
+        images=[img_url],
+        session_id='sess-1',
+    )
+    assert ev1 is not None
+    assert ev1['type'] == 'run_preview'
+    assert ev1['session_id'] == 'sess-1'
+    assert ev1['window_label'] == 'Chrome'
+    assert ev1['window_id'] == 3
+    assert ev1['width'] == 480
+    assert ev1['height'] == 360
+    assert ev1['image'].startswith('data:image/jpeg;base64,')
+    assert 'point' not in ev1
+
+    # Point only (click_in_window with Title-Cased name)
+    ev2 = run_preview.build_preview_event(
+        'Click In Window',
+        {'window_id': 3, 'x': 120, 'y': 220},
+        'clicked',
+    )
+    assert ev2 is not None
+    assert ev2['type'] == 'run_preview'
+    assert ev2['window_label'] == 'Window 3'
+    assert ev2['point'] == {'x': 120, 'y': 220, 'normalized': False}
+    assert 'image' not in ev2
+
+    # Drag with MCP prefix and image
+    ev3 = run_preview.build_preview_event(
+        'mcp__cognitrix__drag_in_window',
+        {'window_id': 8, 'from_x': 50, 'from_y': 60, 'to_x': 150, 'to_y': 160},
+        'Screenshot attached (0-1000 grid).',
+        images=[img_url],
+    )
+    assert ev3 is not None
+    assert ev3['point'] == {'x': 150, 'y': 160, 'from_x': 50, 'from_y': 60, 'normalized': True}
+    assert ev3['image'].startswith('data:image/jpeg;base64,')
