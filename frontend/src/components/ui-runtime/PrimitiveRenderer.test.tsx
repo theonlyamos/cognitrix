@@ -2,7 +2,8 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '@/lib/api';
-import { validateVNodeTree } from '@/lib/vdomProtocol';
+import { applyVdomPatch, validateVNodeTree } from '@/lib/vdomProtocol';
+import { QuickJsSandboxEngine } from '@/workers/quickjsSandboxEngine';
 import { GestureGate, createRafCoalescer } from './gestureGate';
 
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -1653,5 +1654,92 @@ return (
     fireEvent.click(singleTab);
     expect(screen.getByText('Headline')).toBeInTheDocument();
     expect(screen.getByText('42')).toBeInTheDocument();
+  });
+
+  it('preserves uncontrolled Tabs state across keyed local component reorder via QuickJS + PrimitiveRenderer', async () => {
+    const engine = new QuickJsSandboxEngine();
+    try {
+      const code = `
+        function Child({ label }) {
+          return (
+            <Tabs
+              defaultTab="one"
+              tabs={[
+                { id: "one", label: label + " First", content: label + " First Panel" },
+                { id: "two", label: label + " Second", content: label + " Second Panel" },
+              ]}
+            />
+          );
+        }
+        export default function ReorderTabsApp() {
+          const [reversed, setReversed] = useState(false);
+          const items = reversed
+            ? [<Child key="b" label="B" />, <Child key="a" label="A" />]
+            : [<Child key="a" label="A" />, <Child key="b" label="B" />];
+          return (
+            <Stack>
+              <Toggle label="Reverse" checked={reversed} onChange={setReversed} />
+              {items}
+            </Stack>
+          );
+        }
+      `;
+
+      const mounted = await engine.handleRequest({
+        type: 'mount',
+        requestId: 'reconcile-m1',
+        instanceId: 'reconcile-local-comp-tabs',
+        code,
+        rev: 1,
+      });
+      expect(mounted.type).toBe('tree_full');
+      if (mounted.type !== 'tree_full' || !mounted.tree || mounted.tree.kind !== 'element') return;
+
+      let tree: VNode | null = mounted.tree;
+      const reverseHandler = (mounted.tree.children[0] as VElementNode).handlers?.onChange;
+      expect(reverseHandler).toBeTruthy();
+
+      const { rerender } = render(<PrimitiveRenderer root={tree} />);
+
+      // Initial state: both A and B are on their first tab
+      expect(screen.getByRole('tab', { name: 'A First' })).toHaveAttribute('aria-selected', 'true');
+      expect(screen.getByRole('tab', { name: 'B First' })).toHaveAttribute('aria-selected', 'true');
+      expect(screen.getByText('A First Panel')).toBeInTheDocument();
+      expect(screen.getByText('B First Panel')).toBeInTheDocument();
+
+      // Select the second tab on Child A (uncontrolled host Tabs state)
+      const aSecondTab = screen.getByRole('tab', { name: 'A Second' });
+      fireEvent.mouseDown(aSecondTab, { button: 0, ctrlKey: false });
+      fireEvent.click(aSecondTab);
+      expect(aSecondTab).toHaveAttribute('aria-selected', 'true');
+      expect(screen.getByText('A Second Panel')).toBeInTheDocument();
+      expect(screen.getByRole('tab', { name: 'B First' })).toHaveAttribute('aria-selected', 'true');
+
+      // Reverse [A, B] -> [B, A] in QuickJS and apply the resulting VDOM patch
+      const reversedRes = await engine.handleRequest({
+        type: 'event',
+        requestId: 'reconcile-e1',
+        instanceId: 'reconcile-local-comp-tabs',
+        handlerId: reverseHandler!,
+        payload: true,
+      });
+      expect(reversedRes.type).toBe('tree_patch');
+      if (reversedRes.type !== 'tree_patch') return;
+      tree = applyVdomPatch(tree, reversedRes.ops);
+
+      rerender(<PrimitiveRenderer root={tree} />);
+
+      // Verify order actually flipped (B now appears before A in DOM)
+      const tabsInDomOrder = screen.getAllByRole('tab').map((elNode) => elNode.textContent);
+      expect(tabsInDomOrder).toEqual(['B First', 'B Second', 'A First', 'A Second']);
+
+      // Child A MUST keep its second tab selected and Child B MUST stay on its first tab
+      expect(screen.getByRole('tab', { name: 'A Second' })).toHaveAttribute('aria-selected', 'true');
+      expect(screen.getByText('A Second Panel')).toBeInTheDocument();
+      expect(screen.getByRole('tab', { name: 'B First' })).toHaveAttribute('aria-selected', 'true');
+      expect(screen.getByText('B First Panel')).toBeInTheDocument();
+    } finally {
+      engine.dispose();
+    }
   });
 });

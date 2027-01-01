@@ -11,6 +11,7 @@ import {
 import {
   applyVdomPatch,
   type VElementNode,
+  type VFragmentNode,
   type VNode,
   type WorkerRequest,
   type WorkerResponse,
@@ -889,10 +890,21 @@ describe('QuickJsSandboxEngine (real QuickJS-WASM)', () => {
     expect(mounted.type).toBe('tree_full');
     if (mounted.type !== 'tree_full' || !mounted.tree || mounted.tree.kind !== 'element') return;
 
+    const unwrapKeyedComp = (node: VNode, expectedKey: string): VElementNode => {
+      expect(node.kind).toBe('fragment');
+      if (node.kind !== 'fragment') {
+        throw new Error(`Expected keyed fragment wrapper, got ${node.kind}`);
+      }
+      expect(node.key).toBe(expectedKey);
+      expect(node.children).toHaveLength(1);
+      expect(node.children[0].kind).toBe('element');
+      return node.children[0] as VElementNode;
+    };
+
     let tree: VNode | null = mounted.tree;
     const orderHandler = (mounted.tree.children[0] as VElementNode).handlers?.onChange;
-    const itemA = mounted.tree.children[1] as VElementNode;
-    const itemB = mounted.tree.children[2] as VElementNode;
+    const itemA = unwrapKeyedComp(mounted.tree.children[1], 'a');
+    const itemB = unwrapKeyedComp(mounted.tree.children[2], 'b');
     expect(itemA.props.label).toBe('a');
     expect(itemA.props.value).toBe('init-a');
     expect(itemB.props.label).toBe('b');
@@ -911,7 +923,7 @@ describe('QuickJsSandboxEngine (real QuickJS-WASM)', () => {
     tree = applyVdomPatch(tree, editA.ops);
     expect(tree?.kind).toBe('element');
     if (tree?.kind !== 'element') return;
-    expect((tree.children[1] as VElementNode).props.value).toBe('edited-a');
+    expect(unwrapKeyedComp(tree.children[1], 'a').props.value).toBe('edited-a');
 
     // Reorder ["a", "b"] -> ["b", "a"]
     const reorder = await engine.handleRequest({
@@ -926,10 +938,10 @@ describe('QuickJsSandboxEngine (real QuickJS-WASM)', () => {
     tree = applyVdomPatch(tree, reorder.ops);
     expect(tree?.kind).toBe('element');
     if (tree?.kind !== 'element') return;
-    expect((tree.children[1] as VElementNode).props.label).toBe('b');
-    expect((tree.children[1] as VElementNode).props.value).toBe('init-b');
-    expect((tree.children[2] as VElementNode).props.label).toBe('a');
-    expect((tree.children[2] as VElementNode).props.value).toBe('edited-a');
+    expect(unwrapKeyedComp(tree.children[1], 'b').props.label).toBe('b');
+    expect(unwrapKeyedComp(tree.children[1], 'b').props.value).toBe('init-b');
+    expect(unwrapKeyedComp(tree.children[2], 'a').props.label).toBe('a');
+    expect(unwrapKeyedComp(tree.children[2], 'a').props.value).toBe('edited-a');
 
     // Insert "c" at front -> ["c", "b", "a"]
     const insert = await engine.handleRequest({
@@ -944,9 +956,9 @@ describe('QuickJsSandboxEngine (real QuickJS-WASM)', () => {
     tree = applyVdomPatch(tree, insert.ops);
     expect(tree?.kind).toBe('element');
     if (tree?.kind !== 'element') return;
-    expect((tree.children[1] as VElementNode).props.value).toBe('init-c');
-    expect((tree.children[2] as VElementNode).props.value).toBe('init-b');
-    expect((tree.children[3] as VElementNode).props.value).toBe('edited-a');
+    expect(unwrapKeyedComp(tree.children[1], 'c').props.value).toBe('init-c');
+    expect(unwrapKeyedComp(tree.children[2], 'b').props.value).toBe('init-b');
+    expect(unwrapKeyedComp(tree.children[3], 'a').props.value).toBe('edited-a');
 
     // Filter down to ["a"]
     const filter = await engine.handleRequest({
@@ -962,8 +974,8 @@ describe('QuickJsSandboxEngine (real QuickJS-WASM)', () => {
     expect(tree?.kind).toBe('element');
     if (tree?.kind !== 'element') return;
     expect(tree.children).toHaveLength(2);
-    expect((tree.children[1] as VElementNode).props.label).toBe('a');
-    expect((tree.children[1] as VElementNode).props.value).toBe('edited-a');
+    expect(unwrapKeyedComp(tree.children[1], 'a').props.label).toBe('a');
+    expect(unwrapKeyedComp(tree.children[1], 'a').props.value).toBe('edited-a');
   });
 
   it('registers ActionBar per-button onClick callbacks under protocol-valid handler names and executes them', async () => {
@@ -2176,15 +2188,18 @@ return (
       const incHandler = tabTwoContent.handlers?.onAction0;
       expect(incHandler).toMatch(/^h_[0-9]+$/);
 
-      const tabThreeContent = tabsProp[2].content as VElementNode[];
+      const tabThreeContent = tabsProp[2].content as VNode[];
       expect(Array.isArray(tabThreeContent)).toBe(true);
       expect(tabThreeContent).toHaveLength(2);
       expect(tabThreeContent[0].kind).toBe('element');
-      expect(tabThreeContent[0].key).toBe('a');
-      expect(tabThreeContent[0].props.value).toBe(0);
-      expect(tabThreeContent[1].kind).toBe('element');
-      expect(tabThreeContent[1].tag).toBe('Metric');
-      expect(tabThreeContent[1].props.value).toBe('helper-ready:0');
+      expect((tabThreeContent[0] as VElementNode).key).toBe('a');
+      expect((tabThreeContent[0] as VElementNode).props.value).toBe(0);
+      expect(tabThreeContent[1].kind).toBe('fragment');
+      const helperWrap = tabThreeContent[1] as VFragmentNode;
+      expect(helperWrap.key).toBe('b');
+      expect(helperWrap.children).toHaveLength(1);
+      expect((helperWrap.children[0] as VElementNode).tag).toBe('Metric');
+      expect((helperWrap.children[0] as VElementNode).props.value).toBe('helper-ready:0');
 
       // Non-__uiEl plain object content is omitted
       expect(tabsProp[3].content).toBeUndefined();
@@ -2206,9 +2221,12 @@ return (
 
       const updatedTabs = tree.props.tabs as Array<Record<string, unknown>>;
       expect((updatedTabs[0].content as VElementNode).props.value).toBe(43);
-      const updatedArray = updatedTabs[2].content as VElementNode[];
-      expect(updatedArray[0].props.value).toBe(1);
-      expect(updatedArray[1].props.value).toBe('helper-ready:1');
+      const updatedArray = updatedTabs[2].content as VNode[];
+      expect((updatedArray[0] as VElementNode).props.value).toBe(1);
+      expect(updatedArray[1].kind).toBe('fragment');
+      const updatedHelperWrap = updatedArray[1] as VFragmentNode;
+      expect(updatedHelperWrap.key).toBe('b');
+      expect((updatedHelperWrap.children[0] as VElementNode).props.value).toBe('helper-ready:1');
     } finally {
       engine.dispose();
     }
@@ -2327,6 +2345,164 @@ return (
     expect(futureNextGen.type).toBe('error');
     if (futureNextGen.type === 'error') {
       expect(futureNextGen.code).toBe('RUNTIME_ERROR');
+    }
+  });
+
+  it('preserves local component keys in materialized VDOM for plain elements, inner-keyed elements, fragments/arrays, and text while preserving guest hook state across reorder', async () => {
+    const engine = new QuickJsSandboxEngine();
+    try {
+      const code = `
+        function PlainEl({ label }) {
+          const [count, setCount] = useState(0);
+          return (
+            <ActionBar
+              buttons={[{ label: label + ":" + count, onClick: () => setCount((c) => c + 1) }]}
+            />
+          );
+        }
+        function InnerKeyedEl() {
+          return <Metric key="inner-metric-key" label="Inner" value="42" />;
+        }
+        function FragComp() {
+          return (
+            <>
+              <Metric label="Frag1" value="1" />
+              <Metric label="Frag2" value="2" />
+            </>
+          );
+        }
+        function ArrayComp() {
+          return [<Metric key="arr-1" label="Arr1" value="10" />, <Metric key="arr-2" label="Arr2" value="20" />];
+        }
+        function TextComp() {
+          return "hello-text";
+        }
+        function NullComp() {
+          return null;
+        }
+        export default function App() {
+          const [reversed, setReversed] = useState(false);
+          const pair = reversed
+            ? [<PlainEl key="b" label="B" />, <PlainEl key="a" label="A" />]
+            : [<PlainEl key="a" label="A" />, <PlainEl key="b" label="B" />];
+          return (
+            <Stack>
+              <Toggle label="Reverse" checked={reversed} onChange={setReversed} />
+              {pair}
+              <InnerKeyedEl key="outer-inner" />
+              <FragComp key="outer-frag" />
+              <ArrayComp key="outer-arr" />
+              <TextComp key="outer-text" />
+              <NullComp key="outer-null" />
+            </Stack>
+          );
+        }
+      `;
+
+      const mounted = await engine.handleRequest({
+        type: 'mount',
+        requestId: 'comp-key-m1',
+        instanceId: 'comp-key-shapes',
+        code,
+        rev: 1,
+      });
+      expect(mounted.type).toBe('tree_full');
+      if (mounted.type !== 'tree_full' || !mounted.tree || mounted.tree.kind !== 'element') return;
+
+      let tree: VNode | null = mounted.tree;
+      // Children: Toggle, PlainEl("a"), PlainEl("b"), InnerKeyedEl, FragComp, ArrayComp, TextComp (NullComp omitted)
+      expect(mounted.tree.children).toHaveLength(7);
+
+      // 1. Plain element return wrapped in keyed fragment
+      const wrapA = mounted.tree.children[1] as VFragmentNode;
+      expect(wrapA.kind).toBe('fragment');
+      expect(wrapA.key).toBe('a');
+      expect(wrapA.children).toHaveLength(1);
+      const actionA = wrapA.children[0] as VElementNode;
+      expect(actionA.kind).toBe('element');
+      expect(actionA.tag).toBe('ActionBar');
+      expect((actionA.props.buttons as Array<{ label: string }>)[0].label).toBe('A:0');
+
+      const wrapB = mounted.tree.children[2] as VFragmentNode;
+      expect(wrapB.kind).toBe('fragment');
+      expect(wrapB.key).toBe('b');
+
+      // 2. Element with its own inner key preserves BOTH outer component key and inner element key
+      const wrapInner = mounted.tree.children[3] as VFragmentNode;
+      expect(wrapInner.kind).toBe('fragment');
+      expect(wrapInner.key).toBe('outer-inner');
+      expect(wrapInner.children).toHaveLength(1);
+      const innerEl = wrapInner.children[0] as VElementNode;
+      expect(innerEl.kind).toBe('element');
+      expect(innerEl.key).toBe('inner-metric-key');
+
+      // 3. Fragment return preserves outer component key around inner fragment
+      const wrapFrag = mounted.tree.children[4] as VFragmentNode;
+      expect(wrapFrag.kind).toBe('fragment');
+      expect(wrapFrag.key).toBe('outer-frag');
+      expect(wrapFrag.children).toHaveLength(1);
+      expect(wrapFrag.children[0].kind).toBe('fragment');
+      expect((wrapFrag.children[0] as VFragmentNode).children).toHaveLength(2);
+
+      // 4. Array return preserves outer component key and inner element keys
+      const wrapArr = mounted.tree.children[5] as VFragmentNode;
+      expect(wrapArr.kind).toBe('fragment');
+      expect(wrapArr.key).toBe('outer-arr');
+      expect(wrapArr.children).toHaveLength(1);
+      const innerArrFrag = wrapArr.children[0] as VFragmentNode;
+      expect(innerArrFrag.kind).toBe('fragment');
+      expect((innerArrFrag.children[0] as VElementNode).key).toBe('arr-1');
+      expect((innerArrFrag.children[1] as VElementNode).key).toBe('arr-2');
+
+      // 5. Text return preserves outer component key around text node
+      const wrapText = mounted.tree.children[6] as VFragmentNode;
+      expect(wrapText.kind).toBe('fragment');
+      expect(wrapText.key).toBe('outer-text');
+      expect(wrapText.children).toEqual([{ kind: 'text', text: 'hello-text' }]);
+
+      // Increment A's guest hook state, then reverse [A, B] -> [B, A]
+      const incA = await engine.handleRequest({
+        type: 'event',
+        requestId: 'comp-key-e1',
+        instanceId: 'comp-key-shapes',
+        handlerId: actionA.handlers!.onAction0!,
+        payload: { index: 0, label: 'A:0' },
+      });
+      expect(incA.type).toBe('tree_patch');
+      if (incA.type !== 'tree_patch') return;
+      tree = applyVdomPatch(tree, incA.ops);
+
+      const reverseHandler = (mounted.tree.children[0] as VElementNode).handlers!.onChange!;
+      const revRes = await engine.handleRequest({
+        type: 'event',
+        requestId: 'comp-key-e2',
+        instanceId: 'comp-key-shapes',
+        handlerId: reverseHandler,
+        payload: true,
+      });
+      expect(revRes.type).toBe('tree_patch');
+      if (revRes.type !== 'tree_patch') return;
+      tree = applyVdomPatch(tree, revRes.ops);
+      expect(tree?.kind).toBe('element');
+      if (tree?.kind !== 'element') return;
+
+      const firstAfter = tree.children[1] as VFragmentNode;
+      const secondAfter = tree.children[2] as VFragmentNode;
+      expect(firstAfter.kind).toBe('fragment');
+      expect(firstAfter.key).toBe('b');
+      expect(
+        ((firstAfter.children[0] as VElementNode).props.buttons as Array<{ label: string }>)[0]
+          .label,
+      ).toBe('B:0');
+
+      expect(secondAfter.kind).toBe('fragment');
+      expect(secondAfter.key).toBe('a');
+      expect(
+        ((secondAfter.children[0] as VElementNode).props.buttons as Array<{ label: string }>)[0]
+          .label,
+      ).toBe('A:1');
+    } finally {
+      engine.dispose();
     }
   });
 });

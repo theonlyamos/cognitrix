@@ -379,7 +379,19 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
           currentCompKey = prevKey;
           currentHookIndex = prevIdx;
         }
-        return materialize(rendered, compPath, "", compHandlerPath, "", depth + 1, null);
+        const renderedNode = materialize(
+          rendered,
+          compPath,
+          "",
+          compHandlerPath,
+          "",
+          depth + 1,
+          null,
+        );
+        if (explicitKey !== undefined && renderedNode !== null) {
+          return { kind: "fragment", key: explicitKey, children: [renderedNode] };
+        }
+        return renderedNode;
       }
 
       if (typeof raw.type !== "string" || !ALLOWED_TAGS[raw.type]) {
