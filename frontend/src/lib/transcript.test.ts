@@ -311,3 +311,96 @@ describe('saved reasoning', () => {
     expect(reply.thinkingMs).toBeUndefined();
   });
 });
+
+describe('persisted Phase 2 ui_blocks restoration', () => {
+  it('preserves ready and fallback ui_blocks (including hydrations) across parseChatEntries and toChatMessages', () => {
+    const messages = toChatMessages(parseChatEntries([
+      { role: 'user', type: 'text', content: 'Show revenue and fallback' },
+      {
+        role: 'assistant',
+        type: 'tool_calls',
+        content: 'Previewing...',
+        tool_calls: [{ name: 'fetch_metrics', tool_call_id: 't1', arguments: {} }],
+        ui_blocks: [
+          {
+            block_id: 'preamble-ui',
+            title: 'Preamble Chart',
+            source: 'export default function App() { return <Chart source="m1" />; }',
+            markdown_fallback: '### Preamble Chart',
+            status: 'ready',
+            hydrated: {
+              m1: {
+                type: 'ui_hydrate',
+                block_id: 'preamble-ui',
+                node_id: 'm1',
+                status: 'ready',
+                data: { labels: ['Q1'], series: [{ name: 'Rev', values: [10] }] },
+              },
+            },
+          },
+        ],
+      },
+      { role: 'tool', tool_call_id: 't1', content: 'done', outcome: { status: 'success' } },
+      {
+        role: 'assistant',
+        type: 'text',
+        content: '```cognitrix-ui id="final-ui" title="Final"\nexport default function App() { return <Metric label="ARR" value="$1M" />; }\n```',
+        ui_blocks: [
+          {
+            block_id: 'final-ui',
+            title: 'Final',
+            source: 'export default function App() { return <Metric label="ARR" value="$1M" />; }',
+            markdown_fallback: '### Final\n\n- **ARR**: $1M',
+            status: 'ready',
+            hydrated: {},
+          },
+          {
+            block_id: 'rejected-ui',
+            title: 'Unsafe',
+            source: '',
+            markdown_fallback: '### Unsafe\n\n*[Interactive view unavailable]*',
+            status: 'fallback',
+            summary: 'rejected: eval is forbidden',
+            hydrated: {},
+          },
+          {
+            block_id: '../evil',
+            source: 'bad',
+            status: 'ready',
+          },
+        ],
+      },
+    ]));
+
+    expect(messages[1].role).toBe('assistant');
+    expect(messages[1].uiBlocks?.['preamble-ui']).toMatchObject({
+      blockId: 'preamble-ui',
+      title: 'Preamble Chart',
+      complete: true,
+      hydrations: {
+        m1: {
+          nodeId: 'm1',
+          status: 'ready',
+          data: { labels: ['Q1'], series: [{ name: 'Rev', values: [10] }] },
+        },
+      },
+    });
+
+    const finalMsg = messages[3];
+    expect(finalMsg.role).toBe('assistant');
+    expect(finalMsg.uiBlocks?.['final-ui']).toMatchObject({
+      blockId: 'final-ui',
+      title: 'Final',
+      complete: true,
+      fallbackMarkdown: '### Final\n\n- **ARR**: $1M',
+    });
+    expect(finalMsg.uiBlocks?.['rejected-ui']).toMatchObject({
+      blockId: 'rejected-ui',
+      source: '',
+      complete: true,
+      fallbackReason: 'eval is forbidden',
+      fallbackMarkdown: '### Unsafe\n\n*[Interactive view unavailable]*',
+    });
+    expect(finalMsg.uiBlocks?.['../evil']).toBeUndefined();
+  });
+});

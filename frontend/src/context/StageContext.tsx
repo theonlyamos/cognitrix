@@ -227,7 +227,7 @@ function targetEntityId(target: StageTarget): string | undefined {
     case 'usage':
       return target.focus;
     case 'interactive':
-      return target.cardId;
+      return target.cardId ?? target.uiBlockId;
   }
 }
 

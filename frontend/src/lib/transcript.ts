@@ -1,4 +1,9 @@
-import type { ChatMessage, ToolArtifact } from '@/context/SessionContext';
+import {
+  parsePersistedUiBlocks,
+  type ChatMessage,
+  type ToolArtifact,
+  type UiBlockState,
+} from '@/context/SessionContext';
 import { parseCard, type Card } from '@/lib/cards';
 import { parseLookedPage, type SentPage } from '@/lib/pageContent';
 import { parseFileRefs, type ProducedFileRef } from '@/lib/producedFiles';
@@ -39,6 +44,8 @@ export interface BackendChatEntry {
   reasoning_ms?: number;
   /** The content is only the reply's words (sessions/base.py saved_format): a <think> in it is text. */
   words_only?: boolean;
+  /** Phase 2 UI blocks persisted alongside the reply. */
+  ui_blocks?: unknown;
 }
 
 export type TranscriptTool = {
@@ -57,8 +64,8 @@ export type TranscriptTool = {
 
 export type TranscriptEntry =
   | { kind: 'user'; content: string; steered?: boolean; at?: string; seq?: number }
-  | { kind: 'assistant'; content: string; name?: string; live?: boolean; at?: string; durationMs?: number; filesMade?: ProducedFileRef[]; failed?: boolean; thinking?: string; thinkingMs?: number; plain?: boolean; seq?: number }
-  | { kind: 'tool_calls'; content: string; name?: string; tools: TranscriptTool[]; thinking?: string; thinkingMs?: number; plain?: boolean; seq?: number }
+  | { kind: 'assistant'; content: string; name?: string; live?: boolean; at?: string; durationMs?: number; filesMade?: ProducedFileRef[]; failed?: boolean; thinking?: string; thinkingMs?: number; plain?: boolean; uiBlocks?: Record<string, UiBlockState>; seq?: number }
+  | { kind: 'tool_calls'; content: string; name?: string; tools: TranscriptTool[]; thinking?: string; thinkingMs?: number; plain?: boolean; uiBlocks?: Record<string, UiBlockState>; seq?: number }
   | { kind: 'tool_result'; content: string; seq?: number }
   | { kind: 'image'; artifact: ToolArtifact; seq?: number }
   | { kind: 'timing'; label: string; tokens?: string; seq?: number }
@@ -212,6 +219,8 @@ export function parseChatEntries(
     // Coding agent CLIs keep their thinking inline in <think> tags, with only its time saved apart.
     const wordsOnly = role === 'assistant' && m.words_only === true;
     const thought = reasoning ? { thinking: reasoning, plain: true, ...thoughtMs } : { ...thoughtMs, ...(wordsOnly ? { plain: true } : {}) };
+    const uiBlocks = role === 'assistant' ? parsePersistedUiBlocks(m.ui_blocks) : undefined;
+    const uiBlockTag = uiBlocks ? { uiBlocks } : {};
 
     if (role === 'user' && type === 'summary') {
       out.push({ kind: 'summary', content, ...seqTag });
@@ -236,6 +245,7 @@ export function parseChatEntries(
         content,
         name: m.name || undefined,
         ...thought,
+        ...uiBlockTag,
         ...seqTag,
         tools: (m.tool_calls || []).map((tool) => {
           const result = tool.tool_call_id
@@ -258,7 +268,7 @@ export function parseChatEntries(
       });
     } else if (role === 'assistant') {
       // A round that only thought (type 'thinking') has no words, only its thinking.
-      if (content.trim() || reasoning) out.push({ kind: 'assistant', content, name: m.name || undefined, ...thought, ...seqTag, ...(m.turn_error ? { failed: true } : {}) });
+      if (content.trim() || reasoning || uiBlocks) out.push({ kind: 'assistant', content, name: m.name || undefined, ...thought, ...uiBlockTag, ...seqTag, ...(m.turn_error ? { failed: true } : {}) });
     } else if (role === 'tool') {
       if (!m.tool_call_id || !pairedResultIds.has(m.tool_call_id)) {
         out.push({ kind: 'tool_result', content, ...seqTag });
@@ -321,17 +331,19 @@ export function toChatMessages(
         ...(e.thinking ? { thinking: e.thinking } : {}),
         ...(e.thinkingMs ? { thinkingMs: e.thinkingMs } : {}),
         ...(e.plain ? { plain: true } : {}),
+        ...(e.uiBlocks ? { uiBlocks: e.uiBlocks } : {}),
       });
     }
     else if (e.kind === 'tool_calls') {
       // The assistant's preamble (if any) first, then the tools it invoked as a
       // chip row — matches how the live stream renders a tool round.
-      if (e.content.trim() || e.thinking) {
+      if (e.content.trim() || e.thinking || e.uiBlocks) {
         out.push({
           id: idFor(e, '-p'), role: 'assistant', content: e.content, ...who(e.name),
           ...(e.thinking ? { thinking: e.thinking } : {}),
           ...(e.thinkingMs ? { thinkingMs: e.thinkingMs } : {}),
           ...(e.plain ? { plain: true } : {}),
+          ...(e.uiBlocks ? { uiBlocks: e.uiBlocks } : {}),
         });
       }
       if (e.tools.length)

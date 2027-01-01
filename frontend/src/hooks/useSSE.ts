@@ -33,6 +33,10 @@ const CHAT_EVENT_TYPES = new Set([
   'ui_action',
   // Streaming interactive card deltas (Show Card).
   'card_delta',
+  // Phase 2 Intelligent UI live streaming, hydration, and fallback events.
+  'ui_block_patch',
+  'ui_hydrate',
+  'ui_block_fallback',
 ]);
 
 export interface SSEEvent {

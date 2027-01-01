@@ -262,4 +262,58 @@ describe('useSSE cleanup', () => {
     expect(onMessage).toHaveBeenNthCalledWith(3, events[2]);
     expect(onMessage).toHaveBeenNthCalledWith(4, events[3]);
   });
+
+  it('forwards Phase 2 ui_block_patch, ui_hydrate, and ui_block_fallback events', async () => {
+    const encoder = new TextEncoder();
+    const events = [
+      {
+        type: 'ui_block_patch',
+        block_id: 'budget-1',
+        rev: 1,
+        source: 'export default function App() { return <Metric label="Runway" value="18m" />; }',
+        complete: false,
+        session_id: 's1',
+      },
+      {
+        type: 'ui_hydrate',
+        block_id: 'budget-1',
+        node_id: 'chart-1',
+        kind: 'tool_data',
+        status: 'ready',
+        data: { labels: ['Q1'], series: [{ name: 'Rev', values: [10] }] },
+        session_id: 's1',
+      },
+      {
+        type: 'ui_block_fallback',
+        block_id: 'bad-1',
+        reason: 'Validator rejected code',
+        markdown_fallback: '### Fallback\n\n- **Status**: Safe',
+        session_id: 's1',
+      },
+    ];
+    const reader = {
+      cancel: vi.fn().mockResolvedValue(undefined),
+      read: vi.fn()
+        .mockResolvedValueOnce({
+          done: false,
+          value: encoder.encode(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')),
+        })
+        .mockResolvedValueOnce({ done: true, value: undefined }),
+    };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, body: { getReader: () => reader } }));
+    localStorage.setItem('token', 'test-token');
+    const onMessage = vi.fn();
+
+    renderHook(() => useSSE({ onMessage, autoReconnect: false }));
+
+    await waitFor(() => expect(onMessage).toHaveBeenCalledTimes(3));
+    expect(onMessage.mock.calls.map(([e]) => e.type)).toEqual([
+      'ui_block_patch',
+      'ui_hydrate',
+      'ui_block_fallback',
+    ]);
+    expect(onMessage).toHaveBeenNthCalledWith(1, events[0]);
+    expect(onMessage).toHaveBeenNthCalledWith(2, events[1]);
+    expect(onMessage).toHaveBeenNthCalledWith(3, events[2]);
+  });
 });

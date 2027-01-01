@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useState } from 'react';
 import { BookmarkPlus, Check, Copy, GitBranch, LoaderCircle, Pencil, RefreshCw, Volume2, VolumeOff } from 'lucide-react';
 import { ArtifactPreview } from '@/components/ArtifactPreview';
 import { AnsweredQuestions, answeredSummary } from '@/components/AnsweredQuestions';
@@ -28,7 +28,9 @@ import {
   BlockedEndpointNotice, RefusedNotice, SignInNeededNotice, blockedEndpoint, isRefusal, signInNeeded,
 } from '@/components/SafetyNotices';
 import { splitAuthor } from '@/lib/sharedChats';
-import { parsePress } from '@/lib/cards';
+import { parsePress, requestCardAction } from '@/lib/cards';
+import { normalizeStageTarget } from '@/lib/stage';
+import { useOptionalStage } from '@/context/StageContext';
 import { nextStep } from '@/lib/proactive';
 import { speakText, stopSpeaking, useSpeechState } from '@/lib/speech';
 import { cn } from '@/lib/utils';
@@ -80,6 +82,8 @@ interface ChatMessageRowProps {
   onOpenFile?: (path: string) => void;
   /** Opens a Dynamic Stage target from an inline ChangeNotice or widget. */
   onOpenStage?: (stage: Record<string, unknown>, link: StageLink) => void;
+  /** Sends a chat message triggered by an interactive UI block action. */
+  onSendAction?: (message: string) => void;
   /** Dispatches UI actions returned by a Tier 1 Undo response. */
   onUiActions?: (actions: unknown[]) => void;
   /** Request IDs of approvals already shown as live chat cards, so inline inbox_stack widgets suppress duplicates. */
@@ -193,11 +197,41 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   canOpenFile,
   onOpenFile,
   onOpenStage,
+  onSendAction,
   onUiActions,
   activeApprovalIds,
   foldSteps = false,
   hasRunHeader: showRunHeader = true,
 }: ChatMessageRowProps) {
+  const stage = useOptionalStage();
+  const handleSendUiAction = useCallback((actionMessage: string) => {
+    if (onSendAction) {
+      onSendAction(actionMessage);
+      return;
+    }
+    requestCardAction(actionMessage);
+  }, [onSendAction]);
+
+  const handleOpenUiStage = useCallback((blockId: string, title?: string) => {
+    const target: Record<string, unknown> = {
+      kind: 'interactive',
+      uiBlockId: blockId,
+      ...(sessionId ? { sessionId } : {}),
+      ...(title ? { title } : {}),
+    };
+    if (onOpenStage) {
+      onOpenStage(target, {
+        label: title || 'Interactive View',
+        stage: target,
+      });
+      return;
+    }
+    const normalized = normalizeStageTarget(target);
+    if (normalized) {
+      stage?.openStage(normalized, { source: 'user' });
+    }
+  }, [onOpenStage, sessionId, stage]);
+
   if (message.role === 'tool') {
     if (!message.tools?.length) return null;
     const shouldSuppressChecklistChip = (tool: ToolUse) =>
@@ -382,6 +416,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   const separated = Boolean(message.plain || message.thinkingStream);
   const reply = isUser || separated ? message.content : withoutThinking(message.content);
   const filesMade = !isUser ? message.filesMade ?? [] : [];
+  const hasUiBlocks = !isUser && Boolean(message.uiBlocks && Object.keys(message.uiBlocks).length > 0);
   // Saved apart from the words (API replies), or inline in <think> tags
   // (streaming now, coding agent CLIs, older chats).
   const reasoning = isUser ? '' : message.thinking?.trim() || (separated ? '' : thinkingText(message.content));
@@ -390,7 +425,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   const showReasoning = !foldSteps && !!reasoning;
   // A step that only thought before its tool calls still shows its thinking,
   // unless folded under its turn's run header.
-  if (message.role === 'assistant' && !reply.trim() && !showReasoning && !(isLast && streaming) && !filesMade.length) return null;
+  if (message.role === 'assistant' && !reply.trim() && !showReasoning && !(isLast && streaming) && !filesMade.length && !hasUiBlocks) return null;
   // Still inside a <think> block or streaming dedicated thinking deltas: the reasoning is what's streaming now.
   const thinkingNow = isLast && streaming && (
     separated
@@ -460,7 +495,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
                 className={thoughtOnly && (!isStreamingRow || thinkingNow) ? 'mb-0' : undefined}
               />
             )}
-            {(isStreamingRow ? (reply || !thinkingNow) : Boolean(reply.trim())) && (
+            {(isStreamingRow ? (reply || !thinkingNow || hasUiBlocks) : (Boolean(reply.trim()) || hasUiBlocks)) && (
               <div className="md break-words" data-reply-source="">
                 <Suspense
                   fallback={(
@@ -474,8 +509,12 @@ export const ChatMessageRow = memo(function ChatMessageRow({
                     stableId={message.id}
                     content={streamContent}
                     streaming={isStreamingRow}
+                    sessionId={sessionId}
+                    uiBlocks={message.uiBlocks}
                     canOpenFile={canOpenFile}
                     onOpenFile={onOpenFile}
+                    onSendAction={handleSendUiAction}
+                    onOpenStage={handleOpenUiStage}
                   />
                 </Suspense>
               </div>

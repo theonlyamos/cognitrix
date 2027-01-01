@@ -1,10 +1,51 @@
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { StreamingMessage, partitionMarkdownBlocks } from '@/components/StreamingMessage';
+import { StreamingMessage, partitionMarkdownBlocks, partitionStreamingSegments } from '@/components/StreamingMessage';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
-import type { ChatMessage } from '@/context/SessionContext';
+import type { ChatMessage, UiBlockState } from '@/context/SessionContext';
 import { api } from '@/lib/api';
+import { clearCardStateStoreForTests } from '@/lib/cardStateStore';
+import { QuickJsWorkerPool, type WorkerLike } from '@/lib/quickjsWorkerPool';
+import { resetUiBlockRegistryForTest, setSharedQuickJsWorkerPoolForTest } from '@/lib/uiBlockRegistry';
+import type { WorkerRequest } from '@/lib/vdomProtocol';
+import { QuickJsSandboxEngine } from '@/workers/quickjsSandboxEngine';
+
+const nodeRequire = createRequire(import.meta.url);
+let cachedWasmBinary: ArrayBuffer | null = null;
+function getTestWasmBinary(): ArrayBuffer {
+  if (!cachedWasmBinary) {
+    const wasmPath = nodeRequire.resolve('@jitl/quickjs-wasmfile-release-sync/wasm');
+    const buf = readFileSync(wasmPath);
+    cachedWasmBinary = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+  }
+  return cachedWasmBinary.slice(0);
+}
+
+function createRealQuickJsTestWorker(): WorkerLike {
+  const engine = new QuickJsSandboxEngine({ wasmBinary: getTestWasmBinary() });
+  let terminated = false;
+  let queue: Promise<void> = Promise.resolve();
+  const worker: WorkerLike = {
+    onmessage: null,
+    onerror: null,
+    postMessage(req: WorkerRequest) {
+      if (terminated) return;
+      queue = queue.then(async () => {
+        if (terminated) return;
+        const res = await engine.handleRequest(req);
+        if (!terminated) worker.onmessage?.({ data: res });
+      });
+    },
+    terminate() {
+      terminated = true;
+      engine.dispose();
+    },
+  };
+  return worker;
+}
 
 const wrap = (ui: React.ReactElement) => (
   <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
@@ -495,5 +536,184 @@ describe('ChatMessageRow InfoCard streaming continuity', () => {
     const cardRootAfter = container.querySelector('[data-testid="info-card"]');
     expect(cardRootAfter).toBe(cardRootBefore);
     expect(screen.getByText('Final Card')).toBeInTheDocument();
+  });
+});
+
+describe('Phase 2 cognitrix-ui segment partitioning & live VdomHost continuity', () => {
+  const pools: QuickJsWorkerPool[] = [];
+
+  afterEach(() => {
+    while (pools.length > 0) {
+      pools.pop()?.dispose();
+    }
+    resetUiBlockRegistryForTest();
+    clearCardStateStoreForTests();
+    vi.restoreAllMocks();
+  });
+
+  it('partitions top-level cognitrix-ui fences (including unclosed & duplicate IDs) without colliding with normal fences', () => {
+    const doc = [
+      'Intro text.',
+      '',
+      '```md',
+      '```cognitrix-ui id="example-only"',
+      '```',
+      '',
+      '```cognitrix-ui id="widget" title="Budget"',
+      'export default function App() {',
+      '  return <Metric label="Runway" value="18m" />;',
+      '',
+      'Outro pending',
+    ].join('\n');
+
+    expect(partitionStreamingSegments(doc)).toEqual([
+      { kind: 'markdown', content: 'Intro text.' },
+      { kind: 'markdown', content: '```md\n```cognitrix-ui id="example-only"\n```' },
+      {
+        kind: 'ui',
+        blockId: 'widget',
+        title: 'Budget',
+        fenceBody: "export default function App() {\n  return <Metric label=\"Runway\" value=\"18m\" />;\n\nOutro pending",
+        closed: false,
+      },
+    ]);
+
+    const multi = [
+      '```cognitrix-ui id="dup"',
+      '<Metric label="A" value="1" />',
+      '```',
+      '```cognitrix-ui id="dup"',
+      '<Metric label="B" value="2" />',
+      '```',
+    ].join('\n');
+    const multiSegs = partitionStreamingSegments(multi);
+    expect(multiSegs).toHaveLength(2);
+    expect(multiSegs[0]).toMatchObject({ kind: 'ui', blockId: 'dup', closed: true });
+    expect(multiSegs[1]).toMatchObject({ kind: 'ui', blockId: 'dup-2', closed: true });
+  });
+
+  it('keeps VdomHost mounted and preserves QuickJS state across streaming: true -> false', async () => {
+    const pool = new QuickJsWorkerPool({ workerFactory: () => createRealQuickJsTestWorker() });
+    pools.push(pool);
+    setSharedQuickJsWorkerPoolForTest(pool);
+
+    const v1 = `
+      export default function CounterCard() {
+        const [rate, setRate] = useState(10);
+        return (
+          <Stack gap="md">
+            <Metric label="Monthly Rate" value={rate} unit="%" />
+            <Slider label="Rate" min={0} max={100} value={rate} onChange={setRate} />
+          </Stack>
+        );
+      }
+    `;
+
+    const uiBlocksStreaming: Record<string, UiBlockState> = {
+      budget: {
+        blockId: 'budget',
+        title: 'Budget Planner',
+        source: v1,
+        rev: 1,
+        complete: false,
+        hydrations: {},
+      },
+    };
+
+    const { rerender } = render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-ui-1"
+          sessionId="sess-stream"
+          content={'Intro\n\n```cognitrix-ui id="budget" title="Budget Planner"\n' + v1}
+          streaming
+          uiBlocks={uiBlocksStreaming}
+        />,
+      ),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Monthly Rate')).toBeInTheDocument();
+      expect(screen.getAllByText('10').length).toBeGreaterThanOrEqual(1);
+    });
+
+    const hostBefore = screen.getByTestId('vdom-host');
+    const slider = screen.getByRole('slider', { name: /Rate/i });
+    fireEvent.change(slider, { target: { value: '42' } });
+    await waitFor(() => {
+      expect(screen.getAllByText('42').length).toBeGreaterThanOrEqual(1);
+    });
+
+    const uiBlocksComplete: Record<string, UiBlockState> = {
+      budget: {
+        ...uiBlocksStreaming.budget,
+        rev: 2,
+        complete: true,
+      },
+    };
+
+    rerender(
+      wrap(
+        <StreamingMessage
+          stableId="msg-ui-1"
+          sessionId="sess-stream"
+          content={'Intro\n\n```cognitrix-ui id="budget" title="Budget Planner"\n' + v1 + '\n```\n\nAll set.'}
+          streaming={false}
+          uiBlocks={uiBlocksComplete}
+        />,
+      ),
+    );
+
+    expect(screen.getByTestId('vdom-host')).toBe(hostBefore);
+    expect(screen.getByText('All set.')).toBeInTheDocument();
+    expect(screen.getAllByText('42').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('renders directly from fence body without server uiBlocks metadata and renders explicit fallback cleanly', async () => {
+    const pool = new QuickJsWorkerPool({ workerFactory: () => createRealQuickJsTestWorker() });
+    pools.push(pool);
+    setSharedQuickJsWorkerPoolForTest(pool);
+
+    const directContent = [
+      '```cognitrix-ui id="legacy-block" title="Legacy Reload"',
+      'export default function App() { return <Metric label="Users" value="900" />; }',
+      '```',
+      '',
+      '```cognitrix-ui id="fallback-block" title="Blocked"',
+      'bad jsx',
+      '```',
+    ].join('\n');
+
+    const uiBlocks: Record<string, UiBlockState> = {
+      'fallback-block': {
+        blockId: 'fallback-block',
+        title: 'Blocked',
+        source: '',
+        rev: 1,
+        complete: true,
+        fallbackReason: 'Rejected by validator',
+        fallbackMarkdown: '### Blocked\n\n- **Safe**: Yes',
+        hydrations: {},
+      },
+    };
+
+    render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-ui-fallback"
+          sessionId="sess-fb"
+          content={directContent}
+          streaming={false}
+          uiBlocks={uiBlocks}
+        />,
+      ),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Users')).toBeInTheDocument();
+      expect(screen.getByText('900')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('vdom-host-fallback')).toBeInTheDocument();
+    expect(screen.getByText('Safe')).toBeInTheDocument();
   });
 });

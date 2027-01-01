@@ -103,7 +103,8 @@ export type StageTarget =
     }
   | {
       kind: 'interactive';
-      cardId: string;
+      cardId?: string;
+      uiBlockId?: string;
       sessionId?: string;
       title?: string;
       label?: string;
@@ -569,13 +570,20 @@ export function normalizeStageTarget(raw: unknown): StageTarget | null {
     }
 
     case 'interactive': {
-      const cardId = sanitizeId(raw.cardId ?? raw.card_id ?? raw.id);
-      if (!cardId) return null;
+      const rawCardId = raw.cardId ?? raw.card_id ?? raw.id;
+      const rawUiBlockId = raw.uiBlockId ?? raw.ui_block_id ?? raw.blockId ?? raw.block_id;
+      const hasRawCard = rawCardId !== undefined && rawCardId !== null && String(rawCardId).trim() !== '';
+      const hasRawUiBlock = rawUiBlockId !== undefined && rawUiBlockId !== null && String(rawUiBlockId).trim() !== '';
+      const cardId = sanitizeId(rawCardId);
+      const uiBlockId = sanitizeId(rawUiBlockId);
+      if ((hasRawCard && !cardId) || (hasRawUiBlock && !uiBlockId)) return null;
+      if (!cardId && !uiBlockId) return null;
       const sessionId = sanitizeId(raw.sessionId ?? raw.session_id);
       const title = sanitizeLabel(raw.title);
       return withLabel({
         kind: 'interactive',
-        cardId,
+        ...(cardId ? { cardId } : {}),
+        ...(uiBlockId ? { uiBlockId } : {}),
         ...(sessionId ? { sessionId } : {}),
         ...(title ? { title } : {}),
       });
@@ -625,7 +633,9 @@ export function stageTargetKey(target: StageTarget): string {
       }
       return 'files:inspector';
     case 'interactive':
-      return `interactive:${target.cardId}`;
+      return target.uiBlockId
+        ? `interactive:ui:${target.uiBlockId}`
+        : `interactive:${target.cardId}`;
   }
 }
 
@@ -1117,10 +1127,9 @@ export function serializeStageToQuery(target: StageTarget): SerializedStageQuery
       };
 
     case 'interactive':
-      return {
-        stage: 'interactive',
-        stage_sub: target.cardId,
-      };
+      return target.uiBlockId
+        ? { stage: 'interactive:ui', stage_sub: target.uiBlockId }
+        : { stage: 'interactive', stage_sub: target.cardId };
   }
 }
 
@@ -1288,6 +1297,13 @@ export function parseStageFromSearch(search: string): ParsedStageSearch {
       };
       break;
     case 'interactive': {
+      if (rawId === 'ui') {
+        if (!rawSub || !sanitizeId(rawSub)) {
+          return { target: null, hasParam: true, malformed: true };
+        }
+        candidate = { kind, uiBlockId: rawSub };
+        break;
+      }
       if (rawId && rawSub) {
         return { target: null, hasParam: true, malformed: true };
       }

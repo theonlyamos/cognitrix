@@ -1,8 +1,15 @@
 import { memo, useMemo } from 'react';
 import MarkdownMessage from '@/components/MarkdownMessage';
+import { VdomHost } from '@/components/ui-runtime/VdomHost';
+import type { UiBlockState } from '@/context/SessionContext';
 
 const OPEN_FENCE_BODY_RE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
 const CLOSE_FENCE_BODY_RE = /^[ \t]*(`{3,}|~{3,})[ \t]*$/;
+const UI_FENCE_OPEN_RE = /^[ ]{0,3}(`{3,})(.*)$/;
+const UI_FENCE_CLOSE_RE = /^[ ]{0,3}(`+)[ \t]*$/;
+const UI_FENCE_ATTR_RE = /([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"']+))/g;
+const SAFE_BLOCK_ID_RE = /[^A-Za-z0-9_.:-]+/g;
+const PARTIAL_CLOSING_BACKTICKS_RE = /^[ ]{0,3}`{1,2}$/;
 const BLOCKQUOTE_PREFIX_RE = /^[ ]{0,3}>[ \t]?/;
 const BLANK_LINE_RE = /^[ \t]*$/;
 const LIST_ITEM_RE = /^[ ]{0,3}(?:[-*+]|\d{1,9}[.)])[ \t]/;
@@ -167,12 +174,181 @@ export function partitionMarkdownBlocks(content: string): string[] {
   return blocks;
 }
 
+export type StreamingSegment =
+  | { kind: 'markdown'; content: string }
+  | {
+      kind: 'ui';
+      blockId: string;
+      title?: string;
+      fenceBody: string;
+      closed: boolean;
+    };
+
+function sanitizeFenceBlockId(raw: string | undefined, fallbackIndex: number): string {
+  const cleaned = (raw ?? '')
+    .trim()
+    .replace(SAFE_BLOCK_ID_RE, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return cleaned || `ui-block-${fallbackIndex}`;
+}
+
+function parseUiFenceInfo(info: string): { isUi: boolean; requestedId?: string; title?: string } {
+  const trimmed = info.trim();
+  if (!trimmed) return { isUi: false };
+  const spaceIdx = trimmed.search(/\s/);
+  const first = spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx);
+  const rest = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1);
+  if (first.toLowerCase() !== 'cognitrix-ui') return { isUi: false };
+
+  const attrs: Record<string, string> = {};
+  UI_FENCE_ATTR_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = UI_FENCE_ATTR_RE.exec(rest)) !== null) {
+    const key = match[1].toLowerCase();
+    const val = match[2] ?? match[3] ?? match[4] ?? '';
+    attrs[key] = val;
+  }
+  return {
+    isUi: true,
+    requestedId: attrs.id,
+    title: attrs.title?.trim() || undefined,
+  };
+}
+
+/**
+ * Partition streamed assistant Markdown into Markdown segments and fenced
+ * ```` ```cognitrix-ui ```` live UI blocks (preserving unclosed streaming fences
+ * and matching `cognitrix/ui_stream/parser.py` fence/ID allocation rules).
+ */
+export function partitionStreamingSegments(content: string): StreamingSegment[] {
+  if (!content) return [];
+  const normalized = content.replace(/\r\n?/g, '\n');
+  const lines = normalized.split('\n');
+
+  const segments: StreamingSegment[] = [];
+  let mdLines: string[] = [];
+  let normalFence: { char: '`' | '~'; len: number; quoteDepth: number } | null = null;
+  let activeUi: {
+    blockId: string;
+    title?: string;
+    markerLen: number;
+    bodyLines: string[];
+  } | null = null;
+  let blockCounter = 0;
+  const usedBlockIds = new Set<string>();
+
+  const allocateBlockId = (requested: string | undefined): string => {
+    blockCounter += 1;
+    const base = sanitizeFenceBlockId(requested, blockCounter);
+    let candidate = base;
+    let suffix = 2;
+    while (usedBlockIds.has(candidate)) {
+      candidate = `${base.slice(0, 58)}-${suffix}`;
+      suffix += 1;
+    }
+    usedBlockIds.add(candidate);
+    return candidate;
+  };
+
+  const flushMarkdown = () => {
+    if (mdLines.length === 0) return;
+    const mdText = mdLines.join('\n');
+    mdLines = [];
+    for (const block of partitionMarkdownBlocks(mdText)) {
+      segments.push({ kind: 'markdown', content: block });
+    }
+  };
+
+  for (const line of lines) {
+    if (activeUi !== null) {
+      const closeMatch = UI_FENCE_CLOSE_RE.exec(line);
+      if (closeMatch && closeMatch[1].length >= activeUi.markerLen) {
+        segments.push({
+          kind: 'ui',
+          blockId: activeUi.blockId,
+          ...(activeUi.title ? { title: activeUi.title } : {}),
+          fenceBody: activeUi.bodyLines.join('\n'),
+          closed: true,
+        });
+        activeUi = null;
+        continue;
+      }
+      activeUi.bodyLines.push(line);
+      continue;
+    }
+
+    const { depth: quoteDepth, rest } = stripBlockquotePrefix(line);
+    if (normalFence !== null) {
+      if (normalFence.quoteDepth > 0 && quoteDepth < normalFence.quoteDepth) {
+        normalFence = null;
+      } else {
+        mdLines.push(line);
+        const close = CLOSE_FENCE_BODY_RE.exec(rest);
+        if (close && close[1][0] === normalFence.char && close[1].length >= normalFence.len) {
+          normalFence = null;
+        }
+        continue;
+      }
+    }
+
+    const uiOpen = UI_FENCE_OPEN_RE.exec(line);
+    if (uiOpen && !uiOpen[2].includes('`')) {
+      const parsed = parseUiFenceInfo(uiOpen[2]);
+      if (parsed.isUi) {
+        flushMarkdown();
+        activeUi = {
+          blockId: allocateBlockId(parsed.requestedId),
+          title: parsed.title,
+          markerLen: uiOpen[1].length,
+          bodyLines: [],
+        };
+        continue;
+      }
+    }
+
+    const open = OPEN_FENCE_BODY_RE.exec(rest);
+    if (open) {
+      const marker = open[1];
+      const info = open[2];
+      const char = marker[0] as '`' | '~';
+      if (char === '~' || !info.includes('`')) {
+        normalFence = { char, len: marker.length, quoteDepth };
+      }
+    }
+
+    mdLines.push(line);
+  }
+
+  flushMarkdown();
+
+  if (activeUi !== null) {
+    const bodyLines = [...activeUi.bodyLines];
+    if (bodyLines.length > 0 && PARTIAL_CLOSING_BACKTICKS_RE.test(bodyLines[bodyLines.length - 1])) {
+      bodyLines.pop();
+    }
+    segments.push({
+      kind: 'ui',
+      blockId: activeUi.blockId,
+      ...(activeUi.title ? { title: activeUi.title } : {}),
+      fenceBody: bodyLines.join('\n'),
+      closed: false,
+    });
+  }
+
+  return segments;
+}
+
 export interface StreamingMessageProps {
   stableId: string;
   content: string;
   streaming: boolean;
+  sessionId?: string;
+  uiBlocks?: Record<string, UiBlockState>;
   canOpenFile?: (path: string) => boolean;
   onOpenFile?: (path: string) => void;
+  onSendAction?: (message: string) => void;
+  onOpenStage?: (blockId: string, title?: string) => void;
 }
 
 const StreamingBlock = memo(function StreamingBlock({
@@ -197,34 +373,132 @@ export const StreamingMessage = memo(function StreamingMessage({
   stableId,
   content,
   streaming,
+  sessionId,
+  uiBlocks,
   canOpenFile,
   onOpenFile,
+  onSendAction,
+  onOpenStage,
 }: StreamingMessageProps) {
-  const blocks = useMemo(() => partitionMarkdownBlocks(content), [content]);
+  const segments = useMemo(() => partitionStreamingSegments(content), [content]);
+  const unmatchedBlocks = useMemo(() => {
+    if (!uiBlocks) return [];
+    const seen = new Set(
+      segments.filter((s): s is Extract<StreamingSegment, { kind: 'ui' }> => s.kind === 'ui').map((s) => s.blockId),
+    );
+    return Object.values(uiBlocks).filter((block) => !seen.has(block.blockId));
+  }, [segments, uiBlocks]);
 
-  if (blocks.length === 0 && !streaming) return null;
+  if (segments.length === 0 && unmatchedBlocks.length === 0 && !streaming) return null;
 
-  const items = blocks.length > 0 ? blocks : [''];
-  const lastIndex = items.length - 1;
+  if (segments.length === 0 && unmatchedBlocks.length === 0) {
+    return (
+      <div
+        key={`${stableId}:b:0`}
+        data-streaming-block={0}
+        className="first:[&>*:first-child]:mt-0 last:[&>*:last-child]:mb-0"
+      >
+        <span className="caret" />
+      </div>
+    );
+  }
+
+  const renderItems: Array<
+    | { kind: 'segment'; segment: StreamingSegment; isLastMarkdown: boolean }
+    | { kind: 'unmatched-ui'; block: UiBlockState }
+  > = [];
+  const lastIndex = segments.length - 1;
+  for (let i = 0; i < segments.length; i += 1) {
+    renderItems.push({
+      kind: 'segment',
+      segment: segments[i],
+      isLastMarkdown: i === lastIndex && unmatchedBlocks.length === 0,
+    });
+  }
+  for (const block of unmatchedBlocks) {
+    renderItems.push({ kind: 'unmatched-ui', block });
+  }
+
+  let mdIndex = 0;
 
   return (
     <>
-      {items.map((block, index) => (
-        <div
-          key={`${stableId}:b:${index}`}
-          data-streaming-block={index}
-          className="first:[&>*:first-child]:mt-0 last:[&>*:last-child]:mb-0"
-        >
-          {block ? (
-            <StreamingBlock
-              content={block}
-              canOpenFile={canOpenFile}
-              onOpenFile={onOpenFile}
-            />
-          ) : null}
-          {streaming && index === lastIndex && <span className="caret" />}
-        </div>
-      ))}
+      {renderItems.map((item) => {
+        if (item.kind === 'unmatched-ui') {
+          const block = item.block;
+          return (
+            <div
+              key={`${stableId}:ui:${block.blockId}`}
+              data-streaming-ui-block={block.blockId}
+              className="my-2.5 first:mt-0 last:mb-0"
+            >
+              <VdomHost
+                sessionId={sessionId}
+                blockId={block.blockId}
+                title={block.title}
+                source={block.source}
+                rev={block.rev > 0 ? block.rev : undefined}
+                complete={block.complete || !streaming}
+                hydrations={block.hydrations}
+                fallbackMarkdown={block.fallbackMarkdown}
+                fallbackReason={block.fallbackReason}
+                layoutMode="inline"
+                onSendAction={onSendAction}
+                onOpenStage={onOpenStage}
+              />
+            </div>
+          );
+        }
+
+        const { segment, isLastMarkdown } = item;
+        if (segment.kind === 'ui') {
+          const live = uiBlocks?.[segment.blockId];
+          const hasServerPatch = Boolean(live && (live.rev > 0 || live.fallbackReason));
+          const effectiveSource = hasServerPatch ? live!.source : segment.fenceBody;
+          const effectiveComplete = Boolean(live?.complete) || !streaming || segment.closed;
+          return (
+            <div
+              key={`${stableId}:ui:${segment.blockId}`}
+              data-streaming-ui-block={segment.blockId}
+              className="my-2.5 first:mt-0 last:mb-0"
+            >
+              <VdomHost
+                sessionId={sessionId}
+                blockId={segment.blockId}
+                title={live?.title ?? segment.title}
+                source={effectiveSource}
+                rev={live?.rev && live.rev > 0 ? live.rev : undefined}
+                complete={effectiveComplete}
+                hydrations={live?.hydrations}
+                fallbackMarkdown={live?.fallbackMarkdown}
+                fallbackReason={live?.fallbackReason}
+                layoutMode="inline"
+                onSendAction={onSendAction}
+                onOpenStage={onOpenStage}
+              />
+            </div>
+          );
+        }
+
+        const currentMdIndex = mdIndex;
+        mdIndex += 1;
+        return (
+          <div
+            key={`${stableId}:b:${currentMdIndex}`}
+            data-streaming-block={currentMdIndex}
+            className="first:[&>*:first-child]:mt-0 last:[&>*:last-child]:mb-0"
+          >
+            {segment.content ? (
+              <StreamingBlock
+                content={segment.content}
+                canOpenFile={canOpenFile}
+                onOpenFile={onOpenFile}
+              />
+            ) : null}
+            {streaming && isLastMarkdown && <span className="caret" />}
+          </div>
+        );
+      })}
     </>
   );
 });
