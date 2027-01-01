@@ -1280,6 +1280,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.artifacts.artifactViewer.pinToDashboard": "Épingler au tableau de bord",
   "ui.artifacts.artifactViewer.pinnedOfflineDone": "Épinglé hors ligne sur cet appareil",
   "ui.artifacts.artifactViewer.pinnedToTheDashboard": "Épinglé au tableau de bord",
+  "ui.artifacts.artifactViewer.preparingPdf": "Préparation du PDF…",
   "ui.artifacts.artifactViewer.private": "Privé",
   "ui.artifacts.artifactViewer.public": "Public",
   "ui.artifacts.artifactViewer.restoreVersionShownversion": "Restaurer la version {shownVersion}",

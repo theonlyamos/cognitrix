@@ -406,3 +406,139 @@ describe('ArtifactViewer concurrent version history & Pin offline', () => {
     expect(secondOpenItems[1]).toHaveFocus();
   });
 });
+
+describe('ArtifactViewer PDF download', () => {
+  beforeEach(() => {
+    [get, post, put, patch, del].forEach((fn) => fn.mockReset());
+  });
+
+  it.each([
+    { format: 'markdown' as const, expectedPrev: 'Download Markdown', expectPdf: true },
+    { format: 'html' as const, expectedPrev: 'Download HTML', expectPdf: true },
+    { format: 'sheet' as const, expectedPrev: 'Download JSON', expectPdf: false },
+    { format: 'whiteboard' as const, expectedPrev: 'Download JSON', expectPdf: false },
+  ])('renders Download PDF only for markdown/html immediately after Download $format', async ({ format, expectedPrev, expectPdf }) => {
+    const detail = makePage({ format });
+    get.mockImplementation(async (url: string) => {
+      if (url === '/artifact-pages/p1') return { data: detail };
+      if (url === '/artifact-pages/p1/comments') return { data: { threads: [], can_send: true } };
+      if (url === '/artifact-pages/p1/source') return { data: { source: '{}', version: 4, version_id: 'v4-laptop' } };
+      return { data: {} };
+    });
+
+    render(
+      <MemoryRouter>
+        <ArtifactViewer pageId="p1" variant="page" />
+      </MemoryRouter>,
+    );
+
+    await screen.findByRole('button', { name: 'Version' });
+    fireEvent.click(screen.getByRole('button', { name: 'More' }));
+    const labels = screen.getAllByRole('menuitem').map((el) => el.textContent?.trim());
+    const prevIdx = labels.indexOf(expectedPrev);
+    expect(prevIdx).toBeGreaterThanOrEqual(0);
+
+    if (expectPdf) {
+      expect(labels[prevIdx + 1]).toBe('Download PDF');
+    } else {
+      expect(labels).not.toContain('Download PDF');
+    }
+  });
+
+  it('downloads PDF for the active concurrent version, shows Preparing PDF notice, and clears it on success', async () => {
+    const detail = makePage({ title: 'Q4: Plan / Draft*?' });
+    let resolvePdf!: (value: { data: Blob }) => void;
+    const pdfPromise = new Promise<{ data: Blob }>((resolve) => { resolvePdf = resolve; });
+
+    get.mockImplementation((url: string, config?: { params?: Record<string, unknown> }) => {
+      if (url === '/artifact-pages/p1') return Promise.resolve({ data: detail });
+      if (url === '/artifact-pages/p1/comments') return Promise.resolve({ data: { threads: [], can_send: true } });
+      if (url === '/artifact-pages/p1/frame') {
+        return Promise.resolve({
+          data: { url: '/api/v1/artifact-frame/tok-desktop', version: 4, version_id: config?.params?.version_id ?? '' },
+        });
+      }
+      if (url === '/artifact-pages/p1/pdf') return pdfPromise;
+      return Promise.resolve({ data: {} });
+    });
+
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    const createObjectURL = vi.fn(() => 'blob:pdf-123');
+    const revokeObjectURL = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: createObjectURL, configurable: true, writable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeObjectURL, configurable: true, writable: true });
+
+    const clicks: Array<{ href: string; download: string }> = [];
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      clicks.push({ href: this.href, download: this.download });
+    });
+
+    try {
+      render(
+        <MemoryRouter>
+          <ArtifactViewer pageId="p1" variant="page" />
+        </MemoryRouter>,
+      );
+
+      const versionButton = await screen.findByRole('button', { name: 'Version' });
+      fireEvent.click(versionButton);
+      fireEvent.click(screen.getAllByRole('menuitemradio')[1]);
+      await waitFor(() => expect(versionButton).toHaveTextContent('v4 · Studio PC'));
+
+      fireEvent.click(screen.getByRole('button', { name: 'More' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Download PDF' }));
+
+      await waitFor(() => expect(get).toHaveBeenCalledWith('/artifact-pages/p1/pdf', {
+        params: { v: 4, version_id: 'v4-desktop' },
+        responseType: 'blob',
+      }));
+      expect(screen.getByRole('status')).toHaveTextContent('Preparing PDF…');
+
+      fireEvent.click(screen.getByRole('button', { name: 'More' }));
+      expect(screen.getByRole('menuitem', { name: 'Download PDF' })).toBeDisabled();
+      fireEvent.click(screen.getByRole('button', { name: 'More' }));
+
+      const pdfBlob = new Blob(['%PDF-1.4'], { type: 'application/pdf' });
+      resolvePdf({ data: pdfBlob });
+
+      await waitFor(() => expect(createObjectURL).toHaveBeenCalledWith(pdfBlob));
+      expect(clicks).toEqual([{ href: 'blob:pdf-123', download: 'Q4_ Plan _ Draft__.pdf' }]);
+      await waitFor(() => expect(screen.queryByText('Preparing PDF…')).toBeNull());
+
+      fireEvent.click(screen.getByRole('button', { name: 'More' }));
+      expect(screen.getByRole('menuitem', { name: 'Download PDF' })).not.toBeDisabled();
+    } finally {
+      clickSpy.mockRestore();
+      Object.defineProperty(URL, 'createObjectURL', { value: origCreateObjectURL, configurable: true, writable: true });
+      Object.defineProperty(URL, 'revokeObjectURL', { value: origRevokeObjectURL, configurable: true, writable: true });
+    }
+  });
+
+  it('surfaces backend detail from a JSON Blob error response in the status notice', async () => {
+    const detail = makePage({ format: 'html' });
+    const errBlob = new Blob([JSON.stringify({ detail: 'PDF renderer unavailable' })], { type: 'application/json' });
+    get.mockImplementation(async (url: string) => {
+      if (url === '/artifact-pages/p1') return { data: detail };
+      if (url === '/artifact-pages/p1/comments') return { data: { threads: [], can_send: true } };
+      if (url === '/artifact-pages/p1/pdf') {
+        throw { isAxiosError: true, response: { status: 503, data: errBlob } };
+      }
+      return { data: {} };
+    });
+
+    render(
+      <MemoryRouter>
+        <ArtifactViewer pageId="p1" variant="page" />
+      </MemoryRouter>,
+    );
+
+    await screen.findByRole('button', { name: 'Version' });
+    fireEvent.click(screen.getByRole('button', { name: 'More' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Download PDF' }));
+
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('PDF renderer unavailable'));
+    fireEvent.click(screen.getByRole('button', { name: 'More' }));
+    expect(screen.getByRole('menuitem', { name: 'Download PDF' })).not.toBeDisabled();
+  });
+});

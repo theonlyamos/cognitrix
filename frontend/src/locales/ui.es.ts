@@ -1280,6 +1280,7 @@ const ui: Record<keyof typeof uiEn, string> = {
   "ui.artifacts.artifactViewer.pinToDashboard": "Fijar en el panel",
   "ui.artifacts.artifactViewer.pinnedOfflineDone": "Fijado sin conexión en este dispositivo",
   "ui.artifacts.artifactViewer.pinnedToTheDashboard": "Fijado en el panel",
+  "ui.artifacts.artifactViewer.preparingPdf": "Preparando PDF…",
   "ui.artifacts.artifactViewer.private": "Privado",
   "ui.artifacts.artifactViewer.public": "Público",
   "ui.artifacts.artifactViewer.restoreVersionShownversion": "Restaurar la versión {shownVersion}",

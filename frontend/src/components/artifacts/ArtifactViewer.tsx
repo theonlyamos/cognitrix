@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import axios from 'axios';
 import {
   ArrowLeft, ChevronDown, Clock, Code2, ExternalLink, Eye, GitBranch, Globe, LayoutPanelTop, Loader2, Lock,
   Maximize2, MessageCircle, Minimize2, MessageSquarePlus, MoreHorizontal, Pin, Shapes, Share, Sparkles, Table2,
   Users, X,
 } from 'lucide-react';
-import { api, errorMessage } from '@/lib/api';
+import { api, detailText, errorMessage } from '@/lib/api';
 import {
   ago, onArtifactUpdate, pinArtifactPageOffline, until,
   type CommentAnchor, type CommentThread, type PageDetail, type PageVersion,
@@ -21,6 +22,32 @@ import { tr } from '@/lib/i18n';
 const POLL_MS = 5000;
 const iconButton = 'grid h-9 w-9 flex-none place-items-center rounded-md text-fg-dim hover:bg-panel-2 hover:text-fg md:h-8 md:w-8';
 const menuItem = 'flex w-full items-center px-3 py-2 text-left text-[13px] hover:bg-panel-2 disabled:opacity-50';
+
+/** Read text from a Blob, falling back to FileReader when Blob.text() is unavailable (e.g. jsdom). */
+async function readBlobText(blob: Blob): Promise<string> {
+  if (typeof blob.text === 'function') return blob.text();
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(reader.error);
+    reader.readAsText(blob);
+  });
+}
+
+/** Extract a backend `detail` message from an axios Blob error response, falling back to `errorMessage`. */
+async function blobErrorMessage(e: unknown, fallback: string): Promise<string> {
+  if (axios.isAxiosError(e) && e.response?.data instanceof Blob) {
+    try {
+      const text = await readBlobText(e.response.data);
+      const parsed = JSON.parse(text) as { detail?: unknown } | null;
+      const detail = detailText(parsed?.detail);
+      if (detail) return detail;
+    } catch {
+      // Non-JSON error blob; fall back to standard errorMessage formatting.
+    }
+  }
+  return errorMessage(e, fallback);
+}
 
 export function AccessBadge({ access }: { access: PageDetail['access'] }) {
   if (access === 'public') {
@@ -65,6 +92,7 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
   const [pinnedVersionId, setPinnedVersionId] = useState<string | null>(null);
   const [versionsOpen, setVersionsOpen] = useState(false);
   const [pinningOffline, setPinningOffline] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [frame, setFrame] = useState<{ url: string; version: number; versionId: string } | null>(null);
   const [source, setSource] = useState<{ version: number; versionId: string; text: string } | null>(null);
   const [threads, setThreads] = useState<CommentThread[]>([]);
@@ -79,6 +107,8 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
   const [menuOpen, setMenuOpen] = useState(false);
   const [askConsent, setAskConsent] = useState(false);
   const [notice, setNotice] = useState('');
+  const pageIdRef = useRef(pageId);
+  pageIdRef.current = pageId;
   const menuRef = useRef<HTMLDivElement>(null);
   const versionsRef = useRef<HTMLDivElement>(null);
   const versionsTriggerRef = useRef<HTMLButtonElement>(null);
@@ -113,6 +143,7 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
     setPinnedVersionId(null);
     setVersionsOpen(false);
     setPinningOffline(false);
+    setDownloadingPdf(false);
     setView('preview');
     setThreads([]);
     setDraftAnchor(null);
@@ -344,6 +375,39 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
     sheet: { type: 'application/json', ext: 'json', label: 'JSON' },
     whiteboard: { type: 'application/json', ext: 'json', label: 'JSON' },
   }[page.format];
+  const canDownloadPdf = page.format === 'markdown' || page.format === 'html';
+  const downloadPdf = async () => {
+    if (downloadingPdf) return;
+    const targetPageId = pageId;
+    const targetArtifactId = page.id;
+    const params: { v: number; version_id?: string } = { v: shownVersion };
+    if (activeVersionId) params.version_id = activeVersionId;
+    const preparingMsg = tr('ui.artifacts.artifactViewer.preparingPdf');
+    setMenuOpen(false);
+    setDownloadingPdf(true);
+    setNotice(preparingMsg);
+    try {
+      const { data } = await api.get<Blob>(`/artifact-pages/${targetArtifactId}/pdf`, {
+        params,
+        responseType: 'blob',
+      });
+      if (pageIdRef.current !== targetPageId) return;
+      const href = URL.createObjectURL(data);
+      const link = document.createElement('a');
+      link.href = href;
+      link.download = `${page.title.replace(/[\\/:*?"<>|]/g, '_').trim() || 'artifact'}.pdf`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(href), 1000);
+      setNotice((prev) => (prev === preparingMsg ? '' : prev));
+    } catch (e) {
+      if (pageIdRef.current !== targetPageId) return;
+      const msg = await blobErrorMessage(e, tr('ui.artifacts.artifactViewer.couldNotDownloadIt'));
+      if (pageIdRef.current !== targetPageId) return;
+      setNotice(msg);
+    } finally {
+      if (pageIdRef.current === targetPageId) setDownloadingPdf(false);
+    }
+  };
   const FormatIcon = page.format === 'sheet' ? Table2 : page.format === 'whiteboard' ? Shapes : LayoutPanelTop;
 
   return (
@@ -580,6 +644,12 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
                 }}>
                 {tr('ui.artifacts.artifactViewer.downloadValue', { value: download.label })}
               </button>
+              {canDownloadPdf && (
+                <button type="button" role="menuitem" className={menuItem} disabled={downloadingPdf}
+                  onClick={() => { void downloadPdf(); }}>
+                  {tr('ui.artifacts.artifactViewer.downloadValue', { value: 'PDF' })}
+                </button>
+              )}
               {owner && (
                 <button type="button" role="menuitem" className={cn(menuItem, 'text-danger-ink')}
                   onClick={() => {
