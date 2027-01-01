@@ -82,7 +82,7 @@ interface Turn {
   providerLabel?: string;
   liveStatus?: string | null;
   liveTool?: TurnLiveTool | null;
-  pendingApproval?: TurnPendingApproval | null;
+  pendingApprovals?: TurnPendingApproval[];
   pendingQuestion?: TurnPendingQuestion | null;
   upgrading?: boolean;
   upgradingReason?: string | null;
@@ -164,7 +164,7 @@ function isRetryableFastTurn(turn: Turn | undefined): turn is Turn {
     !turn.error &&
     !turn.handoff &&
     !turn.computerStarted &&
-    !turn.pendingApproval &&
+    !(turn.pendingApprovals?.length) &&
     !turn.pendingQuestion &&
     !turn.escalated &&
     turn.mode === 'fast' &&
@@ -913,11 +913,15 @@ export default function QuickAsk() {
     async (targetTurnId: number, requestId: string, approved: boolean) => {
       if (!requestId || inFlightApprovalsRef.current.has(requestId)) return;
       inFlightApprovalsRef.current.add(requestId);
-      updateTurn(targetTurnId, (t) =>
-        t.pendingApproval?.requestId === requestId
-          ? { pendingApproval: { ...t.pendingApproval, submitting: true, error: null } }
-          : {},
-      );
+      updateTurn(targetTurnId, (t) => {
+        const list = t.pendingApprovals ?? [];
+        if (!list.some((a) => a.requestId === requestId)) return {};
+        return {
+          pendingApprovals: list.map((a) =>
+            a.requestId === requestId ? { ...a, submitting: true, error: null } : a,
+          ),
+        };
+      });
       try {
         const response = await fetch(`${API_BASE}/agents/approval`, {
           method: 'POST',
@@ -929,27 +933,39 @@ export default function QuickAsk() {
           body: JSON.stringify({ request_id: requestId, approved }),
         });
         if (response.ok || response.status === 404) {
-          updateTurn(targetTurnId, (t) =>
-            t.pendingApproval?.requestId === requestId ? { pendingApproval: null } : {},
-          );
+          updateTurn(targetTurnId, (t) => {
+            const list = t.pendingApprovals ?? [];
+            if (!list.some((a) => a.requestId === requestId)) return {};
+            return {
+              pendingApprovals: list.filter((a) => a.requestId !== requestId),
+            };
+          });
           return;
         }
         const body = await response.json().catch(() => ({}));
         const errMsg =
           detailText((body as { detail?: unknown } | null)?.detail) ||
           tr('ui.quickAsk.approvalFailed');
-        updateTurn(targetTurnId, (t) =>
-          t.pendingApproval?.requestId === requestId
-            ? { pendingApproval: { ...t.pendingApproval, submitting: false, error: errMsg } }
-            : {},
-        );
+        updateTurn(targetTurnId, (t) => {
+          const list = t.pendingApprovals ?? [];
+          if (!list.some((a) => a.requestId === requestId)) return {};
+          return {
+            pendingApprovals: list.map((a) =>
+              a.requestId === requestId ? { ...a, submitting: false, error: errMsg } : a,
+            ),
+          };
+        });
       } catch (err) {
         const errMsg = (err as Error)?.message || tr('ui.quickAsk.approvalFailed');
-        updateTurn(targetTurnId, (t) =>
-          t.pendingApproval?.requestId === requestId
-            ? { pendingApproval: { ...t.pendingApproval, submitting: false, error: errMsg } }
-            : {},
-        );
+        updateTurn(targetTurnId, (t) => {
+          const list = t.pendingApprovals ?? [];
+          if (!list.some((a) => a.requestId === requestId)) return {};
+          return {
+            pendingApprovals: list.map((a) =>
+              a.requestId === requestId ? { ...a, submitting: false, error: errMsg } : a,
+            ),
+          };
+        });
       } finally {
         inFlightApprovalsRef.current.delete(requestId);
       }
@@ -995,7 +1011,7 @@ export default function QuickAsk() {
         providerLabel: undefined,
         liveStatus: null,
         liveTool: null,
-        pendingApproval: null,
+        pendingApprovals: [],
         pendingQuestion: null,
         upgrading: false,
         upgradingReason: null,
@@ -1015,7 +1031,7 @@ export default function QuickAsk() {
           mode: requestMode,
           liveStatus: null,
           liveTool: null,
-          pendingApproval: null,
+          pendingApprovals: [],
           pendingQuestion: null,
           upgrading: false,
           upgradingReason: null,
@@ -1172,31 +1188,43 @@ export default function QuickAsk() {
               tr('ui.quickAsk.approvalActionFallback');
             const rawReason = trimmedString(payload.reason) || trimmedString(payload.details);
             const reason = rawReason && rawReason !== summary ? rawReason : undefined;
-            updateTurn(id, () => ({
-              pendingApproval: {
-                requestId,
-                toolName,
-                summary,
-                reason,
-                params,
-                paramsPreview,
-                scriptPreview,
-                riskLevel,
-                requiresMainWindow,
-                submitting: false,
-                error: null,
-              },
-            }));
+            const nextApproval: TurnPendingApproval = {
+              requestId,
+              toolName,
+              summary,
+              reason,
+              params,
+              paramsPreview,
+              scriptPreview,
+              riskLevel,
+              requiresMainWindow,
+              submitting: false,
+              error: null,
+            };
+            updateTurn(id, (t) => {
+              const list = t.pendingApprovals ?? [];
+              const existingIdx = list.findIndex((a) => a.requestId === requestId);
+              if (existingIdx >= 0) {
+                const next = list.slice();
+                next[existingIdx] = {
+                  ...nextApproval,
+                  submitting: list[existingIdx].submitting,
+                  error: list[existingIdx].error,
+                };
+                return { pendingApprovals: next };
+              }
+              return { pendingApprovals: [...list, nextApproval] };
+            });
             markApprovalSeen(requestId);
           }
         } else if (event === 'approval_resolved') {
           const requestId = trimmedString(payload.request_id);
           updateTurn(id, (t) => {
-            if (!t.pendingApproval) return {};
-            if (!requestId || t.pendingApproval.requestId === requestId) {
-              return { pendingApproval: null };
-            }
-            return {};
+            const list = t.pendingApprovals ?? [];
+            if (list.length === 0) return {};
+            if (!requestId) return { pendingApprovals: [] };
+            const next = list.filter((a) => a.requestId !== requestId);
+            return next.length === list.length ? {} : { pendingApprovals: next };
           });
         } else if (event === 'question_request' || event === 'question') {
           const requestId = trimmedString(payload.request_id) || undefined;
@@ -1218,7 +1246,6 @@ export default function QuickAsk() {
           updateTurn(id, (t) => ({
             answer: t.answer + content,
             liveStatus: null,
-            pendingApproval: null,
             pendingQuestion: null,
           }));
         } else if (event === 'upgrading') {
@@ -1237,7 +1264,7 @@ export default function QuickAsk() {
             providerLabel: nextProviderLabel,
             liveStatus: null,
             liveTool: null,
-            pendingApproval: null,
+            pendingApprovals: [],
             pendingQuestion: null,
           }));
         } else if (event === 'handoff') {
@@ -1254,7 +1281,7 @@ export default function QuickAsk() {
             handoff: { runId, summary, agentName: handoffAgent },
             liveStatus: null,
             liveTool: null,
-            pendingApproval: null,
+            pendingApprovals: [],
             pendingQuestion: null,
           }));
         } else if (event === 'computer_started') {
@@ -1272,7 +1299,7 @@ export default function QuickAsk() {
             computerStarted: { windowId, app, goal, kind },
             liveStatus: null,
             liveTool: null,
-            pendingApproval: null,
+            pendingApprovals: [],
             pendingQuestion: null,
           }));
           if (isDesktop() && current()) {
@@ -1290,7 +1317,7 @@ export default function QuickAsk() {
             busy: false,
             liveStatus: null,
             liveTool: null,
-            pendingApproval: null,
+            pendingApprovals: [],
             pendingQuestion: null,
             ...(escalated !== undefined ? { escalated } : {}),
           }));
@@ -1299,7 +1326,7 @@ export default function QuickAsk() {
             error: detailText(payload.detail) || tr('ui.quickAsk.somethingWentWrong'),
             liveStatus: null,
             liveTool: null,
-            pendingApproval: null,
+            pendingApprovals: [],
             pendingQuestion: null,
           }));
         }
@@ -1319,7 +1346,7 @@ export default function QuickAsk() {
           busy: false,
           liveStatus: null,
           liveTool: null,
-          pendingApproval: null,
+          pendingApprovals: [],
           pendingQuestion: null,
         }));
       }
@@ -1398,7 +1425,7 @@ export default function QuickAsk() {
     !latest.computerStarted &&
     !latest.liveStatus &&
     !latest.liveTool &&
-    !latest.pendingApproval &&
+    !(latest.pendingApprovals?.length) &&
     !latest.pendingQuestion,
   );
   const thinking = waiting || voice.status === 'transcribing' || stopping;
@@ -1654,8 +1681,9 @@ export default function QuickAsk() {
                         <span className="min-w-0 truncate">{turn.liveTool.label}</span>
                       </div>
                     )}
-                    {turn.pendingApproval && (
+                    {(turn.pendingApprovals ?? []).map((approval) => (
                       <div
+                        key={approval.requestId}
                         role="region"
                         aria-label={tr('ui.quickAsk.approvalNeeded')}
                         className="mt-2 rounded-xl border border-accent/40 bg-bg/70 p-3"
@@ -1664,53 +1692,53 @@ export default function QuickAsk() {
                           <span className="font-medium uppercase tracking-wide text-accent-ink">
                             {tr('ui.quickAsk.approvalNeeded')}
                           </span>
-                          {turn.pendingApproval.toolName && turn.pendingApproval.toolName !== turn.pendingApproval.summary && (
+                          {approval.toolName && approval.toolName !== approval.summary && (
                             <code className="rounded bg-panel-2 px-1.5 py-0.5 font-mono text-[11px] text-fg-dim">
-                              {turn.pendingApproval.toolName}
+                              {approval.toolName}
                             </code>
                           )}
-                          {turn.pendingApproval.riskLevel && (
+                          {approval.riskLevel && (
                             <span
                               className={cn(
                                 'rounded px-1.5 py-0.5 font-mono text-[10.5px] uppercase',
-                                ['high', 'critical'].includes(turn.pendingApproval.riskLevel.toLowerCase())
+                                ['high', 'critical'].includes(approval.riskLevel.toLowerCase())
                                   ? 'bg-danger/15 text-danger-ink'
                                   : 'bg-panel-2 text-fg-dim',
                               )}
                             >
-                              {turn.pendingApproval.riskLevel}
+                              {approval.riskLevel}
                             </span>
                           )}
                         </div>
                         <p className="mt-0.5 break-words text-[13px] font-medium text-fg">
-                          {turn.pendingApproval.summary}
+                          {approval.summary}
                         </p>
-                        {turn.pendingApproval.reason && (
+                        {approval.reason && (
                           <p className="mt-0.5 break-words text-[12px] text-fg-dim">
-                            {turn.pendingApproval.reason}
+                            {approval.reason}
                           </p>
                         )}
-                        {turn.pendingApproval.scriptPreview && (
+                        {approval.scriptPreview && (
                           <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded border border-line bg-panel-2 p-2 font-mono text-[11px] text-fg">
-                            {turn.pendingApproval.scriptPreview}
+                            {approval.scriptPreview}
                           </pre>
                         )}
-                        {turn.pendingApproval.paramsPreview && (
+                        {approval.paramsPreview && (
                           <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded border border-line bg-panel-2 p-2 font-mono text-[11px] text-fg-dim">
-                            {turn.pendingApproval.paramsPreview}
+                            {approval.paramsPreview}
                           </pre>
                         )}
-                        {turn.pendingApproval.error && (
+                        {approval.error && (
                           <p role="alert" className="mt-1.5 text-[12px] text-danger-ink">
-                            {turn.pendingApproval.error}
+                            {approval.error}
                           </p>
                         )}
                         <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                          {!turn.pendingApproval.requiresMainWindow && (
+                          {!approval.requiresMainWindow && (
                             <button
                               type="button"
-                              disabled={Boolean(turn.pendingApproval.submitting)}
-                              onClick={() => void respondToApproval(turn.id, turn.pendingApproval!.requestId, true)}
+                              disabled={Boolean(approval.submitting)}
+                              onClick={() => void respondToApproval(turn.id, approval.requestId, true)}
                               className="inline-flex h-8 items-center rounded-lg bg-accent px-3 text-[12px] font-medium text-accent-foreground transition hover:brightness-105 disabled:opacity-50"
                             >
                               {tr('ui.quickAsk.approve')}
@@ -1718,8 +1746,8 @@ export default function QuickAsk() {
                           )}
                           <button
                             type="button"
-                            disabled={Boolean(turn.pendingApproval.submitting)}
-                            onClick={() => void respondToApproval(turn.id, turn.pendingApproval!.requestId, false)}
+                            disabled={Boolean(approval.submitting)}
+                            onClick={() => void respondToApproval(turn.id, approval.requestId, false)}
                             className="inline-flex h-8 items-center rounded-lg border border-line bg-panel px-3 text-[12px] text-fg transition hover:bg-panel-2 disabled:opacity-50"
                           >
                             {tr('ui.quickAsk.deny')}
@@ -1733,7 +1761,7 @@ export default function QuickAsk() {
                           </button>
                         </div>
                       </div>
-                    )}
+                    ))}
                     {turn.pendingQuestion && (
                       <div
                         role="status"
@@ -1753,7 +1781,7 @@ export default function QuickAsk() {
                         </div>
                       </div>
                     )}
-                    {turn.busy && !turn.answer && !turn.error && !turn.upgrading && !turn.upgradingReason && !turn.handoff && !turn.computerStarted && !turn.liveStatus && !turn.liveTool && !turn.pendingApproval && !turn.pendingQuestion && (
+                    {turn.busy && !turn.answer && !turn.error && !turn.upgrading && !turn.upgradingReason && !turn.handoff && !turn.computerStarted && !turn.liveStatus && !turn.liveTool && !(turn.pendingApprovals?.length) && !turn.pendingQuestion && (
                       <p className="text-fg-dim">{tr('ui.quickAsk.thinking')}</p>
                     )}
                     {turn.error && <p role="alert" className="text-danger-ink">{turn.error}</p>}

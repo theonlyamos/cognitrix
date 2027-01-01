@@ -1765,7 +1765,7 @@ describe('QuickAsk', () => {
     await waitFor(() => expect(screen.queryByText('Reading config')).toBeNull());
   });
 
-  it('clears pendingApproval on approval_resolved and chunk, and clears pendingQuestion on question_resolved', async () => {
+  it('clears matching pendingApprovals on approval_resolved, preserves them across chunk until done, and clears pendingQuestion on question_resolved', async () => {
     localStorage.setItem('quickAskMode', 'keyboard');
     let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
     const enc = new TextEncoder();
@@ -1828,7 +1828,7 @@ describe('QuickAsk', () => {
     });
     await waitFor(() => expect(screen.queryByText('Confirm branch?')).toBeNull());
 
-    // 3. chunk clears pendingApproval too
+    // 3. chunk preserves still-pending approvals, while done clears remaining approvals
     await act(async () => {
       controller?.enqueue(enc.encode(
         'event: approval_request\ndata: {"request_id":"appr-2","title":"Edit file"}\n\n',
@@ -1838,13 +1838,19 @@ describe('QuickAsk', () => {
 
     await act(async () => {
       controller?.enqueue(enc.encode(
-        'event: chunk\ndata: {"content":"Proceeding now."}\n\n' +
+        'event: chunk\ndata: {"content":"Proceeding now."}\n\n',
+      ));
+    });
+    expect(await screen.findByText('Proceeding now.')).toBeInTheDocument();
+    expect(screen.getByText('Edit file')).toBeInTheDocument();
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
         'event: done\ndata: {"session_id":"s-res"}\n\n',
       ));
       controller?.close();
     });
-    expect(await screen.findByText('Proceeding now.')).toBeInTheDocument();
-    expect(screen.queryByText('Edit file')).toBeNull();
+    await waitFor(() => expect(screen.queryByText('Edit file')).toBeNull());
   });
 
   it('clears pendingApproval and pendingQuestion on abrupt SSE EOF without done', async () => {
@@ -2020,6 +2026,7 @@ describe('QuickAsk', () => {
     // 2. Shell approval with extra params (e.g. cwd) shows full JSON params including cwd
     await act(async () => {
       controller?.enqueue(enc.encode(
+        'event: approval_resolved\ndata: {"request_id":"req-email"}\n\n' +
         'event: approval_request\ndata: ' +
         JSON.stringify({
           request_id: 'req-shell',
@@ -2044,6 +2051,7 @@ describe('QuickAsk', () => {
     // 3. Browser script approval shows script preview and full JSON params
     await act(async () => {
       controller?.enqueue(enc.encode(
+        'event: approval_resolved\ndata: {"request_id":"req-shell"}\n\n' +
         'event: approval_request\ndata: ' +
         JSON.stringify({
           request_id: 'req-script',
@@ -2132,11 +2140,227 @@ describe('QuickAsk', () => {
       expect(within(region).queryByRole('button', { name: /^approve$/i })).toBeNull();
       expect(within(region).getByRole('button', { name: /^deny$/i })).toBeInTheDocument();
       expect(within(region).getByRole('button', { name: /open in main window/i })).toBeInTheDocument();
+      await act(async () => {
+        controller?.enqueue(enc.encode(`event: approval_resolved\ndata: ${JSON.stringify({ request_id: payload.request_id })}\n\n`));
+      });
+      await waitFor(() => expect(screen.queryByRole('region', { name: /approval needed/i })).toBeNull());
     }
 
     await act(async () => {
       controller?.enqueue(enc.encode('event: done\ndata: {"session_id":"s-spec"}\n\n'));
       controller?.close();
     });
+  });
+
+  it('retains concurrent approval_request cards, removes only resolved/answered ones, keeps them across chunks, and clears on done', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const approvalPosts: Array<{ request_id?: string; approved?: boolean }> = [];
+
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const sUrl = String(url);
+      if (sUrl.endsWith('/agents/approval/seen')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (sUrl.endsWith('/agents/approval')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { request_id?: string; approved?: boolean };
+        approvalPosts.push(body);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(new ReadableStream({
+        start(c) { controller = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Run parallel tools' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(controller).not.toBeNull());
+
+    // Two concurrent approval_request events render simultaneously in arrival order
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_request\ndata: {"request_id":"req-a","tool_name":"bash","title":"Run migration","session_id":"s-conc"}\n\n' +
+        'event: approval_request\ndata: {"request_id":"req-b","tool_name":"bash","title":"Push branch","session_id":"s-conc"}\n\n',
+      ));
+    });
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('region', { name: /approval needed/i })).toHaveLength(2);
+    });
+    const regions = screen.getAllByRole('region', { name: /approval needed/i });
+    expect(within(regions[0]).getByText('Run migration')).toBeInTheDocument();
+    expect(within(regions[1]).getByText('Push branch')).toBeInTheDocument();
+
+    // A chunk arriving while approvals are pending does NOT wipe pending approvals
+    await act(async () => {
+      controller?.enqueue(enc.encode('event: chunk\ndata: {"content":"Working on step 1."}\n\n'));
+    });
+    expect(await screen.findByText('Working on step 1.')).toBeInTheDocument();
+    expect(screen.getAllByRole('region', { name: /approval needed/i })).toHaveLength(2);
+    expect(screen.getByText('Run migration')).toBeInTheDocument();
+    expect(screen.getByText('Push branch')).toBeInTheDocument();
+
+    // approval_resolved for req-b removes only req-b; req-a remains actionable
+    await act(async () => {
+      controller?.enqueue(enc.encode('event: approval_resolved\ndata: {"request_id":"req-b"}\n\n'));
+    });
+    await waitFor(() => expect(screen.queryByText('Push branch')).toBeNull());
+    const remainingRegion = screen.getByRole('region', { name: /approval needed/i });
+    expect(within(remainingRegion).getByText('Run migration')).toBeInTheDocument();
+
+    // Approving req-a removes req-a
+    fireEvent.click(within(remainingRegion).getByRole('button', { name: /^approve$/i }));
+    await waitFor(() => expect(screen.queryByText('Run migration')).toBeNull());
+    expect(approvalPosts).toEqual([{ request_id: 'req-a', approved: true }]);
+
+    // Another concurrent pair: denying req-d removes only req-d, chunk keeps req-c, done clears req-c
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_request\ndata: {"request_id":"req-c","title":"Inspect logs","session_id":"s-conc"}\n\n' +
+        'event: approval_request\ndata: {"request_id":"req-d","title":"Delete temp files","session_id":"s-conc"}\n\n',
+      ));
+    });
+    await waitFor(() => {
+      expect(screen.getAllByRole('region', { name: /approval needed/i })).toHaveLength(2);
+    });
+    const pairRegions = screen.getAllByRole('region', { name: /approval needed/i });
+    fireEvent.click(within(pairRegions[1]).getByRole('button', { name: /^deny$/i }));
+    await waitFor(() => expect(screen.queryByText('Delete temp files')).toBeNull());
+    expect(screen.getByText('Inspect logs')).toBeInTheDocument();
+    expect(approvalPosts).toEqual([
+      { request_id: 'req-a', approved: true },
+      { request_id: 'req-d', approved: false },
+    ]);
+
+    await act(async () => {
+      controller?.enqueue(enc.encode('event: chunk\ndata: {"content":" Still checking."}\n\n'));
+    });
+    expect(screen.getByText('Inspect logs')).toBeInTheDocument();
+
+    await act(async () => {
+      controller?.enqueue(enc.encode('event: done\ndata: {"session_id":"s-conc"}\n\n'));
+      controller?.close();
+    });
+    await waitFor(() => expect(screen.queryByText('Inspect logs')).toBeNull());
+  });
+
+  it('scopes a failed approval POST error to only that concurrent approval card', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const approvalPosts: Array<{ request_id?: string; approved?: boolean }> = [];
+
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const sUrl = String(url);
+      if (sUrl.endsWith('/agents/approval/seen')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (sUrl.endsWith('/agents/approval')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { request_id?: string; approved?: boolean };
+        approvalPosts.push(body);
+        if (body.request_id === 'req-err') {
+          return new Response(JSON.stringify({ detail: 'Approve this action on your paired desktop.' }), {
+            status: 409,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(new ReadableStream({
+        start(c) { controller = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Two approvals' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(controller).not.toBeNull());
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_request\ndata: {"request_id":"req-err","title":"Desktop action","session_id":"s-err"}\n\n' +
+        'event: approval_request\ndata: {"request_id":"req-ok","title":"Local check","session_id":"s-err"}\n\n',
+      ));
+    });
+    await waitFor(() => {
+      expect(screen.getAllByRole('region', { name: /approval needed/i })).toHaveLength(2);
+    });
+
+    const [errRegion, okRegion] = screen.getAllByRole('region', { name: /approval needed/i });
+    fireEvent.click(within(errRegion).getByRole('button', { name: /^approve$/i }));
+
+    // Error appears only on req-err; req-ok stays unaffected and actionable
+    expect(await within(errRegion).findByRole('alert')).toHaveTextContent(
+      'Approve this action on your paired desktop.',
+    );
+    expect(within(okRegion).queryByRole('alert')).toBeNull();
+    expect(within(okRegion).getByRole('button', { name: /^approve$/i })).not.toBeDisabled();
+    expect(within(okRegion).getByRole('button', { name: /^deny$/i })).not.toBeDisabled();
+
+    fireEvent.click(within(okRegion).getByRole('button', { name: /^approve$/i }));
+    await waitFor(() => expect(screen.queryByText('Local check')).toBeNull());
+    expect(screen.getByText('Desktop action')).toBeInTheDocument();
+    expect(approvalPosts).toEqual([
+      { request_id: 'req-err', approved: true },
+      { request_id: 'req-ok', approved: true },
+    ]);
+
+    await act(async () => {
+      controller?.enqueue(enc.encode('event: done\ndata: {"session_id":"s-err"}\n\n'));
+      controller?.close();
+    });
+    await waitFor(() => expect(screen.queryByText('Desktop action')).toBeNull());
+  });
+
+  it('upserts duplicate approval_request events by request_id without creating duplicate cards', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const seenIds: string[] = [];
+
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const sUrl = String(url);
+      if (sUrl.endsWith('/agents/approval/seen')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { request_id?: string };
+        if (body.request_id) seenIds.push(body.request_id);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(new ReadableStream({
+        start(c) { controller = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Duplicate request' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(controller).not.toBeNull());
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_request\ndata: {"request_id":"req-dup","title":"Initial title","session_id":"s-dup"}\n\n' +
+        'event: approval_request\ndata: {"request_id":"req-second","title":"Second card","session_id":"s-dup"}\n\n' +
+        'event: approval_request\ndata: {"request_id":"req-dup","title":"Updated title","session_id":"s-dup"}\n\n',
+      ));
+    });
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('region', { name: /approval needed/i })).toHaveLength(2);
+    });
+    const regions = screen.getAllByRole('region', { name: /approval needed/i });
+    expect(within(regions[0]).getByText('Updated title')).toBeInTheDocument();
+    expect(screen.queryByText('Initial title')).toBeNull();
+    expect(within(regions[1]).getByText('Second card')).toBeInTheDocument();
+    expect(seenIds).toEqual(['req-dup', 'req-second']);
+
+    await act(async () => {
+      controller?.enqueue(enc.encode('event: done\ndata: {"session_id":"s-dup"}\n\n'));
+      controller?.close();
+    });
+    await waitFor(() => expect(screen.queryAllByRole('region', { name: /approval needed/i })).toHaveLength(0));
   });
 });
