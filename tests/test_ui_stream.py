@@ -174,6 +174,42 @@ def test_auto_close_jsx_closes_strings_braces_and_tags_and_strips_incomplete_lea
     assert validate_ui_source(auto_close_jsx(frag)).ok is True
 
 
+def test_auto_close_jsx_preserves_interleaved_js_and_jsx_delimiter_nesting():
+    # JSX nested inside a JSX expression container `{ ... }`
+    jsx_in_expr = '<Stack>{true && <Callout>hello'
+    closed_expr = auto_close_jsx(jsx_in_expr)
+    assert closed_expr == '<Stack>{true && <Callout>hello</Callout>}</Stack>'
+    assert validate_ui_source(closed_expr).ok is True
+
+    # JSX nested inside function body `{ return (...`
+    jsx_in_fn = 'function App() { return (<Stack><Metric value={42} />'
+    closed_fn = auto_close_jsx(jsx_in_fn)
+    assert closed_fn == 'function App() { return (<Stack><Metric value={42} /></Stack>)}'
+    assert validate_ui_source(closed_fn).ok is True
+
+    # Incomplete tag inside JSX expression container strips tag + dangling operator
+    incomplete_in_expr = '<Stack>{true && <Callout'
+    closed_incomplete = auto_close_jsx(incomplete_in_expr)
+    assert closed_incomplete == '<Stack>{true}</Stack>'
+    assert validate_ui_source(closed_incomplete).ok is True
+
+    # Nested Fragment inside JSX expression container
+    frag_in_expr = '<Stack>{show && <><Metric label="A" value="1" />'
+    closed_frag = auto_close_jsx(frag_in_expr)
+    assert closed_frag == '<Stack>{show && <><Metric label="A" value="1" /></>}</Stack>'
+    assert validate_ui_source(closed_frag).ok is True
+
+    # UiStreamProcessor emits a valid, properly nested auto-closed patch mid-stream
+    now = [0.0]
+    proc = UiStreamProcessor(session_id='sess-nest', min_interval_s=0.0, clock=lambda: now[0])
+    events = proc.feed('```cognitrix-ui id="nested-1"\n<Stack>{true && <Callout>hello')
+    patches = [e for e in events if e['type'] == 'ui_block_patch']
+    assert len(patches) == 1
+    assert patches[0]['complete'] is False
+    assert patches[0]['source'] == '<Stack>{true && <Callout>hello</Callout>}</Stack>'
+    assert validate_ui_source(patches[0]['source']).ok is True
+
+
 # ---------------------------------------------------------------------------
 # 3. Incremental UiStreamProcessor (fences, throttling, hydration, fallback)
 # ---------------------------------------------------------------------------

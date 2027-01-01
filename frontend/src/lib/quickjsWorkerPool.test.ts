@@ -1780,21 +1780,33 @@ return (
     expect((await pool.mount('slow-widget', code, { rev: 1 })).type).toBe('tree_full');
     expect((await pool.mount('healthy-queued', code, { rev: 1 })).type).toBe('tree_full');
 
-    // Dispatch hung event on slow-widget AND queue a healthy sibling event behind it
-    const [slowRes, healthyRes] = await Promise.all([
+    // Dispatch hung event on slow-widget AND queue healthy sibling work behind it:
+    // - pre-recovery event (`h_0`) resolves as a safe empty tree_patch no-op
+    // - non-event RPC (`hydrate`) still replays cleanly after recovery
+    const [slowRes, healthyStaleEventRes, healthyHydrateRes] = await Promise.all([
       pool.dispatchEvent('slow-widget', 'h_0', 99),
       pool.dispatchEvent('healthy-queued', 'h_0', 42),
+      pool.hydrate('healthy-queued', { nodeId: 'n1', status: 'ready', data: { ok: true } }),
     ]);
 
     expect(slowRes.type).toBe('error');
     if (slowRes.type === 'error') {
       expect(slowRes.code).toBe('WATCHDOG_TIMEOUT');
     }
-    expect(healthyRes.type).toBe('tree_patch');
+    expect(healthyStaleEventRes.type).toBe('tree_patch');
+    if (healthyStaleEventRes.type === 'tree_patch') {
+      expect(healthyStaleEventRes.ops).toEqual([]);
+    }
+    expect(healthyHydrateRes.type).toBe('tree_patch');
     expect(terminatedSlots).toEqual([0]);
     expect(faultedEvents).toEqual([{ id: 'slow-widget', code: 'WATCHDOG_TIMEOUT' }]);
     expect(pool.isFaulted('slow-widget')).toBe(true);
     expect(pool.isFaulted('healthy-queued')).toBe(false);
+    expect(pool.getStateSnapshot('healthy-queued')?.['root#0']).toBe(1);
+
+    // Fresh post-recovery handler ID (`h_g1_0`) updates healthy-queued to 42
+    const postRecoveryFresh = await pool.dispatchEvent('healthy-queued', 'h_g1_0', 42);
+    expect(postRecoveryFresh.type).toBe('tree_patch');
     expect(pool.getStateSnapshot('healthy-queued')?.['root#0']).toBe(42);
 
     // dispose() must immediately resolve queued (not-yet-sent) RPCs with POOL_DISPOSED
@@ -2199,6 +2211,122 @@ return (
       expect(updatedArray[1].props.value).toBe('helper-ready:1');
     } finally {
       engine.dispose();
+    }
+  });
+
+  it('invalidates pre-recovery handler IDs across sibling-fault worker recovery so stale Slider A events never invoke Slider B', async () => {
+    const remountedEvents: Array<{ id: string; response: WorkerResponse }> = [];
+    const factory: WorkerFactory = () =>
+      createRealQuickJsTestWorker({
+        shouldHang: (req) => req.instanceId === 'bad-sibling-gen' && req.type === 'event',
+      });
+
+    const pool = new QuickJsWorkerPool({
+      poolSize: 1,
+      watchdogMs: 70,
+      workerFactory: factory,
+      onInstanceRemounted: (id, response) => remountedEvents.push({ id, response }),
+    });
+    pools.push(pool);
+
+    const healthyCode = `
+      export default function ConditionalSliders() {
+        const [showToggle, setShowToggle] = useState(true);
+        const [a, setA] = useState(10);
+        const [b, setB] = useState(20);
+        return (
+          <Stack>
+            {showToggle ? (
+              <Toggle label="Show" checked={showToggle} onChange={setShowToggle} />
+            ) : null}
+            <Slider label="Slider A" min={0} max={100} value={a} onChange={setA} />
+            <Slider label="Slider B" min={0} max={100} value={b} onChange={setB} />
+          </Stack>
+        );
+      }
+    `;
+    const badCode = `
+      export default function BadSibling() {
+        const [n, setN] = useState(0);
+        return <Slider value={n} onChange={setN} />;
+      }
+    `;
+
+    const mounted = await pool.mount('cond-healthy', healthyCode, { rev: 1 });
+    expect(mounted.type).toBe('tree_full');
+    if (mounted.type !== 'tree_full' || !mounted.tree || mounted.tree.kind !== 'element') return;
+    expect((mounted.tree.children[0] as VElementNode).handlers?.onChange).toBe('h_0');
+    expect((mounted.tree.children[1] as VElementNode).handlers?.onChange).toBe('h_1');
+    expect((mounted.tree.children[2] as VElementNode).handlers?.onChange).toBe('h_2');
+
+    expect((await pool.mount('bad-sibling-gen', badCode, { rev: 1 })).type).toBe('tree_full');
+
+    // Hide the leading Toggle -> Slider A keeps h_1, Slider B keeps h_2
+    const hideRes = await pool.dispatchEvent('cond-healthy', 'h_0', false);
+    expect(hideRes.type).toBe('tree_patch');
+    expect(pool.getStateSnapshot('cond-healthy')?.['root#0']).toBe(false);
+    expect(pool.getStateSnapshot('cond-healthy')?.['root#1']).toBe(10);
+    expect(pool.getStateSnapshot('cond-healthy')?.['root#2']).toBe(20);
+
+    // Trigger sibling fault AND queue a pre-recovery Slider A event (`h_1`) behind it
+    const [hangRes, queuedStaleRes] = await Promise.all([
+      pool.dispatchEvent('bad-sibling-gen', 'h_0', 1),
+      pool.dispatchEvent('cond-healthy', 'h_1', 88, { controlId: 'slider-a', inputSeq: 5 }),
+    ]);
+
+    expect(hangRes.type).toBe('error');
+    if (hangRes.type === 'error') expect(hangRes.code).toBe('WATCHDOG_TIMEOUT');
+
+    // Queued pre-recovery `h_1` MUST be a safe no-op and MUST NOT update Slider B!
+    expect(queuedStaleRes.type).toBe('tree_patch');
+    if (queuedStaleRes.type === 'tree_patch') {
+      expect(queuedStaleRes.ops).toEqual([]);
+      expect(queuedStaleRes.intents).toEqual([]);
+      expect(queuedStaleRes.inputSeq).toBe(5);
+      expect(queuedStaleRes.controlId).toBe('slider-a');
+    }
+    expect(pool.getStateSnapshot('cond-healthy')?.['root#1']).toBe(10);
+    expect(pool.getStateSnapshot('cond-healthy')?.['root#2']).toBe(20);
+
+    // Remounted tree MUST mint generation-qualified handler IDs (`h_g1_0` for A, `h_g1_1` for B)
+    const remount = remountedEvents.find((e) => e.id === 'cond-healthy')?.response;
+    expect(remount?.type).toBe('tree_full');
+    if (remount?.type !== 'tree_full' || !remount.tree || remount.tree.kind !== 'element') return;
+    expect((remount.tree.children[0] as VElementNode).handlers?.onChange).toBe('h_g1_0');
+    expect((remount.tree.children[1] as VElementNode).handlers?.onChange).toBe('h_g1_1');
+
+    // Post-recovery pre-flush stale `h_1` event MUST also be a safe no-op (Slider B still untouched)
+    const postRecoveryStale = await pool.dispatchEvent('cond-healthy', 'h_1', 99, {
+      controlId: 'slider-a',
+      inputSeq: 6,
+    });
+    expect(postRecoveryStale.type).toBe('tree_patch');
+    if (postRecoveryStale.type === 'tree_patch') {
+      expect(postRecoveryStale.ops).toEqual([]);
+      expect(postRecoveryStale.intents).toEqual([]);
+      expect(postRecoveryStale.inputSeq).toBe(6);
+      expect(postRecoveryStale.controlId).toBe('slider-a');
+    }
+    expect(pool.getStateSnapshot('cond-healthy')?.['root#1']).toBe(10);
+    expect(pool.getStateSnapshot('cond-healthy')?.['root#2']).toBe(20);
+
+    // Fresh remounted `h_g1_0` updates Slider A only
+    const freshA = await pool.dispatchEvent('cond-healthy', 'h_g1_0', 75);
+    expect(freshA.type).toBe('tree_patch');
+    expect(pool.getStateSnapshot('cond-healthy')?.['root#1']).toBe(75);
+    expect(pool.getStateSnapshot('cond-healthy')?.['root#2']).toBe(20);
+
+    // Never-allocated future IDs in current or future generations still return RUNTIME_ERROR
+    const futureSameGen = await pool.dispatchEvent('cond-healthy', 'h_g1_999', 1);
+    expect(futureSameGen.type).toBe('error');
+    if (futureSameGen.type === 'error') {
+      expect(futureSameGen.code).toBe('RUNTIME_ERROR');
+    }
+
+    const futureNextGen = await pool.dispatchEvent('cond-healthy', 'h_g2_0', 1);
+    expect(futureNextGen.type).toBe('error');
+    if (futureNextGen.type === 'error') {
+      expect(futureNextGen.code).toBe('RUNTIME_ERROR');
     }
   });
 });

@@ -70,6 +70,8 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
   let activeHandlers = Object.create(null);
   let handlerIdByKey = Object.create(null);
   let nextHandlerSeq = 0;
+  let handlerGeneration = 0;
+  let handlerPrefix = "h_";
   let pendingIntents = [];
   let pendingUpdateRollback = null;
 
@@ -236,7 +238,7 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
     function registerHandler(slotKey, fn) {
       let id = baseIds && baseIds[slotKey];
       if (typeof id !== "string" || nextHandlers[id] !== undefined) {
-        id = "h_" + nextHandlerSeq;
+        id = handlerPrefix + nextHandlerSeq;
         nextHandlerSeq += 1;
       }
       nextHandlers[id] = fn;
@@ -610,13 +612,18 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
   }
 
   const controller = {
-    mountFactory: function (factoryFn, persistedStateJson, hydrationsJson) {
+    mountFactory: function (factoryFn, persistedStateJson, hydrationsJson, handlerGen) {
       hookStore = Object.create(null);
       memoStore = Object.create(null);
       hydrationStore = Object.create(null);
       activeHandlers = Object.create(null);
       handlerIdByKey = Object.create(null);
       nextHandlerSeq = 0;
+      handlerGeneration =
+        typeof handlerGen === "number" && Number.isSafeInteger(handlerGen) && handlerGen >= 0
+          ? handlerGen
+          : 0;
+      handlerPrefix = handlerGeneration > 0 ? "h_g" + handlerGeneration + "_" : "h_";
       pendingIntents = [];
       pendingUpdateRollback = null;
 
@@ -738,10 +745,21 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
       const hid = String(handlerId);
       const fn = activeHandlers[hid];
       if (typeof fn !== "function") {
-        const staleMatch = /^h_([0-9]+)$/.exec(hid);
+        const staleMatch = /^h_(?:g([0-9]+)_)?([0-9]+)$/.exec(hid);
         if (staleMatch !== null) {
-          const seq = Number(staleMatch[1]);
-          if (Number.isSafeInteger(seq) && String(seq) === staleMatch[1] && seq < nextHandlerSeq) {
+          const rawGen = staleMatch[1];
+          const rawSeq = staleMatch[2];
+          const gen = rawGen === undefined ? 0 : Number(rawGen);
+          const seq = Number(rawSeq);
+          const validGen =
+            rawGen === undefined ||
+            (Number.isSafeInteger(gen) && String(gen) === rawGen && gen >= 0);
+          const validSeq = Number.isSafeInteger(seq) && String(seq) === rawSeq && seq >= 0;
+          if (
+            validGen &&
+            validSeq &&
+            (gen < handlerGeneration || (gen === handlerGeneration && seq < nextHandlerSeq))
+          ) {
             return JSON.stringify({
               stale: true,
               tree: null,

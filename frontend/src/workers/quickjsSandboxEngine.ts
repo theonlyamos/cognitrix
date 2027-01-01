@@ -512,19 +512,27 @@ export class QuickJsSandboxEngine {
     const hydrateHandle = instance.context.newString(
       req.hydrations ? JSON.stringify(req.hydrations) : '',
     );
+    const handlerGenHandle = instance.context.newNumber(
+      typeof req.handlerGeneration === 'number' &&
+        Number.isSafeInteger(req.handlerGeneration) &&
+        req.handlerGeneration >= 0
+        ? req.handlerGeneration
+        : 0,
+    );
 
     let callRes: ReturnType<QuickJsSandboxEngine['callControllerMethod']>;
     try {
       callRes = this.callControllerMethod(
         instance,
         'mountFactory',
-        [factoryRes.factory, stateHandle, hydrateHandle],
+        [factoryRes.factory, stateHandle, hydrateHandle, handlerGenHandle],
         this.mountCpuMs,
       );
     } finally {
       factoryRes.factory.dispose();
       stateHandle.dispose();
       hydrateHandle.dispose();
+      handlerGenHandle.dispose();
     }
 
     if (!callRes.ok) {

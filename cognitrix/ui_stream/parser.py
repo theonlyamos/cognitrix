@@ -238,9 +238,9 @@ def auto_close_jsx(source: str) -> str:
     in_line_comment = False
     in_block_comment = False
     string_quote: str | None = None
-    tag_stack: list[str] = []
-    # Stack of open JS delimiters: '(', '[', '{', or 'jsx_expr' (a '{' opened inside JSX children)
-    delim_stack: list[tuple[str, int]] = []  # (kind, position_in_source)
+    # Single nesting-order stack for both open JS delimiters and open JSX tags:
+    # ('delim', kind, pos) or ('jsx', tag_name, pos)
+    open_stack: list[tuple[str, str, int]] = []
     # Context stack matching validator's JS vs JSX children distinction.
     mode_stack: list[tuple[str, int]] = [('js', 0)]
     prev_kind = 'start'
@@ -271,8 +271,8 @@ def auto_close_jsx(source: str) -> str:
                 incomplete_tag_start = start
                 return n
             if source[pos] == '>':
-                if tag_stack and tag_stack[-1] == 'Fragment':
-                    tag_stack.pop()
+                if open_stack and open_stack[-1][0] == 'jsx' and open_stack[-1][1] == 'Fragment':
+                    open_stack.pop()
                     if mode_stack and mode_stack[-1][0] == 'jsx_children':
                         mode_stack.pop()
                 prev_kind, prev_val = 'close_jsx', '</>'
@@ -286,8 +286,8 @@ def auto_close_jsx(source: str) -> str:
             if pos >= n or source[pos] != '>':
                 incomplete_tag_start = start
                 return n
-            if tag_stack and tag_stack[-1] == close_name:
-                tag_stack.pop()
+            if open_stack and open_stack[-1][0] == 'jsx' and open_stack[-1][1] == close_name:
+                open_stack.pop()
                 if mode_stack and mode_stack[-1][0] == 'jsx_children':
                     mode_stack.pop()
             prev_kind, prev_val = 'close_jsx', close_name
@@ -295,7 +295,7 @@ def auto_close_jsx(source: str) -> str:
 
         # Fragment open <>
         if source[pos] == '>':
-            tag_stack.append('Fragment')
+            open_stack.append(('jsx', 'Fragment', start))
             mode_stack.append(('jsx_children', 0))
             prev_kind, prev_val = 'jsx_child', '<>'
             return pos + 1
@@ -313,7 +313,7 @@ def auto_close_jsx(source: str) -> str:
         while pos < n:
             ch = source[pos]
             if ch == '>':
-                tag_stack.append(tag_name)
+                open_stack.append(('jsx', tag_name, start))
                 mode_stack.append(('jsx_children', 0))
                 prev_kind, prev_val = 'jsx_child', tag_name
                 return pos + 1
@@ -385,7 +385,7 @@ def auto_close_jsx(source: str) -> str:
                 continue
             if ch == '{':
                 mode_stack.append(('jsx_expr', 0))
-                delim_stack.append(('jsx_expr', i))
+                open_stack.append(('delim', 'jsx_expr', i))
                 prev_kind, prev_val = 'open_brace', '{'
                 i += 1
                 continue
@@ -445,8 +445,8 @@ def auto_close_jsx(source: str) -> str:
                     break
                 if tch == '$' and pos + 1 < n and source[pos + 1] == '{':
                     # Push template interpolation; handle normally in loop
-                    delim_stack.append(('`', i))
-                    delim_stack.append(('${', pos))
+                    open_stack.append(('delim', '`', i))
+                    open_stack.append(('delim', '${', pos))
                     mode_stack.append(('tpl_expr', 0))
                     prev_kind, prev_val = 'open_brace', '{'
                     pos += 2
@@ -462,29 +462,29 @@ def auto_close_jsx(source: str) -> str:
             continue
         if ch == '{':
             mode_stack[-1] = (mode, depth + 1)
-            delim_stack.append(('{', i))
+            open_stack.append(('delim', '{', i))
             prev_kind, prev_val = 'open_brace', '{'
             i += 1
             continue
         if ch == '}':
             if depth > 0:
                 mode_stack[-1] = (mode, depth - 1)
-                if delim_stack and delim_stack[-1][0] == '{':
-                    delim_stack.pop()
+                if open_stack and open_stack[-1][0] == 'delim' and open_stack[-1][1] == '{':
+                    open_stack.pop()
                 prev_kind, prev_val = 'close_brace', '}'
                 i += 1
                 continue
             if mode == 'jsx_expr':
                 mode_stack.pop()
-                if delim_stack and delim_stack[-1][0] == 'jsx_expr':
-                    delim_stack.pop()
+                if open_stack and open_stack[-1][0] == 'delim' and open_stack[-1][1] == 'jsx_expr':
+                    open_stack.pop()
                 prev_kind, prev_val = 'close_brace', '}'
                 i += 1
                 continue
             if mode == 'tpl_expr':
                 mode_stack.pop()
-                if delim_stack and delim_stack[-1][0] == '${':
-                    delim_stack.pop()
+                if open_stack and open_stack[-1][0] == 'delim' and open_stack[-1][1] == '${':
+                    open_stack.pop()
                 # Continue scanning the enclosing template literal until next ${ or `
                 pos = i + 1
                 closed_outer = False
@@ -495,12 +495,12 @@ def auto_close_jsx(source: str) -> str:
                         continue
                     if tch == '`':
                         pos += 1
-                        if delim_stack and delim_stack[-1][0] == '`':
-                            delim_stack.pop()
+                        if open_stack and open_stack[-1][0] == 'delim' and open_stack[-1][1] == '`':
+                            open_stack.pop()
                         closed_outer = True
                         break
                     if tch == '$' and pos + 1 < n and source[pos + 1] == '{':
-                        delim_stack.append(('${', pos))
+                        open_stack.append(('delim', '${', pos))
                         mode_stack.append(('tpl_expr', 0))
                         prev_kind, prev_val = 'open_brace', '{'
                         pos += 2
@@ -518,15 +518,15 @@ def auto_close_jsx(source: str) -> str:
             i += 1
             continue
         if ch in ('(', '['):
-            delim_stack.append((ch, i))
+            open_stack.append(('delim', ch, i))
             prev_kind = 'open_paren' if ch == '(' else 'open_bracket'
             prev_val = ch
             i += 1
             continue
         if ch in (')', ']'):
             want = '(' if ch == ')' else '['
-            if delim_stack and delim_stack[-1][0] == want:
-                delim_stack.pop()
+            if open_stack and open_stack[-1][0] == 'delim' and open_stack[-1][1] == want:
+                open_stack.pop()
             prev_kind = 'close_paren' if ch == ')' else 'close_bracket'
             prev_val = ch
             i += 1
@@ -574,21 +574,21 @@ def auto_close_jsx(source: str) -> str:
             out = _strip_dangling_escape(out) + string_quote
 
     # If we ended inside a JS expression (not JSX children), strip dangling leaf tokens.
-    if delim_stack and mode_stack[-1][0] != 'jsx_children':
+    if open_stack and open_stack[-1][0] == 'delim' and mode_stack[-1][0] != 'jsx_children':
         # Check whether the innermost delimiter is a JSX expression '{' with no real content.
-        top_kind, top_pos = delim_stack[-1]
+        _, top_kind, top_pos = open_stack[-1]
         if top_kind == 'jsx_expr' and top_pos < len(out):
             inner = _strip_trailing_incomplete_expr_tokens(out[top_pos + 1:])
             if not inner.strip():
                 # Strip empty trailing '{' expression completely.
                 out = out[:top_pos]
-                delim_stack.pop()
+                open_stack.pop()
             else:
                 out = out[:top_pos + 1] + inner
-        elif string_quote is None and incomplete_tag_start is None:
+        elif string_quote is None:
             out = _strip_trailing_incomplete_expr_tokens(out)
 
-    # Close remaining JS delimiters in LIFO order.
+    # Close remaining open JS delimiters and JSX tags in true LIFO nesting order.
     close_map = {
         '(': ')',
         '[': ']',
@@ -597,12 +597,11 @@ def auto_close_jsx(source: str) -> str:
         '${': '}',
         '`': '`',
     }
-    for kind, _pos in reversed(delim_stack):
-        out += close_map[kind]
-
-    # Close remaining open JSX tags in LIFO order.
-    for tag in reversed(tag_stack):
-        out += '</>' if tag == 'Fragment' else f'</{tag}>'
+    for entry_type, value, _pos in reversed(open_stack):
+        if entry_type == 'delim':
+            out += close_map[value]
+        else:
+            out += '</>' if value == 'Fragment' else f'</{value}>'
 
     return out
 

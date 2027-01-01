@@ -172,6 +172,9 @@ describe('validateVNodeTree', () => {
       props: poisonedProps,
       handlers: {
         onClick: 'h_0',
+        onChange: 'h_g1_0',
+        onMalformedEmptyGen: 'h_g_0',
+        onMalformedNegGen: 'h_g-1_0',
         badName: 'h_1',
         onHover: 'not-an-id',
       },
@@ -185,8 +188,9 @@ describe('validateVNodeTree', () => {
     expect(Object.keys(res.tree.props)).toEqual(['label']);
     expect(res.tree.props.label).toBe('Safe');
     expect(res.tree.handlers).toBeDefined();
-    expect(Object.keys(res.tree.handlers ?? {})).toEqual(['onClick']);
+    expect(Object.keys(res.tree.handlers ?? {})).toEqual(['onClick', 'onChange']);
     expect(res.tree.handlers?.onClick).toBe('h_0');
+    expect(res.tree.handlers?.onChange).toBe('h_g1_0');
   });
 
   it('preserves on-prefixed string fields in nested Table rows while stripping top-level inline on* props case-insensitively', () => {

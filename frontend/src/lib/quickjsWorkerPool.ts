@@ -95,12 +95,14 @@ interface PendingRpc {
   timer: ReturnType<typeof setTimeout>;
   internal?: boolean;
   expectedTracked?: TrackedInstance;
+  enqueuedGeneration?: number;
 }
 
 interface QueuedRpc {
   request: WorkerRequest;
   resolve: (response: WorkerResponse) => void;
   expectedTracked?: TrackedInstance;
+  enqueuedGeneration?: number;
 }
 
 interface WorkerSlot {
@@ -333,10 +335,33 @@ export class QuickJsWorkerPool {
     return initTask;
   }
 
+  private makeStaleEventNoopResponse(
+    request: Extract<WorkerRequest, { type: 'event' }>,
+    tracked: TrackedInstance,
+  ): WorkerResponse {
+    return {
+      type: 'tree_patch',
+      requestId: request.requestId,
+      instanceId: request.instanceId,
+      baseRev: tracked.rev,
+      rev: tracked.rev,
+      ops: [],
+      intents: [],
+      stateSnapshot: clonePrototypeFreeRecord(tracked.stateSnapshot),
+      ...(request.inputSeq !== undefined ? { inputSeq: request.inputSeq } : {}),
+      ...(request.controlId !== undefined ? { controlId: request.controlId } : {}),
+    };
+  }
+
   private postRawToSlot(
     slot: WorkerSlot,
     request: WorkerRequest,
-    options?: { internal?: boolean; timeoutMs?: number; expectedTracked?: TrackedInstance },
+    options?: {
+      internal?: boolean;
+      timeoutMs?: number;
+      expectedTracked?: TrackedInstance;
+      enqueuedGeneration?: number;
+    },
   ): Promise<WorkerResponse> {
     const worker = this.ensureWorker(slot);
     const generation = slot.generation;
@@ -360,6 +385,7 @@ export class QuickJsWorkerPool {
         timer,
         internal: options?.internal,
         expectedTracked: options?.expectedTracked,
+        enqueuedGeneration: options?.enqueuedGeneration ?? generation,
       });
 
       try {
@@ -383,7 +409,11 @@ export class QuickJsWorkerPool {
   private async dispatchNowToSlot(
     slot: WorkerSlot,
     request: WorkerRequest,
-    options?: { internal?: boolean; expectedTracked?: TrackedInstance },
+    options?: {
+      internal?: boolean;
+      expectedTracked?: TrackedInstance;
+      enqueuedGeneration?: number;
+    },
   ): Promise<WorkerResponse> {
     const rev = 'rev' in request && typeof request.rev === 'number' ? request.rev : 0;
     if (this.disposed) {
@@ -456,9 +486,21 @@ export class QuickJsWorkerPool {
           recoverable: false,
         };
       }
+      if (
+        request.type === 'event' &&
+        options?.enqueuedGeneration !== undefined &&
+        options.enqueuedGeneration < slot.generation
+      ) {
+        return this.makeStaleEventNoopResponse(request, current);
+      }
     }
 
-    return this.postRawToSlot(slot, request, options);
+    const effectiveRequest: WorkerRequest =
+      request.type === 'mount' && request.handlerGeneration !== slot.generation
+        ? { ...request, handlerGeneration: slot.generation }
+        : request;
+
+    return this.postRawToSlot(slot, effectiveRequest, options);
   }
 
   private async drainSlotQueue(slot: WorkerSlot): Promise<void> {
@@ -472,7 +514,7 @@ export class QuickJsWorkerPool {
         }
         const entry = slot.queue.shift();
         if (!entry) break;
-        const { request, resolve, expectedTracked } = entry;
+        const { request, resolve, expectedTracked, enqueuedGeneration } = entry;
         const rev = 'rev' in request && typeof request.rev === 'number' ? request.rev : 0;
 
         if (this.disposed) {
@@ -527,9 +569,20 @@ export class QuickJsWorkerPool {
             });
             continue;
           }
+          if (
+            request.type === 'event' &&
+            enqueuedGeneration !== undefined &&
+            enqueuedGeneration < slot.generation
+          ) {
+            resolve(this.makeStaleEventNoopResponse(request, current));
+            continue;
+          }
         }
 
-        const res = await this.dispatchNowToSlot(slot, request, { expectedTracked });
+        const res = await this.dispatchNowToSlot(slot, request, {
+          expectedTracked,
+          enqueuedGeneration,
+        });
         resolve(res);
       }
     } finally {
@@ -543,7 +596,11 @@ export class QuickJsWorkerPool {
   private sendToSlot(
     slot: WorkerSlot,
     request: WorkerRequest,
-    options?: { internal?: boolean; expectedTracked?: TrackedInstance },
+    options?: {
+      internal?: boolean;
+      expectedTracked?: TrackedInstance;
+      enqueuedGeneration?: number;
+    },
   ): Promise<WorkerResponse> {
     if (this.disposed) {
       return Promise.resolve({
@@ -557,12 +614,18 @@ export class QuickJsWorkerPool {
       });
     }
 
+    const enqueuedGeneration = options?.enqueuedGeneration ?? slot.generation;
     if (options?.internal) {
-      return this.dispatchNowToSlot(slot, request, options);
+      return this.dispatchNowToSlot(slot, request, { ...options, enqueuedGeneration });
     }
 
     return new Promise<WorkerResponse>((resolve) => {
-      slot.queue.push({ request, resolve, expectedTracked: options?.expectedTracked });
+      slot.queue.push({
+        request,
+        resolve,
+        expectedTracked: options?.expectedTracked,
+        enqueuedGeneration,
+      });
       void this.drainSlotQueue(slot);
     });
   }
@@ -680,6 +743,7 @@ export class QuickJsWorkerPool {
           rev: inst.rev,
           persistedState: clonePrototypeFreeRecord(inst.stateSnapshot),
           hydrations: { ...inst.hydrations },
+          handlerGeneration: slot.generation,
         };
         const res = await this.sendToSlot(slot, req, { internal: true, expectedTracked: inst });
         if (slot.instances.get(inst.instanceId) !== inst) continue;
@@ -706,8 +770,9 @@ export class QuickJsWorkerPool {
         const id = entry.request.instanceId;
         const rev =
           'rev' in entry.request && typeof entry.request.rev === 'number' ? entry.request.rev : 0;
+        let current: TrackedInstance | undefined;
         if (entry.request.type !== 'unmount') {
-          const current = slot.instances.get(id);
+          current = slot.instances.get(id);
           if (!current || (entry.expectedTracked && current !== entry.expectedTracked)) {
             entry.resolve({
               type: 'error',
@@ -722,8 +787,18 @@ export class QuickJsWorkerPool {
           }
         }
         if (entry.request.type === 'mount' || entry.request.type === 'unmount' || remountedOk.has(id)) {
+          if (
+            entry.request.type === 'event' &&
+            current &&
+            entry.enqueuedGeneration !== undefined &&
+            entry.enqueuedGeneration < slot.generation
+          ) {
+            entry.resolve(this.makeStaleEventNoopResponse(entry.request, current));
+            continue;
+          }
           const replayRes = await this.dispatchNowToSlot(slot, entry.request, {
             expectedTracked: entry.expectedTracked,
+            enqueuedGeneration: entry.enqueuedGeneration,
           });
           entry.resolve(replayRes);
         } else {
@@ -835,6 +910,7 @@ export class QuickJsWorkerPool {
         rev,
         ...(options?.persistedState ? { persistedState: tracked.stateSnapshot } : {}),
         ...(options?.hydrations ? { hydrations: tracked.hydrations } : {}),
+        handlerGeneration: slot.generation,
       },
       { expectedTracked: tracked },
     );
@@ -930,7 +1006,30 @@ export class QuickJsWorkerPool {
       };
     }
     const slot = this.slots[slotIdx];
+    const generationBeforeWait = slot.generation;
     if (slot.recovering) await slot.recovering;
+    if (this.disposed) {
+      return {
+        type: 'error',
+        requestId,
+        instanceId,
+        rev: 0,
+        code: 'POOL_DISPOSED',
+        message: 'Worker pool has been disposed.',
+        recoverable: false,
+      };
+    }
+    if (this.faultedInstances.has(instanceId)) {
+      return {
+        type: 'error',
+        requestId,
+        instanceId,
+        rev: 0,
+        code: 'INSTANCE_FAULTED',
+        message: `Widget instance "${instanceId}" is isolated after a prior fault.`,
+        recoverable: false,
+      };
+    }
     const tracked = slot.instances.get(instanceId);
     if (!tracked) {
       return {
@@ -944,19 +1043,24 @@ export class QuickJsWorkerPool {
       };
     }
 
-    return this.sendToSlot(
-      slot,
-      {
-        type: 'event',
-        requestId,
-        instanceId,
-        handlerId,
-        ...(payload !== undefined ? { payload } : {}),
-        ...(inputSeq !== undefined ? { inputSeq } : {}),
-        ...(controlId !== undefined ? { controlId } : {}),
-      },
-      { expectedTracked: tracked },
-    );
+    const eventReq: Extract<WorkerRequest, { type: 'event' }> = {
+      type: 'event',
+      requestId,
+      instanceId,
+      handlerId,
+      ...(payload !== undefined ? { payload } : {}),
+      ...(inputSeq !== undefined ? { inputSeq } : {}),
+      ...(controlId !== undefined ? { controlId } : {}),
+    };
+
+    if (slot.generation !== generationBeforeWait) {
+      return this.makeStaleEventNoopResponse(eventReq, tracked);
+    }
+
+    return this.sendToSlot(slot, eventReq, {
+      expectedTracked: tracked,
+      enqueuedGeneration: generationBeforeWait,
+    });
   }
 
   public async hydrate(instanceId: string, hydration: HydrationPayload): Promise<WorkerResponse> {

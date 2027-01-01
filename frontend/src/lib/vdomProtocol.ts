@@ -139,6 +139,7 @@ export type WorkerRequest =
       rev?: number;
       persistedState?: Record<string, unknown>;
       hydrations?: Record<string, HydrationPayload>;
+      handlerGeneration?: number;
     }
   | {
       type: 'update_code';
@@ -288,7 +289,7 @@ export function isForbiddenProp(key: string, value?: unknown): boolean {
 const DATA_IMAGE_RE = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
 const SAFE_API_MEDIA_RE = /^\/api\/v1\/(artifacts|files)\//;
 const SAFE_HANDLER_NAME_RE = /^on[A-Z][A-Za-z0-9]*$/;
-const SAFE_HANDLER_ID_RE = /^h_[0-9]+$/;
+const SAFE_HANDLER_ID_RE = /^h_(?:g[0-9]+_)?[0-9]+$/;
 
 /** Validates link URLs (http/https or safe same-origin relative path). */
 export function isSafeUiLinkUrl(raw: string): boolean {
