@@ -636,12 +636,49 @@ function renderVElementToMarkdown(
     }
 
     case 'Chart': {
-      const sourceId = asStr(props.source, '');
-      const hydratedData =
-        sourceId && hydrations[sourceId]?.status === 'ready' && isPlainRecord(hydrations[sourceId].data)
-          ? hydrations[sourceId].data
-          : undefined;
-      const mergedProps = hydratedData ? { ...hydratedData, ...props } : props;
+      const inlineLabels = Array.isArray(props.labels) ? props.labels.map((l) => asStr(l, '')) : [];
+      const inlineSeries = Array.isArray(props.series) ? props.series.filter(isPlainRecord) : [];
+      const hasInlineData = inlineLabels.length > 0 || inlineSeries.length > 0;
+      const sourceId = asNonEmptyStr(props.source);
+
+      let mergedProps: Record<string, unknown> = props;
+      if (sourceId && !hasInlineData) {
+        const hydration = hydrations[sourceId];
+        if (hydration?.status === 'ready' && isPlainRecord(hydration.data)) {
+          const rawData = hydration.data;
+          const nestedData = isPlainRecord(rawData.data) ? rawData.data : null;
+          const nestedDataChart =
+            nestedData && isPlainRecord(nestedData.chart) ? nestedData.chart : null;
+          const topChart = isPlainRecord(rawData.chart) ? rawData.chart : null;
+
+          const hydratedBase: Record<string, unknown> = {};
+          const assignDefined = (
+            src: Record<string, unknown> | null,
+            skipKeys?: ReadonlySet<string>,
+          ) => {
+            if (!src) return;
+            for (const [k, v] of Object.entries(src)) {
+              if (skipKeys?.has(k) || v === undefined || v === null) continue;
+              hydratedBase[k] = v;
+            }
+          };
+
+          // Match PrimitiveRenderer's tool-data envelope & nested chart unwrapping order.
+          assignDefined(nestedData, new Set(['chart']));
+          assignDefined(nestedDataChart);
+          assignDefined(topChart);
+          assignDefined(rawData, new Set(['chart', 'data']));
+
+          mergedProps = { ...hydratedBase };
+          for (const [k, v] of Object.entries(props)) {
+            if (v === undefined || v === null) continue;
+            if (typeof v === 'string' && v.trim() === '') continue;
+            if ((k === 'labels' || k === 'series') && Array.isArray(v) && v.length === 0) continue;
+            mergedProps[k] = v;
+          }
+        }
+      }
+
       const title = asStr(mergedProps.title, '');
       const unit = asStr(mergedProps.unit, '');
       const labels = Array.isArray(mergedProps.labels) ? mergedProps.labels.map((l) => asStr(l, '')) : [];
@@ -662,7 +699,12 @@ function renderVElementToMarkdown(
         const rows = labels.map((label, rIdx) => {
           const vals = series.map((s) => {
             const v = s.values[rIdx];
-            return typeof v === 'number' && Number.isFinite(v) ? String(v) : '0';
+            if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+            if (typeof v === 'string' && v.trim() !== '') {
+              const n = Number(v);
+              if (Number.isFinite(n)) return String(n);
+            }
+            return '0';
           });
           return `| ${[escapeCell(label), ...vals].join(' | ')} |`;
         });

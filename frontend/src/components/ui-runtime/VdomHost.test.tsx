@@ -251,6 +251,93 @@ describe('uiBlockRegistry', () => {
     expect(md).not.toContain('- **File:** File');
   });
 
+  it('renderUiBlockToMarkdown unwraps hydrated Chart tool-result envelopes matching PrimitiveRenderer', () => {
+    act(() => {
+      registerUiBlock({
+        blockId: 'blk-chart-hyd',
+        sessionId: 'sess-chart-hyd',
+        title: 'Hydrated Charts',
+        source: 'export default function App() { return null; }',
+        rev: 1,
+        complete: true,
+        hydrations: {
+          call_sales: {
+            nodeId: 'call_sales',
+            status: 'ready',
+            data: {
+              tool_call_id: 'call_sales',
+              summary: 'Monthly sales',
+              data: {
+                title: 'Backend Title',
+                unit: 'USD',
+                labels: ['Jan', 'Feb'],
+                series: [{ name: 'Sales', values: [120, 180] }],
+              },
+            },
+          },
+          call_nested: {
+            nodeId: 'call_nested',
+            status: 'ready',
+            data: {
+              tool_call_id: 'call_nested',
+              data: {
+                title: 'Outer Title',
+                chart: {
+                  title: 'Nested ARR',
+                  unit: 'k',
+                  labels: ['Q1', 'Q2'],
+                  series: [{ name: 'ARR', values: ['10', '20'] }],
+                },
+              },
+            },
+          },
+        },
+        lastVNode: {
+          kind: 'element',
+          tag: 'Stack',
+          props: {},
+          children: [
+            {
+              kind: 'element',
+              tag: 'Chart',
+              props: { source: 'call_sales', title: 'Monthly Revenue', labels: [], series: [] },
+              children: [],
+            },
+            {
+              kind: 'element',
+              tag: 'Chart',
+              props: { source: 'call_nested', title: '   ' },
+              children: [],
+            },
+            {
+              kind: 'element',
+              tag: 'Chart',
+              props: {
+                source: 'call_sales',
+                title: 'Inline Wins',
+                labels: ['Mar'],
+                series: [{ name: 'Inline', values: [99] }],
+              },
+              children: [],
+            },
+          ],
+        },
+      });
+    });
+
+    const record = getUiBlock('sess-chart-hyd', 'blk-chart-hyd')!;
+    const md = renderUiBlockToMarkdown(record);
+    expect(md).toContain('## Monthly Revenue · USD');
+    expect(md).toContain('| Label | Sales |');
+    expect(md).toContain('| Jan | 120 |');
+    expect(md).toContain('| Feb | 180 |');
+    expect(md).toContain('## Nested ARR · k');
+    expect(md).toContain('| Q1 | 10 |');
+    expect(md).toContain('| Q2 | 20 |');
+    expect(md).toContain('## Inline Wins');
+    expect(md).toContain('| Mar | 99 |');
+  });
+
   it('provides a lazy shared QuickJsWorkerPool singleton with test override & reset', () => {
     const customPool = makePool({ workerFactory: () => createRealQuickJsTestWorker() });
     setSharedQuickJsWorkerPoolForTest(customPool);
