@@ -743,4 +743,35 @@ describe('TeamChat and the app sidebar', () => {
       pool.dispose();
     }
   });
+
+  it('routes Stage card/widget actions dispatched via requestCardAction to the team chat', async () => {
+    const { requestCardAction } = await import('@/lib/cards');
+    apiPost.mockResolvedValueOnce({ data: { session_id: 'tc1', run_id: 'run-stage-1' } });
+
+    renderTeamChat();
+    await screen.findByText('Draft the launch post');
+
+    let resultPromise: Promise<boolean> | null = null;
+    await act(async () => {
+      resultPromise = requestCardAction('Approve launch copy');
+      await resultPromise;
+    });
+
+    expect(resultPromise).not.toBeNull();
+    await expect(resultPromise).resolves.toBe(true);
+    expect(apiPost).toHaveBeenCalledWith('/teams/team-1/chats', {
+      message: 'Approve launch copy',
+      session_id: 'tc1',
+    });
+
+    // While the team run is in progress, further card actions return false and do not double-post.
+    let busyResult: Promise<boolean> | null = null;
+    await act(async () => {
+      busyResult = requestCardAction('Duplicate click');
+      await busyResult;
+    });
+    expect(busyResult).not.toBeNull();
+    await expect(busyResult).resolves.toBe(false);
+    expect(apiPost).toHaveBeenCalledTimes(1);
+  });
 });

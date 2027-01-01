@@ -338,6 +338,71 @@ describe('uiBlockRegistry', () => {
     expect(md).toContain('| Mar | 99 |');
   });
 
+  it('renderUiBlockToMarkdown preserves VNode and VNode-array tabs[].content', () => {
+    act(() => {
+      registerUiBlock({
+        blockId: 'blk-tabs-vnode',
+        sessionId: 'sess-tabs-vnode',
+        title: 'Tab Snapshot',
+        source: 'export default function App() { return null; }',
+        rev: 1,
+        complete: true,
+        lastVNode: {
+          kind: 'element',
+          tag: 'Tabs',
+          props: {
+            tabs: [
+              {
+                id: 'details',
+                label: 'Details',
+                content: {
+                  kind: 'element',
+                  tag: 'Metric',
+                  props: { label: 'Revenue', value: '4500', unit: 'USD' },
+                  children: [],
+                },
+              },
+              {
+                id: 'breakdown',
+                label: 'Breakdown',
+                content: [
+                  {
+                    kind: 'element',
+                    tag: 'Metric',
+                    props: { label: 'MRR', value: '1200' },
+                    children: [],
+                  },
+                  {
+                    kind: 'element',
+                    tag: 'Callout',
+                    props: { title: 'Note', text: 'Healthy growth' },
+                    children: [],
+                  },
+                ],
+              },
+              {
+                id: 'notes',
+                label: 'Notes',
+                content: 'Plain string tab body',
+              },
+            ],
+          },
+          children: [],
+        },
+      });
+    });
+
+    const record = getUiBlock('sess-tabs-vnode', 'blk-tabs-vnode')!;
+    const md = renderUiBlockToMarkdown(record);
+    expect(md).toContain('## Details');
+    expect(md).toContain('- **Revenue:** 4500 USD');
+    expect(md).toContain('## Breakdown');
+    expect(md).toContain('- **MRR:** 1200');
+    expect(md).toContain('Healthy growth');
+    expect(md).toContain('## Notes');
+    expect(md).toContain('Plain string tab body');
+  });
+
   it('provides a lazy shared QuickJsWorkerPool singleton with test override & reset', () => {
     const customPool = makePool({ workerFactory: () => createRealQuickJsTestWorker() });
     setSharedQuickJsWorkerPoolForTest(customPool);

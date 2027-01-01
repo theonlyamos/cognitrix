@@ -32,6 +32,7 @@ import { CHATS_EDITED, chatsStale, isPopoutSearch, newChatHref, setChatNav, type
 import { desktop, isDesktop } from '@/lib/desktop';
 import { tr } from '@/lib/i18n';
 import { hydrateSessionCardStates } from '@/lib/cardStateStore';
+import { onCardAction } from '@/lib/cards';
 import {
   normalizeHydrationPayload,
   parsePersistedUiBlocks,
@@ -905,9 +906,9 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     }
   }, [chatId, teamId]);
 
-  const sendUiAction = useCallback(async (actionText: string) => {
+  const sendUiAction = useCallback(async (actionText: string): Promise<boolean> => {
     const text = actionText.trim();
-    if (!text || running) return;
+    if (!text || running) return false;
     clearWords();
     setSendError(null);
     setUploadError(null);
@@ -928,12 +929,17 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
       }
       setFollow({ sid, runId: res.data.run_id });
       refresh();
+      return true;
     } catch (err) {
       setRunning(false);
       setMessages(baseRef.current);
       setSendError(errorMessage(err, tr('ui.teamChat.couldNotSendTheMessage')));
+      return false;
     }
   }, [clearWords, refresh, resetLiveActivity, running, setParams, teamId]);
+
+  // Route Stage-expanded widget and card actions back into this team chat.
+  useEffect(() => onCardAction((text) => sendUiAction(text)), [sendUiAction]);
 
   // The app sidebar renamed, pinned, archived or deleted a chat: re-read, and
   // leave this chat if it was the one deleted.

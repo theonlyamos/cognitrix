@@ -577,6 +577,11 @@ function collectNodeText(children: VNode[] | undefined, depth = 0): string {
   return parts.join('');
 }
 
+function isVNode(value: unknown): value is VNode {
+  if (!isPlainRecord(value)) return false;
+  return value.kind === 'element' || value.kind === 'text' || value.kind === 'fragment';
+}
+
 function renderVElementToMarkdown(
   node: VElementNode,
   hydrations: Record<string, HydrationPayload>,
@@ -611,11 +616,23 @@ function renderVElementToMarkdown(
           return;
         }
         if (!isPlainRecord(rawTab)) return;
-        const id = asStr(rawTab.id ?? rawTab.value, `tab-${idx}`);
+        const id = asNonEmptyStr(rawTab.id ?? rawTab.value) ?? `tab-${idx}`;
         const label = asStr(rawTab.label ?? rawTab.title, id);
         let body = '';
         if (typeof rawTab.content === 'string') {
           body = rawTab.content;
+        } else if (Array.isArray(rawTab.content)) {
+          body = rawTab.content
+            .map((entry) => {
+              if (typeof entry === 'string') return entry.trim();
+              if (typeof entry === 'number' && Number.isFinite(entry)) return String(entry);
+              if (isVNode(entry)) return renderVNodeToMarkdown(entry, hydrations, headingDepth + 1);
+              return '';
+            })
+            .filter(Boolean)
+            .join('\n\n');
+        } else if (isVNode(rawTab.content)) {
+          body = renderVNodeToMarkdown(rawTab.content, hydrations, headingDepth + 1);
         } else {
           const child = childByKey.get(id) ?? node.children[idx];
           body = child ? renderVNodeToMarkdown(child, hydrations, headingDepth + 1) : '';
