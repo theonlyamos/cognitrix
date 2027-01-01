@@ -49,13 +49,13 @@ def ui_stream_prompt_note() -> str:
 
 
 def phase2_ui_enabled() -> bool:
-    """Whether Phase 2 streaming UI is enabled (opt-in; default False until frontend consumes it)."""
+    """Whether Phase 2 streaming UI is enabled (enabled by default; opt-out via env/app setting)."""
     configured = app_setting('COGNITRIX_INTELLIGENT_UI_PHASE2', '').strip()
     if not configured:
         configured = os.environ.get('COGNITRIX_INTELLIGENT_UI_PHASE2', '').strip()
     if not configured:
-        return False
-    return configured.lower() in ('1', 'true', 'on', 'yes')
+        return True
+    return configured.lower() not in ('0', 'false', 'no', 'off')
 
 
 class UiCircuitBreaker:

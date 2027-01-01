@@ -635,22 +635,24 @@ def test_circuit_breaker_trips_at_2_failures_and_evicts_lru():
 def test_phase2_feature_flag_env_and_app_setting(monkeypatch):
     monkeypatch.delenv('COGNITRIX_INTELLIGENT_UI_PHASE2', raising=False)
     app_settings.override('COGNITRIX_INTELLIGENT_UI_PHASE2', None)
-    # Opt-in by default until Wave 2 chat frontend consumes Phase 2 events.
-    assert phase2_ui_enabled() is False
+    # Enabled by default once Wave 2 chat frontend consumes Phase 2 events.
+    assert phase2_ui_enabled() is True
 
-    for off in ('0', 'false', 'FALSE', 'off', 'OFF', 'no', 'NO', 'invalid'):
+    for off in ('0', 'false', 'FALSE', 'off', 'OFF', 'no', 'NO'):
         monkeypatch.setenv('COGNITRIX_INTELLIGENT_UI_PHASE2', off)
         assert phase2_ui_enabled() is False
 
-    for on in ('1', 'true', 'TRUE', 'on', 'ON', 'yes', 'YES'):
+    for on in ('1', 'true', 'TRUE', 'on', 'ON', 'yes', 'YES', 'invalid'):
         monkeypatch.setenv('COGNITRIX_INTELLIGENT_UI_PHASE2', on)
         assert phase2_ui_enabled() is True
 
+    # app_settings.override takes precedence over env for both off and on.
+    monkeypatch.setenv('COGNITRIX_INTELLIGENT_UI_PHASE2', '1')
     app_settings.override('COGNITRIX_INTELLIGENT_UI_PHASE2', '0')
     try:
         assert phase2_ui_enabled() is False
+        monkeypatch.setenv('COGNITRIX_INTELLIGENT_UI_PHASE2', '0')
         app_settings.override('COGNITRIX_INTELLIGENT_UI_PHASE2', 'true')
-        monkeypatch.delenv('COGNITRIX_INTELLIGENT_UI_PHASE2', raising=False)
         assert phase2_ui_enabled() is True
     finally:
         app_settings.override('COGNITRIX_INTELLIGENT_UI_PHASE2', None)
@@ -810,8 +812,9 @@ async def test_session_run_turn_injects_hint_streams_ui_and_persists_ui_blocks(m
     async def _out(ev: dict[str, Any]) -> None:
         emitted.append(ev)
 
-    # 0. With COGNITRIX_INTELLIGENT_UI_PHASE2 unset, Phase 2 is opted out:
-    #    no prompt hint is injected and no ui_block_patch events are emitted.
+    # 0. Explicit opt-out (COGNITRIX_INTELLIGENT_UI_PHASE2='0') skips prompt
+    #    hint injection and ui_block_patch emission.
+    monkeypatch.setenv('COGNITRIX_INTELLIGENT_UI_PHASE2', '0')
     await session._run_turn(
         'Build a tip calculator',
         agent,
@@ -824,18 +827,19 @@ async def test_session_run_turn_injects_hint_streams_ui_and_persists_ui_blocks(m
         compact_history=False,
     )
     assert captured_prompts
-    default_sys = [
+    opted_out_sys = [
         str(m.get('content', ''))
         for m in captured_prompts[0]
         if isinstance(m, dict) and str(m.get('role', '')).lower() == 'system'
     ]
-    assert not any(ui_stream_prompt_note() in t for t in default_sys)
+    assert not any(ui_stream_prompt_note() in t for t in opted_out_sys)
     assert not [e for e in emitted if isinstance(e, dict) and e.get('type') == 'ui_block_patch']
 
-    # Opt in explicitly and verify full Phase 2 prompt injection, streaming, hydration, and persistence.
+    # With COGNITRIX_INTELLIGENT_UI_PHASE2 unset (default), verify full Phase 2
+    # prompt injection, streaming, hydration, and persistence automatically.
     captured_prompts.clear()
     emitted.clear()
-    monkeypatch.setenv('COGNITRIX_INTELLIGENT_UI_PHASE2', '1')
+    monkeypatch.delenv('COGNITRIX_INTELLIGENT_UI_PHASE2', raising=False)
 
     await session._run_turn(
         'Build a tip calculator',
