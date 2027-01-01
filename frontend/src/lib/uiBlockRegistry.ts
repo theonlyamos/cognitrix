@@ -36,6 +36,8 @@ export interface UiBlockRecordInput {
   hydrations?: Record<string, HydrationPayload>;
   stateSnapshot?: Record<string, unknown>;
   lastVNode?: VNode | null;
+  /** Set `false` to update the in-memory registry without dirtying `cardStateStore`. */
+  persistState?: boolean;
 }
 
 export type UiBlockRuntimePatch = Partial<
@@ -302,7 +304,7 @@ export function registerUiBlock(input: UiBlockRecordInput): string {
   registry.set(key, nextRecord);
   enforceLruLimit();
 
-  if (input.stateSnapshot !== undefined) {
+  if (input.stateSnapshot !== undefined && input.persistState !== false) {
     mirrorStateSnapshotToCardStore(sessionId, blockId, nextRecord.stateSnapshot, scope);
   }
 
@@ -316,6 +318,7 @@ export function updateUiBlockRuntime(
   blockId: string,
   patch: UiBlockRuntimePatch,
   scope?: string | null,
+  options?: { persistState?: boolean },
 ): UiBlockRecord | undefined {
   if (!blockId.trim()) return undefined;
   const cleanSession = cleanSessionId(sessionId);
@@ -363,7 +366,7 @@ export function updateUiBlockRuntime(
   registry.set(key, nextRecord);
   enforceLruLimit();
 
-  if (patch.stateSnapshot !== undefined) {
+  if (patch.stateSnapshot !== undefined && options?.persistState === true) {
     mirrorStateSnapshotToCardStore(cleanSession, blockId, nextRecord.stateSnapshot, turn);
   }
 

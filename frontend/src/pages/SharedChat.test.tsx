@@ -27,6 +27,7 @@ vi.mock('@/hooks/useEventStream', () => ({
 }));
 
 import { GestureGate } from '@/components/ui-runtime/gestureGate';
+import { StageProvider } from '@/context/StageContext';
 import SharedChat from '@/pages/SharedChat';
 import { clearCardStateStoreForTests } from '@/lib/cardStateStore';
 import { QuickJsWorkerPool, type WorkerLike } from '@/lib/quickjsWorkerPool';
@@ -70,9 +71,11 @@ function createRealQuickJsTestWorker(): WorkerLike {
 function renderSharedChat(chatId = 'sess-shared-1') {
   return render(
     <MemoryRouter initialEntries={[`/shared/${chatId}`]}>
-      <Routes>
-        <Route path="/shared/:chatId" element={<SharedChat />} />
-      </Routes>
+      <StageProvider>
+        <Routes>
+          <Route path="/shared/:chatId" element={<SharedChat />} />
+        </Routes>
+      </StageProvider>
     </MemoryRouter>,
   );
 }
@@ -182,6 +185,9 @@ describe('SharedChat Phase 2 Intelligent UI', () => {
       expect(screen.getByText('Safe markdown fallback content')).toBeInTheDocument();
       expect(screen.queryByText('SHOULD NOT EXECUTE')).not.toBeInTheDocument();
       expect(screen.queryByText(/export default function BudgetCard/)).not.toBeInTheDocument();
+
+      // SharedChat route does not mount StagePane/MobileStageSheet, so widgets must not expose Expand in Stage.
+      expect(screen.queryByRole('button', { name: /Expand in Stage/i })).not.toBeInTheDocument();
 
       // Non-owner guest interaction stays local (never calls owner-only card-state PATCH).
       fireEvent.change(screen.getByRole('slider', { name: /Rate/i }), { target: { value: '60' } });

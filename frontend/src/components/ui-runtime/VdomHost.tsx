@@ -19,6 +19,7 @@ import MarkdownMessage from '@/components/MarkdownMessage';
 import { CardCode } from '@/components/cards/primitives/CardCode';
 import { useOptionalStage } from '@/context/StageContext';
 import { errorMessage } from '@/lib/api';
+import { subscribeCardState } from '@/lib/cardStateStore';
 import { tr } from '@/lib/i18n';
 import { isWasmSupported, type QuickJsWorkerPool } from '@/lib/quickjsWorkerPool';
 import {
@@ -29,6 +30,7 @@ import {
   registerUiBlock,
   saveUiBlockAsArtifact,
   subscribeUiBlockState,
+  uiBlockCardStateId,
   uiBlockKey,
   updateUiBlockRuntime,
   type UiBlockRecord,
@@ -379,6 +381,10 @@ export function VdomHost({
   const syncRevisionRef = useRef(0);
   const [syncEpoch, setSyncEpoch] = useState(0);
   const preserveTreeOnRemountRef = useRef(false);
+  const hasUserInteractedRef = useRef(false);
+  useEffect(() => {
+    hasUserInteractedRef.current = false;
+  }, [sessionId, blockId, scope]);
   useEffect(() => {
     syncRevisionRef.current = 0;
     return subscribeUiBlockState(sessionId, blockId, scope, (message) => {
@@ -394,6 +400,30 @@ export function VdomHost({
       setSyncEpoch((prev) => prev + 1);
     });
   }, [sessionId, blockId, scope, hostId]);
+
+  // Apply server-hydrated card state if `hydrateSessionCardStates` completes
+  // after this widget has already mounted with its initial hook defaults.
+  useEffect(() => {
+    if (!sessionId || !blockId.trim()) return;
+    return subscribeCardState(sessionId, uiBlockCardStateId(blockId, scope), () => {
+      if (hasUserInteractedRef.current) return;
+      const hydrated = getUiBlockPersistedState(sessionId, blockId, scope);
+      if (Object.keys(hydrated).length === 0) return;
+      const merged = { ...latestStateSnapshotRef.current, ...hydrated };
+      if (jsonEqual(latestStateSnapshotRef.current, merged)) return;
+      latestStateSnapshotRef.current = merged;
+      updateUiBlockRuntime(
+        sessionId,
+        blockId,
+        { stateSnapshot: merged },
+        scope,
+        { persistState: false },
+      );
+      if (!hasMountedWorkerRef.current) return;
+      preserveTreeOnRemountRef.current = true;
+      setSyncEpoch((prev) => prev + 1);
+    });
+  }, [sessionId, blockId, scope]);
 
   const executeIntent = useCallback(
     (intent: UiIntent) => {
@@ -514,20 +544,32 @@ export function VdomHost({
 
       const stateChanged = !jsonEqual(latestStateSnapshotRef.current, response.stateSnapshot);
       latestStateSnapshotRef.current = response.stateSnapshot;
-      updateUiBlockRuntime(sessionId, blockId, {
-        title: titleRef.current,
-        source: sourceRef.current,
-        rev: revRef.current ?? response.rev,
-        complete: completeRef.current,
-        fallbackMarkdown: fallbackMarkdownRef.current,
-        fallbackReason: fallbackReasonRef.current,
-        hydrations: hydrationsRef.current ?? {},
-        stateSnapshot: response.stateSnapshot,
-        lastVNode: committedTreeRef.current,
-      }, scope);
+      if (fromUserEvent) {
+        hasUserInteractedRef.current = true;
+      }
+      // Only persist user-driven state changes to cardStateStore so mount-time
+      // hook defaults never mark keys dirty or overwrite pending server hydration.
+      const shouldPersistState = Boolean(fromUserEvent && stateChanged);
+      updateUiBlockRuntime(
+        sessionId,
+        blockId,
+        {
+          title: titleRef.current,
+          source: sourceRef.current,
+          rev: revRef.current ?? response.rev,
+          complete: completeRef.current,
+          fallbackMarkdown: fallbackMarkdownRef.current,
+          fallbackReason: fallbackReasonRef.current,
+          hydrations: hydrationsRef.current ?? {},
+          stateSnapshot: response.stateSnapshot,
+          lastVNode: committedTreeRef.current,
+        },
+        scope,
+        { persistState: shouldPersistState },
+      );
       // Only the person's own interactions are shared with peer hosts; mounts,
       // streaming updates and applied peer state are not re-published.
-      if (fromUserEvent && stateChanged) {
+      if (shouldPersistState) {
         syncRevisionRef.current = publishUiBlockState(
           sessionId,
           blockId,
@@ -677,8 +719,8 @@ export function VdomHost({
         const existingRecord = getUiBlock(sessionId, blockId, scope);
         const storedOverrides = getUiBlockPersistedState(sessionId, blockId, scope);
         const mergedPersisted = {
-          ...storedOverrides,
           ...(existingRecord?.stateSnapshot ?? {}),
+          ...storedOverrides,
         };
         const persistedState =
           Object.keys(mergedPersisted).length > 0 ? mergedPersisted : undefined;
@@ -824,6 +866,7 @@ export function VdomHost({
       hydrations: hydrations ?? {},
       stateSnapshot: latestStateSnapshotRef.current,
       lastVNode: committedTreeRef.current,
+      persistState: false,
     });
     if (scope) onOpenStage(blockId, title, scope);
     else onOpenStage(blockId, title);

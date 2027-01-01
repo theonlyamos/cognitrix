@@ -3,7 +3,11 @@ import { createRequire } from 'node:module';
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '@/lib/api';
-import { clearCardStateStoreForTests, getCardOverrides } from '@/lib/cardStateStore';
+import {
+  clearCardStateStoreForTests,
+  getCardOverrides,
+  hydrateSessionCardStates,
+} from '@/lib/cardStateStore';
 import { QuickJsWorkerPool, type WorkerLike } from '@/lib/quickjsWorkerPool';
 import {
   getSharedQuickJsWorkerPool,
@@ -1030,5 +1034,79 @@ describe('VdomHost turn-scoped keys & live peer sync (H2, L1)', () => {
       expect(getUiBlock('sess-rec', 'healthy', 'tRec')?.stateSnapshot).toEqual({ 'root#0': 80 });
       expect(within(healthyWrap).getAllByText('80').length).toBeGreaterThanOrEqual(1);
     });
+  });
+
+  it('does not mirror mount defaults into cardStateStore before server hydration completes', async () => {
+    const pool = makePool({
+      workerFactory: () => createRealQuickJsTestWorker(),
+    });
+    const sessionId = 'sess-hydrate-race';
+    const blockId = 'ui-block-1';
+    const scope = 'turn-hydrate';
+    const cardId = uiBlockCardStateId(blockId, scope);
+
+    let resolveGet!: (value: { data: { states: Record<string, Record<string, unknown>> } }) => void;
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveGet = resolve as typeof resolveGet;
+        }) as ReturnType<typeof api.get>,
+    );
+    const patchSpy = vi.spyOn(api, 'patch').mockResolvedValue({ data: {} } as never);
+
+    try {
+      // Start hydration without awaiting it (mirrors Home.tsx opening a saved chat on another device).
+      const hydratePromise = hydrateSessionCardStates(sessionId);
+
+      const source = `
+        export default function SavedSlider() {
+          const [rate, setRate] = useState(10);
+          return (
+            <Stack gap="sm">
+              <Metric label="Saved Rate" value={rate} unit="%" />
+              <Slider label="Saved Rate Slider" min={0} max={100} value={rate} onChange={setRate} />
+            </Stack>
+          );
+        }
+      `;
+
+      render(
+        <VdomHost
+          sessionId={sessionId}
+          blockId={blockId}
+          scope={scope}
+          source={source}
+          rev={1}
+          complete
+          layoutMode="inline"
+          pool={pool}
+        />,
+      );
+
+      // Widget mounts with default 10 before the GET finishes.
+      await waitFor(() => {
+        expect(screen.getByRole('slider', { name: /Saved Rate Slider/i })).toHaveValue('10');
+      });
+
+      // Mounting must NOT dirty cardStateStore or schedule a PATCH overwriting saved server values.
+      expect(getCardOverrides(sessionId, cardId)).toEqual({});
+      expect(patchSpy).not.toHaveBeenCalled();
+
+      // Now the server GET resolves with the saved value (75).
+      await act(async () => {
+        resolveGet({ data: { states: { [cardId]: { 'root#0': 75 } } } });
+        await hydratePromise;
+      });
+
+      // Hydrated server value must survive and be applied to the mounted widget.
+      expect(getCardOverrides(sessionId, cardId)).toEqual({ 'root#0': 75 });
+      await waitFor(() => {
+        expect(screen.getByRole('slider', { name: /Saved Rate Slider/i })).toHaveValue('75');
+      });
+      expect(patchSpy).not.toHaveBeenCalled();
+    } finally {
+      getSpy.mockRestore();
+      patchSpy.mockRestore();
+    }
   });
 });

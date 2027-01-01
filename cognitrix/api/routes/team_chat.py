@@ -547,8 +547,8 @@ async def _run_turn(
                 trigger,
                 agent,
                 interface='web',
-                # TeamChat renders replies through ChatMessageRow -> StreamingMessage + VdomHost.
-                ui_stream=True,
+                # Keep ui_stream disabled until TeamChat.tsx handles ui_block_patch,
+                # ui_hydrate, ui_block_fallback, and persisted ui_blocks on reply_saved.
                 stream=True,
                 output=out,
                 wsquery={'type': 'generate', 'action': 'chat_message'},

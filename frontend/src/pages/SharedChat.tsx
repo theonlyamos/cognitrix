@@ -6,7 +6,6 @@ import { useEventStream } from '@/hooks/useEventStream';
 import { StreamingMessage } from '@/components/StreamingMessage';
 import { stripInlineThinking } from '@/components/ThinkingBlock';
 import { AgentBadge } from '@/components/StartChat';
-import { useOptionalStage } from '@/context/StageContext';
 import { ROLE_LABEL, type SharedChat as SharedChatData } from '@/lib/sharedChats';
 import {
   normalizeHydrationPayload,
@@ -41,7 +40,6 @@ const stripThinking = (text: string) => stripInlineThinking(text).trim();
  *  arrive; with "Can write" I can ask the agent things here too. */
 export default function SharedChat() {
   const { chatId = '' } = useParams();
-  const stage = useOptionalStage();
   const [chat, setChat] = useState<SharedChatData | null>(null);
   const [error, setError] = useState('');
   const [live, setLive] = useState<string | null>(null);
@@ -237,17 +235,6 @@ export default function SharedChat() {
     void sendMessage(message, false);
   }, [busy, canWrite, sendMessage, sending]);
 
-  const handleOpenUiStage = useCallback((blockId: string, title?: string, scope?: string) => {
-    if (!stage || !chat) return;
-    stage.openStage({
-      kind: 'interactive',
-      uiBlockId: blockId,
-      ...(scope ? { uiBlockScope: scope } : {}),
-      ...(chat.role === 'owner' ? { sessionId: chat.id } : {}),
-      ...(title ? { title, label: title } : {}),
-    });
-  }, [chat, stage]);
-
   if (error) {
     return (
       <div role="alert" className="mx-auto flex h-full max-w-sm flex-col items-center justify-center px-6 text-center">
@@ -264,7 +251,6 @@ export default function SharedChat() {
   const liveContent = live ? stripThinking(live) : '';
   const hasLiveUiBlocks = liveUiBlockCount > 0;
   const onSendAction = canWrite ? handleSendUiAction : undefined;
-  const onOpenStage = stage ? handleOpenUiStage : undefined;
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg text-fg">
@@ -310,7 +296,6 @@ export default function SharedChat() {
                     sessionId={uiSessionId}
                     uiBlocks={parsePersistedUiBlocks(m.ui_blocks)}
                     onSendAction={onSendAction}
-                    onOpenStage={onOpenStage}
                   />
                 </div>
               </div>
@@ -328,7 +313,6 @@ export default function SharedChat() {
                     sessionId={uiSessionId}
                     uiBlocks={hasLiveUiBlocks ? liveUiBlocks : undefined}
                     onSendAction={onSendAction}
-                    onOpenStage={onOpenStage}
                   />
                 </div>
               ) : null}
