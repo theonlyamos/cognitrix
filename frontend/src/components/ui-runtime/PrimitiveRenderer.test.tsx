@@ -934,6 +934,85 @@ describe('PrimitiveRenderer: all 16 primitives + 2 hydration nodes', () => {
     expect(errEl).toHaveAttribute('role', 'alert');
     expect(errEl).toHaveTextContent('Tool output had no numeric series');
   });
+
+  it('unwraps backend _extract_tool_data_payload() envelopes ({ tool_call_id, summary, data }) for Chart hydration', () => {
+    // 1. Backend envelope with chart fields directly inside hydration.data.data
+    const flatEnvelopeTree = el('Chart', { source: 'tc_backend_flat' });
+    const { container, rerender } = render(
+      <PrimitiveRenderer
+        root={flatEnvelopeTree}
+        streaming={false}
+        hydrations={{
+          tc_backend_flat: {
+            nodeId: 'tc_backend_flat',
+            status: 'ready',
+            data: {
+              tool_call_id: 'tc_backend_flat',
+              summary: 'Loaded quarterly revenue',
+              data: {
+                kind: 'bar',
+                title: 'Backend ARR',
+                unit: 'kUSD',
+                labels: ['Q1-26', 'Q2-26'],
+                series: [
+                  { name: 'Net ARR', values: [310, 480] },
+                  { name: 'Target', values: [300, 450] },
+                ],
+              },
+            },
+          },
+        }}
+      />,
+    );
+
+    expect(screen.getByRole('img', { name: 'Backend ARR' })).toBeInTheDocument();
+    expect(screen.getByText('Backend ARR · kUSD')).toBeInTheDocument();
+    expect(screen.getByText('Q1-26')).toBeInTheDocument();
+    expect(screen.getByText('Q2-26')).toBeInTheDocument();
+    expect(screen.getByText('Net ARR')).toBeInTheDocument();
+    expect(screen.getByText('Target')).toBeInTheDocument();
+    expect(container.querySelectorAll('svg rect').length).toBeGreaterThanOrEqual(4);
+
+    // 2. Backend envelope with chart nested inside hydration.data.data.chart + explicit JSX title override
+    const nestedEnvelopeTree = el('Chart', {
+      source: 'tc_backend_nested',
+      title: 'Explicit Override Title',
+    });
+    rerender(
+      <PrimitiveRenderer
+        root={nestedEnvelopeTree}
+        streaming={false}
+        hydrations={{
+          tc_backend_nested: {
+            nodeId: 'tc_backend_nested',
+            status: 'ready',
+            data: {
+              tool_call_id: 'tc_backend_nested',
+              summary: 'Loaded latency metrics',
+              data: {
+                title: 'Outer Data Title',
+                chart: {
+                  kind: 'line',
+                  title: 'Inner Chart Title',
+                  unit: 'ms',
+                  labels: ['10:00', '11:00', '12:00'],
+                  series: [{ name: 'p99 latency', values: [18, 24, 15] }],
+                },
+              },
+            },
+          },
+        }}
+      />,
+    );
+
+    expect(screen.getByRole('img', { name: 'Explicit Override Title' })).toBeInTheDocument();
+    expect(screen.getByText('Explicit Override Title · ms')).toBeInTheDocument();
+    expect(screen.getByText('10:00')).toBeInTheDocument();
+    expect(screen.getByText('11:00')).toBeInTheDocument();
+    expect(screen.getByText('12:00')).toBeInTheDocument();
+    expect(container.querySelectorAll('svg polyline').length).toBeGreaterThanOrEqual(1);
+    expect(container.querySelectorAll('svg [data-marker]').length).toBe(3);
+  });
 });
 
 describe('PrimitiveRenderer: security, containment, streaming Embed, and VNode/depth caps', () => {

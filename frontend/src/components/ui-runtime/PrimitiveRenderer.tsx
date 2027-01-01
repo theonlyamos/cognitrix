@@ -1628,12 +1628,30 @@ function renderVNode(
 
         if (status === 'ready') {
           const rawData = isRecord(hydration?.data) ? hydration.data : {};
-          const nestedChart = isRecord(rawData.chart) ? rawData.chart : null;
-          const hydratedBase: Record<string, unknown> = nestedChart ? { ...nestedChart } : {};
-          for (const [k, v] of Object.entries(rawData)) {
-            if (k === 'chart' || v === undefined || v === null) continue;
-            hydratedBase[k] = v;
-          }
+          const nestedData = isRecord(rawData.data) ? rawData.data : null;
+          const nestedDataChart =
+            nestedData && isRecord(nestedData.chart) ? nestedData.chart : null;
+          const topChart = isRecord(rawData.chart) ? rawData.chart : null;
+
+          const hydratedBase: Record<string, unknown> = {};
+          const assignDefined = (
+            src: Record<string, unknown> | null,
+            skipKeys?: ReadonlySet<string>,
+          ) => {
+            if (!src) return;
+            for (const [k, v] of Object.entries(src)) {
+              if (skipKeys?.has(k) || v === undefined || v === null) continue;
+              hydratedBase[k] = v;
+            }
+          };
+
+          // Unwrap backend tool-data envelopes ({ tool_call_id, summary, data }) as well as
+          // nested chart objects, preserving lowest-to-highest precedence before JSX props.
+          assignDefined(nestedData, new Set(['chart']));
+          assignDefined(nestedDataChart);
+          assignDefined(topChart);
+          assignDefined(rawData, new Set(['chart', 'data']));
+
           const mergedProps: Record<string, unknown> = { ...hydratedBase };
           for (const [k, v] of Object.entries(props)) {
             if (v === undefined || v === null) continue;
