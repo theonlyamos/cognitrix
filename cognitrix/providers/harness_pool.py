@@ -544,7 +544,7 @@ class HarnessPool:
             with self._lock:
                 self._track_closing_locked(entry)
             with contextlib.suppress(Exception):
-                setattr(proc, 'detached', True)
+                proc.detached = True
             try:
                 self._stop_fn(proc)
             except Exception:  # noqa: BLE001
@@ -793,6 +793,34 @@ class HarnessPool:
         for dead in to_close:
             self._close_entry(dead)
         return count
+
+    def has_idle(
+        self,
+        pool_key: PoolKey,
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> bool:
+        """True when a healthy, non-expired idle process already exists for ``pool_key``."""
+        if not self.is_enabled():
+            return False
+        target_loop = loop if loop is not None else _current_loop()
+        with self._lock:
+            if self.is_draining(pool_key.key, pool_key.program):
+                return False
+            now = self._clock()
+            ttl = self.idle_ttl
+            for entry in self._entries.values():
+                if entry.in_use or entry.pool_key != pool_key:
+                    continue
+                if entry.loop is not None and (
+                    entry.loop.is_closed() or target_loop is None or entry.loop is not target_loop
+                ):
+                    continue
+                if ttl <= 0 or (now - entry.last_used_at) >= ttl:
+                    continue
+                if _is_healthy(entry):
+                    return True
+            return False
 
     def begin_drain(self, key: str, program: str) -> DrainLease:
         """Enter the Installation Drain Gate for ``(key, program)``.

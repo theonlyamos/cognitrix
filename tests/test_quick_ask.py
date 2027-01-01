@@ -381,10 +381,11 @@ def test_resolve_quick_ask_llm_cli_harness_and_fallback(settings_store, monkeypa
     cli_llm = _make_llm('claude-code', 'claude-opus-5-5', reasoning_effort='high')
     agent = _make_agent(llm=cli_llm)
 
+    app_settings.set_many({'COGNITRIX_QUICK_ASK_PREFER_HARNESS': False})
     monkeypatch.setattr(provider_catalog, 'allowed', lambda p, r=None: True)
     monkeypatch.setattr(provider_catalog, '_signed_in', lambda p: False)
 
-    # Case 1: Anthropic API usable -> maps claude-code via _api_guess -> anthropic small model.
+    # Case 1: Anthropic API usable with prefer_harness=False -> maps claude-code via _api_guess -> anthropic small model.
     monkeypatch.setattr(provider_backup, '_usable', lambda p: p == 'anthropic')
     monkeypatch.setattr(
         provider_side,
@@ -398,15 +399,16 @@ def test_resolve_quick_ask_llm_cli_harness_and_fallback(settings_store, monkeypa
     assert resolved.text_verbosity == 'low'
     assert resolved.side_for == 'claude-code/claude-opus-5-5'
 
-    # Case 2: No API provider usable -> uses HeadlessHarnessLLM(tier='fast') when CLI is usable.
+    # Case 2: No API provider usable & curated harness unavailable -> uses HeadlessHarnessLLM(tier='fast').
     monkeypatch.setattr(provider_backup, '_usable', lambda p: False)
+    monkeypatch.setattr(qa, '_resolve_harness_fast_llm', lambda *a, **kw: None)
     headless = provider_side.HeadlessHarnessLLM('claude-code', 'claude-haiku-5-5', tier='fast')
     monkeypatch.setattr(provider_side, '_resolve_headless_cli_llm', lambda llm, **kw: (headless, ''))
     cli_fast_llm, cli_used_fast = qa.resolve_quick_ask_llm(agent, mode='auto', is_main=True)
     assert cli_used_fast is True
     assert cli_fast_llm is headless
 
-    # Case 3: Neither API nor headless CLI usable -> returns (agent.llm, False) for caller fallback.
+    # Case 3: Neither API nor CLI usable -> returns (agent.llm, False) for caller fallback.
     monkeypatch.setattr(provider_side, '_resolve_headless_cli_llm', lambda llm, **kw: (None, 'unavailable'))
     fallback_llm, fallback_fast = qa.resolve_quick_ask_llm(agent, mode='auto', is_main=True)
     assert fallback_fast is False
