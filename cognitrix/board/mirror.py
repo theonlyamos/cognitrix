@@ -18,6 +18,7 @@ import re
 from typing import Any
 
 from cognitrix.board.models import BoardMirror, BoardPost
+from cognitrix.ui_stream.prompt import lower_ui_blocks_to_markdown
 
 logger = logging.getLogger('cognitrix.log')
 
@@ -98,7 +99,8 @@ def post_text(post: BoardPost) -> str:
     if post.thread:
         head += f' · _{post.thread_title or post.thread}_'
     tags = ' '.join('#' + t for t in post.tags)
-    return f'{head}\n{post.text}' + (f'\n{tags}' if tags else '')
+    body = lower_ui_blocks_to_markdown(post.text or '')
+    return f'{head}\n{body}' + (f'\n{tags}' if tags else '')
 
 
 async def push(user_key: str, post_id: str, entry: dict[str, Any] | None = None) -> int:
@@ -130,8 +132,9 @@ async def push(user_key: str, post_id: str, entry: dict[str, Any] | None = None)
                 if not ts:
                     continue
                 verb = '' if entry.get('claim') else ':'
+                reply_text = lower_ui_blocks_to_markdown(str(entry.get('text') or ''))
                 await transport.send(row.slack_channel, f'*{entry.get("author_name") or "Someone"}*{verb} '
-                                                        f'{entry.get("text") or ""}', thread_id=ts)
+                                                        f'{reply_text}', thread_id=ts)
             sent += 1
         except Exception:
             logger.warning('Could not copy board post %s to Slack', post.id, exc_info=True)
