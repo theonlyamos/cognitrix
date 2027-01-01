@@ -452,12 +452,16 @@ class AgentManager:
             new_llm.temperature = self.agent.llm.temperature
             self.agent.llm = new_llm
 
+        from cognitrix.sessions.runs import NON_ANSWER_STREAM_TYPES
+
         result: str = ''
 
         async def generate_response(data: dict[str, Any]):
             nonlocal result
-            # Only the reply's text: the session also sends events without any
-            # (thinking times, saved-step notices, tool activity).
+            # Only the reply's text: skip thinking, status, tool and other
+            # non-answer session events.
+            if isinstance(data, dict) and data.get('type') in NON_ANSWER_STREAM_TYPES:
+                return
             content = data.get('content') if isinstance(data, dict) else None
             if isinstance(content, str):
                 result += content
@@ -1249,6 +1253,8 @@ class AgentManager:
                     results_by_index[i] = _tool_result_entry(
                         tc_id, ToolOutcome.failure('file_busy', f'Error: {busy}', retryable=False))
                     return
+                from cognitrix.tools import misc as _misc
+                image_source_token = _misc.set_image_source(i)
                 try:
                     if server_lock is not None:
                         await server_lock.acquire()
@@ -1308,6 +1314,7 @@ class AgentManager:
                         retryable=False,
                     )
                 finally:
+                    _misc.reset_image_source(image_source_token)
                     if lock_held:
                         path_lock.release()
                     if server_held:

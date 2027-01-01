@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -33,7 +34,31 @@ MAX_EVENTS_PER_RUN = 200_000
 MAX_RUNS_PER_USER = 32
 
 TERMINAL_TYPES = frozenset({'turn_complete', 'turn_stopped', 'multistep_result'})
+_MERGEABLE_TYPES = frozenset({'generate', 'thinking'})
 _MERGEABLE_KEYS = frozenset({'type', 'content', 'action', 'complete', 'session_id'})
+_SINGLETON_TYPES = frozenset({'run_steps', 'run_gist', 'run_preview'})
+NON_ANSWER_STREAM_TYPES: frozenset[str] = frozenset({
+    'thinking',
+    'thinking_time',
+    'reply_saved',
+    'run_steps',
+    'run_gist',
+    'run_preview',
+    'status',
+    'tool',
+    'ui_action',
+    'card_delta',
+    'message_delivered',
+    'files_made',
+})
+_GENERIC_WINDOW_LABEL_RE = re.compile(r'^window\s+\d+$', re.I)
+
+
+def _is_generic_window_label(label: Any) -> bool:
+    if not isinstance(label, str):
+        return True
+    stripped = label.strip()
+    return not stripped or bool(_GENERIC_WINDOW_LABEL_RE.match(stripped))
 
 # Messages sent to a chat while its turn runs wait in the run's inbox and are
 # handed to the model after the current tool round ("steering"). Bounded so a
@@ -51,7 +76,7 @@ IDLE = object()
 
 def _mergeable(event: dict[str, Any]) -> bool:
     return (
-        event.get('type') == 'generate'
+        event.get('type') in _MERGEABLE_TYPES
         and isinstance(event.get('content'), str)
         and set(event) <= _MERGEABLE_KEYS
     )
@@ -135,6 +160,7 @@ class ChatRun:
     _event_seqs: list[int] = field(default_factory=list, repr=False)
     _next_seq: int = field(default=0, repr=False)
     _card_delta_indices: dict[str, int] = field(default_factory=dict, repr=False)
+    _singleton_indices: dict[str, int] = field(default_factory=dict, repr=False)
     finished_at: float | None = None
     # Messages waiting to be read by the running turn (see steer()).
     inbox: list[InboxMessage] = field(default_factory=list)
@@ -169,18 +195,37 @@ class ChatRun:
             return self._event_seqs[idx]
         return idx
 
-    def _remove_card_delta(self, tool_call_id: str) -> None:
-        pos = self._card_delta_indices.pop(tool_call_id, None)
-        if pos is None or not (0 <= pos < len(self.events)):
-            return
-        del self.events[pos]
+    def _remove_event_at(self, pos: int) -> dict[str, Any] | None:
+        if not (0 <= pos < len(self.events)):
+            return None
+        removed = self.events.pop(pos)
         if pos < len(self._event_recorded_at):
             del self._event_recorded_at[pos]
         if pos < len(self._event_seqs):
             del self._event_seqs[pos]
-        for other_tid, idx in self._card_delta_indices.items():
-            if idx > pos:
+        for other_tid, idx in list(self._card_delta_indices.items()):
+            if idx == pos:
+                del self._card_delta_indices[other_tid]
+            elif idx > pos:
                 self._card_delta_indices[other_tid] = idx - 1
+        for other_kind, idx in list(self._singleton_indices.items()):
+            if idx == pos:
+                del self._singleton_indices[other_kind]
+            elif idx > pos:
+                self._singleton_indices[other_kind] = idx - 1
+        return removed
+
+    def _remove_card_delta(self, tool_call_id: str) -> None:
+        pos = self._card_delta_indices.pop(tool_call_id, None)
+        if pos is None:
+            return
+        self._remove_event_at(pos)
+
+    def _remove_singleton(self, kind: str) -> dict[str, Any] | None:
+        pos = self._singleton_indices.pop(kind, None)
+        if pos is None:
+            return None
+        return self._remove_event_at(pos)
 
     def record(self, event: dict[str, Any]) -> None:
         """Append one event the turn emitted (no-op once the run ended)."""
@@ -189,6 +234,38 @@ class ChatRun:
         kind = event.get('type')
         if kind in TERMINAL_TYPES:
             self.finish(event)
+            return
+        if kind in _SINGLETON_TYPES:
+            prev = self._remove_singleton(kind)
+            coalesced = dict(event)
+            if kind == 'run_preview' and isinstance(prev, dict):
+                prev_wid = prev.get('window_id')
+                same_window = coalesced.get('window_id') in (None, prev_wid)
+                if same_window:
+                    if prev_wid is not None and coalesced.get('window_id') is None:
+                        coalesced['window_id'] = prev_wid
+                    prev_label = prev.get('window_label')
+                    if (
+                        not _is_generic_window_label(prev_label)
+                        and _is_generic_window_label(coalesced.get('window_label'))
+                    ):
+                        coalesced['window_label'] = prev_label
+                    if not coalesced.get('image') and prev.get('image'):
+                        coalesced['image'] = prev['image']
+                        if 'width' in prev and 'width' not in coalesced:
+                            coalesced['width'] = prev['width']
+                        if 'height' in prev and 'height' not in coalesced:
+                            coalesced['height'] = prev['height']
+                elif not coalesced.get('image'):
+                    coalesced.pop('image', None)
+                    coalesced.pop('width', None)
+                    coalesced.pop('height', None)
+            if len(self.events) < MAX_EVENTS_PER_RUN:
+                self.events.append(coalesced)
+                self._event_recorded_at.append(time.monotonic())
+                self._event_seqs.append(self._alloc_seq())
+                self._singleton_indices[kind] = len(self.events) - 1
+                self._notify()
             return
         if kind == 'card_delta':
             tid = event.get('tool_call_id')
@@ -210,7 +287,7 @@ class ChatRun:
             last is not None
             and _mergeable(last)
             and _mergeable(event)
-            and all(last.get(k) == event.get(k) for k in ('action', 'complete', 'session_id'))
+            and all(last.get(k) == event.get(k) for k in ('type', 'action', 'complete', 'session_id'))
         ):
             last['content'] += event['content']
         elif len(self.events) < MAX_EVENTS_PER_RUN:
@@ -400,7 +477,7 @@ class ChatRun:
                     else:
                         tail_idx += 1
                         continue
-                for pos in self._card_delta_indices.values():
+                for pos in (*self._card_delta_indices.values(), *self._singleton_indices.values()):
                     if 0 <= pos < tail_idx and pos < len(self.events):
                         cand_seq = self._seq_at(pos)
                         if cand_seq > last_seq and (best_seq is None or cand_seq < best_seq):

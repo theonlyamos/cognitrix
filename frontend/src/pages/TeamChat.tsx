@@ -5,7 +5,9 @@ import { useEventStream } from '@/hooks/useEventStream';
 import { useGroupedText } from '@/hooks/useGroupedText';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
 import { RunHeader, useRunFolds } from '@/components/RunHeader';
-import { headerRows, runOfStepRow, turnRuns } from '@/lib/turnRuns';
+import type { RunPreviewState, RunStep } from '@/lib/toolSummary';
+import { mergeRunPreview, parseRunSteps } from '@/lib/liveActivity';
+import { hasRunHeader, headerRows, runOfStepRow, turnRuns } from '@/lib/turnRuns';
 import { QuestionCard, type QuestionAnswer, type QuestionRequest } from '@/components/QuestionCard';
 import { LoadingState, ErrorState } from '@/components/list-ui';
 import { ChatHorizon } from '@/components/ThemeArtwork';
@@ -18,7 +20,7 @@ import { ACCEPT_ATTR, attachmentLimitsForHost, checkFiles, type Attachment } fro
 import { uploadAttachmentsForChat } from '@/lib/chunkedUpload';
 import type { ChatMessage, ToolArtifact } from '@/context/SessionContext';
 import { parseChatEntries, toChatMessages, type BackendChatEntry } from '@/lib/transcript';
-import { parseSavedReply, withSavedReply, withThinkingTime } from '@/lib/savedReply';
+import { appendThinking, parseSavedReply, withSavedReply, withThinkingTime } from '@/lib/savedReply';
 import { cn } from '@/lib/utils';
 import { getSendKey, isSendKey } from '@/lib/preferences';
 import { SendKeyHint } from '@/components/SendKeyHint';
@@ -132,6 +134,16 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
   const [running, setRunning] = useState(false);
   const [speaker, setSpeaker] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
+  const [liveSteps, setLiveSteps] = useState<RunStep[] | null>(null);
+  const [liveGist, setLiveGist] = useState<string>('');
+  const [livePreview, setLivePreview] = useState<RunPreviewState | null>(null);
+  const [previewDismissed, setPreviewDismissed] = useState(false);
+  const resetLiveActivity = useCallback(() => {
+    setLiveSteps(null);
+    setLiveGist('');
+    setLivePreview(null);
+    setPreviewDismissed(false);
+  }, []);
   const [sendError, setSendError] = useState<string | null>(null);
   const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   const activeApprovalIds = useMemo<ReadonlySet<string>>(
@@ -227,7 +239,14 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     setMessages((prev) => {
       const last = prev[prev.length - 1];
       if (last?.role === 'assistant' && !last.closed) {
-        return [...prev.slice(0, -1), { ...last, content: last.content + text }];
+        return [
+          ...prev.slice(0, -1),
+          {
+            ...last,
+            content: last.content + text,
+            ...(text && last.thinkingStream === 'live' ? { thinkingStream: 'done' as const } : {}),
+          },
+        ];
       }
       return [...prev, { id: newId(), role: 'assistant', content: text, speaker: speakerRef.current || undefined }];
     });
@@ -239,6 +258,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     // Words still waiting belong to the chat being left or reloaded: the
     // reload brings back what was saved, and another chat must not get them.
     clearWords();
+    resetLiveActivity();
     setApprovals([]);
     setQuestion(null);
     // A refresh after a turn keeps its last notice (e.g. "Paused after 6 replies").
@@ -269,7 +289,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     } catch (err) {
       setSendError(errorMessage(err, tr('ui.teamChat.couldNotOpenThisChat')));
     }
-  }, [teamId, clearWords]);
+  }, [teamId, clearWords, resetLiveActivity]);
 
   useEffect(() => { void loadChat(chatId); }, [chatId, loadChat]);
 
@@ -282,13 +302,14 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     setSpeaker(null);
     speakerRef.current = null;
     setFollow(null);
+    resetLiveActivity();
     setApprovals([]);
     setQuestion(null);
     refresh();
     // The reload below shows the saved reply; nothing streamed may land after it.
     clearWords();
     if (chatIdRef.current) void loadChat(chatIdRef.current, { keepStatus: true });
-  }, [loadChat, refresh, clearWords]);
+  }, [loadChat, refresh, clearWords, resetLiveActivity]);
 
   // A reply that finishes while you're in another window raises a system
   // notification (and, the first time, the offer to turn them on), as in a
@@ -327,6 +348,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
         const prompt = (event.prompt || '').trim();
         if (prompt) base.push({ id: `run-${event.run_id}`, role: 'user', content: prompt, timestamp: event.started_at });
         setMessages(base);
+        resetLiveActivity();
         setRunning(true);
         break;
       }
@@ -335,6 +357,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
         speakerRef.current = name;
         setSpeaker(name);
         setStatus(null);
+        resetLiveActivity();
         setMessages((prev) => [...prev, { id: newId(), role: 'assistant', content: '', speaker: name }]);
         break;
       }
@@ -344,7 +367,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
         break;
       }
       case 'reply_saved': {
-        const saved = parseSavedReply(event as { words?: unknown; thinking?: unknown; ms?: unknown });
+        const saved = parseSavedReply(event as { words?: unknown; thinking?: unknown; ms?: unknown; plain?: unknown });
         if (saved) setMessages((prev) => withSavedReply(prev, saved, speakerRef.current || undefined));
         break;
       }
@@ -354,6 +377,24 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
           addWords(event.content);
         }
         break;
+      case 'thinking':
+        if (event.content) {
+          setMessages((prev) => appendThinking(prev, event.content!, speakerRef.current || undefined));
+        }
+        break;
+      case 'run_steps': {
+        const parsed = parseRunSteps(event.steps);
+        if (parsed) setLiveSteps(parsed);
+        break;
+      }
+      case 'run_gist': {
+        if (typeof event.gist === 'string') setLiveGist(event.gist);
+        break;
+      }
+      case 'run_preview': {
+        setLivePreview((prev) => mergeRunPreview(prev, event));
+        break;
+      }
       case 'tool':
         replyTextRef.current = '';
         if (!event.tool_name) break;
@@ -434,7 +475,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
       default:
         break;
     }
-  }, [finish, addWords, flushWords]);
+  }, [finish, addWords, flushWords, resetLiveActivity]);
 
   useEventStream<RunEvent>({
     path: follow ? `/agents/runs/${encodeURIComponent(follow.sid)}/events?run=${encodeURIComponent(follow.runId)}` : null,
@@ -453,6 +494,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     setSendError(null);
     setUploadError(null);
     setStatus(null);
+    resetLiveActivity();
     setRunning(true);
     baseRef.current = messages;
     // Keep a record of what was attached in the message on screen.
@@ -495,7 +537,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
       setAttachments(files);
       setSendError(errorMessage(err, tr('ui.teamChat.couldNotSendTheMessage')));
     }
-  }, [attachments, chatId, input, refresh, messages, running, setParams, teamId, clearWords]);
+  }, [attachments, chatId, input, refresh, messages, running, setParams, teamId, clearWords, resetLiveActivity]);
 
   const stop = useCallback(async () => {
     if (!chatId) return;
@@ -846,12 +888,23 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
                 const run = runHeaders.get(index);
                 return (
                   <Fragment key={message.id}>
-                    {run && <RunHeader run={run} folded={runFolds.folded(run)} onToggle={runFolds.toggle} />}
+                    {run && (
+                      <RunHeader
+                        run={run}
+                        folded={runFolds.folded(run)}
+                        onToggle={runFolds.toggle}
+                        gist={run.live ? liveGist : undefined}
+                        steps={run.live ? (liveSteps ?? run.latestSteps) : run.latestSteps}
+                        preview={run.live && !previewDismissed ? livePreview : null}
+                        onDismissPreview={() => setPreviewDismissed(true)}
+                      />
+                    )}
                     <ChatMessageRow
                       message={message}
                       isLast={index === messages.length - 1}
                       streaming={running && index === messages.length - 1 && message.role === 'assistant'}
                       foldSteps={runFolds.folded(runOfStep.get(message.id))}
+                      hasRunHeader={(() => { const stepRun = runOfStep.get(message.id); return stepRun ? hasRunHeader(stepRun) : false; })()}
                       activeApprovalIds={activeApprovalIds}
                     />
                   </Fragment>

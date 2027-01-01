@@ -15,8 +15,14 @@ import { splitPage } from '@/lib/pageContent';
 import { SentPageCard } from '@/components/SentPageCard';
 import { ChangeNoticeGroup } from '@/components/ChangeNotice';
 import { WidgetGroup } from '@/components/InlineWidgetCard';
-import { ThemeNotice } from '@/components/ThemeNotice';
-import { isShowCardToolName, type ChatMessage, type ToolArtifact } from '@/context/SessionContext';
+import { ThemeNotice, themeChanges } from '@/components/ThemeNotice';
+import { isShowCardToolName, type ChatMessage, type ToolArtifact, type ToolUse } from '@/context/SessionContext';
+import { appViewFrom } from '@/lib/appViews';
+import { publishedFrom } from '@/lib/artifactPages';
+import { publishedAppFrom } from '@/lib/hostedApps';
+import { memoryChange } from '@/lib/memories';
+import { groupToolUses } from '@/lib/toolGroups';
+import { extractStepsFromTool, formatToolSubtitle, isChecklistToolName, normalizeToolName } from '@/lib/toolSummary';
 import type { StageLink } from '@/lib/uiActions';
 import {
   BlockedEndpointNotice, RefusedNotice, SignInNeededNotice, blockedEndpoint, isRefusal, signInNeeded,
@@ -28,7 +34,7 @@ import { speakText, stopSpeaking, useSpeechState } from '@/lib/speech';
 import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 import { fmtFullTime, fmtTime, fmtTook } from '@/lib/messageTime';
-import { ThinkingBlock, thinkingText } from '@/components/ThinkingBlock';
+import { hasOpenThinkBlock, stripInlineThinking, ThinkingBlock, thinkingText } from '@/components/ThinkingBlock';
 import { thinkBlocks, thinkingLive } from '@/lib/savedReply';
 
 // Fetched as soon as the chat page loads, alongside the chat itself, so the
@@ -83,6 +89,8 @@ interface ChatMessageRowProps {
    *  sees or acts on (reply words, cards, answered questions, notices,
    *  previews, files) stays. */
   foldSteps?: boolean;
+  /** Whether this row's turn displays a RunHeader (hosting the checklist). */
+  hasRunHeader?: boolean;
 }
 
 /** The person's words, with any quoted reply text shown as a quote above them. */
@@ -103,9 +111,25 @@ const actionClass =
 const iconProps = { size: 14, strokeWidth: 1.75, 'aria-hidden': true } as const;
 
 /** Reasoning the model streamed inside <think> tags is not part of the answer. */
-export const withoutThinking = (text: string) =>
-  // A block still being streamed has no closing tag yet: hide it to the end.
-  text.replace(/<think>[\s\S]*?<\/think>/g, '').replace(/<think>[\s\S]*$/, '').trim();
+export const withoutThinking = (text: string) => stripInlineThinking(text).trim();
+
+const hasRichToolOutput = (tool: ToolUse) => Boolean(
+  tool.card
+  || tool.files?.length
+  || tool.page
+  || tool.notices?.length
+  || tool.widgets?.length
+  || tool.artifacts?.length
+  || normalizeToolName(tool.name) === 'show_card'
+  || (tool.status === 'done' && answeredSummary(tool.name, tool.params, tool.result))
+  || (tool.status !== 'running' && isRefusal(tool.result))
+  || (tool.status !== 'running' && signInNeeded(tool.result))
+  || (tool.status === 'done' && memoryChange(tool.name, tool.result))
+  || (tool.status !== 'running' && !tool.notices?.length && themeChanges(tool.name, tool.result).length > 0)
+  || (tool.status === 'done' && publishedFrom(tool.name, tool.result ?? undefined))
+  || (tool.status === 'done' && appViewFrom(tool.result))
+  || (tool.status === 'done' && publishedAppFrom(tool.name, tool.result ?? undefined)),
+);
 
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
@@ -172,46 +196,77 @@ export const ChatMessageRow = memo(function ChatMessageRow({
   onUiActions,
   activeApprovalIds,
   foldSteps = false,
+  hasRunHeader: showRunHeader = true,
 }: ChatMessageRowProps) {
   if (message.role === 'tool') {
     if (!message.tools?.length) return null;
-    return (
-      <div className={cn('mx-auto w-full max-w-3xl px-4 sm:px-6', !foldSteps && 'py-1.5')} data-fold-steps={foldSteps ? '' : undefined}>
-        {!foldSteps && <span className="sr-only">{tr('ui.chatMessageRow.toolSteps')}</span>}
-        <div className="flex min-w-0 flex-col items-start gap-1.5">
-          {message.tools.map((tool, index) => {
-            // An answered question stays in the chat as what was asked and chosen.
-            const answered = tool.status === 'done' ? answeredSummary(tool.name, tool.params, tool.result) : null;
-            if (answered) {
-              return (
-                <div key={tool.id || index} className="w-full max-w-2xl py-1">
-                  <AnsweredQuestions summary={answered} />
-                </div>
-              );
-            }
-            return (
-            // Folded: an empty step (only its chip) takes no room at all.
-            <div key={tool.id || index} className={cn('w-full max-w-2xl space-y-2', foldSteps && 'py-1.5 empty:hidden')}>
-              {!foldSteps && (
-              <details className="group w-full">
-              <summary className="relative inline-flex min-h-11 list-none cursor-pointer select-none items-center gap-1.5 rounded-full px-1 py-1 text-[12.5px] text-fg-dim transition-colors hover:text-fg sm:min-h-0 [&::-webkit-details-marker]:hidden">
+    const shouldSuppressChecklistChip = (tool: ToolUse) =>
+      !foldSteps
+      && showRunHeader
+      && isChecklistToolName(tool.name)
+      && tool.status === 'done'
+      && !hasRichToolOutput(tool)
+      && extractStepsFromTool(tool.name, tool.params) !== null;
+    const renderToolItem = (tool: ToolUse, index: number) => {
+      // An answered question stays in the chat as what was asked and chosen.
+      const answered = tool.status === 'done' ? answeredSummary(tool.name, tool.params, tool.result) : null;
+      if (answered) {
+        return (
+          <div key={tool.id || index} className="w-full max-w-2xl py-1">
+            <AnsweredQuestions summary={answered} />
+          </div>
+        );
+      }
+      if (shouldSuppressChecklistChip(tool)) return null;
+      const { subtitle, badge, badgeTone } = !foldSteps
+        ? formatToolSubtitle(tool.name, tool.params, tool.result, tool.status)
+        : {};
+      return (
+        // Folded: an empty step (only its chip) takes no room at all.
+        <div key={tool.id || index} className={cn('w-full max-w-2xl space-y-2', foldSteps && 'py-1.5 empty:hidden')}>
+          {!foldSteps && (
+            <details className="group/tool w-full">
+              <summary className="relative inline-flex min-h-11 max-w-full list-none cursor-pointer select-none items-center gap-1.5 rounded-full px-1 py-1 text-[12.5px] text-fg-dim transition-colors hover:text-fg sm:min-h-0 [&::-webkit-details-marker]:hidden">
                 {tool.status === 'running' ? (
-                  <span className="think-bars"><i /><i /><i /></span>
+                  <span className="think-bars shrink-0"><i /><i /><i /></span>
                 ) : tool.status === 'error' ? (
-                  <span className="text-danger-ink" aria-hidden>✗</span>
+                  <span className="shrink-0 text-danger-ink" aria-hidden>✗</span>
                 ) : tool.status === 'stopped' ? (
-                  <span className="text-fg-dim" aria-hidden>■</span>
+                  <span className="shrink-0 text-fg-dim" aria-hidden>■</span>
                 ) : (
-                  <span className="text-accent-ink" aria-hidden>✓</span>
+                  <span className="shrink-0 text-accent-ink" aria-hidden>✓</span>
                 )}
-                <span className={cn('capitalize', tool.status === 'running' ? 'text-accent-ink' : 'text-fg-dim')}>
+                <span className={cn('shrink-0 capitalize', tool.status === 'running' ? 'text-accent-ink' : 'text-fg-dim')}>
                   {humanizeTool(tool.name)}
                 </span>
-                {tool.status === 'running' && <span className="text-fg-dim">{tr('ui.chatMessageRow.running')}</span>}
+                {subtitle && (
+                  <>
+                    <span aria-hidden="true" className="shrink-0 text-fg-dim/60">·</span>
+                    <span className="min-w-0 truncate text-fg-dim/80" title={subtitle}>
+                      {subtitle}
+                    </span>
+                  </>
+                )}
+                {badge && (
+                  <span
+                    data-badge-tone={badgeTone ?? 'neutral'}
+                    className={cn(
+                      'shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10.5px] leading-none',
+                      badgeTone === 'ok'
+                        ? 'bg-accent/15 text-accent-ink'
+                        : badgeTone === 'err'
+                          ? 'bg-danger/15 text-danger-ink'
+                          : 'bg-panel-2 text-fg-dim',
+                    )}
+                  >
+                    {badge}
+                  </span>
+                )}
+                {tool.status === 'running' && <span className="shrink-0 text-fg-dim">{tr('ui.chatMessageRow.running')}</span>}
                 {tool.status === 'done' && <span className="sr-only">{tr('ui.chatMessageRow.completed')}</span>}
                 {tool.status === 'error' && <span className="sr-only">{tr('ui.chatMessageRow.failed')}</span>}
                 {tool.status === 'stopped' && <span className="sr-only">{tr('ui.chatMessageRow.stopped')}</span>}
-                <svg className="ml-0.5 text-fg-dim transition-transform group-open:rotate-90" width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M9 6l6 6-6 6" /></svg>
+                <svg className="ml-0.5 shrink-0 text-fg-dim transition-transform group-open/tool:rotate-90" width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M9 6l6 6-6 6" /></svg>
               </summary>
               <div className="mt-1.5 space-y-2 rounded-xl border border-line bg-panel p-2.5 font-mono text-[11px]">
                 {tool.params && tool.params !== '{}' && (
@@ -229,36 +284,76 @@ export const ChatMessageRow = memo(function ChatMessageRow({
                   )}
                 </div>
               </div>
+            </details>
+          )}
+          {tool.status !== 'running' && isRefusal(tool.result) && <RefusedNotice result={tool.result} />}
+          {tool.status !== 'running' && signInNeeded(tool.result) && <SignInNeededNotice app={signInNeeded(tool.result)!} />}
+          {tool.status === 'done' && <MemoryNotice toolName={tool.name} result={tool.result} />}
+          {tool.status !== 'running' && !!tool.notices?.length && <ChangeNoticeGroup notices={tool.notices} onOpenStage={onOpenStage} onUiActions={onUiActions} />}
+          {tool.status !== 'running' && !!tool.widgets?.length && <WidgetGroup widgets={tool.widgets} onOpenStage={onOpenStage} activeApprovalIds={activeApprovalIds} />}
+          {tool.status !== 'running' && !tool.notices?.length && <ThemeNotice toolName={tool.name} result={tool.result} />}
+          {tool.status === 'done' && !supersededCards?.split(',').includes(tool.id || String(index)) && <ArtifactCard toolName={tool.name} result={tool.result} />}
+          {tool.status === 'done' && <AppViewCard result={tool.result} />}
+          {tool.status === 'done' && tool.card ? (
+            <InfoCard key={tool.id || tool.card.id || index} card={tool.card} sessionId={sessionId} streaming={false} />
+          ) : tool.status === 'running' && isShowCardToolName(tool.name) ? (
+            tool.card
+              ? <InfoCard key={tool.id || tool.card.id || index} card={tool.card} sessionId={sessionId} streaming />
+              : <InfoCardPending />
+          ) : null}
+          {tool.status === 'done' && <AppCard toolName={tool.name} result={tool.result} />}
+          {tool.status === 'done' && !!tool.files?.length && <FileCards files={tool.files} caption={tool.files[0].caption} />}
+          {/* The tab the agent looked at in the person's browser: the newest look at each page in a turn. */}
+          {tool.status === 'done' && tool.page && !supersededCards?.split(',').includes(tool.id || String(index)) && <SentPageCard page={tool.page} className="mt-0 max-w-md" />}
+          {tool.artifacts?.map((artifact) => (
+            <ArtifactPreview
+              key={artifact.id}
+              artifact={artifact}
+              onEditSource={onEditSource}
+              selected={selectedEditSourceId === artifact.id}
+            />
+          ))}
+        </div>
+      );
+    };
+
+    const items = foldSteps
+      ? message.tools.map((tool, index) => ({ kind: 'single' as const, tool, index }))
+      : groupToolUses(message.tools, {
+        hideChecklist: (tool) => shouldSuppressChecklistChip(tool),
+        isInteractive: (tool) => hasRichToolOutput(tool),
+      });
+    if (items.length === 0) return null;
+
+    return (
+      <div className={cn('mx-auto w-full max-w-3xl px-4 sm:px-6', !foldSteps && 'py-1.5')} data-fold-steps={foldSteps ? '' : undefined}>
+        {!foldSteps && <span className="sr-only">{tr('ui.chatMessageRow.toolSteps')}</span>}
+        <div className="flex min-w-0 flex-col items-start gap-1.5">
+          {items.map((item) => {
+            if (item.kind === 'single') return renderToolItem(item.tool, item.index);
+            return (
+              <details key={item.id} className="group/phase w-full max-w-2xl" data-tool-group={item.category}>
+                <summary className="relative inline-flex min-h-11 max-w-full list-none cursor-pointer select-none items-center gap-1.5 rounded-full px-1 py-1 text-[12.5px] text-fg-dim transition-colors hover:text-fg sm:min-h-0 [&::-webkit-details-marker]:hidden">
+                  {item.hasError ? (
+                    <span className="shrink-0 text-danger-ink" aria-hidden>✗</span>
+                  ) : (
+                    <span className="shrink-0 text-accent-ink" aria-hidden>✓</span>
+                  )}
+                  <span className="shrink-0 text-fg-dim">{item.label}</span>
+                  {item.detail && (
+                    <>
+                      <span aria-hidden="true" className="shrink-0 text-fg-dim/60">·</span>
+                      <span className="min-w-0 truncate text-fg-dim/80" title={item.detail}>
+                        {item.detail}
+                      </span>
+                    </>
+                  )}
+                  <svg className="ml-0.5 shrink-0 text-fg-dim transition-transform group-open/phase:rotate-90" width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M9 6l6 6-6 6" /></svg>
+                </summary>
+                <div className="mt-1 ml-2.5 flex flex-col items-start gap-1 border-l border-line pl-2.5">
+                  {item.tools.map(({ tool, index }) => renderToolItem(tool, index))}
+                </div>
               </details>
-              )}
-              {tool.status !== 'running' && isRefusal(tool.result) && <RefusedNotice result={tool.result} />}
-              {tool.status !== 'running' && signInNeeded(tool.result) && <SignInNeededNotice app={signInNeeded(tool.result)!} />}
-              {tool.status === 'done' && <MemoryNotice toolName={tool.name} result={tool.result} />}
-              {tool.status !== 'running' && !!tool.notices?.length && <ChangeNoticeGroup notices={tool.notices} onOpenStage={onOpenStage} onUiActions={onUiActions} />}
-              {tool.status !== 'running' && !!tool.widgets?.length && <WidgetGroup widgets={tool.widgets} onOpenStage={onOpenStage} activeApprovalIds={activeApprovalIds} />}
-              {tool.status !== 'running' && !tool.notices?.length && <ThemeNotice toolName={tool.name} result={tool.result} />}
-              {tool.status === 'done' && !supersededCards?.split(',').includes(tool.id || String(index)) && <ArtifactCard toolName={tool.name} result={tool.result} />}
-              {tool.status === 'done' && <AppViewCard result={tool.result} />}
-              {tool.status === 'done' && tool.card ? (
-                <InfoCard key={tool.id || tool.card.id || index} card={tool.card} sessionId={sessionId} streaming={false} />
-              ) : tool.status === 'running' && isShowCardToolName(tool.name) ? (
-                tool.card
-                  ? <InfoCard key={tool.id || tool.card.id || index} card={tool.card} sessionId={sessionId} streaming />
-                  : <InfoCardPending />
-              ) : null}
-              {tool.status === 'done' && <AppCard toolName={tool.name} result={tool.result} />}
-              {tool.status === 'done' && !!tool.files?.length && <FileCards files={tool.files} caption={tool.files[0].caption} />}
-              {/* The tab the agent looked at in the person's browser: the newest look at each page in a turn. */}
-              {tool.status === 'done' && tool.page && !supersededCards?.split(',').includes(tool.id || String(index)) && <SentPageCard page={tool.page} className="mt-0 max-w-md" />}
-              {tool.artifacts?.map((artifact) => (
-                <ArtifactPreview
-                  key={artifact.id}
-                  artifact={artifact}
-                  onEditSource={onEditSource}
-                  selected={selectedEditSourceId === artifact.id}
-                />
-              ))}
-            </div>
             );
           })}
         </div>
@@ -281,21 +376,30 @@ export const ChatMessageRow = memo(function ChatMessageRow({
 
   const isUser = message.role === 'user';
   // What the model wrote for the person, without its reasoning.
-  // A reply whose thinking was saved apart holds only its words: shown as they
-  // are, even when they mention a <think> tag.
-  const reply = isUser || message.plain ? message.content : withoutThinking(message.content);
+  // A reply whose thinking is separated (saved apart or streamed via dedicated
+  // `thinking` SSE events) holds only its words: shown as they are, even when
+  // they mention a <think> tag.
+  const separated = Boolean(message.plain || message.thinkingStream);
+  const reply = isUser || separated ? message.content : withoutThinking(message.content);
   const filesMade = !isUser ? message.filesMade ?? [] : [];
   // Saved apart from the words (API replies), or inline in <think> tags
   // (streaming now, coding agent CLIs, older chats).
-  const reasoning = isUser ? '' : message.thinking?.trim() || (message.plain ? '' : thinkingText(message.content));
+  const reasoning = isUser ? '' : message.thinking?.trim() || (separated ? '' : thinkingText(message.content));
   // Folded under the turn's "Worked for …" header: hide reasoning until the
   // person opens the run (live turns are never folded).
   const showReasoning = !foldSteps && !!reasoning;
   // A step that only thought before its tool calls still shows its thinking,
   // unless folded under its turn's run header.
   if (message.role === 'assistant' && !reply.trim() && !showReasoning && !(isLast && streaming) && !filesMade.length) return null;
-  // Still inside a <think> block: the reasoning is what's streaming now.
-  const thinkingNow = isLast && streaming && /<think>(?![\s\S]*<\/think>)/.test(message.content);
+  // Still inside a <think> block or streaming dedicated thinking deltas: the reasoning is what's streaming now.
+  const thinkingNow = isLast && streaming && (
+    separated
+      ? message.thinkingStream === 'live'
+      : (
+          hasOpenThinkBlock(message.content)
+          || (!reply.trim() && !!message.thinking?.trim() && message.thinkingMs === undefined)
+        )
+  );
 
   // A card button press: a small line, not a full message.
   const press = isUser ? parsePress(message.content) : null;
@@ -352,7 +456,7 @@ export const ChatMessageRow = memo(function ChatMessageRow({
                 text={reasoning}
                 live={isStreamingRow && thinkingNow && thinkingLive(message)}
                 ms={message.thinkingMs}
-                clockKey={isStreamingRow ? `${message.id}:${thinkBlocks(message.content)}` : undefined}
+                clockKey={isStreamingRow ? `${message.id}:${message.thinkingBlocks ?? thinkBlocks(message.content)}` : undefined}
                 className={thoughtOnly && (!isStreamingRow || thinkingNow) ? 'mb-0' : undefined}
               />
             )}

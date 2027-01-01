@@ -17,6 +17,7 @@ from cognitrix.db import Model
 from cognitrix.errors import ExecutionControlError
 from cognitrix.providers.base import LLMResponse
 from cognitrix.safety.approval_gate import OPERATION_BLOCKED_PREFIX
+from cognitrix.sessions.runs import NON_ANSWER_STREAM_TYPES
 from cognitrix.utils.llm_response import THINKING_ENTRY
 
 # from cognitrix.teams.base import Team
@@ -243,12 +244,21 @@ class _CliSteering:
     async def confirm(self, messages: list[Any]) -> None:
         if self.run is not None:
             self.run.confirm(messages)
-        if self.shown_text is not None and self.shown_text.parts:
+        if self.shown_text is not None and self.shown_text.has_content():
             # The words shown before the message go in before it, as shown.
             before = self.shown_text.take_entry()
             if before['content'].strip():
                 self.session.update_history({'role': 'assistant', 'name': self.agent.name,
                                              'type': 'text', **before})
+            elif before.get('reasoning'):
+                self.session.update_history({'role': 'assistant', 'name': self.agent.name,
+                                             'type': THINKING_ENTRY, **before})
+            if (
+                self.interface != 'cli'
+                and (before.get('words_only') or before.get('reasoning'))
+                and (before['content'].strip() or before.get('reasoning'))
+            ):
+                await self.output(_saved_reply_event(before))
         await self.session._record_steering(messages, self.interface, self.output, self.wsquery,
                                             saved=self.checkpoint)
 
@@ -265,6 +275,9 @@ class _ShownText:
 
     def __init__(self) -> None:
         self.parts: list[str] = []
+        self._text_parts: list[str] = []
+        self._reasoning_blocks: list[list[str]] = []
+        self._separated = False
         self.taken = False
         # How long the CLI thought, timed here as its reasoning streams in
         # (it reports no time of its own): the open block's start (None when
@@ -276,6 +289,60 @@ class _ShownText:
         self._ms = 0
         self._timed = False
         self._closed = False
+
+    def has_content(self) -> bool:
+        return bool(self.parts or self._text_parts or any(self._reasoning_blocks))
+
+    def add_reasoning(self, chunk: str | None, done: bool = False, done_ms: int | None = None) -> None:
+        """Record reasoning separately from answer text (never scans for <think>)."""
+        self._separated = True
+        if self._depth == 0:
+            self._started = None if done else time.monotonic()
+            self._known = max(1, int(done_ms)) if done and done_ms is not None else None
+            self._depth = 1
+            self._reasoning_blocks.append([])
+        if not chunk:
+            return
+        if not self._reasoning_blocks:
+            self._reasoning_blocks.append([])
+        self._reasoning_blocks[-1].append(chunk)
+        self.parts.append(chunk)
+
+    def close_reasoning(self) -> None:
+        """Close any open reasoning block in separated mode."""
+        if not self._separated:
+            return
+        if self._depth:
+            self._depth = 0
+            if self._started is not None:
+                self._ms += self._elapsed(self._started)
+            elif self._known is not None:
+                self._ms += self._known
+            else:
+                return
+            self._started = self._known = None
+            self._timed = self._closed = True
+
+    def add_text(self, chunk: str | None) -> None:
+        """Record answer text separately from reasoning (literal <think> stays text)."""
+        self._separated = True
+        self.close_reasoning()
+        if not chunk:
+            return
+        self._text_parts.append(chunk)
+        self.parts.append(chunk)
+
+    def _take_separated_parts(self) -> tuple[str, str, int | None]:
+        ms = self._take_ms()
+        raw_text = ''.join(self._text_parts)
+        self._text_parts = []
+        self.parts = []
+        self.taken = True
+        blocks = [''.join(b).strip() for b in self._reasoning_blocks]
+        self._reasoning_blocks = [[]] if self._depth else []
+        thought = '\n\n'.join(b for b in blocks if b)
+        words = re.sub(r'^(?:[ \t]*\r?\n)+', '', raw_text).rstrip() if raw_text.strip() else ''
+        return words, thought, ms
 
     def add(self, chunk: str | None, done: bool = False, done_ms: int | None = None) -> None:
         """``done``: the chunk opening a block is a summary of reasoning that
@@ -320,6 +387,11 @@ class _ShownText:
 
     def take(self) -> str:
         """The text shown since the last take, with its reasoning tags balanced."""
+        if self._separated:
+            words, thought, _ms = self._take_separated_parts()
+            if thought:
+                return (f'<think>{thought}\n</think>\n' + words).strip()
+            return words
         text, self.parts, self.taken = ''.join(self.parts), [], True
         return self.balanced(text)
 
@@ -338,8 +410,16 @@ class _ShownText:
         return ms if timed else None
 
     def take_entry(self) -> dict[str, Any]:
-        """take() as a saved entry's fields: the words with their reasoning
-        inline, and how long the CLI thought in them."""
+        """take() as a saved entry's fields: separated words + reasoning when
+        recorded via add_reasoning/add_text, else inline <think> for legacy add()."""
+        if self._separated:
+            words, thought, ms = self._take_separated_parts()
+            entry: dict[str, Any] = {'content': words, 'words_only': True}
+            if thought:
+                entry['reasoning'] = thought
+                if ms:
+                    entry['reasoning_ms'] = ms
+            return entry
         ms = self._take_ms()
         content = self.take()
         return {'content': content, **({'reasoning_ms': ms} if ms and '<think>' in content else {})}
@@ -348,6 +428,14 @@ class _ShownText:
         """The reasoning shown since the last take, as display-only fields
         for a reply whose words are saved as the CLI gave them (a reply with
         no tool card before it): what a reload shows, never sent back."""
+        if self._separated:
+            _words, thought, ms = self._take_separated_parts()
+            out: dict[str, Any] = {'words_only': True}
+            if thought:
+                out['reasoning'] = thought
+                if ms:
+                    out['reasoning_ms'] = ms
+            return out
         ms = self._take_ms()
         text = self.take()
         thought = '\n\n'.join(p.strip() for p in re.findall(r'<think>(.*?)</think>', text, re.S) if p.strip())
@@ -378,12 +466,27 @@ class _ShownText:
         return re.sub(r'<think>\s*</think>', '', joined).strip()
 
 
+def _should_emit_saved_reply(entry: dict[str, Any], *, service_tier: str | None = None) -> bool:
+    """Whether ``entry`` carries separated words/reasoning or a served tier that
+    warrants a ``reply_saved`` event (never for legacy inline-<think> replies)."""
+    tier = service_tier or entry.get('service_tier')
+    return bool(
+        entry.get('words_only')
+        or entry.get('reasoning')
+        or (isinstance(tier, str) and tier.strip())
+    )
+
+
 def _saved_reply_event(entry: dict[str, Any], *, service_tier: str | None = None) -> dict[str, Any]:
     """Tells a live chat window the step it is showing was saved, as saved:
     the words apart from the thinking (which streamed inline in <think> tags).
     It closes that step's row, so the next words start a new one. No
     'content' key, so collectors of reply text pass it by."""
-    event: dict[str, Any] = {'type': 'reply_saved', 'words': str(entry.get('content') or '')}
+    event: dict[str, Any] = {
+        'type': 'reply_saved',
+        'words': str(entry.get('content') or ''),
+        'plain': bool(entry.get('words_only') or entry.get('reasoning')),
+    }
     if entry.get('reasoning'):
         event['thinking'] = entry['reasoning']
     if entry.get('reasoning_ms'):
@@ -1781,7 +1884,7 @@ class Session(Model):
             memory_guard.end_turn(guard_token)
             turn_goal.reset(token)
 
-    async def _run_turn(self, message: str|dict, agent: 'Agent', interface: Literal['cli', 'task', 'web', 'ws', 'compat'] = 'cli', stream: bool = False, output: Callable = print, wsquery: dict[str, str] | None= None, save_history: bool = True, attachments: dict[str, Any] | None = None, tool_context=None, record_history: bool | None = None, persist_history: bool | None = None, compact_history: bool | None = None):
+    async def _run_turn(self, message: str|dict, agent: 'Agent', interface: Literal['cli', 'task', 'web', 'ws', 'compat'] = 'cli', stream: bool = False, output: Callable = print, wsquery: dict[str, str] | None= None, save_history: bool = True, attachments: dict[str, Any] | None = None, tool_context=None, record_history: bool | None = None, persist_history: bool | None = None, compact_history: bool | None = None, emit_gists: bool | None = None):
 
         # ``save_history`` remains the compatibility umbrella.  Task execution
         # records the assistant/tool protocol in memory while independently
@@ -2971,6 +3074,33 @@ class Session(Model):
                 session_id=str(self.id) if getattr(self, 'id', None) is not None else None,
             )
             card_delta_token = tool_arg_delta_sink.set(card_delta_stream)
+        from cognitrix.sessions import runs as _chat_runs
+        from cognitrix.sessions.run_gist import RunGistTracker
+
+        _active_run = _chat_runs.current_run.get()
+        _has_live_run = (
+            _active_run is not None
+            and getattr(_active_run, 'running', True)
+            and getattr(_active_run, 'session_id', None) in (None, str(self.id))
+        )
+        _gists_allowed = (
+            bool(emit_gists)
+            if emit_gists is not None
+            else (interface == 'ws' or (interface == 'web' and _has_live_run))
+        )
+        if getattr(output, '_buffered', False):
+            _gists_allowed = False
+        gist_tracker: RunGistTracker | None = None
+        if stream and _gists_allowed and not self.task_id and output is not None:
+            async def _emit_gist(gist: str) -> None:
+                await output({'type': 'run_gist', 'gist': gist})
+
+            _gist_goal = turn_user_text or (getattr(message, 'goal', None) if continuing else message) or ''
+            gist_tracker = RunGistTracker(
+                user_goal=str(_gist_goal)[:500],
+                agent=agent,
+                emit=_emit_gist,
+            )
         try:
             # The chat's last CLI, closing down after its answer, has finished
             # writing before this turn's baseline is taken.
@@ -3163,10 +3293,11 @@ class Session(Model):
                                 agent, interface, output, tool_context, turn_folders, inherited_folders,
                                 record_history, turn_sandbox, browser_turn, shown_text,
                                 browser_offer=browser_offer, turn_device=turn_device,
-                                cli_tools_ran=cli_tools_ran),
+                                cli_tools_ran=cli_tools_ran, gist_tracker=gist_tracker,
+                                effective_llm=_effective_llm),
                             show_tool=self._cli_tool_cards(
                                 agent, interface, output, record_history, shown_text,
-                                cli_tools_ran=cli_tools_ran),
+                                cli_tools_ran=cli_tools_ran, gist_tracker=gist_tracker),
                             show_status=(
                                 (lambda text: output({'type': 'status', 'content': text}))
                                 if interface in ('web', 'ws', 'task') else None),
@@ -3244,6 +3375,7 @@ class Session(Model):
                         async_iter = _single_resp()
 
                     timed_thinking: set[int] = set()
+                    seen_reasoning_chunks: dict[int, int] = {}
                     # A streamed API turn in a chat window (not a coding agent
                     # CLI, whose words are saved with its tool cards).
                     live_api_steps = stream and interface != 'cli' and shown_text is None
@@ -3260,22 +3392,73 @@ class Session(Model):
                             live_api_steps = stream and interface != 'cli'
                         _capture_response_timing(response)
                         thought_ms: int | None = None
+                        cur_reasoning = ''
+                        cur_text = ''
+                        is_reasoning = False
+                        separated_chunk = False
                         if shown_text is not None:
                             # A coding agent CLI: one clock per chat row, timed
                             # here as its reasoning streams in (the reused
                             # response's own clock spans the whole turn).
-                            shown_text.add(response.current_chunk, done=bool(getattr(response, 'reasoning_done', False)),
-                                           done_ms=getattr(response, 'reasoning_done_ms', None))
+                            done = bool(getattr(response, 'reasoning_done', False))
+                            done_ms = getattr(response, 'reasoning_done_ms', None)
+                            cur_reasoning = getattr(response, 'current_reasoning', '')
+                            cur_text = getattr(response, 'current_text', '')
+                            is_reasoning = bool(getattr(response, 'current_chunk_is_reasoning', False))
+                            if cur_reasoning or cur_text or is_reasoning:
+                                separated_chunk = True
+                                if is_reasoning:
+                                    if cur_reasoning:
+                                        shown_text.add_reasoning(cur_reasoning, done=done, done_ms=done_ms)
+                                        if gist_tracker is not None:
+                                            gist_tracker.record_reasoning(cur_reasoning)
+                                            gist_tracker.maybe_schedule()
+                                    else:
+                                        shown_text.close_reasoning()
+                                if cur_text:
+                                    shown_text.add_text(cur_text)
+                            elif response.current_chunk:
+                                shown_text.add(response.current_chunk, done=done, done_ms=done_ms)
                             thought_ms = shown_text.closed_ms()
-                        elif id(response) not in timed_thinking:
-                            # The server's own time, so a page that joined mid-reply
-                            # (or replays the run) still shows how long it thought.
-                            thought_ms = getattr(response, 'thinking_ms', None)
-                            if thought_ms is not None:
-                                timed_thinking.add(id(response))
+                        else:
+                            if gist_tracker is not None:
+                                r_chunks = getattr(response, 'reasoning_chunks', None)
+                                if isinstance(r_chunks, list) and r_chunks:
+                                    prev_n = seen_reasoning_chunks.get(id(response), 0)
+                                    if len(r_chunks) > prev_n:
+                                        delta_r = ''.join(str(c) for c in r_chunks[prev_n:] if c)
+                                        seen_reasoning_chunks[id(response)] = len(r_chunks)
+                                        if delta_r:
+                                            gist_tracker.record_reasoning(delta_r)
+                                            gist_tracker.maybe_schedule()
+                                elif getattr(response, 'current_chunk_is_reasoning', False):
+                                    delta_r = getattr(response, 'current_reasoning', '')
+                                    if delta_r:
+                                        gist_tracker.record_reasoning(delta_r)
+                                        gist_tracker.maybe_schedule()
+                            if id(response) not in timed_thinking:
+                                # The server's own time, so a page that joined mid-reply
+                                # (or replays the run) still shows how long it thought.
+                                thought_ms = getattr(response, 'thinking_ms', None)
+                                if thought_ms is not None:
+                                    timed_thinking.add(id(response))
                         if stream:
                             if interface == 'cli':
                                 output(f"{response.current_chunk}", end="")
+                            elif shown_text is not None and separated_chunk:
+                                emitted_thought_ms = False
+                                if is_reasoning:
+                                    if cur_reasoning:
+                                        await output({'type': 'thinking', 'content': cur_reasoning})
+                                    elif thought_ms is not None:
+                                        await output({'type': 'thinking_time', 'ms': thought_ms})
+                                        emitted_thought_ms = True
+                                if cur_text:
+                                    await output({'type': wsquery.get('type'), 'content': cur_text, 'action': wsquery.get('action'), 'complete': False})
+                                if thought_ms is not None and not emitted_thought_ms:
+                                    # After the words it came with, so the row it
+                                    # times already exists in the chat window.
+                                    await output({'type': 'thinking_time', 'ms': thought_ms})
                             else:
                                 await output({'type': wsquery.get('type'), 'content': response.current_chunk, 'action': wsquery.get('action'), 'complete': False})
                                 if thought_ms is not None:
@@ -3316,7 +3499,7 @@ class Session(Model):
                                     **({**response.saved_reasoning(), **response.saved_format()} if shown_text is None else {}),
                                 }
                                 self.update_history(step_entry)
-                                if live_api_steps:
+                                if live_api_steps and _should_emit_saved_reply(step_entry, service_tier=turn_service_tier_served):
                                     await output(_saved_reply_event(step_entry, service_tier=turn_service_tier_served))
                                 # Saved before the tools run: after a restart
                                 # the turn knows these were started, and marks
@@ -3338,6 +3521,7 @@ class Session(Model):
                                 name: str | None,
                                 tcid: str | None,
                                 item: dict[str, Any],
+                                args: Any = None,
                             ) -> None:
                                 data = item.get('data', '')
                                 outcome = item.get('outcome')
@@ -3362,12 +3546,40 @@ class Session(Model):
                                     'outcome': outcome,
                                     'artifacts': (outcome or {}).get('artifacts', []),
                                 })
+                                if gist_tracker is not None and name:
+                                    gist_tracker.record_tool(
+                                        name,
+                                        args if isinstance(args, dict) else {},
+                                        'done' if status == 'completed' else 'error',
+                                        str(preview or ''),
+                                    )
+                                    gist_tracker.maybe_schedule()
 
                             if interface in ('web', 'ws', 'task', 'acp'):
+                                from cognitrix.agents.base import _coords_normalized_for
+                                from cognitrix.providers import harness_tools as _harness_tools
+                                from cognitrix.sessions import run_preview as _run_preview
+
+                                _preview_default_norm = _coords_normalized_for(_effective_llm)
                                 for name, tcid, args in tool_meta:
                                     if name:
                                         await output({'type': 'tool', 'status': 'started', 'tool_name': name,
                                                       'tool_call_id': tcid, 'params': _tool_preview(args)})
+                                        if interface in ('web', 'ws', 'task'):
+                                            steps = _harness_tools.extract_steps(name, args)
+                                            if steps:
+                                                await output({'type': 'run_steps', 'steps': steps})
+                                            preview_ev = _run_preview.build_preview_event(
+                                                name,
+                                                args if isinstance(args, dict) else None,
+                                                session_id=str(self.id) if getattr(self, 'id', None) is not None else None,
+                                                default_normalized=_preview_default_norm,
+                                            )
+                                            if preview_ev is not None:
+                                                await output(preview_ev)
+                                        if gist_tracker is not None:
+                                            gist_tracker.record_tool(name, args, 'started', '')
+                                            gist_tracker.maybe_schedule()
                             # Tool artifacts are session-owned.  ContextVars keep
                             # concurrent browser/task turns isolated without
                             # allowing the model to choose a storage namespace.
@@ -3449,11 +3661,11 @@ class Session(Model):
                                     if terminal_messages and record_history:
                                         self.update_history(terminal_messages)
                                     if interface in ('web', 'ws', 'task', 'acp'):
-                                        for i, (name, tcid, _args) in enumerate(tool_meta):
+                                        for i, (name, tcid, args) in enumerate(tool_meta):
                                             completed_entry = completed_by_index.get(i)
                                             if completed_entry is not None:
                                                 await emit_tool_terminal(
-                                                    name, tcid, completed_entry
+                                                    name, tcid, completed_entry, args
                                                 )
                                     active_tool_calls = []
                                 else:
@@ -3504,9 +3716,80 @@ class Session(Model):
                                 active_tool_calls = []
                             if interface in ('web', 'ws', 'task', 'acp'):
                                 result_list = result['result'] if is_tool_result else []
-                                for i, (name, tcid, _args) in enumerate(tool_meta):
+                                for i, (name, tcid, args) in enumerate(tool_meta):
                                     item = result_list[i] if i < len(result_list) else {}
-                                    await emit_tool_terminal(name, tcid, item)
+                                    await emit_tool_terminal(name, tcid, item, args)
+                                if interface in ('web', 'ws', 'task'):
+                                    from cognitrix.agents.base import _coords_normalized_for
+                                    from cognitrix.sessions import run_preview as _run_preview
+
+                                    _preview_default_norm = _coords_normalized_for(_effective_llm)
+                                    images_by_source: dict[Any, list[str]] = (
+                                        getattr(round_images, 'by_source', None) or {}
+                                    )
+                                    unattributed_images: list[str] = list(
+                                        getattr(round_images, 'unattributed', None) or ()
+                                    )
+                                    fallback_preview_idx = -1
+                                    if unattributed_images and not images_by_source:
+                                        last_preview_idx = -1
+                                        last_ok_preview_idx = -1
+                                        for idx, (name, _tcid, _args) in enumerate(tool_meta):
+                                            if name and _run_preview._norm_tool_name(name) in _run_preview.WINDOW_PREVIEW_TOOLS:
+                                                last_preview_idx = idx
+                                                item = result_list[idx] if idx < len(result_list) else {}
+                                                outcome = item.get('outcome')
+                                                succeeded = (
+                                                    outcome.get('status') == 'success'
+                                                    if isinstance(outcome, dict)
+                                                    else item.get('success') is True
+                                                )
+                                                if succeeded:
+                                                    last_ok_preview_idx = idx
+                                        fallback_preview_idx = (
+                                            last_ok_preview_idx if last_ok_preview_idx >= 0 else last_preview_idx
+                                        )
+                                    for i, (name, _tcid, args) in enumerate(tool_meta):
+                                        if not name:
+                                            continue
+                                        item = result_list[i] if i < len(result_list) else {}
+                                        outcome = item.get('outcome')
+                                        succeeded = (
+                                            outcome.get('status') == 'success'
+                                            if isinstance(outcome, dict)
+                                            else item.get('success') is True
+                                        )
+                                        res_text = (
+                                            outcome.get('text', item.get('data', ''))
+                                            if isinstance(outcome, dict) else item.get('data', '')
+                                        )
+                                        imgs = images_by_source.get(i) or (
+                                            unattributed_images
+                                            if (unattributed_images and i == fallback_preview_idx)
+                                            else None
+                                        )
+                                        if not succeeded and not imgs:
+                                            continue
+                                        if imgs:
+                                            preview_ev = await asyncio.to_thread(
+                                                _run_preview.build_preview_event,
+                                                name,
+                                                args if isinstance(args, dict) else None,
+                                                str(res_text or ''),
+                                                images=imgs,
+                                                session_id=str(self.id) if getattr(self, 'id', None) is not None else None,
+                                                default_normalized=_preview_default_norm,
+                                            )
+                                        else:
+                                            preview_ev = _run_preview.build_preview_event(
+                                                name,
+                                                args if isinstance(args, dict) else None,
+                                                str(res_text or ''),
+                                                session_id=str(self.id) if getattr(self, 'id', None) is not None else None,
+                                                default_normalized=_preview_default_norm,
+                                            )
+                                        if preview_ev is not None:
+                                            await output(preview_ev)
 
                             if is_tool_result:
                                 # Deny-loop breaker: if every call in the batch was
@@ -3771,7 +4054,11 @@ class Session(Model):
                             # them, its thinking saved beside them for a reload.
                             response_dict.update(shown_text.take_reasoning())
                         self.update_history(response_dict)
-                        if live_api_steps:
+                        if (
+                            stream
+                            and interface != 'cli'
+                            and _should_emit_saved_reply(response_dict, service_tier=turn_service_tier_served)
+                        ):
                             await output(_saved_reply_event(response_dict, service_tier=turn_service_tier_served))
 
                     if (
@@ -3965,6 +4252,15 @@ class Session(Model):
             if not self.last_turn_error:
                 self.__dict__['_last_turn_error'] = f"Error: the turn failed ({type(e).__name__}: {e})"
         finally:
+            if gist_tracker is not None:
+                _aclose = getattr(gist_tracker, 'aclose', None)
+                if callable(_aclose):
+                    try:
+                        await _aclose()
+                    except BaseException:
+                        logger.debug('Could not close gist tracker', exc_info=True)
+                else:
+                    gist_tracker.close()
             if card_delta_token is not None:
                 tool_arg_delta_sink.reset(card_delta_token)
             if card_delta_stream is not None:
@@ -4147,7 +4443,8 @@ class Session(Model):
                 logger.warning('Could not report delivered messages', exc_info=True)
 
     def _cli_tool_cards(self, agent: 'Agent', interface: str, output: Callable, record_history: bool | None,
-                        shown_text: '_ShownText | None' = None, *, cli_tools_ran: list[bool] | None = None):
+                        shown_text: '_ShownText | None' = None, *, cli_tools_ran: list[bool] | None = None,
+                        gist_tracker: Any = None):
         """Shows the tools a coding agent CLI runs itself (its commands, edits and
         MCP calls) as the same tool cards a model's tool calls get, and keeps
         them in the chat so they show again when it is opened later
@@ -4155,23 +4452,45 @@ class Session(Model):
         lists its calls in its reasoning."""
         if interface not in ('web', 'ws', 'task'):
             return None
+        from cognitrix.providers import harness_tools as _harness_tools
+
         started: dict[str, dict[str, Any]] = {}
         saved: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}  # id -> (call entry, result entry)
+        emitted_steps: dict[str, list[dict[str, str]]] = {}
 
         async def show(card: dict[str, Any]) -> None:
             cid = card['id']
             if card['status'] == 'started':
                 started[cid] = card
+                preamble = shown_text.take_entry() if shown_text is not None and record_history else {'content': ''}
+                if (
+                    (preamble.get('content', '').strip() or preamble.get('reasoning'))
+                    and _should_emit_saved_reply(preamble)
+                ):
+                    await output(_saved_reply_event(preamble))
+                params = card.get('params') or {}
                 await output({'type': 'tool', 'status': 'started', 'tool_name': card['name'],
-                              'tool_call_id': cid, 'params': _tool_preview(card.get('params') or {})})
+                              'tool_call_id': cid, 'params': _tool_preview(params)})
+                steps = _harness_tools.extract_steps(card.get('name'), params, card.get('raw_name') or '')
+                if steps:
+                    emitted_steps[cid] = steps
+                    await output({'type': 'run_steps', 'steps': steps})
+                if gist_tracker is not None:
+                    gist_tracker.record_tool(
+                        card.get('name') or card.get('raw_name') or '',
+                        params,
+                        'started',
+                        '',
+                    )
+                    gist_tracker.maybe_schedule()
                 if record_history:
                     # Saved as it starts, in the order the calls start, as stopped
                     # until it finishes: a turn stopped mid-call keeps its card.
                     call_entry = {
                         'role': 'assistant', 'name': agent.name, 'type': 'tool_calls',
-                        **(shown_text.take_entry() if shown_text is not None else {'content': ''}),
+                        **preamble,
                         'tool_calls': [{'name': card['name'], 'tool_call_id': cid,
-                                        'arguments': card.get('params') or {}}],
+                                        'arguments': params}],
                     }
                     result_entry = {'role': 'tool', 'tool_call_id': cid, 'content': '',
                                     'outcome': {'status': 'stopped', 'text': ''}}
@@ -4185,24 +4504,53 @@ class Session(Model):
             result = card.get('result') or ''
             if failed and not str(result).strip():
                 result = f'{card.get("name") or "Tool"} failed (no error message returned).'
+            done_params = card.get('params') or first.get('params') or {}
+            raw_name = card.get('raw_name') or first.get('raw_name') or ''
+
+            async def _emit_done_live() -> None:
+                done_steps = _harness_tools.extract_steps(card.get('name'), done_params, raw_name)
+                prev_steps = emitted_steps.pop(cid, None)
+                if done_steps and done_steps != prev_steps:
+                    await output({'type': 'run_steps', 'steps': done_steps})
+                if gist_tracker is not None:
+                    gist_tracker.record_tool(
+                        card.get('name') or raw_name or '',
+                        done_params,
+                        'error' if failed else 'done',
+                        str(result or ''),
+                    )
+                    gist_tracker.maybe_schedule()
+
+            if record_history and cid not in saved:
+                preamble = shown_text.take_entry() if shown_text is not None else {'content': ''}
+                if (
+                    (preamble.get('content', '').strip() or preamble.get('reasoning'))
+                    and _should_emit_saved_reply(preamble)
+                ):
+                    await output(_saved_reply_event(preamble))
+                await output({'type': 'tool', 'status': 'error' if failed else 'completed', 'tool_name': card['name'],
+                              'tool_call_id': cid, 'result': _tool_preview(result)})
+                await _emit_done_live()
+                # Never shown starting: the call and its result go in together.
+                self.update_history([
+                    {'role': 'assistant', 'name': agent.name, 'type': 'tool_calls',
+                     **preamble,
+                     'tool_calls': [{'name': card['name'], 'tool_call_id': cid,
+                                     'arguments': done_params}]},
+                    {'role': 'tool', 'tool_call_id': cid, 'content': result,
+                     'outcome': {'status': 'error' if failed else 'success', 'text': result}},
+                ])
+                return
             await output({'type': 'tool', 'status': 'error' if failed else 'completed', 'tool_name': card['name'],
                           'tool_call_id': cid, 'result': _tool_preview(result)})
+            await _emit_done_live()
             if record_history:
                 entries = saved.pop(cid, None)
                 if entries is None:
-                    # Never shown starting: the call and its result go in together.
-                    self.update_history([
-                        {'role': 'assistant', 'name': agent.name, 'type': 'tool_calls',
-                         **(shown_text.take_entry() if shown_text is not None else {'content': ''}),
-                         'tool_calls': [{'name': card['name'], 'tool_call_id': cid,
-                                         'arguments': card.get('params') or first.get('params') or {}}]},
-                        {'role': 'tool', 'tool_call_id': cid, 'content': result,
-                         'outcome': {'status': 'error' if failed else 'success', 'text': result}},
-                    ])
                     return
                 # Updated in place by its id, so parallel calls keep their order.
                 call_entry, result_entry = entries
-                call_entry['tool_calls'][0]['arguments'] = card.get('params') or first.get('params') or {}
+                call_entry['tool_calls'][0]['arguments'] = done_params
                 result_entry['content'] = result
                 result_entry['outcome'] = {'status': 'error' if failed else 'success', 'text': result}
 
@@ -4212,7 +4560,8 @@ class Session(Model):
                          turn_folders: list, inherited_folders: tuple, record_history: bool | None = False,
                          turn_sandbox: bool = False, browser_turn: str = '',
                          shown_text: '_ShownText | None' = None, browser_offer: dict | None = None,
-                         turn_device: Any = None, *, cli_tools_ran: list[bool] | None = None):
+                         turn_device: Any = None, *, cli_tools_ran: list[bool] | None = None,
+                         gist_tracker: Any = None, effective_llm: Any = None):
         """Runs one of the agent's tools for a coding agent CLI (providers/harness.py).
 
         The CLI calls it over MCP while its turn runs. The call goes through
@@ -4242,11 +4591,38 @@ class Session(Model):
 
             tcid = f'cli_{_uuid.uuid4().hex[:16]}'
             shows_cards = interface in ('web', 'ws', 'task')
+            from cognitrix.agents.base import _coords_normalized_for
+            from cognitrix.providers import harness_tools as _harness_tools
+            from cognitrix.sessions import run_preview as _run_preview
+
+            _preview_default_norm = _coords_normalized_for(
+                effective_llm if effective_llm is not None else getattr(agent, 'llm', None)
+            )
+
             # The words the chat showed before this call go above its card.
             preamble = shown_text.take_entry() if shown_text is not None and record_history else {'content': ''}
             if shows_cards:
+                if (
+                    (preamble.get('content', '').strip() or preamble.get('reasoning'))
+                    and _should_emit_saved_reply(preamble)
+                ):
+                    await output(_saved_reply_event(preamble))
                 await output({'type': 'tool', 'status': 'started', 'tool_name': name,
                               'tool_call_id': tcid, 'params': _tool_preview(arguments)})
+                steps = _harness_tools.extract_steps(name, arguments)
+                if steps:
+                    await output({'type': 'run_steps', 'steps': steps})
+                preview_ev = _run_preview.build_preview_event(
+                    name,
+                    arguments if isinstance(arguments, dict) else None,
+                    session_id=str(self.id) if getattr(self, 'id', None) is not None else None,
+                    default_normalized=_preview_default_norm,
+                )
+                if preview_ev is not None:
+                    await output(preview_ev)
+            if gist_tracker is not None:
+                gist_tracker.record_tool(name, arguments, 'started', '')
+                gist_tracker.maybe_schedule()
             bound = tool_context or ToolExecutionContext()
             if cli_tools_ran is not None:
                 cli_tools_ran[0] = True
@@ -4333,6 +4709,34 @@ class Session(Model):
                         'tool_call_id': tcid, 'result': _tool_preview(preview), 'outcome': outcome,
                         'artifacts': (outcome or {}).get('artifacts', []),
                     })
+                    if images:
+                        preview_ev = await asyncio.to_thread(
+                            _run_preview.build_preview_event,
+                            name,
+                            arguments if isinstance(arguments, dict) else None,
+                            str(preview or ''),
+                            images=images,
+                            session_id=str(self.id) if getattr(self, 'id', None) is not None else None,
+                            default_normalized=_preview_default_norm,
+                        )
+                    else:
+                        preview_ev = _run_preview.build_preview_event(
+                            name,
+                            arguments if isinstance(arguments, dict) else None,
+                            str(preview or ''),
+                            session_id=str(self.id) if getattr(self, 'id', None) is not None else None,
+                            default_normalized=_preview_default_norm,
+                        )
+                    if preview_ev is not None:
+                        await output(preview_ev)
+                    if gist_tracker is not None:
+                        gist_tracker.record_tool(
+                            name,
+                            arguments,
+                            'done' if worked else 'error',
+                            str(preview or ''),
+                        )
+                        gist_tracker.maybe_schedule()
             return str(item.get('data', '')), item.get('success') is True, list(images)
 
         return call

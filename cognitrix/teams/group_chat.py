@@ -416,8 +416,10 @@ async def run_group_turn(
 
             async def hold(payload: Any = None, *args: Any, **kwargs: Any) -> None:
                 # Streams would interleave: each answer is shown whole, in turn.
-                if isinstance(payload, dict):
+                if isinstance(payload, dict) and payload.get('type') != 'run_gist':
                     buffers[agent_id].append(payload)
+
+            hold._buffered = True  # type: ignore[attr-defined]
 
             # They share the chat's folders: a file is taken in turns, not
             # the whole folder (cognitrix/common/file_turns.py).

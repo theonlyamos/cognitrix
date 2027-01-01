@@ -3003,8 +3003,14 @@ async def _run_inline(live: _Live, swarm: SwarmRun, worker: SwarmWorker, text: s
     count = _counter(live, swarm, worker)
     live.texts[name] = text  # for a second try on its agent's own model (see _worker_turn_ended)
 
+    from cognitrix.sessions.runs import NON_ANSWER_STREAM_TYPES
+
     async def capture(payload=None, *args, **kwargs) -> None:
-        if isinstance(payload, dict) and payload.get('type') != 'tool' and payload.get('content'):
+        if (
+            isinstance(payload, dict)
+            and payload.get('type') not in NON_ANSWER_STREAM_TYPES
+            and payload.get('content')
+        ):
             chunks.append(str(payload['content']))
 
     try:

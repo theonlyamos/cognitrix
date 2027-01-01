@@ -1737,8 +1737,20 @@ _screen_scale: float = 1.0
 # Images from the current tool round (screenshots, MCP image blocks). The
 # session opens a collection per round and adds them to its own chat after the
 # tool results. A context variable keeps concurrent chats apart.
+class _ImageCollection(list):
+    """Images queued during a tool round, preserving per-tool-call attribution."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.by_source: dict[Any, list[str]] = {}
+        self.unattributed: list[str] = []
+
+
 _round_images: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
     'round_images', default=None
+)
+_current_image_source: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    'current_image_source', default=None
 )
 
 # Gemini models give image coordinates on a 0-1000 grid whatever they are
@@ -1752,12 +1764,22 @@ _shot_size: tuple[int, int] = (_SHOT_MAX_W, _SHOT_MAX_H)
 def start_image_collection() -> tuple[contextvars.Token, list[str]]:
     """Collect images queued by this tool round. Pass the token to
     ``end_image_collection`` when the round ends."""
-    images: list[str] = []
+    images: list[str] = _ImageCollection()
     return _round_images.set(images), images
 
 
 def end_image_collection(token: contextvars.Token) -> None:
     _round_images.reset(token)
+
+
+def set_image_source(source: Any) -> contextvars.Token:
+    """Tag images queued in the current execution context with their producing
+    tool-call identity (typically the batch index in ``call_tools``)."""
+    return _current_image_source.set(source)
+
+
+def reset_image_source(token: contextvars.Token) -> None:
+    _current_image_source.reset(token)
 
 
 def queue_image(data_uri: str) -> bool:
@@ -1767,6 +1789,15 @@ def queue_image(data_uri: str) -> bool:
     if images is None:
         return False
     images.append(data_uri)
+    by_source = getattr(images, 'by_source', None)
+    if isinstance(by_source, dict):
+        source = _current_image_source.get()
+        if source is not None:
+            by_source.setdefault(source, []).append(data_uri)
+        else:
+            unattributed = getattr(images, 'unattributed', None)
+            if isinstance(unattributed, list):
+                unattributed.append(data_uri)
     return True
 
 
@@ -2406,12 +2437,19 @@ async def call_agent(name: str, task: str, mode: str = 'wait', wait_minutes: int
                 mode = 'wait'
                 note += f"(Hand-off isn't possible here: {why}. Waited for the answer instead.)\n\n"
 
+        from cognitrix.sessions.runs import NON_ANSWER_STREAM_TYPES  # noqa: WPS433
+
         chunks: list[str] = []
 
         async def capture(payload=None, *args, **kwargs):
-            content = payload.get('content', '') if isinstance(payload, dict) else (str(payload) if payload else '')
+            if isinstance(payload, dict):
+                if payload.get('type') in NON_ANSWER_STREAM_TYPES:
+                    return
+                content = payload.get('content', '')
+            else:
+                content = str(payload) if payload else ''
             if content:
-                chunks.append(content)
+                chunks.append(str(content))
 
         # Delegation is stateless: a shared saved session would leak prompts
         # across users, API keys, and parent conversations. Authenticated

@@ -78,6 +78,31 @@ describe('saved words with a literal <think>', () => {
     const rows = withThinkingTime([{ id: 'u', role: 'user', content: 'Go' }, { id: 'a', role: 'assistant', content: '<think>Search' }], 0);
     expect(rows[1]).toMatchObject({ thinkingMs: 0, thinkingTimedBlocks: 1 });
   });
+
+  it('uses thinkingBlocks for clock key and ignores literal <think> in separated streaming content', () => {
+    const row: ChatMessage = {
+      id: 'sep',
+      role: 'assistant',
+      content: 'Use <think> literally.',
+      thinking: 'Block 1\n\nBlock 2',
+      thinkingStream: 'live',
+      thinkingBlocks: 2,
+      thinkingMs: 3000,
+      thinkingTimedBlocks: 1,
+    };
+    expect(turnThought([row], row)).toMatchObject({
+      text: 'Block 1\n\nBlock 2',
+      live: true,
+      key: 'sep:2',
+    });
+
+    const doneRow: ChatMessage = { ...row, thinkingStream: 'done' };
+    expect(turnThought([doneRow], doneRow)).toMatchObject({
+      text: 'Block 1\n\nBlock 2',
+      live: false,
+      key: 'sep:2',
+    });
+  });
 });
 
 describe('the live count', () => {

@@ -553,6 +553,7 @@ async def _run_turn(
                 record_history=True,
                 persist_history=False,
                 compact_history=False,
+                emit_gists=not getattr(out, '_buffered', False),
                 tool_context=ToolExecutionContext(
                     session_id=session_id,
                     user_id=run_key,

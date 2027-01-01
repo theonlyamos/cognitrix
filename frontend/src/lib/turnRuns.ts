@@ -1,5 +1,6 @@
 import type { ChatMessage } from '@/context/SessionContext';
 import { splitTurns } from '@/lib/chillTurns';
+import { extractStepsFromTool, formatToolSubtitle, type RunStep } from '@/lib/toolSummary';
 
 /**
  * A turn in which the agent worked through tool calls: what the run header
@@ -36,6 +37,10 @@ export interface TurnRun {
   stopped: boolean;
   /** The tool running right now (live turns), as named in the chat. */
   runningTool?: string;
+  /** Concise subtitle for the currently running tool (live turns). */
+  runningToolSubtitle?: string;
+  /** Latest checklist steps captured from checklist tool calls in this turn. */
+  latestSteps?: RunStep[];
 }
 
 /** The text a tool cut off by Stop carries, live (SessionContext) and saved (sessions/base.py). */
@@ -62,6 +67,8 @@ export function turnRuns(messages: ChatMessage[], isUserTurn: (m: ChatMessage) =
     let lastAssistant = -1;
     let stopped = false;
     let runningTool: string | undefined;
+    let runningToolSubtitle: string | undefined;
+    let latestSteps: RunStep[] | undefined;
     // The turn's span: replies with a time and an end also say when they began.
     let begin = Infinity;
     let finish = -Infinity;
@@ -72,7 +79,12 @@ export function turnRuns(messages: ChatMessage[], isUserTurn: (m: ChatMessage) =
         toolRowIds.push(m.id);
         for (const tool of m.tools) {
           if (tool.status === 'stopped' && (tool.result ?? '').startsWith(STOPPED_BY_USER)) stopped = true;
-          if (tool.status === 'running') runningTool = tool.name;
+          if (tool.status === 'running') {
+            runningTool = tool.name;
+            runningToolSubtitle = formatToolSubtitle(tool.name, tool.params, tool.result, tool.status).subtitle;
+          }
+          const steps = extractStepsFromTool(tool.name, tool.params);
+          if (steps && steps.length > 0) latestSteps = steps;
         }
       }
       if (m.role === 'assistant') {
@@ -111,6 +123,8 @@ export function turnRuns(messages: ChatMessage[], isUserTurn: (m: ChatMessage) =
       failed: !live && lastAssistant >= 0 && !!messages[lastAssistant].failed,
       stopped: !live && stopped,
       runningTool: live ? runningTool : undefined,
+      ...(live && runningToolSubtitle ? { runningToolSubtitle } : {}),
+      ...(latestSteps ? { latestSteps } : {}),
     });
   });
   return runs;

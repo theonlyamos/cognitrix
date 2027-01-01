@@ -10,12 +10,14 @@ import Home from '@/pages/Home';
 
 const homeHarness = vi.hoisted(() => ({
   messages: [] as ChatMessage[],
-  onMessage: null as null | ((event: { type: string; content?: string }) => void),
+  onMessage: null as null | ((event: Record<string, unknown>) => void),
   addMessage: vi.fn(),
   appendToLastMessage: vi.fn(),
+  appendThinkingDelta: vi.fn(),
   setIsStreaming: vi.fn(),
   addToolCall: vi.fn(),
   resolveToolCall: vi.fn(),
+  markTurnDuration: vi.fn(),
   clearMessages: vi.fn(),
   setMessages: vi.fn(),
 }));
@@ -33,18 +35,24 @@ vi.mock('@/components/MarkdownMessage', () => ({
   },
 }));
 
-vi.mock('@/context/SessionContext', () => ({
-  useSession: () => ({
-    messages: homeHarness.messages,
-    addMessage: homeHarness.addMessage,
-    appendToLastMessage: homeHarness.appendToLastMessage,
-    setIsStreaming: homeHarness.setIsStreaming,
-    addToolCall: homeHarness.addToolCall,
-    resolveToolCall: homeHarness.resolveToolCall,
-    clearMessages: homeHarness.clearMessages,
-    setMessages: homeHarness.setMessages,
-  }),
-}));
+vi.mock('@/context/SessionContext', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/context/SessionContext')>();
+  return {
+    ...actual,
+    useSession: () => ({
+      messages: homeHarness.messages,
+      addMessage: homeHarness.addMessage,
+      appendToLastMessage: homeHarness.appendToLastMessage,
+      appendThinkingDelta: homeHarness.appendThinkingDelta,
+      setIsStreaming: homeHarness.setIsStreaming,
+      addToolCall: homeHarness.addToolCall,
+      resolveToolCall: homeHarness.resolveToolCall,
+      markTurnDuration: homeHarness.markTurnDuration,
+      clearMessages: homeHarness.clearMessages,
+      setMessages: homeHarness.setMessages,
+    }),
+  };
+});
 
 vi.mock('@/hooks/useResource', () => ({
   useResource: (path: string | null) => ({
@@ -57,7 +65,7 @@ vi.mock('@/hooks/useResource', () => ({
 }));
 
 vi.mock('@/hooks/useSSE', () => ({
-  useSSE: ({ onMessage }: { onMessage: (event: { type: string; content?: string }) => void }) => {
+  useSSE: ({ onMessage }: { onMessage: (event: Record<string, unknown>) => void }) => {
     homeHarness.onMessage = onMessage;
     return { isConnected: true, error: null, reconnect: vi.fn() };
   },
@@ -69,6 +77,8 @@ describe('ChatMessageRow', () => {
     scrollIntoViewMock.mockClear();
     homeHarness.messages = [];
     homeHarness.onMessage = null;
+    homeHarness.appendThinkingDelta.mockClear();
+    homeHarness.markTurnDuration.mockClear();
     localStorage.clear();
     localStorage.setItem('selectedAgentId', 'agent-1');
     localStorage.setItem('chatSession:agent-1', '');
@@ -365,6 +375,83 @@ describe('ChatMessageRow', () => {
     expect(kbd).toHaveClass('hidden', 'sm:inline-flex');
     await userEvent.click(button);
     expect(onNextStep).toHaveBeenCalledWith('Deploy to staging');
+  });
+
+  it('wires thinking, run_steps, run_gist, and run_preview SSE events into Home and resets on turn_complete', async () => {
+    const user = userEvent.setup();
+    homeHarness.messages = [
+      { id: 'u1', role: 'user', content: 'Check Chrome', timestamp: new Date().toISOString() },
+      { id: 't1', role: 'tool', content: '', tools: [{ id: 'tc1', name: 'look_at_window', status: 'running' }] },
+    ];
+
+    render(
+      <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <Home />
+      </MemoryRouter>,
+    );
+
+    act(() => {
+      homeHarness.onMessage?.({ type: 'thinking', content: 'Inspecting Chrome window' });
+      homeHarness.onMessage?.({
+        type: 'run_steps',
+        steps: [
+          { title: 'Open Chrome', status: 'done' },
+          { title: 'Click Sign In', status: 'in_progress' },
+        ],
+      });
+      homeHarness.onMessage?.({ type: 'run_gist', gist: 'Inspecting Chrome sign-in form' });
+      homeHarness.onMessage?.({
+        type: 'run_preview',
+        window_label: 'Chrome',
+        tool_name: 'look_at_window',
+        image: 'data:image/png;base64,FIRST',
+        width: 1280,
+        height: 720,
+      });
+    });
+
+    expect(homeHarness.appendThinkingDelta).toHaveBeenCalledWith('Inspecting Chrome window');
+    expect(await screen.findByText(/Inspecting Chrome sign-in form/)).toBeInTheDocument();
+    expect(screen.getByText('1/2')).toBeInTheDocument();
+    expect(screen.getByText('Click Sign In')).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: 'Chrome' })).toHaveAttribute('src', 'data:image/png;base64,FIRST');
+    expect(screen.queryByTestId('preview-reticle')).not.toBeInTheDocument();
+
+    // Point-only update preserves the previous screenshot image and adds the reticle.
+    act(() => {
+      homeHarness.onMessage?.({
+        type: 'run_preview',
+        window_label: 'Chrome',
+        tool_name: 'click_in_window',
+        point: { x: 400, y: 300, normalized: true },
+      });
+    });
+    expect(screen.getByRole('img', { name: 'Chrome' })).toHaveAttribute('src', 'data:image/png;base64,FIRST');
+    expect(screen.getByTestId('preview-reticle')).toBeInTheDocument();
+
+    // Fresh screenshot without point replaces the image and clears the stale reticle.
+    act(() => {
+      homeHarness.onMessage?.({
+        type: 'run_preview',
+        window_label: 'Chrome — Logged In',
+        tool_name: 'look_at_window',
+        image: 'data:image/png;base64,SECOND',
+        width: 1280,
+        height: 720,
+      });
+    });
+    expect(screen.getByRole('img', { name: 'Chrome — Logged In' })).toHaveAttribute('src', 'data:image/png;base64,SECOND');
+    expect(screen.queryByTestId('preview-reticle')).not.toBeInTheDocument();
+
+    // Dismiss hides the live preview.
+    await user.click(screen.getByRole('button', { name: 'Dismiss preview' }));
+    expect(screen.queryByRole('img', { name: 'Chrome — Logged In' })).not.toBeInTheDocument();
+
+    // turn_complete resets live activity state.
+    act(() => {
+      homeHarness.onMessage?.({ type: 'turn_complete' });
+    });
+    await waitFor(() => expect(screen.queryByText(/Inspecting Chrome sign-in form/)).not.toBeInTheDocument());
   });
 
   it('keeps markdown packages behind the Home route boundary', () => {

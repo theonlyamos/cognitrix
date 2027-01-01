@@ -2200,6 +2200,9 @@ async def _stream_attempt(
         fields = timer.finish(error=True, usage=usage, model=_resolved_model())
         err = LLMResponse(llm_response=msg, error=msg, timing=dict(fields))
         err.current_chunk = msg
+        err.current_chunk_is_reasoning = False
+        err.current_text = msg
+        err.current_reasoning = ''
         if after_progress:
             _backup.mark_after_progress(err)
         return err
@@ -2835,6 +2838,9 @@ async def _stream_attempt(
                             yield response
                         if in_reasoning:
                             response.current_chunk = '\n</think>\n'
+                            response.current_chunk_is_reasoning = True
+                            response.current_reasoning = ''
+                            response.current_text = ''
                             in_reasoning = False
                             yield response
                         await steer.confirm(messages_taken)
@@ -2954,6 +2960,9 @@ async def _stream_attempt(
                         if in_reasoning:
                             # Close the reasoning row so the card goes under it.
                             response.current_chunk = '\n</think>\n'
+                            response.current_chunk_is_reasoning = True
+                            response.current_reasoning = ''
+                            response.current_text = ''
                             in_reasoning = False
                             yield response
                         fresh_row = True
@@ -2977,6 +2986,9 @@ async def _stream_attempt(
                         yield response
                     if in_reasoning:
                         response.current_chunk = '\n</think>\n'
+                        response.current_chunk_is_reasoning = True
+                        response.current_reasoning = ''
+                        response.current_text = ''
                         in_reasoning = False
                         yield response
                     fresh_row = True
@@ -3099,10 +3111,12 @@ async def _stream_attempt(
             if (pf := _take_preflight()) is not None:
                 yield pf
         closing = '\n</think>\n' if in_reasoning else ''
+        added_final = ''
         if not (response.llm_response or '').strip() and final_text.strip():
             timer.text(at=final_text_at, whole_message=True)
-            response.add_chunk(final_text.strip())
-            closing += final_text.strip()
+            added_final = final_text.strip()
+            response.add_chunk(added_final)
+            closing += added_final
         if errors or (code not in (0, None) and not (response.llm_response or '').strip()):
             detail = errors[-1] if errors else (_stderr_hint(proc) or f'it exited with code {code}')
             has_progress = _has_progress()
@@ -3149,6 +3163,18 @@ async def _stream_attempt(
             response.usage = {k: v for k, v in usage.items() if k != 'context_tokens'}
             record(fields)
         turn_succeeded = True
+        if added_final:
+            response.current_chunk_is_reasoning = False
+            response.current_text = added_final
+            response.current_reasoning = ''
+        elif closing:
+            response.current_chunk_is_reasoning = True
+            response.current_text = ''
+            response.current_reasoning = ''
+        else:
+            response.current_chunk_is_reasoning = False
+            response.current_text = ''
+            response.current_reasoning = ''
         response.current_chunk = closing
         yield response
     except _RetryableStartupError:
@@ -3303,6 +3329,9 @@ async def respond(llm: Any, messages: list[dict[str, Any]], effort: str = '') ->
         msg = 'The coding agent sent no reply.'
         return LLMResponse(llm_response=msg, error=msg)
     last.current_chunk = ''
+    last.current_chunk_is_reasoning = False
+    last.current_reasoning = ''
+    last.current_text = ''
     return last
 
 

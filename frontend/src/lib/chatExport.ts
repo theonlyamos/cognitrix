@@ -1,8 +1,9 @@
 import { api } from '@/lib/api';
+import { stripInlineThinking } from '@/components/ThinkingBlock';
 import type { ChatMessage } from '@/context/SessionContext';
 import { parseChatEntries, toChatMessages, type BackendChatEntry } from '@/lib/transcript';
 
-const withoutThinking = (text: string) => text.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+const withoutThinking = (text: string) => stripInlineThinking(text).trim();
 
 /** A chat as a Markdown document: one heading per message, tools as a list. */
 export function chatToMarkdown(title: string, who: string, messages: ChatMessage[]): string {

@@ -1,4 +1,5 @@
 import type { WaitingMessage } from '@/components/WaitingMessages';
+import { stripInlineThinking } from '@/components/ThinkingBlock';
 
 const OVERLAY_SELECTOR = [
   '[role="dialog"]',
@@ -82,7 +83,7 @@ export function isAtOrNearBottom(el: HTMLElement | null, atBottom: boolean): boo
 
 /** Reasoning the model streamed inside <think> tags is not part of the answer. */
 export function stripThinking(text: string): string {
-  return text.replace(/<think>[\s\S]*?<\/think>/g, '').replace(/<think>[\s\S]*$/, '').trim();
+  return stripInlineThinking(text).trim();
 }
 
 /** Reorder waiting messages by id list, ignoring stale ids and preserving unknown items. */

@@ -2,7 +2,9 @@ import { Fragment, Suspense, lazy, useCallback, useEffect, useId, useLayoutEffec
 import { ChatHorizon } from '@/components/ThemeArtwork';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
 import { RunHeader, useRunFolds } from '@/components/RunHeader';
-import { headerRows, runOfStepRow, turnRuns } from '@/lib/turnRuns';
+import type { RunPreviewState, RunStep } from '@/lib/toolSummary';
+import { mergeRunPreview, parseRunSteps } from '@/lib/liveActivity';
+import { hasRunHeader, headerRows, runOfStepRow, turnRuns } from '@/lib/turnRuns';
 import { answerWords } from '@/components/ThinkingBlock';
 import { chillStatus, turnThought } from '@/lib/turnThought';
 import { QuoteChips, SelectionReply } from '@/components/SelectionReply';
@@ -453,7 +455,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     isOpen: stage?.isOpen ?? false,
     activeTarget: stage?.activeTarget ?? null,
   };
-  const { messages, addMessage, attachArtifactsToLatestUser: attachArtifactsToLatestUserFromSession, addArtifactsToLastUser, appendToLastMessage, setIsStreaming, addToolCall, resolveToolCall, applyCardDelta, attachFilesMade, stopRunningTools, failRunningTools, markTurnDuration, markThinkingTime, markReplySaved, clearMessages, setMessages } = useSession();
+  const { messages, addMessage, attachArtifactsToLatestUser: attachArtifactsToLatestUserFromSession, addArtifactsToLastUser, appendToLastMessage, appendThinkingDelta, setIsStreaming, addToolCall, resolveToolCall, applyCardDelta, attachFilesMade, stopRunningTools, failRunningTools, markTurnDuration, markThinkingTime, markReplySaved, clearMessages, setMessages } = useSession();
   const attachArtifactsToLatestUser = attachArtifactsToLatestUserFromSession ?? addArtifactsToLastUser;
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
@@ -477,6 +479,16 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   stoppingRef.current = stopping;
   const [stopError, setStopError] = useState<string | null>(null);
   const [planning, setPlanning] = useState<string | null>(null); // transient status (e.g. multi-step)
+  const [liveSteps, setLiveSteps] = useState<RunStep[] | null>(null);
+  const [liveGist, setLiveGist] = useState<string>('');
+  const [livePreview, setLivePreview] = useState<RunPreviewState | null>(null);
+  const [previewDismissed, setPreviewDismissed] = useState(false);
+  const resetLiveActivity = useCallback(() => {
+    setLiveSteps(null);
+    setLiveGist('');
+    setLivePreview(null);
+    setPreviewDismissed(false);
+  }, []);
   // The page already shows "a reply is being written". Every piece of a
   // reply would otherwise set the three states above again, a hundred times
   // a second, and React can run this whole page once more for a state set to
@@ -2007,6 +2019,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setStopping(false);
     setStopError(null);
     setPlanning(null);
+    resetLiveActivity();
     setApprovals([]);
     questionRef.current = null;
     setQuestion(null);
@@ -2021,7 +2034,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     resendRef.current = null;
     clearComposerMedia();
     resetDeviceFolders();
-  }, [clearComposerMedia, clearMessages, clearStopFallback, setIsStreaming, resetDeviceFolders, resetPaginatedChat]);
+  }, [clearComposerMedia, clearMessages, clearStopFallback, setIsStreaming, resetDeviceFolders, resetPaginatedChat, resetLiveActivity]);
 
   const adoptSession = useCallback(
     (id: string | null) => {
@@ -2090,6 +2103,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         setStopping(false);
         setStopError(null);
         setPlanning(null);
+        resetLiveActivity();
         setApprovals([]);
         questionRef.current = null;
         setQuestion(null);
@@ -2143,7 +2157,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         if (seq === loadSeqRef.current) setLoadingHistory(false);
       }
     },
-    [adoptSession, agentId, clearComposerMedia, commitInitialChat, loadInitialChat, registerHistoryCards, setIsStreaming, setMessages, setOpeningChat],
+    [adoptSession, agentId, clearComposerMedia, commitInitialChat, loadInitialChat, registerHistoryCards, resetLiveActivity, setIsStreaming, setMessages, setOpeningChat],
   );
 
   const finishTurn = useCallback((
@@ -2159,6 +2173,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     setStopError(null);
     setIsStreaming(false);
     setPlanning(null);
+    resetLiveActivity();
     setApprovals([]);
     questionRef.current = null;
     setQuestion(null);
@@ -2168,7 +2183,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     if (reason !== 'error') markTurnDuration();
     void refetchConvos({ silent: true });
     void refreshRuns();
-  }, [clearStopFallback, failRunningTools, markTurnDuration, refetchConvos, refreshRuns, setIsStreaming, stopRunningTools]);
+  }, [clearStopFallback, failRunningTools, markTurnDuration, refetchConvos, refreshRuns, resetLiveActivity, setIsStreaming, stopRunningTools]);
 
   // A conversation finished in the background: refresh the list so its
   // new reply time shows.
@@ -2490,7 +2505,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   // status). A long quiet stretch shows "Still working…" (see below).
   const lastActivityRef = useRef(Date.now());
   const handleSSEEvent = useCallback(
-    (event: { type: string; content?: string; action?: string; request_id?: string; session_id?: string; tool_name?: string; status?: string; tool_call_id?: string; params?: string; result?: string; artifacts?: ToolArtifact[]; card?: unknown; seq?: number }) => {
+    (event: { type: string; content?: string; action?: string; request_id?: string; session_id?: string; tool_name?: string; status?: string; tool_call_id?: string; params?: string; result?: string; artifacts?: ToolArtifact[]; card?: unknown; seq?: number; [key: string]: unknown }) => {
       const sid = event.session_id;
       lastActivityRef.current = Date.now();
       markTurnAck();
@@ -2514,7 +2529,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         void refetchConvos({ silent: true });
       }
       // Another event may change what the page shows before it is drawn again.
-      if (event.type !== 'generate') writingRef.current = false;
+      if (event.type !== 'generate' && event.type !== 'thinking') writingRef.current = false;
       const returnedTier = extractReturnedTier(event as Record<string, unknown>);
       if (returnedTier) {
         pendingTurnTierRef.current = returnedTier;
@@ -2533,13 +2548,37 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
             }
           }
           break;
+        case 'thinking':
+          if (event.content) {
+            appendThinkingDelta?.(event.content);
+            if (!writingRef.current) {
+              writingRef.current = true;
+              setWaiting(false);
+              setStreaming(true);
+              setPlanning(null);
+            }
+          }
+          break;
+        case 'run_steps': {
+          const parsed = parseRunSteps(event.steps);
+          if (parsed) setLiveSteps(parsed);
+          break;
+        }
+        case 'run_gist': {
+          if (typeof event.gist === 'string') setLiveGist(event.gist);
+          break;
+        }
+        case 'run_preview': {
+          setLivePreview((prev) => mergeRunPreview(prev, event));
+          break;
+        }
         case 'thinking_time': {
           const ms = (event as { ms?: unknown }).ms;
           if (typeof ms === 'number') markThinkingTime(ms);
           break;
         }
         case 'reply_saved': {
-          const saved = parseSavedReply(event as { words?: unknown; thinking?: unknown; ms?: unknown });
+          const saved = parseSavedReply(event as { words?: unknown; thinking?: unknown; ms?: unknown; plain?: unknown });
           if (saved) {
             if (saved.words.trim()) replyTextRef.current = saved.words;
             markReplySaved(saved);
@@ -2740,7 +2779,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           break;
       }
     },
-    [appendToLastMessage, attachArtifactsToLatestUser, addMessage, addToolCall, resolveToolCall, applyCardDelta, attachFilesMade, markThinkingTime, markReplySaved, agentId, finishTurn, refetchConvos, showArtifact, showAppView, takeUnsent, followChatModel, markTurnAck, handleUiAction],
+    [appendToLastMessage, appendThinkingDelta, attachArtifactsToLatestUser, addMessage, addToolCall, resolveToolCall, applyCardDelta, attachFilesMade, markThinkingTime, markReplySaved, agentId, finishTurn, refetchConvos, showArtifact, showAppView, takeUnsent, followChatModel, markTurnAck, handleUiAction],
   );
 
   // Open the stream once we know which agent to use (or that there are none),
@@ -2811,6 +2850,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         });
       }
       setMessages(base);
+      resetLiveActivity();
       // Shown as waiting again: the next words must switch it to writing.
       writingRef.current = false;
       setWaiting(true);
@@ -2819,7 +2859,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       return;
     }
     handleSSEEvent(event);
-  }, [handleSSEEvent, setIsStreaming, setMessages]);
+  }, [handleSSEEvent, resetLiveActivity, setIsStreaming, setMessages]);
 
   useEventStream<SSEEvent>({
     path: followSid ? `/agents/runs/${encodeURIComponent(followSid)}/events` : null,
@@ -3086,6 +3126,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
       setStopping(false);
       setStopError(null);
       setPlanning(null);
+      resetLiveActivity();
       setIsStreaming(true);
       let consumedPendingView: PendingActiveViewResult | null = null;
       let clearedPendingView: PendingActiveViewResult | null = null;
@@ -3230,7 +3271,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
         return false;
       }
     },
-    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, setIsStreaming, setMessages, syncTruncatedChat, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError, draftRunsOn, setInput, markTurnAck, beforeSendFolders, resetUiActionSeq, artifactOpen, appViewOpen, computerOpen, fileOpen, changesOpen, sidebarOpen, location.pathname, themeCtx?.mode, activeChat?.project_id],
+    [busy, question, postQuestionAction, steer, addMessage, clearStopFallback, editSource, finishTurn, isConnected, resetLiveActivity, setIsStreaming, setMessages, syncTruncatedChat, rework, agentId, activeSessionId, streamId, refreshRuns, revokePreviewUrl, uploadError, draftRunsOn, setInput, markTurnAck, beforeSendFolders, resetUiActionSeq, artifactOpen, appViewOpen, computerOpen, fileOpen, changesOpen, sidebarOpen, location.pathname, themeCtx?.mode, activeChat?.project_id],
   );
 
   // A button on an agent's card was pressed: tell the agent, as a message.
@@ -5712,7 +5753,17 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
               )}
               {(shownFrom > 0 ? messages.slice(shownFrom) : messages).map((message, offset) => { const index = shownFrom + offset; const run = runHeaders.get(index); return (
                 <Fragment key={message.id}>
-                {run && <RunHeader run={run} folded={runFolds.folded(run)} onToggle={runFolds.toggle} />}
+                {run && (
+                  <RunHeader
+                    run={run}
+                    folded={runFolds.folded(run)}
+                    onToggle={runFolds.toggle}
+                    gist={run.live ? liveGist : undefined}
+                    steps={run.live ? (liveSteps ?? run.latestSteps) : run.latestSteps}
+                    preview={run.live && !previewDismissed ? livePreview : null}
+                    onDismissPreview={() => setPreviewDismissed(true)}
+                  />
+                )}
                 <ChatMessageRow
                   message={message}
                   isLast={index === messages.length - 1}
@@ -5732,6 +5783,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
                   onUiActions={dispatchUiActions}
                   activeApprovalIds={activeApprovalIds}
                   foldSteps={runFolds.folded(runOfStep.get(message.id))}
+                  hasRunHeader={(() => { const stepRun = runOfStep.get(message.id); return stepRun ? hasRunHeader(stepRun) : false; })()}
                 />
                 {message.role === 'assistant'
                   && !(streaming && index === messages.length - 1)

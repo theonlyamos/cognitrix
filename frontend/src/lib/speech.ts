@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { api } from '@/lib/api';
+import { stripInlineThinking } from '@/components/ThinkingBlock';
 
 // Spoken replies. One thing is read at a time, by a speech service through
 // the engine (OpenAI or Gemini) or by the voices built into the browser.
@@ -127,7 +128,7 @@ export const browserSpeechAvailable = () =>
 /** What a person would read aloud: no code, markup, links' addresses or reasoning.
  *  `plain` text is only the reply's words (its thinking was saved apart). */
 export function speakableText(markdown: string, { plain = false }: { plain?: boolean } = {}): string {
-  return (plain ? markdown : markdown.replace(/<think>[\s\S]*?<\/think>/g, ' '))
+  return (plain ? markdown : stripInlineThinking(markdown))
     .replace(/```[\s\S]*?(```|$)/g, ' (code omitted) ')
     .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')

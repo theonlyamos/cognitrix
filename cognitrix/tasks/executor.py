@@ -224,6 +224,11 @@ class TaskStepExecutor:
                     )
                 return
 
+            from cognitrix.sessions.runs import NON_ANSWER_STREAM_TYPES
+
+            if payload.get("type") in NON_ANSWER_STREAM_TYPES:
+                return
+
             content = payload.get("content")
             if content:
                 text = answer_filter.feed(str(content))

@@ -7,6 +7,7 @@ import { getViewingChat, isLookingAtChat, subscribeViewingChat } from '@/lib/cha
 import { chatIdFromHref } from '@/lib/chatNav';
 import { answerApproval, approvalPreview, approvalTitle } from '@/lib/approvals';
 import { tr } from '@/lib/i18n';
+import { stripInlineThinking } from '@/components/ThinkingBlock';
 import {
   ASKED_KEY, OFF_KEY, answerPushOffer, canOfferPush, enablePush, getPushState, keepPushOn, reportPresence, syncMutedEvents,
 } from '@/lib/push';
@@ -41,7 +42,7 @@ const PUSHED_EVENTS: NotificationEvent[] = ['approval', 'question', 'agent_alert
 /** A reply's first words for a notification (160 characters at most), never
  *  including the model's `<think>` reasoning (closed or not). */
 export function replyPreview(text: string, max = 160): string {
-  const clean = text.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/<think>[\s\S]*$/i, '');
+  const clean = stripInlineThinking(text);
   const flat = clean.replace(/\s+/g, ' ').trim();
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }

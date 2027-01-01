@@ -4,6 +4,7 @@ import { ArrowLeft, Users } from 'lucide-react';
 import { api, errorMessage } from '@/lib/api';
 import { useEventStream } from '@/hooks/useEventStream';
 import MarkdownMessage from '@/components/MarkdownMessage';
+import { stripInlineThinking } from '@/components/ThinkingBlock';
 import { AgentBadge } from '@/components/StartChat';
 import { ROLE_LABEL, type SharedChat as SharedChatData } from '@/lib/sharedChats';
 import { cn } from '@/lib/utils';
@@ -11,7 +12,7 @@ import { tr } from '@/lib/i18n';
 
 interface LiveEvent { type: string; content?: string; name?: string }
 
-const stripThinking = (text: string) => text.replace(/<think>[\s\S]*?(<\/think>|$)/g, '').trim();
+const stripThinking = (text: string) => stripInlineThinking(text).trim();
 
 /** /shared/:chatId: a chat someone shared with me. I read it and watch replies
  *  arrive; with "Can write" I can ask the agent things here too. */

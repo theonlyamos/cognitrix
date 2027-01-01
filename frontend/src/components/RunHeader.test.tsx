@@ -15,9 +15,12 @@ const run = (over: Partial<TurnRun> = {}): TurnRun => ({
 });
 
 describe('run header labels', () => {
-  it('counts up while live, naming the running tool', () => {
+  it('counts up while live, naming the running tool, subtitle, or rolling gist', () => {
     expect(workingLabel(400)).toBe('Working…');
     expect(workingLabel(724_000, 'Run_On_Device')).toBe('Working · 12m 04s · Run On Device');
+    expect(workingLabel(15_000, 'read_file', 'src/App.tsx')).toBe('Working · 15s · read file · src/App.tsx');
+    expect(workingLabel(15_000, 'read_file', 'src/App.tsx', 'Inspecting routes')).toBe('Working · 15s · Inspecting routes');
+    expect(workingLabel(400, undefined, undefined, 'Checking logs')).toBe('Working… · Checking logs');
   });
 
   it('says how long it worked, and whether it failed or was stopped', () => {
@@ -141,5 +144,68 @@ describe('folding a finished run', () => {
     expect(screen.getByText('list files')).toBeTruthy();
     expect(screen.getByRole('button', { name: /Thought for 5s/ })).toBeTruthy();
     expect(screen.getByRole('button', { name: /Thought for 14s/ })).toBeTruthy();
+  });
+
+  it('renders live gist, checklist, and dismissible live preview when live, and keeps checklist when finished run is unfolded', async () => {
+    const user = userEvent.setup();
+    const onDismissPreview = vi.fn();
+    const steps = [
+      { title: 'Inspect codebase', status: 'done' as const },
+      { title: 'Apply patch', status: 'in_progress' as const },
+    ];
+    const preview = {
+      image: 'data:image/png;base64,AAAA',
+      window: 'Chrome',
+      tool: 'click_in_window',
+      point: { x: 500, y: 250, normalized: true },
+    };
+
+    const { rerender } = render(
+      <RunHeader
+        run={run({ live: true, runningTool: 'click_in_window', runningToolSubtitle: 'Chrome · (500, 250)' })}
+        folded={false}
+        onToggle={() => {}}
+        gist="Clicking Continue in Chrome"
+        steps={steps}
+        preview={preview}
+        onDismissPreview={onDismissPreview}
+      />,
+    );
+
+    expect(screen.getByText(/Clicking Continue in Chrome/)).toBeTruthy();
+    expect(screen.getByText(/Clicking Continue in Chrome/)).toHaveAttribute('title', expect.stringContaining('Clicking Continue in Chrome'));
+    expect(screen.getByText('1/2')).toBeTruthy();
+    expect(screen.getByText('Apply patch')).toBeTruthy();
+    expect(screen.getByRole('img', { name: 'Chrome' })).toBeTruthy();
+    expect(screen.getByTestId('preview-reticle')).toBeTruthy();
+
+    await user.click(screen.getByRole('button', { name: 'Dismiss preview' }));
+    expect(onDismissPreview).toHaveBeenCalledOnce();
+
+    // Finished and folded: neither checklist nor preview renders
+    rerender(
+      <RunHeader
+        run={run({ live: false, durationMs: 30_000, latestSteps: steps })}
+        folded
+        onToggle={() => {}}
+        steps={steps}
+        preview={preview}
+      />,
+    );
+    expect(screen.queryByText('1/2')).toBeNull();
+    expect(screen.queryByRole('img', { name: 'Chrome' })).toBeNull();
+
+    // Finished and unfolded: checklist shows, preview stays hidden
+    rerender(
+      <RunHeader
+        run={run({ live: false, durationMs: 30_000, latestSteps: steps })}
+        folded={false}
+        onToggle={() => {}}
+        steps={steps}
+        preview={preview}
+      />,
+    );
+    expect(screen.getByText('1/2')).toBeTruthy();
+    expect(screen.queryByRole('img', { name: 'Chrome' })).toBeNull();
   });
 });

@@ -383,6 +383,8 @@ describe('replyPreview', () => {
     expect(replyPreview('Start <THINK>unclosed thought')).toBe('Start');
     expect(replyPreview('<think>only thought</think>')).toBe('');
     expect(replyPreview('a'.repeat(200)).length).toBe(160);
+    expect(replyPreview('Explain `<think>` tags safely.')).toBe('Explain `<think>` tags safely.');
+    expect(replyPreview('<think>\n```py\nunclosed\n</think>\nVisible summary.')).toBe('Visible summary.');
   });
 });
 
