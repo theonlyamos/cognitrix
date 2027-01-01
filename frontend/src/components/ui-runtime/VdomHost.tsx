@@ -114,7 +114,11 @@ function isStreamingSyntaxError(
   return (
     code === 'SYNTAX_ERROR' ||
     code === 'EMPTY_SOURCE' ||
-    (code === 'RUNTIME_ERROR' && message.startsWith('SyntaxError:'))
+    (code === 'RUNTIME_ERROR' &&
+      (message.startsWith('SyntaxError:') ||
+        message.startsWith('ReferenceError:') ||
+        message.startsWith('TypeError:') ||
+        message.includes('did not export a renderable component function')))
   );
 }
 
