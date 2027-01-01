@@ -1966,4 +1966,177 @@ describe('QuickAsk', () => {
     expect(localStorage.getItem('chatSession:agent-1')).toBe('s-web');
     expect(desktopSpies.showMain).not.toHaveBeenCalled();
   });
+
+  it('displays tool name, risk level, and full JSON params before inline Approve for non-shell, shell, and browser script approvals', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).endsWith('/agents/approval/seen')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(new ReadableStream({
+        start(c) { controller = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Send email' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(controller).not.toBeNull());
+
+    // 1. Non-shell destructive/external-send approval shows tool name, risk level, and full JSON params above Approve
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_request\ndata: ' +
+        JSON.stringify({
+          request_id: 'req-email',
+          tool_name: 'send_email',
+          details: 'Sends or publishes something outside the app',
+          risk_level: 'high',
+          params: {
+            to: 'alice@example.com',
+            subject: 'Wire transfer',
+            body: 'Transfer $500',
+          },
+          session_id: 's-args',
+        }) + '\n\n',
+      ));
+    });
+
+    const region = await screen.findByRole('region', { name: /approval needed/i });
+    expect(within(region).getByText('send_email')).toBeInTheDocument();
+    expect(within(region).getByText('high')).toBeInTheDocument();
+    expect(within(region).getByText('Sends or publishes something outside the app')).toBeInTheDocument();
+    const pre = region.querySelector('pre');
+    expect(pre).not.toBeNull();
+    expect(pre?.textContent).toContain('alice@example.com');
+    expect(pre?.textContent).toContain('Wire transfer');
+    expect(pre?.textContent).toContain('Transfer $500');
+    const approveBtn = within(region).getByRole('button', { name: /^approve$/i });
+    expect(Boolean(pre && (pre.compareDocumentPosition(approveBtn) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
+
+    // 2. Shell approval with extra params (e.g. cwd) shows full JSON params including cwd
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_request\ndata: ' +
+        JSON.stringify({
+          request_id: 'req-shell',
+          tool_name: 'bash',
+          risk_level: 'high',
+          params: {
+            command: 'rm -rf build',
+            cwd: '/srv/app',
+          },
+          session_id: 's-args',
+        }) + '\n\n',
+      ));
+    });
+
+    const shellRegion = await screen.findByRole('region', { name: /approval needed/i });
+    expect(within(shellRegion).getByText('bash')).toBeInTheDocument();
+    const shellPre = shellRegion.querySelector('pre');
+    expect(shellPre?.textContent).toContain('rm -rf build');
+    expect(shellPre?.textContent).toContain('/srv/app');
+    expect(within(shellRegion).getByRole('button', { name: /^approve$/i })).toBeInTheDocument();
+
+    // 3. Browser script approval shows script preview and full JSON params
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_request\ndata: ' +
+        JSON.stringify({
+          request_id: 'req-script',
+          tool_name: 'run_page_script',
+          categories: ['browser_script'],
+          params: {
+            code: 'return document.title;',
+            tab_id: 7,
+          },
+          session_id: 's-args',
+        }) + '\n\n',
+      ));
+    });
+
+    const scriptRegion = await screen.findByRole('region', { name: /approval needed/i });
+    const pres = scriptRegion.querySelectorAll('pre');
+    expect(pres.length).toBe(2);
+    expect(pres[0].textContent).toBe('return document.title;');
+    expect(pres[1].textContent).toContain('"tab_id": 7');
+
+    await act(async () => {
+      controller?.enqueue(enc.encode('event: done\ndata: {"session_id":"s-args"}\n\n'));
+      controller?.close();
+    });
+  });
+
+  it('hides inline Approve for specialized main-window approvals while keeping Deny and Open in main window', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).endsWith('/agents/approval/seen')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(new ReadableStream({
+        start(c) { controller = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Change settings' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(controller).not.toBeNull());
+
+    const specializedPayloads = [
+      {
+        request_id: 'req-tier2-tool',
+        tool_name: 'manage_settings',
+        params: { key: 'theme', after: 'dark' },
+        session_id: 's-spec',
+      },
+      {
+        request_id: 'req-tier2-cat',
+        tool_name: 'custom_control',
+        categories: ['app_control'],
+        params: { scope: 'app' },
+        session_id: 's-spec',
+      },
+      {
+        request_id: 'req-access',
+        tool_name: 'request_access',
+        access: { kind: 'connection', id: 'github', label: 'GitHub' },
+        session_id: 's-spec',
+      },
+      {
+        request_id: 'req-takeover',
+        tool_name: 'ask_to_take_over',
+        takeover: { desktop: 'main', reason: 'Complete sign-in' },
+        session_id: 's-spec',
+      },
+      {
+        request_id: 'req-device',
+        tool_name: 'bash',
+        answer_on_device: 'laptop-1',
+        params: { command: 'whoami' },
+        session_id: 's-spec',
+      },
+    ];
+
+    for (const payload of specializedPayloads) {
+      await act(async () => {
+        controller?.enqueue(enc.encode(`event: approval_request\ndata: ${JSON.stringify(payload)}\n\n`));
+      });
+      const region = await screen.findByRole('region', { name: /approval needed/i });
+      expect(within(region).queryByRole('button', { name: /^approve$/i })).toBeNull();
+      expect(within(region).getByRole('button', { name: /^deny$/i })).toBeInTheDocument();
+      expect(within(region).getByRole('button', { name: /open in main window/i })).toBeInTheDocument();
+    }
+
+    await act(async () => {
+      controller?.enqueue(enc.encode('event: done\ndata: {"session_id":"s-spec"}\n\n'));
+      controller?.close();
+    });
+  });
 });

@@ -1167,6 +1167,8 @@ def stdin_message(key: str, text: str, images: list[Any] | tuple[Any, ...] = (),
 class Event:
     """One thing worth showing: text, activity, a tool call, a session id, usage, an error."""
     text: str = ''
+    text_separator: bool = False
+    """``text`` is a parser-generated message/step separator rather than literal model output."""
     activity: str = ''
     thought_done: bool = False
     """``activity`` is a summary of reasoning that already finished (Codex
@@ -1322,7 +1324,7 @@ def parse_line(key: str, line: str) -> list[Event]:
                 u = (ev.get('message') or {}).get('usage') or {}
                 return [Event(context=_claude_counts(u)['prompt_tokens'])] if u else []
             if ev.get('type') == 'message_stop':
-                return [Event(text='\n\n')]
+                return [Event(text='\n\n', text_separator=True)]
             return []
         if t == 'assistant':
             out = []
@@ -1487,7 +1489,7 @@ def parse_line(key: str, line: str) -> list[Event]:
                 if body.get('text_delta'):
                     return [Event(text=str(body['text_delta']))]
                 # Keep one reply step's text apart from the next one's.
-                return [Event(text='\n\n')] if body.get('state') == 'DONE' else []
+                return [Event(text='\n\n', text_separator=True)] if body.get('state') == 'DONE' else []
             if step == 'tool' and str(body.get('state') or '').upper() in ('DONE', 'ERROR', 'FAILED'):
                 tool = body.get('tool_info') or {}
                 name = str(tool.get('name') or body.get('tool_name') or 'tool')
@@ -4168,8 +4170,7 @@ async def complete_headless(
         cap = max(1, int(max_chars)) if max_chars else 0
         emitted_delta_len = 0
         emitted_non_ws = False
-        pending_sep = False
-        pending_ws = ''
+        pending_sep = ''
         last_whole_text = ''
         final_text = ''
         usage: dict[str, int] | None = None
@@ -4230,31 +4231,22 @@ async def complete_headless(
                                 emitted_non_ws = True
                                 await _send_delta(delta)
                     else:
-                        if not event.text.strip():
+                        if event.text_separator:
                             if emitted_non_ws:
-                                if '\n\n' in event.text:
-                                    pending_sep = True
-                                    pending_ws = ''
-                                elif not pending_sep:
-                                    pending_ws += event.text
+                                pending_sep = event.text
                         else:
-                            prefix = (
-                                '\n\n' if (pending_sep and emitted_non_ws)
-                                else (pending_ws if emitted_non_ws else '')
-                            )
-                            pending_sep = False
-                            pending_ws = ''
-                            if prefix:
+                            if pending_sep:
                                 if not cap or streamed_len < cap + 4096:
-                                    streamed_parts.append(prefix)
-                                    streamed_len += len(prefix)
-                                await _send_delta(prefix)
-                            piece = event.text if emitted_non_ws else event.text.lstrip()
+                                    streamed_parts.append(pending_sep)
+                                    streamed_len += len(pending_sep)
+                                await _send_delta(pending_sep)
+                                pending_sep = ''
                             if not cap or streamed_len < cap + 4096:
-                                streamed_parts.append(piece)
-                                streamed_len += len(piece)
-                            emitted_non_ws = True
-                            await _send_delta(piece)
+                                streamed_parts.append(event.text)
+                                streamed_len += len(event.text)
+                            await _send_delta(event.text)
+                            if event.text.strip():
+                                emitted_non_ws = True
                 if key == 'claude-code' and event.turn_end:
                     ended_on_result = True
             if ended_on_result:

@@ -8,6 +8,7 @@ import { useUiActionBus } from '@/hooks/useUiActionBus';
 import { LIGHT } from '@/lib/sharedGet';
 import { noteServerChange } from '@/lib/serverChanges';
 import MarkdownMessage from '@/components/MarkdownMessage';
+import { isAppControlApproval } from '@/components/widgets/Tier2ApprovalCard';
 import { desktop, isDesktop, onDesktopEvent, type ForegroundWindow, type QuickAskOpenPayload } from '@/lib/desktop';
 import { Waveform, useVoiceInput } from '@/components/VoiceInput';
 import { VoiceActivityDetector } from '@/lib/vad';
@@ -55,6 +56,11 @@ interface TurnPendingApproval {
   toolName?: string;
   summary: string;
   reason?: string;
+  params?: Record<string, unknown>;
+  paramsPreview?: string;
+  scriptPreview?: string;
+  riskLevel?: string;
+  requiresMainWindow?: boolean;
   submitting?: boolean;
   error?: string | null;
 }
@@ -1128,10 +1134,35 @@ export default function QuickAsk() {
           const requestId = trimmedString(payload.request_id);
           if (requestId) {
             const toolName = trimmedString(payload.tool_name) || undefined;
-            const params =
+            const rawParams =
               payload.params && typeof payload.params === 'object' && !Array.isArray(payload.params)
                 ? (payload.params as Record<string, unknown>)
                 : undefined;
+            const params = rawParams && Object.keys(rawParams).length > 0 ? rawParams : undefined;
+            const categories = Array.isArray(payload.categories)
+              ? payload.categories.filter((c): c is string => typeof c === 'string')
+              : [];
+            const scriptPreview =
+              params &&
+              typeof params.code === 'string' &&
+              (categories.includes('browser_script') || 'window_id' in params)
+                ? params.code.trim() || undefined
+                : undefined;
+            let paramsPreview: string | undefined;
+            if (params) {
+              try {
+                paramsPreview = JSON.stringify(params, null, 2);
+              } catch {
+                paramsPreview = String(params);
+              }
+            }
+            const riskLevel = trimmedString(payload.risk_level) || undefined;
+            const requiresMainWindow = Boolean(
+              payload.answer_on_device ||
+              payload.access ||
+              payload.takeover ||
+              isAppControlApproval(payload),
+            );
             const summary =
               trimmedString(payload.title) ||
               trimmedString(payload.summary) ||
@@ -1147,6 +1178,11 @@ export default function QuickAsk() {
                 toolName,
                 summary,
                 reason,
+                params,
+                paramsPreview,
+                scriptPreview,
+                riskLevel,
+                requiresMainWindow,
                 submitting: false,
                 error: null,
               },
@@ -1624,9 +1660,28 @@ export default function QuickAsk() {
                         aria-label={tr('ui.quickAsk.approvalNeeded')}
                         className="mt-2 rounded-xl border border-accent/40 bg-bg/70 p-3"
                       >
-                        <p className="text-[11px] font-medium uppercase tracking-wide text-accent-ink">
-                          {tr('ui.quickAsk.approvalNeeded')}
-                        </p>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px]">
+                          <span className="font-medium uppercase tracking-wide text-accent-ink">
+                            {tr('ui.quickAsk.approvalNeeded')}
+                          </span>
+                          {turn.pendingApproval.toolName && turn.pendingApproval.toolName !== turn.pendingApproval.summary && (
+                            <code className="rounded bg-panel-2 px-1.5 py-0.5 font-mono text-[11px] text-fg-dim">
+                              {turn.pendingApproval.toolName}
+                            </code>
+                          )}
+                          {turn.pendingApproval.riskLevel && (
+                            <span
+                              className={cn(
+                                'rounded px-1.5 py-0.5 font-mono text-[10.5px] uppercase',
+                                ['high', 'critical'].includes(turn.pendingApproval.riskLevel.toLowerCase())
+                                  ? 'bg-danger/15 text-danger-ink'
+                                  : 'bg-panel-2 text-fg-dim',
+                              )}
+                            >
+                              {turn.pendingApproval.riskLevel}
+                            </span>
+                          )}
+                        </div>
                         <p className="mt-0.5 break-words text-[13px] font-medium text-fg">
                           {turn.pendingApproval.summary}
                         </p>
@@ -1635,20 +1690,32 @@ export default function QuickAsk() {
                             {turn.pendingApproval.reason}
                           </p>
                         )}
+                        {turn.pendingApproval.scriptPreview && (
+                          <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded border border-line bg-panel-2 p-2 font-mono text-[11px] text-fg">
+                            {turn.pendingApproval.scriptPreview}
+                          </pre>
+                        )}
+                        {turn.pendingApproval.paramsPreview && (
+                          <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded border border-line bg-panel-2 p-2 font-mono text-[11px] text-fg-dim">
+                            {turn.pendingApproval.paramsPreview}
+                          </pre>
+                        )}
                         {turn.pendingApproval.error && (
                           <p role="alert" className="mt-1.5 text-[12px] text-danger-ink">
                             {turn.pendingApproval.error}
                           </p>
                         )}
                         <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            disabled={Boolean(turn.pendingApproval.submitting)}
-                            onClick={() => void respondToApproval(turn.id, turn.pendingApproval!.requestId, true)}
-                            className="inline-flex h-8 items-center rounded-lg bg-accent px-3 text-[12px] font-medium text-accent-foreground transition hover:brightness-105 disabled:opacity-50"
-                          >
-                            {tr('ui.quickAsk.approve')}
-                          </button>
+                          {!turn.pendingApproval.requiresMainWindow && (
+                            <button
+                              type="button"
+                              disabled={Boolean(turn.pendingApproval.submitting)}
+                              onClick={() => void respondToApproval(turn.id, turn.pendingApproval!.requestId, true)}
+                              className="inline-flex h-8 items-center rounded-lg bg-accent px-3 text-[12px] font-medium text-accent-foreground transition hover:brightness-105 disabled:opacity-50"
+                            >
+                              {tr('ui.quickAsk.approve')}
+                            </button>
+                          )}
                           <button
                             type="button"
                             disabled={Boolean(turn.pendingApproval.submitting)}

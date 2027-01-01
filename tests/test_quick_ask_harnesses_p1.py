@@ -1035,3 +1035,133 @@ async def test_stream_headless_sets_current_text_equal_to_current_chunk(monkeypa
     assert yielded[2].current_text == ''
     assert yielded[2].llm_response == 'part-1 part-2'
     assert yielded[2].finish_reason == 'stop'
+
+
+# =============================================================================
+# 9. PR #394 Codex Review Regression Tests — literal whitespace preservation
+# =============================================================================
+
+def test_parse_line_marks_only_parser_separators_as_text_separator():
+    claude_stop = harness.parse_line(
+        'claude-code',
+        json.dumps({'type': 'stream_event', 'event': {'type': 'message_stop'}}),
+    )
+    assert len(claude_stop) == 1
+    assert claude_stop[0].text == '\n\n'
+    assert claude_stop[0].text_separator is True
+
+    agy_done = harness.parse_line(
+        'antigravity-cli',
+        json.dumps({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'state': 'DONE'}}),
+    )
+    assert len(agy_done) == 1
+    assert agy_done[0].text == '\n\n'
+    assert agy_done[0].text_separator is True
+
+    for literal in ('\n\n', '\n\n    ', '    '):
+        claude_lit = harness.parse_line(
+            'claude-code',
+            json.dumps({
+                'type': 'stream_event',
+                'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': literal}},
+            }),
+        )
+        assert len(claude_lit) == 1
+        assert claude_lit[0].text == literal
+        assert claude_lit[0].text_separator is False
+
+        agy_lit = harness.parse_line(
+            'antigravity-cli',
+            json.dumps({
+                'event': 'step_update',
+                'step_update': {'step_type': 'agent_response', 'text_delta': literal},
+            }),
+        )
+        assert len(agy_lit) == 1
+        assert agy_lit[0].text == literal
+        assert agy_lit[0].text_separator is False
+
+        copilot_lit = harness.parse_line(
+            'copilot-cli',
+            json.dumps({'type': 'assistant.message_delta', 'data': {'deltaContent': literal}}),
+        )
+        assert len(copilot_lit) == 1
+        assert copilot_lit[0].text == literal
+        assert copilot_lit[0].text_separator is False
+
+
+@posix_only
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'provider,model',
+    [
+        ('claude-code', 'claude-haiku-5-5'),
+        ('antigravity-cli', 'gemini-3.8-flash-medium'),
+        ('copilot-cli', 'gpt-5.4-mini'),
+    ],
+)
+@pytest.mark.parametrize(
+    'chunks',
+    [
+        ['if True:', '\n\n    ', 'print(1)'],
+        ['if True:', '\n\n', '    ', 'print(1)'],
+    ],
+)
+@pytest.mark.parametrize('with_on_delta', [True, False])
+async def test_complete_headless_preserves_literal_whitespace_deltas_and_indentation(
+    tmp_path, monkeypatch, provider, model, chunks, with_on_delta,
+):
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+    monkeypatch.setattr('cognitrix.tools.utils.caller_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+
+    lines: list[dict] = []
+    if provider == 'claude-code':
+        for chunk in chunks:
+            lines.append({
+                'type': 'stream_event',
+                'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': chunk}},
+            })
+        lines.append({'type': 'stream_event', 'event': {'type': 'message_stop'}})
+        lines.append({'type': 'result', 'subtype': 'success', 'result': 'if True:\n\n    print(1)'})
+    elif provider == 'antigravity-cli':
+        for chunk in chunks:
+            lines.append({
+                'event': 'step_update',
+                'step_update': {'step_type': 'agent_response', 'text_delta': chunk},
+            })
+        lines.append({'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'state': 'DONE'}})
+        lines.append({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'if True:\n\n    print(1)'}})
+    else:
+        for chunk in chunks:
+            lines.append({'type': 'assistant.message_delta', 'data': {'deltaContent': chunk}})
+
+    fake_bin = _make_fake_cli(
+        tmp_path,
+        f'fake-ws-{provider}-{len(chunks)}-{int(with_on_delta)}',
+        f"""
+        import json, sys
+        _ = sys.stdin.read()
+        for obj in {lines!r}:
+            print(json.dumps(obj), flush=True)
+        """,
+    )
+    monkeypatch.setattr(harness, 'find_program', lambda k: fake_bin if k == provider else None)
+
+    deltas: list[str] = []
+
+    async def on_delta(chunk: str) -> None:
+        deltas.append(chunk)
+
+    resp = await harness.complete_headless(
+        provider,
+        model,
+        'format code',
+        on_delta=on_delta if with_on_delta else None,
+        timeout=10.0,
+    )
+    assert resp.error is None
+    assert resp.llm_response == 'if True:\n\n    print(1)'
+    if with_on_delta:
+        assert deltas == chunks
+        assert ''.join(deltas) == 'if True:\n\n    print(1)'
+
