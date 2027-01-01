@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mockAgents = vi.hoisted(() => ({
@@ -1717,5 +1718,252 @@ describe('QuickAsk', () => {
     } finally {
       nowSpy.mockRestore();
     }
+  });
+
+  it('clears liveTool on completed and failed statuses for tool and tool_status events', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const fetchMock = vi.fn(async () => new Response(new ReadableStream({
+      start(c) { controller = c; },
+    }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Run checks' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(controller).not.toBeNull());
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: tool\ndata: {"tool_name":"bash","label":"Running tests","status":"started","tool_call_id":"tc-a"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('Running tests')).toBeInTheDocument();
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: tool\ndata: {"tool_name":"bash","status":"completed","tool_call_id":"tc-a"}\n\n',
+      ));
+    });
+    await waitFor(() => expect(screen.queryByText('Running tests')).toBeNull());
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: tool_status\ndata: {"tool_name":"read_file","label":"Reading config","status":"started","tool_call_id":"tc-b"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('Reading config')).toBeInTheDocument();
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: tool_status\ndata: {"tool_name":"read_file","status":"failed","tool_call_id":"tc-b"}\n\n' +
+        'event: done\ndata: {"session_id":"s-tools-2"}\n\n',
+      ));
+      controller?.close();
+    });
+    await waitFor(() => expect(screen.queryByText('Reading config')).toBeNull());
+  });
+
+  it('clears pendingApproval on approval_resolved and chunk, and clears pendingQuestion on question_resolved', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).endsWith('/agents/approval/seen')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(new ReadableStream({
+        start(c) { controller = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Interactive turn' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(controller).not.toBeNull());
+
+    // 1. approval_resolved ignores non-matching request_id, clears matching request_id
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_request\ndata: {"request_id":"appr-1","title":"Run deploy"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('Run deploy')).toBeInTheDocument();
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_resolved\ndata: {"request_id":"appr-other"}\n\n',
+      ));
+    });
+    expect(screen.getByText('Run deploy')).toBeInTheDocument();
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_resolved\ndata: {"request_id":"appr-1"}\n\n',
+      ));
+    });
+    await waitFor(() => expect(screen.queryByText('Run deploy')).toBeNull());
+
+    // 2. question_resolved ignores non-matching request_id, clears matching request_id
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: question_request\ndata: {"request_id":"q-10","prompt":"Confirm branch?"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('Confirm branch?')).toBeInTheDocument();
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: question_resolved\ndata: {"request_id":"q-other"}\n\n',
+      ));
+    });
+    expect(screen.getByText('Confirm branch?')).toBeInTheDocument();
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: question_resolved\ndata: {"request_id":"q-10"}\n\n',
+      ));
+    });
+    await waitFor(() => expect(screen.queryByText('Confirm branch?')).toBeNull());
+
+    // 3. chunk clears pendingApproval too
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_request\ndata: {"request_id":"appr-2","title":"Edit file"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('Edit file')).toBeInTheDocument();
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: chunk\ndata: {"content":"Proceeding now."}\n\n' +
+        'event: done\ndata: {"session_id":"s-res"}\n\n',
+      ));
+      controller?.close();
+    });
+    expect(await screen.findByText('Proceeding now.')).toBeInTheDocument();
+    expect(screen.queryByText('Edit file')).toBeNull();
+  });
+
+  it('clears pendingApproval and pendingQuestion on abrupt SSE EOF without done', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const enc = new TextEncoder();
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).endsWith('/agents/approval/seen')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(new ReadableStream({
+        start(c) { controller = c; },
+      }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Abrupt stream' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    await waitFor(() => expect(controller).not.toBeNull());
+
+    await act(async () => {
+      controller?.enqueue(enc.encode(
+        'event: approval_request\ndata: {"request_id":"appr-eof","title":"Stale approval"}\n\n' +
+        'event: question_request\ndata: {"request_id":"q-eof","prompt":"Stale question"}\n\n',
+      ));
+    });
+    expect(await screen.findByText('Stale approval')).toBeInTheDocument();
+    expect(screen.getByText('Stale question')).toBeInTheDocument();
+
+    // Close stream abruptly with NO done event
+    await act(async () => {
+      controller?.close();
+    });
+    await waitFor(() => {
+      expect(screen.queryByText('Stale approval')).toBeNull();
+      expect(screen.queryByText('Stale question')).toBeNull();
+    });
+  });
+
+  it('clears stale providerLabel on meta provider switches and upgrading events', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    const fetchMock = vi.fn()
+      // 1. meta switches provider from claude-code (with label) to openai (without provider_label)
+      .mockResolvedValueOnce(sse(
+        ['meta', { session_id: 's-prov', mode: 'fast', provider: 'claude-code', provider_label: 'Claude Code', model: 'claude-haiku-5-5' }],
+        ['meta', { session_id: 's-prov', mode: 'fast', provider: 'openai', model: 'gpt-5.4-mini' }],
+        ['chunk', { content: 'Fallback API reply.' }],
+        ['done', { session_id: 's-prov', escalated: false }],
+      ))
+      // 2. upgrading resets stale provider/providerLabel before subsequent meta
+      .mockResolvedValueOnce(sse(
+        ['meta', { session_id: 's-prov', mode: 'fast', provider: 'claude-code', provider_label: 'Claude Code', model: 'claude-haiku-5-5' }],
+        ['upgrading', { reason: 'Needs deeper analysis', model: 'gpt-5.4' }],
+        ['meta', { session_id: 's-prov', mode: 'fast', model: 'gpt-5.4' }],
+        ['chunk', { content: 'Upgraded reply.' }],
+        ['done', { session_id: 's-prov', escalated: false }],
+      ));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<QuickAsk />);
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Provider switch test' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(await screen.findByText('Fallback API reply.')).toBeInTheDocument();
+    expect(screen.getByText('gpt-5.4-mini')).toBeInTheDocument();
+    expect(screen.queryByText(/Claude Code/)).toBeNull();
+
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Upgrading reset test' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(await screen.findByText('Upgraded reply.')).toBeInTheDocument();
+    expect(screen.getByText('gpt-5.4')).toBeInTheDocument();
+    expect(screen.queryByText(/Claude Code/)).toBeNull();
+  });
+
+  it('navigates via router on openInChat in browser mode and resets seenApprovalsRef on fresh open', async () => {
+    localStorage.setItem('quickAskMode', 'keyboard');
+    setDesktopRuntime(false);
+
+    const seenIds: string[] = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).endsWith('/agents/approval/seen')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { request_id?: string };
+        if (body.request_id) seenIds.push(body.request_id);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return sse(
+        ['approval_request', { request_id: 'req-repeat', title: 'Run check', session_id: 's-web' }],
+        ['chunk', { content: 'Web answer.', session_id: 's-web' }],
+        ['done', { session_id: 's-web' }],
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <MemoryRouter initialEntries={['/quick']}>
+        <Routes>
+          <Route path="/quick" element={<QuickAsk />} />
+          <Route path="/home" element={<div data-testid="home-page">Main Chat</div>} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    // First conversation emits req-repeat -> /agents/approval/seen called once
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'First ask' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(await screen.findByText('Web answer.')).toBeInTheDocument();
+    expect(seenIds).toEqual(['req-repeat']);
+
+    // Fresh quick-ask-open resets seenApprovalsRef so req-repeat can be reported again
+    await act(async () => desktopEvents.get('quick-ask-open')?.(null));
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Second ask' } });
+    fireEvent.submit(screen.getByRole('textbox').closest('form')!);
+    expect(await screen.findByText('Web answer.')).toBeInTheDocument();
+    expect(seenIds).toEqual(['req-repeat', 'req-repeat']);
+
+    // Clicking "Ctrl Enter · open in full" navigates to /home via React Router in browser mode
+    fireEvent.click(screen.getByRole('button', { name: /open in full/i }));
+    expect(await screen.findByTestId('home-page')).toBeInTheDocument();
+    expect(localStorage.getItem('chatSession:agent-1')).toBe('s-web');
+    expect(desktopSpies.showMain).not.toHaveBeenCalled();
   });
 });

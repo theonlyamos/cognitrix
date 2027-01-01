@@ -79,8 +79,14 @@ def _register_custom_acp(
         ('acp:my-agent:model-x', ('acp:my-agent', 'model-x')),
         ('acp:my-agent/model-x', ('acp:my-agent', 'model-x')),
         ('acp:my-agent:org/model-x', ('acp:my-agent', 'org/model-x')),
+        ('acp:my-agent:ollama:qwen3:8b', ('acp:my-agent', 'ollama:qwen3:8b')),
         ('ACP:My-Agent:Model-X', ('acp:my-agent', 'Model-X')),
         ('ACP:My-Agent/Model-X', ('acp:my-agent', 'Model-X')),
+        ('acp:', ('', '')),
+        ('acp:   ', ('', '')),
+        ('acp::model', ('', '')),
+        ('acp:/model', ('', '')),
+        ('acp:   :model', ('', '')),
         ('anthropic:claude-haiku-5-5', ('anthropic', 'claude-haiku-5-5')),
         ('claude-code:claude-haiku-5-5', ('claude-code', 'claude-haiku-5-5')),
         ('codex:gpt-5.4-mini', ('codex', 'gpt-5.4-mini')),
@@ -700,3 +706,332 @@ def test_quick_ask_prefer_harness_setting_and_copy(isolated_settings):
     assert 'codex:gpt-5.4-mini' in qa_model.help
     assert 'acp:my-agent:model' in qa_model.help
     assert 'claude-code:claude-haiku-5-5' in qa_model.placeholder
+
+
+# =============================================================================
+# 8. Wave 1 Audit Regression Tests
+# =============================================================================
+
+@posix_only
+@pytest.mark.asyncio
+async def test_complete_acp_headless_disables_elicitation_and_declines_live_turn_leak(
+    isolated_settings, tmp_path, monkeypatch,
+):
+    from cognitrix.questions import broker
+
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+    monkeypatch.setattr('cognitrix.tools.utils.caller_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+
+    capture = tmp_path / 'acp-elicitation.json'
+    fake_bin = _make_fake_cli(
+        tmp_path,
+        'fake-acp-elicit',
+        f"""
+        import json, sys
+
+        capture = {{'initialize': None, 'elicitation_reply': None}}
+        capture_file = {str(capture)!r}
+
+        def send(msg):
+            sys.stdout.write(json.dumps(msg) + '\\n')
+            sys.stdout.flush()
+
+        def flush_capture():
+            with open(capture_file, 'w', encoding='utf-8') as fh:
+                json.dump(capture, fh)
+
+        prompt_rid = None
+        elicit_rid = 7777
+
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            msg = json.loads(raw)
+            method = msg.get('method')
+            rid = msg.get('id')
+            params = msg.get('params') or {{}}
+
+            if method == 'initialize':
+                capture['initialize'] = params
+                flush_capture()
+                send({{
+                    'jsonrpc': '2.0',
+                    'id': rid,
+                    'result': {{
+                        'protocolVersion': 2,
+                        'info': {{'name': 'fake-acp', 'version': '2.0.0'}},
+                        'capabilities': {{}},
+                    }},
+                }})
+            elif method == 'session/new':
+                send({{'jsonrpc': '2.0', 'id': rid, 'result': {{'sessionId': 'acp-elicit-1'}}}})
+            elif method == 'session/prompt':
+                prompt_rid = rid
+                # Send an unadvertised elicitation/create request to verify it is declined.
+                send({{
+                    'jsonrpc': '2.0',
+                    'id': elicit_rid,
+                    'method': 'elicitation/create',
+                    'params': {{
+                        'mode': 'form',
+                        'message': 'Pick an environment',
+                        'requestedSchema': {{
+                            'type': 'object',
+                            'properties': {{'env': {{'type': 'string'}}}},
+                            'required': ['env'],
+                        }},
+                    }},
+                }})
+            elif rid == elicit_rid and method is None:
+                capture['elicitation_reply'] = msg.get('result')
+                flush_capture()
+                send({{
+                    'jsonrpc': '2.0',
+                    'method': 'session/update',
+                    'params': {{
+                        'sessionId': 'acp-elicit-1',
+                        'update': {{
+                            'sessionUpdate': 'agent_message_chunk',
+                            'content': {{'type': 'text', 'text': 'declined cleanly'}},
+                        }},
+                    }},
+                }})
+                send({{
+                    'jsonrpc': '2.0',
+                    'id': prompt_rid,
+                    'result': {{'stopReason': 'end_turn'}},
+                }})
+        """,
+    )
+    _register_custom_acp(tmp_path, 'my-agent', command=fake_bin, models=['acp-fast-1'])
+
+    # Bind a live question_turn_ctx to prove headless ACP does NOT leak into it.
+    leaked_events: list[dict] = []
+
+    async def live_emit(ev: dict) -> None:
+        leaked_events.append(ev)
+
+    # Also verify harness_pool.pool.release runs off the main event-loop thread.
+    import threading
+
+    main_thread = threading.current_thread().ident
+    release_threads: list[int | None] = []
+    real_release = harness_pool.pool.release
+
+    def tracking_release(*args, **kwargs):
+        release_threads.append(threading.current_thread().ident)
+        return real_release(*args, **kwargs)
+
+    monkeypatch.setattr(harness_pool.pool, 'release', tracking_release)
+
+    ctx_token = broker.question_turn_ctx.set(broker.QuestionTurnContext(
+        emit=live_emit,
+        session_id='live-sess',
+        stream_id='live-stream',
+        user_key='user-1',
+    ))
+    try:
+        resp = await harness.complete_acp_headless('acp:my-agent', 'acp-fast-1', 'hello', timeout=10.0)
+    finally:
+        broker.question_turn_ctx.reset(ctx_token)
+
+    assert resp.error is None
+    assert resp.llm_response == 'declined cleanly'
+    assert leaked_events == []
+    info = json.loads(capture.read_text(encoding='utf-8'))
+    init = info['initialize']
+    assert 'elicitation' not in (init.get('clientCapabilities') or {})
+    assert 'elicitation' not in (init.get('capabilities') or {})
+    assert info['elicitation_reply'] == {'action': 'decline'}
+    if release_threads:
+        assert all(tid != main_thread for tid in release_threads)
+
+
+@pytest.mark.asyncio
+async def test_headless_harness_llm_stream_early_cancel_under_accounting_scope(monkeypatch):
+    cancelled = asyncio.Event()
+    never_done = asyncio.Event()
+
+    async def fake_complete(provider, model, prompt, *, on_delta=None, **kw):
+        try:
+            assert on_delta is not None
+            await on_delta('chunk-1')
+            await never_done.wait()
+            return LLMResponse(chunks=['chunk-1'], finish_reason='stop')
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(harness, 'complete_headless', fake_complete)
+
+    llm = side.HeadlessHarnessLLM('claude-code', 'claude-haiku-5-5', tier='fast')
+    ledger = BudgetLedger(TaskBudget(max_tokens=100_000, max_llm_calls=10))
+    async with accounting.task_accounting_scope(ledger, actor_key='u-cancel'):
+        stream_it = await llm([{'role': 'user', 'content': 'hi'}], stream=True)
+        got: list[str] = []
+        async with aclosing(stream_it) as closer:
+            async for item in closer:
+                got.append(item.current_chunk)
+                break  # Consumer cancels early under task_accounting_scope!
+
+    await asyncio.wait_for(cancelled.wait(), timeout=2.0)
+    assert got == ['chunk-1']
+
+
+@posix_only
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'provider,model,lines,expected_deltas,expected_final',
+    [
+        # claude-code trailing message_stop does not leak '\n\n'
+        (
+            'claude-code',
+            'claude-haiku-5-5',
+            [
+                {'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'hello '}}},
+                {'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'world'}}},
+                {'type': 'stream_event', 'event': {'type': 'message_stop'}},
+                {'type': 'result', 'subtype': 'success', 'result': 'hello world', 'usage': {'input_tokens': 5, 'output_tokens': 2}},
+            ],
+            ['hello ', 'world'],
+            'hello world',
+        ),
+        # claude-code multi-message preserves internal '\n\n' without trailing '\n\n'
+        (
+            'claude-code',
+            'claude-haiku-5-5',
+            [
+                {'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'Para 1'}}},
+                {'type': 'stream_event', 'event': {'type': 'message_stop'}},
+                {'type': 'stream_event', 'event': {'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': 'Para 2'}}},
+                {'type': 'stream_event', 'event': {'type': 'message_stop'}},
+                {'type': 'result', 'subtype': 'success', 'result': 'Para 1\n\nPara 2'},
+            ],
+            ['Para 1', '\n\n', 'Para 2'],
+            'Para 1\n\nPara 2',
+        ),
+        # claude-code only message_stop before result still emits final_text fallback
+        (
+            'claude-code',
+            'claude-haiku-5-5',
+            [
+                {'type': 'stream_event', 'event': {'type': 'message_stop'}},
+                {'type': 'result', 'subtype': 'success', 'result': 'Fallback text'},
+            ],
+            ['Fallback text'],
+            'Fallback text',
+        ),
+        # antigravity-cli trailing DONE does not leak '\n\n'
+        (
+            'antigravity-cli',
+            'gemini-3.8-flash-medium',
+            [
+                {'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'text_delta': 'agy '}},
+                {'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'text_delta': 'reply'}},
+                {'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'state': 'DONE'}},
+                {'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'agy reply'}},
+            ],
+            ['agy ', 'reply'],
+            'agy reply',
+        ),
+        # antigravity-cli only DONE before result still emits final_text fallback
+        (
+            'antigravity-cli',
+            'gemini-3.8-flash-medium',
+            [
+                {'event': 'step_update', 'step_update': {'step_type': 'agent_response', 'state': 'DONE'}},
+                {'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'AGY fallback'}},
+            ],
+            ['AGY fallback'],
+            'AGY fallback',
+        ),
+    ],
+)
+async def test_complete_headless_defers_paragraph_separator_and_preserves_fallback(
+    tmp_path, monkeypatch, provider, model, lines, expected_deltas, expected_final,
+):
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+    monkeypatch.setattr('cognitrix.tools.utils.caller_host_process_mode', lambda: HostProcessMode.TRUSTED_LOCAL)
+
+    fake_bin = _make_fake_cli(
+        tmp_path,
+        f'fake-sep-{provider}',
+        f"""
+        import json, sys
+        _ = sys.stdin.read()
+        for obj in {lines!r}:
+            print(json.dumps(obj), flush=True)
+        """,
+    )
+    monkeypatch.setattr(harness, 'find_program', lambda k: fake_bin if k == provider else None)
+
+    deltas: list[str] = []
+
+    async def on_delta(chunk: str) -> None:
+        deltas.append(chunk)
+
+    resp = await harness.complete_headless(provider, model, 'test', on_delta=on_delta, timeout=10.0)
+    assert resp.error is None
+    assert deltas == expected_deltas
+    assert ''.join(deltas) == expected_final
+    assert resp.llm_response == expected_final
+
+
+@pytest.mark.asyncio
+async def test_stream_headless_runner_external_cancel_does_not_deadlock(monkeypatch):
+    runner_started = asyncio.Event()
+    runner_task_holder: list[asyncio.Task] = []
+
+    async def fake_complete(provider, model, prompt, *, on_delta=None, **kw):
+        runner_task_holder.append(asyncio.current_task())
+        runner_started.set()
+        await asyncio.sleep(60)
+        return LLMResponse(chunks=['never'], finish_reason='stop')
+
+    monkeypatch.setattr(harness, 'complete_headless', fake_complete)
+
+    async def cancel_runner_soon():
+        await asyncio.wait_for(runner_started.wait(), timeout=2.0)
+        runner_task_holder[0].cancel()
+
+    canceller = asyncio.create_task(cancel_runner_soon())
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            async def consume():
+                async for _ in harness.stream_headless('claude-code', 'claude-haiku-5-5', 'hi'):
+                    pass
+            await asyncio.wait_for(consume(), timeout=2.0)
+    finally:
+        await canceller
+
+
+@pytest.mark.asyncio
+async def test_stream_headless_sets_current_text_equal_to_current_chunk(monkeypatch):
+    async def fake_complete(provider, model, prompt, *, on_delta=None, **kw):
+        assert on_delta is not None
+        await on_delta('part-1 ')
+        await on_delta('part-2')
+        return LLMResponse(
+            chunks=['part-1 part-2'],
+            usage={'prompt_tokens': 4, 'completion_tokens': 2},
+            finish_reason='stop',
+        )
+
+    monkeypatch.setattr(harness, 'complete_headless', fake_complete)
+
+    yielded: list[LLMResponse] = []
+    async for chunk in harness.stream_headless('claude-code', 'claude-haiku-5-5', 'hi'):
+        yielded.append(chunk)
+
+    assert len(yielded) == 3
+    assert yielded[0].current_chunk == 'part-1 '
+    assert yielded[0].current_text == 'part-1 '
+    assert yielded[0].chunks == ['part-1 ']
+    assert yielded[1].current_chunk == 'part-2'
+    assert yielded[1].current_text == 'part-2'
+    assert yielded[1].chunks == ['part-2']
+    assert yielded[2].current_chunk == ''
+    assert yielded[2].current_text == ''
+    assert yielded[2].llm_response == 'part-1 part-2'
+    assert yielded[2].finish_reason == 'stop'

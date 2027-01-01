@@ -484,27 +484,6 @@ export default function QuickAsk() {
     }
   }, [setShownSync]);
 
-  const openInChat = useCallback(
-    (path = '/home') => {
-      const targetAgent = agentId || agents?.[0]?.id || '';
-      if (!targetAgent) return;
-      try {
-        localStorage.setItem('selectedAgentId', targetAgent);
-        if (sessionId) localStorage.setItem(`chatSession:${targetAgent}`, sessionId);
-      } catch {
-        /* ignore */
-      }
-      hide();
-      void desktop.showMain(path);
-    },
-    [agentId, agents, sessionId, hide],
-  );
-
-  const openVoiceSettings = () => {
-    hide();
-    void desktop.showMain('/settings/voice');
-  };
-
   const navigateFromQuickAsk = useCallback(
     (path: string, replace = false) => {
       if (!isSafeInternalRoute(path)) return;
@@ -522,6 +501,27 @@ export default function QuickAsk() {
     },
     [hide, navCtx],
   );
+
+  const openInChat = useCallback(
+    (path = '/home') => {
+      const targetAgent = agentId || agents?.[0]?.id || '';
+      if (!targetAgent) return;
+      try {
+        localStorage.setItem('selectedAgentId', targetAgent);
+        if (sessionId) localStorage.setItem(`chatSession:${targetAgent}`, sessionId);
+      } catch {
+        /* ignore */
+      }
+      if (!isDesktop()) hide();
+      navigateFromQuickAsk(path);
+    },
+    [agentId, agents, sessionId, hide, navigateFromQuickAsk],
+  );
+
+  const openVoiceSettings = () => {
+    hide();
+    void desktop.showMain('/settings/voice');
+  };
 
   const { handleEvent: handleUiAction, resetSequence: resetUiActionSeq } = useUiActionBus({
     sessionId,
@@ -686,6 +686,8 @@ export default function QuickAsk() {
       // streaming keeps going into its own chat, it just no longer shows here.
       conversation.current += 1;
       resetUiActionSeqRef.current();
+      seenApprovalsRef.current.clear();
+      inFlightApprovalsRef.current.clear();
       abortRef.current = null;
       const list = agentsRef.current;
       const activeId = agentIdRef.current || list?.[0]?.id || '';
@@ -1085,12 +1087,17 @@ export default function QuickAsk() {
           const metaModel = trimmedString(payload.model) || undefined;
           const metaProvider = trimmedString(payload.provider) || undefined;
           const metaProviderLabel = trimmedString(payload.provider_label) || undefined;
-          updateTurn(id, (t) => ({
-            mode: metaMode ?? t.mode,
-            model: metaModel ?? t.model,
-            provider: metaProvider ?? t.provider,
-            providerLabel: metaProviderLabel ?? t.providerLabel,
-          }));
+          updateTurn(id, (t) => {
+            const providerChanged = Boolean(metaProvider && metaProvider !== t.provider);
+            return {
+              mode: metaMode ?? t.mode,
+              model: metaModel ?? t.model,
+              provider: metaProvider ?? t.provider,
+              providerLabel: providerChanged
+                ? metaProviderLabel
+                : (metaProviderLabel ?? t.providerLabel),
+            };
+          });
         } else if (event === 'status') {
           const statusText = trimmedString(payload.content);
           updateTurn(id, () => ({ liveStatus: statusText || null }));
@@ -1103,7 +1110,12 @@ export default function QuickAsk() {
             updateTurn(id, () => ({
               liveTool: { toolName: toolName || toolLabel, label: toolLabel, toolCallId },
             }));
-          } else if (toolStatus === 'done' || toolStatus === 'error') {
+          } else if (
+            toolStatus === 'done' ||
+            toolStatus === 'completed' ||
+            toolStatus === 'error' ||
+            toolStatus === 'failed'
+          ) {
             updateTurn(id, (t) => {
               if (!t.liveTool) return {};
               if (toolCallId && t.liveTool.toolCallId && t.liveTool.toolCallId !== toolCallId) {
@@ -1141,22 +1153,43 @@ export default function QuickAsk() {
             }));
             markApprovalSeen(requestId);
           }
+        } else if (event === 'approval_resolved') {
+          const requestId = trimmedString(payload.request_id);
+          updateTurn(id, (t) => {
+            if (!t.pendingApproval) return {};
+            if (!requestId || t.pendingApproval.requestId === requestId) {
+              return { pendingApproval: null };
+            }
+            return {};
+          });
         } else if (event === 'question_request' || event === 'question') {
           const requestId = trimmedString(payload.request_id) || undefined;
           const prompt = extractQuestionPrompt(payload);
           updateTurn(id, () => ({
             pendingQuestion: { requestId, prompt },
           }));
+        } else if (event === 'question_resolved') {
+          const requestId = trimmedString(payload.request_id);
+          updateTurn(id, (t) => {
+            if (!t.pendingQuestion) return {};
+            if (!requestId || !t.pendingQuestion.requestId || t.pendingQuestion.requestId === requestId) {
+              return { pendingQuestion: null };
+            }
+            return {};
+          });
         } else if (event === 'chunk' && typeof payload.content === 'string' && payload.content) {
           const content = payload.content;
           updateTurn(id, (t) => ({
             answer: t.answer + content,
             liveStatus: null,
+            pendingApproval: null,
             pendingQuestion: null,
           }));
         } else if (event === 'upgrading') {
           const rawReason = typeof payload.reason === 'string' ? payload.reason.trim() : '';
           const nextModel = typeof payload.model === 'string' && payload.model.trim() ? payload.model.trim() : undefined;
+          const nextProvider = trimmedString(payload.provider) || undefined;
+          const nextProviderLabel = trimmedString(payload.provider_label) || undefined;
           updateTurn(id, (t) => ({
             answer: '',
             mode: 'deep',
@@ -1164,6 +1197,8 @@ export default function QuickAsk() {
             upgrading: true,
             upgradingReason: rawReason || null,
             model: nextModel ?? t.model,
+            provider: nextProvider,
+            providerLabel: nextProviderLabel,
             liveStatus: null,
             liveTool: null,
             pendingApproval: null,
@@ -1243,7 +1278,15 @@ export default function QuickAsk() {
     } finally {
       noteServerChange(); // and once the turn is over, for reads made while it ran
       if (abortRef.current === controller) abortRef.current = null;
-      if (current()) updateTurn(id, () => ({ busy: false, liveStatus: null, liveTool: null }));
+      if (current()) {
+        updateTurn(id, () => ({
+          busy: false,
+          liveStatus: null,
+          liveTool: null,
+          pendingApproval: null,
+          pendingQuestion: null,
+        }));
+      }
     }
   };
   askRef.current = (message) => void ask(message);
@@ -1367,6 +1410,8 @@ export default function QuickAsk() {
                   setMenuOpen(false);
                   if (a.id === resolvedAgentId) return;
                   conversation.current += 1;
+                  seenApprovalsRef.current.clear();
+                  inFlightApprovalsRef.current.clear();
                   abortRef.current?.abort();
                   abortRef.current = null;
                   setAgentId(a.id);

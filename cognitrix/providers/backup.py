@@ -406,11 +406,14 @@ def parse_choice(value: str | None) -> tuple[str, str]:
         colon_idx = rest.find(':')
         if slash_idx != -1 and (colon_idx == -1 or slash_idx < colon_idx):
             slug, _, model = rest.partition('/')
-            return f'acp:{slug.strip().lower()}', model.strip()
-        if colon_idx != -1:
+        elif colon_idx != -1:
             slug, _, model = rest.partition(':')
-            return f'acp:{slug.strip().lower()}', model.strip()
-        return f'acp:{rest.strip().lower()}', ''
+        else:
+            slug, model = rest, ''
+        clean_slug = slug.strip().lower()
+        if not clean_slug:
+            return '', ''
+        return f'acp:{clean_slug}', model.strip()
     provider, _, model = text.partition(':')
     return provider.strip().lower(), model.strip()
 

@@ -3688,6 +3688,12 @@ async def _headless_deny_all_approver(name: str, params: dict[str, Any]) -> tupl
     return False, _HEADLESS_TOOL_DENIED
 
 
+async def _headless_reject_question(_spec: Any) -> Any:
+    from cognitrix.questions.broker import QuestionChannelUnavailable
+
+    raise QuestionChannelUnavailable('headless completion cannot ask interactive questions')
+
+
 async def complete_acp_headless(
     provider: str,
     model: str,
@@ -3820,8 +3826,10 @@ async def complete_acp_headless(
             event_type=Event,
             mode='read_only',
             mcp_bridge=None,
+            ask_question=_headless_reject_question,
             enable_mcp_over_acp=False,
             auth_method=custom_auth_method,
+            supports_elicitation=False,
         )
 
         pool_key: harness_pool.PoolKey | None = None
@@ -4001,7 +4009,12 @@ async def complete_acp_headless(
             if pooled is not None:
                 # Fresh throwaway tmp_dir is deleted right below, so never park
                 # a process whose cwd is about to disappear.
-                harness_pool.pool.release(pooled, session_id='', reusable=False)
+                await asyncio.to_thread(
+                    harness_pool.pool.release,
+                    pooled,
+                    session_id='',
+                    reusable=False,
+                )
             else:
                 if reading is not None and not reading.done():
                     reading.cancel()
@@ -4154,7 +4167,9 @@ async def complete_headless(
         streamed_len = 0
         cap = max(1, int(max_chars)) if max_chars else 0
         emitted_delta_len = 0
-        emitted_any_delta = False
+        emitted_non_ws = False
+        pending_sep = False
+        pending_ws = ''
         last_whole_text = ''
         final_text = ''
         usage: dict[str, int] | None = None
@@ -4164,7 +4179,7 @@ async def complete_headless(
         deadline = time.monotonic() + max(0.05, float(timeout))
 
         async def _send_delta(text: str) -> None:
-            nonlocal emitted_delta_len, emitted_any_delta
+            nonlocal emitted_delta_len
             if emit_delta is None or not text:
                 return
             chunk = text
@@ -4176,7 +4191,6 @@ async def complete_headless(
                     chunk = chunk[:remaining_cap]
             if not chunk:
                 return
-            emitted_any_delta = True
             emitted_delta_len += len(chunk)
             res = emit_delta(chunk)
             if inspect.isawaitable(res):
@@ -4209,16 +4223,38 @@ async def complete_headless(
                             last_whole_text = event.text
                             if emit_delta is not None:
                                 piece = event.text.strip()
-                                delta = f'\n\n{piece}' if emitted_any_delta else piece
+                                delta = f'\n\n{piece}' if emitted_non_ws else piece
                                 if not cap or streamed_len < cap + 4096:
                                     streamed_parts.append(delta)
                                     streamed_len += len(delta)
+                                emitted_non_ws = True
                                 await _send_delta(delta)
                     else:
-                        if not cap or streamed_len < cap + 4096:
-                            streamed_parts.append(event.text)
-                            streamed_len += len(event.text)
-                        await _send_delta(event.text)
+                        if not event.text.strip():
+                            if emitted_non_ws:
+                                if '\n\n' in event.text:
+                                    pending_sep = True
+                                    pending_ws = ''
+                                elif not pending_sep:
+                                    pending_ws += event.text
+                        else:
+                            prefix = (
+                                '\n\n' if (pending_sep and emitted_non_ws)
+                                else (pending_ws if emitted_non_ws else '')
+                            )
+                            pending_sep = False
+                            pending_ws = ''
+                            if prefix:
+                                if not cap or streamed_len < cap + 4096:
+                                    streamed_parts.append(prefix)
+                                    streamed_len += len(prefix)
+                                await _send_delta(prefix)
+                            piece = event.text if emitted_non_ws else event.text.lstrip()
+                            if not cap or streamed_len < cap + 4096:
+                                streamed_parts.append(piece)
+                                streamed_len += len(piece)
+                            emitted_non_ws = True
+                            await _send_delta(piece)
                 if key == 'claude-code' and event.turn_end:
                     ended_on_result = True
             if ended_on_result:
@@ -4258,7 +4294,8 @@ async def complete_headless(
             logger.warning('Headless CLI completion (%s) failed: %s', harness.label, hint)
             return LLMResponse(error=hint, usage=usage, finish_reason='error')
 
-        if emit_delta is not None and not emitted_any_delta and output_text:
+        if emit_delta is not None and not emitted_non_ws and output_text:
+            emitted_non_ws = True
             await _send_delta(output_text)
 
         resp = LLMResponse(
@@ -4318,6 +4355,8 @@ async def stream_headless(
             delta_queue.put_nowait(('delta', chunk))
 
     async def _runner() -> None:
+        sent_terminal = False
+        terminal_exc: BaseException | None = None
         try:
             fn = complete_headless
             kw: dict[str, Any] = {
@@ -4339,23 +4378,28 @@ async def stream_headless(
                 kw['on_delta'] = _on_delta
             resp = await fn(provider, model, prompt, **kw)
             delta_queue.put_nowait(('done', resp))
-        except asyncio.CancelledError:
-            raise
+            sent_terminal = True
         except BaseException as exc:  # noqa: BLE001
-            delta_queue.put_nowait(('exc', exc))
+            terminal_exc = exc
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+        finally:
+            if not sent_terminal:
+                delta_queue.put_nowait(('exc', terminal_exc if terminal_exc is not None else asyncio.CancelledError()))
 
     task = asyncio.create_task(_runner())
-    accumulated = LLMResponse()
+    accumulated_chunks: list[str] = []
     emitted_any = False
     try:
         while True:
             kind, payload = await delta_queue.get()
             if kind == 'delta':
                 emitted_any = True
-                accumulated.add_chunk(payload)
+                accumulated_chunks.append(payload)
                 yield LLMResponse(
-                    chunks=list(accumulated.chunks),
+                    chunks=[payload],
                     current_chunk=payload,
+                    current_text=payload,
                     finish_reason=None,
                 )
             elif kind == 'exc':
@@ -4364,17 +4408,19 @@ async def stream_headless(
                 final_resp: LLMResponse = payload
                 if not emitted_any:
                     final_resp.current_chunk = final_resp.llm_response or ''
+                    final_resp.current_text = final_resp.current_chunk
                     yield final_resp
                 else:
-                    final_text = final_resp.llm_response or accumulated.llm_response or ''
+                    final_text = final_resp.llm_response or ''.join(accumulated_chunks)
                     meta = LLMResponse(
-                        chunks=[final_text] if final_text else list(accumulated.chunks),
+                        chunks=[final_text] if final_text else list(accumulated_chunks),
                         error=final_resp.error,
                         usage=final_resp.usage,
                         timing=final_resp.timing,
                         finish_reason=final_resp.finish_reason or ('error' if final_resp.error else 'stop'),
                     )
                     meta.current_chunk = ''
+                    meta.current_text = ''
                     yield meta
                 break
     finally:

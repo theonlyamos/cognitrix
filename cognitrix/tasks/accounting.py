@@ -475,6 +475,7 @@ async def wrap_llm_result(
     async def instrumented_stream():
         last = None
         stream_token = _CURRENT_LLM_CALL.set(call)
+        iterator = None
         try:
             call.mark_provider_started()
             iterator = result.__aiter__()
@@ -487,9 +488,17 @@ async def wrap_llm_result(
                 yield response
         finally:
             try:
-                if not call.closed:
-                    await call.complete(last)
+                target = iterator if iterator is not None else result
+                aclose = getattr(target, "aclose", None)
+                if callable(aclose):
+                    closed = aclose()
+                    if inspect.isawaitable(closed):
+                        await closed
             finally:
-                _CURRENT_LLM_CALL.reset(stream_token)
+                try:
+                    if not call.closed:
+                        await call.complete(last)
+                finally:
+                    _CURRENT_LLM_CALL.reset(stream_token)
 
     return instrumented_stream()
