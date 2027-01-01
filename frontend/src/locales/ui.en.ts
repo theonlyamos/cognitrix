@@ -1279,6 +1279,7 @@ const uiEn = {
   "ui.artifacts.artifactViewer.pinToDashboard": "Pin to dashboard",
   "ui.artifacts.artifactViewer.pinnedOfflineDone": "Pinned offline on this device",
   "ui.artifacts.artifactViewer.pinnedToTheDashboard": "Pinned to the dashboard",
+  "ui.artifacts.artifactViewer.preparingPdf": "Preparing PDF…",
   "ui.artifacts.artifactViewer.private": "Private",
   "ui.artifacts.artifactViewer.public": "Public",
   "ui.artifacts.artifactViewer.restoreVersionShownversion": "Restore version {shownVersion}",

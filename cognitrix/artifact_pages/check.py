@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from typing import Any
 
 from cognitrix.artifact_pages import frame
@@ -42,13 +41,9 @@ def clean_views(views: Any) -> list[str]:
     return out
 
 
-def _running_as_root() -> bool:
-    return hasattr(os, 'geteuid') and os.geteuid() == 0
-
-
 def _check_here(html: str, csp: str, views: list[str], browser: str, full_page: bool, scroll_y: int) -> list[dict]:
     return pagecheck.check_html(html, csp, views, browser=browser, full_page=full_page, scroll_y=scroll_y,
-                                no_sandbox=_running_as_root())
+                                no_sandbox=pagecheck.running_as_root())
 
 
 def _check_in_sandbox(owner: str, html: str, csp: str, views: list[str], full_page: bool, scroll_y: int) -> list[dict]:

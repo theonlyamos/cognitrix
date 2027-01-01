@@ -83,6 +83,11 @@ SCREEN = os.environ.get('COGNITRIX_SANDBOX_SCREEN', '1280x800x24')
 MAX_DESKTOPS = int(os.environ.get('COGNITRIX_SANDBOX_MAX_DESKTOPS', '8'))
 STATE = os.environ.get('COGNITRIX_SANDBOX_STATE', '/tmp/cognitrix-sandbox')
 TOKENS = os.path.join(STATE, 'tokens')
+MAX_PAGEPDF_BYTES = 8 * 1024 * 1024
+_PAGEPDF_MAX_CONCURRENT = 2
+_PAGEPDF_ACQUIRE_TIMEOUT = 5.0
+_PAGEPDF_MIN_FREE_MB = 256
+_PAGEPDF_SEM = threading.Semaphore(_PAGEPDF_MAX_CONCURRENT)
 
 
 @dataclass
@@ -544,6 +549,9 @@ def make_server(sup: Supervisor, port: int = SERVICE_PORT, host: str | None = No
                 # several screen sizes and colour schemes in a headless Chromium.
                 self._pagecheck()
                 return
+            if parts == ['pagepdf'] and method == 'POST':
+                self._pagepdf()
+                return
             try:
                 if parts == ['desktops'] and method == 'GET':
                     self._reply(200, {'ok': True, 'desktops': [d.info() for d in sup.desktops.values()]})
@@ -809,6 +817,73 @@ def make_server(sup: Supervisor, port: int = SERVICE_PORT, host: str | None = No
                 self._reply(200, {'ok': False, 'error': 'browser_failed', 'message': str(exc)})
                 return
             self._reply(200, {'ok': True, 'views': results})
+
+        def _pagepdf(self) -> None:
+            import base64
+
+            from cognitrix.computer.sandbox import pagecheck
+
+            try:
+                raw_length = self.headers.get('Content-Length')
+                if raw_length is None or raw_length == '':
+                    length = 0
+                else:
+                    try:
+                        length = int(raw_length)
+                    except ValueError:
+                        self._reply(400, {'ok': False, 'error': 'bad_request', 'message': 'Invalid Content-Length header.'})
+                        return
+                    if length < 0:
+                        self._reply(400, {'ok': False, 'error': 'bad_request', 'message': 'Invalid Content-Length header.'})
+                        return
+                if length > MAX_PAGEPDF_BYTES:
+                    self.close_connection = True
+                    self._reply(413, {
+                        'ok': False,
+                        'error': 'payload_too_large',
+                        'message': f'PDF request exceeds {MAX_PAGEPDF_BYTES} bytes.',
+                    })
+                    return
+                try:
+                    b = json.loads(self.rfile.read(length) or b'{}') if length else {}
+                except (ValueError, TypeError) as exc:
+                    self._reply(400, {'ok': False, 'error': 'bad_request', 'message': f'Invalid JSON body: {exc}'})
+                    return
+                if not isinstance(b, dict):
+                    self._reply(400, {'ok': False, 'error': 'bad_request', 'message': 'JSON body must be an object.'})
+                    return
+                browser = pagecheck.find_browser()
+                if browser is None:
+                    self._reply(200, {'ok': False, 'error': 'no_browser', 'message': 'No Chromium on this computer.'})
+                    return
+                free = free_memory_mb()
+                if free is not None and free < _PAGEPDF_MIN_FREE_MB:
+                    self._reply(200, {
+                        'ok': False,
+                        'error': 'low_memory',
+                        'message': f'Not enough free memory to render PDF ({free} MB free).',
+                    })
+                    return
+                if not _PAGEPDF_SEM.acquire(timeout=_PAGEPDF_ACQUIRE_TIMEOUT):
+                    self._reply(200, {
+                        'ok': False,
+                        'error': 'busy',
+                        'message': 'Too many PDF renders in progress on this computer.',
+                    })
+                    return
+                try:
+                    data = pagecheck.print_pdf_html(
+                        str(b.get('html') or ''), str(b.get('csp') or ''),
+                        browser=browser, no_sandbox=True,
+                    )
+                except pagecheck.PageCheckError as exc:
+                    self._reply(200, {'ok': False, 'error': 'browser_failed', 'message': str(exc)})
+                    return
+                finally:
+                    _PAGEPDF_SEM.release()
+                self._reply(200, {'ok': True, 'pdf': base64.b64encode(data).decode('ascii')})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         def _apps(self, method: str, parts: list[str]) -> None:
             from urllib.parse import parse_qs, urlsplit

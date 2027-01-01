@@ -56,6 +56,10 @@ def _candidates() -> list[str]:
     return mac + [p for p in (shutil.which(n) for n in names) if p] + ['/opt/pw-browsers/chromium']
 
 
+def running_as_root() -> bool:
+    return hasattr(os, 'geteuid') and os.geteuid() == 0
+
+
 def find_browser() -> str | None:
     """A Chromium-family browser to drive: ``COGNITRIX_CHECK_BROWSER`` if set, else
     Edge, Chrome or Chromium where they are usually installed."""
@@ -200,9 +204,9 @@ class _DevTools:
             if 'method' in data:
                 self._note(data)
 
-    def wait_for(self, method: str, seconds: float) -> bool:
+    def wait_for(self, method: str, seconds: float, *, since: int | None = None) -> bool:
         deadline = time.monotonic() + seconds
-        seen = len(self.events)
+        seen = len(self.events) if since is None else max(0, int(since))
         while time.monotonic() < deadline:
             if any(e.get('method') == method for e in self.events[seen:]):
                 return True
@@ -458,6 +462,7 @@ class _OnePage:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
         body = html.encode('utf-8')
+        clean_csp = str(csp or '').replace('\r', '').replace('\n', '')
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -474,8 +479,8 @@ class _OnePage:
                 self.send_header('Content-Length', str(len(body)))
                 self.send_header('Cache-Control', 'no-store')
                 self.send_header('X-Content-Type-Options', 'nosniff')
-                if csp:
-                    self.send_header('Content-Security-Policy', csp)
+                if clean_csp:
+                    self.send_header('Content-Security-Policy', clean_csp)
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -498,6 +503,107 @@ def check_html(html: str, csp: str, views: list[str] | tuple[str, ...] = VIEWS, 
                            no_sandbox=no_sandbox)
     finally:
         hosting.close()
+
+
+_PDF_READY_JS = """(function(){
+  var fontDone = (document.fonts && document.fonts.ready)
+    ? Promise.race([document.fonts.ready.catch(function(){}), new Promise(function(r){ setTimeout(r, 2000); })])
+    : Promise.resolve();
+  var mermaidDone = new Promise(function(resolve){
+    var boxes = document.querySelectorAll('.md-mermaid');
+    if (!boxes.length) { resolve(); return; }
+    var deadline = Date.now() + 5000;
+    function check(){
+      var allReady = true;
+      for (var i = 0; i < boxes.length; i++) {
+        if (!boxes[i].querySelector('svg, .md-mermaid-fallback')) { allReady = false; break; }
+      }
+      if (allReady || Date.now() >= deadline) { resolve(); return; }
+      setTimeout(check, 50);
+    }
+    check();
+  });
+  return Promise.all([fontDone, mermaidDone]).then(function(){
+    return {rawMarkdown: !!document.querySelector('#md > pre.raw[data-cognitrix-raw-markdown="1"]')};
+  });
+})()"""
+
+
+def print_pdf_html(html: str, csp: str, *, browser: str, timeout: float = 45, settle: float = 1.0,
+                   no_sandbox: bool = False) -> bytes:
+    """Render one self-contained HTML document (served with ``csp``) to PDF bytes
+    via headless Chromium's ``Page.printToPDF``."""
+    deadline = time.monotonic() + float(timeout)
+
+    def remaining(cap: float | None = None) -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise PageCheckError('Timed out rendering the PDF.')
+        return min(left, cap) if cap is not None else left
+
+    hosting = _OnePage(html, csp)
+    try:
+        with _Page(browser, timeout=remaining(), no_sandbox=no_sandbox) as page:
+            dt = page.dt
+            page.call('Emulation.setEmulatedMedia', {
+                'features': [{'name': 'prefers-color-scheme', 'value': 'light'}],
+            }, timeout=remaining())
+            start = len(getattr(dt, 'events', ()))
+            nav = page.call('Page.navigate', {'url': hosting.url}, timeout=remaining())
+            if nav.get('errorText'):
+                raise PageCheckError(f"The page didn't load: {nav['errorText']}")
+            if not dt.wait_for('Page.loadEventFired', remaining(), since=start):
+                raise PageCheckError('Timed out waiting for the page to load.')
+            eval_res = page.call('Runtime.evaluate', {
+                'expression': _PDF_READY_JS,
+                'awaitPromise': True,
+                'returnByValue': True,
+            }, timeout=remaining(10.0))
+            if eval_res.get('exceptionDetails'):
+                details = eval_res['exceptionDetails']
+                msg = ((details.get('exception') or {}).get('description')
+                       or details.get('text')
+                       or 'Script evaluation failed.')
+                raise PageCheckError(f'Page preparation failed: {_short(msg)}')
+            val = (eval_res.get('result') or {}).get('value')
+            if isinstance(val, str):
+                try:
+                    val = json.loads(val)
+                except ValueError:
+                    val = None
+            if isinstance(val, dict) and val.get('rawMarkdown'):
+                raise PageCheckError('Markdown renderer unavailable')
+            settle_left = min(max(0.0, float(settle)), max(0.0, deadline - time.monotonic()))
+            if settle_left > 0:
+                dt.pump(settle_left)
+            pdf = page.call('Page.printToPDF', {
+                'printBackground': True,
+                'preferCSSPageSize': True,
+                'paperWidth': 8.27,
+                'paperHeight': 11.69,
+                'marginTop': 0.5,
+                'marginBottom': 0.5,
+                'marginLeft': 0.5,
+                'marginRight': 0.5,
+                'transferMode': 'ReturnAsBase64',
+            }, timeout=remaining())
+    except PageCheckError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise PageCheckError(f'Could not drive the browser: {exc}') from None
+    finally:
+        hosting.close()
+
+    b64 = str(pdf.get('data') or '')
+    if not b64:
+        raise PageCheckError('The browser returned an empty PDF.')
+    try:
+        data = base64.b64decode(b64, validate=True)
+    except ValueError as exc:
+        raise PageCheckError(f'The browser returned invalid PDF data: {exc}') from None
+    if not data.startswith(b'%PDF-'):
+        raise PageCheckError('The browser did not return a valid PDF document.')
+    return data
 
 
 # ------------------------------------------------------------------ no browser: a text check
