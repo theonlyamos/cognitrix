@@ -1156,7 +1156,8 @@ async def test_h1_non_answer_collectors_drop_thinking_and_status(monkeypatch):
     from cognitrix.models import Message
     from cognitrix.swarms import service as swarm_service
 
-    # 1. Quick Ask _run_full_session_turn drops 'status' while preserving 'tool' / 'card_delta'
+    # 1. Quick Ask _run_full_session_turn forwards 'status' as a dedicated SSE event,
+    # drops 'thinking', and keeps both out of 'chunk' answer text while preserving 'card_delta'
     emitted_qa: list[tuple[str, dict[str, Any]]] = []
 
     async def qa_emit(ev: str, data: dict[str, Any]) -> None:
@@ -1187,8 +1188,11 @@ async def test_h1_non_answer_collectors_drop_thinking_and_status(monkeypatch):
         agent_name='Assistant',
     )
     assert err is None
-    assert [ev for ev, _ in emitted_qa] == ['card_delta', 'chunk']
-    assert emitted_qa[1][1] == {'content': 'Clean QA reply.'}
+    emitted_types = [ev for ev, _ in emitted_qa]
+    assert emitted_types == ['status', 'card_delta', 'chunk']
+    assert 'thinking' not in emitted_types
+    assert emitted_qa[0][1] == {'content': 'Running bash...', 'session_id': 'qa-h1'}
+    assert emitted_qa[2][1] == {'content': 'Clean QA reply.'}
 
     # 2. AgentManager.process_message skips NON_ANSWER_STREAM_TYPES
     class FakeMsgSession:
