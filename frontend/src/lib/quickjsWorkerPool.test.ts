@@ -768,6 +768,203 @@ describe('QuickJsSandboxEngine (real QuickJS-WASM)', () => {
     expect(ev.stateSnapshot).toEqual({ 'root#0': 7, 'root#1': 17 });
     expect('root#2' in ev.stateSnapshot).toBe(false);
   });
+
+  it('rolls back active component, handlers, and hook slots when update_code fails host VNode validation', async () => {
+    const engine = makeEngine();
+    const v1 = `
+      export default function EditableInput() {
+        const [text, setText] = useState("initial");
+        return (
+          <Stack>
+            <Metric label="Value" value={text} />
+            <Input
+              label="Query"
+              value={text}
+              onChange={(next) => setText(String(next) + ":v1")}
+            />
+          </Stack>
+        );
+      }
+    `;
+
+    const mounted = await engine.handleRequest({
+      type: 'mount',
+      requestId: 'val-m1',
+      instanceId: 'val-rollback',
+      code: v1,
+      rev: 1,
+    });
+    expect(mounted.type).toBe('tree_full');
+    if (mounted.type !== 'tree_full' || !mounted.tree || mounted.tree.kind !== 'element') return;
+
+    let tree: VNode | null = mounted.tree;
+    const onChangeId = (mounted.tree.children[1] as VElementNode).handlers?.onChange;
+    expect(onChangeId).toBe('h_0');
+
+    // Compiles and renders inside QuickJS, but exceeds host MAX_TEXT_BYTES (64KB)
+    // and registers a DIFFERENT h_0 callback plus mutates hook state.
+    const oversizedV2 = `
+      export default function OversizedInput() {
+        const [text, setText] = useState("initial");
+        const [extra] = useState("leak");
+        return (
+          <Stack>
+            <Callout>{"x".repeat(64001) + extra}</Callout>
+            <Input
+              label="Query"
+              value={text}
+              onChange={() => setText("rejected-v2")}
+            />
+          </Stack>
+        );
+      }
+    `;
+    const rejected = await engine.handleRequest({
+      type: 'update_code',
+      requestId: 'val-u1',
+      instanceId: 'val-rollback',
+      code: oversizedV2,
+      rev: 2,
+    });
+    expect(rejected.type).toBe('error');
+    if (rejected.type === 'error') {
+      expect(rejected.code).toBe('MAX_TEXT_BYTES_EXCEEDED');
+      expect(rejected.recoverable).toBe(true);
+    }
+
+    // Invoking h_0 on the still-displayed v1 tree MUST run v1's callback and return a valid tree_patch
+    const ev = await engine.handleRequest({
+      type: 'event',
+      requestId: 'val-e1',
+      instanceId: 'val-rollback',
+      handlerId: onChangeId!,
+      payload: 'hello',
+    });
+    expect(ev.type).toBe('tree_patch');
+    if (ev.type !== 'tree_patch') return;
+
+    tree = applyVdomPatch(tree, ev.ops);
+    expect(tree?.kind).toBe('element');
+    if (tree?.kind === 'element') {
+      expect((tree.children[0] as VElementNode).props.value).toBe('hello:v1');
+      expect((tree.children[1] as VElementNode).props.value).toBe('hello:v1');
+    }
+    expect(ev.stateSnapshot).toEqual({ 'root#0': 'hello:v1' });
+    expect('root#1' in ev.stateSnapshot).toBe(false);
+  });
+
+  it('preserves keyed child component hook state across reordering, insertion, and filtering', async () => {
+    const engine = makeEngine();
+    const code = `
+      function KeyedItem({ itemKey }) {
+        const [text, setText] = useState("init-" + itemKey);
+        return (
+          <Input label={itemKey} value={text} onChange={setText} />
+        );
+      }
+      export default function ListApp() {
+        const [order, setOrder] = useState(["a", "b"]);
+        return (
+          <Stack>
+            <Input
+              label="OrderControl"
+              value={order.join(",")}
+              onChange={(csv) => setOrder(String(csv).split(",").filter(Boolean))}
+            />
+            {order.map((itemKey) => (
+              <KeyedItem key={itemKey} itemKey={itemKey} />
+            ))}
+          </Stack>
+        );
+      }
+    `;
+
+    const mounted = await engine.handleRequest({
+      type: 'mount',
+      requestId: 'key-m1',
+      instanceId: 'keyed-reorder',
+      code,
+      rev: 1,
+    });
+    expect(mounted.type).toBe('tree_full');
+    if (mounted.type !== 'tree_full' || !mounted.tree || mounted.tree.kind !== 'element') return;
+
+    let tree: VNode | null = mounted.tree;
+    const orderHandler = (mounted.tree.children[0] as VElementNode).handlers?.onChange;
+    const itemA = mounted.tree.children[1] as VElementNode;
+    const itemB = mounted.tree.children[2] as VElementNode;
+    expect(itemA.props.label).toBe('a');
+    expect(itemA.props.value).toBe('init-a');
+    expect(itemB.props.label).toBe('b');
+    expect(itemB.props.value).toBe('init-b');
+
+    // Edit item "a"
+    const editA = await engine.handleRequest({
+      type: 'event',
+      requestId: 'key-e1',
+      instanceId: 'keyed-reorder',
+      handlerId: itemA.handlers!.onChange!,
+      payload: 'edited-a',
+    });
+    expect(editA.type).toBe('tree_patch');
+    if (editA.type !== 'tree_patch') return;
+    tree = applyVdomPatch(tree, editA.ops);
+    expect(tree?.kind).toBe('element');
+    if (tree?.kind !== 'element') return;
+    expect((tree.children[1] as VElementNode).props.value).toBe('edited-a');
+
+    // Reorder ["a", "b"] -> ["b", "a"]
+    const reorder = await engine.handleRequest({
+      type: 'event',
+      requestId: 'key-e2',
+      instanceId: 'keyed-reorder',
+      handlerId: orderHandler!,
+      payload: 'b,a',
+    });
+    expect(reorder.type).toBe('tree_patch');
+    if (reorder.type !== 'tree_patch') return;
+    tree = applyVdomPatch(tree, reorder.ops);
+    expect(tree?.kind).toBe('element');
+    if (tree?.kind !== 'element') return;
+    expect((tree.children[1] as VElementNode).props.label).toBe('b');
+    expect((tree.children[1] as VElementNode).props.value).toBe('init-b');
+    expect((tree.children[2] as VElementNode).props.label).toBe('a');
+    expect((tree.children[2] as VElementNode).props.value).toBe('edited-a');
+
+    // Insert "c" at front -> ["c", "b", "a"]
+    const insert = await engine.handleRequest({
+      type: 'event',
+      requestId: 'key-e3',
+      instanceId: 'keyed-reorder',
+      handlerId: (tree.children[0] as VElementNode).handlers!.onChange!,
+      payload: 'c,b,a',
+    });
+    expect(insert.type).toBe('tree_patch');
+    if (insert.type !== 'tree_patch') return;
+    tree = applyVdomPatch(tree, insert.ops);
+    expect(tree?.kind).toBe('element');
+    if (tree?.kind !== 'element') return;
+    expect((tree.children[1] as VElementNode).props.value).toBe('init-c');
+    expect((tree.children[2] as VElementNode).props.value).toBe('init-b');
+    expect((tree.children[3] as VElementNode).props.value).toBe('edited-a');
+
+    // Filter down to ["a"]
+    const filter = await engine.handleRequest({
+      type: 'event',
+      requestId: 'key-e4',
+      instanceId: 'keyed-reorder',
+      handlerId: (tree.children[0] as VElementNode).handlers!.onChange!,
+      payload: 'a',
+    });
+    expect(filter.type).toBe('tree_patch');
+    if (filter.type !== 'tree_patch') return;
+    tree = applyVdomPatch(tree, filter.ops);
+    expect(tree?.kind).toBe('element');
+    if (tree?.kind !== 'element') return;
+    expect(tree.children).toHaveLength(2);
+    expect((tree.children[1] as VElementNode).props.label).toBe('a');
+    expect((tree.children[1] as VElementNode).props.value).toBe('edited-a');
+  });
 });
 
 describe('QuickJsWorkerPool (2-Worker pool, watchdog, isolation & WASM fallback)', () => {

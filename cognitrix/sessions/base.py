@@ -3115,6 +3115,7 @@ class Session(Model):
         card_delta_stream: CardDeltaStream | None = None
         card_delta_token: Any = None
         active_ui_hydrator: Any = None
+        turn_used_ui_block_ids: set[str] = set()
         if interface in ('web', 'ws') and output is not None:
             card_delta_stream = CardDeltaStream(
                 emit=output,
@@ -3454,6 +3455,7 @@ class Session(Model):
                                 ui_processor = UiStreamProcessor(
                                     session_id=_ui_sid,
                                     on_hydration_ref=ui_hydrator.schedule,
+                                    used_block_ids=turn_used_ui_block_ids,
                                 )
                                 ui_hydrator._on_hydrated = ui_processor.record_hydrated
                                 active_ui_hydrator = ui_hydrator

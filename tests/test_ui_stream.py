@@ -912,3 +912,53 @@ async def test_session_run_turn_injects_hint_streams_ui_and_persists_ui_blocks(m
     ]
     assert not any(ui_stream_prompt_note() in t for t in tripped_sys)
     default_circuit_breaker.clear()
+
+
+def test_ui_stream_processor_shared_used_block_ids_keeps_ids_unique_across_rounds():
+    from cognitrix.sessions.runs import ChatRun
+
+    shared_ids: set[str] = set()
+
+    # Round 1: emits one unnamed block and one explicit id="metrics" block
+    p1 = UiStreamProcessor(session_id='sess-rounds', min_interval_s=0.0, used_block_ids=shared_ids)
+    r1_events = p1.feed(
+        '```cognitrix-ui title="Round 1 Unnamed"\n'
+        '<Metric label="R1" value="1" />\n'
+        '```\n'
+        '```cognitrix-ui id="metrics" title="Round 1 Metrics"\n'
+        '<Metric label="M1" value="10" />\n'
+        '```\n'
+    )
+    r1_events.extend(p1.finish())
+
+    # Round 2: fresh processor sharing used_block_ids emits another unnamed block and another id="metrics"
+    p2 = UiStreamProcessor(session_id='sess-rounds', min_interval_s=0.0, used_block_ids=shared_ids)
+    r2_events = p2.feed(
+        '```cognitrix-ui title="Round 2 Unnamed"\n'
+        '<Metric label="R2" value="2" />\n'
+        '```\n'
+        '```cognitrix-ui id="metrics" title="Round 2 Metrics"\n'
+        '<Metric label="M2" value="20" />\n'
+        '```\n'
+    )
+    r2_events.extend(p2.finish())
+
+    r1_ids = [b['block_id'] for b in p1.ui_blocks]
+    r2_ids = [b['block_id'] for b in p2.ui_blocks]
+    assert r1_ids == ['ui-block-1', 'metrics']
+    assert r2_ids == ['ui-block-2', 'metrics-2']
+
+    # Feeding both rounds' events into one ChatRun must preserve all 4 completed blocks
+    # without coalescing/clobbering round 1's blocks.
+    run = ChatRun(user_key='u1', agent_id='a1', session_id='sess-rounds')
+    for ev in [*r1_events, *r2_events]:
+        run.record(ev)
+
+    recorded_patches = [e for e in run.events if e.get('type') == 'ui_block_patch']
+    assert [e['block_id'] for e in recorded_patches] == [
+        'ui-block-1',
+        'metrics',
+        'ui-block-2',
+        'metrics-2',
+    ]
+    assert all(e['complete'] is True for e in recorded_patches)

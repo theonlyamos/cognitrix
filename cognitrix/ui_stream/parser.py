@@ -814,6 +814,7 @@ class UiStreamProcessor:
         min_interval_s: float = DEFAULT_MIN_PATCH_INTERVAL_S,
         clock: Callable[[], float] = time.monotonic,
         on_hydration_ref: Callable[[str, HydrationRef], Any] | None = None,
+        used_block_ids: set[str] | None = None,
     ) -> None:
         self.session_id = str(session_id or '')
         self.min_interval_s = max(0.0, float(min_interval_s))
@@ -826,7 +827,7 @@ class UiStreamProcessor:
         self._code_fence: tuple[str, int] | None = None  # (char, len) for non-UI code fences
         self._active: _ActiveBlock | None = None
         self._block_counter: int = 0
-        self._used_block_ids: set[str] = set()
+        self._used_block_ids: set[str] = used_block_ids if used_block_ids is not None else set()
 
         self.ui_blocks: list[dict[str, Any]] = []
         self._blocks_by_id: dict[str, dict[str, Any]] = {}
@@ -836,8 +837,16 @@ class UiStreamProcessor:
         self._finished: bool = False
 
     def _allocate_block_id(self, requested: str | None) -> str:
+        cleaned = _SAFE_BLOCK_ID_RE.sub('-', str(requested or '').strip()).strip('-')[:64]
+        if not cleaned:
+            while True:
+                self._block_counter += 1
+                candidate = f'ui-block-{self._block_counter}'
+                if candidate not in self._used_block_ids:
+                    self._used_block_ids.add(candidate)
+                    return candidate
         self._block_counter += 1
-        base = _sanitize_block_id(requested, self._block_counter)
+        base = cleaned
         candidate = base
         suffix = 2
         while candidate in self._used_block_ids:

@@ -647,6 +647,25 @@ export class QuickJsSandboxEngine {
 
     const validated = validateVNodeTree(callRes.payload.tree);
     if (!validated.ok) {
+      const rollbackRes = this.callControllerMethod(
+        instance,
+        'rollbackUpdate',
+        [],
+        this.updateCpuMs,
+      );
+      if (!rollbackRes.ok && rollbackRes.fatal) {
+        this.disposeInstance(instance);
+        this.instances.delete(req.instanceId);
+        return {
+          type: 'error',
+          requestId: req.requestId,
+          instanceId: req.instanceId,
+          rev: req.rev,
+          code: rollbackRes.code,
+          message: rollbackRes.message,
+          recoverable: false,
+        };
+      }
       return {
         type: 'error',
         requestId: req.requestId,
@@ -657,6 +676,8 @@ export class QuickJsSandboxEngine {
         recoverable: true,
       };
     }
+
+    this.callControllerMethod(instance, 'commitUpdate', [], this.updateCpuMs);
 
     const ops = diffVNodes(instance.lastTree, validated.tree);
     const intents = validateUiIntents(callRes.payload.intents);

@@ -69,6 +69,7 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
   let activeComponent = null;
   let activeHandlers = Object.create(null);
   let pendingIntents = [];
+  let pendingUpdateRollback = null;
 
   // Per-render cursor state
   let rendering = false;
@@ -236,9 +237,10 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
       return id;
     }
 
-    function normalizeChildren(rawList, pathPrefix, depth) {
+    function normalizeChildren(rawList, parentPath, depth) {
       const out = [];
       let childPos = 0;
+      const seenKeys = Object.create(null);
 
       function pushItem(item) {
         if (item === null || item === undefined || typeof item === "boolean") {
@@ -252,7 +254,7 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
         }
         const idx = childPos;
         childPos += 1;
-        const converted = materialize(item, pathPrefix + "/" + idx, depth);
+        const converted = materialize(item, parentPath, "/" + idx, depth, seenKeys);
         if (converted !== null) {
           out.push(converted);
         }
@@ -264,7 +266,7 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
       return out;
     }
 
-    function materialize(raw, pathPrefix, depth) {
+    function materialize(raw, parentPath, fallbackSegment, depth, seenKeys) {
       if (raw === null || raw === undefined || typeof raw === "boolean") {
         return null;
       }
@@ -281,7 +283,7 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
       }
 
       if (Array.isArray(raw)) {
-        const children = normalizeChildren(raw, pathPrefix, depth + 1);
+        const children = normalizeChildren(raw, parentPath + fallbackSegment, depth + 1);
         return { kind: "fragment", children: children };
       }
 
@@ -294,10 +296,25 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
         rawProps && rawProps.key !== undefined && rawProps.key !== null
           ? String(rawProps.key)
           : undefined;
-      const keyedPath = explicitKey !== undefined ? pathPrefix + ":" + explicitKey : pathPrefix;
+      let nodePath;
+      if (explicitKey !== undefined) {
+        const keyToken = "/k:" + JSON.stringify(explicitKey);
+        if (seenKeys) {
+          const dupCount = seenKeys[explicitKey] || 0;
+          seenKeys[explicitKey] = dupCount + 1;
+          nodePath =
+            dupCount === 0
+              ? parentPath + keyToken
+              : parentPath + keyToken + "~" + dupCount;
+        } else {
+          nodePath = parentPath + keyToken;
+        }
+      } else {
+        nodePath = parentPath + fallbackSegment;
+      }
 
       if (raw.type === Fragment) {
-        const children = normalizeChildren(raw.children || [], keyedPath, depth + 1);
+        const children = normalizeChildren(raw.children || [], nodePath, depth + 1);
         const frag = { kind: "fragment", children: children };
         if (explicitKey !== undefined) frag.key = explicitKey;
         return frag;
@@ -318,7 +335,7 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
         }
         const compName =
           typeof raw.type.name === "string" && raw.type.name.length > 0 ? raw.type.name : "fn";
-        const compPath = keyedPath + "/$" + compName;
+        const compPath = nodePath + "/$" + compName;
         const prevKey = currentCompKey;
         const prevIdx = currentHookIndex;
         currentCompKey = compPath;
@@ -330,7 +347,7 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
           currentCompKey = prevKey;
           currentHookIndex = prevIdx;
         }
-        return materialize(rendered, compPath, depth + 1);
+        return materialize(rendered, compPath, "", depth + 1, null);
       }
 
       if (typeof raw.type !== "string" || !ALLOWED_TAGS[raw.type]) {
@@ -362,7 +379,7 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
         }
       }
 
-      const children = normalizeChildren(raw.children || [], keyedPath, depth + 1);
+      const children = normalizeChildren(raw.children || [], nodePath, depth + 1);
       const el = {
         kind: "element",
         tag: raw.type,
@@ -390,7 +407,7 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
       rendering = true;
       try {
         const rootOutput = componentFn();
-        tree = materialize(rootOutput, "root", 1);
+        tree = materialize(rootOutput, "root", "", 1, null);
       } finally {
         rendering = false;
       }
@@ -407,12 +424,47 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
     return comp;
   }
 
+  function snapshotHookStore() {
+    const entries = Object.create(null);
+    const keys = Object.keys(hookStore);
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      const slot = hookStore[k];
+      entries[k] = {
+        slot: slot,
+        kind: slot.kind,
+        value: slot.value,
+        reducer: slot.reducer,
+      };
+    }
+    return { keys: keys, entries: entries };
+  }
+
+  function restoreHookStoreSnapshot(snapshot) {
+    const restoredStore = Object.create(null);
+    const keys = snapshot.keys;
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      const entry = snapshot.entries[k];
+      entry.slot.kind = entry.kind;
+      entry.slot.value = entry.value;
+      if (entry.reducer !== undefined) {
+        entry.slot.reducer = entry.reducer;
+      } else {
+        delete entry.slot.reducer;
+      }
+      restoredStore[k] = entry.slot;
+    }
+    hookStore = restoredStore;
+  }
+
   const controller = {
     mountFactory: function (factoryFn, persistedStateJson, hydrationsJson) {
       hookStore = Object.create(null);
       memoStore = Object.create(null);
       hydrationStore = Object.create(null);
       pendingIntents = [];
+      pendingUpdateRollback = null;
 
       if (typeof persistedStateJson === "string" && persistedStateJson.length > 0) {
         const parsed = JSON.parse(persistedStateJson);
@@ -452,21 +504,13 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
     },
 
     updateFactory: function (factoryFn) {
-      // Snapshot original hook slot identities and values so a failed mid-stream update
-      // rolls back cleanly without detaching retained useState/useReducer closures.
-      const prevHookSnapshot = Object.create(null);
-      const prevKeys = Object.keys(hookStore);
-      for (let i = 0; i < prevKeys.length; i += 1) {
-        const k = prevKeys[i];
-        const slot = hookStore[k];
-        prevHookSnapshot[k] = {
-          slot: slot,
-          kind: slot.kind,
-          value: slot.value,
-          reducer: slot.reducer,
-        };
-      }
+      // Snapshot original component, handlers, hook slot identities/values, and memoStore
+      // so either a render throw or a post-render host validation rejection rolls back cleanly.
+      const prevComponent = activeComponent;
+      const prevHandlers = activeHandlers;
+      const prevHookSnapshot = snapshotHookStore();
       const prevMemoStore = memoStore;
+      pendingUpdateRollback = null;
       // Clear memo cache on code change so updated useMemo formulas recompute with preserved state
       memoStore = Object.create(null);
       pendingIntents = [];
@@ -476,6 +520,12 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
         const rendered = renderTree(comp);
         activeComponent = comp;
         activeHandlers = rendered.handlers;
+        pendingUpdateRollback = {
+          prevComponent: prevComponent,
+          prevHandlers: prevHandlers,
+          prevHookSnapshot: prevHookSnapshot,
+          prevMemoStore: prevMemoStore,
+        };
         const intents = pendingIntents.slice();
         pendingIntents = [];
         return JSON.stringify({
@@ -484,27 +534,34 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
           stateSnapshot: exportStateSnapshot(),
         });
       } catch (err) {
-        // Roll back hookStore & memoStore cleanly on failed mid-stream update,
-        // restoring original slot objects in-place and dropping newly added keys.
-        const restoredStore = Object.create(null);
-        for (let i = 0; i < prevKeys.length; i += 1) {
-          const k = prevKeys[i];
-          const entry = prevHookSnapshot[k];
-          entry.slot.kind = entry.kind;
-          entry.slot.value = entry.value;
-          if (entry.reducer !== undefined) {
-            entry.slot.reducer = entry.reducer;
-          } else {
-            delete entry.slot.reducer;
-          }
-          restoredStore[k] = entry.slot;
-        }
-        hookStore = restoredStore;
+        // Roll back hookStore, activeComponent, activeHandlers & memoStore cleanly on failed update.
+        restoreHookStoreSnapshot(prevHookSnapshot);
+        activeComponent = prevComponent;
+        activeHandlers = prevHandlers;
         memoStore = prevMemoStore;
         pendingIntents = [];
         stateDirty = false;
+        pendingUpdateRollback = null;
         throw err;
       }
+    },
+
+    commitUpdate: function () {
+      pendingUpdateRollback = null;
+      return "{}";
+    },
+
+    rollbackUpdate: function () {
+      if (pendingUpdateRollback) {
+        restoreHookStoreSnapshot(pendingUpdateRollback.prevHookSnapshot);
+        activeComponent = pendingUpdateRollback.prevComponent;
+        activeHandlers = pendingUpdateRollback.prevHandlers;
+        memoStore = pendingUpdateRollback.prevMemoStore;
+        pendingUpdateRollback = null;
+      }
+      pendingIntents = [];
+      stateDirty = false;
+      return "{}";
     },
 
     invokeEvent: function (handlerId, payloadJson) {
