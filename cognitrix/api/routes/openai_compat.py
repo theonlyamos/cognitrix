@@ -186,6 +186,8 @@ async def chat_completions(body: ChatCompletionRequest, ctx: AuthContext = Depen
                 payload_error = str(payload.get('error') or '').strip()
             elif payload.get('type') == 'error' and payload.get('content'):
                 payload_error = str(payload.get('content') or '').strip()
+            elif payload.get('type') in ('thinking', 'thinking_time', 'reply_saved', 'run_steps', 'run_gist', 'run_preview', 'status'):
+                return
             content = payload.get('content', '')
         else:
             content = str(payload) if payload else ''
@@ -248,6 +250,8 @@ def _stream_completion(session: Session, agent: Agent, completion_id: str,
                 msg = str(payload.get('content') or 'Provider error during generation').strip()
                 failure = detect_provider_failure(None, '', payload_error=msg)
                 _record_error(*(failure or (502, msg)))
+                return
+            if payload.get('type') in ('thinking', 'thinking_time', 'reply_saved', 'run_steps', 'run_gist', 'run_preview', 'status'):
                 return
             content = payload.get('content', '')
         else:

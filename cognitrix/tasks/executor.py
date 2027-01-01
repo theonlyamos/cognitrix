@@ -224,6 +224,17 @@ class TaskStepExecutor:
                     )
                 return
 
+            if payload.get("type") in (
+                "thinking",
+                "thinking_time",
+                "reply_saved",
+                "run_steps",
+                "run_gist",
+                "run_preview",
+                "status",
+            ):
+                return
+
             content = payload.get("content")
             if content:
                 text = answer_filter.feed(str(content))

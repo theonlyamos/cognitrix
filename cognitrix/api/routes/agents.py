@@ -1591,6 +1591,8 @@ async def generate(agent_id: str, body: GenerateRequest,
                 payload_error = str(payload.get('error') or '').strip()
             elif payload.get('type') == 'error' and payload.get('content'):
                 payload_error = str(payload.get('content') or '').strip()
+            elif payload.get('type') in ('thinking', 'thinking_time', 'reply_saved', 'run_steps', 'run_gist', 'run_preview', 'status'):
+                return
             content = payload.get('content', '')
         else:
             content = str(payload) if payload else ''
@@ -1666,6 +1668,8 @@ def _stream_generate(
                 return
             if payload.get('type') == 'error' and payload.get('content'):
                 error.setdefault('detail', str(payload.get('content') or '').strip()[:300])
+                return
+            if payload.get('type') in ('thinking', 'thinking_time', 'reply_saved', 'run_steps', 'run_gist', 'run_preview', 'status'):
                 return
             content = payload.get('content', '')
         else:

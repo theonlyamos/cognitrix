@@ -921,3 +921,127 @@ async def test_chat_run_coalesces_run_preview_and_carries_over_image_dimensions(
         assert 'point' not in previews[0]
     finally:
         chat_runs._RUNS.clear()
+
+
+@pytest.mark.asyncio
+async def test_task_executor_drops_dedicated_thinking_and_live_activity_events(monkeypatch):
+    from cognitrix.tasks import executor as executor_mod
+    from cognitrix.tasks.runtime import AgentRuntimeSnapshot, LLMRuntimeSnapshot
+
+    class FakeSession:
+        def __init__(self, **_kwargs):
+            self.id = 'task-sess-w2'
+
+        async def __call__(self, _prompt, _agent, **kwargs):
+            out = kwargs['output']
+            await out({'type': 'thinking', 'content': 'Private CLI thought'})
+            await out({'type': 'thinking_time', 'ms': 420, 'content': 'ignored'})
+            await out({'type': 'run_steps', 'steps': [{'title': 'Step', 'status': 'in_progress'}], 'content': 'ignored'})
+            await out({'type': 'run_gist', 'gist': 'Working', 'content': 'ignored'})
+            await out({'type': 'run_preview', 'tool_name': 'click_in_window', 'content': 'ignored'})
+            await out({'type': 'status', 'content': 'Running tool'})
+            await out({'type': 'reply_saved', 'words': 'Public result', 'content': 'Public result'})
+            await out({'type': None, 'content': 'Public result'})
+
+    class RecordingEmitter:
+        def __init__(self):
+            self.deltas: list[str] = []
+
+        async def flush_text(self, **_kwargs):
+            pass
+
+        async def text_delta(self, **kwargs):
+            self.deltas.append(kwargs['content'])
+
+        async def emit(self, *_args, **_kwargs):
+            pass
+
+    emitter = RecordingEmitter()
+    monkeypatch.setattr(executor_mod, 'Session', FakeSession)
+    monkeypatch.setattr(
+        executor_mod,
+        'instantiate_runtime',
+        lambda *_args, **_kwargs: SimpleNamespace(name='Worker'),
+    )
+
+    snapshot = AgentRuntimeSnapshot(
+        agent_id='a1',
+        name='Worker',
+        system_prompt='Prompt',
+        llm=LLMRuntimeSnapshot(provider='claude-code', model='sonnet'),
+    )
+    result = await executor_mod.TaskStepExecutor(snapshot, emitter=emitter).execute('run task')
+    assert result.text == 'Public result'
+    assert emitter.deltas == ['Public result']
+
+
+@pytest.mark.asyncio
+async def test_agents_generate_and_openai_compat_drop_thinking_and_live_activity_events(monkeypatch):
+    import json
+
+    from cognitrix.api.routes import agents as agents_routes
+    from cognitrix.api.routes import openai_compat as shim
+    from cognitrix.common.security import AuthContext
+
+    agent = SimpleNamespace(id='a1', name='Pip', owner_id='u1', llm=None)
+    ctx = AuthContext(user=SimpleNamespace(id='u1'), api_key=None)
+
+    class FakeSession:
+        def __init__(self, agent_id=None, **_kwargs):
+            self.agent_id = agent_id
+            self.id = 'sess-api-w2'
+            self.chat = []
+            self.last_turn_error = None
+
+        async def __call__(self, *_args, output=None, **_kwargs):
+            await output({'type': 'thinking', 'content': 'Secret reasoning'})
+            await output({'type': 'thinking_time', 'ms': 300, 'content': 'ignored'})
+            await output({'type': 'run_steps', 'steps': [], 'content': 'ignored'})
+            await output({'type': 'run_gist', 'gist': 'Doing work', 'content': 'ignored'})
+            await output({'type': 'run_preview', 'tool_name': 'open_app', 'content': 'ignored'})
+            await output({'type': 'status', 'content': 'Status line'})
+            await output({'type': None, 'content': 'Clean answer.'})
+            await output({'type': 'reply_saved', 'words': 'Clean answer.', 'timing': {'service_tier': 'priority'}})
+
+        async def save(self):
+            return None
+
+    async def _vis_agent(_aid, _ctx):
+        return agent
+
+    async def _res_gen(_agent, _sid, _ctx):
+        return SimpleNamespace(user_id='u1', session_id='sess-api-w2', agent_id='a1'), FakeSession()
+
+    monkeypatch.setattr(agents_routes, '_visible_agent_or_404', _vis_agent)
+    monkeypatch.setattr(agents_routes, '_resolve_generate_session', _res_gen)
+
+    blocking = await agents_routes.generate('a1', agents_routes.GenerateRequest(message='hi'), ctx)
+    assert blocking == {'reply': 'Clean answer.', 'session_id': 'sess-api-w2', 'service_tier': 'priority'}
+
+    sse_resp = await agents_routes.generate('a1', agents_routes.GenerateRequest(message='hi', stream=True), ctx)
+    sse_events = [item async for item in sse_resp.body_iterator]
+    chunks = [json.loads(e['data'])['content'] for e in sse_events if e.get('event') == 'chunk']
+    done = [json.loads(e['data']) for e in sse_events if e.get('event') == 'done']
+    assert chunks == ['Clean answer.']
+    assert done == [{'session_id': 'sess-api-w2', 'service_tier': 'priority'}]
+
+    async def _res_compat(_model, _ctx):
+        return agent
+
+    monkeypatch.setattr(shim, '_resolve_agent', _res_compat)
+    monkeypatch.setattr(shim, 'Session', FakeSession)
+
+    compat_blocking = await shim.chat_completions(
+        shim.ChatCompletionRequest(model='Pip', messages=[shim.ChatMessage(role='user', content='hi')]),
+        ctx,
+    )
+    assert compat_blocking['choices'][0]['message']['content'] == 'Clean answer.'
+
+    compat_stream = await shim.chat_completions(
+        shim.ChatCompletionRequest(model='Pip', messages=[shim.ChatMessage(role='user', content='hi')], stream=True),
+        ctx,
+    )
+    stream_lines = [line async for line in compat_stream.body_iterator]
+    stream_text = ''.join(stream_lines)
+    assert 'Secret reasoning' not in stream_text
+    assert 'Clean answer.' in stream_text
