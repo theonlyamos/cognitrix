@@ -436,9 +436,6 @@ function cloneSafeValue(
       }
       const rawProp = (value as Record<string, unknown>)[key];
       if (rawProp === undefined) continue;
-      if (lowerKey.length > 2 && lowerKey.startsWith('on') && typeof rawProp === 'string') {
-        continue;
-      }
       const cloned = cloneSafeValue(rawProp, budget, depth + 1, tag, key);
       if (!cloned.ok) return cloned;
       if (!cloned.omit) {
@@ -576,7 +573,8 @@ export function validateVNodeTree(raw: unknown): ValidateVNodeTreeResult {
           if (propVal === undefined) continue;
           if (isForbiddenProp(propKey, propVal)) continue;
           // Reject any non-handler `on*` keys in `props` (handlers belong in `node.handlers`)
-          if (propKey.length > 2 && propKey.startsWith('on') && typeof propVal === 'string') {
+          const lowerPropKey = propKey.toLowerCase();
+          if (lowerPropKey.length > 2 && lowerPropKey.startsWith('on') && typeof propVal === 'string') {
             continue;
           }
           const cloned = cloneSafeValue(propVal, textBudget, 0, tag, propKey);

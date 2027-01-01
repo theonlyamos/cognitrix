@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '@/lib/api';
+import { validateVNodeTree } from '@/lib/vdomProtocol';
 import { GestureGate, createRafCoalescer } from './gestureGate';
 
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -1485,5 +1486,25 @@ return (
     expect(guard.hasPending('root/1/k:value')).toBe(true);
     expect(guard.hasPending('root/k:group-a/k:value')).toBe(true);
     expect(guard.hasPending('root/k:group-b/k:value')).toBe(false);
+  });
+
+  it('renders on-prefixed string fields in validated Table rows', () => {
+    const validated = validateVNodeTree({
+      kind: 'element',
+      tag: 'Table',
+      props: {
+        columns: ['name', 'online', 'onboarding'],
+        rows: [{ name: 'alice', online: 'yes', onboarding: 'complete' }],
+      },
+      children: [],
+    });
+    expect(validated.ok).toBe(true);
+    if (!validated.ok || !validated.tree) return;
+
+    render(<PrimitiveRenderer root={validated.tree} />);
+
+    expect(screen.getByText('alice')).toBeInTheDocument();
+    expect(screen.getByText('yes')).toBeInTheDocument();
+    expect(screen.getByText('complete')).toBeInTheDocument();
   });
 });

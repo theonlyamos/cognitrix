@@ -12,6 +12,7 @@ import {
   WORKER_MEMORY_LIMIT_BYTES,
   WORKER_STACK_SIZE_BYTES,
   applyVdomPatch,
+  clonePrototypeFreeRecord,
   diffVNodes,
   isSafeUiLinkUrl,
   isSafeUiMediaUrl,
@@ -186,6 +187,73 @@ describe('validateVNodeTree', () => {
     expect(res.tree.handlers).toBeDefined();
     expect(Object.keys(res.tree.handlers ?? {})).toEqual(['onClick']);
     expect(res.tree.handlers?.onClick).toBe('h_0');
+  });
+
+  it('preserves on-prefixed string fields in nested Table rows while stripping top-level inline on* props case-insensitively', () => {
+    const res = validateVNodeTree({
+      kind: 'element',
+      tag: 'Table',
+      props: {
+        columns: ['name', 'online', 'onboarding'],
+        rows: [{ name: 'alice', online: 'yes', onboarding: 'complete' }],
+        onClick: 'alert(1)',
+        ONMOUSEOVER: 'alert(2)',
+      },
+      children: [],
+    });
+
+    expect(res.ok).toBe(true);
+    if (!res.ok || !res.tree || res.tree.kind !== 'element') return;
+
+    expect('onClick' in res.tree.props).toBe(false);
+    expect('ONMOUSEOVER' in res.tree.props).toBe(false);
+    const rows = res.tree.props.rows as Array<Record<string, unknown>>;
+    expect(rows).toHaveLength(1);
+    expect(Object.getPrototypeOf(rows[0])).toBeNull();
+    expect(rows[0].name).toBe('alice');
+    expect(rows[0].online).toBe('yes');
+    expect(rows[0].onboarding).toBe('complete');
+  });
+
+  it('preserves top-level and nested on-prefixed string fields in clonePrototypeFreeRecord while stripping prototype-pollution keys', () => {
+    const nested: Record<string, unknown> = {
+      name: 'alice',
+      online: 'yes',
+      onboarding: 'step1',
+      constructor: 'bad-nested',
+      prototype: 'bad-nested',
+    };
+    Object.defineProperty(nested, '__proto__', {
+      value: { pollutedNested: true },
+      enumerable: true,
+    });
+
+    const input: Record<string, unknown> = {
+      'root#0': nested,
+      online: 'top',
+      constructor: 'bad-top',
+      prototype: 'bad-top',
+    };
+    Object.defineProperty(input, '__proto__', {
+      value: { pollutedTop: true },
+      enumerable: true,
+    });
+
+    const cloned = clonePrototypeFreeRecord(input);
+    expect(Object.getPrototypeOf(cloned)).toBeNull();
+    expect(cloned.online).toBe('top');
+    expect('__proto__' in cloned).toBe(false);
+    expect('constructor' in cloned).toBe(false);
+    expect('prototype' in cloned).toBe(false);
+
+    const clonedNested = cloned['root#0'] as Record<string, unknown>;
+    expect(Object.getPrototypeOf(clonedNested)).toBeNull();
+    expect(clonedNested.name).toBe('alice');
+    expect(clonedNested.online).toBe('yes');
+    expect(clonedNested.onboarding).toBe('step1');
+    expect('__proto__' in clonedNested).toBe(false);
+    expect('constructor' in clonedNested).toBe(false);
+    expect('prototype' in clonedNested).toBe(false);
   });
 
   it('enforces URL safety on links and media primitives', () => {

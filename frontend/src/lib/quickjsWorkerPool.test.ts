@@ -1968,4 +1968,70 @@ return (
     expect(receivedMounts[0].code).toContain('v2');
     expect(engines[0].hasInstance('w1')).toBe(true);
   });
+
+  it('preserves on-prefixed string fields in widget state snapshots across sibling-fault worker recovery', async () => {
+    const remountedEvents: Array<{ id: string; response: WorkerResponse }> = [];
+    const factory: WorkerFactory = () =>
+      createRealQuickJsTestWorker({
+        shouldHang: (req) => req.instanceId === 'bad-sibling' && req.type === 'event',
+      });
+
+    const pool = new QuickJsWorkerPool({
+      poolSize: 1,
+      watchdogMs: 70,
+      workerFactory: factory,
+      onInstanceRemounted: (id, response) => remountedEvents.push({ id, response }),
+    });
+    pools.push(pool);
+
+    const healthyCode = `
+      export default function UserCard() {
+        const [profile, setProfile] = useState({ name: 'alice', online: 'no', onboarding: 'pending' });
+        return (
+          <Stack>
+            <Metric label="Name" value={profile.name} />
+            <Metric label="Online" value={profile.online ?? 'missing'} />
+            <Metric label="Onboarding" value={profile.onboarding ?? 'missing'} />
+            <Slider
+              value={1}
+              onChange={() => setProfile({ name: 'alice', online: 'yes', onboarding: 'step1' })}
+            />
+          </Stack>
+        );
+      }
+    `;
+    const badCode = `
+      export default function BadSibling() {
+        const [n, setN] = useState(0);
+        return <Slider value={n} onChange={setN} />;
+      }
+    `;
+
+    expect((await pool.mount('healthy-profile', healthyCode, { rev: 1 })).type).toBe('tree_full');
+    expect((await pool.mount('bad-sibling', badCode, { rev: 1 })).type).toBe('tree_full');
+
+    // Update healthy widget state so persisted snapshot contains on-prefixed string keys
+    const updated = await pool.dispatchEvent('healthy-profile', 'h_0', 2);
+    expect(updated.type).toBe('tree_patch');
+    const preFaultSnapshot = pool.getStateSnapshot('healthy-profile')?.['root#0'] as Record<string, unknown>;
+    expect(preFaultSnapshot).toEqual({ name: 'alice', online: 'yes', onboarding: 'step1' });
+
+    // Fault sibling on the same slot -> triggers recoverSlot + remount from stateSnapshot
+    const hangRes = await pool.dispatchEvent('bad-sibling', 'h_0', 1);
+    expect(hangRes.type).toBe('error');
+
+    // Dispatching or reading after recovery confirms healthy widget remounted with online & onboarding intact
+    const postRecoveryEvent = await pool.dispatchEvent('healthy-profile', 'h_0', 3);
+    expect(postRecoveryEvent.type).toBe('tree_patch');
+
+    const remount = remountedEvents.find((e) => e.id === 'healthy-profile')?.response;
+    expect(remount?.type).toBe('tree_full');
+    if (remount?.type === 'tree_full' && remount.tree?.kind === 'element') {
+      expect((remount.tree.children[0] as VElementNode).props.value).toBe('alice');
+      expect((remount.tree.children[1] as VElementNode).props.value).toBe('yes');
+      expect((remount.tree.children[2] as VElementNode).props.value).toBe('step1');
+    }
+    const postRecoverySnapshot = pool.getStateSnapshot('healthy-profile')?.['root#0'] as Record<string, unknown>;
+    expect(postRecoverySnapshot).toEqual({ name: 'alice', online: 'yes', onboarding: 'step1' });
+  });
 });
