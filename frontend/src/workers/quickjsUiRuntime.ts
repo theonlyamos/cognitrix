@@ -316,9 +316,12 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
         if (raw.children && raw.children.length > 0) {
           compProps.children = raw.children.length === 1 ? raw.children[0] : raw.children;
         }
+        const compName =
+          typeof raw.type.name === "string" && raw.type.name.length > 0 ? raw.type.name : "fn";
+        const compPath = keyedPath + "/$" + compName;
         const prevKey = currentCompKey;
         const prevIdx = currentHookIndex;
-        currentCompKey = keyedPath;
+        currentCompKey = compPath;
         currentHookIndex = 0;
         let rendered;
         try {
@@ -327,7 +330,7 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
           currentCompKey = prevKey;
           currentHookIndex = prevIdx;
         }
-        return materialize(rendered, keyedPath, depth);
+        return materialize(rendered, compPath, depth + 1);
       }
 
       if (typeof raw.type !== "string" || !ALLOWED_TAGS[raw.type]) {
@@ -449,15 +452,18 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
     },
 
     updateFactory: function (factoryFn) {
-      // Snapshot hookStore values so a failed mid-stream update does not corrupt state
+      // Snapshot original hook slot identities and values so a failed mid-stream update
+      // rolls back cleanly without detaching retained useState/useReducer closures.
       const prevHookSnapshot = Object.create(null);
       const prevKeys = Object.keys(hookStore);
       for (let i = 0; i < prevKeys.length; i += 1) {
         const k = prevKeys[i];
+        const slot = hookStore[k];
         prevHookSnapshot[k] = {
-          kind: hookStore[k].kind,
-          value: hookStore[k].value,
-          reducer: hookStore[k].reducer,
+          slot: slot,
+          kind: slot.kind,
+          value: slot.value,
+          reducer: slot.reducer,
         };
       }
       const prevMemoStore = memoStore;
@@ -478,10 +484,25 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
           stateSnapshot: exportStateSnapshot(),
         });
       } catch (err) {
-        // Roll back hookStore & memoStore cleanly on failed mid-stream update
-        hookStore = prevHookSnapshot;
+        // Roll back hookStore & memoStore cleanly on failed mid-stream update,
+        // restoring original slot objects in-place and dropping newly added keys.
+        const restoredStore = Object.create(null);
+        for (let i = 0; i < prevKeys.length; i += 1) {
+          const k = prevKeys[i];
+          const entry = prevHookSnapshot[k];
+          entry.slot.kind = entry.kind;
+          entry.slot.value = entry.value;
+          if (entry.reducer !== undefined) {
+            entry.slot.reducer = entry.reducer;
+          } else {
+            delete entry.slot.reducer;
+          }
+          restoredStore[k] = entry.slot;
+        }
+        hookStore = restoredStore;
         memoStore = prevMemoStore;
         pendingIntents = [];
+        stateDirty = false;
         throw err;
       }
     },

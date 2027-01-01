@@ -542,6 +542,232 @@ describe('QuickJsSandboxEngine (real QuickJS-WASM)', () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it('gives directly nested stateful components distinct hook namespaces while preserving root hook keys', async () => {
+    const engine = makeEngine();
+    const code = `
+      function GrandChild({ parentVal, onParent, childVal, onChild }) {
+        const [grandVal, setGrandVal] = useState(13);
+        return (
+          <Stack>
+            <Metric label="Parent" value={parentVal} />
+            <Metric label="Child" value={childVal} />
+            <Metric label="GrandChild" value={grandVal} />
+            <Slider label="ParentSlider" min={0} max={200} value={parentVal} onChange={onParent} />
+            <Slider label="ChildSlider" min={0} max={200} value={childVal} onChange={onChild} />
+            <Slider label="GrandSlider" min={0} max={200} value={grandVal} onChange={setGrandVal} />
+          </Stack>
+        );
+      }
+      function Child({ parentVal, onParent }) {
+        const [childVal, setChildVal] = useState(9);
+        return (
+          <GrandChild
+            parentVal={parentVal}
+            onParent={onParent}
+            childVal={childVal}
+            onChild={setChildVal}
+          />
+        );
+      }
+      export default function App() {
+        const [parentVal, setParentVal] = useState(5);
+        return <Child parentVal={parentVal} onParent={setParentVal} />;
+      }
+    `;
+
+    const mounted = await engine.handleRequest({
+      type: 'mount',
+      requestId: 'nested-m1',
+      instanceId: 'nested-direct',
+      code,
+      rev: 1,
+    });
+    expect(mounted.type).toBe('tree_full');
+    if (mounted.type !== 'tree_full' || !mounted.tree || mounted.tree.kind !== 'element') return;
+
+    let tree: VNode | null = mounted.tree;
+    expect((mounted.tree.children[0] as VElementNode).props.value).toBe(5);
+    expect((mounted.tree.children[1] as VElementNode).props.value).toBe(9);
+    expect((mounted.tree.children[2] as VElementNode).props.value).toBe(13);
+    expect(mounted.stateSnapshot['root#0']).toBe(5);
+    expect(Object.keys(mounted.stateSnapshot)).toHaveLength(3);
+
+    const parentHandler = (mounted.tree.children[3] as VElementNode).handlers?.onChange;
+    const childHandler = (mounted.tree.children[4] as VElementNode).handlers?.onChange;
+    const grandHandler = (mounted.tree.children[5] as VElementNode).handlers?.onChange;
+    expect(parentHandler).toBeDefined();
+    expect(childHandler).toBeDefined();
+    expect(grandHandler).toBeDefined();
+
+    // Update parent independently
+    const ev1 = await engine.handleRequest({
+      type: 'event',
+      requestId: 'nested-e1',
+      instanceId: 'nested-direct',
+      handlerId: parentHandler!,
+      payload: 50,
+    });
+    expect(ev1.type).toBe('tree_patch');
+    if (ev1.type !== 'tree_patch') return;
+    tree = applyVdomPatch(tree, ev1.ops);
+    expect(tree?.kind).toBe('element');
+    if (tree?.kind === 'element') {
+      expect((tree.children[0] as VElementNode).props.value).toBe(50);
+      expect((tree.children[1] as VElementNode).props.value).toBe(9);
+      expect((tree.children[2] as VElementNode).props.value).toBe(13);
+    }
+
+    // Update child independently
+    const ev2 = await engine.handleRequest({
+      type: 'event',
+      requestId: 'nested-e2',
+      instanceId: 'nested-direct',
+      handlerId: childHandler!,
+      payload: 90,
+    });
+    expect(ev2.type).toBe('tree_patch');
+    if (ev2.type !== 'tree_patch') return;
+    tree = applyVdomPatch(tree, ev2.ops);
+    expect(tree?.kind).toBe('element');
+    if (tree?.kind === 'element') {
+      expect((tree.children[0] as VElementNode).props.value).toBe(50);
+      expect((tree.children[1] as VElementNode).props.value).toBe(90);
+      expect((tree.children[2] as VElementNode).props.value).toBe(13);
+    }
+
+    // Update grandchild independently
+    const ev3 = await engine.handleRequest({
+      type: 'event',
+      requestId: 'nested-e3',
+      instanceId: 'nested-direct',
+      handlerId: grandHandler!,
+      payload: 130,
+    });
+    expect(ev3.type).toBe('tree_patch');
+    if (ev3.type !== 'tree_patch') return;
+    tree = applyVdomPatch(tree, ev3.ops);
+    expect(tree?.kind).toBe('element');
+    if (tree?.kind === 'element') {
+      expect((tree.children[0] as VElementNode).props.value).toBe(50);
+      expect((tree.children[1] as VElementNode).props.value).toBe(90);
+      expect((tree.children[2] as VElementNode).props.value).toBe(130);
+    }
+    expect(ev3.stateSnapshot['root#0']).toBe(50);
+    expect(Object.values(ev3.stateSnapshot).sort((a, b) => Number(a) - Number(b))).toEqual([
+      50, 90, 130,
+    ]);
+
+    // Recursive directly-nested component must hit MAX_DEPTH cleanly
+    const recursiveRes = await engine.handleRequest({
+      type: 'mount',
+      requestId: 'nested-rec',
+      instanceId: 'nested-rec',
+      code: `
+        export default function Loop() {
+          return <Loop />;
+        }
+      `,
+      rev: 1,
+    });
+    expect(recursiveRes.type).toBe('error');
+    if (recursiveRes.type === 'error') {
+      expect(recursiveRes.message).toContain('VNode tree depth exceeded');
+    }
+  });
+
+  it('preserves hook slot identities across rollback when update_code throws during render', async () => {
+    const engine = makeEngine();
+    const v1 = `
+      function sumReducer(state, action) {
+        if (action && action.type === "add") return state + action.amount;
+        return state;
+      }
+      export default function CounterSlider() {
+        const [val, setVal] = useState(0);
+        const [total, send] = useReducer(sumReducer, 10);
+        return (
+          <Stack>
+            <Metric label="Value" value={val} />
+            <Metric label="Total" value={total} />
+            <Slider
+              label="Amount"
+              min={0}
+              max={20}
+              value={val}
+              onChange={(next) => {
+                setVal((prev) => prev + next);
+                send({ type: "add", amount: next });
+              }}
+            />
+          </Stack>
+        );
+      }
+    `;
+
+    const mounted = await engine.handleRequest({
+      type: 'mount',
+      requestId: 'rb-m1',
+      instanceId: 'rollback-slots',
+      code: v1,
+      rev: 1,
+    });
+    expect(mounted.type).toBe('tree_full');
+    if (mounted.type !== 'tree_full' || !mounted.tree || mounted.tree.kind !== 'element') return;
+
+    let tree: VNode | null = mounted.tree;
+    expect((mounted.tree.children[0] as VElementNode).props.value).toBe(0);
+    expect((mounted.tree.children[1] as VElementNode).props.value).toBe(10);
+    expect(mounted.stateSnapshot).toEqual({ 'root#0': 0, 'root#1': 10 });
+
+    const sliderHandler = (mounted.tree.children[2] as VElementNode).handlers?.onChange;
+    expect(sliderHandler).toBeDefined();
+
+    // Update compiles cleanly, mutates/adds hooks, and throws during render
+    const brokenRender = `
+      function badReducer() {
+        throw new Error("should have been rolled back");
+      }
+      export default function CounterSlider() {
+        const [val, setVal] = useState(0);
+        const [total] = useReducer(badReducer, 10);
+        const [extra] = useState(999);
+        setVal(123);
+        throw new Error("mid-render failure " + val + total + extra);
+      }
+    `;
+    const failedUpdate = await engine.handleRequest({
+      type: 'update_code',
+      requestId: 'rb-u1',
+      instanceId: 'rollback-slots',
+      code: brokenRender,
+      rev: 2,
+    });
+    expect(failedUpdate.type).toBe('error');
+    if (failedUpdate.type === 'error') {
+      expect(failedUpdate.recoverable).toBe(true);
+    }
+
+    // Invoking the retained event handler must still mutate the live rolled-back slots
+    const ev = await engine.handleRequest({
+      type: 'event',
+      requestId: 'rb-e1',
+      instanceId: 'rollback-slots',
+      handlerId: sliderHandler!,
+      payload: 7,
+    });
+    expect(ev.type).toBe('tree_patch');
+    if (ev.type !== 'tree_patch') return;
+
+    tree = applyVdomPatch(tree, ev.ops);
+    expect(tree?.kind).toBe('element');
+    if (tree?.kind === 'element') {
+      expect((tree.children[0] as VElementNode).props.value).toBe(7);
+      expect((tree.children[1] as VElementNode).props.value).toBe(17);
+    }
+    expect(ev.stateSnapshot).toEqual({ 'root#0': 7, 'root#1': 17 });
+    expect('root#2' in ev.stateSnapshot).toBe(false);
+  });
 });
 
 describe('QuickJsWorkerPool (2-Worker pool, watchdog, isolation & WASM fallback)', () => {
