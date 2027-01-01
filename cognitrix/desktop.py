@@ -49,6 +49,7 @@ import time
 from pathlib import Path
 
 from cognitrix.app_settings import get as app_setting
+from cognitrix.common.encoding import strip_pyinstaller_env
 
 logger = logging.getLogger('cognitrix.desktop')
 
@@ -130,6 +131,7 @@ def _probe_login_shell_path(timeout: float = _LOGIN_SHELL_PATH_TIMEOUT) -> str:
             text=True,
             timeout=timeout,
             check=False,
+            env=strip_pyinstaller_env(dict(os.environ)),
         )
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return ''

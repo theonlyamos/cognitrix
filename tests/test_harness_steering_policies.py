@@ -196,6 +196,41 @@ def test_detect_cli_version_via_path_and_stderr(tmp_path, monkeypatch):
     assert len(counter.read_text().splitlines()) == 1
 
 
+def test_detect_cli_version_strips_pyinstaller_env_when_frozen(tmp_path, monkeypatch):
+    import subprocess as _sp
+
+    from cognitrix.providers import harness_steering
+
+    fake_bin = tmp_path / ('codex-fake.cmd' if os.name == 'nt' else 'codex-fake')
+    fake_bin.write_text('stub\n')
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ.get('PATH', ''))
+    monkeypatch.setenv('LD_LIBRARY_PATH', '/opt/cognitrix-engine/_internal')
+    monkeypatch.setenv('LD_LIBRARY_PATH_ORIG', '/usr/lib/host')
+    monkeypatch.setenv('_PYI_LINUX_PROCESS_NAME', 'cognitrix-engine')
+    monkeypatch.setattr(sys, 'frozen', True, raising=False)
+
+    seen_envs: list[dict[str, str]] = []
+
+    def fake_run(argv, **kwargs):
+        seen_envs.append(kwargs.get('env') or {})
+        return _sp.CompletedProcess(argv, 0, stdout=b'codex-cli 0.177.1\n', stderr=b'')
+
+    monkeypatch.setattr(harness_steering.subprocess, 'run', fake_run)
+
+    # Explicit path resolution
+    assert detect_cli_version(str(fake_bin)) == '0.177.1'
+    clear_version_cache()
+    # Default PATH resolution
+    assert detect_cli_version(fake_bin.name) == '0.177.1'
+
+    assert len(seen_envs) == 2
+    for env in seen_envs:
+        assert env.get('LD_LIBRARY_PATH') == '/usr/lib/host'
+        assert 'LD_LIBRARY_PATH_ORIG' not in env
+        assert '_PYI_LINUX_PROCESS_NAME' not in env
+
+
 # --- Slash-command vs filesystem path disambiguation ------------------------
 
 

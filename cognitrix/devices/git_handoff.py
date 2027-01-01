@@ -44,6 +44,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from cognitrix.common.encoding import strip_pyinstaller_env
+
 logger = logging.getLogger('cognitrix.devices')
 
 FORMAT_VERSION = 1
@@ -323,7 +325,7 @@ def _sha256_file(path: Path) -> tuple[str, int]:
 
 
 def _git_env() -> dict[str, str]:
-    env = dict(os.environ)
+    env = strip_pyinstaller_env(dict(os.environ))
     env.update({
         'GIT_TERMINAL_PROMPT': '0',
         'GIT_ASKPASS': '',

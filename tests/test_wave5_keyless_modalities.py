@@ -267,7 +267,7 @@ async def test_local_tts_piper_cli_synthesizes_wav(monkeypatch):
 
     captured = {}
 
-    def fake_run(argv, *, input, capture_output, timeout):
+    def fake_run(argv, *, input, capture_output, timeout, env=None, **_kw):
         captured['argv'] = list(argv)
         captured['input'] = input
         out_idx = argv.index('--output_file') + 1
@@ -296,7 +296,7 @@ async def test_local_tts_espeak_cli_synthesizes_wav(monkeypatch):
 
     captured = {}
 
-    def fake_run(argv, *, input, capture_output, timeout):
+    def fake_run(argv, *, input, capture_output, timeout, env=None, **_kw):
         captured['argv'] = list(argv)
         captured['input'] = input
         out_idx = argv.index('-w') + 1
@@ -699,7 +699,7 @@ def test_piper_and_local_voice_reject_path_traversal_and_flags(tmp_path, monkeyp
     good.write_bytes(b'fake')
     captured = {}
 
-    def fake_run(argv, *, input, capture_output, timeout):
+    def fake_run(argv, *, input, capture_output, timeout, env=None, **_kw):
         captured['argv'] = list(argv)
         out_idx = argv.index('--output_file') + 1
         Path(argv[out_idx]).write_bytes(_sample_wav(200, 22050))

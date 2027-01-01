@@ -382,7 +382,11 @@ async def _cli(key: str, program: str) -> Result:
     def version() -> tuple[int, str]:
         import subprocess
 
-        got = subprocess.run([program, '--version'], capture_output=True, text=True, timeout=20)  # noqa: S603
+        from cognitrix.common.shell import child_env
+
+        got = subprocess.run(  # noqa: S603
+            [program, '--version'], capture_output=True, text=True, timeout=20, env=child_env(),
+        )
         return got.returncode, (got.stdout or got.stderr or '').strip().splitlines()[0][:120] if (
             got.stdout or got.stderr) else ''
 

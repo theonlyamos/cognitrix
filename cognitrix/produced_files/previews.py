@@ -9,12 +9,15 @@ import csv
 import io
 import json
 import logging
+import os
 import shutil
 import subprocess
 import tarfile
 import zipfile
 from pathlib import Path
 from typing import Any
+
+from cognitrix.common.encoding import strip_pyinstaller_env
 
 logger = logging.getLogger('cognitrix.log')
 
@@ -44,7 +47,8 @@ def _ffprobe(path: Path) -> dict[str, Any]:
         return {}
     try:
         got = subprocess.run([exe, '-v', 'error', '-print_format', 'json', '-show_format', '-show_streams',  # noqa: S603
-                              str(path)], capture_output=True, timeout=30)
+                              str(path)], capture_output=True, timeout=30,
+                             env=strip_pyinstaller_env(dict(os.environ)))
         data = json.loads(got.stdout or b'{}')
     except (OSError, subprocess.SubprocessError, ValueError):
         return {}
@@ -68,7 +72,7 @@ def _video_poster(path: Path, duration: float | None) -> bytes | None:
     try:
         got = subprocess.run([exe, '-v', 'error', '-ss', at, '-i', str(path), '-frames:v', '1',  # noqa: S603
                               '-vf', f'scale=min({THUMB_WIDTH}\\,iw):-2', '-f', 'image2', '-c:v', 'mjpeg', '-'],
-                             capture_output=True, timeout=60)
+                             capture_output=True, timeout=60, env=strip_pyinstaller_env(dict(os.environ)))
     except (OSError, subprocess.SubprocessError):
         return None
     return got.stdout or None
@@ -81,7 +85,8 @@ def _audio_peaks(path: Path) -> list[float]:
         return []
     try:
         got = subprocess.run([exe, '-v', 'error', '-t', '1200', '-i', str(path), '-ac', '1', '-ar', '2000',  # noqa: S603
-                              '-f', 's16le', '-'], capture_output=True, timeout=60)
+                              '-f', 's16le', '-'], capture_output=True, timeout=60,
+                             env=strip_pyinstaller_env(dict(os.environ)))
     except (OSError, subprocess.SubprocessError):
         return []
     raw = got.stdout or b''

@@ -123,3 +123,33 @@ async def test_nightly_tells_once_when_something_breaks(monkeypatch, tmp_path):
     health._last_tick = float('-inf')
     await health.nightly_tick(datetime(2030, 1, 3, 3, 0, tzinfo=UTC))
     assert len(alerts) == 1, 'still failing is not news'
+
+
+@pytest.mark.asyncio
+async def test_cli_health_check_strips_pyinstaller_env_when_frozen(monkeypatch):
+    import subprocess
+    import sys
+
+    monkeypatch.setenv('LD_LIBRARY_PATH', '/opt/cognitrix-engine/_internal')
+    monkeypatch.delenv('LD_LIBRARY_PATH_ORIG', raising=False)
+    monkeypatch.setenv('_PYI_LINUX_PROCESS_NAME', 'cognitrix-engine')
+    monkeypatch.setattr(sys, 'frozen', True, raising=False)
+
+    captured: dict = {}
+
+    def fake_run(argv, **kwargs):
+        captured['argv'] = argv
+        captured['env'] = kwargs.get('env')
+        return subprocess.CompletedProcess(argv, 0, stdout='codex-cli 0.177.1\n', stderr='')
+
+    monkeypatch.setattr(subprocess, 'run', fake_run)
+    from cognitrix.providers import harness
+
+    monkeypatch.setattr(harness, 'get_harness', lambda _k: None)
+
+    result = await health._cli('codex', '/usr/bin/codex')
+    assert result.status == health.PASS
+    assert captured['argv'] == ['/usr/bin/codex', '--version']
+    assert captured['env'] is not None
+    assert 'LD_LIBRARY_PATH' not in captured['env']
+    assert '_PYI_LINUX_PROCESS_NAME' not in captured['env']

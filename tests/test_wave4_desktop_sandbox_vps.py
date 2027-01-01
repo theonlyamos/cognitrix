@@ -109,6 +109,30 @@ def test_probe_login_shell_path_uses_last_non_empty_line(monkeypatch):
     assert desktop._probe_login_shell_path() == '/opt/node/bin:/usr/bin'
 
 
+def test_probe_login_shell_path_strips_pyinstaller_env_when_frozen(monkeypatch):
+    import sys
+
+    if sys.platform == 'win32':
+        pytest.skip('POSIX login shell probe')
+    monkeypatch.setenv('LD_LIBRARY_PATH', '/opt/cognitrix-engine/_internal')
+    monkeypatch.setenv('LD_LIBRARY_PATH_ORIG', '/usr/lib/host')
+    monkeypatch.setenv('_PYI_LINUX_PROCESS_NAME', 'cognitrix-engine')
+    monkeypatch.setattr(sys, 'frozen', True, raising=False)
+
+    captured: dict = {}
+
+    def fake_run(*a, **kw):
+        captured['env'] = kw.get('env')
+        return SimpleNamespace(returncode=0, stdout='/opt/node/bin:/usr/bin\n')
+
+    monkeypatch.setattr(desktop.subprocess, 'run', fake_run)
+    assert desktop._probe_login_shell_path() == '/opt/node/bin:/usr/bin'
+    assert captured['env'] is not None
+    assert captured['env'].get('LD_LIBRARY_PATH') == '/usr/lib/host'
+    assert 'LD_LIBRARY_PATH_ORIG' not in captured['env']
+    assert '_PYI_LINUX_PROCESS_NAME' not in captured['env']
+
+
 # ---------------------------------------------------------------------------
 # 2. harness_bridge.Bridge bind host & bearer token enforcement
 # ---------------------------------------------------------------------------

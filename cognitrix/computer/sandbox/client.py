@@ -27,6 +27,7 @@ from typing import Any
 
 import httpx
 
+from cognitrix.common.encoding import strip_pyinstaller_env
 from cognitrix.computer import (
     ActionResult,
     Actor,
@@ -191,11 +192,12 @@ def docker_status() -> dict:
     if _manager is not None and _manager.kind == 'docker' and _manager.docker_stalled():
         return {'installed': True, 'running': False, 'image': False}
     try:
+        docker_env = strip_pyinstaller_env(dict(os.environ))
         info = subprocess.run([docker, 'info', '--format', '{{.ServerVersion}}'], capture_output=True, text=True,
-                              timeout=15)  # noqa: S603
+                              timeout=15, env=docker_env)  # noqa: S603
         running = info.returncode == 0 and bool(info.stdout.strip())
         image = running and subprocess.run([docker, 'image', 'inspect', IMAGE], capture_output=True,  # noqa: S603
-                                           timeout=15).returncode == 0
+                                           timeout=15, env=docker_env).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return {'installed': True, 'running': False, 'image': False}
     return {'installed': True, 'running': running, 'image': bool(image)}
@@ -357,7 +359,7 @@ class SandboxManager:
                                          'reached. Restart Docker Desktop (and check there is free disk space).')
         try:
             got = subprocess.run([self.docker, *args], capture_output=True, text=True, check=check,  # noqa: S603
-                                 timeout=timeout, input=input)
+                                 timeout=timeout, input=input, env=strip_pyinstaller_env(dict(os.environ)))
         except subprocess.TimeoutExpired:
             if reads or timeout <= DOCKER_READ_TIMEOUT_S:
                 # Only short calls tell: a long pull or start may just be slow.
@@ -747,7 +749,8 @@ class SandboxManager:
         """Run a short script; returns (exit code, output, errors)."""
         try:
             got = subprocess.run([self.docker, 'exec', *(['-i'] if input is not None else []), '-u', 'agent',  # noqa: S603
-                                  box.name, 'sh', '-c', script], input=input, capture_output=True, timeout=timeout)
+                                  box.name, 'sh', '-c', script], input=input, capture_output=True, timeout=timeout,
+                                 env=strip_pyinstaller_env(dict(os.environ)))
         except FileNotFoundError:
             raise Unsupported("The agents' computer needs Docker, and Docker isn't installed here.") from None
         except subprocess.TimeoutExpired:
@@ -759,7 +762,8 @@ class SandboxManager:
         Returns (exit code, the end of its errors)."""
         try:
             got = subprocess.run([self.docker, 'exec', '-u', 'agent', box.name, 'sh', '-c', script],  # noqa: S603
-                                 stdout=out, stderr=subprocess.PIPE, timeout=timeout)
+                                 stdout=out, stderr=subprocess.PIPE, timeout=timeout,
+                                 env=strip_pyinstaller_env(dict(os.environ)))
         except FileNotFoundError:
             raise Unsupported("The agents' computer needs Docker, and Docker isn't installed here.") from None
         except subprocess.TimeoutExpired:
@@ -774,7 +778,8 @@ class SandboxManager:
     @staticmethod
     def _run_with_input(args: list[str], source: Any, timeout: float) -> tuple[int, str]:
         try:
-            got = subprocess.run(args, stdin=source, capture_output=True, timeout=timeout)  # noqa: S603
+            got = subprocess.run(args, stdin=source, capture_output=True, timeout=timeout,  # noqa: S603
+                                 env=strip_pyinstaller_env(dict(os.environ)))
         except FileNotFoundError:
             raise Unsupported("The agents' computer needs Docker, and Docker isn't installed here.") from None
         except subprocess.TimeoutExpired:

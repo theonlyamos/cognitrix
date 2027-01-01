@@ -37,6 +37,7 @@ from typing import Any
 import httpx
 
 from cognitrix.app_settings import get as app_setting
+from cognitrix.common.encoding import strip_pyinstaller_env
 
 from .base import _DEFAULT_BASE_URLS, _get_or_create_client, assert_key_destination_allowed
 
@@ -847,6 +848,7 @@ async def _run_subprocess(cmd: list[str], *, timeout: float) -> tuple[int, bytes
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        env=strip_pyinstaller_env(dict(os.environ)),
     )
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)

@@ -134,6 +134,22 @@ def _resolve_program(program: str) -> tuple[str | None, dict[str, str] | None]:
     return (found, enriched_env) if found else (None, None)
 
 
+def _default_probe_env() -> dict[str, str]:
+    """Return a clean host environment for ``<cli> --version`` probes."""
+    try:
+        from cognitrix.common.shell import child_env
+
+        return child_env()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from cognitrix.common.encoding import strip_pyinstaller_env
+
+        return strip_pyinstaller_env(dict(os.environ))
+    except Exception:  # noqa: BLE001
+        return dict(os.environ)
+
+
 def _probe_cli_version(
     resolved: str,
     timeout: float,
@@ -144,9 +160,7 @@ def _probe_cli_version(
     Returns ``(normalized_version_or_none, cacheable)``. Transient timeouts and
     spawn errors are not cached so a later probe can succeed.
     """
-    kwargs: dict[str, Any] = {}
-    if env is not None:
-        kwargs['env'] = env
+    kwargs: dict[str, Any] = {'env': _default_probe_env() if env is None else env}
     if os.name == 'nt':
         kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
     try:

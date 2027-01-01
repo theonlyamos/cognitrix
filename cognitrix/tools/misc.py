@@ -408,11 +408,15 @@ def _open_with_default_app(path: Path) -> None:
         os.startfile(path)  # type: ignore[attr-defined]
         return
     import subprocess
+
+    from cognitrix.common.encoding import strip_pyinstaller_env
+
     opener = 'open' if sys.platform == 'darwin' else 'xdg-open'
     subprocess.Popen(
         [opener, os.fspath(path)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=True,
+        env=strip_pyinstaller_env(dict(os.environ)),
     )
 
 

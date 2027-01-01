@@ -232,6 +232,36 @@ def test_shell_env_hides_the_engines_settings(monkeypatch):
     assert env['TERM'] == 'xterm-256color'
 
 
+def test_shell_env_strips_pyinstaller_vars_when_frozen(monkeypatch):
+    from cognitrix.terminals.pty import shell_env
+
+    monkeypatch.setenv('LD_LIBRARY_PATH', '/opt/cognitrix-engine/_internal')
+    monkeypatch.setenv('LD_LIBRARY_PATH_ORIG', '/usr/lib/host')
+    monkeypatch.setenv('DYLD_LIBRARY_PATH', '/opt/cognitrix-engine/_internal')
+    monkeypatch.delenv('DYLD_LIBRARY_PATH_ORIG', raising=False)
+    monkeypatch.setenv('_MEIPASS2', '/tmp/_MEI123')
+    monkeypatch.setenv('_PYI_LINUX_PROCESS_NAME', 'cognitrix-engine')
+    monkeypatch.setenv('_PYI_ARCHIVE_FILE', '/opt/cognitrix-engine/cognitrix-engine')
+    monkeypatch.setenv('TCL_LIBRARY', '/opt/cognitrix-engine/_internal/tcl')
+    monkeypatch.setenv('TK_LIBRARY', '/opt/cognitrix-engine/_internal/tk')
+
+    monkeypatch.setattr(sys, 'frozen', False, raising=False)
+    unfrozen = shell_env()
+    assert unfrozen['LD_LIBRARY_PATH'] == '/opt/cognitrix-engine/_internal'
+    assert unfrozen['_PYI_LINUX_PROCESS_NAME'] == 'cognitrix-engine'
+
+    monkeypatch.setattr(sys, 'frozen', True, raising=False)
+    frozen = shell_env()
+    assert frozen['LD_LIBRARY_PATH'] == '/usr/lib/host'
+    assert 'LD_LIBRARY_PATH_ORIG' not in frozen
+    assert 'DYLD_LIBRARY_PATH' not in frozen
+    for key in ('_MEIPASS2', '_PYI_LINUX_PROCESS_NAME', '_PYI_ARCHIVE_FILE', 'TCL_LIBRARY', 'TK_LIBRARY'):
+        assert key not in frozen
+
+    monkeypatch.delenv('LD_LIBRARY_PATH_ORIG')
+    assert 'LD_LIBRARY_PATH' not in shell_env()
+
+
 # ---------------------------------------------------------------------------
 # Places
 # ---------------------------------------------------------------------------

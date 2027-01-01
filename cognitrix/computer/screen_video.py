@@ -39,6 +39,15 @@ class VideoUnavailable(Exception):
     """This machine can't record its screen (no ffmpeg, no screen, no encoder)."""
 
 
+def _host_env() -> dict[str, str]:
+    env = dict(os.environ)
+    try:
+        from cognitrix.common.encoding import strip_pyinstaller_env
+    except ImportError:
+        return env
+    return strip_pyinstaller_env(env)
+
+
 def screen_input(platform: str | None = None, env: dict[str, str] | None = None,
                  fps: float = FPS) -> list[str]:
     """ffmpeg's input arguments for this machine's whole screen. Raises
@@ -135,8 +144,9 @@ class ScreenVideo:
             if not ffmpeg:
                 raise VideoUnavailable('ffmpeg is not installed')
             source = self._input_args()
+            env = _host_env()
             try:
-                listed = self._run([ffmpeg, '-hide_banner', '-encoders'], capture_output=True, timeout=15)
+                listed = self._run([ffmpeg, '-hide_banner', '-encoders'], capture_output=True, timeout=15, env=env)
                 encoders = (listed.stdout or b'').decode('utf-8', 'replace')
             except (OSError, subprocess.SubprocessError) as exc:
                 raise VideoUnavailable(f"couldn't run ffmpeg: {exc}") from None
@@ -147,7 +157,7 @@ class ScreenVideo:
                 # In this process's group (no new session): when the worker is
                 # stopped, ffmpeg goes with it.
                 proc = self._popen([ffmpeg, '-hide_banner', '-loglevel', 'error', '-y', *source, *out_args, path],
-                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
             except OSError as exc:
                 shutil.rmtree(folder, ignore_errors=True)
                 raise VideoUnavailable(f"couldn't start ffmpeg: {exc}") from None
