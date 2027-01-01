@@ -48,6 +48,10 @@ export default defineConfig({
   build: {
     target: ['es2022', 'chrome89', 'edge89', 'firefox89', 'safari15'],
   },
+  // ES module workers support lazy dynamic imports (e.g. QuickJS-WASM UI sandbox worker).
+  worker: {
+    format: 'es',
+  },
   optimizeDeps: {
     esbuildOptions: { target: 'es2022' },
   },

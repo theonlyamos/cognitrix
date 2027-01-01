@@ -414,7 +414,7 @@ app.add_middleware(
 # stays protected while allowing local engine loopback and Tauri IPC.
 _DEFAULT_CSP = (
     "default-src 'self'; "
-    "script-src 'self'; "
+    "script-src 'self' 'wasm-unsafe-eval'; "
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data: blob:; "
     "media-src 'self' data: blob:; "
@@ -429,7 +429,7 @@ _DEFAULT_CSP = (
 
 _DESKTOP_CSP = (
     "default-src 'self'; "
-    "script-src 'self'; "
+    "script-src 'self' 'wasm-unsafe-eval'; "
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data: blob:; "
     "media-src 'self' data: blob:; "
@@ -441,6 +441,21 @@ _DESKTOP_CSP = (
     "form-action 'self'; "
     "frame-ancestors 'none'"
 )
+
+_WORKER_CSP = (
+    "default-src 'none'; "
+    "script-src 'self' 'wasm-unsafe-eval'; "
+    "connect-src 'none'"
+)
+
+_WORKER_ASSET_RE = re.compile(
+    r'^/assets/(?:[^/]+/)*(?:[^/]*quickjsUiWorker[^/]*|[^/]*\.worker[^/]*)\.m?js$',
+    re.IGNORECASE,
+)
+
+
+def _is_worker_asset_path(path: str) -> bool:
+    return bool(_WORKER_ASSET_RE.match(path or ''))
 
 _IMAGE_HOST_LABEL_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$', re.IGNORECASE)
 
@@ -528,8 +543,10 @@ class SecurityHeaders:
     async def __call__(self, scope, receive, send):
         if scope['type'] != 'http':
             return await self.app(scope, receive, send)
+        path = scope.get('path', '')
         # The interactive API docs load their own scripts from a CDN.
-        docs_page = scope.get('path', '') in ('/docs', '/redoc', '/docs/oauth2-redirect')
+        docs_page = path in ('/docs', '/redoc', '/docs/oauth2-redirect')
+        worker_asset = _is_worker_asset_path(path)
 
         async def send_with_headers(message):
             if message['type'] == 'http.response.start':
@@ -537,9 +554,13 @@ class SecurityHeaders:
                 present = {name.lower() for name, _ in headers}
                 extra = [(b'x-content-type-options', b'nosniff'), (b'referrer-policy', b'same-origin')]
                 content_type = next((value for name, value in headers if name.lower() == b'content-type'), b'')
-                policy = _content_security_policy(scope.get('cognitrix.door') in ('tailnet', 'public'))
-                if policy and not docs_page and content_type.startswith(b'text/html'):
-                    extra.append((b'content-security-policy', policy.encode('latin-1', 'ignore')))
+                status = int(message.get('status', 200))
+                if worker_asset and status < 400 and not content_type.startswith(b'text/html'):
+                    extra.append((b'content-security-policy', _WORKER_CSP.encode('latin-1', 'ignore')))
+                else:
+                    policy = _content_security_policy(scope.get('cognitrix.door') in ('tailnet', 'public'))
+                    if policy and not docs_page and content_type.startswith(b'text/html'):
+                        extra.append((b'content-security-policy', policy.encode('latin-1', 'ignore')))
                 headers.extend(item for item in extra if item[0] not in present)
                 message = {**message, 'headers': headers}
             await send(message)

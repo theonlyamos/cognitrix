@@ -180,6 +180,88 @@ def note_for(provider: str, model: str) -> Note | None:
     return next((n for n in all_notes() if n.provider == provider and n.model == model), None)
 
 
+_STREAMING_UI_GEMINI_FAMILIES: tuple[str, ...] = (
+    'neon',
+    'carbon',
+    'helium',
+    'argon',
+    'hydrogen',
+)
+
+
+def _bare_model_name(model: str) -> str:
+    """Strip an optional publisher prefix (e.g. ``google/`` or ``anthropic/``)."""
+    return model.rsplit('/', 1)[-1] if '/' in model else model
+
+
+def _is_capable_anthropic(bare: str) -> bool:
+    if not bare.startswith('claude-'):
+        return False
+    return any(fam in bare for fam in ('sonnet', 'opus', 'fable'))
+
+
+def _is_capable_openai(bare: str) -> bool:
+    if bare.startswith('gpt-6.2'):
+        return not any(tok in bare for tok in ('-nano', '-tiny'))
+    if bare.startswith('gpt-5.4'):
+        return not any(tok in bare for tok in ('-mini', '-nano', '-tiny'))
+    return False
+
+
+def _is_capable_gemini(bare: str) -> bool:
+    if not bare.startswith('gemini-'):
+        return False
+    return any(fam in bare for fam in _STREAMING_UI_GEMINI_FAMILIES)
+
+
+def _is_capable_openrouter_partner(full: str, bare: str) -> bool:
+    if 'qwen4-max' in bare or 'qwen-4-max' in bare:
+        return True
+    if bare.startswith('grok-') or full.startswith(('x-ai/grok-', 'xai/grok-')):
+        return not any(tok in bare for tok in ('-mini', '-nano', '-fast-lite'))
+    if bare.startswith('kimi-') or full.startswith('moonshotai/kimi-'):
+        return not any(tok in bare for tok in ('-mini', '-nano', '-lite'))
+    return False
+
+
+def supports_streaming_ui(provider: str, model: str) -> bool:
+    """Whether ``(provider, model)`` is capable of Phase 2 streaming ``cognitrix-ui`` JSX.
+
+    Enabled for flagship cloud models on Anthropic (Sonnet/Opus/Fable), OpenAI
+    (gpt-6.2/gpt-5.4), Google/Vertex Gemini (Neon/Carbon/Helium/Argon/Hydrogen),
+    and OpenRouter (Qwen4-Max/Grok/Kimi plus flagship routed maker models).
+    Always ``False`` for Ollama, small/lite models, and tiny unknown models.
+    """
+    prov = str(provider or '').strip().lower()
+    raw_model = str(model or '').strip().lower()
+    if not raw_model or prov == 'ollama':
+        return False
+    bare = _bare_model_name(raw_model)
+
+    if prov in ('anthropic', 'claude-code'):
+        return _is_capable_anthropic(bare)
+    if prov in ('openai', 'chatgpt', 'codex'):
+        return _is_capable_openai(bare)
+    if prov == 'google':
+        return _is_capable_gemini(bare)
+    if prov == 'vertex':
+        return _is_capable_gemini(bare) or _is_capable_openrouter_partner(raw_model, bare)
+    if prov == 'openrouter':
+        return (
+            _is_capable_openrouter_partner(raw_model, bare)
+            or _is_capable_anthropic(bare)
+            or _is_capable_openai(bare)
+            or _is_capable_gemini(bare)
+        )
+    if prov in ('antigravity-cli', 'opencode', 'copilot-cli'):
+        return (
+            _is_capable_anthropic(bare)
+            or _is_capable_openai(bare)
+            or _is_capable_gemini(bare)
+        )
+    return False
+
+
 @dataclass
 class Choice:
     """A model the person can run now."""

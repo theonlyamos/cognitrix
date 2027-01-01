@@ -491,6 +491,8 @@ def _saved_reply_event(entry: dict[str, Any], *, service_tier: str | None = None
         event['thinking'] = entry['reasoning']
     if entry.get('reasoning_ms'):
         event['ms'] = entry['reasoning_ms']
+    if entry.get('ui_blocks'):
+        event['ui_blocks'] = entry['ui_blocks']
     tier = service_tier or entry.get('service_tier')
     if isinstance(tier, str) and tier.strip():
         event['service_tier'] = tier.strip()
@@ -2901,7 +2903,51 @@ class Session(Model):
                 stable_system_prefix.set(stable_val)
             except Exception:
                 logger.debug('No stable prompt prefix', exc_info=True)
-        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn, browser_offer_note))
+        def _ui_stream_prompt_note(override_llm: Any = None) -> str:
+            if interface not in ('web', 'ws'):
+                return ''
+            try:
+                from cognitrix.providers import chat_model as _cm
+                from cognitrix.providers.catalog import supports_streaming_ui
+                from cognitrix.ui_stream.prompt import (
+                    default_circuit_breaker,
+                    phase2_ui_enabled,
+                    ui_stream_prompt_note,
+                )
+
+                if not phase2_ui_enabled():
+                    return ''
+                sid = str(getattr(self, 'id', '') or '')
+                if sid and default_circuit_breaker.is_tripped(sid):
+                    return ''
+                if override_llm is not None:
+                    prov = str(getattr(override_llm, 'provider', '') or '')
+                    mod = str(getattr(override_llm, 'model', '') or '')
+                else:
+                    prov, mod = _cm.running(agent)
+                    if not prov and not mod and getattr(agent, 'llm', None) is not None:
+                        prov = str(getattr(agent.llm, 'provider', '') or '')
+                        mod = str(getattr(agent.llm, 'model', '') or '')
+                if not supports_streaming_ui(prov, mod):
+                    return ''
+                return ui_stream_prompt_note()
+            except Exception:
+                logger.debug('Could not determine Phase 2 UI prompt note', exc_info=True)
+                return ''
+
+        def _collect_session_tool_results() -> dict[str, dict[str, Any]]:
+            found: dict[str, dict[str, Any]] = {}
+            for entry in getattr(self, 'chat', None) or ():
+                if not isinstance(entry, dict):
+                    continue
+                if str(entry.get('role') or '').lower() != 'tool':
+                    continue
+                tcid = entry.get('tool_call_id')
+                if isinstance(tcid, str) and tcid:
+                    found[tcid] = entry
+            return found
+
+        prompt = _with_note(_with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _ui_stream_prompt_note()), _browser_block(turn_browser, browser_turn, browser_offer_note))
         prompt = _right_now.with_user_note(prompt, right_now_note)
 
         # A swarm worker acts for its lead on one job: the tools that act in
@@ -3068,6 +3114,8 @@ class Session(Model):
 
         card_delta_stream: CardDeltaStream | None = None
         card_delta_token: Any = None
+        active_ui_hydrator: Any = None
+        turn_used_ui_block_ids: set[str] = set()
         if interface in ('web', 'ws') and output is not None:
             card_delta_stream = CardDeltaStream(
                 emit=output,
@@ -3241,6 +3289,8 @@ class Session(Model):
                     break
                 _harness_token = None
                 _fallback_token = None
+                ui_processor: Any = None
+                ui_hydrator: Any = None
                 try:
                     response: LLMResponse = LLMResponse()
                     called_tools: bool = False
@@ -3381,6 +3431,71 @@ class Session(Model):
                     live_api_steps = stream and interface != 'cli' and shown_text is None
                     _round_errored = False
                     _followed_mid_turn = False
+                    ui_stream_finalized = False
+                    round_ui_blocks: list[dict[str, Any]] = []
+                    if interface in ('web', 'ws') and output is not None:
+                        try:
+                            from cognitrix.ui_stream.hydrator import UiHydrator
+                            from cognitrix.ui_stream.parser import UiStreamProcessor
+                            from cognitrix.ui_stream.prompt import (
+                                phase2_ui_enabled as _ui_p2_enabled,
+                            )
+
+                            if _ui_p2_enabled():
+                                _ui_sid = str(getattr(self, 'id', '') or '')
+                                _ui_roots = tuple(inherited_folders or turn_folders or ())
+                                ui_hydrator = UiHydrator(
+                                    session_id=_ui_sid,
+                                    owner_user_id=str(owner or ''),
+                                    agent_id=str(getattr(agent, 'id', '') or ''),
+                                    workspace_roots=_ui_roots,
+                                    tool_results=_collect_session_tool_results(),
+                                    emit=output,
+                                )
+                                ui_processor = UiStreamProcessor(
+                                    session_id=_ui_sid,
+                                    on_hydration_ref=ui_hydrator.schedule,
+                                    used_block_ids=turn_used_ui_block_ids,
+                                )
+                                ui_hydrator._on_hydrated = ui_processor.record_hydrated
+                                active_ui_hydrator = ui_hydrator
+                        except Exception:
+                            logger.debug('Could not initialize Phase 2 UI stream processor', exc_info=True)
+                            ui_processor = None
+                            ui_hydrator = None
+
+                    async def _finalize_ui_stream(
+                        _proc: Any = ui_processor,
+                        _hyd: Any = ui_hydrator,
+                    ) -> list[dict[str, Any]]:
+                        nonlocal ui_stream_finalized, round_ui_blocks
+                        if ui_stream_finalized:
+                            return round_ui_blocks
+                        ui_stream_finalized = True
+                        if _proc is None:
+                            return []
+                        try:
+                            for _ui_ev in _proc.finish():
+                                await output(_ui_ev)
+                        except Exception:
+                            logger.debug('Phase 2 UI stream finish failed', exc_info=True)
+                        if _hyd is not None:
+                            try:
+                                await _hyd.drain()
+                            except Exception:
+                                logger.debug('Phase 2 UI hydrator drain failed', exc_info=True)
+                        if _proc.unrecoverable_blocks:
+                            try:
+                                from cognitrix.ui_stream.prompt import default_circuit_breaker as _ui_cb_rec
+
+                                _sid_rec = str(getattr(self, 'id', '') or '')
+                                for _ in _proc.unrecoverable_blocks:
+                                    _ui_cb_rec.record_failure(_sid_rec)
+                            except Exception:
+                                logger.debug('Could not record Phase 2 circuit breaker failure', exc_info=True)
+                        round_ui_blocks = list(_proc.ui_blocks)
+                        return round_ui_blocks
+
                     async for response in async_iter:  # type: ignore[misc]
                         if getattr(response, 'error', None):
                             _round_errored = True
@@ -3455,12 +3570,18 @@ class Session(Model):
                                         emitted_thought_ms = True
                                 if cur_text:
                                     await output({'type': wsquery.get('type'), 'content': cur_text, 'action': wsquery.get('action'), 'complete': False})
+                                    if ui_processor is not None:
+                                        for _ui_ev in ui_processor.feed(cur_text):
+                                            await output(_ui_ev)
                                 if thought_ms is not None and not emitted_thought_ms:
                                     # After the words it came with, so the row it
                                     # times already exists in the chat window.
                                     await output({'type': 'thinking_time', 'ms': thought_ms})
                             else:
                                 await output({'type': wsquery.get('type'), 'content': response.current_chunk, 'action': wsquery.get('action'), 'complete': False})
+                                if ui_processor is not None and response.current_chunk:
+                                    for _ui_ev in ui_processor.feed(response.current_chunk):
+                                        await output(_ui_ev)
                                 if thought_ms is not None:
                                     # After the words it came with, so the row it
                                     # times already exists in the chat window.
@@ -3471,16 +3592,23 @@ class Session(Model):
                                     output(f"\n{agent.name}:", response.result)
                                 else:
                                     await output({'type': wsquery.get('type'), 'content': response.result, 'action': wsquery.get('action'), 'complete': False})
+                                    if ui_processor is not None:
+                                        for _ui_ev in ui_processor.feed(response.result):
+                                            await output(_ui_ev)
                             else:
                                 if interface == 'cli':
                                     output(f"\n{agent.name}:", response.llm_response)
                                 else:
                                     await output({'type': wsquery.get('type'), 'content': response.llm_response, 'action': wsquery.get('action'), 'complete': False})
+                                    if ui_processor is not None and response.llm_response:
+                                        for _ui_ev in ui_processor.feed(response.llm_response):
+                                            await output(_ui_ev)
 
                         if response.tool_calls and not called_tools:
                             if card_delta_stream is not None:
                                 await card_delta_stream.drain()
                                 card_delta_stream.clear_buffers()
+                            await _finalize_ui_stream()
                             active_tool_calls = response.tool_calls
                             # (interface is threaded into call_tools so approval uses
                             # the right channel — CLI prompts, web/ws deny for now.)
@@ -3496,6 +3624,7 @@ class Session(Model):
                                     'type': 'tool_calls',
                                     'content': response.llm_response or '',
                                     'tool_calls': response.tool_calls,
+                                    **({'ui_blocks': round_ui_blocks} if round_ui_blocks else {}),
                                     **({**response.saved_reasoning(), **response.saved_format()} if shown_text is None else {}),
                                 }
                                 self.update_history(step_entry)
@@ -3915,7 +4044,7 @@ class Session(Model):
                                 prompt = await agent.get_context_manager().build_prompt(agent, self)
                                 # Keep the folder list (including any just granted) on every request.
                                 round_note = '\n\n'.join(filter(None, (turn_note, _coordinator.nudge(agent, doing_so_far))))
-                                prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), round_note), _browser_block(turn_browser, browser_turn, browser_offer_note))
+                                prompt = _with_note(_with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), round_note), _ui_stream_prompt_note(pinned_backup_llm)), _browser_block(turn_browser, browser_turn, browser_offer_note))
                                 continue  # Continue the loop to re-prompt the LLM with the tool result
                             else:
                                 if interface == 'cli':
@@ -3937,6 +4066,7 @@ class Session(Model):
                     if card_delta_stream is not None:
                         await card_delta_stream.drain()
                         card_delta_stream.clear_buffers()
+                    await _finalize_ui_stream()
 
                     # Capture timing after stream completes (in case finalized on exit).
                     if response is not None:
@@ -3983,7 +4113,7 @@ class Session(Model):
                                     logger.warning("Turn compaction failed", exc_info=True)
                             prompt = await agent.get_context_manager().build_prompt(agent, self)
                             round_note = '\n\n'.join(filter(None, (turn_note, _coordinator.nudge(agent, doing_so_far))))
-                            prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), round_note), _browser_block(turn_browser, browser_turn, browser_offer_note))
+                            prompt = _with_note(_with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), round_note), _ui_stream_prompt_note(pinned_backup_llm)), _browser_block(turn_browser, browser_turn, browser_offer_note))
 
                     # Deny-loop breaker or templated reply fired inside the stream loop: end the turn.
                     if stop_turn:
@@ -4029,7 +4159,7 @@ class Session(Model):
                                        'or give your final answer.]',
                         })
                         prompt = await agent.get_context_manager().build_prompt(agent, self)
-                        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn, browser_offer_note))
+                        prompt = _with_note(_with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _ui_stream_prompt_note(pinned_backup_llm)), _browser_block(turn_browser, browser_turn, browser_offer_note))
                         prompt = _right_now.with_user_note(prompt, right_now_note)
                         continue
 
@@ -4042,6 +4172,7 @@ class Session(Model):
                             'name': agent.name,
                             'type': 'text',
                             'content': response.llm_response,
+                            **({'ui_blocks': round_ui_blocks} if round_ui_blocks else {}),
                             # Coding agent CLIs keep theirs in <think> tags in the content.
                             **({**response.saved_reasoning(), **response.saved_format()} if shown_text is None else {}),
                         }
@@ -4095,7 +4226,7 @@ class Session(Model):
                         # answer: keep the turn going so it gets read now
                         # instead of waiting for another turn.
                         prompt = await agent.get_context_manager().build_prompt(agent, self)
-                        prompt = _with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _browser_block(turn_browser, browser_turn, browser_offer_note))
+                        prompt = _with_note(_with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _ui_stream_prompt_note(pinned_backup_llm)), _browser_block(turn_browser, browser_turn, browser_offer_note))
                         prompt = _right_now.with_user_note(prompt, right_now_note)
                         continue
 
@@ -4153,6 +4284,13 @@ class Session(Model):
                         logger.exception("Could not report the turn error")
                     break # Exit on error
                 finally:
+                    if ui_hydrator is not None:
+                        try:
+                            await ui_hydrator.cancel()
+                        except BaseException:
+                            logger.debug('Could not cancel Phase 2 UI hydrator', exc_info=True)
+                        if active_ui_hydrator is ui_hydrator:
+                            active_ui_hydrator = None
                     if _fallback_token is not None:
                         _backup.unwatch_fallback(_fallback_token)
                     if _harness_token is not None:
@@ -4261,6 +4399,12 @@ class Session(Model):
                         logger.debug('Could not close gist tracker', exc_info=True)
                 else:
                     gist_tracker.close()
+            if active_ui_hydrator is not None:
+                try:
+                    await active_ui_hydrator.cancel()
+                except BaseException:
+                    logger.debug('Could not cancel active Phase 2 UI hydrator', exc_info=True)
+                active_ui_hydrator = None
             if card_delta_token is not None:
                 tool_arg_delta_sink.reset(card_delta_token)
             if card_delta_stream is not None:

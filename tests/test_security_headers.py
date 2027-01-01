@@ -23,7 +23,8 @@ def test_pages_get_a_policy_and_files_are_served(client, monkeypatch):
     page = client.get('/home')
     assert page.status_code == 200 and 'Cognitrix' in page.text
     policy = page.headers['content-security-policy']
-    assert "script-src 'self'" in policy and "frame-ancestors 'none'" in policy
+    assert "script-src 'self' 'wasm-unsafe-eval'" in policy and "frame-ancestors 'none'" in policy
+    assert "'unsafe-eval'" not in policy
     assert page.headers['x-content-type-options'] == 'nosniff'
 
     manifest = client.get('/manifest.webmanifest')
