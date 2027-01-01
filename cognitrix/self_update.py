@@ -53,6 +53,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from cognitrix.common.encoding import strip_pyinstaller_env
+
 REPO = 'theonlyamos/cognitrix'
 GITHUB_API = 'https://api.github.com'
 PYPI_JSON = 'https://pypi.org/pypi/cognitrix/json'
@@ -86,17 +88,7 @@ def host_env(extra: dict | None = None) -> dict:
     """This process's environment, minus what the frozen engine's bundle sets
     for itself (its library path would load the bundle's libraries into apt,
     rpm, systemctl or sudo)."""
-    env = dict(os.environ)
-    if getattr(sys, 'frozen', False):
-        for key in ('LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH'):
-            original = env.pop(f'{key}_ORIG', None)
-            if original is not None:
-                env[key] = original
-            else:
-                env.pop(key, None)
-        for key in ('_MEIPASS2', '_PYI_APPLICATION_HOME_DIR', '_PYI_ARCHIVE_FILE', '_PYI_PARENT_PROCESS_LEVEL',
-                    'TCL_LIBRARY', 'TK_LIBRARY', 'SSL_CERT_FILE'):
-            env.pop(key, None)
+    env = strip_pyinstaller_env(dict(os.environ), strip_ssl_cert_file=True)
     env.update(extra or {})
     return env
 

@@ -62,10 +62,43 @@ def decode_output(data: bytes | None) -> str:
         return data.decode('utf-8', errors='replace')
 
 
+def strip_pyinstaller_env(
+    env: dict[str, str],
+    *,
+    strip_ssl_cert_file: bool = False,
+) -> dict[str, str]:
+    """Remove PyInstaller bundle variables from a child-process environment.
+
+    Frozen PyInstaller binaries set ``LD_LIBRARY_PATH`` / ``DYLD_LIBRARY_PATH``
+    to their internal bundle directory (saving any previous value in
+    ``*_ORIG``) and export ``_PYI_*`` / ``_MEIPASS2`` / Tcl-Tk paths. Inheriting
+    those into host child processes (``codex``, ``node``, ``git``, system tools)
+    can make them load incompatible bundled shared libraries.
+    """
+    if not getattr(sys, 'frozen', False):
+        return env
+    for key in ('LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH'):
+        original = env.pop(f'{key}_ORIG', None)
+        if original:
+            env[key] = original
+        else:
+            env.pop(key, None)
+    for key in ('_MEIPASS2', 'TCL_LIBRARY', 'TK_LIBRARY'):
+        env.pop(key, None)
+    for key in [k for k in env if k.startswith('_PYI_')]:
+        env.pop(key, None)
+    if strip_ssl_cert_file:
+        env.pop('SSL_CERT_FILE', None)
+    return env
+
+
 def utf8_child_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
     """Environment for child processes that makes Python children write UTF-8
     to their pipes instead of the Windows code page."""
-    merged = dict(os.environ if env is None else env)
+    if env is None:
+        merged = strip_pyinstaller_env(dict(os.environ))
+    else:
+        merged = dict(env)
     merged['PYTHONIOENCODING'] = 'utf-8'
     merged.setdefault('PYTHONUTF8', '1')
     return merged

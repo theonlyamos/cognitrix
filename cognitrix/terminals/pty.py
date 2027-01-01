@@ -21,6 +21,8 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
+from cognitrix.common.encoding import strip_pyinstaller_env
+
 logger = logging.getLogger('cognitrix.terminals')
 
 IS_WINDOWS = sys.platform == 'win32'
@@ -52,19 +54,9 @@ def default_shell() -> tuple[list[str], str]:
 def shell_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     """The environment for a person's shell: this process's own, minus the
     engine's private settings, with a colour terminal."""
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith('COGNITRIX_')}
-    if getattr(sys, 'frozen', False):
-        # The packaged engine points library paths at its own bundle; the
-        # person's programs need the paths they started with.
-        for key in ('LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH'):
-            original = env.pop(f'{key}_ORIG', None)
-            if original is not None:
-                env[key] = original
-            else:
-                env.pop(key, None)
-        for key in ('_MEIPASS2', '_PYI_APPLICATION_HOME_DIR', '_PYI_ARCHIVE_FILE', '_PYI_PARENT_PROCESS_LEVEL',
-                    'TCL_LIBRARY', 'TK_LIBRARY'):
-            env.pop(key, None)
+    env = strip_pyinstaller_env(
+        {k: v for k, v in os.environ.items() if not k.upper().startswith('COGNITRIX_')}
+    )
     env['TERM'] = 'xterm-256color'
     env['COLORTERM'] = 'truecolor'
     env['TERM_PROGRAM'] = 'Cognitrix'

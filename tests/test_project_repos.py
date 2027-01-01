@@ -617,3 +617,35 @@ def test_repo_tools_are_low_risk_and_adding_repos_asks():
         risk = detector.analyze(name, params)
         assert risk.risk_level == RiskLevel.MEDIUM and 'octo/hello' in risk.details
     set_execution_context(ToolExecutionContext())
+
+
+def test_host_env_strips_pyinstaller_vars_when_frozen(monkeypatch):
+    import sys
+
+    monkeypatch.setenv('LD_LIBRARY_PATH', '/opt/cognitrix-engine/_internal')
+    monkeypatch.setenv('LD_LIBRARY_PATH_ORIG', '/usr/lib/host')
+    monkeypatch.setenv('DYLD_LIBRARY_PATH', '/opt/cognitrix-engine/_internal')
+    monkeypatch.delenv('DYLD_LIBRARY_PATH_ORIG', raising=False)
+    monkeypatch.setenv('_MEIPASS2', '/tmp/_MEI123')
+    monkeypatch.setenv('_PYI_LINUX_PROCESS_NAME', 'cognitrix-engine')
+    monkeypatch.setenv('_PYI_PARENT_PROCESS_LEVEL', '1')
+    monkeypatch.setenv('TCL_LIBRARY', '/opt/cognitrix-engine/_internal/tcl')
+    monkeypatch.setenv('TK_LIBRARY', '/opt/cognitrix-engine/_internal/tk')
+
+    monkeypatch.setattr(sys, 'frozen', False, raising=False)
+    unfrozen = repos._host_env('')
+    assert unfrozen['LD_LIBRARY_PATH'] == '/opt/cognitrix-engine/_internal'
+    assert unfrozen['_PYI_LINUX_PROCESS_NAME'] == 'cognitrix-engine'
+
+    monkeypatch.setattr(sys, 'frozen', True, raising=False)
+    frozen = repos._host_env('tok')
+    assert frozen['LD_LIBRARY_PATH'] == '/usr/lib/host'
+    assert 'LD_LIBRARY_PATH_ORIG' not in frozen
+    assert 'DYLD_LIBRARY_PATH' not in frozen
+    for key in ('_MEIPASS2', '_PYI_LINUX_PROCESS_NAME', '_PYI_PARENT_PROCESS_LEVEL', 'TCL_LIBRARY', 'TK_LIBRARY'):
+        assert key not in frozen
+    assert frozen['GIT_TERMINAL_PROMPT'] == '0'
+    assert frozen['GIT_CONFIG_COUNT'] == '1'
+
+    monkeypatch.delenv('LD_LIBRARY_PATH_ORIG')
+    assert 'LD_LIBRARY_PATH' not in repos._host_env('')

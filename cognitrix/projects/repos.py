@@ -40,6 +40,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from cognitrix.common.encoding import strip_pyinstaller_env
+
 logger = logging.getLogger('cognitrix.projects')
 
 MAX_REPOS = 10
@@ -377,7 +379,9 @@ def _host_env(token: str, isolated: bool = False) -> dict[str, str]:
     variables of the one git process (never in its arguments or .git/config).
     ``isolated`` leaves out the person's own git settings (~/.gitconfig and the
     system's), for pushes: nothing there may send the token's work elsewhere."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_CONFIG_')}
+    env = strip_pyinstaller_env(
+        {k: v for k, v in os.environ.items() if not k.startswith('GIT_CONFIG_')}
+    )
     env.update({'GIT_TERMINAL_PROMPT': '0', 'GIT_ASKPASS': '', 'SSH_ASKPASS': ''})
     if isolated:
         env.update({'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'})

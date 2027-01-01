@@ -523,7 +523,12 @@ def test_host_env_drops_the_bundles_library_path(monkeypatch):
     monkeypatch.setattr(sys, 'frozen', True, raising=False)
     monkeypatch.setenv('LD_LIBRARY_PATH', '/opt/cognitrix-engine/_internal')
     monkeypatch.setenv('LD_LIBRARY_PATH_ORIG', '/usr/lib/custom')
-    assert su.host_env()['LD_LIBRARY_PATH'] == '/usr/lib/custom'
+    monkeypatch.setenv('_PYI_LINUX_PROCESS_NAME', 'cognitrix-engine')
+    monkeypatch.setenv('SSL_CERT_FILE', '/opt/cognitrix-engine/_internal/certifi/cacert.pem')
+    env = su.host_env()
+    assert env['LD_LIBRARY_PATH'] == '/usr/lib/custom'
+    assert '_PYI_LINUX_PROCESS_NAME' not in env
+    assert 'SSL_CERT_FILE' not in env
     monkeypatch.delenv('LD_LIBRARY_PATH_ORIG')
     assert 'LD_LIBRARY_PATH' not in su.host_env()
 
