@@ -558,6 +558,11 @@ function asStr(value: unknown, fallback = ''): string {
   return fallback;
 }
 
+function asNonEmptyStr(value: unknown): string | undefined {
+  const s = asStr(value, '');
+  return s.length > 0 ? s : undefined;
+}
+
 function collectNodeText(children: VNode[] | undefined, depth = 0): string {
   if (!Array.isArray(children) || depth > 4) return '';
   const parts: string[] = [];
@@ -795,7 +800,12 @@ function renderVElementToMarkdown(
     }
 
     case 'ArtifactImage': {
-      const nodeId = asStr(props.nodeId ?? props.artifactId ?? props.fileId ?? node.key, '');
+      const nodeId =
+        asNonEmptyStr(props.artifactId) ??
+        asNonEmptyStr(props.nodeId) ??
+        asNonEmptyStr(props.id) ??
+        asNonEmptyStr(props.fileId) ??
+        (typeof node.key === 'string' && node.key.trim().length > 0 ? node.key.trim() : '');
       const hydration = nodeId ? hydrations[nodeId] : undefined;
       const data = hydration?.status === 'ready' && isPlainRecord(hydration.data) ? hydration.data : {};
       const url = asStr(data.url ?? data.src, '');
@@ -804,7 +814,12 @@ function renderVElementToMarkdown(
     }
 
     case 'FilePreview': {
-      const nodeId = asStr(props.nodeId ?? props.artifactId ?? props.fileId ?? node.key, '');
+      const nodeId =
+        asNonEmptyStr(props.fileId) ??
+        asNonEmptyStr(props.artifactId) ??
+        asNonEmptyStr(props.nodeId) ??
+        asNonEmptyStr(props.id) ??
+        (typeof node.key === 'string' && node.key.trim().length > 0 ? node.key.trim() : '');
       const hydration = nodeId ? hydrations[nodeId] : undefined;
       const data = hydration?.status === 'ready' && isPlainRecord(hydration.data) ? hydration.data : {};
       const filename = asStr(data.filename ?? data.name ?? props.filename, 'File');

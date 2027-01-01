@@ -165,6 +165,92 @@ describe('uiBlockRegistry', () => {
     expect(saved).toEqual({ id: 'art-77', title: 'Runway Model' });
   });
 
+  it('matches live PrimitiveRenderer hydration ID lookup and precedence for ArtifactImage and FilePreview snapshots', () => {
+    act(() => {
+      registerUiBlock({
+        blockId: 'blk-media',
+        sessionId: 'sess-media',
+        title: 'Media Snapshot',
+        source: 'export default function App() { return <Stack />; }',
+        rev: 1,
+        complete: true,
+        hydrations: {
+          'img-by-id': {
+            nodeId: 'img-by-id',
+            status: 'ready',
+            data: { url: 'https://example.com/by-id.png', alt: 'By ID' },
+          },
+          'file-by-id': {
+            nodeId: 'file-by-id',
+            status: 'ready',
+            data: { filename: 'summary.pdf', url: 'https://example.com/summary.pdf' },
+          },
+          'art-pref': {
+            nodeId: 'art-pref',
+            status: 'ready',
+            data: { url: 'https://example.com/art-pref.png', alt: 'Artifact Preferred' },
+          },
+          'node-loser': {
+            nodeId: 'node-loser',
+            status: 'ready',
+            data: { url: 'https://example.com/node-loser.png', alt: 'Node Loser' },
+          },
+          'file-pref': {
+            nodeId: 'file-pref',
+            status: 'ready',
+            data: { filename: 'preferred.csv', url: 'https://example.com/preferred.csv' },
+          },
+          'art-loser': {
+            nodeId: 'art-loser',
+            status: 'ready',
+            data: { filename: 'loser.csv', url: 'https://example.com/loser.csv' },
+          },
+        },
+        lastVNode: {
+          kind: 'element',
+          tag: 'Stack',
+          props: {},
+          children: [
+            {
+              kind: 'element',
+              tag: 'ArtifactImage',
+              props: { id: 'img-by-id' },
+              children: [],
+            },
+            {
+              kind: 'element',
+              tag: 'FilePreview',
+              props: { id: 'file-by-id' },
+              children: [],
+            },
+            {
+              kind: 'element',
+              tag: 'ArtifactImage',
+              props: { artifactId: 'art-pref', nodeId: 'node-loser', id: 'img-by-id' },
+              children: [],
+            },
+            {
+              kind: 'element',
+              tag: 'FilePreview',
+              props: { fileId: 'file-pref', artifactId: 'art-loser', nodeId: 'node-loser', id: 'file-by-id' },
+              children: [],
+            },
+          ],
+        },
+      });
+    });
+
+    const record = getUiBlock('sess-media', 'blk-media')!;
+    const md = renderUiBlockToMarkdown(record);
+    expect(md).toContain('![By ID](https://example.com/by-id.png)');
+    expect(md).toContain('- [summary.pdf](https://example.com/summary.pdf)');
+    expect(md).toContain('![Artifact Preferred](https://example.com/art-pref.png)');
+    expect(md).toContain('- [preferred.csv](https://example.com/preferred.csv)');
+    expect(md).not.toContain('Node Loser');
+    expect(md).not.toContain('loser.csv');
+    expect(md).not.toContain('- **File:** File');
+  });
+
   it('provides a lazy shared QuickJsWorkerPool singleton with test override & reset', () => {
     const customPool = makePool({ workerFactory: () => createRealQuickJsTestWorker() });
     setSharedQuickJsWorkerPoolForTest(customPool);
