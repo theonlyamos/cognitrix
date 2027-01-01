@@ -1109,4 +1109,157 @@ describe('VdomHost turn-scoped keys & live peer sync (H2, L1)', () => {
       patchSpy.mockRestore();
     }
   });
+
+  it('does not permanently fault when a deferred incomplete-source mount error resolves after a valid complete update arrives', async () => {
+    const deferredMounts: Array<() => void> = [];
+    let deferredFirst = false;
+    const pool = makePool({
+      watchdogMs: 5_000,
+      workerFactory: () =>
+        createRealQuickJsTestWorker({
+          deferResponse: (req, deliver) => {
+            if (req.type === 'mount' && !deferredFirst) {
+              deferredFirst = true;
+              deferredMounts.push(deliver);
+              return true;
+            }
+            return false;
+          },
+        }),
+    });
+
+    const partialBroken = `
+      export default function App() {
+        return <Metric label="Ready" value="42"
+    `;
+    const finalValid = `
+      export default function App() {
+        return <Metric label="Ready" value="42" />;
+      }
+    `;
+
+    const { rerender } = render(
+      <VdomHost
+        blockId="defer-syntax-1"
+        source={partialBroken}
+        rev={1}
+        complete={false}
+        pool={pool}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(deferredMounts).toHaveLength(1);
+    });
+
+    // Final valid source arrives while the incomplete rev=1 mount is still in flight.
+    rerender(
+      <VdomHost
+        blockId="defer-syntax-1"
+        source={finalValid}
+        rev={2}
+        complete
+        pool={pool}
+      />,
+    );
+
+    // Release the stale rev=1 syntax-error response.
+    act(() => {
+      deferredMounts[0]();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('Ready')).toBeInTheDocument();
+      expect(screen.getByText('42')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('vdom-host-fault')).not.toBeInTheDocument();
+  });
+
+  it('applies saved server card state that arrives while the initial worker mount is still in flight', async () => {
+    const deferredMounts: Array<() => void> = [];
+    let deferredFirst = false;
+    const pool = makePool({
+      watchdogMs: 5_000,
+      workerFactory: () =>
+        createRealQuickJsTestWorker({
+          deferResponse: (req, deliver) => {
+            if (req.type === 'mount' && !deferredFirst) {
+              deferredFirst = true;
+              deferredMounts.push(deliver);
+              return true;
+            }
+            return false;
+          },
+        }),
+    });
+
+    const sessionId = 'sess-hydrate-inflight';
+    const blockId = 'ui-block-inflight';
+    const scope = 'turn-inflight';
+    const cardId = uiBlockCardStateId(blockId, scope);
+
+    let resolveGet!: (value: { data: { states: Record<string, Record<string, unknown>> } }) => void;
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveGet = resolve as typeof resolveGet;
+        }) as ReturnType<typeof api.get>,
+    );
+    const patchSpy = vi.spyOn(api, 'patch').mockResolvedValue({ data: {} } as never);
+
+    try {
+      const hydratePromise = hydrateSessionCardStates(sessionId);
+
+      const source = `
+        export default function SavedSlider() {
+          const [rate, setRate] = useState(10);
+          return (
+            <Stack gap="sm">
+              <Metric label="Inflight Rate" value={rate} unit="%" />
+              <Slider label="Inflight Rate Slider" min={0} max={100} value={rate} onChange={setRate} />
+            </Stack>
+          );
+        }
+      `;
+
+      render(
+        <VdomHost
+          sessionId={sessionId}
+          blockId={blockId}
+          scope={scope}
+          source={source}
+          rev={1}
+          complete
+          layoutMode="inline"
+          pool={pool}
+        />,
+      );
+
+      // Wait until the first pool.mount() is in flight with default state (before GET finishes).
+      await waitFor(() => {
+        expect(deferredMounts).toHaveLength(1);
+      });
+
+      // Server hydration finishes WHILE the initial mount is still in flight.
+      await act(async () => {
+        resolveGet({ data: { states: { [cardId]: { 'root#0': 75 } } } });
+        await hydratePromise;
+      });
+
+      // Now the initial mount resolves with default state (10).
+      act(() => {
+        deferredMounts[0]();
+      });
+
+      // Widget must remount with hydrated server state (75), not stay stuck at 10.
+      await waitFor(() => {
+        expect(screen.getByRole('slider', { name: /Inflight Rate Slider/i })).toHaveValue('75');
+      });
+      expect(getCardOverrides(sessionId, cardId)).toEqual({ 'root#0': 75 });
+      expect(patchSpy).not.toHaveBeenCalled();
+    } finally {
+      getSpy.mockRestore();
+      patchSpy.mockRestore();
+    }
+  });
 });

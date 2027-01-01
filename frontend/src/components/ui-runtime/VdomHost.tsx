@@ -332,8 +332,10 @@ export function VdomHost({
 
   const lastSentSourceRef = useRef<string | undefined>(undefined);
   const lastSentRevRef = useRef<number>(0);
+  const codeSyncSeqRef = useRef<number>(0);
   const lastForwardedHydrationsRef = useRef<Record<string, HydrationPayload>>({});
   const pendingStreamSyntaxErrRef = useRef<FaultState | null>(null);
+  const pendingHydratedStateRef = useRef<Record<string, unknown> | null>(null);
 
   const sourceRef = useRef(source);
   sourceRef.current = source;
@@ -384,6 +386,7 @@ export function VdomHost({
   const hasUserInteractedRef = useRef(false);
   useEffect(() => {
     hasUserInteractedRef.current = false;
+    pendingHydratedStateRef.current = null;
   }, [sessionId, blockId, scope]);
   useEffect(() => {
     syncRevisionRef.current = 0;
@@ -393,7 +396,10 @@ export function VdomHost({
       syncRevisionRef.current = message.revision;
       if (jsonEqual(latestStateSnapshotRef.current, message.state)) return;
       latestStateSnapshotRef.current = message.state;
-      if (!hasMountedWorkerRef.current) return; // mounts with the registry state
+      if (!hasMountedWorkerRef.current) {
+        pendingHydratedStateRef.current = message.state;
+        return; // mounts with the registry state, or remounts once in-flight mount settles
+      }
       // The peer already stored this state in the registry: remount the guest
       // so it starts from it, keeping the current tree until the new commit.
       preserveTreeOnRemountRef.current = true;
@@ -402,7 +408,7 @@ export function VdomHost({
   }, [sessionId, blockId, scope, hostId]);
 
   // Apply server-hydrated card state if `hydrateSessionCardStates` completes
-  // after this widget has already mounted with its initial hook defaults.
+  // while the worker is mounting or after it has mounted with initial defaults.
   useEffect(() => {
     if (!sessionId || !blockId.trim()) return;
     return subscribeCardState(sessionId, uiBlockCardStateId(blockId, scope), () => {
@@ -419,7 +425,10 @@ export function VdomHost({
         scope,
         { persistState: false },
       );
-      if (!hasMountedWorkerRef.current) return;
+      if (!hasMountedWorkerRef.current) {
+        pendingHydratedStateRef.current = merged;
+        return;
+      }
       preserveTreeOnRemountRef.current = true;
       setSyncEpoch((prev) => prev + 1);
     });
@@ -492,6 +501,7 @@ export function VdomHost({
       response: WorkerResponse,
       eventMeta?: UiEventMeta,
       fromUserEvent = false,
+      evalContext?: { seq: number; complete: boolean },
     ) => {
       if (activeInstanceIdRef.current !== instanceId) return;
 
@@ -505,7 +515,19 @@ export function VdomHost({
           return;
         }
 
-        if (isStreamingSyntaxError(response.code, response.message, response.recoverable, completeRef.current)) {
+        // If a newer source revision is already queued behind this evaluation,
+        // do not permanently fault the host on an error from the superseded source.
+        if (evalContext !== undefined && evalContext.seq < codeSyncSeqRef.current) {
+          pendingStreamSyntaxErrRef.current = null;
+          return;
+        }
+
+        const evalComplete =
+          evalContext !== undefined
+            ? (evalContext.complete || completeRef.current)
+            : completeRef.current;
+
+        if (isStreamingSyntaxError(response.code, response.message, response.recoverable, evalComplete)) {
           pendingStreamSyntaxErrRef.current = {
             code: response.code,
             message: response.message,
@@ -633,6 +655,7 @@ export function VdomHost({
     hasMountedWorkerRef.current = false;
     lastSentSourceRef.current = undefined;
     lastSentRevRef.current = 0;
+    codeSyncSeqRef.current = 0;
     lastForwardedHydrationsRef.current = {};
     mountPromiseRef.current = Promise.resolve();
     codeSyncQueueRef.current = Promise.resolve();
@@ -711,7 +734,9 @@ export function VdomHost({
       lastForwardedHydrationsRef.current = { ...hydrationsRef.current };
     }
 
+    const taskSeq = ++codeSyncSeqRef.current;
     const targetCode = source;
+    const targetComplete = complete;
     const nextTask = codeSyncQueueRef.current.then(async () => {
       if (activeInstanceIdRef.current !== instanceId || faultedRef.current) return;
 
@@ -720,8 +745,10 @@ export function VdomHost({
         const storedOverrides = getUiBlockPersistedState(sessionId, blockId, scope);
         const mergedPersisted = {
           ...(existingRecord?.stateSnapshot ?? {}),
+          ...(pendingHydratedStateRef.current ?? {}),
           ...storedOverrides,
         };
+        pendingHydratedStateRef.current = null;
         const persistedState =
           Object.keys(mergedPersisted).length > 0 ? mergedPersisted : undefined;
         const initHydrations = hydrationsRef.current;
@@ -734,14 +761,35 @@ export function VdomHost({
         if (res.type === 'tree_full' || res.type === 'tree_patch') {
           hasMountedWorkerRef.current = true;
           lastForwardedHydrationsRef.current = { ...(initHydrations ?? {}) };
+          const pendingAfterMount = pendingHydratedStateRef.current;
+          if (pendingAfterMount && !hasUserInteractedRef.current) {
+            pendingHydratedStateRef.current = null;
+            latestStateSnapshotRef.current = pendingAfterMount;
+            updateUiBlockRuntime(
+              sessionId,
+              blockId,
+              { stateSnapshot: pendingAfterMount },
+              scope,
+              { persistState: false },
+            );
+            preserveTreeOnRemountRef.current = true;
+            setSyncEpoch((prev) => prev + 1);
+            return;
+          }
         }
-        applyWorkerResponse(instanceId, res);
+        applyWorkerResponse(instanceId, res, undefined, false, {
+          seq: taskSeq,
+          complete: targetComplete,
+        });
         return;
       }
 
       const res = await pool.updateCode(instanceId, targetCode, nextRev);
       if (activeInstanceIdRef.current !== instanceId) return;
-      applyWorkerResponse(instanceId, res);
+      applyWorkerResponse(instanceId, res, undefined, false, {
+        seq: taskSeq,
+        complete: targetComplete,
+      });
     });
     codeSyncQueueRef.current = nextTask;
     if (!hasMountedWorkerRef.current) {
