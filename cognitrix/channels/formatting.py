@@ -360,10 +360,24 @@ class UiStreamMarkdownFilter:
                 self._ui_lines.append(self._line_buf)
                 self._line_buf = ''
             self._ui_open = None
+            self._at_line_start = True
             lowered = self._lower_collected_ui_block(bid, ordinal)
             self._ui_lines.clear()
             return lowered
         rem = self._line_buf
         self._line_buf = ''
+        started_at_line_start = self._at_line_start
         self._at_line_start = True
+        if rem:
+            rem_no_nl = rem.rstrip('\r\n')
+            if self._code_fence is not None:
+                c_char, c_len = self._code_fence
+                if started_at_line_start and _is_closing_fence(rem_no_nl, c_char, c_len):
+                    self._code_fence = None
+            elif '<think>' in rem.lower() or '</think>' in rem.lower() or self._think_depth > 0:
+                for tm in _THINK_TAG_RE.finditer(rem):
+                    if tm.group(0).lower() == '<think>':
+                        self._think_depth += 1
+                    elif self._think_depth > 0:
+                        self._think_depth -= 1
         return rem

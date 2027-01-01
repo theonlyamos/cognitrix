@@ -589,6 +589,32 @@ def test_stream_markdown_filter_does_not_open_ui_block_mid_line():
     assert flt.flush() == ''
 
 
+def test_stream_markdown_filter_flush_resolves_buffered_closing_fence_and_think():
+    flt = UiStreamMarkdownFilter()
+    first = flt.feed('```python\nprint(1)\n```') + flt.flush()
+    assert first == '```python\nprint(1)\n```'
+
+    second = (
+        flt.feed('\n```cognitrix-ui id="after-flush"\n<Metric label="After" value="100" />\n```\n')
+        + flt.flush()
+    )
+    assert 'cognitrix-ui' not in second
+    assert '<Metric' not in second
+    assert '**After**: 100' in second
+
+    # Buffered closing </think> without trailing newline also clears think depth on flush.
+    flt2 = UiStreamMarkdownFilter()
+    t1 = flt2.feed('<think>internal\n</think>') + flt2.flush()
+    assert t1 == '<think>internal\n</think>'
+    t2 = (
+        flt2.feed('\n```cognitrix-ui id="after-think"\n<Metric label="Clear" value="ok" />\n```\n')
+        + flt2.flush()
+    )
+    assert 'cognitrix-ui' not in t2
+    assert '<Metric' not in t2
+    assert '**Clear**: ok' in t2
+
+
 # ---------------------------------------------------------------------------
 # 4. Secondary non-web formatters: board mirror, notifications, CLI
 # ---------------------------------------------------------------------------
