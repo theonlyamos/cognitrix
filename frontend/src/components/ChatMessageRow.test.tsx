@@ -667,6 +667,8 @@ describe('ChatMessageRow', () => {
         {
           kind: 'interactive',
           uiBlockId: 'plan-card',
+          // No server turn id on this block: scoped by its message id.
+          uiBlockScope: 'msg-assistant-ui-row',
           sessionId: 'sess-row',
           title: 'Launch Plan',
         },

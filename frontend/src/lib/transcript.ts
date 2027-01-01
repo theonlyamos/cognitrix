@@ -1,9 +1,5 @@
-import {
-  parsePersistedUiBlocks,
-  type ChatMessage,
-  type ToolArtifact,
-  type UiBlockState,
-} from '@/context/SessionContext';
+import type { ChatMessage, ToolArtifact } from '@/context/SessionContext';
+import { parsePersistedUiBlocks, type UiBlockState } from '@/lib/uiBlockParser';
 import { parseCard, type Card } from '@/lib/cards';
 import { parseLookedPage, type SentPage } from '@/lib/pageContent';
 import { parseFileRefs, type ProducedFileRef } from '@/lib/producedFiles';

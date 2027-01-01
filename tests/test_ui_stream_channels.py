@@ -548,6 +548,47 @@ def test_stream_markdown_filter_streams_prose_without_buffering():
     assert flt.flush() == ''
 
 
+def _feed_all(chunks: list[str]) -> str:
+    flt = UiStreamMarkdownFilter()
+    return ''.join(flt.feed(chunk) for chunk in chunks) + flt.flush()
+
+
+def test_stream_markdown_filter_buffers_closing_fence_with_trailing_whitespace():
+    out = _feed_all([
+        '```python\n',
+        'print(1)\n``` ',
+        '\n```cognitrix-ui id="a"\n<Metric label="Total" value="42" />\n```\n',
+    ])
+    assert '```python\nprint(1)\n``` \n' in out
+    assert 'cognitrix-ui' not in out
+    assert '<Metric' not in out
+    assert '**Total**: 42' in out
+
+
+def test_stream_markdown_filter_ignores_fence_markers_mid_line():
+    out = _feed_all([
+        'Wrap code in ',
+        '```js fences when you quote it.\n',
+        'Then keep going.\n',
+        '```cognitrix-ui id="c"\n<Metric label="Score" value="7" />\n```\n',
+    ])
+    assert out.startswith('Wrap code in ```js fences when you quote it.\nThen keep going.\n')
+    assert 'cognitrix-ui' not in out
+    assert '<Metric' not in out
+    assert '**Score**: 7' in out
+
+
+def test_stream_markdown_filter_does_not_open_ui_block_mid_line():
+    flt = UiStreamMarkdownFilter()
+    out = [flt.feed('You can emit ')]
+    out.append(flt.feed('```cognitrix-ui blocks in chat.\n'))
+    out.append(flt.feed('Next paragraph one.\n'))
+    # Prose after a mid-line marker streams immediately (nothing held open).
+    assert out[1] == '```cognitrix-ui blocks in chat.\n'
+    assert out[2] == 'Next paragraph one.\n'
+    assert flt.flush() == ''
+
+
 # ---------------------------------------------------------------------------
 # 4. Secondary non-web formatters: board mirror, notifications, CLI
 # ---------------------------------------------------------------------------

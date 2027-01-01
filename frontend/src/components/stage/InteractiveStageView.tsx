@@ -41,15 +41,19 @@ export function InteractiveStageView({ target, onClose }: InteractiveStageViewPr
   const targetCardId = target.cardId ?? '';
   const isUiBlockTarget = Boolean(target.uiBlockId);
 
-  const sessionBlock = useUiBlock(resolvedSessionId, targetUiBlockId);
-  const localBlock = useUiBlock(undefined, targetUiBlockId);
+  // The originating turn/message scope: block ids restart every turn.
+  const targetUiBlockScope = target.uiBlockScope;
+  const sessionBlock = useUiBlock(resolvedSessionId, targetUiBlockId, targetUiBlockScope);
+  const localBlock = useUiBlock(undefined, targetUiBlockId, targetUiBlockScope);
   const uiBlock = isUiBlockTarget ? (sessionBlock ?? localBlock) : undefined;
 
   const sessionCard = useInteractiveCard(resolvedSessionId, isUiBlockTarget ? '' : targetCardId);
   const localCard = useInteractiveCard(undefined, isUiBlockTarget ? '' : targetCardId);
   const card = isUiBlockTarget ? undefined : (sessionCard ?? localCard);
 
-  const activeTargetId = target.uiBlockId ?? target.cardId ?? '';
+  const activeTargetId = target.uiBlockId
+    ? `${targetUiBlockScope ? `${targetUiBlockScope}/` : ''}${target.uiBlockId}`
+    : target.cardId ?? '';
 
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState<{ id: string; title: string } | null>(null);
@@ -99,8 +103,8 @@ export function InteractiveStageView({ target, onClose }: InteractiveStageViewPr
       let created: { id: string; title: string };
       if (uiBlock) {
         const latestRecord =
-          getUiBlock(sessionAtStart, uiBlock.blockId) ??
-          getUiBlock(undefined, uiBlock.blockId) ??
+          getUiBlock(sessionAtStart, uiBlock.blockId, uiBlock.scope) ??
+          getUiBlock(undefined, uiBlock.blockId, uiBlock.scope) ??
           uiBlock;
         const hasSnapshot = Object.keys(latestRecord.stateSnapshot).length > 0;
         created = await saveUiBlockAsArtifact(
@@ -223,8 +227,9 @@ export function InteractiveStageView({ target, onClose }: InteractiveStageViewPr
         <div className="mx-auto w-full max-w-4xl">
           {uiBlock ? (
             <VdomHost
-              sessionId={resolvedSessionId}
+              sessionId={uiBlock.sessionId ?? resolvedSessionId}
               blockId={uiBlock.blockId}
+              scope={uiBlock.scope}
               title={uiBlock.title}
               source={uiBlock.source}
               rev={uiBlock.rev}

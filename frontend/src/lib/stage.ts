@@ -105,6 +105,8 @@ export type StageTarget =
       kind: 'interactive';
       cardId?: string;
       uiBlockId?: string;
+      /** Originating turn/message scope of `uiBlockId` (block ids restart per turn). */
+      uiBlockScope?: string;
       sessionId?: string;
       title?: string;
       label?: string;
@@ -580,10 +582,15 @@ export function normalizeStageTarget(raw: unknown): StageTarget | null {
       if (!cardId && !uiBlockId) return null;
       const sessionId = sanitizeId(raw.sessionId ?? raw.session_id);
       const title = sanitizeLabel(raw.title);
+      const rawScope = raw.uiBlockScope ?? raw.ui_block_scope;
+      const hasRawScope = rawScope !== undefined && rawScope !== null && String(rawScope).trim() !== '';
+      const uiBlockScope = uiBlockId ? sanitizeId(rawScope) : undefined;
+      if (uiBlockId && hasRawScope && !uiBlockScope) return null;
       return withLabel({
         kind: 'interactive',
         ...(cardId ? { cardId } : {}),
         ...(uiBlockId ? { uiBlockId } : {}),
+        ...(uiBlockScope ? { uiBlockScope } : {}),
         ...(sessionId ? { sessionId } : {}),
         ...(title ? { title } : {}),
       });
@@ -634,7 +641,7 @@ export function stageTargetKey(target: StageTarget): string {
       return 'files:inspector';
     case 'interactive':
       return target.uiBlockId
-        ? `interactive:ui:${target.uiBlockId}`
+        ? `interactive:ui:${target.uiBlockScope ? `${target.uiBlockScope}/` : ''}${target.uiBlockId}`
         : `interactive:${target.cardId}`;
   }
 }

@@ -10,6 +10,8 @@ const MAX_STATE_MIRROR_KEYS = 64;
 export interface UiBlockRecord {
   blockId: string;
   sessionId?: string;
+  /** Originating turn/message scope (block ids restart every turn). */
+  scope?: string;
   title?: string;
   source: string;
   rev: number;
@@ -24,6 +26,7 @@ export interface UiBlockRecord {
 export interface UiBlockRecordInput {
   blockId: string;
   sessionId?: string;
+  scope?: string;
   title?: string;
   source: string;
   rev?: number;
@@ -114,11 +117,12 @@ function mirrorStateSnapshotToCardStore(
   sessionId: string | undefined,
   blockId: string,
   stateSnapshot: Record<string, unknown>,
+  scope?: string,
 ): void {
   const keys = Object.keys(stateSnapshot);
   if (keys.length === 0) return;
 
-  const storeCardId = uiBlockCardStateId(blockId);
+  const storeCardId = uiBlockCardStateId(blockId, scope);
   const existing = getCardOverrides(sessionId, storeCardId);
   const delta: Record<string, unknown> = {};
   let changed = false;
@@ -147,38 +151,59 @@ function enforceLruLimit(): void {
   }
 }
 
-/** Canonical storage key for a live Phase 2 UI block in the Stage/host registry. */
+function cleanScope(scope: string | null | undefined): string | undefined {
+  if (typeof scope !== 'string') return undefined;
+  const trimmed = scope.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function cleanSessionId(sessionId: string | null | undefined): string | undefined {
+  return typeof sessionId === 'string' && sessionId.trim() && sessionId.trim() !== 'local'
+    ? sessionId.trim()
+    : undefined;
+}
+
+/**
+ * Canonical storage key for a live Phase 2 UI block in the Stage/host registry.
+ *
+ * Block ids restart every turn (`ui-block-1`...), so blocks are scoped by
+ * their originating turn/message (`scope`) as well as the session. `/` never
+ * appears in a session id, scope or block id, so scoped keys can't collide
+ * with unscoped ones.
+ */
 export function uiBlockKey(
   sessionId: string | null | undefined,
   blockId: string,
+  scope?: string | null,
 ): string {
-  const scope = sessionId && sessionId.trim() ? sessionId.trim() : 'local';
-  return `${scope}:${blockId}`;
+  const session = sessionId && sessionId.trim() ? sessionId.trim() : 'local';
+  const turn = cleanScope(scope);
+  return turn ? `${session}:${turn}/${blockId}` : `${session}:${blockId}`;
 }
 
 /** Namespaced `cardStateStore` ID for persisting live Phase 2 block state across Stage pop-out & reloads. */
-export function uiBlockCardStateId(blockId: string): string {
+export function uiBlockCardStateId(blockId: string, scope?: string | null): string {
   const cleanId = blockId.trim() || 'ui-block';
-  return `ui:${cleanId}`;
+  const turn = cleanScope(scope);
+  return turn ? `ui:${turn}/${cleanId}` : `ui:${cleanId}`;
 }
 
 /** Read persisted user state overrides for a Phase 2 UI block from `cardStateStore`. */
 export function getUiBlockPersistedState(
   sessionId: string | null | undefined,
   blockId: string,
+  scope?: string | null,
 ): Record<string, unknown> {
   if (!blockId.trim()) return {};
-  return getCardOverrides(sessionId, uiBlockCardStateId(blockId));
+  return getCardOverrides(sessionId, uiBlockCardStateId(blockId, scope));
 }
 
 /** Register or update a Phase 2 UI block record in-place and notify subscribers. */
 export function registerUiBlock(input: UiBlockRecordInput): string {
   const blockId = input.blockId.trim() || 'ui-block';
-  const sessionId =
-    typeof input.sessionId === 'string' && input.sessionId.trim() && input.sessionId.trim() !== 'local'
-      ? input.sessionId.trim()
-      : undefined;
-  const key = uiBlockKey(sessionId, blockId);
+  const sessionId = cleanSessionId(input.sessionId);
+  const scope = cleanScope(input.scope);
+  const key = uiBlockKey(sessionId, blockId, scope);
   const existing = registry.get(key);
 
   const nextStateSnapshot =
@@ -186,7 +211,7 @@ export function registerUiBlock(input: UiBlockRecordInput): string {
       ? cloneJsonRecord(input.stateSnapshot)
       : existing
         ? existing.stateSnapshot
-        : getUiBlockPersistedState(sessionId, blockId);
+        : getUiBlockPersistedState(sessionId, blockId, scope);
 
   const nextHydrations =
     input.hydrations !== undefined
@@ -198,6 +223,7 @@ export function registerUiBlock(input: UiBlockRecordInput): string {
   const nextRecord: UiBlockRecord = {
     blockId,
     ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(scope !== undefined ? { scope } : {}),
     ...(input.title !== undefined ? { title: input.title } : existing?.title !== undefined ? { title: existing.title } : {}),
     source: input.source,
     rev: input.rev ?? existing?.rev ?? 1,
@@ -228,7 +254,7 @@ export function registerUiBlock(input: UiBlockRecordInput): string {
   enforceLruLimit();
 
   if (input.stateSnapshot !== undefined) {
-    mirrorStateSnapshotToCardStore(sessionId, blockId, nextRecord.stateSnapshot);
+    mirrorStateSnapshotToCardStore(sessionId, blockId, nextRecord.stateSnapshot, scope);
   }
 
   emit();
@@ -240,23 +266,23 @@ export function updateUiBlockRuntime(
   sessionId: string | null | undefined,
   blockId: string,
   patch: UiBlockRuntimePatch,
+  scope?: string | null,
 ): UiBlockRecord | undefined {
   if (!blockId.trim()) return undefined;
-  const cleanSession =
-    typeof sessionId === 'string' && sessionId.trim() && sessionId.trim() !== 'local'
-      ? sessionId.trim()
-      : undefined;
-  const key = uiBlockKey(cleanSession, blockId);
+  const cleanSession = cleanSessionId(sessionId);
+  const turn = cleanScope(scope);
+  const key = uiBlockKey(cleanSession, blockId, turn);
   const existing = registry.get(key);
 
   const base: UiBlockRecord = existing ?? {
     blockId: blockId.trim(),
     ...(cleanSession !== undefined ? { sessionId: cleanSession } : {}),
+    ...(turn !== undefined ? { scope: turn } : {}),
     source: patch.source ?? '',
     rev: patch.rev ?? 1,
     complete: patch.complete ?? false,
     hydrations: {},
-    stateSnapshot: getUiBlockPersistedState(cleanSession, blockId),
+    stateSnapshot: getUiBlockPersistedState(cleanSession, blockId, turn),
     lastVNode: null,
   };
 
@@ -289,7 +315,7 @@ export function updateUiBlockRuntime(
   enforceLruLimit();
 
   if (patch.stateSnapshot !== undefined) {
-    mirrorStateSnapshotToCardStore(cleanSession, blockId, nextRecord.stateSnapshot);
+    mirrorStateSnapshotToCardStore(cleanSession, blockId, nextRecord.stateSnapshot, turn);
   }
 
   emit();
@@ -300,18 +326,38 @@ export function updateUiBlockRuntime(
 export function getUiBlock(
   sessionId: string | null | undefined,
   blockId: string,
+  scope?: string | null,
 ): UiBlockRecord | undefined {
   if (!blockId) return undefined;
-  return registry.get(uiBlockKey(sessionId, blockId));
+  return registry.get(uiBlockKey(sessionId, blockId, scope));
+}
+
+/**
+ * The most recently registered record for `(sessionId, blockId)` in any scope.
+ * Used when a Stage target carries no scope (e.g. restored from a URL).
+ */
+export function findLatestUiBlock(
+  sessionId: string | null | undefined,
+  blockId: string,
+): UiBlockRecord | undefined {
+  if (!blockId) return undefined;
+  const unscoped = registry.get(uiBlockKey(sessionId, blockId));
+  const session = cleanSessionId(sessionId);
+  let latest: UiBlockRecord | undefined;
+  for (const record of registry.values()) {
+    if (record.blockId === blockId && record.sessionId === session) latest = record;
+  }
+  return latest ?? unscoped;
 }
 
 /** Remove a single registered Phase 2 UI block record. */
 export function unregisterUiBlock(
   sessionId: string | null | undefined,
   blockId: string,
+  scope?: string | null,
 ): void {
   if (!blockId) return;
-  const key = uiBlockKey(sessionId, blockId);
+  const key = uiBlockKey(sessionId, blockId, scope);
   if (registry.delete(key)) {
     emit();
   }
@@ -324,17 +370,81 @@ export function clearUiBlockRegistry(): void {
   emit();
 }
 
-/** React hook subscribing to a single Phase 2 UI block record by `(sessionId, blockId)`. */
+/**
+ * React hook subscribing to a single Phase 2 UI block record by
+ * `(sessionId, blockId, scope)`. Without a scope it resolves the latest record
+ * for the block id in the session (see `findLatestUiBlock`).
+ */
 export function useUiBlock(
   sessionId: string | null | undefined,
   blockId: string,
+  scope?: string | null,
 ): UiBlockRecord | undefined {
-  const key = blockId ? uiBlockKey(sessionId, blockId) : '';
-  return useSyncExternalStore(
-    subscribe,
-    () => (key ? registry.get(key) : undefined),
-    () => (key ? registry.get(key) : undefined),
-  );
+  const turn = cleanScope(scope);
+  const read = () => {
+    if (!blockId) return undefined;
+    return turn ? registry.get(uiBlockKey(sessionId, blockId, turn)) : findLatestUiBlock(sessionId, blockId);
+  };
+  return useSyncExternalStore(subscribe, read, read);
+}
+
+// ---------------------------------------------------------------------------
+// Live state sync between hosts showing the same scoped block
+// ---------------------------------------------------------------------------
+
+/** A user-driven state change one live `VdomHost` published for its peers. */
+export interface UiBlockStateSync {
+  /** Publishing host instance; hosts ignore their own messages. */
+  origin: string;
+  /** Per-key monotonically increasing revision; stale messages are dropped. */
+  revision: number;
+  state: Record<string, unknown>;
+}
+
+const stateSyncListeners = new Map<string, Set<(message: UiBlockStateSync) => void>>();
+const stateSyncRevisions = new Map<string, number>();
+
+/**
+ * Publish a state change from one live host to the other hosts mounted for the
+ * same scoped block (inline and Stage pop-out). Returns the new revision.
+ */
+export function publishUiBlockState(
+  sessionId: string | null | undefined,
+  blockId: string,
+  scope: string | null | undefined,
+  origin: string,
+  state: Record<string, unknown>,
+): number {
+  const key = uiBlockKey(cleanSessionId(sessionId), blockId, scope);
+  const revision = (stateSyncRevisions.get(key) ?? 0) + 1;
+  stateSyncRevisions.set(key, revision);
+  const message: UiBlockStateSync = { origin, revision, state: cloneJsonRecord(state) };
+  for (const listener of Array.from(stateSyncListeners.get(key) ?? [])) {
+    listener(message);
+  }
+  return revision;
+}
+
+/** Subscribe a live host to peer state changes for a scoped block. */
+export function subscribeUiBlockState(
+  sessionId: string | null | undefined,
+  blockId: string,
+  scope: string | null | undefined,
+  listener: (message: UiBlockStateSync) => void,
+): () => void {
+  const key = uiBlockKey(cleanSessionId(sessionId), blockId, scope);
+  let set = stateSyncListeners.get(key);
+  if (!set) {
+    set = new Set();
+    stateSyncListeners.set(key, set);
+  }
+  set.add(listener);
+  return () => {
+    const current = stateSyncListeners.get(key);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) stateSyncListeners.delete(key);
+  };
 }
 
 /**
@@ -363,6 +473,8 @@ export function resetUiBlockRegistryForTest(): void {
     sharedPool.dispose();
     sharedPool = null;
   }
+  stateSyncListeners.clear();
+  stateSyncRevisions.clear();
   if (registry.size > 0) {
     registry.clear();
     emit();

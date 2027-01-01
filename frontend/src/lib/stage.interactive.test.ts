@@ -829,3 +829,80 @@ describe('Phase 2 uiBlockId Stage integration', () => {
     }
   });
 });
+
+describe('Phase 2 turn-scoped uiBlock Stage targets (H2)', () => {
+  it('keeps uiBlockScope on interactive targets and gives each turn its own Stage key', () => {
+    const turnA = normalizeStageTarget({
+      kind: 'interactive',
+      uiBlockId: 'ui-block-1',
+      uiBlockScope: 'tturna',
+      sessionId: 'sess-ui',
+    });
+    const turnB = normalizeStageTarget({
+      kind: 'interactive',
+      uiBlockId: 'ui-block-1',
+      ui_block_scope: 'tturnb',
+      sessionId: 'sess-ui',
+    });
+    expect(turnA).toEqual({ kind: 'interactive', uiBlockId: 'ui-block-1', uiBlockScope: 'tturna', sessionId: 'sess-ui' });
+    expect(turnB).toMatchObject({ uiBlockScope: 'tturnb' });
+    expect(stageTargetKey(turnA!)).toBe('interactive:ui:tturna/ui-block-1');
+    expect(stageTargetKey(turnA!)).not.toBe(stageTargetKey(turnB!));
+    // Unscoped targets keep their existing key; an unsafe scope is rejected.
+    expect(stageTargetKey(normalizeStageTarget({ kind: 'interactive', uiBlockId: 'ui-block-1' })!)).toBe(
+      'interactive:ui:ui-block-1',
+    );
+    expect(
+      normalizeStageTarget({ kind: 'interactive', uiBlockId: 'ui-block-1', uiBlockScope: '../escape' }),
+    ).toBeNull();
+  });
+
+  it('renders the Stage record of the originating turn when two turns both emitted ui-block-1', async () => {
+    const pool = new QuickJsWorkerPool({ workerFactory: () => createRealQuickJsTestWorker() });
+    setSharedQuickJsWorkerPoolForTest(pool);
+    const source = `
+      export default function StageApp() {
+        const [rate, setRate] = useState(15);
+        return (
+          <Stack gap="md">
+            <Metric label="Growth" value={rate} unit="%" />
+            <Slider label="Rate" min={0} max={100} value={rate} onChange={setRate} />
+          </Stack>
+        );
+      }
+    `;
+    registerUiBlock({
+      blockId: 'ui-block-1', sessionId: 'sess-turns', scope: 'tturna', title: 'Turn A',
+      source, rev: 1, complete: true, stateSnapshot: { 'root#0': 65 },
+    });
+    registerUiBlock({
+      blockId: 'ui-block-1', sessionId: 'sess-turns', scope: 'tturnb', title: 'Turn B',
+      source, rev: 1, complete: true, stateSnapshot: { 'root#0': 20 },
+    });
+
+    try {
+      const { unmount } = render(
+        React.createElement(InteractiveStageView, {
+          target: { kind: 'interactive', uiBlockId: 'ui-block-1', uiBlockScope: 'tturna', sessionId: 'sess-turns' },
+        }),
+      );
+      await waitFor(() => {
+        expect(screen.getByRole('slider', { name: /Rate/i })).toHaveValue('65');
+      });
+      unmount();
+
+      render(
+        React.createElement(InteractiveStageView, {
+          target: { kind: 'interactive', uiBlockId: 'ui-block-1', uiBlockScope: 'tturnb', sessionId: 'sess-turns' },
+        }),
+      );
+      await waitFor(() => {
+        expect(screen.getByRole('slider', { name: /Rate/i })).toHaveValue('20');
+      });
+      expect(getCardOverrides('sess-turns', 'ui:tturna/ui-block-1')).toEqual({ 'root#0': 65 });
+      expect(getCardOverrides('sess-turns', 'ui:tturnb/ui-block-1')).toEqual({ 'root#0': 20 });
+    } finally {
+      pool.dispose();
+    }
+  });
+});

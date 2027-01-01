@@ -212,10 +212,11 @@ export const ChatMessageRow = memo(function ChatMessageRow({
     requestCardAction(actionMessage);
   }, [onSendAction]);
 
-  const handleOpenUiStage = useCallback((blockId: string, title?: string) => {
+  const handleOpenUiStage = useCallback((blockId: string, title?: string, scope?: string) => {
     const target: Record<string, unknown> = {
       kind: 'interactive',
       uiBlockId: blockId,
+      ...(scope ? { uiBlockScope: scope } : {}),
       ...(sessionId ? { sessionId } : {}),
       ...(title ? { title } : {}),
     };

@@ -51,6 +51,7 @@ import { announceAppViewUpdate, appViewFrom, listAppViews, onOpenAppView, type A
 import { onCardAction, parseCard, requestCardAction } from '@/lib/cards';
 import { hydrateSessionCardStates } from '@/lib/cardStateStore';
 import { registerInteractiveCard } from '@/lib/interactiveCardRegistry';
+import { uiBlockScope } from '@/lib/uiBlockParser';
 import { registerUiBlock } from '@/lib/uiBlockRegistry';
 import { copyBackMessage, useChatChanges, type ChangeSource } from '@/lib/fileChanges';
 import { ChangesCards } from '@/components/changes/ChangesCard';
@@ -1896,6 +1897,8 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           registerUiBlock({
             blockId: block.blockId,
             sessionId: sessionId ?? undefined,
+            // Same scope StreamingMessage gives this block's VdomHost.
+            scope: uiBlockScope(block, msg.id),
             title: block.title,
             source: block.source,
             rev: block.rev,

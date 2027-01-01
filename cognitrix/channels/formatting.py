@@ -197,12 +197,18 @@ def _could_open_fence_or_think(rem: str) -> bool:
 
 
 def _could_close_fence(rem: str, marker_char: str) -> bool:
+    """True when a partial line at line start could still close a fence.
+
+    A closing marker run may be followed by spaces/tabs (e.g. ``'``` '``)
+    before the newline, so such partial lines stay buffered until ``\n``.
+    """
     stripped = rem.lstrip(' ')
     if len(rem) - len(stripped) > 3:
         return False
-    if not stripped:
+    core = stripped.rstrip(' \t')
+    if not core:
         return True
-    return all(ch == marker_char for ch in stripped)
+    return all(ch == marker_char for ch in core)
 
 
 class UiStreamMarkdownFilter:
@@ -260,8 +266,26 @@ class UiStreamMarkdownFilter:
             idx = self._line_buf.find('\n')
             line = self._line_buf[:idx + 1]
             self._line_buf = self._line_buf[idx + 1:]
+            # Only the first line may continue a partial line already flushed
+            # mid-line; every following line starts at a line boundary.
+            started_at_line_start = self._at_line_start
             self._at_line_start = True
             line_no_nl = line.rstrip('\r\n')
+
+            if not started_at_line_start:
+                # The rest of a line whose start was already emitted: fences
+                # and <think> openers only count at the start of a line.
+                if self._ui_open is not None:
+                    self._ui_lines.append(line)
+                    continue
+                if self._code_fence is None and self._think_depth > 0:
+                    for tm in _THINK_TAG_RE.finditer(line):
+                        if tm.group(0).lower() == '<think>':
+                            self._think_depth += 1
+                        elif self._think_depth > 0:
+                            self._think_depth -= 1
+                out.append(line)
+                continue
 
             if self._ui_open is not None:
                 self._ui_lines.append(line)

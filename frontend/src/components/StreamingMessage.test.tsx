@@ -1,15 +1,20 @@
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StreamingMessage, partitionMarkdownBlocks, partitionStreamingSegments } from '@/components/StreamingMessage';
 import { ChatMessageRow } from '@/components/ChatMessageRow';
 import type { ChatMessage, UiBlockState } from '@/context/SessionContext';
 import { api } from '@/lib/api';
-import { clearCardStateStoreForTests } from '@/lib/cardStateStore';
+import { clearCardStateStoreForTests, getCardOverrides } from '@/lib/cardStateStore';
 import { QuickJsWorkerPool, type WorkerLike } from '@/lib/quickjsWorkerPool';
-import { resetUiBlockRegistryForTest, setSharedQuickJsWorkerPoolForTest } from '@/lib/uiBlockRegistry';
+import {
+  getUiBlock,
+  resetUiBlockRegistryForTest,
+  setSharedQuickJsWorkerPoolForTest,
+  uiBlockCardStateId,
+} from '@/lib/uiBlockRegistry';
 import type { WorkerRequest } from '@/lib/vdomProtocol';
 import { QuickJsSandboxEngine } from '@/workers/quickjsSandboxEngine';
 
@@ -715,5 +720,196 @@ describe('Phase 2 cognitrix-ui segment partitioning & live VdomHost continuity',
     });
     expect(screen.getByTestId('vdom-host-fallback')).toBeInTheDocument();
     expect(screen.getByText('Safe')).toBeInTheDocument();
+  });
+});
+
+describe('Phase 2 server block matching & turn-scoped state (M1, H2)', () => {
+  const pools: QuickJsWorkerPool[] = [];
+
+  afterEach(() => {
+    while (pools.length > 0) {
+      pools.pop()?.dispose();
+    }
+    resetUiBlockRegistryForTest();
+    clearCardStateStoreForTests();
+    vi.restoreAllMocks();
+  });
+
+  function recordingPool(requests: string[]): QuickJsWorkerPool {
+    const pool = new QuickJsWorkerPool({
+      workerFactory: () => {
+        const inner = createRealQuickJsTestWorker();
+        const worker: WorkerLike = {
+          onmessage: null,
+          onerror: null,
+          postMessage(req: WorkerRequest) {
+            requests.push(JSON.stringify(req));
+            inner.postMessage(req);
+          },
+          terminate() {
+            inner.terminate();
+          },
+        };
+        inner.onmessage = (ev) => worker.onmessage?.(ev);
+        inner.onerror = (ev) => worker.onerror?.(ev);
+        return worker;
+      },
+    });
+    pools.push(pool);
+    setSharedQuickJsWorkerPoolForTest(pool);
+    return pool;
+  }
+
+  it('matches a second tool round fence (ui-block-1 locally) to the server ui-block-2 and renders one widget', async () => {
+    recordingPool([]);
+    const source = 'export default function App() { return <Metric label="Round Two" value="7" />; }';
+    const content = ['Round two result:', '', '```cognitrix-ui', source, '```'].join('\n');
+    const uiBlocks: Record<string, UiBlockState> = {
+      'ui-block-2': {
+        blockId: 'ui-block-2',
+        source,
+        rev: 1,
+        complete: true,
+        hydrations: {},
+        turnId: 'tround',
+      },
+    };
+
+    const { container } = render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-round-2"
+          sessionId="sess-rounds"
+          content={content}
+          streaming={false}
+          uiBlocks={uiBlocks}
+        />,
+      ),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Round Two')).toBeInTheDocument();
+    });
+    expect(screen.getAllByTestId('vdom-host')).toHaveLength(1);
+    const slots = container.querySelectorAll('[data-streaming-ui-block]');
+    expect(slots).toHaveLength(1);
+    expect(slots[0]).toHaveAttribute('data-streaming-ui-block', 'ui-block-2');
+    expect(screen.getAllByText('Round Two')).toHaveLength(1);
+  });
+
+  it('never executes the raw fence body of a block the server rejected under a different id', async () => {
+    const requests: string[] = [];
+    recordingPool(requests);
+    const content = [
+      '```cognitrix-ui',
+      'export default function App() { return <Metric label="RawSecretLabel" value="1" />; }',
+      '```',
+    ].join('\n');
+    const uiBlocks: Record<string, UiBlockState> = {
+      'ui-block-2': {
+        blockId: 'ui-block-2',
+        source: '',
+        rev: 1,
+        complete: true,
+        fallbackReason: 'Rejected by validator',
+        fallbackMarkdown: '### Rejected\n\n- **Safe**: Yes',
+        hydrations: {},
+      },
+    };
+
+    const { container } = render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-rejected"
+          sessionId="sess-rejected"
+          content={content}
+          streaming={false}
+          uiBlocks={uiBlocks}
+        />,
+      ),
+    );
+
+    expect(await screen.findByTestId('vdom-host-fallback')).toBeInTheDocument();
+    expect(screen.getByText('Safe')).toBeInTheDocument();
+    expect(container.querySelectorAll('[data-streaming-ui-block]')).toHaveLength(1);
+    // Give any (wrongly) scheduled mount a chance to run.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.queryByText('RawSecretLabel')).not.toBeInTheDocument();
+    expect(requests.some((r) => r.includes('RawSecretLabel'))).toBe(false);
+
+    // A rejected block with an empty source and no reason is still never run.
+    cleanup();
+    render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-rejected-empty"
+          sessionId="sess-rejected"
+          content={content}
+          streaming={false}
+          uiBlocks={{
+            'ui-block-3': { blockId: 'ui-block-3', source: '', rev: 1, complete: true, hydrations: {} },
+          }}
+        />,
+      ),
+    );
+    expect(await screen.findByTestId('vdom-host-fallback')).toBeInTheDocument();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.queryByText('RawSecretLabel')).not.toBeInTheDocument();
+    expect(requests.some((r) => r.includes('RawSecretLabel'))).toBe(false);
+  });
+
+  it('keeps live state isolated between two turns that both emit ui-block-1', async () => {
+    recordingPool([]);
+    const source = `
+      export default function Counter() {
+        const [rate, setRate] = useState(10);
+        return (
+          <Stack gap="md">
+            <Metric label="Rate" value={rate} />
+            <Slider label="Rate" min={0} max={100} value={rate} onChange={setRate} />
+          </Stack>
+        );
+      }
+    `;
+    const content = '```cognitrix-ui\n' + source + '\n```';
+    const blockFor = (turnId: string): Record<string, UiBlockState> => ({
+      'ui-block-1': { blockId: 'ui-block-1', source, rev: 1, complete: true, hydrations: {}, turnId },
+    });
+
+    render(
+      wrap(
+        <>
+          <StreamingMessage
+            stableId="msg-turn-a"
+            sessionId="sess-turns"
+            content={content}
+            streaming={false}
+            uiBlocks={blockFor('tturna')}
+          />
+          <StreamingMessage
+            stableId="msg-turn-b"
+            sessionId="sess-turns"
+            content={content}
+            streaming={false}
+            uiBlocks={blockFor('tturnb')}
+          />
+        </>,
+      ),
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('slider', { name: /Rate/i })).toHaveLength(2);
+    });
+    const [sliderA, sliderB] = screen.getAllByRole('slider', { name: /Rate/i });
+    fireEvent.change(sliderA, { target: { value: '42' } });
+
+    await waitFor(() => {
+      expect(getUiBlock('sess-turns', 'ui-block-1', 'tturna')?.stateSnapshot).toEqual({ 'root#0': 42 });
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(sliderB).toHaveValue('10');
+    expect(getUiBlock('sess-turns', 'ui-block-1', 'tturnb')?.stateSnapshot).toEqual({ 'root#0': 10 });
+    expect(getCardOverrides('sess-turns', uiBlockCardStateId('ui-block-1', 'tturna'))).toEqual({ 'root#0': 42 });
+    expect(getCardOverrides('sess-turns', uiBlockCardStateId('ui-block-1', 'tturnb'))['root#0']).not.toBe(42);
   });
 });

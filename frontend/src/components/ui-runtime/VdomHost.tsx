@@ -25,8 +25,10 @@ import {
   getSharedQuickJsWorkerPool,
   getUiBlock,
   getUiBlockPersistedState,
+  publishUiBlockState,
   registerUiBlock,
   saveUiBlockAsArtifact,
+  subscribeUiBlockState,
   uiBlockKey,
   updateUiBlockRuntime,
   type UiBlockRecord,
@@ -62,6 +64,11 @@ const CONTROL_ENVELOPE_KEYS = new Set(['value', 'checked', 'controlId', 'inputSe
 export interface VdomHostProps {
   sessionId?: string;
   blockId: string;
+  /**
+   * Originating turn/message scope. Block ids restart every turn, so the
+   * registry and persisted card state are keyed by `(sessionId, scope, blockId)`.
+   */
+  scope?: string;
   title?: string;
   source: string;
   rev?: number;
@@ -71,7 +78,7 @@ export interface VdomHostProps {
   fallbackReason?: string;
   layoutMode?: 'inline' | 'stage';
   onSendAction?: (message: string) => void;
-  onOpenStage?: (blockId: string, title?: string) => void;
+  onOpenStage?: (blockId: string, title?: string, scope?: string) => void;
   pool?: QuickJsWorkerPool;
 }
 
@@ -90,6 +97,15 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
+}
+
+function jsonEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
 }
 
 function hydrationsEqual(
@@ -255,6 +271,7 @@ function triggerSafeDownload(url: string, filename?: string): void {
 export function VdomHost({
   sessionId,
   blockId,
+  scope,
   title,
   source,
   rev,
@@ -343,6 +360,7 @@ export function VdomHost({
     registerUiBlock({
       blockId,
       sessionId,
+      scope,
       title,
       source,
       rev: rev ?? (lastSentRevRef.current || 1),
@@ -351,7 +369,31 @@ export function VdomHost({
       fallbackReason,
       hydrations: hydrations ?? {},
     });
-  }, [sessionId, blockId, title, source, rev, complete, fallbackMarkdown, fallbackReason, hydrations]);
+  }, [sessionId, blockId, scope, title, source, rev, complete, fallbackMarkdown, fallbackReason, hydrations]);
+
+  // Live state sync with the other hosts showing this scoped block (inline
+  // and Stage pop-out). `hostId` identifies this host so it ignores its own
+  // messages; the per-key revision drops stale ones; and a peer state equal
+  // to ours is never re-applied, so a sync never echoes back.
+  const hostId = `${reactId}:${layoutMode}`;
+  const syncRevisionRef = useRef(0);
+  const [syncEpoch, setSyncEpoch] = useState(0);
+  const preserveTreeOnRemountRef = useRef(false);
+  useEffect(() => {
+    syncRevisionRef.current = 0;
+    return subscribeUiBlockState(sessionId, blockId, scope, (message) => {
+      if (message.origin === hostId) return;
+      if (message.revision <= syncRevisionRef.current) return;
+      syncRevisionRef.current = message.revision;
+      if (jsonEqual(latestStateSnapshotRef.current, message.state)) return;
+      latestStateSnapshotRef.current = message.state;
+      if (!hasMountedWorkerRef.current) return; // mounts with the registry state
+      // The peer already stored this state in the registry: remount the guest
+      // so it starts from it, keeping the current tree until the new commit.
+      preserveTreeOnRemountRef.current = true;
+      setSyncEpoch((prev) => prev + 1);
+    });
+  }, [sessionId, blockId, scope, hostId]);
 
   const executeIntent = useCallback(
     (intent: UiIntent) => {
@@ -374,7 +416,8 @@ export function VdomHost({
               : typeof payload.label === 'string' && payload.label.trim().length > 0
                 ? payload.label.trim()
                 : titleRef.current;
-          onOpenStageRef.current?.(targetId, targetTitle);
+          if (scope) onOpenStageRef.current?.(targetId, targetTitle, scope);
+          else onOpenStageRef.current?.(targetId, targetTitle);
           break;
         }
         case 'copy': {
@@ -398,7 +441,7 @@ export function VdomHost({
         }
       }
     },
-    [blockId],
+    [blockId, scope],
   );
 
   const handleWorkerIntents = useCallback(
@@ -418,6 +461,7 @@ export function VdomHost({
       instanceId: string,
       response: WorkerResponse,
       eventMeta?: UiEventMeta,
+      fromUserEvent = false,
     ) => {
       if (activeInstanceIdRef.current !== instanceId) return;
 
@@ -468,6 +512,7 @@ export function VdomHost({
         }
       }
 
+      const stateChanged = !jsonEqual(latestStateSnapshotRef.current, response.stateSnapshot);
       latestStateSnapshotRef.current = response.stateSnapshot;
       updateUiBlockRuntime(sessionId, blockId, {
         title: titleRef.current,
@@ -479,7 +524,18 @@ export function VdomHost({
         hydrations: hydrationsRef.current ?? {},
         stateSnapshot: response.stateSnapshot,
         lastVNode: committedTreeRef.current,
-      });
+      }, scope);
+      // Only the person's own interactions are shared with peer hosts; mounts,
+      // streaming updates and applied peer state are not re-published.
+      if (fromUserEvent && stateChanged) {
+        syncRevisionRef.current = publishUiBlockState(
+          sessionId,
+          blockId,
+          scope,
+          hostId,
+          response.stateSnapshot,
+        );
+      }
 
       handleWorkerIntents(response.intents);
 
@@ -489,7 +545,7 @@ export function VdomHost({
         hasCommitted: true,
       });
     },
-    [blockId, handleWorkerIntents, sessionId],
+    [blockId, handleWorkerIntents, hostId, scope, sessionId],
   );
 
   // Lifecycle effect: allocates per-mount worker instanceId + 30 Hz rAF coalescer
@@ -498,6 +554,9 @@ export function VdomHost({
     setFault(null);
     faultedRef.current = false;
     pendingStreamSyntaxErrRef.current = null;
+
+    const preserveTree = preserveTreeOnRemountRef.current;
+    preserveTreeOnRemountRef.current = false;
 
     if (hasExplicitFallback || !wasmSupported) {
       activePoolRef.current = null;
@@ -509,7 +568,7 @@ export function VdomHost({
     }
 
     effectCounterRef.current += 1;
-    const instanceId = `${uiBlockKey(sessionId, blockId)}:${layoutMode}:${reactId}:${effectCounterRef.current}`;
+    const instanceId = `${uiBlockKey(sessionId, blockId, scope)}:${layoutMode}:${reactId}:${effectCounterRef.current}`;
     const pool = poolProp ?? getSharedQuickJsWorkerPool();
 
     activePoolRef.current = pool;
@@ -533,7 +592,9 @@ export function VdomHost({
       RAF_COALESCE_INTERVAL_MS,
     );
     coalescerRef.current = coalescer;
-    setRenderSnapshot({ tree: null, ackSeqs: {}, hasCommitted: false });
+    if (!preserveTree) {
+      setRenderSnapshot({ tree: null, ackSeqs: {}, hasCommitted: false });
+    }
 
     return () => {
       coalescer.cancel();
@@ -551,9 +612,11 @@ export function VdomHost({
     poolProp,
     sessionId,
     blockId,
+    scope,
     layoutMode,
     reactId,
     retryEpoch,
+    syncEpoch,
     hasExplicitFallback,
     wasmSupported,
     echoGuard,
@@ -597,8 +660,8 @@ export function VdomHost({
       if (activeInstanceIdRef.current !== instanceId || faultedRef.current) return;
 
       if (!hasMountedWorkerRef.current) {
-        const existingRecord = getUiBlock(sessionId, blockId);
-        const storedOverrides = getUiBlockPersistedState(sessionId, blockId);
+        const existingRecord = getUiBlock(sessionId, blockId, scope);
+        const storedOverrides = getUiBlockPersistedState(sessionId, blockId, scope);
         const mergedPersisted = {
           ...storedOverrides,
           ...(existingRecord?.stateSnapshot ?? {}),
@@ -632,8 +695,10 @@ export function VdomHost({
     poolProp,
     sessionId,
     blockId,
+    scope,
     layoutMode,
     retryEpoch,
+    syncEpoch,
     useMarkdownFallback,
     source,
     rev,
@@ -715,7 +780,7 @@ export function VdomHost({
           eventMeta,
         );
         if (activeInstanceIdRef.current !== instanceId) return;
-        applyWorkerResponse(instanceId, res, eventMeta);
+        applyWorkerResponse(instanceId, res, eventMeta, true);
       };
 
       void dispatchNow();
@@ -735,6 +800,7 @@ export function VdomHost({
     registerUiBlock({
       blockId,
       sessionId,
+      scope,
       title,
       source,
       rev: rev ?? (lastSentRevRef.current || 1),
@@ -745,10 +811,12 @@ export function VdomHost({
       stateSnapshot: latestStateSnapshotRef.current,
       lastVNode: committedTreeRef.current,
     });
-    onOpenStage(blockId, title);
+    if (scope) onOpenStage(blockId, title, scope);
+    else onOpenStage(blockId, title);
   }, [
     onOpenStage,
     blockId,
+    scope,
     sessionId,
     title,
     source,
@@ -764,7 +832,7 @@ export function VdomHost({
     setSavingArtifact(true);
     setSaveError(null);
     try {
-      const registered = getUiBlock(sessionId, blockId);
+      const registered = getUiBlock(sessionId, blockId, scope);
       const snapshotState =
         Object.keys(latestStateSnapshotRef.current).length > 0
           ? latestStateSnapshotRef.current
@@ -772,6 +840,7 @@ export function VdomHost({
       const record: UiBlockRecord = {
         blockId,
         ...(sessionId ? { sessionId } : {}),
+        ...(scope ? { scope } : {}),
         ...(title ? { title } : registered?.title ? { title: registered.title } : {}),
         source,
         rev: rev ?? registered?.rev ?? 1,
@@ -804,6 +873,7 @@ export function VdomHost({
     savingArtifact,
     sessionId,
     blockId,
+    scope,
     title,
     source,
     rev,

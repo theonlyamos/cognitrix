@@ -1,7 +1,7 @@
 import { memo, useMemo } from 'react';
 import MarkdownMessage from '@/components/MarkdownMessage';
 import { VdomHost } from '@/components/ui-runtime/VdomHost';
-import type { UiBlockState } from '@/context/SessionContext';
+import { uiBlockScope, type UiBlockState } from '@/lib/uiBlockParser';
 
 const OPEN_FENCE_BODY_RE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
 const CLOSE_FENCE_BODY_RE = /^[ \t]*(`{3,}|~{3,})[ \t]*$/;
@@ -348,7 +348,58 @@ export interface StreamingMessageProps {
   canOpenFile?: (path: string) => boolean;
   onOpenFile?: (path: string) => void;
   onSendAction?: (message: string) => void;
-  onOpenStage?: (blockId: string, title?: string) => void;
+  onOpenStage?: (blockId: string, title?: string, scope?: string) => void;
+}
+
+type UiSegment = Extract<StreamingSegment, { kind: 'ui' }>;
+
+/**
+ * Pair streamed `cognitrix-ui` fences with the server's canonical block
+ * metadata. The server allocates block ids per *turn* (a second tool round's
+ * first block is `ui-block-2`) while fences are numbered per message, so ids
+ * are matched exactly first and the remaining fences then take the remaining
+ * server blocks in order. Server blocks left over render on their own.
+ */
+export function matchUiSegmentsToServerBlocks(
+  segments: StreamingSegment[],
+  uiBlocks: Record<string, UiBlockState> | undefined,
+): { matches: Map<UiSegment, UiBlockState>; unmatched: UiBlockState[] } {
+  const matches = new Map<UiSegment, UiBlockState>();
+  const serverBlocks = uiBlocks ? Object.values(uiBlocks) : [];
+  if (serverBlocks.length === 0) return { matches, unmatched: [] };
+  const uiSegments = segments.filter((s): s is UiSegment => s.kind === 'ui');
+  const claimed = new Set<string>();
+  for (const segment of uiSegments) {
+    const exact = uiBlocks?.[segment.blockId];
+    if (exact && !claimed.has(exact.blockId)) {
+      matches.set(segment, exact);
+      claimed.add(exact.blockId);
+    }
+  }
+  const remaining = serverBlocks.filter((block) => !claimed.has(block.blockId));
+  for (const segment of uiSegments) {
+    if (matches.has(segment)) continue;
+    const next = remaining.shift();
+    if (!next) break;
+    matches.set(segment, next);
+    claimed.add(next.blockId);
+  }
+  return { matches, unmatched: serverBlocks.filter((block) => !claimed.has(block.blockId)) };
+}
+
+/** The server rejected this block: its raw fence source must never run. */
+function isServerRejected(block: UiBlockState): boolean {
+  return Boolean(block.fallbackReason?.trim()) || (block.complete && !block.source.trim());
+}
+
+// i18n-ignore
+const REJECTED_BLOCK_REASON = 'Interactive view unavailable.';
+
+/** The fallback reason to render with, set for every server-rejected block. */
+function serverFallbackReason(block: UiBlockState | undefined): string | undefined {
+  if (!block) return undefined;
+  if (block.fallbackReason?.trim()) return block.fallbackReason;
+  return isServerRejected(block) ? REJECTED_BLOCK_REASON : undefined;
 }
 
 const StreamingBlock = memo(function StreamingBlock({
@@ -381,13 +432,10 @@ export const StreamingMessage = memo(function StreamingMessage({
   onOpenStage,
 }: StreamingMessageProps) {
   const segments = useMemo(() => partitionStreamingSegments(content), [content]);
-  const unmatchedBlocks = useMemo(() => {
-    if (!uiBlocks) return [];
-    const seen = new Set(
-      segments.filter((s): s is Extract<StreamingSegment, { kind: 'ui' }> => s.kind === 'ui').map((s) => s.blockId),
-    );
-    return Object.values(uiBlocks).filter((block) => !seen.has(block.blockId));
-  }, [segments, uiBlocks]);
+  const { matches: serverMatches, unmatched: unmatchedBlocks } = useMemo(
+    () => matchUiSegmentsToServerBlocks(segments, uiBlocks),
+    [segments, uiBlocks],
+  );
 
   if (segments.length === 0 && unmatchedBlocks.length === 0 && !streaming) return null;
 
@@ -435,13 +483,14 @@ export const StreamingMessage = memo(function StreamingMessage({
               <VdomHost
                 sessionId={sessionId}
                 blockId={block.blockId}
+                scope={uiBlockScope(block, stableId)}
                 title={block.title}
                 source={block.source}
                 rev={block.rev > 0 ? block.rev : undefined}
                 complete={block.complete || !streaming}
                 hydrations={block.hydrations}
                 fallbackMarkdown={block.fallbackMarkdown}
-                fallbackReason={block.fallbackReason}
+                fallbackReason={serverFallbackReason(block)}
                 layoutMode="inline"
                 onSendAction={onSendAction}
                 onOpenStage={onOpenStage}
@@ -452,26 +501,31 @@ export const StreamingMessage = memo(function StreamingMessage({
 
         const { segment, isLastMarkdown } = item;
         if (segment.kind === 'ui') {
-          const live = uiBlocks?.[segment.blockId];
-          const hasServerPatch = Boolean(live && (live.rev > 0 || live.fallbackReason));
+          const live = serverMatches.get(segment);
+          // Once the server has spoken for a block, its metadata wins: a
+          // rejected block never runs the raw fence body. Before any server
+          // patch arrives the fence streams as a live preview.
+          const hasServerPatch = Boolean(live && (live.rev > 0 || live.complete || isServerRejected(live)));
           const effectiveSource = hasServerPatch ? live!.source : segment.fenceBody;
           const effectiveComplete = Boolean(live?.complete) || !streaming || segment.closed;
+          const hostBlockId = live?.blockId ?? segment.blockId;
           return (
             <div
               key={`${stableId}:ui:${segment.blockId}`}
-              data-streaming-ui-block={segment.blockId}
+              data-streaming-ui-block={hostBlockId}
               className="my-2.5 first:mt-0 last:mb-0"
             >
               <VdomHost
                 sessionId={sessionId}
-                blockId={segment.blockId}
+                blockId={hostBlockId}
+                scope={uiBlockScope(live, stableId)}
                 title={live?.title ?? segment.title}
                 source={effectiveSource}
                 rev={live?.rev && live.rev > 0 ? live.rev : undefined}
                 complete={effectiveComplete}
                 hydrations={live?.hydrations}
                 fallbackMarkdown={live?.fallbackMarkdown}
-                fallbackReason={live?.fallbackReason}
+                fallbackReason={serverFallbackReason(live)}
                 layoutMode="inline"
                 onSendAction={onSendAction}
                 onOpenStage={onOpenStage}

@@ -547,6 +547,8 @@ async def _run_turn(
                 trigger,
                 agent,
                 interface='web',
+                # TeamChat renders replies through ChatMessageRow -> StreamingMessage + VdomHost.
+                ui_stream=True,
                 stream=True,
                 output=out,
                 wsquery={'type': 'generate', 'action': 'chat_message'},

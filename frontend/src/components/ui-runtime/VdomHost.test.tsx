@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from '@/lib/api';
 import { clearCardStateStoreForTests, getCardOverrides } from '@/lib/cardStateStore';
@@ -13,6 +13,7 @@ import {
   resetUiBlockRegistryForTest,
   saveUiBlockAsArtifact,
   setSharedQuickJsWorkerPoolForTest,
+  subscribeUiBlockState,
   uiBlockCardStateId,
   uiBlockKey,
   useUiBlock,
@@ -759,5 +760,137 @@ describe('VdomHost (live QuickJS-WASM + PrimitiveRenderer)', () => {
       expect(screen.getByText('WASM-off')).toBeInTheDocument();
     });
     expect(neverMountSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('VdomHost turn-scoped keys & live peer sync (H2, L1)', () => {
+  const rateSource = `
+    export default function RateCard() {
+      const [rate, setRate] = useState(10);
+      return (
+        <Stack gap="md">
+          <Metric label="Monthly Rate" value={rate} />
+          <Slider label="Rate" min={0} max={100} value={rate} onChange={setRate} />
+        </Stack>
+      );
+    }
+  `;
+
+  it('scopes registry and persisted card state keys by turn so repeated ui-block-1 ids never collide', async () => {
+    expect(uiBlockKey('sess-s', 'ui-block-1', 'tA')).toBe('sess-s:tA/ui-block-1');
+    expect(uiBlockKey('sess-s', 'ui-block-1', 'tB')).not.toBe(uiBlockKey('sess-s', 'ui-block-1', 'tA'));
+    expect(uiBlockKey('sess-s', 'ui-block-1')).toBe('sess-s:ui-block-1');
+    expect(uiBlockCardStateId('ui-block-1', 'tA')).toBe('ui:tA/ui-block-1');
+    expect(uiBlockCardStateId('ui-block-1')).toBe('ui:ui-block-1');
+
+    const pool = makePool({ workerFactory: () => createRealQuickJsTestWorker() });
+    const hostFor = (scope: string) => (
+      <VdomHost
+        key={scope}
+        sessionId="sess-s"
+        blockId="ui-block-1"
+        scope={scope}
+        source={rateSource}
+        rev={1}
+        complete
+        layoutMode="inline"
+        pool={pool}
+      />
+    );
+
+    const { unmount } = render(
+      <>
+        {hostFor('tA')}
+        {hostFor('tB')}
+      </>,
+    );
+    await waitFor(() => {
+      expect(screen.getAllByRole('slider', { name: /Rate/i })).toHaveLength(2);
+    });
+    const [sliderA, sliderB] = screen.getAllByRole('slider', { name: /Rate/i });
+    fireEvent.change(sliderA, { target: { value: '42' } });
+    await waitFor(() => {
+      expect(getUiBlock('sess-s', 'ui-block-1', 'tA')?.stateSnapshot).toEqual({ 'root#0': 42 });
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(sliderB).toHaveValue('10');
+    expect(getUiBlock('sess-s', 'ui-block-1', 'tB')?.stateSnapshot).toEqual({ 'root#0': 10 });
+    expect(getCardOverrides('sess-s', uiBlockCardStateId('ui-block-1', 'tA'))).toEqual({ 'root#0': 42 });
+    expect(getCardOverrides('sess-s', uiBlockCardStateId('ui-block-1', 'tB'))['root#0']).not.toBe(42);
+
+    // Reload: persisted per-turn useState comes back for each turn separately.
+    unmount();
+    resetUiBlockRegistryForTest();
+    const reloadPool = makePool({ workerFactory: () => createRealQuickJsTestWorker() });
+    render(
+      <>
+        <VdomHost sessionId="sess-s" blockId="ui-block-1" scope="tA" source={rateSource} rev={1} complete layoutMode="inline" pool={reloadPool} />
+        <VdomHost sessionId="sess-s" blockId="ui-block-1" scope="tB" source={rateSource} rev={1} complete layoutMode="inline" pool={reloadPool} />
+      </>,
+    );
+    await waitFor(() => {
+      const sliders = screen.getAllByRole('slider', { name: /Rate/i });
+      expect(sliders).toHaveLength(2);
+      expect(sliders[0]).toHaveValue('42');
+      expect(sliders[1]).toHaveValue('10');
+    });
+  });
+
+  it('syncs live state between inline and Stage hosts sharing a scoped block key without echo loops', async () => {
+    const pool = makePool({ workerFactory: () => createRealQuickJsTestWorker() });
+    const syncMessages: Array<{ origin: string; revision: number }> = [];
+    const unsubscribe = subscribeUiBlockState('sess-sync', 'ui-block-1', 'tS', (message) => {
+      syncMessages.push({ origin: message.origin, revision: message.revision });
+    });
+
+    try {
+      render(
+        <>
+          <div data-testid="inline-wrap">
+            <VdomHost sessionId="sess-sync" blockId="ui-block-1" scope="tS" source={rateSource} rev={1} complete layoutMode="inline" pool={pool} />
+          </div>
+          <div data-testid="stage-wrap">
+            <VdomHost sessionId="sess-sync" blockId="ui-block-1" scope="tS" source={rateSource} rev={1} complete layoutMode="stage" pool={pool} />
+          </div>
+          <div data-testid="other-turn-wrap">
+            <VdomHost sessionId="sess-sync" blockId="ui-block-1" scope="tOther" source={rateSource} rev={1} complete layoutMode="inline" pool={pool} />
+          </div>
+        </>,
+      );
+
+      const sliderIn = (testId: string) =>
+        within(screen.getByTestId(testId)).getByRole('slider', { name: /Rate/i });
+      await waitFor(() => {
+        expect(sliderIn('inline-wrap')).toBeInTheDocument();
+        expect(sliderIn('stage-wrap')).toBeInTheDocument();
+        expect(sliderIn('other-turn-wrap')).toBeInTheDocument();
+      });
+
+      // Inline -> Stage
+      fireEvent.change(sliderIn('inline-wrap'), { target: { value: '42' } });
+      await waitFor(() => {
+        expect(sliderIn('stage-wrap')).toHaveValue('42');
+      });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(syncMessages).toHaveLength(1);
+      expect(sliderIn('inline-wrap')).toHaveValue('42');
+
+      // Stage -> inline
+      fireEvent.change(sliderIn('stage-wrap'), { target: { value: '77' } });
+      await waitFor(() => {
+        expect(sliderIn('inline-wrap')).toHaveValue('77');
+      });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(syncMessages).toHaveLength(2);
+      expect(syncMessages[0].origin).not.toBe(syncMessages[1].origin);
+      expect(syncMessages.map((m) => m.revision)).toEqual([1, 2]);
+      expect(sliderIn('stage-wrap')).toHaveValue('77');
+      expect(getUiBlock('sess-sync', 'ui-block-1', 'tS')?.stateSnapshot).toEqual({ 'root#0': 77 });
+
+      // A different turn's block with the same id is untouched.
+      expect(sliderIn('other-turn-wrap')).toHaveValue('10');
+    } finally {
+      unsubscribe();
+    }
   });
 });

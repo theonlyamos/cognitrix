@@ -819,6 +819,7 @@ async def test_session_run_turn_injects_hint_streams_ui_and_persists_ui_blocks(m
         'Build a tip calculator',
         agent,
         interface='web',
+        ui_stream=True,
         stream=True,
         output=_out,
         wsquery={'type': 'generate', 'action': 'chat'},
@@ -845,6 +846,7 @@ async def test_session_run_turn_injects_hint_streams_ui_and_persists_ui_blocks(m
         'Build a tip calculator',
         agent,
         interface='web',
+        ui_stream=True,
         stream=True,
         output=_out,
         wsquery={'type': 'generate', 'action': 'chat'},
@@ -861,6 +863,29 @@ async def test_session_run_turn_injects_hint_streams_ui_and_persists_ui_blocks(m
         if isinstance(m, dict) and str(m.get('role', '')).lower() == 'system'
     ]
     assert any(ui_stream_prompt_note() in t for t in sys_texts)
+
+    # 1b. A plain interface='web' caller (public agents, Quick Ask, channels,
+    #     email, tasks...) that did not opt into ui_stream never gets the hint,
+    #     even with Phase 2 enabled by default.
+    prompts_before = len(captured_prompts)
+    await session._run_turn(
+        'Build a tip calculator',
+        agent,
+        interface='web',
+        stream=True,
+        output=lambda *_a, **_kw: None,
+        wsquery={'type': 'generate', 'action': 'chat'},
+        save_history=False,
+        persist_history=False,
+        compact_history=False,
+    )
+    plain_web_sys = [
+        str(m.get('content', ''))
+        for m in captured_prompts[prompts_before]
+        if isinstance(m, dict) and str(m.get('role', '')).lower() == 'system'
+    ]
+    assert not any(ui_stream_prompt_note() in t for t in plain_web_sys)
+    assert not any('```cognitrix-ui' in t for t in plain_web_sys)
 
     # 2. SSE events include ui_block_patch (complete=True) and ui_hydrate (ready)
     patches = [e for e in emitted if isinstance(e, dict) and e.get('type') == 'ui_block_patch']
@@ -882,6 +907,10 @@ async def test_session_run_turn_injects_hint_streams_ui_and_persists_ui_blocks(m
     assert isinstance(ui_blocks, list) and len(ui_blocks) == 1
     assert ui_blocks[0]['block_id'] == 'calc-1'
     assert ui_blocks[0]['status'] == 'ready'
+    # Blocks carry the turn's id (block ids restart per turn): live patches and
+    # the persisted entry share it so the client scopes state consistently.
+    assert isinstance(patches[-1].get('turn_id'), str) and patches[-1]['turn_id']
+    assert ui_blocks[0]['turn_id'] == patches[-1]['turn_id']
     assert 'tc_prev' in ui_blocks[0]['hydrated']
 
     # 4. Non-web interface ('cli') and incapable model ('ollama') do NOT get prompt hint
@@ -925,6 +954,7 @@ async def test_session_run_turn_injects_hint_streams_ui_and_persists_ui_blocks(m
         'Try again',
         agent,
         interface='web',
+        ui_stream=True,
         stream=True,
         output=_out,
         wsquery={'type': 'generate', 'action': 'chat'},
@@ -940,6 +970,7 @@ async def test_session_run_turn_injects_hint_streams_ui_and_persists_ui_blocks(m
         'Next turn',
         agent,
         interface='web',
+        ui_stream=True,
         stream=True,
         output=_out,
         wsquery={'type': 'generate', 'action': 'chat'},
@@ -1227,3 +1258,29 @@ def test_auto_close_jsx_handles_regex_literals_without_corrupting_comments_or_de
     assert auto_close_jsx('const re = /[a-z') == 'const re = /[a-z]/'
     assert auto_close_jsx('const re = /win') == 'const re = /win/'
     assert auto_close_jsx('<Stack>{/win') == '<Stack>{/win/}</Stack>'
+
+
+def test_ui_stream_processor_tags_patches_fallbacks_and_persisted_blocks_with_turn_id():
+    proc = UiStreamProcessor(session_id='sess-turn', min_interval_s=0.0, turn_id='tabc123')
+    events = proc.feed(
+        '```cognitrix-ui\n'
+        '<Metric label="A" value="1" />\n'
+        '```\n'
+        '```cognitrix-ui\n'
+        '<script>alert(1)</script>\n'
+        '```\n'
+    )
+    events.extend(proc.finish())
+    ui_events = [e for e in events if e.get('type') in ('ui_block_patch', 'ui_block_fallback')]
+    assert ui_events
+    assert {e['type'] for e in ui_events} == {'ui_block_patch', 'ui_block_fallback'}
+    assert all(e.get('turn_id') == 'tabc123' for e in ui_events)
+    assert [b['block_id'] for b in proc.ui_blocks] == ['ui-block-1', 'ui-block-2']
+    assert all(b.get('turn_id') == 'tabc123' for b in proc.ui_blocks)
+
+    # Without a turn id the wire format is unchanged.
+    plain = UiStreamProcessor(session_id='sess-turn', min_interval_s=0.0)
+    plain_events = plain.feed('```cognitrix-ui\n<Metric label="B" value="2" />\n```\n')
+    plain_events.extend(plain.finish())
+    assert all('turn_id' not in e for e in plain_events)
+    assert all('turn_id' not in b for b in plain.ui_blocks)
