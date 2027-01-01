@@ -419,14 +419,22 @@ async def _read_page_source(page: ArtifactPage, role: str, v: int | None,
 _UNSAFE_FILENAME_RE = re.compile(r'[\x00-\x1f\x7f/\\:*?"<>|;]+')
 
 
-def _pdf_content_disposition(title: str) -> str:
-    clean = ' '.join(_UNSAFE_FILENAME_RE.sub(' ', str(title or '')).split()).strip(' .')
+def _clean_pdf_stem(raw: str) -> str:
+    clean = ' '.join(_UNSAFE_FILENAME_RE.sub(' ', raw).split())
+    if clean.lower().endswith('.pdf'):
+        clean = clean[:-4]
+    clean = clean.strip(' .')
     if clean.lower().endswith('.pdf'):
         clean = clean[:-4].strip(' .')
-    utf8_name = f'{(clean or "artifact")[:120]}.pdf'
-    ascii_base = unicodedata.normalize('NFKD', clean).encode('ascii', 'ignore').decode('ascii')
-    ascii_base = ' '.join(_UNSAFE_FILENAME_RE.sub(' ', ascii_base).split()).strip(' .')
-    ascii_name = f'{(ascii_base or "artifact")[:120]}.pdf'
+    clean = clean[:120].strip(' .')
+    return clean or 'artifact'
+
+
+def _pdf_content_disposition(title: str) -> str:
+    utf8_stem = _clean_pdf_stem(str(title or ''))
+    utf8_name = f'{utf8_stem}.pdf'
+    ascii_raw = unicodedata.normalize('NFKD', utf8_stem).encode('ascii', 'ignore').decode('ascii')
+    ascii_name = f'{_clean_pdf_stem(ascii_raw)}.pdf'
     return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(utf8_name, safe="")}'
 
 
@@ -449,15 +457,17 @@ async def page_pdf(page_id: str, v: int | None = None, ctx: AuthContext = Depend
         pdf_bytes, engine = await pdf.render_pdf(page, source, _me(ctx))
     except store.PageError as exc:
         raise _bad(exc)
+    headers = {
+        'Content-Disposition': _pdf_content_disposition(page.title),
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+    }
+    if role == store.ROLE_OWNER:
+        headers['X-Cognitrix-PDF-Engine'] = engine
     return Response(
         content=pdf_bytes,
         media_type='application/pdf',
-        headers={
-            'Content-Disposition': _pdf_content_disposition(page.title),
-            'Cache-Control': 'private, no-store',
-            'X-Content-Type-Options': 'nosniff',
-            'X-Cognitrix-PDF-Engine': engine,
-        },
+        headers=headers,
     )
 
 

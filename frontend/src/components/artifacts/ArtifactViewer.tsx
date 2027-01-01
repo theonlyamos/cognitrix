@@ -20,8 +20,48 @@ import { cn } from '@/lib/utils';
 import { tr } from '@/lib/i18n';
 
 const POLL_MS = 5000;
+const DOWNLOAD_NAME_MAX_BASE = 120;
+const DOWNLOAD_REVOKE_MS = 10_000;
 const iconButton = 'grid h-9 w-9 flex-none place-items-center rounded-md text-fg-dim hover:bg-panel-2 hover:text-fg md:h-8 md:w-8';
 const menuItem = 'flex w-full items-center px-3 py-2 text-left text-[13px] hover:bg-panel-2 disabled:opacity-50';
+
+function sanitizeDownloadName(title: string, ext: string): string {
+  const cleanExt = ext.replace(/^\.+/, '');
+  let base = title
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\x00-\x1f\x7f]/g, '')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/\s+/g, ' ')
+    .replace(/[.\s]+$/g, '')
+    .trim();
+  if (cleanExt) {
+    const extRe = new RegExp(`\\.${cleanExt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+    base = base.replace(extRe, '');
+  }
+  base = base.replace(/^[.\s]+|[.\s]+$/g, '');
+  base = base.slice(0, DOWNLOAD_NAME_MAX_BASE).replace(/[.\s]+$/g, '');
+  return `${base || 'artifact'}.${cleanExt}`;
+}
+
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const href = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = href;
+  link.download = filename;
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(href), DOWNLOAD_REVOKE_MS);
+}
+
+function isCancelError(e: unknown): boolean {
+  if (axios.isCancel(e)) return true;
+  if (e && typeof e === 'object') {
+    const err = e as { code?: unknown; name?: unknown };
+    if (err.code === 'ERR_CANCELED' || err.name === 'CanceledError' || err.name === 'AbortError') {
+      return true;
+    }
+  }
+  return false;
+}
 
 /** Read text from a Blob, falling back to FileReader when Blob.text() is unavailable (e.g. jsdom). */
 async function readBlobText(blob: Blob): Promise<string> {
@@ -34,7 +74,7 @@ async function readBlobText(blob: Blob): Promise<string> {
   });
 }
 
-/** Extract a backend `detail` message from an axios Blob error response, falling back to `errorMessage`. */
+/** Extract a backend `detail` message from an axios Blob error response, falling back to `fallback` / `errorMessage`. */
 async function blobErrorMessage(e: unknown, fallback: string): Promise<string> {
   if (axios.isAxiosError(e) && e.response?.data instanceof Blob) {
     try {
@@ -43,8 +83,9 @@ async function blobErrorMessage(e: unknown, fallback: string): Promise<string> {
       const detail = detailText(parsed?.detail);
       if (detail) return detail;
     } catch {
-      // Non-JSON error blob; fall back to standard errorMessage formatting.
+      // Non-JSON error blob; fall back to the caller's localized fallback message.
     }
+    return fallback;
   }
   return errorMessage(e, fallback);
 }
@@ -109,6 +150,8 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
   const [notice, setNotice] = useState('');
   const pageIdRef = useRef(pageId);
   pageIdRef.current = pageId;
+  const pdfAbortRef = useRef<AbortController | null>(null);
+  const pdfReqSeqRef = useRef(0);
   const menuRef = useRef<HTMLDivElement>(null);
   const versionsRef = useRef<HTMLDivElement>(null);
   const versionsTriggerRef = useRef<HTMLButtonElement>(null);
@@ -136,6 +179,9 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
   }, [pageId]);
 
   useEffect(() => {
+    pdfAbortRef.current?.abort();
+    pdfAbortRef.current = null;
+    pdfReqSeqRef.current += 1;
     setPage(null);
     setFrame(null);
     setSource(null);
@@ -144,12 +190,18 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
     setVersionsOpen(false);
     setPinningOffline(false);
     setDownloadingPdf(false);
+    setNotice('');
     setView('preview');
     setThreads([]);
     setDraftAnchor(null);
     setPicking(false);
     void load();
     void loadComments();
+    return () => {
+      pdfAbortRef.current?.abort();
+      pdfAbortRef.current = null;
+      pdfReqSeqRef.current += 1;
+    };
   }, [load, loadComments]);
 
   // New versions and comments show up without a reload: the agent's chat
@@ -380,9 +432,14 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
     if (downloadingPdf) return;
     const targetPageId = pageId;
     const targetArtifactId = page.id;
+    const targetTitle = page.title;
     const params: { v: number; version_id?: string } = { v: shownVersion };
     if (activeVersionId) params.version_id = activeVersionId;
     const preparingMsg = tr('ui.artifacts.artifactViewer.preparingPdf');
+    const controller = new AbortController();
+    pdfAbortRef.current?.abort();
+    pdfAbortRef.current = controller;
+    const seq = ++pdfReqSeqRef.current;
     setMenuOpen(false);
     setDownloadingPdf(true);
     setNotice(preparingMsg);
@@ -390,22 +447,21 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
       const { data } = await api.get<Blob>(`/artifact-pages/${targetArtifactId}/pdf`, {
         params,
         responseType: 'blob',
+        signal: controller.signal,
       });
-      if (pageIdRef.current !== targetPageId) return;
-      const href = URL.createObjectURL(data);
-      const link = document.createElement('a');
-      link.href = href;
-      link.download = `${page.title.replace(/[\\/:*?"<>|]/g, '_').trim() || 'artifact'}.pdf`;
-      link.click();
-      window.setTimeout(() => URL.revokeObjectURL(href), 1000);
+      if (pdfReqSeqRef.current !== seq || pageIdRef.current !== targetPageId) return;
+      triggerBlobDownload(data, sanitizeDownloadName(targetTitle, 'pdf'));
       setNotice((prev) => (prev === preparingMsg ? '' : prev));
     } catch (e) {
-      if (pageIdRef.current !== targetPageId) return;
+      if (isCancelError(e) || pdfReqSeqRef.current !== seq || pageIdRef.current !== targetPageId) return;
       const msg = await blobErrorMessage(e, tr('ui.artifacts.artifactViewer.couldNotDownloadIt'));
-      if (pageIdRef.current !== targetPageId) return;
+      if (pdfReqSeqRef.current !== seq || pageIdRef.current !== targetPageId) return;
       setNotice(msg);
     } finally {
-      if (pageIdRef.current === targetPageId) setDownloadingPdf(false);
+      if (pdfReqSeqRef.current === seq && pageIdRef.current === targetPageId) {
+        if (pdfAbortRef.current === controller) pdfAbortRef.current = null;
+        setDownloadingPdf(false);
+      }
     }
   };
   const FormatIcon = page.format === 'sheet' ? Table2 : page.format === 'whiteboard' ? Shapes : LayoutPanelTop;
@@ -634,20 +690,24 @@ export function ArtifactViewer({ pageId, variant, onClose, onBack, expanded, onT
                   if (activeVersionId) params.version_id = activeVersionId;
                   void api.get<{ source: string }>(`/artifact-pages/${page.id}/source`, { params }).then(({ data }) => {
                     const blob = new Blob([data.source], { type: download.type });
-                    const href = URL.createObjectURL(blob);
-                    const link = document.createElement('a');
-                    link.href = href;
-                    link.download = `${page.title.replace(/[\\/:*?"<>|]/g, '_')}.${download.ext}`;
-                    link.click();
-                    window.setTimeout(() => URL.revokeObjectURL(href), 1000);
+                    triggerBlobDownload(blob, sanitizeDownloadName(page.title, download.ext));
                   }).catch((e) => setNotice(errorMessage(e, tr('ui.artifacts.artifactViewer.couldNotDownloadIt'))));
                 }}>
                 {tr('ui.artifacts.artifactViewer.downloadValue', { value: download.label })}
               </button>
               {canDownloadPdf && (
-                <button type="button" role="menuitem" className={menuItem} disabled={downloadingPdf}
-                  onClick={() => { void downloadPdf(); }}>
-                  {tr('ui.artifacts.artifactViewer.downloadValue', { value: 'PDF' })}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={menuItem}
+                  disabled={downloadingPdf}
+                  aria-busy={downloadingPdf || undefined}
+                  onClick={() => { void downloadPdf(); }}
+                >
+                  {downloadingPdf && <Loader2 size={13} className="mr-1.5 animate-spin" aria-hidden />}
+                  {downloadingPdf
+                    ? tr('ui.artifacts.artifactViewer.preparingPdf')
+                    : tr('ui.artifacts.artifactViewer.downloadValue', { value: 'PDF' })}
                 </button>
               )}
               {owner && (

@@ -492,11 +492,14 @@ describe('ArtifactViewer PDF download', () => {
       await waitFor(() => expect(get).toHaveBeenCalledWith('/artifact-pages/p1/pdf', {
         params: { v: 4, version_id: 'v4-desktop' },
         responseType: 'blob',
+        signal: expect.any(AbortSignal),
       }));
       expect(screen.getByRole('status')).toHaveTextContent('Preparing PDF…');
 
       fireEvent.click(screen.getByRole('button', { name: 'More' }));
-      expect(screen.getByRole('menuitem', { name: 'Download PDF' })).toBeDisabled();
+      const busyItem = screen.getByRole('menuitem', { name: 'Preparing PDF…' });
+      expect(busyItem).toBeDisabled();
+      expect(busyItem).toHaveAttribute('aria-busy', 'true');
       fireEvent.click(screen.getByRole('button', { name: 'More' }));
 
       const pdfBlob = new Blob(['%PDF-1.4'], { type: 'application/pdf' });
@@ -507,7 +510,9 @@ describe('ArtifactViewer PDF download', () => {
       await waitFor(() => expect(screen.queryByText('Preparing PDF…')).toBeNull());
 
       fireEvent.click(screen.getByRole('button', { name: 'More' }));
-      expect(screen.getByRole('menuitem', { name: 'Download PDF' })).not.toBeDisabled();
+      const readyItem = screen.getByRole('menuitem', { name: 'Download PDF' });
+      expect(readyItem).not.toBeDisabled();
+      expect(readyItem).not.toHaveAttribute('aria-busy');
     } finally {
       clickSpy.mockRestore();
       Object.defineProperty(URL, 'createObjectURL', { value: origCreateObjectURL, configurable: true, writable: true });
@@ -540,5 +545,242 @@ describe('ArtifactViewer PDF download', () => {
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('PDF renderer unavailable'));
     fireEvent.click(screen.getByRole('button', { name: 'More' }));
     expect(screen.getByRole('menuitem', { name: 'Download PDF' })).not.toBeDisabled();
+  });
+
+  it('falls back to a generic notice when PDF error response is a non-JSON Blob', async () => {
+    const detail = makePage({ format: 'html' });
+    const errBlob = new Blob(['<html>502 Bad Gateway</html>'], { type: 'text/html' });
+    get.mockImplementation(async (url: string) => {
+      if (url === '/artifact-pages/p1') return { data: detail };
+      if (url === '/artifact-pages/p1/comments') return { data: { threads: [], can_send: true } };
+      if (url === '/artifact-pages/p1/pdf') {
+        throw { isAxiosError: true, response: { status: 502, data: errBlob } };
+      }
+      return { data: {} };
+    });
+
+    render(
+      <MemoryRouter>
+        <ArtifactViewer pageId="p1" variant="page" />
+      </MemoryRouter>,
+    );
+
+    await screen.findByRole('button', { name: 'Version' });
+    fireEvent.click(screen.getByRole('button', { name: 'More' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Download PDF' }));
+
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Could not download it.'));
+  });
+
+  it('aborts in-flight PDF download on pageId switch, clears Preparing PDF notice, and ignores stale responses across A -> B -> A', async () => {
+    const pageA = makePage({ id: 'p1', title: 'Page A' });
+    const pageB = makePage({ id: 'p2', title: 'Page B' });
+    let resolvePdfA!: (value: { data: Blob }) => void;
+    const pdfPromiseA = new Promise<{ data: Blob }>((resolve) => { resolvePdfA = resolve; });
+    let capturedSignal: AbortSignal | undefined;
+
+    get.mockImplementation((url: string, config?: { signal?: AbortSignal }) => {
+      if (url === '/artifact-pages/p1') return Promise.resolve({ data: pageA });
+      if (url === '/artifact-pages/p2') return Promise.resolve({ data: pageB });
+      if (url === '/artifact-pages/p1/comments' || url === '/artifact-pages/p2/comments') {
+        return Promise.resolve({ data: { threads: [], can_send: true } });
+      }
+      if (url === '/artifact-pages/p1/pdf') {
+        capturedSignal = config?.signal;
+        return pdfPromiseA;
+      }
+      return Promise.resolve({ data: {} });
+    });
+
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    const createObjectURL = vi.fn(() => 'blob:stale-pdf');
+    const revokeObjectURL = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: createObjectURL, configurable: true, writable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeObjectURL, configurable: true, writable: true });
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    try {
+      const { rerender } = render(
+        <MemoryRouter>
+          <ArtifactViewer pageId="p1" variant="page" />
+        </MemoryRouter>,
+      );
+
+      await screen.findByRole('heading', { name: 'Page A' });
+      fireEvent.click(screen.getByRole('button', { name: 'More' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Download PDF' }));
+
+      await waitFor(() => expect(capturedSignal).toBeDefined());
+      expect(capturedSignal!.aborted).toBe(false);
+      expect(screen.getByRole('status')).toHaveTextContent('Preparing PDF…');
+
+      // Switch to Page B: in-flight request is aborted and Preparing PDF notice is cleared
+      rerender(
+        <MemoryRouter>
+          <ArtifactViewer pageId="p2" variant="page" />
+        </MemoryRouter>,
+      );
+      await screen.findByRole('heading', { name: 'Page B' });
+      expect(capturedSignal!.aborted).toBe(true);
+      expect(screen.queryByText('Preparing PDF…')).toBeNull();
+
+      // Switch back to Page A, then resolve the stale earlier promise: must not download or mutate notice
+      rerender(
+        <MemoryRouter>
+          <ArtifactViewer pageId="p1" variant="page" />
+        </MemoryRouter>,
+      );
+      await screen.findByRole('heading', { name: 'Page A' });
+
+      resolvePdfA({ data: new Blob(['%PDF-1.4'], { type: 'application/pdf' }) });
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(createObjectURL).not.toHaveBeenCalled();
+      expect(clickSpy).not.toHaveBeenCalled();
+      expect(screen.queryByRole('status')).toBeNull();
+    } finally {
+      clickSpy.mockRestore();
+      Object.defineProperty(URL, 'createObjectURL', { value: origCreateObjectURL, configurable: true, writable: true });
+      Object.defineProperty(URL, 'revokeObjectURL', { value: origRevokeObjectURL, configurable: true, writable: true });
+    }
+  });
+
+  it('aborts in-flight PDF download on unmount and never triggers a download', async () => {
+    const detail = makePage({ title: 'Unmount Report' });
+    let resolvePdf!: (value: { data: Blob }) => void;
+    const pdfPromise = new Promise<{ data: Blob }>((resolve) => { resolvePdf = resolve; });
+    let capturedSignal: AbortSignal | undefined;
+
+    get.mockImplementation((url: string, config?: { signal?: AbortSignal }) => {
+      if (url === '/artifact-pages/p1') return Promise.resolve({ data: detail });
+      if (url === '/artifact-pages/p1/comments') return Promise.resolve({ data: { threads: [], can_send: true } });
+      if (url === '/artifact-pages/p1/pdf') {
+        capturedSignal = config?.signal;
+        return pdfPromise;
+      }
+      return Promise.resolve({ data: {} });
+    });
+
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    const createObjectURL = vi.fn(() => 'blob:unmounted-pdf');
+    const revokeObjectURL = vi.fn();
+    Object.defineProperty(URL, 'createObjectURL', { value: createObjectURL, configurable: true, writable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: revokeObjectURL, configurable: true, writable: true });
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    try {
+      const { unmount } = render(
+        <MemoryRouter>
+          <ArtifactViewer pageId="p1" variant="page" />
+        </MemoryRouter>,
+      );
+
+      await screen.findByRole('button', { name: 'Version' });
+      fireEvent.click(screen.getByRole('button', { name: 'More' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Download PDF' }));
+
+      await waitFor(() => expect(capturedSignal).toBeDefined());
+      expect(capturedSignal!.aborted).toBe(false);
+
+      unmount();
+      expect(capturedSignal!.aborted).toBe(true);
+
+      resolvePdf({ data: new Blob(['%PDF-1.4'], { type: 'application/pdf' }) });
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(createObjectURL).not.toHaveBeenCalled();
+      expect(clickSpy).not.toHaveBeenCalled();
+    } finally {
+      clickSpy.mockRestore();
+      Object.defineProperty(URL, 'createObjectURL', { value: origCreateObjectURL, configurable: true, writable: true });
+      Object.defineProperty(URL, 'revokeObjectURL', { value: origRevokeObjectURL, configurable: true, writable: true });
+    }
+  });
+
+  it.each([
+    { title: 'Invoice.pdf', expected: 'Invoice.pdf' },
+    { title: '...', expected: 'artifact.pdf' },
+    { title: '.pdf', expected: 'artifact.pdf' },
+  ])('sanitizes PDF download filename for "$title" to "$expected"', async ({ title, expected }) => {
+    const detail = makePage({ title });
+    get.mockImplementation(async (url: string) => {
+      if (url === '/artifact-pages/p1') return { data: detail };
+      if (url === '/artifact-pages/p1/comments') return { data: { threads: [], can_send: true } };
+      if (url === '/artifact-pages/p1/pdf') return { data: new Blob(['%PDF-1.4'], { type: 'application/pdf' }) };
+      return { data: {} };
+    });
+
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    Object.defineProperty(URL, 'createObjectURL', { value: vi.fn(() => 'blob:sanitized'), configurable: true, writable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: vi.fn(), configurable: true, writable: true });
+    const downloads: string[] = [];
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      downloads.push(this.download);
+    });
+
+    try {
+      render(
+        <MemoryRouter>
+          <ArtifactViewer pageId="p1" variant="page" />
+        </MemoryRouter>,
+      );
+
+      await screen.findByRole('button', { name: 'Version' });
+      fireEvent.click(screen.getByRole('button', { name: 'More' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Download PDF' }));
+
+      await waitFor(() => expect(downloads).toEqual([expected]));
+    } finally {
+      clickSpy.mockRestore();
+      Object.defineProperty(URL, 'createObjectURL', { value: origCreateObjectURL, configurable: true, writable: true });
+      Object.defineProperty(URL, 'revokeObjectURL', { value: origRevokeObjectURL, configurable: true, writable: true });
+    }
+  });
+
+  it('allows read-only viewers (role: view) to see and trigger Download PDF', async () => {
+    const detail = makePage({ role: 'view', title: 'Shared Memo' });
+    get.mockImplementation(async (url: string) => {
+      if (url === '/artifact-pages/p1') return { data: detail };
+      if (url === '/artifact-pages/p1/comments') return { data: { threads: [], can_send: false } };
+      if (url === '/artifact-pages/p1/pdf') return { data: new Blob(['%PDF-1.4'], { type: 'application/pdf' }) };
+      return { data: {} };
+    });
+
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    Object.defineProperty(URL, 'createObjectURL', { value: vi.fn(() => 'blob:viewer-pdf'), configurable: true, writable: true });
+    Object.defineProperty(URL, 'revokeObjectURL', { value: vi.fn(), configurable: true, writable: true });
+    const downloads: string[] = [];
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      downloads.push(this.download);
+    });
+
+    try {
+      render(
+        <MemoryRouter>
+          <ArtifactViewer pageId="p1" variant="page" />
+        </MemoryRouter>,
+      );
+
+      await screen.findByRole('button', { name: 'Version' });
+      fireEvent.click(screen.getByRole('button', { name: 'More' }));
+      const pdfBtn = screen.getByRole('menuitem', { name: 'Download PDF' });
+      expect(pdfBtn).toBeEnabled();
+      fireEvent.click(pdfBtn);
+
+      await waitFor(() => expect(get).toHaveBeenCalledWith('/artifact-pages/p1/pdf', {
+        params: { v: 4, version_id: 'v4-laptop' },
+        responseType: 'blob',
+        signal: expect.any(AbortSignal),
+      }));
+      await waitFor(() => expect(downloads).toEqual(['Shared Memo.pdf']));
+    } finally {
+      clickSpy.mockRestore();
+      Object.defineProperty(URL, 'createObjectURL', { value: origCreateObjectURL, configurable: true, writable: true });
+      Object.defineProperty(URL, 'revokeObjectURL', { value: origRevokeObjectURL, configurable: true, writable: true });
+    }
   });
 });

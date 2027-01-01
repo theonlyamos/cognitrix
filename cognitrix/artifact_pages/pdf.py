@@ -11,8 +11,8 @@ import asyncio
 import base64
 import io
 import logging
-import os
 import re
+import weakref
 from typing import Any
 
 from cognitrix.artifact_pages import frame
@@ -24,11 +24,18 @@ logger = logging.getLogger('cognitrix.log')
 SUPPORTED_FORMATS = ('markdown', 'html')
 MAX_PDF_PAGES = 200
 
-_DECOMPOSE_TAGS = ('script', 'iframe', 'object', 'embed', 'link', 'meta', 'base', 'noscript')
+_PDF_MAX_CONCURRENT = 2
+_PDF_ACQUIRE_TIMEOUT = 15.0
+_PDF_SEMAPHORES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, tuple[int, asyncio.Semaphore]
+] = weakref.WeakKeyDictionary()
+
+_DECOMPOSE_TAGS = frozenset(('script', 'iframe', 'object', 'embed', 'link', 'meta', 'base', 'noscript'))
 _SAFE_IMG_DATA_RE = re.compile(r'^data:image/(?:png|jpeg|jpg|gif|webp);base64,', re.IGNORECASE)
-_CSS_COMMENT_RE = re.compile(r'/\*.*?\*/', re.DOTALL)
-_CSS_IMPORT_RE = re.compile(r'@import\b[^;]*(?:;|$)', re.IGNORECASE)
-_CSS_URL_RE = re.compile(r'url\s*\(\s*(?:"([^"]*)"|\'([^\']*)\'|([^)]*))\s*\)', re.IGNORECASE)
+_SAFE_B64_TAIL_RE = re.compile(r'^[A-Za-z0-9+/=_-]+$')
+_CSS_WS = frozenset(' \t\r\n\f')
+_CSS_HEX = frozenset('0123456789abcdefABCDEF')
+_CSS_FUNC_NAMES = ('-webkit-image-set', 'image-set', 'url')
 
 _MARKDOWN_PRINT_CSS = """
 body { font-family: sans-serif; font-size: 11pt; line-height: 1.5; color: #16181a; }
@@ -54,25 +61,227 @@ img { max-width: 100%; }
 """
 
 
-def _running_as_root() -> bool:
-    return hasattr(os, 'geteuid') and os.geteuid() == 0
+def _pdf_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    limit = max(1, int(_PDF_MAX_CONCURRENT))
+    entry = _PDF_SEMAPHORES.get(loop)
+    if entry is None or entry[0] != limit:
+        sem = asyncio.Semaphore(limit)
+        _PDF_SEMAPHORES[loop] = (limit, sem)
+        return sem
+    return entry[1]
 
 
-def _replace_css_url(match: re.Match[str]) -> str:
-    raw = next((g for g in match.groups() if g is not None), '')
-    clean = re.sub(r'[\x00-\x1f\x7f\s]+', '', raw)
-    if clean.lower().startswith('data:'):
-        return match.group(0)
+def _is_css_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch in ('-', '_') or ord(ch) >= 0x80
+
+
+def _strip_css_comments(css: str) -> str:
+    """Remove ``/* ... */`` comments in O(n) time, dropping unclosed comments."""
+    out: list[str] = []
+    i = 0
+    n = len(css)
+    while i < n:
+        pos = css.find('/*', i)
+        if pos == -1:
+            out.append(css[i:])
+            break
+        if pos > i:
+            out.append(css[i:pos])
+        end = css.find('*/', pos + 2)
+        if end == -1:
+            break
+        i = end + 2
+    return ''.join(out)
+
+
+def _decode_css_escapes(css: str) -> str:
+    """Decode CSS backslash escapes in O(n) time so obfuscated keywords cannot bypass checks."""
+    if '\\' not in css:
+        return css
+    out: list[str] = []
+    i = 0
+    n = len(css)
+    while i < n:
+        ch = css[i]
+        if ch != '\\':
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= n:
+            out.append('\ufffd')
+            break
+        nxt = css[i + 1]
+        if nxt == '\r':
+            i += 3 if (i + 2 < n and css[i + 2] == '\n') else 2
+            continue
+        if nxt in ('\n', '\f'):
+            i += 2
+            continue
+        if nxt in _CSS_HEX:
+            j = i + 1
+            end = min(n, j + 6)
+            while j < end and css[j] in _CSS_HEX:
+                j += 1
+            cp = int(css[i + 1:j], 16)
+            if j < n:
+                if css[j] == '\r' and j + 1 < n and css[j + 1] == '\n':
+                    j += 2
+                elif css[j] in _CSS_WS:
+                    j += 1
+            if cp == 0 or cp > 0x10FFFF or (0xD800 <= cp <= 0xDFFF):
+                out.append('\ufffd')
+            else:
+                out.append(chr(cp))
+            i = j
+            continue
+        if nxt in ('"', "'", '\\'):
+            out.append('\\')
+            out.append(nxt)
+        else:
+            out.append(nxt)
+        i += 2
+    return ''.join(out)
+
+
+def _strip_css_imports(css: str) -> str:
+    """Strip ``@import`` at-rules in O(n) time (case-insensitive)."""
+    lower = css.lower()
+    if '@import' not in lower:
+        return css
+    out: list[str] = []
+    i = 0
+    n = len(css)
+    while i < n:
+        pos = lower.find('@import', i)
+        if pos == -1:
+            out.append(css[i:])
+            break
+        after = pos + 7
+        if after < n and _is_css_ident_char(css[after]):
+            out.append(css[i:after])
+            i = after
+            continue
+        if pos > i:
+            out.append(css[i:pos])
+        j = after
+        quote: str | None = None
+        depth = 0
+        while j < n:
+            ch = css[j]
+            if quote is not None:
+                if ch == '\\' and j + 1 < n:
+                    j += 2
+                    continue
+                if ch == quote:
+                    quote = None
+                j += 1
+                continue
+            if ch in ('"', "'"):
+                quote = ch
+                j += 1
+                continue
+            if ch == '(':
+                depth += 1
+                j += 1
+                continue
+            if ch == ')':
+                if depth > 0:
+                    depth -= 1
+                j += 1
+                continue
+            if depth == 0:
+                if ch == ';':
+                    j += 1
+                    break
+                if ch in ('}', '\n', '\r'):
+                    break
+            j += 1
+        i = j
+    return ''.join(out)
+
+
+def _sanitize_css_url_arg(raw_arg: str) -> str:
+    inner = raw_arg.strip()
+    if len(inner) >= 2 and inner[0] in ('"', "'") and inner[-1] == inner[0]:
+        inner = inner[1:-1]
+    clean = re.sub(r'[\x00-\x1f\x7f\s]+', '', inner)
+    match = _SAFE_IMG_DATA_RE.match(clean)
+    if match and _SAFE_B64_TAIL_RE.match(clean[match.end():]):
+        return f'url("{clean}")'
     return 'none'
 
 
+def _sanitize_css_functions(css: str) -> str:
+    """Linearly sanitize ``url(...)``, ``image-set(...)``, and ``-webkit-image-set(...)``."""
+    lower = css.lower()
+    if 'url' not in lower and 'image-set' not in lower:
+        return css
+    out: list[str] = []
+    i = 0
+    n = len(css)
+    while i < n:
+        ch = lower[i]
+        matched_name: str | None = None
+        if ch in ('u', 'i', '-') and (i == 0 or not _is_css_ident_char(css[i - 1])):
+            for name in _CSS_FUNC_NAMES:
+                if lower.startswith(name, i):
+                    matched_name = name
+                    break
+        if matched_name is not None:
+            k = i + len(matched_name)
+            while k < n and css[k] in _CSS_WS:
+                k += 1
+            if k < n and css[k] == '(':
+                j = k + 1
+                depth = 1
+                quote: str | None = None
+                while j < n and depth > 0:
+                    c = css[j]
+                    if quote is not None:
+                        if c == '\\' and j + 1 < n:
+                            j += 2
+                            continue
+                        if c == quote:
+                            quote = None
+                        j += 1
+                        continue
+                    if c in ('"', "'"):
+                        quote = c
+                    elif c == '(':
+                        depth += 1
+                    elif c == ')':
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    j += 1
+                if depth > 0:
+                    out.append('none')
+                    break
+                if matched_name == 'url':
+                    out.append(_sanitize_css_url_arg(css[k + 1:j]))
+                else:
+                    out.append('none')
+                i = j + 1
+                continue
+            out.append(css[i:k])
+            i = k
+            continue
+        out.append(css[i])
+        i += 1
+    return ''.join(out)
+
+
 def _sanitize_css(css: str) -> str:
-    cleaned = _CSS_COMMENT_RE.sub('', css or '')
-    cleaned = _CSS_IMPORT_RE.sub('', cleaned)
-    return _CSS_URL_RE.sub(_replace_css_url, cleaned)
+    cleaned = _strip_css_comments(css or '')
+    cleaned = _decode_css_escapes(cleaned)
+    cleaned = _strip_css_imports(cleaned)
+    return _sanitize_css_functions(cleaned)
 
 
 def _is_safe_img_src(value: Any) -> bool:
+    if isinstance(value, list):
+        value = ' '.join(str(v) for v in value)
     clean = re.sub(r'[\x00-\x1f\x7f]+', '', str(value or '')).strip()
     return bool(_SAFE_IMG_DATA_RE.match(clean))
 
@@ -81,23 +290,34 @@ def _sanitize_html(raw_html: str) -> str:
     from bs4 import BeautifulSoup
 
     soup = BeautifulSoup(raw_html or '', 'html.parser')
-    for tag in soup.find_all(list(_DECOMPOSE_TAGS)):
-        tag.decompose()
-    for style_tag in soup.find_all('style'):
-        css_text = style_tag.get_text()
-        style_tag.clear()
-        style_tag.append(_sanitize_css(css_text))
+    to_remove = [
+        tag for tag in soup.find_all(True)
+        if (tag.name or '').rsplit(':', 1)[-1].lower() in _DECOMPOSE_TAGS
+    ]
+    for tag in to_remove:
+        if not getattr(tag, 'decomposed', False):
+            tag.decompose()
+    for style_tag in soup.find_all(True):
+        if (style_tag.name or '').rsplit(':', 1)[-1].lower() == 'style':
+            css_text = style_tag.get_text()
+            style_tag.clear()
+            style_tag.append(_sanitize_css(css_text))
     for el in soup.find_all(True):
-        if el.has_attr('style'):
-            el['style'] = _sanitize_css(str(el.get('style') or ''))
-        if el.name == 'img':
-            if el.has_attr('srcset'):
-                del el['srcset']
-            if el.has_attr('src') and not _is_safe_img_src(el.get('src')):
-                del el['src']
-        elif el.name in ('source', 'video', 'audio', 'image', 'use'):
-            for attr in ('src', 'srcset', 'poster', 'href', 'xlink:href'):
-                if el.has_attr(attr) and not _is_safe_img_src(el.get(attr)):
+        local = (el.name or '').rsplit(':', 1)[-1].lower()
+        for attr in list(el.attrs.keys()):
+            attr_lower = str(attr).lower()
+            if attr_lower == 'style':
+                el[attr] = _sanitize_css(str(el.get(attr) or ''))
+            elif attr_lower in ('background', 'srcset', 'poster'):
+                del el[attr]
+            elif attr_lower in ('src', 'href') or attr_lower.endswith(':href'):
+                val = el.get(attr)
+                val_str = ' '.join(str(v) for v in val) if isinstance(val, list) else str(val or '')
+                if local == 'a' and attr_lower == 'href':
+                    scheme = re.sub(r'[\x00-\x1f\x7f\s]+', '', val_str).lower()
+                    if scheme.startswith(('javascript:', 'vbscript:', 'data:')):
+                        del el[attr]
+                elif not _is_safe_img_src(val_str):
                     del el[attr]
     return str(soup)
 
@@ -180,33 +400,44 @@ async def render_pdf(page: Any, source: str, owner: str) -> tuple[bytes, str]:
     html_doc: str | None = None
     csp: str | None = None
 
-    browser = pagecheck.find_browser()
-    if browser is not None:
-        html_doc = frame.render(source, fmt, title)
-        csp = frame.content_security_policy(fmt)
-        try:
-            pdf_bytes = await asyncio.to_thread(
-                pagecheck.print_pdf_html,
-                html_doc,
-                csp,
-                browser=browser,
-                no_sandbox=_running_as_root(),
-            )
-            return pdf_bytes, 'chromium'
-        except pagecheck.PageCheckError as exc:
-            logger.info('PDF export with local browser failed, falling back: %s', exc)
-
     from cognitrix.computer.sandbox.client import sandbox_mode
 
-    if sandbox_mode():
-        if html_doc is None:
-            html_doc = frame.render(source, fmt, title)
-            csp = frame.content_security_policy(fmt)
+    browser = pagecheck.find_browser()
+    use_sandbox = bool(sandbox_mode())
+
+    if browser is not None or use_sandbox:
+        sem = _pdf_semaphore()
         try:
-            pdf_bytes = await asyncio.to_thread(_pdf_in_sandbox, owner, html_doc, csp or '')
-            return pdf_bytes, 'sandbox'
-        except PageError as exc:
-            logger.info('PDF export in sandbox failed, falling back: %s', exc)
+            await asyncio.wait_for(sem.acquire(), timeout=float(_PDF_ACQUIRE_TIMEOUT))
+        except TimeoutError:
+            raise PageError('pdf_busy', 'Too many PDF exports in progress. Please try again shortly.', 503) from None
+        try:
+            if browser is not None:
+                html_doc = frame.render(source, fmt, title)
+                csp = frame.content_security_policy(fmt)
+                try:
+                    pdf_bytes = await asyncio.to_thread(
+                        pagecheck.print_pdf_html,
+                        html_doc,
+                        csp,
+                        browser=browser,
+                        no_sandbox=pagecheck.running_as_root(),
+                    )
+                    return pdf_bytes, 'chromium'
+                except pagecheck.PageCheckError as exc:
+                    logger.info('PDF export with local browser failed, falling back: %s', exc)
+
+            if use_sandbox:
+                if html_doc is None:
+                    html_doc = frame.render(source, fmt, title)
+                    csp = frame.content_security_policy(fmt)
+                try:
+                    pdf_bytes = await asyncio.to_thread(_pdf_in_sandbox, owner, html_doc, csp or '')
+                    return pdf_bytes, 'sandbox'
+                except PageError as exc:
+                    logger.info('PDF export in sandbox failed, falling back: %s', exc)
+        finally:
+            sem.release()
 
     pdf_bytes = await asyncio.to_thread(_render_pymupdf, source, fmt)
     return pdf_bytes, 'pymupdf'

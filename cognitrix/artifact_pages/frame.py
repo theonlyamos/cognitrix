@@ -78,7 +78,10 @@ def _ancestors() -> str:
     from cognitrix.config import settings
 
     allowed = ["'self'"]
-    allowed += [o for o in settings.cors_origins if o.startswith(('http://', 'https://')) and ' ' not in o and ';' not in o]
+    allowed += [
+        o for o in settings.cors_origins
+        if o.startswith(('http://', 'https://')) and not any(c in o for c in (' ', ';', '\r', '\n'))
+    ]
     if os.environ.get('COGNITRIX_DESKTOP') == '1':
         allowed += ['tauri://localhost', 'http://tauri.localhost', 'https://tauri.localhost']
     return ' '.join(dict.fromkeys(allowed))
@@ -298,7 +301,7 @@ body{font-family:'Space Grotesk',-apple-system,BlinkMacSystemFont,'Segoe UI',sys
 :root[data-cognitrix-theme="light"] body{background:#fff;color:#16181a}
 :root[data-cognitrix-theme="dark"] body{background:#141619;color:#f4f4f2}
 :root[data-cognitrix-reduce-motion="true"] *,:root[data-cognitrix-reduce-motion="true"] ::before,:root[data-cognitrix-reduce-motion="true"] ::after{animation-duration:.001ms !important;animation-iteration-count:1 !important;transition-duration:.001ms !important}
-@media print{body{background:#fff;color:#16181a}[data-cognitrix-pin-layer]{display:none !important}}
+@media print{:root[data-cognitrix-theme] body,body{background:#fff;color:#16181a}[data-cognitrix-pin-layer]{display:none !important}}
 """
 
 MARKDOWN_STYLE = """
@@ -321,8 +324,10 @@ MARKDOWN_STYLE = """
 @media (prefers-color-scheme:dark){.md a{color:#c6f24e}}
 :root[data-cognitrix-theme="light"] .md a{color:#4e6b00}
 :root[data-cognitrix-theme="dark"] .md a{color:#c6f24e}
-@media print{.md{max-width:none;padding:0;font-size:11.5pt}.md h1,.md h2,.md h3{break-after:avoid;page-break-after:avoid}.md pre,.md blockquote,.md table,.md figure,.md-mermaid{break-inside:avoid;page-break-inside:avoid}.md pre{white-space:pre-wrap;word-break:break-word}.md a{color:#16181a;text-decoration:underline}}
+@media print{.md{max-width:none;padding:0;font-size:11.5pt}.md h1,.md h2,.md h3,.md h4,.md h5,.md h6{break-after:avoid;page-break-after:avoid}.md tr,.md figure,.md-mermaid{break-inside:avoid;page-break-inside:avoid}.md thead{display:table-header-group}.md pre{white-space:pre-wrap;word-break:break-word}:root[data-cognitrix-theme] .md a,.md a{color:#16181a;text-decoration:underline}}
 """
+
+_FULL_DOC_PRINT_STYLE = '<style>@media print{[data-cognitrix-pin-layer]{display:none !important}}</style>'
 
 
 def _runtime_tag() -> str:
@@ -476,11 +481,11 @@ def render(source: str, fmt: str, title: str) -> str:
         if index != -1:
             close = text.find('>', index)
             if close != -1:
-                return text[:close + 1] + '<meta charset="utf-8">' + _runtime_tag() + text[close + 1:]
+                return text[:close + 1] + '<meta charset="utf-8">' + _FULL_DOC_PRINT_STYLE + _runtime_tag() + text[close + 1:]
         index = lowered.find('<html')
         close = text.find('>', index)
         if close != -1:
-            return text[:close + 1] + '<head><meta charset="utf-8">' + _runtime_tag() + '</head>' + text[close + 1:]
+            return text[:close + 1] + '<head><meta charset="utf-8">' + _FULL_DOC_PRINT_STYLE + _runtime_tag() + '</head>' + text[close + 1:]
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
