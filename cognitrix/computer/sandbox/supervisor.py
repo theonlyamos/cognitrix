@@ -544,6 +544,9 @@ def make_server(sup: Supervisor, port: int = SERVICE_PORT, host: str | None = No
                 # several screen sizes and colour schemes in a headless Chromium.
                 self._pagecheck()
                 return
+            if parts == ['pagepdf'] and method == 'POST':
+                self._pagepdf()
+                return
             try:
                 if parts == ['desktops'] and method == 'GET':
                     self._reply(200, {'ok': True, 'desktops': [d.info() for d in sup.desktops.values()]})
@@ -809,6 +812,26 @@ def make_server(sup: Supervisor, port: int = SERVICE_PORT, host: str | None = No
                 self._reply(200, {'ok': False, 'error': 'browser_failed', 'message': str(exc)})
                 return
             self._reply(200, {'ok': True, 'views': results})
+
+        def _pagepdf(self) -> None:
+            import base64
+
+            from cognitrix.computer.sandbox import pagecheck
+
+            b = self._body()
+            browser = pagecheck.find_browser()
+            if browser is None:
+                self._reply(200, {'ok': False, 'error': 'no_browser', 'message': 'No Chromium on this computer.'})
+                return
+            try:
+                data = pagecheck.print_pdf_html(
+                    str(b.get('html') or ''), str(b.get('csp') or ''),
+                    browser=browser, no_sandbox=True,
+                )
+            except pagecheck.PageCheckError as exc:
+                self._reply(200, {'ok': False, 'error': 'browser_failed', 'message': str(exc)})
+                return
+            self._reply(200, {'ok': True, 'pdf': base64.b64encode(data).decode('ascii')})
 
         def _apps(self, method: str, parts: list[str]) -> None:
             from urllib.parse import parse_qs, urlsplit

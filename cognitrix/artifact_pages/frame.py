@@ -214,6 +214,7 @@ RUNTIME = r"""
     if (!pinLayer) {
       pinLayer = document.createElement('div');
       pinLayer.setAttribute('aria-hidden', 'true');
+      pinLayer.setAttribute('data-cognitrix-pin-layer', '1');
       pinLayer.style.cssText = 'position:absolute;left:0;top:0;width:0;height:0;z-index:2147483646';
       document.body.appendChild(pinLayer);
       if (getComputedStyle(document.body).position === 'static') document.body.style.position = 'relative';
@@ -297,6 +298,7 @@ body{font-family:'Space Grotesk',-apple-system,BlinkMacSystemFont,'Segoe UI',sys
 :root[data-cognitrix-theme="light"] body{background:#fff;color:#16181a}
 :root[data-cognitrix-theme="dark"] body{background:#141619;color:#f4f4f2}
 :root[data-cognitrix-reduce-motion="true"] *,:root[data-cognitrix-reduce-motion="true"] ::before,:root[data-cognitrix-reduce-motion="true"] ::after{animation-duration:.001ms !important;animation-iteration-count:1 !important;transition-duration:.001ms !important}
+@media print{body{background:#fff;color:#16181a}[data-cognitrix-pin-layer]{display:none !important}}
 """
 
 MARKDOWN_STYLE = """
@@ -319,6 +321,7 @@ MARKDOWN_STYLE = """
 @media (prefers-color-scheme:dark){.md a{color:#c6f24e}}
 :root[data-cognitrix-theme="light"] .md a{color:#4e6b00}
 :root[data-cognitrix-theme="dark"] .md a{color:#c6f24e}
+@media print{.md{max-width:none;padding:0;font-size:11.5pt}.md h1,.md h2,.md h3{break-after:avoid;page-break-after:avoid}.md pre,.md blockquote,.md table,.md figure,.md-mermaid{break-inside:avoid;page-break-inside:avoid}.md pre{white-space:pre-wrap;word-break:break-word}.md a{color:#16181a;text-decoration:underline}}
 """
 
 

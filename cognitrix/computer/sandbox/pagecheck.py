@@ -500,6 +500,75 @@ def check_html(html: str, csp: str, views: list[str] | tuple[str, ...] = VIEWS, 
         hosting.close()
 
 
+_PDF_READY_JS = """(function(){
+  var fontDone = (document.fonts && document.fonts.ready)
+    ? Promise.race([document.fonts.ready.catch(function(){}), new Promise(function(r){ setTimeout(r, 2000); })])
+    : Promise.resolve();
+  var mermaidDone = new Promise(function(resolve){
+    var boxes = document.querySelectorAll('.md-mermaid');
+    if (!boxes.length) { resolve(); return; }
+    var deadline = Date.now() + 5000;
+    function check(){
+      var allReady = true;
+      for (var i = 0; i < boxes.length; i++) {
+        if (!boxes[i].querySelector('svg, .md-mermaid-fallback')) { allReady = false; break; }
+      }
+      if (allReady || Date.now() >= deadline) { resolve(); return; }
+      setTimeout(check, 50);
+    }
+    check();
+  });
+  return Promise.all([fontDone, mermaidDone]);
+})()"""
+
+
+def print_pdf_html(html: str, csp: str, *, browser: str, timeout: float = 45, settle: float = 1.0,
+                   no_sandbox: bool = False) -> bytes:
+    """Render one self-contained HTML document (served with ``csp``) to PDF bytes
+    via headless Chromium's ``Page.printToPDF``."""
+    hosting = _OnePage(html, csp)
+    try:
+        with _Page(browser, timeout=timeout, no_sandbox=no_sandbox) as page:
+            dt = page.dt
+            page.call('Emulation.setEmulatedMedia', {
+                'features': [{'name': 'prefers-color-scheme', 'value': 'light'}],
+            })
+            nav = page.call('Page.navigate', {'url': hosting.url})
+            if nav.get('errorText'):
+                raise PageCheckError(f"The page didn't load: {nav['errorText']}")
+            dt.wait_for('Page.loadEventFired', timeout)
+            page.call('Runtime.evaluate', {'expression': _PDF_READY_JS, 'awaitPromise': True})
+            dt.pump(settle)
+            pdf = page.call('Page.printToPDF', {
+                'printBackground': True,
+                'preferCSSPageSize': True,
+                'paperWidth': 8.27,
+                'paperHeight': 11.69,
+                'marginTop': 0.5,
+                'marginBottom': 0.5,
+                'marginLeft': 0.5,
+                'marginRight': 0.5,
+                'transferMode': 'ReturnAsBase64',
+            })
+    except PageCheckError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise PageCheckError(f'Could not drive the browser: {exc}') from None
+    finally:
+        hosting.close()
+
+    b64 = str(pdf.get('data') or '')
+    if not b64:
+        raise PageCheckError('The browser returned an empty PDF.')
+    try:
+        data = base64.b64decode(b64, validate=True)
+    except ValueError as exc:
+        raise PageCheckError(f'The browser returned invalid PDF data: {exc}') from None
+    if not data.startswith(b'%PDF-'):
+        raise PageCheckError('The browser did not return a valid PDF document.')
+    return data
+
+
 # ------------------------------------------------------------------ no browser: a text check
 
 class _Links(HTMLParser):

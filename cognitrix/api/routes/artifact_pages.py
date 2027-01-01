@@ -8,14 +8,17 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
+import unicodedata
 from typing import Any, Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel
 
 from cognitrix.artifact_pages import comments as page_comments
-from cognitrix.artifact_pages import frame, store
+from cognitrix.artifact_pages import frame, pdf, store
 from cognitrix.artifact_pages.models import ArtifactFile, ArtifactPage
 from cognitrix.common.security import AuthContext, jwt_only
 from cognitrix.session_ownership import principal_key
@@ -391,10 +394,8 @@ async def frame_url(page_id: str, v: int | None = None, ctx: AuthContext = Depen
             'version_id': vid, 'latest': page.version}
 
 
-@artifact_pages_api.get('/{page_id}/source')
-async def page_source(page_id: str, v: int | None = None, ctx: AuthContext = Depends(jwt_only),
-                      version_id: str = ''):
-    page, role = await _page(page_id, ctx)
+async def _read_page_source(page: ArtifactPage, role: str, v: int | None,
+                            version_id: str = '') -> tuple[int, str, str]:
     number, vid = await _resolve_version(page, role, v, version_id)
     resolved_vid = vid
     if not resolved_vid:
@@ -410,9 +411,54 @@ async def page_source(page_id: str, v: int | None = None, ctx: AuthContext = Dep
                 )
     try:
         source = await store.read_source_async(page, number, version_id=resolved_vid)
-        return {'version': number, 'version_id': resolved_vid, 'format': page.format, 'source': source}
     except store.PageError as exc:
         raise _bad(exc)
+    return number, resolved_vid, source
+
+
+_UNSAFE_FILENAME_RE = re.compile(r'[\x00-\x1f\x7f/\\:*?"<>|;]+')
+
+
+def _pdf_content_disposition(title: str) -> str:
+    clean = ' '.join(_UNSAFE_FILENAME_RE.sub(' ', str(title or '')).split()).strip(' .')
+    if clean.lower().endswith('.pdf'):
+        clean = clean[:-4].strip(' .')
+    utf8_name = f'{(clean or "artifact")[:120]}.pdf'
+    ascii_base = unicodedata.normalize('NFKD', clean).encode('ascii', 'ignore').decode('ascii')
+    ascii_base = ' '.join(_UNSAFE_FILENAME_RE.sub(' ', ascii_base).split()).strip(' .')
+    ascii_name = f'{(ascii_base or "artifact")[:120]}.pdf'
+    return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(utf8_name, safe="")}'
+
+
+@artifact_pages_api.get('/{page_id}/source')
+async def page_source(page_id: str, v: int | None = None, ctx: AuthContext = Depends(jwt_only),
+                      version_id: str = ''):
+    page, role = await _page(page_id, ctx)
+    number, resolved_vid, source = await _read_page_source(page, role, v, version_id)
+    return {'version': number, 'version_id': resolved_vid, 'format': page.format, 'source': source}
+
+
+@artifact_pages_api.get('/{page_id}/pdf')
+async def page_pdf(page_id: str, v: int | None = None, ctx: AuthContext = Depends(jwt_only),
+                   version_id: str = ''):
+    page, role = await _page(page_id, ctx)
+    if page.format not in pdf.SUPPORTED_FORMATS:
+        raise HTTPException(status_code=400, detail='Only Markdown and HTML pages can be downloaded as PDF.')
+    _number, _resolved_vid, source = await _read_page_source(page, role, v, version_id)
+    try:
+        pdf_bytes, engine = await pdf.render_pdf(page, source, _me(ctx))
+    except store.PageError as exc:
+        raise _bad(exc)
+    return Response(
+        content=pdf_bytes,
+        media_type='application/pdf',
+        headers={
+            'Content-Disposition': _pdf_content_disposition(page.title),
+            'Cache-Control': 'private, no-store',
+            'X-Content-Type-Options': 'nosniff',
+            'X-Cognitrix-PDF-Engine': engine,
+        },
+    )
 
 
 class PinOfflineBody(BaseModel):
