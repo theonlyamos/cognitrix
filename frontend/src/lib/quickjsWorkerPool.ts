@@ -6,6 +6,7 @@ import {
   RPC_WATCHDOG_MS,
   clonePrototypeFreeRecord,
   type HydrationPayload,
+  type UiEventMeta,
   type WorkerRequest,
   type WorkerResponse,
 } from './vdomProtocol';
@@ -13,28 +14,30 @@ import {
 export const DEFAULT_WORKER_POOL_SIZE = 2;
 export const DEFAULT_WASM_INIT_TIMEOUT_MS = 5_000;
 
-let cachedHostWasmBinaryPromise: Promise<ArrayBuffer> | null = null;
+let cachedHostWasmModulePromise: Promise<WebAssembly.Module> | null = null;
 
 /**
- * Fetches the QuickJS release-sync WASM binary on the HOST main thread (where
- * `connect-src 'self'` permits `/assets/*.wasm`), caching the ArrayBuffer so
- * sandboxed Workers with `connect-src 'none'` never call `fetch()`.
+ * Fetches and compiles the bundled same-origin QuickJS release-sync WASM asset
+ * on the HOST main thread (where `connect-src 'self'` permits `/assets/*.wasm`),
+ * caching the compiled `WebAssembly.Module` so sandboxed Workers with
+ * `connect-src 'none'` never call `fetch()` or `WebAssembly.compile()`.
  */
-export function fetchQuickJsWasmBinary(): Promise<ArrayBuffer> {
-  if (!cachedHostWasmBinaryPromise) {
-    cachedHostWasmBinaryPromise = fetch(quickjsWasmUrl, { credentials: 'same-origin' })
+export function compileQuickJsWasmModule(): Promise<WebAssembly.Module> {
+  if (!cachedHostWasmModulePromise) {
+    cachedHostWasmModulePromise = fetch(quickjsWasmUrl, { credentials: 'same-origin' })
       .then((res) => {
         if (!res.ok) {
           throw new Error(`Failed to fetch QuickJS WASM (${res.status}): ${quickjsWasmUrl}`);
         }
         return res.arrayBuffer();
       })
+      .then((bytes) => WebAssembly.compile(bytes))
       .catch((err) => {
-        cachedHostWasmBinaryPromise = null;
+        cachedHostWasmModulePromise = null;
         throw err;
       });
   }
-  return cachedHostWasmBinaryPromise;
+  return cachedHostWasmModulePromise;
 }
 
 const MINIMAL_WASM_MODULE = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
@@ -70,7 +73,7 @@ export interface QuickJsWorkerPoolOptions {
   watchdogMs?: number;
   initTimeoutMs?: number;
   workerFactory?: WorkerFactory;
-  loadWasmBinary?: () => Promise<ArrayBuffer>;
+  loadWasmModule?: () => Promise<WebAssembly.Module>;
   wasmSupported?: () => boolean;
   onInstanceFaulted?: (instanceId: string, code: string, message: string) => void;
   onInstanceRemounted?: (instanceId: string, response: WorkerResponse) => void;
@@ -114,7 +117,7 @@ export class QuickJsWorkerPool {
   private readonly watchdogMs: number;
   private readonly initTimeoutMs: number;
   private readonly workerFactory: WorkerFactory;
-  private readonly loadWasmBinary: (() => Promise<ArrayBuffer>) | null;
+  private readonly loadWasmModule: (() => Promise<WebAssembly.Module>) | null;
   private readonly wasmCheck: () => boolean;
   private readonly onInstanceFaulted?: (instanceId: string, code: string, message: string) => void;
   private readonly onInstanceRemounted?: (instanceId: string, response: WorkerResponse) => void;
@@ -122,7 +125,7 @@ export class QuickJsWorkerPool {
   private readonly slots: WorkerSlot[];
   private readonly instanceToSlot = new Map<string, number>();
   private readonly faultedInstances = new Set<string>();
-  private wasmBinaryPromise: Promise<ArrayBuffer> | null = null;
+  private wasmModulePromise: Promise<WebAssembly.Module> | null = null;
   private nextSlotCursor = 0;
   private reqCounter = 0;
   private disposed = false;
@@ -132,10 +135,11 @@ export class QuickJsWorkerPool {
     this.watchdogMs = options.watchdogMs ?? RPC_WATCHDOG_MS;
     this.initTimeoutMs = options.initTimeoutMs ?? DEFAULT_WASM_INIT_TIMEOUT_MS;
     this.workerFactory = options.workerFactory ?? defaultWorkerFactory;
-    // Always pre-fetch WASM on the host main thread for real browser Workers (so
-    // Workers with `connect-src 'none'` never call fetch()), or when explicitly provided.
-    this.loadWasmBinary =
-      options.loadWasmBinary ?? (options.workerFactory ? null : fetchQuickJsWasmBinary);
+    // Always pre-compile the bundled same-origin WASM asset on the host main thread
+    // for real browser Workers (so Workers with `connect-src 'none'` never call
+    // fetch() or WebAssembly.compile()), or when explicitly provided.
+    this.loadWasmModule =
+      options.loadWasmModule ?? (options.workerFactory ? null : compileQuickJsWasmModule);
     this.wasmCheck = options.wasmSupported ?? isWasmSupported;
     this.onInstanceFaulted = options.onInstanceFaulted;
     this.onInstanceRemounted = options.onInstanceRemounted;
@@ -246,21 +250,21 @@ export class QuickJsWorkerPool {
     pending.resolve(response);
   }
 
-  private getHostWasmBinary(): Promise<ArrayBuffer> {
-    if (!this.loadWasmBinary) {
-      return Promise.reject(new Error('No host WASM binary loader configured.'));
+  private getHostWasmModule(): Promise<WebAssembly.Module> {
+    if (!this.loadWasmModule) {
+      return Promise.reject(new Error('No host WASM module loader configured.'));
     }
-    if (!this.wasmBinaryPromise) {
-      this.wasmBinaryPromise = this.loadWasmBinary().catch((err) => {
-        this.wasmBinaryPromise = null;
+    if (!this.wasmModulePromise) {
+      this.wasmModulePromise = this.loadWasmModule().catch((err) => {
+        this.wasmModulePromise = null;
         throw err;
       });
     }
-    return this.wasmBinaryPromise;
+    return this.wasmModulePromise;
   }
 
   private ensureWorkerInitialized(slot: WorkerSlot): Promise<void> {
-    if (!this.loadWasmBinary) {
+    if (!this.loadWasmModule) {
       this.ensureWorker(slot);
       return Promise.resolve();
     }
@@ -270,7 +274,7 @@ export class QuickJsWorkerPool {
 
     const expectedGeneration = slot.generation;
     const initTask = (async () => {
-      const wasmBinary = await this.getHostWasmBinary();
+      const wasmModule = await this.getHostWasmModule();
       if (this.disposed || slot.generation !== expectedGeneration) return;
       this.ensureWorker(slot);
 
@@ -278,7 +282,7 @@ export class QuickJsWorkerPool {
         type: 'init_wasm',
         requestId: this.nextRequestId('init'),
         instanceId: '__worker__',
-        wasmBinary,
+        wasmModule,
       };
       const res = await this.postRawToSlot(slot, initReq, {
         internal: true,
@@ -643,9 +647,15 @@ export class QuickJsWorkerPool {
     instanceId: string,
     handlerId: string,
     payload?: unknown,
-    inputSeq?: number,
+    metaOrInputSeq?: number | UiEventMeta,
   ): Promise<WorkerResponse> {
     const requestId = this.nextRequestId('event');
+    const inputSeq =
+      typeof metaOrInputSeq === 'number' ? metaOrInputSeq : metaOrInputSeq?.inputSeq;
+    const controlId =
+      typeof metaOrInputSeq === 'object' && metaOrInputSeq !== null
+        ? metaOrInputSeq.controlId
+        : undefined;
     if (!this.wasmCheck()) {
       return this.wasmUnsupportedError(requestId, instanceId, 0);
     }
@@ -683,6 +693,7 @@ export class QuickJsWorkerPool {
       handlerId,
       ...(payload !== undefined ? { payload } : {}),
       ...(inputSeq !== undefined ? { inputSeq } : {}),
+      ...(controlId !== undefined ? { controlId } : {}),
     });
   }
 

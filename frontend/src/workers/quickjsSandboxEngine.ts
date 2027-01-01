@@ -31,7 +31,6 @@ export type QuickJsModuleLoader = () => Promise<QuickJSWASMModule>;
 
 export interface QuickJsSandboxEngineOptions {
   loadModule?: QuickJsModuleLoader;
-  wasmBinary?: ArrayBuffer;
   wasmModule?: WebAssembly.Module;
   memoryLimitBytes?: number;
   stackSizeBytes?: number;
@@ -63,23 +62,17 @@ interface RawRenderPayload {
 let cachedFallbackModulePromise: Promise<QuickJSWASMModule> | null = null;
 
 /**
- * Instantiates QuickJS-WASM directly from a host-provided ArrayBuffer or compiled
- * WebAssembly.Module using Emscripten's `instantiateWasm` hook (via `newVariant`),
- * performing ZERO `fetch()` or `XMLHttpRequest` calls inside the Worker so strict
- * `connect-src 'none'` CSP policies are preserved.
+ * Instantiates QuickJS-WASM directly from a host-compiled `WebAssembly.Module`
+ * using Emscripten's `instantiateWasm` hook (via `newVariant`), performing ZERO
+ * `fetch()`, `XMLHttpRequest`, or `WebAssembly.compile()` calls inside the Worker
+ * so strict `connect-src 'none'` CSP policies are preserved.
  */
 export async function loadQuickJsFromWasm(init: {
-  wasmBinary?: ArrayBuffer;
   wasmModule?: WebAssembly.Module;
 }): Promise<QuickJSWASMModule> {
-  let compiledModule = init.wasmModule;
-  if (!compiledModule && init.wasmBinary) {
-    compiledModule = await WebAssembly.compile(init.wasmBinary);
-  }
-  if (compiledModule) {
+  if (init.wasmModule) {
     const variant = newVariant(RELEASE_SYNC, {
-      wasmModule: compiledModule,
-      ...(init.wasmBinary ? { wasmBinary: init.wasmBinary } : {}),
+      wasmModule: init.wasmModule,
     });
     return newQuickJSWASMModuleFromVariant(variant);
   }
@@ -162,12 +155,10 @@ export class QuickJsSandboxEngine {
   private readonly instances = new Map<string, SandboxInstance>();
   private module: QuickJSWASMModule | null = null;
   private modulePromise: Promise<QuickJSWASMModule> | null = null;
-  private wasmBinary?: ArrayBuffer;
   private wasmModule?: WebAssembly.Module;
 
   constructor(options: QuickJsSandboxEngineOptions = {}) {
     this.loadModule = options.loadModule ?? defaultLoadQuickJsModule;
-    this.wasmBinary = options.wasmBinary;
     this.wasmModule = options.wasmModule;
     this.memoryLimitBytes = options.memoryLimitBytes ?? WORKER_MEMORY_LIMIT_BYTES;
     this.stackSizeBytes = options.stackSizeBytes ?? WORKER_STACK_SIZE_BYTES;
@@ -179,14 +170,9 @@ export class QuickJsSandboxEngine {
   private async ensureModule(): Promise<QuickJSWASMModule> {
     if (this.module) return this.module;
     if (!this.modulePromise) {
-      const loader =
-        this.wasmModule || this.wasmBinary
-          ? () =>
-              loadQuickJsFromWasm({
-                wasmBinary: this.wasmBinary,
-                wasmModule: this.wasmModule,
-              })
-          : this.loadModule;
+      const loader = this.wasmModule
+        ? () => loadQuickJsFromWasm({ wasmModule: this.wasmModule })
+        : this.loadModule;
       this.modulePromise = loader().then(
         (mod) => {
           this.module = mod;
@@ -230,12 +216,18 @@ export class QuickJsSandboxEngine {
     req: Extract<WorkerRequest, { type: 'init_wasm' }>,
   ): Promise<WorkerResponse> {
     try {
-      if (req.wasmModule) {
-        this.wasmModule = req.wasmModule;
+      if (!(req.wasmModule instanceof WebAssembly.Module)) {
+        return {
+          type: 'error',
+          requestId: req.requestId,
+          instanceId: req.instanceId,
+          rev: 0,
+          code: 'WASM_INIT_FAILED',
+          message: 'init_wasm requires a pre-compiled WebAssembly.Module.',
+          recoverable: false,
+        };
       }
-      if (req.wasmBinary) {
-        this.wasmBinary = req.wasmBinary;
-      }
+      this.wasmModule = req.wasmModule;
       if (!this.module) {
         this.modulePromise = null;
         await this.ensureModule();
@@ -768,6 +760,7 @@ export class QuickJsSandboxEngine {
       intents,
       stateSnapshot,
       ...(req.inputSeq !== undefined ? { inputSeq: req.inputSeq } : {}),
+      ...(req.controlId !== undefined ? { controlId: req.controlId } : {}),
     };
   }
 

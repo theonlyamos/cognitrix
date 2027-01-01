@@ -70,6 +70,96 @@ describe('compileUiJsx core JSX lowering', () => {
     expect(res.code).toContain('...(shared)');
     expect(res.code).toContain('h("Progress"');
   });
+
+  it('compiles bare component-body syntax advertised by PHASE2_UI_PROMPT into a valid JS function', () => {
+    const promptExample = `
+      const [rate, setRate] = useState(5);
+      return (
+        <Stack gap="md">
+          <Slider label="Rate" min={0} max={20} value={rate} onChange={setRate} />
+          <Metric label="Projected" value={\`\${rate * 10}%\`} />
+        </Stack>
+      );
+    `;
+    const res = compileUiJsx(promptExample);
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.code).toContain('const __ui_default__ = () => {');
+    expect(res.code).toContain('h("Slider"');
+    expect(res.code).toContain('h("Metric"');
+    // Must parse as valid JavaScript without SyntaxError (not wrapped inside parenthesized expression)
+    expect(() => new Function('h', 'Fragment', 'useState', res.code)).not.toThrow();
+
+    // Also supports component-body syntax with a locally declared helper component
+    const withHelper = `
+      function Badge({ label }) {
+        return <Metric label={label} value="ok" />;
+      }
+      const [rate, setRate] = useState(5);
+      return (
+        <Stack>
+          <Badge label="Helper" />
+          <Metric label="Rate" value={rate} />
+        </Stack>
+      );
+    `;
+    const helperRes = compileUiJsx(withHelper);
+    expect(helperRes.ok).toBe(true);
+    if (!helperRes.ok) return;
+    expect(helperRes.code).toContain('const __ui_default__ = () => {');
+    expect(() => new Function('h', 'Fragment', 'useState', helperRes.code)).not.toThrow();
+
+    // Mid-stream statement prefix before `return (...)` arrives must also parse cleanly
+    const partialPrefix = 'const [rate, setRate] = useState(5);';
+    const partialRes = compileUiJsx(partialPrefix);
+    expect(partialRes.ok).toBe(true);
+    if (!partialRes.ok) return;
+    expect(() => new Function('h', 'Fragment', 'useState', partialRes.code)).not.toThrow();
+
+    // Helper with apostrophe in JSX text before top-level return must still wrap as component body
+    const withApostropheHelper = `
+      function Help() {
+        return <Callout>Don't panic</Callout>;
+      }
+      const [n, setN] = useState(1);
+      return <Stack><Help /><Metric label="N" value={n} /></Stack>;
+    `;
+    const apostropheRes = compileUiJsx(withApostropheHelper);
+    expect(apostropheRes.ok).toBe(true);
+    if (!apostropheRes.ok) return;
+    expect(apostropheRes.code).toContain('const __ui_default__ = () => {');
+    expect(() => new Function('h', 'Fragment', 'useState', apostropheRes.code)).not.toThrow();
+  });
+
+  it('decodes JSX entities in a single pass without double-unescaping and escapes unsafe JS literal chars', () => {
+    const res = compileUiJsx(
+      `<Stack><Callout title="&amp;lt;tag&amp;gt; &amp;quot;q&amp;quot;">&amp;lt;script&amp;gt; &amp;amp; \u2028\u2029</Callout></Stack>`,
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    // Emitted JS string literals must not contain raw <, >, /, U+2028, or U+2029
+    expect(res.code).not.toContain('</script>');
+    expect(res.code).not.toContain('\u2028');
+    expect(res.code).not.toContain('\u2029');
+
+    // Evaluating the compiled code must yield single-pass decoded text: `&amp;lt;` -> `&lt;`
+    const calls: Array<{ tag: unknown; props: Record<string, unknown> | null; children: unknown[] }> = [];
+    const h = (tag: unknown, props: Record<string, unknown> | null, ...children: unknown[]) => {
+      const node = { tag, props, children };
+      calls.push(node);
+      return node;
+    };
+    const render = new Function('h', 'Fragment', `${res.code}\nreturn __ui_default__;`) as (
+      hFn: typeof h,
+      frag: symbol,
+    ) => () => unknown;
+    render(h, Symbol('Fragment'))();
+
+    const callout = calls.find((c) => c.tag === 'Callout');
+    expect(callout).toBeDefined();
+    expect(callout?.props?.title).toBe('&lt;tag&gt; &quot;q&quot;');
+    expect(callout?.children[0]).toBe('&lt;script&gt; &amp; \u2028\u2029');
+  });
 });
 
 describe('compileUiJsx streaming auto-closer', () => {

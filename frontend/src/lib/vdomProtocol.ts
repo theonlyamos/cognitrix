@@ -129,8 +129,7 @@ export type WorkerRequest =
       type: 'init_wasm';
       requestId: string;
       instanceId: string;
-      wasmBinary?: ArrayBuffer;
-      wasmModule?: WebAssembly.Module;
+      wasmModule: WebAssembly.Module;
     }
   | {
       type: 'mount';
@@ -155,6 +154,7 @@ export type WorkerRequest =
       handlerId: string;
       payload?: unknown;
       inputSeq?: number;
+      controlId?: string;
     }
   | {
       type: 'hydrate';
@@ -167,6 +167,11 @@ export type WorkerRequest =
       requestId: string;
       instanceId: string;
     };
+
+export interface UiEventMeta {
+  controlId?: string;
+  inputSeq?: number;
+}
 
 export type WorkerResponse =
   | {
@@ -183,6 +188,7 @@ export type WorkerResponse =
       intents: UiIntent[];
       stateSnapshot: Record<string, unknown>;
       inputSeq?: number;
+      controlId?: string;
     }
   | {
       type: 'tree_patch';
@@ -194,6 +200,7 @@ export type WorkerResponse =
       intents: UiIntent[];
       stateSnapshot: Record<string, unknown>;
       inputSeq?: number;
+      controlId?: string;
     }
   | {
       type: 'error';

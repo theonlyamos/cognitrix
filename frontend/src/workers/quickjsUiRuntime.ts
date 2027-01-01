@@ -385,13 +385,12 @@ export function buildQuickJsUiRuntimeBootstrap(): string {
       currentCompKey = "root";
       currentHookIndex = 0;
       rendering = true;
-      let rootOutput;
       try {
-        rootOutput = componentFn();
+        const rootOutput = componentFn();
+        tree = materialize(rootOutput, "root", 1);
       } finally {
         rendering = false;
       }
-      tree = materialize(rootOutput, "root", 1);
     } while (stateDirty);
 
     return { tree: tree, handlers: nextHandlers };

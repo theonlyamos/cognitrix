@@ -56,6 +56,11 @@ export interface UiIntent {
   payload: Record<string, unknown>;
 }
 
+export interface UiEventMeta {
+  controlId?: string;
+  inputSeq?: number;
+}
+
 export interface HydrationPayload {
   nodeId: string;
   status: 'pending' | 'ready' | 'error';

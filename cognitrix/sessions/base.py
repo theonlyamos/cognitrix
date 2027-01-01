@@ -3288,6 +3288,8 @@ class Session(Model):
                     break
                 _harness_token = None
                 _fallback_token = None
+                ui_processor: Any = None
+                ui_hydrator: Any = None
                 try:
                     response: LLMResponse = LLMResponse()
                     called_tools: bool = False
@@ -3428,8 +3430,6 @@ class Session(Model):
                     live_api_steps = stream and interface != 'cli' and shown_text is None
                     _round_errored = False
                     _followed_mid_turn = False
-                    ui_processor: Any = None
-                    ui_hydrator: Any = None
                     ui_stream_finalized = False
                     round_ui_blocks: list[dict[str, Any]] = []
                     if interface in ('web', 'ws') and output is not None:
@@ -3462,33 +3462,36 @@ class Session(Model):
                             ui_processor = None
                             ui_hydrator = None
 
-                    async def _finalize_ui_stream() -> list[dict[str, Any]]:
+                    async def _finalize_ui_stream(
+                        _proc: Any = ui_processor,
+                        _hyd: Any = ui_hydrator,
+                    ) -> list[dict[str, Any]]:
                         nonlocal ui_stream_finalized, round_ui_blocks
                         if ui_stream_finalized:
                             return round_ui_blocks
                         ui_stream_finalized = True
-                        if ui_processor is None:
+                        if _proc is None:
                             return []
                         try:
-                            for _ui_ev in ui_processor.finish():
+                            for _ui_ev in _proc.finish():
                                 await output(_ui_ev)
                         except Exception:
                             logger.debug('Phase 2 UI stream finish failed', exc_info=True)
-                        if ui_hydrator is not None:
+                        if _hyd is not None:
                             try:
-                                await ui_hydrator.drain()
+                                await _hyd.drain()
                             except Exception:
                                 logger.debug('Phase 2 UI hydrator drain failed', exc_info=True)
-                        if ui_processor.unrecoverable_blocks:
+                        if _proc.unrecoverable_blocks:
                             try:
                                 from cognitrix.ui_stream.prompt import default_circuit_breaker as _ui_cb_rec
 
                                 _sid_rec = str(getattr(self, 'id', '') or '')
-                                for _ in ui_processor.unrecoverable_blocks:
+                                for _ in _proc.unrecoverable_blocks:
                                     _ui_cb_rec.record_failure(_sid_rec)
                             except Exception:
                                 logger.debug('Could not record Phase 2 circuit breaker failure', exc_info=True)
-                        round_ui_blocks = list(ui_processor.ui_blocks)
+                        round_ui_blocks = list(_proc.ui_blocks)
                         return round_ui_blocks
 
                     async for response in async_iter:  # type: ignore[misc]

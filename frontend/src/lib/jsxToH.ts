@@ -155,15 +155,41 @@ function isDigit(code: number): boolean {
   return code >= 48 && code <= 57;
 }
 
+const JSX_ENTITY_MAP: Readonly<Record<string, string>> = {
+  '&amp;': '&',
+  '&lt;': '<',
+  '&gt;': '>',
+  '&quot;': '"',
+  '&#39;': "'",
+  '&apos;': "'",
+  '&nbsp;': '\u00a0',
+};
+
 function decodeJsxEntities(text: string): string {
-  return text
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&apos;/g, "'")
-    .replace(/&nbsp;/g, '\u00a0');
+  return text.replace(
+    /&(?:amp|lt|gt|quot|#39|apos|nbsp);/g,
+    (entity) => JSX_ENTITY_MAP[entity] ?? entity,
+  );
+}
+
+const UNSAFE_JS_LITERAL_CHARS: Readonly<Record<string, string>> = {
+  '<': '\\u003c',
+  '>': '\\u003e',
+  '/': '\\u002f',
+  '\u2028': '\\u2028',
+  '\u2029': '\\u2029',
+};
+
+/**
+ * Serializes a string into a safe JS string literal, additionally escaping
+ * `<`, `>`, `/`, U+2028, and U+2029 so generated code cannot break out of
+ * script contexts or JS string literals.
+ */
+function serializeJsStringLiteral(value: string): string {
+  return JSON.stringify(value).replace(
+    /[<>/\u2028\u2029]/g,
+    (ch) => UNSAFE_JS_LITERAL_CHARS[ch] ?? ch,
+  );
 }
 
 /** React/JSX whitespace normalization for text nodes between tags. */
@@ -756,6 +782,183 @@ function collectLocalComponentNames(src: string): Set<string> {
   return names;
 }
 
+const STATEMENT_START_KEYWORDS: ReadonlySet<string> = new Set([
+  'const',
+  'let',
+  'var',
+  'return',
+  'if',
+  'for',
+  'while',
+  'do',
+  'switch',
+  'try',
+  'throw',
+  'function',
+]);
+
+/**
+ * Scans top-level JS/JSX tokens (outside nested braces/parens/brackets, strings,
+ * template literals, and comments) to detect whether the source is a bare
+ * component body (e.g. `const [rate, setRate] = useState(5); return (...);`).
+ */
+function analyzeTopLevelBody(src: string): {
+  hasTopLevelReturn: boolean;
+  startsWithStatement: boolean;
+} {
+  const n = src.length;
+  let i = 0;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  const templateBraceDepths: number[] = [];
+  let inTemplateLiteral = false;
+  let seenFirstToken = false;
+  let startsWithStatement = false;
+  let hasTopLevelReturn = false;
+  let prevWasDot = false;
+
+  while (i < n) {
+    if (inTemplateLiteral) {
+      const ch = src[i];
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        inTemplateLiteral = false;
+        i += 1;
+        continue;
+      }
+      if (ch === '$' && src[i + 1] === '{') {
+        inTemplateLiteral = false;
+        braceDepth += 1;
+        templateBraceDepths.push(braceDepth);
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+
+    const ch = src[i];
+    if (isWhitespace(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '/') {
+      while (i < n && src[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      i += 2;
+      while (i + 1 < n && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
+      i = Math.min(n, i + 2);
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      seenFirstToken = true;
+      prevWasDot = false;
+      const q = ch;
+      i += 1;
+      while (i < n) {
+        if (src[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (src[i] === q) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '`') {
+      seenFirstToken = true;
+      prevWasDot = false;
+      inTemplateLiteral = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '{') {
+      seenFirstToken = true;
+      prevWasDot = false;
+      braceDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '}') {
+      seenFirstToken = true;
+      prevWasDot = false;
+      if (
+        templateBraceDepths.length > 0 &&
+        templateBraceDepths[templateBraceDepths.length - 1] === braceDepth
+      ) {
+        templateBraceDepths.pop();
+        braceDepth = Math.max(0, braceDepth - 1);
+        inTemplateLiteral = true;
+      } else {
+        braceDepth = Math.max(0, braceDepth - 1);
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '(') {
+      seenFirstToken = true;
+      prevWasDot = false;
+      parenDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ')') {
+      seenFirstToken = true;
+      prevWasDot = false;
+      parenDepth = Math.max(0, parenDepth - 1);
+      i += 1;
+      continue;
+    }
+    if (ch === '[') {
+      seenFirstToken = true;
+      prevWasDot = false;
+      bracketDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === ']') {
+      seenFirstToken = true;
+      prevWasDot = false;
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      i += 1;
+      continue;
+    }
+    if (isIdentStart(ch.charCodeAt(0))) {
+      const start = i;
+      i += 1;
+      while (i < n && isIdentPart(src.charCodeAt(i))) i += 1;
+      const word = src.slice(start, i);
+      const atTopLevel = braceDepth === 0 && parenDepth === 0 && bracketDepth === 0;
+      if (!seenFirstToken) {
+        seenFirstToken = true;
+        if (atTopLevel && STATEMENT_START_KEYWORDS.has(word)) {
+          startsWithStatement = true;
+        }
+      }
+      if (atTopLevel && !prevWasDot && word === 'return') {
+        hasTopLevelReturn = true;
+      }
+      prevWasDot = false;
+      continue;
+    }
+
+    seenFirstToken = true;
+    prevWasDot = ch === '.';
+    i += 1;
+  }
+
+  return { hasTopLevelReturn, startsWithStatement };
+}
+
 class JsxCompiler {
   private pos = 0;
   private readonly len: number;
@@ -803,6 +1006,14 @@ class JsxCompiler {
       return compiledBody;
     }
 
+    const bodyInfo = analyzeTopLevelBody(compiledBody);
+
+    // Component-body syntax advertised by PHASE2_UI_PROMPT:
+    // `const [rate, setRate] = useState(5); return (<Stack>...</Stack>);`
+    if (bodyInfo.hasTopLevelReturn) {
+      return `const __ui_default__ = () => {\n${compiledBody}\n};`;
+    }
+
     // Check if there is a top-level capitalized component function (e.g. `function App() {}`)
     if (this.localComponents.size > 0) {
       const candidate = this.localComponents.has('App')
@@ -811,8 +1022,14 @@ class JsxCompiler {
       return `${compiledBody}\nconst __ui_default__ = ${candidate};`;
     }
 
+    // Mid-stream or statement-only component body (e.g. `const [rate, setRate] = useState(5);`)
+    if (bodyInfo.startsWithStatement) {
+      return `const __ui_default__ = () => {\n${compiledBody}\n};`;
+    }
+
     // Otherwise treat as a bare expression (e.g. `() => <Stack />` or `(<Stack />)`)
-    return `const __ui_default__ = (function(){ const __v = (${compiledBody}); return typeof __v === 'function' ? __v : () => __v; })();`;
+    const exprBody = compiledBody.trimEnd().replace(/;+$/, '');
+    return `const __ui_default__ = (function(){ const __v = (${exprBody}); return typeof __v === 'function' ? __v : () => __v; })();`;
   }
 
   private skipWs(): void {
@@ -1360,7 +1577,7 @@ class JsxCompiler {
           isStringAttr = true;
           // Decode JSX HTML entities inside string attributes if needed and re-serialize safely
           const rawInner = lit.slice(1, -1);
-          valueExpr = JSON.stringify(decodeJsxEntities(rawInner));
+          valueExpr = serializeJsStringLiteral(decodeJsxEntities(rawInner));
         } else if (this.src[this.pos] === '{') {
           this.pos += 1;
           const inner = this.transformJsSegment(true).trim();
@@ -1386,11 +1603,11 @@ class JsxCompiler {
         );
       }
 
-      propEntries.push(`${JSON.stringify(attrName)}: ${valueExpr}`);
+      propEntries.push(`${serializeJsStringLiteral(attrName)}: ${valueExpr}`);
     }
 
     const propsCode = propEntries.length > 0 ? `{ ${propEntries.join(', ')} }` : 'null';
-    const tagArg = isFragment ? 'Fragment' : isPrimitive ? JSON.stringify(tag) : tag;
+    const tagArg = isFragment ? 'Fragment' : isPrimitive ? serializeJsStringLiteral(tag) : tag;
 
     if (selfClosing) {
       return `h(${tagArg}, ${propsCode})`;
@@ -1456,7 +1673,7 @@ class JsxCompiler {
       }
       const normalized = normalizeJsxText(this.src.slice(textStart, this.pos));
       if (normalized.length > 0) {
-        children.push(JSON.stringify(normalized));
+        children.push(serializeJsStringLiteral(normalized));
       }
     }
 

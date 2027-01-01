@@ -19,7 +19,6 @@ from cognitrix.ui_stream import (
     validate_ui_source,
 )
 
-
 # ---------------------------------------------------------------------------
 # 1. Raw HTML, XSS tags, dangerous URIs, DOM & styling injection
 # ---------------------------------------------------------------------------

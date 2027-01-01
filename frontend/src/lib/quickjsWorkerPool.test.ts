@@ -17,10 +17,15 @@ import {
 } from './vdomProtocol';
 
 const nodeRequire = createRequire(import.meta.url);
-function readReleaseSyncWasmBinary(): ArrayBuffer {
-  const wasmPath = nodeRequire.resolve('@jitl/quickjs-wasmfile-release-sync/wasm');
-  const buf = readFileSync(wasmPath);
-  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+let cachedTestWasmModule: Promise<WebAssembly.Module> | null = null;
+function compileReleaseSyncWasmModule(): Promise<WebAssembly.Module> {
+  if (!cachedTestWasmModule) {
+    const wasmPath = nodeRequire.resolve('@jitl/quickjs-wasmfile-release-sync/wasm');
+    const buf = readFileSync(wasmPath);
+    const bytes = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    cachedTestWasmModule = WebAssembly.compile(bytes);
+  }
+  return cachedTestWasmModule;
 }
 
 /**
@@ -470,11 +475,12 @@ describe('QuickJsSandboxEngine (real QuickJS-WASM)', () => {
     expect(details.asyncGenCtorType).toBe('undefined');
   });
 
-  it('boots QuickJsSandboxEngine via init_wasm with zero fetch() calls when connect-src none blocks fetch', async () => {
-    const wasmBinary = readReleaseSyncWasmBinary();
+  it('boots QuickJsSandboxEngine via pre-compiled init_wasm module with zero fetch() or Worker WebAssembly.compile() calls', async () => {
+    const wasmModule = await compileReleaseSyncWasmModule();
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
       throw new Error('CSP_BLOCKED');
     });
+    const compileSpy = vi.spyOn(WebAssembly, 'compile');
 
     try {
       const engine = makeEngine();
@@ -482,13 +488,25 @@ describe('QuickJsSandboxEngine (real QuickJS-WASM)', () => {
         type: 'init_wasm',
         requestId: 'init-1',
         instanceId: '__worker__',
-        wasmBinary,
+        wasmModule,
       });
       expect(initRes).toEqual({
         type: 'wasm_ready',
         requestId: 'init-1',
         instanceId: '__worker__',
       });
+      expect(compileSpy).not.toHaveBeenCalled();
+
+      const badInit = await engine.handleRequest({
+        type: 'init_wasm',
+        requestId: 'init-bad',
+        instanceId: '__worker__',
+        wasmModule: new ArrayBuffer(8) as unknown as WebAssembly.Module,
+      });
+      expect(badInit.type).toBe('error');
+      if (badInit.type === 'error') {
+        expect(badInit.code).toBe('WASM_INIT_FAILED');
+      }
 
       const mountRes = await engine.handleRequest({
         type: 'mount',
@@ -520,6 +538,7 @@ describe('QuickJsSandboxEngine (real QuickJS-WASM)', () => {
       // Worker MUST NOT have invoked fetch() at any point during WASM init or mount.
       expect(fetchSpy).not.toHaveBeenCalled();
     } finally {
+      compileSpy.mockRestore();
       fetchSpy.mockRestore();
     }
   });
@@ -665,13 +684,14 @@ describe('QuickJsWorkerPool (2-Worker pool, watchdog, isolation & WASM fallback)
     expect(pool.getActiveWorkerCount()).toBe(0);
   });
 
-  it('pre-loads WASM binary once on host and sends init_wasm to workers (and respawns) with zero Worker fetch() calls', async () => {
-    const wasmBinary = readReleaseSyncWasmBinary();
+  it('pre-compiles WASM module once on host and sends init_wasm to workers (and respawns) with zero Worker fetch() calls', async () => {
+    const wasmModule = await compileReleaseSyncWasmModule();
     const initMessagesBySlot: number[] = [];
-    const loadWasmSpy = vi.fn(async () => wasmBinary);
+    const loadWasmSpy = vi.fn(async () => wasmModule);
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
       throw new Error('CSP_BLOCKED');
     });
+    const compileSpy = vi.spyOn(WebAssembly, 'compile');
 
     try {
       const factory: WorkerFactory = (slotIndex) => {
@@ -707,7 +727,7 @@ describe('QuickJsWorkerPool (2-Worker pool, watchdog, isolation & WASM fallback)
         poolSize: 2,
         watchdogMs: 80,
         workerFactory: factory,
-        loadWasmBinary: loadWasmSpy,
+        loadWasmModule: loadWasmSpy,
       });
       pools.push(pool);
 
@@ -737,10 +757,141 @@ describe('QuickJsWorkerPool (2-Worker pool, watchdog, isolation & WASM fallback)
       expect(loadWasmSpy).toHaveBeenCalledTimes(1);
       // init_wasm was sent to slot 0, slot 1, and respawned slot 0
       expect(initMessagesBySlot).toEqual([0, 1, 0]);
-      // Zero fetch() calls occurred inside any Worker
+      // Zero fetch() or Worker WebAssembly.compile() calls occurred inside any Worker
       expect(fetchSpy).not.toHaveBeenCalled();
+      expect(compileSpy).not.toHaveBeenCalled();
     } finally {
+      compileSpy.mockRestore();
       fetchSpy.mockRestore();
+    }
+  });
+
+  it('compiles and mounts the exact PHASE2_UI_PROMPT component-body example and handles scalar Slider onChange={setRate}', async () => {
+    const pool = new QuickJsWorkerPool({
+      poolSize: 1,
+      workerFactory: () => createRealQuickJsTestWorker(),
+      loadWasmModule: compileReleaseSyncWasmModule,
+    });
+    pools.push(pool);
+
+    const promptExample = `
+const [rate, setRate] = useState(5);
+return (
+  <Stack gap="md">
+    <Slider label="Rate" min={0} max={20} value={rate} onChange={setRate} />
+    <Metric label="Projected" value={\`\${rate * 10}%\`} />
+  </Stack>
+);
+`;
+
+    const mounted = await pool.mount('prompt-example', promptExample, { rev: 1 });
+    expect(mounted.type).toBe('tree_full');
+    if (mounted.type !== 'tree_full' || !mounted.tree || mounted.tree.kind !== 'element') return;
+
+    const slider = mounted.tree.children[0] as VElementNode;
+    const metric = mounted.tree.children[1] as VElementNode;
+    expect(slider.tag).toBe('Slider');
+    expect(slider.props.value).toBe(5);
+    expect(metric.tag).toBe('Metric');
+    expect(metric.props.value).toBe('50%');
+
+    const onChangeId = slider.handlers?.onChange;
+    expect(onChangeId).toBeDefined();
+
+    // Dispatch scalar value 7 with separate controlId + inputSeq metadata on the worker envelope
+    const ev = await pool.dispatchEvent('prompt-example', onChangeId!, 7, {
+      controlId: 'rate-slider',
+      inputSeq: 2,
+    });
+    expect(ev.type).toBe('tree_patch');
+    if (ev.type !== 'tree_patch') return;
+    expect(ev.inputSeq).toBe(2);
+    expect(ev.controlId).toBe('rate-slider');
+
+    const patched = applyVdomPatch(mounted.tree, ev.ops);
+    expect(patched?.kind).toBe('element');
+    if (patched?.kind === 'element') {
+      expect((patched.children[0] as VElementNode).props.value).toBe(7);
+      expect((patched.children[1] as VElementNode).props.value).toBe('70%');
+    }
+  });
+
+  it('keeps hook rendering enabled while materializing locally declared stateful child components', async () => {
+    const engine = new QuickJsSandboxEngine();
+    try {
+      const code = `
+        function counterReducer(state, action) {
+          if (action === "inc") return state + 1;
+          return state;
+        }
+        function Child() {
+          const [count, setCount] = useState(3);
+          const [clicks, bump] = useReducer(counterReducer, 0);
+          const doubled = useMemo(() => count * 2, [count]);
+          return (
+            <Stack>
+              <Metric label="ChildCount" value={count} />
+              <Metric label="ChildDoubled" value={doubled} />
+              <Metric label="ChildClicks" value={clicks} />
+              <Slider
+                label="ChildSlider"
+                min={0}
+                max={20}
+                value={count}
+                onChange={(next) => {
+                  setCount(next);
+                  bump("inc");
+                }}
+              />
+            </Stack>
+          );
+        }
+        export default function App() {
+          return (
+            <Stack>
+              <Child />
+            </Stack>
+          );
+        }
+      `;
+
+      const mounted = await engine.handleRequest({
+        type: 'mount',
+        requestId: 'child-m1',
+        instanceId: 'child-hooks',
+        code,
+        rev: 1,
+      });
+      expect(mounted.type).toBe('tree_full');
+      if (mounted.type !== 'tree_full' || !mounted.tree || mounted.tree.kind !== 'element') return;
+
+      const innerStack = mounted.tree.children[0] as VElementNode;
+      expect((innerStack.children[0] as VElementNode).props.value).toBe(3);
+      expect((innerStack.children[1] as VElementNode).props.value).toBe(6);
+      expect((innerStack.children[2] as VElementNode).props.value).toBe(0);
+      const sliderHandler = (innerStack.children[3] as VElementNode).handlers?.onChange;
+      expect(sliderHandler).toBeDefined();
+
+      const ev = await engine.handleRequest({
+        type: 'event',
+        requestId: 'child-e1',
+        instanceId: 'child-hooks',
+        handlerId: sliderHandler!,
+        payload: 9,
+      });
+      expect(ev.type).toBe('tree_patch');
+      if (ev.type !== 'tree_patch') return;
+
+      const patched = applyVdomPatch(mounted.tree, ev.ops);
+      expect(patched?.kind).toBe('element');
+      if (patched?.kind === 'element') {
+        const nextInner = patched.children[0] as VElementNode;
+        expect((nextInner.children[0] as VElementNode).props.value).toBe(9);
+        expect((nextInner.children[1] as VElementNode).props.value).toBe(18);
+        expect((nextInner.children[2] as VElementNode).props.value).toBe(1);
+      }
+    } finally {
+      engine.dispose();
     }
   });
 });

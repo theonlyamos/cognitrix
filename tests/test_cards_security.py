@@ -263,7 +263,7 @@ class TestExfiltrationAndUrlSmuggling:
         web_policy = main._content_security_policy()
         assert web_policy == main._DEFAULT_CSP
         web_d = _parse_csp(web_policy)
-        assert web_d['script-src'] == "'self'"
+        assert web_d['script-src'] == "'self' 'wasm-unsafe-eval'"
         assert web_d['object-src'] == "'none'"
         assert web_d['frame-ancestors'] == "'none'"
         assert web_d['img-src'] == "'self' data: blob:"
@@ -277,7 +277,7 @@ class TestExfiltrationAndUrlSmuggling:
         desk_policy = main._content_security_policy()
         assert desk_policy == main._DESKTOP_CSP
         desk_d = _parse_csp(desk_policy)
-        assert desk_d['script-src'] == "'self'"
+        assert desk_d['script-src'] == "'self' 'wasm-unsafe-eval'"
         assert desk_d['object-src'] == "'none'"
         assert desk_d['frame-ancestors'] == "'none'"
         assert desk_d['img-src'] == "'self' data: blob:"
@@ -322,7 +322,9 @@ class TestExfiltrationAndUrlSmuggling:
         policy = main._content_security_policy()
         directives = _parse_csp(policy)
         assert directives['img-src'] == "'self' data: blob: https://trusted.example.com"
-        assert directives['script-src'] == "'self'"
+        assert directives['script-src'] == "'self' 'wasm-unsafe-eval'"
+        assert "'unsafe-inline'" not in directives['script-src']
+        assert "'unsafe-eval'" not in directives['script-src']
         assert directives['object-src'] == "'none'"
         assert '\r' not in policy and '\n' not in policy
         assert len(directives) == len(_parse_csp(main._DEFAULT_CSP))

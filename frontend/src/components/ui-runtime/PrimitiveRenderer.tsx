@@ -52,6 +52,7 @@ import {
   MAX_RENDER_VNODES,
   isUiPrimitiveTag,
   type HydrationPayload,
+  type UiEventMeta,
   type UiIntent,
   type UiIntentKind,
   type VElementNode,
@@ -71,7 +72,7 @@ export interface PrimitiveRendererProps {
   /** Optional external InputEchoGuard instance shared with the Worker host. */
   inputEchoGuard?: InputEchoGuard;
   layoutMode?: 'inline' | 'stage';
-  onEvent?: (handlerId: string, payload: Record<string, unknown>, inputSeq?: number) => void;
+  onEvent?: (handlerId: string, payload: unknown, meta?: UiEventMeta) => void;
   onIntent?: (intent: UiIntent) => void;
   onIntentDropped?: (intent: UiIntent, reason: string) => void;
 }
@@ -478,7 +479,7 @@ function RuntimeSlider({
         const seq = echoGuard.nextSeq(controlId, next);
         setVersion((v) => v + 1);
         if (handlerId && onEvent) {
-          onEvent(handlerId, { value: next, controlId }, seq);
+          onEvent(handlerId, next, { controlId, inputSeq: seq });
         }
       }}
     />
@@ -519,7 +520,7 @@ function RuntimeToggle({
         const seq = echoGuard.nextSeq(controlId, next);
         setVersion((v) => v + 1);
         if (handlerId && onEvent) {
-          onEvent(handlerId, { checked: next, value: next, controlId }, seq);
+          onEvent(handlerId, next, { controlId, inputSeq: seq });
         }
       }}
     />
@@ -583,7 +584,7 @@ function RuntimeSelect({
         const seq = echoGuard.nextSeq(controlId, next);
         setVersion((v) => v + 1);
         if (handlerId && onEvent) {
-          onEvent(handlerId, { value: next, controlId }, seq);
+          onEvent(handlerId, next, { controlId, inputSeq: seq });
         }
       }}
     />
@@ -638,7 +639,7 @@ function RuntimeInput({
         const seq = echoGuard.nextSeq(controlId, next);
         setVersion((v) => v + 1);
         if (handlerId && onEvent) {
-          onEvent(handlerId, { value: next, controlId }, seq);
+          onEvent(handlerId, next, { controlId, inputSeq: seq });
         }
       }}
     />
@@ -1521,7 +1522,7 @@ function renderVNode(
           defaultValue={defaultTab}
           onValueChange={
             changeHandler && ctx.onEvent
-              ? (nextId) => ctx.onEvent?.(changeHandler, { value: nextId })
+              ? (nextId) => ctx.onEvent?.(changeHandler, nextId)
               : undefined
           }
         />

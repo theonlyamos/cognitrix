@@ -15,7 +15,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
   };
 });
 import { InputEchoGuard } from './inputEchoGuard';
-import { PrimitiveRenderer } from './PrimitiveRenderer';
+import { PrimitiveRenderer, type PrimitiveRendererProps } from './PrimitiveRenderer';
 import {
   ALLOWED_UI_PRIMITIVES,
   GESTURE_WINDOW_MS,
@@ -472,23 +472,31 @@ describe('PrimitiveRenderer: all 16 primitives + 2 hydration nodes', () => {
     fireEvent.change(input, { target: { value: 'hel' } });
     fireEvent.change(input, { target: { value: 'hello' } });
     expect(input.value).toBe('hello');
-    expect(onEvent).toHaveBeenCalledWith('h_input', { value: 'hello', controlId: 'filter' }, 2);
+    expect(onEvent).toHaveBeenCalledWith('h_input', 'hello', {
+      controlId: 'filter',
+      inputSeq: 2,
+    });
 
     // Live drag in Slider
     const slider = screen.getByLabelText('Budget') as HTMLInputElement;
     fireEvent.change(slider, { target: { value: '75' } });
     expect(slider.value).toBe('75');
-    expect(onEvent).toHaveBeenCalledWith('h_slider', { value: 75, controlId: 'budget' }, 1);
+    expect(onEvent).toHaveBeenCalledWith('h_slider', 75, {
+      controlId: 'budget',
+      inputSeq: 1,
+    });
 
     // Toggle & Select
     fireEvent.click(screen.getByRole('switch', { name: 'Auto-scale' }));
-    expect(onEvent).toHaveBeenCalledWith(
-      'h_toggle',
-      { checked: true, value: true, controlId: 'autoscale' },
-      1,
-    );
+    expect(onEvent).toHaveBeenCalledWith('h_toggle', true, {
+      controlId: 'autoscale',
+      inputSeq: 1,
+    });
     fireEvent.click(screen.getByRole('radio', { name: 'EU' }));
-    expect(onEvent).toHaveBeenCalledWith('h_select', { value: 'eu', controlId: 'region' }, 1);
+    expect(onEvent).toHaveBeenCalledWith('h_select', 'eu', {
+      controlId: 'region',
+      inputSeq: 1,
+    });
 
     // Stale Worker patch arrives (ackSeq < currentSeq) -> MUST NOT clobber live edits
     rerender(
@@ -1045,5 +1053,85 @@ describe('PrimitiveRenderer: security, containment, streaming Embed, and VNode/d
     }
     const { container } = render(<PrimitiveRenderer root={deep} />);
     expect(within(container).queryByText('TooDeep')).not.toBeInTheDocument();
+  });
+
+  it('end-to-end: PrimitiveRenderer Slider onChange={setRate} updates QuickJS Metric from 50% to 70% (not NaN%)', async () => {
+    const { QuickJsSandboxEngine } = await import('@/workers/quickjsSandboxEngine');
+    const { applyVdomPatch } = await import('@/lib/vdomProtocol');
+    const engine = new QuickJsSandboxEngine();
+    try {
+      const promptExample = `
+const [rate, setRate] = useState(5);
+return (
+  <Stack gap="md">
+    <Slider label="Rate" min={0} max={20} value={rate} onChange={setRate} />
+    <Metric label="Projected" value={\`\${rate * 10}%\`} />
+  </Stack>
+);
+`;
+      const mounted = await engine.handleRequest({
+        type: 'mount',
+        requestId: 'e2e-m1',
+        instanceId: 'e2e-slider',
+        code: promptExample,
+        rev: 1,
+      });
+      expect(mounted.type).toBe('tree_full');
+      if (mounted.type !== 'tree_full' || !mounted.tree) return;
+
+      let currentTree: VNode | null = mounted.tree;
+      const ackSeqs: Record<string, number> = {};
+      const guard = new InputEchoGuard();
+      let pendingEvent: Promise<void> | null = null;
+
+      const handleEvent: PrimitiveRendererProps['onEvent'] = (handlerId, payload, meta) => {
+        pendingEvent = (async () => {
+          const res = await engine.handleRequest({
+            type: 'event',
+            requestId: 'e2e-e1',
+            instanceId: 'e2e-slider',
+            handlerId,
+            payload,
+            ...(meta?.inputSeq !== undefined ? { inputSeq: meta.inputSeq } : {}),
+            ...(meta?.controlId !== undefined ? { controlId: meta.controlId } : {}),
+          });
+          expect(res.type).toBe('tree_patch');
+          if (res.type === 'tree_patch') {
+            currentTree = applyVdomPatch(currentTree, res.ops);
+            if (res.controlId && res.inputSeq !== undefined) {
+              ackSeqs[res.controlId] = res.inputSeq;
+            }
+          }
+        })();
+      };
+
+      const { rerender } = render(
+        <PrimitiveRenderer
+          root={currentTree}
+          inputEchoGuard={guard}
+          ackSeqs={{ ...ackSeqs }}
+          onEvent={handleEvent}
+        />,
+      );
+      expect(screen.getByText('50%')).toBeInTheDocument();
+
+      const slider = screen.getByLabelText('Rate') as HTMLInputElement;
+      fireEvent.change(slider, { target: { value: '7' } });
+      expect(pendingEvent).not.toBeNull();
+      await pendingEvent;
+
+      rerender(
+        <PrimitiveRenderer
+          root={currentTree}
+          inputEchoGuard={guard}
+          ackSeqs={{ ...ackSeqs }}
+          onEvent={handleEvent}
+        />,
+      );
+      expect(screen.getByText('70%')).toBeInTheDocument();
+      expect(screen.queryByText('NaN%')).not.toBeInTheDocument();
+    } finally {
+      engine.dispose();
+    }
   });
 });
