@@ -327,12 +327,12 @@ describe('QuickJsSandboxEngine (real QuickJS-WASM)', () => {
       requestId: 'oom-3',
       instanceId: 'evil-oom-3',
       code: `
+        const retainedStrings = [];
         export default function Bomb3() {
-          const bag = [];
-          for (let i = 0; i < 40000; i += 1) {
-            bag.push("x".repeat(1024) + i);
+          for (let i = 0; i < 4096; i += 1) {
+            retainedStrings.push("x".repeat(8192) + i);
           }
-          return <Callout>{bag.length}</Callout>;
+          return <Callout>{retainedStrings.length}</Callout>;
         }
       `,
       rev: 1,

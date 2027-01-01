@@ -3565,6 +3565,9 @@ class Session(Model):
                                         emitted_thought_ms = True
                                 if cur_text:
                                     await output({'type': wsquery.get('type'), 'content': cur_text, 'action': wsquery.get('action'), 'complete': False})
+                                    if ui_processor is not None:
+                                        for _ui_ev in ui_processor.feed(cur_text):
+                                            await output(_ui_ev)
                                 if thought_ms is not None and not emitted_thought_ms:
                                     # After the words it came with, so the row it
                                     # times already exists in the chat window.
