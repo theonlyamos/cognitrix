@@ -1818,4 +1818,154 @@ return (
     if (rInFlight.type === 'error') expect(rInFlight.code).toBe('POOL_DISPOSED');
     if (rQueued.type === 'error') expect(rQueued.code).toBe('POOL_DISPOSED');
   });
+
+  it('cancels a pending mount that unmounted while host WASM initialization was still in flight', async () => {
+    const wasmModule = await compileReleaseSyncWasmModule();
+    let resolveWasm!: (mod: WebAssembly.Module) => void;
+    const deferredWasm = new Promise<WebAssembly.Module>((resolve) => {
+      resolveWasm = resolve;
+    });
+
+    const receivedTypes: Array<{ type: WorkerRequest['type']; instanceId: string }> = [];
+    const engines: QuickJsSandboxEngine[] = [];
+    const factory: WorkerFactory = () => {
+      const engine = new QuickJsSandboxEngine({
+        mountCpuMs: 2_000,
+        eventCpuMs: 2_000,
+        updateCpuMs: 2_000,
+      });
+      engines.push(engine);
+      let terminated = false;
+      let queue = Promise.resolve();
+      const worker: WorkerLike = {
+        onmessage: null,
+        onerror: null,
+        postMessage(req) {
+          if (terminated) return;
+          receivedTypes.push({ type: req.type, instanceId: req.instanceId });
+          queue = queue.then(async () => {
+            if (terminated) return;
+            const res = await engine.handleRequest(req);
+            if (!terminated) worker.onmessage?.({ data: res });
+          });
+        },
+        terminate() {
+          terminated = true;
+          engine.dispose();
+        },
+      };
+      return worker;
+    };
+
+    const pool = new QuickJsWorkerPool({
+      poolSize: 1,
+      watchdogMs: 5_000,
+      loadWasmModule: () => deferredWasm,
+      workerFactory: factory,
+    });
+    pools.push(pool);
+
+    const code = `
+      export default function Widget() {
+        return <Metric label="OK" value="1" />;
+      }
+    `;
+
+    const mountPromise = pool.mount('w1', code, { rev: 1 });
+    const unmountRes = await pool.unmount('w1');
+    expect(unmountRes.type).toBe('tree_full');
+
+    // Now finish host WASM load -> the cancelled mount MUST NOT post 'mount' to the worker
+    resolveWasm(wasmModule);
+    const mountRes = await mountPromise;
+
+    expect(mountRes.type).toBe('error');
+    if (mountRes.type === 'error') {
+      expect(mountRes.code).toBe('INSTANCE_NOT_FOUND');
+    }
+    expect(receivedTypes.filter((m) => m.type === 'mount' && m.instanceId === 'w1')).toEqual([]);
+    for (const eng of engines) {
+      expect(eng.hasInstance('w1')).toBe(false);
+    }
+  });
+
+  it('cancels stale mount and cleanly completes re-mount of the same instanceId during pending WASM init', async () => {
+    const wasmModule = await compileReleaseSyncWasmModule();
+    let resolveWasm!: (mod: WebAssembly.Module) => void;
+    const deferredWasm = new Promise<WebAssembly.Module>((resolve) => {
+      resolveWasm = resolve;
+    });
+
+    const receivedMounts: Array<{ instanceId: string; code: string }> = [];
+    const engines: QuickJsSandboxEngine[] = [];
+    const factory: WorkerFactory = () => {
+      const engine = new QuickJsSandboxEngine({
+        mountCpuMs: 2_000,
+        eventCpuMs: 2_000,
+        updateCpuMs: 2_000,
+      });
+      engines.push(engine);
+      let terminated = false;
+      let queue = Promise.resolve();
+      const worker: WorkerLike = {
+        onmessage: null,
+        onerror: null,
+        postMessage(req) {
+          if (terminated) return;
+          if (req.type === 'mount') {
+            receivedMounts.push({ instanceId: req.instanceId, code: req.code });
+          }
+          queue = queue.then(async () => {
+            if (terminated) return;
+            const res = await engine.handleRequest(req);
+            if (!terminated) worker.onmessage?.({ data: res });
+          });
+        },
+        terminate() {
+          terminated = true;
+          engine.dispose();
+        },
+      };
+      return worker;
+    };
+
+    const pool = new QuickJsWorkerPool({
+      poolSize: 1,
+      watchdogMs: 5_000,
+      loadWasmModule: () => deferredWasm,
+      workerFactory: factory,
+    });
+    pools.push(pool);
+
+    const codeV1 = `
+      export default function V1() {
+        return <Metric label="Version" value="v1" />;
+      }
+    `;
+    const codeV2 = `
+      export default function V2() {
+        return <Metric label="Version" value="v2" />;
+      }
+    `;
+
+    const firstMountPromise = pool.mount('w1', codeV1, { rev: 1 });
+    const unmountRes = await pool.unmount('w1');
+    expect(unmountRes.type).toBe('tree_full');
+    const secondMountPromise = pool.mount('w1', codeV2, { rev: 2 });
+
+    resolveWasm(wasmModule);
+    const [firstRes, secondRes] = await Promise.all([firstMountPromise, secondMountPromise]);
+
+    expect(firstRes.type).toBe('error');
+    if (firstRes.type === 'error') {
+      expect(firstRes.code).toBe('INSTANCE_NOT_FOUND');
+    }
+    expect(secondRes.type).toBe('tree_full');
+    if (secondRes.type === 'tree_full' && secondRes.tree?.kind === 'element') {
+      expect(secondRes.tree.props.value).toBe('v2');
+    }
+    expect(receivedMounts).toHaveLength(1);
+    expect(receivedMounts[0].code).toContain('v2');
+    expect(engines[0].hasInstance('w1')).toBe(true);
+  });
 });

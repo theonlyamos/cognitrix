@@ -360,13 +360,31 @@ function metricToneTextClass(tone: MetricTone): string {
   }
 }
 
+function childPath(
+  parentPath: string,
+  child: VNode | null | undefined,
+  fallbackSegment: string,
+  seenKeys?: Map<string, number>,
+): string {
+  const rawKey =
+    child && typeof child === 'object' && 'key' in child && typeof child.key === 'string'
+      ? child.key.trim()
+      : '';
+  if (rawKey.length > 0) {
+    const encoded = encodeURIComponent(rawKey);
+    if (seenKeys) {
+      const count = seenKeys.get(rawKey) ?? 0;
+      seenKeys.set(rawKey, count + 1);
+      return count === 0 ? `${parentPath}/k:${encoded}` : `${parentPath}/k:${encoded}#${count}`;
+    }
+    return `${parentPath}/k:${encoded}`;
+  }
+  return `${parentPath}/${fallbackSegment}`;
+}
+
 function resolveControlId(node: VElementNode, path: string): string {
   const props = isRecord(node.props) ? node.props : {};
-  const explicit =
-    asOptionalString(props.controlId) ??
-    asOptionalString(props.stateKey) ??
-    (typeof node.key === 'string' && node.key.trim().length > 0 ? node.key.trim() : undefined);
-  return explicit ?? path;
+  return asOptionalString(props.controlId) ?? asOptionalString(props.stateKey) ?? path;
 }
 
 function resolveAckSeq(
@@ -1352,8 +1370,11 @@ function renderVNode(
 
   if (node.kind === 'fragment') {
     if (!Array.isArray(node.children) || node.children.length === 0) return null;
+    const seenKeys = new Map<string, number>();
     const rendered = node.children
-      .map((child, idx) => renderVNode(child, ctx, budget, depth + 1, `${path}.f${idx}`))
+      .map((child, idx) =>
+        renderVNode(child, ctx, budget, depth + 1, childPath(path, child, `f${idx}`, seenKeys)),
+      )
       .filter((n) => n !== null && n !== undefined && n !== false);
     if (rendered.length === 0) return null;
     return (
@@ -1380,9 +1401,11 @@ function renderVNode(
       const surface = SURFACE_CLASS[asSurface(props.surface)];
       const divider = asBoolean(props.divider);
 
+      const seenKeys = new Map<string, number>();
       const renderedChildren = children
         .map((child, idx) => {
-          const rendered = renderVNode(child, ctx, budget, depth + 1, `${path}.${idx}`);
+          const nextPath = childPath(path, child, `${idx}`, seenKeys);
+          const rendered = renderVNode(child, ctx, budget, depth + 1, nextPath);
           if (rendered === null || rendered === undefined || rendered === false) return null;
           const childKey =
             child && typeof child === 'object' && 'key' in child && child.key
@@ -1438,9 +1461,11 @@ function renderVNode(
           ? ({ '--cui-min-col': `${minColClamped}px` } as React.CSSProperties)
           : undefined;
 
+      const seenKeys = new Map<string, number>();
       const renderedChildren = children
         .map((child, idx) => {
-          const rendered = renderVNode(child, ctx, budget, depth + 1, `${path}.${idx}`);
+          const nextPath = childPath(path, child, `${idx}`, seenKeys);
+          const rendered = renderVNode(child, ctx, budget, depth + 1, nextPath);
           if (rendered === null || rendered === undefined || rendered === false) return null;
           const childKey =
             child && typeof child === 'object' && 'key' in child && child.key
@@ -1475,45 +1500,72 @@ function renderVNode(
         }
       }
 
+      const seenTabIds = new Map<string, number>();
       const tabs = rawTabs
         .map((rawTab, idx) => {
           if (typeof rawTab === 'string') {
             const id = rawTab;
+            const dup = seenTabIds.get(id) ?? 0;
+            seenTabIds.set(id, dup + 1);
+            const tabPath = `${path}/tab:${encodeURIComponent(id)}${dup === 0 ? '' : `#${dup}`}`;
             const childNode = childByKey.get(id) ?? children[idx];
             return {
               id,
               label: rawTab,
-              content: renderVNode(childNode, ctx, budget, depth + 1, `${path}.tab${idx}`),
+              content: renderVNode(
+                childNode,
+                ctx,
+                budget,
+                depth + 1,
+                childPath(tabPath, childNode, '0'),
+              ),
             };
           }
           if (!isRecord(rawTab)) return null;
           const id = asOptionalString(rawTab.id ?? rawTab.value) ?? `tab-${idx}`;
           const label = asString(rawTab.label ?? rawTab.title, id);
+          const dup = seenTabIds.get(id) ?? 0;
+          seenTabIds.set(id, dup + 1);
+          const tabPath = `${path}/tab:${encodeURIComponent(id)}${dup === 0 ? '' : `#${dup}`}`;
 
           let content: ReactNode = null;
           if (typeof rawTab.content === 'string') {
             content = rawTab.content;
           } else if (Array.isArray(rawTab.content)) {
+            const tabSeenKeys = new Map<string, number>();
             content = (
               <div className="space-y-3">
                 {rawTab.content.map((c, ci) => (
-                  <Fragment key={`${path}.tab${idx}.c${ci}`}>
-                    {renderVNode(c as VNode, ctx, budget, depth + 1, `${path}.tab${idx}.${ci}`)}
+                  <Fragment key={`${tabPath}.c${ci}`}>
+                    {renderVNode(
+                      c as VNode,
+                      ctx,
+                      budget,
+                      depth + 1,
+                      childPath(tabPath, c as VNode, `${ci}`, tabSeenKeys),
+                    )}
                   </Fragment>
                 ))}
               </div>
             );
           } else if (isRecord(rawTab.content) && 'kind' in rawTab.content) {
+            const contentNode = rawTab.content as unknown as VNode;
             content = renderVNode(
-              rawTab.content as unknown as VNode,
+              contentNode,
               ctx,
               budget,
               depth + 1,
-              `${path}.tab${idx}`,
+              childPath(tabPath, contentNode, '0'),
             );
           } else {
             const childNode = childByKey.get(id) ?? children[idx];
-            content = renderVNode(childNode, ctx, budget, depth + 1, `${path}.tab${idx}`);
+            content = renderVNode(
+              childNode,
+              ctx,
+              budget,
+              depth + 1,
+              childPath(tabPath, childNode, '0'),
+            );
           }
 
           return { id, label, content };
@@ -2008,7 +2060,12 @@ export function PrimitiveRenderer({
   if (!root) return null;
 
   const budget: RenderBudget = { count: 0 };
-  const rendered = renderVNode(root, ctx, budget, 0, 'root');
+  const rootKey =
+    root && typeof root === 'object' && 'key' in root && typeof root.key === 'string'
+      ? root.key.trim()
+      : '';
+  const rootPath = rootKey.length > 0 ? `root/k:${encodeURIComponent(rootKey)}` : 'root';
+  const rendered = renderVNode(root, ctx, budget, 0, rootPath);
   if (rendered === null || rendered === undefined || rendered === false) {
     return null;
   }

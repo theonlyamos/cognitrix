@@ -456,13 +456,25 @@ describe('PrimitiveRenderer: all 16 primitives + 2 hydration nodes', () => {
           [],
           { key: 'filter', handlers: { onChange: 'h_input' } },
         ),
+        el(
+          'Input',
+          { label: 'Explicit', controlId: 'custom-explicit-id', value: values.input },
+          [],
+          { key: 'explicit', handlers: { onChange: 'h_explicit' } },
+        ),
       ]);
 
     const { rerender } = render(
       <PrimitiveRenderer
         root={makeTree({ slider: 20, toggle: false, select: 'us', input: '' })}
         inputEchoGuard={guard}
-        ackSeqs={{ budget: 0, autoscale: 0, region: 0, filter: 0 }}
+        ackSeqs={{
+          'root/k:budget': 0,
+          'root/k:autoscale': 0,
+          'root/k:region': 0,
+          'root/k:filter': 0,
+          'custom-explicit-id': 0,
+        }}
         onEvent={onEvent}
       />,
     );
@@ -473,8 +485,16 @@ describe('PrimitiveRenderer: all 16 primitives + 2 hydration nodes', () => {
     fireEvent.change(input, { target: { value: 'hello' } });
     expect(input.value).toBe('hello');
     expect(onEvent).toHaveBeenCalledWith('h_input', 'hello', {
-      controlId: 'filter',
+      controlId: 'root/k:filter',
       inputSeq: 2,
+    });
+
+    // Explicit props.controlId remains directly honored
+    const explicitInput = screen.getByLabelText('Explicit') as HTMLInputElement;
+    fireEvent.change(explicitInput, { target: { value: 'direct' } });
+    expect(onEvent).toHaveBeenCalledWith('h_explicit', 'direct', {
+      controlId: 'custom-explicit-id',
+      inputSeq: 1,
     });
 
     // Live drag in Slider
@@ -482,19 +502,19 @@ describe('PrimitiveRenderer: all 16 primitives + 2 hydration nodes', () => {
     fireEvent.change(slider, { target: { value: '75' } });
     expect(slider.value).toBe('75');
     expect(onEvent).toHaveBeenCalledWith('h_slider', 75, {
-      controlId: 'budget',
+      controlId: 'root/k:budget',
       inputSeq: 1,
     });
 
     // Toggle & Select
     fireEvent.click(screen.getByRole('switch', { name: 'Auto-scale' }));
     expect(onEvent).toHaveBeenCalledWith('h_toggle', true, {
-      controlId: 'autoscale',
+      controlId: 'root/k:autoscale',
       inputSeq: 1,
     });
     fireEvent.click(screen.getByRole('radio', { name: 'EU' }));
     expect(onEvent).toHaveBeenCalledWith('h_select', 'eu', {
-      controlId: 'region',
+      controlId: 'root/k:region',
       inputSeq: 1,
     });
 
@@ -503,11 +523,18 @@ describe('PrimitiveRenderer: all 16 primitives + 2 hydration nodes', () => {
       <PrimitiveRenderer
         root={makeTree({ slider: 20, toggle: false, select: 'us', input: 'hel' })}
         inputEchoGuard={guard}
-        ackSeqs={{ budget: 0, autoscale: 0, region: 0, filter: 1 }}
+        ackSeqs={{
+          'root/k:budget': 0,
+          'root/k:autoscale': 0,
+          'root/k:region': 0,
+          'root/k:filter': 1,
+          'custom-explicit-id': 0,
+        }}
         onEvent={onEvent}
       />,
     );
     expect((screen.getByLabelText('Filter') as HTMLInputElement).value).toBe('hello');
+    expect((screen.getByLabelText('Explicit') as HTMLInputElement).value).toBe('direct');
     expect((screen.getByLabelText('Budget') as HTMLInputElement).value).toBe('75');
     expect(screen.getByRole('switch', { name: 'Auto-scale' })).toHaveAttribute('aria-checked', 'true');
     expect(screen.getByRole('radio', { name: 'EU' })).toHaveAttribute('aria-checked', 'true');
@@ -517,14 +544,22 @@ describe('PrimitiveRenderer: all 16 primitives + 2 hydration nodes', () => {
       <PrimitiveRenderer
         root={makeTree({ slider: 80, toggle: true, select: 'eu', input: 'hello!' })}
         inputEchoGuard={guard}
-        ackSeqs={{ budget: 1, autoscale: 1, region: 1, filter: 2 }}
+        ackSeqs={{
+          'root/k:budget': 1,
+          'root/k:autoscale': 1,
+          'root/k:region': 1,
+          'root/k:filter': 2,
+          'custom-explicit-id': 1,
+        }}
         onEvent={onEvent}
       />,
     );
     expect((screen.getByLabelText('Filter') as HTMLInputElement).value).toBe('hello!');
+    expect((screen.getByLabelText('Explicit') as HTMLInputElement).value).toBe('hello!');
     expect((screen.getByLabelText('Budget') as HTMLInputElement).value).toBe('80');
-    expect(guard.hasPending('filter')).toBe(false);
-    expect(guard.hasPending('budget')).toBe(false);
+    expect(guard.hasPending('root/k:filter')).toBe(false);
+    expect(guard.hasPending('root/k:budget')).toBe(false);
+    expect(guard.hasPending('custom-explicit-id')).toBe(false);
   });
 
   it('enforces ActionBar max 6 buttons, link validation, external domain badge, and GestureGate', () => {
@@ -1349,5 +1384,106 @@ return (
     const fileEl = screen.getByTestId('file-preview-ready');
     expect(within(fileEl).getByText('canonical-report.pdf')).toBeInTheDocument();
     expect(screen.queryByTestId('file-preview-pending')).not.toBeInTheDocument();
+  });
+
+  it('namespaces keyed echo-control IDs by ancestor path so duplicate sibling keys across nested Stacks never collide', () => {
+    const onEvent = vi.fn();
+    const guard = new InputEchoGuard();
+
+    const makeNestedTree = (firstVal: string, secondVal: string, keyedAVal: string, keyedBVal: string) =>
+      el('Stack', {}, [
+        el('Stack', {}, [
+          el('Input', { label: 'First Value', value: firstVal }, [], {
+            key: 'value',
+            handlers: { onChange: 'h_first' },
+          }),
+        ]),
+        el('Stack', {}, [
+          el('Input', { label: 'Second Value', value: secondVal }, [], {
+            key: 'value',
+            handlers: { onChange: 'h_second' },
+          }),
+        ]),
+        el('Stack', {}, [
+          el('Input', { label: 'Keyed A', value: keyedAVal }, [], {
+            key: 'value',
+            handlers: { onChange: 'h_keyed_a' },
+          }),
+        ], { key: 'group-a' }),
+        el('Stack', {}, [
+          el('Input', { label: 'Keyed B', value: keyedBVal }, [], {
+            key: 'value',
+            handlers: { onChange: 'h_keyed_b' },
+          }),
+        ], { key: 'group-b' }),
+      ]);
+
+    const { rerender } = render(
+      <PrimitiveRenderer
+        root={makeNestedTree('alpha', 'beta', 'gamma', 'delta')}
+        inputEchoGuard={guard}
+        ackSeqs={{}}
+        onEvent={onEvent}
+      />,
+    );
+
+    const firstInput = screen.getByLabelText('First Value') as HTMLInputElement;
+    const secondInput = screen.getByLabelText('Second Value') as HTMLInputElement;
+    const keyedAInput = screen.getByLabelText('Keyed A') as HTMLInputElement;
+    const keyedBInput = screen.getByLabelText('Keyed B') as HTMLInputElement;
+
+    // Edit the first Input (unkeyed parent Stack) and keyed group-a Input before any ack arrives
+    fireEvent.change(firstInput, { target: { value: 'alpha-edited' } });
+    fireEvent.change(keyedAInput, { target: { value: 'gamma-edited' } });
+
+    expect(onEvent).toHaveBeenCalledWith('h_first', 'alpha-edited', {
+      controlId: 'root/0/k:value',
+      inputSeq: 1,
+    });
+    expect(onEvent).toHaveBeenCalledWith('h_keyed_a', 'gamma-edited', {
+      controlId: 'root/k:group-a/k:value',
+      inputSeq: 1,
+    });
+
+    // Rerender before ack arrives -> sibling Inputs sharing key="value" MUST keep their own values
+    rerender(
+      <PrimitiveRenderer
+        root={makeNestedTree('alpha', 'beta', 'gamma', 'delta')}
+        inputEchoGuard={guard}
+        ackSeqs={{}}
+        onEvent={onEvent}
+      />,
+    );
+
+    expect(firstInput.value).toBe('alpha-edited');
+    expect(secondInput.value).toBe('beta');
+    expect(keyedAInput.value).toBe('gamma-edited');
+    expect(keyedBInput.value).toBe('delta');
+
+    // Editing the second Input produces its own independent controlId and ackSeq=1 (no collision)
+    fireEvent.change(secondInput, { target: { value: 'beta-edited' } });
+    expect(onEvent).toHaveBeenCalledWith('h_second', 'beta-edited', {
+      controlId: 'root/1/k:value',
+      inputSeq: 1,
+    });
+
+    // Acknowledging ONLY the first Input clears pending on root/0/k:value while keeping root/1/k:value pending
+    rerender(
+      <PrimitiveRenderer
+        root={makeNestedTree('alpha-server', 'beta-stale', 'gamma-stale', 'delta')}
+        inputEchoGuard={guard}
+        ackSeqs={{ 'root/0/k:value': 1 }}
+        onEvent={onEvent}
+      />,
+    );
+
+    expect(firstInput.value).toBe('alpha-server');
+    expect(secondInput.value).toBe('beta-edited');
+    expect(keyedAInput.value).toBe('gamma-edited');
+    expect(keyedBInput.value).toBe('delta');
+    expect(guard.hasPending('root/0/k:value')).toBe(false);
+    expect(guard.hasPending('root/1/k:value')).toBe(true);
+    expect(guard.hasPending('root/k:group-a/k:value')).toBe(true);
+    expect(guard.hasPending('root/k:group-b/k:value')).toBe(false);
   });
 });

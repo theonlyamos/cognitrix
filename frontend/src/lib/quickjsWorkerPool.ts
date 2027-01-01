@@ -94,11 +94,13 @@ interface PendingRpc {
   resolve: (response: WorkerResponse) => void;
   timer: ReturnType<typeof setTimeout>;
   internal?: boolean;
+  expectedTracked?: TrackedInstance;
 }
 
 interface QueuedRpc {
   request: WorkerRequest;
   resolve: (response: WorkerResponse) => void;
+  expectedTracked?: TrackedInstance;
 }
 
 interface WorkerSlot {
@@ -240,7 +242,8 @@ export class QuickJsWorkerPool {
     slot.pending.delete(response.requestId);
 
     const tracked = slot.instances.get(response.instanceId);
-    if (tracked && (response.type === 'tree_full' || response.type === 'tree_patch')) {
+    const matchesTracked = !pending.expectedTracked || tracked === pending.expectedTracked;
+    if (tracked && matchesTracked && (response.type === 'tree_full' || response.type === 'tree_patch')) {
       tracked.rev = response.rev;
       tracked.stateSnapshot = clonePrototypeFreeRecord(response.stateSnapshot);
       tracked.mounted = true;
@@ -249,7 +252,14 @@ export class QuickJsWorkerPool {
       } else if (pending.request.type === 'hydrate') {
         tracked.hydrations[pending.request.hydration.nodeId] = pending.request.hydration;
       }
-    } else if (tracked && response.type === 'error' && !response.recoverable && pending.request.type === 'mount' && !tracked.mounted) {
+    } else if (
+      tracked &&
+      matchesTracked &&
+      response.type === 'error' &&
+      !response.recoverable &&
+      pending.request.type === 'mount' &&
+      !tracked.mounted
+    ) {
       slot.instances.delete(response.instanceId);
       if (this.instanceToSlot.get(response.instanceId) === slot.index) {
         this.instanceToSlot.delete(response.instanceId);
@@ -326,7 +336,7 @@ export class QuickJsWorkerPool {
   private postRawToSlot(
     slot: WorkerSlot,
     request: WorkerRequest,
-    options?: { internal?: boolean; timeoutMs?: number },
+    options?: { internal?: boolean; timeoutMs?: number; expectedTracked?: TrackedInstance },
   ): Promise<WorkerResponse> {
     const worker = this.ensureWorker(slot);
     const generation = slot.generation;
@@ -349,6 +359,7 @@ export class QuickJsWorkerPool {
         resolve,
         timer,
         internal: options?.internal,
+        expectedTracked: options?.expectedTracked,
       });
 
       try {
@@ -372,14 +383,15 @@ export class QuickJsWorkerPool {
   private async dispatchNowToSlot(
     slot: WorkerSlot,
     request: WorkerRequest,
-    options?: { internal?: boolean },
+    options?: { internal?: boolean; expectedTracked?: TrackedInstance },
   ): Promise<WorkerResponse> {
+    const rev = 'rev' in request && typeof request.rev === 'number' ? request.rev : 0;
     if (this.disposed) {
       return {
         type: 'error',
         requestId: request.requestId,
         instanceId: request.instanceId,
-        rev: 'rev' in request && typeof request.rev === 'number' ? request.rev : 0,
+        rev,
         code: 'POOL_DISPOSED',
         message: 'Worker pool has been disposed.',
         recoverable: false,
@@ -390,7 +402,8 @@ export class QuickJsWorkerPool {
       await this.ensureWorkerInitialized(slot);
     } catch (err) {
       const tracked = slot.instances.get(request.instanceId);
-      if (tracked && request.type === 'mount' && !tracked.mounted) {
+      const matchesTracked = !options?.expectedTracked || tracked === options.expectedTracked;
+      if (tracked && matchesTracked && request.type === 'mount' && !tracked.mounted) {
         slot.instances.delete(request.instanceId);
         if (this.instanceToSlot.get(request.instanceId) === slot.index) {
           this.instanceToSlot.delete(request.instanceId);
@@ -400,7 +413,7 @@ export class QuickJsWorkerPool {
         type: 'error',
         requestId: request.requestId,
         instanceId: request.instanceId,
-        rev: 'rev' in request && typeof request.rev === 'number' ? request.rev : 0,
+        rev,
         code: 'WASM_INIT_FAILED',
         message: err instanceof Error ? err.message : String(err),
         recoverable: false,
@@ -412,11 +425,37 @@ export class QuickJsWorkerPool {
         type: 'error',
         requestId: request.requestId,
         instanceId: request.instanceId,
-        rev: 'rev' in request && typeof request.rev === 'number' ? request.rev : 0,
+        rev,
         code: 'POOL_DISPOSED',
         message: 'Worker pool has been disposed.',
         recoverable: false,
       };
+    }
+
+    if (!options?.internal && request.type !== 'unmount') {
+      if (request.type !== 'mount' && this.faultedInstances.has(request.instanceId)) {
+        return {
+          type: 'error',
+          requestId: request.requestId,
+          instanceId: request.instanceId,
+          rev,
+          code: 'INSTANCE_FAULTED',
+          message: `Widget instance "${request.instanceId}" is isolated after a prior fault.`,
+          recoverable: false,
+        };
+      }
+      const current = slot.instances.get(request.instanceId);
+      if (!current || (options?.expectedTracked && current !== options.expectedTracked)) {
+        return {
+          type: 'error',
+          requestId: request.requestId,
+          instanceId: request.instanceId,
+          rev,
+          code: 'INSTANCE_NOT_FOUND',
+          message: `Widget instance "${request.instanceId}" is not mounted.`,
+          recoverable: false,
+        };
+      }
     }
 
     return this.postRawToSlot(slot, request, options);
@@ -433,7 +472,7 @@ export class QuickJsWorkerPool {
         }
         const entry = slot.queue.shift();
         if (!entry) break;
-        const { request, resolve } = entry;
+        const { request, resolve, expectedTracked } = entry;
         const rev = 'rev' in request && typeof request.rev === 'number' ? request.rev : 0;
 
         if (this.disposed) {
@@ -475,7 +514,8 @@ export class QuickJsWorkerPool {
             });
             continue;
           }
-          if (!slot.instances.has(request.instanceId)) {
+          const current = slot.instances.get(request.instanceId);
+          if (!current || (expectedTracked && current !== expectedTracked)) {
             resolve({
               type: 'error',
               requestId: request.requestId,
@@ -489,7 +529,7 @@ export class QuickJsWorkerPool {
           }
         }
 
-        const res = await this.dispatchNowToSlot(slot, request);
+        const res = await this.dispatchNowToSlot(slot, request, { expectedTracked });
         resolve(res);
       }
     } finally {
@@ -503,7 +543,7 @@ export class QuickJsWorkerPool {
   private sendToSlot(
     slot: WorkerSlot,
     request: WorkerRequest,
-    options?: { internal?: boolean },
+    options?: { internal?: boolean; expectedTracked?: TrackedInstance },
   ): Promise<WorkerResponse> {
     if (this.disposed) {
       return Promise.resolve({
@@ -522,7 +562,7 @@ export class QuickJsWorkerPool {
     }
 
     return new Promise<WorkerResponse>((resolve) => {
-      slot.queue.push({ request, resolve });
+      slot.queue.push({ request, resolve, expectedTracked: options?.expectedTracked });
       void this.drainSlotQueue(slot);
     });
   }
@@ -631,6 +671,7 @@ export class QuickJsWorkerPool {
       const remountedOk = new Set<string>();
       for (const inst of survivingInstances) {
         if (this.disposed) return;
+        if (slot.instances.get(inst.instanceId) !== inst) continue;
         const req: WorkerRequest = {
           type: 'mount',
           requestId: this.nextRequestId('remount'),
@@ -640,7 +681,8 @@ export class QuickJsWorkerPool {
           persistedState: clonePrototypeFreeRecord(inst.stateSnapshot),
           hydrations: { ...inst.hydrations },
         };
-        const res = await this.sendToSlot(slot, req, { internal: true });
+        const res = await this.sendToSlot(slot, req, { internal: true, expectedTracked: inst });
+        if (slot.instances.get(inst.instanceId) !== inst) continue;
         if (res.type === 'tree_full' || res.type === 'tree_patch') {
           remountedOk.add(inst.instanceId);
           this.onInstanceRemounted?.(inst.instanceId, res);
@@ -662,15 +704,34 @@ export class QuickJsWorkerPool {
       for (const entry of survivingPending) {
         if (this.disposed) return;
         const id = entry.request.instanceId;
-        if (entry.request.type === 'mount' || remountedOk.has(id)) {
-          const replayRes = await this.dispatchNowToSlot(slot, entry.request);
+        const rev =
+          'rev' in entry.request && typeof entry.request.rev === 'number' ? entry.request.rev : 0;
+        if (entry.request.type !== 'unmount') {
+          const current = slot.instances.get(id);
+          if (!current || (entry.expectedTracked && current !== entry.expectedTracked)) {
+            entry.resolve({
+              type: 'error',
+              requestId: entry.requestId,
+              instanceId: id,
+              rev,
+              code: 'INSTANCE_NOT_FOUND',
+              message: `Widget instance "${id}" is not mounted.`,
+              recoverable: false,
+            });
+            continue;
+          }
+        }
+        if (entry.request.type === 'mount' || entry.request.type === 'unmount' || remountedOk.has(id)) {
+          const replayRes = await this.dispatchNowToSlot(slot, entry.request, {
+            expectedTracked: entry.expectedTracked,
+          });
           entry.resolve(replayRes);
         } else {
           entry.resolve({
             type: 'error',
             requestId: entry.requestId,
             instanceId: id,
-            rev: 'rev' in entry.request && typeof entry.request.rev === 'number' ? entry.request.rev : 0,
+            rev,
             code: 'REMOUNT_FAILED',
             message: 'Healthy widget could not be remounted after worker respawn.',
             recoverable: false,
@@ -728,7 +789,31 @@ export class QuickJsWorkerPool {
       this.instanceToSlot.set(instanceId, slotIdx);
     }
     const slot = this.slots[slotIdx];
-    if (slot.recovering) await slot.recovering;
+    if (slot.recovering) {
+      await slot.recovering;
+      if (this.disposed) {
+        return {
+          type: 'error',
+          requestId,
+          instanceId,
+          rev,
+          code: 'POOL_DISPOSED',
+          message: 'Worker pool has been disposed.',
+          recoverable: false,
+        };
+      }
+      if (this.instanceToSlot.get(instanceId) !== slot.index) {
+        return {
+          type: 'error',
+          requestId,
+          instanceId,
+          rev,
+          code: 'INSTANCE_NOT_FOUND',
+          message: `Widget instance "${instanceId}" is not mounted.`,
+          recoverable: false,
+        };
+      }
+    }
 
     const tracked: TrackedInstance = {
       instanceId,
@@ -740,15 +825,19 @@ export class QuickJsWorkerPool {
     };
     slot.instances.set(instanceId, tracked);
 
-    return this.sendToSlot(slot, {
-      type: 'mount',
-      requestId,
-      instanceId,
-      code,
-      rev,
-      ...(options?.persistedState ? { persistedState: tracked.stateSnapshot } : {}),
-      ...(options?.hydrations ? { hydrations: tracked.hydrations } : {}),
-    });
+    return this.sendToSlot(
+      slot,
+      {
+        type: 'mount',
+        requestId,
+        instanceId,
+        code,
+        rev,
+        ...(options?.persistedState ? { persistedState: tracked.stateSnapshot } : {}),
+        ...(options?.hydrations ? { hydrations: tracked.hydrations } : {}),
+      },
+      { expectedTracked: tracked },
+    );
   }
 
   public async updateCode(instanceId: string, code: string, rev: number): Promise<WorkerResponse> {
@@ -774,14 +863,30 @@ export class QuickJsWorkerPool {
     }
     const slot = this.slots[slotIdx];
     if (slot.recovering) await slot.recovering;
+    const tracked = slot.instances.get(instanceId);
+    if (!tracked) {
+      return {
+        type: 'error',
+        requestId,
+        instanceId,
+        rev,
+        code: 'INSTANCE_NOT_FOUND',
+        message: `Widget instance "${instanceId}" is not mounted.`,
+        recoverable: false,
+      };
+    }
 
-    return this.sendToSlot(slot, {
-      type: 'update_code',
-      requestId,
-      instanceId,
-      code,
-      rev,
-    });
+    return this.sendToSlot(
+      slot,
+      {
+        type: 'update_code',
+        requestId,
+        instanceId,
+        code,
+        rev,
+      },
+      { expectedTracked: tracked },
+    );
   }
 
   public async dispatchEvent(
@@ -826,16 +931,32 @@ export class QuickJsWorkerPool {
     }
     const slot = this.slots[slotIdx];
     if (slot.recovering) await slot.recovering;
+    const tracked = slot.instances.get(instanceId);
+    if (!tracked) {
+      return {
+        type: 'error',
+        requestId,
+        instanceId,
+        rev: 0,
+        code: 'INSTANCE_NOT_FOUND',
+        message: `Widget instance "${instanceId}" is not mounted.`,
+        recoverable: false,
+      };
+    }
 
-    return this.sendToSlot(slot, {
-      type: 'event',
-      requestId,
-      instanceId,
-      handlerId,
-      ...(payload !== undefined ? { payload } : {}),
-      ...(inputSeq !== undefined ? { inputSeq } : {}),
-      ...(controlId !== undefined ? { controlId } : {}),
-    });
+    return this.sendToSlot(
+      slot,
+      {
+        type: 'event',
+        requestId,
+        instanceId,
+        handlerId,
+        ...(payload !== undefined ? { payload } : {}),
+        ...(inputSeq !== undefined ? { inputSeq } : {}),
+        ...(controlId !== undefined ? { controlId } : {}),
+      },
+      { expectedTracked: tracked },
+    );
   }
 
   public async hydrate(instanceId: string, hydration: HydrationPayload): Promise<WorkerResponse> {
@@ -871,16 +992,29 @@ export class QuickJsWorkerPool {
     if (slot.recovering) await slot.recovering;
 
     const tracked = slot.instances.get(instanceId);
-    if (tracked) {
-      tracked.hydrations[hydration.nodeId] = hydration;
+    if (!tracked) {
+      return {
+        type: 'error',
+        requestId,
+        instanceId,
+        rev: 0,
+        code: 'INSTANCE_NOT_FOUND',
+        message: `Widget instance "${instanceId}" is not mounted.`,
+        recoverable: false,
+      };
     }
+    tracked.hydrations[hydration.nodeId] = hydration;
 
-    return this.sendToSlot(slot, {
-      type: 'hydrate',
-      requestId,
-      instanceId,
-      hydration,
-    });
+    return this.sendToSlot(
+      slot,
+      {
+        type: 'hydrate',
+        requestId,
+        instanceId,
+        hydration,
+      },
+      { expectedTracked: tracked },
+    );
   }
 
   public async unmount(instanceId: string): Promise<WorkerResponse> {
