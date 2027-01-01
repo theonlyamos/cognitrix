@@ -43,6 +43,7 @@ import { InputEchoGuard } from './inputEchoGuard';
 import {
   RAF_COALESCE_INTERVAL_MS,
   type HydrationPayload,
+  type UiEventMeta,
   type UiIntent,
   type VNode,
 } from './vdomTypes';
@@ -124,22 +125,36 @@ function isStreamingSyntaxError(
 
 function extractControlEvent(
   payload: unknown,
-  controlIdMeta?: string,
-): { controlId: string | undefined; guestPayload: unknown } {
+  meta?: UiEventMeta,
+): { controlId: string | undefined; inputSeq: number | undefined; guestPayload: unknown } {
+  const metaControlId =
+    typeof meta?.controlId === 'string' && meta.controlId.trim().length > 0
+      ? meta.controlId.trim()
+      : undefined;
+  const metaInputSeq =
+    typeof meta?.inputSeq === 'number' && Number.isFinite(meta.inputSeq)
+      ? meta.inputSeq
+      : undefined;
+
   if (!isPlainRecord(payload)) {
-    return { controlId: controlIdMeta, guestPayload: payload };
+    return { controlId: metaControlId, inputSeq: metaInputSeq, guestPayload: payload };
   }
 
   const controlId =
-    controlIdMeta ??
+    metaControlId ??
     (typeof payload.controlId === 'string' && payload.controlId.trim().length > 0
       ? payload.controlId.trim()
+      : undefined);
+  const inputSeq =
+    metaInputSeq ??
+    (typeof payload.inputSeq === 'number' && Number.isFinite(payload.inputSeq)
+      ? payload.inputSeq
       : undefined);
 
   if (controlId !== undefined && Object.prototype.hasOwnProperty.call(payload, 'value')) {
     const keys = Object.keys(payload);
     if (keys.every((k) => CONTROL_ENVELOPE_KEYS.has(k))) {
-      return { controlId, guestPayload: payload.value };
+      return { controlId, inputSeq, guestPayload: payload.value };
     }
   }
 
@@ -154,10 +169,10 @@ function extractControlEvent(
       }
       clean[k] = payload[k];
     }
-    return { controlId, guestPayload: clean };
+    return { controlId, inputSeq, guestPayload: clean };
   }
 
-  return { controlId, guestPayload: payload };
+  return { controlId, inputSeq, guestPayload: payload };
 }
 
 function formatIntentActionMessage(
@@ -402,7 +417,7 @@ export function VdomHost({
     (
       instanceId: string,
       response: WorkerResponse,
-      eventMeta?: { controlId?: string; inputSeq?: number },
+      eventMeta?: UiEventMeta,
     ) => {
       if (activeInstanceIdRef.current !== instanceId) return;
 
@@ -439,14 +454,15 @@ export function VdomHost({
         committedTreeRef.current = applyVdomPatch(committedTreeRef.current, response.ops);
       }
 
-      if (eventMeta?.controlId) {
-        const ack = response.inputSeq ?? eventMeta.inputSeq;
+      const ackControlId = response.controlId ?? eventMeta?.controlId;
+      if (ackControlId) {
+        const ack = response.inputSeq ?? eventMeta?.inputSeq;
         if (typeof ack === 'number' && Number.isFinite(ack)) {
-          const prevAck = ackSeqsRef.current[eventMeta.controlId] ?? 0;
+          const prevAck = ackSeqsRef.current[ackControlId] ?? 0;
           if (ack > prevAck) {
             ackSeqsRef.current = {
               ...ackSeqsRef.current,
-              [eventMeta.controlId]: ack,
+              [ackControlId]: ack,
             };
           }
         }
@@ -663,9 +679,8 @@ export function VdomHost({
   const handleRendererEvent = useCallback(
     (
       handlerId: string,
-      payload: Record<string, unknown> | unknown,
-      inputSeq?: number,
-      controlIdMeta?: string,
+      payload: unknown,
+      meta?: UiEventMeta,
     ) => {
       const instanceId = activeInstanceIdRef.current;
       const pool = activePoolRef.current;
@@ -673,7 +688,14 @@ export function VdomHost({
         return;
       }
 
-      const { controlId, guestPayload } = extractControlEvent(payload, controlIdMeta);
+      const { controlId, inputSeq, guestPayload } = extractControlEvent(payload, meta);
+      const eventMeta: UiEventMeta | undefined =
+        controlId !== undefined || inputSeq !== undefined
+          ? {
+              ...(controlId !== undefined ? { controlId } : {}),
+              ...(inputSeq !== undefined ? { inputSeq } : {}),
+            }
+          : undefined;
 
       const dispatchNow = async () => {
         if (!hasMountedWorkerRef.current) {
@@ -690,10 +712,10 @@ export function VdomHost({
           instanceId,
           handlerId,
           guestPayload,
-          inputSeq,
+          eventMeta,
         );
         if (activeInstanceIdRef.current !== instanceId) return;
-        applyWorkerResponse(instanceId, res, { controlId, inputSeq });
+        applyWorkerResponse(instanceId, res, eventMeta);
       };
 
       void dispatchNow();

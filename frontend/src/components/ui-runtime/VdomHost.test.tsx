@@ -26,18 +26,14 @@ const TINY_PNG =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 
 const nodeRequire = createRequire(import.meta.url);
-function readReleaseSyncWasmBinary(): ArrayBuffer {
-  const wasmPath = nodeRequire.resolve('@jitl/quickjs-wasmfile-release-sync/wasm');
-  const buf = readFileSync(wasmPath);
-  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-}
-
-let cachedWasmBinary: ArrayBuffer | null = null;
-function getTestWasmBinary(): ArrayBuffer {
-  if (!cachedWasmBinary) {
-    cachedWasmBinary = readReleaseSyncWasmBinary();
+let cachedWasmModule: WebAssembly.Module | null = null;
+function getTestWasmModule(): WebAssembly.Module {
+  if (!cachedWasmModule) {
+    const wasmPath = nodeRequire.resolve('@jitl/quickjs-wasmfile-release-sync/wasm');
+    const buf = readFileSync(wasmPath);
+    cachedWasmModule = new WebAssembly.Module(buf);
   }
-  return cachedWasmBinary.slice(0);
+  return cachedWasmModule;
 }
 
 function createRealQuickJsTestWorker(options?: {
@@ -45,7 +41,7 @@ function createRealQuickJsTestWorker(options?: {
   onRequest?: (req: WorkerRequest) => void;
   deferResponse?: (req: WorkerRequest, deliver: () => void) => boolean;
 }): WorkerLike {
-  const engine = new QuickJsSandboxEngine({ wasmBinary: getTestWasmBinary() });
+  const engine = new QuickJsSandboxEngine({ wasmModule: getTestWasmModule() });
   let terminated = false;
   let queue: Promise<void> = Promise.resolve();
 
@@ -529,7 +525,7 @@ describe('VdomHost (live QuickJS-WASM + PrimitiveRenderer)', () => {
     fireEvent.change(input, { target: { value: 'abc' } });
 
     await waitFor(() => {
-      expect(deferredDeliveries).toHaveLength(3);
+      expect(deferredDeliveries).toHaveLength(1);
     });
     expect(input.value).toBe('abc');
 
@@ -544,9 +540,17 @@ describe('VdomHost (live QuickJS-WASM + PrimitiveRenderer)', () => {
     // InputEchoGuard MUST keep the live local value "abc" intact!
     expect((screen.getByLabelText(/Search/i) as HTMLInputElement).value).toBe('abc');
 
-    // Deliver remaining responses including inputSeq=3 ("abc")
+    // Deliver remaining serialized responses: inputSeq=2 ("ab") then inputSeq=3 ("abc")
+    await waitFor(() => {
+      expect(deferredDeliveries).toHaveLength(2);
+    });
     act(() => {
       deferredDeliveries[1].deliver();
+    });
+    await waitFor(() => {
+      expect(deferredDeliveries).toHaveLength(3);
+    });
+    act(() => {
       deferredDeliveries[2].deliver();
     });
 

@@ -16,18 +16,18 @@ import Home from '@/pages/Home';
 import { QuickJsSandboxEngine } from '@/workers/quickjsSandboxEngine';
 
 const nodeRequire = createRequire(import.meta.url);
-let cachedWasmBinary: ArrayBuffer | null = null;
-function getTestWasmBinary(): ArrayBuffer {
-  if (!cachedWasmBinary) {
+let cachedWasmModule: WebAssembly.Module | null = null;
+function getTestWasmModule(): WebAssembly.Module {
+  if (!cachedWasmModule) {
     const wasmPath = nodeRequire.resolve('@jitl/quickjs-wasmfile-release-sync/wasm');
     const buf = readFileSync(wasmPath);
-    cachedWasmBinary = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    cachedWasmModule = new WebAssembly.Module(buf);
   }
-  return cachedWasmBinary.slice(0);
+  return cachedWasmModule;
 }
 
 function createRealQuickJsTestWorker(): WorkerLike {
-  const engine = new QuickJsSandboxEngine({ wasmBinary: getTestWasmBinary() });
+  const engine = new QuickJsSandboxEngine({ wasmModule: getTestWasmModule() });
   let terminated = false;
   let queue: Promise<void> = Promise.resolve();
   const worker: WorkerLike = {
