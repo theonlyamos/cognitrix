@@ -912,4 +912,103 @@ describe('Phase 2 server block matching & turn-scoped state (M1, H2)', () => {
     expect(getCardOverrides('sess-turns', uiBlockCardStateId('ui-block-1', 'tturna'))).toEqual({ 'root#0': 42 });
     expect(getCardOverrides('sess-turns', uiBlockCardStateId('ui-block-1', 'tturnb'))['root#0']).not.toBe(42);
   });
+
+  it('pairs multiple unnamed round-2 fences positionally with server blocks ui-block-2 and ui-block-3 without reversing order', async () => {
+    recordingPool([]);
+    const firstSource = 'export default () => <Metric label="First Widget" value="111" />;';
+    const secondSource = 'export default () => <Metric label="Second Widget" value="222" />;';
+    // Second tool round has two unnamed fences -> local allocator numbers them ui-block-1 & ui-block-2,
+    // while the server assigned ui-block-2 & ui-block-3.
+    const content = [
+      '```cognitrix-ui',
+      firstSource,
+      '```',
+      '```cognitrix-ui',
+      secondSource,
+      '```',
+    ].join('\n');
+
+    const { container } = render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-round2-multi"
+          sessionId="sess-round2"
+          content={content}
+          streaming={false}
+          uiBlocks={{
+            'ui-block-2': { blockId: 'ui-block-2', source: firstSource, rev: 1, complete: true, hydrations: {} },
+            'ui-block-3': { blockId: 'ui-block-3', source: secondSource, rev: 1, complete: true, hydrations: {} },
+          }}
+        />,
+      ),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('First Widget')).toBeInTheDocument();
+      expect(screen.getByText('Second Widget')).toBeInTheDocument();
+    });
+    const hostNodes = Array.from(container.querySelectorAll('[data-streaming-ui-block]'));
+    expect(hostNodes.map((n) => n.getAttribute('data-streaming-ui-block'))).toEqual(['ui-block-2', 'ui-block-3']);
+    expect(hostNodes[0].textContent).toContain('First Widget');
+    expect(hostNodes[1].textContent).toContain('Second Widget');
+  });
+
+  it('waits for server completion before finalizing server source when raw closing fence arrives first', async () => {
+    recordingPool([]);
+    const partialSource = 'export default function App() { return <Metric label="Deferred" value={total} />; }';
+    const finalSource = 'export default function App() { const total = 42; return <Metric label="Deferred" value={total} />; }';
+    const closedContent = '```cognitrix-ui id="calc"\n' + finalSource + '\n```';
+
+    const { rerender } = render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-server-complete"
+          sessionId="sess-server-complete"
+          content={closedContent}
+          streaming={true}
+          uiBlocks={{
+            calc: {
+              blockId: 'calc',
+              source: partialSource,
+              rev: 1,
+              complete: false,
+              hydrations: {},
+            },
+          }}
+        />,
+      ),
+    );
+
+    // Intermediate server patch has a ReferenceError (total not yet declared),
+    // and raw closing fence already arrived while streaming=true: must NOT fault permanently.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(screen.queryByTestId('vdom-host-fallback')).not.toBeInTheDocument();
+
+    // Final valid server patch arrives with complete: true -> renders cleanly.
+    rerender(
+      wrap(
+        <StreamingMessage
+          stableId="msg-server-complete"
+          sessionId="sess-server-complete"
+          content={closedContent}
+          streaming={true}
+          uiBlocks={{
+            calc: {
+              blockId: 'calc',
+              source: finalSource,
+              rev: 2,
+              complete: true,
+              hydrations: {},
+            },
+          }}
+        />,
+      ),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Deferred')).toBeInTheDocument();
+      expect(screen.getByText('42')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('vdom-host-fallback')).not.toBeInTheDocument();
+  });
 });

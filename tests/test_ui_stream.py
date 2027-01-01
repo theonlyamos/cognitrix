@@ -1284,3 +1284,52 @@ def test_ui_stream_processor_tags_patches_fallbacks_and_persisted_blocks_with_tu
     plain_events.extend(plain.finish())
     assert all('turn_id' not in e for e in plain_events)
     assert all('turn_id' not in b for b in plain.ui_blocks)
+
+
+@pytest.mark.asyncio
+async def test_team_chat_run_turn_enables_ui_stream(monkeypatch):
+    from types import SimpleNamespace
+    from cognitrix.api.routes import team_chat
+    from cognitrix.teams import group_chat
+
+    captured_kwargs: dict[str, Any] = {}
+
+    class _FakeScratch:
+        chat: list[dict[str, Any]] = []
+
+        async def __call__(self, trigger, agent, **kwargs):
+            captured_kwargs.update(kwargs)
+
+    class _FakeRun:
+        failed = False
+        recorded: list[dict[str, Any]] = []
+        finished: dict[str, Any] | None = None
+
+        def record(self, payload):
+            self.recorded.append(payload)
+
+        def finish(self, terminal):
+            self.finished = terminal
+
+    async def _fake_run_group_turn(session, team, members, message, *, emit, run_agent):
+        await run_agent(members[0], _FakeScratch(), message, emit)
+
+    monkeypatch.setattr(group_chat, 'run_group_turn', _fake_run_group_turn)
+
+    session = SimpleNamespace(id='tc-ui-1', user_id='user-1', chat=[])
+    team = SimpleNamespace(id='team-1', name='Launch crew')
+    member = SimpleNamespace(id='agent-1', name='Writer')
+    run = _FakeRun()
+
+    await team_chat._run_turn(
+        session,
+        team,
+        [member],
+        'Build a chart',
+        run=run,
+        run_key='user-1',
+        effort=None,
+    )
+
+    assert captured_kwargs.get('interface') == 'web'
+    assert captured_kwargs.get('ui_stream') is True

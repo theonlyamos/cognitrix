@@ -179,18 +179,22 @@ export type StreamingSegment =
   | {
       kind: 'ui';
       blockId: string;
+      generatedId?: true;
       title?: string;
       fenceBody: string;
       closed: boolean;
     };
 
-function sanitizeFenceBlockId(raw: string | undefined, fallbackIndex: number): string {
-  const cleaned = (raw ?? '')
+function cleanFenceBlockId(raw: string | undefined): string {
+  return (raw ?? '')
     .trim()
     .replace(SAFE_BLOCK_ID_RE, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 64);
-  return cleaned || `ui-block-${fallbackIndex}`;
+}
+
+function sanitizeFenceBlockId(raw: string | undefined, fallbackIndex: number): string {
+  return cleanFenceBlockId(raw) || `ui-block-${fallbackIndex}`;
 }
 
 function parseUiFenceInfo(info: string): { isUi: boolean; requestedId?: string; title?: string } {
@@ -231,6 +235,7 @@ export function partitionStreamingSegments(content: string): StreamingSegment[] 
   let normalFence: { char: '`' | '~'; len: number; quoteDepth: number } | null = null;
   let activeUi: {
     blockId: string;
+    generatedId: boolean;
     title?: string;
     markerLen: number;
     bodyLines: string[];
@@ -238,8 +243,9 @@ export function partitionStreamingSegments(content: string): StreamingSegment[] 
   let blockCounter = 0;
   const usedBlockIds = new Set<string>();
 
-  const allocateBlockId = (requested: string | undefined): string => {
+  const allocateBlockId = (requested: string | undefined): { blockId: string; generatedId: boolean } => {
     blockCounter += 1;
+    const generatedId = cleanFenceBlockId(requested).length === 0;
     const base = sanitizeFenceBlockId(requested, blockCounter);
     let candidate = base;
     let suffix = 2;
@@ -248,7 +254,7 @@ export function partitionStreamingSegments(content: string): StreamingSegment[] 
       suffix += 1;
     }
     usedBlockIds.add(candidate);
-    return candidate;
+    return { blockId: candidate, generatedId };
   };
 
   const flushMarkdown = () => {
@@ -267,6 +273,7 @@ export function partitionStreamingSegments(content: string): StreamingSegment[] 
         segments.push({
           kind: 'ui',
           blockId: activeUi.blockId,
+          ...(activeUi.generatedId ? { generatedId: true } : {}),
           ...(activeUi.title ? { title: activeUi.title } : {}),
           fenceBody: activeUi.bodyLines.join('\n'),
           closed: true,
@@ -297,8 +304,10 @@ export function partitionStreamingSegments(content: string): StreamingSegment[] 
       const parsed = parseUiFenceInfo(uiOpen[2]);
       if (parsed.isUi) {
         flushMarkdown();
+        const allocated = allocateBlockId(parsed.requestedId);
         activeUi = {
-          blockId: allocateBlockId(parsed.requestedId),
+          blockId: allocated.blockId,
+          generatedId: allocated.generatedId,
           title: parsed.title,
           markerLen: uiOpen[1].length,
           bodyLines: [],
@@ -330,6 +339,7 @@ export function partitionStreamingSegments(content: string): StreamingSegment[] 
     segments.push({
       kind: 'ui',
       blockId: activeUi.blockId,
+      ...(activeUi.generatedId ? { generatedId: true } : {}),
       ...(activeUi.title ? { title: activeUi.title } : {}),
       fenceBody: bodyLines.join('\n'),
       closed: false,
@@ -369,7 +379,11 @@ export function matchUiSegmentsToServerBlocks(
   if (serverBlocks.length === 0) return { matches, unmatched: [] };
   const uiSegments = segments.filter((s): s is UiSegment => s.kind === 'ui');
   const claimed = new Set<string>();
+  // Only exact-match fences with explicit author IDs; message-local generated
+  // IDs (ui-block-1, ui-block-2, ...) can overlap numerically with a later tool
+  // round's server-assigned IDs (ui-block-2, ui-block-3) and must match in order.
   for (const segment of uiSegments) {
+    if (segment.generatedId) continue;
     const exact = uiBlocks?.[segment.blockId];
     if (exact && !claimed.has(exact.blockId)) {
       matches.set(segment, exact);
@@ -507,7 +521,13 @@ export const StreamingMessage = memo(function StreamingMessage({
           // patch arrives the fence streams as a live preview.
           const hasServerPatch = Boolean(live && (live.rev > 0 || live.complete || isServerRejected(live)));
           const effectiveSource = hasServerPatch ? live!.source : segment.fenceBody;
-          const effectiveComplete = Boolean(live?.complete) || !streaming || segment.closed;
+          // Once server metadata supplies the source, wait for the server's
+          // complete flag (or stream end) rather than the raw closing fence so
+          // an intermediate patch with a deferred streaming error isn't faulted
+          // before the final valid patch arrives.
+          const effectiveComplete = hasServerPatch
+            ? Boolean(live?.complete) || !streaming
+            : !streaming || segment.closed;
           const hostBlockId = live?.blockId ?? segment.blockId;
           return (
             <div

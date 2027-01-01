@@ -31,6 +31,18 @@ import { replyPreview, useOptionalNotifications } from '@/context/NotificationsC
 import { CHATS_EDITED, chatsStale, isPopoutSearch, newChatHref, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
 import { desktop, isDesktop } from '@/lib/desktop';
 import { tr } from '@/lib/i18n';
+import { hydrateSessionCardStates } from '@/lib/cardStateStore';
+import {
+  normalizeHydrationPayload,
+  parsePersistedUiBlocks,
+  sanitizeUiBlockId,
+  type UiBlockState,
+} from '@/lib/uiBlockParser';
+import {
+  getUiBlock,
+  registerUiBlock,
+  updateUiBlockRuntime,
+} from '@/lib/uiBlockRegistry';
 import { ChatApprovalCard } from '@/components/ChatApprovalCard';
 import { AccessRequestCard } from '@/components/AccessRequestCard';
 import { Tier2ApprovalCard, isAppControlApproval } from '@/components/widgets';
@@ -70,6 +82,107 @@ const UPLOAD_NOTE = '[User uploaded files, readable with your file tools:]';
 
 /** A message that starts a turn: the person's own words (not a file note). */
 const isUserTurn = (m: ChatMessage) => m.role === 'user' && !m.steered && !!m.content.trim() && !m.content.startsWith(UPLOAD_NOTE);
+
+function findTeamUiBlockMessageIndex(
+  prev: ChatMessage[],
+  blockId: string,
+  activeSpeaker: string | undefined,
+  incomingTurnId?: string,
+): number {
+  if (incomingTurnId) {
+    for (let i = prev.length - 1; i >= 0; i -= 1) {
+      const m = prev[i];
+      if (m.role === 'user' && !m.steered) break;
+      const existing = m.role === 'assistant' ? m.uiBlocks?.[blockId] : undefined;
+      if (!existing) continue;
+      if (existing.turnId === incomingTurnId || (!existing.turnId && !m.closed)) {
+        return i;
+      }
+    }
+  } else {
+    for (let i = prev.length - 1; i >= 0; i -= 1) {
+      const m = prev[i];
+      if (m.role === 'user' && !m.steered) break;
+      if (m.role === 'assistant' && m.closed) break;
+      if (m.role === 'assistant' && m.uiBlocks && Object.prototype.hasOwnProperty.call(m.uiBlocks, blockId)) {
+        return i;
+      }
+    }
+  }
+  const last = prev[prev.length - 1];
+  if (last && last.role === 'assistant' && !last.closed) {
+    return prev.length - 1;
+  }
+  if (!incomingTurnId) {
+    for (let i = prev.length - 1; i >= 0; i -= 1) {
+      const m = prev[i];
+      if (m.role === 'user' && !m.steered) break;
+      if (
+        m.role === 'assistant'
+        && m.uiBlocks
+        && Object.prototype.hasOwnProperty.call(m.uiBlocks, blockId)
+        && (!activeSpeaker || !m.speaker || m.speaker === activeSpeaker)
+      ) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+function findTeamUiBlockTurnId(
+  prev: ChatMessage[],
+  blockId: string,
+  activeSpeaker: string | undefined,
+): string | undefined {
+  for (let i = prev.length - 1; i >= 0; i -= 1) {
+    const m = prev[i];
+    if (m.role === 'user' && !m.steered) break;
+    if (m.role !== 'assistant') continue;
+    if (activeSpeaker && m.speaker && m.speaker !== activeSpeaker) continue;
+    const turnId = m.uiBlocks?.[blockId]?.turnId;
+    if (turnId) return turnId;
+  }
+  return undefined;
+}
+
+function upsertTeamMessageUiBlock(
+  prev: ChatMessage[],
+  blockId: string,
+  activeSpeaker: string | undefined,
+  incomingTurnId: string | undefined,
+  buildBlock: (existing: UiBlockState | undefined) => UiBlockState | null,
+): ChatMessage[] {
+  const idx = findTeamUiBlockMessageIndex(prev, blockId, activeSpeaker, incomingTurnId);
+  if (idx >= 0) {
+    const target = prev[idx];
+    const existing = target.uiBlocks?.[blockId];
+    const nextBlock = buildBlock(existing);
+    if (!nextBlock) return prev;
+    const copy = [...prev];
+    copy[idx] = {
+      ...target,
+      uiBlocks: {
+        ...(target.uiBlocks ?? {}),
+        [blockId]: nextBlock,
+      },
+    };
+    return copy;
+  }
+  const nextBlock = buildBlock(undefined);
+  if (!nextBlock) return prev;
+  return [
+    ...prev,
+    {
+      id: newId(),
+      role: 'assistant',
+      content: '',
+      timestamp: new Date().toISOString(),
+      ...(activeSpeaker ? { speaker: activeSpeaker } : {}),
+      uiBlocks: { [blockId]: nextBlock },
+    },
+  ];
+}
 
 function toMessages(entries: BackendChatEntry[]): ChatMessage[] {
   // The note that tells agents where attached files are is shown to the
@@ -270,6 +383,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
       setFollow(null);
       return;
     }
+    void hydrateSessionCardStates(id);
     try {
       const res = await api.get<ChatDetail>(`/teams/${teamId}/chats/${id}`);
       if (chatIdRef.current !== id) return;
@@ -368,7 +482,250 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
       }
       case 'reply_saved': {
         const saved = parseSavedReply(event as { words?: unknown; thinking?: unknown; ms?: unknown; plain?: unknown });
-        if (saved) setMessages((prev) => withSavedReply(prev, saved, speakerRef.current || undefined));
+        const parsedUiBlocks = parsePersistedUiBlocks((event as { ui_blocks?: unknown }).ui_blocks);
+        const sessionId =
+          (typeof event.session_id === 'string' && event.session_id.trim())
+          || chatIdRef.current
+          || undefined;
+        if (parsedUiBlocks) {
+          for (const block of Object.values(parsedUiBlocks)) {
+            const reg = getUiBlock(sessionId, block.blockId, block.turnId);
+            registerUiBlock({
+              blockId: block.blockId,
+              sessionId,
+              scope: block.turnId,
+              title: block.title ?? reg?.title,
+              source: block.source,
+              rev: Math.max(block.rev, reg?.rev ?? 0) || 1,
+              complete: true,
+              fallbackMarkdown: block.fallbackMarkdown ?? reg?.fallbackMarkdown,
+              fallbackReason: block.fallbackReason ?? '',
+              hydrations:
+                Object.keys(block.hydrations).length > 0
+                  ? { ...(reg?.hydrations ?? {}), ...block.hydrations }
+                  : reg?.hydrations ?? {},
+            });
+          }
+        }
+        if (saved) {
+          const activeSpeaker = speakerRef.current || undefined;
+          setMessages((prev) => {
+            const next = withSavedReply(prev, saved, activeSpeaker);
+            if (!parsedUiBlocks) return next;
+            let idx = next.length - 1;
+            const copy = [...next];
+            if (idx < 0 || copy[idx].role !== 'assistant') {
+              copy.push({
+                id: newId(),
+                role: 'assistant',
+                content: saved.words,
+                plain: saved.thinking ? true : (saved.plain ?? true),
+                closed: true,
+                timestamp: new Date().toISOString(),
+                ...(activeSpeaker ? { speaker: activeSpeaker } : {}),
+                ...(saved.thinking ? { thinking: saved.thinking } : {}),
+                ...(saved.ms ? { thinkingMs: saved.ms } : {}),
+              });
+              idx = copy.length - 1;
+            }
+            const target = copy[idx];
+            const merged: Record<string, UiBlockState> = { ...(target.uiBlocks ?? {}) };
+            for (const [blockId, incoming] of Object.entries(parsedUiBlocks)) {
+              const existing = merged[blockId];
+              merged[blockId] = {
+                blockId,
+                ...(incoming.title !== undefined
+                  ? { title: incoming.title }
+                  : existing?.title !== undefined
+                    ? { title: existing.title }
+                    : {}),
+                source: incoming.source,
+                rev: Math.max(incoming.rev, existing?.rev ?? 0) || 1,
+                complete: true,
+                ...(incoming.fallbackMarkdown !== undefined
+                  ? { fallbackMarkdown: incoming.fallbackMarkdown }
+                  : existing?.fallbackMarkdown !== undefined
+                    ? { fallbackMarkdown: existing.fallbackMarkdown }
+                    : {}),
+                ...(incoming.fallbackReason !== undefined ? { fallbackReason: incoming.fallbackReason } : {}),
+                hydrations: {
+                  ...(existing?.hydrations ?? {}),
+                  ...incoming.hydrations,
+                },
+                ...((incoming.turnId ?? existing?.turnId) ? { turnId: incoming.turnId ?? existing?.turnId } : {}),
+              };
+            }
+            copy[idx] = { ...target, uiBlocks: merged };
+            return copy;
+          });
+        }
+        break;
+      }
+      case 'ui_block_patch': {
+        const blockId = sanitizeUiBlockId(event.block_id);
+        if (!blockId) break;
+        const activeSpeaker = speakerRef.current || undefined;
+        const sessionId =
+          (typeof event.session_id === 'string' && event.session_id.trim())
+          || chatIdRef.current
+          || undefined;
+        const source = typeof event.source === 'string' ? event.source : '';
+        const complete = Boolean(event.complete);
+        const title = typeof event.title === 'string' && event.title.trim() ? event.title.trim() : undefined;
+        const fallbackMarkdown = typeof event.markdown_fallback === 'string' ? event.markdown_fallback : undefined;
+        const incomingRev =
+          typeof event.rev === 'number' && Number.isFinite(event.rev) ? Math.trunc(event.rev) : undefined;
+        const explicitTurnId = sanitizeUiBlockId(event.turn_id) ?? undefined;
+        const turnId = explicitTurnId ?? findTeamUiBlockTurnId(messagesRef.current, blockId, activeSpeaker);
+
+        setMessages((prev) =>
+          upsertTeamMessageUiBlock(prev, blockId, activeSpeaker, explicitTurnId, (existing) => {
+            if (existing && incomingRev !== undefined && existing.rev > 0 && incomingRev < existing.rev) {
+              return null;
+            }
+            const blockTurnId = turnId ?? existing?.turnId;
+            const nextRev =
+              incomingRev !== undefined && incomingRev > 0
+                ? incomingRev
+                : (existing?.rev ?? 0) + 1;
+            return {
+              blockId,
+              ...(title !== undefined
+                ? { title }
+                : existing?.title !== undefined
+                  ? { title: existing.title }
+                  : {}),
+              source,
+              rev: nextRev,
+              complete,
+              ...(fallbackMarkdown !== undefined
+                ? { fallbackMarkdown }
+                : existing?.fallbackMarkdown !== undefined
+                  ? { fallbackMarkdown: existing.fallbackMarkdown }
+                  : {}),
+              hydrations: existing?.hydrations ?? {},
+              ...(blockTurnId ? { turnId: blockTurnId } : {}),
+            };
+          }),
+        );
+
+        const reg = getUiBlock(sessionId, blockId, turnId);
+        if (!(reg && incomingRev !== undefined && reg.rev > 0 && incomingRev < reg.rev)) {
+          registerUiBlock({
+            blockId,
+            sessionId,
+            scope: turnId,
+            title: title ?? reg?.title,
+            source,
+            rev: incomingRev !== undefined && incomingRev > 0 ? incomingRev : (reg?.rev ?? 0) + 1,
+            complete,
+            fallbackMarkdown: fallbackMarkdown ?? reg?.fallbackMarkdown,
+            fallbackReason: '',
+            hydrations: reg?.hydrations ?? {},
+          });
+        }
+        break;
+      }
+      case 'ui_hydrate': {
+        const blockId = sanitizeUiBlockId(event.block_id);
+        if (!blockId) break;
+        const payload = normalizeHydrationPayload(event);
+        if (!payload) break;
+        const activeSpeaker = speakerRef.current || undefined;
+        const sessionId =
+          (typeof event.session_id === 'string' && event.session_id.trim())
+          || chatIdRef.current
+          || undefined;
+        const explicitTurnId = sanitizeUiBlockId(event.turn_id) ?? undefined;
+        const turnId = explicitTurnId ?? findTeamUiBlockTurnId(messagesRef.current, blockId, activeSpeaker);
+
+        setMessages((prev) =>
+          upsertTeamMessageUiBlock(prev, blockId, activeSpeaker, explicitTurnId, (existing) => ({
+            blockId,
+            ...(existing?.title !== undefined ? { title: existing.title } : {}),
+            ...((turnId ?? existing?.turnId) ? { turnId: turnId ?? existing?.turnId } : {}),
+            source: existing?.source ?? '',
+            rev: existing?.rev ?? 0,
+            complete: existing?.complete ?? false,
+            ...(existing?.fallbackMarkdown !== undefined
+              ? { fallbackMarkdown: existing.fallbackMarkdown }
+              : {}),
+            ...(existing?.fallbackReason !== undefined
+              ? { fallbackReason: existing.fallbackReason }
+              : {}),
+            hydrations: {
+              ...(existing?.hydrations ?? {}),
+              [payload.nodeId]: payload,
+            },
+          })),
+        );
+
+        const reg = getUiBlock(sessionId, blockId, turnId);
+        updateUiBlockRuntime(
+          sessionId,
+          blockId,
+          {
+            hydrations: {
+              ...(reg?.hydrations ?? {}),
+              [payload.nodeId]: payload,
+            },
+          },
+          turnId,
+        );
+        break;
+      }
+      case 'ui_block_fallback': {
+        const blockId = sanitizeUiBlockId(event.block_id);
+        if (!blockId) break;
+        const activeSpeaker = speakerRef.current || undefined;
+        const sessionId =
+          (typeof event.session_id === 'string' && event.session_id.trim())
+          || chatIdRef.current
+          || undefined;
+        const fallbackReason =
+          typeof event.reason === 'string' && event.reason.trim()
+            ? event.reason.trim()
+            : 'Interactive view unavailable.';
+        const fallbackMarkdown = typeof event.markdown_fallback === 'string' ? event.markdown_fallback : undefined;
+        const title = typeof event.title === 'string' && event.title.trim() ? event.title.trim() : undefined;
+        const explicitTurnId = sanitizeUiBlockId(event.turn_id) ?? undefined;
+        const turnId = explicitTurnId ?? findTeamUiBlockTurnId(messagesRef.current, blockId, activeSpeaker);
+
+        setMessages((prev) =>
+          upsertTeamMessageUiBlock(prev, blockId, activeSpeaker, explicitTurnId, (existing) => ({
+            blockId,
+            ...(title !== undefined
+              ? { title }
+              : existing?.title !== undefined
+                ? { title: existing.title }
+                : {}),
+            ...((turnId ?? existing?.turnId) ? { turnId: turnId ?? existing?.turnId } : {}),
+            source: '',
+            rev: Math.max(existing?.rev ?? 0, 1),
+            complete: true,
+            ...(fallbackMarkdown !== undefined
+              ? { fallbackMarkdown }
+              : existing?.fallbackMarkdown !== undefined
+                ? { fallbackMarkdown: existing.fallbackMarkdown }
+                : {}),
+            fallbackReason,
+            hydrations: existing?.hydrations ?? {},
+          })),
+        );
+
+        const reg = getUiBlock(sessionId, blockId, turnId);
+        registerUiBlock({
+          blockId,
+          sessionId,
+          scope: turnId,
+          title: title ?? reg?.title,
+          source: '',
+          rev: Math.max(reg?.rev ?? 0, 1),
+          complete: true,
+          fallbackMarkdown: fallbackMarkdown ?? reg?.fallbackMarkdown,
+          fallbackReason,
+          hydrations: reg?.hydrations ?? {},
+        });
         break;
       }
       case 'generate':
@@ -547,6 +904,36 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
       setSendError(errorMessage(err, tr('ui.teamChat.couldNotStopTheTeam')));
     }
   }, [chatId, teamId]);
+
+  const sendUiAction = useCallback(async (actionText: string) => {
+    const text = actionText.trim();
+    if (!text || running) return;
+    clearWords();
+    setSendError(null);
+    setUploadError(null);
+    setStatus(null);
+    resetLiveActivity();
+    setRunning(true);
+    const prevMessages = messagesRef.current;
+    baseRef.current = prevMessages;
+    setMessages([...prevMessages, { id: newId(), role: 'user', content: text, timestamp: new Date().toISOString() }]);
+    try {
+      const activeChatId = chatIdRef.current;
+      const payload = { message: text, ...(activeChatId ? { session_id: activeChatId } : {}) };
+      const res = await api.post<{ session_id: string; run_id: string }>(`/teams/${teamId}/chats`, payload);
+      const sid = res.data.session_id;
+      if (sid !== activeChatId) {
+        chatIdRef.current = sid;
+        setParams({ chat: sid }, { replace: !activeChatId });
+      }
+      setFollow({ sid, runId: res.data.run_id });
+      refresh();
+    } catch (err) {
+      setRunning(false);
+      setMessages(baseRef.current);
+      setSendError(errorMessage(err, tr('ui.teamChat.couldNotSendTheMessage')));
+    }
+  }, [clearWords, refresh, resetLiveActivity, running, setParams, teamId]);
 
   // The app sidebar renamed, pinned, archived or deleted a chat: re-read, and
   // leave this chat if it was the one deleted.
@@ -903,6 +1290,8 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
                       message={message}
                       isLast={index === messages.length - 1}
                       streaming={running && index === messages.length - 1 && message.role === 'assistant'}
+                      sessionId={chatId ?? undefined}
+                      onSendAction={!running ? (msg) => { void sendUiAction(msg); } : undefined}
                       foldSteps={runFolds.folded(runOfStep.get(message.id))}
                       hasRunHeader={(() => { const stepRun = runOfStep.get(message.id); return stepRun ? hasRunHeader(stepRun) : false; })()}
                       activeApprovalIds={activeApprovalIds}
