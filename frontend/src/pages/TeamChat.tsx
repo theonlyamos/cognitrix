@@ -28,6 +28,7 @@ import { scriptCode, useApprovalResponse, type ApprovalRequest } from '@/hooks/u
 import { useApprovalSeen } from '@/hooks/useApprovalSeen';
 import { setViewingChat } from '@/lib/chatPresence';
 import { replyPreview, useOptionalNotifications } from '@/context/NotificationsContext';
+import { useOptionalStage } from '@/context/StageContext';
 import { CHATS_EDITED, chatsStale, isPopoutSearch, newChatHref, setChatNav, type ChatsEditedDetail } from '@/lib/chatNav';
 import { desktop, isDesktop } from '@/lib/desktop';
 import { tr } from '@/lib/i18n';
@@ -242,6 +243,7 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
   const [info, setInfo] = useState<ChatsResponse | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [loadingChat, setLoadingChat] = useState<boolean>(() => Boolean(chatId));
   /** The reply's text since its last tool call, as it streams (see notifyReply). */
   const replyTextRef = useRef('');
   const [input, setInput] = useState('');
@@ -379,11 +381,13 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
     if (!opts.keepStatus) setStatus(null);
     setSendError(null);
     if (!id) {
+      setLoadingChat(false);
       setMessages([]);
       setRunning(false);
       setFollow(null);
       return;
     }
+    setLoadingChat(true);
     void hydrateSessionCardStates(id);
     try {
       const res = await api.get<ChatDetail>(`/teams/${teamId}/chats/${id}`);
@@ -403,6 +407,8 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
       }
     } catch (err) {
       setSendError(errorMessage(err, tr('ui.teamChat.couldNotOpenThisChat')));
+    } finally {
+      if (chatIdRef.current === id) setLoadingChat(false);
     }
   }, [teamId, clearWords, resetLiveActivity]);
 
@@ -940,6 +946,25 @@ export default function TeamChat({ teamId: teamProp }: { teamId?: string } = {})
 
   // Route Stage-expanded widget and card actions back into this team chat.
   useEffect(() => onCardAction((text) => sendUiAction(text)), [sendUiAction]);
+
+  // Register the active team chat session with Stage so refreshed/copied Stage
+  // URLs without an explicit sessionId resolve widgets and cards from this chat.
+  const stage = useOptionalStage();
+  const stageRegisterChatSlots = stage?.registerChatSlots ?? null;
+  const sendUiActionRef = useRef(sendUiAction);
+  sendUiActionRef.current = sendUiAction;
+  useEffect(() => {
+    if (!stageRegisterChatSlots) return;
+    if (popout) {
+      stageRegisterChatSlots(null);
+      return;
+    }
+    return stageRegisterChatSlots({
+      sessionId: chatId,
+      loadingHistory: loadingChat,
+      onSendMessage: (text) => { void sendUiActionRef.current(text); },
+    });
+  }, [chatId, loadingChat, popout, stageRegisterChatSlots]);
 
   // The app sidebar renamed, pinned, archived or deleted a chat: re-read, and
   // leave this chat if it was the one deleted.

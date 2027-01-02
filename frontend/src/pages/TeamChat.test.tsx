@@ -774,4 +774,120 @@ describe('TeamChat and the app sidebar', () => {
     await expect(busyResult).resolves.toBe(false);
     expect(apiPost).toHaveBeenCalledTimes(1);
   });
+
+  it('registers the active team session with Stage so sessionless Stage widget links restore after reload', async () => {
+    const { StageProvider } = await import('@/context/StageContext');
+    const { InteractiveStageView } = await import('@/components/stage/InteractiveStageView');
+
+    const pool = new QuickJsWorkerPool({
+      workerFactory: createRealQuickJsTestWorker,
+    });
+    setSharedQuickJsWorkerPoolForTest(pool);
+
+    const savedSource = `
+      export default function StageScore() {
+        return <Metric label="Stage Restored Score" value="77" />;
+      }
+    `;
+
+    let resolveChat!: (value: unknown) => void;
+    const pendingChat = new Promise((resolve) => {
+      resolveChat = resolve;
+    });
+
+    apiGet.mockImplementation((path: string) => {
+      if (path === '/teams/team-1/chats') {
+        return Promise.resolve({
+          data: {
+            team: { id: 'team-1', name: 'Launch crew' },
+            members: [{ id: 'a1', name: 'Writer', handle: 'writer', lead: true }],
+            chats: [{ id: 'tc1', title: 'Plan', message_count: 2 }],
+          },
+        });
+      }
+      if (path === '/sessions/tc1/cards/state') {
+        return Promise.resolve({ data: { states: {} } });
+      }
+      if (path === '/teams/team-1/chats/tc1') {
+        return pendingChat;
+      }
+      return Promise.resolve({ data: {} });
+    });
+
+    try {
+      render(
+        <MemoryRouter
+          initialEntries={['/home?team=team-1&chat=tc1']}
+          future={{ v7_relativeSplatPath: true, v7_startTransition: true }}
+        >
+          <StageProvider disabled>
+            <Routes>
+              <Route
+                path="/home"
+                element={(
+                  <>
+                    <TeamChat teamId="team-1" />
+                    <div data-testid="stage-host">
+                      <InteractiveStageView
+                        target={{
+                          kind: 'interactive',
+                          uiBlockId: 'score',
+                          uiBlockScope: 't-stage',
+                          title: 'Score',
+                        }}
+                      />
+                    </div>
+                  </>
+                )}
+              />
+            </Routes>
+          </StageProvider>
+        </MemoryRouter>,
+      );
+
+      const stageHost = screen.getByTestId('stage-host');
+      await waitFor(() => {
+        expect(within(stageHost).getByTestId('interactive-stage-loading')).toBeInTheDocument();
+      });
+
+      await act(async () => {
+        resolveChat({
+          data: {
+            id: 'tc1',
+            title: 'Plan',
+            message_count: 2,
+            messages: [
+              { role: 'user', type: 'text', content: 'Show the score' },
+              {
+                role: 'assistant',
+                type: 'text',
+                speaker: 'Writer',
+                content: '```cognitrix-ui id="score"\n' + savedSource + '\n```',
+                ui_blocks: [
+                  {
+                    block_id: 'score',
+                    title: 'Score',
+                    source: savedSource,
+                    rev: 1,
+                    complete: true,
+                    turn_id: 't-stage',
+                    hydrations: {},
+                  },
+                ],
+              },
+            ],
+          },
+        });
+        await pendingChat;
+      });
+
+      await waitFor(() => {
+        expect(within(stageHost).getByText('Stage Restored Score')).toBeInTheDocument();
+        expect(within(stageHost).getByText('77')).toBeInTheDocument();
+      });
+      expect(within(stageHost).queryByTestId('interactive-stage-empty')).not.toBeInTheDocument();
+    } finally {
+      pool.dispose();
+    }
+  });
 });
