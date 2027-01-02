@@ -61,6 +61,12 @@ from cognitrix.computer.batch import StepSpec, execute_action_plan
 from cognitrix.computer.diff import diff_elements, format_diff
 from cognitrix.computer.pacing import PacingProfile, current_pacing
 
+try:
+    from cognitrix.errors import ExecutionControlError
+except Exception:  # pragma: no cover - standalone computer sandbox copy
+    class ExecutionControlError(RuntimeError):  # type: ignore[no-redef]
+        pass
+
 logger = logging.getLogger('cognitrix.computer.vision_loop')
 
 FAST_HANDS_SETTING = 'COGNITRIX_FAST_HANDS'
@@ -2434,6 +2440,9 @@ class HarnessVisionSession:
         self._tmp_dir: str | None = None
         self._img_tmp_dir: str | None = None
         self._last_staged_img: str | None = None
+        self._img_stage_lock = threading.Lock()
+        self._img_stage_fut: asyncio.Future[str] | None = None
+        self._img_stage_cancel: threading.Event | None = None
 
         # ACP state
         self._acp_caps: Any = None
@@ -2566,6 +2575,10 @@ class HarnessVisionSession:
         """Immediately cancel/terminate any active in-flight harness step."""
         self._tainted = True
         self._aborted = True
+        with self._img_stage_lock:
+            stage_cancel = self._img_stage_cancel
+        if stage_cancel is not None:
+            stage_cancel.set()
         peer = self._peer
         if peer is not None:
             if not getattr(peer, 'closed', True):
@@ -2585,15 +2598,21 @@ class HarnessVisionSession:
         if proc is not None:
             with contextlib.suppress(Exception):
                 proc.detached = True  # type: ignore[attr-defined]
-            if self._mode == 'claude' or hasattr(proc, 'stdin_lock'):
-                with contextlib.suppress(Exception):
-                    from cognitrix.providers import harness
-
-                    harness._close_stdin(proc)
             with contextlib.suppress(Exception):
                 from cognitrix.providers import harness
 
                 harness._stop(proc)
+            if self._mode == 'claude' or hasattr(proc, 'stdin_lock'):
+                # Terminate the child first so any blocked _write_stdin() wakes up
+                # and releases proc.stdin_lock; close stdin off-loop so abort() never
+                # blocks the event-loop thread waiting on stdin_lock.
+                def _close_stdin_bg(p: Any = proc) -> None:
+                    with contextlib.suppress(Exception):
+                        from cognitrix.providers import harness as _h
+
+                        _h._close_stdin(p)
+
+                threading.Thread(target=_close_stdin_bg, daemon=True).start()
 
     async def start(self) -> None:
         """Start or acquire the persistent harness process and open one ephemeral session."""
@@ -2943,23 +2962,96 @@ class HarnessVisionSession:
         except Exception:
             pass
 
+    def _accounting_llm(self) -> Any:
+        llm = self.llm
+        if (
+            llm is not None
+            and hasattr(llm, 'provider')
+            and hasattr(llm, 'model')
+            and int(getattr(llm, 'max_tokens', 0) or 0) > 0
+            and callable(getattr(llm, 'model_copy', None))
+        ):
+            return llm
+        from cognitrix.providers import side as _side
+
+        return _side.HeadlessHarnessLLM(
+            provider=self.key or self.provider,
+            model=self.model or str(getattr(llm, 'model', '') or ''),
+            max_tokens=int(getattr(llm, 'max_tokens', 0) or 8192),
+        )
+
     def _stage_codex_image_sync(self, image_b64: str, image_mime: str, step_num: int) -> str:
         from cognitrix.providers import harness_attach
 
-        if not self._img_tmp_dir:
+        with self._img_stage_lock:
+            cancel_ev = self._img_stage_cancel
+            if self._closed or self._aborted or (cancel_ev is not None and cancel_ev.is_set()):
+                return ''
+            target_dir = self._img_tmp_dir
+
+        def _is_cancelled() -> bool:
+            return bool(self._closed or self._aborted or (cancel_ev is not None and cancel_ev.is_set()))
+
+        created_dir: str | None = None
+        if not target_dir:
             tmp = tempfile.mkdtemp(prefix='cognitrix-vision-codex-img-')
             with contextlib.suppress(OSError):
                 os.chmod(tmp, 0o700)
-            self._img_tmp_dir = tmp
-        if self._last_staged_img:
-            with contextlib.suppress(OSError):
-                os.unlink(self._last_staged_img)
+            drop_dir: str | None = None
+            with self._img_stage_lock:
+                if _is_cancelled():
+                    drop_dir = tmp
+                else:
+                    created_dir = tmp
+                    target_dir = tmp
+                    self._img_tmp_dir = tmp
+            if drop_dir is not None:
+                shutil.rmtree(drop_dir, ignore_errors=True)
+                return ''
+
+        with self._img_stage_lock:
+            prev_img = self._last_staged_img
             self._last_staged_img = None
+        if prev_img:
+            with contextlib.suppress(OSError):
+                os.unlink(prev_img)
+
         mime = str(image_mime or 'image/jpeg').strip().lower()
         ext = _VISION_EXT_BY_MIME.get(mime, '.jpg')
         raw = base64.b64decode(image_b64)
-        path = harness_attach._write(Path(self._img_tmp_dir), f'step-{step_num}{ext}', raw)
-        self._last_staged_img = str(path)
+        if _is_cancelled():
+            if created_dir is not None:
+                with self._img_stage_lock:
+                    if self._img_tmp_dir == created_dir:
+                        self._img_tmp_dir = None
+                shutil.rmtree(created_dir, ignore_errors=True)
+            return ''
+
+        try:
+            path = harness_attach._write(Path(target_dir), f'step-{step_num}{ext}', raw)
+        except BaseException:
+            if created_dir is not None and _is_cancelled():
+                with self._img_stage_lock:
+                    if self._img_tmp_dir == created_dir:
+                        self._img_tmp_dir = None
+                shutil.rmtree(created_dir, ignore_errors=True)
+            raise
+
+        with self._img_stage_lock:
+            if _is_cancelled():
+                if created_dir is not None and self._img_tmp_dir == created_dir:
+                    self._img_tmp_dir = None
+                cancelled_after_write = True
+            else:
+                self._last_staged_img = str(path)
+                cancelled_after_write = False
+        if cancelled_after_write:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+            if created_dir is not None:
+                shutil.rmtree(created_dir, ignore_errors=True)
+            return ''
+
         return str(path)
 
     async def step(
@@ -2972,6 +3064,51 @@ class HarnessVisionSession:
         timeout_s: float | None = None,
     ) -> Any:
         """Send one vision observation + optional masked screenshot and return an ``LLMResponse``."""
+        if not self._started or self._aborted:
+            raise RuntimeError('HarnessVisionSession is not active.')
+
+        try:
+            from cognitrix.tasks.accounting import wrap_llm_result
+        except Exception:  # pragma: no cover - standalone computer sandbox copy
+            wrap_llm_result = None
+
+        if wrap_llm_result is None:
+            return await self._step_once(
+                user_text,
+                system_prompt=system_prompt,
+                image_b64=image_b64,
+                image_mime=image_mime,
+                timeout_s=timeout_s,
+            )
+
+        accounting_prompt: list[dict[str, Any]] = []
+        eff_system = (system_prompt or self.system_prompt).strip()
+        if not self._system_sent and eff_system:
+            accounting_prompt.append({'role': 'system', 'type': 'text', 'content': eff_system})
+        accounting_prompt.append({'role': 'user', 'type': 'text', 'content': str(user_text or '')})
+
+        return await wrap_llm_result(
+            self._accounting_llm(),
+            accounting_prompt,
+            lambda _runtime_llm: self._step_once(
+                user_text,
+                system_prompt=system_prompt,
+                image_b64=image_b64,
+                image_mime=image_mime,
+                timeout_s=timeout_s,
+            ),
+            stream=False,
+        )
+
+    async def _step_once(
+        self,
+        user_text: str,
+        *,
+        system_prompt: str = '',
+        image_b64: str | None = None,
+        image_mime: str = 'image/jpeg',
+        timeout_s: float | None = None,
+    ) -> Any:
         if not self._started or self._aborted:
             raise RuntimeError('HarnessVisionSession is not active.')
 
@@ -3058,15 +3195,80 @@ class HarnessVisionSession:
         if self._mode == 'codex':
             pictures: list[dict[str, Any]] = []
             staged_path = ''
-            if image_b64:
-                staged_path = await asyncio.to_thread(
-                    self._stage_codex_image_sync,
-                    image_b64,
-                    image_mime or 'image/jpeg',
-                    self.step_count,
-                )
-                pictures = [{'type': 'localImage', 'path': staged_path}]
             loop = asyncio.get_running_loop()
+            if image_b64:
+                cancel_stage = threading.Event()
+                with self._img_stage_lock:
+                    self._img_stage_cancel = cancel_stage
+                stage_fut: asyncio.Future[str] = asyncio.ensure_future(
+                    asyncio.to_thread(
+                        self._stage_codex_image_sync,
+                        image_b64,
+                        image_mime or 'image/jpeg',
+                        self.step_count,
+                    )
+                )
+                with self._img_stage_lock:
+                    self._img_stage_fut = stage_fut
+
+                def _clear_stage_refs(done_fut: asyncio.Future[str]) -> None:
+                    with self._img_stage_lock:
+                        if self._img_stage_fut is done_fut:
+                            self._img_stage_fut = None
+                        if self._img_stage_cancel is cancel_stage:
+                            self._img_stage_cancel = None
+
+                stage_fut.add_done_callback(_clear_stage_refs)
+                try:
+                    staged_path = await asyncio.shield(stage_fut)
+                except asyncio.CancelledError:
+                    self._tainted = True
+                    cancel_stage.set()
+
+                    def _reclaim_orphan_staged_image(done_fut: asyncio.Future[str]) -> None:
+                        if done_fut.cancelled():
+                            return
+                        try:
+                            orphan_path = done_fut.result()
+                        except Exception:
+                            orphan_path = ''
+                        orphan_dirs: list[str] = []
+                        unlink_only = ''
+                        with self._img_stage_lock:
+                            closed_or_aborted = self._closed or self._aborted
+                            if orphan_path:
+                                if closed_or_aborted:
+                                    parent_dir = os.path.dirname(orphan_path)
+                                    if parent_dir:
+                                        orphan_dirs.append(parent_dir)
+                                else:
+                                    unlink_only = orphan_path
+                            if closed_or_aborted and self._img_tmp_dir:
+                                if self._img_tmp_dir not in orphan_dirs:
+                                    orphan_dirs.append(self._img_tmp_dir)
+                                self._img_tmp_dir = None
+                            if self._last_staged_img == orphan_path or closed_or_aborted:
+                                self._last_staged_img = None
+
+                        def _do_cleanup() -> None:
+                            if unlink_only:
+                                with contextlib.suppress(OSError):
+                                    os.unlink(unlink_only)
+                            for d in orphan_dirs:
+                                shutil.rmtree(d, ignore_errors=True)
+
+                        if unlink_only or orphan_dirs:
+                            if not loop.is_closed():
+                                with contextlib.suppress(RuntimeError):
+                                    loop.run_in_executor(None, _do_cleanup)
+                                    return
+                            _do_cleanup()
+
+                    stage_fut.add_done_callback(_reclaim_orphan_staged_image)
+                    raise
+                if not staged_path:
+                    raise RuntimeError('Codex vision image staging was cancelled.')
+                pictures = [{'type': 'localImage', 'path': staged_path}]
             self._codex_done = loop.create_future()
             self._active_turn_id = ''
             self._turn_started = True
@@ -3164,11 +3366,6 @@ class HarnessVisionSession:
                     )
                 )
             payload = harness.stdin_message('claude-code', composed, inline_images)
-            ok_write = await asyncio.to_thread(harness._write_stdin, self._proc, payload)
-            if not ok_write:
-                self._tainted = True
-                raise RuntimeError('Claude Code stdin closed unexpectedly')
-
             streamed_parts: list[str] = []
             final_text = ''
             used_model = ''
@@ -3176,6 +3373,10 @@ class HarnessVisionSession:
             errors: list[str] = []
             deadline = time.monotonic() + eff_timeout
             try:
+                ok_write = await asyncio.to_thread(harness._write_stdin, self._proc, payload)
+                if not ok_write:
+                    self._tainted = True
+                    raise RuntimeError('Claude Code stdin closed unexpectedly')
                 while True:
                     rem = deadline - time.monotonic()
                     if rem <= 0:
@@ -3224,9 +3425,14 @@ class HarnessVisionSession:
 
     async def close(self, *, reusable: bool = True) -> None:
         """Unbind/park warm ACP/Codex process or tear down subprocess and temp dirs."""
-        if self._closed:
-            return
-        self._closed = True
+        with self._img_stage_lock:
+            if self._closed:
+                return
+            self._closed = True
+            stage_cancel = self._img_stage_cancel
+            stage_fut = self._img_stage_fut
+        if stage_cancel is not None:
+            stage_cancel.set()
 
         cancel_exc: BaseException | None = None
 
@@ -3315,13 +3521,65 @@ class HarnessVisionSession:
         if self._tmp_dir:
             dirs_to_remove.append(self._tmp_dir)
             self._tmp_dir = None
-        if self._img_tmp_dir:
-            dirs_to_remove.append(self._img_tmp_dir)
-            self._img_tmp_dir = None
+        with self._img_stage_lock:
+            if self._img_tmp_dir:
+                dirs_to_remove.append(self._img_tmp_dir)
+                self._img_tmp_dir = None
+            self._last_staged_img = None
+            if stage_fut is None:
+                stage_fut = self._img_stage_fut
         if self._owned_tmp_cwd and self._cwd:
             dirs_to_remove.append(self._cwd)
             self._cwd = ''
             self._owned_tmp_cwd = False
+
+        if stage_fut is not None:
+            if stage_fut.done():
+                if not stage_fut.cancelled():
+                    with contextlib.suppress(Exception):
+                        orphan_path = stage_fut.result()
+                        if orphan_path:
+                            parent_dir = os.path.dirname(orphan_path)
+                            if parent_dir and parent_dir not in dirs_to_remove:
+                                dirs_to_remove.append(parent_dir)
+                with self._img_stage_lock:
+                    if self._img_tmp_dir:
+                        if self._img_tmp_dir not in dirs_to_remove:
+                            dirs_to_remove.append(self._img_tmp_dir)
+                        self._img_tmp_dir = None
+                    self._last_staged_img = None
+            else:
+                loop = asyncio.get_running_loop()
+
+                def _reclaim_late_staged_dir(done_fut: asyncio.Future[str]) -> None:
+                    orphan_dirs: list[str] = []
+                    if not done_fut.cancelled():
+                        try:
+                            orphan_path = done_fut.result()
+                        except Exception:
+                            orphan_path = ''
+                        if orphan_path:
+                            parent_dir = os.path.dirname(orphan_path)
+                            if parent_dir:
+                                orphan_dirs.append(parent_dir)
+                    with self._img_stage_lock:
+                        if self._img_tmp_dir:
+                            if self._img_tmp_dir not in orphan_dirs:
+                                orphan_dirs.append(self._img_tmp_dir)
+                            self._img_tmp_dir = None
+                        self._last_staged_img = None
+                    if orphan_dirs:
+                        def _rm_orphans() -> None:
+                            for d in orphan_dirs:
+                                shutil.rmtree(d, ignore_errors=True)
+
+                        if not loop.is_closed():
+                            with contextlib.suppress(RuntimeError):
+                                loop.run_in_executor(None, _rm_orphans)
+                                return
+                        _rm_orphans()
+
+                stage_fut.add_done_callback(_reclaim_late_staged_dir)
 
         stop_unpooled_proc = pooled is None and proc is not None
         wait_pooled_proc = pooled is not None and not can_reuse and proc is not None and bool(dirs_to_remove)
@@ -3329,9 +3587,6 @@ class HarnessVisionSession:
         if stop_unpooled_proc or wait_pooled_proc or dirs_to_remove:
             def _cleanup_proc_and_dirs() -> None:
                 if stop_unpooled_proc and proc is not None:
-                    if harness is not None and (self._mode == 'claude' or hasattr(proc, 'stdin_lock')):
-                        with contextlib.suppress(Exception):
-                            harness._close_stdin(proc)
                     with contextlib.suppress(Exception):
                         proc.detached = True  # type: ignore[attr-defined]
                     if harness is not None:
@@ -3343,6 +3598,9 @@ class HarnessVisionSession:
                     else:
                         with contextlib.suppress(Exception):
                             proc.wait(2)
+                    if harness is not None and (self._mode == 'claude' or hasattr(proc, 'stdin_lock')):
+                        with contextlib.suppress(Exception):
+                            harness._close_stdin(proc)
                 elif wait_pooled_proc and proc is not None:
                     if harness_pool is not None:
                         with contextlib.suppress(Exception):
@@ -3502,15 +3760,41 @@ class FastHandsRunner:
             elif is_harness_target:
                 from cognitrix.providers import harness as _harness
 
-                coro = _harness.complete_headless(
-                    str(getattr(llm, 'provider', '') or ''),
-                    str(getattr(llm, 'model', '') or ''),
-                    messages,
-                    images=staged_images or None,
-                    json_mode=True,
-                    strict_tool_free=False,
-                    timeout=float(step_timeout) if (step_timeout and float(step_timeout) > 0) else DEFAULT_STEP_TIMEOUT_S,
+                eff_step_timeout = (
+                    float(step_timeout)
+                    if (step_timeout and float(step_timeout) > 0)
+                    else DEFAULT_STEP_TIMEOUT_S
                 )
+                try:
+                    from cognitrix.tasks.accounting import wrap_llm_result as _wrap_llm_result
+                except Exception:  # pragma: no cover - standalone computer sandbox copy
+                    _wrap_llm_result = None
+
+                if _wrap_llm_result is not None:
+                    coro = _wrap_llm_result(
+                        llm,
+                        messages,
+                        lambda runtime_llm: _harness.complete_headless(
+                            str(getattr(runtime_llm, 'provider', '') or ''),
+                            str(getattr(runtime_llm, 'model', '') or ''),
+                            messages,
+                            images=staged_images or None,
+                            json_mode=True,
+                            strict_tool_free=False,
+                            timeout=eff_step_timeout,
+                        ),
+                        stream=False,
+                    )
+                else:
+                    coro = _harness.complete_headless(
+                        str(getattr(llm, 'provider', '') or ''),
+                        str(getattr(llm, 'model', '') or ''),
+                        messages,
+                        images=staged_images or None,
+                        json_mode=True,
+                        strict_tool_free=False,
+                        timeout=eff_step_timeout,
+                    )
             else:
                 coro = llm(messages, stream=False, tools=[])
             if step_timeout is not None and float(step_timeout) > 0:
@@ -3606,6 +3890,8 @@ class FastHandsRunner:
                 if on_abort is not None:
                     with contextlib.suppress(Exception):
                         on_abort()
+                raise
+            except ExecutionControlError:
                 raise
             except TimeoutError:
                 return None, f'Fast hands step timed out after {float(effective_timeout):g}s.'
@@ -5002,6 +5288,13 @@ class FastHandsRunner:
             session_reusable = False
             if harness_session is not None:
                 harness_session.abort()
+            raise
+        except ExecutionControlError:
+            session_reusable = (
+                harness_session is not None
+                and not harness_session._tainted
+                and not harness_session._aborted
+            )
             raise
         except Exception as exc:
             session_reusable = False

@@ -2624,3 +2624,466 @@ async def test_vision_session_start_cancellation_cleans_up_mkdtemp_and_releases_
     assert len(release_threads) == 1
     assert release_threads[0] != loop_thread_id
 
+
+# =============================================================================
+# 9. PR #398 Codex review regression tests (P1 abort stdin_lock deadlock,
+#    P2 persistent vision task accounting, P2 Codex image-staging cancellation)
+# =============================================================================
+
+
+@posix_only
+async def test_abort_terminates_subprocess_before_acquiring_stdin_lock(
+    isolated_env, tmp_path, monkeypatch
+):
+    """PR #398 P1: abort() must kill the subprocess BEFORE attempting any lock-taking
+    stdin cleanup so a blocked _write_stdin() holding proc.stdin_lock never freezes
+    the event loop."""
+    import threading
+
+    _allow_local_clis(monkeypatch)
+
+    # Part A: Deterministic ordering & non-blocking check while proc.stdin_lock is held.
+    order: list[str] = []
+    stop_called = threading.Event()
+    close_done = threading.Event()
+    orig_stop = harness._stop
+    orig_close_stdin = harness._close_stdin
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdin_lock = threading.Lock()
+            self.stdin = io.BytesIO()
+            self._killed = False
+
+        def poll(self):
+            return 0 if self._killed else None
+
+        def kill(self) -> None:
+            self._killed = True
+
+        def wait(self, timeout=None):
+            return 0
+
+    fake_proc = _FakeProc()
+
+    def spy_stop(p):
+        if p is fake_proc:
+            order.append('stop')
+            p.kill()
+            stop_called.set()
+            return
+        orig_stop(p)
+
+    def spy_close_stdin(p):
+        if p is fake_proc:
+            with p.stdin_lock:
+                order.append('close_stdin')
+                p.stdin.close()
+            close_done.set()
+            return
+        orig_close_stdin(p)
+
+    monkeypatch.setattr(harness, '_stop', spy_stop)
+    monkeypatch.setattr(harness, '_close_stdin', spy_close_stdin)
+
+    sess = HarnessVisionSession(side.HeadlessHarnessLLM(provider='claude-code', model='claude-haiku-5-5'))
+    sess._mode = 'claude'
+    sess._started = True
+    sess._proc = fake_proc  # type: ignore[assignment]
+
+    # Hold stdin_lock on a background thread (simulating _write_stdin blocked on full pipe)
+    # and release it only AFTER _stop() has been called — if abort() tries _close_stdin()
+    # before _stop(), this deadlocks immediately!
+    lock_acquired = threading.Event()
+    writer_done = threading.Event()
+
+    def blocked_writer():
+        with fake_proc.stdin_lock:
+            lock_acquired.set()
+            # Simulates OS breaking the pipe only once _stop() kills the child.
+            stop_called.wait(timeout=3.0)
+        writer_done.set()
+
+    wt = threading.Thread(target=blocked_writer, daemon=True)
+    wt.start()
+    assert lock_acquired.wait(timeout=2.0)
+
+    t0 = time.monotonic()
+    sess.abort()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5
+    assert stop_called.is_set()
+    assert fake_proc.poll() is not None
+    assert writer_done.wait(timeout=2.0)
+    assert close_done.wait(timeout=2.0)
+    assert order == ['stop', 'close_stdin']
+
+    # Also verify close() stops unpooled subprocess before closing stdin.
+    order.clear()
+    stop_called.clear()
+    close_done.clear()
+    fake_proc2 = _FakeProc()
+    fake_proc = fake_proc2  # rebind for spies
+    sess2 = HarnessVisionSession(side.HeadlessHarnessLLM(provider='claude-code', model='claude-haiku-5-5'))
+    sess2._mode = 'claude'
+    sess2._started = True
+    sess2._proc = fake_proc2  # type: ignore[assignment]
+    lock_acquired2 = threading.Event()
+
+    def blocked_writer2():
+        with fake_proc2.stdin_lock:
+            lock_acquired2.set()
+            stop_called.wait(timeout=3.0)
+
+    wt2 = threading.Thread(target=blocked_writer2, daemon=True)
+    wt2.start()
+    assert lock_acquired2.wait(timeout=2.0)
+    await asyncio.wait_for(sess2.close(reusable=False), timeout=2.0)
+    assert order == ['stop', 'close_stdin']
+
+    # Restore spies for Part B (real subprocess with full pipe).
+    monkeypatch.setattr(harness, '_stop', orig_stop)
+    monkeypatch.setattr(harness, '_close_stdin', orig_close_stdin)
+
+    # Part B: Real POSIX child that never reads stdin while _write_stdin writes > 1MB.
+    stall_cli = _make_fake_cli(
+        tmp_path,
+        'fake-claude-stalled-pipe',
+        """
+        import time
+        # Intentionally never read stdin so a large write fills the OS pipe buffer.
+        time.sleep(60)
+        """,
+    )
+    monkeypatch.setattr(harness, 'find_program', lambda k: stall_cli if k == 'claude-code' else None)
+
+    real_sess = HarnessVisionSession(
+        side.HeadlessHarnessLLM(provider='claude-code', model='claude-haiku-5-5'),
+        step_timeout_s=30.0,
+    )
+    await real_sess.start()
+    try:
+        # > 1 MB base64 payload overflows Linux pipe buffer (~64 KB) so _write_stdin blocks
+        # holding proc.stdin_lock.
+        huge_b64 = base64.b64encode(b'x' * (1024 * 1024)).decode('ascii')
+        step_task = asyncio.create_task(
+            real_sess.step('click ok', image_b64=huge_b64, image_mime='image/png', timeout_s=30.0)
+        )
+        # Wait until _write_stdin has acquired proc.stdin_lock on the worker thread.
+        proc = real_sess._proc
+        assert proc is not None
+        lock_seen = False
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if not proc.stdin_lock.acquire(blocking=False):
+                lock_seen = True
+                break
+            proc.stdin_lock.release()
+            await asyncio.sleep(0.01)
+        assert lock_seen, 'expected _write_stdin to hold proc.stdin_lock on full pipe'
+
+        t1 = time.monotonic()
+        real_sess.abort()
+        abort_elapsed = time.monotonic() - t1
+        assert abort_elapsed < 0.5
+
+        step_task.cancel()
+        with pytest.raises((asyncio.CancelledError, RuntimeError)):
+            await asyncio.wait_for(step_task, timeout=3.0)
+        await asyncio.to_thread(proc.wait, 2.0)
+        assert proc.poll() is not None
+    finally:
+        await asyncio.wait_for(real_sess.close(reusable=False), timeout=3.0)
+
+
+@posix_only
+async def test_persistent_vision_session_respects_task_accounting_and_budgets(
+    isolated_env, tmp_path, monkeypatch
+):
+    """PR #398 P2: Persistent HarnessVisionSession.step() (in FastHandsRunner and /show)
+    must go through wrap_llm_result() so steps and parse retries reserve/reconcile
+    LLM calls, tokens, cost, and concurrency slots, and stop with BudgetExceeded."""
+    from contextlib import asynccontextmanager
+    from decimal import Decimal
+
+    from cognitrix.tasks import accounting
+    from cognitrix.tasks.budget import BudgetExceeded, BudgetLedger, TaskBudget
+
+    _allow_local_clis(monkeypatch)
+    log_path = tmp_path / 'acp_budget.jsonl'
+    replies_path = tmp_path / 'acp_budget_replies.json'
+    fake_agy = _make_fake_cli(tmp_path, 'fake-agy-budget', _fake_acp_vision_script(log_path, replies_path))
+    monkeypatch.setattr(harness, 'find_program', lambda k: fake_agy if k == 'antigravity-cli' else None)
+
+    class _SpyLimiter:
+        def __init__(self) -> None:
+            self.entered: list[tuple[str, str, str]] = []
+            self.exited: list[tuple[str, str, str]] = []
+
+        @asynccontextmanager
+        async def slot(self, provider: str, model: str, actor_key: str):
+            entry = (provider, model, actor_key)
+            self.entered.append(entry)
+            try:
+                yield
+            finally:
+                self.exited.append(entry)
+
+    # 1. Initial step (malformed JSON) + parse retry (done) both count toward
+    #    llm_calls, prompt/completion tokens, cost_usd, and concurrency slots.
+    replies_path.write_text(
+        json.dumps([
+            {'text': 'not valid json'},
+            {'text': json.dumps({'action': 'done', 'summary': 'Budgeted step done'})},
+        ]),
+        encoding='utf-8',
+    )
+    driver, _backend = _make_driver(sandbox=True)
+    pricing = {
+        'antigravity-cli/gemini-3.8-flash-medium': {
+            'prompt_per_million': '100',
+            'completion_per_million': '200',
+        }
+    }
+    ledger1 = BudgetLedger(
+        TaskBudget(max_llm_calls=2, max_tokens=2000, max_cost_usd=Decimal('0.50')),
+        provider='antigravity-cli',
+        model='gemini-3.8-flash-medium',
+        pricing=pricing,
+    )
+    limiter1 = _SpyLimiter()
+    llm = side.HeadlessHarnessLLM(
+        provider='antigravity-cli',
+        model='gemini-3.8-flash-medium',
+        max_tokens=100,
+    )
+
+    ctx_tok = set_execution_context(ToolExecutionContext(user_id='u-budget', agent_id='a-budget'))
+    try:
+        async with accounting.task_accounting_scope(ledger1, actor_key='u-budget', limiter=limiter1):
+            res = await FastHandsRunner(llm=llm).run(driver, 1, 'Finish budgeted goal', max_steps=4)
+        assert res.status == 'done'
+        snap1 = ledger1.snapshot()
+        assert snap1['llm_calls'] == 2
+        assert snap1['prompt_tokens'] == 40
+        assert snap1['completion_tokens'] == 20
+        assert snap1['total_tokens'] == 60
+        assert Decimal(snap1['cost_usd']) == Decimal('0.008000')
+        assert len(limiter1.entered) == 2
+        assert limiter1.entered == limiter1.exited
+        assert limiter1.entered[0] == ('antigravity-cli', 'gemini-3.8-flash-medium', 'u-budget')
+
+        # 2. Exhausted max_llm_calls=1 stops BEFORE the parse retry runs!
+        log_path.write_text('', encoding='utf-8')
+        replies_path.write_text(
+            json.dumps([
+                {'text': 'malformed json triggers retry'},
+                {'text': json.dumps({'action': 'done', 'summary': 'should not execute'})},
+            ]),
+            encoding='utf-8',
+        )
+        ledger2 = BudgetLedger(
+            TaskBudget(max_llm_calls=1, max_tokens=2000),
+            provider='antigravity-cli',
+            model='gemini-3.8-flash-medium',
+        )
+        limiter2 = _SpyLimiter()
+        async with accounting.task_accounting_scope(ledger2, actor_key='u-budget', limiter=limiter2):
+            with pytest.raises(BudgetExceeded, match='llm_calls'):
+                await FastHandsRunner(llm=llm).run(driver, 1, 'Stop before retry', max_steps=4)
+        assert ledger2.snapshot()['llm_calls'] == 1
+        assert len(limiter2.entered) == 2
+        assert limiter2.entered == limiter2.exited
+        events2 = [json.loads(line) for line in log_path.read_text(encoding='utf-8').splitlines() if line.strip()]
+        assert len([e for e in events2 if e['event'] == 'session/prompt']) == 1
+
+        # 2b. Exhausted max_tokens stops before sending any prompt!
+        log_path.write_text('', encoding='utf-8')
+        ledger_tok = BudgetLedger(
+            TaskBudget(max_llm_calls=5, max_tokens=50),
+            provider='antigravity-cli',
+            model='gemini-3.8-flash-medium',
+        )
+        async with accounting.task_accounting_scope(ledger_tok, actor_key='u-budget', limiter=_SpyLimiter()):
+            with pytest.raises(BudgetExceeded, match='tokens'):
+                await FastHandsRunner(llm=llm).run(driver, 1, 'Exceed token budget', max_steps=4)
+        events_tok = [json.loads(line) for line in log_path.read_text(encoding='utf-8').splitlines() if line.strip()]
+        assert len([e for e in events_tok if e['event'] == 'session/prompt']) == 0
+
+        # 3. Exhausted max_cost_usd stops before step 2 runs.
+        log_path.write_text('', encoding='utf-8')
+        replies_path.write_text(
+            json.dumps([
+                {'text': json.dumps({'action': 'set_text', 'element': 0, 'text': 'hi'})},
+                {'text': json.dumps({'action': 'done', 'summary': 'should not execute'})},
+            ]),
+            encoding='utf-8',
+        )
+        cost_pricing = {
+            'antigravity-cli/gemini-3.8-flash-medium': {
+                'prompt_per_million': '1000',
+                'completion_per_million': '1000',
+            }
+        }
+        ledger3 = BudgetLedger(
+            TaskBudget(max_llm_calls=5, max_cost_usd=Decimal('0.035')),
+            provider='antigravity-cli',
+            model='gemini-3.8-flash-medium',
+            pricing=cost_pricing,
+        )
+        tight_llm = side.HeadlessHarnessLLM(
+            provider='antigravity-cli',
+            model='gemini-3.8-flash-medium',
+            max_tokens=1,
+        )
+        limiter3 = _SpyLimiter()
+        sess_cost = HarnessVisionSession(tight_llm, system_prompt='s', json_mode=True)
+        await sess_cost.start()
+        try:
+            async with accounting.task_accounting_scope(ledger3, actor_key='u-budget', limiter=limiter3):
+                r1 = await sess_cost.step('a')
+                assert r1.error is None
+                assert Decimal(ledger3.snapshot()['cost_usd']) == Decimal('0.030000')
+                with pytest.raises(BudgetExceeded, match='cost_usd'):
+                    await sess_cost.step('b' * 30)
+        finally:
+            await sess_cost.close(reusable=False)
+
+        # 4. _run_direct_show() propagates BudgetExceeded rather than swallowing it
+        #    and falling back to one-shot complete_headless or control matching.
+        png_buf = io.BytesIO()
+        Image.new('RGB', (200, 150), (240, 240, 240)).save(png_buf, format='PNG')
+        shot_uri = 'data:image/png;base64,' + base64.b64encode(png_buf.getvalue()).decode('ascii')
+
+        def fake_look(**kw):
+            misc_tools.queue_image(shot_uri)
+            return ToolOutcome.success("Window 42 'App', snapshot s1.\n[0] Button 'Run' at (100,60)\n")
+
+        monkeypatch.setattr(computer_tools, 'look_at_window', fake_look)
+        oneshot_called: list[bool] = []
+        monkeypatch.setattr(
+            harness,
+            'complete_headless',
+            lambda *a, **kw: (oneshot_called.append(True), asyncio.sleep(0))[1],
+        )
+        ledger4 = BudgetLedger(
+            TaskBudget(max_llm_calls=1),
+            provider='antigravity-cli',
+            model='gemini-3.8-flash-medium',
+            initial_usage={'llm_calls': 1},
+        )
+        agent = Agent(
+            id='asst-show-budget',
+            name='Assistant',
+            owner_id='u-budget',
+            system_prompt='Base.',
+            llm=LLM(provider='antigravity-cli', model='gemini-3.8-flash-medium'),
+        )
+        async with accounting.task_accounting_scope(ledger4, actor_key='u-budget', limiter=_SpyLimiter()):
+            with pytest.raises(BudgetExceeded, match='llm_calls'):
+                await qa._run_direct_show(agent, 42, 'Run button', fast_llm=llm, timeout=5.0)
+        assert oneshot_called == []
+    finally:
+        reset_execution_context(ctx_tok)
+
+
+async def test_codex_cancelled_image_staging_reclaims_orphan_dir_after_close(
+    isolated_env, monkeypatch
+):
+    """PR #398 P2: Cancelling a Codex step during _stage_codex_image_sync() followed by
+    close() must not leave an orphaned screenshot temp directory on disk."""
+    import tempfile as _tempfile
+    import threading
+
+    from cognitrix.providers import harness_attach
+
+    png_buf = io.BytesIO()
+    Image.new('RGB', (16, 16), (20, 40, 60)).save(png_buf, format='PNG')
+    tiny_b64 = base64.b64encode(png_buf.getvalue()).decode('ascii')
+
+    # Case A: Cancelled while tempfile.mkdtemp is in-flight (before _img_tmp_dir is set),
+    # and close() completes BEFORE mkdtemp returns!
+    mkdtemp_started = threading.Event()
+    allow_mkdtemp = threading.Event()
+    created_dirs_a: list[str] = []
+    orig_mkdtemp = _tempfile.mkdtemp
+
+    def slow_mkdtemp(*a, **kw):
+        mkdtemp_started.set()
+        allow_mkdtemp.wait(timeout=5.0)
+        p = orig_mkdtemp(*a, **kw)
+        created_dirs_a.append(p)
+        return p
+
+    monkeypatch.setattr(_tempfile, 'mkdtemp', slow_mkdtemp)
+
+    sess_a = HarnessVisionSession(side.HeadlessHarnessLLM(provider='codex', model='gpt-5.4-mini'))
+    sess_a._mode = 'codex'
+    sess_a._started = True
+    sess_a.session_id = 'th-stage-cancel-a'
+
+    t_a = asyncio.create_task(
+        sess_a.step('click ok', image_b64=tiny_b64, image_mime='image/png', timeout_s=10.0)
+    )
+    deadline = time.monotonic() + 3.0
+    while not mkdtemp_started.is_set() and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    assert mkdtemp_started.is_set()
+
+    t_a.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_a
+
+    # close() finishes BEFORE the background worker finishes mkdtemp!
+    await sess_a.close(reusable=False)
+    allow_mkdtemp.set()
+
+    deadline = time.monotonic() + 3.0
+    while (not created_dirs_a or os.path.exists(created_dirs_a[0])) and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert len(created_dirs_a) == 1
+    assert not os.path.exists(created_dirs_a[0])
+
+    # Case B: Cancelled while harness_attach._write is in-flight (after mkdtemp assigned _img_tmp_dir),
+    # and close() runs before _write returns!
+    monkeypatch.setattr(_tempfile, 'mkdtemp', orig_mkdtemp)
+    write_started = threading.Event()
+    allow_write = threading.Event()
+    written_dirs_b: list[str] = []
+    orig_write = harness_attach._write
+
+    def slow_write(folder, name, raw):
+        written_dirs_b.append(str(folder))
+        write_started.set()
+        allow_write.wait(timeout=5.0)
+        return orig_write(folder, name, raw)
+
+    monkeypatch.setattr(harness_attach, '_write', slow_write)
+
+    sess_b = HarnessVisionSession(side.HeadlessHarnessLLM(provider='codex', model='gpt-5.4-mini'))
+    sess_b._mode = 'codex'
+    sess_b._started = True
+    sess_b.session_id = 'th-stage-cancel-b'
+
+    t_b = asyncio.create_task(
+        sess_b.step('click ok', image_b64=tiny_b64, image_mime='image/png', timeout_s=10.0)
+    )
+    deadline = time.monotonic() + 3.0
+    while not write_started.is_set() and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    assert write_started.is_set()
+
+    t_b.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t_b
+
+    await sess_b.close(reusable=False)
+    allow_write.set()
+
+    deadline = time.monotonic() + 3.0
+    while (not written_dirs_b or os.path.exists(written_dirs_b[0])) and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert len(written_dirs_b) == 1
+    assert not os.path.exists(written_dirs_b[0])
+
+

@@ -33,6 +33,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from cognitrix import app_settings
+from cognitrix.errors import ExecutionControlError
 from cognitrix.models.tool import Tool
 from cognitrix.sessions import agent_chats
 from cognitrix.sessions import runs as chat_runs
@@ -1529,6 +1530,8 @@ async def _run_direct_show(
                     except asyncio.CancelledError:
                         vision_session.abort()
                         raise
+                    except ExecutionControlError:
+                        raise
                     except Exception:
                         logger.debug(
                             'HarnessVisionSession failed for /show; falling back to one-shot complete_headless',
@@ -1560,19 +1563,27 @@ async def _run_direct_show(
                                 )
                             else:
                                 from cognitrix.providers import harness as _harness_mod
+                                from cognitrix.tasks.accounting import wrap_llm_result as _wrap_llm_result
 
                                 raw_res = await asyncio.wait_for(
-                                    _harness_mod.complete_headless(
-                                        str(getattr(locator_llm, 'provider', '') or ''),
-                                        str(getattr(locator_llm, 'model', '') or ''),
+                                    _wrap_llm_result(
+                                        locator_llm,
                                         show_prompt,
-                                        images=staged_show_images or None,
-                                        json_mode=True,
-                                        strict_tool_free=False,
-                                        timeout=rem_fallback,
+                                        lambda runtime_llm: _harness_mod.complete_headless(
+                                            str(getattr(runtime_llm, 'provider', '') or ''),
+                                            str(getattr(runtime_llm, 'model', '') or ''),
+                                            show_prompt,
+                                            images=staged_show_images or None,
+                                            json_mode=True,
+                                            strict_tool_free=False,
+                                            timeout=rem_fallback,
+                                        ),
+                                        stream=False,
                                     ),
                                     timeout=rem_fallback,
                                 )
+                        except ExecutionControlError:
+                            raise
                         except TimeoutError:
                             logger.debug('One-shot harness locate for /show timed out; falling back to control matching')
                             raw_res = None
@@ -1625,6 +1636,8 @@ async def _run_direct_show(
                         parsed = _extract_json_object(text_out)
                         if isinstance(parsed, dict):
                             chosen = parsed
+                except ExecutionControlError:
+                    raise
                 except TimeoutError:
                     logger.debug('Fast vision locate for /show timed out; falling back to control matching')
                 except Exception:
