@@ -29,6 +29,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Sequence
@@ -463,17 +464,17 @@ def _prefer_harness_enabled() -> bool:
 
 
 def _host_cli_denied() -> bool:
-    """True when host CLI execution is denied for the server or current caller."""
+    """True unless host CLI execution is explicitly TRUSTED_LOCAL for server and caller."""
     try:
         from cognitrix.common.process_security import HostProcessMode
         from cognitrix.tools.utils import caller_host_process_mode, signed_in_host_process_mode
 
         return (
-            signed_in_host_process_mode() == HostProcessMode.DENY
-            or caller_host_process_mode() == HostProcessMode.DENY
+            signed_in_host_process_mode() is not HostProcessMode.TRUSTED_LOCAL
+            or caller_host_process_mode() is not HostProcessMode.TRUSTED_LOCAL
         )
     except Exception:
-        return False
+        return True
 
 
 def _is_harness_llm(llm: Any) -> bool:
@@ -640,7 +641,12 @@ NO_VISION_MODEL_GUIDANCE = (
 )
 
 
-def resolve_fast_hands_llm(parent_llm: Any, *, model_override: str | None = None) -> Any:
+def resolve_fast_hands_llm(
+    parent_llm: Any,
+    *,
+    model_override: str | None = None,
+    _apply_setting_override: bool = True,
+) -> Any:
     """Resolve the lightweight vision-capable LLM for fast-hands execution.
 
     Precedence:
@@ -668,7 +674,7 @@ def resolve_fast_hands_llm(parent_llm: Any, *, model_override: str | None = None
     original_tag = f'{parent_provider}/{parent_model}' if (parent_provider and parent_model) else ''
 
     raw_override = str(model_override or '').strip()
-    if not raw_override:
+    if not raw_override and _apply_setting_override:
         raw_override = str(app_setting(FAST_HANDS_MODEL_SETTING, '') or '').strip()
 
     if parent_llm is not None and getattr(parent_llm, 'is_headless_harness', False):
@@ -798,7 +804,7 @@ def resolve_fast_hands_llm(parent_llm: Any, *, model_override: str | None = None
                 if getattr(resolved_bg, 'is_headless_harness', False):
                     return None if host_denied else resolved_bg
                 if not _harness.is_harness(str(getattr(resolved_bg, 'provider', '') or '').strip().lower()):
-                    return resolve_fast_hands_llm(resolved_bg)
+                    return resolve_fast_hands_llm(resolved_bg, _apply_setting_override=False)
         except Exception:
             logger.debug('Could not resolve fast-hands LLM for CLI harness %s', parent_provider, exc_info=True)
         return None
@@ -2434,6 +2440,7 @@ class HarnessVisionSession:
         self._raw_init: dict[str, Any] | None = None
         self._turn_tracker: Any = None
         self._waiting_idle: bool = False
+        self._warned_no_acp_image: bool = False
 
         # Codex state
         self._codex_initialized: bool = False
@@ -2526,9 +2533,10 @@ class HarnessVisionSession:
         elif method == 'turn/completed':
             turn = params.get('turn') if isinstance(params.get('turn'), dict) else {}
             notif_turn_id = str(turn.get('id') or params.get('turnId') or '').strip()
-            if self._active_turn_id and notif_turn_id and notif_turn_id != self._active_turn_id:
-                return
-            if not self._active_turn_id and not self._turn_started:
+            if self._active_turn_id:
+                if notif_turn_id and notif_turn_id != self._active_turn_id:
+                    return
+            elif not self._turn_started or notif_turn_id:
                 return
             if turn.get('status') == 'failed':
                 err = turn.get('error') if isinstance(turn.get('error'), dict) else {}
@@ -2549,18 +2557,25 @@ class HarnessVisionSession:
         self._tainted = True
         self._aborted = True
         peer = self._peer
-        if peer is not None and not getattr(peer, 'closed', True):
-            if self._mode == 'acp' and self.session_id:
+        if peer is not None:
+            if not getattr(peer, 'closed', True):
+                if self._mode == 'acp' and self.session_id:
+                    with contextlib.suppress(Exception):
+                        peer.notify('session/cancel', {'sessionId': self.session_id})
+            if hasattr(peer, 'close'):
                 with contextlib.suppress(Exception):
-                    peer.notify('session/cancel', {'sessionId': self.session_id})
+                    peer.close('vision session aborted')
         if self._codex_done is not None and not self._codex_done.done():
             with contextlib.suppress(Exception):
                 self._codex_done.cancel()
+        if self._mode == 'claude' and self._queue is not None:
+            with contextlib.suppress(asyncio.QueueFull, RuntimeError, Exception):
+                self._queue.put_nowait(None)
         proc = self._proc
         if proc is not None:
             with contextlib.suppress(Exception):
                 proc.detached = True  # type: ignore[attr-defined]
-            if self._mode == 'claude':
+            if self._mode == 'claude' or hasattr(proc, 'stdin_lock'):
                 with contextlib.suppress(Exception):
                     from cognitrix.providers import harness
 
@@ -2599,187 +2614,222 @@ class HarnessVisionSession:
         loop = asyncio.get_running_loop()
         init_timeout = float(self.step_timeout_s) if (self.step_timeout_s and self.step_timeout_s > 0) else DEFAULT_STEP_TIMEOUT_S
 
-        if key == 'claude-code':
-            tmp_dir = await asyncio.to_thread(tempfile.mkdtemp, prefix='cognitrix-vision-claude-')
-            with contextlib.suppress(OSError):
-                os.chmod(tmp_dir, 0o700)
-            self._tmp_dir = tmp_dir
-            argv = _build_vision_claude_command(program, model=clean_model)
-            queue: asyncio.Queue = asyncio.Queue()
-            proc = harness._spawn(argv, None, tmp_dir, {}, loop, queue, keep_open=True)
-            self._proc = proc
-            self._queue = queue
-            self._mode = 'claude'
-            await asyncio.sleep(0)
-            if proc.poll() is not None:
-                hint = harness._stderr_hint(proc) or f'exited with code {proc.poll()}'
-                raise RuntimeError(f'{self.label} failed to start: {hint}')
-            self._started = True
-            return
+        try:
+            if key == 'claude-code':
+                self._mode = 'claude'
+                tmp_dir = await asyncio.to_thread(tempfile.mkdtemp, prefix='cognitrix-vision-claude-')
+                with contextlib.suppress(OSError):
+                    os.chmod(tmp_dir, 0o700)
+                self._tmp_dir = tmp_dir
+                argv = _build_vision_claude_command(program, model=clean_model)
+                queue: asyncio.Queue = asyncio.Queue()
+                proc = harness._spawn(argv, None, tmp_dir, {}, loop, queue, keep_open=True)
+                self._proc = proc
+                self._queue = queue
+                await asyncio.sleep(0)
+                if proc.poll() is not None:
+                    hint = harness._stderr_hint(proc) or f'exited with code {proc.poll()}'
+                    raise RuntimeError(f'{self.label} failed to start: {hint}')
+                self._started = True
+                return
 
-        is_acp = harness_rpc.is_acp_key(key)
-        is_codex = key == 'codex'
-        if not (is_acp or is_codex):
-            raise RuntimeError(f'{self.label} does not support persistent vision sessions.')
+            is_acp = harness_rpc.is_acp_key(key)
+            is_codex = key == 'codex'
+            if not (is_acp or is_codex):
+                raise RuntimeError(f'{self.label} does not support persistent vision sessions.')
 
-        user_id, agent_id = _vision_caller_identity()
-        cwd, owned_tmp = await asyncio.to_thread(_vision_empty_dir, user_id, agent_id, clean=False)
-        self._cwd = cwd
-        self._owned_tmp_cwd = owned_tmp
+            self._mode = 'acp' if is_acp else 'codex'
 
-        argv, env_extra = _build_vision_rpc_command(key, program, model=clean_model)
-        custom_spec = acp_registry.get_custom_harness(key) if acp_registry.is_custom_acp_provider(key) else None
-        custom_auth_method = (custom_spec.auth_method if custom_spec is not None else '').strip()
+            user_id, agent_id = _vision_caller_identity()
+            cwd, owned_tmp = await asyncio.to_thread(_vision_empty_dir, user_id, agent_id, clean=False)
+            self._cwd = cwd
+            self._owned_tmp_cwd = owned_tmp
 
-        pool_key = None
-        if not owned_tmp and harness_pool.pool.can_pool(key, rpc=True):
-            try:
-                pool_env = harness._pool_env_for_hash(env_extra)
-                if custom_auth_method:
-                    pool_env['COGNITRIX_ACP_AUTH_METHOD'] = custom_auth_method
-                caller_id = f'vision:u:{user_id}|a:{agent_id}'
-                pool_key = harness._make_pool_key(
-                    key=key,
-                    program=harness_pool.norm_program(program),
-                    cwd=cwd,
-                    extra_dirs=(),
-                    model=clean_model,
-                    effort='low',
-                    env_hash=harness_pool.env_hash(pool_env),
-                    argv_hash=harness_pool.argv_hash(argv[1:] if argv else ()),
-                    mode='vision_headless',
-                    mcp_enabled=False,
-                    caller_id=caller_id,
-                    tools_hash='',
-                )
-            except Exception:
-                pool_key = None
+            argv, env_extra = _build_vision_rpc_command(key, program, model=clean_model)
+            custom_spec = acp_registry.get_custom_harness(key) if acp_registry.is_custom_acp_provider(key) else None
+            custom_auth_method = (custom_spec.auth_method if custom_spec is not None else '').strip()
 
-        pooled = None
-        if pool_key is not None:
-            pooled = await asyncio.to_thread(
-                harness_pool.pool.acquire,
-                pool_key,
-                session_id='',
-                loop=loop,
-            )
-
-        on_req = self._on_acp_request if is_acp else self._on_codex_request
-        on_notif = self._on_acp_notification if is_acp else self._on_codex_notification
-
-        if pooled is not None and pooled.peer is not None and pooled.peer_task is not None:
-            self._pooled = pooled
-            self._proc = pooled.proc
-            self._queue = pooled.queue
-            self._peer = pooled.peer
-            self._reading = pooled.peer_task
-            self.reused_warm_process = True
-            self._acp_caps = pooled.metadata.get('acp_caps')
-            self._raw_init = pooled.metadata.get('raw_init')
-            self._codex_initialized = bool(pooled.metadata.get('initialized'))
-            self._peer.rebind_handlers(on_req, on_notif, on_close=self._on_peer_close)
-        else:
-            if not owned_tmp and not (pool_key is not None and harness_pool.pool.has_active(pool_key, loop=loop)):
-                cwd, _ = await asyncio.to_thread(_vision_empty_dir, user_id, agent_id, clean=True)
-                self._cwd = cwd
-            queue = asyncio.Queue()
-            proc = harness._spawn(argv, None, cwd, env_extra, loop, queue, keep_open=False)
-            peer = harness_rpc.Peer(
-                proc,
-                queue,
-                jsonrpc=is_acp,
-                on_request=on_req,
-                on_notification=on_notif,
-                on_close=self._on_peer_close,
-            )
-            reading = loop.create_task(peer.run())
-            self._proc = proc
-            self._queue = queue
-            self._peer = peer
-            self._reading = reading
-            if pool_key is not None and bool(getattr(proc, '_poolable', isinstance(proc, subprocess.Popen))):
-                self._pooled = harness_pool.pool.register_active(harness_pool.PooledProcess(
-                    pool_key=pool_key,
-                    proc=proc,
-                    queue=queue,
-                    peer=peer,
-                    bridge=None,
-                    session_id='',
-                    loop=loop,
-                    peer_task=reading,
-                ))
-
-        self._mode = 'acp' if is_acp else 'codex'
-
-        if is_acp:
-            if self._acp_caps is None:
-                init_params = acp_protocol.build_initialize_params(
-                    protocol_version=acp_protocol.ACP_V2,
-                    supports_mcp_over_acp=False,
-                    supports_elicitation=False,
-                )
+            pool_key = None
+            if not owned_tmp and harness_pool.pool.can_pool(key, rpc=True):
                 try:
-                    init = await self._peer.request('initialize', init_params, timeout=init_timeout)
-                except harness_rpc.RpcError:
-                    init = await self._peer.request(
-                        'initialize',
-                        acp_protocol.build_initialize_params(
-                            protocol_version=acp_protocol.ACP_V1,
-                            supports_mcp_over_acp=False,
-                            supports_elicitation=False,
-                        ),
-                        timeout=init_timeout,
+                    pool_env = harness._pool_env_for_hash(env_extra)
+                    if custom_auth_method:
+                        pool_env['COGNITRIX_ACP_AUTH_METHOD'] = custom_auth_method
+                    caller_id = f'vision:u:{user_id}|a:{agent_id}'
+                    pool_key = harness._make_pool_key(
+                        key=key,
+                        program=harness_pool.norm_program(program),
+                        cwd=cwd,
+                        extra_dirs=(),
+                        model=clean_model,
+                        effort='low',
+                        env_hash=harness_pool.env_hash(pool_env),
+                        argv_hash=harness_pool.argv_hash(argv[1:] if argv else ()),
+                        mode='vision_headless',
+                        mcp_enabled=False,
+                        caller_id=caller_id,
+                        tools_hash='',
                     )
-                raw_init = init if isinstance(init, dict) else {}
-                gen = acp_protocol.detect_acp_generation(raw_init)
-                caps = acp_protocol.extract_capabilities(raw_init, generation=gen)
-                if custom_auth_method:
-                    auth_m, auth_p = acp_protocol.auth_request(caps, custom_auth_method)
-                    await self._peer.request(auth_m, auth_p, timeout=init_timeout)
-                self._raw_init = raw_init
-                self._acp_caps = caps
+                except Exception:
+                    pool_key = None
 
-            opened = await harness_rpc._peer_request(
-                self._peer,
-                'session/new',
-                {'cwd': self._cwd, 'mcpServers': []},
-                timeout=init_timeout,
-            )
-            self.session_id = str((opened or {}).get('sessionId') or '')
-            if not self.session_id:
-                raise harness_rpc.RpcError(f'{self.label} did not open a session')
-            if clean_model and key != 'copilot-cli':
-                req = acp_protocol.model_select_request(self._acp_caps, opened or {}, self.session_id, clean_model)
-                if req is not None:
-                    with contextlib.suppress(harness_rpc.RpcError):
-                        await self._peer.request(req[0], req[1], timeout=min(init_timeout, 60.0))
-        else:
-            if not self._codex_initialized:
-                await self._peer.request(
-                    'initialize',
-                    {'clientInfo': {'name': 'cognitrix', 'title': 'Cognitrix', 'version': '1'}},
+            pooled = None
+            if pool_key is not None:
+                cancelled_acquire = threading.Event()
+
+                def _acquire_guarded() -> Any:
+                    entry = harness_pool.pool.acquire(
+                        pool_key,
+                        session_id='',
+                        loop=loop,
+                    )
+                    if entry is not None and cancelled_acquire.is_set():
+                        with contextlib.suppress(Exception):
+                            harness_pool.pool.release(entry, session_id='', reusable=True)
+                        return None
+                    return entry
+
+                acquire_fut = asyncio.ensure_future(asyncio.to_thread(_acquire_guarded))
+                try:
+                    pooled = await asyncio.shield(acquire_fut)
+                except asyncio.CancelledError:
+                    cancelled_acquire.set()
+
+                    def _release_orphan(done_fut: asyncio.Future[Any]) -> None:
+                        if done_fut.cancelled():
+                            return
+                        try:
+                            orphan = done_fut.result()
+                        except Exception:
+                            return
+                        if orphan is not None:
+                            with contextlib.suppress(Exception):
+                                harness_pool.pool.release(orphan, session_id='', reusable=True)
+
+                    acquire_fut.add_done_callback(_release_orphan)
+                    raise
+
+            on_req = self._on_acp_request if is_acp else self._on_codex_request
+            on_notif = self._on_acp_notification if is_acp else self._on_codex_notification
+
+            if pooled is not None and (pooled.peer is None or pooled.peer_task is None):
+                await asyncio.to_thread(harness_pool.pool.release, pooled, session_id='', reusable=False)
+                pooled = None
+
+            if pooled is not None:
+                self._pooled = pooled
+                self._proc = pooled.proc
+                self._queue = pooled.queue
+                self._peer = pooled.peer
+                self._reading = pooled.peer_task
+                self.reused_warm_process = True
+                self._acp_caps = pooled.metadata.get('acp_caps')
+                self._raw_init = pooled.metadata.get('raw_init')
+                self._codex_initialized = bool(pooled.metadata.get('initialized'))
+                self._peer.rebind_handlers(on_req, on_notif, on_close=self._on_peer_close)
+            else:
+                if not owned_tmp and not (pool_key is not None and harness_pool.pool.has_active(pool_key, loop=loop)):
+                    cwd, _ = await asyncio.to_thread(_vision_empty_dir, user_id, agent_id, clean=True)
+                    self._cwd = cwd
+                queue = asyncio.Queue()
+                proc = harness._spawn(argv, None, cwd, env_extra, loop, queue, keep_open=False)
+                peer = harness_rpc.Peer(
+                    proc,
+                    queue,
+                    jsonrpc=is_acp,
+                    on_request=on_req,
+                    on_notification=on_notif,
+                    on_close=self._on_peer_close,
+                )
+                reading = loop.create_task(peer.run())
+                self._proc = proc
+                self._queue = queue
+                self._peer = peer
+                self._reading = reading
+                if pool_key is not None and bool(getattr(proc, '_poolable', isinstance(proc, subprocess.Popen))):
+                    self._pooled = harness_pool.pool.register_active(harness_pool.PooledProcess(
+                        pool_key=pool_key,
+                        proc=proc,
+                        queue=queue,
+                        peer=peer,
+                        bridge=None,
+                        session_id='',
+                        loop=loop,
+                        peer_task=reading,
+                    ))
+
+            if is_acp:
+                if self._acp_caps is None:
+                    init_params = acp_protocol.build_initialize_params(
+                        protocol_version=acp_protocol.ACP_V2,
+                        supports_mcp_over_acp=False,
+                        supports_elicitation=False,
+                    )
+                    try:
+                        init = await self._peer.request('initialize', init_params, timeout=init_timeout)
+                    except harness_rpc.RpcError:
+                        init = await self._peer.request(
+                            'initialize',
+                            acp_protocol.build_initialize_params(
+                                protocol_version=acp_protocol.ACP_V1,
+                                supports_mcp_over_acp=False,
+                                supports_elicitation=False,
+                            ),
+                            timeout=init_timeout,
+                        )
+                    raw_init = init if isinstance(init, dict) else {}
+                    gen = acp_protocol.detect_acp_generation(raw_init)
+                    caps = acp_protocol.extract_capabilities(raw_init, generation=gen)
+                    if custom_auth_method:
+                        auth_m, auth_p = acp_protocol.auth_request(caps, custom_auth_method)
+                        await self._peer.request(auth_m, auth_p, timeout=init_timeout)
+                    self._raw_init = raw_init
+                    self._acp_caps = caps
+
+                opened = await harness_rpc._peer_request(
+                    self._peer,
+                    'session/new',
+                    {'cwd': self._cwd, 'mcpServers': []},
                     timeout=init_timeout,
                 )
-                self._peer.notify('initialized', {})
-                self._codex_initialized = True
-            thread_opts: dict[str, Any] = {
-                'cwd': self._cwd,
-                'sandbox': 'read-only',
-                'approvalPolicy': 'on-request',
-                'approvalsReviewer': 'user',
-                **({'model': clean_model} if clean_model else {}),
-            }
-            opened = await harness_rpc._peer_request(
-                self._peer,
-                'thread/start',
-                thread_opts,
-                timeout=init_timeout,
-            )
-            self.session_id = str(((opened or {}).get('thread') or {}).get('id') or '')
-            if not self.session_id:
-                raise harness_rpc.RpcError('Codex did not start a thread')
+                self.session_id = str((opened or {}).get('sessionId') or '')
+                if not self.session_id:
+                    raise harness_rpc.RpcError(f'{self.label} did not open a session')
+                if clean_model and key != 'copilot-cli':
+                    req = acp_protocol.model_select_request(self._acp_caps, opened or {}, self.session_id, clean_model)
+                    if req is not None:
+                        with contextlib.suppress(harness_rpc.RpcError):
+                            await self._peer.request(req[0], req[1], timeout=min(init_timeout, 60.0))
+            else:
+                if not self._codex_initialized:
+                    await self._peer.request(
+                        'initialize',
+                        {'clientInfo': {'name': 'cognitrix', 'title': 'Cognitrix', 'version': '1'}},
+                        timeout=init_timeout,
+                    )
+                    self._peer.notify('initialized', {})
+                    self._codex_initialized = True
+                thread_opts: dict[str, Any] = {
+                    'cwd': self._cwd,
+                    'sandbox': 'read-only',
+                    'approvalPolicy': 'on-request',
+                    'approvalsReviewer': 'user',
+                    **({'model': clean_model} if clean_model else {}),
+                }
+                opened = await harness_rpc._peer_request(
+                    self._peer,
+                    'thread/start',
+                    thread_opts,
+                    timeout=init_timeout,
+                )
+                self.session_id = str(((opened or {}).get('thread') or {}).get('id') or '')
+                if not self.session_id:
+                    raise harness_rpc.RpcError('Codex did not start a thread')
 
-        self._started = True
+            self._started = True
+        except BaseException:
+            await self.close(reusable=False)
+            raise
 
     def _compose_step_text(self, user_text: str, *, system_prompt: str = '') -> str:
         from cognitrix.providers import harness
@@ -2856,12 +2906,21 @@ class HarnessVisionSession:
 
         if self._mode == 'acp':
             prompt_blocks: list[dict[str, Any]] = [{'type': 'text', 'text': composed}]
-            if image_b64 and self._acp_caps is not None and self._acp_caps.prompt_image:
-                prompt_blocks.append({
-                    'type': 'image',
-                    'mimeType': image_mime or 'image/jpeg',
-                    'data': image_b64,
-                })
+            if image_b64:
+                if self._acp_caps is not None and self._acp_caps.prompt_image:
+                    prompt_blocks.append({
+                        'type': 'image',
+                        'mimeType': image_mime or 'image/jpeg',
+                        'data': image_b64,
+                    })
+                elif not self._warned_no_acp_image:
+                    self._warned_no_acp_image = True
+                    logger.warning(
+                        'ACP vision session %s (%s) does not advertise prompt_image support; '
+                        'omitting screenshot blocks and sending text-only observations.',
+                        self.label or self.key,
+                        self.session_id or 'uninitialized',
+                    )
             self._turn_tracker = acp_protocol.AcpTurnStateTracker.from_capabilities(self._acp_caps)
             self._turn_tracker.begin_prompt()
             deadline = time.monotonic() + eff_timeout
@@ -2896,9 +2955,18 @@ class HarnessVisionSession:
             usage = harness_rpc.acp_usage(result['usage']) if isinstance(result.get('usage'), dict) else None
             self._record_usage(usage)
             err_msg = harness_rpc._acp_result_error(result, self.label)
+            stop_reason = str(result.get('stopReason') or '').strip().lower()
+            if err_msg or stop_reason in ('cancelled', 'canceled'):
+                self._tainted = True
             output_text = ''.join(self._step_text_parts).strip()
             if err_msg:
                 return LLMResponse(error=err_msg, usage=usage, finish_reason='error')
+            if stop_reason in ('cancelled', 'canceled'):
+                return LLMResponse(
+                    error=f'{self.label or "ACP"} step was cancelled.',
+                    usage=usage,
+                    finish_reason='error',
+                )
             return LLMResponse(
                 chunks=[output_text] if output_text else [],
                 error=None,
@@ -2921,6 +2989,7 @@ class HarnessVisionSession:
             self._codex_done = loop.create_future()
             self._active_turn_id = ''
             self._turn_started = True
+            codex_status: Any = None
             turn_opts: dict[str, Any] = {
                 'threadId': self.session_id,
                 'approvalPolicy': 'on-request',
@@ -2959,7 +3028,7 @@ class HarnessVisionSession:
                     )
                 self._active_turn_id = str(((started or {}).get('turn') or {}).get('id') or self._active_turn_id)
                 rem = max(0.05, deadline - time.monotonic())
-                await asyncio.wait_for(self._codex_done, timeout=rem)
+                codex_status = await asyncio.wait_for(self._codex_done, timeout=rem)
             except asyncio.CancelledError:
                 self._tainted = True
                 self.abort()
@@ -2979,11 +3048,20 @@ class HarnessVisionSession:
                 raise
             finally:
                 self._turn_started = False
+                if self._codex_done is not None and self._codex_done.done() and not self._codex_done.cancelled():
+                    with contextlib.suppress(Exception):
+                        self._codex_done.exception()
 
             self._record_usage(self._step_usage)
             output_text = ''.join(self._step_text_parts).strip()
-            if self._step_errors and not output_text:
-                return LLMResponse(error=self._step_errors[-1], usage=self._step_usage, finish_reason='error')
+            if self._step_errors or codex_status != 'completed':
+                self._tainted = True
+                err_detail = (
+                    self._step_errors[-1]
+                    if self._step_errors
+                    else f'{self.label or "Codex"} turn ended with status {codex_status!r}'
+                )
+                return LLMResponse(error=err_detail, usage=self._step_usage, finish_reason='error')
             return LLMResponse(
                 chunks=[output_text] if output_text else [],
                 error=None,
@@ -3051,7 +3129,8 @@ class HarnessVisionSession:
 
             self._record_usage(usage, model_used=used_model)
             output_text = ''.join(streamed_parts).strip() or final_text.strip()
-            if errors and not output_text:
+            if errors:
+                self._tainted = True
                 return LLMResponse(error=errors[-1], usage=usage, finish_reason='error')
             return LLMResponse(
                 chunks=[output_text] if output_text else [],
@@ -3063,7 +3142,7 @@ class HarnessVisionSession:
         raise RuntimeError(f'Unsupported vision session mode: {self._mode!r}')
 
     async def close(self, *, reusable: bool = True) -> None:
-        """Unbind/park warm ACP/Codex process or tear down Claude Code subprocess."""
+        """Unbind/park warm ACP/Codex process or tear down subprocess and temp dirs."""
         if self._closed:
             return
         self._closed = True
@@ -3071,74 +3150,106 @@ class HarnessVisionSession:
         try:
             from cognitrix.providers import harness, harness_pool
         except Exception:
-            return
+            harness = None
+            harness_pool = None
 
-        if self._mode in ('acp', 'codex'):
-            peer = self._peer
-            reading = self._reading
-            proc = self._proc
-            pooled = self._pooled
+        peer = self._peer
+        reading = self._reading
+        proc = self._proc
+        pooled = self._pooled
 
-            if peer is not None and hasattr(peer, 'unbind_handlers'):
-                with contextlib.suppress(Exception):
-                    peer.unbind_handlers()
+        self._peer = None
+        self._reading = None
+        self._proc = None
+        self._pooled = None
 
-            if pooled is not None:
-                if reusable and not self._tainted and not self._aborted:
-                    if self._mode == 'acp' and self._acp_caps is not None:
-                        pooled.metadata['acp_caps'] = self._acp_caps
-                        pooled.metadata['raw_init'] = self._raw_init
-                        pooled.protocol_version = getattr(self._acp_caps, 'generation', 1)
-                    elif self._mode == 'codex' and self._codex_initialized:
-                        pooled.metadata['initialized'] = True
-                can_reuse = (
-                    bool(reusable)
-                    and not self._tainted
-                    and not self._aborted
-                    and not self._owned_tmp_cwd
-                    and peer is not None
-                    and not getattr(peer, 'closed', True)
-                    and not getattr(peer, '_write_error', '')
-                    and (reading is None or not reading.done())
+        if peer is not None and hasattr(peer, 'unbind_handlers'):
+            with contextlib.suppress(Exception):
+                peer.unbind_handlers()
+
+        can_reuse = False
+        if pooled is not None and harness_pool is not None:
+            can_reuse = (
+                bool(reusable)
+                and self._started
+                and self._mode in ('acp', 'codex')
+                and not self._tainted
+                and not self._aborted
+                and not self._owned_tmp_cwd
+                and peer is not None
+                and not getattr(peer, 'closed', True)
+                and not getattr(peer, '_write_error', '')
+                and (reading is None or not reading.done())
+            )
+            if can_reuse:
+                if self._mode == 'acp' and self._acp_caps is not None:
+                    pooled.metadata['acp_caps'] = self._acp_caps
+                    pooled.metadata['raw_init'] = self._raw_init
+                    pooled.protocol_version = getattr(self._acp_caps, 'generation', 1)
+                elif self._mode == 'codex' and self._codex_initialized:
+                    pooled.metadata['initialized'] = True
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(
+                    harness_pool.pool.release,
+                    pooled,
+                    session_id='',
+                    reusable=can_reuse,
                 )
+        else:
+            if reading is not None and not reading.done():
+                reading.cancel()
+            if peer is not None and hasattr(peer, 'close'):
                 with contextlib.suppress(Exception):
-                    harness_pool.pool.release(
-                        pooled,
-                        session_id='',
-                        reusable=can_reuse,
-                    )
-            else:
-                if reading is not None and not reading.done():
-                    reading.cancel()
-                if peer is not None and hasattr(peer, 'close'):
-                    with contextlib.suppress(Exception):
-                        peer.close('vision session closed')
-                if proc is not None:
+                    peer.close('vision session closed')
+            if reading is not None and reading is not asyncio.current_task():
+                with contextlib.suppress(BaseException):
+                    await asyncio.gather(reading, return_exceptions=True)
+
+        dirs_to_remove: list[str] = []
+        if self._tmp_dir:
+            dirs_to_remove.append(self._tmp_dir)
+            self._tmp_dir = None
+        if self._img_tmp_dir:
+            dirs_to_remove.append(self._img_tmp_dir)
+            self._img_tmp_dir = None
+        if self._owned_tmp_cwd and self._cwd:
+            dirs_to_remove.append(self._cwd)
+            self._cwd = ''
+            self._owned_tmp_cwd = False
+
+        stop_unpooled_proc = pooled is None and proc is not None
+        wait_pooled_proc = pooled is not None and not can_reuse and proc is not None and bool(dirs_to_remove)
+
+        if stop_unpooled_proc or wait_pooled_proc or dirs_to_remove:
+            def _cleanup_proc_and_dirs() -> None:
+                if stop_unpooled_proc and proc is not None:
+                    if harness is not None and (self._mode == 'claude' or hasattr(proc, 'stdin_lock')):
+                        with contextlib.suppress(Exception):
+                            harness._close_stdin(proc)
                     with contextlib.suppress(Exception):
                         proc.detached = True  # type: ignore[attr-defined]
+                    if harness is not None:
+                        with contextlib.suppress(Exception):
+                            harness._stop(proc)
+                    if harness_pool is not None:
+                        with contextlib.suppress(Exception):
+                            harness_pool._wait_stopped(proc, timeout=2.0)
+                    else:
+                        with contextlib.suppress(Exception):
+                            proc.wait(2)
+                elif wait_pooled_proc and proc is not None:
+                    if harness_pool is not None:
+                        with contextlib.suppress(Exception):
+                            harness_pool._wait_stopped(proc, timeout=2.0)
+                    else:
+                        with contextlib.suppress(Exception):
+                            proc.wait(2)
+                for path_str in dirs_to_remove:
                     with contextlib.suppress(Exception):
-                        harness._stop(proc)
+                        shutil.rmtree(path_str, ignore_errors=True)
 
-            if self._img_tmp_dir:
-                with contextlib.suppress(Exception):
-                    shutil.rmtree(self._img_tmp_dir, ignore_errors=True)
-                self._img_tmp_dir = None
-            if self._owned_tmp_cwd and self._cwd:
-                with contextlib.suppress(Exception):
-                    shutil.rmtree(self._cwd, ignore_errors=True)
-        elif self._mode == 'claude':
-            proc = self._proc
-            if proc is not None:
-                with contextlib.suppress(Exception):
-                    harness._close_stdin(proc)
-                with contextlib.suppress(Exception):
-                    proc.detached = True  # type: ignore[attr-defined]
-                with contextlib.suppress(Exception):
-                    harness._stop(proc)
-            if self._tmp_dir:
-                with contextlib.suppress(Exception):
-                    shutil.rmtree(self._tmp_dir, ignore_errors=True)
-                self._tmp_dir = None
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(_cleanup_proc_and_dirs)
 
 
 # -- Main runner -------------------------------------------------------------
@@ -3684,14 +3795,60 @@ class FastHandsRunner:
                         '\n5. When giving raw x/y or from_x/from_y/to_x/to_y coordinates, express them on a 0-1000 normalized grid '
                         '(0,0 top-left to 1000,1000 bottom-right of the screenshot).'
                     )
+                start_timeout = _step_timeout_for_budget() or self.config.step_timeout_s
                 candidate_session = HarnessVisionSession(
                     llm_obj,
                     system_prompt=sys_prompt,
-                    step_timeout_s=_step_timeout_for_budget() or self.config.step_timeout_s,
+                    step_timeout_s=start_timeout,
                     json_mode=True,
                 )
+                start_stop_reason: str | None = None
                 try:
-                    await candidate_session.start()
+                    start_task = asyncio.create_task(candidate_session.start())
+
+                    async def _watch_start_stop() -> str:
+                        while True:
+                            got = await _check_stopped(driver, stop_check)
+                            if got:
+                                return str(got)
+                            await asyncio.sleep(0.05)
+
+                    watch_task = asyncio.create_task(_watch_start_stop())
+                    try:
+                        done, _pending = await asyncio.wait(
+                            {start_task, watch_task},
+                            timeout=(
+                                float(start_timeout)
+                                if (start_timeout is not None and float(start_timeout) > 0)
+                                else None
+                            ),
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if not done:
+                            candidate_session.abort()
+                            raise TimeoutError(
+                                f'Harness vision session startup timed out after {float(start_timeout):g}s.'
+                            )
+                        if watch_task in done and not start_task.done():
+                            candidate_session.abort()
+                            start_stop_reason = watch_task.result()
+                        elif start_task in done:
+                            start_task.result()
+                        else:
+                            candidate_session.abort()
+                            start_stop_reason = watch_task.result()
+                    except asyncio.CancelledError:
+                        candidate_session.abort()
+                        raise
+                    finally:
+                        for t in (start_task, watch_task):
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(start_task, watch_task, return_exceptions=True)
+
+                    if start_stop_reason is not None:
+                        await candidate_session.close(reusable=False)
+                        return _make_result('stopped', stopped_reason=start_stop_reason)
                     harness_session = candidate_session
                 except HarnessVisionDeniedError as exc:
                     await candidate_session.close(reusable=False)
@@ -3700,6 +3857,7 @@ class FastHandsRunner:
                         escalation_reason=str(exc) or 'Host CLI harnesses are not permitted for this caller.',
                     )
                 except asyncio.CancelledError:
+                    candidate_session.abort()
                     await candidate_session.close(reusable=False)
                     raise
                 except Exception as exc:
@@ -3875,7 +4033,7 @@ class FastHandsRunner:
                     timeout_s=_step_timeout_for_budget(),
                     stop_fn=(
                         (lambda: _check_stopped(driver, stop_check))
-                        if (harness_session is not None or stop_check is not None)
+                        if (harness_session is not None or _is_harness_llm(llm_obj) or stop_check is not None)
                         else None
                     ),
                     on_abort=harness_session.abort if harness_session is not None else None,
@@ -3895,6 +4053,8 @@ class FastHandsRunner:
                                 'before completing goal.'
                             ),
                         )
+                    if not (call_err and call_err.startswith('Malformed model decision')):
+                        session_reusable = False
                     return _make_result(
                         'escalated',
                         escalation_reason=call_err or 'Fast hands model produced invalid output.',

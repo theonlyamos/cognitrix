@@ -1380,6 +1380,7 @@ async def _run_direct_show(
     """0-hop ``/show``: masked look_at_window + fast-vision locate + show_on_screen."""
     from cognitrix.computer import saved_sign_ins
     from cognitrix.computer.vision_loop import (
+        FAST_HANDS_MODEL_SETTING,
         HarnessVisionDeniedError,
         HarnessVisionSession,
         _coords_normalized_for_llm,
@@ -1420,7 +1421,8 @@ async def _run_direct_show(
     if locator_llm is None or _is_raw_harness(locator_llm):
         source_llm = locator_llm if locator_llm is not None else getattr(agent, 'llm', None)
         override_str: str | None = None
-        if fast_llm is not None and _is_raw_harness(fast_llm):
+        configured_fast_model = str(app_settings.get(FAST_HANDS_MODEL_SETTING, '') or '').strip()
+        if not configured_fast_model and fast_llm is not None and _is_raw_harness(fast_llm):
             fp = str(getattr(fast_llm, 'provider', '') or '').strip().lower()
             fm = str(getattr(fast_llm, 'model', '') or '').strip()
             if fp and fm:
@@ -1487,35 +1489,53 @@ async def _run_direct_show(
                     img_mime = parsed_img[1] if parsed_img is not None else 'image/jpeg'
                     raw_res: Any = None
                     use_oneshot_fallback = False
+                    show_deadline = time.monotonic() + eff_timeout
+                    vision_session = HarnessVisionSession(
+                        locator_llm,
+                        system_prompt=show_system_prompt,
+                        step_timeout_s=eff_timeout,
+                        json_mode=True,
+                    )
+                    session_reusable = False
                     try:
-                        async with HarnessVisionSession(
-                            locator_llm,
-                            system_prompt=show_system_prompt,
-                            step_timeout_s=eff_timeout,
-                            json_mode=True,
-                        ) as vision_session:
-                            raw_res = await asyncio.wait_for(
-                                vision_session.step(
-                                    show_user_text,
-                                    image_b64=img_b64,
-                                    image_mime=img_mime,
-                                    timeout_s=eff_timeout,
-                                ),
-                                timeout=eff_timeout,
-                            )
+                        rem_start = show_deadline - time.monotonic()
+                        if rem_start <= 0:
+                            raise TimeoutError('Harness vision locate timed out before start')
+                        await asyncio.wait_for(vision_session.start(), timeout=rem_start)
+                        rem_step = show_deadline - time.monotonic()
+                        if rem_step <= 0:
+                            raise TimeoutError('Harness vision locate timed out before step')
+                        raw_res = await asyncio.wait_for(
+                            vision_session.step(
+                                show_user_text,
+                                image_b64=img_b64,
+                                image_mime=img_mime,
+                                timeout_s=rem_step,
+                            ),
+                            timeout=rem_step,
+                        )
+                        session_reusable = not vision_session._tainted and not vision_session._aborted
                     except HarnessVisionDeniedError:
                         raw_res = None
                     except TimeoutError:
+                        vision_session.abort()
                         logger.debug('Harness vision locate for /show timed out; falling back to control matching')
                         raw_res = None
+                    except asyncio.CancelledError:
+                        vision_session.abort()
+                        raise
                     except Exception:
                         logger.debug(
                             'HarnessVisionSession failed for /show; falling back to one-shot complete_headless',
                             exc_info=True,
                         )
                         use_oneshot_fallback = True
+                    finally:
+                        with contextlib.suppress(Exception):
+                            await vision_session.close(reusable=session_reusable)
 
-                    if use_oneshot_fallback and not _host_cli_denied():
+                    rem_fallback = show_deadline - time.monotonic()
+                    if use_oneshot_fallback and rem_fallback > 0 and not _host_cli_denied():
                         show_prompt = [
                             {'role': 'system', 'type': 'text', 'content': show_system_prompt},
                             {'role': 'user', 'type': 'text', 'content': show_user_text},
@@ -1530,7 +1550,7 @@ async def _run_direct_show(
                                         images=staged_show_images or None,
                                         json_mode=True,
                                     ),
-                                    timeout=eff_timeout,
+                                    timeout=rem_fallback,
                                 )
                             else:
                                 from cognitrix.providers import harness as _harness_mod
@@ -1543,9 +1563,9 @@ async def _run_direct_show(
                                         images=staged_show_images or None,
                                         json_mode=True,
                                         strict_tool_free=False,
-                                        timeout=eff_timeout,
+                                        timeout=rem_fallback,
                                     ),
-                                    timeout=eff_timeout,
+                                    timeout=rem_fallback,
                                 )
                         except TimeoutError:
                             logger.debug('One-shot harness locate for /show timed out; falling back to control matching')
@@ -1887,11 +1907,19 @@ async def _direct_skydive_worker(
             if block_outcome is not None:
                 outcome = block_outcome
             else:
+                try:
+                    from cognitrix.agents.base import _coords_normalized_for
+
+                    do_coords_norm = bool(_coords_normalized_for(getattr(agent, 'llm', None)))
+                except Exception:
+                    do_coords_norm = bool(coords_normalized)
+                do_coords_tok = misc_tools.coords_normalized.set(do_coords_norm)
                 images_tok, do_collected_images = misc_tools.start_image_collection()
                 try:
                     outcome = await _run_do_in_window(window_id, goal, agent=agent, computer='person')
                 finally:
                     misc_tools.end_image_collection(images_tok)
+                    misc_tools.coords_normalized.reset(do_coords_tok)
                 audit.record_tool(
                     agent,
                     audit_meta['tool_name'],

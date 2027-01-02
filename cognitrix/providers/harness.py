@@ -2295,7 +2295,14 @@ async def _stream_attempt(
                 inline_images=inline_ok,
                 documents=info.documents if info is not None else None,
                 chat=info.chat if info is not None else '')
-            if info is not None and info.images:
+        except Exception:  # noqa: BLE001 - the turn still goes ahead without them
+            logger.warning('Could not save the attachments for %s', harness.label, exc_info=True)
+            attached = []
+        if info is not None and info.images:
+            try:
+                from cognitrix.providers.base import sees_images
+
+                inline_ok = sees_images(llm)
                 extra_attached = await _stage_turn_inline_images(
                     info.images,
                     inline_images=inline_ok,
@@ -2304,9 +2311,8 @@ async def _stream_attempt(
                 )
                 if extra_attached:
                     attached = [*attached, *extra_attached]
-        except Exception:  # noqa: BLE001 - the turn still goes ahead without them
-            logger.warning('Could not save the attachments for %s', harness.label, exc_info=True)
-            attached = []
+            except Exception:  # noqa: BLE001 - preserve already-staged attachments
+                logger.warning('Could not save inline turn images for %s', harness.label, exc_info=True)
         if attached:
             new_message += '\n\n' + harness_attach.note(attached, inline_images=key == 'claude-code')
 
@@ -3642,20 +3648,25 @@ async def _stage_turn_inline_images(
         target_dir = folder if folder is not None else harness_attach._new_turn_folder(chat or 'chat')
         created_dir = folder is None
         staged: list[harness_attach.Attached] = []
-        for idx, uri in enumerate(data_uris, 1):
-            decoded = _decode_headless_image(uri, idx, allow_paths=False)
-            if decoded is None:
-                continue
-            raw, mime, _name = decoded
-            ext = _EXT_BY_MIME.get(mime, '.jpg')
-            fname = f'screenshot-{idx}{ext}'
-            path = harness_attach._write(target_dir, fname, raw)
-            b64 = (
-                base64.b64encode(raw).decode('ascii')
-                if (inline_images and mime in harness_attach.INLINE_IMAGE_TYPES)
-                else ''
-            )
-            staged.append(harness_attach.Attached(path=str(path), mime=mime, name=fname, data=b64))
+        try:
+            for idx, uri in enumerate(data_uris, 1):
+                decoded = _decode_headless_image(uri, idx, allow_paths=False)
+                if decoded is None:
+                    continue
+                raw, mime, _name = decoded
+                ext = _EXT_BY_MIME.get(mime, '.jpg')
+                fname = f'screenshot-{idx}{ext}'
+                path = harness_attach._write(target_dir, fname, raw)
+                b64 = (
+                    base64.b64encode(raw).decode('ascii')
+                    if (inline_images and mime in harness_attach.INLINE_IMAGE_TYPES)
+                    else ''
+                )
+                staged.append(harness_attach.Attached(path=str(path), mime=mime, name=fname, data=b64))
+        except Exception:
+            if created_dir and not staged:
+                shutil.rmtree(target_dir, ignore_errors=True)
+            raise
         if not staged and created_dir:
             shutil.rmtree(target_dir, ignore_errors=True)
         return staged

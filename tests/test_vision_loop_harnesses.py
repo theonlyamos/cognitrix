@@ -1455,3 +1455,719 @@ async def test_start_direct_skydive_coords_normalized_matches_gemini_harnesses(
         while run.running and time.monotonic() < deadline:
             await asyncio.sleep(0.01)
         assert observed_norm[-1] is expected_norm
+
+
+# =============================================================================
+# 9. Wave 3 audit regression tests
+# =============================================================================
+
+
+@posix_only
+async def test_warm_pool_not_parked_on_acp_error_cancelled_codex_failed_and_timeout(
+    isolated_env, tmp_path, monkeypatch
+):
+    """Finding 1: errored/cancelled/timed-out ACP, Codex (even with partial text),
+    and Claude steps must taint the session and never park it back into harness_pool."""
+    _allow_local_clis(monkeypatch)
+
+    # 1. ACP stopReason='error' and stopReason='cancelled'
+    acp_script = """
+    import json, sys, time
+    mode = sys.argv[-1]
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        method = msg.get('method')
+        rid = msg.get('id')
+        params = msg.get('params') or {}
+        if method == 'initialize':
+            sys.stdout.write(json.dumps({
+                'jsonrpc': '2.0', 'id': rid,
+                'result': {'protocolVersion': 1, 'agentCapabilities': {'promptCapabilities': {'image': True}}},
+            }) + '\\n')
+            sys.stdout.flush()
+        elif method == 'session/new':
+            sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 's-1'}}) + '\\n')
+            sys.stdout.flush()
+        elif method == 'session/prompt':
+            sid = params.get('sessionId', 's-1')
+            if mode == 'timeout':
+                time.sleep(10.0)
+            sys.stdout.write(json.dumps({
+                'jsonrpc': '2.0',
+                'method': 'session/update',
+                'params': {
+                    'sessionId': sid,
+                    'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': '{"action":"done"}'}},
+                },
+            }) + '\\n')
+            res = {'stopReason': mode}
+            if mode == 'error':
+                res['error'] = {'message': 'backend boom'}
+            sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': res}) + '\\n')
+            sys.stdout.flush()
+    """
+    for stop_mode in ('error', 'cancelled', 'timeout'):
+        fake_bin = _make_fake_cli(tmp_path, f'acp-{stop_mode}', acp_script)
+        acp_registry.save_custom_harness({
+            'id': f'acp-err-{stop_mode}',
+            'label': f'ACP {stop_mode}',
+            'command': fake_bin,
+            'args': ['--acp', stop_mode],
+            'models': ['m1'],
+            'enabled': True,
+        })
+        key = f'acp:acp-err-{stop_mode}'
+        monkeypatch.setattr(harness, 'find_program', lambda k, _k=key, _b=fake_bin: _b if k == _k else None)
+
+        driver, _ = _make_driver(sandbox=True)
+        ctx_tok = set_execution_context(ToolExecutionContext(user_id='u-err', agent_id=f'a-{stop_mode}'))
+        try:
+            llm = side.HeadlessHarnessLLM(provider=key, model='m1')
+            cfg = FastHandsConfig(step_timeout_s=0.35 if stop_mode == 'timeout' else 10.0)
+            res = await FastHandsRunner(llm=llm, config=cfg).run(driver, 1, 'Do step', max_steps=2)
+            assert res.status == 'escalated'
+            assert harness_pool.pool.idle_count(key=key) == 0
+            assert harness_pool.pool.active_count(key=key) == 0
+        finally:
+            reset_execution_context(ctx_tok)
+
+    # 2. Codex turn/completed status='failed' WITH partial agentMessage text
+    codex_fail_script = """
+    import json, sys
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        method = msg.get('method')
+        rid = msg.get('id')
+        params = msg.get('params') or {}
+        if method == 'initialize':
+            sys.stdout.write(json.dumps({'id': rid, 'result': {'serverInfo': {'name': 'fake-codex'}}}) + '\\n')
+            sys.stdout.flush()
+        elif method == 'thread/start':
+            sys.stdout.write(json.dumps({'id': rid, 'result': {'thread': {'id': 'th-fail'}}}) + '\\n')
+            sys.stdout.flush()
+        elif method == 'turn/start':
+            tid = params.get('threadId', 'th-fail')
+            sys.stdout.write(json.dumps({'id': rid, 'result': {'turn': {'id': 'turn-1'}}}) + '\\n')
+            sys.stdout.write(json.dumps({
+                'method': 'item/completed',
+                'params': {'threadId': tid, 'item': {'id': 'm1', 'type': 'agentMessage', 'text': '{"action":"done","summary":"partial"}'}},
+            }) + '\\n')
+            sys.stdout.write(json.dumps({
+                'method': 'turn/completed',
+                'params': {'threadId': tid, 'turn': {'id': 'turn-1', 'status': 'failed', 'error': {'message': 'quota exploded'}}},
+            }) + '\\n')
+            sys.stdout.flush()
+    """
+    fake_codex = _make_fake_cli(tmp_path, 'codex-partial-fail', codex_fail_script)
+    monkeypatch.setattr(harness, 'find_program', lambda k: fake_codex if k == 'codex' else None)
+
+    ctx_tok = set_execution_context(ToolExecutionContext(user_id='u-codex-fail', agent_id='a-codex-fail'))
+    try:
+        llm = side.HeadlessHarnessLLM(provider='codex', model='gpt-5.4-mini')
+        async with HarnessVisionSession(llm) as sess:
+            step_res = await sess.step('Click Go')
+            assert step_res.error == 'quota exploded'
+            assert step_res.finish_reason == 'error'
+            assert sess._tainted is True
+        assert harness_pool.pool.idle_count(key='codex') == 0
+        assert harness_pool.pool.active_count(key='codex') == 0
+    finally:
+        reset_execution_context(ctx_tok)
+
+
+@posix_only
+async def test_partial_start_failure_and_cancelled_acquire_cleanup(isolated_env, tmp_path, monkeypatch):
+    """Finding 2: partial start() failures clean up temp dirs & pool slots;
+    cancellation during pool.acquire() does not leak a pool slot."""
+    _allow_local_clis(monkeypatch)
+
+    # 1. Claude spawn fails after tmp_dir is created -> tmp_dir cleaned up
+    dying_claude = _make_fake_cli(tmp_path, 'dying-claude', 'import sys; sys.exit(2)\n')
+    monkeypatch.setattr(harness, 'find_program', lambda k: dying_claude if k == 'claude-code' else None)
+    sess_cc = HarnessVisionSession(side.HeadlessHarnessLLM(provider='claude-code', model='claude-haiku-5-5'))
+    created_dirs: list[str] = []
+    orig_mkdtemp = __import__('tempfile').mkdtemp
+
+    def track_mkdtemp(*a, **kw):
+        d = orig_mkdtemp(*a, **kw)
+        created_dirs.append(d)
+        return d
+
+    monkeypatch.setattr('cognitrix.computer.vision_loop.tempfile.mkdtemp', track_mkdtemp)
+    orig_spawn = harness._spawn
+    monkeypatch.setattr(
+        harness,
+        '_spawn',
+        lambda *a, **kw: (_ for _ in ()).throw(OSError('claude spawn failed')),
+    )
+    with pytest.raises(OSError, match='claude spawn failed'):
+        await sess_cc.start()
+    assert created_dirs and not os.path.exists(created_dirs[-1])
+    monkeypatch.setattr(harness, '_spawn', orig_spawn)
+
+    # 2. ACP session/new fails after spawning -> pool slot torn down, no owned tmp cwd left behind
+    from cognitrix.providers import harness_rpc
+
+    fail_new_acp = _make_fake_cli(
+        tmp_path,
+        'fail-new-acp',
+        """
+        import json, sys
+        for raw in sys.stdin:
+            line = raw.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            rid = msg.get('id')
+            method = msg.get('method')
+            if method == 'initialize':
+                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': 1}}) + '\\n')
+            elif method == 'session/new':
+                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32000, 'message': 'no session'}}) + '\\n')
+            sys.stdout.flush()
+        """,
+    )
+    monkeypatch.setattr(harness, 'find_program', lambda k: fail_new_acp if k == 'antigravity-cli' else None)
+    ctx_tok = set_execution_context(ToolExecutionContext(user_id='u-failstart', agent_id='a-failstart'))
+    try:
+        sess_acp = HarnessVisionSession(side.HeadlessHarnessLLM(provider='antigravity-cli', model='gemini-3.8-flash-medium'))
+        with pytest.raises(harness_rpc.RpcError, match='no session'):
+            await sess_acp.start()
+        assert harness_pool.pool.active_count(key='antigravity-cli') == 0
+        assert harness_pool.pool.idle_count(key='antigravity-cli') == 0
+    finally:
+        reset_execution_context(ctx_tok)
+
+    # 3. Cancelling start() while pool.acquire() is blocked in a thread releases the acquired entry
+    entered = __import__('threading').Event()
+    proceed = __import__('threading').Event()
+    released_entries: list[tuple[Any, bool]] = []
+    fake_entry = SimpleNamespace(peer=SimpleNamespace(closed=False), peer_task=None, proc=None)
+
+    def slow_acquire(*a, **kw):
+        entered.set()
+        proceed.wait(timeout=3.0)
+        return fake_entry
+
+    def fake_release(entry, *, session_id=None, reusable=True):
+        released_entries.append((entry, reusable))
+        return True
+
+    monkeypatch.setattr(harness_pool.pool, 'can_pool', lambda k, rpc=True: True)
+    monkeypatch.setattr(harness_pool.pool, 'acquire', slow_acquire)
+    monkeypatch.setattr(harness_pool.pool, 'release', fake_release)
+
+    ctx_tok = set_execution_context(ToolExecutionContext(user_id='u-cancel-acq', agent_id='a-cancel-acq'))
+    try:
+        sess_cancel = HarnessVisionSession(side.HeadlessHarnessLLM(provider='antigravity-cli', model='gemini-3.8-flash-medium'))
+        task = asyncio.create_task(sess_cancel.start())
+        await asyncio.to_thread(entered.wait, 2.0)
+        task.cancel()
+        proceed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.05)
+        assert len(released_entries) == 1
+        assert released_entries[0][0] is fake_entry
+    finally:
+        reset_execution_context(ctx_tok)
+
+
+def test_recursive_resolve_fast_hands_llm_bare_setting_not_applied_to_fallback_api_provider(
+    isolated_env, monkeypatch
+):
+    """Finding 3: bare COGNITRIX_FAST_HANDS_MODEL must not be re-parsed against
+    a fallback API provider during recursive resolve_fast_hands_llm(resolved_bg)."""
+    _deny_local_clis(monkeypatch, caller_only=True)
+    app_settings.set_many({'COGNITRIX_FAST_HANDS_MODEL': 'claude-opus-5-6'})
+    monkeypatch.setattr(provider_catalog, 'allowed', lambda p, r=None: True)
+    monkeypatch.setattr(
+        side,
+        'background_llm',
+        lambda _parent: (LLM(provider='openai', model='gpt-5.4', api_key='sk-test'), 'api fallback'),
+    )
+
+    parent = LLM(provider='claude-code', model='claude-sonnet-5-6')
+    resolved = resolve_fast_hands_llm(parent)
+    assert resolved is not None
+    assert resolved.provider == 'openai'
+    assert resolved.model == 'gpt-5.4-mini'
+    assert 'claude' not in resolved.model.lower()
+
+
+def test_host_cli_denied_fails_closed_on_exception_and_non_trusted_local(monkeypatch):
+    """Finding 4: _host_cli_denied() must return True on exceptions or any mode != TRUSTED_LOCAL."""
+    from cognitrix.computer.vision_loop import _host_cli_denied
+
+    # 1. Both TRUSTED_LOCAL -> False
+    _allow_local_clis(monkeypatch)
+    assert _host_cli_denied() is False
+
+    # 2. Server mode not TRUSTED_LOCAL (e.g. None or unexpected value) -> True
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', lambda: None)
+    assert _host_cli_denied() is True
+
+    # 3. Caller mode DENY -> True
+    _allow_local_clis(monkeypatch)
+    monkeypatch.setattr('cognitrix.tools.utils.caller_host_process_mode', lambda: HostProcessMode.DENY)
+    assert _host_cli_denied() is True
+
+    # 4. Exception raised -> fails closed (True)
+    def boom():
+        raise RuntimeError('security check exploded')
+
+    monkeypatch.setattr('cognitrix.tools.utils.signed_in_host_process_mode', boom)
+    assert _host_cli_denied() is True
+
+
+async def test_abort_unblocks_in_flight_acp_codex_and_claude_waits_immediately(isolated_env):
+    """Finding 6: abort() closes Peer (ACP/Codex) and pushes None into _queue (Claude)
+    so pending awaits unblock immediately even if the subprocess never closes stdout."""
+    from cognitrix.providers import acp_protocol, harness_rpc
+
+    class _DummyStdin:
+        def write(self, data):
+            return len(data)
+
+        def flush(self):
+            pass
+
+    class _DummyProc:
+        def __init__(self):
+            self.stdin = _DummyStdin()
+            self.detached = False
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            pass
+
+    # 1. ACP mode: abort() closes Peer so in-flight session/prompt unblocks immediately
+    acp_sess = HarnessVisionSession(side.HeadlessHarnessLLM(provider='antigravity-cli', model='m1'))
+    acp_sess._started = True
+    acp_sess._mode = 'acp'
+    acp_sess.session_id = 'acp-s1'
+    acp_sess._acp_caps = acp_protocol.extract_capabilities({'protocolVersion': 1}, generation=1)
+    acp_sess._peer = harness_rpc.Peer(_DummyProc(), asyncio.Queue(), jsonrpc=True, on_close=acp_sess._on_peer_close)
+    acp_task = asyncio.create_task(acp_sess.step('click button', timeout_s=30.0))
+    await asyncio.sleep(0.05)
+    t0 = time.monotonic()
+    acp_sess.abort()
+    with pytest.raises(harness_rpc.Closed):
+        await acp_task
+    assert time.monotonic() - t0 < 1.0
+    assert acp_sess._peer.closed is True
+
+    # 2. Codex mode: abort() closes Peer so in-flight turn/start unblocks immediately
+    codex_sess = HarnessVisionSession(side.HeadlessHarnessLLM(provider='codex', model='m1'))
+    codex_sess._started = True
+    codex_sess._mode = 'codex'
+    codex_sess.session_id = 'codex-t1'
+    codex_sess._peer = harness_rpc.Peer(_DummyProc(), asyncio.Queue(), jsonrpc=False, on_close=codex_sess._on_peer_close)
+    codex_task = asyncio.create_task(codex_sess.step('click button', timeout_s=30.0))
+    await asyncio.sleep(0.05)
+    t1 = time.monotonic()
+    codex_sess.abort()
+    with pytest.raises(harness_rpc.Closed):
+        await codex_task
+    assert time.monotonic() - t1 < 1.0
+    assert codex_sess._peer.closed is True
+
+    # 3. Claude mode: abort() pushes None into _queue so step() unblocks immediately
+    claude_sess = HarnessVisionSession(side.HeadlessHarnessLLM(provider='claude-code', model='m1'))
+    claude_sess._started = True
+    claude_sess._mode = 'claude'
+    claude_sess._queue = asyncio.Queue()
+    claude_sess._proc = _DummyProc()
+    # Stub _write_stdin so step() enters queue.get() wait
+    orig_write = harness._write_stdin
+    harness._write_stdin = lambda proc, payload: True
+    try:
+        claude_task = asyncio.create_task(claude_sess.step('click button', timeout_s=30.0))
+        await asyncio.sleep(0.05)
+        t2 = time.monotonic()
+        claude_sess.abort()
+        with pytest.raises(RuntimeError, match='ended before answering'):
+            await claude_task
+        assert time.monotonic() - t2 < 1.0
+    finally:
+        harness._write_stdin = orig_write
+
+
+async def test_stale_codex_turn_completed_ignored_while_turn_start_in_flight():
+    """Finding 7: stale turn/completed with non-empty turnId must be ignored while
+    turn/start is in flight (_turn_started=True, _active_turn_id='')."""
+    sess = HarnessVisionSession(side.HeadlessHarnessLLM(provider='codex', model='gpt-5.4-mini'))
+    sess.session_id = 'th-1'
+    sess._turn_started = True
+    sess._active_turn_id = ''
+    sess._codex_done = asyncio.get_running_loop().create_future()
+
+    # Stale turn/completed from an earlier turn carries a non-empty turnId -> must be ignored!
+    sess._on_codex_notification(
+        'turn/completed',
+        {'threadId': 'th-1', 'turn': {'id': 'stale-turn-99', 'status': 'completed'}},
+    )
+    assert not sess._codex_done.done()
+
+    # Once active turn id is bound, mismatched turnId is still ignored
+    sess._active_turn_id = 'turn-100'
+    sess._on_codex_notification(
+        'turn/completed',
+        {'threadId': 'th-1', 'turn': {'id': 'stale-turn-99', 'status': 'completed'}},
+    )
+    assert not sess._codex_done.done()
+
+    # Matching active turnId resolves _codex_done
+    sess._on_codex_notification(
+        'turn/completed',
+        {'threadId': 'th-1', 'turn': {'id': 'turn-100', 'status': 'completed'}},
+    )
+    assert sess._codex_done.done()
+    assert sess._codex_done.result() == 'completed'
+
+
+async def test_run_direct_show_single_deadline_and_honors_fast_hands_model_setting(
+    isolated_env, monkeypatch
+):
+    """Finding 8: _run_direct_show uses one shared deadline covering start() + step(),
+    and does not override COGNITRIX_FAST_HANDS_MODEL with a synthesized fast_llm override."""
+    _allow_local_clis(monkeypatch)
+    png_buf = io.BytesIO()
+    Image.new('RGB', (200, 150), (240, 240, 240)).save(png_buf, format='PNG')
+    shot_uri = 'data:image/png;base64,' + base64.b64encode(png_buf.getvalue()).decode('ascii')
+
+    def fake_look(**kw):
+        misc_tools.queue_image(shot_uri)
+        return ToolOutcome.success("Window 42 'App', snapshot s1.\n[0] Button 'Submit' at (120,80)\n")
+
+    monkeypatch.setattr(computer_tools, 'look_at_window', fake_look)
+    monkeypatch.setattr(qa, '_run_show_on_screen', lambda *, parent, **kw: asyncio.sleep(0, result=ToolOutcome.success('Shown.')))
+
+    # 1. Single deadline: start() hangs longer than timeout -> bounded by timeout, falls back cleanly
+    aborted = []
+    closed = []
+
+    class _SlowStartSession:
+        def __init__(self, llm, **kw):
+            self._tainted = False
+            self._aborted = False
+
+        async def start(self):
+            await asyncio.sleep(10.0)
+
+        async def step(self, *a, **kw):
+            raise AssertionError('step() must not run after start() times out')
+
+        def abort(self):
+            self._aborted = True
+            aborted.append(True)
+
+        async def close(self, *, reusable=True):
+            closed.append(reusable)
+
+    monkeypatch.setattr('cognitrix.computer.vision_loop.HarnessVisionSession', _SlowStartSession)
+
+    agent = Agent(
+        id='asst-show-dl',
+        name='Assistant',
+        owner_id='u1',
+        system_prompt='Base.',
+        llm=LLM(provider='antigravity-cli', model='gemini-4-carbon-high'),
+    )
+    t0 = time.monotonic()
+    out = await qa._run_direct_show(
+        agent,
+        42,
+        'Submit button',
+        fast_llm=side.HeadlessHarnessLLM(provider='antigravity-cli', model='gemini-3.8-flash-medium'),
+        timeout=0.2,
+    )
+    elapsed = time.monotonic() - t0
+    assert out.status == 'success'
+    assert elapsed < 1.5
+    assert aborted == [True]
+    assert closed == [False]
+
+    # 2. COGNITRIX_FAST_HANDS_MODEL setting is NOT overridden by synthesized raw harness override_str
+    app_settings.set_many({'COGNITRIX_FAST_HANDS_MODEL': 'openai:gpt-5.4-mini'})
+    seen_overrides: list[str | None] = []
+
+    async def fake_openai_llm(prompt, **kw):
+        return LLMResponse(chunks=[json.dumps({'kind': 'note', 'x': 50, 'y': 60, 'label': 'OpenAI picked'})])
+
+    fake_openai = SimpleNamespace(provider='openai', model='gpt-5.4-mini', __call__=fake_openai_llm)
+
+    def spy_resolve(parent_llm, *, model_override=None, **kw):
+        seen_overrides.append(model_override)
+        return fake_openai_llm
+
+    monkeypatch.setattr('cognitrix.computer.vision_loop.resolve_fast_hands_llm', spy_resolve)
+    raw_harness_fast = LLM(provider='claude-code', model='claude-haiku-5-5')
+    out2 = await qa._run_direct_show(agent, 42, 'Submit button', fast_llm=raw_harness_fast, timeout=2.0)
+    assert out2.status == 'success'
+    assert seen_overrides == [None]
+    _ = fake_openai
+
+
+@posix_only
+async def test_stage_turn_inline_images_failure_preserves_user_attachments_and_cleans_dir(
+    isolated_env, tmp_path, monkeypatch
+):
+    """Finding 9: failure in _stage_turn_inline_images preserves already-staged user attachments
+    and cleans up newly created target_dir when nothing was staged."""
+    from cognitrix.providers import harness_attach
+
+    # 1. _stage_turn_inline_images _write_all cleans up created target_dir on exception
+    created_dir = tmp_path / 'cli-attachments' / 'turn-boom'
+
+    def fake_new_folder(_chat):
+        created_dir.mkdir(parents=True, exist_ok=True)
+        return created_dir
+
+    monkeypatch.setattr(harness_attach, '_new_turn_folder', fake_new_folder)
+    monkeypatch.setattr(
+        harness_attach,
+        '_write',
+        lambda *a, **kw: (_ for _ in ()).throw(OSError('disk full')),
+    )
+    png_buf = io.BytesIO()
+    Image.new('RGB', (16, 16), (10, 20, 30)).save(png_buf, format='PNG')
+    shot_uri = 'data:image/png;base64,' + base64.b64encode(png_buf.getvalue()).decode('ascii')
+
+    with pytest.raises(OSError, match='disk full'):
+        await harness._stage_turn_inline_images((shot_uri,), chat='c1')
+    assert not created_dir.exists()
+
+    # 2. In harness._stream_attempt(), _stage_turn_inline_images failure preserves user attachments
+    _allow_local_clis(monkeypatch)
+    log_path = tmp_path / 'preserve_attach.jsonl'
+    replies_path = tmp_path / 'preserve_attach_replies.json'
+    fake_claude = _make_fake_cli(
+        tmp_path,
+        'preserve-claude',
+        f"""
+        import json, sys
+        for raw in sys.stdin:
+            line = raw.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            with open({str(log_path)!r}, 'a', encoding='utf-8') as f:
+                f.write(json.dumps(msg) + '\\n')
+            sys.stdout.write(json.dumps({{'type': 'result', 'subtype': 'success', 'is_error': False, 'result': 'ok'}}) + '\\n')
+            sys.stdout.flush()
+        """,
+    )
+    monkeypatch.setattr(harness, 'find_program', lambda k: fake_claude if k == 'claude-code' else None)
+
+    user_file = tmp_path / 'notes.txt'
+    user_file.write_text('important user attachment', encoding='utf-8')
+    user_att = harness_attach.Attached(path=str(user_file), mime='text/plain', name='notes.txt', data='')
+
+    async def fake_stage(**kw):
+        return [user_att]
+
+    async def failing_inline_stage(*a, **kw):
+        raise RuntimeError('inline image staging failed')
+
+    monkeypatch.setattr(harness_attach, 'stage', fake_stage)
+    monkeypatch.setattr(harness, '_stage_turn_inline_images', failing_inline_stage)
+
+    llm = LLM(provider='claude-code', model='claude-sonnet-5-6')
+    messages = [{'role': 'user', 'content': 'Read my file'}]
+    tok = harness.turn.set(harness.TurnInfo(
+        session_id=None,
+        folders=(SimpleNamespace(root=tmp_path, path=tmp_path, label='tmp', writable=True, primary=True),),
+        host_process_mode=HostProcessMode.TRUSTED_LOCAL,
+        chat='sess-preserve-att',
+        images=(shot_uri,),
+    ))
+    try:
+        out_chunks = [r.llm_response async for r in harness.stream(llm, messages) if r.llm_response]
+    finally:
+        harness.turn.reset(tok)
+
+    assert any('ok' in c for c in out_chunks)
+    logged = log_path.read_text(encoding='utf-8')
+    assert 'notes.txt' in logged
+    _ = replies_path
+
+
+@posix_only
+async def test_acp_prompt_image_false_logs_onetime_warning(isolated_env, tmp_path, monkeypatch, caplog):
+    """Finding 11: ACP agent advertising prompt_image=False logs one-time warning per session."""
+    _allow_local_clis(monkeypatch)
+    no_img_acp = _make_fake_cli(
+        tmp_path,
+        'no-img-acp',
+        """
+        import json, sys
+        for raw in sys.stdin:
+            line = raw.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            rid = msg.get('id')
+            method = msg.get('method')
+            params = msg.get('params') or {}
+            if method == 'initialize':
+                sys.stdout.write(json.dumps({
+                    'jsonrpc': '2.0', 'id': rid,
+                    'result': {'protocolVersion': 1, 'agentCapabilities': {'promptCapabilities': {'image': False}}},
+                }) + '\\n')
+            elif method == 'session/new':
+                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'sessionId': 's-noimg'}}) + '\\n')
+            elif method == 'session/prompt':
+                sid = params.get('sessionId', 's-noimg')
+                sys.stdout.write(json.dumps({
+                    'jsonrpc': '2.0', 'method': 'session/update',
+                    'params': {'sessionId': sid, 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': '{"action":"done"}'}}},
+                }) + '\\n')
+                sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': {'stopReason': 'end_turn'}}) + '\\n')
+            sys.stdout.flush()
+        """,
+    )
+    monkeypatch.setattr(harness, 'find_program', lambda k: no_img_acp if k == 'opencode' else None)
+
+    png_buf = io.BytesIO()
+    Image.new('RGB', (16, 16), (0, 0, 0)).save(png_buf, format='PNG')
+    b64 = base64.b64encode(png_buf.getvalue()).decode('ascii')
+
+    with caplog.at_level('WARNING', logger='cognitrix.log'):
+        async with HarnessVisionSession(side.HeadlessHarnessLLM(provider='opencode', model='m1')) as sess:
+            await sess.step('step 1', image_b64=b64)
+            await sess.step('step 2', image_b64=b64)
+
+    warnings = [r for r in caplog.records if 'does not advertise prompt_image support' in r.getMessage()]
+    assert len(warnings) == 1
+
+
+@posix_only
+async def test_stop_pill_watcher_during_start_and_oneshot_fallback(isolated_env, tmp_path, monkeypatch):
+    """Finding 5: stop watcher cancels hung start() and one-shot complete_headless fallback
+    even when stop_check is None (via driver._stopped / Stop pill)."""
+    _allow_local_clis(monkeypatch)
+
+    # 1. Stop during start() (ACP initialize hangs)
+    hang_init = _make_fake_cli(
+        tmp_path,
+        'hang-init-acp',
+        'import sys, time\nfor _ in sys.stdin:\n    time.sleep(30.0)\n',
+    )
+    monkeypatch.setattr(harness, 'find_program', lambda k: hang_init if k == 'antigravity-cli' else None)
+    driver1, _ = _make_driver(sandbox=True)
+
+    async def flip_stop_1():
+        await asyncio.sleep(0.2)
+        driver1._stopped = True
+
+    t0 = time.monotonic()
+    flipper = asyncio.create_task(flip_stop_1())
+    res1 = await FastHandsRunner(
+        llm=side.HeadlessHarnessLLM(provider='antigravity-cli', model='gemini-3.8-flash-medium'),
+        config=FastHandsConfig(step_timeout_s=20.0),
+    ).run(driver1, 1, 'Stop during start', max_steps=2)
+    await flipper
+    assert res1.status == 'stopped'
+    assert time.monotonic() - t0 < 3.0
+
+    # 2. Stop during one-shot complete_headless fallback with stop_check=None
+    broken_acp = _make_fake_cli(tmp_path, 'broken-acp-stop', 'import sys; sys.exit(1)\n')
+    monkeypatch.setattr(harness, 'find_program', lambda k: broken_acp if k == 'opencode' else None)
+
+    async def slow_oneshot(*a, **kw):
+        await asyncio.sleep(20.0)
+        return LLMResponse(chunks=['{"action":"done"}'])
+
+    monkeypatch.setattr(harness, 'complete_headless', slow_oneshot)
+    driver2, _ = _make_driver(sandbox=True)
+
+    async def flip_stop_2():
+        await asyncio.sleep(0.2)
+        driver2._stopped = True
+
+    t1 = time.monotonic()
+    flipper2 = asyncio.create_task(flip_stop_2())
+    res2 = await FastHandsRunner(
+        llm=side.HeadlessHarnessLLM(provider='opencode', model='google/gemini-3.5-flash-lite'),
+        config=FastHandsConfig(step_timeout_s=20.0),
+    ).run(driver2, 1, 'Stop during fallback', max_steps=2)
+    await flipper2
+    assert res2.status == 'stopped'
+    assert time.monotonic() - t1 < 3.0
+
+
+async def test_direct_skydive_worker_sets_coords_normalized_for_do_and_escalates_screenshot(
+    isolated_env, monkeypatch
+):
+    """Finding 10: _direct_skydive_worker sets misc_tools.coords_normalized around
+    _run_do_in_window based on agent.llm and preserves escalation screenshot attachment."""
+    app_settings.set_many({'COGNITRIX_QUICK_ASK_AUTO_ESCALATE_VISION': True})
+    monkeypatch.setattr(qa, '_lookup_driver_window', lambda wid: (WindowInfo(wid, 'Editor', 'code', 1), True))
+    monkeypatch.setattr(
+        qa,
+        '_authorize_direct_tool',
+        lambda **kw: asyncio.sleep(0, result=(None, {'tool_name': 'Do In Window', 'args': kw['args'], 'risk': 'low'})),
+    )
+
+    png_buf = io.BytesIO()
+    Image.new('RGB', (120, 80), (128, 128, 128)).save(png_buf, format='PNG')
+    masked_uri = 'data:image/png;base64,' + base64.b64encode(png_buf.getvalue()).decode('ascii')
+
+    observed_do_coords: list[bool] = []
+    captured_escalations: list[ContinueTurn] = []
+
+    async def fake_do_in_window(window_id, goal, *, agent, computer='person'):
+        observed_do_coords.append(misc_tools.coords_normalized.get())
+        misc_tools.queue_image(masked_uri)
+        return ToolOutcome.failure(
+            'vision_loop_escalated',
+            'Status: escalated | Needs manual step.',
+        )
+
+    async def fake_session_call(self, message, ag, *, output=None, **kwargs):
+        captured_escalations.append(message)
+        if output:
+            await output({'type': 'generate', 'content': 'Handled escalation.'})
+
+    monkeypatch.setattr(qa, '_run_do_in_window', fake_do_in_window)
+    monkeypatch.setattr(Session, '__call__', fake_session_call)
+
+    for idx, (agent_llm, expected_norm) in enumerate([
+        (LLM(provider='antigravity-cli', model='gemini-3.8-flash-medium'), True),
+        (LLM(provider='claude-code', model='claude-haiku-5-5'), False),
+    ]):
+        agent = Agent(
+            id=f'asst-do-coord-{idx}',
+            name='Assistant',
+            owner_id='u1',
+            system_prompt='Base.',
+            llm=agent_llm,
+            tools=[Tool(name='Do In Window', description='Run vision loop', category='system', parameters={}, required_params=[])],
+        )
+        sess = Session(id=f'sess-do-coord-{idx}', agent_id=agent.id, user_id='u1')
+        run = qa.start_direct_skydive(
+            user_key='u1',
+            agent=agent,
+            session=sess,
+            tool_context=ToolExecutionContext(session_id=sess.id, user_id='u1', agent_id=agent.id),
+            window_id=99,
+            goal='Click button',
+            kind='do',
+            app='Editor',
+        )
+        deadline = time.monotonic() + 3.0
+        while run.running and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        assert run.status == 'complete'
+        assert observed_do_coords[-1] is expected_norm
+        assert isinstance(captured_escalations[-1], ContinueTurn)
+        assert captured_escalations[-1].images == (masked_uri,)
