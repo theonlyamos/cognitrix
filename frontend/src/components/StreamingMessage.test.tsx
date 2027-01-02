@@ -953,6 +953,46 @@ describe('Phase 2 server block matching & turn-scoped state (M1, H2)', () => {
     expect(hostNodes[1].textContent).toContain('Second Widget');
   });
 
+  it('preserves ordering for repeated explicit fence IDs in a later tool round without reversing server blocks', async () => {
+    recordingPool([]);
+    const firstSource = 'export default () => <Metric label="Metrics First" value="101" />;';
+    const secondSource = 'export default () => <Metric label="Metrics Second" value="202" />;';
+    // Round 1 used id="metrics"; Round 2 emits two fences with id="metrics".
+    // Local parser allocates `metrics` and `metrics-2`, while server allocated `metrics-2` and `metrics-3`.
+    const content = [
+      '```cognitrix-ui id="metrics"',
+      firstSource,
+      '```',
+      '```cognitrix-ui id="metrics"',
+      secondSource,
+      '```',
+    ].join('\n');
+
+    const { container } = render(
+      wrap(
+        <StreamingMessage
+          stableId="msg-round2-repeated-explicit"
+          sessionId="sess-round2-explicit"
+          content={content}
+          streaming={false}
+          uiBlocks={{
+            'metrics-2': { blockId: 'metrics-2', source: firstSource, rev: 1, complete: true, hydrations: {} },
+            'metrics-3': { blockId: 'metrics-3', source: secondSource, rev: 1, complete: true, hydrations: {} },
+          }}
+        />,
+      ),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Metrics First')).toBeInTheDocument();
+      expect(screen.getByText('Metrics Second')).toBeInTheDocument();
+    });
+    const hostNodes = Array.from(container.querySelectorAll('[data-streaming-ui-block]'));
+    expect(hostNodes.map((n) => n.getAttribute('data-streaming-ui-block'))).toEqual(['metrics-2', 'metrics-3']);
+    expect(hostNodes[0].textContent).toContain('Metrics First');
+    expect(hostNodes[1].textContent).toContain('Metrics Second');
+  });
+
   it('waits for server completion before finalizing server source when raw closing fence arrives first', async () => {
     recordingPool([]);
     const partialSource = 'export default function App() { return <Metric label="Deferred" value={total} />; }';

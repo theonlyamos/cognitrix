@@ -245,15 +245,20 @@ export function partitionStreamingSegments(content: string): StreamingSegment[] 
 
   const allocateBlockId = (requested: string | undefined): { blockId: string; generatedId: boolean } => {
     blockCounter += 1;
-    const generatedId = cleanFenceBlockId(requested).length === 0;
     const base = sanitizeFenceBlockId(requested, blockCounter);
     let candidate = base;
     let suffix = 2;
+    let suffixed = false;
     while (usedBlockIds.has(candidate)) {
       candidate = `${base.slice(0, 58)}-${suffix}`;
       suffix += 1;
+      suffixed = true;
     }
     usedBlockIds.add(candidate);
+    // Treat both unnamed fences and message-local collision-renamed explicit
+    // IDs (e.g. a second `id="metrics"` becoming `metrics-2`) as non-canonical
+    // so later tool rounds don't misalign against turn-wide server suffixes.
+    const generatedId = cleanFenceBlockId(requested).length === 0 || suffixed;
     return { blockId: candidate, generatedId };
   };
 
@@ -379,16 +384,26 @@ export function matchUiSegmentsToServerBlocks(
   if (serverBlocks.length === 0) return { matches, unmatched: [] };
   const uiSegments = segments.filter((s): s is UiSegment => s.kind === 'ui');
   const claimed = new Set<string>();
-  // Only exact-match fences with explicit author IDs; message-local generated
-  // IDs (ui-block-1, ui-block-2, ...) can overlap numerically with a later tool
-  // round's server-assigned IDs (ui-block-2, ui-block-3) and must match in order.
-  for (const segment of uiSegments) {
+  // Only exact-match fences with non-colliding explicit author IDs; message-local
+  // generated IDs (ui-block-1, ui-block-2, ...) and collision-renamed explicit IDs
+  // (e.g. repeated `id="metrics"` -> `metrics-2`) can overlap with a later tool
+  // round's server-assigned IDs (metrics-2, metrics-3) and must match in order.
+  for (let segIdx = 0; segIdx < uiSegments.length; segIdx += 1) {
+    const segment = uiSegments[segIdx];
     if (segment.generatedId) continue;
     const exact = uiBlocks?.[segment.blockId];
-    if (exact && !claimed.has(exact.blockId)) {
-      matches.set(segment, exact);
-      claimed.add(exact.blockId);
-    }
+    if (!exact || claimed.has(exact.blockId)) continue;
+    // Also guard against a later literal `id="metrics-2"` stealing an earlier
+    // unmatched `id="metrics"` fence's turn-wide collision-renamed server block.
+    const stolenFromEarlier = uiSegments.slice(0, segIdx).some((earlier) => {
+      if (matches.has(earlier)) return false;
+      const prefix = `${earlier.blockId.slice(0, 58)}-`;
+      if (!exact.blockId.startsWith(prefix)) return false;
+      return /^\d+$/.test(exact.blockId.slice(prefix.length));
+    });
+    if (stolenFromEarlier) continue;
+    matches.set(segment, exact);
+    claimed.add(exact.blockId);
   }
   const remaining = serverBlocks.filter((block) => !claimed.has(block.blockId));
   for (const segment of uiSegments) {
