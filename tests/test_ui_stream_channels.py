@@ -296,6 +296,122 @@ async def test_channel_uses_persisted_ui_blocks_and_preserves_show_card(db):
     _assert_clean_lowered(text_body, expect_fallback_phrase='Interactive 3D globe summary (persisted)')
 
 
+async def test_channel_preserves_unnamed_ui_block_correspondence_across_flushes(db):
+    from cognitrix.channels.base import Transport
+
+    class RecordingTransport(Transport):
+        kind = 'telegram'
+        text_limit = 3800
+
+        def __init__(self) -> None:
+            self.sent: list[tuple[str, list[Any]]] = []
+
+        async def check(self):
+            raise NotImplementedError
+
+        async def run(self, handlers):
+            raise NotImplementedError
+
+        async def send(self, chat_id, text, buttons=None, thread_id=''):
+            self.sent.append((text, list(buttons or [])))
+            return str(len(self.sent))
+
+        async def edit(self, chat_id, message_ref, text):
+            return None
+
+    card = normalize_card({
+        'title': 'Checkpoint',
+        'fields': [{'label': 'Status', 'value': 'Ready'}],
+    })
+
+    class MultiFlushSession:
+        def __init__(self) -> None:
+            self.id = 'sess-multi-flush'
+            self.chat: list[dict[str, Any]] = []
+            self.last_turn_error = None
+            self.token_usage: dict[str, Any] = {}
+
+        async def __call__(self, *_args, output=None, **_kwargs):
+            if output is None:
+                return
+            # Fragment 1: unnamed block A -> ui-block-1, followed by show_card flush.
+            await output({
+                'type': 'generate',
+                'content': '```cognitrix-ui\n<Metric label="A" value="1" />\n```\n',
+            })
+            await output({
+                'type': 'ui_block_patch',
+                'block_id': 'ui-block-1',
+                'complete': True,
+                'markdown_fallback': 'A fallback',
+            })
+            await output({'type': 'tool', 'status': 'completed', 'outcome': {'card': card}})
+            # Fragment 2: two more unnamed blocks -> ui-block-2 and ui-block-3.
+            await output({
+                'type': 'generate',
+                'content': (
+                    '```cognitrix-ui\n<Metric label="B" value="2" />\n```\n\n'
+                    '```cognitrix-ui\n<Metric label="C" value="3" />\n```\n'
+                ),
+            })
+            await output({
+                'type': 'ui_block_patch',
+                'block_id': 'ui-block-2',
+                'complete': True,
+                'markdown_fallback': 'B fallback',
+            })
+            await output({
+                'type': 'ui_block_patch',
+                'block_id': 'ui-block-3',
+                'complete': True,
+                'markdown_fallback': 'C fallback',
+            })
+
+        async def save(self) -> None:
+            return None
+
+    channel = ChatChannel(
+        user_id='u1',
+        kind='telegram',
+        bot_token='tok',
+        chat_id='c1',
+        peer_id='p1',
+        link_code='',
+    )
+    await channel.save()
+    channel = await ChatChannel.get(channel.id)
+
+    transport = RecordingTransport()
+    service = ChannelService(transport_factory=lambda _c: transport)
+    service._transports[channel.id] = transport
+    service._connected.add(channel.id)
+    service._agent = lambda _c: _async(SimpleNamespace(name='Helper', id='a1'))
+    service._session = lambda _c, _a: _async(MultiFlushSession())
+
+    await service._on_message(channel.id, _msg('show multi-flush blocks'))
+    await service._turns[channel.id]
+
+    assert len(transport.sent) == 3
+    assert transport.sent[0][0].strip() == 'A fallback'
+    assert transport.sent[1][0] == card_to_markdown(card, numbered_buttons=False)
+    assert transport.sent[2][0].strip() == 'B fallback\n\nC fallback'
+
+    # Also verify direct fragment lowering without an explicit offset never duplicates block 2.
+    from cognitrix.ui_stream.prompt import lower_ui_blocks_to_markdown
+    fragment = (
+        '```cognitrix-ui\n<Metric label="B" value="2" />\n```\n'
+        '```cognitrix-ui\n<Metric label="C" value="3" />\n```\n'
+    )
+    lowered = lower_ui_blocks_to_markdown(
+        fragment,
+        ui_blocks=[
+            {'block_id': 'ui-block-2', 'markdown_fallback': 'B fallback'},
+            {'block_id': 'ui-block-3', 'markdown_fallback': 'C fallback'},
+        ],
+    )
+    assert lowered.strip() == 'B fallback\nC fallback'
+
+
 async def test_channel_falls_back_to_session_chat_ui_blocks(db):
     from cognitrix.channels.base import Transport
 
@@ -560,6 +676,18 @@ def test_stream_markdown_filter_buffers_closing_fence_with_trailing_whitespace()
         '\n```cognitrix-ui id="a"\n<Metric label="Total" value="42" />\n```\n',
     ])
     assert '```python\nprint(1)\n``` \n' in out
+    assert 'cognitrix-ui' not in out
+    assert '<Metric' not in out
+    assert '**Total**: 42' in out
+
+
+def test_stream_markdown_filter_preserves_closing_fence_split_across_crlf():
+    out = _feed_all([
+        '```python\r\n',
+        'print(1)\r\n```\r',
+        '\n```cognitrix-ui\r\n<Metric label="Total" value="42" />\r\n```\r\n',
+    ])
+    assert '```python\r\nprint(1)\r\n```\r\n' in out
     assert 'cognitrix-ui' not in out
     assert '<Metric' not in out
     assert '**Total**: 42' in out

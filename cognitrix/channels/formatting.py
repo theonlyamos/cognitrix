@@ -200,11 +200,14 @@ def _could_close_fence(rem: str, marker_char: str) -> bool:
     """True when a partial line at line start could still close a fence.
 
     A closing marker run may be followed by spaces/tabs (e.g. ``'``` '``)
-    before the newline, so such partial lines stay buffered until ``\n``.
+    and an optional trailing ``'\\r'`` (when CRLF splits across chunks)
+    before ``'\\n'``, so such partial lines stay buffered until ``'\\n'``.
     """
     stripped = rem.lstrip(' ')
     if len(rem) - len(stripped) > 3:
         return False
+    if stripped.endswith('\r'):
+        stripped = stripped[:-1]
     core = stripped.rstrip(' \t')
     if not core:
         return True

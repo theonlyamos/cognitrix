@@ -320,11 +320,12 @@ class ChannelService:
 
     async def _reply(self, channel: ChatChannel, chat_id: str, text: str,
                      buttons: list[Button] | None = None, thread_id: str = '',
-                     ui_blocks: list[dict[str, Any]] | None = None) -> str:
+                     ui_blocks: list[dict[str, Any]] | None = None,
+                     ui_used_ids: set[str] | None = None) -> str:
         transport = self._transports.get(channel.id)
         if transport is None:
             return ''
-        text = lower_ui_blocks_to_markdown(text, ui_blocks=ui_blocks)
+        text = lower_ui_blocks_to_markdown(text, ui_blocks=ui_blocks, used_ids=ui_used_ids)
         ref = ''
         parts = split_text(text, transport.text_limit) or ['']
         for index, part in enumerate(parts):
@@ -859,6 +860,7 @@ class ChannelService:
         self._turn_runs[key] = run
         collected: list[str] = []
         ui_tracker = UiBlockTracker()
+        ui_used_ids: set[str] = set()
 
         async def flush(*, final: bool = False) -> None:
             reply = strip_reasoning(''.join(collected))
@@ -868,7 +870,12 @@ class ChannelService:
                 history_start=history_start,
             )
             if reply and await self._still_linked(channel):
-                await self._reply(channel, chat_id, reply, ui_blocks=blocks or None, **where)
+                await self._reply(
+                    channel, chat_id, reply,
+                    ui_blocks=blocks or None,
+                    ui_used_ids=ui_used_ids,
+                    **where,
+                )
 
         async def output(payload: Any = None, *args, **kwargs) -> None:
             if not isinstance(payload, dict):
