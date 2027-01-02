@@ -136,6 +136,10 @@ export class QuickJsWorkerPool {
   private readonly slots: WorkerSlot[];
   private readonly instanceToSlot = new Map<string, number>();
   private readonly faultedInstances = new Set<string>();
+  private readonly instanceRemountListeners = new Map<
+    string,
+    Set<(response: WorkerResponse) => void>
+  >();
   private wasmModulePromise: Promise<WebAssembly.Module> | null = null;
   private nextSlotCursor = 0;
   private reqCounter = 0;
@@ -178,6 +182,31 @@ export class QuickJsWorkerPool {
 
   public getInstanceSlot(instanceId: string): number | null {
     return this.instanceToSlot.get(instanceId) ?? null;
+  }
+
+  /**
+   * Subscribe an active mounted host to worker-slot recovery remount responses
+   * for its `instanceId` so its VNode tree and generation-prefixed handler IDs
+   * stay in sync after a sibling fault respawns the worker.
+   */
+  public subscribeInstanceRemounted(
+    instanceId: string,
+    listener: (response: WorkerResponse) => void,
+  ): () => void {
+    let set = this.instanceRemountListeners.get(instanceId);
+    if (!set) {
+      set = new Set();
+      this.instanceRemountListeners.set(instanceId, set);
+    }
+    set.add(listener);
+    return () => {
+      const current = this.instanceRemountListeners.get(instanceId);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) {
+        this.instanceRemountListeners.delete(instanceId);
+      }
+    };
   }
 
   public getStateSnapshot(instanceId: string): Record<string, unknown> | null {
@@ -750,6 +779,16 @@ export class QuickJsWorkerPool {
         if (res.type === 'tree_full' || res.type === 'tree_patch') {
           remountedOk.add(inst.instanceId);
           this.onInstanceRemounted?.(inst.instanceId, res);
+          const remountListeners = this.instanceRemountListeners.get(inst.instanceId);
+          if (remountListeners) {
+            for (const listener of Array.from(remountListeners)) {
+              try {
+                listener(res);
+              } catch {
+                // Ignore subscriber errors so sibling recovery continues
+              }
+            }
+          }
         } else {
           slot.instances.delete(inst.instanceId);
           if (this.instanceToSlot.get(inst.instanceId) === slot.index) {
@@ -1221,6 +1260,7 @@ export class QuickJsWorkerPool {
     }
     this.instanceToSlot.clear();
     this.faultedInstances.clear();
+    this.instanceRemountListeners.clear();
   }
 }
 

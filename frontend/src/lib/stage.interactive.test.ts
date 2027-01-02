@@ -1,4 +1,6 @@
 import React, { type ReactNode } from 'react';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -25,6 +27,7 @@ import {
   saveCardAsArtifact,
   useInteractiveCard,
 } from '@/lib/interactiveCardRegistry';
+import { QuickJsWorkerPool, type WorkerLike } from '@/lib/quickjsWorkerPool';
 import {
   STAGE_KINDS,
   normalizeStageTarget,
@@ -34,6 +37,48 @@ import {
   stageTargetLabel,
   stageTargetToCanonicalRoute,
 } from '@/lib/stage';
+import {
+  registerUiBlock,
+  resetUiBlockRegistryForTest,
+  setSharedQuickJsWorkerPoolForTest,
+  uiBlockCardStateId,
+} from '@/lib/uiBlockRegistry';
+import type { WorkerRequest } from '@/lib/vdomProtocol';
+import { QuickJsSandboxEngine } from '@/workers/quickjsSandboxEngine';
+
+const nodeRequire = createRequire(import.meta.url);
+let cachedWasmModule: WebAssembly.Module | null = null;
+function getTestWasmModule(): WebAssembly.Module {
+  if (!cachedWasmModule) {
+    const wasmPath = nodeRequire.resolve('@jitl/quickjs-wasmfile-release-sync/wasm');
+    const buf = readFileSync(wasmPath);
+    cachedWasmModule = new WebAssembly.Module(buf);
+  }
+  return cachedWasmModule;
+}
+
+function createRealQuickJsTestWorker(): WorkerLike {
+  const engine = new QuickJsSandboxEngine({ wasmModule: getTestWasmModule() });
+  let terminated = false;
+  let queue: Promise<void> = Promise.resolve();
+  const worker: WorkerLike = {
+    onmessage: null,
+    onerror: null,
+    postMessage(req: WorkerRequest) {
+      if (terminated) return;
+      queue = queue.then(async () => {
+        if (terminated) return;
+        const res = await engine.handleRequest(req);
+        if (!terminated) worker.onmessage?.({ data: res });
+      });
+    },
+    terminate() {
+      terminated = true;
+      engine.dispose();
+    },
+  };
+  return worker;
+}
 
 vi.mock('@/lib/artifactPages', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/artifactPages')>()),
@@ -77,6 +122,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   clearInteractiveCardRegistry();
+  resetUiBlockRegistryForTest();
   clearCardStateStoreForTests();
   vi.restoreAllMocks();
   document.documentElement.classList.remove('dark', 'reduce-motion');
@@ -668,5 +714,219 @@ describe('FE-5 InteractiveStageView loading indicator & save race guard + FE-8 A
     });
 
     expect(postSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('Phase 2 uiBlockId Stage integration', () => {
+  it('normalizes, serializes, parses, and validates interactive uiBlockId targets without breaking cardId targets', () => {
+    const normalized = normalizeStageTarget({
+      kind: 'interactive',
+      uiBlockId: 'budget-ui_1.2',
+      sessionId: 'sess-ui',
+      title: 'Budget Explorer',
+    });
+    expect(normalized).toEqual({
+      kind: 'interactive',
+      uiBlockId: 'budget-ui_1.2',
+      sessionId: 'sess-ui',
+      title: 'Budget Explorer',
+    });
+    expect(stageTargetKey(normalized!)).toBe('interactive:ui:budget-ui_1.2');
+    expect(stageTargetLabel(normalized!)).toBe('Budget Explorer');
+
+    const serialized = serializeStageToQuery(normalized!);
+    expect(serialized).toEqual({ stage: 'interactive:ui', stage_sub: 'budget-ui_1.2' });
+
+    const qs = new URLSearchParams({ stage: serialized.stage, stage_sub: serialized.stage_sub! });
+    expect(parseStageFromSearch(`?${qs.toString()}`)).toEqual({
+      target: { kind: 'interactive', uiBlockId: 'budget-ui_1.2' },
+      hasParam: true,
+      malformed: false,
+    });
+
+    // Reject traversal / invalid uiBlockId
+    expect(normalizeStageTarget({ kind: 'interactive', uiBlockId: '../secret' })).toBeNull();
+    expect(normalizeStageTarget({ kind: 'interactive', cardId: 'ok', uiBlockId: '../secret' })).toBeNull();
+    expect(parseStageFromSearch('?stage=interactive:ui')).toEqual({
+      target: null,
+      hasParam: true,
+      malformed: true,
+    });
+    expect(parseStageFromSearch('?stage=interactive:ui&stage_sub=../escape')).toEqual({
+      target: null,
+      hasParam: true,
+      malformed: true,
+    });
+  });
+
+  it('renders Phase 2 uiBlock via VdomHost in InteractiveStageView with shared QuickJS state and Save as Artifact', async () => {
+    const pool = new QuickJsWorkerPool({ workerFactory: () => createRealQuickJsTestWorker() });
+    setSharedQuickJsWorkerPoolForTest(pool);
+
+    const source = `
+      export default function StageApp() {
+        const [rate, setRate] = useState(15);
+        return (
+          <Stack gap="md">
+            <Metric label="Growth" value={rate} unit="%" />
+            <Slider label="Rate" min={0} max={100} value={rate} onChange={setRate} />
+          </Stack>
+        );
+      }
+    `;
+
+    registerUiBlock({
+      blockId: 'stage-blk-1',
+      sessionId: 'sess-stage-ui',
+      title: 'Stage Live Widget',
+      source,
+      rev: 2,
+      complete: true,
+      stateSnapshot: { 'root#0': 65 },
+    });
+
+    try {
+      render(
+        React.createElement(InteractiveStageView, {
+          target: {
+            kind: 'interactive',
+            uiBlockId: 'stage-blk-1',
+            sessionId: 'sess-stage-ui',
+            title: 'Stage Live Widget',
+          },
+        }),
+      );
+
+      expect(screen.getByTestId('interactive-stage-view')).toBeInTheDocument();
+      await waitFor(() => {
+        expect(screen.getByText('Growth')).toBeInTheDocument();
+        expect(screen.getAllByText('65').length).toBeGreaterThanOrEqual(1);
+      });
+
+      const host = screen.getByTestId('vdom-host');
+      expect(host).toHaveAttribute('data-layout-mode', 'stage');
+
+      const postSpy = vi.spyOn(api, 'post').mockResolvedValueOnce({
+        data: { id: 'art-ui-88', title: 'Stage Live Widget' },
+      } as never);
+
+      // Save as Artifact in InteractiveStageView header
+      const saveButtons = screen.getAllByRole('button', { name: 'Save as Artifact' });
+      fireEvent.click(saveButtons[0]);
+
+      await waitFor(() => {
+        expect(postSpy).toHaveBeenCalledWith(
+          '/artifact-pages',
+          expect.objectContaining({
+            title: 'Stage Live Widget',
+            format: 'markdown',
+            content: expect.stringContaining('65'),
+          }),
+        );
+      });
+      expect(await screen.findByText('Saved as Artifact')).toBeInTheDocument();
+    } finally {
+      pool.dispose();
+    }
+  });
+});
+
+describe('Phase 2 turn-scoped uiBlock Stage targets (H2)', () => {
+  it('keeps uiBlockScope on interactive targets and gives each turn its own Stage key', () => {
+    const turnA = normalizeStageTarget({
+      kind: 'interactive',
+      uiBlockId: 'ui-block-1',
+      uiBlockScope: 'tturna',
+      sessionId: 'sess-ui',
+    });
+    const turnB = normalizeStageTarget({
+      kind: 'interactive',
+      uiBlockId: 'ui-block-1',
+      ui_block_scope: 'tturnb',
+      sessionId: 'sess-ui',
+    });
+    expect(turnA).toEqual({ kind: 'interactive', uiBlockId: 'ui-block-1', uiBlockScope: 'tturna', sessionId: 'sess-ui' });
+    expect(turnB).toMatchObject({ uiBlockScope: 'tturnb' });
+    expect(stageTargetKey(turnA!)).toBe('interactive:ui:tturna/ui-block-1');
+    expect(stageTargetKey(turnA!)).not.toBe(stageTargetKey(turnB!));
+    // Unscoped targets keep their existing key; an unsafe scope is rejected.
+    expect(stageTargetKey(normalizeStageTarget({ kind: 'interactive', uiBlockId: 'ui-block-1' })!)).toBe(
+      'interactive:ui:ui-block-1',
+    );
+    expect(
+      normalizeStageTarget({ kind: 'interactive', uiBlockId: 'ui-block-1', uiBlockScope: '../escape' }),
+    ).toBeNull();
+
+    // URL serialization & parsing preserve uiBlockScope across reloads and reject malformed scopes.
+    const serializedScoped = serializeStageToQuery(turnA!);
+    expect(serializedScoped).toEqual({ stage: 'interactive:ui:tturna', stage_sub: 'ui-block-1' });
+    const scopedQs = new URLSearchParams({
+      stage: serializedScoped.stage,
+      stage_sub: serializedScoped.stage_sub!,
+    });
+    expect(parseStageFromSearch(`?${scopedQs.toString()}`)).toEqual({
+      target: { kind: 'interactive', uiBlockId: 'ui-block-1', uiBlockScope: 'tturna' },
+      hasParam: true,
+      malformed: false,
+    });
+    expect(parseStageFromSearch('?stage=interactive:ui:&stage_sub=ui-block-1')).toEqual({
+      target: null,
+      hasParam: true,
+      malformed: true,
+    });
+    expect(parseStageFromSearch('?stage=interactive:ui:../bad&stage_sub=ui-block-1')).toEqual({
+      target: null,
+      hasParam: true,
+      malformed: true,
+    });
+  });
+
+  it('renders the Stage record of the originating turn when two turns both emitted ui-block-1', async () => {
+    const pool = new QuickJsWorkerPool({ workerFactory: () => createRealQuickJsTestWorker() });
+    setSharedQuickJsWorkerPoolForTest(pool);
+    const source = `
+      export default function StageApp() {
+        const [rate, setRate] = useState(15);
+        return (
+          <Stack gap="md">
+            <Metric label="Growth" value={rate} unit="%" />
+            <Slider label="Rate" min={0} max={100} value={rate} onChange={setRate} />
+          </Stack>
+        );
+      }
+    `;
+    registerUiBlock({
+      blockId: 'ui-block-1', sessionId: 'sess-turns', scope: 'tturna', title: 'Turn A',
+      source, rev: 1, complete: true, stateSnapshot: { 'root#0': 65 },
+    });
+    registerUiBlock({
+      blockId: 'ui-block-1', sessionId: 'sess-turns', scope: 'tturnb', title: 'Turn B',
+      source, rev: 1, complete: true, stateSnapshot: { 'root#0': 20 },
+    });
+
+    try {
+      const { unmount } = render(
+        React.createElement(InteractiveStageView, {
+          target: { kind: 'interactive', uiBlockId: 'ui-block-1', uiBlockScope: 'tturna', sessionId: 'sess-turns' },
+        }),
+      );
+      await waitFor(() => {
+        expect(screen.getByRole('slider', { name: /Rate/i })).toHaveValue('65');
+      });
+      unmount();
+
+      render(
+        React.createElement(InteractiveStageView, {
+          target: { kind: 'interactive', uiBlockId: 'ui-block-1', uiBlockScope: 'tturnb', sessionId: 'sess-turns' },
+        }),
+      );
+      await waitFor(() => {
+        expect(screen.getByRole('slider', { name: /Rate/i })).toHaveValue('20');
+      });
+      expect(getCardOverrides('sess-turns', uiBlockCardStateId('ui-block-1', 'tturna'))).toEqual({ 'root#0': 65 });
+      expect(getCardOverrides('sess-turns', uiBlockCardStateId('ui-block-1', 'tturnb'))).toEqual({ 'root#0': 20 });
+    } finally {
+      pool.dispose();
+    }
   });
 });

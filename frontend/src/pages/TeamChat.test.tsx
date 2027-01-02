@@ -1,9 +1,49 @@
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chatsEdited } from '@/lib/chatNav';
+import { clearCardStateStoreForTests } from '@/lib/cardStateStore';
+import { QuickJsWorkerPool, type WorkerLike } from '@/lib/quickjsWorkerPool';
+import {
+  resetUiBlockRegistryForTest,
+  setSharedQuickJsWorkerPoolForTest,
+} from '@/lib/uiBlockRegistry';
+import type { WorkerRequest } from '@/lib/vdomProtocol';
+import { QuickJsSandboxEngine } from '@/workers/quickjsSandboxEngine';
 import TeamChat from './TeamChat';
 import ChatScreen, { TeamChatLink } from './ChatScreen';
+
+const nodeRequire = createRequire(import.meta.url);
+let cachedWasmModule: WebAssembly.Module | null = null;
+
+function createRealQuickJsTestWorker(): WorkerLike {
+  if (!cachedWasmModule) {
+    const wasmPath = nodeRequire.resolve('@jitl/quickjs-wasmfile-release-sync/wasm');
+    cachedWasmModule = new WebAssembly.Module(readFileSync(wasmPath));
+  }
+  const engine = new QuickJsSandboxEngine({ wasmModule: cachedWasmModule });
+  let terminated = false;
+  let queue: Promise<void> = Promise.resolve();
+  const worker: WorkerLike = {
+    onmessage: null,
+    onerror: null,
+    postMessage(req: WorkerRequest) {
+      if (terminated) return;
+      queue = queue.then(async () => {
+        if (terminated) return;
+        const res = await engine.handleRequest(req);
+        if (!terminated) worker.onmessage?.({ data: res });
+      });
+    },
+    terminate() {
+      terminated = true;
+      engine.dispose();
+    },
+  };
+  return worker;
+}
 
 const apiGet = vi.hoisted(() => vi.fn());
 const apiPost = vi.hoisted(() => vi.fn());
@@ -39,6 +79,9 @@ function renderTeamChat(search = '?chat=tc1') {
 describe('TeamChat and the app sidebar', () => {
   afterEach(() => {
     vi.useRealTimers();
+    setSharedQuickJsWorkerPoolForTest(null);
+    resetUiBlockRegistryForTest();
+    clearCardStateStoreForTests();
   });
 
   beforeEach(() => {
@@ -477,5 +520,374 @@ describe('TeamChat and the app sidebar', () => {
     expect(screen.queryByText(/Hidden draft reasoning/)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Thought it through/i })).toBeVisible();
     expect(container.querySelector('[data-reply-source]')?.textContent).not.toContain('<think>');
+  });
+
+  it('handles live ui_block_patch, ui_hydrate, ui_block_fallback, and reply_saved ui_blocks across speakers', async () => {
+    const pool = new QuickJsWorkerPool({
+      workerFactory: createRealQuickJsTestWorker,
+    });
+    setSharedQuickJsWorkerPoolForTest(pool);
+
+    const writerSource = `
+      export default function RevenueChart() {
+        const rev = useHydration("tc_rev");
+        const total = rev && rev.data && rev.data.data ? rev.data.data.total : rev.status;
+        return <Metric label="Writer Total" value={String(total)} />;
+      }
+    `;
+    const editorSource = `
+      export default function EditorCard() {
+        return <Metric label="Editor Verdict" value="Approved" />;
+      }
+    `;
+
+    try {
+      renderTeamChat();
+      await screen.findByText('Draft the launch post');
+
+      act(() => {
+        stream.emit({ data: { type: 'run_attached', run_id: 'r-ui' } });
+        stream.emit({ data: { type: 'group_speaker', name: 'Writer' } });
+        stream.emit({
+          data: {
+            type: 'generate',
+            content: [
+              '```cognitrix-ui id="summary" title="Writer Summary"',
+              writerSource,
+              '```',
+              '```cognitrix-ui id="blocked"',
+              'export default () => <Metric label="BLOCKED_EXEC" value="1" />;',
+              '```',
+            ].join('\n'),
+          },
+        });
+        stream.emit({
+          data: {
+            type: 'ui_block_patch',
+            session_id: 'tc1',
+            block_id: 'summary',
+            title: 'Writer Summary',
+            source: writerSource,
+            rev: 1,
+            complete: true,
+            turn_id: 'turn-w1',
+          },
+        });
+        stream.emit({
+          data: {
+            type: 'ui_hydrate',
+            session_id: 'tc1',
+            block_id: 'summary',
+            turn_id: 'turn-w1',
+            node_id: 'tc_rev',
+            status: 'ready',
+            data: { data: { total: 420 } },
+          },
+        });
+        stream.emit({
+          data: {
+            type: 'ui_block_fallback',
+            session_id: 'tc1',
+            block_id: 'blocked',
+            turn_id: 'turn-w1',
+            reason: 'Rejected by validator',
+            markdown_fallback: 'Safe fallback table',
+          },
+        });
+        stream.emit({
+          data: {
+            type: 'reply_saved',
+            session_id: 'tc1',
+            words: [
+              '```cognitrix-ui id="summary" title="Writer Summary"',
+              writerSource,
+              '```',
+              '```cognitrix-ui id="blocked"',
+              'export default () => <Metric label="BLOCKED_EXEC" value="1" />;',
+              '```',
+            ].join('\n'),
+            ui_blocks: [
+              {
+                block_id: 'summary',
+                title: 'Writer Summary',
+                source: writerSource,
+                rev: 1,
+                complete: true,
+                turn_id: 'turn-w1',
+                hydrations: {
+                  tc_rev: { node_id: 'tc_rev', status: 'ready', data: { data: { total: 420 } } },
+                },
+              },
+              {
+                block_id: 'blocked',
+                source: '',
+                rev: 1,
+                complete: true,
+                status: 'fallback',
+                reason: 'Rejected by validator',
+                markdown_fallback: 'Safe fallback table',
+                turn_id: 'turn-w1',
+              },
+            ],
+          },
+        });
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText('Writer Total')).toBeInTheDocument();
+        expect(screen.getByText('420')).toBeInTheDocument();
+      });
+      expect(screen.getByText('Safe fallback table')).toBeInTheDocument();
+      expect(screen.queryByText('BLOCKED_EXEC')).not.toBeInTheDocument();
+
+      // Second speaker emits a block with the SAME block_id ("summary"): must not clobber Writer's block.
+      act(() => {
+        stream.emit({ data: { type: 'group_speaker', name: 'Editor' } });
+        stream.emit({
+          data: {
+            type: 'generate',
+            content: '```cognitrix-ui id="summary" title="Editor Summary"\n' + editorSource + '\n```',
+          },
+        });
+        stream.emit({
+          data: {
+            type: 'ui_block_patch',
+            session_id: 'tc1',
+            block_id: 'summary',
+            title: 'Editor Summary',
+            source: editorSource,
+            rev: 1,
+            complete: true,
+            turn_id: 'turn-e1',
+          },
+        });
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText('Editor Verdict')).toBeInTheDocument();
+        expect(screen.getByText('Approved')).toBeInTheDocument();
+      });
+      expect(screen.getByText('Writer Total')).toBeInTheDocument();
+      expect(screen.getByText('420')).toBeInTheDocument();
+    } finally {
+      pool.dispose();
+    }
+  });
+
+  it('renders persisted ui_blocks and hydrates session card states when opening a saved team chat', async () => {
+    const pool = new QuickJsWorkerPool({
+      workerFactory: createRealQuickJsTestWorker,
+    });
+    setSharedQuickJsWorkerPoolForTest(pool);
+
+    const savedSource = `
+      export default function SavedMetric() {
+        const hydrated = useHydration("n1");
+        const val = hydrated && hydrated.data && hydrated.data.data ? hydrated.data.data.score : hydrated.status;
+        return <Metric label="Saved Score" value={String(val)} />;
+      }
+    `;
+
+    apiGet.mockImplementation((path: string) => {
+      if (path === '/teams/team-1/chats') {
+        return Promise.resolve({
+          data: {
+            team: { id: 'team-1', name: 'Launch crew' },
+            members: [{ id: 'a1', name: 'Writer', handle: 'writer', lead: true }],
+            chats: [{ id: 'tc1', title: 'Plan', message_count: 2 }],
+          },
+        });
+      }
+      if (path === '/sessions/tc1/cards/state') {
+        return Promise.resolve({ data: { states: {} } });
+      }
+      return Promise.resolve({
+        data: {
+          id: 'tc1',
+          title: 'Plan',
+          message_count: 2,
+          messages: [
+            { role: 'user', type: 'text', content: 'Show the score' },
+            {
+              role: 'assistant',
+              type: 'text',
+              speaker: 'Writer',
+              content: '```cognitrix-ui id="score"\n' + savedSource + '\n```',
+              ui_blocks: [
+                {
+                  block_id: 'score',
+                  title: 'Score',
+                  source: savedSource,
+                  rev: 1,
+                  complete: true,
+                  turn_id: 't-saved',
+                  hydrations: {
+                    n1: { node_id: 'n1', status: 'ready', data: { data: { score: 99 } } },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      });
+    });
+
+    try {
+      renderTeamChat();
+      await waitFor(() => {
+        expect(screen.getByText('Saved Score')).toBeInTheDocument();
+        expect(screen.getByText('99')).toBeInTheDocument();
+      });
+      expect(apiGet).toHaveBeenCalledWith('/sessions/tc1/cards/state');
+    } finally {
+      pool.dispose();
+    }
+  });
+
+  it('routes Stage card/widget actions dispatched via requestCardAction to the team chat', async () => {
+    const { requestCardAction } = await import('@/lib/cards');
+    apiPost.mockResolvedValueOnce({ data: { session_id: 'tc1', run_id: 'run-stage-1' } });
+
+    renderTeamChat();
+    await screen.findByText('Draft the launch post');
+
+    let resultPromise: Promise<boolean> | null = null;
+    await act(async () => {
+      resultPromise = requestCardAction('Approve launch copy');
+      await resultPromise;
+    });
+
+    expect(resultPromise).not.toBeNull();
+    await expect(resultPromise).resolves.toBe(true);
+    expect(apiPost).toHaveBeenCalledWith('/teams/team-1/chats', {
+      message: 'Approve launch copy',
+      session_id: 'tc1',
+    });
+
+    // While the team run is in progress, further card actions return false and do not double-post.
+    let busyResult: Promise<boolean> | null = null;
+    await act(async () => {
+      busyResult = requestCardAction('Duplicate click');
+      await busyResult;
+    });
+    expect(busyResult).not.toBeNull();
+    await expect(busyResult).resolves.toBe(false);
+    expect(apiPost).toHaveBeenCalledTimes(1);
+  });
+
+  it('registers the active team session with Stage so sessionless Stage widget links restore after reload', async () => {
+    const { StageProvider } = await import('@/context/StageContext');
+    const { InteractiveStageView } = await import('@/components/stage/InteractiveStageView');
+
+    const pool = new QuickJsWorkerPool({
+      workerFactory: createRealQuickJsTestWorker,
+    });
+    setSharedQuickJsWorkerPoolForTest(pool);
+
+    const savedSource = `
+      export default function StageScore() {
+        return <Metric label="Stage Restored Score" value="77" />;
+      }
+    `;
+
+    let resolveChat!: (value: unknown) => void;
+    const pendingChat = new Promise((resolve) => {
+      resolveChat = resolve;
+    });
+
+    apiGet.mockImplementation((path: string) => {
+      if (path === '/teams/team-1/chats') {
+        return Promise.resolve({
+          data: {
+            team: { id: 'team-1', name: 'Launch crew' },
+            members: [{ id: 'a1', name: 'Writer', handle: 'writer', lead: true }],
+            chats: [{ id: 'tc1', title: 'Plan', message_count: 2 }],
+          },
+        });
+      }
+      if (path === '/sessions/tc1/cards/state') {
+        return Promise.resolve({ data: { states: {} } });
+      }
+      if (path === '/teams/team-1/chats/tc1') {
+        return pendingChat;
+      }
+      return Promise.resolve({ data: {} });
+    });
+
+    try {
+      render(
+        <MemoryRouter
+          initialEntries={['/home?team=team-1&chat=tc1']}
+          future={{ v7_relativeSplatPath: true, v7_startTransition: true }}
+        >
+          <StageProvider disabled>
+            <Routes>
+              <Route
+                path="/home"
+                element={(
+                  <>
+                    <TeamChat teamId="team-1" />
+                    <div data-testid="stage-host">
+                      <InteractiveStageView
+                        target={{
+                          kind: 'interactive',
+                          uiBlockId: 'score',
+                          uiBlockScope: 't-stage',
+                          title: 'Score',
+                        }}
+                      />
+                    </div>
+                  </>
+                )}
+              />
+            </Routes>
+          </StageProvider>
+        </MemoryRouter>,
+      );
+
+      const stageHost = screen.getByTestId('stage-host');
+      await waitFor(() => {
+        expect(within(stageHost).getByTestId('interactive-stage-loading')).toBeInTheDocument();
+      });
+
+      await act(async () => {
+        resolveChat({
+          data: {
+            id: 'tc1',
+            title: 'Plan',
+            message_count: 2,
+            messages: [
+              { role: 'user', type: 'text', content: 'Show the score' },
+              {
+                role: 'assistant',
+                type: 'text',
+                speaker: 'Writer',
+                content: '```cognitrix-ui id="score"\n' + savedSource + '\n```',
+                ui_blocks: [
+                  {
+                    block_id: 'score',
+                    title: 'Score',
+                    source: savedSource,
+                    rev: 1,
+                    complete: true,
+                    turn_id: 't-stage',
+                    hydrations: {},
+                  },
+                ],
+              },
+            ],
+          },
+        });
+        await pendingChat;
+      });
+
+      await waitFor(() => {
+        expect(within(stageHost).getByText('Stage Restored Score')).toBeInTheDocument();
+        expect(within(stageHost).getByText('77')).toBeInTheDocument();
+      });
+      expect(within(stageHost).queryByTestId('interactive-stage-empty')).not.toBeInTheDocument();
+    } finally {
+      pool.dispose();
+    }
   });
 });

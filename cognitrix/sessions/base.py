@@ -1886,8 +1886,12 @@ class Session(Model):
             memory_guard.end_turn(guard_token)
             turn_goal.reset(token)
 
-    async def _run_turn(self, message: str|dict, agent: 'Agent', interface: Literal['cli', 'task', 'web', 'ws', 'compat'] = 'cli', stream: bool = False, output: Callable = print, wsquery: dict[str, str] | None= None, save_history: bool = True, attachments: dict[str, Any] | None = None, tool_context=None, record_history: bool | None = None, persist_history: bool | None = None, compact_history: bool | None = None, emit_gists: bool | None = None):
+    async def _run_turn(self, message: str|dict, agent: 'Agent', interface: Literal['cli', 'task', 'web', 'ws', 'compat'] = 'cli', stream: bool = False, output: Callable = print, wsquery: dict[str, str] | None= None, save_history: bool = True, attachments: dict[str, Any] | None = None, tool_context=None, record_history: bool | None = None, persist_history: bool | None = None, compact_history: bool | None = None, emit_gists: bool | None = None, ui_stream: bool = False):
 
+        # ``ui_stream`` is an explicit opt-in from interactive chat surfaces that
+        # render ``cognitrix-ui`` blocks (StreamingMessage + VdomHost). Many
+        # non-rendering callers also pass ``interface='web'``, so the interface
+        # alone never turns on the Phase 2 prompt hint.
         # ``save_history`` remains the compatibility umbrella.  Task execution
         # records the assistant/tool protocol in memory while independently
         # disabling database writes and chat compaction.
@@ -2904,7 +2908,7 @@ class Session(Model):
             except Exception:
                 logger.debug('No stable prompt prefix', exc_info=True)
         def _ui_stream_prompt_note(override_llm: Any = None) -> str:
-            if interface not in ('web', 'ws'):
+            if not ui_stream or interface not in ('web', 'ws'):
                 return ''
             try:
                 from cognitrix.providers import chat_model as _cm
@@ -3116,6 +3120,11 @@ class Session(Model):
         card_delta_token: Any = None
         active_ui_hydrator: Any = None
         turn_used_ui_block_ids: set[str] = set()
+        # Block ids restart every turn (``ui-block-1``...), so each block also
+        # carries this turn's id: the web client scopes its live state and
+        # Stage records by it, from streaming through save and reload.
+        import uuid as _uuid
+        turn_ui_scope = f't{_uuid.uuid4().hex[:16]}'
         if interface in ('web', 'ws') and output is not None:
             card_delta_stream = CardDeltaStream(
                 emit=output,
@@ -3442,20 +3451,39 @@ class Session(Model):
                             )
 
                             if _ui_p2_enabled():
+                                from cognitrix.safety.permissions import guest_run as _ui_guest_run
+
                                 _ui_sid = str(getattr(self, 'id', '') or '')
-                                _ui_roots = tuple(inherited_folders or turn_folders or ())
-                                ui_hydrator = UiHydrator(
-                                    session_id=_ui_sid,
-                                    owner_user_id=str(owner or ''),
-                                    agent_id=str(getattr(agent, 'id', '') or ''),
-                                    workspace_roots=_ui_roots,
-                                    tool_results=_collect_session_tool_results(),
-                                    emit=output,
-                                )
+                                _is_guest_ui = bool(_ui_guest_run.get())
+                                if _is_guest_ui:
+                                    async def _deny_guest_hydration(*_args: Any, **_kwargs: Any) -> None:
+                                        return None
+
+                                    ui_hydrator = UiHydrator(
+                                        session_id=_ui_sid,
+                                        owner_user_id='',
+                                        agent_id=str(getattr(agent, 'id', '') or ''),
+                                        workspace_roots=(),
+                                        tool_results={},
+                                        emit=output,
+                                        artifact_resolver=_deny_guest_hydration,
+                                        file_resolver=_deny_guest_hydration,
+                                    )
+                                else:
+                                    _ui_roots = tuple(inherited_folders or turn_folders or ())
+                                    ui_hydrator = UiHydrator(
+                                        session_id=_ui_sid,
+                                        owner_user_id=str(owner or ''),
+                                        agent_id=str(getattr(agent, 'id', '') or ''),
+                                        workspace_roots=_ui_roots,
+                                        tool_results=_collect_session_tool_results(),
+                                        emit=output,
+                                    )
                                 ui_processor = UiStreamProcessor(
                                     session_id=_ui_sid,
                                     on_hydration_ref=ui_hydrator.schedule,
                                     used_block_ids=turn_used_ui_block_ids,
+                                    turn_id=turn_ui_scope,
                                 )
                                 ui_hydrator._on_hydrated = ui_processor.record_hydrated
                                 active_ui_hydrator = ui_hydrator

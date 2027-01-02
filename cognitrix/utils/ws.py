@@ -478,6 +478,8 @@ class WebSocketManager:
                             str(query.get('content') or ''),
                             web_agent,
                             interface='web',
+                            # Chat renders cognitrix-ui blocks (StreamingMessage + VdomHost).
+                            ui_stream=True,
                             stream=True,
                             output=websocket.send_json,
                             wsquery=query,

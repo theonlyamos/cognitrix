@@ -103,7 +103,10 @@ export type StageTarget =
     }
   | {
       kind: 'interactive';
-      cardId: string;
+      cardId?: string;
+      uiBlockId?: string;
+      /** Originating turn/message scope of `uiBlockId` (block ids restart per turn). */
+      uiBlockScope?: string;
       sessionId?: string;
       title?: string;
       label?: string;
@@ -569,13 +572,25 @@ export function normalizeStageTarget(raw: unknown): StageTarget | null {
     }
 
     case 'interactive': {
-      const cardId = sanitizeId(raw.cardId ?? raw.card_id ?? raw.id);
-      if (!cardId) return null;
+      const rawCardId = raw.cardId ?? raw.card_id ?? raw.id;
+      const rawUiBlockId = raw.uiBlockId ?? raw.ui_block_id ?? raw.blockId ?? raw.block_id;
+      const hasRawCard = rawCardId !== undefined && rawCardId !== null && String(rawCardId).trim() !== '';
+      const hasRawUiBlock = rawUiBlockId !== undefined && rawUiBlockId !== null && String(rawUiBlockId).trim() !== '';
+      const cardId = sanitizeId(rawCardId);
+      const uiBlockId = sanitizeId(rawUiBlockId);
+      if ((hasRawCard && !cardId) || (hasRawUiBlock && !uiBlockId)) return null;
+      if (!cardId && !uiBlockId) return null;
       const sessionId = sanitizeId(raw.sessionId ?? raw.session_id);
       const title = sanitizeLabel(raw.title);
+      const rawScope = raw.uiBlockScope ?? raw.ui_block_scope;
+      const hasRawScope = rawScope !== undefined && rawScope !== null && String(rawScope).trim() !== '';
+      const uiBlockScope = uiBlockId ? sanitizeId(rawScope) : undefined;
+      if (uiBlockId && hasRawScope && !uiBlockScope) return null;
       return withLabel({
         kind: 'interactive',
-        cardId,
+        ...(cardId ? { cardId } : {}),
+        ...(uiBlockId ? { uiBlockId } : {}),
+        ...(uiBlockScope ? { uiBlockScope } : {}),
         ...(sessionId ? { sessionId } : {}),
         ...(title ? { title } : {}),
       });
@@ -625,7 +640,9 @@ export function stageTargetKey(target: StageTarget): string {
       }
       return 'files:inspector';
     case 'interactive':
-      return `interactive:${target.cardId}`;
+      return target.uiBlockId
+        ? `interactive:ui:${target.uiBlockScope ? `${target.uiBlockScope}/` : ''}${target.uiBlockId}`
+        : `interactive:${target.cardId}`;
   }
 }
 
@@ -1117,10 +1134,12 @@ export function serializeStageToQuery(target: StageTarget): SerializedStageQuery
       };
 
     case 'interactive':
-      return {
-        stage: 'interactive',
-        stage_sub: target.cardId,
-      };
+      return target.uiBlockId
+        ? {
+            stage: target.uiBlockScope ? `interactive:ui:${target.uiBlockScope}` : 'interactive:ui',
+            stage_sub: target.uiBlockId,
+          }
+        : { stage: 'interactive', stage_sub: target.cardId };
   }
 }
 
@@ -1157,7 +1176,8 @@ export function parseStageFromSearch(search: string): ParsedStageSearch {
   if (colonIdx !== -1 && !rawId) {
     return { target: null, hasParam: true, malformed: true };
   }
-  if (rawId !== undefined && !sanitizeId(rawId)) {
+  const isScopedInteractiveUi = rawKind === 'interactive' && rawId !== undefined && rawId.startsWith('ui:');
+  if (rawId !== undefined && !isScopedInteractiveUi && !sanitizeId(rawId)) {
     return { target: null, hasParam: true, malformed: true };
   }
 
@@ -1288,6 +1308,21 @@ export function parseStageFromSearch(search: string): ParsedStageSearch {
       };
       break;
     case 'interactive': {
+      if (rawId === 'ui' || rawId?.startsWith('ui:')) {
+        if (!rawSub || !sanitizeId(rawSub)) {
+          return { target: null, hasParam: true, malformed: true };
+        }
+        if (rawId === 'ui') {
+          candidate = { kind, uiBlockId: rawSub };
+          break;
+        }
+        const uiBlockScope = rawId.slice(3);
+        if (!uiBlockScope || !sanitizeId(uiBlockScope)) {
+          return { target: null, hasParam: true, malformed: true };
+        }
+        candidate = { kind, uiBlockId: rawSub, uiBlockScope };
+        break;
+      }
       if (rawId && rawSub) {
         return { target: null, hasParam: true, malformed: true };
       }

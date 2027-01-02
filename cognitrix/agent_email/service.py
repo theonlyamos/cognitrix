@@ -29,6 +29,7 @@ from collections.abc import Callable
 from typing import Any
 
 from cognitrix.app_settings import get as app_setting
+from cognitrix.ui_stream.prompt import lower_ui_blocks_to_markdown
 
 from . import mail
 from .models import AgentAddress, EmailAccount, EmailLink
@@ -392,8 +393,10 @@ class EmailService:
 
     async def send_mail(self, account: EmailAccount, agent, *, to: str, subject: str, body: str,
                         session_id: str, in_reply_to: str = '', references: list[str] | None = None,
-                        guest: bool = False, auto: bool = True) -> str:
+                        guest: bool = False, auto: bool = True,
+                        ui_blocks: list[dict[str, Any]] | None = None) -> str:
         """Send from the agent's address and remember the message for its thread."""
+        body = lower_ui_blocks_to_markdown(body, ui_blocks=ui_blocks)
         sender = await address_of(account, str(agent.id))
         message = mail.build(sender=sender, sender_name=str(agent.name), to=to, subject=subject, body=body,
                              in_reply_to=in_reply_to, references=references, auto=auto)
@@ -406,12 +409,13 @@ class EmailService:
                             agent_id=str(agent.id), guest=guest, subject=subject, peer=to).save()
         return message_id
 
-    async def reply(self, thread: _Thread, text: str) -> None:
+    async def reply(self, thread: _Thread, text: str, *,
+                    ui_blocks: list[dict[str, Any]] | None = None) -> None:
         try:
             message_id = await self.send_mail(
                 thread.account, thread.agent, to=thread.peer, subject=mail.reply_subject(thread.subject),
                 body=text, session_id=thread.session_id, in_reply_to=thread.reply_to,
-                references=thread.references, guest=thread.guest)
+                references=thread.references, guest=thread.guest, ui_blocks=ui_blocks)
         except mail.MailError as exc:
             logger.warning('Could not send email reply from mailbox %s: %s', thread.account.id, exc)
             await self._set_status(thread.account.id, 'error', str(exc))
@@ -425,7 +429,7 @@ class EmailService:
     async def _turn(self, thread: _Thread, session, text: str) -> None:
         from cognitrix.api.routes.agents import CHAT_TIMEOUT
         from cognitrix.cards import to_markdown
-        from cognitrix.channels.formatting import strip_reasoning
+        from cognitrix.channels.formatting import UiBlockTracker, strip_reasoning
         from cognitrix.questions.broker import QuestionTurnContext, question_turn_ctx
         from cognitrix.safety.approval_gate import web_turn_ctx
         from cognitrix.safety.permissions import guest_run, read_only_run
@@ -438,18 +442,21 @@ class EmailService:
             read_only_run.set(GUEST_REASON)
             guest_run.set(True)
         me = asyncio.current_task()
+        history_start = len(getattr(session, 'chat', None) or [])
         run = chat_runs.start_run(
             account.user_id, str(agent.id), sid, prompt=text,
-            history_len=len(getattr(session, 'chat', None) or []),
+            history_len=history_start,
             stop=lambda: bool(me and me.cancel()),
         )
         self._turn_runs[sid] = run
         collected: list[str] = []
+        ui_tracker = UiBlockTracker()
 
         async def output(payload: Any = None, *args, **kwargs) -> None:
             if not isinstance(payload, dict):
                 return
             run.record({**payload, 'session_id': sid})
+            ui_tracker.record_event(payload)
             if payload.get('type') == 'generate' and payload.get('content'):
                 collected.append(str(payload['content']))
             elif payload.get('type') == 'tool' and payload.get('status') == 'completed':
@@ -535,6 +542,9 @@ class EmailService:
             if self._turn_runs.get(sid) is run:
                 self._turn_runs.pop(sid, None)
             reply = strip_reasoning(''.join(collected)).strip()
+            if reply:
+                blocks = ui_tracker.take(session=session, history_start=history_start)
+                reply = lower_ui_blocks_to_markdown(reply, ui_blocks=blocks or None).strip()
             if reply:
                 await self.reply(thread, reply)
             if run.unsent and terminal.get('type') != 'turn_stopped':

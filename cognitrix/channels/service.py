@@ -31,6 +31,7 @@ from typing import Any
 
 from cognitrix.app_settings import get as app_setting
 from cognitrix.models.chat_channel import ChannelDelivery, ChannelThread, ChatChannel
+from cognitrix.ui_stream.prompt import lower_ui_blocks_to_markdown
 
 from .base import (
     Button,
@@ -42,7 +43,7 @@ from .base import (
     Incoming,
     Transport,
 )
-from .formatting import split_text, strip_reasoning
+from .formatting import UiBlockTracker, split_text, strip_reasoning
 
 logger = logging.getLogger('cognitrix.log')
 
@@ -318,10 +319,13 @@ class ChannelService:
     # --- incoming ------------------------------------------------------------
 
     async def _reply(self, channel: ChatChannel, chat_id: str, text: str,
-                     buttons: list[Button] | None = None, thread_id: str = '') -> str:
+                     buttons: list[Button] | None = None, thread_id: str = '',
+                     ui_blocks: list[dict[str, Any]] | None = None,
+                     ui_used_ids: set[str] | None = None) -> str:
         transport = self._transports.get(channel.id)
         if transport is None:
             return ''
+        text = lower_ui_blocks_to_markdown(text, ui_blocks=ui_blocks, used_ids=ui_used_ids)
         ref = ''
         parts = split_text(text, transport.text_limit) or ['']
         for index, part in enumerate(parts):
@@ -797,11 +801,11 @@ class ChannelService:
         """One reply. With ``chat_id`` it answers an @mention in a shared
         channel (in ``thread_id``); ``guest`` means someone other than the
         linked person asked."""
-        from cognitrix.sessions.agent_chats import background_turn_timeout
         from cognitrix.questions.broker import QuestionTurnContext, question_turn_ctx
         from cognitrix.safety.approval_gate import web_turn_ctx
         from cognitrix.safety.permissions import guest_run, read_only_run
         from cognitrix.sessions import runs as chat_runs
+        from cognitrix.sessions.agent_chats import background_turn_timeout
         from cognitrix.tools.utils import ToolExecutionContext, signed_in_host_process_mode
 
         shared = bool(chat_id)
@@ -847,24 +851,37 @@ class ChannelService:
             return
 
         me = asyncio.current_task()
+        history_start = len(getattr(session, 'chat', None) or [])
         run = chat_runs.start_run(
             channel.user_id, str(agent.id), str(session.id), prompt=text,
-            history_len=len(getattr(session, 'chat', None) or []),
+            history_len=history_start,
             stop=lambda: bool(me and me.cancel()),
         )
         self._turn_runs[key] = run
         collected: list[str] = []
+        ui_tracker = UiBlockTracker()
+        ui_used_ids: set[str] = set()
 
-        async def flush() -> None:
+        async def flush(*, final: bool = False) -> None:
             reply = strip_reasoning(''.join(collected))
             collected.clear()
+            blocks = ui_tracker.take(
+                session=session if final else None,
+                history_start=history_start,
+            )
             if reply and await self._still_linked(channel):
-                await self._reply(channel, chat_id, reply, **where)
+                await self._reply(
+                    channel, chat_id, reply,
+                    ui_blocks=blocks or None,
+                    ui_used_ids=ui_used_ids,
+                    **where,
+                )
 
         async def output(payload: Any = None, *args, **kwargs) -> None:
             if not isinstance(payload, dict):
                 return
             run.record({**payload, 'session_id': str(session.id)})
+            ui_tracker.record_event(payload)
             if payload.get('type') == 'generate' and payload.get('content'):
                 collected.append(str(payload['content']))
             elif payload.get('type') == 'tool' and payload.get('status') == 'completed':
@@ -965,7 +982,7 @@ class ChannelService:
             if self._turn_runs.get(key) is run:
                 self._turn_runs.pop(key, None)
             try:
-                await flush()
+                await flush(final=True)
             except Exception:
                 logger.exception('Could not send the reply to chat channel %s', channel.id)
             # Messages that came in too late for this turn start the next one

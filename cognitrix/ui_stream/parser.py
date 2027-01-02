@@ -962,8 +962,12 @@ class UiStreamProcessor:
         clock: Callable[[], float] = time.monotonic,
         on_hydration_ref: Callable[[str, HydrationRef], Any] | None = None,
         used_block_ids: set[str] | None = None,
+        turn_id: str = '',
     ) -> None:
         self.session_id = str(session_id or '')
+        # Optional id of the turn the blocks belong to; block ids restart per
+        # turn, so clients scope block state by ``(turn_id, block_id)``.
+        self.turn_id = _SAFE_BLOCK_ID_RE.sub('-', str(turn_id or '').strip()).strip('-')[:64]
         self.min_interval_s = max(0.0, float(min_interval_s))
         self._clock = clock
         self._on_hydration_ref = on_hydration_ref
@@ -1062,6 +1066,7 @@ class UiStreamProcessor:
             'markdown_fallback': markdown_fallback,
             'title': block.title,
             'session_id': self.session_id,
+            **({'turn_id': self.turn_id} if self.turn_id else {}),
         }
 
     def _make_fallback_event(
@@ -1076,6 +1081,7 @@ class UiStreamProcessor:
             'reason': reason,
             'markdown_fallback': markdown_fallback,
             'session_id': self.session_id,
+            **({'turn_id': self.turn_id} if self.turn_id else {}),
         }
 
     def _persist_block(
@@ -1098,6 +1104,8 @@ class UiStreamProcessor:
             'hydrated': hydrated,
             'summary': summary,
         }
+        if self.turn_id:
+            entry['turn_id'] = self.turn_id
         self._blocks_by_id[block.block_id] = entry
         self.ui_blocks.append(entry)
 

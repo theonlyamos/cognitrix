@@ -51,6 +51,8 @@ import { announceAppViewUpdate, appViewFrom, listAppViews, onOpenAppView, type A
 import { onCardAction, parseCard, requestCardAction } from '@/lib/cards';
 import { hydrateSessionCardStates } from '@/lib/cardStateStore';
 import { registerInteractiveCard } from '@/lib/interactiveCardRegistry';
+import { uiBlockScope } from '@/lib/uiBlockParser';
+import { registerUiBlock } from '@/lib/uiBlockRegistry';
 import { copyBackMessage, useChatChanges, type ChangeSource } from '@/lib/fileChanges';
 import { ChangesCards } from '@/components/changes/ChangesCard';
 import { ChangesPanel } from '@/components/changes/ChangesPanel';
@@ -455,7 +457,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
     isOpen: stage?.isOpen ?? false,
     activeTarget: stage?.activeTarget ?? null,
   };
-  const { messages, addMessage, attachArtifactsToLatestUser: attachArtifactsToLatestUserFromSession, addArtifactsToLastUser, appendToLastMessage, appendThinkingDelta, setIsStreaming, addToolCall, resolveToolCall, applyCardDelta, attachFilesMade, stopRunningTools, failRunningTools, markTurnDuration, markThinkingTime, markReplySaved, clearMessages, setMessages } = useSession();
+  const { messages, addMessage, attachArtifactsToLatestUser: attachArtifactsToLatestUserFromSession, addArtifactsToLastUser, appendToLastMessage, appendThinkingDelta, setIsStreaming, addToolCall, resolveToolCall, applyCardDelta, applyUiBlockPatch, applyUiHydrate, applyUiBlockFallback, attachFilesMade, stopRunningTools, failRunningTools, markTurnDuration, markThinkingTime, markReplySaved, clearMessages, setMessages } = useSession();
   const attachArtifactsToLatestUser = attachArtifactsToLatestUserFromSession ?? addArtifactsToLastUser;
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
@@ -1890,6 +1892,23 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
   const tailTopWatch = tail.topRef;
   const registerHistoryCards = useCallback((sessionId: string | null | undefined, history: ChatMessage[]) => {
     for (const msg of history) {
+      if (msg.uiBlocks) {
+        for (const block of Object.values(msg.uiBlocks)) {
+          registerUiBlock({
+            blockId: block.blockId,
+            sessionId: sessionId ?? undefined,
+            // Same scope StreamingMessage gives this block's VdomHost.
+            scope: uiBlockScope(block, msg.id),
+            title: block.title,
+            source: block.source,
+            rev: block.rev,
+            complete: block.complete,
+            fallbackMarkdown: block.fallbackMarkdown,
+            fallbackReason: block.fallbackReason ?? '',
+            hydrations: block.hydrations,
+          });
+        }
+      }
       if (!msg.tools?.length) continue;
       for (const tool of msg.tools) {
         if (tool.card) {
@@ -2581,7 +2600,12 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           const saved = parseSavedReply(event as { words?: unknown; thinking?: unknown; ms?: unknown; plain?: unknown });
           if (saved) {
             if (saved.words.trim()) replyTextRef.current = saved.words;
-            markReplySaved(saved);
+            const uiBlocksRaw = (event as { ui_blocks?: unknown }).ui_blocks;
+            markReplySaved(
+              uiBlocksRaw !== undefined
+                ? { ...saved, ui_blocks: uiBlocksRaw, session_id: sid || activeRef.current || undefined }
+                : saved,
+            );
           }
           if (pendingTurnTierRef.current) setTierTick((n) => n + 1);
           break;
@@ -2771,6 +2795,18 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           applyCardDelta?.({ ...event, session_id: sid || activeRef.current || undefined });
           break;
         }
+        case 'ui_block_patch': {
+          applyUiBlockPatch?.({ ...event, session_id: sid || activeRef.current || undefined });
+          break;
+        }
+        case 'ui_hydrate': {
+          applyUiHydrate?.({ ...event, session_id: sid || activeRef.current || undefined });
+          break;
+        }
+        case 'ui_block_fallback': {
+          applyUiBlockFallback?.({ ...event, session_id: sid || activeRef.current || undefined });
+          break;
+        }
         case 'ui_action': {
           handleUiAction(event);
           break;
@@ -2779,7 +2815,7 @@ export default function Home({ chill = false }: { chill?: boolean } = {}) {
           break;
       }
     },
-    [appendToLastMessage, appendThinkingDelta, attachArtifactsToLatestUser, addMessage, addToolCall, resolveToolCall, applyCardDelta, attachFilesMade, markThinkingTime, markReplySaved, agentId, finishTurn, refetchConvos, showArtifact, showAppView, takeUnsent, followChatModel, markTurnAck, handleUiAction],
+    [appendToLastMessage, appendThinkingDelta, attachArtifactsToLatestUser, addMessage, addToolCall, resolveToolCall, applyCardDelta, applyUiBlockPatch, applyUiHydrate, applyUiBlockFallback, attachFilesMade, markThinkingTime, markReplySaved, agentId, finishTurn, refetchConvos, showArtifact, showAppView, takeUnsent, followChatModel, markTurnAck, handleUiAction],
   );
 
   // Open the stream once we know which agent to use (or that there are none),

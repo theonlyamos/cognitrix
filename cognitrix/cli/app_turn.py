@@ -142,10 +142,13 @@ class TerminalChannel:
     """Turns the app's chat events into terminal output and prompts."""
 
     def __init__(self, owner: str, write: Callable[..., Any] | None = None, *, show_tools: bool = True):
+        from cognitrix.channels.formatting import UiStreamMarkdownFilter
+
         self.owner = owner
         self.write = write or self._stdout
         self.show_tools = show_tools
         self.wrote_text = False
+        self._ui_filter = UiStreamMarkdownFilter()
 
     @staticmethod
     def _stdout(text: str, end: str = '') -> None:
@@ -161,20 +164,33 @@ class TerminalChannel:
         except TypeError:
             self.write(text)
 
+    def flush_ui(self) -> None:
+        tail = self._ui_filter.flush()
+        if tail:
+            self._text(tail)
+
     async def emit(self, event: Any = None, *args: Any, **kwargs: Any) -> None:
         if not isinstance(event, dict):
             if event:
-                self._text(str(event))
+                filtered = self._ui_filter.feed(str(event))
+                if filtered:
+                    self._text(filtered)
             return
+        self._ui_filter.record_event(event)
         kind = event.get('type')
         if kind == 'tool':
+            self.flush_ui()
             self._tool(event)
         elif kind == 'approval_request':
+            self.flush_ui()
             await self._approval(event)
         elif kind == 'question_request':
+            self.flush_ui()
             await self._question(event)
         elif kind == WSQUERY['type'] and isinstance(event.get('content'), str):
-            self._text(event['content'])
+            filtered = self._ui_filter.feed(event['content'])
+            if filtered:
+                self._text(filtered)
 
     def _tool(self, event: dict[str, Any]) -> None:
         if not self.show_tools:
@@ -304,6 +320,7 @@ async def run_turn(session: Any, agent: Any, text: str, *, owner: str, stream: b
     finally:
         question_turn_ctx.reset(question_token)
         web_turn_ctx.reset(approval_token)
+    channel.flush_ui()
     if channel.wrote_text:
         channel._text('\n')
 

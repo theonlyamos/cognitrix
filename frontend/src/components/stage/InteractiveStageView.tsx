@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import { BookmarkPlus, Check, Layers, Loader2 } from 'lucide-react';
 import { InfoCard } from '@/components/cards/InfoCard';
+import { VdomHost } from '@/components/ui-runtime/VdomHost';
 import { useOptionalStage } from '@/context/StageContext';
 import { errorMessage } from '@/lib/api';
 import { evaluateDerived } from '@/lib/cardExpr';
+import { requestCardAction } from '@/lib/cards';
 import { getCardOverrides } from '@/lib/cardStateStore';
 import { saveCardAsArtifact, useInteractiveCard } from '@/lib/interactiveCardRegistry';
 import type { StageTarget } from '@/lib/stage';
+import { getUiBlock, saveUiBlockAsArtifact, useUiBlock } from '@/lib/uiBlockRegistry';
 
 // i18n-ignore
 const DEFAULT_TITLE = 'Interactive View';
@@ -34,9 +37,23 @@ export function InteractiveStageView({ target, onClose }: InteractiveStageViewPr
   const stage = useOptionalStage();
   const resolvedSessionId = target.sessionId ?? stage?.chatSlots?.sessionId ?? undefined;
   const loadingHistory = Boolean(stage?.chatSlots?.loadingHistory);
-  const sessionCard = useInteractiveCard(resolvedSessionId, target.cardId);
-  const localCard = useInteractiveCard(undefined, target.cardId);
-  const card = sessionCard ?? localCard;
+  const targetUiBlockId = target.uiBlockId ?? '';
+  const targetCardId = target.cardId ?? '';
+  const isUiBlockTarget = Boolean(target.uiBlockId);
+
+  // The originating turn/message scope: block ids restart every turn.
+  const targetUiBlockScope = target.uiBlockScope;
+  const sessionBlock = useUiBlock(resolvedSessionId, targetUiBlockId, targetUiBlockScope);
+  const localBlock = useUiBlock(undefined, targetUiBlockId, targetUiBlockScope);
+  const uiBlock = isUiBlockTarget ? (sessionBlock ?? localBlock) : undefined;
+
+  const sessionCard = useInteractiveCard(resolvedSessionId, isUiBlockTarget ? '' : targetCardId);
+  const localCard = useInteractiveCard(undefined, isUiBlockTarget ? '' : targetCardId);
+  const card = isUiBlockTarget ? undefined : (sessionCard ?? localCard);
+
+  const activeTargetId = target.uiBlockId
+    ? `${targetUiBlockScope ? `${targetUiBlockScope}/` : ''}${target.uiBlockId}`
+    : target.cardId ?? '';
 
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState<{ id: string; title: string } | null>(null);
@@ -44,8 +61,8 @@ export function InteractiveStageView({ target, onClose }: InteractiveStageViewPr
 
   const mountedRef = useRef(true);
   const saveSeqRef = useRef(0);
-  const activeTargetRef = useRef({ sessionId: resolvedSessionId, cardId: target.cardId });
-  activeTargetRef.current = { sessionId: resolvedSessionId, cardId: target.cardId };
+  const activeTargetRef = useRef({ sessionId: resolvedSessionId, targetId: activeTargetId });
+  activeTargetRef.current = { sessionId: resolvedSessionId, targetId: activeTargetId };
 
   useEffect(() => {
     mountedRef.current = true;
@@ -60,34 +77,50 @@ export function InteractiveStageView({ target, onClose }: InteractiveStageViewPr
     setSaving(false);
     setSaved(null);
     setSaveError(null);
-  }, [resolvedSessionId, target.cardId]);
+  }, [resolvedSessionId, activeTargetId]);
 
   const heading =
     target.title?.trim() ||
     target.label?.trim() ||
+    uiBlock?.title?.trim() ||
     card?.title?.trim() ||
     DEFAULT_TITLE;
 
   const handleSave = async () => {
-    if (!card || saving) return;
+    if (saving || (!card && !uiBlock)) return;
     const reqSeq = ++saveSeqRef.current;
     const sessionAtStart = resolvedSessionId;
-    const cardIdAtStart = target.cardId;
+    const targetIdAtStart = activeTargetId;
     const isStale = () =>
       !mountedRef.current ||
       saveSeqRef.current !== reqSeq ||
       activeTargetRef.current.sessionId !== sessionAtStart ||
-      activeTargetRef.current.cardId !== cardIdAtStart;
+      activeTargetRef.current.targetId !== targetIdAtStart;
 
     setSaving(true);
     setSaveError(null);
     try {
-      const overrides = getCardOverrides(sessionAtStart, card.id);
-      const snapshotState = evaluateDerived({ ...(card.state ?? {}), ...overrides }, card.derived);
-      const created = await saveCardAsArtifact(
-        card,
-        Object.keys(snapshotState).length > 0 ? snapshotState : undefined,
-      );
+      let created: { id: string; title: string };
+      if (uiBlock) {
+        const latestRecord =
+          getUiBlock(sessionAtStart, uiBlock.blockId, uiBlock.scope) ??
+          getUiBlock(undefined, uiBlock.blockId, uiBlock.scope) ??
+          uiBlock;
+        const hasSnapshot = Object.keys(latestRecord.stateSnapshot).length > 0;
+        created = await saveUiBlockAsArtifact(
+          latestRecord,
+          hasSnapshot ? latestRecord.stateSnapshot : undefined,
+        );
+      } else if (card) {
+        const overrides = getCardOverrides(sessionAtStart, card.id);
+        const snapshotState = evaluateDerived({ ...(card.state ?? {}), ...overrides }, card.derived);
+        created = await saveCardAsArtifact(
+          card,
+          Object.keys(snapshotState).length > 0 ? snapshotState : undefined,
+        );
+      } else {
+        return;
+      }
       if (isStale()) return;
       setSaved(created);
       stage?.openStage({ kind: 'artifact', id: created.id, label: created.title });
@@ -101,7 +134,7 @@ export function InteractiveStageView({ target, onClose }: InteractiveStageViewPr
     }
   };
 
-  if (!card) {
+  if (isUiBlockTarget ? !uiBlock : !card) {
     if (loadingHistory) {
       return (
         <div
@@ -145,7 +178,7 @@ export function InteractiveStageView({ target, onClose }: InteractiveStageViewPr
       <div className="flex flex-none flex-wrap items-center justify-between gap-2 border-b border-line bg-panel px-4 py-2.5">
         <div className="min-w-0 flex-1">
           <h2 className="truncate text-[14px] font-semibold text-fg">{heading}</h2>
-          {card.subtitle && (
+          {card?.subtitle && (
             <p className="truncate text-[12px] text-fg-dim">{card.subtitle}</p>
           )}
         </div>
@@ -192,7 +225,26 @@ export function InteractiveStageView({ target, onClose }: InteractiveStageViewPr
         style={{ containerType: 'inline-size' }}
       >
         <div className="mx-auto w-full max-w-4xl">
-          <InfoCard card={card} sessionId={resolvedSessionId} layoutMode="stage" />
+          {uiBlock ? (
+            <VdomHost
+              sessionId={uiBlock.sessionId ?? resolvedSessionId}
+              blockId={uiBlock.blockId}
+              scope={uiBlock.scope}
+              title={uiBlock.title}
+              source={uiBlock.source}
+              rev={uiBlock.rev}
+              complete={uiBlock.complete}
+              hydrations={uiBlock.hydrations}
+              fallbackMarkdown={uiBlock.fallbackMarkdown}
+              fallbackReason={uiBlock.fallbackReason}
+              layoutMode="stage"
+              onSendAction={(msg) => {
+                void requestCardAction(msg);
+              }}
+            />
+          ) : card ? (
+            <InfoCard card={card} sessionId={resolvedSessionId} layoutMode="stage" />
+          ) : null}
         </div>
       </div>
     </div>

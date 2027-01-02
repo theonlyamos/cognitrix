@@ -21,10 +21,12 @@ from pydantic import BaseModel
 from cognitrix.agents import Agent
 from cognitrix.agents import access as agent_access
 from cognitrix.app_settings import get as app_setting
+from cognitrix.channels.formatting import UiBlockTracker, UiStreamMarkdownFilter
 from cognitrix.common.security import AuthContext, get_auth_context, require
 from cognitrix.providers.base import usage_sink
 from cognitrix.sessions.base import Session
 from cognitrix.sessions.runs import NON_ANSWER_STREAM_TYPES
+from cognitrix.ui_stream.prompt import lower_ui_blocks_to_markdown
 
 logger = logging.getLogger('cognitrix.log')
 
@@ -159,6 +161,9 @@ def detect_provider_failure(
     return status_code, detail
 
 
+_UI_STREAM_EVENT_TYPES = frozenset({'ui_block_patch', 'ui_block_fallback', 'ui_hydrate'})
+
+
 @openai_api.post('/chat/completions')
 async def chat_completions(body: ChatCompletionRequest, ctx: AuthContext = Depends(get_auth_context)):
     if not body.messages:
@@ -179,15 +184,17 @@ async def chat_completions(body: ChatCompletionRequest, ctx: AuthContext = Depen
     history_start = len(getattr(session, 'chat', None) or [])
     usage: dict = {'prompt_tokens': 0, 'completion_tokens': 0}
     sink_token = usage_sink.set(usage)
+    ui_tracker = UiBlockTracker()
 
     async def capture(payload=None, *args, **kwargs):
         nonlocal captured, payload_error
         if isinstance(payload, dict):
+            ui_tracker.record_event(payload)
             if payload.get('error'):
                 payload_error = str(payload.get('error') or '').strip()
             elif payload.get('type') == 'error' and payload.get('content'):
                 payload_error = str(payload.get('content') or '').strip()
-            elif payload.get('type') in NON_ANSWER_STREAM_TYPES:
+            elif payload.get('type') in NON_ANSWER_STREAM_TYPES or payload.get('type') in _UI_STREAM_EVENT_TYPES:
                 return
             content = payload.get('content', '')
         else:
@@ -216,6 +223,9 @@ async def chat_completions(body: ChatCompletionRequest, ctx: AuthContext = Depen
         status_code, detail = failure
         raise HTTPException(status_code=status_code, detail=detail)
 
+    blocks = ui_tracker.take(session=session, history_start=history_start)
+    answer = lower_ui_blocks_to_markdown(answer, ui_blocks=blocks or None)
+
     return {
         'id': completion_id,
         'object': 'chat.completion',
@@ -235,6 +245,7 @@ def _stream_completion(session: Session, agent: Agent, completion_id: str,
     queue: asyncio.Queue = asyncio.Queue(maxsize=512)
     error: dict[str, object] = {}
     history_start = len(getattr(session, 'chat', None) or [])
+    ui_filter = UiStreamMarkdownFilter()
 
     def _record_error(status_code: int, detail: str) -> None:
         error.setdefault('status', status_code)
@@ -242,6 +253,7 @@ def _stream_completion(session: Session, agent: Agent, completion_id: str,
 
     async def push(payload=None, *args, **kwargs):
         if isinstance(payload, dict):
+            ui_filter.record_event(payload)
             if payload.get('error'):
                 msg = str(payload.get('error') or '').strip()
                 failure = detect_provider_failure(None, '', payload_error=msg)
@@ -252,7 +264,7 @@ def _stream_completion(session: Session, agent: Agent, completion_id: str,
                 failure = detect_provider_failure(None, '', payload_error=msg)
                 _record_error(*(failure or (502, msg)))
                 return
-            if payload.get('type') in NON_ANSWER_STREAM_TYPES:
+            if payload.get('type') in NON_ANSWER_STREAM_TYPES or payload.get('type') in _UI_STREAM_EVENT_TYPES:
                 return
             content = payload.get('content', '')
         else:
@@ -313,10 +325,15 @@ def _stream_completion(session: Session, agent: Agent, completion_id: str,
                 if chunk_failure is not None:
                     _record_error(*chunk_failure)
                     continue
-                yield _chunk({'content': chunk})
+                safe_chunk = ui_filter.feed(chunk)
+                if safe_chunk:
+                    yield _chunk({'content': safe_chunk})
             if error:
                 yield _error_event(int(error['status']), str(error['detail']))
                 return
+            tail = ui_filter.flush()
+            if tail:
+                yield _chunk({'content': tail})
             yield _chunk({}, finish_reason='stop')
             yield "data: [DONE]\n\n"
         finally:

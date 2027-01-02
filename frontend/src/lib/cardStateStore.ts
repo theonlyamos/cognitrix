@@ -549,6 +549,14 @@ function subscribeCard(key: string, listener: () => void): () => void {
   };
 }
 
+export function subscribeCardState(
+  sessionId: string | null | undefined,
+  cardId: string,
+  listener: () => void,
+): () => void {
+  return subscribeCard(cardKey(sessionId, cardId), listener);
+}
+
 function getCardSnapshot(sessionId: string | null | undefined, cardId: string): CardSnapshot {
   ensureLoaded();
   const key = cardKey(sessionId, cardId);

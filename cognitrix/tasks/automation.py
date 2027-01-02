@@ -587,12 +587,15 @@ async def create_notification(
             quiet = not await should_interrupt(str(user_id), URGENT if urgent else NORMAL)
         except Exception:
             logger.debug('Could not check the interruption limit', exc_info=True)
+    from cognitrix.ui_stream.prompt import lower_ui_blocks_to_markdown
+
+    clean_message = lower_ui_blocks_to_markdown(message) if isinstance(message, str) else message
     row = AgentNotification(
         quiet=quiet,
         link=link,
         user_id=str(user_id),
         title=_clip(title, TITLE_MAX_CHARS) or 'Update',
-        message=_clip(message, MESSAGE_MAX_CHARS),
+        message=_clip(clean_message, MESSAGE_MAX_CHARS),
         task_id=task_id,
         run_id=run_id,
         session_id=session_id,

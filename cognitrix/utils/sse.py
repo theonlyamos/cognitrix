@@ -1213,6 +1213,8 @@ class SSEManager:
                         user_prompt,
                         self.agent,
                         interface='web',
+                        # Home chat renders cognitrix-ui blocks (StreamingMessage + VdomHost).
+                        ui_stream=True,
                         stream=True,
                         output=emit,
                         wsquery={'type': 'generate', 'action': 'chat_message'},

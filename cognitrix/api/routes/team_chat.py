@@ -547,6 +547,9 @@ async def _run_turn(
                 trigger,
                 agent,
                 interface='web',
+                # TeamChat handles ui_block_patch, ui_hydrate, ui_block_fallback,
+                # and persisted ui_blocks on reply_saved and reload.
+                ui_stream=True,
                 stream=True,
                 output=out,
                 wsquery={'type': 'generate', 'action': 'chat_message'},

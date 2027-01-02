@@ -220,7 +220,7 @@ export function stageTargetToActiveViewStage(target: StageTarget): ActiveViewSta
         ...(target.fileId ? { id: target.fileId } : {}),
       };
     case 'interactive':
-      return { kind: 'interactive', id: target.cardId };
+      return { kind: 'interactive', id: target.cardId ?? target.uiBlockId };
   }
 }
 

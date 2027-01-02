@@ -1,15 +1,57 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ComponentType } from 'react';
 import { MemoryRouter } from 'react-router-dom';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ChatMessage } from '@/context/SessionContext';
+import { GestureGate } from '@/components/ui-runtime/gestureGate';
+import { clearCardStateStoreForTests } from '@/lib/cardStateStore';
+import { QuickJsWorkerPool, type WorkerLike } from '@/lib/quickjsWorkerPool';
+import { resetUiBlockRegistryForTest, setSharedQuickJsWorkerPoolForTest } from '@/lib/uiBlockRegistry';
+import type { WorkerRequest } from '@/lib/vdomProtocol';
 import Home from '@/pages/Home';
+import { QuickJsSandboxEngine } from '@/workers/quickjsSandboxEngine';
+
+const nodeRequire = createRequire(import.meta.url);
+let cachedWasmModule: WebAssembly.Module | null = null;
+function getTestWasmModule(): WebAssembly.Module {
+  if (!cachedWasmModule) {
+    const wasmPath = nodeRequire.resolve('@jitl/quickjs-wasmfile-release-sync/wasm');
+    const buf = readFileSync(wasmPath);
+    cachedWasmModule = new WebAssembly.Module(buf);
+  }
+  return cachedWasmModule;
+}
+
+function createRealQuickJsTestWorker(): WorkerLike {
+  const engine = new QuickJsSandboxEngine({ wasmModule: getTestWasmModule() });
+  let terminated = false;
+  let queue: Promise<void> = Promise.resolve();
+  const worker: WorkerLike = {
+    onmessage: null,
+    onerror: null,
+    postMessage(req: WorkerRequest) {
+      if (terminated) return;
+      queue = queue.then(async () => {
+        if (terminated) return;
+        const res = await engine.handleRequest(req);
+        if (!terminated) worker.onmessage?.({ data: res });
+      });
+    },
+    terminate() {
+      terminated = true;
+      engine.dispose();
+    },
+  };
+  return worker;
+}
 
 const homeHarness = vi.hoisted(() => ({
   messages: [] as ChatMessage[],
+  convos: [] as Array<{ id: string; title?: string }>,
   onMessage: null as null | ((event: Record<string, unknown>) => void),
   addMessage: vi.fn(),
   appendToLastMessage: vi.fn(),
@@ -17,6 +59,10 @@ const homeHarness = vi.hoisted(() => ({
   setIsStreaming: vi.fn(),
   addToolCall: vi.fn(),
   resolveToolCall: vi.fn(),
+  applyUiBlockPatch: vi.fn(),
+  applyUiHydrate: vi.fn(),
+  applyUiBlockFallback: vi.fn(),
+  markReplySaved: vi.fn(),
   markTurnDuration: vi.fn(),
   clearMessages: vi.fn(),
   setMessages: vi.fn(),
@@ -47,6 +93,10 @@ vi.mock('@/context/SessionContext', async (importOriginal) => {
       setIsStreaming: homeHarness.setIsStreaming,
       addToolCall: homeHarness.addToolCall,
       resolveToolCall: homeHarness.resolveToolCall,
+      applyUiBlockPatch: homeHarness.applyUiBlockPatch,
+      applyUiHydrate: homeHarness.applyUiHydrate,
+      applyUiBlockFallback: homeHarness.applyUiBlockFallback,
+      markReplySaved: homeHarness.markReplySaved,
       markTurnDuration: homeHarness.markTurnDuration,
       clearMessages: homeHarness.clearMessages,
       setMessages: homeHarness.setMessages,
@@ -56,7 +106,11 @@ vi.mock('@/context/SessionContext', async (importOriginal) => {
 
 vi.mock('@/hooks/useResource', () => ({
   useResource: (path: string | null) => ({
-    data: path === '/agents' ? [{ id: 'agent-1', name: 'Agent One' }] : [],
+    data: path === '/agents'
+      ? [{ id: 'agent-1', name: 'Agent One' }]
+      : path?.startsWith('/sessions/agents/')
+        ? homeHarness.convos
+        : [],
     loading: false,
     loadedPath: path,
     error: null,
@@ -76,8 +130,13 @@ describe('ChatMessageRow', () => {
     markdownRender.mockClear();
     scrollIntoViewMock.mockClear();
     homeHarness.messages = [];
+    homeHarness.convos = [];
     homeHarness.onMessage = null;
     homeHarness.appendThinkingDelta.mockClear();
+    homeHarness.applyUiBlockPatch.mockClear();
+    homeHarness.applyUiHydrate.mockClear();
+    homeHarness.applyUiBlockFallback.mockClear();
+    homeHarness.markReplySaved.mockClear();
     homeHarness.markTurnDuration.mockClear();
     localStorage.clear();
     localStorage.setItem('selectedAgentId', 'agent-1');
@@ -86,6 +145,12 @@ describe('ChatMessageRow', () => {
     apiGet.mockReset();
     Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: vi.fn() });
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
+  });
+
+  afterEach(() => {
+    resetUiBlockRegistryForTest();
+    clearCardStateStoreForTests();
+    vi.restoreAllMocks();
   });
 
   it('does not rerender completed markdown when parent state changes', async () => {
@@ -463,5 +528,156 @@ describe('ChatMessageRow', () => {
     expect(homeSource).not.toMatch(
       /from 'react-markdown'|from 'remark-gfm'|from 'rehype-highlight'/,
     );
+  });
+
+  it('forwards Phase 2 UI SSE events and reply_saved ui_blocks in Home', async () => {
+    localStorage.setItem('chatSession:agent-1', 'sess-live');
+    homeHarness.convos = [{ id: 'sess-live', title: 'Live Session' }];
+    apiGet.mockImplementation((url: string) => {
+      if (url === '/sessions/sess-live/chat') {
+        return Promise.resolve({ data: { messages: [], total: 0, start_index: 0 } });
+      }
+      return Promise.resolve({ data: [] });
+    });
+
+    render(
+      <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+        <Home />
+      </MemoryRouter>,
+    );
+
+    await waitFor(() => {
+      expect(apiGet).toHaveBeenCalledWith('/sessions/sess-live/chat', expect.anything());
+    });
+
+    act(() => {
+      homeHarness.onMessage?.({
+        type: 'ui_block_patch',
+        block_id: 'b1',
+        rev: 1,
+        source: '<Metric label="X" value="1" />',
+        complete: false,
+      });
+      homeHarness.onMessage?.({
+        type: 'ui_hydrate',
+        block_id: 'b1',
+        node_id: 'n1',
+        status: 'ready',
+        data: { value: 42 },
+      });
+      homeHarness.onMessage?.({
+        type: 'ui_block_fallback',
+        block_id: 'b2',
+        reason: 'Rejected',
+        markdown_fallback: 'Safe',
+      });
+      homeHarness.onMessage?.({
+        type: 'reply_saved',
+        words: 'Done',
+        plain: true,
+        ui_blocks: [{ block_id: 'b1', source: '<Metric label="X" value="1" />', status: 'ready' }],
+      });
+    });
+
+    expect(homeHarness.applyUiBlockPatch).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'ui_block_patch', block_id: 'b1', session_id: 'sess-live' }),
+    );
+    expect(homeHarness.applyUiHydrate).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'ui_hydrate', block_id: 'b1', node_id: 'n1', session_id: 'sess-live' }),
+    );
+    expect(homeHarness.applyUiBlockFallback).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'ui_block_fallback', block_id: 'b2', session_id: 'sess-live' }),
+    );
+    expect(homeHarness.markReplySaved).toHaveBeenCalledWith(
+      expect.objectContaining({
+        words: 'Done',
+        session_id: 'sess-live',
+        ui_blocks: [{ block_id: 'b1', source: '<Metric label="X" value="1" />', status: 'ready' }],
+      }),
+    );
+  });
+
+  it('wires Phase 2 UI block Stage pop-out and ActionBar sendAction through ChatMessageRow', async () => {
+    const pool = new QuickJsWorkerPool({ workerFactory: () => createRealQuickJsTestWorker() });
+    setSharedQuickJsWorkerPoolForTest(pool);
+    const origRecord = GestureGate.prototype.recordTrustedEvent;
+    vi.spyOn(GestureGate.prototype, 'recordTrustedEvent').mockImplementation(function (
+      this: GestureGate,
+      _evt,
+      now,
+    ) {
+      return origRecord.call(this, { isTrusted: true }, now);
+    });
+    const { ChatMessageRow } = await import('@/components/ChatMessageRow');
+    const onOpenStage = vi.fn();
+    const onSendAction = vi.fn();
+
+    const uiCode = `
+      export default function App() {
+        return (
+          <Stack gap="sm">
+            <Metric label="Status" value="Ready" />
+            <ActionBar actions={[{ label: 'Apply Plan', action: 'apply_plan' }]} />
+          </Stack>
+        );
+      }
+    `;
+    const message: ChatMessage = {
+      id: 'assistant-ui-row',
+      role: 'assistant',
+      content: '```cognitrix-ui id="plan-card" title="Launch Plan"\n' + uiCode + '\n```',
+      uiBlocks: {
+        'plan-card': {
+          blockId: 'plan-card',
+          title: 'Launch Plan',
+          source: uiCode,
+          rev: 1,
+          complete: true,
+          hydrations: {},
+        },
+      },
+    };
+
+    try {
+      render(
+        <MemoryRouter future={{ v7_relativeSplatPath: true, v7_startTransition: true }}>
+          <ChatMessageRow
+            message={message}
+            isLast
+            streaming={false}
+            sessionId="sess-row"
+            onOpenStage={onOpenStage}
+            onSendAction={onSendAction}
+          />
+        </MemoryRouter>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText('Status')).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Apply Plan' })).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Apply Plan' }));
+      expect(onSendAction).toHaveBeenCalledWith(
+        expect.stringContaining('Pressed "Apply Plan" on card "Launch Plan"'),
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Expand in Stage' }));
+      expect(onOpenStage).toHaveBeenCalledWith(
+        {
+          kind: 'interactive',
+          uiBlockId: 'plan-card',
+          // No server turn id on this block: scoped by its message id.
+          uiBlockScope: 'msg-assistant-ui-row',
+          sessionId: 'sess-row',
+          title: 'Launch Plan',
+        },
+        expect.objectContaining({
+          label: 'Launch Plan',
+        }),
+      );
+    } finally {
+      pool.dispose();
+    }
   });
 });

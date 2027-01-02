@@ -635,22 +635,24 @@ def test_circuit_breaker_trips_at_2_failures_and_evicts_lru():
 def test_phase2_feature_flag_env_and_app_setting(monkeypatch):
     monkeypatch.delenv('COGNITRIX_INTELLIGENT_UI_PHASE2', raising=False)
     app_settings.override('COGNITRIX_INTELLIGENT_UI_PHASE2', None)
-    # Opt-in by default until Wave 2 chat frontend consumes Phase 2 events.
-    assert phase2_ui_enabled() is False
+    # Enabled by default once Wave 2 chat frontend consumes Phase 2 events.
+    assert phase2_ui_enabled() is True
 
-    for off in ('0', 'false', 'FALSE', 'off', 'OFF', 'no', 'NO', 'invalid'):
+    for off in ('0', 'false', 'FALSE', 'off', 'OFF', 'no', 'NO'):
         monkeypatch.setenv('COGNITRIX_INTELLIGENT_UI_PHASE2', off)
         assert phase2_ui_enabled() is False
 
-    for on in ('1', 'true', 'TRUE', 'on', 'ON', 'yes', 'YES'):
+    for on in ('1', 'true', 'TRUE', 'on', 'ON', 'yes', 'YES', 'invalid'):
         monkeypatch.setenv('COGNITRIX_INTELLIGENT_UI_PHASE2', on)
         assert phase2_ui_enabled() is True
 
+    # app_settings.override takes precedence over env for both off and on.
+    monkeypatch.setenv('COGNITRIX_INTELLIGENT_UI_PHASE2', '1')
     app_settings.override('COGNITRIX_INTELLIGENT_UI_PHASE2', '0')
     try:
         assert phase2_ui_enabled() is False
+        monkeypatch.setenv('COGNITRIX_INTELLIGENT_UI_PHASE2', '0')
         app_settings.override('COGNITRIX_INTELLIGENT_UI_PHASE2', 'true')
-        monkeypatch.delenv('COGNITRIX_INTELLIGENT_UI_PHASE2', raising=False)
         assert phase2_ui_enabled() is True
     finally:
         app_settings.override('COGNITRIX_INTELLIGENT_UI_PHASE2', None)
@@ -810,12 +812,14 @@ async def test_session_run_turn_injects_hint_streams_ui_and_persists_ui_blocks(m
     async def _out(ev: dict[str, Any]) -> None:
         emitted.append(ev)
 
-    # 0. With COGNITRIX_INTELLIGENT_UI_PHASE2 unset, Phase 2 is opted out:
-    #    no prompt hint is injected and no ui_block_patch events are emitted.
+    # 0. Explicit opt-out (COGNITRIX_INTELLIGENT_UI_PHASE2='0') skips prompt
+    #    hint injection and ui_block_patch emission.
+    monkeypatch.setenv('COGNITRIX_INTELLIGENT_UI_PHASE2', '0')
     await session._run_turn(
         'Build a tip calculator',
         agent,
         interface='web',
+        ui_stream=True,
         stream=True,
         output=_out,
         wsquery={'type': 'generate', 'action': 'chat'},
@@ -824,23 +828,25 @@ async def test_session_run_turn_injects_hint_streams_ui_and_persists_ui_blocks(m
         compact_history=False,
     )
     assert captured_prompts
-    default_sys = [
+    opted_out_sys = [
         str(m.get('content', ''))
         for m in captured_prompts[0]
         if isinstance(m, dict) and str(m.get('role', '')).lower() == 'system'
     ]
-    assert not any(ui_stream_prompt_note() in t for t in default_sys)
+    assert not any(ui_stream_prompt_note() in t for t in opted_out_sys)
     assert not [e for e in emitted if isinstance(e, dict) and e.get('type') == 'ui_block_patch']
 
-    # Opt in explicitly and verify full Phase 2 prompt injection, streaming, hydration, and persistence.
+    # With COGNITRIX_INTELLIGENT_UI_PHASE2 unset (default), verify full Phase 2
+    # prompt injection, streaming, hydration, and persistence automatically.
     captured_prompts.clear()
     emitted.clear()
-    monkeypatch.setenv('COGNITRIX_INTELLIGENT_UI_PHASE2', '1')
+    monkeypatch.delenv('COGNITRIX_INTELLIGENT_UI_PHASE2', raising=False)
 
     await session._run_turn(
         'Build a tip calculator',
         agent,
         interface='web',
+        ui_stream=True,
         stream=True,
         output=_out,
         wsquery={'type': 'generate', 'action': 'chat'},
@@ -857,6 +863,29 @@ async def test_session_run_turn_injects_hint_streams_ui_and_persists_ui_blocks(m
         if isinstance(m, dict) and str(m.get('role', '')).lower() == 'system'
     ]
     assert any(ui_stream_prompt_note() in t for t in sys_texts)
+
+    # 1b. A plain interface='web' caller (public agents, Quick Ask, channels,
+    #     email, tasks...) that did not opt into ui_stream never gets the hint,
+    #     even with Phase 2 enabled by default.
+    prompts_before = len(captured_prompts)
+    await session._run_turn(
+        'Build a tip calculator',
+        agent,
+        interface='web',
+        stream=True,
+        output=lambda *_a, **_kw: None,
+        wsquery={'type': 'generate', 'action': 'chat'},
+        save_history=False,
+        persist_history=False,
+        compact_history=False,
+    )
+    plain_web_sys = [
+        str(m.get('content', ''))
+        for m in captured_prompts[prompts_before]
+        if isinstance(m, dict) and str(m.get('role', '')).lower() == 'system'
+    ]
+    assert not any(ui_stream_prompt_note() in t for t in plain_web_sys)
+    assert not any('```cognitrix-ui' in t for t in plain_web_sys)
 
     # 2. SSE events include ui_block_patch (complete=True) and ui_hydrate (ready)
     patches = [e for e in emitted if isinstance(e, dict) and e.get('type') == 'ui_block_patch']
@@ -878,6 +907,10 @@ async def test_session_run_turn_injects_hint_streams_ui_and_persists_ui_blocks(m
     assert isinstance(ui_blocks, list) and len(ui_blocks) == 1
     assert ui_blocks[0]['block_id'] == 'calc-1'
     assert ui_blocks[0]['status'] == 'ready'
+    # Blocks carry the turn's id (block ids restart per turn): live patches and
+    # the persisted entry share it so the client scopes state consistently.
+    assert isinstance(patches[-1].get('turn_id'), str) and patches[-1]['turn_id']
+    assert ui_blocks[0]['turn_id'] == patches[-1]['turn_id']
     assert 'tc_prev' in ui_blocks[0]['hydrated']
 
     # 4. Non-web interface ('cli') and incapable model ('ollama') do NOT get prompt hint
@@ -921,6 +954,7 @@ async def test_session_run_turn_injects_hint_streams_ui_and_persists_ui_blocks(m
         'Try again',
         agent,
         interface='web',
+        ui_stream=True,
         stream=True,
         output=_out,
         wsquery={'type': 'generate', 'action': 'chat'},
@@ -936,6 +970,7 @@ async def test_session_run_turn_injects_hint_streams_ui_and_persists_ui_blocks(m
         'Next turn',
         agent,
         interface='web',
+        ui_stream=True,
         stream=True,
         output=_out,
         wsquery={'type': 'generate', 'action': 'chat'},
@@ -1223,3 +1258,78 @@ def test_auto_close_jsx_handles_regex_literals_without_corrupting_comments_or_de
     assert auto_close_jsx('const re = /[a-z') == 'const re = /[a-z]/'
     assert auto_close_jsx('const re = /win') == 'const re = /win/'
     assert auto_close_jsx('<Stack>{/win') == '<Stack>{/win/}</Stack>'
+
+
+def test_ui_stream_processor_tags_patches_fallbacks_and_persisted_blocks_with_turn_id():
+    proc = UiStreamProcessor(session_id='sess-turn', min_interval_s=0.0, turn_id='tabc123')
+    events = proc.feed(
+        '```cognitrix-ui\n'
+        '<Metric label="A" value="1" />\n'
+        '```\n'
+        '```cognitrix-ui\n'
+        '<script>alert(1)</script>\n'
+        '```\n'
+    )
+    events.extend(proc.finish())
+    ui_events = [e for e in events if e.get('type') in ('ui_block_patch', 'ui_block_fallback')]
+    assert ui_events
+    assert {e['type'] for e in ui_events} == {'ui_block_patch', 'ui_block_fallback'}
+    assert all(e.get('turn_id') == 'tabc123' for e in ui_events)
+    assert [b['block_id'] for b in proc.ui_blocks] == ['ui-block-1', 'ui-block-2']
+    assert all(b.get('turn_id') == 'tabc123' for b in proc.ui_blocks)
+
+    # Without a turn id the wire format is unchanged.
+    plain = UiStreamProcessor(session_id='sess-turn', min_interval_s=0.0)
+    plain_events = plain.feed('```cognitrix-ui\n<Metric label="B" value="2" />\n```\n')
+    plain_events.extend(plain.finish())
+    assert all('turn_id' not in e for e in plain_events)
+    assert all('turn_id' not in b for b in plain.ui_blocks)
+
+
+@pytest.mark.asyncio
+async def test_team_chat_run_turn_enables_ui_stream(monkeypatch):
+    from types import SimpleNamespace
+    from cognitrix.api.routes import team_chat
+    from cognitrix.teams import group_chat
+
+    captured_kwargs: dict[str, Any] = {}
+
+    class _FakeScratch:
+        chat: list[dict[str, Any]] = []
+
+        async def __call__(self, trigger, agent, **kwargs):
+            captured_kwargs.update(kwargs)
+
+    class _FakeRun:
+        failed = False
+        recorded: list[dict[str, Any]] = []
+        finished: dict[str, Any] | None = None
+
+        def record(self, payload):
+            self.recorded.append(payload)
+
+        def finish(self, terminal):
+            self.finished = terminal
+
+    async def _fake_run_group_turn(session, team, members, message, *, emit, run_agent):
+        await run_agent(members[0], _FakeScratch(), message, emit)
+
+    monkeypatch.setattr(group_chat, 'run_group_turn', _fake_run_group_turn)
+
+    session = SimpleNamespace(id='tc-ui-1', user_id='user-1', chat=[])
+    team = SimpleNamespace(id='team-1', name='Launch crew')
+    member = SimpleNamespace(id='agent-1', name='Writer')
+    run = _FakeRun()
+
+    await team_chat._run_turn(
+        session,
+        team,
+        [member],
+        'Build a chart',
+        run=run,
+        run_key='user-1',
+        effort=None,
+    )
+
+    assert captured_kwargs.get('interface') == 'web'
+    assert captured_kwargs.get('ui_stream') is True

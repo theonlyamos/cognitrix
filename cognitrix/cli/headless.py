@@ -157,6 +157,7 @@ class HeadlessChannel(TerminalChannel):
         name = str(event.get('tool_name') or 'tool')
         call_id = str(event.get('tool_call_id') or '')
         if status == 'started':
+            self.flush_ui()
             self.tool_calls += 1
             self.since_tool = []
             self.line({'type': 'tool_use', 'id': call_id, 'name': name, 'input': _as_json(event.get('params'))})
@@ -409,9 +410,10 @@ async def run_prompt(session: Any, agent: Any, prompt: str, args: Namespace) -> 
         async def work() -> str | None:
             if task_run:
                 from cognitrix.tasks.handler import handle_multi_step_task
+                from cognitrix.ui_stream.prompt import lower_ui_blocks_to_markdown
 
                 result = str(await handle_multi_step_task(prompt, agent, session, agent.llm, args.stream) or '')
-                channel._write_text(result, '\n')
+                channel._write_text(lower_ui_blocks_to_markdown(result), '\n')
                 # The handler reports a failed run as text, not an exception.
                 if result.startswith(TASK_FAILED):
                     return result.split('\n', 1)[0]
@@ -444,6 +446,7 @@ async def run_prompt(session: Any, agent: Any, prompt: str, args: Namespace) -> 
             subtype, error, code = 'error_timeout', f'Timed out after {timeout:g}s', EXIT_TIMEOUT
         except (KeyboardInterrupt, asyncio.CancelledError):
             subtype, error, code = 'error_interrupted', 'Interrupted', EXIT_INTERRUPTED
+        channel.flush_ui()
         if error and code == EXIT_OK:
             subtype, code = 'error_during_execution', EXIT_FAILED
         if code != EXIT_OK and fmt == 'text':
