@@ -154,6 +154,9 @@ class TurnInfo:
     live_folders: Any = None
     """Optional callable returning the turn's current folders (including checkouts
     opened mid-turn via Open Project Repo or folders granted via Request Folder)."""
+    images: tuple[str, ...] = ()
+    """Optional turn-local ``data:image/...`` URIs (e.g. final masked screenshot on
+    Skydive escalation) staged for the CLI alongside normal attachments."""
 
 
 turn: contextvars.ContextVar[TurnInfo | None] = contextvars.ContextVar('harness_turn', default=None)
@@ -2287,10 +2290,20 @@ async def _stream_attempt(
         try:
             from cognitrix.providers.base import sees_images
 
+            inline_ok = sees_images(llm)
             attached = await harness_attach.stage(
-                inline_images=sees_images(llm),
+                inline_images=inline_ok,
                 documents=info.documents if info is not None else None,
                 chat=info.chat if info is not None else '')
+            if info is not None and info.images:
+                extra_attached = await _stage_turn_inline_images(
+                    info.images,
+                    inline_images=inline_ok,
+                    chat=info.chat or (info.session_id or 'chat'),
+                    folder=Path(harness_attach.folder_of(attached)) if attached else None,
+                )
+                if extra_attached:
+                    attached = [*attached, *extra_attached]
         except Exception:  # noqa: BLE001 - the turn still goes ahead without them
             logger.warning('Could not save the attachments for %s', harness.label, exc_info=True)
             attached = []
@@ -3609,6 +3622,45 @@ def _stage_headless_images(
         b64 = base64.b64encode(raw).decode('ascii') if mime in harness_attach.INLINE_IMAGE_TYPES else ''
         staged.append(harness_attach.Attached(path=str(path), mime=mime, name=name, data=b64))
     return staged
+
+
+async def _stage_turn_inline_images(
+    images: tuple[str, ...] | list[str],
+    *,
+    inline_images: bool = True,
+    chat: str = '',
+    folder: Path | None = None,
+) -> list[harness_attach.Attached]:
+    """Stage turn-local ``data:image/...`` URIs (strictly ``allow_paths=False``)
+    into the chat's ``cli-attachments`` folder so CLI harnesses receive them
+    inline and/or via ``localImage``."""
+    data_uris = [u for u in (images or ()) if isinstance(u, str) and u.strip().startswith('data:image/')]
+    if not data_uris:
+        return []
+
+    def _write_all() -> list[harness_attach.Attached]:
+        target_dir = folder if folder is not None else harness_attach._new_turn_folder(chat or 'chat')
+        created_dir = folder is None
+        staged: list[harness_attach.Attached] = []
+        for idx, uri in enumerate(data_uris, 1):
+            decoded = _decode_headless_image(uri, idx, allow_paths=False)
+            if decoded is None:
+                continue
+            raw, mime, _name = decoded
+            ext = _EXT_BY_MIME.get(mime, '.jpg')
+            fname = f'screenshot-{idx}{ext}'
+            path = harness_attach._write(target_dir, fname, raw)
+            b64 = (
+                base64.b64encode(raw).decode('ascii')
+                if (inline_images and mime in harness_attach.INLINE_IMAGE_TYPES)
+                else ''
+            )
+            staged.append(harness_attach.Attached(path=str(path), mime=mime, name=fname, data=b64))
+        if not staged and created_dir:
+            shutil.rmtree(target_dir, ignore_errors=True)
+        return staged
+
+    return await asyncio.to_thread(_write_all)
 
 
 def _flatten_headless_prompt(

@@ -978,6 +978,43 @@ def is_gemini_provider(provider: str | None, model: str | None = None) -> bool:
     return True
 
 
+def _is_gemini_model_id(model: str | None) -> bool:
+    """True when ``model`` names a Gemini model (including prefixed ids like
+    ``google/gemini-3.5-flash-lite``), excluding partner/Gemma models."""
+    name = str(model or '').strip().lower()
+    if not name:
+        return False
+    if name.startswith(('google/gemini', 'vertex/gemini', 'gemini/gemini')):
+        return True
+    tail = name.rsplit('/', 1)[-1]
+    return tail == 'gemini' or tail.startswith('gemini-')
+
+
+def uses_gemini_coords(provider: str | None, model: str | None = None) -> bool:
+    """Whether ``(provider, model)`` emits desktop coordinates on Gemini's 0-1000
+    normalized grid.
+
+    Matches direct Gemini providers (Google AI Studio, Vertex AI Gemini),
+    Gemini models on OpenRouter, and Gemini models served through CLI/ACP
+    harnesses (``antigravity-cli``, ``opencode``, ``copilot-cli``, ``acp:*``).
+    """
+    prov = str(provider or '').strip().lower()
+    if not prov:
+        return False
+    if is_gemini_provider(prov, model):
+        return True
+    name = str(model or '').strip().lower()
+    if prov == 'openrouter':
+        return _is_gemini_model_id(name)
+    if prov in ('antigravity-cli', 'antigravity', 'agy'):
+        if not name or name in ('default', 'auto'):
+            return True
+        return _is_gemini_model_id(name)
+    if prov in ('opencode', 'copilot-cli', 'copilot') or prov.startswith('acp:'):
+        return _is_gemini_model_id(name)
+    return False
+
+
 def _current_model(provider: str, model: str) -> str:
     """``model``, or Google's replacement when Google has retired it
     (providers/google_models.py). Saved agents keep working past a shutdown."""

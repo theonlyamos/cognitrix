@@ -134,6 +134,7 @@ class ContinueTurn:
     """Run a chat turn again without a new message from the person: the saved
     history already ends mid-turn (sessions/base.py)."""
     goal: str = ''
+    images: tuple[str, ...] = ()
 
 
 @dataclass
