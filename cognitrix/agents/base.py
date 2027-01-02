@@ -18,7 +18,7 @@ from cognitrix.computer import apps as computer_apps
 from cognitrix.errors import ExecutionControlError
 from cognitrix.models import Agent, Message, Tool
 from cognitrix.models.tool import MCPTool
-from cognitrix.providers.base import LLM, is_gemini_provider
+from cognitrix.providers.base import LLM
 from cognitrix.safety.approval_gate import OPERATION_BLOCKED_PREFIX, ApprovalGate, ToolCall
 from cognitrix.safety.destructive_ops import (
     _RISK_ORDER,
@@ -253,8 +253,13 @@ def _approval_owner(interface: str) -> str | None:
 
 def _coords_normalized_for(llm: Any) -> bool:
     """Whether desktop tools read the model's x/y as Gemini's 0-1000 grid
-    (tools/misc.py coords_normalized): any provider serving Gemini directly."""
-    return is_gemini_provider(getattr(llm, 'provider', ''), getattr(llm, 'model', None))
+    (tools/misc.py coords_normalized): direct Gemini providers, OpenRouter
+    Gemini, and Gemini models served through CLI/ACP harnesses."""
+    if llm is None:
+        return False
+    from cognitrix.providers.base import uses_gemini_coords
+
+    return uses_gemini_coords(getattr(llm, 'provider', ''), getattr(llm, 'model', None))
 
 
 _DESKTOP_TOOL_NAMES = frozenset({

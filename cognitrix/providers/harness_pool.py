@@ -531,8 +531,33 @@ class HarnessPool:
         if peer is not None:
             close_fn = getattr(peer, 'close', None)
             if callable(close_fn):
-                with contextlib.suppress(Exception):
-                    close_fn()
+                target_loop = entry.loop
+                running_loop = _current_loop()
+                if (
+                    target_loop is not None
+                    and running_loop is not target_loop
+                    and not target_loop.is_closed()
+                    and target_loop.is_running()
+                ):
+                    with contextlib.suppress(Exception):
+                        peer.closed = True
+                    outbox = getattr(peer, '_outbox', None)
+                    if outbox is not None and hasattr(outbox, 'put'):
+                        with contextlib.suppress(Exception):
+                            outbox.put(None)
+
+                    def _safe_close_peer(fn: Callable[[], Any] = close_fn) -> None:
+                        with contextlib.suppress(Exception):
+                            fn()
+
+                    try:
+                        target_loop.call_soon_threadsafe(_safe_close_peer)
+                    except RuntimeError:
+                        with contextlib.suppress(Exception):
+                            close_fn()
+                else:
+                    with contextlib.suppress(Exception):
+                        close_fn()
             else:
                 outbox = getattr(peer, '_outbox', None)
                 if outbox is not None and hasattr(outbox, 'put'):

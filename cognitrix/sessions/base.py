@@ -2488,6 +2488,10 @@ class Session(Model):
         from cognitrix.sessions.resume import ContinueTurn
 
         continuing = isinstance(message, ContinueTurn)
+        continue_images: tuple[str, ...] = tuple(
+            img for img in (getattr(message, 'images', ()) if continuing else ())
+            if isinstance(img, str) and img.strip().startswith('data:image/')
+        )
         needs_ran_on = bool(persist_history and getattr(self, 'id', None))
         ran_on_place = self._ran_on_place(turn_device, turn_sandbox) if needs_ran_on else None
         if needs_ran_on and record_history and not continuing and attachments and callable(attachments.get('_on_adopted')):
@@ -2653,6 +2657,15 @@ class Session(Model):
         # Add the new message to the history before building the prompt
         if wsquery is None:
             wsquery = {}
+        if continuing and continue_images and record_history:
+            from cognitrix.sessions.blobs import externalize_data_uri
+
+            for shot_uri in continue_images:
+                self.update_history({
+                    'role': 'User',
+                    'type': 'screenshot',
+                    'content': await asyncio.to_thread(externalize_data_uri, shot_uri),
+                })
         if record_history and not continuing:
             entry = agent.process_prompt(message)
             # Regenerate or edit of a turn that keeps its uploads: the message
@@ -2952,6 +2965,11 @@ class Session(Model):
             return found
 
         prompt = _with_note(_with_note(_with_note(_with_note(_with_folder_prompt(prompt, inherited_folders or tuple(turn_folders), sandbox_for_prompt, self.id, agent), artifact_block), turn_note), _ui_stream_prompt_note()), _browser_block(turn_browser, browser_turn, browser_offer_note))
+        if continuing and continue_images and not record_history:
+            prompt = [
+                *prompt,
+                *({'role': 'User', 'type': 'screenshot', 'content': uri} for uri in continue_images),
+            ]
         prompt = _right_now.with_user_note(prompt, right_now_note)
 
         # A swarm worker acts for its lead on one job: the tools that act in
@@ -3369,6 +3387,7 @@ class Session(Model):
                                                        live_folders=_live_folders if _initial_folders else None),
                             documents=tuple(_ctx.document_capabilities or ()),
                             chat=str(self.id),
+                            images=continue_images if tool_rounds == 0 else (),
                             # Messages sent while it works reach the CLI mid-turn.
                             steer=(_CliSteering(self, agent, interface, output, wsquery, shown_text,
                                                 checkpoint=lambda: self._checkpoint(interface, persist_history))

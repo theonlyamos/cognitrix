@@ -16,17 +16,25 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import copy
 import dataclasses
+import hashlib
 import inspect
 import io
 import json
 import logging
+import os
 import re
+import shutil
+import subprocess
+import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -53,10 +61,17 @@ from cognitrix.computer.batch import StepSpec, execute_action_plan
 from cognitrix.computer.diff import diff_elements, format_diff
 from cognitrix.computer.pacing import PacingProfile, current_pacing
 
+try:
+    from cognitrix.errors import ExecutionControlError
+except Exception:  # pragma: no cover - standalone computer sandbox copy
+    class ExecutionControlError(RuntimeError):  # type: ignore[no-redef]
+        pass
+
 logger = logging.getLogger('cognitrix.computer.vision_loop')
 
 FAST_HANDS_SETTING = 'COGNITRIX_FAST_HANDS'
 FAST_HANDS_MODEL_SETTING = 'COGNITRIX_FAST_HANDS_MODEL'
+PREFER_HARNESS_SETTING = 'COGNITRIX_QUICK_ASK_PREFER_HARNESS'
 
 MIN_STEPS = 1
 MAX_STEPS = 25
@@ -446,11 +461,68 @@ class VisionLoopResult:
 
 # -- Fast-hands LLM resolution -----------------------------------------------
 
+def _prefer_harness_enabled() -> bool:
+    """True unless ``COGNITRIX_QUICK_ASK_PREFER_HARNESS`` is explicitly disabled."""
+    raw = str(app_setting(PREFER_HARNESS_SETTING, 'true') or '').strip().lower()
+    if not raw:
+        return True
+    return raw not in _DISABLED_VALUES
+
+
+def _host_cli_denied() -> bool:
+    """True unless host CLI execution is explicitly TRUSTED_LOCAL for server and caller."""
+    try:
+        from cognitrix.common.process_security import HostProcessMode
+        from cognitrix.tools.utils import caller_host_process_mode, signed_in_host_process_mode
+
+        return (
+            signed_in_host_process_mode() is not HostProcessMode.TRUSTED_LOCAL
+            or caller_host_process_mode() is not HostProcessMode.TRUSTED_LOCAL
+        )
+    except Exception:
+        return True
+
+
+def _is_harness_llm(llm: Any) -> bool:
+    """True when ``llm`` targets a CLI/ACP harness (``HeadlessHarnessLLM`` or raw CLI ``LLM``)."""
+    if llm is None:
+        return False
+    if getattr(llm, 'is_headless_harness', False):
+        return True
+    provider = str(getattr(llm, 'provider', '') or '').strip().lower()
+    if not provider:
+        return False
+    try:
+        from cognitrix.providers import harness
+
+        return bool(harness.is_harness(provider))
+    except Exception:
+        return (
+            provider in ('claude-code', 'codex', 'copilot-cli', 'opencode', 'antigravity-cli')
+            or provider.startswith('acp:')
+        )
+
+
 def _parse_model_override(raw: str, fallback_provider: str) -> tuple[str, str]:
-    """Parse ``provider:model`` or bare ``model`` into ``(provider, model)``."""
+    """Parse ``provider:model``, ``acp:<slug>[:model|/model]``, or bare ``model``
+    into ``(provider, model)``."""
     text = str(raw or '').strip()
     if not text:
         return '', ''
+    if text.lower().startswith('acp:'):
+        rest = text[4:]
+        slash_idx = rest.find('/')
+        colon_idx = rest.find(':')
+        if slash_idx != -1 and (colon_idx == -1 or slash_idx < colon_idx):
+            slug, _, model = rest.partition('/')
+        elif colon_idx != -1:
+            slug, _, model = rest.partition(':')
+        else:
+            slug, model = rest, ''
+        clean_slug = slug.strip().lower()
+        if not clean_slug:
+            return '', ''
+        return f'acp:{clean_slug}', model.strip()
     head, sep, tail = text.partition(':')
     if sep and '/' not in head and head.strip():
         return head.strip().lower(), tail.strip()
@@ -458,6 +530,14 @@ def _parse_model_override(raw: str, fallback_provider: str) -> tuple[str, str]:
         maybe_prov, _, maybe_model = text.partition('/')
         if maybe_prov.strip().lower() in _KNOWN_PROVIDERS:
             return maybe_prov.strip().lower(), maybe_model.strip()
+    low = text.lower()
+    try:
+        from cognitrix.providers import harness as _harness
+
+        if _harness.is_harness(low):
+            return _harness.harness_key(low), ''
+    except Exception:
+        pass
     return fallback_provider, text
 
 
@@ -567,63 +647,90 @@ NO_VISION_MODEL_GUIDANCE = (
 )
 
 
-def resolve_fast_hands_llm(parent_llm: Any, *, model_override: str | None = None) -> Any:
+def resolve_fast_hands_llm(
+    parent_llm: Any,
+    *,
+    model_override: str | None = None,
+    _apply_setting_override: bool = True,
+) -> Any:
     """Resolve the lightweight vision-capable LLM for fast-hands execution.
 
     Precedence:
     1. Explicit ``model_override`` argument or ``COGNITRIX_FAST_HANDS_MODEL``
-       setting (``provider:model`` or bare model name on ``parent_llm``'s
-       provider, including CLI harnesses via ``HeadlessHarnessLLM``).
-    2. Fast vision-capable small model matching ``parent_llm``'s provider
+       setting (``provider:model``, ``acp:<slug>[:model|/model]``, or bare
+       model name on ``parent_llm``'s provider, including CLI/ACP harnesses
+       via ``HeadlessHarnessLLM`` when host CLIs are permitted).
+    2. For coding-agent CLI/ACP harnesses (including custom ``acp:*``):
+       - When ``COGNITRIX_QUICK_ASK_PREFER_HARNESS`` is enabled (default) and
+         host CLIs are permitted, prefers ``parent_llm``'s own harness at
+         ``tier='fast'`` via ``HeadlessHarnessLLM`` without silently switching
+         to an unrelated direct-API key, falling back to ``side.background_llm``
+         if that harness is unavailable.
+       - When ``COGNITRIX_QUICK_ASK_PREFER_HARNESS`` is disabled or host CLIs
+         are denied, resolves via ``side.background_llm`` (API twin when
+         available, else ``HeadlessHarnessLLM(..., tier='fast')`` only when
+         host CLIs are allowed).
+    3. Fast vision-capable small model matching ``parent_llm``'s API provider
        (Gemini Flash for google/vertex, Claude Haiku for anthropic, mini for
-       openai/chatgpt, Flash Lite on openrouter). For coding-agent CLI
-       harnesses, resolves via ``cognitrix.providers.side.background_llm``
-       (API twin when available, else ``HeadlessHarnessLLM(..., tier='fast')``
-       with staged screenshot support).
-    3. Graceful fallback to ``parent_llm`` (for API models) or a standalone
-       fast vision API / headless CLI model when ``parent_llm`` is ``None``.
+       openai/chatgpt, Flash Lite on openrouter), or standalone fast vision
+       API / headless CLI model when ``parent_llm`` is ``None``.
     """
     parent_provider = str(getattr(parent_llm, 'provider', '') or '').strip().lower() if parent_llm is not None else ''
     parent_model = str(getattr(parent_llm, 'model', '') or '').strip() if parent_llm is not None else ''
     original_tag = f'{parent_provider}/{parent_model}' if (parent_provider and parent_model) else ''
 
+    raw_override = str(model_override or '').strip()
+    if not raw_override and _apply_setting_override:
+        raw_override = str(app_setting(FAST_HANDS_MODEL_SETTING, '') or '').strip()
+
     if parent_llm is not None and getattr(parent_llm, 'is_headless_harness', False):
-        if not (model_override or str(app_setting(FAST_HANDS_MODEL_SETTING, '') or '').strip()):
+        if _host_cli_denied():
+            if not raw_override:
+                return None
+        elif not raw_override:
             return parent_llm
 
     try:
         from cognitrix.providers import harness as _harness
     except Exception:
         _harness = None
+    parent_harness_key = (
+        _harness.harness_key(parent_provider)
+        if (_harness is not None and parent_provider and _harness.is_harness(parent_provider))
+        else ''
+    )
     is_parent_harness = bool(
-        _harness is not None
-        and parent_provider
-        and _harness.is_harness(parent_provider)
-        and not getattr(parent_llm, 'is_headless_harness', False)
+        parent_harness_key and not getattr(parent_llm, 'is_headless_harness', False)
     )
 
     # 1. Explicit override (argument beats setting).
-    raw_override = str(model_override or '').strip()
-    if not raw_override:
-        raw_override = str(app_setting(FAST_HANDS_MODEL_SETTING, '') or '').strip()
-
     if raw_override:
         ov_provider, ov_model = _parse_model_override(raw_override, parent_provider)
-        is_ov_harness = bool(_harness is not None and ov_provider and _harness.is_harness(ov_provider))
-        if is_ov_harness:
-            try:
-                from cognitrix.providers import side
+        ov_harness_key = (
+            _harness.harness_key(ov_provider)
+            if (_harness is not None and ov_provider and _harness.is_harness(ov_provider))
+            else ''
+        )
+        if ov_harness_key:
+            if not _host_cli_denied():
+                try:
+                    from cognitrix.providers import side
 
-                headless, _why = side._resolve_headless_cli_llm(
-                    parent_llm,
-                    preferred=(ov_provider, ov_model),
-                    tier='fast',
-                    strict_tool_free=False,
-                )
-                if headless is not None:
-                    return headless
-            except Exception:
-                logger.debug('Could not resolve headless CLI override %s:%s', ov_provider, ov_model, exc_info=True)
+                    headless, _why = side._resolve_headless_cli_llm(
+                        parent_llm,
+                        preferred=(ov_harness_key, ov_model),
+                        tier='fast',
+                        strict_tool_free=False,
+                    )
+                    if headless is not None and headless.provider == ov_harness_key:
+                        return headless
+                except Exception:
+                    logger.debug(
+                        'Could not resolve headless CLI override %s:%s',
+                        ov_harness_key,
+                        ov_model,
+                        exc_info=True,
+                    )
         elif ov_provider:
             if not ov_model:
                 ov_model = FAST_VISION_MODELS.get(ov_provider, '')
@@ -660,29 +767,50 @@ def resolve_fast_hands_llm(parent_llm: Any, *, model_override: str | None = None
                     return built
         except Exception:
             logger.debug('No standalone fast-hands API LLM available', exc_info=True)
-        try:
-            from cognitrix.providers import side
+        if not _host_cli_denied():
+            try:
+                from cognitrix.providers import side
 
-            headless, _why = side._resolve_headless_cli_llm(None, tier='fast', strict_tool_free=False)
-            if headless is not None:
-                return headless
-        except Exception:
-            logger.debug('No standalone headless CLI fast-hands LLM available', exc_info=True)
+                headless, _why = side._resolve_headless_cli_llm(None, tier='fast', strict_tool_free=False)
+                if headless is not None:
+                    return headless
+            except Exception:
+                logger.debug('No standalone headless CLI fast-hands LLM available', exc_info=True)
         return None
 
-    # 2. Coding-agent CLI harnesses: prefer an API twin via side.background_llm
-    # when configured, else fall back to HeadlessHarnessLLM(..., tier='fast')
-    # which stages screenshots cleanly via complete_headless(images=...).
+    if parent_llm is not None and getattr(parent_llm, 'is_headless_harness', False):
+        return None if _host_cli_denied() else parent_llm
+
+    # 2. Coding-agent CLI / custom ACP harnesses.
     if is_parent_harness:
+        host_denied = _host_cli_denied()
+        if _prefer_harness_enabled() and not host_denied:
+            try:
+                from cognitrix.providers import side
+
+                headless, _why = side._resolve_headless_cli_llm(
+                    parent_llm,
+                    preferred=(parent_harness_key, ''),
+                    tier='fast',
+                    strict_tool_free=False,
+                )
+                if headless is not None and headless.provider == parent_harness_key:
+                    return headless
+            except Exception:
+                logger.debug(
+                    'Could not resolve fast-tier headless CLI for %s',
+                    parent_harness_key,
+                    exc_info=True,
+                )
         try:
             from cognitrix.providers import side
 
             resolved_bg, _why = side.background_llm(parent_llm)
             if resolved_bg is not None and resolved_bg is not parent_llm:
                 if getattr(resolved_bg, 'is_headless_harness', False):
-                    return resolved_bg
+                    return None if host_denied else resolved_bg
                 if not _harness.is_harness(str(getattr(resolved_bg, 'provider', '') or '').strip().lower()):
-                    return resolve_fast_hands_llm(resolved_bg)
+                    return resolve_fast_hands_llm(resolved_bg, _apply_setting_override=False)
         except Exception:
             logger.debug('Could not resolve fast-hands LLM for CLI harness %s', parent_provider, exc_info=True)
         return None
@@ -996,25 +1124,36 @@ def _harvest_hidden_secrets(elements: list[Any], hidden: set[int], out: set[str]
 
 def _coords_normalized_for_llm(llm: Any) -> bool:
     """Whether ``llm`` uses Gemini's 0-1000 normalized coordinate grid
-    (matching ``cognitrix.agents.base._coords_normalized_for`` plus Gemini on OpenRouter)."""
+    (matching ``cognitrix.agents.base._coords_normalized_for`` across direct
+    Gemini providers, OpenRouter Gemini, and Gemini models served through
+    CLI/ACP harnesses)."""
     if llm is None:
         return False
     provider = str(getattr(llm, 'provider', '') or '').strip().lower()
     model = getattr(llm, 'model', None)
     try:
-        from cognitrix.providers.base import is_gemini_provider
+        from cognitrix.providers.base import uses_gemini_coords
 
-        if is_gemini_provider(provider, model):
-            return True
+        return bool(uses_gemini_coords(provider, model))
     except Exception:
-        if provider in ('google', 'gemini', 'vertex'):
-            name = str(model or '').strip().lower()
-            if provider != 'vertex' or not name or name.startswith(('gemini', 'google/gemini')):
-                return True
-    model_str = str(model or '').strip().lower()
-    if provider == 'openrouter' and (model_str.startswith('google/gemini') or model_str.startswith('gemini-')):
-        return True
-    return False
+        name = str(model or '').strip().lower()
+        tail = name.rsplit('/', 1)[-1] if name else ''
+        is_gem = bool(
+            name.startswith(('google/gemini', 'vertex/gemini', 'gemini/gemini'))
+            or tail == 'gemini'
+            or tail.startswith('gemini-')
+        )
+        if provider in ('google', 'gemini'):
+            return True
+        if provider == 'vertex':
+            return (not name) or is_gem
+        if provider == 'openrouter':
+            return is_gem
+        if provider in ('antigravity-cli', 'antigravity', 'agy'):
+            return (not name) or name in ('default', 'auto') or is_gem
+        if provider in ('opencode', 'copilot-cli', 'copilot') or provider.startswith('acp:'):
+            return is_gem
+        return False
 
 
 def _to_image_point(
@@ -1665,6 +1804,15 @@ async def _check_stopped(
     elif stopped_attr:
         return 'Stopped by user on the agent cursor.'
 
+    try:
+        from cognitrix.sessions import runs as _chat_runs
+
+        active_run = _chat_runs.current_run.get()
+        if active_run is not None and not getattr(active_run, 'running', True):
+            return 'Stopped by user.'
+    except Exception:
+        pass
+
     return None
 
 
@@ -2072,6 +2220,1404 @@ async def _evaluate_action_safety(
     return kind, reason
 
 
+# -- Persistent CLI/ACP Harness Vision Session -------------------------------
+
+class HarnessVisionDeniedError(PermissionError):
+    """Raised when host CLI execution is denied for the server or current caller."""
+
+
+_VISION_EXT_BY_MIME: dict[str, str] = {
+    'image/png': '.png',
+    'image/jpeg': '.jpg',
+    'image/jpg': '.jpg',
+    'image/gif': '.gif',
+    'image/webp': '.webp',
+}
+_STOPPED_CALL_PREFIX = '__vision_stopped__:'
+
+
+def _vision_caller_identity() -> tuple[str, str]:
+    """Return ``(user_id, agent_id)`` for caller-isolated vision pooling."""
+    user_id = ''
+    agent_id = ''
+    try:
+        from cognitrix.tools.utils import current_execution_context
+
+        ctx = current_execution_context()
+        user_id = str(getattr(ctx, 'user_id', '') or '').strip()
+        agent_id = str(getattr(ctx, 'agent_id', '') or '').strip()
+    except Exception:
+        pass
+    actor = current_actor.get()
+    if actor is not None:
+        if not user_id:
+            user_id = str(getattr(actor, 'user_id', '') or '').strip()
+        if not agent_id:
+            agent_id = str(getattr(actor, 'agent_id', '') or '').strip()
+    return user_id, agent_id
+
+
+def _vision_empty_dir(
+    user_key: str = '',
+    agent_id: str = '',
+    *,
+    clean: bool = False,
+) -> tuple[str, bool]:
+    """Return ``(cwd, owned_temp_dir)`` for a persistent vision harness process.
+
+    Uses a stable, owner-only (0o700) empty directory under ``settings.workdir``
+    so warm ACP/Codex processes can be parked and reused across runs in
+    ``harness_pool`` without pointing at any user workspace. Falls back to a
+    per-run ``tempfile.mkdtemp`` (marked ``owned_temp_dir=True`` and never
+    parked) if ``settings.workdir`` is unavailable.
+    """
+    try:
+        from cognitrix.config import settings
+
+        base = Path(settings.workdir) / 'vision-loop-empty'
+        base.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(base, 0o700)
+        uk = str(user_key or '').strip()
+        aid = str(agent_id or '').strip()
+        if uk or aid:
+            digest = hashlib.sha256(f'{uk}\0{aid}'.encode()).hexdigest()[:24]
+            folder = base / f'scope-{digest}'
+        else:
+            folder = base / 'default'
+        folder.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(folder, 0o700)
+        if clean:
+            for child in list(folder.iterdir()):
+                with contextlib.suppress(OSError):
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+        return str(folder), False
+    except Exception:
+        tmp = tempfile.mkdtemp(prefix='cognitrix-vision-')
+        with contextlib.suppress(OSError):
+            os.chmod(tmp, 0o700)
+        return tmp, True
+
+
+def _build_vision_rpc_command(
+    key: str,
+    program: str,
+    *,
+    model: str,
+) -> tuple[list[str], dict[str, str]]:
+    """Build a locked-down, zero-MCP ACP/Codex command for ``HarnessVisionSession``."""
+    from cognitrix.providers import acp_registry, harness, harness_rpc
+
+    if key == 'codex':
+        return [program, 'app-server'], {}
+
+    if key == 'opencode':
+        env = {
+            'OPENCODE_CONFIG_CONTENT': json.dumps({
+                'permission': {
+                    '*': 'deny',
+                    'edit': 'deny',
+                    'write': 'deny',
+                    'bash': 'deny',
+                    'webfetch': 'deny',
+                    'read': 'deny',
+                    'glob': 'deny',
+                    'grep': 'deny',
+                    'external_directory': 'deny',
+                },
+                'mcp': {},
+            }),
+        }
+        return [program, 'acp'], env
+
+    if key == 'copilot-cli':
+        argv = [
+            program, '--acp', '--stdio',
+            '--no-auto-update',
+            '--no-custom-instructions',
+            '--disable-builtin-mcps',
+            '--disallow-temp-dir',
+            '--mode', 'plan',
+            '--deny-tool', 'shell',
+            '--deny-tool', 'write',
+            '--reasoning-effort=low',
+        ]
+        if model:
+            argv += [f'--model={model}']
+        return argv, {}
+
+    if key == 'antigravity-cli':
+        return harness_rpc.acp_argv(key, program, model=model, extra_dirs=(), effort='low'), {}
+
+    if acp_registry.is_custom_acp_provider(key):
+        spec = acp_registry.get_custom_harness(key)
+        if spec is None or not spec.enabled:
+            raise harness.HarnessError(f'Custom ACP harness {key!r} is not configured or disabled.')
+        argv = harness_rpc.acp_argv(key, program, model=model, extra_dirs=(), effort='low')
+        return argv, dict(spec.env)
+
+    raise harness.HarnessError(f'{key!r} does not support persistent vision RPC.')
+
+
+def _build_vision_claude_command(program: str, *, model: str) -> list[str]:
+    """Build a persistent zero-tool ``stream-json`` Claude Code command."""
+    argv = [
+        program, '-p',
+        '--input-format', 'stream-json',
+        '--output-format', 'stream-json',
+        '--verbose',
+        '--permission-mode', 'plan',
+        '--tools', '',
+        '--strict-mcp-config',
+        '--setting-sources', '',
+        '--no-session-persistence',
+        '--disable-slash-commands',
+    ]
+    if model:
+        argv += ['--model', model]
+    return argv
+
+
+class HarnessVisionSession:
+    """Persistent per-run CLI/ACP harness session for multi-step vision loops
+    and single-turn ``/show`` localization.
+
+    * **ACP / Codex RPC harnesses** (``antigravity-cli``, ``opencode``,
+      ``copilot-cli``, ``codex``, custom ``acp:*``): acquires a warm pooled
+      process from ``harness_pool`` (``mcp_enabled=False``, empty throwaway
+      ``cwd``, deny-all approver, fast-tier model), opens one ephemeral
+      session/thread for the run, sends each step with native ACP ``image``
+      content blocks (or staged temp ``localImage`` for Codex), and unbinds /
+      parks the warm process back into ``harness_pool`` on clean exit.
+    * **Claude Code** (``claude-code``): starts one persistent
+      ``keep_open=True`` ``stream-json`` subprocess in an empty throwaway
+      ``tmp_dir`` with all tools, settings, slash commands, and session
+      persistence disabled, sending each step's inline base64 screenshot via
+      stdin and tearing down cleanly in ``__aexit__``.
+    """
+
+    def __init__(
+        self,
+        llm: Any,
+        *,
+        system_prompt: str = '',
+        step_timeout_s: float = DEFAULT_STEP_TIMEOUT_S,
+        json_mode: bool = True,
+        guard: str | None = None,
+    ) -> None:
+        self.llm = llm
+        self.provider: str = str(getattr(llm, 'provider', '') or '').strip().lower()
+        self.model: str = str(getattr(llm, 'model', '') or '').strip()
+        self.system_prompt: str = str(system_prompt or '')
+        self.step_timeout_s: float = float(step_timeout_s or DEFAULT_STEP_TIMEOUT_S)
+        self.json_mode: bool = bool(json_mode)
+        self.guard: str | None = guard
+
+        self.key: str = ''
+        self.label: str = ''
+        self.session_id: str = ''
+        self.reused_warm_process: bool = False
+        self.step_count: int = 0
+
+        self._mode: str = ''  # 'acp' | 'codex' | 'claude'
+        self._started: bool = False
+        self._closed: bool = False
+        self._tainted: bool = False
+        self._aborted: bool = False
+        self._system_sent: bool = False
+
+        self._proc: subprocess.Popen | None = None
+        self._queue: asyncio.Queue | None = None
+        self._peer: Any = None
+        self._reading: asyncio.Task[Any] | None = None
+        self._pooled: Any = None
+        self._cwd: str = ''
+        self._owned_tmp_cwd: bool = False
+        self._tmp_dir: str | None = None
+        self._img_tmp_dir: str | None = None
+        self._last_staged_img: str | None = None
+        self._img_stage_lock = threading.Lock()
+        self._img_stage_fut: asyncio.Future[str] | None = None
+        self._img_stage_cancel: threading.Event | None = None
+
+        # ACP state
+        self._acp_caps: Any = None
+        self._raw_init: dict[str, Any] | None = None
+        self._turn_tracker: Any = None
+        self._waiting_idle: bool = False
+        self._warned_no_acp_image: bool = False
+
+        # Codex state
+        self._codex_initialized: bool = False
+        self._codex_done: asyncio.Future[Any] | None = None
+        self._active_turn_id: str = ''
+        self._turn_started: bool = False
+
+        # Per-step collection buffers
+        self._step_text_parts: list[str] = []
+        self._step_errors: list[str] = []
+        self._step_usage: dict[str, int] | None = None
+
+    async def __aenter__(self) -> HarnessVisionSession:
+        try:
+            await self.start()
+            return self
+        except BaseException:
+            await self.close(reusable=False)
+            raise
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        reusable = exc_type is None and not self._tainted and not self._aborted
+        await self.close(reusable=reusable)
+
+    def _on_acp_request(self, method: str, params: Any) -> Any:
+        return self._handle_acp_request(method, params)
+
+    async def _handle_acp_request(self, method: str, params: Any) -> Any:
+        from cognitrix.providers import acp_protocol, harness_rpc
+
+        if method == 'session/request_permission':
+            norm_params = acp_protocol.normalize_permission_params(params)
+            return harness_rpc.acp_answer(norm_params.get('options'), False)
+        raise harness_rpc.RpcError(f'Method not found: {method}', -32601)
+
+    def _on_acp_notification(self, method: str, params: Any) -> None:
+        if method != 'session/update' or not isinstance(params, dict):
+            return
+        notif_session = str(params.get('sessionId') or '').strip()
+        if self.session_id and notif_session and notif_session != self.session_id:
+            return
+        update = params.get('update')
+        if not isinstance(update, dict):
+            return
+        kind = update.get('sessionUpdate')
+        content = update.get('content')
+        if kind == 'agent_message_chunk' and isinstance(content, dict) and content.get('type') == 'text':
+            text = content.get('text')
+            if text:
+                self._step_text_parts.append(str(text))
+        if self._turn_tracker is not None:
+            self._turn_tracker.feed_update(params)
+
+    async def _on_codex_request(self, method: str, params: Any) -> Any:
+        from cognitrix.providers import harness_rpc
+
+        if method in ('item/commandExecution/requestApproval', 'item/fileChange/requestApproval'):
+            return {'decision': 'decline'}
+        if method == 'item/permissions/requestApproval':
+            return {'permissions': {}, 'scope': 'turn'}
+        raise harness_rpc.RpcError(f'Method not found: {method}', -32601)
+
+    def _on_codex_notification(self, method: str, params: Any) -> None:
+        if not isinstance(params, dict):
+            return
+        if method not in ('item/started', 'item/completed', 'thread/tokenUsage/updated', 'error', 'turn/completed'):
+            return
+        if (self._peer is not None and not self.session_id) or not self._turn_started:
+            return
+        notif_thread = str(params.get('threadId') or '').strip()
+        if self.session_id and notif_thread and notif_thread != self.session_id:
+            return
+        if method in ('item/completed', 'error'):
+            notif_turn_id = str(params.get('turnId') or '').strip()
+            if self._active_turn_id:
+                if notif_turn_id and notif_turn_id != self._active_turn_id:
+                    return
+            elif notif_turn_id:
+                return
+        if method == 'item/completed':
+            item = params.get('item') if isinstance(params.get('item'), dict) else {}
+            if item.get('type') == 'agentMessage' and item.get('text'):
+                self._step_text_parts.append(str(item['text']))
+        elif method == 'thread/tokenUsage/updated':
+            usage = params.get('tokenUsage') if isinstance(params.get('tokenUsage'), dict) else {}
+            last = usage.get('last') or {}
+            if isinstance(last, dict) and last:
+                if self._step_usage is None:
+                    self._step_usage = {}
+                for ours, theirs in (
+                    ('prompt_tokens', 'inputTokens'),
+                    ('completion_tokens', 'outputTokens'),
+                    ('cached_tokens', 'cachedInputTokens'),
+                ):
+                    self._step_usage[ours] = self._step_usage.get(ours, 0) + int(last.get(theirs) or 0)
+        elif method == 'error':
+            err = params.get('error') if isinstance(params.get('error'), dict) else {}
+            if not params.get('willRetry') and err.get('message'):
+                self._step_errors.append(str(err['message']))
+        elif method == 'turn/completed':
+            turn = params.get('turn') if isinstance(params.get('turn'), dict) else {}
+            notif_turn_id = str(turn.get('id') or params.get('turnId') or '').strip()
+            if self._active_turn_id:
+                if notif_turn_id and notif_turn_id != self._active_turn_id:
+                    return
+            elif notif_turn_id:
+                return
+            if turn.get('status') == 'failed':
+                err = turn.get('error') if isinstance(turn.get('error'), dict) else {}
+                self._step_errors.append(str(err.get('message') or 'Codex failed'))
+            if self._codex_done is not None and not self._codex_done.done():
+                self._codex_done.set_result(turn.get('status'))
+
+    def _on_peer_close(self) -> None:
+        from cognitrix.providers import harness_rpc
+
+        if self._waiting_idle and self._turn_tracker is not None and not self._turn_tracker.is_idle:
+            self._turn_tracker.fail(harness_rpc.Closed(f'{self.label or "CLI"} ended before step finished'))
+        if self._codex_done is not None and not self._codex_done.done():
+            self._codex_done.set_exception(harness_rpc.Closed(f'{self.label or "Codex"} ended before step finished'))
+
+    def abort(self) -> None:
+        """Immediately cancel/terminate any active in-flight harness step."""
+        self._tainted = True
+        self._aborted = True
+        with self._img_stage_lock:
+            stage_cancel = self._img_stage_cancel
+        if stage_cancel is not None:
+            stage_cancel.set()
+        peer = self._peer
+        if peer is not None:
+            if not getattr(peer, 'closed', True):
+                if self._mode == 'acp' and self.session_id:
+                    with contextlib.suppress(Exception):
+                        peer.notify('session/cancel', {'sessionId': self.session_id})
+            if hasattr(peer, 'close'):
+                with contextlib.suppress(Exception):
+                    peer.close('vision session aborted')
+        if self._codex_done is not None and not self._codex_done.done():
+            with contextlib.suppress(Exception):
+                self._codex_done.cancel()
+        if self._mode == 'claude' and self._queue is not None:
+            with contextlib.suppress(asyncio.QueueFull, RuntimeError, Exception):
+                self._queue.put_nowait(None)
+        proc = self._proc
+        if proc is not None:
+            with contextlib.suppress(Exception):
+                proc.detached = True  # type: ignore[attr-defined]
+            with contextlib.suppress(Exception):
+                from cognitrix.providers import harness
+
+                harness._stop(proc)
+            if self._mode == 'claude' or hasattr(proc, 'stdin_lock'):
+                # Terminate the child first so any blocked _write_stdin() wakes up
+                # and releases proc.stdin_lock; close stdin off-loop so abort() never
+                # blocks the event-loop thread waiting on stdin_lock.
+                def _close_stdin_bg(p: Any = proc) -> None:
+                    with contextlib.suppress(Exception):
+                        from cognitrix.providers import harness as _h
+
+                        _h._close_stdin(p)
+
+                threading.Thread(target=_close_stdin_bg, daemon=True).start()
+
+    async def start(self) -> None:
+        """Start or acquire the persistent harness process and open one ephemeral session."""
+        if self._started:
+            return
+        if _host_cli_denied():
+            raise HarnessVisionDeniedError('Host CLI harnesses are not permitted for this caller.')
+
+        from cognitrix.providers import acp_protocol, acp_registry, harness, harness_pool, harness_rpc
+
+        key = harness.harness_key(self.provider)
+        if not key:
+            raise RuntimeError(f'Unknown harness provider: {self.provider!r}')
+        ok, program_or_why = harness.can_complete_headless(key, strict_tool_free=False)
+        if not ok:
+            if _host_cli_denied():
+                raise HarnessVisionDeniedError(program_or_why)
+            raise RuntimeError(program_or_why)
+        program = program_or_why
+        spec = harness.get_harness(key)
+        self.key = key
+        self.label = spec.label if spec is not None else key
+        clean_model = self.model
+        if clean_model in ('default', 'auto') and key != 'copilot-cli':
+            clean_model = ''
+        self.model = clean_model
+
+        loop = asyncio.get_running_loop()
+        init_timeout = float(self.step_timeout_s) if (self.step_timeout_s and self.step_timeout_s > 0) else DEFAULT_STEP_TIMEOUT_S
+
+        def _rmtree_orphan(path: str) -> None:
+            if not path:
+                return
+            if not loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    loop.run_in_executor(None, lambda p=path: shutil.rmtree(p, ignore_errors=True))
+                    return
+            shutil.rmtree(path, ignore_errors=True)
+
+        try:
+            if key == 'claude-code':
+                self._mode = 'claude'
+                cancelled_mkdtemp = threading.Event()
+
+                def _mkdtemp_guarded() -> str:
+                    path = tempfile.mkdtemp(prefix='cognitrix-vision-claude-')
+                    with contextlib.suppress(OSError):
+                        os.chmod(path, 0o700)
+                    if cancelled_mkdtemp.is_set():
+                        shutil.rmtree(path, ignore_errors=True)
+                        return ''
+                    return path
+
+                mkdtemp_fut = asyncio.ensure_future(asyncio.to_thread(_mkdtemp_guarded))
+                try:
+                    tmp_dir = await asyncio.shield(mkdtemp_fut)
+                except asyncio.CancelledError:
+                    cancelled_mkdtemp.set()
+
+                    def _cleanup_orphan_tmp(done_fut: asyncio.Future[str]) -> None:
+                        if done_fut.cancelled():
+                            return
+                        try:
+                            orphan_dir = done_fut.result()
+                        except Exception:
+                            return
+                        if orphan_dir:
+                            _rmtree_orphan(orphan_dir)
+
+                    mkdtemp_fut.add_done_callback(_cleanup_orphan_tmp)
+                    raise
+                self._tmp_dir = tmp_dir
+                argv = _build_vision_claude_command(program, model=clean_model)
+                queue: asyncio.Queue = asyncio.Queue()
+                proc = harness._spawn(argv, None, tmp_dir, {}, loop, queue, keep_open=True)
+                self._proc = proc
+                self._queue = queue
+                await asyncio.sleep(0)
+                if proc.poll() is not None:
+                    hint = harness._stderr_hint(proc) or f'exited with code {proc.poll()}'
+                    raise RuntimeError(f'{self.label} failed to start: {hint}')
+                self._started = True
+                return
+
+            is_acp = harness_rpc.is_acp_key(key)
+            is_codex = key == 'codex'
+            if not (is_acp or is_codex):
+                raise RuntimeError(f'{self.label} does not support persistent vision sessions.')
+
+            self._mode = 'acp' if is_acp else 'codex'
+
+            user_id, agent_id = _vision_caller_identity()
+            cancelled_cwd = threading.Event()
+
+            def _empty_dir_guarded() -> tuple[str, bool]:
+                path, is_owned = _vision_empty_dir(user_id, agent_id, clean=False)
+                if is_owned and cancelled_cwd.is_set():
+                    shutil.rmtree(path, ignore_errors=True)
+                    return '', False
+                return path, is_owned
+
+            cwd_fut = asyncio.ensure_future(asyncio.to_thread(_empty_dir_guarded))
+            try:
+                cwd, owned_tmp = await asyncio.shield(cwd_fut)
+            except asyncio.CancelledError:
+                cancelled_cwd.set()
+
+                def _cleanup_orphan_cwd(done_fut: asyncio.Future[tuple[str, bool]]) -> None:
+                    if done_fut.cancelled():
+                        return
+                    try:
+                        orphan_path, orphan_owned = done_fut.result()
+                    except Exception:
+                        return
+                    if orphan_owned and orphan_path:
+                        _rmtree_orphan(orphan_path)
+
+                cwd_fut.add_done_callback(_cleanup_orphan_cwd)
+                raise
+            self._cwd = cwd
+            self._owned_tmp_cwd = owned_tmp
+
+            argv, env_extra = _build_vision_rpc_command(key, program, model=clean_model)
+            custom_spec = acp_registry.get_custom_harness(key) if acp_registry.is_custom_acp_provider(key) else None
+            custom_auth_method = (custom_spec.auth_method if custom_spec is not None else '').strip()
+
+            pool_key = None
+            if not owned_tmp and harness_pool.pool.can_pool(key, rpc=True):
+                try:
+                    pool_env = harness._pool_env_for_hash(env_extra)
+                    if custom_auth_method:
+                        pool_env['COGNITRIX_ACP_AUTH_METHOD'] = custom_auth_method
+                    caller_id = f'vision:u:{user_id}|a:{agent_id}'
+                    pool_key = harness._make_pool_key(
+                        key=key,
+                        program=harness_pool.norm_program(program),
+                        cwd=cwd,
+                        extra_dirs=(),
+                        model=clean_model,
+                        effort='low',
+                        env_hash=harness_pool.env_hash(pool_env),
+                        argv_hash=harness_pool.argv_hash(argv[1:] if argv else ()),
+                        mode='vision_headless',
+                        mcp_enabled=False,
+                        caller_id=caller_id,
+                        tools_hash='',
+                    )
+                except Exception:
+                    pool_key = None
+
+            pooled = None
+            if pool_key is not None:
+                cancelled_acquire = threading.Event()
+
+                def _acquire_guarded() -> Any:
+                    entry = harness_pool.pool.acquire(
+                        pool_key,
+                        session_id='',
+                        loop=loop,
+                    )
+                    if entry is not None and cancelled_acquire.is_set():
+                        with contextlib.suppress(Exception):
+                            harness_pool.pool.release(entry, session_id='', reusable=True)
+                        return None
+                    return entry
+
+                acquire_fut = asyncio.ensure_future(asyncio.to_thread(_acquire_guarded))
+                try:
+                    pooled = await asyncio.shield(acquire_fut)
+                except asyncio.CancelledError:
+                    cancelled_acquire.set()
+
+                    def _release_orphan(done_fut: asyncio.Future[Any]) -> None:
+                        if done_fut.cancelled():
+                            return
+                        try:
+                            orphan = done_fut.result()
+                        except Exception:
+                            return
+                        if orphan is not None:
+                            def _do_release() -> None:
+                                with contextlib.suppress(Exception):
+                                    harness_pool.pool.release(orphan, session_id='', reusable=True)
+
+                            if not loop.is_closed():
+                                with contextlib.suppress(RuntimeError):
+                                    loop.run_in_executor(None, _do_release)
+                                    return
+                            _do_release()
+
+                    acquire_fut.add_done_callback(_release_orphan)
+                    raise
+
+            on_req = self._on_acp_request if is_acp else self._on_codex_request
+            on_notif = self._on_acp_notification if is_acp else self._on_codex_notification
+
+            if pooled is not None and (pooled.peer is None or pooled.peer_task is None):
+                if pooled.peer is not None and hasattr(pooled.peer, 'close'):
+                    with contextlib.suppress(Exception):
+                        pooled.peer.close('vision session invalid pooled entry')
+                await asyncio.to_thread(harness_pool.pool.release, pooled, session_id='', reusable=False)
+                pooled = None
+
+            if pooled is not None:
+                self._pooled = pooled
+                self._proc = pooled.proc
+                self._queue = pooled.queue
+                self._peer = pooled.peer
+                self._reading = pooled.peer_task
+                self.reused_warm_process = True
+                self._acp_caps = pooled.metadata.get('acp_caps')
+                self._raw_init = pooled.metadata.get('raw_init')
+                self._codex_initialized = bool(pooled.metadata.get('initialized'))
+                self._peer.rebind_handlers(on_req, on_notif, on_close=self._on_peer_close)
+            else:
+                if not owned_tmp and not (pool_key is not None and harness_pool.pool.has_active(pool_key, loop=loop)):
+                    cwd, _ = await asyncio.to_thread(_vision_empty_dir, user_id, agent_id, clean=True)
+                    self._cwd = cwd
+                queue = asyncio.Queue()
+                proc = harness._spawn(argv, None, cwd, env_extra, loop, queue, keep_open=False)
+                peer = harness_rpc.Peer(
+                    proc,
+                    queue,
+                    jsonrpc=is_acp,
+                    on_request=on_req,
+                    on_notification=on_notif,
+                    on_close=self._on_peer_close,
+                )
+                reading = loop.create_task(peer.run())
+                self._proc = proc
+                self._queue = queue
+                self._peer = peer
+                self._reading = reading
+                if pool_key is not None and bool(getattr(proc, '_poolable', isinstance(proc, subprocess.Popen))):
+                    self._pooled = harness_pool.pool.register_active(harness_pool.PooledProcess(
+                        pool_key=pool_key,
+                        proc=proc,
+                        queue=queue,
+                        peer=peer,
+                        bridge=None,
+                        session_id='',
+                        loop=loop,
+                        peer_task=reading,
+                    ))
+
+            if is_acp:
+                if self._acp_caps is None:
+                    init_params = acp_protocol.build_initialize_params(
+                        protocol_version=acp_protocol.ACP_V2,
+                        supports_mcp_over_acp=False,
+                        supports_elicitation=False,
+                    )
+                    try:
+                        init = await self._peer.request('initialize', init_params, timeout=init_timeout)
+                    except harness_rpc.RpcError:
+                        init = await self._peer.request(
+                            'initialize',
+                            acp_protocol.build_initialize_params(
+                                protocol_version=acp_protocol.ACP_V1,
+                                supports_mcp_over_acp=False,
+                                supports_elicitation=False,
+                            ),
+                            timeout=init_timeout,
+                        )
+                    raw_init = init if isinstance(init, dict) else {}
+                    gen = acp_protocol.detect_acp_generation(raw_init)
+                    caps = acp_protocol.extract_capabilities(raw_init, generation=gen)
+                    if custom_auth_method:
+                        auth_m, auth_p = acp_protocol.auth_request(caps, custom_auth_method)
+                        await self._peer.request(auth_m, auth_p, timeout=init_timeout)
+                    self._raw_init = raw_init
+                    self._acp_caps = caps
+
+                opened = await harness_rpc._peer_request(
+                    self._peer,
+                    'session/new',
+                    {'cwd': self._cwd, 'mcpServers': []},
+                    timeout=init_timeout,
+                )
+                self.session_id = str((opened or {}).get('sessionId') or '')
+                if not self.session_id:
+                    raise harness_rpc.RpcError(f'{self.label} did not open a session')
+                if clean_model and key != 'copilot-cli':
+                    req = acp_protocol.model_select_request(self._acp_caps, opened or {}, self.session_id, clean_model)
+                    if req is not None:
+                        with contextlib.suppress(harness_rpc.RpcError):
+                            await self._peer.request(req[0], req[1], timeout=min(init_timeout, 60.0))
+            else:
+                if not self._codex_initialized:
+                    await self._peer.request(
+                        'initialize',
+                        {'clientInfo': {'name': 'cognitrix', 'title': 'Cognitrix', 'version': '1'}},
+                        timeout=init_timeout,
+                    )
+                    self._peer.notify('initialized', {})
+                    self._codex_initialized = True
+                thread_opts: dict[str, Any] = {
+                    'cwd': self._cwd,
+                    'sandbox': 'read-only',
+                    'approvalPolicy': 'on-request',
+                    'approvalsReviewer': 'user',
+                    **({'model': clean_model} if clean_model else {}),
+                }
+                opened = await harness_rpc._peer_request(
+                    self._peer,
+                    'thread/start',
+                    thread_opts,
+                    timeout=init_timeout,
+                )
+                self.session_id = str(((opened or {}).get('thread') or {}).get('id') or '')
+                if not self.session_id:
+                    raise harness_rpc.RpcError('Codex did not start a thread')
+
+            self._started = True
+        except BaseException:
+            await self.close(reusable=False)
+            raise
+
+    def _compose_step_text(self, user_text: str, *, system_prompt: str = '') -> str:
+        from cognitrix.providers import harness
+
+        body = str(user_text or '').strip()
+        if not self._system_sent:
+            self._system_sent = True
+            eff_system = (system_prompt or self.system_prompt).strip()
+            return harness._compose_headless_stdin_text(
+                eff_system,
+                body,
+                guard=self.guard,
+                json_mode=self.json_mode,
+            )
+        if self.json_mode and 'json' not in body.lower():
+            return f'{body}\n\n{harness._JSON_MODE_INSTRUCTION}'
+        return body
+
+    def _record_usage(self, usage: dict[str, int] | None, *, model_used: str = '') -> None:
+        if not usage:
+            return
+        try:
+            from cognitrix import usage as usage_log
+            from cognitrix.providers.base import record_usage
+            from cognitrix.usage import chat as chat_usage
+
+            with chat_usage.side_call():
+                usage_log.note_model(self.key, model_used or self.model)
+                record_usage(usage)
+        except Exception:
+            pass
+
+    def _accounting_llm(self) -> Any:
+        llm = self.llm
+        if (
+            llm is not None
+            and hasattr(llm, 'provider')
+            and hasattr(llm, 'model')
+            and int(getattr(llm, 'max_tokens', 0) or 0) > 0
+            and callable(getattr(llm, 'model_copy', None))
+        ):
+            return llm
+        from cognitrix.providers import side as _side
+
+        return _side.HeadlessHarnessLLM(
+            provider=self.key or self.provider,
+            model=self.model or str(getattr(llm, 'model', '') or ''),
+            max_tokens=int(getattr(llm, 'max_tokens', 0) or 8192),
+        )
+
+    def _stage_codex_image_sync(self, image_b64: str, image_mime: str, step_num: int) -> str:
+        from cognitrix.providers import harness_attach
+
+        with self._img_stage_lock:
+            cancel_ev = self._img_stage_cancel
+            if self._closed or self._aborted or (cancel_ev is not None and cancel_ev.is_set()):
+                return ''
+            target_dir = self._img_tmp_dir
+
+        def _is_cancelled() -> bool:
+            return bool(self._closed or self._aborted or (cancel_ev is not None and cancel_ev.is_set()))
+
+        created_dir: str | None = None
+        if not target_dir:
+            tmp = tempfile.mkdtemp(prefix='cognitrix-vision-codex-img-')
+            with contextlib.suppress(OSError):
+                os.chmod(tmp, 0o700)
+            drop_dir: str | None = None
+            with self._img_stage_lock:
+                if _is_cancelled():
+                    drop_dir = tmp
+                else:
+                    created_dir = tmp
+                    target_dir = tmp
+                    self._img_tmp_dir = tmp
+            if drop_dir is not None:
+                shutil.rmtree(drop_dir, ignore_errors=True)
+                return ''
+
+        with self._img_stage_lock:
+            prev_img = self._last_staged_img
+            self._last_staged_img = None
+        if prev_img:
+            with contextlib.suppress(OSError):
+                os.unlink(prev_img)
+
+        mime = str(image_mime or 'image/jpeg').strip().lower()
+        ext = _VISION_EXT_BY_MIME.get(mime, '.jpg')
+        raw = base64.b64decode(image_b64)
+        if _is_cancelled():
+            if created_dir is not None:
+                with self._img_stage_lock:
+                    if self._img_tmp_dir == created_dir:
+                        self._img_tmp_dir = None
+                shutil.rmtree(created_dir, ignore_errors=True)
+            return ''
+
+        try:
+            path = harness_attach._write(Path(target_dir), f'step-{step_num}{ext}', raw)
+        except BaseException:
+            if created_dir is not None and _is_cancelled():
+                with self._img_stage_lock:
+                    if self._img_tmp_dir == created_dir:
+                        self._img_tmp_dir = None
+                shutil.rmtree(created_dir, ignore_errors=True)
+            raise
+
+        with self._img_stage_lock:
+            if _is_cancelled():
+                if created_dir is not None and self._img_tmp_dir == created_dir:
+                    self._img_tmp_dir = None
+                cancelled_after_write = True
+            else:
+                self._last_staged_img = str(path)
+                cancelled_after_write = False
+        if cancelled_after_write:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+            if created_dir is not None:
+                shutil.rmtree(created_dir, ignore_errors=True)
+            return ''
+
+        return str(path)
+
+    async def step(
+        self,
+        user_text: str,
+        *,
+        system_prompt: str = '',
+        image_b64: str | None = None,
+        image_mime: str = 'image/jpeg',
+        timeout_s: float | None = None,
+    ) -> Any:
+        """Send one vision observation + optional masked screenshot and return an ``LLMResponse``."""
+        if not self._started or self._aborted:
+            raise RuntimeError('HarnessVisionSession is not active.')
+
+        try:
+            from cognitrix.tasks.accounting import wrap_llm_result
+        except Exception:  # pragma: no cover - standalone computer sandbox copy
+            wrap_llm_result = None
+
+        if wrap_llm_result is None:
+            return await self._step_once(
+                user_text,
+                system_prompt=system_prompt,
+                image_b64=image_b64,
+                image_mime=image_mime,
+                timeout_s=timeout_s,
+            )
+
+        accounting_prompt: list[dict[str, Any]] = []
+        eff_system = (system_prompt or self.system_prompt).strip()
+        if not self._system_sent and eff_system:
+            accounting_prompt.append({'role': 'system', 'type': 'text', 'content': eff_system})
+        accounting_prompt.append({'role': 'user', 'type': 'text', 'content': str(user_text or '')})
+
+        return await wrap_llm_result(
+            self._accounting_llm(),
+            accounting_prompt,
+            lambda _runtime_llm: self._step_once(
+                user_text,
+                system_prompt=system_prompt,
+                image_b64=image_b64,
+                image_mime=image_mime,
+                timeout_s=timeout_s,
+            ),
+            stream=False,
+        )
+
+    async def _step_once(
+        self,
+        user_text: str,
+        *,
+        system_prompt: str = '',
+        image_b64: str | None = None,
+        image_mime: str = 'image/jpeg',
+        timeout_s: float | None = None,
+    ) -> Any:
+        if not self._started or self._aborted:
+            raise RuntimeError('HarnessVisionSession is not active.')
+
+        from cognitrix.providers import acp_protocol, harness, harness_attach, harness_rpc
+        from cognitrix.utils.llm_response import LLMResponse
+
+        self.step_count += 1
+        eff_timeout = float(timeout_s) if (timeout_s is not None and float(timeout_s) > 0) else self.step_timeout_s
+        composed = self._compose_step_text(user_text, system_prompt=system_prompt)
+        self._step_text_parts = []
+        self._step_errors = []
+        self._step_usage = None
+
+        if self._mode == 'acp':
+            prompt_blocks: list[dict[str, Any]] = [{'type': 'text', 'text': composed}]
+            if image_b64:
+                if self._acp_caps is not None and self._acp_caps.prompt_image:
+                    prompt_blocks.append({
+                        'type': 'image',
+                        'mimeType': image_mime or 'image/jpeg',
+                        'data': image_b64,
+                    })
+                elif not self._warned_no_acp_image:
+                    self._warned_no_acp_image = True
+                    logger.warning(
+                        'ACP vision session %s (%s) does not advertise prompt_image support; '
+                        'omitting screenshot blocks and sending text-only observations.',
+                        self.label or self.key,
+                        self.session_id or 'uninitialized',
+                    )
+            self._turn_tracker = acp_protocol.AcpTurnStateTracker.from_capabilities(self._acp_caps)
+            self._turn_tracker.begin_prompt()
+            deadline = time.monotonic() + eff_timeout
+            try:
+                raw_result = await self._peer.request(
+                    'session/prompt',
+                    {'sessionId': self.session_id, 'prompt': prompt_blocks},
+                    timeout=eff_timeout,
+                )
+                if self._turn_tracker.handle_prompt_result(raw_result):
+                    result = self._turn_tracker.result or (raw_result if isinstance(raw_result, dict) else {})
+                else:
+                    if getattr(self._peer, 'closed', False) and not self._turn_tracker.is_idle:
+                        raise harness_rpc.Closed(f'{self.label} ended before step finished')
+                    rem = max(0.05, deadline - time.monotonic())
+                    self._waiting_idle = True
+                    try:
+                        result = await asyncio.wait_for(self._turn_tracker.wait_idle(), timeout=rem)
+                    finally:
+                        self._waiting_idle = False
+            except (asyncio.CancelledError, TimeoutError):
+                self._tainted = True
+                if self._peer is not None and self.session_id and not getattr(self._peer, 'closed', True):
+                    with contextlib.suppress(Exception):
+                        self._peer.notify('session/cancel', {'sessionId': self.session_id})
+                raise
+            except Exception:
+                self._tainted = True
+                raise
+
+            result = result if isinstance(result, dict) else {}
+            usage = harness_rpc.acp_usage(result['usage']) if isinstance(result.get('usage'), dict) else None
+            self._record_usage(usage)
+            err_msg = harness_rpc._acp_result_error(result, self.label)
+            stop_reason = str(result.get('stopReason') or '').strip().lower()
+            if err_msg or stop_reason in ('cancelled', 'canceled'):
+                self._tainted = True
+            output_text = ''.join(self._step_text_parts).strip()
+            if err_msg:
+                return LLMResponse(error=err_msg, usage=usage, finish_reason='error')
+            if stop_reason in ('cancelled', 'canceled'):
+                return LLMResponse(
+                    error=f'{self.label or "ACP"} step was cancelled.',
+                    usage=usage,
+                    finish_reason='error',
+                )
+            return LLMResponse(
+                chunks=[output_text] if output_text else [],
+                error=None,
+                usage=usage,
+                finish_reason='stop',
+            )
+
+        if self._mode == 'codex':
+            pictures: list[dict[str, Any]] = []
+            staged_path = ''
+            loop = asyncio.get_running_loop()
+            if image_b64:
+                cancel_stage = threading.Event()
+                with self._img_stage_lock:
+                    self._img_stage_cancel = cancel_stage
+                stage_fut: asyncio.Future[str] = asyncio.ensure_future(
+                    asyncio.to_thread(
+                        self._stage_codex_image_sync,
+                        image_b64,
+                        image_mime or 'image/jpeg',
+                        self.step_count,
+                    )
+                )
+                with self._img_stage_lock:
+                    self._img_stage_fut = stage_fut
+
+                def _clear_stage_refs(done_fut: asyncio.Future[str]) -> None:
+                    with self._img_stage_lock:
+                        if self._img_stage_fut is done_fut:
+                            self._img_stage_fut = None
+                        if self._img_stage_cancel is cancel_stage:
+                            self._img_stage_cancel = None
+
+                stage_fut.add_done_callback(_clear_stage_refs)
+                try:
+                    staged_path = await asyncio.shield(stage_fut)
+                except asyncio.CancelledError:
+                    self._tainted = True
+                    cancel_stage.set()
+
+                    def _reclaim_orphan_staged_image(done_fut: asyncio.Future[str]) -> None:
+                        if done_fut.cancelled():
+                            return
+                        try:
+                            orphan_path = done_fut.result()
+                        except Exception:
+                            orphan_path = ''
+                        orphan_dirs: list[str] = []
+                        unlink_only = ''
+                        with self._img_stage_lock:
+                            closed_or_aborted = self._closed or self._aborted
+                            if orphan_path:
+                                if closed_or_aborted:
+                                    parent_dir = os.path.dirname(orphan_path)
+                                    if parent_dir:
+                                        orphan_dirs.append(parent_dir)
+                                else:
+                                    unlink_only = orphan_path
+                            if closed_or_aborted and self._img_tmp_dir:
+                                if self._img_tmp_dir not in orphan_dirs:
+                                    orphan_dirs.append(self._img_tmp_dir)
+                                self._img_tmp_dir = None
+                            if self._last_staged_img == orphan_path or closed_or_aborted:
+                                self._last_staged_img = None
+
+                        def _do_cleanup() -> None:
+                            if unlink_only:
+                                with contextlib.suppress(OSError):
+                                    os.unlink(unlink_only)
+                            for d in orphan_dirs:
+                                shutil.rmtree(d, ignore_errors=True)
+
+                        if unlink_only or orphan_dirs:
+                            if not loop.is_closed():
+                                with contextlib.suppress(RuntimeError):
+                                    loop.run_in_executor(None, _do_cleanup)
+                                    return
+                            _do_cleanup()
+
+                    stage_fut.add_done_callback(_reclaim_orphan_staged_image)
+                    raise
+                if not staged_path:
+                    raise RuntimeError('Codex vision image staging was cancelled.')
+                pictures = [{'type': 'localImage', 'path': staged_path}]
+            self._codex_done = loop.create_future()
+            self._active_turn_id = ''
+            self._turn_started = True
+            codex_status: Any = None
+            turn_opts: dict[str, Any] = {
+                'threadId': self.session_id,
+                'approvalPolicy': 'on-request',
+                'approvalsReviewer': 'user',
+                'sandboxPolicy': {'type': 'readOnly'},
+                'effort': 'low',
+            }
+
+            def _bind_turn(res: Any) -> None:
+                tid = str(((res or {}).get('turn') or {}).get('id') or '')
+                if tid:
+                    self._active_turn_id = tid
+
+            deadline = time.monotonic() + eff_timeout
+            try:
+                try:
+                    started = await harness_rpc._peer_request(
+                        self._peer,
+                        'turn/start',
+                        {**turn_opts, 'input': [{'type': 'text', 'text': composed}, *pictures]},
+                        timeout=eff_timeout,
+                        on_result=_bind_turn,
+                    )
+                except harness_rpc.RpcError:
+                    if not pictures:
+                        raise
+                    fallback_text = (
+                        f'{composed}\n\nAttached image file: {staged_path}' if staged_path else composed
+                    )
+                    started = await harness_rpc._peer_request(
+                        self._peer,
+                        'turn/start',
+                        {**turn_opts, 'input': [{'type': 'text', 'text': fallback_text}]},
+                        timeout=max(0.05, deadline - time.monotonic()),
+                        on_result=_bind_turn,
+                    )
+                self._active_turn_id = str(((started or {}).get('turn') or {}).get('id') or self._active_turn_id)
+                rem = max(0.05, deadline - time.monotonic())
+                codex_status = await asyncio.wait_for(self._codex_done, timeout=rem)
+            except asyncio.CancelledError:
+                self._tainted = True
+                self.abort()
+                raise
+            except TimeoutError:
+                self._tainted = True
+                if self._peer is not None and self._active_turn_id and not getattr(self._peer, 'closed', True):
+                    with contextlib.suppress(Exception):
+                        await self._peer.request(
+                            'turn/interrupt',
+                            {'threadId': self.session_id, 'turnId': self._active_turn_id},
+                            timeout=2,
+                        )
+                raise
+            except Exception:
+                self._tainted = True
+                raise
+            finally:
+                self._turn_started = False
+                if self._codex_done is not None and self._codex_done.done() and not self._codex_done.cancelled():
+                    with contextlib.suppress(Exception):
+                        self._codex_done.exception()
+
+            self._record_usage(self._step_usage)
+            output_text = ''.join(self._step_text_parts).strip()
+            if self._step_errors or codex_status != 'completed':
+                self._tainted = True
+                err_detail = (
+                    self._step_errors[-1]
+                    if self._step_errors
+                    else f'{self.label or "Codex"} turn ended with status {codex_status!r}'
+                )
+                return LLMResponse(error=err_detail, usage=self._step_usage, finish_reason='error')
+            return LLMResponse(
+                chunks=[output_text] if output_text else [],
+                error=None,
+                usage=self._step_usage,
+                finish_reason='stop',
+            )
+
+        if self._mode == 'claude':
+            inline_images: list[Any] = []
+            if image_b64:
+                mime = str(image_mime or 'image/jpeg').strip().lower()
+                ext = _VISION_EXT_BY_MIME.get(mime, '.jpg')
+                inline_images.append(
+                    harness_attach.Attached(
+                        path='',
+                        mime=mime,
+                        name=f'step-{self.step_count}{ext}',
+                        data=image_b64,
+                    )
+                )
+            payload = harness.stdin_message('claude-code', composed, inline_images)
+            streamed_parts: list[str] = []
+            final_text = ''
+            used_model = ''
+            usage: dict[str, int] | None = None
+            errors: list[str] = []
+            deadline = time.monotonic() + eff_timeout
+            try:
+                ok_write = await asyncio.to_thread(harness._write_stdin, self._proc, payload)
+                if not ok_write:
+                    self._tainted = True
+                    raise RuntimeError('Claude Code stdin closed unexpectedly')
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError(f'{self.label} step timed out after {eff_timeout:g}s')
+                    line = await asyncio.wait_for(self._queue.get(), timeout=rem)  # type: ignore[union-attr]
+                    if line is None:
+                        self._tainted = True
+                        hint = harness._stderr_hint(self._proc) if self._proc is not None else ''
+                        raise RuntimeError(hint or f'{self.label} ended before answering')
+                    ended = False
+                    for event in harness.parse_line('claude-code', line):
+                        if event.model:
+                            used_model = event.model
+                        elif not used_model and event.by_model:
+                            used_model = next(iter(event.by_model))
+                        if event.usage:
+                            usage = dict(event.usage)
+                        if event.error:
+                            errors.append(event.error)
+                        if event.final_text:
+                            final_text = event.final_text
+                        if event.text:
+                            streamed_parts.append(event.text)
+                        if event.turn_end:
+                            ended = True
+                    if ended:
+                        break
+            except (asyncio.CancelledError, TimeoutError):
+                self._tainted = True
+                self.abort()
+                raise
+
+            self._record_usage(usage, model_used=used_model)
+            output_text = ''.join(streamed_parts).strip() or final_text.strip()
+            if errors:
+                self._tainted = True
+                return LLMResponse(error=errors[-1], usage=usage, finish_reason='error')
+            return LLMResponse(
+                chunks=[output_text] if output_text else [],
+                error=None,
+                usage=usage,
+                finish_reason='stop',
+            )
+
+        raise RuntimeError(f'Unsupported vision session mode: {self._mode!r}')
+
+    async def close(self, *, reusable: bool = True) -> None:
+        """Unbind/park warm ACP/Codex process or tear down subprocess and temp dirs."""
+        with self._img_stage_lock:
+            if self._closed:
+                return
+            self._closed = True
+            stage_cancel = self._img_stage_cancel
+            stage_fut = self._img_stage_fut
+        if stage_cancel is not None:
+            stage_cancel.set()
+
+        cancel_exc: BaseException | None = None
+
+        async def _run_cleanup(coro: Any) -> Any:
+            nonlocal cancel_exc
+            task = asyncio.ensure_future(coro)
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as exc:
+                    if cancel_exc is None:
+                        cancel_exc = exc
+                except Exception:
+                    return None
+            with contextlib.suppress(BaseException):
+                return task.result()
+            return None
+
+        try:
+            from cognitrix.providers import harness, harness_pool
+        except Exception:
+            harness = None
+            harness_pool = None
+
+        peer = self._peer
+        reading = self._reading
+        proc = self._proc
+        pooled = self._pooled
+
+        self._peer = None
+        self._reading = None
+        self._proc = None
+        self._pooled = None
+
+        if peer is not None and hasattr(peer, 'unbind_handlers'):
+            with contextlib.suppress(Exception):
+                peer.unbind_handlers()
+
+        can_reuse = False
+        if pooled is not None and harness_pool is not None:
+            can_reuse = (
+                bool(reusable)
+                and self._started
+                and self._mode in ('acp', 'codex')
+                and not self._tainted
+                and not self._aborted
+                and not self._owned_tmp_cwd
+                and peer is not None
+                and not getattr(peer, 'closed', True)
+                and not getattr(peer, '_write_error', '')
+                and (reading is None or not reading.done())
+            )
+            if can_reuse:
+                if self._mode == 'acp' and self._acp_caps is not None:
+                    pooled.metadata['acp_caps'] = self._acp_caps
+                    pooled.metadata['raw_init'] = self._raw_init
+                    pooled.protocol_version = getattr(self._acp_caps, 'generation', 1)
+                elif self._mode == 'codex' and self._codex_initialized:
+                    pooled.metadata['initialized'] = True
+            else:
+                if peer is not None and hasattr(peer, 'close'):
+                    with contextlib.suppress(Exception):
+                        peer.close('vision session closed')
+            await _run_cleanup(
+                asyncio.to_thread(
+                    harness_pool.pool.release,
+                    pooled,
+                    session_id='',
+                    reusable=can_reuse,
+                )
+            )
+        else:
+            if reading is not None and not reading.done():
+                reading.cancel()
+            if peer is not None and hasattr(peer, 'close'):
+                with contextlib.suppress(Exception):
+                    peer.close('vision session closed')
+            if reading is not None and reading is not asyncio.current_task():
+                async def _await_reading(task_to_wait: asyncio.Task[Any]) -> None:
+                    with contextlib.suppress(BaseException):
+                        await asyncio.gather(task_to_wait, return_exceptions=True)
+
+                await _run_cleanup(_await_reading(reading))
+
+        dirs_to_remove: list[str] = []
+        if self._tmp_dir:
+            dirs_to_remove.append(self._tmp_dir)
+            self._tmp_dir = None
+        with self._img_stage_lock:
+            if self._img_tmp_dir:
+                dirs_to_remove.append(self._img_tmp_dir)
+                self._img_tmp_dir = None
+            self._last_staged_img = None
+            if stage_fut is None:
+                stage_fut = self._img_stage_fut
+        if self._owned_tmp_cwd and self._cwd:
+            dirs_to_remove.append(self._cwd)
+            self._cwd = ''
+            self._owned_tmp_cwd = False
+
+        if stage_fut is not None:
+            if stage_fut.done():
+                if not stage_fut.cancelled():
+                    with contextlib.suppress(Exception):
+                        orphan_path = stage_fut.result()
+                        if orphan_path:
+                            parent_dir = os.path.dirname(orphan_path)
+                            if parent_dir and parent_dir not in dirs_to_remove:
+                                dirs_to_remove.append(parent_dir)
+                with self._img_stage_lock:
+                    if self._img_tmp_dir:
+                        if self._img_tmp_dir not in dirs_to_remove:
+                            dirs_to_remove.append(self._img_tmp_dir)
+                        self._img_tmp_dir = None
+                    self._last_staged_img = None
+            else:
+                loop = asyncio.get_running_loop()
+
+                def _reclaim_late_staged_dir(done_fut: asyncio.Future[str]) -> None:
+                    orphan_dirs: list[str] = []
+                    if not done_fut.cancelled():
+                        try:
+                            orphan_path = done_fut.result()
+                        except Exception:
+                            orphan_path = ''
+                        if orphan_path:
+                            parent_dir = os.path.dirname(orphan_path)
+                            if parent_dir:
+                                orphan_dirs.append(parent_dir)
+                    with self._img_stage_lock:
+                        if self._img_tmp_dir:
+                            if self._img_tmp_dir not in orphan_dirs:
+                                orphan_dirs.append(self._img_tmp_dir)
+                            self._img_tmp_dir = None
+                        self._last_staged_img = None
+                    if orphan_dirs:
+                        def _rm_orphans() -> None:
+                            for d in orphan_dirs:
+                                shutil.rmtree(d, ignore_errors=True)
+
+                        if not loop.is_closed():
+                            with contextlib.suppress(RuntimeError):
+                                loop.run_in_executor(None, _rm_orphans)
+                                return
+                        _rm_orphans()
+
+                stage_fut.add_done_callback(_reclaim_late_staged_dir)
+
+        stop_unpooled_proc = pooled is None and proc is not None
+        wait_pooled_proc = pooled is not None and not can_reuse and proc is not None and bool(dirs_to_remove)
+
+        if stop_unpooled_proc or wait_pooled_proc or dirs_to_remove:
+            def _cleanup_proc_and_dirs() -> None:
+                if stop_unpooled_proc and proc is not None:
+                    with contextlib.suppress(Exception):
+                        proc.detached = True  # type: ignore[attr-defined]
+                    if harness is not None:
+                        with contextlib.suppress(Exception):
+                            harness._stop(proc)
+                    if harness_pool is not None:
+                        with contextlib.suppress(Exception):
+                            harness_pool._wait_stopped(proc, timeout=2.0)
+                    else:
+                        with contextlib.suppress(Exception):
+                            proc.wait(2)
+                    if harness is not None and (self._mode == 'claude' or hasattr(proc, 'stdin_lock')):
+                        with contextlib.suppress(Exception):
+                            harness._close_stdin(proc)
+                elif wait_pooled_proc and proc is not None:
+                    if harness_pool is not None:
+                        with contextlib.suppress(Exception):
+                            harness_pool._wait_stopped(proc, timeout=2.0)
+                    else:
+                        with contextlib.suppress(Exception):
+                            proc.wait(2)
+                for path_str in dirs_to_remove:
+                    with contextlib.suppress(Exception):
+                        shutil.rmtree(path_str, ignore_errors=True)
+
+            await _run_cleanup(asyncio.to_thread(_cleanup_proc_and_dirs))
+
+        if cancel_exc is not None:
+            raise cancel_exc
+
+
 # -- Main runner -------------------------------------------------------------
 
 class FastHandsRunner:
@@ -2098,15 +3644,13 @@ class FastHandsRunner:
             )
         return self._resolved_llm
 
-    async def _default_vision_call(self, observation: dict[str, Any]) -> Any:
-        llm = self.get_llm()
-        if llm is None:
-            return {
-                'action': 'escalate',
-                'reason': NO_VISION_MODEL_GUIDANCE,
-            }
-
-        coords_norm = bool(observation.get('coords_normalized', _coords_normalized_for_llm(llm)))
+    def _build_vision_prompts(
+        self,
+        observation: dict[str, Any],
+        *,
+        coords_norm: bool,
+    ) -> tuple[str, str]:
+        """Build ``(system_prompt, user_text)`` for one vision decision step."""
         user_lines = [
             f"Goal: {observation['goal']}",
             f"Window: {observation['window_title']!r} (id={observation['window_id']})",
@@ -2148,8 +3692,27 @@ class FastHandsRunner:
                 '\n5. When giving raw x/y or from_x/from_y/to_x/to_y coordinates, express them on a 0-1000 normalized grid '
                 '(0,0 top-left to 1000,1000 bottom-right of the screenshot).'
             )
+        return system_prompt, '\n\n'.join(user_lines)
+
+    async def _default_vision_call(self, observation: dict[str, Any]) -> Any:
+        llm = self.get_llm()
+        if llm is None:
+            return {
+                'action': 'escalate',
+                'reason': NO_VISION_MODEL_GUIDANCE,
+            }
+
+        coords_norm = bool(observation.get('coords_normalized', _coords_normalized_for_llm(llm)))
+        system_prompt, user_text = self._build_vision_prompts(observation, coords_norm=coords_norm)
 
         is_headless = bool(getattr(llm, 'is_headless_harness', False))
+        is_harness_target = is_headless or _is_harness_llm(llm)
+        if is_harness_target and _host_cli_denied():
+            return {
+                'action': 'escalate',
+                'reason': 'Host CLI harnesses are not permitted for this caller.',
+            }
+
         staged_images: list[str] = []
         messages: list[dict[str, Any]] = [
             {'role': 'system', 'type': 'text', 'content': system_prompt},
@@ -2157,7 +3720,7 @@ class FastHandsRunner:
         if observation.get('image_b64'):
             mime = observation.get('image_mime') or 'image/jpeg'
             data_uri = f"data:{mime};base64,{observation['image_b64']}"
-            if is_headless:
+            if is_harness_target:
                 staged_images.append(data_uri)
             else:
                 messages.append({
@@ -2165,7 +3728,7 @@ class FastHandsRunner:
                     'type': 'image',
                     'content': data_uri,
                 })
-        messages.append({'role': 'user', 'type': 'text', 'content': '\n\n'.join(user_lines)})
+        messages.append({'role': 'user', 'type': 'text', 'content': user_text})
 
         reset_tokens: list[tuple[Any, Any]] = []
         try:
@@ -2194,6 +3757,44 @@ class FastHandsRunner:
                     images=staged_images or None,
                     json_mode=True,
                 )
+            elif is_harness_target:
+                from cognitrix.providers import harness as _harness
+
+                eff_step_timeout = (
+                    float(step_timeout)
+                    if (step_timeout and float(step_timeout) > 0)
+                    else DEFAULT_STEP_TIMEOUT_S
+                )
+                try:
+                    from cognitrix.tasks.accounting import wrap_llm_result as _wrap_llm_result
+                except Exception:  # pragma: no cover - standalone computer sandbox copy
+                    _wrap_llm_result = None
+
+                if _wrap_llm_result is not None:
+                    coro = _wrap_llm_result(
+                        llm,
+                        messages,
+                        lambda runtime_llm: _harness.complete_headless(
+                            str(getattr(runtime_llm, 'provider', '') or ''),
+                            str(getattr(runtime_llm, 'model', '') or ''),
+                            messages,
+                            images=staged_images or None,
+                            json_mode=True,
+                            strict_tool_free=False,
+                            timeout=eff_step_timeout,
+                        ),
+                        stream=False,
+                    )
+                else:
+                    coro = _harness.complete_headless(
+                        str(getattr(llm, 'provider', '') or ''),
+                        str(getattr(llm, 'model', '') or ''),
+                        messages,
+                        images=staged_images or None,
+                        json_mode=True,
+                        strict_tool_free=False,
+                        timeout=eff_step_timeout,
+                    )
             else:
                 coro = llm(messages, stream=False, tools=[])
             if step_timeout is not None and float(step_timeout) > 0:
@@ -2212,6 +3813,8 @@ class FastHandsRunner:
         observation: dict[str, Any],
         *,
         timeout_s: float | None = None,
+        stop_fn: Callable[[], Any] | None = None,
+        on_abort: Callable[[], None] | None = None,
     ) -> tuple[VisionAction | None, str | None]:
         """Call ``caller`` and parse JSON, retrying once on malformed output."""
         last_err = ''
@@ -2229,11 +3832,67 @@ class FastHandsRunner:
             try:
                 raw = caller(obs)
                 if inspect.isawaitable(raw):
-                    if effective_timeout is not None and float(effective_timeout) > 0:
+                    if stop_fn is not None:
+                        call_task = asyncio.ensure_future(raw)
+
+                        async def _watch_stop() -> str:
+                            while True:
+                                got = stop_fn()
+                                if inspect.isawaitable(got):
+                                    got = await got
+                                if got:
+                                    return str(got)
+                                await asyncio.sleep(0.05)
+
+                        watch_task = asyncio.create_task(_watch_stop())
+                        try:
+                            done, _pending = await asyncio.wait(
+                                {call_task, watch_task},
+                                timeout=(
+                                    float(effective_timeout)
+                                    if (effective_timeout is not None and float(effective_timeout) > 0)
+                                    else None
+                                ),
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if not done:
+                                if on_abort is not None:
+                                    with contextlib.suppress(Exception):
+                                        on_abort()
+                                raise TimeoutError
+                            if watch_task in done and not call_task.done():
+                                if on_abort is not None:
+                                    with contextlib.suppress(Exception):
+                                        on_abort()
+                                stop_reason = watch_task.result()
+                                return None, f'{_STOPPED_CALL_PREFIX}{stop_reason}'
+                            if call_task in done:
+                                raw = call_task.result()
+                            else:
+                                stop_reason = watch_task.result()
+                                return None, f'{_STOPPED_CALL_PREFIX}{stop_reason}'
+                        except asyncio.CancelledError:
+                            if on_abort is not None:
+                                with contextlib.suppress(Exception):
+                                    on_abort()
+                            raise
+                        finally:
+                            for t in (call_task, watch_task):
+                                if not t.done():
+                                    t.cancel()
+                            await asyncio.gather(call_task, watch_task, return_exceptions=True)
+                    elif effective_timeout is not None and float(effective_timeout) > 0:
                         raw = await asyncio.wait_for(raw, timeout=float(effective_timeout))
                     else:
                         raw = await raw
                 return parse_vision_action(raw), None
+            except asyncio.CancelledError:
+                if on_abort is not None:
+                    with contextlib.suppress(Exception):
+                        on_abort()
+                raise
+            except ExecutionControlError:
+                raise
             except TimeoutError:
                 return None, f'Fast hands step timed out after {float(effective_timeout):g}s.'
             except (ValueError, json.JSONDecodeError, KeyError, TypeError) as exc:
@@ -2515,7 +4174,122 @@ class FastHandsRunner:
             title, elements, focused, image, snap = await asyncio.to_thread(_do_look)
             return title, elements, focused, image, snap, '', [], False
 
+        harness_session: HarnessVisionSession | None = None
+        session_reusable = True
         try:
+            if vision_caller is None and _is_harness_llm(llm_obj):
+                if _host_cli_denied():
+                    return _make_result(
+                        'escalated',
+                        escalation_reason='Host CLI harnesses are not permitted for this caller.',
+                    )
+                sys_prompt = FAST_HANDS_SYSTEM_PROMPT
+                if use_normalized_coords:
+                    sys_prompt += (
+                        '\n5. When giving raw x/y or from_x/from_y/to_x/to_y coordinates, express them on a 0-1000 normalized grid '
+                        '(0,0 top-left to 1000,1000 bottom-right of the screenshot).'
+                    )
+                start_timeout = _step_timeout_for_budget() or self.config.step_timeout_s
+                candidate_session = HarnessVisionSession(
+                    llm_obj,
+                    system_prompt=sys_prompt,
+                    step_timeout_s=start_timeout,
+                    json_mode=True,
+                )
+                start_stop_reason: str | None = None
+                try:
+                    start_task = asyncio.create_task(candidate_session.start())
+
+                    async def _watch_start_stop() -> str:
+                        while True:
+                            got = await _check_stopped(driver, stop_check)
+                            if got:
+                                return str(got)
+                            await asyncio.sleep(0.05)
+
+                    watch_task = asyncio.create_task(_watch_start_stop())
+                    try:
+                        done, _pending = await asyncio.wait(
+                            {start_task, watch_task},
+                            timeout=(
+                                float(start_timeout)
+                                if (start_timeout is not None and float(start_timeout) > 0)
+                                else None
+                            ),
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if not done:
+                            candidate_session.abort()
+                            raise TimeoutError(
+                                f'Harness vision session startup timed out after {float(start_timeout):g}s.'
+                            )
+                        if watch_task in done and not start_task.done():
+                            candidate_session.abort()
+                            start_stop_reason = watch_task.result()
+                        elif start_task in done:
+                            start_task.result()
+                        else:
+                            candidate_session.abort()
+                            start_stop_reason = watch_task.result()
+                    except asyncio.CancelledError:
+                        candidate_session.abort()
+                        raise
+                    finally:
+                        for t in (start_task, watch_task):
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(start_task, watch_task, return_exceptions=True)
+
+                    if start_stop_reason is not None:
+                        await candidate_session.close(reusable=False)
+                        return _make_result('stopped', stopped_reason=start_stop_reason)
+                    harness_session = candidate_session
+                except HarnessVisionDeniedError as exc:
+                    await candidate_session.close(reusable=False)
+                    return _make_result(
+                        'escalated',
+                        escalation_reason=str(exc) or 'Host CLI harnesses are not permitted for this caller.',
+                    )
+                except asyncio.CancelledError:
+                    candidate_session.abort()
+                    await candidate_session.close(reusable=False)
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        'Persistent HarnessVisionSession startup failed for %s (%s); falling back to one-shot complete_headless',
+                        provider_name or 'harness',
+                        exc,
+                    )
+                    await candidate_session.close(reusable=False)
+                    harness_session = None
+
+                if harness_session is not None:
+                    active_session = harness_session
+
+                    async def _session_vision_call(obs: dict[str, Any]) -> Any:
+                        c_norm = bool(obs.get('coords_normalized', use_normalized_coords))
+                        step_sys, step_user = self._build_vision_prompts(obs, coords_norm=c_norm)
+                        if obs.get('retry_error'):
+                            retry_text = (
+                                f"Format error on previous reply: {obs['retry_error']}\n"
+                                'Reply with ONLY a single valid JSON action object.'
+                            )
+                            return await active_session.step(
+                                retry_text,
+                                system_prompt=step_sys,
+                                image_b64=None,
+                                timeout_s=obs.get('_step_timeout_s'),
+                            )
+                        return await active_session.step(
+                            step_user,
+                            system_prompt=step_sys,
+                            image_b64=obs.get('image_b64'),
+                            image_mime=obs.get('image_mime') or 'image/jpeg',
+                            timeout_s=obs.get('_step_timeout_s'),
+                        )
+
+                    caller = _session_vision_call
+
             _emit_overlay_status(_safe_overlay_start_label(clean_goal, known_secrets), step=0)
             for step_idx in range(clamped_max):
                 step_started = time.monotonic()
@@ -2648,11 +4422,24 @@ class FastHandsRunner:
                         ),
                     )
                 decision_action, call_err = await self._call_vision_with_retry(
-                    caller, observation, timeout_s=_step_timeout_for_budget()
+                    caller,
+                    observation,
+                    timeout_s=_step_timeout_for_budget(),
+                    stop_fn=(
+                        (lambda: _check_stopped(driver, stop_check))
+                        if (harness_session is not None or _is_harness_llm(llm_obj) or stop_check is not None)
+                        else None
+                    ),
+                    on_abort=harness_session.abort if harness_session is not None else None,
                 )
                 if decision_action is None:
+                    if call_err and call_err.startswith(_STOPPED_CALL_PREFIX):
+                        session_reusable = False
+                        stop_msg = call_err[len(_STOPPED_CALL_PREFIX):] or 'Stopped by user.'
+                        return _make_result('stopped', stopped_reason=stop_msg)
                     rem_after_call = _remaining_budget_s()
                     if rem_after_call is not None and rem_after_call <= 0 and call_err and 'timed out' in call_err.lower():
+                        session_reusable = False
                         return _make_result(
                             'escalated',
                             escalation_reason=(
@@ -2660,6 +4447,8 @@ class FastHandsRunner:
                                 'before completing goal.'
                             ),
                         )
+                    if not (call_err and call_err.startswith('Malformed model decision')):
+                        session_reusable = False
                     return _make_result(
                         'escalated',
                         escalation_reason=call_err or 'Fast hands model produced invalid output.',
@@ -3495,7 +5284,20 @@ class FastHandsRunner:
                 'escalated',
                 escalation_reason=f'Reached max_steps limit ({clamped_max}) before completing goal.',
             )
+        except asyncio.CancelledError:
+            session_reusable = False
+            if harness_session is not None:
+                harness_session.abort()
+            raise
+        except ExecutionControlError:
+            session_reusable = (
+                harness_session is not None
+                and not harness_session._tainted
+                and not harness_session._aborted
+            )
+            raise
         except Exception as exc:
+            session_reusable = False
             safe_exc = _scrub_secrets_text(str(exc), known_secrets)
             logger.warning('FastHandsRunner unexpected error: %s', type(exc).__name__)
             return _make_result(
@@ -3503,6 +5305,9 @@ class FastHandsRunner:
                 escalation_reason=f'Fast hands error ({type(exc).__name__}): {safe_exc}',
             )
         finally:
+            if harness_session is not None:
+                with contextlib.suppress(Exception):
+                    await harness_session.close(reusable=session_reusable)
             _clear_overlay_status()
 
 
@@ -3514,10 +5319,13 @@ __all__ = [
     'FAST_VISION_MODELS',
     'FastHandsConfig',
     'FastHandsRunner',
+    'HarnessVisionDeniedError',
+    'HarnessVisionSession',
     'LoopStatus',
     'MAX_STEPS',
     'MIN_STEPS',
     'NO_PROGRESS_REASON',
+    'PREFER_HARNESS_SETTING',
     'STUCK_THRESHOLD',
     'SUPPORTED_LOOP_ACTIONS',
     'VisionAction',

@@ -1356,8 +1356,12 @@ async def test_m14_clone_uuid_turn_overrides_harness_none_timeouts_and_remote_pr
     assert cloned.id != parent.id
     assert len(cloned.id) >= 32
 
-    # 2. CLI harness with no API twin returns None (never spawns a CLI subprocess).
+    # 2. CLI harness with no API twin returns None when host CLIs are denied
+    # or when harness preference is disabled (never spawns a CLI subprocess).
+    from cognitrix.common.process_security import HostProcessMode
+
     monkeypatch.setattr(side, 'background_llm', lambda llm: (None, 'no api key'))
+    monkeypatch.setattr('cognitrix.tools.utils.caller_host_process_mode', lambda: HostProcessMode.DENY)
     cli_parent = LLM(provider='claude-code', model='claude-sonnet-5-5')
     assert resolve_fast_hands_llm(cli_parent) is None
 
