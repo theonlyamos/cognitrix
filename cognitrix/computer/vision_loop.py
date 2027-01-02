@@ -2506,9 +2506,19 @@ class HarnessVisionSession:
     def _on_codex_notification(self, method: str, params: Any) -> None:
         if not isinstance(params, dict):
             return
-        if method in ('item/started', 'item/completed', 'thread/tokenUsage/updated', 'error', 'turn/completed'):
-            notif_thread = str(params.get('threadId') or '').strip()
-            if self.session_id and notif_thread and notif_thread != self.session_id:
+        if method not in ('item/started', 'item/completed', 'thread/tokenUsage/updated', 'error', 'turn/completed'):
+            return
+        if (self._peer is not None and not self.session_id) or not self._turn_started:
+            return
+        notif_thread = str(params.get('threadId') or '').strip()
+        if self.session_id and notif_thread and notif_thread != self.session_id:
+            return
+        if method in ('item/completed', 'error'):
+            notif_turn_id = str(params.get('turnId') or '').strip()
+            if self._active_turn_id:
+                if notif_turn_id and notif_turn_id != self._active_turn_id:
+                    return
+            elif notif_turn_id:
                 return
         if method == 'item/completed':
             item = params.get('item') if isinstance(params.get('item'), dict) else {}
@@ -2536,7 +2546,7 @@ class HarnessVisionSession:
             if self._active_turn_id:
                 if notif_turn_id and notif_turn_id != self._active_turn_id:
                     return
-            elif not self._turn_started or notif_turn_id:
+            elif notif_turn_id:
                 return
             if turn.get('status') == 'failed':
                 err = turn.get('error') if isinstance(turn.get('error'), dict) else {}
@@ -2614,12 +2624,47 @@ class HarnessVisionSession:
         loop = asyncio.get_running_loop()
         init_timeout = float(self.step_timeout_s) if (self.step_timeout_s and self.step_timeout_s > 0) else DEFAULT_STEP_TIMEOUT_S
 
+        def _rmtree_orphan(path: str) -> None:
+            if not path:
+                return
+            if not loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    loop.run_in_executor(None, lambda p=path: shutil.rmtree(p, ignore_errors=True))
+                    return
+            shutil.rmtree(path, ignore_errors=True)
+
         try:
             if key == 'claude-code':
                 self._mode = 'claude'
-                tmp_dir = await asyncio.to_thread(tempfile.mkdtemp, prefix='cognitrix-vision-claude-')
-                with contextlib.suppress(OSError):
-                    os.chmod(tmp_dir, 0o700)
+                cancelled_mkdtemp = threading.Event()
+
+                def _mkdtemp_guarded() -> str:
+                    path = tempfile.mkdtemp(prefix='cognitrix-vision-claude-')
+                    with contextlib.suppress(OSError):
+                        os.chmod(path, 0o700)
+                    if cancelled_mkdtemp.is_set():
+                        shutil.rmtree(path, ignore_errors=True)
+                        return ''
+                    return path
+
+                mkdtemp_fut = asyncio.ensure_future(asyncio.to_thread(_mkdtemp_guarded))
+                try:
+                    tmp_dir = await asyncio.shield(mkdtemp_fut)
+                except asyncio.CancelledError:
+                    cancelled_mkdtemp.set()
+
+                    def _cleanup_orphan_tmp(done_fut: asyncio.Future[str]) -> None:
+                        if done_fut.cancelled():
+                            return
+                        try:
+                            orphan_dir = done_fut.result()
+                        except Exception:
+                            return
+                        if orphan_dir:
+                            _rmtree_orphan(orphan_dir)
+
+                    mkdtemp_fut.add_done_callback(_cleanup_orphan_tmp)
+                    raise
                 self._tmp_dir = tmp_dir
                 argv = _build_vision_claude_command(program, model=clean_model)
                 queue: asyncio.Queue = asyncio.Queue()
@@ -2641,7 +2686,33 @@ class HarnessVisionSession:
             self._mode = 'acp' if is_acp else 'codex'
 
             user_id, agent_id = _vision_caller_identity()
-            cwd, owned_tmp = await asyncio.to_thread(_vision_empty_dir, user_id, agent_id, clean=False)
+            cancelled_cwd = threading.Event()
+
+            def _empty_dir_guarded() -> tuple[str, bool]:
+                path, is_owned = _vision_empty_dir(user_id, agent_id, clean=False)
+                if is_owned and cancelled_cwd.is_set():
+                    shutil.rmtree(path, ignore_errors=True)
+                    return '', False
+                return path, is_owned
+
+            cwd_fut = asyncio.ensure_future(asyncio.to_thread(_empty_dir_guarded))
+            try:
+                cwd, owned_tmp = await asyncio.shield(cwd_fut)
+            except asyncio.CancelledError:
+                cancelled_cwd.set()
+
+                def _cleanup_orphan_cwd(done_fut: asyncio.Future[tuple[str, bool]]) -> None:
+                    if done_fut.cancelled():
+                        return
+                    try:
+                        orphan_path, orphan_owned = done_fut.result()
+                    except Exception:
+                        return
+                    if orphan_owned and orphan_path:
+                        _rmtree_orphan(orphan_path)
+
+                cwd_fut.add_done_callback(_cleanup_orphan_cwd)
+                raise
             self._cwd = cwd
             self._owned_tmp_cwd = owned_tmp
 
@@ -2703,8 +2774,15 @@ class HarnessVisionSession:
                         except Exception:
                             return
                         if orphan is not None:
-                            with contextlib.suppress(Exception):
-                                harness_pool.pool.release(orphan, session_id='', reusable=True)
+                            def _do_release() -> None:
+                                with contextlib.suppress(Exception):
+                                    harness_pool.pool.release(orphan, session_id='', reusable=True)
+
+                            if not loop.is_closed():
+                                with contextlib.suppress(RuntimeError):
+                                    loop.run_in_executor(None, _do_release)
+                                    return
+                            _do_release()
 
                     acquire_fut.add_done_callback(_release_orphan)
                     raise
@@ -2713,6 +2791,9 @@ class HarnessVisionSession:
             on_notif = self._on_acp_notification if is_acp else self._on_codex_notification
 
             if pooled is not None and (pooled.peer is None or pooled.peer_task is None):
+                if pooled.peer is not None and hasattr(pooled.peer, 'close'):
+                    with contextlib.suppress(Exception):
+                        pooled.peer.close('vision session invalid pooled entry')
                 await asyncio.to_thread(harness_pool.pool.release, pooled, session_id='', reusable=False)
                 pooled = None
 
@@ -3147,6 +3228,23 @@ class HarnessVisionSession:
             return
         self._closed = True
 
+        cancel_exc: BaseException | None = None
+
+        async def _run_cleanup(coro: Any) -> Any:
+            nonlocal cancel_exc
+            task = asyncio.ensure_future(coro)
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as exc:
+                    if cancel_exc is None:
+                        cancel_exc = exc
+                except Exception:
+                    return None
+            with contextlib.suppress(BaseException):
+                return task.result()
+            return None
+
         try:
             from cognitrix.providers import harness, harness_pool
         except Exception:
@@ -3188,13 +3286,18 @@ class HarnessVisionSession:
                     pooled.protocol_version = getattr(self._acp_caps, 'generation', 1)
                 elif self._mode == 'codex' and self._codex_initialized:
                     pooled.metadata['initialized'] = True
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(
+            else:
+                if peer is not None and hasattr(peer, 'close'):
+                    with contextlib.suppress(Exception):
+                        peer.close('vision session closed')
+            await _run_cleanup(
+                asyncio.to_thread(
                     harness_pool.pool.release,
                     pooled,
                     session_id='',
                     reusable=can_reuse,
                 )
+            )
         else:
             if reading is not None and not reading.done():
                 reading.cancel()
@@ -3202,8 +3305,11 @@ class HarnessVisionSession:
                 with contextlib.suppress(Exception):
                     peer.close('vision session closed')
             if reading is not None and reading is not asyncio.current_task():
-                with contextlib.suppress(BaseException):
-                    await asyncio.gather(reading, return_exceptions=True)
+                async def _await_reading(task_to_wait: asyncio.Task[Any]) -> None:
+                    with contextlib.suppress(BaseException):
+                        await asyncio.gather(task_to_wait, return_exceptions=True)
+
+                await _run_cleanup(_await_reading(reading))
 
         dirs_to_remove: list[str] = []
         if self._tmp_dir:
@@ -3248,8 +3354,10 @@ class HarnessVisionSession:
                     with contextlib.suppress(Exception):
                         shutil.rmtree(path_str, ignore_errors=True)
 
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(_cleanup_proc_and_dirs)
+            await _run_cleanup(asyncio.to_thread(_cleanup_proc_and_dirs))
+
+        if cancel_exc is not None:
+            raise cancel_exc
 
 
 # -- Main runner -------------------------------------------------------------

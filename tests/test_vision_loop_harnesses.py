@@ -2171,3 +2171,456 @@ async def test_direct_skydive_worker_sets_coords_normalized_for_do_and_escalates
         assert observed_do_coords[-1] is expected_norm
         assert isinstance(captured_escalations[-1], ContinueTurn)
         assert captured_escalations[-1].images == (masked_uri,)
+
+
+# =============================================================================
+# 9. PR #398 audit regression tests (Findings #1-#7)
+# =============================================================================
+
+
+async def test_run_direct_show_honors_fast_hands_model_and_prefer_harness_false(
+    isolated_env, monkeypatch
+):
+    """Finding 1: _run_direct_show checks COGNITRIX_FAST_HANDS_MODEL even when fast_llm
+    is a HeadlessHarnessLLM or API small model, and does not fabricate model_override
+    for a raw harness fast_llm when COGNITRIX_QUICK_ASK_PREFER_HARNESS=False."""
+    _allow_local_clis(monkeypatch)
+    png_buf = io.BytesIO()
+    Image.new('RGB', (200, 150), (240, 240, 240)).save(png_buf, format='PNG')
+    shot_uri = 'data:image/png;base64,' + base64.b64encode(png_buf.getvalue()).decode('ascii')
+
+    def fake_look(**kw):
+        misc_tools.queue_image(shot_uri)
+        return ToolOutcome.success("Window 42 'App', snapshot s1.\n[0] Button 'Go' at (100,60)\n")
+
+    monkeypatch.setattr(computer_tools, 'look_at_window', fake_look)
+    monkeypatch.setattr(
+        qa,
+        '_run_show_on_screen',
+        lambda *, parent, **kw: asyncio.sleep(0, result=ToolOutcome.success('Shown.')),
+    )
+
+    agent = Agent(
+        id='asst-show-f1',
+        name='Assistant',
+        owner_id='u1',
+        system_prompt='Base.',
+        llm=LLM(provider='claude-code', model='claude-opus-5-6'),
+    )
+
+    # 1a. COGNITRIX_FAST_HANDS_MODEL set + HeadlessHarnessLLM / API small fast_llm -> resolved via override!
+    app_settings.set_many({'COGNITRIX_FAST_HANDS_MODEL': 'openai:gpt-5.4-mini'})
+    resolve_calls: list[tuple[Any, str | None]] = []
+    api_calls: list[str] = []
+
+    class _FakeOverrideLLM:
+        provider = 'openai'
+        model = 'gpt-5.4-mini'
+        is_headless_harness = False
+
+        async def __call__(self, prompt, **kw):
+            api_calls.append(self.model)
+            return LLMResponse(chunks=[json.dumps({'kind': 'note', 'x': 50, 'y': 60, 'label': 'From override'})])
+
+    fake_override = _FakeOverrideLLM()
+
+    def spy_resolve(parent_llm, *, model_override=None, **kw):
+        resolve_calls.append((parent_llm, model_override))
+        return fake_override
+
+    monkeypatch.setattr('cognitrix.computer.vision_loop.resolve_fast_hands_llm', spy_resolve)
+
+    headless_fast = side.HeadlessHarnessLLM(provider='antigravity-cli', model='gemini-3.8-flash-medium')
+    out_hl = await qa._run_direct_show(agent, 42, 'Go button', fast_llm=headless_fast, timeout=2.0)
+    assert out_hl.status == 'success'
+    assert resolve_calls[-1] == (headless_fast, None)
+
+    api_small_fast = LLM(provider='google', model='gemini-3.5-flash-lite', api_key='test-key')
+    out_api = await qa._run_direct_show(agent, 42, 'Go button', fast_llm=api_small_fast, timeout=2.0)
+    assert out_api.status == 'success'
+    assert resolve_calls[-1] == (api_small_fast, None)
+    assert len(api_calls) == 2
+
+    # 1b. COGNITRIX_FAST_HANDS_MODEL empty + prefer_harness=False + raw harness fast_llm
+    #     must NOT synthesize model_override='claude-code:claude-haiku-5-5'.
+    app_settings.set_many({
+        'COGNITRIX_FAST_HANDS_MODEL': '',
+        'COGNITRIX_QUICK_ASK_PREFER_HARNESS': False,
+    })
+    resolve_calls.clear()
+    raw_harness_fast = LLM(provider='claude-code', model='claude-haiku-5-5')
+    out_no_pref = await qa._run_direct_show(agent, 42, 'Go button', fast_llm=raw_harness_fast, timeout=2.0)
+    assert out_no_pref.status == 'success'
+    assert resolve_calls == [(raw_harness_fast, None)]
+
+    # When prefer_harness=True and COGNITRIX_FAST_HANDS_MODEL empty, raw harness model IS forwarded.
+    app_settings.set_many({'COGNITRIX_QUICK_ASK_PREFER_HARNESS': True})
+    resolve_calls.clear()
+    out_pref = await qa._run_direct_show(agent, 42, 'Go button', fast_llm=raw_harness_fast, timeout=2.0)
+    assert out_pref.status == 'success'
+    assert resolve_calls == [(raw_harness_fast, 'claude-code:claude-haiku-5-5')]
+
+
+async def test_vision_session_close_closes_peer_on_event_loop_before_pool_release(monkeypatch):
+    """Finding 2: HarnessVisionSession.close(reusable=False) closes peer on the event loop
+    before offloading harness_pool.pool.release(..., reusable=False) to asyncio.to_thread."""
+    import threading
+
+    loop_thread_id = threading.get_ident()
+    events: list[tuple[str, int]] = []
+
+    class _FakePeer:
+        closed = False
+        _write_error = ''
+
+        def unbind_handlers(self):
+            events.append(('unbind', threading.get_ident()))
+
+        def close(self, why=''):
+            self.closed = True
+            events.append(('peer.close', threading.get_ident()))
+
+    def fake_release(entry, *, session_id='', reusable=True):
+        events.append((f'pool.release:{reusable}', threading.get_ident()))
+        return False
+
+    monkeypatch.setattr(harness_pool.pool, 'release', fake_release)
+
+    sess = HarnessVisionSession(side.HeadlessHarnessLLM(provider='antigravity-cli', model='m1'))
+    sess._started = True
+    sess._mode = 'acp'
+    sess._peer = _FakePeer()
+    sess._pooled = SimpleNamespace(metadata={}, protocol_version=1)
+
+    await sess.close(reusable=False)
+
+    assert [name for name, _ in events] == ['unbind', 'peer.close', 'pool.release:False']
+    assert events[0][1] == loop_thread_id
+    assert events[1][1] == loop_thread_id
+    assert events[2][1] != loop_thread_id
+
+
+async def test_vision_session_close_shields_cleanup_under_second_cancellation(tmp_path, monkeypatch):
+    """Finding 3: a second CancelledError mid-teardown in HarnessVisionSession.close()
+    must not skip _cleanup_proc_and_dirs(), and re-raises CancelledError only after cleanup."""
+    import threading
+
+    release_entered = threading.Event()
+    allow_release = threading.Event()
+    release_done = False
+
+    def slow_release(entry, *, session_id='', reusable=True):
+        nonlocal release_done
+        release_entered.set()
+        allow_release.wait(timeout=5.0)
+        release_done = True
+        return False
+
+    monkeypatch.setattr(harness_pool.pool, 'release', slow_release)
+
+    tmp_dir = tmp_path / 'vision-shield-tmp'
+    tmp_dir.mkdir()
+    (tmp_dir / 'shot.jpg').write_bytes(b'1234')
+
+    sess = HarnessVisionSession(side.HeadlessHarnessLLM(provider='codex', model='gpt-5.4-mini'))
+    sess._started = True
+    sess._mode = 'codex'
+    sess._tmp_dir = str(tmp_dir)
+    sess._pooled = SimpleNamespace(metadata={}, protocol_version=1)
+    sess._peer = SimpleNamespace(closed=False, _write_error='', unbind_handlers=lambda: None, close=lambda *_a: None)
+
+    close_task = asyncio.create_task(sess.close(reusable=False))
+    # Wait until pool.release is actively blocked in its worker thread.
+    deadline = time.monotonic() + 3.0
+    while not release_entered.is_set() and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    assert release_entered.is_set()
+
+    # Deliver a second cancellation mid-teardown, then let release finish.
+    close_task.cancel()
+    await asyncio.sleep(0.05)
+    assert not close_task.done()
+    allow_release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+
+    assert release_done is True
+    # _cleanup_proc_and_dirs() STILL ran and removed tmp_dir before CancelledError propagated!
+    assert not tmp_dir.exists()
+
+
+async def test_stage_turn_inline_images_partial_failure_cleans_up_first_image(tmp_path, monkeypatch):
+    """Finding 4: when image 1 succeeds and image 2 raises OSError, _stage_turn_inline_images
+    removes target_dir (created_dir=True) or unlinks staged screenshot-1.* (created_dir=False)."""
+    from cognitrix.providers import harness_attach
+
+    png_buf = io.BytesIO()
+    Image.new('RGB', (16, 16), (10, 20, 30)).save(png_buf, format='PNG')
+    uri1 = 'data:image/png;base64,' + base64.b64encode(png_buf.getvalue()).decode('ascii')
+    uri2 = 'data:image/png;base64,' + base64.b64encode(png_buf.getvalue()).decode('ascii')
+
+    orig_write = harness_attach._write
+
+    # 4a. created_dir=True (folder=None): image 1 writes, image 2 raises -> target_dir removed completely
+    created_dir = tmp_path / 'cli-attachments' / 'partial-new'
+
+    def fake_new_folder(_chat):
+        created_dir.mkdir(parents=True, exist_ok=True)
+        return created_dir
+
+    write_calls = [0]
+
+    def fail_on_second(root, name, raw):
+        write_calls[0] += 1
+        if write_calls[0] == 2:
+            raise OSError('disk full on image 2')
+        return orig_write(root, name, raw)
+
+    monkeypatch.setattr(harness_attach, '_new_turn_folder', fake_new_folder)
+    monkeypatch.setattr(harness_attach, '_write', fail_on_second)
+
+    with pytest.raises(OSError, match='disk full on image 2'):
+        await harness._stage_turn_inline_images((uri1, uri2), chat='c-partial')
+    assert not created_dir.exists()
+
+    # 4b. created_dir=False (existing folder): image 1 unlinked, pre-existing keep.txt preserved
+    existing_dir = tmp_path / 'cli-attachments' / 'partial-existing'
+    existing_dir.mkdir(parents=True, exist_ok=True)
+    keep_file = existing_dir / 'keep.txt'
+    keep_file.write_text('user attachment', encoding='utf-8')
+    write_calls[0] = 0
+
+    with pytest.raises(OSError, match='disk full on image 2'):
+        await harness._stage_turn_inline_images((uri1, uri2), chat='c-partial', folder=existing_dir)
+    assert existing_dir.exists()
+    assert keep_file.exists()
+    assert list(existing_dir.glob('screenshot-*')) == []
+
+
+async def test_run_direct_show_passes_timeout_to_headless_oneshot_fallback(
+    isolated_env, monkeypatch
+):
+    """Finding 5: _run_direct_show passes timeout=rem_fallback when falling back to one-shot
+    HeadlessHarnessLLM.__call__."""
+    _allow_local_clis(monkeypatch)
+    png_buf = io.BytesIO()
+    Image.new('RGB', (200, 150), (240, 240, 240)).save(png_buf, format='PNG')
+    shot_uri = 'data:image/png;base64,' + base64.b64encode(png_buf.getvalue()).decode('ascii')
+
+    def fake_look(**kw):
+        misc_tools.queue_image(shot_uri)
+        return ToolOutcome.success("Window 42 'App', snapshot s1.\n[0] Button 'Run' at (100,60)\n")
+
+    monkeypatch.setattr(computer_tools, 'look_at_window', fake_look)
+    monkeypatch.setattr(
+        qa,
+        '_run_show_on_screen',
+        lambda *, parent, **kw: asyncio.sleep(0, result=ToolOutcome.success('Shown.')),
+    )
+
+    class _FailingSession:
+        def __init__(self, llm, **kw):
+            self._tainted = False
+            self._aborted = False
+
+        async def start(self):
+            raise RuntimeError('persistent startup failed')
+
+        async def close(self, *, reusable=True):
+            return None
+
+    monkeypatch.setattr('cognitrix.computer.vision_loop.HarnessVisionSession', _FailingSession)
+
+    captured_kwargs: list[dict[str, Any]] = []
+
+    class _SpyHeadlessLLM(side.HeadlessHarnessLLM):
+        async def __call__(self, prompt, stream=False, tools=None, **kwds):
+            captured_kwargs.append(dict(kwds))
+            return LLMResponse(chunks=[json.dumps({'kind': 'circle', 'x': 100, 'y': 60, 'radius': 20, 'label': 'Run'})])
+
+    spy_llm = _SpyHeadlessLLM(provider='claude-code', model='claude-haiku-5-5')
+    agent = Agent(
+        id='asst-show-f5',
+        name='Assistant',
+        owner_id='u1',
+        system_prompt='Base.',
+        llm=LLM(provider='claude-code', model='claude-opus-5-6'),
+    )
+
+    out = await qa._run_direct_show(agent, 42, 'Run button', fast_llm=spy_llm, timeout=5.0)
+    assert out.status == 'success'
+    assert len(captured_kwargs) == 1
+    assert 'timeout' in captured_kwargs[0]
+    assert 0 < captured_kwargs[0]['timeout'] <= 5.0
+
+
+async def test_codex_notification_filters_unstarted_uninitialized_and_stale_turn_ids():
+    """Finding 6: _on_codex_notification drops notifications when session_id is unset on a
+    live peer, when _turn_started is False, or when item/completed & error carry a stale turnId."""
+    sess = HarnessVisionSession(side.HeadlessHarnessLLM(provider='codex', model='gpt-5.4-mini'))
+    sess._peer = SimpleNamespace(closed=False)
+    sess._codex_done = asyncio.get_running_loop().create_future()
+
+    # 1. Peer present, session_id empty (even if _turn_started=True) -> all 5 methods ignored
+    sess._turn_started = True
+    sess.session_id = ''
+    sess._on_codex_notification('item/completed', {'threadId': 'th-old', 'item': {'type': 'agentMessage', 'text': 'leak'}})
+    sess._on_codex_notification('thread/tokenUsage/updated', {'threadId': 'th-old', 'tokenUsage': {'last': {'inputTokens': 9}}})
+    sess._on_codex_notification('error', {'threadId': 'th-old', 'error': {'message': 'old err'}})
+    sess._on_codex_notification('turn/completed', {'threadId': 'th-old', 'turn': {'id': '', 'status': 'completed'}})
+    assert sess._step_text_parts == []
+    assert sess._step_usage is None
+    assert sess._step_errors == []
+    assert not sess._codex_done.done()
+
+    # 2. session_id set, _turn_started=False -> all 5 methods ignored
+    sess.session_id = 'th-1'
+    sess._turn_started = False
+    sess._on_codex_notification('item/completed', {'threadId': 'th-1', 'item': {'type': 'agentMessage', 'text': 'idle'}})
+    sess._on_codex_notification('thread/tokenUsage/updated', {'threadId': 'th-1', 'tokenUsage': {'last': {'inputTokens': 7}}})
+    sess._on_codex_notification('error', {'threadId': 'th-1', 'error': {'message': 'idle err'}})
+    sess._on_codex_notification('turn/completed', {'threadId': 'th-1', 'turn': {'id': '', 'status': 'completed'}})
+    assert sess._step_text_parts == []
+    assert sess._step_usage is None
+    assert sess._step_errors == []
+    assert not sess._codex_done.done()
+
+    # 3. _turn_started=True, _active_turn_id='' -> non-empty turnId on item/completed & error dropped
+    sess._turn_started = True
+    sess._active_turn_id = ''
+    sess._on_codex_notification(
+        'item/completed',
+        {'threadId': 'th-1', 'turnId': 'stale-1', 'item': {'type': 'agentMessage', 'text': 'stale text'}},
+    )
+    sess._on_codex_notification(
+        'error',
+        {'threadId': 'th-1', 'turnId': 'stale-1', 'error': {'message': 'stale err'}},
+    )
+    assert sess._step_text_parts == []
+    assert sess._step_errors == []
+
+    # 4. _active_turn_id='turn-2' -> mismatched turnId dropped, matching turnId accepted
+    sess._active_turn_id = 'turn-2'
+    sess._on_codex_notification(
+        'item/completed',
+        {'threadId': 'th-1', 'turnId': 'turn-1', 'item': {'type': 'agentMessage', 'text': 'wrong turn'}},
+    )
+    sess._on_codex_notification(
+        'error',
+        {'threadId': 'th-1', 'turnId': 'turn-1', 'error': {'message': 'wrong err'}},
+    )
+    assert sess._step_text_parts == []
+    assert sess._step_errors == []
+
+    sess._on_codex_notification(
+        'item/completed',
+        {'threadId': 'th-1', 'turnId': 'turn-2', 'item': {'type': 'agentMessage', 'text': 'good text'}},
+    )
+    sess._on_codex_notification(
+        'error',
+        {'threadId': 'th-1', 'turnId': 'turn-2', 'error': {'message': 'real err'}},
+    )
+    assert sess._step_text_parts == ['good text']
+    assert sess._step_errors == ['real err']
+
+
+async def test_vision_session_start_cancellation_cleans_up_mkdtemp_and_releases_orphan_off_loop(
+    isolated_env, tmp_path, monkeypatch
+):
+    """Finding 7: cancelling start() mid-mkdtemp removes the orphan temp dir, and cancelling
+    mid-acquire dispatches pool.release off the event loop via executor."""
+    import tempfile as _tempfile
+    import threading
+
+    _allow_local_clis(monkeypatch)
+
+    # 7a. Claude mkdtemp cancellation does not leak created temp dir.
+    fake_claude = tmp_path / 'fake-claude'
+    fake_claude.write_text('#!/bin/sh\n', encoding='utf-8')
+    fake_claude.chmod(0o755)
+    monkeypatch.setattr(harness, 'find_program', lambda k: str(fake_claude) if k == 'claude-code' else None)
+
+    mkdtemp_started = threading.Event()
+    allow_mkdtemp = threading.Event()
+    created_paths: list[str] = []
+    orig_mkdtemp = _tempfile.mkdtemp
+
+    def slow_mkdtemp(*a, **kw):
+        mkdtemp_started.set()
+        allow_mkdtemp.wait(timeout=5.0)
+        p = orig_mkdtemp(*a, **kw)
+        created_paths.append(p)
+        return p
+
+    monkeypatch.setattr(_tempfile, 'mkdtemp', slow_mkdtemp)
+
+    claude_sess = HarnessVisionSession(side.HeadlessHarnessLLM(provider='claude-code', model='claude-haiku-5-5'))
+    t_claude = asyncio.create_task(claude_sess.start())
+    deadline = time.monotonic() + 3.0
+    while not mkdtemp_started.is_set() and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    assert mkdtemp_started.is_set()
+
+    t_claude.cancel()
+    await asyncio.sleep(0.02)
+    allow_mkdtemp.set()
+    with pytest.raises(asyncio.CancelledError):
+        await t_claude
+
+    # Wait briefly for worker thread cleanup to finish.
+    deadline = time.monotonic() + 3.0
+    while (not created_paths or os.path.exists(created_paths[0])) and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert len(created_paths) == 1
+    assert not os.path.exists(created_paths[0])
+
+    # Restore mkdtemp for 7b
+    monkeypatch.setattr(_tempfile, 'mkdtemp', orig_mkdtemp)
+
+    # 7b. Orphan pool entry release from _release_orphan runs off the event loop thread.
+    fake_agy = tmp_path / 'fake-agy'
+    fake_agy.write_text('#!/bin/sh\n', encoding='utf-8')
+    fake_agy.chmod(0o755)
+    monkeypatch.setattr(harness, 'find_program', lambda k: str(fake_agy) if k == 'antigravity-cli' else None)
+
+    loop_thread_id = threading.get_ident()
+    acquire_started = threading.Event()
+    allow_acquire = threading.Event()
+    release_threads: list[int] = []
+    release_done = threading.Event()
+    dummy_orphan = SimpleNamespace(peer=None, peer_task=None)
+
+    def slow_acquire(*a, **kw):
+        acquire_started.set()
+        allow_acquire.wait(timeout=5.0)
+        return dummy_orphan
+
+    def spy_release(entry, *, session_id='', reusable=True):
+        release_threads.append(threading.get_ident())
+        release_done.set()
+        return True
+
+    monkeypatch.setattr(harness_pool.pool, 'acquire', slow_acquire)
+    monkeypatch.setattr(harness_pool.pool, 'release', spy_release)
+
+    acp_sess = HarnessVisionSession(side.HeadlessHarnessLLM(provider='antigravity-cli', model='gemini-3.8-flash-medium'))
+    t_acp = asyncio.create_task(acp_sess.start())
+    deadline = time.monotonic() + 3.0
+    while not acquire_started.is_set() and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    assert acquire_started.is_set()
+
+    t_acp.cancel()
+    await asyncio.sleep(0.02)
+    allow_acquire.set()
+    with pytest.raises(asyncio.CancelledError):
+        await t_acp
+
+    deadline = time.monotonic() + 3.0
+    while not release_done.is_set() and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert release_done.is_set()
+    assert len(release_threads) == 1
+    assert release_threads[0] != loop_thread_id
+

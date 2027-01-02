@@ -1418,11 +1418,16 @@ async def _run_direct_show(
         return bool(_is_harness(str(getattr(llm_obj, 'provider', '') or '').strip().lower()))
 
     locator_llm = fast_llm
-    if locator_llm is None or _is_raw_harness(locator_llm):
+    configured_fast_model = str(app_settings.get(FAST_HANDS_MODEL_SETTING, '') or '').strip()
+    if configured_fast_model or locator_llm is None or _is_raw_harness(locator_llm):
         source_llm = locator_llm if locator_llm is not None else getattr(agent, 'llm', None)
         override_str: str | None = None
-        configured_fast_model = str(app_settings.get(FAST_HANDS_MODEL_SETTING, '') or '').strip()
-        if not configured_fast_model and fast_llm is not None and _is_raw_harness(fast_llm):
+        if (
+            not configured_fast_model
+            and fast_llm is not None
+            and _is_raw_harness(fast_llm)
+            and prefer_harness_enabled()
+        ):
             fp = str(getattr(fast_llm, 'provider', '') or '').strip().lower()
             fm = str(getattr(fast_llm, 'model', '') or '').strip()
             if fp and fm:
@@ -1549,6 +1554,7 @@ async def _run_direct_show(
                                         tools=None,
                                         images=staged_show_images or None,
                                         json_mode=True,
+                                        timeout=rem_fallback,
                                     ),
                                     timeout=rem_fallback,
                                 )

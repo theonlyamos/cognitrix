@@ -3664,8 +3664,14 @@ async def _stage_turn_inline_images(
                 )
                 staged.append(harness_attach.Attached(path=str(path), mime=mime, name=fname, data=b64))
         except Exception:
-            if created_dir and not staged:
+            if created_dir:
                 shutil.rmtree(target_dir, ignore_errors=True)
+            else:
+                for item in staged:
+                    try:
+                        os.unlink(item.path)
+                    except OSError:
+                        pass
             raise
         if not staged and created_dir:
             shutil.rmtree(target_dir, ignore_errors=True)

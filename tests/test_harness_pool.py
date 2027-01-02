@@ -1275,3 +1275,58 @@ async def test_has_idle_matches_acquire_mcp_session_id_and_has_active():
         assert p.acquire(pk_nomcp, session_id='', loop=loop) is e2
     finally:
         await p.ashutdown_all(include_active=True)
+
+
+async def test_close_entry_from_worker_thread_closes_real_peer_on_event_loop():
+    """Off-loop HarnessPool.release(..., reusable=False) closes real Peer safely on its event loop."""
+    from cognitrix.providers import harness_rpc
+
+    loop = asyncio.get_running_loop()
+    loop_thread_id = threading.get_ident()
+    on_close_threads: list[int] = []
+
+    p = HarnessPool(idle_ttl=600, max_per_key=2, max_total=4, stop_fn=lambda proc: proc.kill())
+    pk = _make_key(mcp_enabled=False)
+    proc = _FakeProc(alive=True)
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    peer = harness_rpc.Peer(
+        proc,  # type: ignore[arg-type]
+        queue,
+        jsonrpc=True,
+        on_close=lambda: on_close_threads.append(threading.get_ident()),
+    )
+    waiter = loop.create_future()
+    peer._waiting[1] = waiter
+
+    async def _reader() -> None:
+        await asyncio.sleep(30.0)
+
+    peer_task = loop.create_task(_reader())
+    await asyncio.sleep(0)
+
+    entry = PooledProcess(
+        pool_key=pk,
+        proc=proc,  # type: ignore[arg-type]
+        queue=queue,
+        peer=peer,
+        loop=loop,
+        peer_task=peer_task,
+        in_use=True,
+    )
+    p.register_active(entry)
+
+    parked = await asyncio.to_thread(p.release, entry, session_id='', reusable=False)
+    assert parked is False
+    # Yield so loop.call_soon_threadsafe callbacks execute on the event loop thread.
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    assert peer.closed is True
+    assert proc.killed is True
+    assert waiter.done()
+    with pytest.raises(harness_rpc.Closed):
+        waiter.result()
+    with pytest.raises(asyncio.CancelledError):
+        await peer_task
+    assert on_close_threads == [loop_thread_id]
+

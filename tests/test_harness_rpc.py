@@ -931,3 +931,62 @@ async def test_antigravity_oneshot_persists_tools_dir_cleans_evicted_and_separat
     assert evict_dir.exists()
     h.remember('newest-chat', 'codex', '', '/w', 's-new', 1)
     assert not evict_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_peer_close_from_worker_thread_dispatches_to_event_loop():
+    """Off-loop Peer.close() must safely dispatch future/task/on_close ops via call_soon_threadsafe."""
+    import threading
+    from types import SimpleNamespace
+
+    loop = asyncio.get_running_loop()
+    loop_thread_id = threading.get_ident()
+    on_close_threads: list[int] = []
+
+    proc = SimpleNamespace(stdin=SimpleNamespace(write=lambda _b: None, flush=lambda: None))
+    peer = rpc.Peer(
+        proc,  # type: ignore[arg-type]
+        asyncio.Queue(),
+        jsonrpc=True,
+        on_close=lambda: on_close_threads.append(threading.get_ident()),
+    )
+
+    waiter = loop.create_future()
+    peer._waiting[1] = waiter
+
+    async def _hang() -> None:
+        await asyncio.sleep(30.0)
+
+    handler_task = loop.create_task(_hang())
+    peer._tasks.add(handler_task)
+    await asyncio.sleep(0)
+
+    await asyncio.to_thread(peer.close, 'worker shutdown')
+    # Yield to let call_soon_threadsafe callbacks run on the event loop thread.
+    await asyncio.sleep(0)
+
+    assert peer.closed is True
+    assert waiter.done()
+    with pytest.raises(rpc.Closed, match='worker shutdown'):
+        waiter.result()
+    with pytest.raises(asyncio.CancelledError):
+        await handler_task
+    assert on_close_threads == [loop_thread_id]
+
+
+def test_peer_close_from_worker_thread_handles_closed_loop_cleanly():
+    """Off-loop Peer.close() falls back cleanly when the future/task event loop is already closed."""
+    from types import SimpleNamespace
+
+    closed_loop = asyncio.new_event_loop()
+    fut = closed_loop.create_future()
+    proc = SimpleNamespace(stdin=SimpleNamespace(write=lambda _b: None, flush=lambda: None))
+    peer = rpc.Peer(proc, asyncio.Queue(), jsonrpc=True, on_close=lambda: None)  # type: ignore[arg-type]
+    peer._loop = closed_loop
+    peer._waiting[1] = fut
+    closed_loop.close()
+
+    # Must not raise RuntimeError("Event loop is closed").
+    peer.close('loop already gone')
+    assert peer.closed is True
+

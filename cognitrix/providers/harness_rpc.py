@@ -64,6 +64,63 @@ class Closed(RuntimeError):
     """The CLI ended (or stopped talking) before answering."""
 
 
+def _current_loop() -> asyncio.AbstractEventLoop | None:
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+
+def _fail_future_threadsafe(future: asyncio.Future[Any], exc: BaseException) -> None:
+    if future.done():
+        return
+    get_loop = getattr(future, 'get_loop', None)
+    if not callable(get_loop):
+        future.set_exception(exc)
+        return
+    try:
+        fut_loop = get_loop()
+    except RuntimeError:
+        return
+    if fut_loop.is_closed():
+        return
+    if _current_loop() is fut_loop:
+        if not future.done():
+            future.set_exception(exc)
+    else:
+        def _apply() -> None:
+            if not future.done():
+                future.set_exception(exc)
+
+        try:
+            fut_loop.call_soon_threadsafe(_apply)
+        except RuntimeError:
+            pass
+
+
+def _cancel_task_threadsafe(task: asyncio.Task[Any]) -> None:
+    if task.done():
+        return
+    get_loop = getattr(task, 'get_loop', None)
+    if not callable(get_loop):
+        task.cancel()
+        return
+    try:
+        task_loop = get_loop()
+    except RuntimeError:
+        return
+    if task_loop.is_closed():
+        return
+    if _current_loop() is task_loop:
+        if not task.done():
+            task.cancel()
+    else:
+        try:
+            task_loop.call_soon_threadsafe(task.cancel)
+        except RuntimeError:
+            pass
+
+
 class Peer:
     """Newline-delimited JSON-RPC with a CLI started by ``harness._spawn``.
 
@@ -95,6 +152,7 @@ class Peer:
         self._tasks: set[asyncio.Task] = set()
         self.closed = False
         self._close_notified = False
+        self._loop: asyncio.AbstractEventLoop | None = _current_loop()
 
     def rebind_handlers(
         self,
@@ -117,8 +175,7 @@ class Peer:
         self.on_close = None
         self._context = None
         for task in list(self._tasks):
-            if not task.done():
-                task.cancel()
+            _cancel_task_threadsafe(task)
 
     # --- sending -----------------------------------------------------------
 
@@ -173,8 +230,7 @@ class Peer:
     def _fail_waiting(self, why: str) -> None:
         self.closed = True
         for future in list(self._waiting.values()):
-            if not future.done():
-                future.set_exception(Closed(why))
+            _fail_future_threadsafe(future, Closed(why))
         self._notify_close()
 
     def close(self, why: str = 'the CLI ended before answering') -> None:
@@ -182,12 +238,18 @@ class Peer:
         self.closed = True
         self._outbox.put(None)
         for future in list(self._waiting.values()):
-            if not future.done():
-                future.set_exception(Closed(why))
+            _fail_future_threadsafe(future, Closed(why))
         for task in list(self._tasks):
-            if not task.done():
-                task.cancel()
-        self._notify_close()
+            _cancel_task_threadsafe(task)
+        loop = self._loop
+        if loop is not None and _current_loop() is not loop:
+            if not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(self._notify_close)
+                except RuntimeError:
+                    pass
+        else:
+            self._notify_close()
 
     async def request(self, method: str, params: Any = None, timeout: float | None = None,
                       on_reply: Callable[[bool], None] | None = None,
@@ -198,7 +260,10 @@ class Peer:
             raise Closed('the CLI has ended')
         self._next_id += 1
         rid = self._next_id
-        future = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        if self._loop is None:
+            self._loop = loop
+        future = loop.create_future()
         self._waiting[rid] = future
         if on_reply is not None:
             self._on_reply[rid] = on_reply
@@ -219,6 +284,8 @@ class Peer:
 
     async def run(self) -> None:
         """Read until the CLI's stdout ends. Run as a task."""
+        if self._loop is None:
+            self._loop = asyncio.get_running_loop()
         max_bytes = acp_protocol.MAX_MCP_MESSAGE_BYTES
         try:
             while True:
