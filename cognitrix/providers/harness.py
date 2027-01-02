@@ -1796,9 +1796,14 @@ def _exit_later(proc: subprocess.Popen, chat_id: str | None = None) -> None:
     threading.Thread(target=wait, name='cli-exit', daemon=True).start()
 
 
+_STDERR_FLAG_LINE_RE = re.compile(r'^\s*-{1,2}[A-Za-z0-9]')
+
+
 def _stderr_hint(proc: subprocess.Popen) -> str:
     lines = [ln for ln in getattr(proc, 'stderr_lines', []) if ln.strip()]
     for ln in reversed(lines):
+        if _STDERR_FLAG_LINE_RE.match(ln):
+            continue
         low = ln.lower()
         if any(w in low for w in ('login', 'log in', 'sign in', 'auth', 'unauthor', 'credential', 'api key')):
             return ln.strip()[:300]

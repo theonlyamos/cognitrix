@@ -490,13 +490,11 @@ def acp_argv(key: str, program: str, *, model: str, extra_dirs: list[str] | tupl
         return [program, 'acp']
     if key == 'antigravity-cli':
         # HTTP MCP servers given on the session need a process per session.
+        # Reasoning effort is configured on the session via session/set_config_option
+        # (thought_level) in AcpTurn; `agy acp` does not accept --effort.
         argv = [program, 'acp', '--process-per-session']
         for d in extra_dirs:
             argv += ['--add-dir', d]
-        # As its one-shot command: slugs like gemini-3.8-flash-medium carry their own effort.
-        from cognitrix.providers.harness import _EFFORT_SUFFIX
-        if effort in ('low', 'medium', 'high', 'xhigh', 'max') and not _EFFORT_SUFFIX.search(model):
-            argv += ['--effort', effort]
         return argv
     if acp_registry.is_custom_acp_provider(key):
         spec = acp_registry.get_custom_harness(key)
@@ -904,7 +902,7 @@ class AcpTurn:
         if has_close_hook:
             peer.on_close = _on_peer_close
         try:
-            await self._run(peer, cwd=cwd, extra_dirs=extra_dirs, model=model, resume=resume,
+            await self._run(peer, cwd=cwd, extra_dirs=extra_dirs, model=model, effort=effort, resume=resume,
                             text=text, full_text=full_text, mcp_servers=mcp_servers, images=images)
         finally:
             if has_close_hook and getattr(peer, 'on_close', None) is _on_peer_close:
@@ -955,8 +953,8 @@ class AcpTurn:
             self.cli_version = self._caps.agent_version
         return self._caps
 
-    async def _run(self, peer: Peer, *, cwd: str, extra_dirs: list[str], model: str, resume: str | None,
-                   text: str, full_text: str, mcp_servers: list[dict[str, Any]],
+    async def _run(self, peer: Peer, *, cwd: str, extra_dirs: list[str], model: str, effort: str = '',
+                   resume: str | None, text: str, full_text: str, mcp_servers: list[dict[str, Any]],
                    images: list[Any] | tuple[Any, ...] = ()) -> None:
         caps = await self._initialize(peer)
         servers, dropped_http = acp_protocol.select_mcp_servers(
@@ -1010,8 +1008,11 @@ class AcpTurn:
                 raise RpcError(f'{self.label} did not open a session')
             text = full_text
         self.emit([self.Event(session=self.session_id)])
+        session_state = dict(opened) if isinstance(opened, dict) else {}
         if model:
-            await self._set_model(peer, opened or {}, model)
+            session_state = await self._set_model(peer, session_state, model)
+        if effort:
+            await self._set_effort(peer, session_state, model, effort)
         prompt: list[dict[str, Any]] = [{'type': 'text', 'text': text}]
         if caps.prompt_image:
             prompt += [{'type': 'image', 'mimeType': i.mime, 'data': i.data}
@@ -1151,19 +1152,41 @@ class AcpTurn:
         elif empty_abort_reason and not self._emitted_text:
             self.emit([self.Event(error=f'{self.label} ended without a reply after an error ({empty_abort_reason}).')])
 
-    async def _set_model(self, peer: Peer, opened: dict[str, Any], model: str) -> None:
+    async def _set_model(self, peer: Peer, opened: dict[str, Any], model: str) -> dict[str, Any]:
         """Pick the model on the session, when the CLI didn't take it as a flag."""
         if self.key == 'copilot-cli':
-            return
+            return opened
         caps = self._caps or acp_protocol.AcpCapabilities()
         req = acp_protocol.model_select_request(caps, opened, self.session_id, model)
+        if req is None:
+            return opened
+        method_name, req_params = req
+        try:
+            res = await peer.request(method_name, req_params, timeout=60)
+        except RpcError as exc:
+            self.emit([self.Event(activity=f'Could not pick the model {model!r} ({exc}); using its default.\n')])
+            return opened
+        if isinstance(res, dict) and isinstance(res.get('configOptions'), list):
+            return {**opened, 'configOptions': res['configOptions']}
+        return opened
+
+    async def _set_effort(self, peer: Peer, opened: dict[str, Any], model: str, effort: str) -> None:
+        """Pick the reasoning effort on the session via ACP configOptions (thought_level)."""
+        if self.key == 'copilot-cli':
+            return
+        from cognitrix.providers.harness import _EFFORT_SUFFIX
+
+        if model and _EFFORT_SUFFIX.search(model):
+            return
+        req = acp_protocol.effort_select_request(opened, self.session_id, effort)
         if req is None:
             return
         method_name, req_params = req
         try:
             await peer.request(method_name, req_params, timeout=60)
         except RpcError as exc:
-            self.emit([self.Event(activity=f'Could not pick the model {model!r} ({exc}); using its default.\n')])
+            value = req_params.get('value', effort)
+            self.emit([self.Event(activity=f'Could not pick the effort {value!r} ({exc}); using its default.\n')])
 
     def _steering_decision(self, text: str = '') -> harness_steering.SteeringDecision:
         return harness_steering.resolve_steering_policy(

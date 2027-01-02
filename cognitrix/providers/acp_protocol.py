@@ -448,6 +448,62 @@ def model_select_request(
     return None
 
 
+def effort_select_request(
+    opened: dict[str, Any] | None,
+    session_id: str,
+    effort: str,
+) -> tuple[str, dict[str, Any]] | None:
+    """Build the RPC ``(method, params)`` to select reasoning effort on an opened session.
+
+    Uses ``session/set_config_option`` when ``configOptions`` advertises a
+    ``thought_level`` option. Maps ``max`` -> ``xhigh`` when ``max`` is not an
+    advertised option value, and returns ``None`` when no matching option is
+    advertised or ``currentValue`` already matches.
+    """
+    normalized = str(effort or '').strip().lower()
+    if not isinstance(opened, dict) or not session_id or not normalized:
+        return None
+    config_options = opened.get('configOptions')
+    if not isinstance(config_options, list):
+        return None
+    for option in config_options:
+        if not isinstance(option, dict):
+            continue
+        if option.get('id') != 'thought_level' and option.get('category') != 'thought_level':
+            continue
+        available: list[str] = []
+        raw_options = option.get('options')
+        if isinstance(raw_options, list):
+            for item in raw_options:
+                if not isinstance(item, dict):
+                    continue
+                if isinstance(item.get('options'), list):
+                    for sub in item['options']:
+                        if isinstance(sub, dict):
+                            val = str(sub.get('value') or sub.get('id') or '').strip()
+                            if val:
+                                available.append(val)
+                else:
+                    val = str(item.get('value') or item.get('id') or '').strip()
+                    if val:
+                        available.append(val)
+        available_lower = {v.lower(): v for v in available}
+        target = normalized
+        if target == 'max' and 'max' not in available_lower:
+            target = 'xhigh'
+        value = available_lower.get(target, target)
+        current = str(option.get('currentValue') or option.get('value') or '').strip().lower()
+        if current and current == value.lower():
+            return None
+        config_id = option.get('id') or 'thought_level'
+        return 'session/set_config_option', {
+            'sessionId': session_id,
+            'configId': config_id,
+            'value': value,
+        }
+    return None
+
+
 def select_mcp_servers(
     mcp_servers: list[dict[str, Any]],
     caps: AcpCapabilities,

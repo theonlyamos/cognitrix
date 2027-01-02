@@ -455,10 +455,11 @@ async def test_acp_usage_counts_cached_tokens_once(key, prompt):
 
 
 def test_effort_survives_protocol_mode():
-    argv = rpc.acp_argv('antigravity-cli', 'agy', model='', extra_dirs=[], effort='high')
-    assert argv[argv.index('--effort') + 1] == 'high'
-    assert '--effort' not in rpc.acp_argv('antigravity-cli', 'agy', model='gemini-3.8-flash-medium',
-                                          extra_dirs=[], effort='high')
+    for effort in ('low', 'medium', 'high', 'xhigh', 'max'):
+        for model in ('', 'gemini-4-carbon', 'gemini-3.8-flash-medium'):
+            argv = rpc.acp_argv('antigravity-cli', 'agy', model=model, extra_dirs=[], effort=effort)
+            assert argv == ['agy', 'acp', '--process-per-session']
+            assert '--effort' not in argv
     assert '--reasoning-effort=minimal' in rpc.acp_argv('copilot-cli', 'copilot', model='', extra_dirs=[],
                                                         effort='minimal')
 
@@ -470,9 +471,218 @@ def test_max_effort_in_acp_protocol_mode():
                                    cwd='/w', tools_url=None, extra_dirs=[])
     assert '--reasoning-effort=xhigh' in rpc_argv
     agy_argv = rpc.acp_argv('antigravity-cli', 'agy', model='gemini-4-hydrogen', extra_dirs=[], effort='max')
-    assert agy_argv[agy_argv.index('--effort') + 1] == 'max'
-    assert '--effort' not in rpc.acp_argv('antigravity-cli', 'agy', model='gemini-4-hydrogen-max',
-                                          extra_dirs=[], effort='max')
+    assert agy_argv == ['agy', 'acp', '--process-per-session']
+    assert '--effort' not in agy_argv
+    agy_rpc_argv, _, _ = h.rpc_command('antigravity-cli', 'agy', model='gemini-4-hydrogen', effort='max',
+                                       cwd='/w', tools_url=None, extra_dirs=[])
+    assert '--effort' not in agy_rpc_argv
+
+
+@pytest.mark.asyncio
+async def test_acp_turn_applies_effort_via_thought_level_config_option():
+    sent: list[tuple[str, dict]] = []
+
+    class FakePeer:
+        closed = False
+
+        async def request(self, method, params, timeout=None):
+            sent.append((method, params))
+            if method == 'initialize':
+                return {'protocolVersion': 1, 'agentCapabilities': {}}
+            if method == 'session/new':
+                return {
+                    'sessionId': 'S1',
+                    'configOptions': [
+                        {
+                            'id': 'model',
+                            'category': 'model',
+                            'type': 'select',
+                            'currentValue': 'gemini-4-neon',
+                            'options': [{'value': 'gemini-4-neon'}, {'value': 'gemini-4-carbon'}],
+                        },
+                        {
+                            'id': 'thought_level',
+                            'category': 'thought_level',
+                            'type': 'select',
+                            'currentValue': 'low',
+                            'options': [
+                                {'value': 'low'}, {'value': 'medium'}, {'value': 'high'}, {'value': 'xhigh'},
+                            ],
+                        },
+                    ],
+                }
+            if method == 'session/set_config_option' and params.get('configId') == 'model':
+                # Switching model resets thought_level to high (mirrors live agy acp).
+                return {
+                    'configOptions': [
+                        {
+                            'id': 'model',
+                            'category': 'model',
+                            'type': 'select',
+                            'currentValue': params['value'],
+                            'options': [{'value': 'gemini-4-neon'}, {'value': 'gemini-4-carbon'}],
+                        },
+                        {
+                            'id': 'thought_level',
+                            'category': 'thought_level',
+                            'type': 'select',
+                            'currentValue': 'high',
+                            'options': [{'value': 'low'}, {'value': 'medium'}, {'value': 'high'}],
+                        },
+                    ],
+                }
+            if method == 'session/prompt':
+                return {'stopReason': 'end_turn'}
+            return {}
+
+    turn = rpc.AcpTurn(key='antigravity-cli', label='Antigravity CLI', emit=lambda _e: None,
+                       approve=None, event_type=h.Event)
+    await turn.run(
+        FakePeer(),
+        cwd='/w',
+        extra_dirs=[],
+        model='gemini-4-carbon',
+        effort='low',
+        resume=None,
+        text='hi',
+        full_text='hi',
+        mcp_servers=[],
+    )
+    config_calls = [p for m, p in sent if m == 'session/set_config_option']
+    assert config_calls == [
+        {'sessionId': 'S1', 'configId': 'model', 'value': 'gemini-4-carbon'},
+        {'sessionId': 'S1', 'configId': 'thought_level', 'value': 'low'},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'model,effort,current_value,options,expected_value',
+    [
+        # Maps max -> xhigh when max is not advertised.
+        ('gemini-4-neon', 'max', 'high', ['low', 'medium', 'high', 'xhigh'], 'xhigh'),
+        # Keeps max when max is explicitly advertised.
+        ('gemini-4-neon', 'max', 'high', ['low', 'medium', 'high', 'max'], 'max'),
+        # Skips when currentValue already matches (direct and after max -> xhigh mapping).
+        ('gemini-4-neon', 'high', 'high', ['low', 'medium', 'high', 'xhigh'], None),
+        ('gemini-4-neon', 'max', 'xhigh', ['low', 'medium', 'high', 'xhigh'], None),
+        # Skips when model slug already encodes effort suffix.
+        ('gemini-3.8-flash-medium', 'low', 'high', ['low', 'medium', 'high', 'xhigh'], None),
+        ('gemini-4-hydrogen-max', 'low', 'high', ['low', 'medium', 'high', 'xhigh'], None),
+    ],
+)
+async def test_acp_turn_effort_mapping_and_skips(model, effort, current_value, options, expected_value):
+    sent: list[tuple[str, dict]] = []
+
+    class FakePeer:
+        closed = False
+
+        async def request(self, method, params, timeout=None):
+            sent.append((method, params))
+            if method == 'initialize':
+                return {'protocolVersion': 1, 'agentCapabilities': {}}
+            if method == 'session/new':
+                return {
+                    'sessionId': 'S1',
+                    'configOptions': [{
+                        'id': 'thought_level',
+                        'category': 'thought_level',
+                        'type': 'select',
+                        'currentValue': current_value,
+                        'options': [{'value': v} for v in options],
+                    }],
+                }
+            if method == 'session/prompt':
+                return {'stopReason': 'end_turn'}
+            return {}
+
+    turn = rpc.AcpTurn(key='antigravity-cli', label='Antigravity CLI', emit=lambda _e: None,
+                       approve=None, event_type=h.Event)
+    await turn.run(
+        FakePeer(),
+        cwd='/w',
+        extra_dirs=[],
+        model=model,
+        effort=effort,
+        resume=None,
+        text='hi',
+        full_text='hi',
+        mcp_servers=[],
+    )
+    effort_calls = [
+        p for m, p in sent
+        if m == 'session/set_config_option' and p.get('configId') == 'thought_level'
+    ]
+    if expected_value is None:
+        assert effort_calls == []
+    else:
+        assert effort_calls == [{'sessionId': 'S1', 'configId': 'thought_level', 'value': expected_value}]
+
+
+@pytest.mark.asyncio
+async def test_acp_turn_effort_rpc_error_is_handled_gracefully():
+    got: list = []
+
+    class FakePeer:
+        closed = False
+
+        async def request(self, method, params, timeout=None):
+            if method == 'initialize':
+                return {'protocolVersion': 1, 'agentCapabilities': {}}
+            if method == 'session/new':
+                return {
+                    'sessionId': 'S1',
+                    'configOptions': [{
+                        'id': 'thought_level',
+                        'category': 'thought_level',
+                        'type': 'select',
+                        'currentValue': 'high',
+                        'options': [{'value': 'low'}, {'value': 'medium'}, {'value': 'high'}],
+                    }],
+                }
+            if method == 'session/set_config_option':
+                raise rpc.RpcError('Thinking level "xhigh" is not offered', code=-32602)
+            if method == 'session/prompt':
+                return {'stopReason': 'end_turn'}
+            return {}
+
+    turn = rpc.AcpTurn(key='antigravity-cli', label='Antigravity CLI', emit=got.extend,
+                       approve=None, event_type=h.Event)
+    await turn.run(
+        FakePeer(),
+        cwd='/w',
+        extra_dirs=[],
+        model='gemini-4-carbon',
+        effort='max',
+        resume=None,
+        text='hi',
+        full_text='hi',
+        mcp_servers=[],
+    )
+    assert any(e.activity and 'Could not pick the effort' in e.activity for e in got)
+    assert not any(e.error for e in got)
+
+
+def test_stderr_hint_ignores_cli_flag_help_lines():
+    from types import SimpleNamespace
+
+    proc = SimpleNamespace(stderr_lines=[
+        'Usage: agy acp [flags]\n',
+        'Flags:\n',
+        '  --login                           Log in with Google interactively, then exit (ACP terminal auth)\n',
+        '  --process-per-session             Serve each session from an isolated worker process\n',
+        '  --use_stubby_auth                 Use LOAS auth\n',
+        '  --worker                          Serve a single session for an ACP front process (internal)\n',
+        'Error: flags provided but not defined: -effort\n',
+    ])
+    assert h._stderr_hint(proc) == 'Error: flags provided but not defined: -effort'
+
+    auth_proc = SimpleNamespace(stderr_lines=[
+        '  --use_stubby_auth                 Use LOAS auth\n',
+        'Error: Unauthorized — please sign in first\n',
+        'Some trailing diagnostic\n',
+    ])
+    assert h._stderr_hint(auth_proc) == 'Error: Unauthorized — please sign in first'
 
 
 @pytest.mark.asyncio

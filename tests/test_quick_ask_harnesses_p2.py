@@ -426,6 +426,114 @@ def test_quick_ask_command_lockdown_opencode_and_copilot():
     assert '--reasoning-effort=low' in cp_argv
     assert cp_srvs == [{'type': 'http', 'name': 'cognitrix', 'url': 'http://127.0.0.1:9999/mcp/tok', 'headers': []}]
 
+    agy_argv, agy_env, agy_srvs = qa._build_quick_ask_rpc_command(
+        'antigravity-cli', '/bin/agy', model='gemini-4-carbon',
+        cwd='/tmp/empty', tools_url='http://127.0.0.1:9999/mcp/tok',
+    )
+    assert agy_argv == ['/bin/agy', 'acp', '--process-per-session']
+    assert '--effort' not in agy_argv
+    assert agy_env == {}
+    assert agy_srvs == [{'type': 'http', 'name': 'cognitrix', 'url': 'http://127.0.0.1:9999/mcp/tok', 'headers': []}]
+
+
+@posix_only
+@pytest.mark.asyncio
+async def test_antigravity_quick_ask_acp_sets_low_thought_level_without_effort_flag(
+    quick_ask_app, tmp_path, monkeypatch
+):
+    app, _state = quick_ask_app
+    _allow_local_clis(monkeypatch)
+    monkeypatch.setattr(qa, 'quick_ask_model_override', lambda: 'antigravity-cli:gemini-4-carbon')
+
+    capture = tmp_path / 'agy-qa.json'
+    fake_agy = _make_fake_cli(
+        tmp_path,
+        'fake-agy-qa',
+        f"""
+        import json, sys
+        if '--effort' in sys.argv:
+            sys.stderr.write('  --use_stubby_auth   Use LOAS auth\\nError: flags provided but not defined: -effort\\n')
+            sys.exit(1)
+        capture_file = {str(capture)!r}
+        state = {{'argv': sys.argv[1:], 'config_calls': []}}
+        def save():
+            with open(capture_file, 'w', encoding='utf-8') as fh:
+                json.dump(state, fh)
+        def send(msg):
+            sys.stdout.write(json.dumps(msg) + '\\n')
+            sys.stdout.flush()
+        save()
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            msg = json.loads(raw)
+            method, rid, params = msg.get('method'), msg.get('id'), msg.get('params') or {{}}
+            if method == 'initialize':
+                send({{'jsonrpc': '2.0', 'id': rid, 'result': {{
+                    'protocolVersion': 1,
+                    'agentInfo': {{'name': 'Antigravity ACP Server', 'version': '1.6.7'}},
+                    'agentCapabilities': {{'mcpCapabilities': {{'http': True}}}},
+                }}}})
+            elif method == 'session/new':
+                send({{'jsonrpc': '2.0', 'id': rid, 'result': {{
+                    'sessionId': 'agy-qa-1',
+                    'configOptions': [
+                        {{'id': 'model', 'category': 'model', 'type': 'select', 'currentValue': 'gemini-4-neon',
+                          'options': [{{'value': 'gemini-4-neon'}}, {{'value': 'gemini-4-carbon'}}]}},
+                        {{'id': 'thought_level', 'category': 'thought_level', 'type': 'select', 'currentValue': 'high',
+                          'options': [{{'value': 'low'}}, {{'value': 'medium'}}, {{'value': 'high'}}]}},
+                    ],
+                }}}})
+            elif method == 'session/set_config_option':
+                state['config_calls'].append(params)
+                save()
+                send({{'jsonrpc': '2.0', 'id': rid, 'result': {{}}}})
+            elif method == 'session/prompt':
+                send({{'jsonrpc': '2.0', 'method': 'session/update', 'params': {{
+                    'sessionId': 'agy-qa-1',
+                    'update': {{'sessionUpdate': 'agent_message_chunk', 'content': {{'type': 'text', 'text': 'agy ok'}}}},
+                }}}})
+                send({{'jsonrpc': '2.0', 'id': rid, 'result': {{
+                    'stopReason': 'end_turn', 'usage': {{'inputTokens': 5, 'outputTokens': 2}},
+                }}}})
+        """,
+    )
+    monkeypatch.setattr(harness, 'find_program', lambda k: fake_agy if k == 'antigravity-cli' else None)
+    monkeypatch.setattr(side, '_harness_signed_in_state', lambda key, model: (key == 'antigravity-cli', True))
+
+    agent = _make_agent(
+        agent_id='asst-agy-qa',
+        name='Assistant',
+        owner_id='u1',
+        llm=LLM(provider='antigravity-cli', model='gemini-4-neon'),
+        tools=[_make_tool('Memory'), _make_tool('Bash')],
+    )
+    await agent.save()
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        resp = await client.post('/agents/asst-agy-qa/quick-ask', json={'message': 'say hi'})
+
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+    assert not any(ev == 'error' for ev, _ in events), events
+    meta = next(p for ev, p in events if ev == 'meta')
+    assert meta['mode'] == 'fast'
+    assert meta['provider'] == 'antigravity-cli'
+    assert meta['model'] == 'gemini-4-carbon'
+    assert ''.join(p['content'] for ev, p in events if ev == 'chunk') == 'agy ok'
+    done = next(p for ev, p in events if ev == 'done')
+    assert done['path'] == 'fast' and done['escalated'] is False
+
+    info = json.loads(capture.read_text(encoding='utf-8'))
+    assert info['argv'] == ['acp', '--process-per-session']
+    assert '--effort' not in info['argv']
+    assert info['config_calls'] == [
+        {'sessionId': 'agy-qa-1', 'configId': 'model', 'value': 'gemini-4-carbon'},
+        {'sessionId': 'agy-qa-1', 'configId': 'thought_level', 'value': 'low'},
+    ]
+
 
 # =============================================================================
 # 2. Curated-MCP Harness Fast Triage (Claude Code + ACP end-to-end)
